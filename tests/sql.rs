@@ -510,6 +510,7 @@ fn mongo() {
         "sql_relations",
         "sql_case",
         "sql_column_names",
+        "sql_bulk",
     ]
     .into_iter()
     .map(|name| {
@@ -682,7 +683,66 @@ run()!
     clear();
     race(&work, &url);
     clear();
+    mongo_indexes_checked(&work, &url);
+    clear();
     let _ = std::fs::remove_dir_all(&work);
+}
+
+/// The derived indexes of `INDEXED` on an empty MongoDB database: made
+/// with `createIndexes`, the fields in the queries' directions (-1 going
+/// down), once.
+fn mongo_indexes_checked(work: &Path, url: &str) {
+    let program = build(work, "indexed", INDEXED);
+    let made = |program: &Path| -> Vec<String> {
+        let output = Command::new(program)
+            .current_dir(work)
+            .env("INDEX_DATABASE", url)
+            .env("DESTRIER_MONGO_LOG", "1")
+            .output()
+            .expect("the program runs");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            INDEXED_OUTPUT,
+            "on MongoDB; errors:\n{errors}"
+        );
+        assert!(!errors.contains("cannot create the index"), "{errors}");
+        let mut made: Vec<String> = errors
+            .lines()
+            .filter(|line| line.contains("\"createIndexes\"") && line.contains("\"name\":\"dst_"))
+            .map(|line| line.to_string())
+            .collect();
+        made.sort();
+        made
+    };
+    let first = made(&program);
+    let names: Vec<&str> = first
+        .iter()
+        .filter_map(|command| command.split("\"name\":\"").nth(1)?.split('"').next())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "dst_task_code",
+            "dst_task_team_id_due_title_desc",
+            "dst_task_team_id_status_created",
+            "dst_task_title_status_created_desc",
+        ],
+        "{first:?}"
+    );
+    assert!(
+        first
+            .iter()
+            .any(|command| command.contains("{\"title\":1,\"status\":1,\"created\":-1}")),
+        "a descending field: {first:?}"
+    );
+    assert!(
+        first
+            .iter()
+            .any(|command| command.contains("{\"team_id\":1,\"due\":1,\"title\":-1}")),
+        "{first:?}"
+    );
+    assert!(made(&program).is_empty(), "made again on MongoDB");
 }
 
 /// Tables kept in Redis: the cases above (those with raw SQL without it),
@@ -720,6 +780,7 @@ fn redis() {
         "sql_relations",
         "sql_case",
         "sql_column_names",
+        "sql_bulk",
     ]
     .into_iter()
     .map(|name| {

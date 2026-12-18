@@ -57,13 +57,24 @@ typedef struct RtChange {
     // (NULL: deleted).
     RtRow *original;
     RtRow *current;
+    // Inserted with an id given by hand (see `rt_next_id`).
+    bool handmade;
 } RtChange;
 
 typedef struct RtSavepoint {
     char name[32];
-    RtChange *items;
-    size_t count;
+    // The length of the journal when it was made: going back to it undoes
+    // the entries after.
+    size_t journal;
 } RtSavepoint;
+
+// One step of the changes of a transaction, to undo: the change at `index`
+// was added (`added`), or its `current` was `previous`.
+typedef struct RtUndo {
+    size_t index;
+    RtRow *previous;
+    bool added;
+} RtUndo;
 
 typedef struct RtConn {
     Redis *redis;
@@ -77,6 +88,21 @@ typedef struct RtConn {
     RtChange *changes;
     size_t change_count;
     size_t change_capacity;
+    // The changes by table and key: positions in `changes` plus one, 0 for
+    // none (open addressing, a power of two long).
+    size_t *change_slots;
+    size_t slot_capacity;
+    // What undoes each change since the transaction began, newest last: a
+    // failed statement and a savepoint gone back to undo theirs, so that
+    // neither copies the changes (which made a long block quadratic).
+    RtUndo *journal;
+    size_t journal_count;
+    size_t journal_capacity;
+    // The keys watched since the last EXEC, UNWATCH or DISCARD, each sent
+    // once (Redis looks through a client's watched keys at every WATCH).
+    char **watched;
+    size_t watched_count;
+    size_t watched_capacity;
     RtSavepoint savepoints[64];
     int savepoint_count;
     RtRow **rows;
@@ -118,6 +144,9 @@ typedef struct Rt {
     RtRow *excluded;
     RtCached *cached;
     size_t cached_count;
+    // The values of the row being inserted, released when it fails.
+    String **inserting;
+    size_t inserting_count;
 } Rt;
 
 static _Noreturn void rt_fail(Rt *rt, char *message) {
@@ -200,12 +229,10 @@ static void rt_forget(RtConn *conn) {
         free(conn->changes[index].table);
     }
     conn->change_count = 0;
-    for (int index = 0; index < conn->savepoint_count; index++) {
-        for (size_t each = 0; each < conn->savepoints[index].count; each++) {
-            free(conn->savepoints[index].items[each].table);
-        }
-        free(conn->savepoints[index].items);
+    if (conn->change_slots != NULL) {
+        memset(conn->change_slots, 0, conn->slot_capacity * sizeof(size_t));
     }
+    conn->journal_count = 0;
     conn->savepoint_count = 0;
     for (size_t index = 0; index < conn->row_count; index++) {
         rt_row_free(conn->rows[index]);
@@ -213,14 +240,71 @@ static void rt_forget(RtConn *conn) {
     conn->row_count = 0;
 }
 
+static uint64_t rt_change_hash(const char *table, int64_t key) {
+    uint64_t hash = 1469598103934665603ULL;
+    for (const unsigned char *at = (const unsigned char *)table; *at != '\0'; at++) {
+        hash = (hash ^ *at) * 1099511628211ULL;
+    }
+    hash ^= (uint64_t)key * 0x9E3779B97F4A7C15ULL;
+    return hash ^ (hash >> 29);
+}
+
+static void rt_slot_put(RtConn *conn, size_t position) {
+    RtChange *change = &conn->changes[position];
+    size_t mask = conn->slot_capacity - 1;
+    size_t slot = (size_t)rt_change_hash(change->table, change->key) & mask;
+    while (conn->change_slots[slot] != 0) {
+        slot = (slot + 1) & mask;
+    }
+    conn->change_slots[slot] = position + 1;
+}
+
+// Makes the slots again for the changes there are (growing them first
+// when `wanted` changes would fill more than half).
+static void rt_slots_rebuild(RtConn *conn, size_t wanted) {
+    if (wanted * 2 > conn->slot_capacity) {
+        size_t capacity = conn->slot_capacity == 0 ? 64 : conn->slot_capacity;
+        while (wanted * 2 > capacity) {
+            capacity *= 2;
+        }
+        free(conn->change_slots);
+        conn->change_slots = malloc(capacity * sizeof(size_t));
+        if (conn->change_slots == NULL) {
+            out_of_memory();
+        }
+        conn->slot_capacity = capacity;
+    }
+    memset(conn->change_slots, 0, conn->slot_capacity * sizeof(size_t));
+    for (size_t index = 0; index < conn->change_count; index++) {
+        rt_slot_put(conn, index);
+    }
+}
+
 static RtChange *rt_change_find(RtConn *conn, const char *table, int64_t key) {
-    for (size_t index = conn->change_count; index > 0; index--) {
-        RtChange *change = &conn->changes[index - 1];
+    if (conn->change_count == 0) {
+        return NULL;
+    }
+    size_t mask = conn->slot_capacity - 1;
+    size_t slot = (size_t)rt_change_hash(table, key) & mask;
+    while (conn->change_slots[slot] != 0) {
+        RtChange *change = &conn->changes[conn->change_slots[slot] - 1];
         if (change->key == key && strcmp(change->table, table) == 0) {
             return change;
         }
+        slot = (slot + 1) & mask;
     }
     return NULL;
+}
+
+static void rt_journal_add(RtConn *conn, RtUndo undo) {
+    if (conn->journal_count == conn->journal_capacity) {
+        conn->journal_capacity = conn->journal_capacity == 0 ? 64 : conn->journal_capacity * 2;
+        conn->journal = realloc(conn->journal, conn->journal_capacity * sizeof(RtUndo));
+        if (conn->journal == NULL) {
+            out_of_memory();
+        }
+    }
+    conn->journal[conn->journal_count++] = undo;
 }
 
 // Records that the row `key` of `table` is now `current` (NULL: deleted);
@@ -229,6 +313,7 @@ static void rt_change_put(RtConn *conn, const char *table, int64_t key, RtRow *o
                           RtRow *current) {
     RtChange *change = rt_change_find(conn, table, key);
     if (change != NULL) {
+        rt_journal_add(conn, (RtUndo){(size_t)(change - conn->changes), change->current, false});
         change->current = current;
         return;
     }
@@ -239,29 +324,32 @@ static void rt_change_put(RtConn *conn, const char *table, int64_t key, RtRow *o
             out_of_memory();
         }
     }
-    conn->changes[conn->change_count++] = (RtChange){copy_text(table), key, original, current};
+    conn->changes[conn->change_count++] =
+        (RtChange){copy_text(table), key, original, current, false};
+    if ((conn->change_count) * 2 > conn->slot_capacity) {
+        rt_slots_rebuild(conn, conn->change_count);
+    } else {
+        rt_slot_put(conn, conn->change_count - 1);
+    }
+    rt_journal_add(conn, (RtUndo){conn->change_count - 1, NULL, true});
 }
 
-static RtChange *rt_changes_copy(RtConn *conn) {
-    RtChange *items = malloc((conn->change_count + 1) * sizeof(RtChange));
-    if (items == NULL) {
-        out_of_memory();
+// Undoes the changes recorded after the journal's first `mark` entries.
+static void rt_undo(RtConn *conn, size_t mark) {
+    bool removed = false;
+    while (conn->journal_count > mark) {
+        RtUndo undo = conn->journal[--conn->journal_count];
+        if (undo.added) {
+            // The newest change: every one added after it is undone already.
+            free(conn->changes[undo.index].table);
+            conn->change_count = undo.index;
+            removed = true;
+        } else {
+            conn->changes[undo.index].current = undo.previous;
+        }
     }
-    for (size_t index = 0; index < conn->change_count; index++) {
-        items[index] = conn->changes[index];
-        items[index].table = copy_text(conn->changes[index].table);
-    }
-    return items;
-}
-
-static void rt_changes_restore(RtConn *conn, RtChange *items, size_t count) {
-    for (size_t index = 0; index < conn->change_count; index++) {
-        free(conn->changes[index].table);
-    }
-    conn->change_count = 0;
-    for (size_t index = 0; index < count; index++) {
-        rt_change_put(conn, items[index].table, items[index].key, items[index].original,
-                      items[index].current);
+    if (removed) {
+        rt_slots_rebuild(conn, conn->change_count);
     }
 }
 
@@ -492,10 +580,77 @@ static RdReply *rt_call(Rt *rt, size_t count, const char *const *words, const si
     return reply;
 }
 
+static uint64_t rt_text_hash(const char *bytes, size_t length) {
+    uint64_t hash = 1469598103934665603ULL;
+    for (size_t index = 0; index < length; index++) {
+        hash = (hash ^ (unsigned char)bytes[index]) * 1099511628211ULL;
+    }
+    return hash ^ (hash >> 29);
+}
+
+// Notes that `key` is watched: false when it was already.
+static bool rt_watched_add(RtConn *conn, const char *key, size_t length) {
+    if (conn->watched_count * 2 >= conn->watched_capacity) {
+        size_t capacity = conn->watched_capacity == 0 ? 64 : conn->watched_capacity * 2;
+        char **slots = calloc(capacity, sizeof(char *));
+        if (slots == NULL) {
+            out_of_memory();
+        }
+        for (size_t index = 0; index < conn->watched_capacity; index++) {
+            char *kept = conn->watched[index];
+            if (kept == NULL) {
+                continue;
+            }
+            size_t slot = (size_t)rt_text_hash(kept, strlen(kept)) & (capacity - 1);
+            while (slots[slot] != NULL) {
+                slot = (slot + 1) & (capacity - 1);
+            }
+            slots[slot] = kept;
+        }
+        free(conn->watched);
+        conn->watched = slots;
+        conn->watched_capacity = capacity;
+    }
+    size_t mask = conn->watched_capacity - 1;
+    size_t slot = (size_t)rt_text_hash(key, length) & mask;
+    while (conn->watched[slot] != NULL) {
+        if (strlen(conn->watched[slot]) == length &&
+            memcmp(conn->watched[slot], key, length) == 0) {
+            return false;
+        }
+        slot = (slot + 1) & mask;
+    }
+    char *kept = malloc(length + 1);
+    if (kept == NULL) {
+        out_of_memory();
+    }
+    memcpy(kept, key, length);
+    kept[length] = '\0';
+    conn->watched[slot] = kept;
+    conn->watched_count++;
+    return true;
+}
+
+// Redis forgot the keys watched (EXEC, UNWATCH, DISCARD).
+static void rt_unwatched(RtConn *conn) {
+    conn->watching = false;
+    for (size_t index = 0; index < conn->watched_capacity && conn->watched_count > 0; index++) {
+        if (conn->watched[index] != NULL) {
+            free(conn->watched[index]);
+            conn->watched[index] = NULL;
+            conn->watched_count--;
+        }
+    }
+}
+
 // Queues WATCH of `key` when reads are watched (its reply is read by
 // `rt_skip_watch`).
 static bool rt_queue_watch(Rt *rt, const char *key, size_t length) {
     if (!rt->watch) {
+        return false;
+    }
+    RtConn *conn = rt->conn;
+    if (!rt_watched_add(conn, key, length)) {
         return false;
     }
     rd_queue(rt->conn->redis, 2, (const char *const[]){"WATCH", key},
@@ -657,7 +812,8 @@ static RtRow *rt_row_of(Rt *rt, MetaTable *meta, int64_t key, RdReply *reply) {
 static size_t rt_fetch(Rt *rt, const char *table, RtIds *keys, RtRow ***out) {
     MetaTable *meta = meta_table(rt->meta, table);
     RtRow **rows = calloc(keys->count + 1, sizeof(RtRow *));
-    bool *asked = calloc(keys->count + 1, sizeof(bool));
+    // 1: read; 2: read and watched.
+    char *asked = calloc(keys->count + 1, sizeof(char));
     if (rows == NULL || asked == NULL) {
         out_of_memory();
     }
@@ -669,10 +825,10 @@ static size_t rt_fetch(Rt *rt, const char *table, RtIds *keys, RtRow ***out) {
             continue;
         }
         char *key = rt_key(table, keys->items[index]);
-        rt_queue_watch(rt, key, strlen(key));
+        bool watched = rt_queue_watch(rt, key, strlen(key));
         rd_queue(rt->conn->redis, 2, (const char *const[]){"HGETALL", key}, NULL);
         free(key);
-        asked[index] = true;
+        asked[index] = watched ? 2 : 1;
         asked_count++;
     }
     if (asked_count > 0) {
@@ -681,7 +837,7 @@ static size_t rt_fetch(Rt *rt, const char *table, RtIds *keys, RtRow ***out) {
             if (!asked[index]) {
                 continue;
             }
-            rt_skip_watch(rt, rt->watch);
+            rt_skip_watch(rt, asked[index] == 2);
             RdReply *reply = rt_read(rt);
             rows[index] = rt_row_of(rt, meta, keys->items[index], reply);
             rd_reply_free(reply);
@@ -729,9 +885,18 @@ static size_t rt_rows_holding(Rt *rt, const char *table, const char *column, Str
     } else {
         rt_set_ids(rt, &ids, table, column, value);
     }
+    // Rows the transaction changed to hold it (Redis's sets have the rows
+    // as they were): those holding something else need not be fetched.
     for (size_t index = 0; index < rt->conn->change_count; index++) {
         RtChange *change = &rt->conn->changes[index];
-        if (change->current != NULL && strcmp(change->table, table) == 0) {
+        if (change->current == NULL || strcmp(change->table, table) != 0) {
+            continue;
+        }
+        String *held = strcmp(column, "id") == 0 ? NULL : rt_row_get(change->current, column);
+        bool same = strcmp(column, "id") == 0 ||
+                    (rt_is_null(value) ? rt_is_null(held)
+                                       : !rt_is_null(held) && rt_order(held, value) == 0);
+        if (same) {
             rt_ids_add(&ids, change->key);
         }
     }
@@ -2059,14 +2224,35 @@ static void rt_update_row(Rt *rt, const char *table, MetaTable *meta, RtRow *row
 
 // The next id of `table`, counted at once (an id is never given twice,
 // even when a transaction is undone).
+// The next id of `table`: counted at once, outside the transaction, as
+// SQL databases count theirs. A row given an id by hand may hold it: such
+// an insert also counts `t:<table>:handmade` when it is made, which the
+// transaction watches (once), so that one made between the check here and
+// EXEC makes the transaction run again. The new row's own key is not
+// watched: Redis looks through every key a client watches at each WATCH,
+// which made a block inserting many rows quadratic.
 static int64_t rt_next_id(Rt *rt, const char *table) {
     char *key = text_format("t:%s:next", table);
+    char *handmade = text_format("t:%s:handmade", table);
+    bool queued = rt_queue_watch(rt, handmade, strlen(handmade));
+    if (queued) {
+        rt_flush(rt);
+        rt_skip_watch(rt, true);
+    }
+    free(handmade);
     for (;;) {
         RdReply *reply = rt_call(rt, 2, (const char *const[]){"INCR", key}, NULL);
         int64_t id = reply->number;
         rd_reply_free(reply);
-        // An id given by hand may have taken it.
-        if (rt_fetch_one(rt, table, id) == NULL && rt_change_find(rt->conn, table, id) == NULL) {
+        if (rt_change_find(rt->conn, table, id) != NULL) {
+            continue;
+        }
+        char *row = rt_key(table, id);
+        RdReply *exists = rt_call(rt, 2, (const char *const[]){"EXISTS", row}, NULL);
+        free(row);
+        bool taken = exists->kind == ':' && exists->number > 0;
+        rd_reply_free(exists);
+        if (!taken) {
             free(key);
             return id;
         }
@@ -2200,6 +2386,9 @@ static int64_t rt_insert_one(Rt *rt, Parsed *parsed, MetaTable *meta, String **v
     }
     RtChange *before = rt_change_find(rt->conn, table, row->key);
     rt_change_put(rt->conn, table, row->key, before != NULL ? before->original : NULL, row);
+    if (id_given) {
+        rt_change_find(rt->conn, table, row->key)->handmade = true;
+    }
     if (parsed->returning_count > 0) {
         rt_returning(rt, parsed, meta, row, cells);
     }
@@ -2216,10 +2405,14 @@ static int64_t rt_insert(Rt *rt, Parsed *parsed, Cells *cells, int64_t *columns)
     }
     int64_t changed = 0;
     if (parsed->select == NULL) {
+        rt->inserting = values;
         for (size_t index = 0; index < count; index++) {
             values[index] = rt_eval(rt, parsed->values[index], NULL);
+            rt->inserting_count = index + 1;
         }
         changed = rt_insert_one(rt, parsed, meta, values, cells);
+        rt->inserting_count = 0;
+        rt->inserting = NULL;
         for (size_t index = 0; index < count; index++) {
             destrier_release(values[index]);
         }
@@ -2236,7 +2429,11 @@ static int64_t rt_insert(Rt *rt, Parsed *parsed, Cells *cells, int64_t *columns)
                     destrier_retain(values[index]);
                 }
             }
+            rt->inserting = values;
+            rt->inserting_count = count;
             changed += rt_insert_one(rt, parsed, meta, values, cells);
+            rt->inserting_count = 0;
+            rt->inserting = NULL;
             for (size_t index = 0; index < count; index++) {
                 destrier_release(values[index]);
             }
@@ -2451,6 +2648,11 @@ static void rt_queue_change(Rt *rt, RtChange *change, size_t *queued) {
         free(gone);
         if (before == NULL) {
             rt_send(rt, queued, 4, (const char *const[]){"ZADD", ids, id, id}, NULL);
+            if (change->handmade) {
+                char *handmade = text_format("t:%s:handmade", change->table);
+                rt_send(rt, queued, 2, (const char *const[]){"INCR", handmade}, NULL);
+                free(handmade);
+            }
         }
     }
     for (size_t index = 0; meta != NULL && index < meta->count; index++) {
@@ -2474,7 +2676,7 @@ static bool rt_commit(Rt *rt) {
         if (conn->watching) {
             RdReply *reply = rt_call(rt, 1, (const char *const[]){"UNWATCH"}, NULL);
             rd_reply_free(reply);
-            conn->watching = false;
+            rt_unwatched(conn);
         }
         return true;
     }
@@ -2504,7 +2706,7 @@ static bool rt_commit(Rt *rt) {
             rd_reply_free(reply);
         }
     }
-    conn->watching = false;
+    rt_unwatched(conn);
     bool conflict = exec->kind == '_';
     rd_reply_free(exec);
     if (!conflict && problem != NULL) {
@@ -2684,6 +2886,10 @@ static char *rt_statement(RtConn *conn, Parsed *parsed, List *parameters, Cells 
     rt.watch = watch;
     if (setjmp(fail) != 0) {
         rt_cached_free(&rt);
+        for (size_t index = 0; index < rt.inserting_count; index++) {
+            destrier_release(rt.inserting[index]);
+        }
+        free(rt.inserting);
         return rt.failure != NULL ? rt.failure : copy_text("the statement failed");
     }
     if (parsed->kind == S_SELECT) {
@@ -2721,7 +2927,7 @@ static char *rt_finish(RtConn *conn, bool commit, bool *conflict) {
     } else if (conn->watching) {
         RdReply *reply = rt_call(&rt, 1, (const char *const[]){"UNWATCH"}, NULL);
         rd_reply_free(reply);
-        conn->watching = false;
+        rt_unwatched(conn);
     }
     return NULL;
 }
@@ -2765,8 +2971,7 @@ static char *rt_transaction_statement(RtConn *conn, Parsed *parsed) {
         if (conn->savepoint_count < 64) {
             RtSavepoint *mark = &conn->savepoints[conn->savepoint_count++];
             snprintf(mark->name, sizeof mark->name, "%s", parsed->savepoint);
-            mark->items = rt_changes_copy(conn);
-            mark->count = conn->change_count;
+            mark->journal = conn->journal_count;
         }
         return NULL;
     case 'L':
@@ -2777,17 +2982,10 @@ static char *rt_transaction_statement(RtConn *conn, Parsed *parsed) {
                 continue;
             }
             if (parsed->action == 'T') {
-                rt_changes_restore(conn, mark->items, mark->count);
+                rt_undo(conn, mark->journal);
             }
             // Those after it end; it ends too when released.
-            int keep = parsed->action == 'T' ? index + 1 : index;
-            for (int each = conn->savepoint_count - 1; each >= keep; each--) {
-                for (size_t item = 0; item < conn->savepoints[each].count; item++) {
-                    free(conn->savepoints[each].items[item].table);
-                }
-                free(conn->savepoints[each].items);
-            }
-            conn->savepoint_count = keep;
+            conn->savepoint_count = parsed->action == 'T' ? index + 1 : index;
             return NULL;
         }
         return NULL;
@@ -3186,6 +3384,10 @@ static void redis_tables_disconnect(Connection *connection) {
     rt_leave(conn);
     rt_lock_give_back(conn);
     free(conn->changes);
+    free(conn->change_slots);
+    free(conn->journal);
+    rt_unwatched(conn);
+    free(conn->watched);
     free(conn->rows);
     for (size_t index = 0; index < conn->reshaped_count; index++) {
         free(conn->reshaped[index]);
@@ -3259,18 +3461,11 @@ static char *redis_tables_execute(Connection *connection, const char *statement,
     bool writes = parsed->kind != S_SELECT;
     if (conn->in_transaction) {
         // A failed write leaves nothing of itself behind.
-        RtChange *saved = writes ? rt_changes_copy(conn) : NULL;
-        size_t saved_count = conn->change_count;
+        size_t mark = conn->journal_count;
         failure = rt_statement(conn, parsed, parameters, cells, columns, changed,
                                !conn->migrating);
-        if (saved != NULL) {
-            if (failure != NULL) {
-                rt_changes_restore(conn, saved, saved_count);
-            }
-            for (size_t index = 0; index < saved_count; index++) {
-                free(saved[index].table);
-            }
-            free(saved);
+        if (writes && failure != NULL) {
+            rt_undo(conn, mark);
         }
         connection->broken = conn->broken;
         return failure;

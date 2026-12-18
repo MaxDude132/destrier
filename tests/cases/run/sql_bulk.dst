@@ -1,0 +1,79 @@
+from sql import sqlite, SqlError
+
+// Many rows inserted in one atomic block (MongoDB sends them together,
+// Redis holds them till the commit): all are there, with the ids one at a
+// time would give, and none when the block fails.
+database Bulk on sqlite(":memory:") {
+    table Owner {
+        name: String
+    }
+    table Item {
+        owner: Owner on delete cascade
+        rank: Int
+    }
+}
+
+fun owners(count: Int) -> List<Int> ! SqlError {
+    fun one(index: Int) -> Int ! SqlError {
+        Owner.create("owner {index}")!.id
+    }
+    atomic {
+        (0..count).to_list().map(one).all_or_failure()!
+    }
+}
+
+fun items(ids: List<Int>) -> Int ! SqlError {
+    fun two(id: Int) -> Int ! SqlError {
+        Item.create(id, 1)!
+        Item.create(id, 2)!
+        2
+    }
+    made = atomic {
+        ids.map(two).all_or_failure()!
+    }
+    made.length() * 2
+}
+
+fun sum(values: List<Int>) -> Int {
+    values.fold(0, add)
+}
+
+fun add(total: Int, value: Int) -> Int {
+    total + value
+}
+
+fun failing() -> Unit ! SqlError {
+    atomic {
+        owners(10)!
+        fail SqlError("Bulk", "stopped")
+    }
+}
+
+// A reference to a row deleted earlier in the same block is refused.
+fun dangling() -> Unit ! SqlError {
+    atomic {
+        gone = Owner.create("gone")!
+        gone.delete()!
+        Item.create(gone.id, 1)!
+    }
+}
+
+fun run() -> Unit ! SqlError {
+    ids = owners(1500)!
+    print("{ids.length()} owners, ids from 1 to 1500: {sum(ids) == 1500 * 1501 / 2}")
+    print("{items(ids)!} items")
+    print(Item.filter(Item.rank == 2).count()!)
+    match failing() {
+        Failure(problem) => print("refused: {problem}")
+        _ => print("made")
+    }
+    print(Owner.count()!)
+    match dangling() {
+        Failure(_) => print("refused a reference to a deleted row")
+        _ => print("made")
+    }
+    print(Owner.count()!)
+    print(Item.count()!)
+}
+
+run()!

@@ -719,7 +719,44 @@ typedef struct Mongo {
     bool entered;
     bool broken;
     Database *owner;
+    // When the transaction began (milliseconds), for saying why MongoDB
+    // aborted one that ran past its time limit.
+    int64_t transaction_began;
+    // Inserts of the transaction not sent yet (see `mongo_hold`).
+    struct MongoPending *pending;
+    size_t pending_count;
+    // References the transaction knows exist (see `check_references`).
+    struct MongoKnown *known;
+    // Ids taken from `destrier_counters` and not used yet (see `next_id`).
+    struct MongoIds *ids;
+    size_t ids_count;
 } Mongo;
+
+// Inserts of one collection held back in a transaction, sent together.
+typedef struct MongoPending {
+    char *collection;
+    // The documents, one after the other.
+    Text documents;
+    size_t count;
+} MongoPending;
+
+// A set of `collection` + value texts, in open addressing.
+typedef struct MongoKnown {
+    char **slots;
+    size_t capacity;
+    size_t count;
+} MongoKnown;
+
+// A block of ids of one table taken from its counter: `next` to `last`
+// are this connection's; `size` is how many the next block takes.
+typedef struct MongoIds {
+    char *table;
+    int64_t next;
+    int64_t last;
+    int64_t size;
+    // Taken in the transaction running: given back at its end when unused.
+    bool taken;
+} MongoIds;
 
 typedef struct MongoAddress {
     char *user;
@@ -998,6 +1035,8 @@ static bool mongo_transaction_fields(Mongo *mongo, Bson *bson) {
 // Runs a command given as a document still open (its own fields written):
 // adds the transaction's fields and `$db`, closes it, sends it. The reply
 // stays in the connection until the next command.
+static int64_t milliseconds_now(void);
+
 static char *mongo_run_on(Mongo *mongo, Bson *command, const char *database,
                           const unsigned char **reply, int *code, bool transactional) {
     if (transactional && mongo->in_transaction && mongo->poisoned != NULL) {
@@ -1038,7 +1077,20 @@ static char *mongo_run_on(Mongo *mongo, Bson *command, const char *database,
         mongo->started = true;
     }
     bool transient = false;
-    failure = mongo_reply_error(*reply, &transient, code);
+    int error_code = 0;
+    failure = mongo_reply_error(*reply, &transient, &error_code);
+    if (code != NULL) {
+        *code = error_code;
+    }
+    if (failure != NULL && in && error_code == 251 &&
+        milliseconds_now() - mongo->transaction_began >= 55000) {
+        char *explained = text_format(
+            "MongoDB ended the transaction, which ran longer than it lets one run "
+            "(transactionLifetimeLimitSeconds, 60 seconds unless the server is set otherwise): %s",
+            failure);
+        free(failure);
+        failure = explained;
+    }
     if (failure != NULL && in) {
         // MongoDB aborted the transaction: nothing more runs in it.
         mongo->poisoned = text_format("an earlier statement of the transaction failed: %s",
@@ -1229,6 +1281,22 @@ static void mongo_close(Mongo *mongo) {
     free(mongo->database);
     free(mongo->host);
     free(mongo->poisoned);
+    for (size_t index = 0; index < mongo->pending_count; index++) {
+        free(mongo->pending[index].collection);
+        free(mongo->pending[index].documents.bytes);
+    }
+    free(mongo->pending);
+    if (mongo->known != NULL) {
+        for (size_t index = 0; index < mongo->known->capacity; index++) {
+            free(mongo->known->slots[index]);
+        }
+        free(mongo->known->slots);
+        free(mongo->known);
+    }
+    for (size_t index = 0; index < mongo->ids_count; index++) {
+        free(mongo->ids[index].table);
+    }
+    free(mongo->ids);
     free(mongo);
 }
 
@@ -1396,13 +1464,234 @@ static void mongo_disconnect(Connection *connection) {
 }
 
 // ----- Transactions -----------------------------------------------------------------------
+//
+// A transaction inserting many rows would take a round trip per row for
+// its id, one per reference checked and one per insert, and a block of
+// 100,000 rows outlived MongoDB's limit on a transaction (60 seconds). So
+// in a transaction:
+//
+// - ids are taken from the counter in blocks that double (1, 2, 4... up to
+//   1,024 at once), and those left unused are given back at the end when
+//   no other connection took ids since, so that the ids stay those one at
+//   a time would give;
+// - a reference found to exist (or inserted) is known for the rest of the
+//   transaction, until it updates or deletes rows;
+// - an insert that cannot fail on a unique key (the table has none but its
+//   id, counted here) is held back and sent with the others of its
+//   collection in one `insert`, before any other statement runs and at
+//   the commit.
+
+#define MONGO_HELD_ROWS 1000
+#define MONGO_HELD_BYTES (4 * 1024 * 1024)
+#define MONGO_ID_BLOCK 1024
+
+static uint64_t mongo_text_hash(const char *bytes, size_t length) {
+    uint64_t hash = 1469598103934665603ULL;
+    for (size_t index = 0; index < length; index++) {
+        hash = (hash ^ (unsigned char)bytes[index]) * 1099511628211ULL;
+    }
+    return hash ^ (hash >> 29);
+}
+
+// The key of a value of `collection` in the set of known references: the
+// collection's name, a NUL, the BSON type, then the value's bytes in hex.
+static char *known_key(const char *collection, unsigned char type, const unsigned char *value,
+                       size_t length) {
+    size_t name = strlen(collection);
+    char *key = allocate_bytes(name + 4 + length * 2 + 1);
+    memcpy(key, collection, name);
+    size_t at = name;
+    key[at++] = '/';
+    snprintf(key + at, 3, "%02x", type);
+    at += 2;
+    for (size_t index = 0; index < length; index++) {
+        snprintf(key + at, 3, "%02x", value[index]);
+        at += 2;
+    }
+    key[at] = '\0';
+    return key;
+}
+
+static bool known_has(Mongo *mongo, const char *key) {
+    MongoKnown *known = mongo->known;
+    if (known == NULL || known->count == 0) {
+        return false;
+    }
+    size_t mask = known->capacity - 1;
+    size_t slot = (size_t)mongo_text_hash(key, strlen(key)) & mask;
+    while (known->slots[slot] != NULL) {
+        if (strcmp(known->slots[slot], key) == 0) {
+            return true;
+        }
+        slot = (slot + 1) & mask;
+    }
+    return false;
+}
+
+// Adds `key` (kept by the set) to the known references.
+static void known_add(Mongo *mongo, char *key) {
+    if (known_has(mongo, key)) {
+        free(key);
+        return;
+    }
+    if (mongo->known == NULL) {
+        mongo->known = allocate_bytes(sizeof(MongoKnown));
+        memset(mongo->known, 0, sizeof(MongoKnown));
+    }
+    MongoKnown *known = mongo->known;
+    if ((known->count + 1) * 2 > known->capacity) {
+        size_t capacity = known->capacity == 0 ? 64 : known->capacity * 2;
+        char **slots = calloc(capacity, sizeof(char *));
+        if (slots == NULL) {
+            out_of_memory();
+        }
+        for (size_t index = 0; index < known->capacity; index++) {
+            char *kept = known->slots[index];
+            if (kept == NULL) {
+                continue;
+            }
+            size_t slot = (size_t)mongo_text_hash(kept, strlen(kept)) & (capacity - 1);
+            while (slots[slot] != NULL) {
+                slot = (slot + 1) & (capacity - 1);
+            }
+            slots[slot] = kept;
+        }
+        free(known->slots);
+        known->slots = slots;
+        known->capacity = capacity;
+    }
+    size_t mask = known->capacity - 1;
+    size_t slot = (size_t)mongo_text_hash(key, strlen(key)) & mask;
+    while (known->slots[slot] != NULL) {
+        slot = (slot + 1) & mask;
+    }
+    known->slots[slot] = key;
+    known->count++;
+}
+
+// Forgets the known references (rows may have been deleted).
+static void known_forget(Mongo *mongo) {
+    MongoKnown *known = mongo->known;
+    if (known == NULL || known->count == 0) {
+        return;
+    }
+    for (size_t index = 0; index < known->capacity; index++) {
+        free(known->slots[index]);
+        known->slots[index] = NULL;
+    }
+    known->count = 0;
+}
+
+// Sends the inserts held back, collection by collection.
+static char *mongo_flush(Mongo *mongo) {
+    char *failure = NULL;
+    for (size_t index = 0; index < mongo->pending_count; index++) {
+        MongoPending *pending = &mongo->pending[index];
+        if (failure == NULL && pending->count > 0) {
+            Bson command = {0};
+            bson_open(&command);
+            bson_string(&command, "insert", pending->collection);
+            bson_array(&command, "documents");
+            size_t offset = 0;
+            for (size_t row = 0; row < pending->count; row++) {
+                const unsigned char *document =
+                    (const unsigned char *)pending->documents.bytes + offset;
+                uint32_t length = bson_read_32(document);
+                char item[16];
+                bson_value(&command, bson_index((int)row, item), 0x03, document, length);
+                offset += length;
+            }
+            bson_close(&command);
+            bson_bool(&command, "ordered", true);
+            const unsigned char *reply = NULL;
+            int code = 0;
+            failure = mongo_run(mongo, &command, &reply, &code, true);
+        }
+        free(pending->collection);
+        free(pending->documents.bytes);
+    }
+    mongo->pending_count = 0;
+    return failure;
+}
+
+// Drops the inserts held back (the transaction is undone).
+static void mongo_pending_drop(Mongo *mongo) {
+    for (size_t index = 0; index < mongo->pending_count; index++) {
+        free(mongo->pending[index].collection);
+        free(mongo->pending[index].documents.bytes);
+    }
+    mongo->pending_count = 0;
+}
+
+// Holds back the insert of `document` into `collection`; sends what is
+// held when it grows large.
+static char *mongo_hold(Mongo *mongo, const char *collection, const unsigned char *document) {
+    MongoPending *pending = NULL;
+    for (size_t index = 0; index < mongo->pending_count; index++) {
+        if (strcmp(mongo->pending[index].collection, collection) == 0) {
+            pending = &mongo->pending[index];
+        }
+    }
+    if (pending == NULL) {
+        mongo->pending = realloc(mongo->pending, (mongo->pending_count + 1) * sizeof(MongoPending));
+        if (mongo->pending == NULL) {
+            out_of_memory();
+        }
+        pending = &mongo->pending[mongo->pending_count++];
+        memset(pending, 0, sizeof(MongoPending));
+        pending->collection = copy_text(collection);
+    }
+    text_add(&pending->documents, (const char *)document, bson_read_32(document));
+    pending->count++;
+    if (pending->count >= MONGO_HELD_ROWS || pending->documents.length >= MONGO_HELD_BYTES) {
+        return mongo_flush(mongo);
+    }
+    return NULL;
+}
+
+// Gives back the ids taken in the transaction and not used, when the
+// counter still ends at them (no other connection took any since); else
+// they stay this connection's.
+static void mongo_ids_give_back(Mongo *mongo) {
+    for (size_t index = 0; index < mongo->ids_count; index++) {
+        MongoIds *ids = &mongo->ids[index];
+        bool taken = ids->taken;
+        ids->taken = false;
+        ids->size = 1;
+        if (!taken || ids->next > ids->last || mongo->broken) {
+            continue;
+        }
+        Bson command = {0};
+        bson_open(&command);
+        bson_string(&command, "findAndModify", "destrier_counters");
+        bson_document(&command, "query");
+        bson_string(&command, "_id", ids->table);
+        bson_int64(&command, "n", ids->last);
+        bson_close(&command);
+        bson_document(&command, "update");
+        bson_document(&command, "$set");
+        bson_int64(&command, "n", ids->next - 1);
+        bson_close(&command);
+        bson_close(&command);
+        const unsigned char *reply = NULL;
+        char *failure = mongo_run(mongo, &command, &reply, NULL, false);
+        BsonIter value;
+        if (failure == NULL && bson_find(reply, "value", &value) && value.type == 0x03) {
+            ids->last = ids->next - 1;
+        }
+        free(failure);
+    }
+}
 
 static void mongo_begin(Mongo *mongo) {
     mongo->transaction_number++;
     mongo->in_transaction = true;
     mongo->started = false;
+    mongo->transaction_began = milliseconds_now();
     free(mongo->poisoned);
     mongo->poisoned = NULL;
+    mongo_pending_drop(mongo);
+    known_forget(mongo);
 }
 
 // Commits (or aborts) the transaction. A commit whose result is unknown is
@@ -1412,6 +1701,20 @@ static char *mongo_end(Mongo *mongo, bool commit) {
         return NULL;
     }
     char *failure = NULL;
+    if (commit && mongo->poisoned == NULL) {
+        failure = mongo_flush(mongo);
+        if (failure != NULL) {
+            // The transaction failed: what follows says so.
+            if (mongo->poisoned == NULL) {
+                mongo->poisoned = failure;
+            } else {
+                free(failure);
+            }
+            failure = NULL;
+        }
+    }
+    mongo_pending_drop(mongo);
+    known_forget(mongo);
     if (mongo->started && (commit ? mongo->poisoned == NULL : true)) {
         for (int tries = 0; tries < 3; tries++) {
             Bson command = {0};
@@ -1464,6 +1767,7 @@ static char *mongo_end(Mongo *mongo, bool commit) {
     mongo->started = false;
     free(mongo->poisoned);
     mongo->poisoned = NULL;
+    mongo_ids_give_back(mongo);
     return failure;
 }
 
@@ -2540,6 +2844,9 @@ typedef struct Builder {
     const unsigned char *excluded;
     jmp_buf *fail;
     char *failure;
+    // The values of the row being inserted, released when it fails.
+    String *inserting[64];
+    size_t inserting_count;
 } Builder;
 
 typedef struct Stages {
@@ -4192,8 +4499,28 @@ static int64_t run_write(Builder *builder, Bson *command, const char *count_fiel
 
 // The next `id` of a table: counted in `destrier_counters`, outside the
 // transaction, as SQL databases count theirs (an id is never used twice,
-// even when a transaction is undone).
+// even when a transaction is undone). In a transaction, taken in blocks
+// (see "Transactions").
 static int64_t next_id(Builder *builder, const char *table) {
+    Mongo *mongo = builder->mongo;
+    MongoIds *ids = NULL;
+    for (size_t index = 0; index < mongo->ids_count; index++) {
+        if (strcmp(mongo->ids[index].table, table) == 0) {
+            ids = &mongo->ids[index];
+        }
+    }
+    if (ids == NULL) {
+        mongo->ids = realloc(mongo->ids, (mongo->ids_count + 1) * sizeof(MongoIds));
+        if (mongo->ids == NULL) {
+            out_of_memory();
+        }
+        ids = &mongo->ids[mongo->ids_count++];
+        *ids = (MongoIds){copy_text(table), 1, 0, 1, false};
+    }
+    if (ids->next <= ids->last) {
+        return ids->next++;
+    }
+    int64_t size = mongo->in_transaction ? ids->size : 1;
     Bson command = {0};
     bson_open(&command);
     bson_string(&command, "findAndModify", "destrier_counters");
@@ -4202,13 +4529,13 @@ static int64_t next_id(Builder *builder, const char *table) {
     bson_close(&command);
     bson_document(&command, "update");
     bson_document(&command, "$inc");
-    bson_int64(&command, "n", 1);
+    bson_int64(&command, "n", size);
     bson_close(&command);
     bson_close(&command);
     bson_bool(&command, "upsert", true);
     bson_bool(&command, "new", true);
     const unsigned char *reply = NULL;
-    char *failure = mongo_run(builder->mongo, &command, &reply, NULL, false);
+    char *failure = mongo_run(mongo, &command, &reply, NULL, false);
     if (failure != NULL) {
         build_fail(builder, failure);
     }
@@ -4218,7 +4545,13 @@ static int64_t next_id(Builder *builder, const char *table) {
         !bson_find(value.value, "n", &n)) {
         build_fail(builder, copy_text("MongoDB gave no next id"));
     }
-    return bson_integer(&n);
+    ids->last = bson_integer(&n);
+    ids->next = ids->last - size + 1;
+    if (mongo->in_transaction) {
+        ids->taken = true;
+        ids->size = size * 2 > MONGO_ID_BLOCK ? MONGO_ID_BLOCK : size * 2;
+    }
+    return ids->next++;
 }
 
 // A value of the program for a column of `kind`: an Int written to a Float
@@ -4265,6 +4598,21 @@ static void check_references(Builder *builder, MetaTable *table, const unsigned 
         if (!bson_find(document, field_of(column->name), &found) || found.type == 0x0A) {
             continue;
         }
+        // Known in this transaction: found before, or inserted by it.
+        char *key = NULL;
+        if (builder->mongo->in_transaction) {
+            key = known_key(column->reference, found.type == 0x10 ? 0x12 : found.type,
+                            found.value, found.length);
+            if (found.type == 0x10) {
+                free(key);
+                int64_t widened = bson_integer(&found);
+                key = known_key(column->reference, 0x12, (const unsigned char *)&widened, 8);
+            }
+            if (known_has(builder->mongo, key)) {
+                free(key);
+                continue;
+            }
+        }
         Bson filter = {0};
         bson_open(&filter);
         bson_value(&filter, "_id", found.type, found.value, found.length);
@@ -4272,6 +4620,11 @@ static void check_references(Builder *builder, MetaTable *table, const unsigned 
         bool exists = any_matching(builder, column->reference,
                                    (const unsigned char *)filter.text.bytes);
         bson_free(&filter);
+        if (exists && key != NULL) {
+            known_add(builder->mongo, key);
+            key = NULL;
+        }
+        free(key);
         if (!exists) {
             build_fail(builder, text_format("FOREIGN KEY constraint failed: %s.%s refers to a row "
                                             "of %s that does not exist",
@@ -4351,6 +4704,19 @@ static void returning_cells(Builder *builder, Node **returning, size_t count,
 
 static int64_t update_ids(Builder *builder, const char *collection, MetaTable *table,
                           Assignment *set, size_t set_count, const unsigned char *ids);
+
+// Whether the table has a unique key besides its id.
+static bool has_unique_key(MetaTable *table) {
+    if (table->together_count > 0) {
+        return true;
+    }
+    for (size_t index = 0; index < table->count; index++) {
+        if (table->columns[index].unique) {
+            return true;
+        }
+    }
+    return false;
+}
 
 static int64_t insert_row(Builder *builder, Parsed *parsed, MetaTable *table, String **values,
                           Cells *cells) {
@@ -4457,14 +4823,37 @@ static int64_t insert_row(Builder *builder, Parsed *parsed, MetaTable *table, St
     }
     bson_close(&inserted);
     bson_free(&document);
-    Bson command = {0};
-    bson_open(&command);
-    bson_string(&command, "insert", collection);
-    bson_array(&command, "documents");
-    bson_value(&command, "0", 0x03, (const unsigned char *)inserted.text.bytes,
-               inserted.text.length);
-    bson_close(&command);
-    run_write(builder, &command, "n");
+    Mongo *mongo = builder->mongo;
+    if (mongo->in_transaction && table != NULL && table->has_id && !id_given) {
+        // Its id is known to exist from now on in the transaction.
+        BsonIter id;
+        bson_find((const unsigned char *)inserted.text.bytes, "_id", &id);
+        known_add(mongo, known_key(collection, id.type, id.value, id.length));
+    }
+    if (mongo->in_transaction && parsed->conflict == 0 && !id_given && table != NULL &&
+        table->has_id && !has_unique_key(table)) {
+        // Nothing can make it fail but MongoDB: sent with the others.
+        char *failure = mongo_hold(mongo, collection, (const unsigned char *)inserted.text.bytes);
+        if (failure != NULL) {
+            bson_free(&inserted);
+            build_fail(builder, failure);
+        }
+    } else {
+        // Sent after those held back, in the order the program made them.
+        char *failure = mongo_flush(mongo);
+        if (failure != NULL) {
+            bson_free(&inserted);
+            build_fail(builder, failure);
+        }
+        Bson command = {0};
+        bson_open(&command);
+        bson_string(&command, "insert", collection);
+        bson_array(&command, "documents");
+        bson_value(&command, "0", 0x03, (const unsigned char *)inserted.text.bytes,
+                   inserted.text.length);
+        bson_close(&command);
+        run_write(builder, &command, "n");
+    }
     if (parsed->returning_count > 0) {
         returning_cells(builder, parsed->returning, parsed->returning_count,
                         (const unsigned char *)inserted.text.bytes, cells);
@@ -4502,7 +4891,10 @@ static int64_t exec_insert(Builder *builder, Parsed *parsed, Cells *cells, int64
                 build_fail(builder, copy_text("MongoDB inserts only values of the program"));
             }
         }
+        memcpy(builder->inserting, values, count * sizeof(String *));
+        builder->inserting_count = count;
         int64_t changed = insert_row(builder, parsed, table, values, cells);
+        builder->inserting_count = 0;
         for (size_t index = 0; index < count; index++) {
             destrier_release(values[index]);
         }
@@ -4532,7 +4924,10 @@ static int64_t exec_insert(Builder *builder, Parsed *parsed, Cells *cells, int64
                                 ? cell_of(found.type, found.value, found.length)
                                 : tagged_c('n', "");
         }
+        memcpy(builder->inserting, values, count * sizeof(String *));
+        builder->inserting_count = count;
         changed += insert_row(builder, parsed, table, values, cells);
+        builder->inserting_count = 0;
         for (size_t index = 0; index < count; index++) {
             destrier_release(values[index]);
         }
@@ -5124,6 +5519,72 @@ static bool command_is(const char *json, const char *name) {
     return *at == '"' && strncmp(at + 1, name, length) == 0 && at[1 + length] == '"';
 }
 
+// The derived indexes of the collections listed in `{"destrierIndexes":
+// [names], "prefix": text}` (the `mongo` backend's query listing them), as
+// cells: name, collection, name, collection...
+static char *mongo_list_indexes(Mongo *mongo, const char *json, Cells *cells, int64_t *columns) {
+    Bson given = {0};
+    char *failure = mjson_to_bson(json, NULL, &given);
+    BsonIter names;
+    BsonIter prefix_field;
+    if (failure != NULL || !bson_find((const unsigned char *)given.text.bytes, "destrierIndexes",
+                                      &names) ||
+        names.type != 0x04) {
+        bson_free(&given);
+        return failure != NULL ? failure : copy_text("destrierIndexes takes a list of names");
+    }
+    const char *prefix = bson_find((const unsigned char *)given.text.bytes, "prefix",
+                                   &prefix_field)
+                             ? bson_text(&prefix_field)
+                             : "";
+    size_t prefix_length = prefix != NULL ? strlen(prefix) : 0;
+    BsonIter name;
+    bson_iter_start(&name, names.value);
+    while (failure == NULL && bson_next(&name)) {
+        const char *collection = bson_text(&name);
+        if (collection == NULL) {
+            continue;
+        }
+        Bson command = {0};
+        bson_open(&command);
+        bson_string(&command, "listIndexes", collection);
+        const unsigned char *reply = NULL;
+        int code = 0;
+        failure = mongo_run(mongo, &command, &reply, &code, false);
+        if (failure != NULL) {
+            if (code == 26) {
+                // No such collection yet: no indexes.
+                free(failure);
+                failure = NULL;
+            }
+            continue;
+        }
+        // A collection has few indexes: the first batch holds them all.
+        BsonIter cursor;
+        BsonIter batch;
+        if (!bson_find(reply, "cursor", &cursor) || cursor.type != 0x03 ||
+            !bson_find(cursor.value, "firstBatch", &batch) || batch.type != 0x04) {
+            continue;
+        }
+        BsonIter index;
+        bson_iter_start(&index, batch.value);
+        while (bson_next(&index)) {
+            BsonIter index_name;
+            if (index.type != 0x03 || !bson_find(index.value, "name", &index_name)) {
+                continue;
+            }
+            const char *text = bson_text(&index_name);
+            if (text != NULL && strncmp(text, prefix, prefix_length) == 0) {
+                cells_add(cells, tagged_c('t', text));
+                cells_add(cells, tagged_c('t', collection));
+            }
+        }
+    }
+    bson_free(&given);
+    *columns = 2;
+    return failure;
+}
+
 // Runs a command given as JSON. Changes of the schema run outside the
 // transaction (MongoDB takes none inside one); `renameCollection` is
 // given the database's name and runs on `admin`.
@@ -5229,6 +5690,9 @@ static char *mongo_statement(Mongo *mongo, Parsed *parsed, List *parameters, Cel
     char *failure = NULL;
     if (setjmp(fail) != 0) {
         failure = builder->failure != NULL ? builder->failure : copy_text("the statement failed");
+        for (size_t index = 0; index < builder->inserting_count; index++) {
+            destrier_release(builder->inserting[index]);
+        }
     } else if (parsed->kind == S_SELECT) {
         exec_select(builder, parsed->select, cells, columns);
     } else if (parsed->kind == S_INSERT) {
@@ -5329,6 +5793,16 @@ static char *mongo_execute(Connection *connection, const char *statement, List *
         return failure;
     }
     if (*start == '{') {
+        failure = mongo_flush(mongo);
+        if (failure != NULL) {
+            return failure;
+        }
+        known_forget(mongo);
+        if (command_is(start, "destrierIndexes")) {
+            failure = mongo_list_indexes(mongo, start, cells, columns);
+            connection->broken = mongo->broken;
+            return failure;
+        }
         failure = mongo_json_command(mongo, start, parameters, cells, columns);
         if (mongo->in_transaction) {
             mongo_writes++;
@@ -5347,6 +5821,18 @@ static char *mongo_execute(Connection *connection, const char *statement, List *
         return failure;
     }
     bool writes = parsed->kind != S_SELECT;
+    if (parsed->kind != S_INSERT || parsed->select != NULL || parsed->conflict != 0) {
+        // What runs now sees the inserts held back.
+        failure = mongo_flush(mongo);
+        if (failure != NULL) {
+            connection->broken = mongo->broken;
+            return failure;
+        }
+    }
+    if (parsed->kind == S_UPDATE || parsed->kind == S_DELETE) {
+        // Rows may go: references are found again.
+        known_forget(mongo);
+    }
     if (!writes || mongo->in_transaction) {
         if (writes) {
             mongo_writes++;
