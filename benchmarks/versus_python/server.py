@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Puts the same load on the Destrier benchmark app (benchmarks/server/app.dst)
-and on the same app written with FastAPI (server_app.py).
+"""Puts the same load on the Destrier benchmark app (benchmarks/server/app.dst),
+on the same app written with FastAPI (server_app.py) and on the same app
+written with axum in Rust (rust/src/bin/server.rs).
 
     python3 benchmarks/versus_python/server.py [--python PYTHON] [--workers 1,2]
-        [--seconds S] [--runs N] [scenario ...]
+        [--no-rust] [--seconds S] [--runs N] [scenario ...]
 
 PYTHON must have fastapi, uvicorn, uvloop and httptools installed. Each
 FastAPI worker count in --workers is its own row (uvicorn --workers N: N
-processes; --workers '' runs the Destrier app alone). Scenarios are those of benchmarks/server/run.py; prints the run
+processes; --workers '' leaves FastAPI out). The Rust app is built with
+`cargo build --release` in rust/ and runs one tokio worker per core;
+--no-rust leaves it out. Scenarios are those of benchmarks/server/run.py; prints the run
 with the median rate of N runs. Linux only.
 """
 
@@ -60,9 +63,13 @@ def main():
     parser.add_argument("--workers", default="1,2")
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--dst", default=os.path.join(server.ROOT, "target", "release", "dst"))
+    parser.add_argument("--no-rust", action="store_true", help="leave out the Rust (axum) app")
     parser.add_argument("names", nargs="*")
     arguments = parser.parse_args()
     names = arguments.names or list(server.SCENARIOS)
+    if not arguments.no_rust:
+        subprocess.run(["cargo", "build", "--release", "--quiet", "--bin", "server"],
+                       cwd=os.path.join(HERE, "rust"), check=True)
     with tempfile.TemporaryDirectory() as folder:
         subprocess.run(
             [arguments.dst, "build", os.path.join(server.HERE, "app.dst")], cwd=folder, check=True
@@ -82,6 +89,8 @@ def main():
                        " loop='uvloop', http='httptools')",
                        HERE, workers]
             apps.append((f"fastapi x{workers}", command, {"PYTHONPATH": HERE}))
+        if not arguments.no_rust:
+            apps.append(("rust axum", [os.path.join(HERE, "rust", "target", "release", "server")], {}))
         print(
             f"{'app':<12} {'scenario':<12} {'per s':>9} {'p50 ms':>8} {'p99 ms':>8} {'errors':>6}"
         )
