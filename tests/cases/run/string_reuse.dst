@@ -1,0 +1,31 @@
+// A string nothing else holds changes case in place (destrier_string_case_owned);
+// the result is the same as copying, whoever else holds the string.
+fun shout(text: String) -> String {
+    text.replace("fox", "cat").uppercase()
+}
+
+fun quiet(text: String) -> String {
+    text.lowercase()
+}
+
+fun both(text: String) -> String {
+    loud = text.uppercase()
+    "{loud} {text}"
+}
+
+fun excited(word: String) -> String {
+    "{word}!".uppercase()
+}
+
+kept = "the quick brown fox"
+print(shout(kept))
+print(kept)
+print(quiet(kept.uppercase()))
+print(kept.uppercase().lowercase() == kept)
+print(both(kept))
+same = kept.replace("dog", "cat")
+print(same.uppercase())
+print(same)
+print("Éclair ÿ".uppercase())
+words = ["one", "two"].map(excited)
+print(words)

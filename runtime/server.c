@@ -4264,6 +4264,7 @@ static void web_add_worker(void) {
     pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
     pthread_attr_setstacksize(&attributes, (size_t)64 * 1024 * 1024);
     pthread_t thread;
+    destrier_sharing_forever();
     bool started = pthread_create(&thread, &attributes, web_worker_main, (void *)number) == 0;
     pthread_attr_destroy(&attributes);
     if (!started) {
@@ -4600,6 +4601,7 @@ static void web_jobs_add_runner(bool schedules) {
     pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
     pthread_attr_setstacksize(&attributes, (size_t)64 * 1024 * 1024);
     pthread_t thread;
+    destrier_sharing_forever();
     if (pthread_create(&thread, &attributes, web_jobs_main, schedules ? (void *)1 : NULL) == 0) {
         web_jobs_running++;
         if (!schedules) {
