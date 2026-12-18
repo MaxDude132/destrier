@@ -1861,3 +1861,34 @@ fn rows_read_together_load_together() {
     postgres_clear(&work, &url);
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// Only a table some query reads for many rows at once gets the code that
+/// does it (issue #161): `sql_batches.dst` reads orders and users that way,
+/// not companies or tags, whose `all()` and `count()` read their rows
+/// directly.
+#[test]
+fn only_tables_read_in_batches_get_the_grouping_code() {
+    let file = cases().join("sql_batches.dst");
+    let output = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .arg("llvm")
+        .arg(&file)
+        .output()
+        .expect("the dst binary runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let code = String::from_utf8_lossy(&output.stdout);
+    let grouped = |table: &str| {
+        let name = format!("@\"{table}.Query.grouped#\"");
+        code.lines()
+            .any(|line| line.starts_with("define") && line.contains(&name))
+    };
+    for table in ["Order", "User"] {
+        assert!(grouped(table), "{table} rows are read in batches");
+    }
+    for table in ["Company", "Tag"] {
+        assert!(!grouped(table), "{table} has grouping code it never runs");
+    }
+}
