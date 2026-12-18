@@ -1,0 +1,70 @@
+// Folds that add up a value of each item may fold parts of their items on
+// the thread pool (see src/codegen/fold.rs). Their results are the same as
+// in order, also when the totals grow past 64 bits.
+fun cube(total: Int, n: Int) -> Int {
+    total + n * n * n
+}
+
+fun twice(total: Int, n: Int) -> Int {
+    2 * n + total
+}
+
+fun minus(total: Int, n: Int) -> Int {
+    total - n % 7
+}
+
+fun times(total: Int, n: Int) -> Int {
+    total * (n % 5 + 1)
+}
+
+fun reversed(total: Int, n: Int) -> Int {
+    n * 3 * total
+}
+
+fun steps(total: Int, n: Int) -> Int {
+    square = n * n
+    rest = square % 1000
+    total + rest
+}
+
+fun size(total: Int, text: String) -> Int {
+    total + text.length()
+}
+
+// Reads `total` twice: folds in order.
+fun mixed(total: Int, n: Int) -> Int {
+    total + total % 3 + n
+}
+
+// Prints: folds in order, the prints in order.
+fun noisy(total: Int, n: Int) -> Int {
+    print("item {n}")
+    total + n
+}
+
+fun scaled(numbers: List<Int>, factor: Int) -> Int {
+    fun add(total: Int, n: Int) -> Int {
+        total + n * factor
+    }
+    numbers.fold(factor, add)
+}
+
+numbers = (for n in 0..100000 { n * 31 % 1009 }).to_list()
+print((0..2000000).fold(0, cube))
+print((0..=2000000).fold(5, cube))
+print((-1000..1000).fold(0, cube))
+print((10..10).fold(42, cube))
+print((10..0).fold(42, cube))
+print((0..100000).fold(7, twice))
+print((0..100000).fold(0, minus))
+print(numbers.fold(1, times).to_string().length())
+print(numbers.fold(1, times) % 1000000007)
+print((1..200).fold(1, reversed) % 1000000007)
+print((0..300000).fold(0, steps))
+print(numbers.fold(0, steps))
+print(numbers.fold(1000000000000000000000, cube))
+print(scaled(numbers, 3))
+print(["a", "bb", "ccc", "dddd"].fold(0, size))
+print((0..30).fold(0, mixed))
+print((9223372036854775800..9223372036854775810).fold(0, cube))
+print((0..3).fold(0, noisy))
