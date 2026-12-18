@@ -601,11 +601,16 @@ class App {
             }
         }
         parts = path.split("/")
+        // A route with no `{name}` part fits only its own path: compared
+        // whole, without splitting it.
         fun fits(route: Route) -> Bool {
+            if !route.path.contains("\{") {
+                return route.path == path
+            }
             path_values(route.path.split("/"), parts) ? true : false
         }
         fun fits_method(route: Route) -> Bool {
-            fits(route) && (route.method == method || method == "HEAD" && route.method == "GET")
+            (route.method == method || method == "HEAD" && route.method == "GET") && fits(route)
         }
         found = self.routes.find(fits_method)
         found? {
@@ -791,7 +796,7 @@ class App {
             step = socket.handle(event.with(context = inner.with(request = request)))
             Response.of(101, "Switching Protocols", Map("x-destrier-socket" -> "1"), encode_step(step))
         }
-        response = self.layered(0, given, opened)
+        response = self.layered(self.layers(), 0, given, opened)
         if response.headers.contains_key("x-destrier-socket") {
             bytes_text(response.body)
         } else {
@@ -803,17 +808,32 @@ class App {
         fun last(inner: Request) -> Response {
             self.route(context.with(request = inner))
         }
-        self.layered(index, request, last)
+        self.layered(self.layers(), index, request, last)
     }
 
-    // The request through the middleware from `index` on, then `last`.
-    fun layered(index: Int, request: Request, last: (Request) -> Response) -> Response {
-        layers = self.settings.middleware.append_all(self.middleware)
+    // The server's middleware, then the app's.
+    fun layers() -> List<(Request, (Request) -> Response) -> Response> {
+        if self.middleware.is_empty() {
+            self.settings.middleware
+        } else if self.settings.middleware.is_empty() {
+            self.middleware
+        } else {
+            self.settings.middleware.append_all(self.middleware)
+        }
+    }
+
+    // The request through `layers` from `index` on, then `last`.
+    fun layered(
+        layers: List<(Request, (Request) -> Response) -> Response>,
+        index: Int,
+        request: Request,
+        last: (Request) -> Response,
+    ) -> Response {
         match layers.get(index) {
             none => last(request)
             layer => {
                 fun next(inner: Request) -> Response {
-                    self.layered(index + 1, inner, last)
+                    self.layered(layers, index + 1, inner, last)
                 }
                 layer(request, next)
             }
@@ -2338,11 +2358,14 @@ private fun encode_response(response: Response) -> String {
     fun line(header: Pair<String, String>) -> String {
         field(header.first) + field(header.second)
     }
+    // The body is joined as it is, after its length: a large one is copied
+    // once.
     [
         field("{response.status}"),
         field(response.reason),
         field(response.headers.entries().map(line).join("")),
-        field_bytes(response.body),
+        "{response.body.length()}:",
+        bytes_text(response.body),
     ].join("")
 }
 
