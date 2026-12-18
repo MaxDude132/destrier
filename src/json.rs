@@ -176,9 +176,10 @@ impl Generator<'_> {
         let error = self.helper("JsonError");
         let parse = self.helper("parse");
         let read = self.reader(ty);
+        let at = self.helper("at");
         let _ = writeln!(
             self.source,
-            "fun {entry}(text: String) -> {text} ! {error} {{\n    value = {parse}(text)!\n    {read}(value, \"$\")\n}}\n"
+            "fun {entry}(text: String) -> {text} ! {error} {{\n    value = {parse}(text)!\n    {at}({read}(value), \"$\")\n}}\n"
         );
         entry
     }
@@ -194,7 +195,11 @@ impl Generator<'_> {
         entry
     }
 
-    /// A function `(value: Json, path: String) -> T ! JsonError`.
+    /// A function `(value: Json) -> T ! JsonError`. The path of a failure
+    /// is relative to the value (`.items[2].name`, or empty for the value
+    /// itself): each container puts its own step before the paths of what
+    /// it reads only when that fails, so that a read that succeeds builds
+    /// no path.
     fn reader(&mut self, ty: &Type) -> String {
         let primitive = match ty {
             Type::Int => Some("read_int"),
@@ -216,22 +221,23 @@ impl Generator<'_> {
         let json = self.helper("Json");
         let error = self.helper("JsonError");
         let text = self.type_text(ty);
-        let header = format!("fun {name}(value: {json}, path: String) -> {text} ! {error} {{");
+        let header = format!("fun {name}(value: {json}) -> {text} ! {error} {{");
         let body = match ty {
             Type::Optional(inner) => {
                 let read = self.reader(inner);
                 format!(
-                    "    if value.is_null() {{\n        return none\n    }}\n    {read}(value, path)!"
+                    "    if value.is_null() {{\n        return none\n    }}\n    {read}(value)!"
                 )
             }
             Type::List(item) | Type::Set(item) => {
                 let items = self.helper("read_items");
+                let prefixed = self.helper("prefixed");
                 let each = self.function("items");
                 let read = self.reader(item);
                 let item_text = self.type_text(item);
                 let _ = writeln!(
                     self.source,
-                    "fun {each}(items: List<{json}>, index: Int, done: List<{item_text}>, path: String) -> List<{item_text}> ! {error} {{\n    item = items.get(index) ?? return done\n    read = {read}(item, \"{{path}}[{{index}}]\")!\n    {each}(items, index + 1, done.append(read), path)\n}}\n"
+                    "fun {each}(items: List<{json}>, index: Int, done: List<{item_text}>) -> List<{item_text}> ! {error} {{\n    item = items.get(index) ?? return done\n    read = match {read}(item) {{\n        Failure(problem) => fail {prefixed}(problem, \"[{{index}}]\")\n        got => got\n    }}\n    {each}(items, index + 1, done.append(read))\n}}\n"
                 );
                 let finish = if matches!(ty, Type::Set(_)) {
                     ".to_set()"
@@ -239,20 +245,21 @@ impl Generator<'_> {
                     ""
                 };
                 format!(
-                    "    items = {items}(value, path)!\n    empty: List<{item_text}> = []\n    read = {each}(items, 0, empty, path)!\n    read{finish}"
+                    "    items = {items}(value)!\n    empty: List<{item_text}> = []\n    read = {each}(items, 0, empty)!\n    read{finish}"
                 )
             }
             Type::Map(_, item) => {
                 let fields = self.helper("read_fields");
+                let prefixed = self.helper("prefixed");
                 let each = self.function("entries");
                 let read = self.reader(item);
                 let item_text = self.type_text(item);
                 let _ = writeln!(
                     self.source,
-                    "fun {each}(fields: List<Pair<String, {json}>>, index: Int, done: Map<String, {item_text}>, path: String) -> Map<String, {item_text}> ! {error} {{\n    field = fields.get(index) ?? return done\n    read = {read}(field.second, \"{{path}}.{{field.first}}\")!\n    {each}(fields, index + 1, done.with(field.first, read), path)\n}}\n"
+                    "fun {each}(fields: List<Pair<String, {json}>>, index: Int, done: Map<String, {item_text}>) -> Map<String, {item_text}> ! {error} {{\n    field = fields.get(index) ?? return done\n    read = match {read}(field.second) {{\n        Failure(problem) => fail {prefixed}(problem, \".{{field.first}}\")\n        got => got\n    }}\n    {each}(fields, index + 1, done.with(field.first, read))\n}}\n"
                 );
                 format!(
-                    "    fields = {fields}(value, path)!\n    empty: Map<String, {item_text}> = Map()\n    {each}(fields, 0, empty, path)"
+                    "    fields = {fields}(value)!\n    empty: Map<String, {item_text}> = Map()\n    {each}(fields, 0, empty)"
                 )
             }
             // A variant without fields is its name; one with fields, an
@@ -263,7 +270,7 @@ impl Generator<'_> {
                 let enum_name = self.types.enums[*id].name.clone();
                 let enum_text = self.name(&enum_name);
                 let variants = self.types.enums[*id].variants.clone();
-                let mut body = format!("    variant = {variant_of}(value, path)!\n");
+                let mut body = format!("    variant = {variant_of}(value)!\n");
                 let mut names = Vec::new();
                 for variant in variants {
                     let short = self.variant_name(variant);
@@ -272,7 +279,7 @@ impl Generator<'_> {
                         format!("{enum_text}.{short}")
                     } else {
                         let read = self.reader(&Type::Class(variant));
-                        format!("{read}(value, path)!")
+                        format!("{read}(value)!")
                     };
                     let _ = writeln!(
                         body,
@@ -284,7 +291,7 @@ impl Generator<'_> {
                     [only] => only.clone(),
                     [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
                 };
-                let _ = write!(body, "    fail {unknown}(path, variant, \"{listed}\")");
+                let _ = write!(body, "    fail {unknown}(variant, \"{listed}\")");
                 body
             }
             // A translated value: an object of languages, or one value,
@@ -299,7 +306,7 @@ impl Generator<'_> {
                 let template = self.name(crate::checker::TRANSLATED_CLASS);
                 let _ = class;
                 format!(
-                    "    match value.as_object() {{\n        none => {{\n    {empty}        {template}(empty.with(\"\", {read}(value, path)!), \"\", none)\n        }}\n        _ => {template}({values}(value, path)!, \"\", none)\n    }}"
+                    "    match value.as_object() {{\n        none => {{\n    {empty}        {template}(empty.with(\"\", {read}(value)!), \"\", none)\n        }}\n        _ => {template}({values}(value)!, \"\", none)\n    }}"
                 )
             }
             // The `time` module's values are text, as their `parse` reads.
@@ -307,7 +314,7 @@ impl Generator<'_> {
                 let class = self.name(&self.types.classes[*id].name.clone());
                 let read_text = self.helper("read_text");
                 format!(
-                    "    text = {read_text}(value, path)!\n    match {class}.parse(text) {{\n        Failure(problem) => fail {error}(path = path, message = problem.message)\n        parsed => parsed\n    }}"
+                    "    text = {read_text}(value)!\n    match {class}.parse(text) {{\n        Failure(problem) => fail {error}(path = \"\", message = problem.message)\n        parsed => parsed\n    }}"
                 )
             }
             Type::Class(id) => {
@@ -323,10 +330,11 @@ impl Generator<'_> {
                     .map_or(class_fields.len(), |defaults| defaults.required);
                 // Every field is read before any problem is passed up, so
                 // that all of them are reported together.
-                let mut body = format!("    fields = {fields}(value, path)!\n");
+                let mut body = format!("    fields = {fields}(value)!\n");
                 let errors = self.helper("errors_of");
                 let failed = self.helper("failed_fields");
                 let has_field = self.helper("has_field");
+                let at = self.helper("at");
                 let mut checks = Vec::new();
                 for (index, (field, field_type)) in class_fields.iter().enumerate() {
                     if field.contains('#') {
@@ -334,7 +342,7 @@ impl Generator<'_> {
                     }
                     let read = self.reader(field_type);
                     let read =
-                        format!("{read}({field_of}(fields, \"{field}\"), \"{{path}}.{field}\")");
+                        format!("{at}({read}({field_of}(fields, \"{field}\")), \".{field}\")");
                     if index < required {
                         let _ = writeln!(body, "    read{index} = {read}");
                         checks.push(format!("{errors}(read{index})"));
@@ -375,6 +383,7 @@ impl Generator<'_> {
                     } else {
                         self.reader(field_type)
                     };
+                    let at = self.helper("at");
                     if index == required {
                         let constructor = self.constructor(*id);
                         let _ = writeln!(
@@ -388,7 +397,7 @@ impl Generator<'_> {
                     } else if index >= required {
                         let _ = writeln!(
                             body,
-                            "    field{index} = if {has_field}(fields, \"{field}\") {{ {read}({field_of}(fields, \"{field}\"), \"{{path}}.{field}\")! }} else {{ defaulted.{field} }}"
+                            "    field{index} = if {has_field}(fields, \"{field}\") {{ {at}({read}({field_of}(fields, \"{field}\")), \".{field}\")! }} else {{ defaulted.{field} }}"
                         );
                     } else {
                         let _ = writeln!(body, "    field{index} = read{index}!");
@@ -442,7 +451,8 @@ impl Generator<'_> {
                 } else {
                     ""
                 };
-                format!("    \"[\" + value{list}.map({write}).join(\",\") + \"]\"")
+                // One string made of the three parts, sized once.
+                format!("    joined = value{list}.map({write}).join(\",\")\n    \"[{{joined}}]\"")
             }
             Type::Map(_, item) => {
                 let write = self.writer(item);
@@ -451,9 +461,11 @@ impl Generator<'_> {
                 let item_text = self.type_text(item);
                 let _ = writeln!(
                     self.source,
-                    "fun {each}(entry: Pair<String, {item_text}>) -> String {{\n    {quoted}(entry.first) + \":\" + {write}(entry.second)\n}}\n"
+                    "fun {each}(entry: Pair<String, {item_text}>) -> String {{\n    \"{{{quoted}(entry.first)}}:{{{write}(entry.second)}}\"\n}}\n"
                 );
-                format!("    \"\\{{\" + value.entries().map({each}).join(\",\") + \"}}\"")
+                format!(
+                    "    joined = value.entries().map({each}).join(\",\")\n    \"\\{{{{joined}}}}\""
+                )
             }
             Type::Enum(id) => {
                 let enum_name = self.types.enums[*id].name.clone();
