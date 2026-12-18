@@ -49,6 +49,18 @@ const MAIL_RUNTIME: &str = include_str!("../runtime/mail.c");
 /// The Redis client, for programs that declare Redis keys or keep a store
 /// in Redis.
 const REDIS_RUNTIME: &str = include_str!("../runtime/redis.c");
+const GRAPHICS_RUNTIME: &str = include_str!("../runtime/graphics.c");
+/// The `webgpu.h` API that wgpu-native implements, for the graphics part.
+const WEBGPU_HEADER: &str = include_str!("../runtime/webgpu/webgpu.h");
+const WGPU_HEADER: &str = include_str!("../runtime/webgpu/wgpu.h");
+
+/// Writes the graphics part of the runtime, with its headers, into `folder`.
+fn write_graphics(folder: &Path) -> std::io::Result<()> {
+    std::fs::write(folder.join("graphics.c"), GRAPHICS_RUNTIME)?;
+    std::fs::create_dir_all(folder.join("webgpu"))?;
+    std::fs::write(folder.join("webgpu").join("webgpu.h"), WEBGPU_HEADER)?;
+    std::fs::write(folder.join("webgpu").join("wgpu.h"), WGPU_HEADER)
+}
 const REDIS_TABLES_RUNTIME: &str = include_str!("../runtime/redis_tables.c");
 
 /// SQLite (and the other bundled C libraries), compiled when `dst` was built.
@@ -369,6 +381,7 @@ struct Uses {
     security: bool,
     mail: bool,
     redis: bool,
+    graphics: bool,
 }
 
 impl Uses {
@@ -395,6 +408,8 @@ impl Uses {
             ]
             .iter()
             .any(|name| module.get_function(name).is_some()),
+            graphics: module.get_function("destrier_graphics_run").is_some()
+                || module.get_function("destrier_graphics_next").is_some(),
         }
     }
 
@@ -406,6 +421,7 @@ impl Uses {
             (self.security, 'c'),
             (self.mail, 'm'),
             (self.redis, 'r'),
+            (self.graphics, 'g'),
         ]
         .iter()
         .filter(|(used, _)| *used)
@@ -420,6 +436,7 @@ impl Uses {
             security: text.contains('c'),
             mail: text.contains('m'),
             redis: text.contains('r'),
+            graphics: text.contains('g'),
         }
     }
 }
@@ -613,6 +630,11 @@ pub fn link_program(
         std::fs::write(work.path.join("redis_tables.c"), REDIS_TABLES_RUNTIME)
             .map_err(write_error)?;
         extra.push("-DDESTRIER_REDIS".into());
+    }
+    if uses.graphics {
+        source.push_str("\n#include \"graphics.c\"\n");
+        write_graphics(&work.path).map_err(write_error)?;
+        extra.push("-DDESTRIER_GRAPHICS".into());
     }
     std::fs::write(&runtime, &source).map_err(write_error)?;
     let defines: Vec<std::ffi::OsString> = std::mem::take(&mut extra);
@@ -818,6 +840,7 @@ fn compiled_runtime(
         REDIS_RUNTIME,
         REDIS_TABLES_RUNTIME,
         EMBEDDED_DECLARATIONS,
+        GRAPHICS_RUNTIME,
     ] {
         key.add(part.as_bytes());
     }
@@ -1204,7 +1227,14 @@ pub fn build_web(
     let write_error =
         |error: std::io::Error| BuildError::Tool(format!("cannot write the runtime: {error}"));
     let runtime = work.path.join("runtime.c");
-    std::fs::write(&runtime, RUNTIME).map_err(write_error)?;
+    // An app's page gets the graphics part (its encoder and exports).
+    let graphics = module.get_function("destrier_graphics_run").is_some();
+    let mut source = RUNTIME.to_string();
+    if graphics {
+        source.push_str("\n#include \"graphics.c\"\n");
+        write_graphics(&work.path).map_err(write_error)?;
+    }
+    std::fs::write(&runtime, &source).map_err(write_error)?;
     std::fs::write(work.path.join("web.h"), WEB_HEADER).map_err(write_error)?;
     std::fs::create_dir_all(folder).map_err(|error| {
         BuildError::Tool(format!("cannot create `{}`: {error}", folder.display()))
@@ -1220,7 +1250,10 @@ pub fn build_web(
     if let Ok(sysroot) = std::env::var("DESTRIER_WASI_SYSROOT") {
         flags.push(format!("--sysroot={sysroot}").into());
     }
-    let runtime_object = compiled_runtime(&compiler, &flags, RUNTIME, &work)?;
+    if graphics {
+        flags.push("-DDESTRIER_GRAPHICS".into());
+    }
+    let runtime_object = compiled_runtime(&compiler, &flags, &source, &work)?;
     let mut command = Command::new(&compiler);
     command
         .arg("--target=wasm32-wasi")

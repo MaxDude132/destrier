@@ -1,0 +1,757 @@
+// Graphics: apps that draw, in a window on the desktop or in a page's canvas.
+//
+//     from graphics import App, Scene, Step, Key, Color, scene, rectangle
+//
+//     fun draw(game: Game) -> Scene<Msg> {
+//         scene(background = Color.hex("#1d2030")) {
+//             rectangle(x = game.x, y = 100.0, width = 40.0, height = 40.0)
+//         }
+//     }
+//
+//     App(Game(), draw, update, on_frame = Msg.Frame).start()
+//
+// An app is built like a page: a state, a pure `draw` from the state to a
+// scene, and a pure `update` from the state and a message to the next
+// state. `dst build` makes a program that opens a window; `dst build
+// --target web` makes a page whose canvas shows the same app.
+//
+// Each frame, the scene is turned into a draw list (a `List<Float>`, see
+// "The draw list" below) that the runtime draws with the GPU.
+
+// ----- Colors and points ---------------------------------------------------------
+
+// A color in sRGB, each part from 0.0 to 1.0; `alpha` is how opaque it is.
+class Color {
+    red: Float
+    green: Float
+    blue: Float
+    alpha: Float = 1.0
+
+    // A color written as in CSS: "#rrggbb", "#rrggbbaa", "#rgb"; black when
+    // the text is not one.
+    fun hex(text: String) -> Color {
+        digits = if text.starts_with("#") { text.slice(1, text.length()) } else { text }
+        fun doubled(character: String) -> String {
+            character + character
+        }
+        full = if digits.length() == 3 { digits.characters().map(doubled).join("") } else { digits }
+        bytes = (Bytes.from_hex(full) ?? "".to_bytes()).to_list()
+        fun part(index: Int) -> Float {
+            (bytes.get(index) ?? 0).to_float() / 255.0
+        }
+        if bytes.length() == 4 {
+            Color(part(0), part(1), part(2), part(3))
+        } else {
+            Color(part(0), part(1), part(2))
+        }
+    }
+
+    // The same color, as opaque as `alpha`.
+    fun with_alpha(alpha: Float) -> Color {
+        self.with(alpha = alpha)
+    }
+}
+
+// A point in a 2D scene, in logical pixels from the top left corner.
+class Point {
+    x: Float
+    y: Float
+}
+
+// A point or a direction in a 3D scene, in metres; y goes up.
+class Vector {
+    x: Float
+    y: Float
+    z: Float
+}
+
+// ----- Scenes ----------------------------------------------------------------------
+
+// What `draw` gives: the background, and what is drawn over it, in order.
+class Scene<M> {
+    background: Color
+    items: List<Drawing<M>>
+}
+
+// Something drawn in a 2D scene. Each can send a message when clicked
+// (`on_click`, coming with picking): `clicked` holds it, or nothing. (A
+// list, not an `M?`, so that a piece built before its message type is
+// known has the same layout as the scene it joins.)
+enum Drawing<M> {
+    Group { place: Place, items: List<Drawing<M>> }
+    Polygon { points: List<Point>, fill: Color, clicked: List<Click<M>> }
+    Rectangle { x: Float, y: Float, width: Float, height: Float, fill: Color, clicked: List<Click<M>> }
+    Ellipse { x: Float, y: Float, radius_x: Float, radius_y: Float, fill: Color, clicked: List<Click<M>> }
+    View { camera: Camera, light: Light, solids: List<Solid<M>> }
+}
+
+// How a group is placed: moved by `x` and `y`, turned by `rotate` radians
+// (clockwise, as y goes down) and scaled, in that order from its own space.
+class Place {
+    x: Float = 0.0
+    y: Float = 0.0
+    rotate: Float = 0.0
+    scale: Float = 1.0
+}
+
+// The scene `draw` gives, with its items as a block.
+fun scene<M>(background: Color = Color(0.0, 0.0, 0.0), items: List<Drawing<M>> = []) -> Scene<M> {
+    Scene(background, items)
+}
+
+// Items drawn together, moved, turned and scaled as one.
+fun group<M>(
+    x: Float = 0.0,
+    y: Float = 0.0,
+    rotate: Float = 0.0,
+    scale: Float = 1.0,
+    items: List<Drawing<M>> = [],
+) -> Drawing<M> {
+    Drawing.Group(Place(x, y, rotate, scale), items)
+}
+
+// A convex polygon through `points`.
+fun polygon<M>(points: List<Point>, fill: Color = Color(1.0, 1.0, 1.0), on_click: M? = none) -> Drawing<M> {
+    Drawing.Polygon(points, fill, listed(on_click))
+}
+
+fun rectangle<M>(
+    x: Float = 0.0,
+    y: Float = 0.0,
+    width: Float = 0.0,
+    height: Float = 0.0,
+    fill: Color = Color(1.0, 1.0, 1.0),
+    on_click: M? = none,
+) -> Drawing<M> {
+    Drawing.Rectangle(x, y, width, height, fill, listed(on_click))
+}
+
+// A circle around (`x`, `y`).
+fun circle<M>(
+    x: Float = 0.0,
+    y: Float = 0.0,
+    radius: Float = 1.0,
+    fill: Color = Color(1.0, 1.0, 1.0),
+    on_click: M? = none,
+) -> Drawing<M> {
+    Drawing.Ellipse(x, y, radius, radius, fill, listed(on_click))
+}
+
+fun ellipse<M>(
+    x: Float = 0.0,
+    y: Float = 0.0,
+    radius_x: Float = 1.0,
+    radius_y: Float = 1.0,
+    fill: Color = Color(1.0, 1.0, 1.0),
+    on_click: M? = none,
+) -> Drawing<M> {
+    Drawing.Ellipse(x, y, radius_x, radius_y, fill, listed(on_click))
+}
+
+// A message sent when something is clicked.
+class Click<M> {
+    message: M
+}
+
+// The message of `on_click`, as a list of none or one.
+private fun listed<M>(message: M?) -> List<Click<M>> {
+    message? { [Click(message)] } else { [] }
+}
+
+// ----- 3D --------------------------------------------------------------------------
+
+// Where a 3D scene is seen from: from `eye`, looking at `target`, with
+// `up` up, a vertical field of view in degrees, and what is nearer than
+// `near` or farther than `far` metres not drawn.
+class Camera {
+    eye: Vector = Vector(0.0, 1.5, 5.0)
+    target: Vector = Vector(0.0, 0.0, 0.0)
+    up: Vector = Vector(0.0, 1.0, 0.0)
+    field_of_view: Float = 50.0
+    near: Float = 0.1
+    far: Float = 100.0
+}
+
+// The light of a 3D scene: a sun shining along `direction`, and `ambient`,
+// the share of light every side gets (0.0 to 1.0).
+class Light {
+    direction: Vector = Vector(-0.4, -1.0, -0.6)
+    ambient: Float = 0.3
+}
+
+// Something in a 3D scene.
+enum Solid<M> {
+    Group3 { pose: Pose, solids: List<Solid<M>> }
+    Box { pose: Pose, width: Float, height: Float, depth: Float, color: Color, clicked: List<Click<M>> }
+    Sphere { pose: Pose, radius: Float, color: Color, clicked: List<Click<M>> }
+}
+
+// How a solid is placed: at `at`, turned by `rotate` (radians around x,
+// then y, then z) and scaled.
+class Pose {
+    at: Vector = Vector(0.0, 0.0, 0.0)
+    rotate: Vector = Vector(0.0, 0.0, 0.0)
+    scale: Float = 1.0
+}
+
+// A 3D scene, drawn where it is among the 2D items (over what comes before,
+// under what comes after), with its solids as a block.
+fun scene3d<M>(camera: Camera = Camera(), light: Light = Light(), solids: List<Solid<M>> = []) -> Drawing<M> {
+    Drawing.View(camera, light, solids)
+}
+
+fun group3d<M>(
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    scale: Float = 1.0,
+    solids: List<Solid<M>> = [],
+) -> Solid<M> {
+    Solid.Group3(Pose(at, rotate, scale), solids)
+}
+
+// A box `width` by `height` by `depth` metres around its center.
+fun box<M>(
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    scale: Float = 1.0,
+    width: Float = 1.0,
+    height: Float = 1.0,
+    depth: Float = 1.0,
+    color: Color = Color(1.0, 1.0, 1.0),
+    on_click: M? = none,
+) -> Solid<M> {
+    Solid.Box(Pose(at, rotate, scale), width, height, depth, color, listed(on_click))
+}
+
+fun cube<M>(
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    size: Float = 1.0,
+    color: Color = Color(1.0, 1.0, 1.0),
+    on_click: M? = none,
+) -> Solid<M> {
+    Solid.Box(Pose(at, rotate, 1.0), size, size, size, color, listed(on_click))
+}
+
+fun sphere<M>(
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    radius: Float = 0.5,
+    color: Color = Color(1.0, 1.0, 1.0),
+    on_click: M? = none,
+) -> Solid<M> {
+    Solid.Sphere(Pose(at, rotate, 1.0), radius, color, listed(on_click))
+}
+
+// ----- Events ----------------------------------------------------------------------
+
+// A key, as `on_key_down` and `on_key_up` give it.
+enum Key {
+    Left
+    Right
+    Up
+    Down
+    Space
+    Enter
+    Escape
+    Tab
+    Backspace
+    Shift
+    Control
+    Alt
+    Meta
+    // "a" to "z".
+    Letter { letter: String }
+    Digit { digit: Int }
+    Other { name: String }
+
+    fun named(name: String) -> Key {
+        match name {
+            "Left" => Key.Left
+            "Right" => Key.Right
+            "Up" => Key.Up
+            "Down" => Key.Down
+            "Space" => Key.Space
+            "Enter" => Key.Enter
+            "Escape" => Key.Escape
+            "Tab" => Key.Tab
+            "Backspace" => Key.Backspace
+            "Shift" => Key.Shift
+            "Control" => Key.Control
+            "Alt" => Key.Alt
+            "Meta" => Key.Meta
+            _ => if name.length() == 1 && name >= "a" && name <= "z" {
+                Key.Letter(name)
+            } else {
+                match name.to_int() {
+                    none => Key.Other(name)
+                    digit => if name.length() == 1 { Key.Digit(digit) } else { Key.Other(name) }
+                }
+            }
+        }
+    }
+}
+
+// The size of the window or canvas, in logical pixels.
+class Size {
+    width: Float
+    height: Float
+}
+
+// ----- Apps --------------------------------------------------------------------------
+
+// What `update` can ask for besides the next state.
+enum Command<M> {
+    // Closes the window and ends the program (nothing in a page).
+    Quit
+    // Sets the window's title (the page's, in a browser).
+    Title { text: String }
+    // Sends `message` right after this update.
+    Send { message: M }
+}
+
+fun quit<M>() -> Command<M> {
+    Command.Quit
+}
+
+fun title<M>(text: String) -> Command<M> {
+    Command.Title(text)
+}
+
+fun send<M>(message: M) -> Command<M> {
+    Command.Send(message)
+}
+
+// What `update` gives: the next state, and commands to run.
+class Step<S, M> {
+    state: S
+    run: List<Command<M>> = []
+}
+
+// An app: its first state, its `draw` and its `update`, its window, and
+// the events it wants as messages.
+class App<S, M> {
+    state: S
+    draw: (S) -> Scene<M>
+    update: (S, M) -> Step<S, M>
+    title: String = "Destrier"
+    // The window's size in logical pixels (in a page, the canvas fills its
+    // page and this is only its first size).
+    width: Int = 800
+    height: Int = 600
+    // Each frame, with the seconds since the last one. Without it, the app
+    // is drawn again only after an event.
+    on_frame: ((Float) -> M)? = none
+    on_key_down: ((Key) -> M)? = none
+    on_key_up: ((Key) -> M)? = none
+    on_pointer_down: ((Point) -> M)? = none
+    on_pointer_up: ((Point) -> M)? = none
+    on_pointer_move: ((Point) -> M)? = none
+    on_resize: ((Size) -> M)? = none
+    run: List<Command<M>> = []
+
+    // Opens the window (or, in a page, fills the canvas) and runs the app
+    // until it is closed or quits.
+    fun start() -> () {
+        frames = match self.on_frame {
+            none => "0"
+            _ => "1"
+        }
+        settings = "{self.title}\n{self.width}\n{self.height}\n{frames}"
+        size = Size(self.width.to_float(), self.height.to_float())
+        graphics_run(settings, app_handler(Running(self, self.state, size, self.run)))
+    }
+
+    // The app without a window, for tests: send it messages and events,
+    // and look at its state and scene.
+    fun test() -> AppTest<S, M> {
+        AppTest(self, self.state, Size(self.width.to_float(), self.height.to_float()), [])
+    }
+}
+
+// An app in a test: `send` messages, `frame` it, and look at `state`,
+// `scene()` and `draw_list()`.
+class AppTest<S, M> {
+    app: App<S, M>
+    state: S
+    size: Size
+    // The commands the last update gave.
+    run: List<Command<M>>
+
+    fun send(message: M) -> AppTest<S, M> {
+        step = settle(self.app, Step(self.state, [Command.Send(message)]))
+        AppTest(self.app, step.state, self.size, step.run)
+    }
+
+    // The app after `count` frames of `seconds` each (none without
+    // `on_frame`).
+    fun frames(count: Int, seconds: Float = 1.0 / 60.0) -> AppTest<S, M> {
+        match self.app.on_frame {
+            none => self
+            make => if count <= 0 { self } else { self.send(make(seconds)).frames(count - 1, seconds) }
+        }
+    }
+
+    fun key_down(key: Key) -> AppTest<S, M> {
+        match self.app.on_key_down {
+            none => self
+            make => self.send(make(key))
+        }
+    }
+
+    fun key_up(key: Key) -> AppTest<S, M> {
+        match self.app.on_key_up {
+            none => self
+            make => self.send(make(key))
+        }
+    }
+
+    fun scene() -> Scene<M> {
+        self.app.draw(self.state)
+    }
+
+    // The app after a click at (`x`, `y`): the topmost drawing there with
+    // `on_click` gets it, then `on_pointer_down`.
+    fun click(x: Float, y: Float) -> AppTest<S, M> {
+        running = react_to(Running(self.app, self.state, self.size, []), "pointer_down\n{x}\n{y}\n1")
+        AppTest(self.app, running.state, self.size, running.run)
+    }
+
+    fun pointer_move(x: Float, y: Float) -> AppTest<S, M> {
+        running = react_to(Running(self.app, self.state, self.size, []), "pointer_move\n{x}\n{y}")
+        AppTest(self.app, running.state, self.size, running.run)
+    }
+
+    // The draw list the runtime would get for this state.
+    fun draw_list() -> List<Float> {
+        encode(self.scene(), self.size)
+    }
+}
+
+// A running app: the app, its state, the size it is drawn at, and the
+// commands of the last update (sent with the next frame).
+private class Running<S, M> {
+    app: App<S, M>
+    state: S
+    size: Size
+    run: List<Command<M>>
+}
+
+// The state after `step`, its `Send` commands handled; the other commands.
+private fun settle<S, M>(app: App<S, M>, step: Step<S, M>) -> Step<S, M> {
+    fun gather(done: Step<S, M>, command: Command<M>) -> Step<S, M> {
+        match command {
+            Command.Send { message } => {
+                next = settle(app, app.update(done.state, message))
+                Step(next.state, done.run + next.run)
+            }
+            _ => Step(done.state, done.run.append(command))
+        }
+    }
+    none_yet: List<Command<M>> = []
+    first: Step<S, M> = Step(step.state, none_yet)
+    step.run.fold(first, gather)
+}
+
+private fun app_handler<S, M>(running: Running<S, M>) -> (String) -> List<Float> {
+    fun react(event: String) -> List<Float> {
+        next = react_to(running, event)
+        graphics_next(app_handler(next.with(run = [])))
+        encode(running.app.draw(next.state), next.size) + commands_list(next.run)
+    }
+    react
+}
+
+private fun number(lines: List<String>, index: Int) -> Float {
+    (lines.get(index) ?? "").to_float() ?? 0.0
+}
+
+private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, M> {
+    lines = event.split("\n")
+    kind = lines.get(0) ?? ""
+    app = running.app
+    point = Point(number(lines, 1), number(lines, 2))
+    resized = Size(number(lines, 1), number(lines, 2))
+    message: M? = match kind {
+        "frame" => match app.on_frame {
+            none => none
+            make => make(number(lines, 1))
+        }
+        "key_down" => match app.on_key_down {
+            none => none
+            make => make(Key.named(lines.get(1) ?? ""))
+        }
+        "key_up" => match app.on_key_up {
+            none => none
+            make => make(Key.named(lines.get(1) ?? ""))
+        }
+        "pointer_down" => match app.on_pointer_down {
+            none => none
+            make => make(point)
+        }
+        "pointer_up" => match app.on_pointer_up {
+            none => none
+            make => make(point)
+        }
+        "pointer_move" => match app.on_pointer_move {
+            none => none
+            make => make(point)
+        }
+        "resize" => match app.on_resize {
+            none => none
+            make => make(resized)
+        }
+        _ => none
+    }
+    size = if kind == "start" || kind == "resize" { resized } else { running.size }
+    // A click goes first to the topmost drawing under the pointer that
+    // has `on_click`, then to `on_pointer_down`.
+    clicks = if kind == "pointer_down" {
+        clicked_at(app.draw(running.state).items, identity_affine(), point).map(click_command)
+    } else {
+        []
+    }
+    sent = match message {
+        none => Step(running.state, running.run + clicks)
+        given => Step(running.state, running.run + clicks + [Command.Send(given)])
+    }
+    step = settle(app, sent)
+    Running(app, step.state, size, step.run)
+}
+
+// ----- The draw list -----------------------------------------------------------------
+//
+// A frame as numbers, item after item, each starting with its kind (see
+// runtime/graphics.c):
+//
+//     1  clear: r g b a
+//     2  begin 3D: eye(3) target(3) up(3) field_of_view near far light(3) ambient
+//     3  end 3D
+//     10 polygon: transform(6) color(4) count points(2 * count)
+//     11 rectangle: transform(6) color(4) x y width height
+//     12 ellipse: transform(6) color(4) x y radius_x radius_y
+//     20 box: model(16, by columns) color(4) width height depth
+//     21 sphere: model(16) color(4) radius
+//     100 quit
+//     101 title: count bytes(count)
+//
+// A 2D transform (a b c d e f) takes (x, y) to (a x + c y + e, b x + d y + f).
+
+// A 2D transform.
+private class Affine {
+    a: Float
+    b: Float
+    c: Float
+    d: Float
+    e: Float
+    f: Float
+
+    // This transform after `inner`: what `inner` places, this places again.
+    fun times(inner: Affine) -> Affine {
+        Affine(
+            self.a * inner.a + self.c * inner.b,
+            self.b * inner.a + self.d * inner.b,
+            self.a * inner.c + self.c * inner.d,
+            self.b * inner.c + self.d * inner.d,
+            self.a * inner.e + self.c * inner.f + self.e,
+            self.b * inner.e + self.d * inner.f + self.f,
+        )
+    }
+
+    fun numbers() -> List<Float> {
+        [self.a, self.b, self.c, self.d, self.e, self.f]
+    }
+}
+
+private fun identity_affine() -> Affine {
+    Affine(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+}
+
+private fun placed(place: Place) -> Affine {
+    cosine = place.rotate.cosine() * place.scale
+    sine = place.rotate.sine() * place.scale
+    Affine(cosine, sine, 0.0 - sine, cosine, place.x, place.y)
+}
+
+private fun color_numbers(color: Color) -> List<Float> {
+    [color.red, color.green, color.blue, color.alpha]
+}
+
+private fun encode<M>(scene: Scene<M>, size: Size) -> List<Float> {
+    start = [1.0] + color_numbers(scene.background)
+    fun add(done: List<Float>, item: Drawing<M>) -> List<Float> {
+        done + drawing_list(item, identity_affine())
+    }
+    scene.items.fold(start, add)
+}
+
+private fun drawing_list<M>(item: Drawing<M>, around: Affine) -> List<Float> {
+    match item {
+        Drawing.Group { place, items } => {
+            inner = around.times(placed(place))
+            fun add(done: List<Float>, each: Drawing<M>) -> List<Float> {
+                done + drawing_list(each, inner)
+            }
+            none_yet: List<Float> = []
+            items.fold(none_yet, add)
+        }
+        Drawing.Polygon { points, fill, clicked } => {
+            fun add(done: List<Float>, point: Point) -> List<Float> {
+                done + [point.x, point.y]
+            }
+            head = [10.0] + around.numbers() + color_numbers(fill) + [points.length().to_float()]
+            points.fold(head, add)
+        }
+        Drawing.Rectangle { x, y, width, height, fill, clicked } =>
+            [11.0] + around.numbers() + color_numbers(fill) + [x, y, width, height]
+        Drawing.Ellipse { x, y, radius_x, radius_y, fill, clicked } =>
+            [12.0] + around.numbers() + color_numbers(fill) + [x, y, radius_x, radius_y]
+        Drawing.View { camera, light, solids } => {
+            head = [
+                2.0,
+                camera.eye.x, camera.eye.y, camera.eye.z,
+                camera.target.x, camera.target.y, camera.target.z,
+                camera.up.x, camera.up.y, camera.up.z,
+                camera.field_of_view, camera.near, camera.far,
+                0.0 - light.direction.x, 0.0 - light.direction.y, 0.0 - light.direction.z,
+                light.ambient,
+            ]
+            fun add(done: List<Float>, solid: Solid<M>) -> List<Float> {
+                done + solid_list(solid, identity())
+            }
+            solids.fold(head, add) + [3.0]
+        }
+    }
+}
+
+// 4 by 4 matrices, by columns.
+private fun identity() -> List<Float> {
+    [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+private fun multiplied(a: List<Float>, b: List<Float>) -> List<Float> {
+    fun cell(index: Int) -> Float {
+        column = index / 4
+        row = index % 4
+        terms = for k in 0..4 { (a.get(k * 4 + row) ?? 0.0) * (b.get(column * 4 + k) ?? 0.0) }
+        terms.to_list().sum()
+    }
+    cells = for index in 0..16 { cell(index) }
+    cells.to_list()
+}
+
+// The matrix of a pose: scaled, turned around x, y, then z, then moved.
+private fun posed(pose: Pose) -> List<Float> {
+    s = pose.scale
+    cx = pose.rotate.x.cosine()
+    sx = pose.rotate.x.sine()
+    cy = pose.rotate.y.cosine()
+    sy = pose.rotate.y.sine()
+    cz = pose.rotate.z.cosine()
+    sz = pose.rotate.z.sine()
+    around_x = [1.0, 0.0, 0.0, 0.0, 0.0, cx, sx, 0.0, 0.0, 0.0 - sx, cx, 0.0, 0.0, 0.0, 0.0, 1.0]
+    around_y = [cy, 0.0, 0.0 - sy, 0.0, 0.0, 1.0, 0.0, 0.0, sy, 0.0, cy, 0.0, 0.0, 0.0, 0.0, 1.0]
+    around_z = [cz, sz, 0.0, 0.0, 0.0 - sz, cz, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    moved = [s, 0.0, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, 0.0, s, 0.0, pose.at.x, pose.at.y, pose.at.z, 1.0]
+    multiplied(moved, multiplied(around_z, multiplied(around_y, around_x)))
+}
+
+private fun solid_list<M>(solid: Solid<M>, around: List<Float>) -> List<Float> {
+    match solid {
+        Solid.Group3 { pose, solids } => {
+            inner = multiplied(around, posed(pose))
+            fun add(done: List<Float>, each: Solid<M>) -> List<Float> {
+                done + solid_list(each, inner)
+            }
+            none_yet: List<Float> = []
+            solids.fold(none_yet, add)
+        }
+        Solid.Box { pose, width, height, depth, color, clicked } =>
+            [20.0] + multiplied(around, posed(pose)) + color_numbers(color) + [width, height, depth]
+        Solid.Sphere { pose, radius, color, clicked } =>
+            [21.0] + multiplied(around, posed(pose)) + color_numbers(color) + [radius]
+    }
+}
+
+private fun commands_list<M>(commands: List<Command<M>>) -> List<Float> {
+    fun add(done: List<Float>, command: Command<M>) -> List<Float> {
+        match command {
+            Command.Quit => done + [100.0]
+            Command.Title { text } => {
+                fun byte(value: Int) -> Float {
+                    value.to_float()
+                }
+                bytes = text.to_bytes().to_list()
+                done + [101.0, bytes.length().to_float()] + bytes.map(byte)
+            }
+            Command.Send { message } => done
+        }
+    }
+    none_yet: List<Float> = []
+    commands.fold(none_yet, add)
+}
+
+// ----- Clicks ------------------------------------------------------------------------
+
+private fun click_command<M>(click: Click<M>) -> Command<M> {
+    Command.Send(click.message)
+}
+
+// The clicks of the topmost drawing of `items` (placed by `around`) under
+// `point` that has `on_click`; none when there is none.
+private fun clicked_at<M>(items: List<Drawing<M>>, around: Affine, point: Point) -> List<Click<M>> {
+    fun look(found: List<Click<M>>, item: Drawing<M>) -> List<Click<M>> {
+        if found.length() > 0 { found } else { item_clicked_at(item, around, point) }
+    }
+    none_yet: List<Click<M>> = []
+    items.reversed().fold(none_yet, look)
+}
+
+private fun item_clicked_at<M>(item: Drawing<M>, around: Affine, point: Point) -> List<Click<M>> {
+    none_yet: List<Click<M>> = []
+    match item {
+        Drawing.Group { place, items } => clicked_at(items, around.times(placed(place)), point)
+        Drawing.Polygon { points, fill, clicked } =>
+            if clicked.length() > 0 && inside_polygon(points, local(around, point)) { clicked } else { none_yet }
+        Drawing.Rectangle { x, y, width, height, fill, clicked } => {
+            at = local(around, point)
+            inside = at.x >= x && at.x <= x + width && at.y >= y && at.y <= y + height
+            if clicked.length() > 0 && inside { clicked } else { none_yet }
+        }
+        Drawing.Ellipse { x, y, radius_x, radius_y, fill, clicked } => {
+            at = local(around, point)
+            dx = (at.x - x) / radius_x
+            dy = (at.y - y) / radius_y
+            if clicked.length() > 0 && dx * dx + dy * dy <= 1.0 { clicked } else { none_yet }
+        }
+        Drawing.View { camera, light, solids } => none_yet
+    }
+}
+
+// `point` in the space that `around` places (its inverse).
+private fun local(around: Affine, point: Point) -> Point {
+    determinant = around.a * around.d - around.b * around.c
+    if determinant == 0.0 {
+        Point(0.0 - 1.0e30, 0.0 - 1.0e30)
+    } else {
+        x = point.x - around.e
+        y = point.y - around.f
+        Point((around.d * x - around.c * y) / determinant, (around.a * y - around.b * x) / determinant)
+    }
+}
+
+// Whether `point` is inside the polygon (even-odd rule).
+private fun inside_polygon(points: List<Point>, point: Point) -> Bool {
+    count = points.length()
+    fun crossing(index: Int) -> Bool {
+        a = points.get(index) ?? Point(0.0, 0.0)
+        b = points.get(if index + 1 == count { 0 } else { index + 1 }) ?? Point(0.0, 0.0)
+        spans = (a.y > point.y) != (b.y > point.y)
+        spans && point.x < (b.x - a.x) * (point.y - a.y) / (b.y - a.y) + a.x
+    }
+    fun crossed(yes: Bool) -> Bool {
+        yes
+    }
+    crossings = for index in 0..count { crossing(index) }
+    crossings.to_list().filter(crossed).length() % 2 == 1
+}

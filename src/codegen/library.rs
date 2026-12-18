@@ -90,13 +90,23 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::Int,
                 })
             }
-            (CType::Float, "absolute" | "square_root" | "floor" | "ceiling" | "round") => {
+            (
+                CType::Float,
+                "absolute" | "square_root" | "floor" | "ceiling" | "round" | "sine" | "cosine"
+                | "tangent" | "arc_sine" | "arc_cosine" | "arc_tangent",
+            ) => {
                 let operation = match name {
                     "absolute" => 0,
                     "square_root" => 1,
                     "floor" => 2,
                     "ceiling" => 3,
-                    _ => 4,
+                    "round" => 4,
+                    "sine" => 5,
+                    "cosine" => 6,
+                    "tangent" => 7,
+                    "arc_sine" => 8,
+                    "arc_cosine" => 9,
+                    _ => 10,
                 };
                 let operation = self.context.i64_type().const_int(operation, false);
                 Some(Value {

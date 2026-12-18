@@ -1,0 +1,20 @@
+// A generic enum's piece built without its type argument (a `D<Never>`
+// inside a `D<Int>`) still matches its variant patterns.
+class Click<M> { message: M }
+enum D<M> {
+    G { items: List<D<M>> }
+    P { clicked: List<Click<M>> }
+}
+fun listed<M>(message: M?) -> List<Click<M>> {
+    message? { [Click(message)] } else { [] }
+}
+fun g<M>(items: List<D<M>> = []) -> D<M> { D.G(items) }
+fun p<M>(on_click: M? = none) -> D<M> { D.P(listed(on_click)) }
+fun count<M>(d: D<M>) -> Int {
+    match d {
+        D.G { items } => items.map(count).sum() + 1
+        D.P { clicked } => 1
+    }
+}
+fun b() -> D<Int> { D.G([p()]) }
+print(count(b()))

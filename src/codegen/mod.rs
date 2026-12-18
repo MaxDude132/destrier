@@ -416,6 +416,10 @@ pub struct Generator<'ctx, 'program> {
     /// Functions turning the table of one shape into the table of another,
     /// filled in once every class that can reach them is known.
     dynamic_conversions: HashMap<(usize, usize), FunctionValue<'ctx>>,
+    /// The id a shape's table holds for an instance: the first instance of
+    /// its class with the same field layout (see `Generator::instance_key`).
+    layout_keys: HashMap<usize, usize>,
+    first_of_layout: HashMap<(usize, Vec<String>), usize>,
     /// The probes put before each line of the program's own files, for
     /// `dst coverage` and `dst debug` (see `crate::probes`).
     probes: Option<probes::Probes<'ctx>>,
@@ -562,6 +566,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             dynamic_enums: HashMap::new(),
             vtables: HashMap::new(),
             dynamic_conversions: HashMap::new(),
+            layout_keys: HashMap::new(),
+            first_of_layout: HashMap::new(),
             probes: None,
         }
     }
@@ -1551,7 +1557,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 ],
                 false,
             ),
-            "destrier_server_publish" | "destrier_browser_next" => {
+            "destrier_graphics_run" => void.fn_type(&[pointer, pointer, pointer], false),
+            "destrier_server_publish" | "destrier_browser_next" | "destrier_graphics_next" => {
                 void.fn_type(&[pointer, pointer], false)
             }
             "destrier_server_fields" => pointer_return.fn_type(&[pointer, pointer], false),

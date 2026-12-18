@@ -276,6 +276,12 @@ fn build_from(
     let mut program = loaded.program;
     let mut sources = loaded.sources;
     let files = program_files(&sources);
+    // An app of the `graphics` module draws in a canvas: nothing is
+    // rendered ahead, so it needs no native renderer.
+    let app = loaded
+        .library_imports
+        .iter()
+        .any(|(module, _)| module == "graphics");
     let refused: Vec<Diagnostic> = loaded
         .library_imports
         .iter()
@@ -330,6 +336,7 @@ fn build_from(
     let renderer = work.path.join("renderer");
     let cached_renderer = format!("page-{key:016x}.renderer");
     let renderer_wanted = reload.is_none()
+        && !app
         && !driver::cached_file(&cached_renderer)
             .is_some_and(|found| std::fs::copy(&found, &renderer).is_ok());
     std::thread::scope(|scope| -> Result<(), String> {
@@ -351,7 +358,7 @@ fn build_from(
         web
     })?;
     // `dst dev` rebuilds on each save: it skips the native build.
-    if reload.is_some() {
+    if reload.is_some() || app {
         return Ok(Built {
             name,
             files,
