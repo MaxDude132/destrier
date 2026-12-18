@@ -363,6 +363,8 @@ pub struct Generator<'ctx, 'program> {
     equality_helpers: HashMap<CType, FunctionValue<'ctx>>,
     /// `compare` helpers for classes used as keys or sorted, by class.
     compare_helpers: HashMap<CType, FunctionValue<'ctx>>,
+    /// Lookups for maps with class keys, by key type and whether tracked.
+    class_find_helpers: HashMap<(CType, bool), FunctionValue<'ctx>>,
     /// `to_string` of one item, for printing lists, maps and sets.
     text_helpers: HashMap<CType, FunctionValue<'ctx>>,
     static_closures: HashMap<FunctionKey, GlobalValue<'ctx>>,
@@ -540,6 +542,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             adapters: HashMap::new(),
             equality_helpers: HashMap::new(),
             compare_helpers: HashMap::new(),
+            class_find_helpers: HashMap::new(),
             text_helpers: HashMap::new(),
             static_closures: HashMap::new(),
             bound_methods: HashMap::new(),
@@ -1701,6 +1704,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "destrier_map_without"
             | "destrier_map_without_owned"
             | "destrier_map_with_all" => pointer_return.fn_type(&[pointer, pointer], false),
+            "destrier_map_found" => {
+                pointer_return.fn_type(&[pointer, pointer, i64_type, bool_type.into()], false)
+            }
             "destrier_map_with" | "destrier_map_with_owned" | "destrier_map_from_list" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer], false)
             }

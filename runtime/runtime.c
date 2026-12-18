@@ -7531,7 +7531,43 @@ typedef struct Map {
     CompareFunction compare;
     MapNode *root;
     int64_t length;
+    // Changes whenever the tree may have changed in place or had nodes
+    // shared with another map (`restamp`): a lookup's `last_found` is
+    // still good while the stamp it read stays. Never the same for two
+    // maps, so a new map at the address of a freed one is told apart.
+    _Atomic uint64_t stamp;
 } Map;
+
+// Read by the lookups the compiler generates for class keys, which mirror
+// `Object`, `Map` and `MapNode` field by field (src/codegen/library.rs,
+// `class_find_function`): a change to these structs goes there too.
+_Static_assert(offsetof(Map, root) == sizeof(Object) + 4 * sizeof(void *), "Map changed");
+_Static_assert(offsetof(Map, stamp) == offsetof(Map, length) + 8, "Map changed");
+_Static_assert(offsetof(MapNode, left) == sizeof(Object) + sizeof(void *) + 8, "MapNode changed");
+_Static_assert(offsetof(MapNode, entry) == offsetof(MapNode, key_word) + 8, "MapNode changed");
+
+// Stamps: each thread hands out its own block of numbers, so no stamp is
+// given twice and making one takes no atomic step.
+#define STAMP_BLOCK_BITS 40
+static _Atomic uint64_t stamp_blocks;
+static _Thread_local uint64_t next_stamp;
+
+static inline uint64_t fresh_stamp(void) {
+    if (__builtin_expect((next_stamp & ((UINT64_C(1) << STAMP_BLOCK_BITS) - 1)) == 0, 0)) {
+        next_stamp =
+            (atomic_fetch_add_explicit(&stamp_blocks, 1, memory_order_relaxed) + 1)
+            << STAMP_BLOCK_BITS;
+        next_stamp++;
+    }
+    return next_stamp++;
+}
+
+// Gives `map` a new stamp, after a change to its tree or after its nodes
+// were shared: a release store, so that a lookup reading the new stamp
+// (acquire) sees the counts the sharing raised.
+static inline void restamp(Map *map) {
+    atomic_store_explicit(&map->stamp, fresh_stamp(), memory_order_release);
+}
 
 static const TypeInfo no_value = {0, NULL, NULL};
 
@@ -8119,6 +8155,7 @@ static Map *map_with_root(const Map *map, MapNode *root, int64_t length) {
     result->compare = map->compare;
     result->root = root;
     result->length = length;
+    atomic_init(&result->stamp, fresh_stamp());
     return result;
 }
 
@@ -8157,6 +8194,7 @@ Map *destrier_map_new(const TypeInfo *key_type, const TypeInfo *value_type,
         made->compare = compare;
         made->root = NULL;
         made->length = 0;
+        atomic_init(&made->stamp, 0);
         Map *expected = NULL;
         if (atomic_compare_exchange_strong_explicit(&empty_maps[slot], &expected, made,
                                                     memory_order_acq_rel,
@@ -8176,6 +8214,7 @@ Map *destrier_map_new(const TypeInfo *key_type, const TypeInfo *value_type,
     map->compare = compare;
     map->root = NULL;
     map->length = 0;
+    atomic_init(&map->stamp, fresh_stamp());
     return map;
 }
 
@@ -8183,25 +8222,54 @@ int64_t destrier_map_length(Map *map) {
     return map->length;
 }
 
-// Where this thread's last lookup found its key, as the turns taken from the
-// root: `map.with(key, f(map.get(key)))`, the usual way to update a value,
-// then replaces the value without comparing keys down the tree again
-// (`replace_found`), which checks that the turns still lead to an equal key.
+// The node where this thread's last tracked lookup found its key, when only
+// its parent held each node on the way (so the map could change it in place),
+// with the map's stamp then: `map.with(key, f(map.get(key)))`, the usual way
+// to update a value, then replaces the value in that node without going down
+// the tree again (`replace_found`), as long as the map's stamp is the same.
 static _Thread_local struct {
     const Map *map;
-    const MapNode *node;
-    int64_t depth;
-    uint64_t turns;
+    uint64_t stamp;
+    MapNode *node;
 } last_found;
 
-// The value slot for `key` (borrowed) inside the map, or NULL.
+// Asks the memory for the nodes two steps below `node`: a lookup waits for
+// one node at each step, and the children of `node` were asked for one step
+// before, so their own children can be asked for now and the waits overlap.
+static inline __attribute__((always_inline)) void fetch_below(const MapNode *node) {
+    const MapNode *left = node->left;
+    const MapNode *right = node->right;
+    if (left != NULL) {
+        __builtin_prefetch(left->left);
+        __builtin_prefetch(left->right);
+    }
+    if (right != NULL) {
+        __builtin_prefetch(right->left);
+        __builtin_prefetch(right->right);
+    }
+}
+
+// Whether `node` is held by its parent only, for a tracked lookup: false
+// once any node on the way is shared. Without `owned`, nothing is read.
+static inline __attribute__((always_inline)) void note_holders(const MapNode *node,
+                                                               bool *owned) {
+    if (owned != NULL &&
+        atomic_load_explicit(&node->header.count, memory_order_relaxed) != 1) {
+        *owned = false;
+    }
+}
+
 // `destrier_map_find` for string keys: `compare_to_node` with its steps
-// kept in locals, as lookups are most of what maps do.
-static const MapNode *find_string(const MapNode *node, const String *text) {
+// kept in locals, as lookups are most of what maps do. With `owned`, it
+// also notes whether each node on the way has one holder (`note_holders`).
+static inline __attribute__((always_inline)) const MapNode *
+find_string_in(const MapNode *node, const String *text, bool *owned) {
     uint64_t word = string_word(text, 0);
     int64_t length = text->length;
     if (length <= 8) {
         while (node != NULL) {
+            note_holders(node, owned);
+            fetch_below(node);
             int64_t order;
             if (__builtin_expect(node->key_skip != 0, 0)) {
                 order = string_order(text, *(String *const *)node->entry);
@@ -8222,6 +8290,8 @@ static const MapNode *find_string(const MapNode *node, const String *text) {
     int64_t high = 0;
     int64_t word_skip = 0;
     while (node != NULL) {
+        note_holders(node, owned);
+        fetch_below(node);
         int64_t known = low < high ? low : high;
         int64_t skip = (int64_t)node->key_skip;
         int64_t other = (int64_t)node->key_length;
@@ -8262,50 +8332,81 @@ static const MapNode *find_string(const MapNode *node, const String *text) {
     return NULL;
 }
 
-void *destrier_map_find(Map *map, void *key) {
-    if (string_keys(map)) {
-        const MapNode *found = find_string(map->root, *(String *const *)key);
-        return found == NULL ? NULL : (void *)(found->entry + value_offset(map->key_type));
-    }
-    MapNode *node = map->root;
+// `destrier_map_find` for keys that are not strings (`owned` as in
+// `find_string_in`).
+static inline __attribute__((always_inline)) const MapNode *
+find_other_in(const Map *map, const MapNode *node, const void *key, bool *owned) {
     KeyProbe probe = key_probe(map, key);
     while (node != NULL) {
+        note_holders(node, owned);
+        fetch_below(node);
         int64_t order = compare_to_node(map, &probe, node);
         if (order == 0) {
-            return node->entry + value_offset(map->key_type);
+            return node;
         }
         node = order < 0 ? node->left : node->right;
     }
     return NULL;
 }
 
+// `find_string_in` for a plain lookup, in a function of its own: inlined in
+// `destrier_map_find`, its loop compiled to slower code.
+static __attribute__((noinline)) const MapNode *find_string(const MapNode *node,
+                                                            const String *text) {
+    return find_string_in(node, text, NULL);
+}
+
+// The value slot for `key` (borrowed) inside the map, or NULL.
+void *destrier_map_find(Map *map, void *key) {
+    if (string_keys(map)) {
+        const MapNode *found = find_string(map->root, *(String *const *)key);
+        return found == NULL ? NULL : (void *)(found->entry + value_offset(map->key_type));
+    }
+    const MapNode *found = find_other_in(map, map->root, key, NULL);
+    return found == NULL ? NULL : (void *)(found->entry + value_offset(map->key_type));
+}
+
 // `destrier_map_find` that also keeps where it found the key, for a
 // `with` of the same key right after it. The compiler calls it for a `get`
 // inside the arguments of a `with` (`counts.with(key, (counts.get(key) ??
-// 0) + 1)`): keeping the turns costs plain lookups about a tenth.
+// 0) + 1)`). The lookup notes whether each node on the way has one holder,
+// so the `with` can change the found node without going down again.
 void *destrier_map_find_tracked(Map *map, void *key) {
-    MapNode *node = map->root;
-    KeyProbe probe = key_probe(map, key);
-    // Directions taken, one bit per level (left = 0), kept only when the
-    // key is found. An AVL tree 64 levels deep would hold over 2^44 nodes,
-    // more than any memory, so one word is enough.
-    uint64_t turns = 0;
-    int64_t depth = 0;
-    while (node != NULL) {
-        int64_t order = compare_to_node(map, &probe, node);
-        if (order == 0) {
-            last_found.map = map;
-            last_found.node = node;
-            last_found.depth = depth;
-            last_found.turns = turns;
-            return node->entry + value_offset(map->key_type);
-        }
-        turns |= (uint64_t)(order > 0) << (depth & 63);
-        node = order < 0 ? node->left : node->right;
-        depth++;
+    // Read before the counts: a map sharing its nodes after this read
+    // changes the stamp, and one that did before it raised the counts
+    // read below (see `restamp`).
+    uint64_t stamp = atomic_load_explicit(&map->stamp, memory_order_acquire);
+    bool owned = true;
+    const MapNode *found;
+    if (string_keys(map)) {
+        found = find_string_in(map->root, *(String *const *)key, &owned);
+    } else {
+        found = find_other_in(map, map->root, key, &owned);
     }
-    last_found.map = NULL;
-    return NULL;
+    if (found == NULL) {
+        last_found.map = NULL;
+        return NULL;
+    }
+    last_found.map = owned ? map : NULL;
+    last_found.stamp = stamp;
+    last_found.node = (MapNode *)found;
+    return (void *)(found->entry + value_offset(map->key_type));
+}
+
+// The end of a tracked lookup generated for class keys (src/codegen/library.rs,
+// `class_find_function`), which goes down the tree itself with the class's
+// `compare` inlined: the value slot of `node` (NULL when not found), kept as
+// `destrier_map_find_tracked` keeps it. `stamp` is the map's stamp read
+// before the lookup, `owned` whether each node on the way had one holder.
+void *destrier_map_found(Map *map, MapNode *node, uint64_t stamp, bool owned) {
+    if (node == NULL) {
+        last_found.map = NULL;
+        return NULL;
+    }
+    last_found.map = owned ? map : NULL;
+    last_found.stamp = stamp;
+    last_found.node = node;
+    return node->entry + value_offset(map->key_type);
 }
 
 // A copy with `key` set to `value`; both are owned and move in. `value` is
@@ -8319,6 +8420,10 @@ Map *destrier_map_with(Map *map, void *key, void *value) {
     bool added = false;
     KeyProbe probe = key_probe(map, entry);
     MapNode *root = map_insert(map, map->root, entry, &probe, &added, whole_tree);
+    if (map->root != NULL) {
+        // Its nodes are now shared with the new map.
+        restamp(map);
+    }
     return map_with_root(map, root, map->length + (added ? 1 : 0));
 }
 
@@ -8329,7 +8434,10 @@ Map *destrier_map_without(Map *map, void *key) {
         return map;
     }
     KeyProbe probe = key_probe(map, key);
-    return map_with_root(map, map_remove(map, map->root, &probe, whole_tree), map->length - 1);
+    MapNode *root = map_remove(map, map->root, &probe, whole_tree);
+    // Its nodes are now shared with the new map.
+    restamp(map);
+    return map_with_root(map, root, map->length - 1);
 }
 
 // ----- Maps changed in place --------------------------------------------------
@@ -8500,33 +8608,24 @@ static MapNode *map_remove_owned(const Map *map, MapNode *node, KeyProbe *probe,
     return rebalance_owned(map, node, range);
 }
 
-// Replaces the entry of the key the thread's last lookup found in `map`
-// (which only the caller holds) when following that lookup's turns from the
-// root still leads to an equal key and only its parent holds each node on
-// the way; false, changing nothing, otherwise. A key has one place in the
-// tree, so a path from the root ending at an equal key is the key's path,
-// whatever happened to the map since the lookup.
+// Replaces the entry of the key the thread's last tracked lookup found in
+// `map` (which only the caller holds), when the map's stamp is the one that
+// lookup read (nothing changed the tree or shared its nodes since, and the
+// map is the same, not a new one at the same address) and the node's key is
+// equal to the new key; false, changing nothing, otherwise.
 static bool replace_found(Map *map, char *entry, const KeyProbe *probe) {
-    // A copy: what this step learns is not about the place the key's
-    // insert goes down to.
-    KeyProbe fresh = *probe;
     if (last_found.map != map) {
         return false;
     }
     last_found.map = NULL;
-    if (last_found.depth >= 64) {
+    if (atomic_load_explicit(&map->stamp, memory_order_relaxed) != last_found.stamp) {
         return false;
     }
-    MapNode *node = map->root;
-    for (int64_t level = 0; level < last_found.depth; level++) {
-        if (node == NULL || !only_holder(node)) {
-            return false;
-        }
-        bool right = (last_found.turns >> level) & 1;
-        node = right ? node->right : node->left;
-    }
-    if (node != last_found.node || !only_holder(node) ||
-        compare_to_node(map, &fresh, node) != 0) {
+    MapNode *node = last_found.node;
+    // A copy: what this step learns is not about the place the key's
+    // insert goes down to.
+    KeyProbe fresh = *probe;
+    if (compare_to_node(map, &fresh, node) != 0) {
         return false;
     }
     keep_stored_key(map, entry, node);
@@ -8549,12 +8648,12 @@ Map *destrier_map_with_owned(Map *map, void *key, void *value) {
         memcpy(entry + value_offset(map->key_type), value, (size_t)map->value_type->size);
     }
     KeyProbe probe = key_probe(map, entry);
-    if (replace_found(map, entry, &probe)) {
-        return map;
+    if (!replace_found(map, entry, &probe)) {
+        bool added = false;
+        map->root = map_insert_owned(map, map->root, entry, &probe, &added, whole_tree);
+        map->length += added ? 1 : 0;
     }
-    bool added = false;
-    map->root = map_insert_owned(map, map->root, entry, &probe, &added, whole_tree);
-    map->length += added ? 1 : 0;
+    restamp(map);
     return map;
 }
 
@@ -8568,6 +8667,7 @@ Map *destrier_map_without_owned(Map *map, void *key) {
     KeyProbe probe = key_probe(map, key);
     map->root = map_remove_owned(map, map->root, &probe, whole_tree);
     map->length--;
+    restamp(map);
     return map;
 }
 
