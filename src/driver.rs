@@ -435,7 +435,7 @@ pub fn program_cached(key: u64) -> bool {
 /// A program compiled to an object file, not linked yet.
 pub struct ProgramObject {
     work: WorkDirectory,
-    object: PathBuf,
+    objects: Vec<PathBuf>,
     uses: Uses,
     foreign: Foreign,
 }
@@ -470,25 +470,37 @@ pub fn compile_program(
 ) -> Result<ProgramObject, BuildError> {
     let started = std::time::Instant::now();
     let work = WorkDirectory::new()?;
-    let object = work.path.join("program.o");
     // Looking at the IR wants it made.
     let key = key.filter(|_| std::env::var_os("DESTRIER_DUMP_IR").is_none());
+    // The program's objects are parts kept in the cache on their own
+    // (objects.rs): the program's entry lists them.
     let names = key.map(|key| {
         (
-            format!("program-{key:016x}.o"),
+            format!("program-{key:016x}.parts"),
             format!("program-{key:016x}.uses"),
         )
     });
-    if let Some((object_name, uses_name)) = &names
+    if let Some((parts_name, uses_name)) = &names
         && let Some(uses) =
             cached_file(uses_name).and_then(|file| std::fs::read_to_string(file).ok())
-        && let Some(found) = cached_file(object_name)
-        && std::fs::copy(&found, &object).is_ok()
+        && let Some(parts) =
+            cached_file(parts_name).and_then(|file| std::fs::read_to_string(file).ok())
+        && let Some(objects) = parts
+            .lines()
+            .enumerate()
+            .map(|(index, name)| {
+                let object = work.path.join(format!("cached{index}.o"));
+                let found = cached_file(name)?;
+                std::fs::copy(&found, &object).ok()?;
+                Some(object)
+            })
+            .collect::<Option<Vec<_>>>()
+        && !objects.is_empty()
     {
         timed("program: object from the cache", started);
         return Ok(ProgramObject {
             work,
-            object,
+            objects,
             uses: Uses::read(&uses),
             foreign: Foreign::of(program),
         });
@@ -501,24 +513,44 @@ pub fn compile_program(
         keep_frames(&context, &module);
     }
     name_every_function(&module);
-    machine
-        .write_to_file(&module, FileType::Object, &object)
-        .map_err(|error| {
-            BuildError::Tool(format!("LLVM could not write the object file: {error}"))
-        })?;
-    timed("program: object file", started);
     let uses = Uses::of(&module);
-    if let Some((object_name, uses_name)) = &names {
-        // The parts first: an object is used only with them.
+    let description = crate::objects::Machine {
+        triple: machine.get_triple().as_str().to_string_lossy().into_owned(),
+        cpu: machine.get_cpu().to_string_lossy().into_owned(),
+        features: machine.get_feature_string().to_string_lossy().into_owned(),
+    };
+    let cached = |name: &str| cached_file(name);
+    let keep = |file: &Path, name: &str| keep_in_cache(file, name);
+    let written =
+        crate::objects::write(&module, &machine, &description, &work.path, &cached, &keep)
+            .map_err(BuildError::Tool)?;
+    timed("program: object file", started);
+    if let Some((parts_name, uses_name)) = &names {
+        // A program written in one piece keeps it as its only part.
+        let mut listed = Vec::new();
+        for (index, part) in written.iter().enumerate() {
+            match &part.cached {
+                Some(name) => listed.push(name.clone()),
+                None => {
+                    let name = format!("part-{key:016x}-{index}.o", key = key.unwrap_or(0));
+                    keep_in_cache(&part.object, &name);
+                    listed.push(name);
+                }
+            }
+        }
+        // The parts first: an entry is used only with them.
         let parts = work.path.join("program.uses");
-        if std::fs::write(&parts, uses.text()).is_ok() {
+        let list = work.path.join("program.parts");
+        if std::fs::write(&parts, uses.text()).is_ok()
+            && std::fs::write(&list, listed.join("\n")).is_ok()
+        {
             keep_in_cache(&parts, uses_name);
-            keep_in_cache(&object, object_name);
+            keep_in_cache(&list, parts_name);
         }
     }
     Ok(ProgramObject {
         work,
-        object,
+        objects: written.into_iter().map(|part| part.object).collect(),
         uses,
         foreign: Foreign::of(program),
     })
@@ -549,7 +581,7 @@ pub fn link_program(
         std::fs::write(work.path.join("mongo.c"), MONGO_RUNTIME).map_err(write_error)?;
         extra.push("-DDESTRIER_SQL".into());
     }
-    let mut objects = vec![compiled.object.clone()];
+    let mut objects = compiled.objects.clone();
     if uses.server && !embedded.is_empty() {
         source.push_str("\n#include \"frontend.c\"\n");
         std::fs::write(work.path.join("frontend.c"), EMBEDDED_DECLARATIONS).map_err(write_error)?;
@@ -886,7 +918,7 @@ fn prune_cache(folder: &Path) {
         return;
     };
     let month = std::time::Duration::from_secs(30 * 24 * 60 * 60);
-    const KINDS: [&str; 4] = ["runtime-", "admin-", "page-", "program-"];
+    const KINDS: [&str; 5] = ["runtime-", "admin-", "page-", "program-", "part-"];
     // Per kind, the files left with when they were last used.
     let mut kept: Vec<Vec<(std::time::SystemTime, PathBuf)>> = vec![Vec::new(); KINDS.len()];
     for entry in entries.flatten() {
@@ -906,10 +938,17 @@ fn prune_cache(folder: &Path) {
     }
     // Every edit of a page or a server makes new files: past
     // [`CACHE_FILES`] of a kind, the least recently used go.
-    for mut files in kept {
-        if files.len() > CACHE_FILES {
+    for (kind, mut files) in kept.into_iter().enumerate() {
+        // A program's objects are many parts (objects.rs): a few edits'
+        // worth of them.
+        let most = if KINDS[kind] == "part-" {
+            PART_FILES
+        } else {
+            CACHE_FILES
+        };
+        if files.len() > most {
             files.sort_by_key(|file| std::cmp::Reverse(file.0));
-            for (_, path) in &files[CACHE_FILES..] {
+            for (_, path) in &files[most..] {
                 let _ = std::fs::remove_file(path);
             }
         }
@@ -920,6 +959,11 @@ fn prune_cache(folder: &Path) {
 /// server with an admin compiles to a megabyte or more, and `dst dev` makes
 /// one per save.
 const CACHE_FILES: usize = 60;
+
+/// The most parts of programs' objects the cache keeps (each program has
+/// up to [`crate::objects::PARTS`] + 1): enough for the edits of a few
+/// programs, each edit changing a few parts.
+const PART_FILES: usize = 8 * (crate::objects::PARTS + 1);
 
 /// Where `dst` keeps what it reuses between builds: `DESTRIER_CACHE`, or
 /// else `$XDG_CACHE_HOME/destrier`, `~/Library/Caches/destrier` on macOS, or
