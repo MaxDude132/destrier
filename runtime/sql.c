@@ -234,7 +234,11 @@ static List *cells_list(Cells *cells, int64_t columns, int64_t changed, const Ty
 // ----- What a statement may touch -------------------------------------------------
 
 // `user:r order:w`: the tables the compiler expects a statement to read or
-// write, triggers, cascades and views included.
+// write, triggers, cascades and views included. Read for every statement
+// run, so a statement of a few tables allocates nothing: the names go in
+// `small` and the lists in `few`, past which they are allocated.
+#define EXPECTED_FEW 8
+
 typedef struct Expected {
     char **names;
     bool *writes;
@@ -245,11 +249,37 @@ typedef struct Expected {
     // The text it was read from (borrowed), which with the statement names
     // a prepared statement kept for the next run (see `sqlite_prepare`).
     const char *text;
+    // The names, each ended by '\0': `small` or allocated.
+    char *buffer;
+    char small[160];
+    char *few_names[EXPECTED_FEW];
+    bool few_writes[EXPECTED_FEW];
 } Expected;
 
-static Expected expected_parse(const char *tables) {
-    Expected expected = {0};
-    expected.text = tables;
+// Reads `tables` into `expected`, which `expected_free` then lets go of.
+// `expected` is not moved meanwhile: it points into itself.
+static void expected_parse(Expected *expected, const char *tables) {
+    expected->names = expected->few_names;
+    expected->writes = expected->few_writes;
+    expected->count = 0;
+    expected->unexpected = NULL;
+    expected->unexpected_write = false;
+    expected->text = tables;
+    size_t length = strlen(tables);
+    size_t words = 1;
+    for (const char *cursor = tables; *cursor != '\0'; cursor++) {
+        words += *cursor == ' ';
+    }
+    expected->buffer = length < sizeof expected->small ? expected->small
+                                                        : allocate_bytes(length + 1);
+    if (words > EXPECTED_FEW) {
+        expected->names = malloc(words * sizeof(char *));
+        expected->writes = malloc(words * sizeof(bool));
+        if (expected->names == NULL || expected->writes == NULL) {
+            out_of_memory();
+        }
+    }
+    char *out = expected->buffer;
     const char *cursor = tables;
     while (*cursor != '\0') {
         while (*cursor == ' ') {
@@ -264,30 +294,26 @@ static Expected expected_parse(const char *tables) {
             while (colon > cursor && *colon != ':') {
                 colon--;
             }
-            size_t length = (size_t)(colon > cursor ? colon - cursor : end - cursor);
-            expected.names = realloc(expected.names, (expected.count + 1) * sizeof(char *));
-            expected.writes = realloc(expected.writes, (expected.count + 1) * sizeof(bool));
-            if (expected.names == NULL || expected.writes == NULL) {
-                out_of_memory();
-            }
-            char *name = allocate_bytes(length + 1);
-            memcpy(name, cursor, length);
-            name[length] = '\0';
-            expected.names[expected.count] = name;
-            expected.writes[expected.count] = colon > cursor && colon[1] == 'w';
-            expected.count++;
+            size_t name = (size_t)(colon > cursor ? colon - cursor : end - cursor);
+            memcpy(out, cursor, name);
+            out[name] = '\0';
+            expected->names[expected->count] = out;
+            expected->writes[expected->count] = colon > cursor && colon[1] == 'w';
+            expected->count++;
+            out += name + 1;
         }
         cursor = end;
     }
-    return expected;
 }
 
 static void expected_free(Expected *expected) {
-    for (size_t index = 0; index < expected->count; index++) {
-        free(expected->names[index]);
+    if (expected->buffer != expected->small) {
+        free(expected->buffer);
     }
-    free(expected->names);
-    free(expected->writes);
+    if (expected->names != expected->few_names) {
+        free(expected->names);
+        free(expected->writes);
+    }
     free(expected->unexpected);
 }
 
@@ -1361,7 +1387,8 @@ List *destrier_sql_run(String *name, String *driver, String *address, String *sc
     }
     // The empty statement asks how often the tables were written.
     if (statement->length == 0) {
-        Expected expected = expected_parse(tables->bytes);
+        Expected expected;
+        expected_parse(&expected, tables->bytes);
         char number[32];
         snprintf(number, sizeof number, "%" PRId64, database_version(database, &expected));
         expected_free(&expected);
@@ -1402,7 +1429,8 @@ List *destrier_sql_run(String *name, String *driver, String *address, String *sc
         *error = string_from_c(aborted);
         return NULL;
     }
-    Expected expected = expected_parse(tables->bytes);
+    Expected expected;
+    expected_parse(&expected, tables->bytes);
     Cells cells = {0};
     int64_t columns = 0;
     int64_t changed = 0;
@@ -1456,6 +1484,9 @@ typedef struct Prepared {
     // The statement, \x1f, the expected tables.
     char *key;
     sqlite3_stmt *statement;
+    // The select after \x1d that gives the rows of an insert (see
+    // `sqlite_execute_gated`), or NULL.
+    sqlite3_stmt *then;
 } Prepared;
 
 typedef struct Sqlite {
@@ -1484,19 +1515,19 @@ static bool statement_key_is(const char *key, const char *statement, const char 
            strcmp(key + length + 1, tables) == 0;
 }
 
-static sqlite3_stmt *prepared_find(Sqlite *sqlite, uint64_t hash, const char *statement,
-                                   const char *tables) {
+static Prepared *prepared_find(Sqlite *sqlite, uint64_t hash, const char *statement,
+                               const char *tables) {
     for (size_t index = 0; index < sqlite->count; index++) {
         Prepared *prepared = &sqlite->prepared[index];
         if (prepared->hash == hash && statement_key_is(prepared->key, statement, tables)) {
-            return prepared->statement;
+            return prepared;
         }
     }
     return NULL;
 }
 
 static void prepared_keep(Sqlite *sqlite, uint64_t hash, const char *statement,
-                          const char *tables, sqlite3_stmt *prepared) {
+                          const char *tables, sqlite3_stmt *prepared, sqlite3_stmt *then) {
     Prepared *slot;
     if (sqlite->count < STATEMENT_CACHE) {
         slot = &sqlite->prepared[sqlite->count++];
@@ -1504,11 +1535,13 @@ static void prepared_keep(Sqlite *sqlite, uint64_t hash, const char *statement,
         slot = &sqlite->prepared[sqlite->oldest];
         sqlite->oldest = (sqlite->oldest + 1) % STATEMENT_CACHE;
         sqlite3_finalize(slot->statement);
+        sqlite3_finalize(slot->then);
         free(slot->key);
     }
     slot->hash = hash;
     slot->key = text_format("%s\x1f%s", statement, tables);
     slot->statement = prepared;
+    slot->then = then;
 }
 
 // ----- Vectors -----
@@ -2025,6 +2058,7 @@ static void sqlite_disconnect(Connection *connection) {
     Sqlite *sqlite = connection->handle;
     for (size_t index = 0; index < sqlite->count; index++) {
         sqlite3_finalize(sqlite->prepared[index].statement);
+        sqlite3_finalize(sqlite->prepared[index].then);
         free(sqlite->prepared[index].key);
     }
     sqlite3_close_v2(sqlite->db);
@@ -2100,53 +2134,115 @@ static char *sqlite_bind(sqlite3 *db, sqlite3_stmt *prepared, List *parameters) 
     return NULL;
 }
 
+// Steps a bound statement, adding its rows to `cells`.
+static int sqlite_rows(sqlite3_stmt *prepared, Cells *cells, int64_t *columns) {
+    int result;
+    *columns = sqlite3_column_count(prepared);
+    char number[64];
+    while ((result = sqlite3_step(prepared)) == SQLITE_ROW) {
+        for (int column = 0; column < *columns; column++) {
+            switch (sqlite3_column_type(prepared, column)) {
+            case SQLITE_INTEGER: {
+                size_t length = integer_text(sqlite3_column_int64(prepared, column), number);
+                cells_add(cells, tagged('i', number, length));
+                break;
+            }
+            case SQLITE_FLOAT:
+                // The shortest text that reads back as the same number.
+                float_text(sqlite3_column_double(prepared, column), number);
+                cells_add(cells, tagged_c('r', number));
+                break;
+            case SQLITE_NULL:
+                cells_add(cells, tagged('n', "", 0));
+                break;
+            default: {
+                const unsigned char *bytes = sqlite3_column_text(prepared, column);
+                int length = sqlite3_column_bytes(prepared, column);
+                cells_add(cells, tagged('t', (const char *)bytes, (size_t)length));
+                break;
+            }
+            }
+        }
+    }
+    return result;
+}
+
+// Prepares `statement` (its first `bytes`, or all of it for -1) under the
+// expected tables' authorizer.
+static char *sqlite_prepare(sqlite3 *db, const char *statement, int bytes, Expected *expected,
+                            Database *gate, sqlite3_stmt **prepared) {
+    const char *tail = NULL;
+    if (expected != NULL) {
+        sqlite3_set_authorizer(db, sqlite_authorize, expected);
+    }
+    // Preparing reads the schema, which on `:memory:` waits for a
+    // writer like any read.
+    bool reading = gate != NULL && gate->memory;
+    if (reading) {
+        reader_take(gate);
+    }
+    int result = sqlite3_prepare_v2(db, statement, bytes, prepared, &tail);
+    if (reading) {
+        reader_give_back(gate);
+    }
+    if (expected != NULL) {
+        sqlite3_set_authorizer(db, NULL, NULL);
+    }
+    if (result != SQLITE_OK) {
+        *prepared = NULL;
+        if (expected != NULL && expected->unexpected != NULL) {
+            return unexpected_message(expected);
+        }
+        return sqlite_failure(db);
+    }
+    return NULL;
+}
+
 // Runs a statement. `gate`, for a statement outside any atomic group, is
 // its database: the statement then takes its turn to write if it writes
 // (`writer_take`), or to read on a `:memory:` database (`reader_take`),
 // for as long as it runs.
+//
+// An insert of one row gives its row back through a select after \x1d,
+// run right after it on this connection in the same turn, rather than
+// through `RETURNING` (see `insert_returning` in src/sql/backend/sqlite.rs).
 static char *sqlite_execute_gated(Connection *connection, const char *statement,
                                   List *parameters, Expected *expected, Cells *cells,
                                   int64_t *columns, int64_t *changed, Database *gate) {
     Sqlite *sqlite = connection->handle;
     sqlite3 *db = sqlite->db;
     sqlite3_stmt *prepared = NULL;
+    sqlite3_stmt *then = NULL;
     // Statements the compiler wrote are kept prepared; plain commands
     // (`BEGIN`, `SAVEPOINT destrier_12`, migrations) are not.
     bool keep = expected != NULL;
     uint64_t hash = 0;
     if (keep) {
         hash = statement_hash(statement, expected->text);
-        prepared = prepared_find(sqlite, hash, statement, expected->text);
+        Prepared *found = prepared_find(sqlite, hash, statement, expected->text);
+        if (found != NULL) {
+            prepared = found->statement;
+            then = found->then;
+        }
     }
     if (prepared == NULL) {
-        const char *tail = NULL;
-        if (expected != NULL) {
-            sqlite3_set_authorizer(db, sqlite_authorize, expected);
+        const char *after = strchr(statement, '\x1d');
+        int bytes = after != NULL ? (int)(after - statement) : -1;
+        char *failure = sqlite_prepare(db, statement, bytes, expected, gate, &prepared);
+        if (failure == NULL && after != NULL) {
+            failure = sqlite_prepare(db, after + 1, -1, expected, gate, &then);
         }
-        // Preparing reads the schema, which on `:memory:` waits for a
-        // writer like any read.
-        bool reading = gate != NULL && gate->memory;
-        if (reading) {
-            reader_take(gate);
-        }
-        int result = sqlite3_prepare_v2(db, statement, -1, &prepared, &tail);
-        if (reading) {
-            reader_give_back(gate);
-        }
-        if (expected != NULL) {
-            sqlite3_set_authorizer(db, NULL, NULL);
-        }
-        if (result != SQLITE_OK) {
-            if (expected != NULL && expected->unexpected != NULL) {
-                return unexpected_message(expected);
-            }
-            return sqlite_failure(db);
+        if (failure != NULL) {
+            sqlite3_finalize(prepared);
+            sqlite3_finalize(then);
+            return failure;
         }
         if (prepared == NULL) {
+            sqlite3_finalize(then);
             return NULL;  // nothing but space or comments
         }
         if (keep) {
-            prepared_keep(sqlite, hash, statement, expected->text, prepared);
+            prepared_keep(sqlite, hash, statement, expected->text, prepared, then);
         }
     }
     bool writer = false;
@@ -2161,47 +2257,27 @@ static char *sqlite_execute_gated(Connection *connection, const char *statement,
         }
     }
     char *error = sqlite_bind(db, prepared, parameters);
-    int result = SQLITE_DONE;
     if (error == NULL) {
-        *columns = sqlite3_column_count(prepared);
-        char number[64];
-        while ((result = sqlite3_step(prepared)) == SQLITE_ROW) {
-            for (int column = 0; column < *columns; column++) {
-                switch (sqlite3_column_type(prepared, column)) {
-                case SQLITE_INTEGER: {
-                    size_t length = integer_text(sqlite3_column_int64(prepared, column), number);
-                    cells_add(cells, tagged('i', number, length));
-                    break;
-                }
-                case SQLITE_FLOAT:
-                    // The shortest text that reads back as the same number.
-                    float_text(sqlite3_column_double(prepared, column), number);
-                    cells_add(cells, tagged_c('r', number));
-                    break;
-                case SQLITE_NULL:
-                    cells_add(cells, tagged('n', "", 0));
-                    break;
-                default: {
-                    const unsigned char *bytes = sqlite3_column_text(prepared, column);
-                    int length = sqlite3_column_bytes(prepared, column);
-                    cells_add(cells, tagged('t', (const char *)bytes, (size_t)length));
-                    break;
-                }
-                }
-            }
-        }
+        int result = sqlite_rows(prepared, cells, columns);
         if (result != SQLITE_DONE) {
             error = sqlite_failure(db);
         } else {
             *changed = sqlite3_changes64(db);
+            if (then != NULL && sqlite_rows(then, cells, columns) != SQLITE_DONE) {
+                error = sqlite_failure(db);
+            }
         }
     }
     // A kept statement is reset (which also ends the read it was doing);
     // the others are done with.
     if (keep) {
         sqlite3_reset(prepared);
+        if (then != NULL) {
+            sqlite3_reset(then);
+        }
     } else {
         sqlite3_finalize(prepared);
+        sqlite3_finalize(then);
     }
     if (writer) {
         writer_give_back(gate);
@@ -4053,7 +4129,8 @@ static List *migration_statement(Database *database, const char *tables, const c
         return migration_failed(error, copy_text("a migration's data block ran outside its "
                                                  "migration"));
     }
-    Expected expected = expected_parse(tables);
+    Expected expected;
+    expected_parse(&expected, tables);
     Cells cells = {0};
     int64_t columns = 0;
     int64_t changed = 0;
