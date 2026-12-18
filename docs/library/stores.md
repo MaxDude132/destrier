@@ -108,7 +108,7 @@ fun visits(page: String) -> Int {
 app.serve(port = 8000)!
 ```
 
-Requests run at the same time. When a handler succeeds, it checks that every key it read still holds what it read; if another request wrote one of them in between, the handler runs again from the start, as it does when its database transaction conflicts. So `change` inside a handler never loses an update, and a handler always acts on values that were current together.
+Requests run at the same time. When a handler succeeds, it checks that every key it read still holds what it read; if another request wrote one of them in between, the handler runs again from the start, as it does when its database transaction conflicts. So `change` inside a handler never loses an update, and a handler always acts on values that were current together. A handler that ran again because of the stores runs alone on its next try: it waits for the others writing to stores to finish, and no other request's store writes are made until it ends. So however many requests change the same key at once (a counter every request bumps), each gets through, on its second try at most.
 
 Outside an atomic block, `put` and `forget` happen at once, and `change` tries again by itself when another write came first.
 
