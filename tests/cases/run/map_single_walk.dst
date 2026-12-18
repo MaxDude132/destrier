@@ -1,0 +1,72 @@
+// An update after a lookup of the same key changes the node the lookup found,
+// without going down the tree again, only while nothing changed the map or
+// shared its nodes since (its stamp); class keys are looked up by a loop with
+// their `compare` inlined (spec item 173).
+class Point {
+    x: Int
+    y: Int
+
+    fun equals(other: Point) -> Bool { self.x == other.x && self.y == other.y }
+    fun compare(other: Point) -> Int {
+        if self.x != other.x { self.x - other.x } else { self.y - other.y }
+    }
+    fun to_string() -> String { "({self.x}, {self.y})" }
+}
+
+fun count_point(counts: Map<Point, Int>, n: Int) -> Map<Point, Int> {
+    key = Point(n % 7, n % 3)
+    counts.with(key, (counts.get(key) ?? 0) + 1)
+}
+
+fun count_word(counts: Map<String, Int>, n: Int) -> Map<String, Int> {
+    key = "word number {n % 11}"
+    counts.with(key, (counts.get(key) ?? 0) + 1)
+}
+
+fun add(total: Int, n: Int) -> Int { total + n }
+
+no_points: Map<Point, Int> = Map()
+points = (0..1000).fold(no_points, count_point)
+print(points.length())
+print(points.get(Point(0, 0)) ?? -1)
+print(points.get(Point(6, 2)) ?? -1)
+print(points.get(Point(7, 0)) ?? -1)
+print(points.contains_key(Point(3, 1)))
+print(points.contains_key(Point(-1, 1)))
+print(points.values().fold(0, add))
+
+no_words: Map<String, Int> = Map()
+words = (0..1000).fold(no_words, count_word)
+print(words.length())
+print(words.get("word number 3") ?? -1)
+
+// Another map sharing the nodes, made while the update is under way: the
+// update must copy the path, not change the shared nodes.
+fun update_and_share(counts: Map<String, Int>, key: String) -> List<Map<String, Int>> {
+    shared = counts.with("zzz", 0)
+    updated = counts.with(key, (counts.get(key) ?? 0) + 100)
+    [shared, updated]
+}
+
+maps = update_and_share(words, "word number 3")
+print(maps[0]!.get("word number 3") ?? -1)
+print(maps[1]!.get("word number 3") ?? -1)
+print(words.get("word number 3") ?? -1)
+
+fun update_point_and_share(counts: Map<Point, Int>, key: Point) -> List<Map<Point, Int>> {
+    shared = counts.without(Point(6, 2))
+    updated = counts.with(key, (counts.get(key) ?? 0) + 100)
+    [shared, updated]
+}
+
+point_maps = update_point_and_share(points, Point(1, 1))
+print(point_maps[0]!.get(Point(1, 1)) ?? -1)
+print(point_maps[1]!.get(Point(1, 1)) ?? -1)
+print(point_maps[0]!.length())
+
+// The lookup is in another map than the one updated, or of another key.
+other = Map(Point(1, 1) -> 0)
+print(other.with(Point(1, 1), (points.get(Point(1, 1)) ?? 0) + 1))
+print(points.with(Point(9, 9), points.get(Point(1, 1)) ?? 0).get(Point(9, 9)) ?? -1)
+// A missing key: the update adds it.
+print(points.with(Point(8, 8), (points.get(Point(8, 8)) ?? 0) + 1).length())
