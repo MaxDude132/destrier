@@ -3300,96 +3300,65 @@ static bool emit(Builder *builder, Scope *scope, Node *node, Bson *bson, const c
             if (kind != NULL) {
                 destrier_release(kind);
             }
-            // Over the vectors' numbers, one index at a time.
-            let_open(builder, scope, bson, key, node->items[0], node->items[1]);
-            bson_document(bson, "in");
-            // dot, |x|², |y|², Σ(x−y)²
-            bson_document(bson, "$let");
-            bson_document(bson, "vars");
-            const char *names[4] = {"d", "p", "q", "e"};
-            for (int part = 0; part < 4; part++) {
-                bson_document(bson, names[part]);
-                bson_document(bson, "$reduce");
-                bson_document(bson, "input");
-                bson_array(bson, "$range");
-                bson_int32(bson, "0", 0);
-                bson_document(bson, "1");
-                bson_string(bson, "$size", "$$x");
-                bson_close(bson);
-                bson_close(bson);
-                bson_close(bson);
-                bson_int32(bson, "initialValue", 0);
-                bson_document(bson, "in");
-                bson_array(bson, "$add");
-                bson_string(bson, "0", "$$value");
-                bson_document(bson, "1");
-                bson_array(bson, "$multiply");
-                for (int side = 0; side < 2; side++) {
-                    char item[16];
-                    const char *first = part == 2 ? "$$y" : "$$x";
-                    const char *second = part == 1 ? "$$x" : "$$y";
-                    if (part == 3) {
-                        bson_document(bson, bson_index(side, item));
-                        bson_array(bson, "$subtract");
-                        for (int each = 0; each < 2; each++) {
-                            char inner[16];
-                            bson_document(bson, bson_index(each, inner));
-                            bson_array(bson, "$arrayElemAt");
-                            bson_string(bson, "0", each == 0 ? "$$x" : "$$y");
-                            bson_string(bson, "1", "$$this");
-                            bson_close(bson);
-                            bson_close(bson);
-                        }
-                        bson_close(bson);
-                        bson_close(bson);
-                        continue;
+            // |y|², worked out here when the second vector is known before
+            // the statement runs (the vector searched for, usually).
+            char norm[48] = "";
+            String *known = constant_of(builder, node->items[1]);
+            if (known != NULL) {
+                double *numbers = NULL;
+                int64_t size = known->length > 0 && known->bytes[0] == 'v'
+                                   ? vector_numbers(known->bytes + 1, (size_t)known->length - 1,
+                                                    &numbers)
+                                   : -1;
+                if (size >= 0) {
+                    double squares = 0;
+                    for (int64_t index = 0; index < size; index++) {
+                        squares += numbers[index] * numbers[index];
                     }
-                    bson_document(bson, bson_index(side, item));
-                    bson_array(bson, "$arrayElemAt");
-                    bson_string(bson, "0", side == 0 ? first : second);
-                    bson_string(bson, "1", "$$this");
-                    bson_close(bson);
-                    bson_close(bson);
+                    snprintf(norm, sizeof norm, "%.17g", squares);
                 }
-                bson_close(bson);
-                bson_close(bson);
-                bson_close(bson);
-                bson_close(bson);
-                bson_close(bson);
-                bson_close(bson);
+                free(numbers);
+                destrier_release(known);
             }
-            bson_close(bson);  // vars
-            bson_document(bson, "in");
+            // One `$sum` of a `$map` for each sum the distance needs (MongoDB
+            // runs these several times faster than `$reduce` adding one
+            // number at a time), null unless both are arrays of one length.
+#define VECTOR_DOT                                                                         \
+    "{\"$sum\":{\"$map\":{\"input\":{\"$range\":[0,{\"$size\":\"$$x\"}]},\"in\":{\"$multiply\":" \
+    "[{\"$arrayElemAt\":[\"$$x\",\"$$this\"]},{\"$arrayElemAt\":[\"$$y\",\"$$this\"]}]}}}}"
+#define VECTOR_SQUARES(v)                                                                   \
+    "{\"$sum\":{\"$map\":{\"input\":\"" v "\",\"as\":\"v\",\"in\":{\"$multiply\":[\"$$v\","  \
+    "\"$$v\"]}}}}"
+            Text json = {0};
+            text_add_c(&json, "{\"$cond\":[{\"$and\":[{\"$isArray\":\"$$x\"},{\"$isArray\":\"$$y\"},"
+                              "{\"$eq\":[{\"$size\":\"$$x\"},{\"$size\":\"$$y\"}]}]},");
             if (which == 'l') {
-                bson_string(bson, "$sqrt", "$$e");
+                text_add_c(&json,
+                           "{\"$sqrt\":{\"$sum\":{\"$map\":{\"input\":{\"$range\":[0,{\"$size\":"
+                           "\"$$x\"}]},\"in\":{\"$let\":{\"vars\":{\"t\":{\"$subtract\":[{"
+                           "\"$arrayElemAt\":[\"$$x\",\"$$this\"]},{\"$arrayElemAt\":[\"$$y\","
+                           "\"$$this\"]}]}},\"in\":{\"$multiply\":[\"$$t\",\"$$t\"]}}}}}}}");
             } else if (which == 'i') {
-                bson_array(bson, "$subtract");
-                bson_int32(bson, "0", 0);
-                bson_string(bson, "1", "$$d");
-                bson_close(bson);
+                text_add_c(&json, "{\"$subtract\":[0," VECTOR_DOT "]}");
             } else {
-                bson_array(bson, "$subtract");
-                bson_int32(bson, "0", 1);
-                bson_document(bson, "1");
-                bson_array(bson, "$divide");
-                bson_string(bson, "0", "$$d");
-                bson_document(bson, "1");
-                bson_array(bson, "$multiply");
-                bson_document(bson, "0");
-                bson_string(bson, "$sqrt", "$$p");
-                bson_close(bson);
-                bson_document(bson, "1");
-                bson_string(bson, "$sqrt", "$$q");
-                bson_close(bson);
-                bson_close(bson);
-                bson_close(bson);
-                bson_close(bson);
-                bson_close(bson);
-                bson_close(bson);
+                text_add_c(&json, "{\"$let\":{\"vars\":{\"d\":" VECTOR_DOT
+                                  ",\"p\":" VECTOR_SQUARES("$$x") ",\"q\":");
+                text_add_c(&json, norm[0] != '\0' ? norm : VECTOR_SQUARES("$$y"));
+                text_add_c(&json, "},\"in\":{\"$cond\":[{\"$or\":[{\"$eq\":[\"$$p\",0]},{\"$eq\":"
+                                  "[\"$$q\",0]}]},null,{\"$subtract\":[1,{\"$divide\":[\"$$d\","
+                                  "{\"$multiply\":[{\"$sqrt\":\"$$p\"},{\"$sqrt\":\"$$q\"}]}]}]}]}}}");
             }
-            bson_close(bson);  // in
-            bson_close(bson);  // $let
-            bson_close(bson);  // the document holding it
+#undef VECTOR_DOT
+#undef VECTOR_SQUARES
+            text_add_c(&json, ",null]}");
+            text_add(&json, "", 1);
+            let_open(builder, scope, bson, key, node->items[0], node->items[1]);
+            MjsonReader reader = {json.bytes, NULL, NULL};
+            mjson_read_value(&reader, bson, "in");
+            free(json.bytes);
+            if (reader.failure != NULL) {
+                build_fail(builder, reader.failure);
+            }
             let_close(bson);
             return true;
         }

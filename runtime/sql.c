@@ -80,6 +80,9 @@ void sqlite3_result_text(sqlite3_context *context, const char *text, int bytes,
 void sqlite3_result_error_nomem(sqlite3_context *context);
 void sqlite3_result_error(sqlite3_context *context, const char *message, int bytes);
 void sqlite3_result_double(sqlite3_context *context, double value);
+void *sqlite3_get_auxdata(sqlite3_context *context, int argument);
+void sqlite3_set_auxdata(sqlite3_context *context, int argument, void *data,
+                         void (*destructor)(void *));
 
 #define SQLITE_OK 0
 #define SQLITE_DENY 1
@@ -1510,9 +1513,211 @@ static void prepared_keep(Sqlite *sqlite, uint64_t hash, const char *statement,
 
 // ----- Vectors -----
 
-// The numbers of a vector's text, `[1,2.5,3]`, into `numbers` (grown as
-// needed): their count, or -1 when the text is not a vector.
-static int64_t vector_numbers(const char *text, size_t length, double **numbers) {
+// Whether `text` starts with eight decimal digits, and their value (read
+// eight at a time, as fast_float does).
+static inline bool eight_digits(const char *text) {
+    uint64_t value;
+    memcpy(&value, text, 8);
+    return ((value & UINT64_C(0xF0F0F0F0F0F0F0F0)) |
+            (((value + UINT64_C(0x0606060606060606)) & UINT64_C(0xF0F0F0F0F0F0F0F0)) >> 4)) ==
+           UINT64_C(0x3333333333333333);
+}
+
+static inline uint64_t eight_digits_value(const char *text) {
+    uint64_t value;
+    memcpy(&value, text, 8);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    value = __builtin_bswap64(value);
+#endif
+    value -= UINT64_C(0x3030303030303030);
+    value = value * 10 + (value >> 8);
+    value = (((value & UINT64_C(0x000000FF000000FF)) * UINT64_C(0x000F424000000064)) +
+             (((value >> 16) & UINT64_C(0x000000FF000000FF)) * UINT64_C(0x0000271000000001))) >>
+            32;
+    return value;
+}
+
+// Reads the digits at `*at` into `*mantissa` (at most 19 significant
+// digits in all, counted by `*digits`); their count, or -1 past 19.
+static inline int decimal_digits(const char *text, size_t length, size_t *at,
+                                 uint64_t *mantissa, int *digits) {
+    int count = 0;
+    while (*at + 8 <= length && *digits + 8 <= 19 && eight_digits(text + *at)) {
+        *mantissa = *mantissa * 100000000 + eight_digits_value(text + *at);
+        *digits += 8;
+        *at += 8;
+        count += 8;
+    }
+    while (*at < length && text[*at] >= '0' && text[*at] <= '9') {
+        if (*digits == 19) {
+            return -1;
+        }
+        *mantissa = *mantissa * 10 + (uint64_t)(text[*at] - '0');
+        (*digits)++;
+        (*at)++;
+        count++;
+    }
+    return count;
+}
+
+// A number at the start of a vector's text, read exactly as `strtod`
+// reads it, faster for the plain decimals the runtime writes
+// (`-0.22899999999999998`, `3`, `1.5e-7`):
+// `[-]digits[.digits][e[+-]digits]`, at most 19 significant digits,
+// written as a whole number below 2^64 or as one divided by 10^k,
+// k <= 19. The quotient is worked out with 128-bit integers and rounded
+// to nearest, ties to even, as `strtod` rounds. `*used`: the characters
+// read. False when the text is not of that shape: the caller reads it
+// with `strtod` then.
+static bool vector_decimal(const char *text, size_t length, size_t *used, double *out) {
+#ifdef __SIZEOF_INT128__
+    static const uint64_t powers[] = {1,
+                                      10,
+                                      100,
+                                      1000,
+                                      10000,
+                                      100000,
+                                      1000000,
+                                      10000000,
+                                      100000000,
+                                      1000000000,
+                                      10000000000,
+                                      100000000000,
+                                      1000000000000,
+                                      10000000000000,
+                                      100000000000000,
+                                      1000000000000000,
+                                      10000000000000000,
+                                      100000000000000000,
+                                      1000000000000000000,
+                                      10000000000000000000u};
+    size_t at = 0;
+    bool negative = false;
+    if (at < length && (text[at] == '-' || text[at] == '+')) {
+        negative = text[at] == '-';
+        at++;
+    }
+    uint64_t mantissa = 0;
+    int digits = 0;    // significant digits in `mantissa`
+    int exponent = 0;  // of ten
+    size_t start = at;
+    while (at < length && text[at] == '0') {
+        at++;
+    }
+    int whole = decimal_digits(text, length, &at, &mantissa, &digits);
+    if (whole < 0) {
+        return false;
+    }
+    bool any = at > start;
+    if (at < length && text[at] == '.') {
+        at++;
+        size_t fraction = at;
+        if (mantissa == 0) {
+            while (at < length && text[at] == '0') {
+                at++;
+                exponent--;
+            }
+        }
+        int count = decimal_digits(text, length, &at, &mantissa, &digits);
+        if (count < 0) {
+            return false;
+        }
+        exponent -= count;
+        any = any || at > fraction;
+    }
+    if (!any) {
+        return false;
+    }
+    if (at < length && (text[at] == 'e' || text[at] == 'E')) {
+        at++;
+        bool down = false;
+        if (at < length && (text[at] == '-' || text[at] == '+')) {
+            down = text[at] == '-';
+            at++;
+        }
+        if (at >= length || text[at] < '0' || text[at] > '9') {
+            return false;
+        }
+        int power = 0;
+        while (at < length && text[at] >= '0' && text[at] <= '9') {
+            if (power > 10000) {
+                return false;
+            }
+            power = power * 10 + (text[at] - '0');
+            at++;
+        }
+        exponent += down ? -power : power;
+    }
+    double value;
+    if (mantissa == 0) {
+        value = 0;
+    } else if (exponent >= 0) {
+        // A whole number: exact below 2^64, then rounded once by the
+        // conversion.
+        if (exponent > 19 || mantissa > UINT64_MAX / powers[exponent]) {
+            return false;
+        }
+        value = (double)(mantissa * powers[exponent]);
+    } else if (exponent >= -22 && mantissa <= (UINT64_C(1) << 53)) {
+        // Both exact as doubles: one division, rounded as IEEE 754 rounds.
+        static const double tens[] = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+                                      1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+                                      1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+        value = (double)mantissa / tens[-exponent];
+    } else if (exponent >= -19) {
+        uint64_t divisor = powers[-exponent];
+        // The quotient (mantissa << shift) / divisor in [2^63, 2^64).
+        int shift = 63 + (64 - __builtin_clzll(divisor)) - (64 - __builtin_clzll(mantissa));
+        if (shift < 0) {
+            shift = 0;
+        }
+        unsigned __int128 numerator = (unsigned __int128)mantissa << shift;
+        unsigned __int128 quotient = numerator / divisor;
+        while (quotient < ((unsigned __int128)1 << 63)) {
+            shift++;
+            numerator <<= 1;
+            quotient = numerator / divisor;
+        }
+        while (quotient >= ((unsigned __int128)1 << 64)) {
+            shift--;
+            numerator >>= 1;
+            quotient = numerator / divisor;
+        }
+        bool sticky = numerator - quotient * divisor != 0;
+        uint64_t kept = (uint64_t)quotient >> 11;
+        uint64_t rest = (uint64_t)quotient & 0x7FF;
+        if (rest > 0x400 || (rest == 0x400 && (sticky || (kept & 1) != 0))) {
+            kept++;
+        }
+        // kept * 2^(11 - shift), a normal number (at least 10^-19).
+        int power = 11 - shift;
+        if (kept == (UINT64_C(1) << 53)) {
+            kept >>= 1;
+            power++;
+        }
+        uint64_t bits =
+            ((uint64_t)(1023 + 52 + power) << 52) | (kept & ((UINT64_C(1) << 52) - 1));
+        memcpy(&value, &bits, sizeof value);
+    } else {
+        return false;
+    }
+    *out = negative ? -value : value;
+    *used = at;
+    return true;
+#else
+    (void)text;
+    (void)length;
+    (void)used;
+    (void)out;
+    return false;
+#endif
+}
+
+// The numbers of a vector's text, `[1,2.5,3]`, into `numbers` (of `*room`
+// numbers, grown as needed): their count, or -1 when the text is not a
+// vector.
+static int64_t vector_numbers_in(const char *text, size_t length, double **numbers,
+                                 size_t *room) {
     size_t at = 0;
     while (at < length && isspace((unsigned char)text[at])) {
         at++;
@@ -1522,7 +1727,6 @@ static int64_t vector_numbers(const char *text, size_t length, double **numbers)
     }
     at++;
     int64_t count = 0;
-    size_t room = 0;
     for (;;) {
         while (at < length && isspace((unsigned char)text[at])) {
             at++;
@@ -1530,27 +1734,46 @@ static int64_t vector_numbers(const char *text, size_t length, double **numbers)
         if (at < length && text[at] == ']' && count == 0) {
             return 0;
         }
-        char piece[64];
-        size_t size = 0;
-        while (at < length && text[at] != ',' && text[at] != ']' && size + 1 < sizeof piece) {
-            piece[size++] = text[at++];
+        size_t start = at;
+        size_t used = 0;
+        double number;
+        bool read = vector_decimal(text + at, length - at, &used, &number);
+        if (read) {
+            at += used;
+            while (at < length && isspace((unsigned char)text[at])) {
+                at++;
+            }
+            read = at < length && (text[at] == ',' || text[at] == ']');
         }
-        piece[size] = '\0';
-        char *end;
-        double number = strtod(piece, &end);
-        while (*end != '\0' && isspace((unsigned char)*end)) {
-            end++;
+        if (!read) {
+            // Anything else `strtod` reads (`inf`, `0x1p3`, ...).
+            at = start;
+            while (at < length && text[at] != ',' && text[at] != ']') {
+                at++;
+            }
+            char piece[64];
+            if (at >= length || at == start || at - start >= sizeof piece) {
+                return -1;
+            }
+            memcpy(piece, text + start, at - start);
+            piece[at - start] = '\0';
+            char *after;
+            number = strtod(piece, &after);
+            while (*after != '\0' && isspace((unsigned char)*after)) {
+                after++;
+            }
+            if (after == piece || *after != '\0') {
+                return -1;
+            }
         }
-        if (size == 0 || *end != '\0' || at >= length) {
-            return -1;
-        }
-        if ((size_t)count == room) {
-            room = room == 0 ? 16 : room * 2;
-            double *grown = realloc(*numbers, room * sizeof(double));
+        if ((size_t)count == *room) {
+            size_t grown_room = *room == 0 ? 64 : *room * 2;
+            double *grown = realloc(*numbers, grown_room * sizeof(double));
             if (grown == NULL) {
                 return -1;
             }
             *numbers = grown;
+            *room = grown_room;
         }
         (*numbers)[count++] = number;
         if (text[at++] == ']') {
@@ -1559,9 +1782,97 @@ static int64_t vector_numbers(const char *text, size_t length, double **numbers)
     }
 }
 
+// As `vector_numbers_in`, into a new `*numbers` the caller frees.
+static int64_t vector_numbers(const char *text, size_t length, double **numbers) {
+    size_t room = 0;
+    *numbers = NULL;
+    return vector_numbers_in(text, length, numbers, &room);
+}
+
+// How a distance is measured: 'c' cosine, 'l' l2, 'i' the inner product.
+static char vector_kind(const char *name) {
+    if (name != NULL && strcmp(name, "l2") == 0) {
+        return 'l';
+    }
+    if (name != NULL && strcmp(name, "inner_product") == 0) {
+        return 'i';
+    }
+    return 'c';
+}
+
+// The distance between `a` and `b` (of `size` numbers each), as pgvector
+// measures it (the inner product negated); NAN for the cosine distance of
+// a vector of zeros, which has none. `norm_b`, when not negative, is
+// |b|² worked out before.
+static double vector_distance(const double *a, const double *b, int64_t size, char kind,
+                              double norm_b) {
+    if (kind == 'l') {
+        double squares = 0;
+        for (int64_t index = 0; index < size; index++) {
+            double difference = a[index] - b[index];
+            squares += difference * difference;
+        }
+        return sqrt(squares);
+    }
+    double dot = 0;
+    if (kind == 'i') {
+        for (int64_t index = 0; index < size; index++) {
+            dot += a[index] * b[index];
+        }
+        return -dot;
+    }
+    double norm_a = 0;
+    if (norm_b < 0) {
+        norm_b = 0;
+        for (int64_t index = 0; index < size; index++) {
+            dot += a[index] * b[index];
+            norm_a += a[index] * a[index];
+            norm_b += b[index] * b[index];
+        }
+    } else {
+        for (int64_t index = 0; index < size; index++) {
+            dot += a[index] * b[index];
+            norm_a += a[index] * a[index];
+        }
+    }
+    if (norm_a == 0 || norm_b == 0) {
+        return NAN;
+    }
+    return 1 - dot / (sqrt(norm_a) * sqrt(norm_b));
+}
+
+// A vector known for a whole statement (the one searched for), read once:
+// SQLite keeps it with the statement (`sqlite3_set_auxdata`).
+typedef struct KnownVector {
+    int64_t size;  // -1: not a vector
+    double norm;   // |v|²
+    double numbers[];
+} KnownVector;
+
+static KnownVector *known_vector(const char *text, size_t length) {
+    double *numbers = NULL;
+    int64_t size = vector_numbers(text, length, &numbers);
+    KnownVector *known =
+        malloc(sizeof(KnownVector) + (size_t)(size > 0 ? size : 0) * sizeof(double));
+    if (known == NULL) {
+        free(numbers);
+        return NULL;
+    }
+    known->size = size;
+    known->norm = 0;
+    for (int64_t index = 0; index < size; index++) {
+        known->numbers[index] = numbers[index];
+        known->norm += numbers[index] * numbers[index];
+    }
+    free(numbers);
+    return known;
+}
+
 // `destrier_vector_distance(a, b, 'cosine' | 'l2' | 'inner_product')`, on
 // SQLite: the distance between two vectors kept as text, as pgvector
-// measures it (the inner product negated).
+// measures it (the inner product negated). The second vector, the one
+// searched for, is read once per statement; the first, a row's, into a
+// buffer each thread keeps.
 static void sqlite_vector_distance(sqlite3_context *context, int count, sqlite3_value **values) {
     (void)count;
     if (sqlite3_value_type(values[0]) == SQLITE_NULL ||
@@ -1569,13 +1880,21 @@ static void sqlite_vector_distance(sqlite3_context *context, int count, sqlite3_
         sqlite3_result_null(context);
         return;
     }
-    double *a = NULL;
-    double *b = NULL;
-    int64_t size_a = vector_numbers((const char *)sqlite3_value_text(values[0]),
-                                    (size_t)sqlite3_value_bytes(values[0]), &a);
-    int64_t size_b = vector_numbers((const char *)sqlite3_value_text(values[1]),
-                                    (size_t)sqlite3_value_bytes(values[1]), &b);
-    const char *kind = (const char *)sqlite3_value_text(values[2]);
+    static _Thread_local double *row = NULL;
+    static _Thread_local size_t row_room = 0;
+    int64_t size_a = vector_numbers_in((const char *)sqlite3_value_text(values[0]),
+                                       (size_t)sqlite3_value_bytes(values[0]), &row, &row_room);
+    KnownVector *known = sqlite3_get_auxdata(context, 1);
+    bool kept = known != NULL;
+    if (known == NULL) {
+        known = known_vector((const char *)sqlite3_value_text(values[1]),
+                             (size_t)sqlite3_value_bytes(values[1]));
+        if (known == NULL) {
+            sqlite3_result_error_nomem(context);
+            return;
+        }
+    }
+    int64_t size_b = known->size;
     if (size_a < 0 || size_b < 0) {
         sqlite3_result_error(context, "a vector is written `[1,2.5,3]`", -1);
     } else if (size_a != size_b) {
@@ -1584,26 +1903,20 @@ static void sqlite_vector_distance(sqlite3_context *context, int count, sqlite3_
                  size_a, size_b);
         sqlite3_result_error(context, message, -1);
     } else {
-        double dot = 0, norm_a = 0, norm_b = 0, squares = 0;
-        for (int64_t index = 0; index < size_a; index++) {
-            dot += a[index] * b[index];
-            norm_a += a[index] * a[index];
-            norm_b += b[index] * b[index];
-            double difference = a[index] - b[index];
-            squares += difference * difference;
-        }
-        if (kind != NULL && strcmp(kind, "l2") == 0) {
-            sqlite3_result_double(context, sqrt(squares));
-        } else if (kind != NULL && strcmp(kind, "inner_product") == 0) {
-            sqlite3_result_double(context, -dot);
-        } else if (norm_a == 0 || norm_b == 0) {
+        double distance = vector_distance(row, known->numbers, size_a,
+                                          vector_kind((const char *)sqlite3_value_text(values[2])),
+                                          known->norm);
+        if (isnan(distance)) {
             sqlite3_result_null(context);
         } else {
-            sqlite3_result_double(context, 1 - dot / (sqrt(norm_a) * sqrt(norm_b)));
+            sqlite3_result_double(context, distance);
         }
     }
-    free(a);
-    free(b);
+    if (!kept) {
+        // Kept with the statement when the value stays for it (a bound
+        // vector); freed at once otherwise.
+        sqlite3_set_auxdata(context, 1, known, free);
+    }
 }
 
 // `lower(text)` and `upper(text)` change the case of the letters `lowercase`
