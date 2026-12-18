@@ -6004,6 +6004,19 @@ impl Checker {
                 ],
                 Type::String,
             ),
+            "graphics_run" | "graphics_next" => {
+                let handler = Type::Function(Rc::new(Signature {
+                    defaults: None,
+                    name: "call".to_string(),
+                    parameters: vec![("event".to_string(), Type::String)],
+                    return_type: Type::List(Box::new(Type::Float)),
+                }));
+                let mut parameters = vec![("handler".to_string(), handler)];
+                if short == "graphics_run" {
+                    parameters.insert(0, ("settings".to_string(), Type::String));
+                }
+                (parameters, Type::Unit)
+            }
             "browser_next" => {
                 let handler = Type::Function(Rc::new(Signature {
                     defaults: None,

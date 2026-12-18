@@ -1,0 +1,187 @@
+// Runs an app built with `dst build --target web` (a program that starts a
+// graphics `App`) in Node, with a fake canvas and a fake WebGPU that record
+// what runtime/destrier.js draws, then follows a script of steps given as
+// JSON: `{"key": "ArrowLeft"}` (pressed and released), `{"click": [x, y]}`,
+// `{"frames": n}` (n animation frames, 1/60 s apart), `{"resize": [w, h]}`.
+// Prints what the last draw drew after the start and after each step:
+//
+//     title <title> | <vertices> vertices | <passes> passes | draws <2d|3d> <first>+<count>, ... | sum <the vertices' x + y + z, weighted by place>
+//
+//     node tests/browser/app.mjs <folder> <name> '<steps>'
+
+import { readFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+import path from "node:path";
+
+const [folder, name, stepsText = "[]"] = process.argv.slice(2);
+const { run } = await import(pathToFileURL(path.join(folder, "destrier.js")).href);
+
+const listeners = {};
+const listen = (target) => (kind, handler) => {
+  (listeners[`${target}:${kind}`] ??= []).push(handler);
+};
+const fire = (target, kind, happened) => {
+  for (const handler of listeners[`${target}:${kind}`] ?? []) handler(happened);
+};
+
+let frameQueue = [];
+// Time stands still between frames, which are 1/60 s apart.
+let clock = 0;
+Object.defineProperty(globalThis, "performance", { value: { now: () => clock }, configurable: true });
+const flushFrames = () => {
+  const queued = frameQueue;
+  frameQueue = [];
+  clock += 1000 / 60;
+  for (const callback of queued) callback(clock);
+};
+
+let width = 800;
+let height = 600;
+let last = null;
+let vertexData = null;
+const passes = [];
+
+class Canvas {
+  constructor() {
+    this.style = {};
+    this.width = 300;
+    this.height = 150;
+    this.addEventListener = listen("canvas");
+  }
+  get clientWidth() {
+    return width;
+  }
+  get clientHeight() {
+    return height;
+  }
+  getBoundingClientRect() {
+    return { left: 0, top: 0, width, height };
+  }
+  getContext(kind) {
+    if (kind !== "webgpu") return null;
+    return { configure() {}, getCurrentTexture: () => ({ createView: () => ({ canvas: true }) }) };
+  }
+}
+
+class Root {
+  constructor() {
+    this.childNodes = [];
+    this.ownerDocument = undefined;
+    this.textContent = "";
+  }
+  appendChild(child) {
+    this.childNodes.push(child);
+    return child;
+  }
+  querySelector() {
+    return null;
+  }
+  replaceChildren(...children) {
+    this.childNodes = children;
+  }
+}
+
+globalThis.document = {
+  title: "",
+  body: { style: {} },
+  createElement: (tag) => (tag === "canvas" ? new Canvas() : new Root()),
+  createTextNode: (text) => ({ textContent: text }),
+  addEventListener() {},
+};
+globalThis.window = { addEventListener: listen("window"), devicePixelRatio: 1 };
+globalThis.location = { href: "http://localhost/", hash: "", pathname: "/", search: "" };
+globalThis.requestAnimationFrame = (callback) => frameQueue.push(callback);
+globalThis.GPUTextureUsage = { RENDER_ATTACHMENT: 16, COPY_SRC: 1 };
+globalThis.GPUBufferUsage = { VERTEX: 32, COPY_DST: 8 };
+globalThis.Response = undefined;
+globalThis.fetch = async (url) => {
+  const bytes = await readFile(path.join(folder, String(url)));
+  return { ok: true, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) };
+};
+
+// A WebGPU that keeps what it is asked to draw.
+const device = {
+  createShaderModule: () => ({}),
+  createRenderPipeline: (description) => ({ deep: description.depthStencil.depthWriteEnabled }),
+  createTexture: () => ({ createView: () => ({}), destroy() {} }),
+  createBuffer: ({ size }) => ({ size, data: null, destroy() {} }),
+  createCommandEncoder: () => {
+    const recorded = [];
+    return {
+      beginRenderPass: (description) => {
+        const pass = { load: description.colorAttachments[0].loadOp, draws: [] };
+        recorded.push(pass);
+        return {
+          setPipeline: (pipeline) => {
+            pass.deep = pipeline.deep;
+          },
+          setVertexBuffer: () => {},
+          draw: (count, instances, first) => pass.draws.push(`${first}+${count}`),
+          end: () => {},
+        };
+      },
+      finish: () => recorded,
+    };
+  },
+  queue: {
+    writeBuffer: (buffer, offset, data) => {
+      buffer.data = Float32Array.from(data);
+      vertexData = buffer.data;
+    },
+    submit: ([recorded]) => {
+      passes.length = 0;
+      passes.push(...recorded);
+      last = { passes: recorded };
+    },
+  },
+};
+Object.defineProperty(globalThis, "navigator", {
+  value: {
+    gpu: {
+      requestAdapter: async () => ({ requestDevice: async () => device }),
+      getPreferredCanvasFormat: () => "bgra8unorm",
+    },
+  },
+  configurable: true,
+});
+
+const root = new Root();
+await run(`${name}.wasm`, root);
+flushFrames();
+
+const shown = () => {
+  if (!last) return `title ${document.title} | nothing drawn`;
+  const vertices = last.passes.reduce(
+    (most, pass) =>
+      Math.max(most, ...pass.draws.map((draw) => draw.split("+").map(Number).reduce((a, b) => a + b))),
+    0,
+  );
+  const draws = last.passes.flatMap((pass) => pass.draws.map((draw) => `${pass.deep ? "3d" : "2d"} ${draw}`));
+  // A sum of the drawn vertices' x, y and z (in clip space), each weighted by
+  // its place, to see them move.
+  let sum = 0;
+  for (let index = 0; index < vertices * 8; index += 8) {
+    sum += (vertexData[index] + vertexData[index + 1] + vertexData[index + 2]) * (index / 8 + 1);
+  }
+  return `title ${document.title} | ${vertices} vertices | ${last.passes.length} passes | draws ${draws.join(", ")} | sum ${sum.toFixed(2)}`;
+};
+console.log(shown());
+for (const step of JSON.parse(stepsText)) {
+  if (step.key !== undefined) {
+    fire("window", "keydown", { key: step.key, repeat: false, preventDefault() {} });
+    fire("window", "keyup", { key: step.key, preventDefault() {} });
+    flushFrames();
+  } else if (step.click !== undefined) {
+    const [x, y] = step.click;
+    fire("canvas", "pointerdown", { clientX: x, clientY: y, button: 0 });
+    fire("canvas", "pointerup", { clientX: x, clientY: y, button: 0 });
+    flushFrames();
+  } else if (step.frames !== undefined) {
+    for (let index = 0; index < step.frames; index++) flushFrames();
+  } else if (step.resize !== undefined) {
+    [width, height] = step.resize;
+    fire("window", "resize", {});
+    flushFrames();
+  }
+  console.log(shown());
+}

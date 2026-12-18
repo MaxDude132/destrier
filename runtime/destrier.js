@@ -523,6 +523,258 @@ function showProblem(root, text) {
   (root.ownerDocument || document).body.appendChild(box);
 }
 
+// ----- Apps of the `graphics` module ----------------------------------------------
+//
+// A program that starts an `App` draws in a canvas filling the page. Each
+// event goes to the program as text, as for pages (`destrier_graphics_event`
+// in runtime/graphics.c); the program answers with the frame, which the
+// runtime has already turned into triangles in its memory: vertices of 8
+// floats (the position in clip space, then the color) and segments of 4
+// numbers (first vertex, count, drawn with depth, depth cleared). They are
+// drawn here with WebGPU, as wgpu-native draws them on the desktop.
+
+const GRAPHICS_SHADER = `
+struct Out {
+    @builtin(position) position: vec4f,
+    @location(0) color: vec4f,
+}
+@vertex fn vertex_main(@location(0) position: vec4f, @location(1) color: vec4f) -> Out {
+    var out: Out;
+    out.position = position;
+    out.color = color;
+    return out;
+}
+@fragment fn fragment_main(input: Out) -> @location(0) vec4f {
+    return input.color;
+}
+`;
+
+// The name the program gets for a key: "Left", "Space", "Enter", "a", "7".
+function graphicsKey(happened) {
+  const key = happened.key || "";
+  const named = {
+    ArrowLeft: "Left", ArrowRight: "Right", ArrowUp: "Up", ArrowDown: "Down",
+    " ": "Space", Enter: "Enter", Escape: "Escape", Tab: "Tab", Backspace: "Backspace",
+    Shift: "Shift", Control: "Control", Alt: "Alt", Meta: "Meta",
+  };
+  if (named[key]) return named[key];
+  return key.length === 1 ? key.toLowerCase() : key;
+}
+
+// The text at `pointer` in the program's memory, up to its NUL byte.
+function cText(memory, pointer) {
+  const bytes = new Uint8Array(memory().buffer, pointer);
+  let end = 0;
+  while (bytes[end] !== 0) end++;
+  return decoder.decode(bytes.subarray(0, end));
+}
+
+async function runApp(instance, memory, root, settings) {
+  const exports = instance.exports;
+  const [title, , , frames] = settings.split("\n");
+  const page = root.ownerDocument || document;
+  if (title) page.title = title;
+  page.body.style.margin = "0";
+  const canvas = page.createElement("canvas");
+  canvas.style.display = "block";
+  canvas.style.width = "100vw";
+  canvas.style.height = "100vh";
+  canvas.style.touchAction = "none";
+  canvas.tabIndex = 0;
+  root.appendChild(canvas);
+  if (!navigator.gpu) {
+    showProblem(root, "this browser cannot draw the app: it has no WebGPU");
+    return;
+  }
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) {
+    showProblem(root, "this browser cannot draw the app: WebGPU found no GPU");
+    return;
+  }
+  const device = await adapter.requestDevice();
+  const context = canvas.getContext("webgpu");
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  const module = device.createShaderModule({ code: GRAPHICS_SHADER });
+  const pipeline = (depth) =>
+    device.createRenderPipeline({
+      layout: "auto",
+      vertex: {
+        module,
+        entryPoint: "vertex_main",
+        buffers: [{
+          arrayStride: 32,
+          attributes: [
+            { shaderLocation: 0, offset: 0, format: "float32x4" },
+            { shaderLocation: 1, offset: 16, format: "float32x4" },
+          ],
+        }],
+      },
+      fragment: {
+        module,
+        entryPoint: "fragment_main",
+        targets: [{
+          format,
+          blend: {
+            color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+            alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+          },
+        }],
+      },
+      primitive: { topology: "triangle-list", cullMode: depth ? "back" : "none", frontFace: "ccw" },
+      depthStencil: {
+        format: "depth24plus",
+        depthWriteEnabled: depth,
+        depthCompare: depth ? "less" : "always",
+      },
+      multisample: { count: 4 },
+    });
+  const flat = pipeline(false);
+  const deep = pipeline(true);
+  let vertices = null;
+  let size = { width: 0, height: 0, pixelWidth: 0, pixelHeight: 0 };
+  let color = null;
+  let depth = null;
+  const resize = () => {
+    const width = canvas.clientWidth || 1;
+    const height = canvas.clientHeight || 1;
+    const ratio = window.devicePixelRatio || 1;
+    const pixelWidth = Math.max(1, Math.round(width * ratio));
+    const pixelHeight = Math.max(1, Math.round(height * ratio));
+    if (pixelWidth === size.pixelWidth && pixelHeight === size.pixelHeight) return false;
+    size = { width, height, pixelWidth, pixelHeight };
+    canvas.width = pixelWidth;
+    canvas.height = pixelHeight;
+    context.configure({ device, format, alphaMode: "opaque" });
+    if (color) color.destroy();
+    if (depth) depth.destroy();
+    const texture = (textureFormat) =>
+      device.createTexture({
+        size: [pixelWidth, pixelHeight],
+        format: textureFormat,
+        sampleCount: 4,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+    color = texture(format);
+    depth = texture("depth24plus");
+    return true;
+  };
+  resize();
+
+  const draw = (segmentCount) => {
+    const buffer = memory().buffer;
+    const vertexCount = exports.destrier_graphics_vertex_count();
+    const data = new Float32Array(buffer, exports.destrier_graphics_vertices(), vertexCount * 8);
+    const segments = new Int32Array(buffer, exports.destrier_graphics_segments(), segmentCount * 4);
+    const clear = new Float32Array(buffer, exports.destrier_graphics_clear(), 4);
+    if (vertexCount > 0 && (!vertices || vertices.size < data.byteLength)) {
+      if (vertices) vertices.destroy();
+      let room = 65536;
+      while (room < data.byteLength) room *= 2;
+      vertices = device.createBuffer({ size: room, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    }
+    if (vertexCount > 0) device.queue.writeBuffer(vertices, 0, data);
+    const commands = device.createCommandEncoder();
+    const view = context.getCurrentTexture().createView();
+    for (let index = 0; index < segmentCount; index++) {
+      const [first, count, deepSegment, clearDepth] = segments.subarray(index * 4, index * 4 + 4);
+      if (index > 0 && count === 0 && !clearDepth) continue;
+      const pass = commands.beginRenderPass({
+        colorAttachments: [{
+          view: color.createView(),
+          resolveTarget: view,
+          loadOp: index === 0 ? "clear" : "load",
+          storeOp: "store",
+          clearValue: { r: clear[0], g: clear[1], b: clear[2], a: clear[3] },
+        }],
+        depthStencilAttachment: {
+          view: depth.createView(),
+          depthLoadOp: index === 0 || clearDepth ? "clear" : "load",
+          depthStoreOp: "store",
+          depthClearValue: 1,
+        },
+      });
+      if (count > 0) {
+        pass.setPipeline(deepSegment ? deep : flat);
+        pass.setVertexBuffer(0, vertices);
+        pass.draw(count, 1, first, 0);
+      }
+      pass.end();
+    }
+    device.queue.submit([commands.finish()]);
+  };
+
+  let stopped = false;
+  let pending = false;
+  const send = (event) => {
+    if (stopped) return;
+    const data = encoder.encode(event);
+    const pointer = exports.destrier_page_buffer(data.length);
+    new Uint8Array(memory().buffer, pointer, data.length).set(data);
+    let segmentCount;
+    try {
+      segmentCount = exports.destrier_graphics_event(pointer, data.length, size.width, size.height);
+    } catch (problem) {
+      const message = problem instanceof Panic ? `panic: ${problem.message}` : String(problem);
+      console.error(message);
+      showProblem(root, message);
+      stopped = true;
+      return;
+    }
+    if (segmentCount < 0) return;
+    const titled = cText(memory, exports.destrier_graphics_title());
+    if (titled) page.title = titled;
+    pending = segmentCount;
+  };
+  const show = () => {
+    if (pending !== false && !stopped) {
+      draw(pending);
+      pending = false;
+    }
+  };
+
+  send(`start\n${size.width}\n${size.height}`);
+  show();
+  window.addEventListener("keydown", (happened) => {
+    if (happened.repeat) return;
+    send(`key_down\n${graphicsKey(happened)}`);
+    if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", " ", "Tab", "Backspace"].includes(happened.key)) {
+      happened.preventDefault();
+    }
+    requestAnimationFrame(show);
+  });
+  window.addEventListener("keyup", (happened) => {
+    send(`key_up\n${graphicsKey(happened)}`);
+    requestAnimationFrame(show);
+  });
+  const pointer = (kind) => (happened) => {
+    const box = canvas.getBoundingClientRect();
+    const x = happened.clientX - box.left;
+    const y = happened.clientY - box.top;
+    send(kind === "pointer_move" ? `${kind}\n${x}\n${y}` : `${kind}\n${x}\n${y}\n${happened.button + 1}`);
+    requestAnimationFrame(show);
+  };
+  canvas.addEventListener("pointerdown", pointer("pointer_down"));
+  canvas.addEventListener("pointerup", pointer("pointer_up"));
+  canvas.addEventListener("pointermove", pointer("pointer_move"));
+  window.addEventListener("resize", () => {
+    if (resize()) {
+      send(`resize\n${size.width}\n${size.height}`);
+      requestAnimationFrame(show);
+    }
+  });
+  if (frames === "1") {
+    let last = performance.now();
+    const tick = (now) => {
+      if (stopped) return;
+      send(`frame\n${Math.max(0, (now - last) / 1000)}\n${size.width}\n${size.height}`);
+      last = now;
+      show();
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
+}
+
 // Loads the program from `url` and runs it in `root` (an element, emptied).
 // Gives a function that sends an event by hand (for tests).
 export async function run(url, root) {
@@ -621,6 +873,14 @@ export async function run(url, root) {
       showProblem(root, `the program stopped with code ${problem.code} (see the console)`);
       return send;
     }
+  }
+  // A program that started an app draws in a canvas instead.
+  const settings = instance.exports.destrier_graphics_settings
+    ? cText(memory, instance.exports.destrier_graphics_settings())
+    : "";
+  if (settings !== "") {
+    await runApp(instance, memory, root, settings);
+    return send;
   }
   followLinks(root, send);
   // Keys pressed when nothing has the focus go to the view's outermost

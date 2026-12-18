@@ -1273,7 +1273,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "answer".into(),
             ],
             "server_publish" => vec!["topic".into(), "text".into()],
-            "browser_next" => vec!["handler".into()],
+            "browser_next" | "graphics_next" => vec!["handler".into()],
+            "graphics_run" => vec!["settings".into(), "handler".into()],
             "server_fields" => vec!["text".into()],
             "process_run" => vec!["request".into()],
             "bytes_text" => vec!["bytes".into()],
@@ -1759,6 +1760,38 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     value: result,
                     ty: CType::String,
                 }
+            }
+            "graphics_next" | "graphics_run" => {
+                let (settings, handler) = if name == "graphics_run" {
+                    let [settings, handler] =
+                        <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                    (Some(settings), handler)
+                } else {
+                    let [handler] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
+                    (None, handler)
+                };
+                let CType::Function(function_type) = handler.ty.clone() else {
+                    return Err(CodegenError::new(
+                        "internal error: an app answers with a function",
+                        span,
+                    ));
+                };
+                let adapter = self.adapter(&function_type)?;
+                let adapter = adapter.as_global_value().as_pointer_value().into();
+                match &settings {
+                    Some(settings) => self.call_runtime(
+                        "destrier_graphics_run",
+                        &[settings.value, handler.value, adapter],
+                    )?,
+                    None => {
+                        self.call_runtime("destrier_graphics_next", &[handler.value, adapter])?
+                    }
+                };
+                if let Some(settings) = settings {
+                    self.release(settings.value, &CType::String)?;
+                }
+                self.release(handler.value, &handler.ty)?;
+                unit
             }
             "browser_next" => {
                 let [handler] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");

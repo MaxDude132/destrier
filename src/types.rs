@@ -361,6 +361,13 @@ impl Types {
                 method("floor", Type::Float),
                 method("ceiling", Type::Float),
                 method("round", Type::Float),
+                // Angles in radians.
+                method("sine", Type::Float),
+                method("cosine", Type::Float),
+                method("tangent", Type::Float),
+                method("arc_sine", Type::Float),
+                method("arc_cosine", Type::Float),
+                method("arc_tangent", Type::Float),
                 taking("power", &[("exponent", Type::Float)], Type::Float),
                 taking("to_string_with", &[("decimals", Type::Int)], Type::String),
                 taking("minimum", &[("other", Type::Float)], Type::Float),

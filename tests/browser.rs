@@ -2009,3 +2009,72 @@ fn a_big_program_is_written_in_parts_and_an_edit_rewrites_few() {
     );
     assert_eq!(run(), (299 * 300 / 2 + 3 * 300 + 1000).to_string());
 }
+
+/// Builds the app `file` (in `folder`) for the web and runs the steps with
+/// tests/browser/app.mjs (a fake canvas and WebGPU); what it drew after the
+/// start and after each step.
+fn app(folder: &Path, file: &str, steps: &str) -> Vec<String> {
+    let built = dst(folder, &["build", "--target", "web", file]);
+    assert!(
+        built.status.success(),
+        "{file} does not build:\n{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let path = folder.join(file);
+    let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+    let output = path.with_file_name(format!("{stem}-web"));
+    let ran = Command::new("node")
+        .arg(root().join("tests/browser/app.mjs"))
+        .arg(&output)
+        .arg(&stem)
+        .arg(steps)
+        .output()
+        .expect("node runs");
+    assert!(
+        ran.status.success(),
+        "the app failed:\n{}{}",
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    String::from_utf8_lossy(&ran.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn a_graphics_app_draws_in_a_canvas() {
+    if !tools() {
+        return;
+    }
+    let work = work("cube");
+    copy(
+        &root().join("examples/spinning_cube.dst"),
+        &work.join("spinning_cube.dst"),
+    );
+    let shown = app(
+        &work,
+        "spinning_cube.dst",
+        r#"[{"frames":2},{"click":[680,80]},{"frames":2},{"key":" "},{"resize":[400,300]}]"#,
+    );
+    let sum = |line: &str| line.rsplit("sum ").next().unwrap().to_string();
+    // A clear, the cube and sphere in 3D, then the 2D shapes over them.
+    assert!(
+        shown[0].starts_with("title Spinning cube | ") && shown[0].contains("passes | draws 3d 0+"),
+        "{}",
+        shown[0]
+    );
+    assert!(shown[0].contains(", 2d "), "{}", shown[0]);
+    // Frames turn the cube and the square.
+    assert_ne!(sum(&shown[0]), sum(&shown[1]), "{shown:?}");
+    // A click on the square stops them: the frames after it draw the same.
+    assert_eq!(sum(&shown[2]), sum(&shown[3]), "{shown:?}");
+    // Space renames the page.
+    assert!(
+        shown[4].starts_with("title Spinning cube (reversed) | "),
+        "{}",
+        shown[4]
+    );
+    // A smaller canvas draws the same items elsewhere.
+    assert_ne!(sum(&shown[4]), sum(&shown[5]), "{shown:?}");
+}

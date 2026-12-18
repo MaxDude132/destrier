@@ -4671,9 +4671,22 @@ int64_t destrier_int_pick(int64_t a, int64_t b, int64_t want_larger) {
 }
 
 // `operation`: 0 absolute, 1 square root, 2 floor, 3 ceiling, 4 round (half
-// away from zero).
+// away from zero), then 5 sine, 6 cosine, 7 tangent, 8 arc sine, 9 arc
+// cosine, 10 arc tangent (angles in radians).
 double destrier_float_math(double value, int64_t operation) {
     switch (operation) {
+    case 5:
+        return sin(value);
+    case 6:
+        return cos(value);
+    case 7:
+        return tan(value);
+    case 8:
+        return asin(value);
+    case 9:
+        return acos(value);
+    case 10:
+        return atan(value);
     case 0:
         return fabs(value);
     case 1:
