@@ -116,8 +116,42 @@ fun unsafe_html<M>(
 // on `a`, `value` on `input`). Any other attribute or event goes in
 // `attributes = [attribute("lang", "fr"), on("dblclick", Msg.Zoom)]`.
 
-// The attributes every element takes, as a list.
+// The attributes every element takes, as a list. Most elements set none of
+// them, or only `classes`: those build no list here, in one expression (a
+// function of several statements would run them as a graph of tasks).
 private fun shared<M>(
+    classes: String,
+    id: String,
+    style: String,
+    tooltip: String,
+    hidden: Bool,
+    role: String,
+    tab_index: Int?,
+    aria: Map<String, String>,
+    data: Map<String, String>,
+    on_click: M?,
+) -> List<Attribute<M>> {
+    if id == "" && style == "" && tooltip == "" && !hidden && role == "" && aria.is_empty() && data.is_empty() {
+        tab_index? {
+            all_shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click)
+        } else {
+            on_click? {
+                all_shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click)
+            } else {
+                class_only(classes, on_click)
+            }
+        }
+    } else {
+        all_shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click)
+    }
+}
+
+// `class="..."` alone, or nothing. (`on_click`, always none here, gives `M`.)
+private fun class_only<M>(classes: String, on_click: M?) -> List<Attribute<M>> {
+    if classes == "" { [] } else { [Attribute.Property("class", classes)] }
+}
+
+private fun all_shared<M>(
     classes: String,
     id: String,
     style: String,

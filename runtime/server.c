@@ -3662,21 +3662,31 @@ static void web_log(WebConnection *connection, const char *method, const char *p
     if (!log_server_on) {
         return;
     }
-    double milliseconds = (double)(now() - started) / 1e6;
-    size_t size = strlen(method) + strlen(path) + 2;
-    char *message = allocate_bytes(size);
-    snprintf(message, size, "%s %s", method, path);
+    int64_t tenths = (now() - started + 50000) / 100000;
+    // "GET /path" on the stack when it fits.
+    size_t method_length = strlen(method);
+    size_t path_length = strlen(path);
+    char room[256];
+    char *message = method_length + path_length + 2 <= sizeof room
+                        ? room
+                        : allocate_bytes(method_length + path_length + 2);
+    memcpy(message, method, method_length);
+    message[method_length] = ' ';
+    memcpy(message + method_length + 1, path, path_length + 1);
     char status_text[16];
     snprintf(status_text, sizeof status_text, "%d", status);
     char duration_text[32];
-    snprintf(duration_text, sizeof duration_text, "%.1f", milliseconds);
+    snprintf(duration_text, sizeof duration_text, "%lld.%d", (long long)(tenths / 10),
+             (int)(tenths % 10));
     LogField fields[] = {
         {"status", status_text, true},
         {"milliseconds", duration_text, true},
         {"client", connection->address, false},
     };
     log_server_line(status >= 500 ? LOG_ERROR : LOG_INFO, message, fields, 3);
-    free(message);
+    if (message != room) {
+        free(message);
+    }
 }
 
 // Writes out what the handler printed. Only when there is something:

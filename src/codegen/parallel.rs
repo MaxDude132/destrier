@@ -304,7 +304,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     });
                     let program_function = self.function_names.contains_key(name);
                     let class = self.class_names.contains_key(name);
-                    let value = !program_function && !class && built_in.is_none();
+                    // `Map(...)` and `Set(...)` build a collection from the
+                    // items written in the call (visited on their own), like
+                    // a list literal: a default `aria: Map<...> = Map()`
+                    // is no task's worth of work.
+                    let collection =
+                        matches!(name.as_str(), "Map" | "Set") && self.lookup(name).is_none();
+                    let value = !program_function && !class && !collection && built_in.is_none();
                     if builtin_file || program_function || value {
                         found = true;
                     }
