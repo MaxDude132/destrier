@@ -1188,6 +1188,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 ty: CType::Never,
             });
         }
+        // `Int` arithmetic and comparisons release their own operands, on
+        // the path that may hold a big number (see `int_arithmetic_owned`).
+        let int_owned = [left_owned, right_owned];
+        let mut released = false;
         let result = match operator {
             BinaryOperator::Add if matches!(left_value.ty, CType::List(_)) => {
                 let checked = self.checked.expression_types.get(&span).cloned();
@@ -1224,7 +1228,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | BinaryOperator::Subtract
             | BinaryOperator::Multiply
             | BinaryOperator::Divide
-            | BinaryOperator::Remainder => self.arithmetic(operator, &left_value, &right_value)?,
+            | BinaryOperator::Remainder => {
+                released = left_value.ty == CType::Int;
+                self.arithmetic(operator, &left_value, &right_value, int_owned)?
+            }
             BinaryOperator::Equal | BinaryOperator::NotEqual => {
                 let equal = self.equal(&left_value, &right_value, left_owned, right_owned, span)?;
                 let value = if operator == BinaryOperator::NotEqual {
@@ -1242,7 +1249,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | BinaryOperator::LessOrEqual
             | BinaryOperator::Greater
             | BinaryOperator::GreaterOrEqual => {
-                self.compare(operator, &left_value, &right_value)?
+                released = left_value.ty == CType::Int;
+                self.compare(operator, &left_value, &right_value, int_owned)?
             }
             BinaryOperator::RangeExclusive | BinaryOperator::RangeInclusive => {
                 let inclusive = self
@@ -1260,8 +1268,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             _ => unreachable!("handled above"),
         };
-        self.done_with(&left_value, left_owned)?;
-        self.done_with(&right_value, right_owned)?;
+        if !released {
+            self.done_with(&left_value, left_owned)?;
+            self.done_with(&right_value, right_owned)?;
+        }
         Ok(result)
     }
 
@@ -1270,16 +1280,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         operator: BinaryOperator,
         left: &Value<'ctx>,
         right: &Value<'ctx>,
+        int_owned: [bool; 2],
     ) -> Result<Value<'ctx>> {
         let value: BasicValueEnum = match &left.ty {
             CType::Int => {
                 let (a, b) = (left.value.into_int_value(), right.value.into_int_value());
                 match operator {
                     BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply => {
-                        self.int_arithmetic(operator, a, b)?.into()
+                        self.int_arithmetic_owned(operator, a, b, int_owned)?.into()
                     }
                     // A literal divisor other than zero.
-                    _ => self.int_divide(operator, a, b)?.into(),
+                    _ => self.int_divide_owned(operator, a, b, int_owned)?.into(),
                 }
             }
             CType::Float => {
@@ -1706,6 +1717,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         operator: BinaryOperator,
         left: &Value<'ctx>,
         right: &Value<'ctx>,
+        int_owned: [bool; 2],
     ) -> Result<Value<'ctx>> {
         let (signed, float) = match operator {
             BinaryOperator::Less => (IntPredicate::SLT, FloatPredicate::OLT),
@@ -1714,10 +1726,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             _ => (IntPredicate::SGE, FloatPredicate::OGE),
         };
         let value = match &left.ty {
-            CType::Int => self.int_compare(
+            CType::Int => self.int_compare_owned(
                 signed,
                 left.value.into_int_value(),
                 right.value.into_int_value(),
+                int_owned,
             )?,
             CType::Float => self.builder.build_float_compare(
                 float,

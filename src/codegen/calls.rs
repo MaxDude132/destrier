@@ -2754,7 +2754,77 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 end,
                 inclusive,
             } => {
+                // A range of small numbers (the common case) counts with a
+                // plain number: no tag test or overflow check per item,
+                // and its numbers need no counting.
                 let current = self.context.i64_type();
+                let one_bit = current.const_int(1, false);
+                let both = self.builder.build_and(start, end, "")?;
+                let both_bit = self.builder.build_and(both, one_bit, "")?;
+                let small = self.builder.build_int_compare(
+                    IntPredicate::NE,
+                    both_bit,
+                    current.const_zero(),
+                    "",
+                )?;
+                let small_block = self.append_block("fold.small");
+                let big_block = self.append_block("fold.big");
+                let joined = self.append_block("fold.joined");
+                self.builder
+                    .build_conditional_branch(small, small_block, big_block)?;
+                self.builder.position_at_end(small_block);
+                let first = self.builder.build_right_shift(start, one_bit, true, "")?;
+                let last = self.builder.build_right_shift(end, one_bit, true, "")?;
+                let before = self.current_block();
+                let small_header = self.append_block("fold.small.header");
+                let small_body = self.append_block("fold.small.body");
+                self.builder.build_unconditional_branch(small_header)?;
+                self.builder.position_at_end(small_header);
+                let number = self.builder.build_phi(current, "number")?;
+                number.add_incoming(&[(&first, before)]);
+                let number_value = number.as_basic_value().into_int_value();
+                let more = self.builder.build_int_compare(
+                    if inclusive {
+                        IntPredicate::SLE
+                    } else {
+                        IntPredicate::SLT
+                    },
+                    number_value,
+                    last,
+                    "",
+                )?;
+                self.builder
+                    .build_conditional_branch(more, small_body, joined)?;
+                self.builder.position_at_end(small_body);
+                let word = self.int_from_count(number_value)?;
+                let item = if direct {
+                    word.into()
+                } else {
+                    self.convert(
+                        Value {
+                            value: word.into(),
+                            ty: CType::Int,
+                        },
+                        &function_type.parameters[1],
+                        span,
+                    )?
+                };
+                let total = self
+                    .builder
+                    .build_load(self.llvm_type(&total_type), slot, "")?;
+                let next = self.call_closure(
+                    function.value.into_pointer_value(),
+                    &function_type,
+                    &[total, item],
+                )?;
+                self.builder.build_store(slot, next)?;
+                // `last` is at most the largest small number, so this
+                // never wraps.
+                let following = self.builder.build_int_add(number_value, one_bit, "")?;
+                let small_end = self.current_block();
+                self.builder.build_unconditional_branch(small_header)?;
+                number.add_incoming(&[(&following, small_end)]);
+                self.builder.position_at_end(big_block);
                 let current_slot = self.entry_alloca(&CType::Int)?;
                 self.builder.build_store(current_slot, start)?;
                 let header = self.append_block("fold.header");
@@ -2804,6 +2874,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.builder.position_at_end(exit);
                 let last = self.builder.build_load(current, current_slot, "")?;
                 self.release(last, &CType::Int)?;
+                self.builder.build_unconditional_branch(joined)?;
+                self.builder.position_at_end(joined);
             }
             other => {
                 let (sequence, runtime) = match other {
