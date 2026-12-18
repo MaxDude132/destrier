@@ -776,6 +776,23 @@ run()!
         errors.contains("\"sort\":{\"score\":-1,\"_id\":-1}"),
         "ties going down, newest first: {errors}"
     );
+    // A lookup of one `_id` sends no sort (MongoDB then reads the `_id`
+    // index directly), and every find keeps the fields as they are.
+    assert!(
+        errors.contains("{\"find\":\"player\",\"filter\":{\"_id\":2},\"limit\":2,"),
+        "{errors}"
+    );
+    assert!(
+        errors.contains("\"projection\":{\"_id\":1,\"name\":1,\"team\":1,\"score\":1,\"note\":1}"),
+        "{errors}"
+    );
+    assert!(
+        errors
+            .lines()
+            .filter(|line| line.contains("{\"find\":\"player\""))
+            .all(|line| !line.contains("\":\"$")),
+        "{errors}"
+    );
 }
 
 /// The derived indexes of `INDEXED` on an empty MongoDB database: made

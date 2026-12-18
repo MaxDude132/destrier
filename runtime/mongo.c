@@ -4590,6 +4590,38 @@ typedef struct CellsContext {
     int64_t rows;
 } CellsContext;
 
+// The columns of a `find`, each read from its table's field (the
+// projection keeps the fields as they are, see `find_select`).
+typedef struct FieldCellsContext {
+    Cells *cells;
+    Select *select;
+} FieldCellsContext;
+
+static void collect_field_cells(void *context, const unsigned char *document) {
+    FieldCellsContext *gathered = context;
+    for (size_t index = 0; index < gathered->select->column_count; index++) {
+        BsonIter found;
+        if (bson_find(document, field_of(gathered->select->columns[index]->name), &found)) {
+            cells_add(gathered->cells, cell_of(found.type, found.value, found.length));
+        } else {
+            cells_add(gathered->cells, tagged_c('n', ""));
+        }
+    }
+}
+
+// Whether a `find` filter matches one `_id` by equality (`{"_id": 7}`):
+// at most one document, which MongoDB fetches straight from the `_id`
+// index when the command has no sort.
+static bool one_id_filter(const unsigned char *filter) {
+    BsonIter field;
+    bson_iter_start(&field, filter);
+    if (!bson_next(&field) || strcmp(field.key, "_id") != 0 || field.type == 0x03 ||
+        field.type == 0x04) {
+        return false;
+    }
+    return !bson_next(&field);
+}
+
 static void collect_cells(void *context, const unsigned char *document) {
     CellsContext *gathered = context;
     for (size_t index = 0; index < gathered->columns; index++) {
@@ -4657,11 +4689,13 @@ static bool find_select(Builder *builder, Select *select, Cells *cells) {
     bson_string(&command, "find", select->from.table);
     BsonIter stage;
     BsonIter match;
+    bool one_id = false;
     if (stages.count == 1) {
         bson_iter_start(&stage, written);
         bson_next(&stage);
         bson_find(stage.value, "$match", &match);
         bson_value(&command, "filter", 0x03, match.value, match.length);
+        one_id = one_id_filter(match.value);
     } else if (stages.count > 1) {
         char item[16];
         int made = 0;
@@ -4676,24 +4710,28 @@ static bool find_select(Builder *builder, Select *select, Cells *cells) {
         bson_close(&command);
     }
     bson_free(&matches);
-    // Rows that tie, see `tie_direction`.
-    bson_document(&command, "sort");
-    bool by_id = false;
-    for (size_t index = 0; index < select->order_count; index++) {
-        const char *name = select->order[index].value->name;
-        bool again = false;
-        for (size_t before = 0; before < index; before++) {
-            again = again || strcmp(select->order[before].value->name, name) == 0;
+    // Rows that tie, see `tie_direction`. A lookup of one `_id` has no
+    // order to keep: without a sort MongoDB reads its document straight
+    // from the `_id` index, with no query plan.
+    if (!one_id) {
+        bson_document(&command, "sort");
+        bool by_id = false;
+        for (size_t index = 0; index < select->order_count; index++) {
+            const char *name = select->order[index].value->name;
+            bool again = false;
+            for (size_t before = 0; before < index; before++) {
+                again = again || strcmp(select->order[before].value->name, name) == 0;
+            }
+            if (!again) {
+                bson_int32(&command, field_of(name), select->order[index].descending ? -1 : 1);
+            }
+            by_id = by_id || strcmp(name, "id") == 0;
         }
-        if (!again) {
-            bson_int32(&command, field_of(name), select->order[index].descending ? -1 : 1);
+        if (!by_id) {
+            bson_int32(&command, "_id", tie_direction(select));
         }
-        by_id = by_id || strcmp(name, "id") == 0;
+        bson_close(&command);
     }
-    if (!by_id) {
-        bson_int32(&command, "_id", tie_direction(select));
-    }
-    bson_close(&command);
     if (select->offset > 0) {
         bson_int64(&command, "skip", select->offset);
     }
@@ -4703,19 +4741,29 @@ static bool find_select(Builder *builder, Select *select, Cells *cells) {
     // All the rows in the first answer (up to MongoDB's 16 MB a batch),
     // not 101 and the rest after a `getMore`.
     bson_int64(&command, "batchSize", select->limit > 0 ? select->limit : INT32_MAX);
-    // Each column as `c0`, `c1`, ...: a missing field gives none (null).
+    // The fields the columns read, kept as they are (an inclusion, which
+    // MongoDB applies without evaluating an expression per field, unlike
+    // renaming each to `c0`, `c1`, ...); `collect_field_cells` reads each
+    // column from its field, a missing field giving none (null).
     bson_document(&command, "projection");
-    bson_int32(&command, "_id", 0);
+    bool with_id = false;
     for (size_t index = 0; index < select->column_count; index++) {
-        char name[16];
-        char path[256];
-        snprintf(name, sizeof name, "c%zu", index);
-        snprintf(path, sizeof path, "$%s", field_of(select->columns[index]->name));
-        bson_string(&command, name, path);
+        with_id = with_id || strcmp(select->columns[index]->name, "id") == 0;
+    }
+    bson_int32(&command, "_id", with_id ? 1 : 0);
+    for (size_t index = 0; index < select->column_count; index++) {
+        const char *name = select->columns[index]->name;
+        bool again = strcmp(name, "id") == 0;
+        for (size_t before = 0; before < index && !again; before++) {
+            again = strcmp(select->columns[before]->name, name) == 0;
+        }
+        if (!again) {
+            bson_int32(&command, field_of(name), 1);
+        }
     }
     bson_close(&command);
-    CellsContext context = {cells, select->column_count, 0};
-    run_cursor(builder, select->from.table, &command, collect_cells, &context);
+    FieldCellsContext context = {cells, select};
+    run_cursor(builder, select->from.table, &command, collect_field_cells, &context);
     return true;
 }
 

@@ -1396,6 +1396,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "destrier_release"
             | "destrier_retain_slot"
             | "destrier_release_slot"
+            | "destrier_retain_int_slot"
+            | "destrier_release_int_slot"
             | "destrier_print"
             | "destrier_eprint"
             | "destrier_panic"
@@ -1504,6 +1506,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_regex_run" => {
                 pointer_return.fn_type(&[pointer, pointer, i64_type, i64_type, pointer], false)
             }
+            "destrier_json_build" => pointer_return.fn_type(&[pointer; 7], false),
             "destrier_json_token_position" => {
                 self.context.i64_type().fn_type(&[pointer, i64_type], false)
             }
@@ -1893,6 +1896,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     .as_global_value()
                     .as_pointer_value(),
                 self.runtime("destrier_release_slot")
+                    .as_global_value()
+                    .as_pointer_value(),
+            )
+        } else if *ty == CType::Int {
+            // Also the runtime's own: a list of Ints is dropped with a test
+            // of each word, no call.
+            (
+                self.runtime("destrier_retain_int_slot")
+                    .as_global_value()
+                    .as_pointer_value(),
+                self.runtime("destrier_release_int_slot")
                     .as_global_value()
                     .as_pointer_value(),
             )
