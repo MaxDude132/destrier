@@ -69,6 +69,15 @@ fn postgres_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The same for Redis (`DESTRIER_REDIS_URL`), which tests empty with
+/// `FLUSHDB`.
+fn redis_lock() -> std::sync::MutexGuard<'static, ()> {
+    static DATABASE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    DATABASE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn case(name: &str) -> (String, String) {
     let source = std::fs::read_to_string(cases().join(format!("{name}.dst"))).expect("the case");
     let output =
@@ -511,6 +520,8 @@ fn mongo() {
         "sql_case",
         "sql_column_names",
         "sql_bulk",
+        "sql_vectors",
+        "sql_vector_index",
     ]
     .into_iter()
     .map(|name| {
@@ -832,6 +843,7 @@ fn redis() {
         eprintln!("skipped: set DESTRIER_REDIS_URL to test tables on Redis");
         return;
     };
+    let _turn = redis_lock();
     let work = work("redis-tables");
     let location = format!("redis({url:?})");
     let reset = build(
@@ -860,6 +872,8 @@ fn redis() {
         "sql_case",
         "sql_column_names",
         "sql_bulk",
+        "sql_vectors",
+        "sql_vector_index",
     ]
     .into_iter()
     .map(|name| {
@@ -1891,4 +1905,102 @@ fn only_tables_read_in_batches_get_the_grouping_code() {
     for table in ["Company", "Tag"] {
         assert!(!grouped(table), "{table} has grouping code it never runs");
     }
+}
+
+/// A vector index the program keeps (SQLite, MongoDB, Redis) takes in the
+/// rows another program writes: a search after them finds them.
+fn vector_index_follows_other_programs(kind: &str, location: &str, reset: Option<&str>) {
+    let work = work(&format!("{kind}-vector-others"));
+    let import = if kind == "redis" {
+        "from redis import redis\nfrom sql import SqlError".to_string()
+    } else {
+        format!("from sql import {kind}, SqlError")
+    };
+    let declaration = format!(
+        "{import}\nfrom time import Duration, sleep\n\n\
+         database Library on {location} {{\n    table Doc {{\n        title: String\n        \
+         embedding: Vector(3) (index)\n    }}\n}}\n\n\
+         fun title(doc: Doc) -> String {{\n    doc.title\n}}\n\n\
+         fun nearest() -> String ! SqlError {{\n    \
+         Doc.order_by(Doc.embedding.distance([0.0, 0.0, 1.0])).limit(1).all()!.map(title).join(\"\")\n}}\n\n"
+    );
+    let searcher = build(
+        &work,
+        "searcher",
+        &format!(
+            "{declaration}fun run() -> Unit ! SqlError {{\n    \
+             Doc.create(\"x\", [1.0, 0.0, 0.0])!\n    Doc.create(\"y\", [0.0, 1.0, 0.5])!\n    \
+             print(nearest()!)\n    sleep(Duration.of_milliseconds(2000))\n    \
+             print(nearest()!)\n}}\n\nrun()!\n"
+        ),
+    );
+    let writer = build(
+        &work,
+        "writer",
+        &format!(
+            "{declaration}fun run() -> Unit ! SqlError {{\n    \
+             Doc.create(\"z\", [0.0, 0.1, 1.0])!\n}}\n\nrun()!\n"
+        ),
+    );
+    if let Some(reset) = reset {
+        let reset = build(&work, "reset", reset);
+        let output = run(&work, &reset, 1);
+        assert!(output.status.success(), "cannot empty the database");
+    }
+    let started = Command::new(&searcher)
+        .current_dir(&work)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the searcher runs");
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    let written = run(&work, &writer, 1);
+    assert!(
+        written.status.success(),
+        "the writer on {kind}:\n{}",
+        String::from_utf8_lossy(&written.stderr)
+    );
+    let output = started.wait_with_output().expect("the searcher ends");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "y\nz\n",
+        "on {kind}:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn sqlite_vector_index_follows_other_programs() {
+    vector_index_follows_other_programs("sqlite", "sqlite(\"library.db\")", None);
+}
+
+#[test]
+fn mongo_vector_index_follows_other_programs() {
+    let Ok(url) = std::env::var("DESTRIER_MONGO_URL") else {
+        eprintln!("skipped: set DESTRIER_MONGO_URL to test MongoDB");
+        return;
+    };
+    let url = url.replace("/dt_test", "/dt_vector_others");
+    let location = format!("mongo({url:?})");
+    let reset = format!(
+        "from sql import mongo, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
+         fun run() -> Unit ! SqlError {{\n    Reset.command(\"\\{{\\\"dropDatabase\\\": 1}}\")!\n}}\n\nrun()!\n"
+    );
+    vector_index_follows_other_programs("mongo", &location, Some(&reset));
+}
+
+#[test]
+fn redis_vector_index_follows_other_programs() {
+    let Ok(url) = std::env::var("DESTRIER_REDIS_URL") else {
+        eprintln!("skipped: set DESTRIER_REDIS_URL to test tables on Redis");
+        return;
+    };
+    let _turn = redis_lock();
+    let location = format!("redis({url:?})");
+    let reset = format!(
+        "from redis import redis, RedisError\n\ndatabase Reset on {location} {{\n}}\n\n\
+         fun run() -> Unit ! RedisError {{\n    Reset.run([\"FLUSHDB\"])!\n}}\n\nrun()!\n"
+    );
+    vector_index_follows_other_programs("redis", &location, Some(&reset));
 }

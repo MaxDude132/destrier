@@ -370,6 +370,9 @@ enum {
 #define SECTION_INDEXES(driver) (4 * DRIVER_COUNT + 1 + (driver))
 #define SECTION_INDEX_NAMES (5 * DRIVER_COUNT + 1)
 #define SECTION_INDEX_LIST(driver) (5 * DRIVER_COUNT + 2 + (driver))
+// Then the vector columns with an index (`(index)`), a line `table column
+// kind` each, for the drivers whose index the program keeps (vectors.c).
+#define SECTION_VECTORS (6 * DRIVER_COUNT + 2)
 
 static bool driver_is_mysql(int driver) {
     return driver == DRIVER_MYSQL || driver == DRIVER_MARIADB;
@@ -384,6 +387,8 @@ static bool driver_is_document(int driver) {
 typedef struct Connection {
     int driver;
     void *handle;
+    // The database it connects to.
+    struct Database *database;
     // The connection failed: it is closed instead of going back to the pool.
     bool broken;
     struct Connection *next;
@@ -436,6 +441,9 @@ typedef struct Database {
     int applied;
     // MongoDB: the schema's description (struct MongoMeta, mongo.c).
     struct MongoMeta *_Atomic mongo_meta;
+    // SQLite, MongoDB, Redis: the vector indexes the program keeps
+    // (vectors.c), read from the schema when it is ready.
+    struct VectorIndexes *vectors;
     struct Database *next;
 } Database;
 
@@ -598,6 +606,7 @@ static char *redis_tables_create(Connection *connection, const char *schema, con
                                  const char *also);
 static char *schema_ready(Database *database, Connection *connection, const char *schema);
 static void indexes_made(Database *database, Connection *connection, const char *schema);
+static void vectors_made(Database *database, Connection *connection, const char *schema);
 
 static char *driver_execute(Connection *connection, const char *statement, List *parameters,
                             Expected *expected, Cells *cells, int64_t *columns,
@@ -763,6 +772,7 @@ static char *connection_take(Database *database, const char *schema, Connection 
         connection = allocate_bytes(sizeof(Connection));
         memset(connection, 0, sizeof(Connection));
         connection->driver = database->driver;
+        connection->database = database;
         error = database->driver == DRIVER_SQLITE     ? sqlite_connect(database, connection)
                 : database->driver == DRIVER_POSTGRES ? postgres_connect(database, connection)
                 : driver_is_mysql(database->driver)   ? mysql_connect(database, connection)
@@ -783,6 +793,7 @@ static char *connection_take(Database *database, const char *schema, Connection 
             error = schema_ready(database, connection, schema);
             if (error == NULL) {
                 indexes_made(database, connection, schema);
+                vectors_made(database, connection, schema);
                 database->ready = true;
             }
         }
@@ -1952,6 +1963,10 @@ static void sqlite_vector_distance(sqlite3_context *context, int count, sqlite3_
     }
 }
 
+static size_t split_in_place(char *text, char separator, char ***parts);
+
+#include "vectors.c"
+
 // `lower(text)` and `upper(text)` change the case of the letters `lowercase`
 // and `uppercase` change (runtime.c), not only ASCII ones as SQLite's own do:
 // `User.name.icontains(text)` then finds the same rows as on Postgres, whose
@@ -2071,7 +2086,10 @@ static int sqlite_authorize(void *argument, int action, const char *first, const
     (void)database;
     (void)trigger;
     Expected *expected = argument;
-    if (first == NULL || strncmp(first, "sqlite_", 7) == 0) {
+    // SQLite's own tables, the vector indexes' changes (vectors.c) and
+    // `json_each`, which gives a search the rows its graph proposes.
+    if (first == NULL || strncmp(first, "sqlite_", 7) == 0 ||
+        strncmp(first, "dst_vector_", 11) == 0 || strcmp(first, "json_each") == 0) {
         return SQLITE_OK;
     }
     switch (action) {
@@ -2090,6 +2108,13 @@ static char *sqlite_bind(sqlite3 *db, sqlite3_stmt *prepared, List *parameters) 
     int count = sqlite3_bind_parameter_count(prepared);
     for (int index = 1; index <= count; index++) {
         const char *name = sqlite3_bind_parameter_name(prepared, index);
+        if (name != NULL && strcmp(name, ":dst_nearest") == 0) {
+            const char *ids = sqlite_nearest != NULL ? sqlite_nearest : "[]";
+            if (sqlite3_bind_text(prepared, index, ids, -1, SQLITE_TRANSIENT) != SQLITE_OK) {
+                return sqlite_failure(db);
+            }
+            continue;
+        }
         long number = name != NULL && name[0] == '$' ? strtol(name + 1, NULL, 10) : 0;
         if (parameters == NULL || number < 1 || number > parameters->length) {
             return text_format("the statement has a parameter %s with no value",
@@ -2198,6 +2223,300 @@ static char *sqlite_prepare(sqlite3 *db, const char *statement, int bytes, Expec
     return NULL;
 }
 
+// ----- SQLite: vector indexes (vectors.c) --------------------------------------------
+//
+// SQLite records the changes of an indexed vector column itself: triggers
+// on the table add the row's id to `dst_vector_changes`, numbered in the
+// order of the writes (made at start-up, like derived indexes, and not
+// part of the schema compared). A search reads the changes after the last
+// one the graph took in, and the rows they name. The last 100,000 changes
+// are kept; a program that missed more builds its graph again.
+//
+// Inside a transaction the graph is not changed (the transaction may yet
+// be undone): the rows changed since the graph's last change, the
+// transaction's own included, are added to those the graph proposes.
+
+#define SQLITE_VECTOR_CHANGES_KEPT 100000
+// The first and last changes recorded (each read from the key's ends: one
+// query asking for both would read every change).
+#define SQLITE_VECTOR_BOUNDS                                                         \
+    "SELECT (SELECT min(\"seq\") FROM \"dst_vector_changes\"), (SELECT max(\"seq\") FROM " \
+    "\"dst_vector_changes\")"
+
+// The statements that make the changes table and an indexed column's
+// triggers, when missing.
+static char *sqlite_vector_setup(const VectorIndex *index) {
+    char word = index->kind;
+    return text_format(
+        "CREATE TABLE IF NOT EXISTS \"dst_vector_changes\" (\"seq\" INTEGER PRIMARY KEY "
+        "AUTOINCREMENT, \"tbl\" TEXT NOT NULL, \"row\" INTEGER NOT NULL);\n"
+        "CREATE TRIGGER IF NOT EXISTS \"dst_vector_changes_kept\" AFTER INSERT ON "
+        "\"dst_vector_changes\" BEGIN DELETE FROM \"dst_vector_changes\" WHERE \"seq\" <= "
+        "new.\"seq\" - %d; END;\n"
+        "CREATE TRIGGER IF NOT EXISTS \"dst_vector_%s_%s_%c_insert\" AFTER INSERT ON \"%s\" "
+        "BEGIN INSERT INTO \"dst_vector_changes\" (\"tbl\", \"row\") VALUES ('%s', new.rowid); "
+        "END;\n"
+        "CREATE TRIGGER IF NOT EXISTS \"dst_vector_%s_%s_%c_update\" AFTER UPDATE ON \"%s\" "
+        "WHEN new.rowid IS NOT old.rowid OR new.\"%s\" IS NOT old.\"%s\" "
+        "BEGIN INSERT INTO \"dst_vector_changes\" (\"tbl\", \"row\") VALUES ('%s', old.rowid), "
+        "('%s', new.rowid); END;\n"
+        "CREATE TRIGGER IF NOT EXISTS \"dst_vector_%s_%s_%c_delete\" AFTER DELETE ON \"%s\" "
+        "BEGIN INSERT INTO \"dst_vector_changes\" (\"tbl\", \"row\") VALUES ('%s', old.rowid); "
+        "END;",
+        SQLITE_VECTOR_CHANGES_KEPT, index->table, index->column, word, index->table,
+        index->table, index->table, index->column, word, index->table, index->column,
+        index->column, index->table, index->table, index->table, index->column, word,
+        index->table, index->table);
+}
+
+// Runs one query of the runtime's own: the statement's rows, one call of
+// `row` each. On `:memory:` outside a group it takes its turn to read.
+static char *sqlite_vector_query(sqlite3 *db, Database *gate, const char *text, int64_t number,
+                                 void (*row)(sqlite3_stmt *, void *), void *argument) {
+    bool reading = gate != NULL && gate->memory;
+    if (reading) {
+        reader_take(gate);
+    }
+    sqlite3_stmt *prepared = NULL;
+    char *error = NULL;
+    if (sqlite3_prepare_v2(db, text, -1, &prepared, NULL) != SQLITE_OK) {
+        error = sqlite_failure(db);
+    } else {
+        if (sqlite3_bind_parameter_count(prepared) > 0) {
+            sqlite3_bind_int64(prepared, 1, number);
+        }
+        int result;
+        while ((result = sqlite3_step(prepared)) == SQLITE_ROW) {
+            row(prepared, argument);
+        }
+        if (result != SQLITE_DONE) {
+            error = sqlite_failure(db);
+        }
+    }
+    sqlite3_finalize(prepared);
+    if (reading) {
+        reader_give_back(gate);
+    }
+    return error;
+}
+
+typedef struct SqliteChanges {
+    int64_t low;
+    int64_t high;
+    bool any;
+    // The rows changed, with their vectors (NULL: none) when read.
+    int64_t *ids;
+    char **vectors;
+    size_t count;
+} SqliteChanges;
+
+static void sqlite_changes_bounds(sqlite3_stmt *prepared, void *argument) {
+    SqliteChanges *changes = argument;
+    changes->any = sqlite3_column_type(prepared, 0) != SQLITE_NULL;
+    changes->low = sqlite3_column_int64(prepared, 0);
+    changes->high = sqlite3_column_int64(prepared, 1);
+}
+
+static void sqlite_changes_row(sqlite3_stmt *prepared, void *argument) {
+    SqliteChanges *changes = argument;
+    changes->ids = realloc(changes->ids, (changes->count + 1) * sizeof(int64_t));
+    changes->vectors = realloc(changes->vectors, (changes->count + 1) * sizeof(char *));
+    if (changes->ids == NULL || changes->vectors == NULL) {
+        out_of_memory();
+    }
+    changes->ids[changes->count] = sqlite3_column_int64(prepared, 0);
+    changes->vectors[changes->count] =
+        sqlite3_column_count(prepared) > 1 && sqlite3_column_type(prepared, 1) != SQLITE_NULL
+            ? copy_text((const char *)sqlite3_column_text(prepared, 1))
+            : NULL;
+    changes->count++;
+}
+
+static void sqlite_changes_free(SqliteChanges *changes) {
+    for (size_t index = 0; index < changes->count; index++) {
+        free(changes->vectors[index]);
+    }
+    free(changes->ids);
+    free(changes->vectors);
+    memset(changes, 0, sizeof(SqliteChanges));
+}
+
+// Builds the graph from every row, then takes in the changes made since.
+static char *sqlite_vector_build(sqlite3 *db, Database *gate, VectorIndex *index) {
+    SqliteChanges bounds = {0};
+    char *error = sqlite_vector_query(
+        db, gate, SQLITE_VECTOR_BOUNDS, 0,
+        sqlite_changes_bounds, &bounds);
+    if (error != NULL) {
+        return error;
+    }
+    SqliteChanges rows = {0};
+    char *text = text_format("SELECT rowid, \"%s\" FROM \"%s\"", index->column, index->table);
+    error = sqlite_vector_query(db, gate, text, 0, sqlite_changes_row, &rows);
+    free(text);
+    if (error != NULL) {
+        sqlite_changes_free(&rows);
+        return error;
+    }
+    Hnsw graph;
+    hnsw_init(&graph, index->kind);
+    for (size_t at = 0; at < rows.count; at++) {
+        const char *vector = rows.vectors[at];
+        vector_index_take(&graph, rows.ids[at], vector, vector != NULL ? strlen(vector) : 0);
+    }
+    sqlite_changes_free(&rows);
+    pthread_rwlock_wrlock(&index->lock);
+    hnsw_free(&index->graph);
+    index->graph = graph;
+    index->built = true;
+    index->seen = bounds.any ? bounds.high : 0;
+    pthread_rwlock_unlock(&index->lock);
+    return NULL;
+}
+
+// Brings the graph up to date with the changes the database recorded.
+static char *sqlite_vector_sync(sqlite3 *db, Database *gate, VectorIndex *index) {
+    pthread_rwlock_rdlock(&index->lock);
+    bool built = index->built && !vector_index_worn(index);
+    int64_t seen = index->seen;
+    pthread_rwlock_unlock(&index->lock);
+    if (!built) {
+        if (!vector_index_claim(index)) {
+            return copy_text("the index is being built");
+        }
+        char *failure = sqlite_vector_build(db, gate, index);
+        pthread_mutex_unlock(&index->syncing);
+        return failure;
+    }
+    SqliteChanges bounds = {0};
+    char *error = sqlite_vector_query(
+        db, gate, SQLITE_VECTOR_BOUNDS, 0,
+        sqlite_changes_bounds, &bounds);
+    if (error != NULL || !bounds.any || bounds.high <= seen) {
+        return error;
+    }
+    if (bounds.low > seen + 1) {
+        // Changes were let go of before this program read them.
+        if (!vector_index_claim(index)) {
+            return copy_text("the index is being built");
+        }
+        char *failure = sqlite_vector_build(db, gate, index);
+        pthread_mutex_unlock(&index->syncing);
+        return failure;
+    }
+    SqliteChanges changes = {0};
+    char *text = text_format(
+        "SELECT c.\"row\", t.\"%s\" FROM \"dst_vector_changes\" AS c LEFT JOIN \"%s\" AS t ON "
+        "t.rowid = c.\"row\" WHERE c.\"seq\" > ?1 AND c.\"seq\" <= %" PRId64
+        " AND c.\"tbl\" = '%s' ORDER BY c.\"seq\"",
+        index->column, index->table, bounds.high, index->table);
+    error = sqlite_vector_query(db, gate, text, seen, sqlite_changes_row, &changes);
+    free(text);
+    if (error == NULL) {
+        pthread_rwlock_wrlock(&index->lock);
+        // Another search may have taken in these changes (or later ones).
+        if (index->seen < bounds.high) {
+            for (size_t at = 0; at < changes.count; at++) {
+                const char *vector = changes.vectors[at];
+                vector_index_take(&index->graph, changes.ids[at], vector,
+                                  vector != NULL ? strlen(vector) : 0);
+            }
+            index->seen = bounds.high;
+        }
+        pthread_rwlock_unlock(&index->lock);
+    }
+    sqlite_changes_free(&changes);
+    return error;
+}
+
+static char *sqlite_execute_gated(Connection *connection, const char *statement,
+                                  List *parameters, Expected *expected, Cells *cells,
+                                  int64_t *columns, int64_t *changed, Database *gate);
+
+typedef struct SqliteRun {
+    Connection *connection;
+    List *parameters;
+    Expected *expected;
+    Database *gate;
+} SqliteRun;
+
+// Runs the narrowed statement, the rows proposed bound as a JSON array.
+static char *sqlite_vector_run(void *context, const char *narrowed, Cells *cells,
+                               int64_t *columns, int64_t *changed) {
+    SqliteRun *run = context;
+    Text list = {0};
+    text_add_c(&list, "[");
+    char number[32];
+    for (size_t at = 0; at < vector_nearest_count; at++) {
+        if (at > 0) {
+            text_add_c(&list, ",");
+        }
+        integer_text(vector_nearest[at], number);
+        text_add_c(&list, number);
+    }
+    text_add_c(&list, "]");
+    sqlite_nearest = list.bytes;
+    char *failure = sqlite_execute_gated(run->connection, narrowed, run->parameters,
+                                         run->expected, cells, columns, changed, run->gate);
+    sqlite_nearest = NULL;
+    free(list.bytes);
+    return failure;
+}
+
+// A search by an indexed vector column (`search`, read from `statement`):
+// the statement run on the rows the graph proposes. False when the index
+// cannot serve it (then the statement runs as it is).
+static bool sqlite_vector_search(Connection *connection, const char *statement,
+                                 const VectorSearch *search, VectorIndex *index,
+                                 List *parameters, Expected *expected, Cells *cells,
+                                 int64_t *columns, int64_t *changed, Database *gate,
+                                 char **failure) {
+    Sqlite *sqlite = connection->handle;
+    sqlite3 *db = sqlite->db;
+    double *numbers = NULL;
+    int64_t dims = 0;
+    if (!vector_search_query(search, parameters, &numbers, &dims)) {
+        return false;
+    }
+    // Outside a transaction, the graph takes in the changes; inside one, the
+    // rows changed since it last did are added to those it proposes.
+    SqliteChanges extra = {0};
+    if (sqlite3_get_autocommit(db)) {
+        char *error = sqlite_vector_sync(db, gate, index);
+        if (error != NULL) {
+            free(error);
+            return false;
+        }
+    } else {
+        pthread_rwlock_rdlock(&index->lock);
+        bool built = index->built;
+        int64_t seen = index->seen;
+        pthread_rwlock_unlock(&index->lock);
+        if (!built) {
+            return false;
+        }
+        char *error = sqlite_vector_query(
+            db, NULL, "SELECT \"row\" FROM \"dst_vector_changes\" WHERE \"seq\" > ?1", seen,
+            sqlite_changes_row, &extra);
+        if (error != NULL) {
+            free(error);
+            sqlite_changes_free(&extra);
+            return false;
+        }
+    }
+    char *condition = text_format("%srowid IN (SELECT value FROM json_each(:dst_nearest))",
+                                  search->qualifier);
+    char *narrowed = vector_search_narrowed(statement, search, condition);
+    free(condition);
+    SqliteRun run = {connection, parameters, expected, gate};
+    bool served = vector_search_run(connection->database, index, search, numbers, dims, extra.ids,
+                                    extra.count, narrowed, sqlite_vector_run, &run, cells,
+                                    columns, changed, failure);
+    free(narrowed);
+    sqlite_changes_free(&extra);
+    return served;
+}
+
 // Runs a statement. `gate`, for a statement outside any atomic group, is
 // its database: the statement then takes its turn to write if it writes
 // (`writer_take`), or to read on a `:memory:` database (`reader_take`),
@@ -2211,6 +2530,22 @@ static char *sqlite_execute_gated(Connection *connection, const char *statement,
                                   int64_t *columns, int64_t *changed, Database *gate) {
     Sqlite *sqlite = connection->handle;
     sqlite3 *db = sqlite->db;
+    // A search by an indexed vector column, on the rows its graph proposes.
+    Database *database = connection->database;
+    if (expected != NULL && sqlite_nearest == NULL && database != NULL &&
+        database->vectors != NULL && strstr(statement, "destrier_vector_distance(") != NULL) {
+        VectorSearch search;
+        VectorIndex *index = NULL;
+        if (vector_search_read(statement, &search)) {
+            index = vector_index_find(database->vectors, search.table, search.column, search.kind);
+        }
+        char *failure = NULL;
+        if (index != NULL && sqlite_vector_search(connection, statement, &search, index,
+                                                  parameters, expected, cells, columns, changed,
+                                                  gate, &failure)) {
+            return failure;
+        }
+    }
     sqlite3_stmt *prepared = NULL;
     sqlite3_stmt *then = NULL;
     // Statements the compiler wrote are kept prepared; plain commands
@@ -2461,7 +2796,9 @@ static char *sqlite_compare(Connection *connection, const char *schema, const ch
     }
     // No trigger of its own on the declared tables.
     for (size_t row = 0; row < master.count && failure == NULL; row++) {
-        if (strcmp(master.rows[row].type, "trigger") != 0) {
+        // The triggers recording a vector index's changes are the runtime's.
+        if (strcmp(master.rows[row].type, "trigger") != 0 ||
+            strncmp(master.rows[row].name, "dst_vector_", 11) == 0) {
             continue;
         }
         bool declared = false;
@@ -4052,6 +4389,42 @@ static void indexes_made(Database *database, Connection *connection, const char 
     free(statements);
     free(names_text);
     free(statements_text);
+}
+
+// ----- Vector indexes kept by the program (vectors.c) --------------------------------
+
+// Reads the schema's indexed vector columns, for the drivers whose index
+// the program keeps, and makes what records their changes.
+static void vectors_made(Database *database, Connection *connection, const char *schema) {
+    int driver = connection->driver;
+    if (driver != DRIVER_SQLITE && driver != DRIVER_MONGO && driver != DRIVER_REDIS) {
+        return;
+    }
+    char *text = schema_section(schema, SECTION_VECTORS);
+    if (text[0] == '\0') {
+        free(text);
+        return;
+    }
+    VectorIndexes *indexes = vector_indexes_parse(text);
+    free(text);
+    for (size_t at = 0; at < indexes->count && driver == DRIVER_SQLITE; at++) {
+        char *statements = sqlite_vector_setup(&indexes->items[at]);
+        if (sql_log()) {
+            fprintf(stderr, "sql %s: %s\n", database->name, statements);
+        }
+        char *error = NULL;
+        sqlite3 *db = ((Sqlite *)connection->handle)->db;
+        if (sqlite3_exec(db, statements, NULL, NULL, &error) != SQLITE_OK) {
+            fprintf(stderr, "%s: cannot record the changes of the vector index on %s.%s: %s\n",
+                    database->name, indexes->items[at].table, indexes->items[at].column,
+                    error != NULL ? error : sqlite3_errmsg(db));
+            sqlite3_free(error);
+            // Searches stay exact.
+            indexes->items[at].table[0] = '\0';
+        }
+        free(statements);
+    }
+    database->vectors = indexes;
 }
 
 // Says which derived indexes the database has that this program does not

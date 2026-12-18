@@ -365,7 +365,7 @@ spec item 158); the JSON call they make did not change. Peak memory under
 
 - `database.dst`: the table functions (accounts with 5 purchases each), with no raw SQL so that the same program runs on every backend. Indexes are those derived from the queries (item 158).
 - `unindexed.dst`: the same lookup on a column read only by raw SQL, so it has no index, to show what an index saves (SQL backends).
-- `vectors.dst`: the 10 nearest of 10,000 `Vector(64)` rows by cosine distance, without and with `(index)`.
+- `vectors.dst`: the 10 nearest of 10,000 `Vector(64)` rows by cosine distance, without and with `(index)`; the first indexed search is timed on its own, since on SQLite, Redis and MongoDB it builds the program's index (item 175).
 - `keys.dst` (Redis): a store in memory against a store kept in Redis, and declared keys.
 
 Microseconds per call, median of 3 runs, 20,000 accounts (2,000 on Redis and MongoDB, see below), 2,000 lookups, on the 4-core cloud machine (2026-12-17, main 65bad59, Postgres 16 with pgvector 0.6, MariaDB 10.11 and 11.8, Redis 7, MongoDB 7 as a one-member replica set, all on the same machine):
@@ -397,8 +397,22 @@ What this shows, beyond the SQL numbers of item 161 below (this host is slower; 
 - **Redis bulk inserts slow down as an atomic block grows.** The block keeps one transaction that watches every key it read, and each `WATCH` costs more as the list grows: per account and its 5 purchases, 2.2 ms at 1,000 accounts, 3.6 ms at 2,000, 7.9 ms at 4,000; 20,000 had not finished after 3 minutes. Hence `--small-rows`.
 - **MongoDB aborts the 20,000-account fill** (`Transaction ... has been aborted`, error 251): 100,000 inserts in one transaction outlive the server's 60-second transaction limit. At 2,000 accounts it works.
 - **MongoDB has no derived indexes yet.** Only `_id` is indexed (checked with `getIndexes()`), so a filter on `email` scans the collection: 1,137 µs against 254 µs by id at 2,000 accounts, and 7,900 µs at 22,000. Derived indexes (item 158) cover the SQL backends and Redis.
-- **Vector search without a server index is slow.** SQLite, Redis and MongoDB measure every row: 158 ms per search over 10,000 vectors on SQLite, where Postgres takes 3.2 ms without its index and 0.67 ms with HNSW. On SQLite 55% of the time is `strtod` reading the vector text `[0.1,...]` back for each row of each search (perf); keeping vectors as binary would remove it. MariaDB 11.8's vector index cuts 4.2 ms to 0.88 ms.
+- **Vector search without a server index was slow.** SQLite, Redis and MongoDB measured every row: 158 ms per search over 10,000 vectors on SQLite, where Postgres takes 3.2 ms without its index and 0.67 ms with HNSW. MariaDB 11.8's vector index cuts 4.2 ms to 0.88 ms. Item 173 makes `(index)` work on SQLite, Redis and MongoDB with an HNSW graph the program keeps; see the table below.
+
 - **A store kept in Redis costs a round trip** (69 µs for `change`) against 0.5 µs in memory.
+
+### Vector indexes kept by the program (item 175)
+
+`vectors.dst`, µs per call, median of 3 runs, 4 threads, 10,000 `Vector(64)` rows (2026-12-18, Postgres 16 with pgvector 0.8, Redis 7, MongoDB 7 one-member replica set, same machine):
+
+| step | memory | sqlite | postgres | redis | mongo |
+| --- | --: | --: | --: | --: | --: |
+| insert 2 rows with a vector of 64 | 154.5 | 166.5 | 868.2 | 432.5 | 382.5 |
+| 10 nearest, no index | 17511 | 18651 | 2618 | 52299 | 153507 |
+| first search with `(index)` (builds the graph) | 1056521 | 979376 | 881 | 1025664 | 873062 |
+| 10 nearest, `(index)` | 502 | 450 | 549 | 663 | 3715 |
+
+The graph proposes the 40 nearest candidates (twice limit + skip when more), and the database measures those exactly, so results are the exact distances; recall@10 against exact search was 0.999 at 50,000 random vectors. The first search builds the graph, about a second per 10,000 vectors; changes made by other programs are followed (SQLite triggers into `dst_vector_changes`, a Redis stream, a MongoDB change stream). On MongoDB most of what is left is reading the 40 candidate vectors back as text.
 
 ### N+1 (item 161)
 
