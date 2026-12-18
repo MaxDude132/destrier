@@ -193,7 +193,7 @@ Each database keeps a pool of connections, shared by the statements that run at 
 The declaration is the database's schema: the compiler knows every table, reference, view and trigger, and so every table a statement can reach. When a program first uses a database:
 
 - if it holds none of the declared tables, they are all created (with their views and triggers), all or nothing;
-- otherwise it must match the declaration exactly: the same tables, columns, types, keys, unique columns, references and triggers, and no other trigger (or rule) on those tables. If not, the first statement fails with a `SqlError` naming the difference. Other tables may be there, and other indexes.
+- otherwise it must match the declaration exactly: the same tables, columns, types, keys, unique columns, references and triggers, and no other trigger (or rule) on those tables but the runtime's own (`dst_vector_...`, which record a [vector index](#vector-columns)'s changes on SQLite). If not, the first statement fails with a `SqlError` naming the difference. Other tables may be there, and other indexes.
 
 Then the [indexes](#indexes) the program's queries need are made, those the database does not have yet.
 
@@ -652,9 +652,20 @@ run()!
 
 - Postgres: an HNSW index for that distance (`doc_embedding_cosine`), at most 2000 numbers;
 - MariaDB: its `VECTOR INDEX`, for cosine or `l2`, one a table (the first column asking for one), on a column that is not optional;
-- MySQL and SQLite have none: the search stays exact.
+- SQLite, MongoDB and Redis: the running program keeps the index itself (below);
+- MySQL has none: the search stays exact.
 
-A search uses the index when it orders by the distance the index is for and has a `limit`. An indexed column cannot be optional. `dst migrations make` writes `Vector(n)` and `(index)` in its steps, and a migration makes and drops the indexes the schema gains and loses.
+A search uses the index when it orders by the distance the index is for and has a `limit`. An indexed column cannot be optional.
+
+**The index the program keeps (SQLite, MongoDB, Redis).** These databases have no vector index that every server offers, so the program keeps one in memory: an HNSW graph of the column (16 links a node, built with a search width of 64), built at the first search that uses it and kept up to date from the changes the database records, the program's own and those of other programs:
+
+- SQLite: triggers on the table add each changed row's id to a table `dst_vector_changes` (made at start-up like derived indexes, the last 100,000 changes kept);
+- Redis: every transaction writing the table adds its rows' ids to the stream `t:<table>:vchanges` (about the last 100,000 kept);
+- MongoDB: the collection's change stream (a replica set is already required), read on a connection of the index's own.
+
+Each search first takes in the changes made since the last one (one cheap read when there are none), then asks the graph for the 40 nearest rows (twice the `limit` plus the rows skipped when that is more; `DESTRIER_VECTOR_EF` changes the 40), and the database runs the query on those rows only, measuring each one exactly: a row changed or deleted since is never given with an old distance. When the query's conditions leave fewer rows than its `limit`, the graph is asked for 8 then 64 times more, and past that every row is measured: a filtered search never gives fewer rows than an exact one would (Postgres's HNSW may). Inside an atomic block, its own rows are added to those the graph proposes on SQLite and Redis; on MongoDB, a block that wrote measures every document (its writes are not in the change stream until it commits). Searches made while the graph is first built measure every row. A program that missed more changes than are kept builds its graph again.
+
+What it costs: the program holds every indexed vector (4 bytes a number, plus about 200 bytes of links a row), each program running against the database its own copy, and the first search builds the graph (about a second for 10,000 vectors of 64 numbers). As with pgvector, a row whose distance is `none` (no vector, or zeros for cosine) is not in the index, so an indexed search does not give it. Measured with `benchmarks/database/vectors.dst` (10,000 vectors of 64 numbers, one thread): see `benchmarks/README.md`. `dst migrations make` writes `Vector(n)` and `(index)` in its steps, and a migration makes and drops the indexes the schema gains and loses.
 
 Raw SQL reads a vector column as the database gives it: text on SQLite and Postgres, bytes on MySQL and MariaDB (write `VECTOR_TO_STRING(embedding)` or `VEC_ToText(embedding)` there).
 

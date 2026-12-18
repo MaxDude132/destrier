@@ -495,6 +495,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
             let derived = indexes::derive(&schemas[index], &generator.uses[index]);
             add_indexes(creation, &schemas[index], &derived);
         }
+        add_vector_indexes(creation, &schemas[index]);
         generator.source = generator
             .source
             .replace(&schema_marker(index), &literal(creation));
@@ -579,6 +580,33 @@ fn add_indexes(creation: &mut String, schema: &Schema, derived: &[indexes::Index
         creation.push('\x1e');
         creation.push_str(&backend.indexes_query(&tables));
     }
+}
+
+/// Adds the section naming the vector columns with an index (`(index)`),
+/// a line `table column distance` each: on SQLite, MongoDB and Redis the
+/// running program keeps their index itself (runtime/vectors.c).
+fn add_vector_indexes(creation: &mut String, schema: &Schema) {
+    let mut lines = Vec::new();
+    for table in &schema.tables {
+        for column in &table.columns {
+            if let Some(distance) = column.vector_index {
+                let word = match distance {
+                    query::Distance::Cosine => "cosine",
+                    query::Distance::L2 => "l2",
+                    query::Distance::InnerProduct => "inner_product",
+                };
+                lines.push(format!("{} {} {word}", table.sql, column.name));
+            }
+        }
+    }
+    if lines.is_empty() {
+        return;
+    }
+    while creation.split('\x1e').count() < schema::sections::vectors() {
+        creation.push('\x1e');
+    }
+    creation.push('\x1e');
+    creation.push_str(&lines.join("\n"));
 }
 
 // ----- Writing the generated code ------------------------------------------------

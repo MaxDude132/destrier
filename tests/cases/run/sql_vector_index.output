@@ -1,0 +1,26 @@
+filled: 10 same
+filled, kind 1: 5 same
+filled, one title: 1 same
+filled, skipped: 5 same
+doc 42
+changed: 10 same
+changed, kind 1: 5 same
+changed, one title: 1 same
+changed, skipped: 5 same
+deleted: 10 same
+deleted, kind 1: 5 same
+deleted, one title: 1 same
+deleted, skipped: 5 same
+inside
+inside: 10 same
+inside, kind 1: 5 same
+inside, one title: 1 same
+inside, skipped: 5 same
+after: 10 same
+after, kind 1: 5 same
+after, one title: 1 same
+after, skipped: 5 same
+thinned: 10 same
+thinned, kind 1: 5 same
+thinned, one title: 1 same
+thinned, skipped: 5 same

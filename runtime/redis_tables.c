@@ -1414,6 +1414,12 @@ static String *rt_eval(Rt *rt, Node *node, RtScope *scope) {
             destrier_release(value);
             return rt_integer(letters);
         }
+        if (strcmp(node->name, "destrier_nearest") == 0 && node->count == 1) {
+            String *id = rt_eval(rt, node->items[0], scope);
+            bool found = id->bytes[0] == 'i' && vector_nearest_has(strtoll(id->bytes + 1, NULL, 10));
+            destrier_release(id);
+            return rt_bool(found);
+        }
         if (strcmp(node->name, "destrier_vector_distance") == 0 && node->count == 3) {
             String *a = rt_eval(rt, node->items[0], scope);
             String *b = rt_eval(rt, node->items[1], scope);
@@ -1658,6 +1664,17 @@ static bool rt_narrow(Rt *rt, RtQuery *query, size_t level, Node *condition, RtI
         for (size_t index = 0; index < result->rows; index++) {
             rt_equal_ids(rt, source, meta, column->name, result->cells[index * result->columns],
                          ids);
+        }
+        return true;
+    }
+    case N_CALL: {
+        // The rows a vector index proposes (vectors.c).
+        if (strcmp(condition->name, "destrier_nearest") != 0 || condition->count != 1 ||
+            !rt_is_column_of(query, condition->items[0], level)) {
+            return false;
+        }
+        for (size_t at = 0; at < vector_nearest_count; at++) {
+            rt_ids_add(ids, vector_nearest[at]);
         }
         return true;
     }
@@ -2607,6 +2624,8 @@ static void rt_queue_index(Rt *rt, const char *table, MetaColumn *column, int64_
 }
 
 // The commands making one change.
+static void rt_queue_vector_change(Rt *rt, const char *table, int64_t key, size_t *queued);
+
 static void rt_queue_change(Rt *rt, RtChange *change, size_t *queued) {
     MetaTable *meta = meta_table(rt->meta, change->table);
     RtRow *before = change->original;
@@ -2614,6 +2633,7 @@ static void rt_queue_change(Rt *rt, RtChange *change, size_t *queued) {
     if (before == NULL && after == NULL) {
         return;
     }
+    rt_queue_vector_change(rt, change->table, change->key, queued);
     char *key = rt_key(change->table, change->key);
     char *ids = text_format("t:%s:ids", change->table);
     char id[32];
@@ -3423,6 +3443,10 @@ static void redis_tables_disconnect(Connection *connection) {
     free(conn);
 }
 
+static bool rt_vector_search(Connection *connection, const char *statement, List *parameters,
+                             Expected *expected, Cells *cells, int64_t *columns, int64_t *changed,
+                             char **failure);
+
 static char *redis_tables_execute(Connection *connection, const char *statement,
                                   List *parameters, Expected *expected, Cells *cells,
                                   int64_t *columns, int64_t *changed) {
@@ -3462,6 +3486,13 @@ static char *redis_tables_execute(Connection *connection, const char *statement,
         }
         free(copy);
         connection->broken = conn->broken;
+        return failure;
+    }
+    // A search by an indexed vector column, on the rows its graph proposes
+    // (vectors.c).
+    if (start[0] == 'S' && strstr(start, "destrier_vector_distance(") != NULL &&
+        rt_vector_search(connection, start, parameters, expected, cells, columns, changed,
+                         &failure)) {
         return failure;
     }
     Parsed *parsed = NULL;
@@ -3618,4 +3649,333 @@ static char *redis_tables_create(Connection *connection, const char *schema, con
         return message;
     }
     return NULL;
+}
+
+// ----- Vector indexes kept by the program (vectors.c) ---------------------------------------
+//
+// Every write to a table with an indexed vector column adds the row's id to
+// the stream `t:<table>:vchanges` (in the same MULTI/EXEC, keeping about the
+// last 100,000). The graph keeps the id of the last entry it took in: a
+// search reads the entries after it, then the vectors of the rows they
+// name. A graph whose last entry is gone from the stream (trimmed) is built
+// again. A transaction's own rows, held here until it commits, are added
+// to those the graph proposes.
+
+#define RT_VECTOR_CHANGES_KEPT "100000"
+#define RT_VECTOR_BATCH 1000
+
+// Whether `table` has an indexed vector column.
+static bool rt_vector_indexed(RtConn *conn, const char *table) {
+    VectorIndexes *indexes = conn->owner != NULL ? conn->owner->vectors : NULL;
+    for (size_t at = 0; indexes != NULL && at < indexes->count; at++) {
+        if (strcmp(indexes->items[at].table, table) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Queues the stream entry of a changed row (in MULTI).
+static void rt_queue_vector_change(Rt *rt, const char *table, int64_t key, size_t *queued) {
+    if (!rt_vector_indexed(rt->conn, table)) {
+        return;
+    }
+    char *stream = text_format("t:%s:vchanges", table);
+    char id[32];
+    snprintf(id, sizeof id, "%" PRId64, key);
+    rt_send(rt, queued, 8,
+            (const char *const[]){"XADD", stream, "MAXLEN", "~", RT_VECTOR_CHANGES_KEPT, "*",
+                                  "id", id},
+            NULL);
+    free(stream);
+}
+
+static RdReply *rt_vector_call(RtConn *conn, size_t count, const char *const *words,
+                               char **failure) {
+    RdReply *reply = rd_call(conn->redis, count, words, NULL);
+    if (reply == NULL) {
+        conn->broken = true;
+        *failure = copy_text("the connection to Redis broke");
+        return NULL;
+    }
+    if (reply->kind == '-') {
+        *failure = text_format("Redis refused a command: %s", reply->text);
+        rd_reply_free(reply);
+        return NULL;
+    }
+    return reply;
+}
+
+// Reads the vectors of rows `ids` of the index's table, in batches, into
+// `rows` (an id and its vector's text, NULL for none).
+typedef struct RtVectorRows {
+    int64_t *ids;
+    char **texts;
+    size_t count;
+} RtVectorRows;
+
+static void rt_vector_rows_free(RtVectorRows *rows) {
+    for (size_t at = 0; at < rows->count; at++) {
+        free(rows->texts[at]);
+    }
+    free(rows->ids);
+    free(rows->texts);
+    memset(rows, 0, sizeof(RtVectorRows));
+}
+
+static char *rt_vector_read(RtConn *conn, VectorIndex *index, const int64_t *ids, size_t count,
+                            RtVectorRows *rows) {
+    rows->ids = calloc(count + 1, sizeof(int64_t));
+    rows->texts = calloc(count + 1, sizeof(char *));
+    if (rows->ids == NULL || rows->texts == NULL) {
+        out_of_memory();
+    }
+    for (size_t start = 0; start < count; start += RT_VECTOR_BATCH) {
+        size_t end = start + RT_VECTOR_BATCH < count ? start + RT_VECTOR_BATCH : count;
+        for (size_t at = start; at < end; at++) {
+            char *key = rt_key(index->table, ids[at]);
+            rd_queue(conn->redis, 3, (const char *const[]){"HGET", key, index->column}, NULL);
+            free(key);
+        }
+        if (!rd_flush(conn->redis)) {
+            conn->broken = true;
+            return copy_text("the connection to Redis broke");
+        }
+        for (size_t at = start; at < end; at++) {
+            RdReply *reply = rd_read(conn->redis);
+            if (reply == NULL) {
+                conn->broken = true;
+                return copy_text("the connection to Redis broke");
+            }
+            rows->ids[rows->count] = ids[at];
+            rows->texts[rows->count] = reply->kind == '$' && reply->length > 1 &&
+                                               reply->text[0] == 'v'
+                                           ? copy_text(reply->text + 1)
+                                           : NULL;
+            rows->count++;
+            rd_reply_free(reply);
+        }
+    }
+    return NULL;
+}
+
+static void rt_vector_apply(RtVectorRows *rows, Hnsw *graph) {
+    for (size_t at = 0; at < rows->count; at++) {
+        const char *text = rows->texts[at];
+        vector_index_take(graph, rows->ids[at], text, text != NULL ? strlen(text) : 0);
+    }
+}
+
+// Builds the graph from every row: the stream's last entry first (one is
+// added when it has none), so that no change made while the rows are read
+// is missed.
+static char *rt_vector_build_claimed(RtConn *conn, VectorIndex *index);
+
+static char *rt_vector_build(RtConn *conn, VectorIndex *index) {
+    if (!vector_index_claim(index)) {
+        return copy_text("the index is being built");
+    }
+    char *failure = rt_vector_build_claimed(conn, index);
+    pthread_mutex_unlock(&index->syncing);
+    return failure;
+}
+
+static char *rt_vector_build_claimed(RtConn *conn, VectorIndex *index) {
+    char *stream = text_format("t:%s:vchanges", index->table);
+    char *failure = NULL;
+    RdReply *last = rt_vector_call(
+        conn, 6, (const char *const[]){"XREVRANGE", stream, "+", "-", "COUNT", "1"}, &failure);
+    char *seen = NULL;
+    if (last != NULL && last->kind == '*' && last->count == 1 && last->items[0]->count >= 1) {
+        seen = copy_text(last->items[0]->items[0]->text);
+    } else if (last != NULL) {
+        RdReply *added = rt_vector_call(
+            conn, 8,
+            (const char *const[]){"XADD", stream, "MAXLEN", "~", RT_VECTOR_CHANGES_KEPT, "*",
+                                  "id", "0"},
+            &failure);
+        if (added != NULL && added->kind == '$') {
+            seen = copy_text(added->text);
+        }
+        rd_reply_free(added);
+    }
+    rd_reply_free(last);
+    free(stream);
+    if (failure != NULL || seen == NULL) {
+        free(seen);
+        return failure != NULL ? failure : copy_text("Redis gave no stream entry");
+    }
+    char *ids_key = text_format("t:%s:ids", index->table);
+    RdReply *all =
+        rt_vector_call(conn, 4, (const char *const[]){"ZRANGE", ids_key, "0", "-1"}, &failure);
+    free(ids_key);
+    if (all == NULL) {
+        free(seen);
+        return failure;
+    }
+    int64_t *ids = calloc(all->count + 1, sizeof(int64_t));
+    if (ids == NULL) {
+        out_of_memory();
+    }
+    for (size_t at = 0; at < all->count; at++) {
+        ids[at] = strtoll(all->items[at]->text, NULL, 10);
+    }
+    size_t count = all->count;
+    rd_reply_free(all);
+    RtVectorRows rows = {0};
+    failure = rt_vector_read(conn, index, ids, count, &rows);
+    free(ids);
+    if (failure != NULL) {
+        rt_vector_rows_free(&rows);
+        free(seen);
+        return failure;
+    }
+    Hnsw graph;
+    hnsw_init(&graph, index->kind);
+    rt_vector_apply(&rows, &graph);
+    rt_vector_rows_free(&rows);
+    pthread_rwlock_wrlock(&index->lock);
+    hnsw_free(&index->graph);
+    index->graph = graph;
+    index->built = true;
+    free(index->seen_text);
+    index->seen_text = seen;
+    pthread_rwlock_unlock(&index->lock);
+    return NULL;
+}
+
+// Brings the graph up to date with the table's stream of changes.
+static char *rt_vector_sync(RtConn *conn, VectorIndex *index) {
+    pthread_rwlock_rdlock(&index->lock);
+    bool built = index->built && index->seen_text != NULL && !vector_index_worn(index);
+    char *seen = built ? copy_text(index->seen_text) : NULL;
+    pthread_rwlock_unlock(&index->lock);
+    if (!built) {
+        return rt_vector_build(conn, index);
+    }
+    char *stream = text_format("t:%s:vchanges", index->table);
+    char *after = text_format("(%s", seen);
+    char batch[16];
+    snprintf(batch, sizeof batch, "%d", 10 * RT_VECTOR_BATCH);
+    char *failure = NULL;
+    RdReply *entries = rt_vector_call(
+        conn, 6, (const char *const[]){"XRANGE", stream, after, "+", "COUNT", batch}, &failure);
+    free(after);
+    if (entries == NULL || entries->kind != '*' || entries->count == 0) {
+        rd_reply_free(entries);
+        free(stream);
+        free(seen);
+        return failure;
+    }
+    // The last entry taken in must still be there: else entries after it
+    // were trimmed before this program read them.
+    RdReply *kept = rt_vector_call(
+        conn, 6, (const char *const[]){"XRANGE", stream, seen, seen, "COUNT", "1"}, &failure);
+    bool lost = kept == NULL || kept->kind != '*' || kept->count == 0;
+    rd_reply_free(kept);
+    free(stream);
+    bool more = entries->count >= (size_t)(10 * RT_VECTOR_BATCH);
+    if (failure != NULL || lost || more) {
+        rd_reply_free(entries);
+        free(seen);
+        free(failure);
+        return rt_vector_build(conn, index);
+    }
+    int64_t *ids = calloc(entries->count + 1, sizeof(int64_t));
+    if (ids == NULL) {
+        out_of_memory();
+    }
+    size_t count = 0;
+    for (size_t at = 0; at < entries->count; at++) {
+        RdReply *entry = entries->items[at];
+        if (entry->count >= 2 && entry->items[1]->count >= 2) {
+            ids[count++] = strtoll(entry->items[1]->items[1]->text, NULL, 10);
+        }
+    }
+    RdReply *newest = entries->items[entries->count - 1];
+    char *last = copy_text(newest->count >= 1 ? newest->items[0]->text : seen);
+    rd_reply_free(entries);
+    RtVectorRows rows = {0};
+    failure = rt_vector_read(conn, index, ids, count, &rows);
+    free(ids);
+    if (failure == NULL) {
+        pthread_rwlock_wrlock(&index->lock);
+        // Unless another search took these entries in meanwhile.
+        if (index->seen_text != NULL && strcmp(index->seen_text, seen) == 0) {
+            rt_vector_apply(&rows, &index->graph);
+            free(index->seen_text);
+            index->seen_text = last;
+            last = NULL;
+        }
+        pthread_rwlock_unlock(&index->lock);
+    }
+    rt_vector_rows_free(&rows);
+    free(last);
+    free(seen);
+    return failure;
+}
+
+typedef struct RtVectorRun {
+    Connection *connection;
+    List *parameters;
+    Expected *expected;
+} RtVectorRun;
+
+static char *rt_vector_run(void *context, const char *narrowed, Cells *cells, int64_t *columns,
+                           int64_t *changed) {
+    RtVectorRun *run = context;
+    return redis_tables_execute(run->connection, narrowed, run->parameters, run->expected, cells,
+                                columns, changed);
+}
+
+// A search by an indexed vector column, on the rows the graph proposes and
+// the transaction's own: false when the index cannot serve it.
+static bool rt_vector_search(Connection *connection, const char *statement, List *parameters,
+                             Expected *expected, Cells *cells, int64_t *columns, int64_t *changed,
+                             char **failure) {
+    RtConn *conn = connection->handle;
+    Database *database = connection->database;
+    VectorSearch search;
+    if (database == NULL || database->vectors == NULL || vector_nearest != NULL ||
+        !vector_search_read(statement, &search)) {
+        return false;
+    }
+    VectorIndex *index =
+        vector_index_find(database->vectors, search.table, search.column, search.kind);
+    double *numbers = NULL;
+    int64_t dims = 0;
+    if (index == NULL || !vector_search_query(&search, parameters, &numbers, &dims)) {
+        return false;
+    }
+    char *error = rt_vector_sync(conn, index);
+    if (error != NULL) {
+        if (sql_log()) {
+            fprintf(stderr, "sql %s: the vector index of %s.%s is not used: %s\n",
+                    database->name, index->table, index->column, error);
+        }
+        free(error);
+        connection->broken = conn->broken;
+        return false;
+    }
+    int64_t *extra = calloc(conn->change_count + 1, sizeof(int64_t));
+    if (extra == NULL) {
+        out_of_memory();
+    }
+    size_t extra_count = 0;
+    for (size_t at = 0; at < conn->change_count; at++) {
+        RtChange *change = &conn->changes[at];
+        if (change->current != NULL && strcmp(change->table, index->table) == 0) {
+            extra[extra_count++] = change->key;
+        }
+    }
+    char *condition = text_format("destrier_nearest(%s\"id\")", search.qualifier);
+    char *narrowed = vector_search_narrowed(statement, &search, condition);
+    free(condition);
+    RtVectorRun run = {connection, parameters, expected};
+    bool served = vector_search_run(database, index, &search, numbers, dims, extra, extra_count,
+                                    narrowed, rt_vector_run, &run, cells, columns, changed,
+                                    failure);
+    free(narrowed);
+    free(extra);
+    return served;
 }

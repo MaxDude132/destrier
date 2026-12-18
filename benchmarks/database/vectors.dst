@@ -1,7 +1,9 @@
 // Similarity search on a Vector column: the 10 nearest of 10,000 vectors of
 // 64 numbers, by cosine distance. `Doc` has no index, so every database
 // measures every row; `IndexedDoc` asks for one (`(index)`): HNSW on
-// Postgres (pgvector), VECTOR INDEX on MariaDB 11.7+, exact elsewhere.
+// Postgres (pgvector), VECTOR INDEX on MariaDB 11.7+, an HNSW graph the
+// program keeps on SQLite, MongoDB and Redis (built by the first search,
+// timed on its own), exact on MySQL.
 from sql import connect, SqlError
 from system import environment
 from time import now, Instant
@@ -79,9 +81,12 @@ fun run() -> Unit ! SqlError {
     a = exact(count)!
     t2 = stamp(a)
     report("10 nearest, no index", count, t1, t2)
+    first = indexed(1)!
+    t3 = stamp(first)
+    report("first search with (index)", 1, t2, t3)
     b = indexed(count)!
-    t3 = stamp(b)
-    report("10 nearest, (index)", count, t2, t3)
+    t4 = stamp(b)
+    report("10 nearest, (index)", count, t3, t4)
 }
 
 run()!
