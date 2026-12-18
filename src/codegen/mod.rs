@@ -1393,6 +1393,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_allocate" => pointer_return.fn_type(&[i64_type, pointer], false),
             "destrier_retain"
             | "destrier_release"
+            | "destrier_retain_slot"
+            | "destrier_release_slot"
             | "destrier_print"
             | "destrier_eprint"
             | "destrier_panic"
@@ -1605,9 +1607,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "destrier_list_append_owned"
             | "destrier_list_append_all"
             | "destrier_list_join" => pointer_return.fn_type(&[pointer, pointer], false),
-            "destrier_string_trim" | "destrier_string_case" | "destrier_string_repeat" => {
-                pointer_return.fn_type(&[pointer, i64_type], false)
-            }
+            "destrier_string_trim"
+            | "destrier_string_case"
+            | "destrier_string_case_owned"
+            | "destrier_string_repeat" => pointer_return.fn_type(&[pointer, i64_type], false),
             "destrier_string_slice" | "destrier_list_slice" => {
                 pointer_return.fn_type(&[pointer, i64_type, i64_type], false)
             }
@@ -1863,7 +1866,28 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         }
         let llvm = self.llvm_type(ty);
         let size = llvm.size_of().expect("sized type");
-        let (retain, release) = if ty.is_counted() {
+        let one_object = matches!(
+            ty,
+            CType::String
+                | CType::Bytes
+                | CType::List(_)
+                | CType::Generator(_)
+                | CType::Map(_, _)
+                | CType::Set(_)
+                | CType::Class(_)
+                | CType::Function(_)
+        );
+        let (retain, release) = if one_object {
+            // The runtime's own, which it recognizes (`list_drop`).
+            (
+                self.runtime("destrier_retain_slot")
+                    .as_global_value()
+                    .as_pointer_value(),
+                self.runtime("destrier_release_slot")
+                    .as_global_value()
+                    .as_pointer_value(),
+            )
+        } else if ty.is_counted() {
             let retain = self.value_helper(ty, true)?;
             let release = self.value_helper(ty, false)?;
             (

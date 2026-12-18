@@ -215,8 +215,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             "uppercase" | "lowercase" => {
                 let upper = self.flag(name == "uppercase");
+                // A string nothing else holds (a temporary, or a binding read
+                // for the last time) changes in place when it can.
+                let consumed = self.consumable_receiver.take();
+                let function = if consumed.is_some() {
+                    "destrier_string_case_owned"
+                } else {
+                    "destrier_string_case"
+                };
+                let value = self.call_runtime_value(function, &[string, upper])?;
+                self.receiver_taken(consumed);
                 Value {
-                    value: self.call_runtime_value("destrier_string_case", &[string, upper])?,
+                    value,
                     ty: CType::String,
                 }
             }

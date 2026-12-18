@@ -172,12 +172,74 @@ void *destrier_allocate(int64_t size, void (*drop)(Object *)) {
     return object;
 }
 
-void destrier_retain(void *value) {
-    Object *object = value;
-    if (object == NULL || atomic_load_explicit(&object->count, memory_order_relaxed) < 0) {
+// Whether another thread may touch objects this one touches: 1 while a
+// block runs on the pool (`run_on_pool`, which `map` and `filter` on the pool
+// use too) or once the runtime has started threads of its own that run
+// Destrier code (a web server's workers, job runners, a Redis channel's
+// handler, the debugger's listener); 0 otherwise. While it is 0, exactly one
+// thread runs Destrier code, so counting a reference needs no atomic step: a
+// plain load and store do, which costs a fraction of a locked instruction
+// (strings and json_data in benchmarks/versus_python spent 10 to 16% of
+// their time on the locked steps, on one thread).
+//
+// `sharing_reasons` counts the blocks on the pool and, as one, the threads of
+// the runtime's own. It only changes on a thread that touches objects: a
+// block's owner adds one before it queues the block's first node, and takes
+// it back once every node has finished (it read the block's count of nodes
+// left at zero, so it comes after each node's last count); a thread starting
+// threads of its own adds one before the first starts, for good. The flag
+// changes only when the count leaves or reaches zero, which only the one
+// running thread can do, so that recursions splitting into blocks on many
+// threads do not make its cache line bounce between them. A thread that
+// reads 0 is the only one running, and stays so until it changes the flag
+// itself. Generated code counts inline the same way
+// (src/codegen/inline.rs), reading the flag first, before the object's count.
+_Alignas(64) _Atomic int32_t destrier_sharing;
+static _Alignas(64) _Atomic int32_t sharing_reasons;
+
+static inline bool counting_alone(void) {
+    return atomic_load_explicit(&destrier_sharing, memory_order_acquire) == 0;
+}
+
+static void sharing_begin(void) {
+    if (atomic_fetch_add(&sharing_reasons, 1) == 0) {
+        atomic_store(&destrier_sharing, 1);
+    }
+}
+
+static void sharing_end(void) {
+    if (atomic_fetch_sub(&sharing_reasons, 1) == 1) {
+        atomic_store(&destrier_sharing, 0);
+    }
+}
+
+// For the threads of the runtime's own that run Destrier code, before the
+// first of them starts: from then on, counts are always atomic.
+void destrier_sharing_forever(void) {
+    static _Atomic bool shared;
+    if (!atomic_exchange(&shared, true)) {
+        sharing_begin();
+    }
+}
+
+static inline void retain_object(Object *object) {
+    if (object == NULL) {
         return;
     }
-    atomic_fetch_add_explicit(&object->count, 1, memory_order_relaxed);
+    bool alone = counting_alone();
+    int64_t count = atomic_load_explicit(&object->count, memory_order_relaxed);
+    if (count < 0) {
+        return;
+    }
+    if (alone) {
+        atomic_store_explicit(&object->count, count + 1, memory_order_relaxed);
+    } else {
+        atomic_fetch_add_explicit(&object->count, 1, memory_order_relaxed);
+    }
+}
+
+void destrier_retain(void *value) {
+    retain_object(value);
 }
 
 // An object the compiler put in the stack frame of the function that made
@@ -209,12 +271,20 @@ static _Thread_local bool draining;
 
 void destrier_release_last(void *value);
 
-void destrier_release(void *value) {
-    Object *object = value;
-    if (object == NULL || atomic_load_explicit(&object->count, memory_order_relaxed) < 0) {
+static inline void release_object(Object *object) {
+    if (object == NULL) {
         return;
     }
-    int64_t previous = atomic_fetch_sub_explicit(&object->count, 1, memory_order_acq_rel);
+    bool alone = counting_alone();
+    int64_t previous = atomic_load_explicit(&object->count, memory_order_relaxed);
+    if (previous < 0) {
+        return;
+    }
+    if (alone) {
+        atomic_store_explicit(&object->count, previous - 1, memory_order_relaxed);
+    } else {
+        previous = atomic_fetch_sub_explicit(&object->count, 1, memory_order_acq_rel);
+    }
     if (previous != 1) {
         if (previous == STACK_OBJECT + 1) {
             drop_stack_object(object);
@@ -224,33 +294,53 @@ void destrier_release(void *value) {
     destrier_release_last(object);
 }
 
+void destrier_release(void *value) {
+    release_object(value);
+}
+
+// The `retain` and `release` of the type information (see `TypeInfo`) of
+// every type whose value is one object (strings, lists, maps, class
+// instances, functions...): a list of them is dropped with no call per
+// element (`list_drop`).
+void destrier_retain_slot(void *slot) {
+    retain_object(*(Object **)slot);
+}
+
+void destrier_release_slot(void *slot) {
+    release_object(*(Object **)slot);
+}
+
+static inline void free_object(Object *object) {
+    if (object->drop != NULL) {
+        object->drop(object);
+    }
+    object_free(object);
+    count_live(-1);
+    if (track_peak) {
+        atomic_fetch_sub_explicit(&tracked_objects, 1, memory_order_relaxed);
+    }
+}
+
 // The end of a release that took the count to zero: drops the object. The
 // compiler inlines the start of `destrier_release` (the tests and the
 // decrement) into generated code and calls this only for the last one.
 void destrier_release_last(void *value) {
     Object *object = value;
-    if (pending_count == pending_capacity) {
-        pending_capacity = pending_capacity == 0 ? 64 : pending_capacity * 2;
-        pending = realloc(pending, pending_capacity * sizeof(Object *));
-        if (pending == NULL) {
-            out_of_memory();
-        }
-    }
-    pending[pending_count++] = object;
     if (draining) {
+        if (pending_count == pending_capacity) {
+            pending_capacity = pending_capacity == 0 ? 64 : pending_capacity * 2;
+            pending = realloc(pending, pending_capacity * sizeof(Object *));
+            if (pending == NULL) {
+                out_of_memory();
+            }
+        }
+        pending[pending_count++] = object;
         return;
     }
     draining = true;
+    free_object(object);
     while (pending_count > 0) {
-        Object *next = pending[--pending_count];
-        if (next->drop != NULL) {
-            next->drop(next);
-        }
-        object_free(next);
-        count_live(-1);
-        if (track_peak) {
-            atomic_fetch_sub_explicit(&tracked_objects, 1, memory_order_relaxed);
-        }
+        free_object(pending[--pending_count]);
     }
     draining = false;
 }
@@ -3596,6 +3686,13 @@ static void list_drop(Object *object) {
     if (list->element->release == NULL) {
         return;
     }
+    if (list->element->release == destrier_release_slot) {
+        Object **items = (Object **)list->data;
+        for (int64_t index = 0; index < list->length; index++) {
+            release_object(items[index]);
+        }
+        return;
+    }
     for (int64_t index = 0; index < list->length; index++) {
         list->element->release(list->data + index * list->element->size);
     }
@@ -3790,17 +3887,14 @@ __attribute__((constructor)) static void make_ascii_strings(void) {
 static void pieces_add_string(Pieces *pieces, const TypeInfo *info, String *piece) {
     if (pieces->list == NULL || pieces->list->length == pieces->capacity) {
         int64_t capacity = pieces->capacity == 0 ? 8 : pieces->capacity * 2;
-        List *grown = destrier_list_new(info, capacity);
-        grown->length = 0;
-        if (pieces->list != NULL) {
-            memcpy(grown->data, pieces->list->data,
-                   (size_t)(pieces->list->length * (int64_t)sizeof(String *)));
-            grown->length = pieces->list->length;
-            // The strings moved to the new list.
+        if (pieces->list == NULL) {
+            pieces->list = destrier_list_new(info, capacity);
             pieces->list->length = 0;
-            destrier_release(pieces->list);
+        } else {
+            // Nothing else holds the list yet: it grows where it is when
+            // the allocator has room.
+            pieces->list = object_resize(pieces->list, sizeof(List) + (size_t)capacity * sizeof(String *));
         }
-        pieces->list = grown;
         pieces->capacity = capacity;
     }
     memcpy(pieces->list->data + pieces->list->length * (int64_t)sizeof(String *), &piece,
@@ -4107,6 +4201,29 @@ String *destrier_string_case(String *string, int64_t upper) {
     }
     String *result = destrier_string_new(buffer, written);
     free(buffer);
+    return result;
+}
+
+// `destrier_string_case` for a string whose reference the caller hands
+// over: when nothing else holds it and it is ASCII, its letters change in
+// place (`text.replace(...).uppercase()` makes one string, not two).
+String *destrier_string_case_owned(String *string, int64_t upper) {
+    if (atomic_load_explicit(&string->header.count, memory_order_acquire) == 1) {
+        int64_t ascii = 0;
+        while (ascii < string->length && (unsigned char)string->bytes[ascii] < 0x80) {
+            ascii++;
+        }
+        if (ascii == string->length) {
+            char from = upper ? 'a' : 'A';
+            for (int64_t index = 0; index < string->length; index++) {
+                char byte = string->bytes[index];
+                string->bytes[index] = (char)((unsigned char)(byte - from) < 26 ? byte ^ 0x20 : byte);
+            }
+            return string;
+        }
+    }
+    String *result = destrier_string_case(string, upper);
+    destrier_release(string);
     return result;
 }
 
@@ -8802,6 +8919,8 @@ static int32_t run_on_pool(const BlockInfo *info, void *frame) {
         atomic_init(&block.released[edge], false);
     }
 
+    // Other threads may touch objects from now on (see `destrier_sharing`).
+    sharing_begin();
     // Pushed last to first, so this thread takes them in source order and
     // other threads steal from the end.
     for (int32_t node = count - 1; node >= 0; node--) {
@@ -8815,6 +8934,7 @@ static int32_t run_on_pool(const BlockInfo *info, void *frame) {
     // around the recursion, say) could keep it long after its own block is
     // done, holding up whatever waits for the statement.
     help_until_done(&block.remaining, false, split ? block.depth : INT64_MIN);
+    sharing_end();
     waited += now() - started;
     awaited_work += atomic_load_explicit(&block.work, memory_order_relaxed);
     if (info->profile != NULL) {
@@ -10655,6 +10775,7 @@ static void start_debugger(void) {
         exit(0);
     }
     pthread_t listener;
+    destrier_sharing_forever();
     pthread_create(&listener, NULL, debug_listener, NULL);
     pthread_detach(listener);
 }
