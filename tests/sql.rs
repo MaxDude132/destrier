@@ -1962,7 +1962,11 @@ fn vector_index_follows_other_programs(kind: &str, location: &str, reset: Option
     if let Some(reset) = reset {
         let reset = build(&work, "reset", reset);
         let output = run(&work, &reset, 1);
-        assert!(output.status.success(), "cannot empty the database");
+        assert!(
+            output.status.success(),
+            "cannot empty the database:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
     let started = Command::new(&searcher)
         .current_dir(&work)
@@ -1998,7 +2002,19 @@ fn mongo_vector_index_follows_other_programs() {
         eprintln!("skipped: set DESTRIER_MONGO_URL to test MongoDB");
         return;
     };
-    let url = url.replace("/dt_test", "/dt_vector_others");
+    // A database of its own: `mongo()` drops the one the URL names while
+    // this test runs.
+    let (address, options) = url.split_once('?').unwrap_or((&url, ""));
+    let host_end = address.find("://").map_or(0, |at| at + 3);
+    let host = match address[host_end..].find('/') {
+        Some(slash) => &address[..host_end + slash],
+        None => address,
+    };
+    let url = if options.is_empty() {
+        format!("{host}/dt_vector_others")
+    } else {
+        format!("{host}/dt_vector_others?{options}")
+    };
     let location = format!("mongo({url:?})");
     let reset = format!(
         "from sql import mongo, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
