@@ -782,7 +782,7 @@ A websocket is a class annotated with `@app.websocket(path)`. Each connection ha
 | `on_topic(topic: String, text: String) -> Reply<C>` | a message was published to a topic the connection joined | the text is sent to the client as it is |
 | `on_close() -> Reply<C>` | the connection ended | nothing happens |
 
-`Reply(state, send = [...], join = [...], leave = [...], publish = [...], close = false)` sends texts to this client, joins or leaves topics, publishes `Pair(topic, text)` messages to every connection that joined the topic, and closes the connection. Methods stay pure: the server does what the reply says.
+`Reply(state, send = [...], join = [...], leave = [...], publish = [...], close = false)` sends texts to this client, joins or leaves topics, publishes `Pair(topic, text)` messages to every connection that joined the topic, and closes the connection. Methods stay pure: the server does what the reply says. Topics are joined and left before the texts are sent, so a client that has read a reply's texts (a welcome) gets every message published after that.
 
 ```destrier check
 from server import Server, Reply

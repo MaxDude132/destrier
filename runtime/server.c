@@ -3427,11 +3427,9 @@ static bool web_socket_apply(WebConnection *connection, const char *kind, char *
     for (int list = 0; list < 4; list++) {
         lists[list] = web_field_at(&step, 2 + (size_t)list);
     }
-    WebFields sends = web_fields(lists[0], strlen(lists[0]));
-    for (size_t item = 0; item < sends.count && open; item++) {
-        open = web_send_frame(connection, 1, sends.items[item], sends.lengths[item]);
-    }
-    web_fields_free(&sends);
+    // Topics are joined and left before anything is sent: a client that
+    // reads what the reply sends (a welcome) is in its topics by then, so a
+    // publish made after that reaches it.
     WebFields joins = web_fields(lists[1], strlen(lists[1]));
     for (size_t item = 0; item < joins.count && strcmp(kind, "close") != 0; item++) {
         web_join(connection, joins.items[item]);
@@ -3442,6 +3440,11 @@ static bool web_socket_apply(WebConnection *connection, const char *kind, char *
         web_leave(connection, leaves.items[item]);
     }
     web_fields_free(&leaves);
+    WebFields sends = web_fields(lists[0], strlen(lists[0]));
+    for (size_t item = 0; item < sends.count && open; item++) {
+        open = web_send_frame(connection, 1, sends.items[item], sends.lengths[item]);
+    }
+    web_fields_free(&sends);
     WebFields publishes = web_fields(lists[3], strlen(lists[3]));
     for (size_t item = 0; item + 1 < publishes.count; item += 2) {
         web_deliver(publishes.items[item], publishes.items[item + 1]);
