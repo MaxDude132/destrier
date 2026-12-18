@@ -685,7 +685,86 @@ run()!
     clear();
     mongo_indexes_checked(&work, &url);
     clear();
+    mongo_find_checked(&work, &location);
+    clear();
     let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Plain queries of one collection read with `find` (a missing optional
+/// field is none, skip and limit, `in` lists, ties going down newest
+/// first), and the others with an aggregation.
+fn mongo_find_checked(work: &Path, location: &str) {
+    let program = build(
+        work,
+        "found",
+        &format!(
+            r#"from sql import mongo, SqlError
+
+database Ranks on {location} {{
+    table Player {{
+        name: String
+        team: Int
+        score: Int
+        note: String?
+    }}
+}}
+
+fun name_of(player: Player) -> String {{
+    player.name
+}}
+
+fun run() -> Unit ! SqlError {{
+    Player.create("ann", 1, 5, "captain")!
+    Player.create("bob", 1, 7)!
+    Player.create("cy", 1, 5)!
+    Player.create("dee", 2, 9)!
+    Player.create("eve", 1, 3)!
+    print(Player.get(Player.id == 2)!.note ?? "no note")
+    print(Player.get(Player.id == 1)!.note ?? "no note")
+    down = Player.filter(Player.team == 1).order_by(Player.score.descending()).all()!
+    print(down.map(name_of).join(" "))
+    up = Player.filter(Player.team == 1).order_by(Player.score).skip(1).limit(2).all()!
+    print(up.map(name_of).join(" "))
+    listed = Player.filter([4, 1, 9].contains(Player.id)).all()!
+    print(listed.map(name_of).join(" "))
+    nobody = Player.filter(Player.team == 3).first()!
+    print(nobody ? nobody.name : "nobody")
+    print(Player.filter(Player.team == 1).limit(0).all()!.length())
+    print(Player.filter(Player.name.contains("e")).count()!)
+}}
+
+run()!
+"#
+        ),
+    );
+    let output = Command::new(&program)
+        .current_dir(work)
+        .env("DESTRIER_MONGO_LOG", "1")
+        .output()
+        .expect("the program runs");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "no note\ncaptain\nbob cy ann eve\nann cy\nann dee\nnobody\n0\n2\n",
+        "on MongoDB; errors:\n{errors}"
+    );
+    let finds = errors
+        .lines()
+        .filter(|line| line.contains("{\"find\":\"player\""))
+        .count();
+    let aggregates: Vec<&str> = errors
+        .lines()
+        .filter(|line| line.contains("{\"aggregate\":\"player\""))
+        .collect();
+    // `limit(0)` sends nothing; a list the program gives (`contains`) is
+    // a filter too.
+    assert_eq!(finds, 6, "{errors}");
+    // Only the `contains` count is an aggregation.
+    assert_eq!(aggregates.len(), 1, "{aggregates:?}");
+    assert!(
+        errors.contains("\"sort\":{\"score\":-1,\"_id\":-1}"),
+        "ties going down, newest first: {errors}"
+    );
 }
 
 /// The derived indexes of `INDEXED` on an empty MongoDB database: made

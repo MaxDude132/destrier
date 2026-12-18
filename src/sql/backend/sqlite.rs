@@ -2,10 +2,12 @@
 //! case, as on Postgres, and give `lower` the runtime's Unicode lowercase,
 //! so the shared spelling of statements holds.
 
-use super::{Backend, trigger_body, trigger_timing};
+use super::{Backend, THEN, trigger_body, trigger_timing};
 use crate::sql::analyze::Kind;
 use crate::sql::migrate::{Change, Followed, Link, schema_table, sql_column};
+use crate::sql::query::{Conflict, Rows, Value};
 use crate::sql::schema::{self, Schema, quote};
+use std::fmt::Write;
 
 pub struct Sqlite;
 
@@ -45,6 +47,36 @@ impl Backend for Sqlite {
             "CHECK (json_array_length({}) = {size})",
             quote(&column.name)
         ))
+    }
+
+    /// One row inserted gives back its row read right after (the select
+    /// after \x1d, see `sqlite_execute_gated` in runtime/sql.c) rather
+    /// than through `RETURNING`, which SQLite runs as a trigger: it fills a
+    /// table of its own and opens a statement journal for every insert,
+    /// four times the cost of the insert itself. An insert that may add no
+    /// row (a conflict clause) or several (rows of a select) keeps
+    /// `RETURNING`.
+    fn insert_returning(
+        &self,
+        out: &mut String,
+        table: &str,
+        rows: &Rows,
+        conflict: &Option<Conflict>,
+        returning: &[Value],
+    ) {
+        if returning.is_empty() {
+            return;
+        }
+        if conflict.is_some() || matches!(rows, Rows::Select(_)) {
+            self.returning(out, returning);
+            return;
+        }
+        let _ = write!(
+            out,
+            "{THEN}SELECT {} FROM {} WHERE \"id\" = last_insert_rowid()",
+            self.values(returning),
+            quote(table)
+        );
     }
 
     fn bool_literal(&self, value: bool) -> &'static str {

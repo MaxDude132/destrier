@@ -85,7 +85,7 @@ pub trait Backend: Sync {
                         );
                     }
                 }
-                self.returning(&mut out, returning);
+                self.insert_returning(&mut out, table, rows, conflict, returning);
             }
             Statement::Update {
                 table,
@@ -111,6 +111,20 @@ pub trait Backend: Sync {
             }
         }
         out
+    }
+
+    /// The rows an insert gives back: `RETURNING`, unless the database
+    /// has a faster way.
+    fn insert_returning(
+        &self,
+        out: &mut String,
+        table: &str,
+        rows: &Rows,
+        conflict: &Option<Conflict>,
+        returning: &[Value],
+    ) {
+        let _ = (table, rows, conflict);
+        self.returning(out, returning);
     }
 
     fn returning(&self, out: &mut String, returning: &[Value]) {
