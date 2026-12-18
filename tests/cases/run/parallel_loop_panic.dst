@@ -13,3 +13,5 @@ for n in 10..20 {
     value = checked(n)
     print(value)
 }
+
+// Run again on one thread.
