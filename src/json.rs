@@ -341,7 +341,8 @@ impl Generator<'_> {
                         continue;
                     }
                     let read = self.reader(field_type);
-                    let read = format!("{at}({read}({field_of}(fields, \"{field}\")), \".{field}\")");
+                    let read =
+                        format!("{at}({read}({field_of}(fields, \"{field}\")), \".{field}\")");
                     if index < required {
                         let _ = writeln!(body, "    read{index} = {read}");
                         checks.push(format!("{errors}(read{index})"));
@@ -451,9 +452,7 @@ impl Generator<'_> {
                     ""
                 };
                 // One string made of the three parts, sized once.
-                format!(
-                    "    joined = value{list}.map({write}).join(\",\")\n    \"[{{joined}}]\""
-                )
+                format!("    joined = value{list}.map({write}).join(\",\")\n    \"[{{joined}}]\"")
             }
             Type::Map(_, item) => {
                 let write = self.writer(item);
