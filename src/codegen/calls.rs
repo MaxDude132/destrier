@@ -1357,6 +1357,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "character_of" => vec!["code".into()],
             "json_quoted" | "json_tokens" => vec!["text".into()],
             "json_token_position" => vec!["text".into(), "index".into()],
+            "json_build" => vec!["text".into(), "make".into(), "field".into()],
             _ => return Ok(None),
         };
         let hints = vec![None; names.len()];
@@ -1531,6 +1532,42 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Value {
                     value: tokens,
                     ty: CType::List(Rc::new(CType::String)),
+                }
+            }
+            "json_build" => {
+                let [text, make, field] =
+                    <[Value<'ctx>; 3]>::try_from(values).expect("three arguments");
+                let (CType::Function(make_type), CType::Function(field_type)) =
+                    (make.ty.clone(), field.ty.clone())
+                else {
+                    return Err(CodegenError::new(
+                        "internal error: JSON values are made by functions",
+                        span,
+                    ));
+                };
+                let json = make_type.return_type.clone();
+                let json_info = self.type_info(&json)?;
+                let pair_info = self.type_info(&field_type.return_type)?;
+                let make_adapter = self.adapter(&make_type)?;
+                let field_adapter = self.adapter(&field_type)?;
+                let built = self.call_runtime_value(
+                    "destrier_json_build",
+                    &[
+                        text.value,
+                        make.value,
+                        make_adapter.as_global_value().as_pointer_value().into(),
+                        field.value,
+                        field_adapter.as_global_value().as_pointer_value().into(),
+                        json_info.into(),
+                        pair_info.into(),
+                    ],
+                )?;
+                self.release(text.value, &CType::String)?;
+                self.release(make.value, &make.ty)?;
+                self.release(field.value, &field.ty)?;
+                Value {
+                    value: built,
+                    ty: CType::List(Rc::new(json)),
                 }
             }
             "regex_run" => {
