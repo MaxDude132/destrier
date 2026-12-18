@@ -82,6 +82,7 @@ typedef struct WebText {
     char *bytes;
     size_t length;
     size_t capacity;
+    bool borrowed;  // `bytes` is a buffer on the caller's stack, not to be freed
 } WebText;
 
 static void web_add(WebText *text, const char *bytes, size_t length) {
@@ -90,7 +91,14 @@ static void web_add(WebText *text, const char *bytes, size_t length) {
         while (capacity < text->length + length + 1) {
             capacity *= 2;
         }
-        text->bytes = realloc(text->bytes, capacity);
+        if (text->borrowed) {
+            char *grown = allocate_bytes(capacity);
+            memcpy(grown, text->bytes, text->length);
+            text->bytes = grown;
+            text->borrowed = false;
+        } else {
+            text->bytes = realloc(text->bytes, capacity);
+        }
         if (text->bytes == NULL) {
             out_of_memory();
         }
@@ -103,6 +111,31 @@ static void web_add(WebText *text, const char *bytes, size_t length) {
 
 static void web_add_c(WebText *text, const char *bytes) {
     web_add(text, bytes, strlen(bytes));
+}
+
+// Writes `number` in decimal at the end of `out` (20 bytes of room), and
+// gives where it starts.
+static char *web_digits(size_t number, char *out_end) {
+    char *at = out_end;
+    do {
+        *--at = (char)('0' + number % 10);
+        number /= 10;
+    } while (number != 0);
+    return at;
+}
+
+static void web_add_number(WebText *text, size_t number) {
+    char room[24];
+    char *start = web_digits(number, room + sizeof room);
+    web_add(text, start, (size_t)(room + sizeof room - start));
+}
+
+// A field's start: its length in bytes, then `:`.
+static void web_add_length(WebText *text, size_t length) {
+    char room[24];
+    room[23] = ':';
+    char *start = web_digits(length, room + 23);
+    web_add(text, start, (size_t)(room + sizeof room - start));
 }
 
 static void web_add_format(WebText *text, const char *format, ...) {
@@ -179,9 +212,9 @@ static void web_field(WebText *text, const char *bytes, size_t length) {
     size_t index = 0;
     // The usual case, well-formed text, is checked and copied at once.
     while (index < length) {
-        if (at[index] < 0x80) {
-            index++;
-            continue;
+        index += (size_t)ascii_run(at + index, (int64_t)(length - index));
+        if (index == length) {
+            break;
         }
         size_t sequence = web_utf8_sequence(at + index, length - index);
         if (sequence == 0) {
@@ -190,7 +223,7 @@ static void web_field(WebText *text, const char *bytes, size_t length) {
         index += sequence;
     }
     if (index == length) {
-        web_add_format(text, "%zu:", length);
+        web_add_length(text, length);
         web_add(text, bytes, length);
         return;
     }
@@ -211,7 +244,7 @@ static void web_field(WebText *text, const char *bytes, size_t length) {
             index++;
         }
     }
-    web_add_format(text, "%zu:", clean.length);
+    web_add_length(text, clean.length);
     if (clean.length > 0) {
         web_add(text, clean.bytes, clean.length);
     }
@@ -220,7 +253,7 @@ static void web_field(WebText *text, const char *bytes, size_t length) {
 
 // Adds bytes as a field as they are: a request's body.
 static void web_field_bytes(WebText *text, const char *bytes, size_t length) {
-    web_add_format(text, "%zu:", length);
+    web_add_length(text, length);
     web_add(text, bytes, length);
 }
 
@@ -375,6 +408,7 @@ typedef struct WebConnection {
     bool continued;   // "100 Continue" was sent for the request buffered
     bool ended;       // the client closed its side
     bool handshaken;  // TLS
+    bool unread;      // `web_take` stopped with the buffer full: bytes may wait in the socket
     int64_t deadline; // when a quiet connection is closed (or pinged)
     pthread_mutex_t lock;
     uint32_t slot;
@@ -424,6 +458,9 @@ typedef struct WebTurn {
     size_t count;
     // An earlier request needs one of its files: it must give way.
     bool wounded;
+    // In `web_turns`: only once it claimed a file (a request that claims
+    // none holds nothing up, and nobody needs to see it).
+    bool listed;
     struct WebTurn *next;
 } WebTurn;
 
@@ -431,21 +468,13 @@ static pthread_mutex_t web_turn_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t web_turn_changed = PTHREAD_COND_INITIALIZER;
 static WebTurn *web_turns = NULL;
 static WebTurn *web_last_turn = NULL;
-static int64_t web_turn_counter = 0;
+static _Atomic int64_t web_turn_counter = 0;
 static _Thread_local WebTurn *web_turn = NULL;
 
 static void web_turn_begin(void) {
     WebTurn *turn = allocate_bytes(sizeof(WebTurn));
     memset(turn, 0, sizeof(WebTurn));
-    pthread_mutex_lock(&web_turn_lock);
-    turn->number = ++web_turn_counter;
-    if (web_last_turn == NULL) {
-        web_turns = turn;
-    } else {
-        web_last_turn->next = turn;
-    }
-    web_last_turn = turn;
-    pthread_mutex_unlock(&web_turn_lock);
+    turn->number = atomic_fetch_add(&web_turn_counter, 1) + 1;
     web_turn = turn;
 }
 
@@ -465,6 +494,10 @@ static void web_turn_end(void) {
         return;
     }
     web_turn = NULL;
+    if (!turn->listed) {
+        free(turn);
+        return;
+    }
     pthread_mutex_lock(&web_turn_lock);
     WebTurn *previous = NULL;
     for (WebTurn *other = web_turns; other != NULL; other = other->next) {
@@ -521,6 +554,15 @@ static bool server_claim(const char *normalized) {
             }
         }
         if (holder == NULL) {
+            if (!turn->listed) {
+                turn->listed = true;
+                if (web_last_turn == NULL) {
+                    web_turns = turn;
+                } else {
+                    web_last_turn->next = turn;
+                }
+                web_last_turn = turn;
+            }
             turn->targets = realloc(turn->targets, (turn->count + 1) * sizeof(char *));
             if (turn->targets == NULL) {
                 out_of_memory();
@@ -553,7 +595,7 @@ static bool server_claim(const char *normalized) {
 // Whether the thread's request must give way before it commits.
 static bool server_must_retry(void) {
     WebTurn *turn = web_turn;
-    if (turn == NULL) {
+    if (turn == NULL || !turn->listed) {
         return false;
     }
     pthread_mutex_lock(&web_turn_lock);
@@ -565,7 +607,7 @@ static bool server_must_retry(void) {
 // Once the thread's outermost group is done: its files are free.
 static void server_turn_done(void) {
     WebTurn *turn = web_turn;
-    if (turn == NULL) {
+    if (turn == NULL || !turn->listed) {
         return;
     }
     pthread_mutex_lock(&web_turn_lock);
@@ -741,6 +783,16 @@ static bool web_readable_now(WebConnection *connection) {
     return ready > 0;
 }
 
+// The most a connection's buffer holds: enough for the largest request
+// allowed. What is beyond waits in the socket until the buffer is read.
+static size_t web_buffer_most(void) {
+    size_t most = web_body_limit + WEB_HEAD_LIMIT + 65536;
+    if (most < WEB_MESSAGE_LIMIT + 65536) {
+        most = WEB_MESSAGE_LIMIT + 65536;
+    }
+    return most;
+}
+
 // Takes the bytes that have arrived into the buffer, without waiting for
 // more. Sets `ended` when the client closed its side, `failed` when the
 // connection broke. True when bytes came.
@@ -755,13 +807,13 @@ static bool web_take(WebConnection *connection) {
         connection->start = 0;
     }
     bool took = false;
-    // Enough for the largest request allowed: what is beyond waits in the
-    // socket until the buffer is read.
-    size_t most = web_body_limit + WEB_HEAD_LIMIT + 65536;
-    if (most < WEB_MESSAGE_LIMIT + 65536) {
-        most = WEB_MESSAGE_LIMIT + 65536;
-    }
-    while (connection->end < most) {
+    size_t most = web_buffer_most();
+    connection->unread = false;
+    for (;;) {
+        if (connection->end >= most) {
+            connection->unread = true;
+            break;
+        }
         if (connection->capacity - connection->end < 16384) {
             connection->capacity = connection->capacity == 0 ? 32768 : connection->capacity * 2;
             connection->buffer = realloc(connection->buffer, connection->capacity);
@@ -799,6 +851,9 @@ static bool web_take(WebConnection *connection) {
         }
         connection->end += (size_t)received;
         took = true;
+        if (connection->tls == NULL && (size_t)received < room) {
+            break;  // what had come is all read: asking again would only say so
+        }
     }
     return took;
 }
@@ -835,6 +890,9 @@ typedef struct WebRequest {
     size_t header_count;
     char *body;
     size_t body_length;
+    // The body is in the connection's buffer (not its own copy): it stays
+    // there until the request is answered.
+    bool body_borrowed;
     bool keep_alive;
 } WebRequest;
 
@@ -849,7 +907,9 @@ static void web_request_free(WebRequest *request) {
     }
     free(request->names);
     free(request->values);
-    free(request->body);
+    if (!request->body_borrowed) {
+        free(request->body);
+    }
     *request = (WebRequest){0};
 }
 
@@ -1138,8 +1198,11 @@ static int web_parse_request(WebConnection *connection, WebRequest *request) {
         if (!web_need(connection, length)) {
             return 400;
         }
-        request->body = web_copy(connection->buffer + connection->start, length);
+        // Read where it is: the buffer moves only once the request has
+        // been answered.
+        request->body = connection->buffer + connection->start;
         request->body_length = length;
+        request->body_borrowed = true;
         connection->start += length;
     }
     return 1;
@@ -1166,9 +1229,34 @@ static int web_read_request(WebConnection *connection, WebRequest *request) {
 // ----- Calling Destrier ------------------------------------------------------------------
 
 // Gives `text` to the program's answer function; NULL when it panicked.
+static String *web_call_string(String *argument);
+
 static String *web_call(WebText *text) {
-    String *argument = destrier_string_new(text->bytes == NULL ? "" : text->bytes,
-                                         (int64_t)text->length);
+    return web_call_string(destrier_string_new(text->bytes == NULL ? "" : text->bytes,
+                                             (int64_t)text->length));
+}
+
+// The text with `insert` put in at byte `at`, as one string: a request's
+// body goes straight from the connection's buffer into it.
+static String *web_string_with(WebText *text, size_t at, const char *insert,
+                               size_t insert_length) {
+    int64_t length = (int64_t)(text->length + insert_length);
+    String *string = destrier_allocate((int64_t)sizeof(String) + length + 1, NULL);
+    string->length = length;
+    if (at > 0) {
+        memcpy(string->bytes, text->bytes, at);
+    }
+    if (insert_length > 0) {
+        memcpy(string->bytes + at, insert, insert_length);
+    }
+    if (text->length > at) {
+        memcpy(string->bytes + at + insert_length, text->bytes + at, text->length - at);
+    }
+    string->bytes[length] = '\0';
+    return string;
+}
+
+static String *web_call_string(String *argument) {
     String *result = NULL;
     Boundary here;
     here.outer = boundary;
@@ -1224,9 +1312,80 @@ static void web_date(char *out, size_t room) {
     strftime(out, room, "%a, %d %b %Y %H:%M:%S GMT", &parts);
 }
 
+// The `date` header's value, written once a second per thread.
+static _Thread_local time_t web_date_second = 0;
+static _Thread_local char web_date_text[40];
+static _Thread_local size_t web_date_length = 0;
+
+static void web_add_date(WebText *text) {
+    time_t moment = time(NULL);
+    if (moment != web_date_second || web_date_length == 0) {
+        web_date(web_date_text, sizeof web_date_text);
+        web_date_length = strlen(web_date_text);
+        web_date_second = moment;
+    }
+    web_add(text, "date: ", 6);
+    web_add(text, web_date_text, web_date_length);
+    web_add(text, "\r\n", 2);
+}
+
+// Sends two pieces as one: a response's head and its body, without
+// copying the body after the head.
+static bool web_send_two(WebConnection *connection, const char *first, size_t first_length,
+                         const char *second, size_t second_length) {
+    if (connection->failed) {
+        return false;
+    }
+    if (connection->tls != NULL || second_length == 0) {
+        return web_send(connection, first, first_length) &&
+               (second_length == 0 || web_send(connection, second, second_length));
+    }
+    struct iovec pieces[2] = {
+        {(void *)first, first_length},
+        {(void *)second, second_length},
+    };
+    struct iovec *piece = pieces;
+    int count = 2;
+    while (count > 0) {
+        struct msghdr message;
+        memset(&message, 0, sizeof message);
+        message.msg_iov = piece;
+        message.msg_iovlen = (size_t)count;
+        ssize_t sent = sendmsg(connection->socket, &message, MSG_NOSIGNAL);
+        if (sent < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            connection->failed = true;
+            return false;
+        }
+        size_t left = (size_t)sent;
+        while (count > 0 && left >= piece->iov_len) {
+            left -= piece->iov_len;
+            piece++;
+            count--;
+        }
+        if (count > 0) {
+            piece->iov_base = (char *)piece->iov_base + left;
+            piece->iov_len -= left;
+        }
+    }
+    return true;
+}
+
 // Adds a header line, leaving out line breaks a value could smuggle in.
 static void web_add_header(WebText *text, const char *name, size_t name_length,
                            const char *value, size_t value_length) {
+    // The usual case: nothing to leave out.
+    if (memchr(name, ':', name_length) == NULL && memchr(name, '\r', name_length) == NULL &&
+        memchr(name, '\n', name_length) == NULL && memchr(value, '\r', value_length) == NULL &&
+        memchr(value, '\n', value_length) == NULL) {
+        web_add(text, name, name_length);
+        web_add(text, ": ", 2);
+        web_add(text, value, value_length);
+        web_add(text, "\r\n", 2);
+        return;
+    }
     for (size_t index = 0; index < name_length; index++) {
         char letter = name[index];
         if (letter != '\r' && letter != '\n' && letter != ':') {
@@ -1273,8 +1432,14 @@ static int web_send_response(WebConnection *connection, String *response, bool k
     if (status < 100 || status > 999) {
         status = 500;
     }
-    WebText text = {0};
-    web_add_format(&text, "HTTP/1.1 %d ", status);
+    // The head is written in a buffer on the stack when it fits.
+    char room[1024];
+    WebText text = {room, 0, sizeof room, true};
+    char status_line[] = "HTTP/1.1 000 ";
+    status_line[9] = (char)('0' + status / 100);
+    status_line[10] = (char)('0' + status / 10 % 10);
+    status_line[11] = (char)('0' + status % 10);
+    web_add(&text, status_line, sizeof status_line - 1);
     web_add(&text, reason, reason_length);
     web_add(&text, "\r\n", 2);
     bool has_server = false;
@@ -1308,23 +1473,29 @@ static int web_send_response(WebConnection *connection, String *response, bool k
             piece = newline + 1;
         }
     }
-    char date[64];
-    web_date(date, sizeof date);
-    web_add_format(&text, "date: %s\r\n", date);
+    web_add_date(&text);
     if (!has_server) {
         web_add_c(&text, "server: destrier\r\n");
     }
     web_add_c(&text, keep_alive ? "connection: keep-alive\r\n" : "connection: close\r\n");
     bool bodiless = status < 200 || status == 204 || status == 304;
     if (!bodiless) {
-        web_add_format(&text, "content-length: %zu\r\n", body_length);
+        web_add(&text, "content-length: ", 16);
+        web_add_number(&text, body_length);
+        web_add(&text, "\r\n", 2);
     }
     web_add(&text, "\r\n", 2);
-    if (!bodiless && !connection->head_only) {
+    bool with_body = !bodiless && !connection->head_only;
+    if (with_body && body_length <= 8192) {
+        // A small body goes in the same buffer: one copy is less than a
+        // second piece to send.
         web_add(&text, body, body_length);
+        with_body = false;
     }
-    web_send_text(connection, &text);
-    free(text.bytes);
+    web_send_two(connection, text.bytes, text.length, body, with_body ? body_length : 0);
+    if (!text.borrowed) {
+        free(text.bytes);
+    }
     return status;
 }
 
@@ -1332,7 +1503,11 @@ static bool web_multipart(const char *type, const char *body, size_t length, Web
                           char ***files, size_t *file_count);
 
 // The Destrier text of a request.
-static void web_request_text(WebConnection *connection, WebRequest *request, WebText *text) {
+// The request as fields, for the program. With `body_at`, the body's bytes
+// are left out (its length is written) and `*body_at` says where they go:
+// SIZE_MAX when the body is not a field (a parsed multipart form).
+static void web_request_text(WebConnection *connection, WebRequest *request, WebText *text,
+                             size_t *body_at) {
     web_field_c(text, "request");
     char number[32];
     snprintf(number, sizeof number, "%" PRId64, connection->id);
@@ -1382,6 +1557,12 @@ static void web_request_text(WebConnection *connection, WebRequest *request, Web
                                    &connection->uploads, &connection->upload_count);
     if (multipart) {
         web_field(text, "", 0);
+        if (body_at != NULL) {
+            *body_at = SIZE_MAX;
+        }
+    } else if (body_at != NULL) {
+        web_add_length(text, request->body_length);
+        *body_at = text->length;
     } else {
         web_field_bytes(text, request->body, request->body_length);
     }
@@ -3508,7 +3689,7 @@ static bool web_socket_open(WebConnection *connection, WebRequest *request, size
     destrier_base64(digest, sizeof digest, accept, sizeof accept);
     // `on_open` reads the request first, and may refuse it with an answer.
     WebText upgrade = {0};
-    web_request_text(connection, request, &upgrade);
+    web_request_text(connection, request, &upgrade, NULL);
     web_turn_begin();
     String *opened = web_socket_call(connection, index, "open", "", "", 0, "", &upgrade);
     web_turn_end();
@@ -3712,8 +3893,12 @@ static int web_answer_request(WebConnection *connection, WebRequest *request, bo
     }
     web_turn_begin();
     WebText text = {0};
-    web_request_text(connection, request, &text);
-    String *response = web_call(&text);
+    size_t body_at = 0;
+    web_request_text(connection, request, &text, &body_at);
+    String *response =
+        web_call_string(body_at == SIZE_MAX
+                            ? web_string_with(&text, text.length, "", 0)
+                            : web_string_with(&text, body_at, request->body, request->body_length));
     free(text.bytes);
     if (response == NULL) {
         status = 500;
@@ -3778,7 +3963,9 @@ static bool web_http_serve(WebConnection *connection, unsigned wanted) {
         if (read == 0) {
             // Not all there: what came while the last one was answered,
             // without a round through the poller.
-            if (!connection->ended && web_take(connection)) {
+            // Only when part of one is here: a client that waits for each
+            // answer has sent nothing more, and the poller says when it has.
+            if (!connection->ended && web_buffered(connection) > 0 && web_take(connection)) {
                 continue;
             }
             break;
@@ -3946,6 +4133,32 @@ static bool web_poller_watch(int descriptor, uint64_t token, bool first) {
 #endif
 }
 
+// Connections are watched edge-triggered with epoll: told about once when
+// bytes come, and never asked again (no system call per request). A thread
+// that has the connection reads until the socket is empty (or the buffer
+// full, `unread`); bytes that come after are a new edge. Reports that come
+// while a thread has it only set `wanted` (see `web_take_readable`).
+#if defined(__linux__) && !defined(DESTRIER_KQUEUE)
+#define WEB_EDGE 1
+#else
+#define WEB_EDGE 0
+#endif
+
+static bool web_poller_watch_connection(int descriptor, uint64_t token, bool first) {
+#if WEB_EDGE
+    if (!first) {
+        return true;
+    }
+    struct epoll_event event;
+    memset(&event, 0, sizeof event);
+    event.events = EPOLLIN | EPOLLET;
+    event.data.u64 = token;
+    return epoll_ctl(web_poller, EPOLL_CTL_ADD, descriptor, &event) == 0;
+#else
+    return web_poller_watch(descriptor, token, first);
+#endif
+}
+
 static void web_poller_forget(int descriptor) {
 #if defined(__linux__) && !defined(DESTRIER_KQUEUE)
     struct epoll_event event;
@@ -3958,23 +4171,110 @@ static void web_poller_forget(int descriptor) {
 #endif
 }
 
-// Waits for one report: 1 (and its token), 0 after `milliseconds`.
+// Reports taken from the poller together, beyond the one the thread that
+// took them answers first: the next thread to look for work takes them
+// here, before asking the poller (a system call per request saved under
+// load). When threads wait on the poller meanwhile, one is woken for them
+// through the ready pipe.
+#define WEB_BATCH 32
+static pthread_mutex_t web_pending_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t web_pending[WEB_BATCH * 64];
+static size_t web_pending_first = 0;
+static _Atomic size_t web_pending_count = 0;  // from web_pending_first
+
+static bool web_pending_take(uint64_t *token) {
+    if (atomic_load_explicit(&web_pending_count, memory_order_relaxed) == 0) {
+        return false;
+    }
+    pthread_mutex_lock(&web_pending_lock);
+    size_t count = atomic_load(&web_pending_count);
+    bool took = count > 0;
+    if (took) {
+        *token = web_pending[web_pending_first++];
+        atomic_store(&web_pending_count, count - 1);
+        if (count == 1) {
+            web_pending_first = 0;
+        }
+    }
+    pthread_mutex_unlock(&web_pending_lock);
+    return took;
+}
+
+// Keeps reports for other threads. Gives those that did not fit back
+// (how many were kept).
+static size_t web_pending_keep(const uint64_t *tokens, size_t count) {
+    pthread_mutex_lock(&web_pending_lock);
+    size_t held = atomic_load(&web_pending_count);
+    size_t room = sizeof web_pending / sizeof web_pending[0];
+    if (web_pending_first > 0 && web_pending_first + held + count > room) {
+        memmove(web_pending, web_pending + web_pending_first, held * sizeof(uint64_t));
+        web_pending_first = 0;
+    }
+    size_t kept = count;
+    if (web_pending_first + held + kept > room) {
+        kept = room - web_pending_first - held;
+    }
+    memcpy(web_pending + web_pending_first + held, tokens, kept * sizeof(uint64_t));
+    atomic_store(&web_pending_count, held + kept);
+    pthread_mutex_unlock(&web_pending_lock);
+    return kept;
+}
+
+// Reports that did not fit in `web_pending`: the thread that took them
+// answers them itself, first.
+static _Thread_local uint64_t web_mine[WEB_BATCH];
+static _Thread_local size_t web_mine_count = 0;
+
+static void web_take_later(uint64_t token) {
+    web_mine[web_mine_count++] = token;
+}
+
+// The next report this thread answers without asking the poller: its own,
+// then those kept for any thread.
+static bool web_take_kept(uint64_t *token) {
+    if (web_mine_count > 0) {
+        *token = web_mine[--web_mine_count];
+        return true;
+    }
+    return web_pending_take(token);
+}
+
+// Waits for reports: 1 (and the token of the first; the others are kept
+// for other threads), 0 after `milliseconds`.
 static int web_poller_wait(uint64_t *token, int milliseconds) {
+    uint64_t tokens[WEB_BATCH];
+    int got;
 #if defined(__linux__) && !defined(DESTRIER_KQUEUE)
-    struct epoll_event event;
-    int got = epoll_wait(web_poller, &event, 1, milliseconds);
-    if (got == 1) {
-        *token = event.data.u64;
+    struct epoll_event events[WEB_BATCH];
+    got = epoll_wait(web_poller, events, WEB_BATCH, milliseconds);
+    for (int index = 0; index < got; index++) {
+        tokens[index] = events[index].data.u64;
     }
 #else
-    struct kevent event;
+    struct kevent events[WEB_BATCH];
     struct timespec limit = {milliseconds / 1000, (long)(milliseconds % 1000) * 1000000};
-    int got = kevent(web_poller, NULL, 0, &event, 1, &limit);
-    if (got == 1) {
-        *token = (uint64_t)(uintptr_t)event.udata;
+    got = kevent(web_poller, NULL, 0, events, WEB_BATCH, &limit);
+    for (int index = 0; index < got; index++) {
+        tokens[index] = (uint64_t)(uintptr_t)events[index].udata;
     }
 #endif
-    return got == 1 ? 1 : 0;
+    if (got <= 0) {
+        return 0;
+    }
+    *token = tokens[0];
+    if (got > 1) {
+        size_t kept = web_pending_keep(tokens + 1, (size_t)got - 1);
+        // Reports that did not fit: answered by this thread, after.
+        for (size_t index = 1 + kept; index < (size_t)got; index++) {
+            web_take_later(tokens[index]);
+        }
+        if (atomic_load(&web_waiting) > 0) {
+            char byte = 1;
+            ssize_t written = write(web_ready_pipe[1], &byte, 1);
+            (void)written;  // a full pipe is readable anyway
+        }
+    }
+    return 1;
 }
 
 // A slot for a new connection, cleared. NULL when there are too many.
@@ -4106,12 +4406,19 @@ static void web_serve(WebConnection *connection) {
     web_current = connection;
     for (;;) {
         pthread_mutex_lock(&connection->lock);
+        if (connection->unread && web_buffered(connection) < web_buffer_most()) {
+            // The buffer was full and has room again: no new edge would
+            // say what still waits in the socket.
+            connection->unread = false;
+            connection->wanted |= WEB_WANT_READ;
+        }
         unsigned wanted = connection->wanted;
         connection->wanted = 0;
         if (wanted == 0) {
             if (!connection->armed) {
                 connection->armed = true;
-                if (!web_poller_watch(connection->socket, web_token(connection), false)) {
+                if (!web_poller_watch_connection(connection->socket, web_token(connection),
+                                                 false)) {
                     connection->armed = false;
                     pthread_mutex_unlock(&connection->lock);
                     web_end(connection);
@@ -4176,7 +4483,7 @@ static void web_accept(void) {
         connection->armed = true;
         connection->deadline = now() + (int64_t)WEB_IDLE_MILLISECONDS * 1000000;
         web_address(&peer, connection->address, sizeof connection->address);
-        bool watched = web_poller_watch(client, web_token(connection), true);
+        bool watched = web_poller_watch_connection(client, web_token(connection), true);
         if (!watched) {
             connection->armed = false;
             connection->busy = true;
@@ -4208,6 +4515,12 @@ static void web_take_ready(void) {
     }
     bool more = web_ready_count > 0;
     pthread_mutex_unlock(&web_ready_lock);
+    // Reports kept for any thread (see `web_poller_wait`): this thread
+    // takes one, the next waiting one is woken for the others.
+    if (!more && atomic_load(&web_pending_count) > (connection == NULL ? 1u : 0u) &&
+        atomic_load(&web_waiting) > 0) {
+        more = true;
+    }
     if (more) {
         char byte = 1;
         ssize_t written = write(web_ready_pipe[1], &byte, 1);
@@ -4231,7 +4544,7 @@ static void web_take_readable(uint64_t token) {
         pthread_mutex_unlock(&connection->lock);
         return;  // it closed since
     }
-    connection->armed = false;
+    connection->armed = WEB_EDGE;  // edge-triggered: it stays watched
     connection->wanted |= WEB_WANT_READ;
     if (connection->busy) {
         pthread_mutex_unlock(&connection->lock);
@@ -4379,10 +4692,18 @@ static void *web_worker_main(void *argument) {
     prepare_thread_stack();
     int idle = 0;
     while (!atomic_load(&web_leaving)) {
-        atomic_fetch_add(&web_waiting, 1);
         uint64_t token = 0;
-        int got = web_poller_wait(&token, 1000);
-        atomic_fetch_sub(&web_waiting, 1);
+        int got = 1;
+        if (!web_take_kept(&token)) {
+            // Counted as waiting before looking again: a thread that keeps
+            // reports then either sees it waiting (and wakes it) or the
+            // reports are seen here.
+            atomic_fetch_add(&web_waiting, 1);
+            if (!web_pending_take(&token)) {
+                got = web_poller_wait(&token, 1000);
+            }
+            atomic_fetch_sub(&web_waiting, 1);
+        }
         if (got == 0) {
             if (++idle < WEB_IDLE_WORKER_ROUNDS) {
                 continue;
