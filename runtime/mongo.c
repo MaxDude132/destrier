@@ -3876,6 +3876,20 @@ static void match_stage(Builder *builder, Scope *scope, Node *condition, Stages 
     bson_close(bson);
 }
 
+// A part of a condition as a filter reads it: `COALESCE(x IN (...),
+// FALSE)` (a list given by the program, `ids.contains(User.id)`) keeps
+// the same rows as `x IN (...)`, since a row whose condition is none is
+// left out as one whose condition is false.
+static Node *filtered(Node *condition) {
+    if (condition != NULL && condition->kind == N_CALL &&
+        strcmp(condition->name, "coalesce") == 0 && condition->count == 2 &&
+        condition->items[0]->kind == N_IN_LIST && !condition->items[0]->negated &&
+        condition->items[1]->kind == N_FALSE) {
+        return condition->items[0];
+    }
+    return condition;
+}
+
 // Matches a table's own documents first, where an index can find them:
 // each `column = value` (and `column IN (values)`) of the condition's
 // conjunction, for a column of `alias` and a value known now; and each
@@ -3890,6 +3904,7 @@ static void index_prefix(Builder *builder, Scope *outer, const char *alias, Meta
         index_prefix(builder, outer, alias, table, condition->items[1], stages);
         return;
     }
+    condition = filtered(condition);
     bool equal = condition->kind == N_COMPARE && condition->operator == '=';
     bool listed = condition->kind == N_IN_LIST && !condition->negated;
     if (!equal && !listed) {
@@ -3990,6 +4005,15 @@ static void index_prefix(Builder *builder, Scope *outer, const char *alias, Meta
 
 static bool is_aggregate(Node *node);
 
+// The direction of `_id` after an order's columns, for rows that tie: the
+// order they were made in, or the opposite when the order's first column
+// goes down. A derived index (the order's columns, then `_id`, see the
+// `mongo` backend) read backwards then gives `order_by(score.descending())`
+// with no sort, as a SQL database's index read backwards does.
+static int32_t tie_direction(Select *select) {
+    return select->order_count > 0 && select->order[0].descending ? -1 : 1;
+}
+
 // The `$sort` of a query of one collection whose order is of its own
 // columns, written on its documents right after the `$match` an index can
 // serve, before each becomes a row (`$replaceWith`): there the index (the
@@ -4010,6 +4034,7 @@ static bool prefix_covers(Builder *builder, const char *alias, MetaTable *table,
         return prefix_covers(builder, alias, table, condition->items[0]) &&
                prefix_covers(builder, alias, table, condition->items[1]);
     }
+    condition = filtered(condition);
     bool equal = condition->kind == N_COMPARE && condition->operator == '=';
     bool listed = condition->kind == N_IN_LIST && !condition->negated;
     if ((!equal && !listed) || condition->count < 2) {
@@ -4094,8 +4119,8 @@ static bool sort_documents(Select *select, MetaTable *table, char mode, Stages *
         }
     }
     if (!by_id) {
-        // Rows that tie, in the order they were made.
-        bson_int32(bson, "_id", 1);
+        // Rows that tie, see `tie_direction`.
+        bson_int32(bson, "_id", tie_direction(select));
     }
     bson_close(bson);
     bson_close(bson);
@@ -4330,10 +4355,10 @@ static const char *build_select(Builder *builder, Select *select, Scope *outer, 
             bson_int32(bson, name, select->order[index].descending ? -1 : 1);
         }
         if (select->has_from && select->from.table != NULL) {
-            // Rows that tie, in the order they were made.
+            // Rows that tie, see `tie_direction`.
             char name[24];
             snprintf(name, sizeof name, "a%d._id", base);
-            bson_int32(bson, name, 1);
+            bson_int32(bson, name, tie_direction(select));
         }
         bson_close(bson);
         bson_close(bson);
@@ -4393,33 +4418,25 @@ static const char *build_select(Builder *builder, Select *select, Scope *outer, 
 // Runs an aggregation; calls `each` for every document it gives.
 typedef void (*EachDocument)(void *context, const unsigned char *document);
 
-static void run_aggregate(Builder *builder, const char *collection, Bson *pipeline,
-                          EachDocument each, void *context) {
-    Bson command = {0};
-    bson_open(&command);
-    if (collection != NULL) {
-        bson_string(&command, "aggregate", collection);
-    } else {
-        bson_int32(&command, "aggregate", 1);
-    }
-    bson_value(&command, "pipeline", 0x04, (const unsigned char *)pipeline->text.bytes,
-               pipeline->text.length);
-    bson_document(&command, "cursor");
-    bson_close(&command);
+// Runs a command that answers with a cursor (an aggregation or a `find`
+// of `collection`, NULL for none); calls `each` for every document it
+// gives.
+static void run_cursor(Builder *builder, const char *collection, Bson *command,
+                       EachDocument each, void *context) {
     const unsigned char *reply = NULL;
-    char *failure = mongo_run(builder->mongo, &command, &reply, NULL, true);
+    char *failure = mongo_run(builder->mongo, command, &reply, NULL, true);
     for (;;) {
         if (failure != NULL) {
             build_fail(builder, failure);
         }
         BsonIter cursor;
         if (!bson_find(reply, "cursor", &cursor) || cursor.type != 0x03) {
-            build_fail(builder, copy_text("MongoDB answered an aggregation with no cursor"));
+            build_fail(builder, copy_text("MongoDB answered a query with no cursor"));
         }
         BsonIter batch;
         if (!bson_find(cursor.value, "firstBatch", &batch) &&
             !bson_find(cursor.value, "nextBatch", &batch)) {
-            build_fail(builder, copy_text("MongoDB answered an aggregation with no rows"));
+            build_fail(builder, copy_text("MongoDB answered a query with no rows"));
         }
         // The reply is overwritten by the next command: the rows are
         // handled first.
@@ -4445,6 +4462,22 @@ static void run_aggregate(Builder *builder, const char *collection, Bson *pipeli
         bson_string(&more, "collection", collection != NULL ? collection : "$cmd.aggregate");
         failure = mongo_run(builder->mongo, &more, &reply, NULL, true);
     }
+}
+
+static void run_aggregate(Builder *builder, const char *collection, Bson *pipeline,
+                          EachDocument each, void *context) {
+    Bson command = {0};
+    bson_open(&command);
+    if (collection != NULL) {
+        bson_string(&command, "aggregate", collection);
+    } else {
+        bson_int32(&command, "aggregate", 1);
+    }
+    bson_value(&command, "pipeline", 0x04, (const unsigned char *)pipeline->text.bytes,
+               pipeline->text.length);
+    bson_document(&command, "cursor");
+    bson_close(&command);
+    run_cursor(builder, collection, &command, each, context);
 }
 
 typedef struct ValuesContext {
@@ -4540,7 +4573,125 @@ static void collect_cells(void *context, const unsigned char *document) {
     gathered->rows++;
 }
 
+// A plain query, read with `find` rather than an aggregation: one table,
+// no joins, no aggregates, its columns the table's own, its condition the
+// equalities (and `IN` lists) of values known now that `index_prefix`
+// matches documents by (`prefix_covers`), its order of its own columns.
+// MongoDB then reads the documents through the index with no pipeline:
+// no `$replaceWith` making each a row, no `$expr` matching it again
+// (about half the time of a lookup by id). False when the query is not
+// plain (it is then an aggregation).
+static bool find_select(Builder *builder, Select *select, Cells *cells) {
+    if (!select->has_from || select->from.table == NULL || select->from.select != NULL ||
+        select->join_count > 0 || select->column_count == 0) {
+        return false;
+    }
+    const char *alias = select->from.alias;
+    MetaTable *table = meta_table(builder->meta, select->from.table);
+    if (table == NULL) {
+        return false;
+    }
+    for (size_t index = 0; index < select->column_count; index++) {
+        Node *column = select->columns[index];
+        if (column->kind != N_COLUMN ||
+            (column->table != NULL && strcmp(column->table, alias) != 0) ||
+            (strcmp(column->name, "id") != 0 && meta_column(table, column->name) == NULL)) {
+            return false;
+        }
+    }
+    for (size_t index = 0; index < select->order_count; index++) {
+        Node *value = select->order[index].value;
+        if (value->kind != N_COLUMN ||
+            (value->table != NULL && strcmp(value->table, alias) != 0) ||
+            (strcmp(value->name, "id") != 0 && meta_column(table, value->name) == NULL)) {
+            return false;
+        }
+    }
+    if (!prefix_covers(builder, alias, table, select->where)) {
+        return false;
+    }
+    if (select->limit == 0) {
+        return true;
+    }
+    // The condition, as the `$match` stages `index_prefix` writes.
+    Bson matches = {0};
+    bson_open(&matches);
+    Stages stages = {&matches, 0};
+    index_prefix(builder, NULL, alias, table, select->where, &stages);
+    bson_close(&matches);
+    const unsigned char *written = (const unsigned char *)matches.text.bytes;
+    Bson command = {0};
+    bson_open(&command);
+    bson_string(&command, "find", select->from.table);
+    BsonIter stage;
+    BsonIter match;
+    if (stages.count == 1) {
+        bson_iter_start(&stage, written);
+        bson_next(&stage);
+        bson_find(stage.value, "$match", &match);
+        bson_value(&command, "filter", 0x03, match.value, match.length);
+    } else if (stages.count > 1) {
+        char item[16];
+        int made = 0;
+        bson_document(&command, "filter");
+        bson_array(&command, "$and");
+        bson_iter_start(&stage, written);
+        while (bson_next(&stage)) {
+            bson_find(stage.value, "$match", &match);
+            bson_value(&command, bson_index(made++, item), 0x03, match.value, match.length);
+        }
+        bson_close(&command);
+        bson_close(&command);
+    }
+    bson_free(&matches);
+    // Rows that tie, see `tie_direction`.
+    bson_document(&command, "sort");
+    bool by_id = false;
+    for (size_t index = 0; index < select->order_count; index++) {
+        const char *name = select->order[index].value->name;
+        bool again = false;
+        for (size_t before = 0; before < index; before++) {
+            again = again || strcmp(select->order[before].value->name, name) == 0;
+        }
+        if (!again) {
+            bson_int32(&command, field_of(name), select->order[index].descending ? -1 : 1);
+        }
+        by_id = by_id || strcmp(name, "id") == 0;
+    }
+    if (!by_id) {
+        bson_int32(&command, "_id", tie_direction(select));
+    }
+    bson_close(&command);
+    if (select->offset > 0) {
+        bson_int64(&command, "skip", select->offset);
+    }
+    if (select->limit > 0) {
+        bson_int64(&command, "limit", select->limit);
+    }
+    // All the rows in the first answer (up to MongoDB's 16 MB a batch),
+    // not 101 and the rest after a `getMore`.
+    bson_int64(&command, "batchSize", select->limit > 0 ? select->limit : INT32_MAX);
+    // Each column as `c0`, `c1`, ...: a missing field gives none (null).
+    bson_document(&command, "projection");
+    bson_int32(&command, "_id", 0);
+    for (size_t index = 0; index < select->column_count; index++) {
+        char name[16];
+        char path[256];
+        snprintf(name, sizeof name, "c%zu", index);
+        snprintf(path, sizeof path, "$%s", field_of(select->columns[index]->name));
+        bson_string(&command, name, path);
+    }
+    bson_close(&command);
+    CellsContext context = {cells, select->column_count, 0};
+    run_cursor(builder, select->from.table, &command, collect_cells, &context);
+    return true;
+}
+
 static void exec_select(Builder *builder, Select *select, Cells *cells, int64_t *columns) {
+    if (find_select(builder, select, cells)) {
+        *columns = (int64_t)select->column_count;
+        return;
+    }
     Bson pipeline = {0};
     bson_open(&pipeline);
     Stages stages = {&pipeline, 0};
@@ -4598,23 +4749,16 @@ static void count_document(void *context, const unsigned char *document) {
 // Whether `collection` has a document matching `filter` (a whole BSON
 // document).
 static bool any_matching(Builder *builder, const char *collection, const unsigned char *filter) {
-    Bson pipeline = {0};
-    bson_open(&pipeline);
-    bson_document(&pipeline, "0");
-    bson_value(&pipeline, "$match", 0x03, filter, bson_read_32(filter));
-    bson_close(&pipeline);
-    bson_document(&pipeline, "1");
-    bson_int32(&pipeline, "$limit", 1);
-    bson_close(&pipeline);
-    bson_document(&pipeline, "2");
-    bson_document(&pipeline, "$project");
-    bson_int32(&pipeline, "_id", 1);
-    bson_close(&pipeline);
-    bson_close(&pipeline);
-    bson_close(&pipeline);
+    Bson command = {0};
+    bson_open(&command);
+    bson_string(&command, "find", collection);
+    bson_value(&command, "filter", 0x03, filter, bson_read_32(filter));
+    bson_int32(&command, "limit", 1);
+    bson_document(&command, "projection");
+    bson_int32(&command, "_id", 1);
+    bson_close(&command);
     int64_t found = 0;
-    run_aggregate(builder, collection, &pipeline, count_document, &found);
-    bson_free(&pipeline);
+    run_cursor(builder, collection, &command, count_document, &found);
     return found > 0;
 }
 
