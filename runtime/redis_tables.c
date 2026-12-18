@@ -1777,26 +1777,51 @@ static void rt_join(Rt *rt, RtQuery *query, size_t level) {
     RtSource *source = &query->scope.sources[level];
     RtRow **rows = NULL;
     size_t count = 0;
+    RtIds ids = {0};
+    size_t next_id = 0;
     if (source->select != NULL) {
         RtResult *result = rt_select(rt, source->select, query->scope.outer);
         count = rt_result_rows(rt, result, &rows);
         rt_result_free(result);
     } else {
-        RtIds ids = {0};
         rt_candidates(rt, query, level, &ids);
-        count = rt_fetch(rt, source->table, &ids, &rows);
-        free(ids.items);
     }
     Join *join = level > 0 ? &select->joins[level - 1] : NULL;
     bool matched = false;
-    for (size_t index = 0; index < count; index++) {
-        query->scope.tuple[level] = rows[index];
-        if (join != NULL && rt_holds(rt, join->on, &query->scope) != 1) {
-            continue;
+    bool done = false;
+    for (;;) {
+        if (source->select == NULL) {
+            // The rows are read in chunks when the query needs only its
+            // first few (a `limit` and no order: the ids come in order), so
+            // that `filter(...).limit(500)` of a large table reads about
+            // 500 rows rather than every candidate.
+            if (next_id >= ids.count) {
+                break;
+            }
+            size_t chunk = ids.count - next_id;
+            if (query->enough > 0) {
+                size_t wanted = (query->enough - query->tuple_count) * 2 + 16;
+                chunk = chunk < wanted ? chunk : wanted;
+            }
+            RtIds part = {ids.items + next_id, chunk, chunk};
+            next_id += chunk;
+            free(rows);
+            rows = NULL;
+            count = rt_fetch(rt, source->table, &part, &rows);
         }
-        matched = true;
-        rt_join(rt, query, level + 1);
-        if (query->enough > 0 && query->tuple_count >= query->enough) {
+        for (size_t index = 0; index < count; index++) {
+            query->scope.tuple[level] = rows[index];
+            if (join != NULL && rt_holds(rt, join->on, &query->scope) != 1) {
+                continue;
+            }
+            matched = true;
+            rt_join(rt, query, level + 1);
+            if (query->enough > 0 && query->tuple_count >= query->enough) {
+                done = true;
+                break;
+            }
+        }
+        if (done || source->select != NULL) {
             break;
         }
     }
@@ -1806,6 +1831,7 @@ static void rt_join(Rt *rt, RtQuery *query, size_t level) {
     }
     query->scope.tuple[level] = NULL;
     free(rows);
+    free(ids.items);
 }
 
 typedef struct RtSorted {

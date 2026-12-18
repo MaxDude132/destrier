@@ -733,13 +733,13 @@ fn mongo_indexes_checked(work: &Path, url: &str) {
     assert!(
         first
             .iter()
-            .any(|command| command.contains("{\"title\":1,\"status\":1,\"created\":-1}")),
+            .any(|command| command.contains("{\"title\":1,\"status\":1,\"created\":-1,\"_id\":1}")),
         "a descending field: {first:?}"
     );
     assert!(
         first
             .iter()
-            .any(|command| command.contains("{\"team_id\":1,\"due\":1,\"title\":-1}")),
+            .any(|command| command.contains("{\"team_id\":1,\"due\":1,\"title\":-1,\"_id\":1}")),
         "{first:?}"
     );
     assert!(made(&program).is_empty(), "made again on MongoDB");
