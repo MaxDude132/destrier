@@ -44,7 +44,7 @@ use query::{
     Value,
 };
 use schema::Schema;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 /// Stands for the `sql` module in generated code (see
@@ -399,6 +399,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         backends,
         uses: vec![indexes::Uses::default(); schemas.len()],
         sites: 0,
+        batched: HashSet::new(),
         site_positions: sources.end() + 1,
     };
 
@@ -622,6 +623,9 @@ struct Generator<'a> {
     /// The queries comparing a column with a row's value found so far: each
     /// has a slot of its own in the rows' batches.
     sites: usize,
+    /// The tables (database, table) some query reads for many rows at once
+    /// (`filter_batched#`): only those get the methods doing it.
+    batched: HashSet<(usize, usize)>,
     /// Where the made-up positions of the calls written for those queries
     /// start: a file of their own, so that each call has a span of its own.
     site_positions: usize,
@@ -2001,19 +2005,38 @@ impl Generator<'_> {
         // (`Order.filter(Order.user_id == user.id)`): read for all of them
         // at once, grouped by the column, and kept in their batch's slot for
         // the place in the program (`runtime/sql.c`, "Rows read together").
+        // Only a table some query reads that way gets the methods for it:
+        // the others' `all` and `count` read their rows directly, which
+        // keeps the code compiled for each table small.
+        let is_batched = self.batched.contains(&(schema_index, table_index));
         let grouped = format!("{class}#Grouped");
         let grouped_name = self.name(&grouped);
         let group_translated = translate_all("list", "self.language#");
-        let batched = format!(
-            "    fun filter_batched#(condition: String, alternative: String, values: List<String>, place: Int, batch: String?, column: Int, slot: Int, far: Int) -> {query} {{\n        narrowed = self.filter#(condition, values)\n        found = batch ?? return narrowed\n        if column < 0 {{\n            return narrowed\n        }}\n        key = values.get(place) ?? return narrowed\n        narrowed.with(site# = {sql}.Site(found, column, slot, key, self.where_sql, self.parameters, alternative, values, place, far))\n    }}\n\n    fun group_key#(site: {sql}.Site) -> String {{\n        {sql}.encode_list([self.order, {sql}.encode_list(self.order_values#), self.language# ?? \"\", site.where_sql, {sql}.encode_list(site.parameters), site.text, {sql}.encode_list(site.values.take(site.place)), {sql}.encode_list(site.values.skip(site.place + 1))])\n    }}\n\n    fun grouped#() -> List<{class}>? ! {error} {{\n        site = self.site# ?? return none\n        cached = {sql}.sql_batch_get(\"{grouped}\", site.batch, site.slot) ?? self.group_load#(site)\n        found = cached ?? return none\n        version = {class}.version#()!\n        if found.key != self.group_key#(site) || found.version != version {{\n            return none\n        }}\n        empty: List<{class}> = []\n        found.rows.get(site.key) ?? empty\n    }}\n\n    fun group_load#(site: {sql}.Site) -> {grouped_name}? {{\n        if !{sql}.sql_batch_claim(site.batch, site.slot) {{\n            return {sql}.sql_batch_get(\"{grouped}\", site.batch, site.slot)\n        }}\n        loaded = match self.group_read#(site) {{\n            Failure(_) => {{\n                {sql}.sql_batch_drop(site.batch, site.slot)\n                return none\n            }}\n            found => found\n        }}\n        {sql}.sql_batch_put(\"{grouped}\", site.batch, site.slot, loaded)\n        loaded\n    }}\n\n    fun group_read#(site: {sql}.Site) -> {grouped_name} ! {error} {{\n        version = {class}.version#()!\n        rows = {sql}.sql_batch_get(\"sql.Rows\", site.batch, 0) ?? fail {sql}.SqlError({short}, \"the rows read together are gone\")\n        if site.column >= rows.columns {{\n            fail {sql}.SqlError({short}, \"not a column of the rows read together\")\n        }}\n        keys = {sql}.cells_of(rows, site.column, 0, []).to_set().to_list()\n        empty: Map<String, List<{class}>> = Map()\n        grouped = self.group_parts#(site, keys, 0, empty)!\n        {grouped_name}(self.group_key#(site), version, grouped)\n    }}\n\n    fun group_parts#(site: {sql}.Site, keys: List<String>, start: Int, done: Map<String, List<{class}>>) -> Map<String, List<{class}>> ! {error} {{\n        if start >= keys.length() {{\n            return done\n        }}\n        part = keys.slice(start, start + 10000)\n        values = site.values.take(site.place).append({sql}.encode_list(part)).append_all(site.values.skip(site.place + 1))\n        expanded = {sql}.expand_lists(site.text, values)\n        whole = self.with(where_sql = {sql}.both(site.where_sql, expanded.text), parameters = site.parameters.append_all(expanded.values), limit# = none, skip# = 0, site# = none)\n        rows = whole.rows#()!\n        list = {class}.read_all#(rows, 0, [])!\n        found = {group_translated}\n        self.group_parts#(site, keys, start + 10000, {query}.group_into#(rows, found, site.far, 0, done))\n    }}\n\n    fun group_into#(rows: {sql}.Rows, found: List<{class}>, far: Int, index: Int, done: Map<String, List<{class}>>) -> Map<String, List<{class}>> {{\n        row = found.get(index) ?? return done\n        key = rows.cell(index, far)\n        empty: List<{class}> = []\n        list = done.get(key) ?? empty\n        {query}.group_into#(rows, found, far, index + 1, done.with(key, list.append(row)))\n    }}\n\n"
-        );
+        let batched = if !is_batched {
+            String::new()
+        } else {
+            format!(
+                "    fun filter_batched#(condition: String, alternative: String, values: List<String>, place: Int, batch: String?, column: Int, slot: Int, far: Int) -> {query} {{\n        narrowed = self.filter#(condition, values)\n        found = batch ?? return narrowed\n        if column < 0 {{\n            return narrowed\n        }}\n        key = values.get(place) ?? return narrowed\n        narrowed.with(site# = {sql}.Site(found, column, slot, key, self.where_sql, self.parameters, alternative, values, place, far))\n    }}\n\n    fun group_key#(site: {sql}.Site) -> String {{\n        {sql}.encode_list([self.order, {sql}.encode_list(self.order_values#), self.language# ?? \"\", site.where_sql, {sql}.encode_list(site.parameters), site.text, {sql}.encode_list(site.values.take(site.place)), {sql}.encode_list(site.values.skip(site.place + 1))])\n    }}\n\n    fun grouped#() -> List<{class}>? ! {error} {{\n        site = self.site# ?? return none\n        cached = {sql}.sql_batch_get(\"{grouped}\", site.batch, site.slot) ?? self.group_load#(site)\n        found = cached ?? return none\n        version = {class}.version#()!\n        if found.key != self.group_key#(site) || found.version != version {{\n            return none\n        }}\n        empty: List<{class}> = []\n        found.rows.get(site.key) ?? empty\n    }}\n\n    fun group_load#(site: {sql}.Site) -> {grouped_name}? {{\n        if !{sql}.sql_batch_claim(site.batch, site.slot) {{\n            return {sql}.sql_batch_get(\"{grouped}\", site.batch, site.slot)\n        }}\n        loaded = match self.group_read#(site) {{\n            Failure(_) => {{\n                {sql}.sql_batch_drop(site.batch, site.slot)\n                return none\n            }}\n            found => found\n        }}\n        {sql}.sql_batch_put(\"{grouped}\", site.batch, site.slot, loaded)\n        loaded\n    }}\n\n    fun group_read#(site: {sql}.Site) -> {grouped_name} ! {error} {{\n        version = {class}.version#()!\n        rows = {sql}.sql_batch_get(\"sql.Rows\", site.batch, 0) ?? fail {sql}.SqlError({short}, \"the rows read together are gone\")\n        if site.column >= rows.columns {{\n            fail {sql}.SqlError({short}, \"not a column of the rows read together\")\n        }}\n        keys = {sql}.cells_of(rows, site.column, 0, []).to_set().to_list()\n        empty: Map<String, List<{class}>> = Map()\n        grouped = self.group_parts#(site, keys, 0, empty)!\n        {grouped_name}(self.group_key#(site), version, grouped)\n    }}\n\n    fun group_parts#(site: {sql}.Site, keys: List<String>, start: Int, done: Map<String, List<{class}>>) -> Map<String, List<{class}>> ! {error} {{\n        if start >= keys.length() {{\n            return done\n        }}\n        part = keys.slice(start, start + 10000)\n        values = site.values.take(site.place).append({sql}.encode_list(part)).append_all(site.values.skip(site.place + 1))\n        expanded = {sql}.expand_lists(site.text, values)\n        whole = self.with(where_sql = {sql}.both(site.where_sql, expanded.text), parameters = site.parameters.append_all(expanded.values), limit# = none, skip# = 0, site# = none)\n        rows = whole.rows#()!\n        list = {class}.read_all#(rows, 0, [])!\n        found = {group_translated}\n        self.group_parts#(site, keys, start + 10000, {query}.group_into#(rows, found, site.far, 0, done))\n    }}\n\n    fun group_into#(rows: {sql}.Rows, found: List<{class}>, far: Int, index: Int, done: Map<String, List<{class}>>) -> Map<String, List<{class}>> {{\n        row = found.get(index) ?? return done\n        key = rows.cell(index, far)\n        empty: List<{class}> = []\n        list = done.get(key) ?? empty\n        {query}.group_into#(rows, found, far, index + 1, done.with(key, list.append(row)))\n    }}\n\n"
+            )
+        };
+        let (all_body, count_body) = if is_batched {
+            let _ = writeln!(
+                out,
+                "class {grouped_name} {{\n    key: String\n    version: Int\n    rows: Map<String, List<{class}>>\n}}\n"
+            );
+            (
+                "        grouped = self.grouped#()!\n        found = grouped ?? return self.all_plain#()\n        found.skip(self.skip#).take(self.limit# ?? found.length())\n",
+                "        grouped = self.grouped#()!\n        found = grouped ?? return self.count_plain#()\n        found.skip(self.skip#).take(self.limit# ?? found.length()).length()\n",
+            )
+        } else {
+            (
+                "        self.all_plain#()\n",
+                "        self.count_plain#()\n",
+            )
+        };
         let _ = writeln!(
             out,
-            "class {grouped_name} {{\n    key: String\n    version: Int\n    rows: Map<String, List<{class}>>\n}}\n"
-        );
-        let _ = writeln!(
-            out,
-            "class {query} {{\n    where_sql: String\n    parameters: List<String>\n    order: String\n    limit#: Int?\n    skip#: Int\n    language#: String?\n    order_values#: List<String>\n    site#: {sql}.Site? = none\n\n{language_method}    fun filter#(condition: String, values: List<String>) -> {query} {{\n        expanded = {sql}.expand_lists(condition, values)\n        self.with(where_sql = {sql}.both(self.where_sql, expanded.text), parameters = self.parameters.append_all(expanded.values), site# = none)\n    }}\n\n{batched}    fun exclude#(condition: String, values: List<String>) -> {query} {{\n        self.filter#({excluded}, values)\n    }}\n\n    fun order_by#(order: String, values: List<String>) -> {query} {{\n        self.with(order = order, order_values# = values)\n    }}\n\n    fun limit(count: Int) -> {query} {{\n        self.with(limit# = count)\n    }}\n\n    fun skip(count: Int) -> {query} {{\n        self.with(skip# = count)\n    }}\n\n    fun all() -> List<{class}> ! {error} {{\n        grouped = self.grouped#()!\n        found = grouped ?? return self.all_plain#()\n        found.skip(self.skip#).take(self.limit# ?? found.length())\n    }}\n\n    fun rows#() -> {sql}.Rows ! {error} {{\n        {all_call}\n    }}\n\n    fun all_plain#() -> List<{class}> ! {error} {{\n        rows = {all_call}!\n        empty: List<{class}> = []\n        found = {class}.read_all#(rows, 0, empty)!\n        {all_translated}\n    }}\n\n    fun first() -> {class}? ! {error} {{\n        found = self.with(limit# = 1).all()!\n        found.first()\n    }}\n\n    fun get#() -> {class} ! {error} {{\n        found = self.with(limit# = 2).all()!\n        if found.length() > 1 {{\n            fail {sql}.SqlError({short}, \"more than one {what} matches\")\n        }}\n        found.first() ?? fail {sql}.SqlError({short}, \"no {what} matches\")\n    }}\n\n    fun only#() -> {class} ! {error} {{\n        self.get#()\n    }}\n\n    fun count() -> Int ! {error} {{\n        grouped = self.grouped#()!\n        found = grouped ?? return self.count_plain#()\n        found.skip(self.skip#).take(self.limit# ?? found.length()).length()\n    }}\n\n    fun count_plain#() -> Int ! {error} {{\n        rows = {count_call}!\n        rows.int(0, 0)\n    }}\n\n    fun exists() -> Bool ! {error} {{\n        found = self.with(limit# = 1).count()!\n        found > 0\n    }}\n\n    fun delete() -> Int ! {error} {{\n        rows = {delete_call}!\n        rows.changed\n    }}\n\n    fun update#(assignments: String, values: List<String>) -> Int ! {error} {{\n        rows = {update_call}!\n        rows.changed\n    }}\n}}\n"
+            "class {query} {{\n    where_sql: String\n    parameters: List<String>\n    order: String\n    limit#: Int?\n    skip#: Int\n    language#: String?\n    order_values#: List<String>\n    site#: {sql}.Site? = none\n\n{language_method}    fun filter#(condition: String, values: List<String>) -> {query} {{\n        expanded = {sql}.expand_lists(condition, values)\n        self.with(where_sql = {sql}.both(self.where_sql, expanded.text), parameters = self.parameters.append_all(expanded.values), site# = none)\n    }}\n\n{batched}    fun exclude#(condition: String, values: List<String>) -> {query} {{\n        self.filter#({excluded}, values)\n    }}\n\n    fun order_by#(order: String, values: List<String>) -> {query} {{\n        self.with(order = order, order_values# = values)\n    }}\n\n    fun limit(count: Int) -> {query} {{\n        self.with(limit# = count)\n    }}\n\n    fun skip(count: Int) -> {query} {{\n        self.with(skip# = count)\n    }}\n\n    fun all() -> List<{class}> ! {error} {{\n{all_body}    }}\n\n    fun rows#() -> {sql}.Rows ! {error} {{\n        {all_call}\n    }}\n\n    fun all_plain#() -> List<{class}> ! {error} {{\n        rows = {all_call}!\n        empty: List<{class}> = []\n        found = {class}.read_all#(rows, 0, empty)!\n        {all_translated}\n    }}\n\n    fun first() -> {class}? ! {error} {{\n        found = self.with(limit# = 1).all()!\n        found.first()\n    }}\n\n    fun get#() -> {class} ! {error} {{\n        found = self.with(limit# = 2).all()!\n        if found.length() > 1 {{\n            fail {sql}.SqlError({short}, \"more than one {what} matches\")\n        }}\n        found.first() ?? fail {sql}.SqlError({short}, \"no {what} matches\")\n    }}\n\n    fun only#() -> {class} ! {error} {{\n        self.get#()\n    }}\n\n    fun count() -> Int ! {error} {{\n{count_body}    }}\n\n    fun count_plain#() -> Int ! {error} {{\n        rows = {count_call}!\n        rows.int(0, 0)\n    }}\n\n    fun exists() -> Bool ! {error} {{\n        found = self.with(limit# = 1).count()!\n        found > 0\n    }}\n\n    fun delete() -> Int ! {error} {{\n        rows = {delete_call}!\n        rows.changed\n    }}\n\n    fun update#(assignments: String, values: List<String>) -> Int ! {error} {{\n        rows = {update_call}!\n        rows.changed\n    }}\n}}\n"
         );
         self.source.push_str(&out);
     }
@@ -2351,6 +2374,11 @@ impl Generator<'_> {
                 "filter_batched#(condition, alternative, values, place, batch, column, slot, far)",
             ),
         ] {
+            if call.starts_with("filter_batched#")
+                && !self.batched.contains(&(schema_index, side.far))
+            {
+                continue;
+            }
             let _ = writeln!(
                 body,
                 "    fun {signature} -> {far_query} {{\n        self.query#.{call}\n    }}\n"
@@ -3645,6 +3673,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         let slot = self.generator.site_base() + self.generator.sites;
         let first = self.generator.site_positions + self.generator.sites * 2;
         self.generator.sites += 1;
+        self.generator.batched.insert((table.schema, table.table));
         Some(BatchSite {
             alternative: text,
             place,

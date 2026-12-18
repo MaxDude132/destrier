@@ -107,13 +107,20 @@ struct Outcome {
 }
 
 fn dst(root: &Path, command: &str, case: &str) -> Outcome {
-    let output = Command::new(env!("CARGO_BIN_EXE_dst"))
-        .arg(command)
+    dst_with(root, command, case, None)
+}
+
+/// Runs `dst`, with the pool's thread count set when `threads` is given.
+fn dst_with(root: &Path, command: &str, case: &str, threads: Option<&str>) -> Outcome {
+    let mut dst = Command::new(env!("CARGO_BIN_EXE_dst"));
+    dst.arg(command)
         .arg(case)
         .current_dir(root)
-        .env("DESTRIER_CHECK_LEAKS", "1")
-        .output()
-        .expect("the dst binary runs");
+        .env("DESTRIER_CHECK_LEAKS", "1");
+    if let Some(threads) = threads {
+        dst.env("DESTRIER_THREADS", threads);
+    }
+    let output = dst.output().expect("the dst binary runs");
     Outcome {
         success: output.status.success(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -187,11 +194,31 @@ fn run_case(root: &Path, case: &Path, bless: bool) -> Result<(), String> {
 }
 
 /// A `run/` case: the program is compiled and run.
+/// A run case with this line is run a second time on a pool of one thread
+/// (where blocks and batches take a path of their own), with the same
+/// expectations.
+const ONE_THREAD_TOO: &str = "// Run again on one thread.";
+
 fn run_program(root: &Path, case: &Path, bless: bool) -> Result<(), String> {
+    run_program_on(root, case, bless, None)?;
+    let source = read(case).unwrap_or_default();
+    if source.lines().any(|line| line.trim() == ONE_THREAD_TOO) {
+        run_program_on(root, case, false, Some("1"))
+            .map_err(|problem| format!("on one thread: {problem}"))?;
+    }
+    Ok(())
+}
+
+fn run_program_on(
+    root: &Path,
+    case: &Path,
+    bless: bool,
+    threads: Option<&str>,
+) -> Result<(), String> {
     let name = relative(root, case);
     let output_path = case.with_extension("output");
     let errors_path = case.with_extension("errors");
-    let ran = dst(root, "run", &name);
+    let ran = dst_with(root, "run", &name, threads);
     if bless {
         write(&output_path, &ran.stdout);
         if ran.success {

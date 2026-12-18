@@ -846,9 +846,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// A zeroed profile the runtime fills with how long calls take.
     pub(super) fn new_profile(&mut self) -> PointerValue<'ctx> {
         let i64_type = self.context.i64_type();
-        let profile_type = self
-            .context
-            .struct_type(&[i64_type.into(), i64_type.into(), i64_type.into()], false);
+        let pointer_type = self.context.ptr_type(inkwell::AddressSpace::default());
+        // runs, average, depth limit, and the order of an in-order run.
+        let profile_type = self.context.struct_type(
+            &[
+                i64_type.into(),
+                i64_type.into(),
+                i64_type.into(),
+                pointer_type.into(),
+            ],
+            false,
+        );
         let name = self.fresh("profile");
         let profile = self.module.add_global(profile_type, None, &name);
         profile.set_initializer(&profile_type.const_zero());

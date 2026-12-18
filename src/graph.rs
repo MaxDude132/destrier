@@ -825,6 +825,12 @@ struct Analyzer<'a> {
     /// [`ProgramGraph::pure_calls`].
     calls: HashSet<Span>,
     acting_calls: HashSet<Span>,
+    /// The classes found for a method and a receiver's type, by the
+    /// method's name and the type's text: each search checks every class
+    /// against the type, and a program asks the same ones many times.
+    fitting: RefCell<HashMap<(String, String), Vec<ClassId>>>,
+    /// The instances of each generic class (`Box<Int>` of `Box`).
+    instances: Vec<Vec<ClassId>>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -846,6 +852,19 @@ impl<'a> Analyzer<'a> {
             statements: Vec::new(),
             calls: HashSet::new(),
             acting_calls: HashSet::new(),
+            fitting: RefCell::new(HashMap::new()),
+            instances: {
+                let classes = &checked.types.classes;
+                let mut instances = vec![Vec::new(); classes.len()];
+                for (other, class) in classes.iter().enumerate() {
+                    if let Some((template, _)) = &class.instance_of
+                        && *template < instances.len()
+                    {
+                        instances[*template].push(other);
+                    }
+                }
+                instances
+            },
         };
         for item in &program.items {
             match item {
@@ -2607,18 +2626,29 @@ impl<'a> Analyzer<'a> {
     fn class_may_fit(&self, class: ClassId, ty: &Type) -> bool {
         let types = &self.checked.types;
         types.fits(&Type::Class(class), ty)
-            || (0..types.classes.len()).any(|other| {
-                types.classes[other]
-                    .instance_of
-                    .as_ref()
-                    .is_some_and(|(template, _)| *template == class)
-                    && types.fits(&Type::Class(other), ty)
+            || self.instances.get(class).is_some_and(|instances| {
+                instances
+                    .iter()
+                    .any(|&other| types.fits(&Type::Class(other), ty))
             })
     }
 
     /// Program classes with an instance method `method` that fit the type,
     /// or that a fitting class reaches through its exposed fields.
     fn fitting_classes(&self, method: &str, receiver_type: Option<&Type>) -> Vec<ClassId> {
+        let key = (
+            method.to_string(),
+            receiver_type.map_or_else(String::new, |ty| format!("{ty:?}")),
+        );
+        if let Some(found) = self.fitting.borrow().get(&key) {
+            return found.clone();
+        }
+        let found = self.search_fitting_classes(method, receiver_type);
+        self.fitting.borrow_mut().insert(key, found.clone());
+        found
+    }
+
+    fn search_fitting_classes(&self, method: &str, receiver_type: Option<&Type>) -> Vec<ClassId> {
         let mut found = Vec::new();
         for class in 0..self.classes.len() {
             if receiver_type.is_some_and(|ty| !self.class_may_fit(class, ty)) {

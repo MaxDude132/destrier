@@ -48,3 +48,5 @@ for word in ["alpha", "beta", "gamma", "delta"] {
     print(label)
 }
 print(first_big(1000) ?? "nothing")
+
+// Run again on one thread.
