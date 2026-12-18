@@ -35,3 +35,12 @@ backreferences are not supported: they would make matching slower than linear ti
 true
 false
 true
+19
+true
+false
+["x.", "y."]
+found
+42
+true
+false
+true

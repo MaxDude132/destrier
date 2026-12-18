@@ -1283,6 +1283,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "mode".into(),
             ],
             "regex_error" | "regex_names" => vec!["pattern".into()],
+            "hash_run" => vec!["algorithm".into(), "secret".into(), "data".into()],
             "server_state" | "security_run" | "mail_run" | "log_run" => {
                 vec!["operation".into(), "arguments".into()]
             }
@@ -1552,6 +1553,21 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Value {
                     value: found,
                     ty: CType::List(Rc::new(CType::Int)),
+                }
+            }
+            "hash_run" => {
+                let [algorithm, secret, data] =
+                    <[Value<'ctx>; 3]>::try_from(values).expect("three arguments");
+                let digest = self.call_runtime_value(
+                    "destrier_hash_run",
+                    &[algorithm.value, secret.value, data.value],
+                )?;
+                self.release(algorithm.value, &CType::String)?;
+                self.release(secret.value, &CType::String)?;
+                self.release(data.value, &CType::Bytes)?;
+                Value {
+                    value: digest,
+                    ty: CType::String,
                 }
             }
             "regex_error" => {

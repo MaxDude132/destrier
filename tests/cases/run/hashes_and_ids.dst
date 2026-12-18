@@ -43,3 +43,11 @@ match Uuid.parse("0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0") {
     Failure(error) => print(error)
     found => print(found)
 }
+
+// Lengths around SHA-256's 64-byte blocks and its padding.
+fun digits(count: Int) -> String {
+    "0123456789".repeat(count / 10 + 1).slice(0, count)
+}
+for count in [0, 55, 56, 63, 64, 65, 119, 120, 128] {
+    print("{count} {sha256(digits(count))}")
+}
