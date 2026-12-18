@@ -1,7 +1,7 @@
 // An update after a lookup of the same key changes the node the lookup found,
 // without going down the tree again, only while nothing changed the map or
 // shared its nodes since (its stamp); class keys are looked up by a loop with
-// their `compare` inlined (spec item 173).
+// their `compare` inlined (spec item 175).
 class Point {
     x: Int
     y: Int
