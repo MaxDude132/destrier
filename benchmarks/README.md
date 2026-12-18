@@ -365,7 +365,7 @@ spec item 158); the JSON call they make did not change. Peak memory under
 
 - `database.dst`: the table functions (accounts with 5 purchases each), with no raw SQL so that the same program runs on every backend. Indexes are those derived from the queries (item 158).
 - `unindexed.dst`: the same lookup on a column read only by raw SQL, so it has no index, to show what an index saves (SQL backends).
-- `vectors.dst`: the 10 nearest of 10,000 `Vector(64)` rows by cosine distance, without and with `(index)`; the first indexed search is timed on its own, since on SQLite, Redis and MongoDB it builds the program's index (item 175).
+- `vectors.dst`: the 10 nearest of 10,000 `Vector(64)` rows by cosine distance, without and with `(index)`; the first indexed search is timed on its own, since on SQLite, Redis and MongoDB it builds the program's index (item 176).
 - `keys.dst` (Redis): a store in memory against a store kept in Redis, and declared keys.
 
 Microseconds per call, median of 3 runs, 20,000 accounts (2,000 on Redis and MongoDB, see below), 2,000 lookups, on the 4-core cloud machine (2026-12-17, main 65bad59, Postgres 16 with pgvector 0.6, MariaDB 10.11 and 11.8, Redis 7, MongoDB 7 as a one-member replica set, all on the same machine):
@@ -401,7 +401,7 @@ What this shows, beyond the SQL numbers of item 161 below (this host is slower; 
 
 - **A store kept in Redis costs a round trip** (69 µs for `change`) against 0.5 µs in memory.
 
-### Vector indexes kept by the program (item 175)
+### Vector indexes kept by the program (item 176)
 
 `vectors.dst`, µs per call, median of 3 runs, 4 threads, 10,000 `Vector(64)` rows (2026-12-18, Postgres 16 with pgvector 0.8, Redis 7, MongoDB 7 one-member replica set, same machine):
 
