@@ -1,0 +1,41 @@
+// A list made from a range by a pure function is filled in batches, with
+// the length known first (spec item 173); a panic midway stops it as the
+// calls one by one did.
+fun square(n: Int) -> Int {
+    n * n
+}
+
+fun big(n: Int) -> Int {
+    n * 4611686018427387903
+}
+
+fun label(n: Int) -> String {
+    "n{n}"
+}
+
+fun above_two(n: Int) -> Bool {
+    n > 2
+}
+
+fun mixed(n: Int) -> Int {
+    (n * 7919) % 101 - 50
+}
+
+fun check(n: Int) -> Int {
+    if n == 70000 {
+        panic("stop at {n}")
+    }
+    n
+}
+
+print((0..10).map(square).to_list())
+print((3..=7).map(label).to_list())
+print((5..5).map(square).to_list())
+print((7..2).map(square).to_list())
+print((-3..3).map(big).to_list())
+print((0..200000).map(square).to_list().sum())
+print((for n in 0..5 { label(n) }).to_list())
+print([5, 3, 4611686018427387904, 1].filter(above_two))
+print([9223372036854775807, -5, 0, 3, -9223372036854775807].sorted())
+print((0..100).map(mixed).to_list().sorted())
+print((0..100000).map(check).to_list().length())
