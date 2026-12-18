@@ -1509,6 +1509,12 @@ typedef struct Group {
     // Set while the outermost group holds the stores' lock between checking
     // what it read and making its writes.
     bool stores_locked;
+    // The outermost group's place among those writing to stores (see
+    // "Running alone" under "Stores"): counted as writing, running alone,
+    // or bound to run again because one runs alone.
+    bool store_writer;
+    bool store_alone;
+    bool store_doomed;
 } Group;
 
 static void log_put(const char *path, const char *text, size_t length);
@@ -1599,6 +1605,88 @@ typedef struct StoreChange {
 // while an outermost group checks its reads and makes its writes.
 static pthread_mutex_t stores_lock = PTHREAD_MUTEX_INITIALIZER;
 static Store *stores = NULL;
+
+// Running alone. Many requests changing one key (a counter every request
+// bumps) can keep meeting: each check finds that another wrote first, and
+// a request could run again and again until it gave up (a panic, a 500
+// and a closed connection). So a group that ran again because of the
+// stores runs alone, as a database transaction does after a conflict: it
+// waits, before it begins, for those writing to stores to end, and while
+// it runs no other group's store writes are made. A group that comes to
+// write to a store meanwhile goes on, but runs again at its end (and then
+// waits its turn, holding nothing). A group running alone meets nobody,
+// so it gets through on its next try. Groups that only read stores never
+// run again because of them and take no part in this.
+static pthread_mutex_t stores_alone_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t stores_alone_changed = PTHREAD_COND_INITIALIZER;
+// Outermost groups that wrote to a store and have not ended.
+static int64_t stores_writers = 0;
+// Whether a group runs alone (or waits for the writers to end, to).
+static bool stores_alone = false;
+// Set when the thread's outermost group runs again because of the stores:
+// its next try runs alone.
+static _Thread_local bool store_must_run_alone = false;
+
+static Group *outermost_group(Group *group) {
+    while (group->parent != NULL) {
+        group = group->parent;
+    }
+    return group;
+}
+
+// The start of a thread's outermost group: alone, after a try that met
+// others on the stores.
+static void store_group_begin(Group *group) {
+    if (!store_must_run_alone) {
+        return;
+    }
+    store_must_run_alone = false;
+    pthread_mutex_lock(&stores_alone_lock);
+    while (stores_alone) {
+        pthread_cond_wait(&stores_alone_changed, &stores_alone_lock);
+    }
+    stores_alone = true;
+    while (stores_writers > 0) {
+        pthread_cond_wait(&stores_alone_changed, &stores_alone_lock);
+    }
+    pthread_mutex_unlock(&stores_alone_lock);
+    group->store_alone = true;
+}
+
+// A group writes to a store: it counts as writing, unless one runs alone,
+// in which case it will run again.
+static void store_group_writes(Group *group) {
+    Group *outermost = outermost_group(group);
+    if (outermost->store_writer || outermost->store_alone || outermost->store_doomed) {
+        return;
+    }
+    pthread_mutex_lock(&stores_alone_lock);
+    if (stores_alone) {
+        outermost->store_doomed = true;
+    } else {
+        outermost->store_writer = true;
+        stores_writers++;
+    }
+    pthread_mutex_unlock(&stores_alone_lock);
+}
+
+// The thread's outermost group ended (its writes made or dropped).
+static void store_group_leave(Group *group) {
+    if (!group->store_writer && !group->store_alone) {
+        return;
+    }
+    pthread_mutex_lock(&stores_alone_lock);
+    if (group->store_writer) {
+        stores_writers--;
+    }
+    if (group->store_alone) {
+        stores_alone = false;
+    }
+    pthread_cond_broadcast(&stores_alone_changed);
+    pthread_mutex_unlock(&stores_alone_lock);
+    group->store_writer = false;
+    group->store_alone = false;
+}
 
 static int64_t store_clock(void) {
     struct timespec time;
@@ -1847,6 +1935,7 @@ static bool store_group_has_read(Group *group, Store *store, const String *key) 
 
 static void store_group_add_change(Group *group, Store *store, const String *key, void *value,
                                    int64_t expires) {
+    store_group_writes(group);
     StoreChange *change = allocate_bytes(sizeof(StoreChange));
     change->store = store;
     change->key = allocate_bytes((size_t)key->length + 1);
@@ -1981,6 +2070,9 @@ static bool store_group_prepare(Group *group) {
     if (group->store_changes == NULL) {
         return false;
     }
+    if (group->store_doomed) {
+        return true;
+    }
     pthread_mutex_lock(&stores_lock);
     int64_t clock = store_clock();
     for (StoreRead *read = group->store_reads; read != NULL; read = read->next) {
@@ -2033,6 +2125,7 @@ static void store_group_done(Group *group, Group *parent) {
         group->stores_locked = false;
     }
     store_free_reads(group->store_reads);
+    store_group_leave(group);
 }
 
 // The group failed: its writes are dropped.
@@ -2043,6 +2136,9 @@ static void store_group_abort(Group *group) {
     }
     store_free_changes(group->store_changes);
     store_free_reads(group->store_reads);
+    if (group->parent == NULL) {
+        store_group_leave(group);
+    }
 }
 
 
@@ -2242,6 +2338,9 @@ void destrier_atomic_begin(const String *writes) {
     group->writes = writes;
     group->parent = current_group;
     current_group = group;
+    if (group->parent == NULL) {
+        store_group_begin(group);
+    }
 }
 
 static void add_deleted_folder(Group *group, char *folder) {
@@ -2346,7 +2445,8 @@ int64_t destrier_atomic_end(int64_t succeeded, int64_t tries) {
         atomic_retrying = true;
         return 1;
     }
-    // Something the group read from a store changed since: it runs again.
+    // Something the group read from a store changed since (or another
+    // group runs alone): it runs again, alone (see "Running alone").
     if (outermost && store_group_prepare(group)) {
         if (!again_allowed) {
             char message[128];
@@ -2357,8 +2457,8 @@ int64_t destrier_atomic_end(int64_t succeeded, int64_t tries) {
         }
         destrier_atomic_abort();
         atomic_conflict = false;
-        atomic_pause(tries);
         atomic_retrying = true;
+        store_must_run_alone = true;
         return 1;
     }
     // A Redis key the group read changed since: it runs again. Redis has
