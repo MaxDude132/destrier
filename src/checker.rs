@@ -5900,6 +5900,43 @@ impl Checker {
                 vec![("text".to_string(), Type::String)],
                 Type::List(Box::new(Type::String)),
             ),
+            "json_build" => {
+                let json = match self.declarations.get("json.Json") {
+                    Some(Declaration::Enum(id)) => Type::Enum(*id),
+                    _ => Type::Error,
+                };
+                let pair = self.pair_type(Type::String, json.clone());
+                let list = |ty: &Type| Type::List(Box::new(ty.clone()));
+                let make = Type::Function(Rc::new(Signature {
+                    defaults: None,
+                    name: "call".to_string(),
+                    parameters: vec![
+                        ("kind".to_string(), Type::Int),
+                        ("number".to_string(), Type::Float),
+                        ("text".to_string(), Type::String),
+                        ("items".to_string(), list(&json)),
+                        ("fields".to_string(), list(&pair)),
+                    ],
+                    return_type: json.clone(),
+                }));
+                let field = Type::Function(Rc::new(Signature {
+                    defaults: None,
+                    name: "call".to_string(),
+                    parameters: vec![
+                        ("key".to_string(), Type::String),
+                        ("value".to_string(), json.clone()),
+                    ],
+                    return_type: pair,
+                }));
+                (
+                    vec![
+                        ("text".to_string(), Type::String),
+                        ("make".to_string(), make),
+                        ("field".to_string(), field),
+                    ],
+                    list(&json),
+                )
+            }
             "json_token_position" => (
                 vec![
                     ("text".to_string(), Type::String),

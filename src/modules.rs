@@ -108,6 +108,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 25] = [
             "character_of",
             "json_quoted",
             "json_tokens",
+            "json_build",
             "json_token_position",
         ],
         true,
