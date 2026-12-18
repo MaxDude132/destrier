@@ -1117,43 +1117,50 @@ static String *rt_arithmetic(Rt *rt, char operator, String *left, String *right)
     }
 }
 
-static String *rt_distance(Rt *rt, String *a, String *b, String *kind) {
+// The distance between two vectors, in `*distance`; false when it is
+// null.
+static bool rt_distance_number(Rt *rt, String *a, String *b, String *kind, double *distance) {
     if (rt_is_null(a) || rt_is_null(b)) {
-        return rt_null();
+        return false;
     }
-    double *x = NULL;
-    double *y = NULL;
-    int64_t size_x = vector_numbers(a->bytes + 1, (size_t)a->length - 1, &x);
-    int64_t size_y = vector_numbers(b->bytes + 1, (size_t)b->length - 1, &y);
+    // Buffers each thread keeps, the vectors being read for every row.
+    static _Thread_local double *x = NULL;
+    static _Thread_local size_t room_x = 0;
+    static _Thread_local double *y = NULL;
+    static _Thread_local size_t room_y = 0;
+    int64_t size_x = vector_numbers_in(a->bytes + 1, (size_t)a->length - 1, &x, &room_x);
+    // The vector searched for is the same for every row: read again only
+    // when its text changed.
+    static _Thread_local char *text_y = NULL;
+    static _Thread_local size_t length_y = 0;
+    static _Thread_local int64_t size_y = -1;
+    size_t length = (size_t)b->length - 1;
+    if (text_y == NULL || length != length_y || memcmp(text_y, b->bytes + 1, length) != 0) {
+        size_y = vector_numbers_in(b->bytes + 1, length, &y, &room_y);
+        char *copy = realloc(text_y, length + 1);
+        if (copy == NULL) {
+            free(text_y);
+            text_y = NULL;
+        } else {
+            memcpy(copy, b->bytes + 1, length);
+            text_y = copy;
+            length_y = length;
+        }
+    }
     if (size_x < 0 || size_y < 0 || size_x != size_y) {
-        free(x);
-        free(y);
         rt_fail(rt, size_x < 0 || size_y < 0
                         ? copy_text("a vector is written `[1,2.5,3]`")
                         : text_format("vectors of %" PRId64 " and %" PRId64 " dimensions", size_x,
                                       size_y));
     }
-    double dot = 0, norm_x = 0, norm_y = 0, squares = 0;
-    for (int64_t index = 0; index < size_x; index++) {
-        dot += x[index] * y[index];
-        norm_x += x[index] * x[index];
-        norm_y += y[index] * y[index];
-        double difference = x[index] - y[index];
-        squares += difference * difference;
-    }
-    free(x);
-    free(y);
     const char *which = kind != NULL && !rt_is_null(kind) ? kind->bytes + 1 : "cosine";
-    if (strcmp(which, "l2") == 0) {
-        return rt_real(sqrt(squares));
-    }
-    if (strcmp(which, "inner_product") == 0) {
-        return rt_real(-dot);
-    }
-    if (norm_x == 0 || norm_y == 0) {
-        return rt_null();
-    }
-    return rt_real(1 - dot / (sqrt(norm_x) * sqrt(norm_y)));
+    *distance = vector_distance(x, y, size_x, vector_kind(which), -1);
+    return !isnan(*distance);
+}
+
+static String *rt_distance(Rt *rt, String *a, String *b, String *kind) {
+    double distance;
+    return rt_distance_number(rt, a, b, kind, &distance) ? rt_real(distance) : rt_null();
 }
 
 static String *rt_aggregate(Rt *rt, Node *node, RtScope *scope) {
@@ -1811,6 +1818,9 @@ static void rt_join(Rt *rt, RtQuery *query, size_t level) {
 typedef struct RtSorted {
     RtRow **tuple;
     String **keys;
+    // The keys that are Floats, read once (a distance, ...): their text
+    // is not read again at each comparison.
+    double *numbers;
     size_t position;
 } RtSorted;
 
@@ -1820,7 +1830,16 @@ static int rt_sorted_order(const void *a, const void *b) {
     const RtSorted *x = a;
     const RtSorted *y = b;
     for (size_t index = 0; index < rt_sorting->order_count; index++) {
-        int order = rt_sort_order(x->keys[index], y->keys[index]);
+        const String *p = x->keys[index];
+        const String *q = y->keys[index];
+        int order;
+        if (!rt_is_null(p) && !rt_is_null(q) && p->bytes[0] == 'r' && q->bytes[0] == 'r') {
+            double a_number = x->numbers[index];
+            double b_number = y->numbers[index];
+            order = a_number < b_number ? -1 : a_number > b_number ? 1 : 0;
+        } else {
+            order = rt_sort_order(p, q);
+        }
         if (order != 0) {
             return rt_sorting->order[index].descending ? -order : order;
         }
@@ -1830,7 +1849,21 @@ static int rt_sorted_order(const void *a, const void *b) {
 
 // The value of an `ORDER BY` key: a column of the select's (by its name)
 // when no source has that name.
-static String *rt_order_key(Rt *rt, Select *select, Node *key, RtScope *scope) {
+static String *rt_order_key(Rt *rt, Select *select, Node *key, RtScope *scope,
+                            double *number) {
+    if (key->kind == N_CALL && key->count == 3 &&
+        strcmp(key->name, "destrier_vector_distance") == 0) {
+        // Ordered by its number alone (`RtSorted.numbers`), never written
+        // as text.
+        String *a = rt_eval(rt, key->items[0], scope);
+        String *b = rt_eval(rt, key->items[1], scope);
+        String *kind = rt_eval(rt, key->items[2], scope);
+        bool found = rt_distance_number(rt, a, b, kind, number);
+        destrier_release(a);
+        destrier_release(b);
+        destrier_release(kind);
+        return found ? tagged_c('r', "") : rt_null();
+    }
     if (key->kind == N_COLUMN && key->table == NULL) {
         RtScope *level = NULL;
         size_t found = 0;
@@ -1927,13 +1960,19 @@ static RtResult *rt_select(Rt *rt, Select *select, RtScope *outer) {
             sorted[index].position = index;
             if (select->order_count > 0) {
                 sorted[index].keys = calloc(select->order_count, sizeof(String *));
-                if (sorted[index].keys == NULL) {
+                sorted[index].numbers = calloc(select->order_count, sizeof(double));
+                if (sorted[index].keys == NULL || sorted[index].numbers == NULL) {
                     out_of_memory();
                 }
                 query.scope.tuple = query.tuples[index];
                 for (size_t key = 0; key < select->order_count; key++) {
-                    sorted[index].keys[key] =
-                        rt_order_key(rt, select, select->order[key].value, &query.scope);
+                    double number = NAN;
+                    String *value = rt_order_key(rt, select, select->order[key].value,
+                                                 &query.scope, &number);
+                    sorted[index].keys[key] = value;
+                    if (!rt_is_null(value) && value->bytes[0] == 'r') {
+                        sorted[index].numbers[key] = isnan(number) ? rt_number(value) : number;
+                    }
                 }
             }
         }
@@ -1974,6 +2013,7 @@ static RtResult *rt_select(Rt *rt, Select *select, RtScope *outer) {
                 }
                 free(sorted[index].keys);
             }
+            free(sorted[index].numbers);
         }
         free(sorted);
     }
