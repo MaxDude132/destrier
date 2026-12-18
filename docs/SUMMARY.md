@@ -13,26 +13,33 @@
 - [Generics](language/generics.md)
 - [Default values](language/defaults.md)
 - [Effects and concurrency in depth](language/effects.md)
+- [Calling C libraries](language/foreign.md)
 
 # Standard library
 
 - [Overview](library/README.md)
   - [Text, lists and numbers](library/text-lists-numbers.md)
+  - [Regular expressions](library/regex.md)
+  - [Hashes and UUIDs](library/hashes-and-ids.md)
   - [Maps, sets and pairs](library/maps-sets-pairs.md)
   - [Files and paths](library/files-and-paths.md)
   - [Random numbers and time](library/random-and-time.md)
   - [JSON](library/json.md)
   - [HTTP requests](library/http.md)
   - [System](library/system.md)
+  - [Logging](library/log.md)
   - [Translations and dates in other languages](library/i18n.md)
 
 # Building applications
 
 - [Databases and migrations](library/sql.md)
 - [Web servers](library/server.md)
+- [Stores: shared state in memory](library/stores.md)
+- [Redis](library/redis.md)
 - [Pages in the browser](library/browser.md)
 - [The admin](library/admin.md)
 - [Security](library/security.md)
+- [Signing in with Google, GitHub and others](library/oauth.md)
 - [Sending email](library/mail.md)
 - [Buckets](library/storage.md)
 - [Deploying a web app](deployment.md)
@@ -40,9 +47,12 @@
 # Tools
 
 - [The dst command](tools/commands.md)
+- [Testing](tools/testing.md)
+- [Packages](tools/packages.md)
 - [Formatting](tools/format.md)
 - [Editors and the language server](tools/editors.md)
 - [Profiling a program](tools/profiling.md)
+- [Debugging and coverage](tools/debugging.md)
 
 # Design rationale
 

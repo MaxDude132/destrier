@@ -123,8 +123,9 @@ impl Printer {
             }
             Item::TypeDeclaration(declaration) => {
                 self.line(format!(
-                    "Type {} = {}",
+                    "Type {}{} = {}",
                     declaration.name.name,
+                    type_parameters_text(&declaration.type_parameters),
                     type_text(&declaration.value)
                 ));
             }
@@ -164,6 +165,38 @@ impl Printer {
                 });
             }
             Item::Table(table) => self.table(table),
+            Item::Store(store) => {
+                self.line(format!(
+                    "Store {}: {}",
+                    store.name.name,
+                    type_text(&store.value_type)
+                ));
+                if let Some(limit) = &store.limit {
+                    self.nested(|printer| printer.labelled("Limit", limit));
+                }
+                if let Some(location) = &store.location {
+                    self.nested(|printer| printer.labelled("On", location));
+                }
+            }
+            Item::Redis(block) => {
+                self.line(format!("Redis {}", block.name.name));
+                self.nested(|printer| {
+                    printer.labelled("On", &block.location);
+                    for key in &block.keys {
+                        let value = key
+                            .value_type
+                            .as_ref()
+                            .map(|ty| format!(": {}", type_text(ty)))
+                            .unwrap_or_default();
+                        printer.line(format!(
+                            "{} {}({}){value}",
+                            key.kind.word(),
+                            key.name.name,
+                            key.parameters.len()
+                        ));
+                    }
+                });
+            }
             Item::Database(database) => {
                 self.line(format!("Database {}", database.name.name));
                 self.nested(|printer| {
@@ -180,6 +213,12 @@ impl Printer {
                             DatabaseMember::Listed(name) => {
                                 printer.line(format!("Listed table {}", name.name))
                             }
+                            DatabaseMember::Key(key) => printer.line(format!(
+                                "{} {}({})",
+                                key.kind.word(),
+                                key.name.name,
+                                key.parameters.len()
+                            )),
                             DatabaseMember::View(view) => {
                                 printer.line(format!("View {}", view.name.name));
                                 printer.nested(|printer| printer.labelled("Query", &view.query));
@@ -195,6 +234,40 @@ impl Printer {
                                 printer.nested(|printer| printer.labelled("Body", &trigger.body));
                             }
                         }
+                    }
+                });
+            }
+            Item::Foreign(foreign) => {
+                self.line(format!("Foreign {:?}", foreign.library));
+                self.nested(|printer| {
+                    for handle in &foreign.handles {
+                        printer.line(format!(
+                            "Handle {} = {:?}",
+                            handle.name.name, handle.release
+                        ));
+                    }
+                    for function in &foreign.functions {
+                        let parameters: Vec<String> = function
+                            .parameters
+                            .iter()
+                            .map(|(name, ty)| format!("{}: {}", name.name, ty.written()))
+                            .collect();
+                        let result = function
+                            .result
+                            .as_ref()
+                            .map(|ty| format!(" -> {}", ty.written()))
+                            .unwrap_or_default();
+                        let symbol = function
+                            .symbol
+                            .as_ref()
+                            .map(|symbol| format!(" = {symbol:?}"))
+                            .unwrap_or_default();
+                        printer.line(format!(
+                            "{}Fun {}({}){result}{symbol}",
+                            if function.pure { "Pure " } else { "" },
+                            function.name.name,
+                            parameters.join(", ")
+                        ));
                     }
                 });
             }
@@ -513,6 +586,14 @@ impl Printer {
                             .labelled(&format!("Resource {}", binding.name.name), &binding.value);
                     }
                     printer.block("Body", body);
+                });
+            }
+            ExpressionKind::Foreign(call) => {
+                self.line(format!("Foreign {:?} {}", call.library, call.symbol));
+                self.nested(|printer| {
+                    for value in &call.arguments {
+                        printer.expression(value);
+                    }
                 });
             }
             ExpressionKind::Partial { function, captured } => {

@@ -1,0 +1,7 @@
+{"id":"0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0f","name":"lamp"}
+{"detail":[{"location":"path","field":"id","message":"\"12\" is not a UUID"}]}
+{"id":"0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0f","name":"desk"}
+{"detail":[{"location":"body","field":"id","message":"not a UUID: \"x\""}]}
+2 ids, after none
+{"detail":[{"location":"query","field":"after","message":"\"nope\" is not a UUID"}]}
+true

@@ -15,6 +15,22 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 pub fn lift(program: &mut Program, checked: &mut Checked) {
+    if !checked.explicit_calls.is_empty() {
+        // `first<Int>(...)`: the checker recorded the type arguments; later
+        // phases see an ordinary call.
+        struct Untyped;
+        impl crate::web::visit::Visitor for Untyped {
+            fn expression(&mut self, expression: &mut Expression) {
+                if let ExpressionKind::TypeApplied { name, .. } = &expression.kind {
+                    expression.kind = ExpressionKind::Name(name.name.clone());
+                }
+                crate::web::visit::walk_expression(self, expression);
+            }
+        }
+        for item in &mut program.items {
+            crate::web::visit::walk_item(&mut Untyped, item);
+        }
+    }
     if checked.local_functions.is_empty() {
         return;
     }
@@ -66,8 +82,11 @@ pub fn lift(program: &mut Program, checked: &mut Checked) {
             | Item::Database(_)
             | Item::Table(_)
             | Item::Migration(_)
+            | Item::Foreign(_)
             | Item::Annotated(_)
-            | Item::App(_) => {}
+            | Item::App(_)
+            | Item::Store(_)
+            | Item::Redis(_) => {}
         }
     }
     for function in lifter.lifted {
@@ -280,6 +299,11 @@ impl Lifter<'_> {
             | ExpressionKind::TypeApplied { .. }
             | ExpressionKind::SelfValue
             | ExpressionKind::Partial { .. } => {}
+            ExpressionKind::Foreign(call) => {
+                for argument in &mut call.arguments {
+                    self.expression(argument, outer);
+                }
+            }
             ExpressionKind::String(parts) => {
                 for part in parts {
                     if let StringPart::Interpolation(inner) = part {

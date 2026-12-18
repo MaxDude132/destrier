@@ -1,0 +1,31 @@
+// What the server's API gives the page.
+class Technology {
+    name: String
+    level: Int
+}
+
+class Feature {
+    title: String
+    text: String
+}
+
+class Project {
+    slug: String
+    name: String
+    summary: String
+    technologies: List<String>
+}
+
+class Post {
+    slug: String
+    title: String
+    summary: String
+    body: String
+}
+
+class Home {
+    technologies: List<Technology> = []
+    features: List<Feature> = []
+    projects: List<Project> = []
+    posts: List<Post> = []
+}

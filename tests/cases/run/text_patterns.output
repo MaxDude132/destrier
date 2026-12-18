@@ -1,0 +1,46 @@
+2026-12-16 at 4..14
+2026
+16
+no group 9
+no group named day
+["2026", "12", "16"]
+["2026-12-16", "2027-01-02"]
+["year", "month", ""]
+due 16/12/2026, paid 02/01/2027
+due [2026-12-16] $, paid 2027-01-02
+2027-01-02
+true
+true
+false
+true
+true
+<a><b>
+<a>
+["xxx", "xxx"]
+["a", "b", "c", "", "d"]
+-a-b-c-
+HELLO BIG WORLD
+[""]
+3
+2
+["Ça", "va", "Ηλίας"]
+["one", "two"]
+2
+true
+false
+1\.5\+2\ \(approx\)
+true
+a `(` is not closed by `)` (at character 1)
+backreferences are not supported: they would make matching slower than linear time (at character 3)
+true
+false
+true
+19
+true
+false
+["x.", "y."]
+found
+42
+true
+false
+true

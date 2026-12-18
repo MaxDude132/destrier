@@ -1,6 +1,9 @@
 //! Tests of migrations: `dst migrations make`, `dst migrate` and `migrate on
 //! open`, on SQLite files and, when `DESTRIER_POSTGRES_URL` is set, on
-//! Postgres (whose database they empty first, like `tests/sql.rs`).
+//! Postgres (whose database they empty first, like `tests/sql.rs`); the
+//! same on MySQL and MariaDB with `DESTRIER_MYSQL_URL` and
+//! `DESTRIER_MARIADB_URL`, on MongoDB with `DESTRIER_MONGO_URL`, and on
+//! Redis with `DESTRIER_REDIS_URL`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -60,6 +63,22 @@ fn fails(work: &Path, arguments: &[&str]) -> String {
         text(&output.stdout)
     );
     text(&output.stderr)
+}
+
+/// `dst migrate app.dst`'s output, without the line listing the index the
+/// table renamed from `order` keeps on Postgres, MySQL and MariaDB (SQLite
+/// builds the table again, without it): the program makes
+/// `dst_purchase_user_id` and lists the old one for dropping (spec item
+/// 155).
+fn migrated(work: &Path) -> String {
+    succeeds(work, &["migrate", "app.dst"], "")
+        .lines()
+        .filter(|line| {
+            !(line.starts_with("Shop: index dst_order_user_id of table purchase is not used")
+                && line.contains("DROP INDEX \"dst_order_user_id\""))
+        })
+        .map(|line| format!("{line}\n"))
+        .collect()
 }
 
 fn write(work: &Path, file: &str, source: &str) {
@@ -167,7 +186,7 @@ fn history(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
         "2 users, 2 notes\n"
     );
     assert!(
-        succeeds(work, &["migrate", "app.dst"], "").contains("has migrations"),
+        migrated(work).contains("has migrations"),
         "no migrations to apply yet"
     );
 
@@ -177,7 +196,7 @@ fn history(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     let errors = fails(work, &["run", "app.dst"]);
     assert!(errors.contains("no record of its migrations"), "{errors}");
     assert_eq!(
-        succeeds(work, &["migrate", "app.dst"], ""),
+        migrated(work),
         "Shop: recorded 0001_initial, which the database already had\nShop: up to date\n"
     );
     assert_eq!(
@@ -266,16 +285,14 @@ fn history(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
         ),
         "{errors}"
     );
+    let applied = migrated(work);
     assert_eq!(
-        succeeds(work, &["migrate", "app.dst"], ""),
+        applied,
         "Shop: applied 0002_second\nShop: applied 0003_second_backfill\n\
          Shop: applied 0004_second_contract\n"
     );
     assert_eq!(succeeds(work, &["run", "app.dst"], ""), SECOND_OUTPUT);
-    assert_eq!(
-        succeeds(work, &["migrate", "app.dst"], ""),
-        "Shop: up to date\n"
-    );
+    assert_eq!(migrated(work), "Shop: up to date\n");
     assert_eq!(
         succeeds(work, &["migrations", "make", "app.dst"], ""),
         "Shop: no changes\n"
@@ -319,10 +336,7 @@ fn failing_migration(work: &Path, function: &str, location: &str, clear: &dyn Fn
         "migration Shop {\n    create table User {\n        name: String\n    }\n    data {\n        \
          User.create(\"Ana\")!\n    }\n}\n",
     );
-    assert_eq!(
-        succeeds(work, &["migrate", "app.dst"], ""),
-        "Shop: applied 0001_initial\n"
-    );
+    assert_eq!(migrated(work), "Shop: applied 0001_initial\n");
     write(work, "app.dst", &declaration("        age: Int?\n"));
     write(
         work,
@@ -413,7 +427,7 @@ fn dates(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     declare("        day: Date\n");
     succeeds(work, &["migrations", "make", "shop.dst"], "");
     assert!(read(work, "migrations/Shop/0001_initial.dst").contains("day: Date"));
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
     script(
         "seed.dst",
         "Sale.create(\"Ana\", Date.of(2024, 2, 29)!)!\n\
@@ -439,7 +453,7 @@ fn dates(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
             text.replace("TODO_seen", "Instant.of_unix_seconds(1700000000)")
         ),
     );
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
     script(
         "check.dst",
         "for sale in Sale.filter(Sale.seen == Instant.of_unix_seconds(1700000000)).all()! {\n    \
@@ -466,7 +480,7 @@ fn dates(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
         .expect("a backfill file");
     let text = read(work, &format!("migrations/Shop/{generated}"));
     assert!(text.contains("row.day.to_string()"), "{text}");
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
     assert_eq!(
         succeeds(work, &["run", "app.dst"], ""),
         "Ana 2024-02-29\nBen 1999-12-31\n"
@@ -494,7 +508,7 @@ fn relations(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     };
     declare("Item", "", "print(Item.count()!)\n");
     succeeds(work, &["migrations", "make", "app.dst"], "");
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
 
     declare(
         "Item",
@@ -508,7 +522,7 @@ fn relations(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
         text.contains("add Item.tags: List<Tag> back items"),
         "{text}"
     );
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
     assert_eq!(succeeds(work, &["run", "app.dst"], ""), "2\n1\n");
 
     // Renamed: the link table follows, its links kept.
@@ -520,7 +534,7 @@ fn relations(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
          print(Product.filter(Product.tags.name == \"cheap\").count()!)\n",
     );
     succeeds(work, &["migrations", "make", "app.dst"], "y\n");
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
     assert_eq!(succeeds(work, &["run", "app.dst"], ""), "pen: 2\n1\n");
 
     // Dropped, which throws the links away.
@@ -528,7 +542,7 @@ fn relations(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     succeeds(work, &["migrations", "make", "app.dst"], "");
     let text = read(work, "migrations/Shop/0004_drop_product_tags.dst");
     assert!(text.contains("destructive drop Product.tags"), "{text}");
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
     assert_eq!(succeeds(work, &["run", "app.dst"], ""), "1\n");
 }
 
@@ -577,7 +591,7 @@ fn table_files(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     let text = read(work, "shop/migrations/Shop/0001_initial.dst");
     assert!(text.contains("create table User"), "{text}");
     assert!(text.contains("create table Order"), "{text}");
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
     assert_eq!(succeeds(work, &["run", "app.dst"], ""), "1\n");
 
     // A column added in the table's own file.
@@ -587,7 +601,7 @@ fn table_files(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     assert!(text.contains("add User.email: String"), "{text}");
     // Not migrated yet: the program refuses the old schema.
     assert!(fails(work, &["run", "app.dst"]).contains("0002_add_user_email"));
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
     assert_eq!(succeeds(work, &["run", "app.dst"], ""), "2\n");
 
     // A `data` block sees the tables, and the enum of the table's file.
@@ -598,7 +612,7 @@ fn table_files(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
          for user in User.all()! {\n            user.with(status = Status.Gone).save()!\n        }\n        \
          print(\"orders: {Order.count()!}\")\n    }\n}\n",
     );
-    assert!(succeeds(work, &["migrate", "app.dst"], "").contains("orders: 2"));
+    assert!(migrated(work).contains("orders: 2"));
 }
 
 /// Steps that throw data away must say so.
@@ -662,7 +676,7 @@ fn translated(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
          first.translate(\"fr\", title = \"Bonjour\")!\n\
          for post in Post.order_by(Post.title.in(\"fr\")).all()! {\n    print(\"{post.slug} {post.title.in(\"fr\")} {post.summary.in(\"fr\") ?? \"-\"}\")\n}\n",
     );
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
     assert_eq!(
         succeeds(work, &["run", "app.dst"], ""),
         "a Bonjour -\nb World -\n"
@@ -678,14 +692,17 @@ fn translated(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     succeeds(work, &["migrations", "make", "site.dst"], "y\nn\n");
     let backfill = "migrations/Site/0006_rename_article_and_more_backfill.dst";
     let text = read(work, backfill);
-    assert!(text.contains("CAST({TODO_body} AS TEXT)"), "{text}");
+    assert!(
+        text.contains("SET \\\"body\\\" = {TODO_body} WHERE"),
+        "{text}"
+    );
     write(work, backfill, &text.replace("TODO_body", "\"(empty)\""));
     script(
         "app.dst",
         "Article",
         "for post in Article.order_by(Article.slug).all()! {\n    print(\"{post.slug} {post.title.in(\"fr\")} {post.body.in(\"fr\")}\")\n}\n",
     );
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
     assert_eq!(
         succeeds(work, &["run", "app.dst"], ""),
         "a Bonjour (empty)\nb World (empty)\n"
@@ -703,7 +720,7 @@ fn translated(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
         "Article",
         "for post in Article.order_by(Article.slug).all()! {\n    print(\"{post.slug} {post.title}\")\n}\n",
     );
-    succeeds(work, &["migrate", "app.dst"], "");
+    migrated(work);
     assert_eq!(
         succeeds(work, &["run", "app.dst"], ""),
         "a Hello\nb World\n"
@@ -852,4 +869,205 @@ fn postgres() {
     ] {
         let _ = std::fs::remove_dir_all(&work);
     }
+}
+
+/// A migration failing after it changed the schema, on MySQL or MariaDB:
+/// the change stays (it cannot be undone there), and the failure says so.
+fn failing_migration_kept(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
+    let declaration = |columns: &str| {
+        program(
+            &format!(
+                "from sql import LOCATION_FUNCTION, SqlError\n\n\
+                 database Shop on LOCATION {{\n    table User {{\n        name: String\n{columns}    }}\n}}\n\n\
+                 fun run() -> Unit ! SqlError {{\n    print(User.count()!)\n}}\n\nrun()!\n"
+            ),
+            function,
+            location,
+        )
+    };
+    clear();
+    write(work, "app.dst", &declaration(""));
+    write(
+        work,
+        "migrations/Shop/0001_initial.dst",
+        "migration Shop {\n    create table User {\n        name: String\n    }\n    data {\n        \
+         User.create(\"Ana\")!\n    }\n}\n",
+    );
+    assert_eq!(migrated(work), "Shop: applied 0001_initial\n");
+    write(work, "app.dst", &declaration("        age: Int?\n"));
+    write(
+        work,
+        "migrations/Shop/0002_age.dst",
+        "migration Shop {\n    add User.age: Int?\n    data {\n        \
+         User.create(\"Ben\", age = 3)!\n        User.get(User.name == \"nobody\")!\n    }\n}\n",
+    );
+    let errors = fails(work, &["migrate", "app.dst"]);
+    assert!(errors.contains("Shop: no user matches"), "{errors}");
+    assert!(
+        errors.contains("the migration 0002_age failed after changing the schema"),
+        "{errors}"
+    );
+    assert!(errors.contains("ADD COLUMN \"age\" BIGINT"), "{errors}");
+    // Taken out of the migration, it applies; Ben was rolled back.
+    write(
+        work,
+        "migrations/Shop/0002_age.dst",
+        "migration Shop {\n    add User.age: Int?\n}\n",
+    );
+    let errors = fails(work, &["migrate", "app.dst"]);
+    assert!(errors.contains("Duplicate column name"), "{errors}");
+    assert!(
+        errors.contains("nothing of this migration was applied"),
+        "{errors}"
+    );
+}
+
+/// Every migration test on the MySQL or MariaDB server of `variable`.
+fn mysql_like(variable: &str, function: &str) {
+    let Ok(url) = std::env::var(variable) else {
+        eprintln!("skipped: set {variable} to test {function}");
+        return;
+    };
+    let name = url
+        .rsplit('/')
+        .next()
+        .and_then(|last| last.split('?').next())
+        .expect("the URL names a database")
+        .to_string();
+    let emptying = format!(
+        "    Reset.execute(\"DROP DATABASE IF EXISTS `{name}`\", tables = [])!\n    \
+         Reset.execute(\"CREATE DATABASE `{name}`\", tables = [])!\n"
+    );
+    on_server(&url, function, &emptying, true);
+}
+
+/// The migration tests on a server's database, emptied by `emptying` (the
+/// body of a function of a database `Reset`). Without `sql` (MongoDB), the
+/// tests of views, triggers and raw SQL are left out.
+fn on_server(url: &str, function: &str, emptying: &str, sql: bool) {
+    let location = format!("{function}({url:?})");
+    let reset = format!(
+        "from sql import {function}, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
+         fun run() -> Unit ! SqlError {{\n{emptying}}}\n\nrun()!\n"
+    );
+    on_server_with(function, &location, &reset, sql);
+}
+
+/// The migration tests on the database at `location`, emptied by the
+/// program `reset`.
+fn on_server_with(function: &str, location: &str, reset: &str, sql: bool) {
+    let location = location.to_string();
+    let reset_work = work(&format!("{function}-reset"));
+    write(&reset_work, "reset.dst", reset);
+    let clear = || {
+        succeeds(&reset_work, &["run", "reset.dst"], "");
+    };
+    let folders: Vec<PathBuf> = [
+        "history",
+        "failing",
+        "open",
+        "dates",
+        "translated",
+        "relations",
+        "files",
+    ]
+    .iter()
+    .map(|part| work(&format!("{function}-{part}")))
+    .collect();
+    if sql {
+        history(&folders[0], function, &location, &clear);
+        failing_migration_kept(&folders[1], function, &location, &clear);
+    }
+    on_open(&folders[2], function, &location, &clear, true);
+    dates(&folders[3], function, &location, &clear);
+    translated(&folders[4], function, &location, &clear);
+    relations(&folders[5], function, &location, &clear);
+    table_files(&folders[6], function, &location, &clear);
+    clear();
+    let _ = std::fs::remove_dir_all(&reset_work);
+    for folder in folders {
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+}
+
+#[test]
+fn mysql() {
+    mysql_like("DESTRIER_MYSQL_URL", "mysql");
+}
+
+#[test]
+fn mariadb() {
+    mysql_like("DESTRIER_MARIADB_URL", "mariadb");
+}
+
+/// Tables kept in Redis, through `connect`: the tests without raw SQL.
+#[test]
+fn redis() {
+    let Ok(url) = std::env::var("DESTRIER_REDIS_URL") else {
+        eprintln!("skipped: set DESTRIER_REDIS_URL to test redis");
+        return;
+    };
+    let reset = format!(
+        "from redis import redis, RedisError\n\ndatabase Reset on redis({url:?}) {{\n}}\n\n\
+         fun run() -> Unit ! RedisError {{\n    Reset.run([\"FLUSHDB\"])!\n}}\n\nrun()!\n"
+    );
+    on_server_with("connect", &format!("connect({url:?})"), &reset, false);
+}
+
+#[test]
+fn mongo() {
+    let Ok(url) = std::env::var("DESTRIER_MONGO_URL") else {
+        eprintln!("skipped: set DESTRIER_MONGO_URL to test mongo");
+        return;
+    };
+    on_server(
+        &url,
+        "mongo",
+        "    Reset.command(\"\\{\\\"dropDatabase\\\": 1}\")!\n",
+        false,
+    );
+}
+
+/// `dst migrate` makes the indexes the program's queries need, its
+/// top-level statements' too, and lists those no query of the program
+/// uses any more without dropping them (spec item 158).
+#[test]
+fn migrate_lists_unused_indexes() {
+    let work = work("indexes");
+    let source = r#"from sql import sqlite, SqlError
+
+database Shop on sqlite("shop.db") {
+    table Task {
+        status: String
+        created: Int
+    }
+}
+
+Task.create("open", 1)!
+print(Task.filter(Task.status == "open").order_by(Task.created).count()!)
+"#;
+    write(&work, "app.dst", source);
+    succeeds(&work, &["migrations", "make", "app.dst"], "");
+    let applied = succeeds(&work, &["migrate", "app.dst"], "");
+    assert!(!applied.contains("not used"), "{applied}");
+    write(
+        &work,
+        "app.dst",
+        &source.replace(
+            "Task.filter(Task.status == \"open\").order_by(Task.created)",
+            "Task.filter(Task.created > 0)",
+        ),
+    );
+    let listed = succeeds(&work, &["migrate", "app.dst"], "");
+    assert!(
+        listed.contains(
+            "Shop: index dst_task_status_created of table task is not used by this program; to drop it: DROP INDEX \"dst_task_status_created\""
+        ),
+        "{listed}"
+    );
+    // Listed, not dropped: it is still there the next time.
+    let again = succeeds(&work, &["migrate", "app.dst"], "");
+    assert!(again.contains("dst_task_status_created"), "{again}");
+    assert!(!again.contains("dst_task_created "), "{again}");
+    let _ = std::fs::remove_dir_all(&work);
 }

@@ -408,7 +408,9 @@ impl Generator {
         for (parameter, type_expression, default) in rest {
             let name = short(&parameter.name).to_string();
             parameter_names.push(name.clone());
-            let Some((kind, optional, list)) = basic_kind(type_expression) else {
+            let Some((kind, optional, list)) =
+                basic_kind(type_expression).filter(|(kind, _, _)| *kind != "uuid")
+            else {
                 self.error(
                     Diagnostic::error(format!("a route's `{name}` is read from the URL"), type_expression.span)
                         .with_label("not a text, number or Bool")

@@ -1,10 +1,9 @@
 // The element helpers and a form read into a class, tried without a
 // browser: `submit` sends the first form's fields as the page would.
-from browser import Page, Html, Step, FormProblem, text, form, input, textarea, select, option, optgroup
-from browser import label, button, main, header, footer, nav, section, article, aside, img, source, picture
-from browser import table, thead, tbody, tr, th, td, fieldset, legend, strong, em, br, hr, video, figure, figcaption
-from browser import on_submit_form, name, label_for, id, kind, value, src, alt, selected, multiple, required
-from browser import rows, colspan, scope, controls, muted, aria, data, tooltip, max_length, loading, srcset
+from browser import Page, Html, Step, FormProblem, form, input, textarea, select, option, optgroup
+from browser import label, button, main, header, footer, nav, section, article, aside, img, source
+from browser import picture, table, thead, tbody, tr, th, td, fieldset, legend, strong, em, br, hr
+from browser import video, figure, figcaption
 
 enum Plan {
     Free
@@ -42,48 +41,83 @@ fun problem_text(each: FormProblem) -> String {
 }
 
 fun view(state: State) -> Html<Msg> {
-    main([], [
-        header([], [nav([aria("label", "Main")], [strong([], [text("Site")]), em([], [text("!")])])]),
-        section([], [
-            form([on_submit_form(Msg.Sent, invalid = Msg.Invalid)], [
-                fieldset([], [
-                    legend([], [text("Sign up")]),
-                    label([label_for("email")], [text("Email")]),
-                    input([id("email"), name("email"), kind("email"), required(true), max_length(80)]),
-                    textarea([name("bio"), rows(3), value("a <b>")], []),
-                    select([name("plan"), value(state.plan)], [
-                        option([value("Free")], [text("Free")]),
-                        optgroup([], [option([value("Pro")], [text("Pro")])]),
-                    ]),
-                    select([name("tags"), multiple(true)], [option([], [text("a")]), option([selected(true)], [text("b")])]),
-                    button([tooltip("Send it")], [text("Send")]),
-                ]),
-            ]),
-            article([data("id", "7")], [
-                picture([], [source([srcset("/me.webp")]), img([src("/me.jpg"), alt("Me"), loading("lazy")])]),
-                br([]),
-                hr([]),
-                figure([], [video([src("/clip.mp4"), controls(true), muted(true)], []), figcaption([], [text("Clip")])]),
-            ]),
-            table([], [thead([], [tr([], [th([colspan(2), scope("col")], [text("H")])])]), tbody([], [tr([], [td([], [text("1")])])])]),
-        ]),
-        aside([], [text(state.shown)]),
-        footer([], []),
-    ])
+    main {
+        header {
+            nav(aria = Map("label" -> "Main")) {
+                strong { "Site" }
+                em { "!" }
+            }
+        }
+        section {
+            form(on_submit_form = Msg.Sent, on_invalid = Msg.Invalid) {
+                fieldset {
+                    legend { "Sign up" }
+                    label(label_for = "email") { "Email" }
+                    input(
+                        id = "email",
+                        name = "email",
+                        kind = "email",
+                        required = true,
+                        max_length = 80,
+                    )
+                    textarea(name = "bio", rows = 3, value = "a <b>")
+                    select(name = "plan", value = state.plan) {
+                        option(value = "Free") { "Free" }
+                        optgroup { option(value = "Pro") { "Pro" } }
+                    }
+                    select(name = "tags", multiple = true) {
+                        option { "a" }
+                        option(selected = true) { "b" }
+                    }
+                    button(tooltip = "Send it") { "Send" }
+                }
+            }
+            article(data = Map("id" -> "7")) {
+                picture {
+                    source(srcset = "/me.webp")
+                    img(src = "/me.jpg", alt = "Me", loading = "lazy")
+                }
+                br()
+                hr()
+                figure {
+                    video(src = "/clip.mp4", controls = true, muted = true)
+                    figcaption { "Clip" }
+                }
+            }
+            table {
+                thead { tr { th(colspan = 2, scope = "col") { "H" } } }
+                tbody { tr { td { "1" } } }
+            }
+        }
+        aside { state.shown }
+        footer()
+    }
 }
 
 fun update(state: State, message: Msg) -> Step<State, Msg> {
     match message {
-        Msg.Sent { signup } => Step(state.with(
-            shown = "{signup.email} {signup.age} {signup.bio ?? "-"} {plan_text(signup.plan)} {signup.tags.join("+")} {signup.news}",
-        ))
+        Msg.Sent { signup } => Step(
+            state.with(
+                shown = "{signup.email} {signup.age} {signup.bio ?? "-"} {plan_text(signup.plan)} {signup.tags.join("+")} {signup.news}",
+            ),
+        )
         Msg.Invalid { problems } => Step(state.with(shown = problems.map(problem_text).join("; ")))
     }
 }
 
 page = Page(State(), view, update).test()
 print(page.html())
-sent = page.submit(["email" -> "a@b.c", "age" -> "41", "plan" -> "Pro", "news" -> "on", "bio" -> "", "tags" -> "a", "tags" -> "b"])
+sent = page.submit(
+    [
+        "email" -> "a@b.c",
+        "age" -> "41",
+        "plan" -> "Pro",
+        "news" -> "on",
+        "bio" -> "",
+        "tags" -> "a",
+        "tags" -> "b",
+    ],
+)
 print(sent.state.shown)
 plain = page.submit(["email" -> "x@y.z", "age" -> "7", "plan" -> "Free", "bio" -> "hi"])
 print(plain.state.shown)

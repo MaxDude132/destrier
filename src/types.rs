@@ -19,6 +19,9 @@ pub enum Type {
     Float,
     Bool,
     String,
+    /// `Bytes`: an immutable sequence of bytes (0 to 255), for data that is
+    /// not text: pictures, archives, hashes.
+    Bytes,
     Unit,
     List(Box<Type>),
     /// A lazy sequence: ranges and `for` expressions. Nothing runs until it
@@ -186,6 +189,16 @@ fn taking(name: &str, parameters: &[(&str, Type)], return_type: Type) -> Signatu
     }
 }
 
+/// The static functions of `Bytes`: `Bytes.from_hex(text)`, ...
+pub fn bytes_static(name: &str) -> Option<Signature> {
+    let bytes = Type::optional(Type::Bytes);
+    Some(match name {
+        "from_hex" | "from_base64" => taking(name, &[("text", Type::String)], bytes),
+        "from_list" => taking(name, &[("items", Type::List(Box::new(Type::Int)))], bytes),
+        _ => return None,
+    })
+}
+
 /// `pad_start` and `pad_end`: `(width: Int, fill: String = " ")`.
 fn padding(name: &str) -> Signature {
     Signature {
@@ -233,6 +246,16 @@ impl Type {
             methods: vec![method("to_string", Type::String)],
         }))
     }
+
+    /// `{ fun to_bytes() -> Bytes }`: what a file or a request body takes,
+    /// `String` and `Bytes` alike.
+    pub fn body() -> Type {
+        Type::Shape(Rc::new(Shape {
+            name: Some("Body".to_string()),
+            fields: Vec::new(),
+            methods: vec![method("to_bytes", Type::Bytes)],
+        }))
+    }
 }
 
 /// The class table and the operations that need it.
@@ -241,8 +264,16 @@ pub struct Types {
     pub classes: Vec<ClassInfo>,
     pub enums: Vec<EnumInfo>,
     /// Pairs of classes assumed to fit while checking them, so that recursive
-    /// classes are compared without looping forever.
+    /// classes are compared without looping forever. A pair found to fit
+    /// stays until the outermost comparison ends, since what it rests on is
+    /// still being checked.
     assumptions: RefCell<Vec<(ClassId, ClassId)>>,
+    /// Pairs of classes found not to fit during the outermost comparison:
+    /// assuming more never makes a pair fit, so they are known for its whole
+    /// length. Two classes of the same shape compared member by member reach
+    /// the same pairs over and over (a migration's `User` and the
+    /// program's), which without this took exponential time.
+    misfits: RefCell<Vec<(ClassId, ClassId)>>,
     /// Whether every class's own fields and methods are known, so that a
     /// generic class filled in from now on can copy them at once.
     templates_ready: bool,
@@ -273,6 +304,19 @@ impl Types {
 
     /// The fields and methods of a type, including built-in methods. `None`
     /// for types that have no members, such as optionals.
+    /// `Int ! NegativeExponent`, what `Int.power(exponent)` gives unless the
+    /// exponent is a literal.
+    pub fn int_power_type(&self) -> Type {
+        match self
+            .classes
+            .iter()
+            .position(|class| class.name == "NegativeExponent")
+        {
+            Some(id) => Type::Fallible(Box::new(Type::Int), Box::new(Type::Class(id))),
+            None => Type::Int,
+        }
+    }
+
     /// `Int ! FloatError`, what `Float.to_int()` gives.
     pub fn float_to_int_type(&self) -> Type {
         match self
@@ -285,12 +329,26 @@ impl Types {
         }
     }
 
+    /// `String ! TextError`, what `Bytes.to_text()` gives.
+    pub fn to_text_type(&self) -> Type {
+        match self
+            .classes
+            .iter()
+            .position(|class| class.name == "TextError")
+        {
+            Some(id) => Type::Fallible(Box::new(Type::String), Box::new(Type::Class(id))),
+            None => Type::String,
+        }
+    }
+
     pub fn members(&self, ty: &Type) -> Option<Members> {
         let methods = match ty {
             Type::Int => vec![
                 method("to_string", Type::String),
                 method("to_float", Type::Float),
                 method("absolute", Type::Int),
+                // A negative exponent has no `Int`: a `NegativeExponent`.
+                taking("power", &[("exponent", Type::Int)], self.int_power_type()),
                 taking("minimum", &[("other", Type::Int)], Type::Int),
                 taking("maximum", &[("other", Type::Int)], Type::Int),
             ],
@@ -309,10 +367,37 @@ impl Types {
                 taking("maximum", &[("other", Type::Float)], Type::Float),
             ],
             Type::Bool => vec![method("to_string", Type::String)],
+            // No `to_string`: bytes are shown on purpose, with `to_hex()`
+            // or `to_text()`, never by interpolation.
+            Type::Bytes => vec![
+                method("length", Type::Int),
+                method("is_empty", Type::Bool),
+                taking("get", &[("index", Type::Int)], Type::optional(Type::Int)),
+                taking(
+                    "slice",
+                    &[("start", Type::Int), ("end", Type::Int)],
+                    Type::Bytes,
+                ),
+                taking("contains", &[("part", Type::Bytes)], Type::Bool),
+                taking("starts_with", &[("prefix", Type::Bytes)], Type::Bool),
+                taking("ends_with", &[("suffix", Type::Bytes)], Type::Bool),
+                taking(
+                    "index_of",
+                    &[("part", Type::Bytes)],
+                    Type::optional(Type::Int),
+                ),
+                method("to_list", Type::List(Box::new(Type::Int))),
+                method("to_text", self.to_text_type()),
+                method("to_hex", Type::String),
+                method("to_base64", Type::String),
+                method("to_base64url", Type::String),
+                method("to_bytes", Type::Bytes),
+            ],
             Type::String => {
                 let strings = Type::List(Box::new(Type::String));
                 vec![
                     method("to_string", Type::String),
+                    method("to_bytes", Type::Bytes),
                     method("length", Type::Int),
                     method("is_empty", Type::Bool),
                     method("to_int", Type::optional(Type::Int)),
@@ -625,6 +710,7 @@ impl Types {
             | (Type::Float, Type::Float)
             | (Type::Bool, Type::Bool)
             | (Type::String, Type::String)
+            | (Type::Bytes, Type::Bytes)
             | (Type::Unit, Type::Unit)
             | (Type::None, Type::None) => true,
             (Type::List(actual), Type::List(expected))
@@ -656,9 +742,28 @@ impl Types {
                 if self.assumptions.borrow().contains(&pair) {
                     return true;
                 }
+                if self.misfits.borrow().contains(&pair) {
+                    return false;
+                }
+                let start = self.assumptions.borrow().len();
                 self.assumptions.borrow_mut().push(pair);
                 let result = self.has_members(actual, expected);
-                self.assumptions.borrow_mut().retain(|other| *other != pair);
+                if result {
+                    // Kept: it fits as long as the pairs it was assumed
+                    // within do, which the comparisons above are checking.
+                    if start == 0 {
+                        self.assumptions.borrow_mut().clear();
+                        self.misfits.borrow_mut().clear();
+                    }
+                } else {
+                    // The pairs found to fit inside it may have rested on it.
+                    self.assumptions.borrow_mut().truncate(start);
+                    if start == 0 {
+                        self.misfits.borrow_mut().clear();
+                    } else {
+                        self.misfits.borrow_mut().push(pair);
+                    }
+                }
                 result
             }
             (_, Type::Class(_) | Type::Shape(_) | Type::Function(_)) => {
@@ -1419,6 +1524,7 @@ impl Types {
             Type::Float => "Float".to_string(),
             Type::Bool => "Bool".to_string(),
             Type::String => "String".to_string(),
+            Type::Bytes => "Bytes".to_string(),
             Type::Unit => "Unit".to_string(),
             Type::List(element) => format!("List<{}>", self.display(element)),
             Type::Generator(element) => format!("Generator<{}>", self.display(element)),

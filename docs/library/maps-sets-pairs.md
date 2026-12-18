@@ -40,7 +40,7 @@ Ada
 
 A map is built by passing its entries to `Map`: `Map("Ada" -> 36, "Bo" -> 9)`. An empty map needs its type written: `empty: Map<String, Int> = Map()`. A later entry with the same key wins.
 
-Keys must be `Int`, `Float`, `String` or `Bool`. Maps are ordered by key, so `keys()`, `values()` and `entries()` always come out sorted, never in an order that depends on hashing or insertion.
+Keys must be `Int`, `Float`, `String` or `Bool`, or a class with `equals` and `compare` methods (below). Maps are ordered by key, so `keys()`, `values()` and `entries()` always come out sorted, never in an order that depends on hashing or insertion.
 
 | Method | Gives | Notes |
 | --- | --- | --- |
@@ -56,7 +56,24 @@ Keys must be `Int`, `Float`, `String` or `Bool`. Maps are ordered by key, so `ke
 | `values()` | `List<V>` | In the order of their keys |
 | `entries()` | `List<Pair<K, V>>` | Sorted by key |
 
-A list of pairs becomes a map with `to_map()`.
+A list of pairs becomes a map with `to_map()`. A `for` over a map goes through `entries()`: one `Pair` per entry, in key order. A `for` statement whose items run one after the other walks the map itself, so no list of every entry is made first. Updating a value with what a lookup of the same key just gave (`counts.with(word, (counts.get(word) ?? 0) + 1)`) does not search the map a second time when nothing else holds it. Two maps are `==` when they hold the same keys with `==` values; two sets when they hold the same items.
+
+```destrier
+prices = Map("tea" -> 3, "cake" -> 5)
+for entry in prices {
+    print("{entry.first}: {entry.second}")
+}
+print(prices == Map("cake" -> 5).with("tea", 3))
+print(Set(1, 2) == Set(2, 1, 2))
+```
+
+```text output
+cake: 5
+tea: 3
+true
+true
+```
+
 
 ```destrier
 fun describe(entry: Pair<String, Int>) -> String {
@@ -112,7 +129,7 @@ Ada
 
 ## `Set<T>`
 
-A set is built by passing its items to `Set`: `Set("red", "green")`. Duplicates are kept once. Items must be `Int`, `Float`, `String` or `Bool`, and come out sorted.
+A set is built by passing its items to `Set`: `Set("red", "green")`. Duplicates are kept once. Items must be `Int`, `Float`, `String` or `Bool`, or a class with `equals` and `compare`, and come out sorted.
 
 | Method | Gives |
 | --- | --- |
@@ -144,4 +161,34 @@ green orange red
 red
 green
 1 2 3
+```
+
+## Classes as keys
+
+A class can be a map key or a set item when it has both `fun equals(other: C) -> Bool` and `fun compare(other: C) -> Int`. `compare` gives a negative number when `self` comes first, zero when the two are the same key, and a positive number when `self` comes after; the map is ordered by it, and two keys are the same key when it gives zero, so it should agree with `equals`. The same two methods let `sorted()`, `minimum()` and `maximum()` take a list of the class.
+
+```destrier
+class Point {
+    x: Int
+    y: Int
+
+    fun equals(other: Point) -> Bool { self.x == other.x && self.y == other.y }
+    fun compare(other: Point) -> Int {
+        if self.x != other.x { self.x - other.x } else { self.y - other.y }
+    }
+    fun to_string() -> String { "({self.x}, {self.y})" }
+}
+
+labels = Map(Point(2, 1) -> "east", Point(0, 0) -> "origin")
+print(labels[Point(0, 0)]!)
+print(labels.keys())
+print(Set(Point(1, 1), Point(1, 1)).length())
+print([Point(3, 0), Point(1, 2)].sorted())
+```
+
+```text output
+origin
+[(0, 0), (2, 1)]
+1
+[(1, 2), (3, 0)]
 ```

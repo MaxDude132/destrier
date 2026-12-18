@@ -256,17 +256,23 @@ void destrier_release_last(void *value) {
 }
 
 static void print_statistics(void);
+static void stores_clear(void);
 
 // Called when the script reaches its end. Returns the exit code.
+// How many `expect` checks failed: the program then ends with code 1.
+static atomic_int_fast64_t expect_failures;
+
 int32_t destrier_finish(void) {
     fflush(stdout);
     print_statistics();
+    // What stores hold lives until the end, and is not a leak.
+    stores_clear();
     int64_t live = live_total();
     if (getenv("DESTRIER_CHECK_LEAKS") != NULL && live != 0) {
         fprintf(stderr, "leak: %" PRId64 " objects were never freed\n", live);
         return 3;
     }
-    return 0;
+    return atomic_load(&expect_failures) > 0 ? 1 : 0;
 }
 
 // ----- Panics and script failure -------------------------------------------
@@ -298,16 +304,45 @@ static char *copy_text(const char *text) {
     return copy;
 }
 
+// `exit(code)` travels like a panic, so that the statements written before
+// it still run and the first of several statements leaving at once wins
+// (spec item 43). Its message is this mark followed by the code.
+#define EXIT_MARK "\x1b" "exit "
+
+static bool is_exit(const char *message) {
+    return message != NULL && strncmp(message, EXIT_MARK, strlen(EXIT_MARK)) == 0;
+}
+
+// Stops the program with the code an `exit` message carries. Open atomic
+// groups are dropped: their held output is never written, staged files are
+// removed at exit, and their transactions end with the connections.
+static _Noreturn void finish_exit(const char *message) {
+    int code = atoi(message + strlen(EXIT_MARK));
+    fflush(stdout);
+    fflush(stderr);
+    print_statistics();
+    exit(code);
+}
+
 // Raises a panic whose message the caller gives up.
 static _Noreturn void raise_panic(char *message) {
 #ifdef DESTRIER_WEB
     // The page's script throws, unwinding to the event that ran this.
     fflush(stdout);
+    if (is_exit(message)) {
+        char stopped[64];
+        snprintf(stopped, sizeof stopped, "the page called exit(%s)",
+                 message + strlen(EXIT_MARK));
+        destrier_web_panic(stopped, (int32_t)strlen(stopped));
+    }
     destrier_web_panic(message, (int32_t)strlen(message));
 #endif
     if (boundary != NULL) {
         panic_message = message;
         siglongjmp(boundary->jump, 1);
+    }
+    if (is_exit(message)) {
+        finish_exit(message);
     }
     fflush(stdout);
     fprintf(stderr, "panic: %s\n", message);
@@ -323,6 +358,23 @@ _Noreturn void destrier_panic(String *message) {
     destrier_panic_text(message->bytes);
 }
 
+String *destrier_int_to_string(int64_t word);
+
+// `exit(code)`: stops the program with `code`, from 0 to 255.
+_Noreturn void destrier_exit(int64_t word) {
+    // A small Int is tagged: its value shifted left, with the low bit set.
+    if ((word & 1) == 0 || (word >> 1) < 0 || (word >> 1) > 255) {
+        String *text = destrier_int_to_string(word);
+        size_t length = (size_t)text->length + 64;
+        char *message = allocate_bytes(length);
+        snprintf(message, length, "exit code %s is not between 0 and 255", text->bytes);
+        raise_panic(message);
+    }
+    char message[32];
+    snprintf(message, sizeof message, EXIT_MARK "%d", (int)(word >> 1));
+    raise_panic(copy_text(message));
+}
+
 String *destrier_string_new(const char *bytes, int64_t length);
 
 
@@ -332,6 +384,33 @@ _Noreturn void destrier_script_failed(String *message) {
     fprintf(stderr, "error: %s\n", message->bytes);
     print_statistics();
     exit(1);
+}
+
+// ----- expect ----------------------------------------------------------------
+
+static pthread_mutex_t expect_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// A failed `expect(condition)`: where it is and, for a comparison, its two
+// sides. Written to the file `DESTRIER_EXPECT_REPORT` names (`dst test`
+// sets it), else to standard error, at once: an atomic block does not hold
+// it. The program goes on, and ends with code 1.
+void destrier_expect_failed(String *place, String *left, String *right) {
+    atomic_fetch_add(&expect_failures, 1);
+    pthread_mutex_lock(&expect_lock);
+    const char *path = getenv("DESTRIER_EXPECT_REPORT");
+    FILE *report = path != NULL ? fopen(path, "a") : NULL;
+    FILE *out = report != NULL ? report : stderr;
+    fflush(stdout);
+    fprintf(out, "expect failed: %s\n", place->bytes);
+    if (left != NULL && right != NULL) {
+        fprintf(out, "  left:  %s\n  right: %s\n", left->bytes, right->bytes);
+    }
+    if (report != NULL) {
+        fclose(report);
+    } else {
+        fflush(stderr);
+    }
+    pthread_mutex_unlock(&expect_lock);
 }
 
 // ----- Strings ---------------------------------------------------------------
@@ -1290,6 +1369,14 @@ typedef struct Staged {
     struct Staged *next;
 } Staged;
 
+typedef struct HeldLog {
+    // The file the line is appended to; NULL for standard error.
+    char *path;
+    char *text;
+    size_t length;
+    struct HeldLog *next;
+} HeldLog;
+
 typedef struct Group {
     struct Group *parent;
     Staged *files;
@@ -1303,12 +1390,28 @@ typedef struct Group {
     char *printed;
     size_t printed_length;
     size_t printed_capacity;
+    // Log lines for a file, held like printed text (lines for standard
+    // output and standard error go with it, in `printed`).
+    struct HeldLog *logs;
     // Database transactions and savepoints the group opened (sql.c).
     void *transactions;
     // The databases the group's block may write, by name, each followed by
     // a line break, or "*" when the compiler cannot tell (a literal string).
     const String *writes;
+    // What the group read from and wrote to stores (`store` declarations),
+    // in order: the writes are made when the outermost group succeeds, if
+    // nothing it read has changed since (see "Stores").
+    struct StoreRead *store_reads;
+    struct StoreChange *store_changes;
+    struct StoreChange **store_changes_end;
+    // Set while the outermost group holds the stores' lock between checking
+    // what it read and making its writes.
+    bool stores_locked;
 } Group;
+
+static void log_put(const char *path, const char *text, size_t length);
+static void log_pass_on(Group *group);
+static void log_drop(Group *group);
 
 static _Thread_local Group *current_group = NULL;
 
@@ -1317,9 +1420,529 @@ static _Thread_local Group *current_group = NULL;
 // 40P01): the group's block then runs again, up to ATOMIC_TRIES times.
 static _Thread_local bool atomic_conflict = false;
 #define ATOMIC_TRIES 5
+// The tries of a group whose Redis keys other clients changed (redis.c).
+#define REDIS_TRIES 100
 // Set while an outermost group runs again after a conflict: its Postgres
 // transaction then runs alone (sql.c), so that it cannot conflict again.
 static _Thread_local bool atomic_retrying = false;
+
+// ----- Stores --------------------------------------------------------------------
+//
+// A `store Visits: Int (limit = 1000)` declaration keeps values of one type
+// by text key, in the program's memory, shared by everything that runs
+// (every request of a server). Values never change, so a store holds the
+// objects themselves, counted: `get` hands out another reference.
+//
+// Outside any atomic group, `put` and `forget` happen at once, and `change`
+// is a compare-and-swap of the object the step started from (the generated
+// code tries again when another write came first). Inside a group (every
+// request handler is one), reads see the group's own writes first, and the
+// writes are held: when the outermost group succeeds, it checks under the
+// stores' lock that every key it read still holds the very object it read
+// (or still none); if so it makes its writes, else the group runs again,
+// like a database transaction that conflicted. A group that wrote nothing
+// to stores checks nothing.
+//
+// Each store keeps its keys in a hash table and in the order they were
+// last used, so that a store with a limit drops the least recently used
+// key when a new one would go over it. A key past its expiry counts as
+// absent and is removed when met, and now and then by a sweep.
+
+typedef struct StoreEntry {
+    char *key;
+    size_t key_length;
+    uint64_t hash;
+    void *value;
+    // Monotonic nanoseconds after which the key is gone; 0 for never.
+    int64_t expires;
+    struct StoreEntry *next_in_bucket;
+    // Most recently used first.
+    struct StoreEntry *newer;
+    struct StoreEntry *older;
+} StoreEntry;
+
+typedef struct Store {
+    char *name;
+    int64_t limit;  // 0 for none
+    StoreEntry **buckets;
+    size_t bucket_count;
+    size_t count;
+    StoreEntry *newest;
+    StoreEntry *oldest;
+    uint64_t writes;
+    struct Store *next;
+} Store;
+
+typedef struct StoreRead {
+    Store *store;
+    char *key;
+    size_t key_length;
+    // The object read (counted), or NULL for none.
+    void *value;
+    struct StoreRead *next;
+} StoreRead;
+
+typedef struct StoreChange {
+    Store *store;
+    char *key;
+    size_t key_length;
+    // The new object (counted), or NULL for a `forget`.
+    void *value;
+    // As in StoreEntry; -1 keeps the expiry the key has.
+    int64_t expires;
+    struct StoreChange *next;
+} StoreChange;
+
+// One lock for every store: held only for a lookup or a few writes, and
+// while an outermost group checks its reads and makes its writes.
+static pthread_mutex_t stores_lock = PTHREAD_MUTEX_INITIALIZER;
+static Store *stores = NULL;
+
+static int64_t store_clock(void) {
+    struct timespec time;
+    clock_gettime(CLOCK_MONOTONIC, &time);
+    return (int64_t)time.tv_sec * 1000000000 + time.tv_nsec;
+}
+
+static uint64_t store_hash(const char *key, size_t length) {
+    uint64_t hash = 1469598103934665603ULL;
+    for (size_t index = 0; index < length; index++) {
+        hash = (hash ^ (unsigned char)key[index]) * 1099511628211ULL;
+    }
+    return hash;
+}
+
+// A number the generated code gives as an Int: a limit, or an expiry in
+// nanoseconds. A big one counts as very large.
+static int64_t store_number(int64_t word) {
+    if (is_small(word)) {
+        return small_value(word);
+    }
+    return INT64_MAX / 4;
+}
+
+// The store of that name, made on first use. With the lock held.
+static Store *store_named(const String *name, int64_t limit) {
+    for (Store *store = stores; store != NULL; store = store->next) {
+        if (strcmp(store->name, name->bytes) == 0) {
+            return store;
+        }
+    }
+    Store *store = allocate_bytes(sizeof(Store));
+    memset(store, 0, sizeof *store);
+    store->name = copy_text(name->bytes);
+    int64_t most = store_number(limit);
+    store->limit = most > 0 ? most : 0;
+    store->bucket_count = 64;
+    store->buckets = allocate_bytes(store->bucket_count * sizeof(StoreEntry *));
+    memset(store->buckets, 0, store->bucket_count * sizeof(StoreEntry *));
+    store->next = stores;
+    stores = store;
+    return store;
+}
+
+static void store_unlink_order(Store *store, StoreEntry *entry) {
+    if (entry->newer != NULL) {
+        entry->newer->older = entry->older;
+    } else {
+        store->newest = entry->older;
+    }
+    if (entry->older != NULL) {
+        entry->older->newer = entry->newer;
+    } else {
+        store->oldest = entry->newer;
+    }
+    entry->newer = entry->older = NULL;
+}
+
+static void store_mark_used(Store *store, StoreEntry *entry) {
+    if (store->newest == entry) {
+        return;
+    }
+    if (entry->newer != NULL || entry->older != NULL || store->oldest == entry) {
+        store_unlink_order(store, entry);
+    }
+    entry->older = store->newest;
+    if (store->newest != NULL) {
+        store->newest->newer = entry;
+    }
+    store->newest = entry;
+    if (store->oldest == NULL) {
+        store->oldest = entry;
+    }
+}
+
+static void store_remove(Store *store, StoreEntry *entry) {
+    StoreEntry **link = &store->buckets[entry->hash % store->bucket_count];
+    while (*link != entry) {
+        link = &(*link)->next_in_bucket;
+    }
+    *link = entry->next_in_bucket;
+    store_unlink_order(store, entry);
+    store->count--;
+    destrier_release(entry->value);
+    free(entry->key);
+    free(entry);
+}
+
+static bool store_expired(const StoreEntry *entry, int64_t clock) {
+    return entry->expires != 0 && entry->expires <= clock;
+}
+
+// The live entry of a key, or NULL; removes it when it has expired.
+static StoreEntry *store_find(Store *store, const char *key, size_t length, int64_t clock) {
+    uint64_t hash = store_hash(key, length);
+    for (StoreEntry *entry = store->buckets[hash % store->bucket_count]; entry != NULL;
+         entry = entry->next_in_bucket) {
+        if (entry->hash == hash && entry->key_length == length &&
+            memcmp(entry->key, key, length) == 0) {
+            if (store_expired(entry, clock)) {
+                store_remove(store, entry);
+                return NULL;
+            }
+            return entry;
+        }
+    }
+    return NULL;
+}
+
+static void store_grow(Store *store) {
+    size_t count = store->bucket_count * 2;
+    StoreEntry **buckets = allocate_bytes(count * sizeof(StoreEntry *));
+    memset(buckets, 0, count * sizeof(StoreEntry *));
+    for (size_t index = 0; index < store->bucket_count; index++) {
+        StoreEntry *entry = store->buckets[index];
+        while (entry != NULL) {
+            StoreEntry *next = entry->next_in_bucket;
+            entry->next_in_bucket = buckets[entry->hash % count];
+            buckets[entry->hash % count] = entry;
+            entry = next;
+        }
+    }
+    free(store->buckets);
+    store->buckets = buckets;
+    store->bucket_count = count;
+}
+
+// Removes every expired key: once in a while, as writes go by.
+static void store_sweep(Store *store, int64_t clock) {
+    StoreEntry *entry = store->oldest;
+    while (entry != NULL) {
+        StoreEntry *newer = entry->newer;
+        if (store_expired(entry, clock)) {
+            store_remove(store, entry);
+        }
+        entry = newer;
+    }
+}
+
+// Writes `value` (taking its reference; NULL forgets the key). With the
+// lock held.
+static void store_write(Store *store, const char *key, size_t length, void *value,
+                        int64_t expires, int64_t clock) {
+    if (++store->writes % 4096 == 0) {
+        store_sweep(store, clock);
+    }
+    StoreEntry *entry = store_find(store, key, length, clock);
+    if (value == NULL) {
+        if (entry != NULL) {
+            store_remove(store, entry);
+        }
+        return;
+    }
+    if (entry != NULL) {
+        destrier_release(entry->value);
+        entry->value = value;
+        if (expires >= 0) {
+            entry->expires = expires;
+        }
+        store_mark_used(store, entry);
+        return;
+    }
+    if (store->limit > 0 && store->count >= (size_t)store->limit) {
+        // Expired keys go first, then the least recently used.
+        store_sweep(store, clock);
+        while (store->count >= (size_t)store->limit && store->oldest != NULL) {
+            store_remove(store, store->oldest);
+        }
+    }
+    if (store->count + 1 > store->bucket_count) {
+        store_grow(store);
+    }
+    entry = allocate_bytes(sizeof(StoreEntry));
+    memset(entry, 0, sizeof *entry);
+    entry->key = allocate_bytes(length + 1);
+    memcpy(entry->key, key, length);
+    entry->key[length] = '\0';
+    entry->key_length = length;
+    entry->hash = store_hash(key, length);
+    entry->value = value;
+    entry->expires = expires > 0 ? expires : 0;
+    size_t bucket = entry->hash % store->bucket_count;
+    entry->next_in_bucket = store->buckets[bucket];
+    store->buckets[bucket] = entry;
+    store->count++;
+    store_mark_used(store, entry);
+}
+
+// An expiry in nanoseconds from now (an Int: -1 for none, -2 to keep the
+// key's) as a deadline on the store's clock: 0 for none, -1 to keep.
+static int64_t store_deadline(int64_t word, int64_t clock) {
+    int64_t nanoseconds = store_number(word);
+    if (nanoseconds == -2) {
+        return -1;
+    }
+    if (nanoseconds < 0) {
+        return 0;
+    }
+    if (nanoseconds > INT64_MAX / 4) {
+        nanoseconds = INT64_MAX / 4;
+    }
+    return clock + nanoseconds;
+}
+
+static bool store_same_key(const char *key, size_t length, const char *other,
+                           size_t other_length) {
+    return length == other_length && memcmp(key, other, length) == 0;
+}
+
+// Lets go of every stored value, when the script ends.
+static void stores_clear(void) {
+    pthread_mutex_lock(&stores_lock);
+    for (Store *store = stores; store != NULL; store = store->next) {
+        while (store->oldest != NULL) {
+            store_remove(store, store->oldest);
+        }
+    }
+    pthread_mutex_unlock(&stores_lock);
+}
+
+// The group's own latest write to a key, its own or an enclosing group's.
+static StoreChange *store_group_change(Group *group, Store *store, const String *key) {
+    StoreChange *found = NULL;
+    for (Group *level = group; level != NULL && found == NULL; level = level->parent) {
+        for (StoreChange *change = level->store_changes; change != NULL; change = change->next) {
+            if (change->store == store &&
+                store_same_key(change->key, change->key_length, key->bytes, (size_t)key->length)) {
+                found = change;
+            }
+        }
+    }
+    return found;
+}
+
+static bool store_group_has_read(Group *group, Store *store, const String *key) {
+    for (Group *level = group; level != NULL; level = level->parent) {
+        for (StoreRead *read = level->store_reads; read != NULL; read = read->next) {
+            if (read->store == store &&
+                store_same_key(read->key, read->key_length, key->bytes, (size_t)key->length)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void store_group_add_change(Group *group, Store *store, const String *key, void *value,
+                                   int64_t expires) {
+    StoreChange *change = allocate_bytes(sizeof(StoreChange));
+    change->store = store;
+    change->key = allocate_bytes((size_t)key->length + 1);
+    memcpy(change->key, key->bytes, (size_t)key->length + 1);
+    change->key_length = (size_t)key->length;
+    change->value = value;
+    change->expires = expires;
+    change->next = NULL;
+    if (group->store_changes_end == NULL) {
+        group->store_changes_end = &group->store_changes;
+    }
+    *group->store_changes_end = change;
+    group->store_changes_end = &change->next;
+}
+
+// `get`: the object under the key (another reference), or NULL.
+void *destrier_store_get(String *name, int64_t limit, String *key) {
+    Group *group = current_group;
+    if (group != NULL) {
+        pthread_mutex_lock(&stores_lock);
+        Store *store = store_named(name, limit);
+        pthread_mutex_unlock(&stores_lock);
+        StoreChange *change = store_group_change(group, store, key);
+        if (change != NULL) {
+            destrier_retain(change->value);
+            return change->value;
+        }
+        pthread_mutex_lock(&stores_lock);
+        StoreEntry *entry =
+            store_find(store, key->bytes, (size_t)key->length, store_clock());
+        void *value = entry == NULL ? NULL : entry->value;
+        if (entry != NULL) {
+            store_mark_used(store, entry);
+        }
+        destrier_retain(value);
+        pthread_mutex_unlock(&stores_lock);
+        if (!store_group_has_read(group, store, key)) {
+            StoreRead *read = allocate_bytes(sizeof(StoreRead));
+            read->store = store;
+            read->key = allocate_bytes((size_t)key->length + 1);
+            memcpy(read->key, key->bytes, (size_t)key->length + 1);
+            read->key_length = (size_t)key->length;
+            read->value = value;
+            destrier_retain(value);
+            read->next = group->store_reads;
+            group->store_reads = read;
+        }
+        return value;
+    }
+    pthread_mutex_lock(&stores_lock);
+    Store *store = store_named(name, limit);
+    StoreEntry *entry = store_find(store, key->bytes, (size_t)key->length, store_clock());
+    void *value = NULL;
+    if (entry != NULL) {
+        value = entry->value;
+        destrier_retain(value);
+        store_mark_used(store, entry);
+    }
+    pthread_mutex_unlock(&stores_lock);
+    return value;
+}
+
+// `put` (value: an object, whose reference the store takes) and `forget`
+// (value NULL). `nanoseconds`: the expiry from now (see store_deadline).
+void destrier_store_put(String *name, int64_t limit, String *key, void *value,
+                        int64_t nanoseconds) {
+    int64_t clock = store_clock();
+    int64_t expires = store_deadline(nanoseconds, clock);
+    pthread_mutex_lock(&stores_lock);
+    Store *store = store_named(name, limit);
+    if (current_group != NULL) {
+        pthread_mutex_unlock(&stores_lock);
+        store_group_add_change(current_group, store, key, value, expires);
+        return;
+    }
+    store_write(store, key->bytes, (size_t)key->length, value, expires, clock);
+    pthread_mutex_unlock(&stores_lock);
+}
+
+// `change`'s last step: writes `value` (taking its reference) if the key
+// still holds `expected` (borrowed; NULL for none), and gives whether it
+// did. Inside a group the write is held, and the check is made when the
+// outermost group succeeds.
+bool destrier_store_swap(String *name, int64_t limit, String *key, void *expected, void *value,
+                         int64_t nanoseconds) {
+    int64_t clock = store_clock();
+    int64_t expires = store_deadline(nanoseconds, clock);
+    pthread_mutex_lock(&stores_lock);
+    Store *store = store_named(name, limit);
+    if (current_group != NULL) {
+        pthread_mutex_unlock(&stores_lock);
+        store_group_add_change(current_group, store, key, value, expires);
+        return true;
+    }
+    StoreEntry *entry = store_find(store, key->bytes, (size_t)key->length, clock);
+    void *current = entry == NULL ? NULL : entry->value;
+    bool same = current == expected;
+    if (same) {
+        store_write(store, key->bytes, (size_t)key->length, value, expires, clock);
+    }
+    pthread_mutex_unlock(&stores_lock);
+    if (!same) {
+        destrier_release(value);
+    }
+    return same;
+}
+
+static void store_free_reads(StoreRead *read) {
+    while (read != NULL) {
+        StoreRead *next = read->next;
+        destrier_release(read->value);
+        free(read->key);
+        free(read);
+        read = next;
+    }
+}
+
+static void store_free_changes(StoreChange *change) {
+    while (change != NULL) {
+        StoreChange *next = change->next;
+        destrier_release(change->value);
+        free(change->key);
+        free(change);
+        change = next;
+    }
+}
+
+// Before the outermost group commits: when it wrote to stores, takes the
+// stores' lock and checks that every key it read holds what it read. Gives
+// true on a conflict (the lock is then let go).
+static bool store_group_prepare(Group *group) {
+    if (group->store_changes == NULL) {
+        return false;
+    }
+    pthread_mutex_lock(&stores_lock);
+    int64_t clock = store_clock();
+    for (StoreRead *read = group->store_reads; read != NULL; read = read->next) {
+        StoreEntry *entry = store_find(read->store, read->key, read->key_length, clock);
+        void *current = entry == NULL ? NULL : entry->value;
+        if (current != read->value) {
+            pthread_mutex_unlock(&stores_lock);
+            return true;
+        }
+    }
+    group->stores_locked = true;
+    return false;
+}
+
+// The group succeeded: an inner group hands its reads and writes to its
+// parent; the outermost makes its writes.
+static void store_group_done(Group *group, Group *parent) {
+    if (parent != NULL) {
+        if (group->store_changes != NULL) {
+            if (parent->store_changes_end == NULL) {
+                parent->store_changes_end = &parent->store_changes;
+            }
+            *parent->store_changes_end = group->store_changes;
+            parent->store_changes_end = group->store_changes_end;
+        }
+        StoreRead *read = group->store_reads;
+        while (read != NULL) {
+            StoreRead *next = read->next;
+            read->next = parent->store_reads;
+            parent->store_reads = read;
+            read = next;
+        }
+        return;
+    }
+    if (group->store_changes != NULL) {
+        if (!group->stores_locked) {
+            pthread_mutex_lock(&stores_lock);
+        }
+        int64_t clock = store_clock();
+        StoreChange *change = group->store_changes;
+        while (change != NULL) {
+            StoreChange *next = change->next;
+            store_write(change->store, change->key, change->key_length, change->value,
+                        change->expires, clock);
+            free(change->key);
+            free(change);
+            change = next;
+        }
+        pthread_mutex_unlock(&stores_lock);
+        group->stores_locked = false;
+    }
+    store_free_reads(group->store_reads);
+}
+
+// The group failed: its writes are dropped.
+static void store_group_abort(Group *group) {
+    if (group->stores_locked) {
+        pthread_mutex_unlock(&stores_lock);
+        group->stores_locked = false;
+    }
+    store_free_changes(group->store_changes);
+    store_free_reads(group->store_reads);
+}
+
 
 // Programs that use the `sql` module are built with sql.c, which ends the
 // group's database transactions; other programs have none.
@@ -1365,6 +1988,26 @@ static void server_group_done(Group *group, Group *parent, bool committed) {
 static void mail_group_done(Group *group, Group *parent, bool committed);
 #else
 static void mail_group_done(Group *group, Group *parent, bool committed) {
+    (void)group;
+    (void)parent;
+    (void)committed;
+}
+#endif
+// Programs that reach Redis are built with redis.c, where writes to Redis
+// keys inside a group are held and sent when the outermost group commits.
+#ifdef DESTRIER_REDIS
+static bool redis_group_prepare(Group *group);
+static bool redis_group_applied(void);
+static void redis_group_done(Group *group, Group *parent, bool committed);
+#else
+static bool redis_group_prepare(Group *group) {
+    (void)group;
+    return false;
+}
+static bool redis_group_applied(void) {
+    return false;
+}
+static void redis_group_done(Group *group, Group *parent, bool committed) {
     (void)group;
     (void)parent;
     (void)committed;
@@ -1459,6 +2102,35 @@ static void hold_text(Group *group, const char *bytes, size_t length) {
     group->printed_length += length;
 }
 
+// Holds a printed line: a byte for the stream ('o' for `print`, 'e' for
+// `eprint`), its length, then the text and its line break, so that the
+// group writes both streams in the order they were printed.
+static void hold_line(Group *group, char stream, const String *string) {
+    size_t length = (size_t)string->length + 1;
+    hold_text(group, &stream, 1);
+    hold_text(group, (const char *)&length, sizeof length);
+    hold_text(group, string->bytes, (size_t)string->length);
+    hold_text(group, "\n", 1);
+}
+
+// Writes out the lines `hold_line` held.
+static void write_held(const char *held, size_t held_length) {
+    size_t at = 0;
+    while (at < held_length) {
+        char stream = held[at];
+        size_t length;
+        memcpy(&length, held + at + 1, sizeof length);
+        at += 1 + sizeof length;
+        if (stream == 'e') {
+            fflush(stdout);
+            fwrite(held + at, 1, length, stderr);
+        } else {
+            fwrite(held + at, 1, length, stdout);
+        }
+        at += length;
+    }
+}
+
 void destrier_atomic_begin(const String *writes) {
     if (current_group == NULL) {
         atomic_conflict = false;
@@ -1540,6 +2212,7 @@ static void atomic_pause(int64_t tries) {
 void destrier_atomic_commit(void) {
     Group *group = current_group;
     // The database commits first: a file put in place cannot be taken back.
+    redis_group_prepare(group);
     sql_group_commit(group);
     atomic_put_in_place(group);
 }
@@ -1571,8 +2244,46 @@ int64_t destrier_atomic_end(int64_t succeeded, int64_t tries) {
         atomic_retrying = true;
         return 1;
     }
+    // Something the group read from a store changed since: it runs again.
+    if (outermost && store_group_prepare(group)) {
+        if (!again_allowed) {
+            char message[128];
+            snprintf(message, sizeof message,
+                     "an atomic group's store writes conflicted with others %d times in a row",
+                     ATOMIC_TRIES);
+            raise_panic(copy_text(message));
+        }
+        destrier_atomic_abort();
+        atomic_conflict = false;
+        atomic_pause(tries);
+        atomic_retrying = true;
+        return 1;
+    }
+    // A Redis key the group read changed since: it runs again. Redis has
+    // no way to hold its writes until the database commits, so they go
+    // first; once made they are not taken back.
+    if (outermost && redis_group_prepare(group)) {
+        // Other clients of the server are other programs, which nothing
+        // here can make wait: a busy key gets more tries.
+        if (tries + 1 >= REDIS_TRIES) {
+            char message[128];
+            snprintf(message, sizeof message,
+                     "an atomic group's Redis keys were changed by others %d times in a row",
+                     REDIS_TRIES);
+            raise_panic(copy_text(message));
+        }
+        destrier_atomic_abort();
+        atomic_conflict = false;
+        atomic_pause(tries);
+        atomic_retrying = true;
+        return 1;
+    }
     // A conflict at the commit: the transaction is rolled back already.
     if (sql_group_commit(group) && outermost) {
+        if (redis_group_applied()) {
+            raise_panic(copy_text("an atomic group's database transaction conflicted with "
+                                  "another after its Redis writes were made"));
+        }
         if (!again_allowed) {
             char message[128];
             snprintf(message, sizeof message,
@@ -1690,10 +2401,13 @@ static void atomic_put_in_place(Group *group) {
     if (parent != NULL) {
         hold_text(parent, group->printed, group->printed_length);
     } else if (group->printed_length > 0) {
-        fwrite(group->printed, 1, group->printed_length, stdout);
+        write_held(group->printed, group->printed_length);
     }
+    log_pass_on(group);
+    store_group_done(group, parent);
     server_group_done(group, parent, true);
     mail_group_done(group, parent, true);
+    redis_group_done(group, parent, true);
     if (parent == NULL) {
         server_turn_done();
     }
@@ -1707,12 +2421,15 @@ void destrier_atomic_abort(void) {
         atomic_retrying = false;
     }
     sql_group_abort(group);
+    store_group_abort(group);
     current_group = group->parent;
     server_group_done(group, group->parent, false);
     mail_group_done(group, group->parent, false);
+    redis_group_done(group, group->parent, false);
     if (group->parent == NULL) {
         server_turn_done();
     }
+    log_drop(group);
     Staged *staged = group->files;
     while (staged != NULL) {
         Staged *next = staged->next;
@@ -1744,12 +2461,563 @@ static bool in_atomic_group(void) {
 
 void destrier_print(String *string) {
     if (current_group != NULL) {
-        hold_text(current_group, string->bytes, (size_t)string->length);
-        hold_text(current_group, "\n", 1);
+        hold_line(current_group, 'o', string);
         return;
     }
     fwrite(string->bytes, 1, (size_t)string->length, stdout);
     fputc('\n', stdout);
+}
+
+// `eprint`: a line on the error output. What `print` wrote before it is
+// written out first, so that a terminal shows both in the written order.
+void destrier_eprint(String *string) {
+    if (current_group != NULL) {
+        hold_line(current_group, 'e', string);
+        return;
+    }
+    fflush(stdout);
+    fwrite(string->bytes, 1, (size_t)string->length, stderr);
+    fputc('\n', stderr);
+}
+
+// ----- Logging -------------------------------------------------------------
+//
+// The `log` module's lines, and the server's line per request. A line goes
+// to standard output (beside what `print` writes, in order with it),
+// standard error or the end of a file. Inside an atomic group it is held
+// like printed text: written when the outermost group commits, dropped
+// when it fails.
+
+enum { LOG_DEBUG, LOG_INFO, LOG_WARNING, LOG_ERROR };
+enum { LOG_STANDARD, LOG_ERROR_OUTPUT, LOG_FILE };
+
+static const char *const log_level_names[] = {"debug", "info", "warning", "error"};
+
+static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// Writes a finished line (with its line break) now.
+static void log_put(const char *path, const char *text, size_t length) {
+    pthread_mutex_lock(&log_lock);
+    if (path == NULL) {
+        fflush(stdout);
+        fwrite(text, 1, length, stderr);
+        fflush(stderr);
+    } else {
+        FILE *file = fopen(path, "a");
+        if (file == NULL) {
+            fprintf(stderr, "log: cannot write to %s: %s\n", path, strerror(errno));
+            fwrite(text, 1, length, stderr);
+        } else {
+            fwrite(text, 1, length, file);
+            fclose(file);
+        }
+    }
+    pthread_mutex_unlock(&log_lock);
+}
+
+static void log_pass_on(Group *group) {
+    HeldLog *held = group->logs;
+    group->logs = NULL;
+    if (group->parent != NULL) {
+        HeldLog **slot = &group->parent->logs;
+        while (*slot != NULL) {
+            slot = &(*slot)->next;
+        }
+        *slot = held;
+        return;
+    }
+    fflush(stdout);
+    while (held != NULL) {
+        HeldLog *next = held->next;
+        log_put(held->path, held->text, held->length);
+        free(held->path);
+        free(held->text);
+        free(held);
+        held = next;
+    }
+}
+
+static void log_drop(Group *group) {
+    HeldLog *held = group->logs;
+    group->logs = NULL;
+    while (held != NULL) {
+        HeldLog *next = held->next;
+        free(held->path);
+        free(held->text);
+        free(held);
+        held = next;
+    }
+}
+
+// Growing text for one line: on the stack until it outgrows `room`.
+typedef struct LogText {
+    char *bytes;
+    size_t length;
+    size_t capacity;
+    char room[512];
+} LogText;
+
+static void log_text_start(LogText *text) {
+    text->bytes = text->room;
+    text->length = 0;
+    text->capacity = sizeof text->room;
+    text->room[0] = '\0';
+}
+
+static void log_text_end(LogText *text) {
+    if (text->bytes != text->room) {
+        free(text->bytes);
+    }
+}
+
+// The text in memory of its own, for a caller that keeps it.
+static char *log_text_take(LogText *text) {
+    if (text->bytes != text->room) {
+        char *bytes = text->bytes;
+        text->bytes = text->room;
+        return bytes;
+    }
+    char *bytes = allocate_bytes(text->length + 1);
+    memcpy(bytes, text->room, text->length + 1);
+    return bytes;
+}
+
+static void log_add(LogText *text, const char *bytes, size_t length) {
+    if (text->length + length + 1 > text->capacity) {
+        size_t capacity = text->capacity * 2;
+        while (capacity < text->length + length + 1) {
+            capacity *= 2;
+        }
+        if (text->bytes == text->room) {
+            char *grown = malloc(capacity);
+            if (grown == NULL) {
+                out_of_memory();
+            }
+            memcpy(grown, text->room, text->length);
+            text->bytes = grown;
+        } else {
+            text->bytes = realloc(text->bytes, capacity);
+            if (text->bytes == NULL) {
+                out_of_memory();
+            }
+        }
+        text->capacity = capacity;
+    }
+    memcpy(text->bytes + text->length, bytes, length);
+    text->length += length;
+    text->bytes[text->length] = '\0';
+}
+
+static void log_add_text(LogText *text, const char *bytes) {
+    log_add(text, bytes, strlen(bytes));
+}
+
+// A JSON string, quotes included. Runs of characters that need no escape
+// are added at once.
+static void log_add_json(LogText *text, const char *bytes) {
+    log_add(text, "\"", 1);
+    const unsigned char *run = (const unsigned char *)bytes;
+    const unsigned char *at = run;
+    for (; *at != '\0'; at++) {
+        if (*at >= 0x20 && *at != '"' && *at != '\\') {
+            continue;
+        }
+        log_add(text, (const char *)run, (size_t)(at - run));
+        run = at + 1;
+        switch (*at) {
+        case '"':
+            log_add(text, "\\\"", 2);
+            break;
+        case '\\':
+            log_add(text, "\\\\", 2);
+            break;
+        case '\n':
+            log_add(text, "\\n", 2);
+            break;
+        case '\r':
+            log_add(text, "\\r", 2);
+            break;
+        case '\t':
+            log_add(text, "\\t", 2);
+            break;
+        default: {
+            char escaped[8];
+            snprintf(escaped, sizeof escaped, "\\u%04x", *at);
+            log_add_text(text, escaped);
+        }
+        }
+    }
+    log_add(text, (const char *)run, (size_t)(at - run));
+    log_add(text, "\"", 1);
+}
+
+// A value in a text line: as it is when it is one plain word, else quoted
+// like a JSON string.
+static void log_add_value(LogText *text, const char *value) {
+    bool plain = value[0] != '\0';
+    const unsigned char *at = (const unsigned char *)value;
+    for (; *at != '\0'; at++) {
+        if (*at <= ' ' || *at == '"' || *at == '=' || *at == '\\' || *at == 0x7f) {
+            plain = false;
+            break;
+        }
+    }
+    if (plain) {
+        log_add(text, value, (size_t)(at - (const unsigned char *)value));
+    } else {
+        log_add_json(text, value);
+    }
+}
+
+// A message in a text line: one line, with line breaks written `\n`.
+static void log_add_message(LogText *text, const char *message) {
+    const char *run = message;
+    const char *at = message;
+    for (; *at != '\0'; at++) {
+        if (*at != '\n' && *at != '\r') {
+            continue;
+        }
+        log_add(text, run, (size_t)(at - run));
+        log_add(text, *at == '\n' ? "\\n" : "\\r", 2);
+        run = at + 1;
+    }
+    log_add(text, run, (size_t)(at - run));
+}
+
+// Two digits of `value` at `out`.
+static void log_two_digits(char *out, int value) {
+    out[0] = (char)('0' + value / 10);
+    out[1] = (char)('0' + value % 10);
+}
+
+// The time now, as 2026-12-17T10:30:00.123Z. The date and second are
+// written once per second and thread; most lines only add milliseconds.
+static void log_add_time(LogText *text) {
+    static _Thread_local time_t written_second = -1;
+    static _Thread_local char written[32];
+    struct timespec moment;
+    clock_gettime(CLOCK_REALTIME, &moment);
+    if (moment.tv_sec != written_second) {
+        struct tm parts;
+        time_t seconds = moment.tv_sec;
+        gmtime_r(&seconds, &parts);
+        snprintf(written, sizeof written, "%04d-%02d-%02dT%02d:%02d:%02d.", parts.tm_year + 1900,
+                 parts.tm_mon + 1, parts.tm_mday, parts.tm_hour, parts.tm_min, parts.tm_sec);
+        written_second = moment.tv_sec;
+    }
+    size_t length = strlen(written);
+    char line[40];
+    memcpy(line, written, length);
+    int milliseconds = (int)(moment.tv_nsec / 1000000);
+    line[length] = (char)('0' + milliseconds / 100);
+    log_two_digits(line + length + 1, milliseconds % 100);
+    line[length + 3] = 'Z';
+    log_add(text, line, length + 4);
+}
+
+// One field of a line. `number` marks a value written as a JSON number.
+typedef struct LogField {
+    const char *name;
+    const char *value;
+    bool number;
+} LogField;
+
+// Whether standard output (0) and standard error (1) are terminals, and
+// whether NO_COLOR is set: asked once, not for every line.
+static int log_terminals[2] = {-1, -1};
+static int log_no_color = -1;
+
+static bool log_terminal(int output) {
+    if (output == LOG_FILE) {
+        return false;
+    }
+    int slot = output == LOG_STANDARD ? 0 : 1;
+    int known = __atomic_load_n(&log_terminals[slot], __ATOMIC_RELAXED);
+    if (known < 0) {
+        known = isatty(slot == 0 ? STDOUT_FILENO : STDERR_FILENO) ? 1 : 0;
+        __atomic_store_n(&log_terminals[slot], known, __ATOMIC_RELAXED);
+    }
+    return known == 1;
+}
+
+static bool log_colors_off(void) {
+    int known = __atomic_load_n(&log_no_color, __ATOMIC_RELAXED);
+    if (known < 0) {
+        known = getenv("NO_COLOR") != NULL ? 1 : 0;
+        __atomic_store_n(&log_no_color, known, __ATOMIC_RELAXED);
+    }
+    return known == 1;
+}
+
+#include <limits.h>
+#ifdef __GLIBC__
+#include <stdio_ext.h>
+#endif
+#ifndef PIPE_BUF
+#define PIPE_BUF 512
+#endif
+
+// Writes a whole line to a file descriptor. A line that fits in one
+// atomic pipe write needs no lock: lines from several threads never mix.
+static void log_write_line(int descriptor, const char *text, size_t length) {
+    bool locked = length > PIPE_BUF;
+    if (locked) {
+        pthread_mutex_lock(&log_lock);
+    }
+    while (length > 0) {
+        ssize_t written = write(descriptor, text, length);
+        if (written < 0 && errno == EINTR) {
+            continue;
+        }
+        if (written <= 0) {
+            break;
+        }
+        text += written;
+        length -= (size_t)written;
+    }
+    if (locked) {
+        pthread_mutex_unlock(&log_lock);
+    }
+}
+
+// Writes (or holds) one line. `format` is "text", "json" or "" (text when
+// the output is a terminal, JSON otherwise).
+static void log_line(int output, const char *path, const char *format, int level,
+                     const char *logger, const char *message, const LogField *fields,
+                     size_t field_count) {
+    bool terminal = log_terminal(output);
+    bool json = (format[0] == 'j' && strcmp(format, "json") == 0) ||
+                (strcmp(format, "text") != 0 && !terminal);
+    // Colors only on a terminal, and not when NO_COLOR is set.
+    bool color = terminal && !log_colors_off();
+    LogText text;
+    log_text_start(&text);
+    if (json) {
+        log_add(&text, "{\"time\":\"", 9);
+        log_add_time(&text);
+        log_add(&text, "\",\"level\":\"", 11);
+        log_add_text(&text, log_level_names[level]);
+        log_add(&text, "\"", 1);
+        if (logger[0] != '\0') {
+            log_add(&text, ",\"logger\":", 10);
+            log_add_json(&text, logger);
+        }
+        log_add(&text, ",\"message\":", 11);
+        log_add_json(&text, message);
+        for (size_t index = 0; index < field_count; index++) {
+            log_add(&text, ",", 1);
+            log_add_json(&text, fields[index].name);
+            log_add(&text, ":", 1);
+            if (fields[index].number) {
+                log_add_text(&text, fields[index].value);
+            } else {
+                log_add_json(&text, fields[index].value);
+            }
+        }
+        log_add(&text, "}\n", 2);
+    } else {
+        static const char *const colors[] = {"\033[2m", "\033[32m", "\033[33m", "\033[31m"};
+        static const char *const labels[] = {"DEBUG  ", "INFO   ", "WARNING", "ERROR  "};
+        if (color) {
+            log_add_text(&text, "\033[2m");
+        }
+        log_add_time(&text);
+        log_add_text(&text, color ? "\033[0m " : " ");
+        if (color) {
+            log_add_text(&text, colors[level]);
+        }
+        log_add_text(&text, labels[level]);
+        log_add_text(&text, color ? "\033[0m " : " ");
+        if (logger[0] != '\0') {
+            if (color) {
+                log_add_text(&text, "\033[1m");
+            }
+            log_add_text(&text, logger);
+            log_add_text(&text, color ? ":\033[0m " : ": ");
+        }
+        log_add_message(&text, message);
+        for (size_t index = 0; index < field_count; index++) {
+            log_add(&text, " ", 1);
+            if (color) {
+                log_add_text(&text, "\033[2m");
+            }
+            log_add_text(&text, fields[index].name);
+            log_add_text(&text, color ? "=\033[0m" : "=");
+            log_add_value(&text, fields[index].value);
+        }
+        log_add(&text, "\n", 1);
+    }
+    if (current_group != NULL) {
+        if (output != LOG_FILE) {
+            // Held with what `print` and `eprint` wrote, in their order.
+            char stream = output == LOG_STANDARD ? 'o' : 'e';
+            hold_text(current_group, &stream, 1);
+            hold_text(current_group, (const char *)&text.length, sizeof text.length);
+            hold_text(current_group, text.bytes, text.length);
+            log_text_end(&text);
+            return;
+        }
+        HeldLog *held = allocate_bytes(sizeof(HeldLog));
+        held->path = copy_text(path);
+        held->length = text.length;
+        held->text = log_text_take(&text);
+        held->next = NULL;
+        HeldLog **slot = &current_group->logs;
+        while (*slot != NULL) {
+            slot = &(*slot)->next;
+        }
+        *slot = held;
+        return;
+    }
+    if (output == LOG_FILE) {
+        log_put(path, text.bytes, text.length);
+    } else {
+        // After what was printed before it, in one `write`. `fflush` only
+        // when something waits: it takes the lock on `stdout`.
+#ifdef __GLIBC__
+        if (__fpending(stdout) != 0)
+#endif
+        {
+            fflush(stdout);
+        }
+        log_write_line(output == LOG_STANDARD ? STDOUT_FILENO : STDERR_FILENO, text.bytes,
+                       text.length);
+    }
+    log_text_end(&text);
+}
+
+static int log_level_of(const char *name) {
+    for (int level = LOG_DEBUG; level <= LOG_ERROR; level++) {
+        if (strcmp(name, log_level_names[level]) == 0) {
+            return level;
+        }
+    }
+    return LOG_INFO;
+}
+
+static int log_output_of(const char *name) {
+    return strcmp(name, "error") == 0  ? LOG_ERROR_OUTPUT
+           : strcmp(name, "file") == 0 ? LOG_FILE
+                                       : LOG_STANDARD;
+}
+
+// Fields as the library writes them: each its length in characters, `:`,
+// then the text. Gives how many were read into `fields` (each malloc'd).
+static size_t log_fields(const char *bytes, size_t length, char **fields, size_t room) {
+    size_t count = 0;
+    const char *at = bytes;
+    const char *end = bytes + length;
+    while (at < end && count < room) {
+        char *colon;
+        unsigned long long characters = strtoull(at, &colon, 10);
+        if (colon >= end || *colon != ':') {
+            break;
+        }
+        const char *start = colon + 1;
+        const char *stop = start;
+        while (characters > 0 && stop < end) {
+            stop++;
+            while (stop < end && ((unsigned char)*stop & 0xC0) == 0x80) {
+                stop++;
+            }
+            characters--;
+        }
+        fields[count] = strndup(start, (size_t)(stop - start));
+        count++;
+        at = stop;
+    }
+    return count;
+}
+
+// The server's logger (`Server(logger = ...)`), set by `log_run("server",
+// ...)` before it serves; `log_server_on` is false with `logger = none`.
+static bool log_server_on = false;
+static int log_server_output = LOG_STANDARD;
+static char *log_server_path = NULL;
+static char *log_server_format = NULL;
+static int log_server_level = LOG_INFO;
+static char *log_server_name = NULL;
+static LogField *log_server_fields = NULL;
+static size_t log_server_field_count = 0;
+
+#define LOG_FIELD_ROOM 512
+
+// What the `log` module calls. "write": output, path, format, level,
+// logger's name, message, then names and values in turns. "server": the
+// same before the message (none for `logger = none`), the server's
+// logger kept for its request lines. Gives "".
+String *destrier_log_run(String *operation, String *arguments) {
+    char *fields[LOG_FIELD_ROOM] = {0};
+    size_t count =
+        log_fields(arguments->bytes, (size_t)arguments->length, fields, LOG_FIELD_ROOM);
+    bool server = strcmp(operation->bytes, "server") == 0;
+    size_t fixed = server ? 5 : 6;
+    if (server && count < fixed) {
+        log_server_on = false;
+    } else if (count >= fixed) {
+        size_t pairs = (count - fixed) / 2;
+        LogField *named = allocate_bytes((pairs + 1) * sizeof(LogField));
+        for (size_t index = 0; index < pairs; index++) {
+            named[index].name = fields[fixed + index * 2];
+            named[index].value = fields[fixed + index * 2 + 1];
+            named[index].number = false;
+        }
+        int output = log_output_of(fields[0]);
+        int level = log_level_of(fields[3]);
+        if (server) {
+            pthread_mutex_lock(&log_lock);
+            log_server_on = true;
+            log_server_output = output;
+            free(log_server_path);
+            log_server_path = copy_text(fields[1]);
+            free(log_server_format);
+            log_server_format = copy_text(fields[2]);
+            log_server_level = level;
+            free(log_server_name);
+            log_server_name = copy_text(fields[4]);
+            // The old fields' text is kept: a server is set up once.
+            log_server_fields = named;
+            log_server_field_count = pairs;
+            pthread_mutex_unlock(&log_lock);
+            // Their text now belongs to the server's logger.
+            for (size_t index = 0; index < fixed; index++) {
+                free(fields[index]);
+            }
+            for (size_t index = fixed + pairs * 2; index < count; index++) {
+                free(fields[index]);
+            }
+            return destrier_string_new("", 0);
+        }
+        log_line(output, fields[1], fields[2], level, fields[4], fields[5], named, pairs);
+        free(named);
+    }
+    for (size_t index = 0; index < count; index++) {
+        free(fields[index]);
+    }
+    return destrier_string_new("", 0);
+}
+
+// A line of the server's logger, after its own fields.
+static void log_server_line(int level, const char *message, const LogField *extra,
+                            size_t extra_count) {
+    if (!log_server_on || level < log_server_level) {
+        return;
+    }
+    size_t total = log_server_field_count + extra_count;
+    LogField room[16];
+    LogField *all = total <= 16 ? room : allocate_bytes((total + 1) * sizeof(LogField));
+    memcpy(all, log_server_fields, log_server_field_count * sizeof(LogField));
+    memcpy(all + log_server_field_count, extra, extra_count * sizeof(LogField));
+    // Request lines are written by the server's own threads, outside any
+    // handler's group.
+    Group *group = current_group;
+    current_group = NULL;
+    log_line(log_server_output, log_server_path, log_server_format, level, log_server_name,
+             message, all, total);
+    current_group = group;
+    if (all != room) {
+        free(all);
+    }
 }
 
 // A line without its line break, or NULL at the end of input.
@@ -1787,7 +3055,8 @@ String *destrier_read_line(void) {
 }
 
 // The file's contents, or NULL with `*error` set to a message.
-String *destrier_read_file(String *path, String **error) {
+// The whole file, as it is; NULL with `*error` set when it cannot be read.
+String *destrier_read_bytes(String *path, String **error) {
     // Inside an atomic group, a file the group wrote reads as written.
     const char *opened = path->bytes;
     if (current_group != NULL) {
@@ -1831,6 +3100,26 @@ String *destrier_read_file(String *path, String **error) {
     }
     String *contents = destrier_string_new(buffer, (int64_t)length);
     free(buffer);
+    return contents;
+}
+
+int64_t destrier_bytes_text_error(String *bytes);
+
+// The whole file, as text: fails when it is not UTF-8.
+String *destrier_read_file(String *path, String **error) {
+    String *contents = destrier_read_bytes(path, error);
+    if (contents == NULL) {
+        return NULL;
+    }
+    int64_t position = destrier_bytes_text_error(contents);
+    if (position >= 0) {
+        destrier_release(contents);
+        char message[96];
+        snprintf(message, sizeof message,
+                 "not UTF-8 text at byte %lld (read it with read_bytes)", (long long)position);
+        *error = string_from_c(message);
+        return NULL;
+    }
     return contents;
 }
 
@@ -1935,7 +3224,7 @@ String *destrier_append_file(String *path, String *contents) {
         return string_from_c(CLAIM_CONFLICT);
     }
     String *error = NULL;
-    String *old = destrier_read_file(path, &error);
+    String *old = destrier_read_bytes(path, &error);
     if (old == NULL) {
         bool missing = error->length == (int64_t)strlen(strerror(ENOENT)) &&
                        memcmp(error->bytes, strerror(ENOENT), (size_t)error->length) == 0;
@@ -2109,6 +3398,166 @@ int64_t destrier_system_seed(void) {
         fclose(source);
     }
     return (int64_t)(bits >> 17);
+}
+
+// ----- Foreign functions -------------------------------------------------------
+//
+// Functions of C libraries declared in `foreign` blocks are called through
+// small C functions the compiler writes for each program (src/foreign.rs),
+// which use these to turn Destrier values into C values and back. Arguments
+// are borrowed; results are owned. Every call can fail (`T ! ForeignError`):
+// a function that cannot convert a value stores the message in `*failure`
+// and returns false.
+
+// The C integer types, numbered as the generated code numbers them.
+enum {
+    FOREIGN_INT8,
+    FOREIGN_INT16,
+    FOREIGN_INT32,
+    FOREIGN_INT64,
+    FOREIGN_UINT8,
+    FOREIGN_UINT16,
+    FOREIGN_UINT32,
+    FOREIGN_UINT64,
+    FOREIGN_SIZE,
+};
+
+static const char *const foreign_integer_names[] = {
+    "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Size",
+};
+
+// A failure's message.
+String *destrier_foreign_failure(const char *message) {
+    return string_from_c(message);
+}
+
+// The message for the `errno` a C function left.
+String *destrier_foreign_errno(int64_t code) {
+    return string_from_c(strerror((int)code));
+}
+
+// The bits of a C integer of type `kind` holding the number `word`. A
+// number the type cannot hold fails the call: cut short, it would call the
+// function with another number than the one written.
+bool destrier_foreign_integer(int64_t word, int64_t kind, uint64_t *out, String **failure) {
+    Magnitude number;
+    magnitude_of(word, &number);
+    bool fits = number.length <= 2;
+    uint64_t size = number.length == 0   ? 0
+                    : number.length == 1 ? number.limbs[0]
+                                         : ((uint64_t)number.limbs[1] << 32) | number.limbs[0];
+    int bits = 64;
+    bool is_signed = kind <= FOREIGN_INT64;
+    switch (kind) {
+    case FOREIGN_INT8: case FOREIGN_UINT8: bits = 8; break;
+    case FOREIGN_INT16: case FOREIGN_UINT16: bits = 16; break;
+    case FOREIGN_INT32: case FOREIGN_UINT32: bits = 32; break;
+    case FOREIGN_SIZE: bits = (int)(sizeof(size_t) * 8); break;
+    default: break;
+    }
+    if (fits && is_signed) {
+        uint64_t limit = (uint64_t)1 << (bits - 1);
+        fits = number.negative ? size <= limit : size < limit;
+    } else if (fits) {
+        fits = !number.negative || size == 0;
+        if (fits && bits < 64) {
+            fits = size < ((uint64_t)1 << bits);
+        }
+    }
+    if (!fits) {
+        String *text = destrier_int_to_string(word);
+        char message[256];
+        snprintf(message, sizeof message, "%s does not fit in a C %s", text->bytes,
+                 foreign_integer_names[kind]);
+        destrier_release(text);
+        *failure = string_from_c(message);
+        return false;
+    }
+    *out = number.negative ? 0 - size : size;
+    return true;
+}
+
+// The `Int` for the bits of a C integer of type `kind`.
+int64_t destrier_foreign_int_result(uint64_t bits, int64_t kind) {
+    if (kind <= FOREIGN_INT64) {
+        return destrier_int_from_i64((int64_t)bits);
+    }
+    if (bits <= (uint64_t)SMALL_MAX) {
+        return small_word((int64_t)bits);
+    }
+    uint32_t limbs[2] = {(uint32_t)bits, (uint32_t)(bits >> 32)};
+    return make_int(false, limbs, 2);
+}
+
+// The text of a `String` argument for C (NULL for none). Text holding a NUL
+// character fails the call: C would see only the part before it.
+bool destrier_foreign_text(String *string, const char **out, String **failure) {
+    if (string != NULL && (int64_t)strlen(string->bytes) != string->length) {
+        *failure = string_from_c("the text holds a NUL character, which C would take as its end");
+        return false;
+    }
+    *out = string == NULL ? NULL : string->bytes;
+    return true;
+}
+
+// A `String` copied from C text, or NULL for a null pointer.
+String *destrier_foreign_string(const char *text) {
+    return text == NULL ? NULL : string_from_c(text);
+}
+
+// The object a handle's class holds: the pointer, and the C function to give
+// it to once the handle is no longer used. Laid out like a String (an empty
+// one), the type the class declares for it; nothing but these functions
+// reads it.
+typedef struct ForeignHandle {
+    Object header;
+    int64_t length;
+    void *_Atomic pointer;
+    void (*release)(void *);
+} ForeignHandle;
+
+static void drop_foreign_handle(Object *object) {
+    ForeignHandle *handle = (ForeignHandle *)object;
+    void *pointer = atomic_exchange(&handle->pointer, NULL);
+    if (pointer != NULL) {
+        handle->release(pointer);
+    }
+}
+
+// A new handle for `pointer`, or NULL for a null pointer.
+ForeignHandle *destrier_foreign_handle_new(void *pointer, void (*release)(void *)) {
+    if (pointer == NULL) {
+        return NULL;
+    }
+    ForeignHandle *handle = destrier_allocate((int64_t)sizeof(ForeignHandle), drop_foreign_handle);
+    handle->length = 0;
+    atomic_init(&handle->pointer, pointer);
+    handle->release = release;
+    return handle;
+}
+
+// The pointer of a handle argument (NULL for none). A handle used after
+// `close()` fails the call rather than give C a pointer it freed.
+bool destrier_foreign_handle_pointer(ForeignHandle *handle, const char *name, void **out,
+                                     String **failure) {
+    void *pointer = handle == NULL ? NULL : atomic_load(&handle->pointer);
+    if (handle != NULL && pointer == NULL) {
+        char message[256];
+        snprintf(message, sizeof message, "the %s was used after it was closed", name);
+        *failure = string_from_c(message);
+        return false;
+    }
+    *out = pointer;
+    return true;
+}
+
+// `close()` on a handle: releases the pointer now. Closing twice does
+// nothing.
+void destrier_foreign_handle_close(ForeignHandle *handle) {
+    void *pointer = atomic_exchange(&handle->pointer, NULL);
+    if (pointer != NULL) {
+        handle->release(pointer);
+    }
 }
 
 // ----- Values of any type ----------------------------------------------------
@@ -2771,6 +4220,276 @@ String *destrier_string_slice(String *string, int64_t start, int64_t end) {
     return destrier_string_new(string->bytes + first, last - first);
 }
 
+// ----- Library: bytes --------------------------------------------------------
+
+// `Bytes` values are `String` objects whose bytes need not be UTF-8: the
+// same layout, counting, equality and joining. Positions count bytes.
+
+static int64_t clamp_position(int64_t position, int64_t length) {
+    return position < 0 ? 0 : position > length ? length : position;
+}
+
+// The byte at `index` (0 to 255), or -1 past either end.
+int64_t destrier_bytes_get(String *bytes, int64_t index) {
+    if (index < 0 || index >= bytes->length) {
+        return -1;
+    }
+    return (unsigned char)bytes->bytes[index];
+}
+
+// Bytes from `start` up to (not including) `end`, both clamped.
+String *destrier_bytes_slice(String *bytes, int64_t start, int64_t end) {
+    start = clamp_position(start, bytes->length);
+    end = clamp_position(end, bytes->length);
+    if (end <= start) {
+        return destrier_string_new("", 0);
+    }
+    if (start == 0 && end == bytes->length) {
+        return string_retained(bytes);
+    }
+    return destrier_string_new(bytes->bytes + start, end - start);
+}
+
+// The byte position of the first occurrence, or -1.
+int64_t destrier_bytes_index_of(String *bytes, String *part) {
+    return find_bytes(bytes, part, 0);
+}
+
+// Each byte as an `Int`.
+List *destrier_bytes_to_list(String *bytes, const TypeInfo *info) {
+    List *list = destrier_list_new(info, bytes->length);
+    int64_t *items = (int64_t *)list->data;
+    for (int64_t index = 0; index < bytes->length; index++) {
+        items[index] = small_word((unsigned char)bytes->bytes[index]);
+    }
+    return list;
+}
+
+// A list of `Int`s as bytes, or NULL when one is not 0 to 255.
+String *destrier_bytes_from_list(List *list) {
+    const int64_t *items = (const int64_t *)list->data;
+    char *buffer = allocate_bytes((size_t)list->length + 1);
+    for (int64_t index = 0; index < list->length; index++) {
+        int64_t word = items[index];
+        if (!is_small(word) || small_value(word) < 0 || small_value(word) > 255) {
+            free(buffer);
+            return NULL;
+        }
+        buffer[index] = (char)small_value(word);
+    }
+    String *made = destrier_string_new(buffer, list->length);
+    free(buffer);
+    return made;
+}
+
+// The length of the UTF-8 sequence starting at `at`, or 0 when it is not
+// one (overlong forms, surrogates and code points past U+10FFFF included).
+static int64_t utf8_sequence(const unsigned char *bytes, int64_t at, int64_t length) {
+    unsigned char first = bytes[at];
+    if (first < 0x80) {
+        return 1;
+    }
+    int64_t size;
+    unsigned char low = 0x80, high = 0xBF;
+    if (first >= 0xC2 && first <= 0xDF) {
+        size = 2;
+    } else if (first >= 0xE0 && first <= 0xEF) {
+        size = 3;
+        if (first == 0xE0) {
+            low = 0xA0;
+        } else if (first == 0xED) {
+            high = 0x9F;
+        }
+    } else if (first >= 0xF0 && first <= 0xF4) {
+        size = 4;
+        if (first == 0xF0) {
+            low = 0x90;
+        } else if (first == 0xF4) {
+            high = 0x8F;
+        }
+    } else {
+        return 0;
+    }
+    if (at + size > length || bytes[at + 1] < low || bytes[at + 1] > high) {
+        return 0;
+    }
+    for (int64_t next = 2; next < size; next++) {
+        if ((bytes[at + next] & 0xC0) != 0x80) {
+            return 0;
+        }
+    }
+    return size;
+}
+
+// The position of the first byte that starts no UTF-8 character, or -1
+// when the bytes are all UTF-8 text.
+int64_t destrier_bytes_text_error(String *bytes) {
+    const unsigned char *data = (const unsigned char *)bytes->bytes;
+    for (int64_t at = 0; at < bytes->length;) {
+        int64_t size = utf8_sequence(data, at, bytes->length);
+        if (size == 0) {
+            return at;
+        }
+        at += size;
+    }
+    return -1;
+}
+
+// Two lowercase hexadecimal digits per byte.
+String *destrier_bytes_to_hex(String *bytes) {
+    static const char digits[] = "0123456789abcdef";
+    char *buffer = allocate_bytes((size_t)bytes->length * 2 + 1);
+    for (int64_t index = 0; index < bytes->length; index++) {
+        unsigned char byte = (unsigned char)bytes->bytes[index];
+        buffer[2 * index] = digits[byte >> 4];
+        buffer[2 * index + 1] = digits[byte & 15];
+    }
+    String *text = destrier_string_new(buffer, bytes->length * 2);
+    free(buffer);
+    return text;
+}
+
+static int hex_digit(char digit) {
+    if (digit >= '0' && digit <= '9') {
+        return digit - '0';
+    }
+    if (digit >= 'a' && digit <= 'f') {
+        return digit - 'a' + 10;
+    }
+    if (digit >= 'A' && digit <= 'F') {
+        return digit - 'A' + 10;
+    }
+    return -1;
+}
+
+// Hexadecimal text (either case, two digits per byte) as bytes, or NULL.
+String *destrier_bytes_from_hex(String *text) {
+    if (text->length % 2 != 0) {
+        return NULL;
+    }
+    int64_t length = text->length / 2;
+    char *buffer = allocate_bytes((size_t)length + 1);
+    for (int64_t index = 0; index < length; index++) {
+        int high = hex_digit(text->bytes[2 * index]);
+        int low = hex_digit(text->bytes[2 * index + 1]);
+        if (high < 0 || low < 0) {
+            free(buffer);
+            return NULL;
+        }
+        buffer[index] = (char)(high << 4 | low);
+    }
+    String *bytes = destrier_string_new(buffer, length);
+    free(buffer);
+    return bytes;
+}
+
+// Base64 (RFC 4648), padded; `url` picks the URL-safe alphabet, unpadded.
+String *destrier_bytes_to_base64(String *bytes, int64_t url) {
+    const char *alphabet =
+        url ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+            : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const unsigned char *data = (const unsigned char *)bytes->bytes;
+    char *buffer = allocate_bytes((size_t)(bytes->length + 2) / 3 * 4 + 1);
+    int64_t written = 0;
+    for (int64_t at = 0; at < bytes->length; at += 3) {
+        int64_t left = bytes->length - at;
+        uint32_t group = (uint32_t)data[at] << 16;
+        if (left > 1) {
+            group |= (uint32_t)data[at + 1] << 8;
+        }
+        if (left > 2) {
+            group |= data[at + 2];
+        }
+        buffer[written++] = alphabet[group >> 18 & 63];
+        buffer[written++] = alphabet[group >> 12 & 63];
+        if (left > 1) {
+            buffer[written++] = alphabet[group >> 6 & 63];
+        } else if (!url) {
+            buffer[written++] = '=';
+        }
+        if (left > 2) {
+            buffer[written++] = alphabet[group & 63];
+        } else if (!url) {
+            buffer[written++] = '=';
+        }
+    }
+    String *text = destrier_string_new(buffer, written);
+    free(buffer);
+    return text;
+}
+
+static int base64_digit(char digit) {
+    if (digit >= 'A' && digit <= 'Z') {
+        return digit - 'A';
+    }
+    if (digit >= 'a' && digit <= 'z') {
+        return digit - 'a' + 26;
+    }
+    if (digit >= '0' && digit <= '9') {
+        return digit - '0' + 52;
+    }
+    if (digit == '+' || digit == '-') {
+        return 62;
+    }
+    if (digit == '/' || digit == '_') {
+        return 63;
+    }
+    return -1;
+}
+
+// Base64 in either alphabet, padded or not, as bytes, or NULL. Line breaks
+// (as in MIME and PEM) are skipped.
+String *destrier_bytes_from_base64(String *text) {
+    char *buffer = allocate_bytes((size_t)text->length / 4 * 3 + 3);
+    int64_t written = 0;
+    uint32_t group = 0;
+    int count = 0;
+    int64_t at = 0;
+    for (; at < text->length; at++) {
+        char digit = text->bytes[at];
+        if (digit == '\r' || digit == '\n') {
+            continue;
+        }
+        if (digit == '=') {
+            break;
+        }
+        int value = base64_digit(digit);
+        if (value < 0) {
+            free(buffer);
+            return NULL;
+        }
+        group = group << 6 | (uint32_t)value;
+        if (++count == 4) {
+            buffer[written++] = (char)(group >> 16);
+            buffer[written++] = (char)(group >> 8);
+            buffer[written++] = (char)group;
+            group = 0;
+            count = 0;
+        }
+    }
+    // Only padding may follow the digits.
+    for (; at < text->length; at++) {
+        char rest = text->bytes[at];
+        if (rest != '=' && rest != '\r' && rest != '\n') {
+            free(buffer);
+            return NULL;
+        }
+    }
+    if (count == 1) {
+        free(buffer);
+        return NULL;
+    }
+    if (count == 2) {
+        buffer[written++] = (char)(group >> 4);
+    } else if (count == 3) {
+        buffer[written++] = (char)(group >> 10);
+        buffer[written++] = (char)(group >> 2);
+    }
+    String *bytes = destrier_string_new(buffer, written);
+    free(buffer);
+    return bytes;
+}
+
 // ----- Library: numbers ------------------------------------------------------
 
 // An `Int` as a plain 64-bit number, saturated: used for positions and
@@ -2788,6 +4507,30 @@ int64_t destrier_int_absolute(int64_t word) {
     }
     destrier_int_retain(word);
     return word;
+}
+
+// `base` to the power `exponent` (both borrowed), by squaring; `exponent`
+// is not negative.
+int64_t destrier_int_power(int64_t base, int64_t exponent) {
+    int64_t count = destrier_int_clamp(exponent);
+    int64_t result = small_word(1);
+    int64_t square = base;
+    destrier_int_retain(square);
+    while (count > 0) {
+        if (count & 1) {
+            int64_t next = destrier_int_multiply(result, square);
+            destrier_int_release(result);
+            result = next;
+        }
+        count >>= 1;
+        if (count > 0) {
+            int64_t next = destrier_int_multiply(square, square);
+            destrier_int_release(square);
+            square = next;
+        }
+    }
+    destrier_int_release(square);
+    return result;
 }
 
 // The larger (`want_larger`) or smaller of two numbers, retained.
@@ -3370,6 +5113,29 @@ static int64_t json_code(const String *text, int64_t start, int64_t end) {
     return decode_character(text->bytes + start, end - start, &length);
 }
 
+// How many of the bytes from `at` are plain ASCII that JSON writes as
+// themselves (no `"`, `\\` or control character), counted eight at a time:
+// a multiple of eight, stopping before the word holding any other byte.
+static inline int64_t json_plain_words(const char *bytes, int64_t at, int64_t length) {
+    const uint64_t ones = 0x0101010101010101ULL, highs = 0x8080808080808080ULL;
+    int64_t start = at;
+    while (at + 8 <= length) {
+        uint64_t word;
+        memcpy(&word, bytes + at, 8);
+        uint64_t quote = word ^ (ones * '"');
+        uint64_t backslash = word ^ (ones * '\\');
+        // A byte at or above 0x80, below 32, or a zero of `quote` or
+        // `backslash`, sets a high bit (exactly when there is one).
+        uint64_t special = (word | ((word - ones * 32) & ~word)) | ((quote - ones) & ~quote) |
+                           ((backslash - ones) & ~backslash);
+        if ((special & highs) != 0) {
+            break;
+        }
+        at += 8;
+    }
+    return at - start;
+}
+
 // Writes the quoted text to `out` when it is not NULL; returns its length.
 static int64_t json_quote_into(const String *text, char *out) {
     static const char hex[] = "0123456789abcdef";
@@ -3383,6 +5149,8 @@ static int64_t json_quote_into(const String *text, char *out) {
         // Plain ASCII: itself.
         if (byte >= 32 && byte < 0x80 && byte != '"' && byte != '\\') {
             int64_t run = index + 1;
+            // Eight bytes at a time while none of them needs escaping.
+            run += json_plain_words(text->bytes, run, text->length);
             while (run < text->length) {
                 unsigned char next = (unsigned char)text->bytes[run];
                 if (next < 32 || next >= 0x80 || next == '"' || next == '\\') {
@@ -3395,6 +5163,29 @@ static int64_t json_quote_into(const String *text, char *out) {
             }
             written += run - index;
             index = run;
+            continue;
+        }
+        // An ASCII character to escape, without decoding.
+        if (byte < 0x80) {
+            char escape[6] = {'\\', 0, 0, 0, 0, 0};
+            int64_t length = 2;
+            if (byte == '"' || byte == '\\') {
+                escape[1] = (char)byte;
+            } else if (byte == '\n') {
+                escape[1] = 'n';
+            } else if (byte == '\t') {
+                escape[1] = 't';
+            } else {
+                memcpy(escape, "\\u00", 4);
+                escape[4] = byte < 16 ? '0' : '1';
+                escape[5] = hex[byte % 16];
+                length = 6;
+            }
+            if (out != NULL) {
+                memcpy(out + written, escape, (size_t)length);
+            }
+            written += length;
+            index++;
             continue;
         }
         int64_t end = json_character_end(text, index);
@@ -3622,7 +5413,8 @@ static bool json_string(JsonScan *scan) {
     for (;;) {
         // A run of characters that stand for themselves.
         int64_t run = scan->at;
-        int64_t characters = 0;
+        int64_t characters = json_plain_words(text->bytes, scan->at, text->length);
+        scan->at += characters;
         while (scan->at < text->length) {
             unsigned char byte = (unsigned char)text->bytes[scan->at];
             if (byte >= 32 && byte < 0x80 && byte != '"' && byte != '\\') {
@@ -4021,6 +5813,23 @@ static size_t http_header(char *bytes, size_t size, size_t count, void *data) {
 static String *http_exchange(Curl *handle, String *method, String *url, String *headers,
                              String *body, int64_t timeout_word, String **error);
 
+// The headers a page rendered for a request passes on to its own server:
+// DESTRIER_PAGE_HEADERS for one render, or the request's when the page
+// renders one request after another (see destrier_browser_next).
+static char *page_headers_now = NULL;
+static bool page_serving = false;
+
+static const char *page_forwarded_headers(void) {
+    return page_serving ? page_headers_now : getenv("DESTRIER_PAGE_HEADERS");
+}
+
+// A page rendering request after request keeps its connections to its own
+// server open for the next renders: the handles of finished fetches wait
+// here.
+static pthread_mutex_t page_handles_lock = PTHREAD_MUTEX_INITIALIZER;
+static Curl **page_handles = NULL;
+static size_t page_handle_count = 0;
+
 String *destrier_http(String *method, String *url, String *headers, String *body,
                     int64_t timeout_word, String **error) {
     pthread_once(&curl_once, load_curl);
@@ -4028,13 +5837,39 @@ String *destrier_http(String *method, String *url, String *headers, String *body
         *error = string_from_c(curl.problem);
         return NULL;
     }
-    Curl *handle = curl.easy_init();
+    const char *own = page_serving ? getenv("DESTRIER_PAGE_BASE") : NULL;
+    bool kept = own != NULL && own[0] != '\0' && strncmp(url->bytes, own, strlen(own)) == 0;
+    Curl *handle = NULL;
+    if (kept) {
+        pthread_mutex_lock(&page_handles_lock);
+        if (page_handle_count > 0) {
+            handle = page_handles[--page_handle_count];
+        }
+        pthread_mutex_unlock(&page_handles_lock);
+        if (handle != NULL) {
+            // The options of the last fetch go; its connection stays.
+            curl.easy_reset(handle);
+        }
+    }
+    if (handle == NULL) {
+        handle = curl.easy_init();
+    }
     if (handle == NULL) {
         *error = string_from_c("cannot start an HTTP request");
         return NULL;
     }
     String *answer = http_exchange(handle, method, url, headers, body, timeout_word, error);
-    curl.easy_cleanup(handle);
+    if (kept && answer != NULL) {
+        pthread_mutex_lock(&page_handles_lock);
+        page_handles = realloc(page_handles, (page_handle_count + 1) * sizeof(Curl *));
+        if (page_handles == NULL) {
+            out_of_memory();
+        }
+        page_handles[page_handle_count++] = handle;
+        pthread_mutex_unlock(&page_handles_lock);
+    } else {
+        curl.easy_cleanup(handle);
+    }
     return answer;
 }
 
@@ -4155,7 +5990,7 @@ static String *http_exchange(Curl *handle, String *method, String *url, String *
     // (DESTRIER_PAGE_HEADERS, `name: value` lines) to its own server, unless
     // the fetch names that header itself.
     const char *page_base = getenv("DESTRIER_PAGE_BASE");
-    const char *forwarded = getenv("DESTRIER_PAGE_HEADERS");
+    const char *forwarded = page_forwarded_headers();
     if (page_base != NULL && forwarded != NULL &&
         strncmp(url->bytes, page_base, strlen(page_base)) == 0) {
         for (const char *at = forwarded; *at != '\0';) {
@@ -4374,6 +6209,19 @@ int64_t destrier_list_index_of(List *list, void *item, EqualFunction equal) {
         }
     }
     return -1;
+}
+
+// `==` on two lists (borrowed): the same length and equal items in order.
+bool destrier_list_equal(List *left, List *right, EqualFunction equal) {
+    if (left->length != right->length) {
+        return false;
+    }
+    for (int64_t index = 0; index < left->length; index++) {
+        if (!equal(element_at(left, index), element_at(right, index))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // Calls a test on each element in order. `mode` 0: the position of the first
@@ -4608,25 +6456,40 @@ int64_t destrier_compare_string(void *left, void *right) {
 // and keys come out in order. Nodes are shared between maps and counted like
 // any object. A set is a map whose values take no room.
 
-typedef struct MapNode {
-    Object header;
+// The key and value types of a map's nodes, one pair for each pair of
+// types (`map_types`), so a node keeps one pointer for both.
+typedef struct MapTypes {
     const TypeInfo *key_type;
     const TypeInfo *value_type;
+} MapTypes;
+
+// A node is laid out so that what a lookup reads at each step (both
+// children, the key's summary and the key itself, at most 8 bytes for every
+// key type) is 32 bytes in a row, so it rarely spans two cache lines.
+typedef struct MapNode {
+    Object header;
+    const MapTypes *types;
+    int32_t height;
+    // For string keys, the key's first 8 bytes and its length (at most
+    // UINT32_MAX, enough to compare with keys of up to 8 bytes; see
+    // `compare_to_node`), so a lookup rarely has to read the key itself.
+    uint32_t key_length;
     struct MapNode *left;
     struct MapNode *right;
-    int64_t height;
-    // For string keys, the key's first 8 bytes and its length (see
-    // `compare_to_node`), so a lookup rarely has to read the key itself.
     uint64_t key_prefix;
-    int64_t key_length;
     // The key, then the value at `value_offset`.
     _Alignas(8) char entry[];
 } MapNode;
+
+// An AVL tree of n nodes is at most 1.45 log2(n + 2) high, so a path never
+// has more nodes than this in any tree that fits in memory.
+#define MAP_PATH_LIMIT 96
 
 typedef struct Map {
     Object header;
     const TypeInfo *key_type;
     const TypeInfo *value_type;
+    const MapTypes *types;
     CompareFunction compare;
     MapNode *root;
     int64_t length;
@@ -4658,9 +6521,60 @@ static void release_entry(const TypeInfo *key_type, const TypeInfo *value_type, 
     }
 }
 
+static const MapTypes no_types = {&no_value, &no_value};
+
+// Pairs of types handed out by `map_types`: read without a lock, added under
+// one. A program has a fixed number of map types, so the table never fills
+// in practice; past that, maps get a pair of their own that is never freed.
+#define MAP_TYPE_SLOTS 1024
+static struct {
+    MapTypes types;
+    _Atomic bool ready;
+} map_type_table[MAP_TYPE_SLOTS];
+static pthread_mutex_t map_type_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static const MapTypes *map_types(const TypeInfo *key_type, const TypeInfo *value_type) {
+    uint64_t hash = ((uint64_t)(uintptr_t)key_type * 0x9E3779B97F4A7C15u) ^
+                    ((uint64_t)(uintptr_t)value_type * 0xC2B2AE3D27D4EB4Fu);
+    size_t start = (size_t)(hash >> 40) % MAP_TYPE_SLOTS;
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+            pthread_mutex_lock(&map_type_lock);
+        }
+        for (size_t step = 0; step < MAP_TYPE_SLOTS; step++) {
+            size_t index = (start + step) % MAP_TYPE_SLOTS;
+            if (!atomic_load_explicit(&map_type_table[index].ready, memory_order_acquire)) {
+                if (pass == 0) {
+                    break;
+                }
+                map_type_table[index].types.key_type = key_type;
+                map_type_table[index].types.value_type = value_type;
+                atomic_store_explicit(&map_type_table[index].ready, true, memory_order_release);
+                pthread_mutex_unlock(&map_type_lock);
+                return &map_type_table[index].types;
+            }
+            const MapTypes *types = &map_type_table[index].types;
+            if (types->key_type == key_type && types->value_type == value_type) {
+                if (pass == 1) {
+                    pthread_mutex_unlock(&map_type_lock);
+                }
+                return types;
+            }
+        }
+    }
+    pthread_mutex_unlock(&map_type_lock);
+    MapTypes *types = malloc(sizeof(MapTypes));
+    if (types == NULL) {
+        out_of_memory();
+    }
+    types->key_type = key_type;
+    types->value_type = value_type;
+    return types;
+}
+
 static void map_node_drop(Object *object) {
     MapNode *node = (MapNode *)object;
-    release_entry(node->key_type, node->value_type, node->entry);
+    release_entry(node->types->key_type, node->types->value_type, node->entry);
     destrier_release(node->left);
     destrier_release(node->right);
 }
@@ -4670,7 +6584,7 @@ static void map_drop(Object *object) {
 }
 
 static inline int64_t node_height(const MapNode *node) {
-    return node == NULL ? 0 : node->height;
+    return node == NULL ? 0 : (int64_t)node->height;
 }
 
 // The map's key order, without a call for the usual key types.
@@ -4716,7 +6630,7 @@ static inline void set_key_summary(const Map *map, MapNode *node) {
     if (string_keys(map)) {
         const String *key = *(String *const *)node->entry;
         node->key_prefix = string_prefix(key);
-        node->key_length = key->length;
+        node->key_length = key->length > (int64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)key->length;
     }
 }
 
@@ -4730,7 +6644,8 @@ static inline int64_t compare_to_node(const Map *map, const void *key, uint64_t 
         }
         const String *text = *(String *const *)key;
         if (text->length <= 8 || node->key_length <= 8) {
-            return text->length < node->key_length ? -1 : (text->length > node->key_length ? 1 : 0);
+            int64_t length = (int64_t)node->key_length;
+            return text->length < length ? -1 : (text->length > length ? 1 : 0);
         }
         return string_order(text, *(String *const *)node->entry);
     }
@@ -4857,13 +6772,12 @@ static MapNode *build(const Map *map, MapNode *left, MapNode *right, const char 
                       bool retain) {
     int64_t size = entry_size(map->key_type, map->value_type);
     MapNode *node = destrier_allocate((int64_t)sizeof(MapNode) + size, map_node_drop);
-    node->key_type = map->key_type;
-    node->value_type = map->value_type;
+    node->types = map->types;
     node->left = left;
     node->right = right;
     int64_t left_height = node_height(left);
     int64_t right_height = node_height(right);
-    node->height = 1 + (left_height > right_height ? left_height : right_height);
+    node->height = (int32_t)(1 + (left_height > right_height ? left_height : right_height));
     memcpy(node->entry, entry, (size_t)size);
     set_key_summary(map, node);
     if (retain) {
@@ -4967,18 +6881,64 @@ static Map *map_with_root(const Map *map, MapNode *root, int64_t length) {
     Map *result = destrier_allocate((int64_t)sizeof(Map), map_drop);
     result->key_type = map->key_type;
     result->value_type = map->value_type;
+    result->types = map->types;
     result->compare = map->compare;
     result->root = root;
     result->length = length;
     return result;
 }
 
+// Empty maps that are never freed, one per kind of map, shared by every
+// `Map()`: an empty map is never changed in place (only_holder is false for
+// it), so a default `aria: Map<String, String> = Map()` allocates nothing.
+// A kind whose slot another kind took gets maps of its own.
+#define EMPTY_MAP_SLOTS 64
+static _Atomic(Map *) empty_maps[EMPTY_MAP_SLOTS];
+
 // An empty map. `value_type` is NULL for a set.
 Map *destrier_map_new(const TypeInfo *key_type, const TypeInfo *value_type,
                     CompareFunction compare) {
+    if (value_type == NULL) {
+        value_type = &no_value;
+    }
+    size_t slot = (((uintptr_t)key_type >> 4) ^ ((uintptr_t)value_type >> 3) ^
+                   ((uintptr_t)compare >> 2)) %
+                  EMPTY_MAP_SLOTS;
+    Map *shared = atomic_load_explicit(&empty_maps[slot], memory_order_acquire);
+    if (shared != NULL) {
+        if (shared->key_type == key_type && shared->value_type == value_type &&
+            shared->compare == compare) {
+            return shared;
+        }
+    } else {
+        Map *made = object_malloc(sizeof(Map));
+        if (made == NULL) {
+            out_of_memory();
+        }
+        atomic_init(&made->header.count, -1);
+        made->header.drop = map_drop;
+        made->key_type = key_type;
+        made->value_type = value_type;
+        made->types = map_types(key_type, value_type);
+        made->compare = compare;
+        made->root = NULL;
+        made->length = 0;
+        Map *expected = NULL;
+        if (atomic_compare_exchange_strong_explicit(&empty_maps[slot], &expected, made,
+                                                    memory_order_acq_rel,
+                                                    memory_order_acquire)) {
+            return made;
+        }
+        object_free(made);
+        if (expected->key_type == key_type && expected->value_type == value_type &&
+            expected->compare == compare) {
+            return expected;
+        }
+    }
     Map *map = destrier_allocate((int64_t)sizeof(Map), map_drop);
     map->key_type = key_type;
     map->value_type = value_type == NULL ? &no_value : value_type;
+    map->types = map_types(map->key_type, map->value_type);
     map->compare = compare;
     map->root = NULL;
     map->length = 0;
@@ -4988,6 +6948,17 @@ Map *destrier_map_new(const TypeInfo *key_type, const TypeInfo *value_type,
 int64_t destrier_map_length(Map *map) {
     return map->length;
 }
+
+// Where this thread's last lookup found its key, as the turns taken from the
+// root: `map.with(key, f(map.get(key)))`, the usual way to update a value,
+// then replaces the value without comparing keys down the tree again
+// (`replace_found`), which checks that the turns still lead to an equal key.
+static _Thread_local struct {
+    const Map *map;
+    const MapNode *node;
+    int64_t depth;
+    uint64_t turns;
+} last_found;
 
 // The value slot for `key` (borrowed) inside the map, or NULL.
 void *destrier_map_find(Map *map, void *key) {
@@ -5000,6 +6971,35 @@ void *destrier_map_find(Map *map, void *key) {
         }
         node = order < 0 ? node->left : node->right;
     }
+    return NULL;
+}
+
+// `destrier_map_find` that also keeps where it found the key, for a
+// `with` of the same key right after it. The compiler calls it for a `get`
+// inside the arguments of a `with` (`counts.with(key, (counts.get(key) ??
+// 0) + 1)`): keeping the turns costs plain lookups about a tenth.
+void *destrier_map_find_tracked(Map *map, void *key) {
+    MapNode *node = map->root;
+    uint64_t prefix = key_prefix(map, key);
+    // Directions taken, one bit per level (left = 0), kept only when the
+    // key is found. An AVL tree 64 levels deep would hold over 2^44 nodes,
+    // more than any memory, so one word is enough.
+    uint64_t turns = 0;
+    int64_t depth = 0;
+    while (node != NULL) {
+        int64_t order = compare_to_node(map, key, prefix, node);
+        if (order == 0) {
+            last_found.map = map;
+            last_found.node = node;
+            last_found.depth = depth;
+            last_found.turns = turns;
+            return node->entry + value_offset(map->key_type);
+        }
+        turns |= (uint64_t)(order > 0) << (depth & 63);
+        node = order < 0 ? node->left : node->right;
+        depth++;
+    }
+    last_found.map = NULL;
     return NULL;
 }
 
@@ -5054,7 +7054,7 @@ static MapNode *own_node(const Map *map, MapNode *node) {
 static inline void set_height(MapNode *node) {
     int64_t left = node_height(node->left);
     int64_t right = node_height(node->right);
-    node->height = 1 + (left > right ? left : right);
+    node->height = (int32_t)(1 + (left > right ? left : right));
 }
 
 // A node only its parent holds whose children changed, rotated in place when
@@ -5130,8 +7130,7 @@ static MapNode *map_remove_smallest_owned(const Map *map, MapNode *node, char *o
         memcpy(out, node->entry, (size_t)entry_size(map->key_type, map->value_type));
         node->right = NULL;
         // The entry moved out: free the node without releasing it.
-        node->key_type = &no_value;
-        node->value_type = &no_value;
+        node->types = &no_types;
         destrier_release(node);
         return right;
     }
@@ -5164,6 +7163,38 @@ static MapNode *map_remove_owned(const Map *map, MapNode *node, void *key, uint6
     return rebalance_owned(map, node);
 }
 
+// Replaces the entry of the key the thread's last lookup found in `map`
+// (which only the caller holds) when following that lookup's turns from the
+// root still leads to an equal key and only its parent holds each node on
+// the way; false, changing nothing, otherwise. A key has one place in the
+// tree, so a path from the root ending at an equal key is the key's path,
+// whatever happened to the map since the lookup.
+static bool replace_found(Map *map, char *entry, uint64_t prefix) {
+    if (last_found.map != map) {
+        return false;
+    }
+    last_found.map = NULL;
+    if (last_found.depth >= 64) {
+        return false;
+    }
+    MapNode *node = map->root;
+    for (int64_t level = 0; level < last_found.depth; level++) {
+        if (node == NULL || !only_holder(node)) {
+            return false;
+        }
+        bool right = (last_found.turns >> level) & 1;
+        node = right ? node->right : node->left;
+    }
+    if (node != last_found.node || !only_holder(node) ||
+        compare_to_node(map, entry, prefix, node) != 0) {
+        return false;
+    }
+    keep_stored_key(map, entry, node);
+    release_entry(map->key_type, map->value_type, node->entry);
+    memcpy(node->entry, entry, (size_t)entry_size(map->key_type, map->value_type));
+    return true;
+}
+
 // `destrier_map_with` that takes over the reference to `map`, and changes it
 // in place when nothing else holds it.
 Map *destrier_map_with_owned(Map *map, void *key, void *value) {
@@ -5177,8 +7208,12 @@ Map *destrier_map_with_owned(Map *map, void *key, void *value) {
     if (map->value_type->size > 0) {
         memcpy(entry + value_offset(map->key_type), value, (size_t)map->value_type->size);
     }
+    uint64_t prefix = key_prefix(map, entry);
+    if (replace_found(map, entry, prefix)) {
+        return map;
+    }
     bool added = false;
-    map->root = map_insert_owned(map, map->root, entry, key_prefix(map, entry), &added);
+    map->root = map_insert_owned(map, map->root, entry, prefix, &added);
     map->length += added ? 1 : 0;
     return map;
 }
@@ -5216,6 +7251,123 @@ List *destrier_map_list(Map *map, int64_t keys) {
     list->length = 0;
     collect_entries(map, map->root, list, keys != 0);
     return list;
+}
+
+typedef void (*EntryBuilder)(void *key, void *value, void *out);
+
+static void collect_pairs(const Map *map, const MapNode *node, List *list, EntryBuilder build) {
+    while (node != NULL) {
+        collect_pairs(map, node->left, list, build);
+        char key[map->key_type->size > 0 ? map->key_type->size : 1];
+        char value[map->value_type->size > 0 ? map->value_type->size : 1];
+        memcpy(key, node->entry, (size_t)map->key_type->size);
+        memcpy(value, node->entry + value_offset(map->key_type), (size_t)map->value_type->size);
+        retain_entry(map->key_type, map->value_type, (char *)node->entry);
+        build(key, value, list->data + list->length * list->element->size);
+        list->length++;
+        node = node->right;
+    }
+}
+
+// The entries as pairs in key order, in one walk of the tree: `build` makes
+// a pair from an owned key and value.
+List *destrier_map_entries(Map *map, const TypeInfo *pair_type, EntryBuilder build) {
+    List *list = destrier_list_new(pair_type, map->length);
+    list->length = 0;
+    collect_pairs(map, map->root, list, build);
+    return list;
+}
+
+// ----- Walking a map in a loop ------------------------------------------------
+//
+// `for entry in map` walks the tree in key order without first making a list
+// of its entries: the cursor holds the map (so its nodes stay alive) and the
+// path still to visit (at most `MAP_PATH_LIMIT` nodes).
+
+typedef struct MapCursor {
+    Object header;
+    Map *map;
+    int64_t depth;
+    const MapNode *path[MAP_PATH_LIMIT];
+} MapCursor;
+
+static void map_cursor_drop(Object *object) {
+    destrier_release(((MapCursor *)object)->map);
+}
+
+static inline void cursor_descend(MapCursor *cursor, const MapNode *node) {
+    while (node != NULL) {
+        cursor->path[cursor->depth++] = node;
+        node = node->left;
+    }
+}
+
+// A cursor before the first entry of `map` (borrowed).
+MapCursor *destrier_map_cursor(Map *map) {
+    MapCursor *cursor = destrier_allocate((int64_t)sizeof(MapCursor), map_cursor_drop);
+    destrier_retain(map);
+    cursor->map = map;
+    cursor->depth = 0;
+    cursor_descend(cursor, map->root);
+    return cursor;
+}
+
+// The next entry as a pair built into `out` (key and value retained for
+// it), or false after the last one.
+bool destrier_map_cursor_next(MapCursor *cursor, EntryBuilder build, void *out) {
+    if (cursor->depth == 0) {
+        return false;
+    }
+    const MapNode *node = cursor->path[--cursor->depth];
+    cursor_descend(cursor, node->right);
+    const Map *map = cursor->map;
+    char key[map->key_type->size > 0 ? map->key_type->size : 1];
+    char value[map->value_type->size > 0 ? map->value_type->size : 1];
+    memcpy(key, node->entry, (size_t)map->key_type->size);
+    memcpy(value, node->entry + value_offset(map->key_type), (size_t)map->value_type->size);
+    retain_entry(map->key_type, map->value_type, (char *)node->entry);
+    build(key, value, out);
+    return true;
+}
+
+// The entries of a tree in key order, into `out` (pointers to the entries).
+static void map_entry_pointers(const MapNode *node, char **out, int64_t *count) {
+    if (node == NULL) {
+        return;
+    }
+    map_entry_pointers(node->left, out, count);
+    out[(*count)++] = (char *)node->entry;
+    map_entry_pointers(node->right, out, count);
+}
+
+// `==` on two maps or sets (borrowed): the same keys, and equal values for
+// the same key (`equal` is NULL for a set). Two maps sharing their tree are
+// equal at once.
+bool destrier_map_equal(Map *left, Map *right, EqualFunction equal) {
+    if (left->length != right->length) {
+        return false;
+    }
+    if (left->root == right->root) {
+        return true;
+    }
+    char **entries = malloc(sizeof(char *) * (size_t)(2 * left->length + 1));
+    int64_t left_count = 0;
+    int64_t right_count = 0;
+    map_entry_pointers(left->root, entries, &left_count);
+    map_entry_pointers(right->root, entries + left->length, &right_count);
+    bool same = true;
+    int64_t offset = value_offset(left->key_type);
+    for (int64_t index = 0; index < left->length && same; index++) {
+        char *a = entries[index];
+        char *b = entries[left->length + index];
+        if (compare_keys(left, a, b) != 0) {
+            same = false;
+        } else if (equal != NULL && !equal(a + offset, b + offset)) {
+            same = false;
+        }
+    }
+    free(entries);
+    return same;
 }
 
 // ----- Library: showing lists, maps and sets as text -------------------------
@@ -7374,6 +9526,130 @@ static void *script_main(void *argument) {
 static Closure *page_handler;
 static Adapter1 page_adapter;
 
+#ifndef DESTRIER_WEB
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
+
+// Reads exactly `length` bytes from `descriptor`. False at its end.
+static bool page_read_all(int descriptor, char *into, size_t length) {
+    size_t done = 0;
+    while (done < length) {
+        ssize_t got = read(descriptor, into + done, length - done);
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        if (got <= 0) {
+            return false;
+        }
+        done += (size_t)got;
+    }
+    return true;
+}
+
+static bool page_write_all(int descriptor, const char *bytes, size_t length) {
+    size_t done = 0;
+    while (done < length) {
+        ssize_t wrote = write(descriptor, bytes + done, length - done);
+        if (wrote < 0 && errno == EINTR) {
+            continue;
+        }
+        if (wrote <= 0) {
+            return false;
+        }
+        done += (size_t)wrote;
+    }
+    return true;
+}
+
+// Reads a line of at most `room` - 1 bytes from `descriptor`, byte by byte
+// (the request's fields follow it). False at its end.
+static bool page_read_line(int descriptor, char *line, size_t room) {
+    size_t used = 0;
+    for (;;) {
+        char byte;
+        if (!page_read_all(descriptor, &byte, 1)) {
+            return false;
+        }
+        if (byte == '\n') {
+            line[used] = '\0';
+            return true;
+        }
+        if (used + 1 >= room) {
+            return false;
+        }
+        line[used++] = byte;
+    }
+}
+
+// With DESTRIER_PAGE_RENDER=?serve, the page renders one path after
+// another for its server (server.c, "Pages rendered per request"), which
+// keeps a few such programs running instead of starting one per request.
+// Each request comes on standard input as a line `<path length> <headers
+// length>`, then the path and the headers to pass on (`name: value` lines);
+// each answer goes to descriptor 3 as a line with its length, then the
+// rendering, as one render prints it between its marks. What the page
+// prints itself goes to standard output, which the server discards. The
+// program stops at the end of its input. A panic stops it as it stops a
+// single render: the server sees the answer missing and starts another.
+static void page_serve(Closure *handler, Adapter1 adapter, const char *base) {
+    // Descriptors the server had open when it started this program, and
+    // did not mean to give it, close: a client's socket kept open here
+    // would keep the client waiting.
+#if defined(__linux__) && defined(SYS_close_range)
+    if (syscall(SYS_close_range, 4U, ~0U, 0) != 0)
+#endif
+    {
+        long most = sysconf(_SC_OPEN_MAX);
+        for (long descriptor = 4; descriptor < (most > 0 && most < 65536 ? most : 65536);
+             descriptor++) {
+            close((int)descriptor);
+        }
+    }
+    page_serving = true;
+    destrier_retain(handler);
+    for (;;) {
+        char line[64];
+        if (!page_read_line(0, line, sizeof line)) {
+            exit(0);
+        }
+        char *after = NULL;
+        unsigned long long path_length = strtoull(line, &after, 10);
+        unsigned long long headers_length = strtoull(after, NULL, 10);
+        if (path_length > (1u << 20) || headers_length > (1u << 20)) {
+            exit(1);
+        }
+        char *path = allocate_bytes((size_t)path_length + 1);
+        char *headers = allocate_bytes((size_t)headers_length + 1);
+        if (!page_read_all(0, path, (size_t)path_length) ||
+            !page_read_all(0, headers, (size_t)headers_length)) {
+            exit(0);
+        }
+        path[path_length] = '\0';
+        headers[headers_length] = '\0';
+        free(page_headers_now);
+        page_headers_now = headers;
+        size_t room = (size_t)path_length + (base != NULL ? strlen(base) : 0) + 16;
+        char *text = allocate_bytes(room);
+        snprintf(text, room, "render\n%s\n%s", path, base != NULL ? base : "");
+        free(path);
+        String *argument = destrier_string_new(text, (int64_t)strlen(text));
+        free(text);
+        String *result = NULL;
+        adapter(handler, &argument, &result);
+        fflush(stdout);
+        fflush(stderr);
+        char length[32];
+        int written = snprintf(length, sizeof length, "%lld\n", (long long)result->length);
+        if (!page_write_all(3, length, (size_t)written) ||
+            !page_write_all(3, result->bytes, (size_t)result->length)) {
+            exit(0);
+        }
+        destrier_release(result);
+    }
+}
+#endif
+
 void destrier_browser_next(Closure *handler, Adapter1 adapter) {
 #ifndef DESTRIER_WEB
     // Built natively, a page is its own renderer: with DESTRIER_PAGE_RENDER
@@ -7391,6 +9667,9 @@ void destrier_browser_next(Closure *handler, Adapter1 adapter) {
         }
         rendering = true;
         const char *base = getenv("DESTRIER_PAGE_BASE");
+        if (strcmp(wanted, "?serve") == 0) {
+            page_serve(handler, adapter, base);
+        }
         char *text;
         if (strcmp(wanted, "?paths") == 0) {
             // With the server `paths_from` URLs are fetched from.
@@ -7502,6 +9781,572 @@ String *destrier_environment(String *name) {
     return value == NULL ? NULL : string_from_c(value);
 }
 
+// ----- Running other programs (`system.run`) ---------------------------------------
+
+// A growing buffer of bytes, NUL-terminated.
+typedef struct ProcessText {
+    char *bytes;
+    size_t length;
+    size_t capacity;
+} ProcessText;
+
+static void process_add(ProcessText *text, const char *bytes, size_t length) {
+    if (text->length + length + 1 > text->capacity) {
+        size_t capacity = text->capacity == 0 ? 256 : text->capacity;
+        while (capacity < text->length + length + 1) {
+            capacity *= 2;
+        }
+        text->bytes = realloc(text->bytes, capacity);
+        if (text->bytes == NULL) {
+            out_of_memory();
+        }
+        text->capacity = capacity;
+    }
+    if (length > 0) {
+        memcpy(text->bytes + text->length, bytes, length);
+    }
+    text->length += length;
+    text->bytes[text->length] = '\0';
+}
+
+// The length of the well-formed UTF-8 sequence at `at`, or 0.
+static size_t process_utf8_sequence(const unsigned char *at, size_t room) {
+    size_t length;
+    uint32_t code;
+    if (at[0] >= 0xC2 && at[0] <= 0xDF) {
+        length = 2;
+        code = at[0] & 0x1F;
+    } else if (at[0] >= 0xE0 && at[0] <= 0xEF) {
+        length = 3;
+        code = at[0] & 0x0F;
+    } else if (at[0] >= 0xF0 && at[0] <= 0xF4) {
+        length = 4;
+        code = at[0] & 0x07;
+    } else {
+        return 0;
+    }
+    if (room < length) {
+        return 0;
+    }
+    for (size_t index = 1; index < length; index++) {
+        if ((at[index] & 0xC0) != 0x80) {
+            return 0;
+        }
+        code = (code << 6) | (at[index] & 0x3F);
+    }
+    if ((length == 3 && (code < 0x800 || (code >= 0xD800 && code <= 0xDFFF))) ||
+        (length == 4 && (code < 0x10000 || code > 0x10FFFF))) {
+        return 0;
+    }
+    return length;
+}
+
+// Adds a field: its length in characters, `:`, then the text, each byte
+// that is not part of well-formed UTF-8 replaced by U+FFFD.
+static void process_field(ProcessText *text, const char *bytes, size_t length) {
+    const unsigned char *at = (const unsigned char *)bytes;
+    ProcessText clean = {0};
+    process_add(&clean, "", 0);
+    size_t characters = 0;
+    size_t index = 0;
+    while (index < length) {
+        size_t sequence = at[index] < 0x80 ? 1 : process_utf8_sequence(at + index, length - index);
+        if (sequence == 0) {
+            process_add(&clean, "\xEF\xBF\xBD", 3);
+            index++;
+        } else {
+            process_add(&clean, bytes + index, sequence);
+            index += sequence;
+        }
+        characters++;
+    }
+    char size[32];
+    int written = snprintf(size, sizeof size, "%zu:", characters);
+    process_add(text, size, (size_t)written);
+    process_add(text, clean.bytes, clean.length);
+    free(clean.bytes);
+}
+
+static void process_field_c(ProcessText *text, const char *bytes) {
+    process_field(text, bytes, strlen(bytes));
+}
+
+// The fields of `bytes` (as `process_field` writes them), each copied.
+static size_t process_fields(const char *bytes, size_t length, char ***fields) {
+    size_t count = 0;
+    size_t room = 8;
+    *fields = allocate_bytes(room * sizeof(char *));
+    const char *at = bytes;
+    const char *end = bytes + length;
+    while (at < end) {
+        char *colon;
+        unsigned long long characters = strtoull(at, &colon, 10);
+        if (colon >= end || *colon != ':') {
+            break;
+        }
+        const char *start = colon + 1;
+        const char *stop = start;
+        while (characters > 0 && stop < end) {
+            stop++;
+            while (stop < end && ((unsigned char)*stop & 0xC0) == 0x80) {
+                stop++;
+            }
+            characters--;
+        }
+        if (count == room) {
+            room *= 2;
+            *fields = realloc(*fields, room * sizeof(char *));
+            if (*fields == NULL) {
+                out_of_memory();
+            }
+        }
+        size_t size = (size_t)(stop - start);
+        char *field = allocate_bytes(size + 1);
+        memcpy(field, start, size);
+        field[size] = '\0';
+        (*fields)[count++] = field;
+        at = stop;
+    }
+    return count;
+}
+
+#ifdef DESTRIER_WEB
+// A page cannot run programs: no answers, which `system.dst` reads as
+// failures to start.
+String *destrier_process_run(String *request) {
+    (void)request;
+    return destrier_string_new("", 0);
+}
+#else
+#include <poll.h>
+#include <sys/wait.h>
+#include <fcntl.h>
+extern char **environ;
+
+// Where `program` is, searched in `path` (a PATH value) when its name has
+// no slash; NULL when no executable file has that name.
+static char *process_find(const char *program, const char *path) {
+    if (program[0] == '\0') {
+        return NULL;
+    }
+    if (strchr(program, '/') != NULL) {
+        return copy_text(program);
+    }
+    if (path == NULL) {
+        path = "/usr/local/bin:/usr/bin:/bin";
+    }
+    size_t program_length = strlen(program);
+    const char *at = path;
+    for (;;) {
+        const char *stop = strchr(at, ':');
+        size_t length = stop == NULL ? strlen(at) : (size_t)(stop - at);
+        char *candidate = allocate_bytes(length + program_length + 3);
+        if (length == 0) {
+            memcpy(candidate, ".", 1);
+            length = 1;
+        } else {
+            memcpy(candidate, at, length);
+        }
+        candidate[length] = '/';
+        memcpy(candidate + length + 1, program, program_length + 1);
+        struct stat info;
+        if (stat(candidate, &info) == 0 && S_ISREG(info.st_mode) && access(candidate, X_OK) == 0) {
+            return candidate;
+        }
+        free(candidate);
+        if (stop == NULL) {
+            return NULL;
+        }
+        at = stop + 1;
+    }
+}
+
+static void process_close(int *descriptor) {
+    if (*descriptor >= 0) {
+        close(*descriptor);
+        *descriptor = -1;
+    }
+}
+
+static int64_t process_now_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+// One program of a `process_run` request, from its start to its answer.
+typedef struct ProcessJob {
+    char **fields;
+    size_t count;
+    const char *program;
+    pid_t child;
+    bool running;
+    bool timed_out;
+    int input;
+    int output_pipe;
+    int errors_pipe;
+    const char *input_text;
+    size_t input_length;
+    size_t fed;
+    int64_t limit;
+    int64_t deadline;
+    ProcessText output;
+    ProcessText errors;
+    // The job's answer as fields, once it has one.
+    ProcessText answer;
+} ProcessJob;
+
+static void process_job_answer(ProcessJob *job, const char *status, int code,
+                               const char *message) {
+    ProcessText *answer = &job->answer;
+    answer->length = 0;
+    process_add(answer, "", 0);
+    char number[32];
+    snprintf(number, sizeof number, "%d", code);
+    process_field_c(answer, status);
+    process_field_c(answer, number);
+    process_field(answer, job->output.bytes == NULL ? "" : job->output.bytes, job->output.length);
+    process_field(answer, job->errors.bytes == NULL ? "" : job->errors.bytes, job->errors.length);
+    process_field_c(answer, message);
+}
+
+// Starts a job: on success it is running, with its pipes open; otherwise it
+// has its answer. The request's fields: the program, the folder to run it
+// in ("" for this one), its input, the most milliseconds it may take (""
+// for no limit), how many arguments follow, the arguments, then the names
+// of environment variables to set, then their values.
+static void process_start(ProcessJob *job, const char *request, size_t request_length) {
+    job->input = job->output_pipe = job->errors_pipe = -1;
+    job->count = process_fields(request, request_length, &job->fields);
+    char **fields = job->fields;
+    size_t count = job->count;
+    size_t argument_count = count >= 5 ? (size_t)strtoull(fields[4], NULL, 10) : 0;
+    if (count < 5 || 5 + argument_count > count || (count - 5 - argument_count) % 2 != 0) {
+        job->program = "";
+        process_job_answer(job, "start", 0, "malformed request");
+        return;
+    }
+    const char *program = fields[0];
+    const char *folder = fields[1];
+    job->program = program;
+    job->input_text = fields[2];
+    job->input_length = strlen(fields[2]);
+    job->limit = fields[3][0] == '\0' ? -1 : strtoll(fields[3], NULL, 10);
+
+    // The environment: this program's, with the variables given replaced
+    // or added.
+    size_t inherited = 0;
+    while (environ[inherited] != NULL) {
+        inherited++;
+    }
+    size_t given = (count - 5 - argument_count) / 2;
+    char **environment = allocate_bytes((inherited + given + 1) * sizeof(char *));
+    size_t environment_count = 0;
+    const char *path = NULL;
+    for (size_t index = 0; index < inherited; index++) {
+        const char *entry = environ[index];
+        const char *equals = strchr(entry, '=');
+        size_t name_length = equals == NULL ? strlen(entry) : (size_t)(equals - entry);
+        bool replaced = false;
+        for (size_t pair = 0; pair < given; pair++) {
+            const char *name = fields[5 + argument_count + pair];
+            if (strlen(name) == name_length && strncmp(name, entry, name_length) == 0) {
+                replaced = true;
+            }
+        }
+        if (!replaced) {
+            environment[environment_count++] = copy_text(entry);
+            if (name_length == 4 && strncmp(entry, "PATH", 4) == 0 && equals != NULL) {
+                path = equals + 1;
+            }
+        }
+    }
+    for (size_t pair = 0; pair < given; pair++) {
+        const char *name = fields[5 + argument_count + pair];
+        const char *value = fields[5 + argument_count + given + pair];
+        size_t length = strlen(name) + strlen(value) + 2;
+        char *entry = allocate_bytes(length);
+        snprintf(entry, length, "%s=%s", name, value);
+        environment[environment_count++] = entry;
+        if (strcmp(name, "PATH") == 0) {
+            path = entry + 5;
+        }
+    }
+    environment[environment_count] = NULL;
+
+    char **argv = allocate_bytes((argument_count + 2) * sizeof(char *));
+    argv[0] = (char *)program;
+    for (size_t index = 0; index < argument_count; index++) {
+        argv[index + 1] = fields[5 + index];
+    }
+    argv[argument_count + 1] = NULL;
+
+    char *found = process_find(program, path);
+    int to_child[2] = {-1, -1};
+    int from_child[2] = {-1, -1};
+    int errors_from_child[2] = {-1, -1};
+    int report[2] = {-1, -1};
+    if (found == NULL) {
+        char message[64 + 256];
+        snprintf(message, sizeof message, "%.256s: program not found", program);
+        process_job_answer(job, "start", 0, message);
+        goto free_environment;
+    }
+    if (pipe(to_child) != 0 || pipe(from_child) != 0 || pipe(errors_from_child) != 0 ||
+        pipe(report) != 0) {
+        char message[256];
+        snprintf(message, sizeof message, "cannot make pipes: %s", strerror(errno));
+        process_job_answer(job, "start", 0, message);
+        goto close_pipes;
+    }
+    // Every end closes on `exec`: the child's are copied to 0, 1 and 2
+    // first, and the report pipe closing is how the parent tells that
+    // `exec` worked.
+    int ends[] = {to_child[0], to_child[1], from_child[0], from_child[1],
+                  errors_from_child[0], errors_from_child[1], report[0], report[1]};
+    for (size_t index = 0; index < sizeof ends / sizeof ends[0]; index++) {
+        fcntl(ends[index], F_SETFD, FD_CLOEXEC);
+    }
+    fflush(stdout);
+    fflush(stderr);
+    pid_t child = fork();
+    if (child < 0) {
+        char message[256];
+        snprintf(message, sizeof message, "cannot start a process: %s", strerror(errno));
+        process_job_answer(job, "start", 0, message);
+        goto close_pipes;
+    }
+    if (child == 0) {
+        // Only async-signal-safe calls until `execve`.
+        sigset_t none;
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, NULL);
+        signal(SIGPIPE, SIG_DFL);
+        dup2(to_child[0], 0);
+        dup2(from_child[1], 1);
+        dup2(errors_from_child[1], 2);
+        int failure = 0;
+        if (folder[0] != '\0' && chdir(folder) != 0) {
+            failure = errno;
+            (void)!write(report[1], "d", 1);
+        } else {
+            execve(found, argv, environment);
+            failure = errno;
+            (void)!write(report[1], "e", 1);
+        }
+        (void)!write(report[1], &failure, sizeof failure);
+        _exit(127);
+    }
+    process_close(&report[1]);
+    char what = 0;
+    int failure = 0;
+    ssize_t reported;
+    while ((reported = read(report[0], &what, 1)) < 0 && errno == EINTR) {
+    }
+    if (reported == 1) {
+        while (read(report[0], &failure, sizeof failure) < 0 && errno == EINTR) {
+        }
+        int ignored;
+        while (waitpid(child, &ignored, 0) < 0 && errno == EINTR) {
+        }
+        char message[600];
+        if (what == 'd') {
+            snprintf(message, sizeof message, "cannot run %.256s in %.256s: %s", program, folder,
+                     strerror(failure));
+        } else {
+            snprintf(message, sizeof message, "cannot run %.256s: %s", program,
+                     strerror(failure));
+        }
+        process_job_answer(job, "start", 0, message);
+        goto close_pipes;
+    }
+    job->child = child;
+    job->running = true;
+    job->input = to_child[1];
+    job->output_pipe = from_child[0];
+    job->errors_pipe = errors_from_child[0];
+    to_child[1] = from_child[0] = errors_from_child[0] = -1;
+#ifdef F_SETNOSIGPIPE
+    fcntl(job->input, F_SETNOSIGPIPE, 1);
+#endif
+    fcntl(job->input, F_SETFL, fcntl(job->input, F_GETFL) | O_NONBLOCK);
+    if (job->input_length == 0) {
+        process_close(&job->input);
+    }
+    job->deadline = job->limit < 0 ? -1 : process_now_ms() + job->limit;
+close_pipes:
+    for (int index = 0; index < 2; index++) {
+        process_close(&to_child[index]);
+        process_close(&from_child[index]);
+        process_close(&errors_from_child[index]);
+        process_close(&report[index]);
+    }
+    free(found);
+free_environment:
+    free(argv);
+    for (size_t index = 0; index < environment_count; index++) {
+        free(environment[index]);
+    }
+    free(environment);
+}
+
+// Reads what is ready on one of a job's pipes, closing it at its end.
+static void process_read(int *pipe_end, ProcessText *into) {
+    char buffer[16384];
+    ssize_t got = read(*pipe_end, buffer, sizeof buffer);
+    if (got > 0) {
+        process_add(into, buffer, (size_t)got);
+    } else if (got == 0 || errno != EINTR) {
+        process_close(pipe_end);
+    }
+}
+
+// Runs programs together and waits for all of them. The request has one
+// field per program, each a request as `process_start` takes it; the
+// answer has one field per program, in the same order, each the fields
+// `process_job_answer` writes.
+String *destrier_process_run(String *request) {
+    char **requests;
+    size_t job_count = process_fields(request->bytes, (size_t)request->length, &requests);
+    ProcessJob *jobs = allocate_bytes((job_count == 0 ? 1 : job_count) * sizeof(ProcessJob));
+    memset(jobs, 0, (job_count == 0 ? 1 : job_count) * sizeof(ProcessJob));
+    for (size_t index = 0; index < job_count; index++) {
+        process_start(&jobs[index], requests[index], strlen(requests[index]));
+    }
+
+    // Feed the inputs and read every output at once, so that no pipe fills
+    // up while another is waited on.
+    sigset_t pipe_signal, previous;
+    sigemptyset(&pipe_signal);
+    sigaddset(&pipe_signal, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &pipe_signal, &previous);
+    struct pollfd *watched = allocate_bytes((job_count * 3 + 1) * sizeof(struct pollfd));
+    int **owners = allocate_bytes((job_count * 3 + 1) * sizeof(int *));
+    for (;;) {
+        nfds_t watched_count = 0;
+        int64_t now = process_now_ms();
+        int64_t wait = -1;
+        for (size_t index = 0; index < job_count; index++) {
+            ProcessJob *job = &jobs[index];
+            if (!job->running || (job->output_pipe < 0 && job->errors_pipe < 0)) {
+                continue;
+            }
+            if (job->deadline >= 0) {
+                if (now >= job->deadline) {
+                    // Its pipes are closed at once: a program it started
+                    // may still hold them open.
+                    job->timed_out = true;
+                    kill(job->child, SIGKILL);
+                    process_close(&job->input);
+                    process_close(&job->output_pipe);
+                    process_close(&job->errors_pipe);
+                    continue;
+                }
+                int64_t left = job->deadline - now;
+                if (wait < 0 || left < wait) {
+                    wait = left;
+                }
+            }
+            int *ends[] = {&job->output_pipe, &job->errors_pipe, &job->input};
+            short events[] = {POLLIN, POLLIN, POLLOUT};
+            for (int end = 0; end < 3; end++) {
+                if (*ends[end] >= 0) {
+                    owners[watched_count] = ends[end];
+                    watched[watched_count++] = (struct pollfd){*ends[end], events[end], 0};
+                }
+            }
+        }
+        if (watched_count == 0) {
+            break;
+        }
+        int ready = poll(watched, watched_count, wait > 1000000 ? 1000000 : (int)wait);
+        if (ready < 0 && errno != EINTR) {
+            break;
+        }
+        for (nfds_t slot = 0; ready > 0 && slot < watched_count; slot++) {
+            if (watched[slot].revents == 0) {
+                continue;
+            }
+            for (size_t index = 0; index < job_count; index++) {
+                ProcessJob *job = &jobs[index];
+                if (owners[slot] == &job->output_pipe) {
+                    process_read(&job->output_pipe, &job->output);
+                } else if (owners[slot] == &job->errors_pipe) {
+                    process_read(&job->errors_pipe, &job->errors);
+                } else if (owners[slot] == &job->input) {
+                    ssize_t put = write(job->input, job->input_text + job->fed,
+                                        job->input_length - job->fed);
+                    if (put > 0) {
+                        job->fed += (size_t)put;
+                    }
+                    // Done, or the program stopped reading: either way, no
+                    // more.
+                    if (job->fed == job->input_length ||
+                        (put < 0 && errno != EAGAIN && errno != EINTR)) {
+                        process_close(&job->input);
+                    }
+                }
+            }
+        }
+    }
+    free(watched);
+    free(owners);
+#ifndef F_SETNOSIGPIPE
+    // Take back a SIGPIPE the writes above raised, before unblocking it.
+    sigset_t pending;
+    sigpending(&pending);
+    if (sigismember(&pending, SIGPIPE)) {
+        int taken;
+        sigwait(&pipe_signal, &taken);
+    }
+#endif
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+
+    ProcessText answer = {0};
+    process_add(&answer, "", 0);
+    for (size_t index = 0; index < job_count; index++) {
+        ProcessJob *job = &jobs[index];
+        if (job->running) {
+            process_close(&job->input);
+            int status = 0;
+            while (waitpid(job->child, &status, 0) < 0 && errno == EINTR) {
+            }
+            char message[320];
+            if (job->timed_out) {
+                snprintf(message, sizeof message, "%.256s took longer than %" PRId64 " ms",
+                         job->program, job->limit);
+                process_job_answer(job, "timeout", 0, message);
+            } else if (WIFEXITED(status)) {
+                int code = WEXITSTATUS(status);
+                snprintf(message, sizeof message, "%.256s exited with code %d", job->program,
+                         code);
+                process_job_answer(job, code == 0 ? "ok" : "exited", code,
+                                   code == 0 ? "" : message);
+            } else {
+                int signal_number = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+                snprintf(message, sizeof message, "%.256s was stopped by signal %d",
+                         job->program, signal_number);
+                process_job_answer(job, "signal", signal_number, message);
+            }
+        }
+        process_field(&answer, job->answer.bytes, job->answer.length);
+        free(job->answer.bytes);
+        free(job->output.bytes);
+        free(job->errors.bytes);
+        for (size_t field = 0; field < job->count; field++) {
+            free(job->fields[field]);
+        }
+        free(job->fields);
+        free(requests[index]);
+    }
+    free(requests);
+    free(jobs);
+    String *string = destrier_string_new(answer.bytes, (int64_t)answer.length);
+    free(answer.bytes);
+    return string;
+}
+#endif
+
 // A program with an admin: the script adding an account, run instead of the
 // program for `./app admin user add <name>`.
 static void (*admin_script)(void);
@@ -7590,6 +10435,353 @@ static int admin_command(int32_t argument_count, char **arguments) {
 }
 #endif
 
+
+// ----- Probes: coverage and the debugger -------------------------------------
+//
+// `dst coverage` and `dst debug` compile a probe before each line of code of
+// the program's own files (src/probes.rs). The compiler defines
+// `destrier_probe_mode` (0 none, 1 coverage, 2 debug), `destrier_probe_count`,
+// the number of lines of code, and `destrier_coverage_counts`, a counter per
+// line. Every native program defines all three, probes or not
+// (src/codegen/probes.rs): weak references would do for ELF, where an
+// undefined weak symbol is null, but the macOS linker refuses them.
+
+#ifndef DESTRIER_WEB
+#include <sys/socket.h>
+#include <sys/un.h>
+
+extern const int32_t destrier_probe_mode;
+extern const int64_t destrier_probe_count;
+extern int64_t destrier_coverage_counts[];
+
+// Writes the counters, one line each, to DESTRIER_COVERAGE_FILE, at exit
+// (a failure, a panic and `exit` included: all leave through `exit`).
+static void write_coverage(void) {
+    const char *path = getenv("DESTRIER_COVERAGE_FILE");
+    if (path == NULL || destrier_probe_mode != 1) {
+        return;
+    }
+    FILE *file = fopen(path, "w");
+    if (file == NULL) {
+        return;
+    }
+    for (int64_t line = 0; line < destrier_probe_count; line++) {
+        fprintf(file, "%" PRId64 "\n",
+                atomic_load_explicit((_Atomic int64_t *)&destrier_coverage_counts[line],
+                                     memory_order_relaxed));
+    }
+    fclose(file);
+}
+
+// The debugger (`dst debug`) listens on the Unix socket DESTRIER_DEBUG names.
+// It sends lines of commands:
+//   break 3 17 40     the lines (probe numbers) to stop at, replacing the last
+//   run               start (sent once, after the first breakpoints)
+//   continue | next | in | out    go on, after a stop
+//   pause             stop at the next line any thread reaches
+// and the program answers each stop with
+//   stop <reason> <thread>
+//   frame <line>      the stack, innermost first
+//   var <name>\t<type>\t<text>    the bindings of the innermost frame
+//   end
+// Texts escape `\`, tabs and line breaks. One thread stops at a time; the
+// others wait at their next line until it goes on.
+
+typedef struct DebugFrame {
+    uintptr_t address;
+    int64_t line;
+} DebugFrame;
+
+typedef struct DebugStack {
+    DebugFrame *frames;
+    int64_t count;
+    int64_t capacity;
+    int64_t thread;
+} DebugStack;
+
+enum { DEBUG_RUN, DEBUG_NEXT, DEBUG_IN, DEBUG_OUT };
+
+static int debug_socket = -1;
+// Commands are read with `read`, not stdio: `exit` locks every stdio
+// stream to flush it, and the listener blocks reading for good.
+static char debug_buffer[1 << 16];
+static size_t debug_buffered = 0;
+
+// Reads the next line from the debugger into `line` (without its line
+// break). Returns false when the debugger is gone.
+static bool debug_read_line(char *line, size_t size) {
+    for (;;) {
+        char *end = memchr(debug_buffer, '\n', debug_buffered);
+        if (end != NULL) {
+            size_t length = (size_t)(end - debug_buffer);
+            size_t kept = length < size - 1 ? length : size - 1;
+            memcpy(line, debug_buffer, kept);
+            line[kept] = '\0';
+            if (kept > 0 && line[kept - 1] == '\r') {
+                line[kept - 1] = '\0';
+            }
+            debug_buffered -= length + 1;
+            memmove(debug_buffer, end + 1, debug_buffered);
+            return true;
+        }
+        if (debug_buffered == sizeof debug_buffer) {
+            debug_buffered = 0;
+        }
+        ssize_t got = read(debug_socket, debug_buffer + debug_buffered,
+                           sizeof debug_buffer - debug_buffered);
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        if (got <= 0) {
+            return false;
+        }
+        debug_buffered += (size_t)got;
+    }
+}
+static pthread_mutex_t debug_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic bool *debug_breakpoints = NULL;
+static int debug_step = DEBUG_RUN;
+static int64_t debug_step_depth = 0;
+static int64_t debug_step_thread = 0;
+static _Atomic bool debug_pause_wanted = false;
+static _Atomic int64_t debug_threads = 0;
+static _Thread_local DebugStack debug_stack;
+// Set while a stop shows its bindings: `to_string` methods run then, and
+// their lines do not stop.
+static _Thread_local bool debug_showing = false;
+
+static void debug_send(const char *text) {
+    size_t length = strlen(text);
+    while (length > 0 && debug_socket >= 0) {
+        ssize_t written = write(debug_socket, text, length);
+        if (written <= 0) {
+            if (written < 0 && errno == EINTR) {
+                continue;
+            }
+            return;
+        }
+        text += written;
+        length -= (size_t)written;
+    }
+}
+
+// Sets the lines to stop at from a `break` line.
+static void debug_set_breakpoints(const char *command) {
+    for (int64_t line = 0; line < destrier_probe_count; line++) {
+        atomic_store_explicit(&debug_breakpoints[line], false, memory_order_relaxed);
+    }
+    const char *cursor = command + 5;
+    while (*cursor != '\0' && *cursor != '\n') {
+        char *end;
+        long long line = strtoll(cursor, &end, 10);
+        if (end == cursor) {
+            break;
+        }
+        if (line >= 0 && line < destrier_probe_count) {
+            atomic_store_explicit(&debug_breakpoints[line], true, memory_order_relaxed);
+        }
+        cursor = end;
+    }
+}
+
+// The command that lets a stopped thread go on, from the listener.
+static pthread_mutex_t debug_resume_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t debug_resumed = PTHREAD_COND_INITIALIZER;
+static int debug_resume = -1;
+
+// Reads the debugger's commands while the program runs: breakpoints and
+// `pause` take effect at once, the others go to the stopped thread.
+static void *debug_listener(void *argument) {
+    (void)argument;
+    char buffer[1 << 16];
+    while (debug_read_line(buffer, sizeof buffer)) {
+        int resume = -1;
+        if (strcmp(buffer, "pause") == 0) {
+            atomic_store(&debug_pause_wanted, true);
+        } else if (strncmp(buffer, "break", 5) == 0) {
+            debug_set_breakpoints(buffer);
+        } else if (strcmp(buffer, "continue") == 0) {
+            resume = DEBUG_RUN;
+        } else if (strcmp(buffer, "next") == 0) {
+            resume = DEBUG_NEXT;
+        } else if (strcmp(buffer, "in") == 0) {
+            resume = DEBUG_IN;
+        } else if (strcmp(buffer, "out") == 0) {
+            resume = DEBUG_OUT;
+        }
+        if (resume >= 0) {
+            pthread_mutex_lock(&debug_resume_lock);
+            debug_resume = resume;
+            pthread_cond_signal(&debug_resumed);
+            pthread_mutex_unlock(&debug_resume_lock);
+        }
+    }
+    // The debugger is gone: stop the program.
+    fflush(stdout);
+    _exit(0);
+    return NULL;
+}
+
+// Connects to the debugger and waits for `run`. Without DESTRIER_DEBUG, or
+// in a program without probes, does nothing.
+static void start_debugger(void) {
+    const char *path = getenv("DESTRIER_DEBUG");
+    if (path == NULL || destrier_probe_mode != 2) {
+        return;
+    }
+    int connection = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un address;
+    memset(&address, 0, sizeof address);
+    address.sun_family = AF_UNIX;
+    strncpy(address.sun_path, path, sizeof address.sun_path - 1);
+    if (connection < 0 || connect(connection, (struct sockaddr *)&address, sizeof address) != 0) {
+        fprintf(stderr, "error: cannot reach the debugger at %s\n", path);
+        exit(1);
+    }
+    debug_socket = connection;
+    debug_breakpoints = calloc((size_t)destrier_probe_count + 1, sizeof(_Atomic bool));
+    char buffer[1 << 16];
+    bool running = false;
+    while (!running && debug_read_line(buffer, sizeof buffer)) {
+        if (strncmp(buffer, "break", 5) == 0) {
+            debug_set_breakpoints(buffer);
+        } else if (strcmp(buffer, "run") == 0) {
+            running = true;
+        } else if (strcmp(buffer, "pause") == 0) {
+            atomic_store(&debug_pause_wanted, true);
+        }
+    }
+    if (!running) {
+        exit(0);
+    }
+    pthread_t listener;
+    pthread_create(&listener, NULL, debug_listener, NULL);
+    pthread_detach(listener);
+}
+
+// Sends `text` with `\`, tabs and line breaks escaped.
+static void debug_send_escaped(const char *text, int64_t length) {
+    char chunk[512];
+    size_t used = 0;
+    for (int64_t index = 0; index < length; index++) {
+        char byte = text[index];
+        const char *escaped = NULL;
+        if (byte == '\\') {
+            escaped = "\\\\";
+        } else if (byte == '\t') {
+            escaped = "\\t";
+        } else if (byte == '\n') {
+            escaped = "\\n";
+        } else if (byte == '\r') {
+            escaped = "\\r";
+        }
+        if (used + 3 > sizeof chunk) {
+            chunk[used] = '\0';
+            debug_send(chunk);
+            used = 0;
+        }
+        if (escaped != NULL) {
+            chunk[used++] = escaped[0];
+            chunk[used++] = escaped[1];
+        } else {
+            chunk[used++] = byte;
+        }
+    }
+    chunk[used] = '\0';
+    debug_send(chunk);
+}
+
+// Before each line of code. `frame` is the address of the calling function's
+// frame: the stack grows down, so a frame above the last one seen means the
+// functions below it have returned. Answers true when the program stops
+// here: the probe then sends the bindings and calls `destrier_debug_wait`,
+// which unlocks.
+bool destrier_debug_probe(int64_t line, void *frame) {
+    if (debug_socket < 0 || debug_showing) {
+        return false;
+    }
+    DebugStack *stack = &debug_stack;
+    if (stack->thread == 0) {
+        stack->thread = atomic_fetch_add(&debug_threads, 1) + 1;
+    }
+    uintptr_t address = (uintptr_t)frame;
+    while (stack->count > 0 && stack->frames[stack->count - 1].address < address) {
+        stack->count--;
+    }
+    if (stack->count > 0 && stack->frames[stack->count - 1].address == address) {
+        stack->frames[stack->count - 1].line = line;
+    } else {
+        if (stack->count == stack->capacity) {
+            stack->capacity = stack->capacity == 0 ? 64 : stack->capacity * 2;
+            stack->frames = realloc(stack->frames, (size_t)stack->capacity * sizeof(DebugFrame));
+        }
+        stack->frames[stack->count++] = (DebugFrame){address, line};
+    }
+    pthread_mutex_lock(&debug_lock);
+    const char *reason = NULL;
+    bool same_thread = debug_step_thread == stack->thread;
+    if (atomic_exchange(&debug_pause_wanted, false)) {
+        reason = "pause";
+    } else if (debug_step == DEBUG_IN) {
+        reason = "step";
+    } else if (debug_step == DEBUG_NEXT && same_thread && stack->count <= debug_step_depth) {
+        reason = "step";
+    } else if (debug_step == DEBUG_OUT && same_thread && stack->count < debug_step_depth) {
+        reason = "step";
+    } else if (line >= 0 && line < destrier_probe_count &&
+               atomic_load_explicit(&debug_breakpoints[line], memory_order_relaxed)) {
+        reason = "breakpoint";
+    }
+    if (reason == NULL) {
+        pthread_mutex_unlock(&debug_lock);
+        return false;
+    }
+    fflush(stdout);
+    fflush(stderr);
+    debug_showing = true;
+    char header[128];
+    snprintf(header, sizeof header, "stop %s %" PRId64 "\n", reason, stack->thread);
+    debug_send(header);
+    for (int64_t index = stack->count - 1; index >= 0; index--) {
+        snprintf(header, sizeof header, "frame %" PRId64 "\n", stack->frames[index].line);
+        debug_send(header);
+    }
+    return true;
+}
+
+// A binding of the frame stopped in. `text` (a String the call takes) is
+// NULL for a value without one, such as a function.
+void destrier_debug_variable(const char *name, const char *type, String *text) {
+    debug_send("var ");
+    debug_send_escaped(name, (int64_t)strlen(name));
+    debug_send("\t");
+    debug_send_escaped(type, (int64_t)strlen(type));
+    debug_send("\t");
+    if (text != NULL) {
+        debug_send_escaped(text->bytes, text->length);
+        destrier_release(text);
+    }
+    debug_send("\n");
+}
+
+// Waits for the debugger to let the stopped thread go on.
+void destrier_debug_wait(void) {
+    debug_send("end\n");
+    DebugStack *stack = &debug_stack;
+    pthread_mutex_lock(&debug_resume_lock);
+    while (debug_resume < 0) {
+        pthread_cond_wait(&debug_resumed, &debug_resume_lock);
+    }
+    debug_step = debug_resume;
+    debug_resume = -1;
+    pthread_mutex_unlock(&debug_resume_lock);
+    debug_step_depth = stack->count;
+    debug_step_thread = stack->thread;
+    debug_showing = false;
+    pthread_mutex_unlock(&debug_lock);
+}
+#endif
+
 int32_t destrier_main(void (*script)(void), int32_t argument_count, char **arguments) {
     program_argument_count = argument_count;
     program_arguments = arguments;
@@ -7605,6 +10797,12 @@ int32_t destrier_main(void (*script)(void), int32_t argument_count, char **argum
 #endif
     track_peak = getenv("DESTRIER_STATS") != NULL;
     atexit(remove_temporaries);
+#ifndef DESTRIER_WEB
+    if (destrier_probe_mode == 1) {
+        atexit(write_coverage);
+    }
+    start_debugger();
+#endif
     prepare_thread_stack();
     catch_stack_overflow();
     pthread_attr_t attributes;

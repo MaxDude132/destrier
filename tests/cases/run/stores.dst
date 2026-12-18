@@ -1,0 +1,69 @@
+// Stores: values kept by key in the program's memory, shared by everything
+// that runs.
+from time import Duration, sleep
+
+class Page {
+    title: String
+}
+
+store Visits: Int
+store Pages: Page (limit = 2)
+store Short: String
+
+fun bump(count: Int?) -> Int {
+    (count ?? 0) + 1
+}
+
+fun title(key: String) -> String {
+    page = Pages.get(key)
+    page ? page.title : "gone"
+}
+
+// get, put, change and forget.
+print(Visits.get("home") ?? 0)
+Visits.put("home", 1)
+print(Visits.change("home", bump))
+print(Visits.change("away", bump))
+Visits.forget("home")
+print(Visits.get("home") ?? 0)
+
+// A store with a limit drops the key used least recently.
+Pages.put("a", Page("A"))
+Pages.put("b", Page("B"))
+print(title("a"))
+Pages.put("c", Page("C"))
+print("{title("a")} {title("b")} {title("c")}")
+
+// Inside an atomic block, writes are held until the block succeeds, and
+// reads see them.
+fun count_then_fail() -> Int ! String {
+    atomic {
+        Visits.change("home", bump)
+        Visits.change("home", bump)
+        fail "stopped"
+    }
+}
+
+Visits.put("home", 10)
+print(count_then_fail() ! "kept" : "dropped")
+print("after a failure: {Visits.get("home") ?? 0}")
+total = atomic {
+    Visits.change("home", bump)
+    Visits.change("home", bump)
+}
+print("after a success: {total} {Visits.get("home") ?? 0}")
+
+// Many changes, none lost.
+fun add_one(index: Int) -> Int {
+    Visits.change("many", bump)
+}
+
+counts = (for index in 0..1000 { add_one(index) }).to_list()
+print("many: {Visits.get("many") ?? 0}")
+
+// A key may expire.
+Short.put("soon", "here", expires = Duration.of_milliseconds(50))
+Short.put("later", "here", expires = Duration.of_minutes(5))
+print(Short.get("soon") ?? "gone")
+sleep(Duration.of_milliseconds(120))
+print("{Short.get("soon") ?? "gone"} {Short.get("later") ?? "gone"}")

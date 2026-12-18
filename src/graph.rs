@@ -43,7 +43,8 @@ use std::fmt::Write;
 /// order; effects on different targets may run at the same time.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Target {
-    /// Standard input and output: `print` and `read_line`.
+    /// Standard input, output and error output: `print`, `eprint` and
+    /// `read_line`, in one order so that a terminal shows them as written.
     Console,
     /// The system clock: `now`. A clock read comes after every statement
     /// written before it in its block, so that it sees their work done; it
@@ -323,6 +324,11 @@ pub struct Node {
     pub deferred: Targets,
     /// The statement can leave the function: `?`, `!`, `return`, `fail`, `panic`.
     pub may_exit: bool,
+    /// The statement holds a `return` or `fail` written out, as a guard
+    /// clause does: every later statement of the block with effects waits
+    /// for it ([`Reason::Guard`]), so that nothing written after a `return`
+    /// acts when the function returned there.
+    pub guards: bool,
     /// The earlier nodes of the same block this one waits for, in order.
     pub after: Vec<Edge>,
     /// The graphs of the blocks nested in this statement.
@@ -362,7 +368,7 @@ impl Branching {
 pub fn released_by_branch(acted: &Targets, reasons: &[Reason]) -> bool {
     !reasons.is_empty()
         && reasons.iter().all(|reason| match reason {
-            Reason::Data(_) => false,
+            Reason::Data(_) | Reason::Guard => false,
             Reason::Target(target) | Reason::MaybeTarget(target) => acted
                 .iter()
                 .all(|other| conflict(target, other) == Overlap::Different),
@@ -383,6 +389,10 @@ pub enum Reason {
     Target(Target),
     /// This target might be one the earlier node acts on; known at run time.
     MaybeTarget(Target),
+    /// The earlier node may leave the function through a `return` or `fail`
+    /// written in it, and this one has effects: it never acts before the
+    /// earlier node knows whether the function goes on.
+    Guard,
 }
 
 /// What a nested block is.
@@ -754,6 +764,8 @@ struct Local {
 #[derive(Default)]
 struct StatementState {
     may_exit: bool,
+    /// The statement holds a `return` or `fail` (see [`Node::guards`]).
+    guards: bool,
     children: Vec<(Label, BlockGraph)>,
     /// The span of the expression that is the whole statement (or the value
     /// of the binding), whose branches are recorded.
@@ -856,8 +868,11 @@ impl<'a> Analyzer<'a> {
                 | Item::Database(_)
                 | Item::Table(_)
                 | Item::Migration(_)
+                | Item::Foreign(_)
                 | Item::Annotated(_)
-                | Item::App(_) => {}
+                | Item::App(_)
+                | Item::Store(_)
+                | Item::Redis(_) => {}
             }
         }
         analyzer
@@ -1012,10 +1027,9 @@ impl<'a> Analyzer<'a> {
             });
             let (binds, result) = self.statement(statement, last && used);
             let state = self.statements.pop().expect("statement state");
-            if state.may_exit
-                && let Some(parent) = self.statements.last_mut()
-            {
-                parent.may_exit = true;
+            if let Some(parent) = self.statements.last_mut() {
+                parent.may_exit |= state.may_exit;
+                parent.guards |= state.guards;
             }
 
             let mut after: BTreeMap<usize, Vec<Reason>> = BTreeMap::new();
@@ -1062,6 +1076,17 @@ impl<'a> Analyzer<'a> {
                                 break;
                             }
                         }
+                    }
+                }
+            }
+
+            // A statement with effects waits for every earlier statement that
+            // may `return` or `fail` (issue #143): what is written after a
+            // guard clause never acts once the function has left there.
+            if !result.effects.is_empty() {
+                for (earlier, node) in nodes.iter().enumerate() {
+                    if node.guards {
+                        after.entry(earlier).or_default().push(Reason::Guard);
                     }
                 }
             }
@@ -1138,6 +1163,7 @@ impl<'a> Analyzer<'a> {
                 binds,
                 effects: result.effects,
                 may_exit: state.may_exit,
+                guards: state.guards,
                 after: after
                     .into_iter()
                     .map(|(node, reasons)| Edge { node, reasons })
@@ -1191,6 +1217,14 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// Marks a `return` or `fail` written in the current statement.
+    fn mark_guard(&mut self) {
+        self.mark_exit();
+        if let Some(state) = self.statements.last_mut() {
+            state.guards = true;
+        }
+    }
+
     /// Keeps the branches of the expression that is the whole statement.
     fn record_branching(&mut self, span: Span, branching: Branching) {
         if let Some(state) = self.statements.last_mut()
@@ -1234,6 +1268,18 @@ impl<'a> Analyzer<'a> {
             | ExpressionKind::Bool(_)
             | ExpressionKind::None
             | ExpressionKind::Unit => {}
+            ExpressionKind::Foreign(call) => {
+                for argument in &call.arguments {
+                    let result = self.expression(argument, true);
+                    value.effects.extend(result.effects);
+                }
+                // Calls into one C library run in the order written, and
+                // alongside every other target; `pure` ones need no order.
+                if !call.pure {
+                    let path = FilePath::Literal(format!("<foreign {}>", call.library));
+                    value.effects.insert(Target::File(path, FileUse::Write));
+                }
+            }
             ExpressionKind::Partial { function, captured } => {
                 // A local function used as a value: calling it later runs
                 // the lifted function with these captured values first.
@@ -1531,14 +1577,14 @@ impl<'a> Analyzer<'a> {
                         None => result.value,
                     });
                 }
-                self.mark_exit();
+                self.mark_guard();
             }
             ExpressionKind::Spread(inner) => {
                 value.effects = self.expression(inner, true).effects;
             }
             ExpressionKind::Fail(error) => {
                 value.effects = self.expression(error, true).effects;
-                self.mark_exit();
+                self.mark_guard();
             }
         }
         value
@@ -1768,8 +1814,9 @@ impl<'a> Analyzer<'a> {
                 // Asks the pool whether to run a split statement's parts.
                 return value;
             }
-            match crate::modules::built_in_function(name).unwrap_or("") {
-                "print" => {
+            let short = crate::modules::built_in_function(name).unwrap_or("");
+            match short {
+                "print" | "eprint" => {
                     value.effects.insert(Target::Console);
                     if let (Some(argument), Some(printed)) =
                         (arguments.first(), argument_values.first())
@@ -1780,8 +1827,18 @@ impl<'a> Analyzer<'a> {
                     }
                     return value;
                 }
-                "read_line" => {
+                "read_line" | "expect" => {
                     value.effects.insert(Target::Console);
+                    return value;
+                }
+                crate::expect::COMPARED => {
+                    // Shown with `to_string` when the check fails.
+                    value.effects.insert(Target::Console);
+                    for (argument, shown) in arguments.iter().zip(&argument_values).skip(1) {
+                        let implicit =
+                            self.implicit_method(&argument.value, shown, "to_string", &[]);
+                        value.effects.extend(implicit);
+                    }
                     return value;
                 }
                 "now" => {
@@ -1816,7 +1873,18 @@ impl<'a> Analyzer<'a> {
                 | "json_token_position"
                 | "arguments"
                 | "environment"
-                | "server_fields" => {
+                | "server_fields"
+                | "regex_run"
+                | "regex_error"
+                | "regex_names"
+                | "hash_run"
+                // The rows read together: a cache of what the program reads,
+                // whose reads count as the table reads that fill it.
+                | "sql_batch_new"
+                | "sql_batch_get"
+                | "sql_batch_claim"
+                | "sql_batch_put"
+                | "sql_batch_drop" => {
                     return value;
                 }
                 "sql_run" => {
@@ -1856,9 +1924,33 @@ impl<'a> Analyzer<'a> {
                     }
                     return value;
                 }
+                "process_run" => {
+                    // Another program may act on any file, URL or table: a
+                    // barrier, like `sleep`.
+                    value.effects.insert(Target::Pause);
+                    return value;
+                }
                 "server_run" => {
                     // Serving runs until the program is stopped.
                     value.effects.insert(Target::Pause);
+                    return value;
+                }
+                "store_get" | "store_put" | "store_swap" | "store_forget" => {
+                    // Each store is a target: reads of it may overlap,
+                    // writes wait for the reads and writes before them.
+                    let store = arguments
+                        .first()
+                        .and_then(|argument| self.literal(&argument.value))
+                        .unwrap_or_default();
+                    let store_use = if short == "store_get" {
+                        FileUse::Read
+                    } else {
+                        FileUse::Write
+                    };
+                    value.effects.insert(Target::Web(
+                        FilePath::Literal(format!("#store {store}")),
+                        store_use,
+                    ));
                     return value;
                 }
                 "server_state" => {
@@ -1867,6 +1959,37 @@ impl<'a> Analyzer<'a> {
                     value.effects.insert(Target::Web(
                         FilePath::Literal("#state".to_string()),
                         FileUse::Write,
+                    ));
+                    return value;
+                }
+                "log_run" => {
+                    // Log lines keep their order with each other and with
+                    // what `print` writes, wherever they go.
+                    value.effects.insert(Target::Console);
+                    return value;
+                }
+                "redis_run" | "redis_listen" | "redis_subscribe" => {
+                    // Each declared key is a target: reads of it may
+                    // overlap, writes wait for what came before. A block's
+                    // `run` (any command) is a target of its own.
+                    let target = arguments
+                        .first()
+                        .and_then(|argument| self.literal(&argument.value))
+                        .unwrap_or_default();
+                    let operation = arguments
+                        .get(1)
+                        .and_then(|argument| self.literal(&argument.value))
+                        .unwrap_or_default();
+                    let key_use = if short == "redis_run"
+                        && matches!(operation.as_str(), "read" | "peek" | "watch")
+                    {
+                        FileUse::Read
+                    } else {
+                        FileUse::Write
+                    };
+                    value.effects.insert(Target::Web(
+                        FilePath::Literal(format!("#redis {target}")),
+                        key_use,
                     ));
                     return value;
                 }
@@ -1958,19 +2081,30 @@ impl<'a> Analyzer<'a> {
                     value.effects.insert(Target::File(path, FileUse::Read));
                     return value;
                 }
-                short @ ("read_file" | "write_file" | "append_file" | "delete_file"
-                | "file_exists" | "list_folder" | "create_folder" | "delete_folder") => {
+                short @ ("read_file" | "read_bytes" | "write_file" | "append_file"
+                | "delete_file" | "file_exists" | "list_folder" | "create_folder"
+                | "delete_folder") => {
                     let parameters = ["path".to_string(), "contents".to_string()];
                     let path = match line_up(&parameters, arguments)[0] {
                         Some(index) => self.path_of(&arguments[index].value),
                         None => FilePath::Computed,
                     };
-                    let file_use = if matches!(short, "read_file" | "file_exists" | "list_folder") {
+                    let file_use = if matches!(
+                        short,
+                        "read_file" | "read_bytes" | "file_exists" | "list_folder"
+                    ) {
                         FileUse::Read
                     } else {
                         FileUse::Write
                     };
                     value.effects.insert(Target::File(path, file_use));
+                    return value;
+                }
+                "exit" => {
+                    // A barrier, unlike `panic`: nothing written after an
+                    // `exit` starts early, so it never runs ahead of it.
+                    value.effects.insert(Target::Pause);
+                    self.mark_exit();
                     return value;
                 }
                 "panic" => {
@@ -1990,7 +2124,11 @@ impl<'a> Analyzer<'a> {
             if matches!(name.as_str(), "Map" | "Set")
                 && !self.class_names.contains_key(name.as_str())
             {
-                // `Map(...)` and `Set(...)` are pure.
+                // `Map(...)` and `Set(...)` are pure, unless their keys
+                // are a class ordered by its `compare` method.
+                if let Some(Type::Map(key, _) | Type::Set(key)) = self.type_of(call) {
+                    value.effects.extend(self.compare_effects(key));
+                }
                 return value;
             }
             if let Some(&class) = self.class_names.get(name.as_str()) {
@@ -2031,6 +2169,22 @@ impl<'a> Analyzer<'a> {
             let receiver = object_value.value;
             let object_type = self.type_of(object);
             let method = field.name.as_str();
+            // Keys, and items sorted, of a class are ordered by its
+            // `compare` method.
+            let ordered = match (object_type, method) {
+                (Some(Type::Map(key, _) | Type::Set(key)), _) => Some(&**key),
+                (Some(Type::List(item)), "sorted" | "minimum" | "maximum" | "to_set") => {
+                    Some(&**item)
+                }
+                (Some(Type::List(_)), "to_map") => match self.type_of(call) {
+                    Some(Type::Map(key, _)) => Some(&**key),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(ordered) = ordered {
+                value.effects.extend(self.compare_effects(ordered));
+            }
             match (object_type, method) {
                 (Some(Type::List(_) | Type::Generator(_)), "map" | "filter" | "fold") => {
                     let function = match argument_values.last() {
@@ -2271,6 +2425,30 @@ impl<'a> Analyzer<'a> {
     /// The effects of calling `method` on a receiver: exact when its class
     /// is known, left to the caller when it comes from a parameter, and
     /// otherwise every class's method of that name that fits its type.
+    /// What a class's `compare` method acts on, when maps, sets and sorting
+    /// order its values with it; nothing for other types.
+    fn compare_effects(&self, ty: &Type) -> Targets {
+        let Type::Class(class) = ty else {
+            return Targets::new();
+        };
+        let receiver = Abstract {
+            class: Some(*class),
+            ..Abstract::default()
+        };
+        let slots = vec![
+            Some(Slot {
+                value: receiver.clone(),
+                expression: None,
+            }),
+            Some(Slot {
+                value: receiver.clone(),
+                expression: None,
+            }),
+        ];
+        self.method_effects(&receiver, Some(ty), "compare", CallSite { slots }, None)
+            .0
+    }
+
     fn method_effects(
         &self,
         receiver: &Abstract,
@@ -2940,6 +3118,11 @@ fn expression_names(expression: &Expression, names: &mut BTreeSet<String>) {
                 expression_names(value, names);
             }
         }
+        ExpressionKind::Foreign(call) => {
+            for value in &call.arguments {
+                expression_names(value, names);
+            }
+        }
         ExpressionKind::String(parts) => {
             for part in parts {
                 if let StringPart::Interpolation(inner) = part {
@@ -3160,6 +3343,7 @@ impl Printer<'_> {
             Reason::Data(name) => name.clone(),
             Reason::Target(target) => self.target(target),
             Reason::MaybeTarget(target) => format!("maybe {}", self.target(target)),
+            Reason::Guard => "guard".to_string(),
         }
     }
 
@@ -3181,7 +3365,13 @@ impl Printer<'_> {
             Target::Pause => "pause".to_string(),
             Target::File(path, file_use) => {
                 let file = match path {
-                    FilePath::Literal(path) => format!("file {path:?}"),
+                    FilePath::Literal(path) => match path
+                        .strip_prefix("<foreign ")
+                        .and_then(|rest| rest.strip_suffix('>'))
+                    {
+                        Some(library) => format!("C library {library:?}"),
+                        None => format!("file {path:?}"),
+                    },
                     FilePath::Parameter(index) => format!("file <{}>", self.parameter(*index)),
                     FilePath::Local(name) => format!("file <{name}>"),
                     FilePath::Computed => "file <computed>".to_string(),
@@ -3193,7 +3383,13 @@ impl Printer<'_> {
             }
             Target::Web(url, web_use) => {
                 let web = match url {
-                    FilePath::Literal(url) => format!("url {url:?}"),
+                    FilePath::Literal(url) => {
+                        match (url.strip_prefix("#store "), url.strip_prefix("#redis ")) {
+                            (Some(store), _) => format!("store {store}"),
+                            (_, Some(key)) => format!("redis {key}"),
+                            _ => format!("url {url:?}"),
+                        }
+                    }
                     FilePath::Parameter(index) => format!("url <{}>", self.parameter(*index)),
                     FilePath::Local(name) => format!("url <{name}>"),
                     FilePath::Computed => "url <computed>".to_string(),

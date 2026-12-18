@@ -329,6 +329,9 @@ impl Generator<'_> {
                 let has_field = self.helper("has_field");
                 let mut checks = Vec::new();
                 for (index, (field, field_type)) in class_fields.iter().enumerate() {
+                    if field.contains('#') {
+                        continue;
+                    }
                     let read = self.reader(field_type);
                     let read =
                         format!("{read}({field_of}(fields, \"{field}\"), \"{{path}}.{field}\")");
@@ -367,7 +370,11 @@ impl Generator<'_> {
                 }
                 let mut arguments = Vec::new();
                 for (index, (field, field_type)) in class_fields.iter().enumerate() {
-                    let read = self.reader(field_type);
+                    let read = if field.contains('#') {
+                        String::new()
+                    } else {
+                        self.reader(field_type)
+                    };
                     if index == required {
                         let constructor = self.constructor(*id);
                         let _ = writeln!(
@@ -376,7 +383,9 @@ impl Generator<'_> {
                             arguments.join(", ")
                         );
                     }
-                    if index >= required {
+                    if field.contains('#') {
+                        let _ = writeln!(body, "    field{index} = defaulted.{field}");
+                    } else if index >= required {
                         let _ = writeln!(
                             body,
                             "    field{index} = if {has_field}(fields, \"{field}\") {{ {read}({field_of}(fields, \"{field}\"), \"{{path}}.{field}\")! }} else {{ defaulted.{field} }}"
@@ -505,7 +514,11 @@ impl Generator<'_> {
             Type::Class(id) => {
                 let class_fields = self.types.classes[*id].fields.clone();
                 let mut entries = Vec::new();
-                for (field, field_type) in &class_fields {
+                // Generated code's own fields (`batch#` of a table's rows)
+                // are left out.
+                for (field, field_type) in
+                    class_fields.iter().filter(|(name, _)| !name.contains('#'))
+                {
                     let write = self.writer(field_type);
                     entries.push((field.clone(), format!("{{{write}(value.{field})}}")));
                 }
@@ -567,13 +580,14 @@ impl Generator<'_> {
     }
 }
 
-/// The `time` module's classes that JSON holds as text in ISO 8601 form:
-/// `"2026-12-14"`, `"09:30:00"`, `"2026-12-14T09:30:00"` and
-/// `"2026-12-14T09:30:00Z"`.
+/// The library classes that JSON holds as text, read with their `parse`:
+/// the `time` module's in ISO 8601 form (`"2026-12-14"`, `"09:30:00"`,
+/// `"2026-12-14T09:30:00"`, `"2026-12-14T09:30:00Z"`) and `uuid.Uuid`
+/// (spec item 147).
 fn is_time_text(name: &str) -> bool {
     matches!(
         name,
-        "time.Date" | "time.Time" | "time.DateTime" | "time.Instant"
+        "time.Date" | "time.Time" | "time.DateTime" | "time.Instant" | "uuid.Uuid"
     )
 }
 

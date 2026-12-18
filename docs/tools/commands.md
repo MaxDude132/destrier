@@ -10,9 +10,21 @@
 | `dst build file.dst` | Writes the native executable next to the file, named after it (`./file`) |
 | `dst build --target web page.dst` | Compiles a [page](../library/browser.md) to WebAssembly: writes the folder `page-web/` next to the file, with `index.html`, `page.wasm` and `destrier.js`, ready to serve as static files. Needs clang with the WebAssembly target and wasi-libc (see [Building for the browser](../library/browser.md#building-for-the-browser)) |
 | `dst dev [--port 8000] page.dst` | Builds a page, serves it at `http://127.0.0.1:8000/`, and rebuilds it and reloads the browser each time one of its files is saved. Given a server with `Server(frontend = ...)`, builds and runs the server instead, restarting it on each save; the server serves the page. Reloads are sent from the next port (8001) |
+| `dst coverage [--lcov file] [--html folder] file.dst [arguments]` | Runs the program like `dst run`, counting how many times each line of code runs, then prints which lines ran, per file, on standard error; `--lcov` also writes them in the LCOV format, `--html` as a report to open in a browser (see [Debugging and coverage](debugging.md#coverage)) |
+| `dst debug` | The debugger, for editors: speaks the Debug Adapter Protocol on standard input and output, and builds and runs the file an editor's `launch` names (see [Debugging and coverage](debugging.md)) |
 | `dst --version` | The version; nightly builds add their commit and date |
 
 `dst` needs a C compiler (`cc`, or the one `CC` names) to compile its runtime and link programs. The programs it builds need only the C library.
+
+## Packages
+
+| Command | What it does |
+| --- | --- |
+| `dst add <git URL>[@version]` | Adds a [package](packages.md) to the project's `destrier.toml` at its newest version tag (or the version given), downloads it and records it in `destrier.lock`; `--path <folder>` adds a folder instead, `--name` imports it under another name, `--allow network,files` lets it use those effects |
+| `dst remove <name>...` | Removes packages from `destrier.toml` |
+| `dst update [name]...` | Moves packages (all, or those named) to their newest version with the same first number |
+
+`dst run`, `dst build` and `dst check` download the packages a program needs that are not downloaded yet (see [Packages](packages.md)).
 
 ## Checking
 
@@ -22,6 +34,7 @@
 | `dst graph file.dst` | Prints each function's effects and the dependency graph of every block: what each statement acts on and what it waits for (see [Effects and concurrency in depth](../language/effects.md#seeing-the-graph)) |
 | `dst fix files or folders` | Applies the fixes the compiler suggests, such as `?` to `!` on a value that can fail (spec item 100); a folder means every `.dst` and `.md` file in it, and in Markdown the code of each `destrier` block is fixed |
 | `dst format [--check] files or folders` | Rewrites files in the one Destrier style; with `--check`, lists the files that would change and exits with code 1 if any (see [Formatting](format.md)) |
+| `dst test [file or folder] [--match words] [--jobs n]` | Runs every function marked `@test` in the `.dst` files below the folder (default: the current one), each in its own process with fresh databases, several at once; exits with code 1 if any failed (see [Testing](testing.md)) |
 | `dst lsp` | The language server, for editors (see [Editors](editors.md)) |
 
 `dst check` is the quickest way to see what the compiler thinks of a program:
@@ -70,8 +83,12 @@ For programs built by `dst`:
 | `DESTRIER_THREADS=n` | Number of threads in the pool (default: one per core) |
 | `DESTRIER_STATS=1` | Prints, when the program ends, how much ran on the pool and the most objects alive at once |
 | `DESTRIER_SQL_LOG=1` | Prints every SQL statement on standard error |
+| `DESTRIER_EXPECT_REPORT=path` | Where a failed `expect` is reported, appended to the file (default: standard error). Set by `dst test` |
+| `DESTRIER_TEST_FOLDER=path` | Set by `dst test` for each test: its databases are fresh ones, SQLite files in this folder or Postgres databases made for the test (see [Testing](testing.md#databases)) |
 | `DESTRIER_CHECK_LEAKS=1` | Fails the program at exit if a value was never freed (used by the tests) |
 | `DESTRIER_FRAME_POINTERS=0` | Set when running `dst build` or `dst run`: builds the program without frame pointers, a few percent faster on code that is mostly calls to tiny functions, but no longer readable by profilers' call graphs (see [profiling](profiling.md)) |
+| `DESTRIER_COVERAGE_FILE=path` | Set by `dst coverage`: where a program built with coverage counters writes them when it ends |
+| `DESTRIER_DEBUG=path` | Set by `dst debug`: the socket where a program built for the debugger finds it |
 | `DESTRIER_SPLIT=0` | Set when running `dst build` or `dst run`: never runs the calls of one statement apart (see [effects](../language/effects.md#calls-inside-one-statement)), for comparing timings |
 | `DESTRIER_WEB_CC=path` | The clang `dst build --target web` uses (default: the first `clang`, `clang-20` ... `clang-17` that targets WebAssembly) |
 | `DESTRIER_WASI_SYSROOT=path` | The wasi-libc sysroot for the browser build, when clang does not find it itself (the wasi-sdk's `share/wasi-sysroot`) |
@@ -82,4 +99,5 @@ For `dst` itself:
 | --- | --- |
 | `CC` | The C compiler used to link programs |
 | `DESTRIER_CACHE=path` | Where `dst` keeps what it reuses between builds (default: `$XDG_CACHE_HOME/destrier`, `~/Library/Caches/destrier` on macOS, `~/.cache/destrier`): the compiled runtime, the program's own object (rebuilt only when one of its files changes, so a server is not compiled again when only its page did), and a server's admin page and frontend (its WebAssembly and its renderer), rebuilt only when their files, the admin's tables and `@admin.table` classes, or `dst` itself change. Unused for 30 days, they are deleted, and past 60 files of a kind the least recently used go. `off` builds everything every time |
+| `DESTRIER_PROBES=debug` | Set by `dst debug` when it runs `dst build`: builds the program for the debugger (see [Debugging and coverage](debugging.md)), with `DESTRIER_PROBES_LINES=path` naming where to write its table of lines of code |
 | `DESTRIER_BUILD_TIMES=1` | `dst build` and `dst run` print how long each part of the build took (the program's checks, its LLVM code and object, the runtime, the link, each page), to see where a slow build's time goes |

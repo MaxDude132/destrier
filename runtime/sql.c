@@ -16,12 +16,15 @@
 // the number of rows, then every cell, row after row.
 
 #include <ctype.h>
+#include <setjmp.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <strings.h>
 #include <sys/socket.h>
+#include <strings.h>
 #include <sys/un.h>
 
 // ----- SQLite's interface, as far as it is used -------------------------------
@@ -75,6 +78,11 @@ void sqlite3_result_null(sqlite3_context *context);
 void sqlite3_result_text(sqlite3_context *context, const char *text, int bytes,
                          void (*destructor)(void *));
 void sqlite3_result_error_nomem(sqlite3_context *context);
+void sqlite3_result_error(sqlite3_context *context, const char *message, int bytes);
+void sqlite3_result_double(sqlite3_context *context, double value);
+void *sqlite3_get_auxdata(sqlite3_context *context, int argument);
+void sqlite3_set_auxdata(sqlite3_context *context, int argument, void *data,
+                         void (*destructor)(void *));
 
 #define SQLITE_OK 0
 #define SQLITE_DENY 1
@@ -307,8 +315,45 @@ static char *unexpected_message(Expected *expected) {
 
 // ----- Connections and pools ------------------------------------------------------
 
-// DRIVER_INVALID: a `connect` URL of no known kind; every use fails.
-enum { DRIVER_SQLITE, DRIVER_POSTGRES, DRIVER_INVALID };
+// The kinds of database, in the order of the compiler's backends
+// (src/sql/backend/mod.rs, BACKENDS), which is the order of their sections
+// in a schema's text. DRIVER_INVALID: a `connect` URL of no known kind;
+// every use fails.
+enum {
+    DRIVER_SQLITE,
+    DRIVER_POSTGRES,
+    DRIVER_MYSQL,
+    DRIVER_MARIADB,
+    DRIVER_MONGO,
+    DRIVER_REDIS,
+    DRIVER_INVALID
+};
+#define DRIVER_COUNT 6
+
+// The sections of a schema's text (src/sql/schema.rs, `sections`): each
+// driver's statements creating it, then each driver's query describing an
+// existing database and the description expected, then the history of
+// migrations, then each driver's statements adding the admin's accounts.
+#define SECTION_CHECK(driver) (DRIVER_COUNT + 2 * (driver))
+#define SECTION_EXPECTED(driver) (DRIVER_COUNT + 2 * (driver) + 1)
+#define SECTION_HISTORY (3 * DRIVER_COUNT)
+#define SECTION_ADDED(driver) (3 * DRIVER_COUNT + 1 + (driver))
+// Then the indexes derived from the program's queries (spec item 158): each
+// driver's statements creating them, their names, each driver's query
+// listing those a database has.
+#define SECTION_INDEXES(driver) (4 * DRIVER_COUNT + 1 + (driver))
+#define SECTION_INDEX_NAMES (5 * DRIVER_COUNT + 1)
+#define SECTION_INDEX_LIST(driver) (5 * DRIVER_COUNT + 2 + (driver))
+
+static bool driver_is_mysql(int driver) {
+    return driver == DRIVER_MYSQL || driver == DRIVER_MARIADB;
+}
+
+// MongoDB and Redis: no SQL of their own; they run the statements' SQL
+// (mongo.c, redis_tables.c), and their schema changes are not undone.
+static bool driver_is_document(int driver) {
+    return driver == DRIVER_MONGO || driver == DRIVER_REDIS;
+}
 
 typedef struct Connection {
     int driver;
@@ -358,7 +403,13 @@ typedef struct Database {
     pthread_mutex_t migration_lock;
     // `dst migrate` prints what it does.
     bool report;
+    // MySQL, MariaDB: the migration being applied, and the changes of the
+    // schema it made, which its failure does not undo (said at exit).
+    char *migrating;
+    char *changed_schema;
     int applied;
+    // MongoDB: the schema's description (struct MongoMeta, mongo.c).
+    struct MongoMeta *_Atomic mongo_meta;
     struct Database *next;
 } Database;
 
@@ -375,6 +426,8 @@ static Database *database_find(const char *name) {
     return database;
 }
 
+static char *test_database_address(const char *name, int driver, const char *address);
+
 static Database *database_for(const char *name, const char *driver, const char *address) {
     Database *database = database_find(name);
     if (database != NULL) {
@@ -386,10 +439,19 @@ static Database *database_for(const char *name, const char *driver, const char *
         database = allocate_bytes(sizeof(Database));
         memset(database, 0, sizeof(Database));
         database->name = copy_text(name);
-        database->driver = strcmp(driver, "postgres") == 0 ? DRIVER_POSTGRES
-                           : strcmp(driver, "sqlite") == 0 ? DRIVER_SQLITE
-                                                           : DRIVER_INVALID;
+        database->driver = strcmp(driver, "postgres") == 0  ? DRIVER_POSTGRES
+                           : strcmp(driver, "sqlite") == 0  ? DRIVER_SQLITE
+                           : strcmp(driver, "mysql") == 0   ? DRIVER_MYSQL
+                           : strcmp(driver, "mariadb") == 0 ? DRIVER_MARIADB
+                           : strcmp(driver, "mongo") == 0   ? DRIVER_MONGO
+                           : strcmp(driver, "redis") == 0   ? DRIVER_REDIS
+                                                            : DRIVER_INVALID;
+        char *test_address = test_database_address(name, database->driver, address);
+        if (test_address != NULL) {
+            address = test_address;
+        }
         database->address = copy_text(address);
+        free(test_address);
         database->memory =
             database->driver == DRIVER_SQLITE && strcmp(address, ":memory:") == 0;
         pthread_mutex_init(&database->lock, NULL);
@@ -473,11 +535,43 @@ static void postgres_disconnect(Connection *connection);
 static char *postgres_execute(Connection *connection, const char *statement, List *parameters,
                               Expected *expected, Cells *cells, int64_t *columns,
                               int64_t *changed);
+static const char *postgres_aborted(Connection *connection);
+static void postgres_guard(Connection *connection, bool guard);
 static char *postgres_compare(Connection *connection, const char *schema, const char *name,
                               bool *empty);
 static char *postgres_create(Connection *connection, const char *schema, const char *name,
                              const char *also);
+static char *mysql_connect(Database *database, Connection *connection);
+static void mysql_disconnect(Connection *connection);
+static char *mysql_execute(Connection *connection, const char *statement, List *parameters,
+                           Expected *expected, Cells *cells, int64_t *columns,
+                           int64_t *changed);
+static char *mysql_compare(Connection *connection, const char *schema, const char *name,
+                           bool *empty);
+static char *mysql_create(Connection *connection, const char *schema, const char *name,
+                          const char *also);
+static char *mongo_connect(Database *database, Connection *connection);
+static void mongo_disconnect(Connection *connection);
+static char *mongo_execute(Connection *connection, const char *statement, List *parameters,
+                           Expected *expected, Cells *cells, int64_t *columns,
+                           int64_t *changed);
+static char *mongo_compare(Connection *connection, const char *schema, const char *name,
+                           bool *empty);
+static char *mongo_create(Connection *connection, const char *schema, const char *name,
+                          const char *also);
+// Tables kept in Redis: redis_tables.c, included at the end of redis.c,
+// which every program using the `sql` module is built with.
+static char *redis_tables_connect(Database *database, Connection *connection);
+static void redis_tables_disconnect(Connection *connection);
+static char *redis_tables_execute(Connection *connection, const char *statement,
+                                  List *parameters, Expected *expected, Cells *cells,
+                                  int64_t *columns, int64_t *changed);
+static char *redis_tables_compare(Connection *connection, const char *schema, const char *name,
+                                  bool *empty);
+static char *redis_tables_create(Connection *connection, const char *schema, const char *name,
+                                 const char *also);
 static char *schema_ready(Database *database, Connection *connection, const char *schema);
+static void indexes_made(Database *database, Connection *connection, const char *schema);
 
 static char *driver_execute(Connection *connection, const char *statement, List *parameters,
                             Expected *expected, Cells *cells, int64_t *columns,
@@ -485,6 +579,18 @@ static char *driver_execute(Connection *connection, const char *statement, List 
     if (connection->driver == DRIVER_SQLITE) {
         return sqlite_execute(connection, statement, parameters, expected, cells, columns,
                               changed);
+    }
+    if (driver_is_mysql(connection->driver)) {
+        return mysql_execute(connection, statement, parameters, expected, cells, columns,
+                             changed);
+    }
+    if (connection->driver == DRIVER_MONGO) {
+        return mongo_execute(connection, statement, parameters, expected, cells, columns,
+                             changed);
+    }
+    if (connection->driver == DRIVER_REDIS) {
+        return redis_tables_execute(connection, statement, parameters, expected, cells, columns,
+                                    changed);
     }
     return postgres_execute(connection, statement, parameters, expected, cells, columns,
                             changed);
@@ -503,10 +609,111 @@ static char *driver_command(Connection *connection, const char *statement) {
 static void connection_close(Connection *connection) {
     if (connection->driver == DRIVER_SQLITE) {
         sqlite_disconnect(connection);
+    } else if (driver_is_mysql(connection->driver)) {
+        mysql_disconnect(connection);
+    } else if (connection->driver == DRIVER_MONGO) {
+        mongo_disconnect(connection);
+    } else if (connection->driver == DRIVER_REDIS) {
+        redis_tables_disconnect(connection);
     } else {
         postgres_disconnect(connection);
     }
     free(connection);
+}
+
+// ----- Test databases --------------------------------------------------------------
+//
+// Under `dst test` (spec item 148), `DESTRIER_TEST_FOLDER` names a folder
+// of the test's own, and each database the test uses is a fresh one of the
+// kind declared, which the program creates the tables of as it does for
+// any empty database: a SQLite file in that folder (`:memory:` stays as it
+// is, being fresh already), or, for Postgres, a database made on the same
+// server for this process and dropped when it ends.
+
+typedef struct TestDatabase {
+    // The declared URL, through which the database is made and dropped.
+    char *server;
+    char *name;
+    struct TestDatabase *next;
+} TestDatabase;
+
+static TestDatabase *test_databases = NULL;
+
+// Runs one statement on the database the URL names, outside any pool.
+static char *postgres_once(const char *address, const char *statement) {
+    Database database;
+    memset(&database, 0, sizeof(Database));
+    database.driver = DRIVER_POSTGRES;
+    database.address = (char *)address;
+    Connection *connection = allocate_bytes(sizeof(Connection));
+    memset(connection, 0, sizeof(Connection));
+    connection->driver = DRIVER_POSTGRES;
+    char *error = postgres_connect(&database, connection);
+    if (error != NULL) {
+        free(connection);
+        return error;
+    }
+    error = driver_command(connection, statement);
+    connection_close(connection);
+    return error;
+}
+
+static void drop_test_databases(void) {
+    for (TestDatabase *test = test_databases; test != NULL; test = test->next) {
+        char *statement = text_format("DROP DATABASE IF EXISTS \"%s\" WITH (FORCE)", test->name);
+        char *error = postgres_once(test->server, statement);
+        if (error != NULL) {
+            fprintf(stderr, "warning: cannot drop the test database %s: %s\n", test->name, error);
+            free(error);
+        }
+        free(statement);
+    }
+}
+
+// The address a test uses in place of `address`, or NULL outside tests.
+static char *test_database_address(const char *name, int driver, const char *address) {
+    const char *folder = getenv("DESTRIER_TEST_FOLDER");
+    if (folder == NULL || folder[0] == '\0') {
+        return NULL;
+    }
+    if (driver == DRIVER_SQLITE) {
+        if (strcmp(address, ":memory:") == 0) {
+            return NULL;
+        }
+        return text_format("%s/%s.db", folder, name);
+    }
+    if (driver != DRIVER_POSTGRES) {
+        return NULL;
+    }
+    // `dst_test_<process>_<time>_<database>`, in small letters, at most 63.
+    char made[64];
+    int length = snprintf(made, sizeof made, "dst_test_%ld_%ld_", (long)getpid(),
+                          (long)time(NULL) % 100000);
+    for (const char *cursor = name; *cursor != '\0' && length < 63; cursor++) {
+        char character = *cursor;
+        made[length++] = isalnum((unsigned char)character) ? (char)tolower((unsigned char)character)
+                                                           : '_';
+    }
+    made[length] = '\0';
+    char *statement = text_format("CREATE DATABASE \"%s\"", made);
+    char *error = postgres_once(address, statement);
+    free(statement);
+    if (error != NULL) {
+        fflush(stdout);
+        fprintf(stderr, "error: cannot make a test database for %s on its server: %s\n", name,
+                error);
+        free(error);
+        exit(1);
+    }
+    TestDatabase *test = allocate_bytes(sizeof(TestDatabase));
+    test->server = copy_text(address);
+    test->name = copy_text(made);
+    test->next = test_databases;
+    if (test_databases == NULL) {
+        atexit(drop_test_databases);
+    }
+    test_databases = test;
+    return text_format("%s%sdbname=%s", address, strchr(address, '?') != NULL ? "&" : "?", made);
 }
 
 // Takes a connection from the pool, opening one if none is idle, and sets
@@ -532,10 +739,14 @@ static char *connection_take(Database *database, const char *schema, Connection 
         connection->driver = database->driver;
         error = database->driver == DRIVER_SQLITE     ? sqlite_connect(database, connection)
                 : database->driver == DRIVER_POSTGRES ? postgres_connect(database, connection)
-                                                      : text_format(
-                                                            "unknown database URL `%s`: it starts "
-                                                            "with sqlite: or postgres://",
-                                                            database->address);
+                : driver_is_mysql(database->driver)   ? mysql_connect(database, connection)
+                : database->driver == DRIVER_MONGO    ? mongo_connect(database, connection)
+                : database->driver == DRIVER_REDIS
+                    ? redis_tables_connect(database, connection)
+                    : text_format("unknown database URL `%s`: it starts with sqlite:, "
+                                  "postgres://, mysql://, mariadb://, mongodb://, redis:// or "
+                                  "rediss://",
+                                  database->address);
         if (error != NULL) {
             free(connection);
             connection = NULL;
@@ -545,6 +756,7 @@ static char *connection_take(Database *database, const char *schema, Connection 
         if (error == NULL) {
             error = schema_ready(database, connection, schema);
             if (error == NULL) {
+                indexes_made(database, connection, schema);
                 database->ready = true;
             }
         }
@@ -651,6 +863,8 @@ typedef struct Transaction {
     struct Transaction *next;
     // Holds the session lock that makes a try again run alone.
     bool alone;
+    // MySQL, MariaDB: holds named locks (see `group_connection`).
+    bool named;
     // Holds the database's turn to write (SQLite, see `writer_take`).
     bool writer;
     // Holds a turn to read (a `:memory:` SQLite database, `reader_take`).
@@ -662,7 +876,11 @@ typedef struct Transaction {
 // Ends a transaction's connection: gives back the lock it ran alone with,
 // and its turn to write.
 static void transaction_unlock(Transaction *transaction) {
-    if (transaction->alone) {
+    if (transaction->named) {
+        free(driver_command(transaction->connection, "DO RELEASE_ALL_LOCKS()"));
+    } else if (transaction->alone && driver_is_document(transaction->connection->driver)) {
+        free(driver_command(transaction->connection, "DESTRIER UNLOCK"));
+    } else if (transaction->alone) {
         free(driver_command(transaction->connection,
                             "SELECT pg_advisory_unlock(" ATOMIC_LOCK ")"));
     }
@@ -677,6 +895,38 @@ static void transaction_unlock(Transaction *transaction) {
 }
 
 static _Atomic int savepoint_count = 0;
+
+#define MYSQL_ATOMIC_SLOTS 16
+
+static char mysql_every_slot[MYSQL_ATOMIC_SLOTS * 48 + 8];
+
+static void mysql_every_slot_make(void) {
+    Text text = {0};
+    text_add_c(&text, "DO ");
+    for (int slot = 0; slot < MYSQL_ATOMIC_SLOTS; slot++) {
+        char part[48];
+        snprintf(part, sizeof part, "%sGET_LOCK('destrier_atomic_%d', 60)", slot > 0 ? ", " : "",
+                 slot);
+        text_add_c(&text, part);
+    }
+    snprintf(mysql_every_slot, sizeof mysql_every_slot, "%s", text.bytes);
+    free(text.bytes);
+}
+
+// The statement taking an atomic transaction's named locks on MySQL: one
+// of the slots, or all of them for a transaction running again.
+static const char *mysql_atomic_lock(bool all) {
+    static pthread_once_t made = PTHREAD_ONCE_INIT;
+    static _Atomic unsigned next_slot = 0;
+    static _Thread_local char one[64];
+    if (all) {
+        pthread_once(&made, mysql_every_slot_make);
+        return mysql_every_slot;
+    }
+    snprintf(one, sizeof one, "DO GET_LOCK('destrier_atomic_%u', 60)",
+             atomic_fetch_add(&next_slot, 1) % MYSQL_ATOMIC_SLOTS);
+    return one;
+}
 
 // `DESTRIER_SQL_LOG=1` prints each statement to stderr as it runs, and the
 // statement that begins each atomic block's transaction.
@@ -743,9 +993,9 @@ static char *group_connection(Database *database, const char *schema, Connection
         // The transaction belongs to the outermost of these groups, whose
         // block holds the others. When it only reads the database, a SQLite
         // transaction is a plain `BEGIN`: it reads one snapshot, as if it
-        // ran alone, and lets others read and write meanwhile.
-        bool reads_only = database->driver == DRIVER_SQLITE &&
-                          group_reads_only(chain[first], database->name);
+        // ran alone, and lets others read and write meanwhile. On Postgres
+        // it is `READ ONLY DEFERRABLE` (below).
+        bool reads_only = group_reads_only(chain[first], database->name);
         bool writer = database->driver == DRIVER_SQLITE && !reads_only;
         bool reader = database->memory && reads_only;
         if (writer) {
@@ -765,24 +1015,55 @@ static char *group_connection(Database *database, const char *schema, Connection
         // SQLite lets one writing transaction run at a time; Postgres checks
         // that the transactions running together give what one after the
         // other would, and fails one that does not (it then runs again).
-        const char *begin = database->driver == DRIVER_SQLITE
-                                ? (reads_only ? "BEGIN" : "BEGIN IMMEDIATE")
-                                : "BEGIN ISOLATION LEVEL SERIALIZABLE";
+        //
+        // To check, a serializable Postgres transaction keeps a predicate
+        // lock on what it read until every transaction that overlapped it
+        // has ended, in a table of fixed size (`max_pred_locks_per_
+        // transaction` times the connections): under steady load, read-only
+        // handlers alone filled it on a stock server ("out of shared
+        // memory", issue #124). A block that only reads is `READ ONLY
+        // DEFERRABLE` instead: it waits, if need be, for a snapshot no
+        // running writer can make wrong, then reads it with no predicate
+        // lock, and can neither fail nor make others fail. It still sees
+        // what running alone would, as on SQLite. MySQL and MariaDB lock
+        // what a serializable transaction reads, and fail one of two
+        // transactions that would wait for each other.
+        const char *begin =
+            database->driver == DRIVER_SQLITE ? (reads_only ? "BEGIN" : "BEGIN IMMEDIATE")
+            : driver_is_mysql(database->driver)
+                ? "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; START TRANSACTION"
+                : driver_is_document(database->driver) ? "BEGIN"
+                : (reads_only ? "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE"
+                              : "BEGIN ISOLATION LEVEL SERIALIZABLE");
         // Every atomic transaction on Postgres first takes a lock shared
         // with the others. One running again after a conflict takes the
         // same lock alone before it begins, so that it waits for those
         // running to end and new ones wait for it: a block that keeps
         // meeting others (a row everyone changes) still gets through.
-        bool alone = atomic_retrying && database->driver == DRIVER_POSTGRES;
-        error = alone ? driver_command(connection, "SELECT pg_advisory_lock(" ATOMIC_LOCK ")")
-                      : NULL;
+        // MongoDB and Redis have no such lock: a lock document (mongo.c)
+        // or key (redis_tables.c) does the same.
+        bool alone = atomic_retrying &&
+                     (database->driver == DRIVER_POSTGRES || driver_is_document(database->driver));
+        error = !alone                             ? NULL
+                : driver_is_document(database->driver) ? driver_command(connection, "DESTRIER LOCK")
+                                                   : driver_command(connection,
+                                                                    "SELECT pg_advisory_lock(" ATOMIC_LOCK ")");
+        // MySQL and MariaDB have no shared named lock: every atomic
+        // transaction takes one of MYSQL_ATOMIC_SLOTS named locks, and one
+        // running again takes them all, which does the same.
+        bool named = driver_is_mysql(database->driver);
+        if (named) {
+            error = driver_command(connection, mysql_atomic_lock(atomic_retrying));
+        }
         if (sql_log()) {
             fprintf(stderr, "sql %s: %s\n", database->name, begin);
         }
         if (error == NULL) {
             error = driver_command(connection, begin);
         }
-        if (error == NULL && database->driver == DRIVER_POSTGRES) {
+        // A block that only reads cannot conflict, so it need not make way
+        // for one running alone.
+        if (error == NULL && database->driver == DRIVER_POSTGRES && !reads_only) {
             error = driver_command(connection,
                                    "SELECT pg_advisory_xact_lock_shared(" ATOMIC_LOCK ")");
         }
@@ -797,7 +1078,7 @@ static char *group_connection(Database *database, const char *schema, Connection
         }
         Transaction *transaction = allocate_bytes(sizeof(Transaction));
         *transaction = (Transaction){database, connection, 0, chain[first]->transactions,
-                                     alone, writer, reader};
+                                     alone, named, writer, reader};
         chain[first]->transactions = transaction;
         first--;
     }
@@ -814,6 +1095,7 @@ static char *group_connection(Database *database, const char *schema, Connection
                                      connection,
                                      number,
                                      chain[index]->transactions,
+                                     false,
                                      false,
                                      false,
                                      false};
@@ -839,9 +1121,15 @@ static bool sql_group_commit(Group *group) {
             snprintf(statement, sizeof statement, "COMMIT");
         }
         // After a conflict the transaction can only be rolled back (a
-        // COMMIT would roll it back without an error).
-        char *error = atomic_conflict ? copy_text("conflict")
-                                      : driver_command(transaction->connection, statement);
+        // COMMIT would roll it back without an error). So can a Postgres
+        // transaction that a failed statement ended: its block let the
+        // failure go, but its writes cannot be committed.
+        const char *aborted = transaction->database->driver == DRIVER_POSTGRES
+                                  ? postgres_aborted(transaction->connection)
+                                  : NULL;
+        char *error = atomic_conflict    ? copy_text("conflict")
+                      : aborted != NULL ? copy_text(aborted)
+                                        : driver_command(transaction->connection, statement);
         if (error != NULL && atomic_conflict) {
             // A savepoint of a transaction that failed: the outermost
             // group finds it at its own commit.
@@ -903,6 +1191,152 @@ static void sql_group_abort(Group *group) {
     }
 }
 
+// ----- Rows read together ----------------------------------------------------------
+//
+// The rows one query gives share a batch: the first time a program reads a
+// reference (or a many-to-many relation) of any of them, the rows referred
+// to are read for all of them at once, and kept here for the others. This is
+// what keeps a program from running one query per row (N+1), whichever way
+// it reaches the rows: a loop, `map`, a function, recursion.
+//
+// Generated code holds a batch in each row's `batch#` field, typed as a
+// `String`: the object is laid out like an empty one (as a foreign handle
+// is), and nothing but these functions reads past its length. Its slots hold
+// Destrier objects, whose references the batch takes: slot 0 the query's
+// `sql.Rows`, the others what each reference or relation read for them.
+
+typedef struct RowBatchSlot {
+    void *object;
+    // A thread is reading for it, so that others do not read it too.
+    bool loading;
+} RowBatchSlot;
+
+typedef struct RowBatch {
+    Object header;
+    int64_t length;
+    pthread_mutex_t lock;
+    // Signalled when a slot is put, for the threads waiting on it.
+    pthread_cond_t put;
+    // Grown when a slot past the end is claimed: a query comparing a
+    // column with a row's value has a slot of its own, numbered across the
+    // program.
+    int64_t count;
+    RowBatchSlot *slots;
+} RowBatch;
+
+static void drop_batch(Object *object) {
+    RowBatch *batch = (RowBatch *)object;
+    for (int64_t slot = 0; slot < batch->count; slot++) {
+        destrier_release(batch->slots[slot].object);
+    }
+    free(batch->slots);
+    pthread_mutex_destroy(&batch->lock);
+    pthread_cond_destroy(&batch->put);
+}
+
+// Ints come as the words generated code holds (see small_value).
+static int64_t batch_slot_of(int64_t word) {
+    return is_small(word) ? word >> 1 : -1;
+}
+
+// A new batch of `count` slots (at least one), holding `rows` (whose
+// reference it takes) in slot 0.
+String *destrier_sql_batch_new(void *rows, int64_t count_word) {
+    int64_t count = batch_slot_of(count_word);
+    if (count < 1) {
+        count = 1;
+    }
+    RowBatch *batch = destrier_allocate((int64_t)sizeof(RowBatch), drop_batch);
+    batch->length = 0;
+    pthread_mutex_init(&batch->lock, NULL);
+    pthread_cond_init(&batch->put, NULL);
+    batch->count = count;
+    batch->slots = calloc((size_t)count, sizeof(RowBatchSlot));
+    if (batch->slots == NULL) {
+        out_of_memory();
+    }
+    batch->slots[0].object = rows;
+    return (String *)batch;
+}
+
+// Makes room for `slot` (the lock held).
+static void batch_reach(RowBatch *batch, int64_t slot) {
+    if (slot < batch->count) {
+        return;
+    }
+    int64_t count = slot + 1 > batch->count * 2 ? slot + 1 : batch->count * 2;
+    RowBatchSlot *slots = realloc(batch->slots, (size_t)count * sizeof(RowBatchSlot));
+    if (slots == NULL) {
+        out_of_memory();
+    }
+    memset(slots + batch->count, 0, (size_t)(count - batch->count) * sizeof(RowBatchSlot));
+    batch->slots = slots;
+    batch->count = count;
+}
+
+// The object in `slot` (another reference), or NULL.
+void *destrier_sql_batch_get(String *value, int64_t slot_word) {
+    int64_t slot = batch_slot_of(slot_word);
+    RowBatch *batch = (RowBatch *)value;
+    if (batch == NULL || slot < 0) {
+        return NULL;
+    }
+    pthread_mutex_lock(&batch->lock);
+    void *found = slot < batch->count ? batch->slots[slot].object : NULL;
+    destrier_retain(found);
+    pthread_mutex_unlock(&batch->lock);
+    return found;
+}
+
+// Whether the caller is to read what `slot` holds: true, marking the slot
+// as read for, when it is empty and no other thread is reading for it. The
+// caller then puts what it read, or NULL when reading failed. When another
+// thread is reading for it, waits for that thread to put it (a second at
+// most, after which the caller reads its own row alone), and gives false.
+bool destrier_sql_batch_claim(String *value, int64_t slot_word) {
+    int64_t slot = batch_slot_of(slot_word);
+    RowBatch *batch = (RowBatch *)value;
+    if (batch == NULL || slot < 0) {
+        return false;
+    }
+    pthread_mutex_lock(&batch->lock);
+    batch_reach(batch, slot);
+    bool claimed = batch->slots[slot].object == NULL && !batch->slots[slot].loading;
+    if (claimed) {
+        batch->slots[slot].loading = true;
+    } else if (batch->slots[slot].loading) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += 1;
+        while (batch->slots[slot].loading) {
+            if (pthread_cond_timedwait(&batch->put, &batch->lock, &until) != 0) {
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&batch->lock);
+    return claimed;
+}
+
+// Puts `object` (taking its reference; NULL to leave the slot empty) in
+// `slot`, replacing what it held, and ends the caller's claim.
+void destrier_sql_batch_put(String *value, int64_t slot_word, void *object) {
+    int64_t slot = batch_slot_of(slot_word);
+    RowBatch *batch = (RowBatch *)value;
+    if (batch == NULL || slot < 0) {
+        destrier_release(object);
+        return;
+    }
+    pthread_mutex_lock(&batch->lock);
+    batch_reach(batch, slot);
+    void *old = batch->slots[slot].object;
+    batch->slots[slot].object = object;
+    batch->slots[slot].loading = false;
+    pthread_cond_broadcast(&batch->put);
+    pthread_mutex_unlock(&batch->lock);
+    destrier_release(old);
+}
+
 // ----- Running a statement ----------------------------------------------------------
 
 // Runs `statement` on the database `name`, which lives at `address`. On
@@ -935,6 +1369,16 @@ List *destrier_sql_run(String *name, String *driver, String *address, String *sc
         cells_add(&cells, tagged('i', number, strlen(number)));
         return cells_list(&cells, 1, 0, info);
     }
+    // A value the program could not give (a vector of the wrong size):
+    // its failure, before the database is asked.
+    for (int64_t index = 0; parameters != NULL && index < parameters->length; index++) {
+        String *value;
+        memcpy(&value, parameters->data + (size_t)index * sizeof(String *), sizeof(String *));
+        if (value->length > 0 && value->bytes[0] == 'e') {
+            *error = string_from_c(value->bytes + 1);
+            return NULL;
+        }
+    }
     bool grouped = current_group != NULL;
     Connection *connection = NULL;
     char *failure = grouped ? group_connection(database, schema->bytes, &connection)
@@ -947,15 +1391,39 @@ List *destrier_sql_run(String *name, String *driver, String *address, String *sc
         free(failure);
         return NULL;
     }
+    // Postgres ignores every statement of a transaction after one failed,
+    // until it is rolled back: rather than a round trip that can only fail
+    // with "current transaction is aborted", the statement fails at once
+    // with the failure that ended the transaction.
+    const char *aborted = grouped && database->driver == DRIVER_POSTGRES
+                              ? postgres_aborted(connection)
+                              : NULL;
+    if (aborted != NULL) {
+        *error = string_from_c(aborted);
+        return NULL;
+    }
     Expected expected = expected_parse(tables->bytes);
     Cells cells = {0};
     int64_t columns = 0;
     int64_t changed = 0;
+    // A plain `SELECT` writes nothing a failure could take with it, and
+    // rarely fails: it goes without the savepoint, which costs the server
+    // about a tenth of a read-only handler's time. If one fails and the
+    // block lets it go, the transaction is over: later statements fail with
+    // that failure (above), and so does the commit, never silently.
+    bool guard = grouped && database->driver == DRIVER_POSTGRES &&
+                 strncasecmp(statement->bytes, "SELECT", 6) != 0;
+    if (guard) {
+        postgres_guard(connection, true);
+    }
     failure = !grouped && database->driver == DRIVER_SQLITE
                   ? sqlite_execute_gated(connection, statement->bytes, parameters, &expected,
                                          &cells, &columns, &changed, database)
                   : driver_execute(connection, statement->bytes, parameters, &expected, &cells,
                                    &columns, &changed);
+    if (guard) {
+        postgres_guard(connection, false);
+    }
     database_wrote(database, &expected);
     expected_free(&expected);
     if (!grouped) {
@@ -1043,6 +1511,414 @@ static void prepared_keep(Sqlite *sqlite, uint64_t hash, const char *statement,
     slot->statement = prepared;
 }
 
+// ----- Vectors -----
+
+// Whether `text` starts with eight decimal digits, and their value (read
+// eight at a time, as fast_float does).
+static inline bool eight_digits(const char *text) {
+    uint64_t value;
+    memcpy(&value, text, 8);
+    return ((value & UINT64_C(0xF0F0F0F0F0F0F0F0)) |
+            (((value + UINT64_C(0x0606060606060606)) & UINT64_C(0xF0F0F0F0F0F0F0F0)) >> 4)) ==
+           UINT64_C(0x3333333333333333);
+}
+
+static inline uint64_t eight_digits_value(const char *text) {
+    uint64_t value;
+    memcpy(&value, text, 8);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    value = __builtin_bswap64(value);
+#endif
+    value -= UINT64_C(0x3030303030303030);
+    value = value * 10 + (value >> 8);
+    value = (((value & UINT64_C(0x000000FF000000FF)) * UINT64_C(0x000F424000000064)) +
+             (((value >> 16) & UINT64_C(0x000000FF000000FF)) * UINT64_C(0x0000271000000001))) >>
+            32;
+    return value;
+}
+
+// Reads the digits at `*at` into `*mantissa` (at most 19 significant
+// digits in all, counted by `*digits`); their count, or -1 past 19.
+static inline int decimal_digits(const char *text, size_t length, size_t *at,
+                                 uint64_t *mantissa, int *digits) {
+    int count = 0;
+    while (*at + 8 <= length && *digits + 8 <= 19 && eight_digits(text + *at)) {
+        *mantissa = *mantissa * 100000000 + eight_digits_value(text + *at);
+        *digits += 8;
+        *at += 8;
+        count += 8;
+    }
+    while (*at < length && text[*at] >= '0' && text[*at] <= '9') {
+        if (*digits == 19) {
+            return -1;
+        }
+        *mantissa = *mantissa * 10 + (uint64_t)(text[*at] - '0');
+        (*digits)++;
+        (*at)++;
+        count++;
+    }
+    return count;
+}
+
+// A number at the start of a vector's text, read exactly as `strtod`
+// reads it, faster for the plain decimals the runtime writes
+// (`-0.22899999999999998`, `3`, `1.5e-7`):
+// `[-]digits[.digits][e[+-]digits]`, at most 19 significant digits,
+// written as a whole number below 2^64 or as one divided by 10^k,
+// k <= 19. The quotient is worked out with 128-bit integers and rounded
+// to nearest, ties to even, as `strtod` rounds. `*used`: the characters
+// read. False when the text is not of that shape: the caller reads it
+// with `strtod` then.
+static bool vector_decimal(const char *text, size_t length, size_t *used, double *out) {
+#ifdef __SIZEOF_INT128__
+    static const uint64_t powers[] = {1,
+                                      10,
+                                      100,
+                                      1000,
+                                      10000,
+                                      100000,
+                                      1000000,
+                                      10000000,
+                                      100000000,
+                                      1000000000,
+                                      10000000000,
+                                      100000000000,
+                                      1000000000000,
+                                      10000000000000,
+                                      100000000000000,
+                                      1000000000000000,
+                                      10000000000000000,
+                                      100000000000000000,
+                                      1000000000000000000,
+                                      10000000000000000000u};
+    size_t at = 0;
+    bool negative = false;
+    if (at < length && (text[at] == '-' || text[at] == '+')) {
+        negative = text[at] == '-';
+        at++;
+    }
+    uint64_t mantissa = 0;
+    int digits = 0;    // significant digits in `mantissa`
+    int exponent = 0;  // of ten
+    size_t start = at;
+    while (at < length && text[at] == '0') {
+        at++;
+    }
+    int whole = decimal_digits(text, length, &at, &mantissa, &digits);
+    if (whole < 0) {
+        return false;
+    }
+    bool any = at > start;
+    if (at < length && text[at] == '.') {
+        at++;
+        size_t fraction = at;
+        if (mantissa == 0) {
+            while (at < length && text[at] == '0') {
+                at++;
+                exponent--;
+            }
+        }
+        int count = decimal_digits(text, length, &at, &mantissa, &digits);
+        if (count < 0) {
+            return false;
+        }
+        exponent -= count;
+        any = any || at > fraction;
+    }
+    if (!any) {
+        return false;
+    }
+    if (at < length && (text[at] == 'e' || text[at] == 'E')) {
+        at++;
+        bool down = false;
+        if (at < length && (text[at] == '-' || text[at] == '+')) {
+            down = text[at] == '-';
+            at++;
+        }
+        if (at >= length || text[at] < '0' || text[at] > '9') {
+            return false;
+        }
+        int power = 0;
+        while (at < length && text[at] >= '0' && text[at] <= '9') {
+            if (power > 10000) {
+                return false;
+            }
+            power = power * 10 + (text[at] - '0');
+            at++;
+        }
+        exponent += down ? -power : power;
+    }
+    double value;
+    if (mantissa == 0) {
+        value = 0;
+    } else if (exponent >= 0) {
+        // A whole number: exact below 2^64, then rounded once by the
+        // conversion.
+        if (exponent > 19 || mantissa > UINT64_MAX / powers[exponent]) {
+            return false;
+        }
+        value = (double)(mantissa * powers[exponent]);
+    } else if (exponent >= -22 && mantissa <= (UINT64_C(1) << 53)) {
+        // Both exact as doubles: one division, rounded as IEEE 754 rounds.
+        static const double tens[] = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+                                      1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+                                      1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+        value = (double)mantissa / tens[-exponent];
+    } else if (exponent >= -19) {
+        uint64_t divisor = powers[-exponent];
+        // The quotient (mantissa << shift) / divisor in [2^63, 2^64).
+        int shift = 63 + (64 - __builtin_clzll(divisor)) - (64 - __builtin_clzll(mantissa));
+        if (shift < 0) {
+            shift = 0;
+        }
+        unsigned __int128 numerator = (unsigned __int128)mantissa << shift;
+        unsigned __int128 quotient = numerator / divisor;
+        while (quotient < ((unsigned __int128)1 << 63)) {
+            shift++;
+            numerator <<= 1;
+            quotient = numerator / divisor;
+        }
+        while (quotient >= ((unsigned __int128)1 << 64)) {
+            shift--;
+            numerator >>= 1;
+            quotient = numerator / divisor;
+        }
+        bool sticky = numerator - quotient * divisor != 0;
+        uint64_t kept = (uint64_t)quotient >> 11;
+        uint64_t rest = (uint64_t)quotient & 0x7FF;
+        if (rest > 0x400 || (rest == 0x400 && (sticky || (kept & 1) != 0))) {
+            kept++;
+        }
+        // kept * 2^(11 - shift), a normal number (at least 10^-19).
+        int power = 11 - shift;
+        if (kept == (UINT64_C(1) << 53)) {
+            kept >>= 1;
+            power++;
+        }
+        uint64_t bits =
+            ((uint64_t)(1023 + 52 + power) << 52) | (kept & ((UINT64_C(1) << 52) - 1));
+        memcpy(&value, &bits, sizeof value);
+    } else {
+        return false;
+    }
+    *out = negative ? -value : value;
+    *used = at;
+    return true;
+#else
+    (void)text;
+    (void)length;
+    (void)used;
+    (void)out;
+    return false;
+#endif
+}
+
+// The numbers of a vector's text, `[1,2.5,3]`, into `numbers` (of `*room`
+// numbers, grown as needed): their count, or -1 when the text is not a
+// vector.
+static int64_t vector_numbers_in(const char *text, size_t length, double **numbers,
+                                 size_t *room) {
+    size_t at = 0;
+    while (at < length && isspace((unsigned char)text[at])) {
+        at++;
+    }
+    if (at >= length || text[at] != '[') {
+        return -1;
+    }
+    at++;
+    int64_t count = 0;
+    for (;;) {
+        while (at < length && isspace((unsigned char)text[at])) {
+            at++;
+        }
+        if (at < length && text[at] == ']' && count == 0) {
+            return 0;
+        }
+        size_t start = at;
+        size_t used = 0;
+        double number;
+        bool read = vector_decimal(text + at, length - at, &used, &number);
+        if (read) {
+            at += used;
+            while (at < length && isspace((unsigned char)text[at])) {
+                at++;
+            }
+            read = at < length && (text[at] == ',' || text[at] == ']');
+        }
+        if (!read) {
+            // Anything else `strtod` reads (`inf`, `0x1p3`, ...).
+            at = start;
+            while (at < length && text[at] != ',' && text[at] != ']') {
+                at++;
+            }
+            char piece[64];
+            if (at >= length || at == start || at - start >= sizeof piece) {
+                return -1;
+            }
+            memcpy(piece, text + start, at - start);
+            piece[at - start] = '\0';
+            char *after;
+            number = strtod(piece, &after);
+            while (*after != '\0' && isspace((unsigned char)*after)) {
+                after++;
+            }
+            if (after == piece || *after != '\0') {
+                return -1;
+            }
+        }
+        if ((size_t)count == *room) {
+            size_t grown_room = *room == 0 ? 64 : *room * 2;
+            double *grown = realloc(*numbers, grown_room * sizeof(double));
+            if (grown == NULL) {
+                return -1;
+            }
+            *numbers = grown;
+            *room = grown_room;
+        }
+        (*numbers)[count++] = number;
+        if (text[at++] == ']') {
+            return count;
+        }
+    }
+}
+
+// As `vector_numbers_in`, into a new `*numbers` the caller frees.
+static int64_t vector_numbers(const char *text, size_t length, double **numbers) {
+    size_t room = 0;
+    *numbers = NULL;
+    return vector_numbers_in(text, length, numbers, &room);
+}
+
+// How a distance is measured: 'c' cosine, 'l' l2, 'i' the inner product.
+static char vector_kind(const char *name) {
+    if (name != NULL && strcmp(name, "l2") == 0) {
+        return 'l';
+    }
+    if (name != NULL && strcmp(name, "inner_product") == 0) {
+        return 'i';
+    }
+    return 'c';
+}
+
+// The distance between `a` and `b` (of `size` numbers each), as pgvector
+// measures it (the inner product negated); NAN for the cosine distance of
+// a vector of zeros, which has none. `norm_b`, when not negative, is
+// |b|² worked out before.
+static double vector_distance(const double *a, const double *b, int64_t size, char kind,
+                              double norm_b) {
+    if (kind == 'l') {
+        double squares = 0;
+        for (int64_t index = 0; index < size; index++) {
+            double difference = a[index] - b[index];
+            squares += difference * difference;
+        }
+        return sqrt(squares);
+    }
+    double dot = 0;
+    if (kind == 'i') {
+        for (int64_t index = 0; index < size; index++) {
+            dot += a[index] * b[index];
+        }
+        return -dot;
+    }
+    double norm_a = 0;
+    if (norm_b < 0) {
+        norm_b = 0;
+        for (int64_t index = 0; index < size; index++) {
+            dot += a[index] * b[index];
+            norm_a += a[index] * a[index];
+            norm_b += b[index] * b[index];
+        }
+    } else {
+        for (int64_t index = 0; index < size; index++) {
+            dot += a[index] * b[index];
+            norm_a += a[index] * a[index];
+        }
+    }
+    if (norm_a == 0 || norm_b == 0) {
+        return NAN;
+    }
+    return 1 - dot / (sqrt(norm_a) * sqrt(norm_b));
+}
+
+// A vector known for a whole statement (the one searched for), read once:
+// SQLite keeps it with the statement (`sqlite3_set_auxdata`).
+typedef struct KnownVector {
+    int64_t size;  // -1: not a vector
+    double norm;   // |v|²
+    double numbers[];
+} KnownVector;
+
+static KnownVector *known_vector(const char *text, size_t length) {
+    double *numbers = NULL;
+    int64_t size = vector_numbers(text, length, &numbers);
+    KnownVector *known =
+        malloc(sizeof(KnownVector) + (size_t)(size > 0 ? size : 0) * sizeof(double));
+    if (known == NULL) {
+        free(numbers);
+        return NULL;
+    }
+    known->size = size;
+    known->norm = 0;
+    for (int64_t index = 0; index < size; index++) {
+        known->numbers[index] = numbers[index];
+        known->norm += numbers[index] * numbers[index];
+    }
+    free(numbers);
+    return known;
+}
+
+// `destrier_vector_distance(a, b, 'cosine' | 'l2' | 'inner_product')`, on
+// SQLite: the distance between two vectors kept as text, as pgvector
+// measures it (the inner product negated). The second vector, the one
+// searched for, is read once per statement; the first, a row's, into a
+// buffer each thread keeps.
+static void sqlite_vector_distance(sqlite3_context *context, int count, sqlite3_value **values) {
+    (void)count;
+    if (sqlite3_value_type(values[0]) == SQLITE_NULL ||
+        sqlite3_value_type(values[1]) == SQLITE_NULL) {
+        sqlite3_result_null(context);
+        return;
+    }
+    static _Thread_local double *row = NULL;
+    static _Thread_local size_t row_room = 0;
+    int64_t size_a = vector_numbers_in((const char *)sqlite3_value_text(values[0]),
+                                       (size_t)sqlite3_value_bytes(values[0]), &row, &row_room);
+    KnownVector *known = sqlite3_get_auxdata(context, 1);
+    bool kept = known != NULL;
+    if (known == NULL) {
+        known = known_vector((const char *)sqlite3_value_text(values[1]),
+                             (size_t)sqlite3_value_bytes(values[1]));
+        if (known == NULL) {
+            sqlite3_result_error_nomem(context);
+            return;
+        }
+    }
+    int64_t size_b = known->size;
+    if (size_a < 0 || size_b < 0) {
+        sqlite3_result_error(context, "a vector is written `[1,2.5,3]`", -1);
+    } else if (size_a != size_b) {
+        char message[96];
+        snprintf(message, sizeof message, "vectors of %" PRId64 " and %" PRId64 " dimensions",
+                 size_a, size_b);
+        sqlite3_result_error(context, message, -1);
+    } else {
+        double distance = vector_distance(row, known->numbers, size_a,
+                                          vector_kind((const char *)sqlite3_value_text(values[2])),
+                                          known->norm);
+        if (isnan(distance)) {
+            sqlite3_result_null(context);
+        } else {
+            sqlite3_result_double(context, distance);
+        }
+    }
+    if (!kept) {
+        // Kept with the statement when the value stays for it (a bound
+        // vector); freed at once otherwise.
+        sqlite3_set_auxdata(context, 1, known, free);
+    }
+}
+
 // `lower(text)` and `upper(text)` change the case of the letters `lowercase`
 // and `uppercase` change (runtime.c), not only ASCII ones as SQLite's own do:
 // `User.name.icontains(text)` then finds the same rows as on Postgres, whose
@@ -1111,6 +1987,8 @@ static char *sqlite_open(Database *database, sqlite3 **out) {
     sqlite3_create_function_v2(db, "lower", 1, flags_case, NULL, sqlite_case, NULL, NULL, NULL);
     sqlite3_create_function_v2(db, "upper", 1, flags_case, &upper_flag, sqlite_case, NULL, NULL,
                                NULL);
+    sqlite3_create_function_v2(db, "destrier_vector_distance", 3, flags_case, NULL,
+                               sqlite_vector_distance, NULL, NULL, NULL);
     *out = db;
     return NULL;
 }
@@ -1206,6 +2084,8 @@ static char *sqlite_bind(sqlite3 *db, sqlite3_stmt *prepared, List *parameters) 
         case 't':
         case 'd':  // a date, `YYYY-MM-DD`
         case 's':  // an instant, UTC `YYYY-MM-DD HH:MM:SS.ffffff`
+        case 'u':  // a UUID, lowercase text (spec item 147)
+        case 'v':  // a vector, `[1,2.5,3]`
             result = sqlite3_bind_text(prepared, index, body, (int)(value->length - 1),
                                        SQLITE_TRANSIENT);
             break;
@@ -1567,6 +2447,14 @@ typedef struct Postgres {
     // The messages being written, sent together.
     Text out;
     size_t message_start;
+    // The transaction status of the last ReadyForQuery: 'I' idle, 'T' in a
+    // transaction, 'E' in a transaction that failed.
+    char status;
+    // While `status` is 'E', the failure that ended the transaction.
+    char *aborted;
+    // Each statement runs inside a savepoint of its own (a statement of an
+    // atomic block, see `postgres_execute`).
+    bool guard;
 } Postgres;
 
 // ----- Where: the URL ---------------------------------------------------------------
@@ -1884,9 +2772,12 @@ static char *postgres_error(const unsigned char *body, size_t length, char *code
                 snprintf(code, 6, "%s", value);
             }
             // A serializable transaction that conflicts with another: its
-            // atomic block runs again (runtime.c).
+            // atomic block runs again (runtime.c). So does one that found
+            // the server's table of predicate locks full (53200, "out of
+            // shared memory"): it then runs alone, once the others end.
             if (current_group != NULL &&
-                (strcmp(value, "40001") == 0 || strcmp(value, "40P01") == 0)) {
+                (strcmp(value, "40001") == 0 || strcmp(value, "40P01") == 0 ||
+                 strcmp(value, "53200") == 0)) {
                 atomic_conflict = true;
             }
         }
@@ -2271,6 +3162,7 @@ static void postgres_close(Postgres *postgres) {
     }
     free(postgres->received);
     free(postgres->out.bytes);
+    free(postgres->aborted);
     free(postgres);
 }
 
@@ -2450,6 +3342,7 @@ static char *postgres_answers(Postgres *postgres, Cells *cells, int64_t *columns
             break;
         case 'Z':
             free(tags);
+            postgres->status = length > 0 ? (char)body[0] : 'I';
             if (failure == NULL && code != NULL) {
                 code[0] = '\0';
             }
@@ -2458,6 +3351,29 @@ static char *postgres_answers(Postgres *postgres, Cells *cells, int64_t *columns
             break;
         }
     }
+}
+
+#define STATEMENT_SAVEPOINT "destrier_statement"
+
+// Adds the extended-protocol messages that run `statement`, which has no
+// parameters and gives no rows, without a Sync.
+static void postgres_plain(Postgres *postgres, const char *statement) {
+    message_start(postgres, 'P');
+    out_text(postgres, "");
+    out_text(postgres, statement);
+    out_16(postgres, 0);
+    message_end(postgres);
+    message_start(postgres, 'B');
+    out_text(postgres, "");
+    out_text(postgres, "");
+    out_16(postgres, 0);
+    out_16(postgres, 0);
+    out_16(postgres, 0);
+    message_end(postgres);
+    message_start(postgres, 'E');
+    out_text(postgres, "");
+    out_32(postgres, 0);
+    message_end(postgres);
 }
 
 // Runs the statement once; `typed` gives each parameter the type of its
@@ -2469,9 +3385,22 @@ static char *postgres_run(Postgres *postgres, const char *statement, List *param
     if (parameters == NULL) {
         // A command: the simple protocol, which allows several at once.
         message_start(postgres, 'Q');
-        out_text(postgres, statement);
+        if (postgres->guard) {
+            char *guarded = text_format("SAVEPOINT " STATEMENT_SAVEPOINT ";\n%s;\nRELEASE "
+                                        "SAVEPOINT " STATEMENT_SAVEPOINT,
+                                        statement);
+            out_text(postgres, guarded);
+            free(guarded);
+        } else {
+            out_text(postgres, statement);
+        }
         message_end(postgres);
     } else {
+        // The savepoint, the statement and its release go in one round
+        // trip: after a failure, the server skips to the Sync.
+        if (postgres->guard) {
+            postgres_plain(postgres, "SAVEPOINT " STATEMENT_SAVEPOINT);
+        }
         message_start(postgres, 'P');
         out_text(postgres, "");
         out_text(postgres, statement);
@@ -2499,6 +3428,9 @@ static char *postgres_run(Postgres *postgres, const char *statement, List *param
                     break;
                 case 's':
                     type = 1184;  // timestamptz
+                    break;
+                case 'u':
+                    type = 2950;  // uuid
                     break;
                 default:
                     type = 0;
@@ -2549,6 +3481,9 @@ static char *postgres_run(Postgres *postgres, const char *statement, List *param
         out_text(postgres, "");
         out_32(postgres, 0);
         message_end(postgres);
+        if (postgres->guard) {
+            postgres_plain(postgres, "RELEASE SAVEPOINT " STATEMENT_SAVEPOINT);
+        }
         message_start(postgres, 'S');
         message_end(postgres);
     }
@@ -2568,6 +3503,34 @@ static char *postgres_run(Postgres *postgres, const char *statement, List *param
     return answer;
 }
 
+// A statement of an atomic block that failed (a unique column, a check)
+// is undone alone, back to its savepoint, so that the transaction goes on:
+// the block may let the failure go (`match`) and its other writes are still
+// committed. Postgres would otherwise end the whole transaction at the
+// first failure and turn the block's COMMIT into a silent ROLLBACK. A
+// conflict (40001, 40P01, 53200) is not undone: the block runs again.
+static void postgres_statement_undo(Connection *connection, const char *failure) {
+    Postgres *postgres = connection->handle;
+    if (failure == NULL || !postgres->guard || connection->broken || postgres->status != 'E' ||
+        atomic_conflict) {
+        return;
+    }
+    postgres->guard = false;
+    Cells ignored = {0};
+    char *error = postgres_run(postgres,
+                               "ROLLBACK TO SAVEPOINT " STATEMENT_SAVEPOINT
+                               ";\nRELEASE SAVEPOINT " STATEMENT_SAVEPOINT,
+                               NULL, false, &ignored, NULL, NULL, NULL, &connection->broken);
+    cells_free(&ignored);
+    free(error);
+    postgres->guard = true;
+}
+
+static void postgres_guard(Connection *connection, bool guard) {
+    Postgres *postgres = connection->handle;
+    postgres->guard = guard;
+}
+
 static char *postgres_execute(Connection *connection, const char *statement, List *parameters,
                               Expected *expected, Cells *cells, int64_t *columns,
                               int64_t *changed) {
@@ -2576,6 +3539,7 @@ static char *postgres_execute(Connection *connection, const char *statement, Lis
     char code[6];
     char *failure = postgres_run(postgres, statement, parameters, false, cells, columns, changed,
                                  code, &connection->broken);
+    postgres_statement_undo(connection, failure);
     // A parameter whose type the server cannot infer (`SELECT $1`): again,
     // with the types of the values.
     if (failure != NULL && !connection->broken && strcmp(code, "42P18") == 0) {
@@ -2583,8 +3547,20 @@ static char *postgres_execute(Connection *connection, const char *statement, Lis
         cells_free(cells);
         failure = postgres_run(postgres, statement, parameters, true, cells, columns, changed,
                                code, &connection->broken);
+        postgres_statement_undo(connection, failure);
+    }
+    if (postgres->status != 'E') {
+        free(postgres->aborted);
+        postgres->aborted = NULL;
+    } else if (postgres->aborted == NULL && failure != NULL) {
+        postgres->aborted = copy_text(failure);
     }
     return failure;
+}
+
+static const char *postgres_aborted(Connection *connection) {
+    Postgres *postgres = connection->handle;
+    return postgres->status == 'E' ? postgres->aborted : NULL;
 }
 
 // ----- The schema -----------------------------------------------------------------------
@@ -2601,7 +3577,7 @@ static bool has_line(char **lines, size_t count, const char *line) {
 
 static char *postgres_create(Connection *connection, const char *schema, const char *name,
                              const char *also) {
-    char *creation = schema_section(schema, 1);
+    char *creation = schema_section(schema, DRIVER_POSTGRES);
     Text script = {0};
     text_add_c(&script, "BEGIN;\n");
     char **statements = NULL;
@@ -2632,8 +3608,8 @@ static char *postgres_create(Connection *connection, const char *schema, const c
 
 static char *postgres_compare(Connection *connection, const char *schema, const char *name,
                               bool *empty) {
-    char *check = schema_section(schema, 2);
-    char *expected = schema_section(schema, 3);
+    char *check = schema_section(schema, SECTION_CHECK(DRIVER_POSTGRES));
+    char *expected = schema_section(schema, SECTION_EXPECTED(DRIVER_POSTGRES));
     Cells cells = {0};
     int64_t columns = 0;
     int64_t changed = 0;
@@ -2697,13 +3673,25 @@ static char *postgres_compare(Connection *connection, const char *schema, const 
 static char *driver_compare(Connection *connection, const char *schema, const char *name,
                             bool *empty) {
     return connection->driver == DRIVER_SQLITE ? sqlite_compare(connection, schema, name, empty)
-                                               : postgres_compare(connection, schema, name, empty);
+           : driver_is_mysql(connection->driver)
+               ? mysql_compare(connection, schema, name, empty)
+           : connection->driver == DRIVER_MONGO
+               ? mongo_compare(connection, schema, name, empty)
+           : connection->driver == DRIVER_REDIS
+               ? redis_tables_compare(connection, schema, name, empty)
+               : postgres_compare(connection, schema, name, empty);
 }
 
 static char *driver_create(Connection *connection, const char *schema, const char *name,
                            const char *also) {
     return connection->driver == DRIVER_SQLITE ? sqlite_create(connection, schema, name, also)
-                                               : postgres_create(connection, schema, name, also);
+           : driver_is_mysql(connection->driver)
+               ? mysql_create(connection, schema, name, also)
+           : connection->driver == DRIVER_MONGO
+               ? mongo_create(connection, schema, name, also)
+           : connection->driver == DRIVER_REDIS
+               ? redis_tables_create(connection, schema, name, also)
+               : postgres_create(connection, schema, name, also);
 }
 
 // `text` as a SQL string literal.
@@ -2728,7 +3716,16 @@ static char *driver_query(Connection *connection, const char *statement, Cells *
     return driver_execute(connection, statement, &none, NULL, cells, columns, &changed);
 }
 
-static const char *migration_table_statement(void) {
+// MySQL keys only text of a known length.
+static const char *migration_table_statement(int driver) {
+    if (driver_is_document(driver)) {
+        return "{\"create\": \"destrier_migration\"}";
+    }
+    if (driver_is_mysql(driver)) {
+        return "CREATE TABLE IF NOT EXISTS " MIGRATION_TABLE " (\"database\" VARCHAR(255) NOT "
+               "NULL, \"name\" VARCHAR(255) NOT NULL, \"applied\" TEXT NOT NULL, PRIMARY KEY "
+               "(\"database\", \"name\")) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
+    }
     return "CREATE TABLE IF NOT EXISTS " MIGRATION_TABLE " (\"database\" TEXT NOT NULL, "
            "\"name\" TEXT NOT NULL, \"applied\" TEXT NOT NULL, PRIMARY KEY (\"database\", "
            "\"name\"))";
@@ -2739,9 +3736,25 @@ static char *migration_record(Connection *connection, const char *database,
                               const char *migration) {
     char *quoted_database = sql_text(database);
     char *quoted_name = sql_text(migration);
+    if (driver_is_document(connection->driver)) {
+        // The time as the program knows it, in UTC.
+        time_t now = time(NULL);
+        struct tm moment;
+        gmtime_r(&now, &moment);
+        char applied[32];
+        strftime(applied, sizeof applied, "'%Y-%m-%d %H:%M:%S'", &moment);
+        char *statement = text_format("INSERT INTO " MIGRATION_TABLE
+                                      " (\"database\", \"name\", \"applied\") VALUES (%s, %s, %s)",
+                                      quoted_database, quoted_name, applied);
+        free(quoted_database);
+        free(quoted_name);
+        return statement;
+    }
     char *statement = text_format(
         "INSERT INTO " MIGRATION_TABLE " VALUES (%s, %s, %s)", quoted_database, quoted_name,
-        connection->driver == DRIVER_SQLITE ? "datetime('now')" : "now()::text");
+        connection->driver == DRIVER_SQLITE   ? "datetime('now')"
+        : driver_is_mysql(connection->driver) ? "CAST(UTC_TIMESTAMP() AS CHAR)"
+                                              : "now()::text");
     free(quoted_database);
     free(quoted_name);
     return statement;
@@ -2756,6 +3769,11 @@ static char *migrations_applied(Connection *connection, const char *database, Ce
         connection->driver == DRIVER_SQLITE
             ? "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = "
               "'destrier_migration'"
+        : driver_is_mysql(connection->driver)
+            ? "SELECT count(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND "
+              "TABLE_NAME = 'destrier_migration'"
+        : driver_is_document(connection->driver)
+            ? "SELECT count(*) FROM \"destrier_migration\""
             : "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
               "WHERE n.nspname = current_schema() AND c.relname = 'destrier_migration'";
     char *failure = driver_query(connection, exists, &cells, &columns);
@@ -2804,7 +3822,7 @@ static const char *migration_unknown(Cells *applied, char **names, size_t count)
 // existing one must have had exactly those migrations.
 static char *schema_ready(Database *database, Connection *connection, const char *schema) {
     const char *name = database->name;
-    char *history = schema_section(schema, 4);
+    char *history = schema_section(schema, SECTION_HISTORY);
     bool empty = false;
     char *failure = driver_compare(connection, schema, name, &empty);
     if (history[0] == '\0') {
@@ -2814,7 +3832,7 @@ static char *schema_ready(Database *database, Connection *connection, const char
         }
         // A table the program adds when the database has the others: the
         // admin's accounts, in a database another program made.
-        char *added = schema_section(schema, connection->driver == DRIVER_SQLITE ? 5 : 6);
+        char *added = schema_section(schema, SECTION_ADDED(connection->driver));
         if (failure != NULL && !empty && added[0] != '\0') {
             char *error = driver_command(connection, added);
             free(error);
@@ -2839,7 +3857,7 @@ static char *schema_ready(Database *database, Connection *connection, const char
         if (failure == NULL && empty) {
             // A new database: as declared, with every migration recorded.
             Text also = {0};
-            text_add_c(&also, migration_table_statement());
+            text_add_c(&also, migration_table_statement(connection->driver));
             text_add_c(&also, ";\n");
             for (size_t index = 0; index < name_count; index++) {
                 char *record = migration_record(connection, short_name, names[index]);
@@ -2880,6 +3898,129 @@ static char *schema_ready(Database *database, Connection *connection, const char
     free(parts);
     free(history);
     return failure;
+}
+
+// ----- Derived indexes ------------------------------------------------------------------
+
+// The derived indexes a database has, as cells: name, table, name, table...
+static char *indexes_found(Connection *connection, const char *schema, Cells *found) {
+    char *list = schema_section(schema, SECTION_INDEX_LIST(connection->driver));
+    int64_t columns = 0;
+    char *failure = list[0] == '\0' ? NULL : driver_query(connection, list, found, &columns);
+    free(list);
+    return failure;
+}
+
+static bool index_found(Cells *found, const char *name) {
+    for (size_t index = 0; index < found->count; index += 2) {
+        if (strcmp(found->items[index]->bytes + 1, name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Creates the indexes derived from the program's queries that the database
+// lacks, when the program first uses it. Indexes are only ever added: one
+// the program no longer needs may serve another program, and `dst migrate`
+// lists it. A failure is said on standard error and the program goes on:
+// the statements give the same rows without the index.
+static void indexes_made(Database *database, Connection *connection, const char *schema) {
+    char *names_text = schema_section(schema, SECTION_INDEX_NAMES);
+    char *list = schema_section(schema, SECTION_INDEX_LIST(connection->driver));
+    bool kept = list[0] != '\0';
+    free(list);
+    // A backend with no query listing them (Redis) keeps none.
+    if (names_text[0] == '\0' || !kept) {
+        free(names_text);
+        return;
+    }
+    char *statements_text = schema_section(schema, SECTION_INDEXES(connection->driver));
+    char **names = NULL;
+    char **statements = NULL;
+    size_t count = split_in_place(names_text, '\x1f', &names);
+    size_t statement_count = split_in_place(statements_text, '\x1f', &statements);
+    Cells found = {0};
+    char *failure = indexes_found(connection, schema, &found);
+    if (failure != NULL) {
+        fprintf(stderr, "%s: cannot read the indexes of the database: %s\n", database->name,
+                failure);
+        free(failure);
+        count = 0;
+    }
+    for (size_t index = 0; index < count && index < statement_count; index++) {
+        if (index_found(&found, names[index])) {
+            continue;
+        }
+        if (sql_log()) {
+            fprintf(stderr, "sql %s: %s\n", database->name, statements[index]);
+        }
+        char *error = driver_command(connection, statements[index]);
+        if (error == NULL) {
+            continue;
+        }
+        // Another program starting at the same time may have made it.
+        Cells again = {0};
+        char *second = indexes_found(connection, schema, &again);
+        bool made = second == NULL && index_found(&again, names[index]);
+        free(second);
+        cells_free(&again);
+        if (!made) {
+            fprintf(stderr, "%s: cannot create the index %s: %s\n", database->name, names[index],
+                    error);
+        }
+        free(error);
+    }
+    cells_free(&found);
+    free(names);
+    free(statements);
+    free(names_text);
+    free(statements_text);
+}
+
+// Says which derived indexes the database has that this program does not
+// derive, with the statement dropping each (`dst migrate`).
+static void indexes_unused(Connection *connection, const char *schema, const char *name) {
+    char *list = schema_section(schema, SECTION_INDEX_LIST(connection->driver));
+    bool kept = list[0] != '\0';
+    free(list);
+    if (!kept) {
+        return;
+    }
+    Cells found = {0};
+    char *failure = indexes_found(connection, schema, &found);
+    if (failure != NULL) {
+        fprintf(stderr, "%s: cannot read the indexes of the database: %s\n", name, failure);
+        free(failure);
+        return;
+    }
+    char *names_text = schema_section(schema, SECTION_INDEX_NAMES);
+    char **names = NULL;
+    size_t count = split_in_place(names_text, '\x1f', &names);
+    for (size_t index = 0; index + 1 < found.count; index += 2) {
+        const char *index_name = found.items[index]->bytes + 1;
+        const char *table = found.items[index + 1]->bytes + 1;
+        if (has_line(names, count, index_name)) {
+            continue;
+        }
+        if (connection->driver == DRIVER_MONGO) {
+            printf("%s: index %s of collection %s is not used by this program; to drop it: "
+                   "db.%s.dropIndex(\"%s\")\n",
+                   name, index_name, table, table, index_name);
+        } else if (driver_is_mysql(connection->driver)) {
+            printf("%s: index %s of table %s is not used by this program; to drop it: DROP INDEX "
+                   "\"%s\" ON \"%s\"\n",
+                   name, index_name, table, index_name, table);
+        } else {
+            printf("%s: index %s of table %s is not used by this program; to drop it: DROP INDEX "
+                   "\"%s\"\n",
+                   name, index_name, table, index_name);
+        }
+    }
+    fflush(stdout);
+    cells_free(&found);
+    free(names);
+    free(names_text);
 }
 
 static const char *parameter_text(List *parameters, int64_t index) {
@@ -2928,23 +4069,100 @@ static List *migration_statement(Database *database, const char *tables, const c
     return cells_list(&cells, columns, changed, info);
 }
 
-// Runs the statements of `script`, separated by \x1f, one by one.
+// Runs one statement of a script. On MySQL, one starting with \x1c is a
+// query whose rows are statements, each run in turn: what Postgres does in
+// a `DO` block (dropping a key whose name the server chose).
+static char *run_one(Connection *connection, const char *statement) {
+    if (statement[0] != '\x1c') {
+        return driver_command(connection, statement);
+    }
+    Cells rows = {0};
+    int64_t columns = 0;
+    char *failure = driver_query(connection, statement + 1, &rows, &columns);
+    for (size_t index = 0; failure == NULL && index < rows.count; index++) {
+        if (rows.items[index]->bytes[0] != 'n') {
+            failure = driver_command(connection, rows.items[index]->bytes + 1);
+        }
+    }
+    cells_free(&rows);
+    return failure;
+}
+
+// Runs the statements of `script`, separated by \x1f, one by one. MySQL
+// and MariaDB commit each change of the schema at once: when one fails,
+// the message says which of the script's were applied, which a run again
+// does not undo.
 static char *run_each(Connection *connection, const char *script) {
     char *copy = copy_text(script);
     char **statements = NULL;
     size_t count = split_in_place(copy, '\x1f', &statements);
     char *failure = NULL;
-    for (size_t index = 0; index < count && failure == NULL; index++) {
-        failure = driver_command(connection, statements[index]);
+    size_t index = 0;
+    for (; index < count && failure == NULL; index++) {
+        failure = run_one(connection, statements[index]);
         if (failure != NULL) {
-            char *message = text_format("%s (in `%s`)", failure, statements[index]);
+            const char *shown = statements[index][0] == '\x1c' ? statements[index] + 1
+                                                                : statements[index];
+            char *message = text_format("%s (in `%s`)", failure, shown);
             free(failure);
             failure = message;
+            if (driver_is_mysql(connection->driver) || driver_is_document(connection->driver)) {
+                Text applied = {0};
+                for (size_t done = 0; done < index; done++) {
+                    const char *text = statements[done][0] == '\x1c' ? "a key dropped"
+                                                                     : statements[done];
+                    text_add_c(&applied, "\n  ");
+                    text_add_c(&applied, text);
+                }
+                char *more = applied.length == 0
+                                 ? text_format("%s; nothing of this migration was applied, and it is "
+                                               "not recorded: fix it and run `dst migrate` again",
+                                               failure)
+                                 : text_format("%s\nthe database cannot undo a change of its "
+                                               "schema, and these of this migration were applied:%s"
+                                               "\nthe migration is not recorded: undo them, or "
+                                               "take them out of the migration, then run `dst "
+                                               "migrate` again",
+                                               failure, applied.bytes);
+                free(applied.bytes);
+                free(failure);
+                failure = more;
+            }
         }
     }
     free(statements);
     free(copy);
     return failure;
+}
+
+// At exit: the migrations that changed a MySQL or MariaDB schema and then
+// failed (in their `data` block, or recording), whose changes stay.
+static void mysql_changes_said(void) {
+    for (Database *database = atomic_load_explicit(&databases, memory_order_acquire);
+         database != NULL; database = database->next) {
+        if (database->changed_schema == NULL) {
+            continue;
+        }
+        fprintf(stderr,
+                "%s: the migration %s failed after changing the schema, which the database "
+                "cannot undo; it is not recorded. These changes were applied:\n",
+                database->name, database->migrating != NULL ? database->migrating : "?");
+        char *copy = copy_text(database->changed_schema);
+        char **statements = NULL;
+        size_t count = split_in_place(copy, '\x1f', &statements);
+        for (size_t index = 0; index < count; index++) {
+            fprintf(stderr, "  %s\n",
+                    statements[index][0] == '\x1c' ? "(a key dropped)" : statements[index]);
+        }
+        fprintf(stderr, "Undo them, or take them out of the migration, then run `dst migrate` "
+                        "again.\n");
+        free(statements);
+        free(copy);
+    }
+}
+
+static void mysql_changes_said_at_exit(void) {
+    atexit(mysql_changes_said);
 }
 
 // The steps of applying migrations, which the code written for a database
@@ -2957,7 +4175,8 @@ static char *run_each(Connection *connection, const char *script) {
 //   recorded.
 // - `begin` (a migration's name): begins its transaction; the number of
 //   rows changed is 1 when it is to be applied, 0 when it was already.
-// - `ddl` (its statements for SQLite, for Postgres): changes the schema.
+// - `ddl` (its statements for each driver, in the order of the drivers):
+//   changes the schema.
 // - `end` (its name): records it and commits.
 // - `finish`: gives the connection back and checks the schema.
 static List *migration_command(Database *database, const char *schema, const char *command,
@@ -2974,6 +4193,21 @@ static List *migration_command(Database *database, const char *schema, const cha
         const char *short_name = parts[0];
         Connection *connection = NULL;
         char *failure = connection_take(database, NULL, &connection);
+        if (failure == NULL && driver_is_mysql(database->driver)) {
+            // One program applies migrations at a time (until `finish`).
+            Cells locked = {0};
+            int64_t columns = 0;
+            failure = driver_query(connection, "SELECT GET_LOCK('destrier_migrate', 3600)", &locked,
+                                   &columns);
+            if (failure == NULL && (locked.count != 1 || strcmp(locked.items[0]->bytes, "i1") != 0)) {
+                failure = copy_text("another program has been applying migrations for an hour");
+            }
+            cells_free(&locked);
+            if (failure != NULL) {
+                connection_give_back(database, connection, true);
+                connection = NULL;
+            }
+        }
         if (failure == NULL) {
             database->migration = connection;
             Cells applied = {0};
@@ -2998,7 +4232,7 @@ static List *migration_command(Database *database, const char *schema, const cha
                     failure = message;
                 } else if (!empty) {
                     char *record = migration_record(connection, short_name, parts[1]);
-                    failure = driver_command(connection, migration_table_statement());
+                    failure = driver_command(connection, migration_table_statement(connection->driver));
                     if (failure == NULL) {
                         failure = driver_command(connection, record);
                     }
@@ -3011,7 +4245,7 @@ static List *migration_command(Database *database, const char *schema, const cha
                 }
             }
             if (failure == NULL) {
-                failure = driver_command(connection, migration_table_statement());
+                failure = driver_command(connection, migration_table_statement(connection->driver));
             }
             cells_free(&applied);
         }
@@ -3028,12 +4262,19 @@ static List *migration_command(Database *database, const char *schema, const cha
     }
     if (strcmp(command, "begin") == 0) {
         const char *migration = parameter_text(parameters, 0);
+        free(database->migrating);
+        database->migrating = copy_text(migration);
         char *failure = NULL;
         if (sqlite) {
             failure = driver_command(connection, "PRAGMA foreign_keys = OFF");
             if (failure == NULL) {
                 failure = driver_command(connection, "BEGIN IMMEDIATE");
             }
+        } else if (driver_is_mysql(database->driver) || driver_is_document(database->driver)) {
+            // Changes of the schema commit by themselves: the transaction
+            // only holds a `data` block's statements and the record. The
+            // lock taken at the start keeps other programs out.
+            failure = driver_command(connection, "START TRANSACTION");
         } else {
             failure = driver_command(connection, "BEGIN");
             // One program applies migrations at a time.
@@ -3046,7 +4287,7 @@ static List *migration_command(Database *database, const char *schema, const cha
         }
         Cells applied = {0};
         Text query = {0};
-        char *history = schema_section(schema, 4);
+        char *history = schema_section(schema, SECTION_HISTORY);
         char *separator = strchr(history, '\x1f');
         if (separator != NULL) {
             *separator = '\0';
@@ -3081,15 +4322,22 @@ static List *migration_command(Database *database, const char *schema, const cha
         return migration_done(1, info);
     }
     if (strcmp(command, "ddl") == 0) {
-        char *failure = run_each(connection, parameter_text(parameters, sqlite ? 0 : 1));
+        const char *script = parameter_text(parameters, database->driver);
+        char *failure = run_each(connection, script);
         if (failure != NULL) {
             return migration_failed(error, failure);
+        }
+        if (driver_is_mysql(database->driver) || driver_is_document(database->driver)) {
+            free(database->changed_schema);
+            database->changed_schema = copy_text(script);
+            static pthread_once_t registered = PTHREAD_ONCE_INIT;
+            pthread_once(&registered, mysql_changes_said_at_exit);
         }
         return migration_done(0, info);
     }
     if (strcmp(command, "end") == 0) {
         const char *migration = parameter_text(parameters, 0);
-        char *history = schema_section(schema, 4);
+        char *history = schema_section(schema, SECTION_HISTORY);
         char *separator = strchr(history, '\x1f');
         if (separator != NULL) {
             *separator = '\0';
@@ -3119,6 +4367,8 @@ static List *migration_command(Database *database, const char *schema, const cha
             failure = driver_command(connection, "PRAGMA foreign_keys = ON");
         }
         if (failure == NULL) {
+            free(database->changed_schema);
+            database->changed_schema = NULL;
             database->applied++;
             if (database->report) {
                 printf("%s: applied %s\n", history, migration);
@@ -3133,6 +4383,9 @@ static List *migration_command(Database *database, const char *schema, const cha
     }
     if (strcmp(command, "finish") == 0) {
         database->migration = NULL;
+        if (driver_is_mysql(database->driver)) {
+            free(driver_command(connection, "DO RELEASE_LOCK('destrier_migrate')"));
+        }
         connection_give_back(database, connection, false);
         // The schema must now be the declared one.
         Connection *checked = NULL;
@@ -3140,18 +4393,24 @@ static List *migration_command(Database *database, const char *schema, const cha
         if (failure != NULL) {
             return migration_failed(error, failure);
         }
-        connection_give_back(database, checked, false);
+        char *history = schema_section(schema, SECTION_HISTORY);
+        char *separator = strchr(history, '\x1f');
+        if (separator != NULL) {
+            *separator = '\0';
+        }
         if (database->report && database->applied == 0) {
-            char *history = schema_section(schema, 4);
-            char *separator = strchr(history, '\x1f');
-            if (separator != NULL) {
-                *separator = '\0';
-            }
             printf("%s: up to date\n", history);
             fflush(stdout);
-            free(history);
         }
+        if (database->report) {
+            indexes_unused(checked, schema, history);
+        }
+        free(history);
+        connection_give_back(database, checked, false);
         return migration_done(0, info);
     }
     return migration_failed(error, text_format("unknown migration step %s", command));
 }
+
+#include "mysql.c"
+#include "mongo.c"

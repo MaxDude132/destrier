@@ -9,6 +9,8 @@
 
 int destrier_random_bytes(unsigned char *out, size_t length);
 void destrier_sha256(const unsigned char *input, size_t length, unsigned char out[32]);
+size_t destrier_digest(const char *name, const unsigned char *key, size_t key_length, bool keyed,
+                       const unsigned char *input, size_t length, unsigned char out[64]);
 void destrier_hmac_sha256(const unsigned char *key, size_t key_length, const unsigned char *input,
                         size_t length, unsigned char out[32]);
 int destrier_aes_gcm_seal(const unsigned char key[32], const unsigned char nonce[12],
@@ -310,6 +312,30 @@ static void security_hex(SecurityText *text, const unsigned char *bytes, size_t 
     }
 }
 
+// The digest of `data` with the algorithm named `algorithm` (sha256,
+// sha3-512, md5...), or with "hmac:" before the name, its HMAC with
+// `secret`, in lowercase hex; "" for an unknown algorithm. The `hashing`
+// module's direct path: no fields to write or read.
+String *destrier_hash_run(String *algorithm, String *secret, String *data) {
+    const char *name = algorithm->bytes;
+    bool keyed = strncmp(name, "hmac:", 5) == 0;
+    if (keyed) {
+        name += 5;
+    }
+    unsigned char digest[64];
+    size_t size = destrier_digest(name, (const unsigned char *)secret->bytes,
+                                  (size_t)secret->length, keyed,
+                                  (const unsigned char *)data->bytes, (size_t)data->length,
+                                  digest);
+    static const char digits[] = "0123456789abcdef";
+    char hex[129];
+    for (size_t index = 0; index < size; index++) {
+        hex[index * 2] = digits[digest[index] >> 4];
+        hex[index * 2 + 1] = digits[digest[index] & 15];
+    }
+    return destrier_string_new(hex, (int64_t)size * 2);
+}
+
 String *destrier_security_run(String *operation, String *arguments) {
     const char *starts[5] = {0};
     size_t lengths[5] = {0};
@@ -387,6 +413,67 @@ String *destrier_security_run(String *operation, String *arguments) {
             security_field(&out, (const char *)bytes, length);
         }
         free(bytes);
+    } else if (strcmp(name, "digest") == 0 || strcmp(name, "hmac") == 0) {
+        // The digest of the last field with the algorithm named by the
+        // first (and, for `hmac`, the secret in the second), in lowercase
+        // hex (spec item 147).
+        // The data is not a field: it is every byte after the algorithm
+        // (and the secret), so bytes that are not UTF-8 go whole.
+        bool keyed = name[0] == 'h';
+        size_t fields = keyed ? 2 : 1;
+        security_fields(arguments->bytes, (size_t)arguments->length, starts, lengths, fields);
+        const char *data = starts[fields - 1] + lengths[fields - 1];
+        size_t data_length = (size_t)(arguments->bytes + arguments->length - data);
+        char algorithm[16] = {0};
+        memcpy(algorithm, starts[0], lengths[0] < 15 ? lengths[0] : 15);
+        unsigned char digest[64];
+        size_t size = destrier_digest(algorithm, (const unsigned char *)starts[1], lengths[1],
+                                      keyed, (const unsigned char *)data, data_length, digest);
+        if (size == 0) {
+            security_field_c(&out, "error");
+            security_field_c(&out, "unknown hash");
+        } else {
+            SecurityText hex = {0};
+            security_hex(&hex, digest, size);
+            security_field_c(&out, "ok");
+            security_field(&out, hex.bytes, hex.length);
+            free(hex.bytes);
+        }
+    } else if (strcmp(name, "uuid") == 0) {
+        // A random UUID (version 4), or with version 7 one starting with
+        // the Unix time in milliseconds (RFC 9562), so that they sort by
+        // time.
+        unsigned char bytes[16];
+        bool time_ordered = lengths[0] == 1 && starts[0][0] == '7';
+        if (destrier_random_bytes(bytes, sizeof bytes) != 0) {
+            security_field_c(&out, "error");
+            security_field_c(&out, "no random bytes");
+        } else {
+            if (time_ordered) {
+                struct timespec now;
+                clock_gettime(CLOCK_REALTIME, &now);
+                uint64_t milliseconds =
+                    (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+                for (int index = 0; index < 6; index++) {
+                    bytes[index] = (unsigned char)(milliseconds >> (40 - 8 * index));
+                }
+            }
+            bytes[6] = (unsigned char)((bytes[6] & 0x0F) | (time_ordered ? 0x70 : 0x40));
+            bytes[8] = (unsigned char)((bytes[8] & 0x3F) | 0x80);
+            SecurityText hex = {0};
+            security_hex(&hex, bytes, 16);
+            char text[37];
+            for (int from = 0, to = 0; from < 32; from++) {
+                if (from == 8 || from == 12 || from == 16 || from == 20) {
+                    text[to++] = '-';
+                }
+                text[to++] = hex.bytes[from];
+                text[to] = '\0';
+            }
+            free(hex.bytes);
+            security_field_c(&out, "ok");
+            security_field_c(&out, text);
+        }
     } else if (strcmp(name, "sha256_hex") == 0) {
         // The SHA-256 of the whole argument text's bytes (not a field, so
         // that bytes that are not UTF-8 count as they are), in lowercase hex.
@@ -395,6 +482,16 @@ String *destrier_security_run(String *operation, String *arguments) {
                       digest);
         SecurityText text = {0};
         security_hex(&text, digest, sizeof digest);
+        security_field_c(&out, "ok");
+        security_field(&out, text.bytes, text.length);
+        free(text.bytes);
+    } else if (strcmp(name, "sha256_base64url") == 0) {
+        // The SHA-256 of the first field, in base64url without padding: a
+        // PKCE code challenge (RFC 7636, S256).
+        unsigned char digest[32];
+        destrier_sha256((const unsigned char *)starts[0], lengths[0], digest);
+        SecurityText text = {0};
+        security_base64(&text, digest, sizeof digest, true);
         security_field_c(&out, "ok");
         security_field(&out, text.bytes, text.length);
         free(text.bytes);

@@ -116,7 +116,8 @@ pub fn document(
                 Source::Request
                 | Source::Dependency(_)
                 | Source::Language
-                | Source::Translation => {}
+                | Source::Translation
+                | Source::OAuthUser => {}
             }
         }
         let (success, error) = match placed.route.return_type.as_ref().map(|ty| &ty.kind) {
@@ -444,6 +445,7 @@ impl Writer<'_> {
                 ("Float", []) => json!({ "type": "number" }),
                 ("String", []) => json!({ "type": "string" }),
                 ("Bool", []) => json!({ "type": "boolean" }),
+                ("uuid.Uuid", []) => json!({ "type": "string", "format": "uuid" }),
                 ("server.Upload", []) => json!({ "type": "string", "format": "binary" }),
                 ("server.Image", []) => json!({
                     "type": "string",
@@ -465,7 +467,12 @@ impl Writer<'_> {
                         let declaration = self.classes[class].clone();
                         let mut properties = Map::new();
                         let mut required = Vec::new();
-                        for field in &declaration.fields {
+                        // Generated code's own fields (`batch#`) are not JSON.
+                        for field in declaration
+                            .fields
+                            .iter()
+                            .filter(|field| !field.name.name.contains('#'))
+                        {
                             properties.insert(
                                 field.name.name.clone(),
                                 self.schema(&field.type_expression),

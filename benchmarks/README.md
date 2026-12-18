@@ -27,9 +27,54 @@ To see where a benchmark spends its time, build it and run it under perf
 | `map_small_unshared` | 200,000 maps of 12 string keys built one key at a time |
 | `map_small_shared` | a 12-key map changed 200,000 times while it stays in use |
 | `map_literal_keys` | lookups by literal long keys in a map built from computed text (interned keys, spec item 118) |
+| `map_class_keys` | a 20,000-key map whose keys are a class with `equals` and `compare`, updated 500,000 times, then read (spec item 163) |
+| `map_loop` | a `for` over a 300,000-entry map, ten times (the loop walks the tree, spec item 163) |
 
 `run.py` prints the median wall time, the median CPU time and the peak
 memory of each, and stops if a program's output changes between runs.
+
+## Rerun on 17 December
+
+Every suite in this folder was run again on main at 65bad59 (after PR 153)
+and, where the programs exist on both, on main of 15 December at d462c23
+(the version the earlier tables and the performance deck were made from),
+built and run on the same 4-core cloud container (Intel Xeon 2.1 GHz). This
+host is slower than the one of 15 December (Python takes about 1.4 times as
+long), so compare the two columns of a table, not these numbers with older
+tables. Wall seconds, median of 5 runs:
+
+| Benchmark | 1 thread, 15 Dec | 1 thread, now | 4 threads, 15 Dec | 4 threads, now |
+| --- | ---: | ---: | ---: | ---: |
+| `effects` | 0.425 | 0.415 | 0.141 | 0.128 |
+| `fan_out` | 0.110 | 0.105 | 0.035 | 0.034 |
+| `library_json` | 0.379 | 0.387 | 0.356 | 0.346 |
+| `map_big_shared` | 0.962 | 0.944 | 0.943 | 0.993 |
+| `map_big_unshared` | 0.329 | 0.243 | 0.316 | 0.246 |
+| `map_class_keys` | (not possible) | 0.259 | | 0.264 |
+| `map_literal_keys` | 0.739 | 0.792 | 0.717 | 0.790 |
+| `map_loop` | (not possible) | 0.309 | | 0.305 |
+| `map_small_shared` | 0.114 | 0.117 | 0.116 | 0.120 |
+| `map_small_unshared` | 0.332 | 0.344 | 0.340 | 0.357 |
+| `reference_counts` | 0.231 | 0.221 | 0.123 | 0.138 |
+| `short_lived` | 0.121 | 0.118 | 0.517 | 0.533 |
+| `small_tasks` | 0.181 | 0.173 | 0.108 | 0.108 |
+| `split_calls` | 0.304 | 0.296 | 0.168 | 0.187 |
+
+Differences above 5% were timed again with the two programs run in turn (11
+to 15 runs each):
+
+- `map_big_unshared` is 26% faster (PR 153).
+- `map_literal_keys` is 9% slower than on 15 December, and 13% slower than
+  main just before PR 150 (bfc8b93): most likely PR 153's smaller map nodes,
+  not bisected.
+- `short_lived` on 4 threads takes 4.4 times as long as on 1 thread, on
+  both versions: not a regression, but a case the pool makes worse.
+- The others, including `recursion` and `parallel` in `versus_python/`
+  (which a first pass showed 40 to 50% slower), are within run-to-run noise
+  when run in turn.
+
+The web server, the rendered pages and the database calls are below, each
+under its own heading.
 
 ## Regression guard
 
@@ -106,6 +151,8 @@ python3 benchmarks/server/run.py --seconds 10 database json
 | --- | --- |
 | `json` | `GET /json`: a small object as JSON, 64 keep-alive connections |
 | `database` | `GET /items/{id}`: one SQLite row by key, ids 1 to 1000 in turn, 64 connections |
+| `store` | `GET /visit`: a counter in a [store](../docs/library/stores.md) shared by every request, changed atomically, 64 connections |
+| `references` | `GET /sales/{day}`: 20 SQLite rows and the row each one references (read together in one query, item 161), 64 connections |
 | `connections` | `GET /json` on 1,000 keep-alive connections |
 | `websocket` | a websocket echoing 32-character messages, 64 sockets |
 | `idle` | `GET /json` on 64 connections while 10,000 more stay open and send nothing; prints the app's threads and memory |
@@ -213,6 +260,148 @@ in at the same rate for less CPU: with 4 threads instead of 16 the app takes
 a smaller share of the 4 cores it shares with the load client. The p99 of
 the small requests is a little higher: an answer now and then waits for a
 thread that is answering another connection.
+
+### Rerun on 17 December
+
+Same machine, main 65bad59 against main of 15 December (d462c23); median of
+3 runs of 5 s. `store` and `references` are new.
+
+| Scenario | 15 Dec per s | now per s | 15 Dec cpu µs | now cpu µs |
+| --- | ---: | ---: | ---: | ---: |
+| `json` | 139,549 | 119,793 | 16.9 | 19.0 |
+| `database` | 90,331 | 82,461 | 25.2 | 27.4 |
+| `store` | | 69,190 | | |
+| `references` | | 18,918 | | |
+| `connections` | 123,294 | 113,557 | 18.1 | |
+| `websocket` | 161,261 | 158,520 | 14.6 | |
+| `idle` | 124,867 | 101,866 | 18.6 | |
+| `body_text` | 1,297 | 1,792 | 1,897 | |
+| `body_json` | 422 | 501 | 6,289 | |
+
+(`json` and `database`: the third of three alternating runs of the two
+apps; the others from one full run each.) Large bodies got faster (bodies
+are bytes now, PR 136). Small requests got about 13% slower per request:
+bisecting with a `GET /json` app over the merges since 15 December gives
+136k requests per second up to PR 135, 120k after PR 137 (the `log` module:
+request lines go through a `Logger`), 107k after PR 134 (background jobs),
+then back to 121k after PR 147 (job runners start one at a time). The log
+line and the job runner are the two places to look.
+
+`store` answers 40% fewer requests than `json`: every request changes the
+same key, so they wait for each other. `references` reads 20 rows and the
+20 rows they reference in 2 queries.
+
+## Pages rendered per request
+
+`pages/` is a small portfolio site like the one a Django site was ported to:
+a server on Postgres with a JSON call (`/api/home`) and a page with routes
+(`web/site.dst`) that the server renders for each request. `pages/run.py`
+builds it, seeds the database and runs `wrk` at 1, 10 and 50 connections on
+four pages and the JSON call, with memory idle, at its peak under 50
+connections (the server and the renderers it started) and after the load:
+
+```sh
+cargo build --release
+python3 benchmarks/pages/run.py                       # needs wrk and Postgres (BENCH_DATABASE)
+python3 benchmarks/pages/run.py --dst old/dst --dst target/release/dst   # compare, same run
+```
+
+Renderers kept running (spec item 154), main 1520d06 against the change, same
+run, 4 cores shared with wrk and Postgres 16, 8 seconds per level:
+
+| Page | Conn. | before req/s | before p50 / p90 / p99 | after req/s | after p50 / p90 / p99 |
+| --- | --- | --- | --- | --- | --- |
+| /en/ | 1 | 136 | 7.29 / 7.88 / 9.53 ms | 992 | 0.99 / 1.14 / 1.64 ms |
+|  | 10 | 532 | 18.4 / 25.8 / 32.8 ms | 2,942 | 3.31 / 5.50 / 8.58 ms |
+|  | 50 | 567 | 86 / 124 / 175 ms | 2,482 | 19.7 / 38.3 / 62.1 ms |
+| /en/projects/ | 1 | 133 | 7.44 / 7.94 / 9.45 ms | 1,169 | 0.83 / 0.97 / 1.52 ms |
+|  | 10 | 548 | 17.8 / 24.9 / 32.4 ms | 3,296 | 2.98 / 4.77 / 7.14 ms |
+|  | 50 | 623 | 80 / 110 / 141 ms | 3,128 | 15.9 / 30.3 / 45.4 ms |
+| /en/blog/ | 1 | 137 | 7.23 / 7.88 / 9.70 ms | 1,016 | 0.96 / 1.14 / 1.74 ms |
+|  | 10 | 515 | 19.0 / 27.0 / 34.0 ms | 2,812 | 3.44 / 5.67 / 8.82 ms |
+|  | 50 | 580 | 86 / 120 / 161 ms | 2,898 | 17.1 / 32.7 / 49.1 ms |
+| /en/blog/first-post/ | 1 | 147 | 6.66 / 7.42 / 9.61 ms | 961 | 0.99 / 1.27 / 1.88 ms |
+|  | 10 | 560 | 17.6 / 24.2 / 32.2 ms | 2,460 | 3.91 / 6.68 / 10.5 ms |
+|  | 50 | 602 | 81 / 119 / 151 ms | 2,469 | 20.6 / 38.8 / 60.6 ms |
+| /api/home | 1 | 2,030 | 0.48 / 0.54 / 0.74 ms | 2,058 | 0.47 / 0.54 / 0.77 ms |
+|  | 10 | 8,295 | 1.14 / 1.92 / 2.84 ms | 8,368 | 1.15 / 1.86 / 2.60 ms |
+|  | 50 | 7,880 | 5.5 / 12.0 / 40.8 ms | 7,717 | 5.7 / 11.5 / 40.4 ms |
+
+| | before | after |
+| --- | --- | --- |
+| Memory idle | 5.2 MB | 5.5 MB |
+| Peak memory under 50 connections (server + renderers) | 480 MB | 92 MB |
+| Memory right after the load (renderers stop after a minute idle) | 50 MB | 95 MB |
+| Build from an empty cache | 11.1 s | 11.1 s |
+
+The pages are the same bytes. Memory is resident memory summed over the
+processes: each renderer is about 13 MB resident but 5 MB of its own
+(proportional set size), the rest being shared libraries.
+
+### Rerun on 17 December
+
+Same machine, main 65bad59 against main just before PR 149 (b004110) and
+PR 149 itself (bfc8b93), 5 s per level, run in turn; requests per second:
+
+| Page | Conn. | before PR 149 | PR 149 | now |
+| --- | --- | ---: | ---: | ---: |
+| /en/ | 1 | 809 | 725 | 691 |
+|  | 10 | 2,120 | 1,738 | 1,682 |
+|  | 50 | 1,925 | 1,600 | 1,538 |
+| /en/projects/ | 10 | 2,187 | 2,030 | 1,962 |
+| /en/blog/ | 10 | 2,169 | 1,875 | 1,827 |
+| /en/blog/first-post/ | 10 | 2,230 | 2,110 | 2,085 |
+| /api/home | 10 | 6,980 | 6,914 | 6,755 |
+
+Rendered pages lost 10 to 20% with PR 149 (children of elements as blocks,
+spec item 158); the JSON call they make did not change. Peak memory under
+50 connections is the same (92 MB); "now" is the mean of three runs, the others of two and one, and a build from an empty cache takes
+20 s.
+
+## Database calls
+
+`python3 benchmarks/database/run.py [--rows N] [--small-rows N] [--lookups N] [--vectors N] [--searches N] [--runs N] [kinds]` runs the programs of `benchmarks/database/` on SQLite in memory, a SQLite file, and the servers named by `DESTRIER_POSTGRES_URL`, `DESTRIER_MYSQL_URL`, `DESTRIER_MARIADB_URL`, `DESTRIER_MARIADB_VECTOR_URL` (MariaDB 11.7 or newer, for vectors), `DESTRIER_REDIS_URL` and `DESTRIER_MONGO_URL` (emptied first):
+
+- `database.dst`: the table functions (accounts with 5 purchases each), with no raw SQL so that the same program runs on every backend. Indexes are those derived from the queries (item 158).
+- `unindexed.dst`: the same lookup on a column read only by raw SQL, so it has no index, to show what an index saves (SQL backends).
+- `vectors.dst`: the 10 nearest of 10,000 `Vector(64)` rows by cosine distance, without and with `(index)`.
+- `keys.dst` (Redis): a store in memory against a store kept in Redis, and declared keys.
+
+Microseconds per call, median of 3 runs, 20,000 accounts (2,000 on Redis and MongoDB, see below), 2,000 lookups, on the 4-core cloud machine (2026-12-17, main 65bad59, Postgres 16 with pgvector 0.6, MariaDB 10.11 and 11.8, Redis 7, MongoDB 7 as a one-member replica set, all on the same machine):
+
+| step | memory | sqlite | postgres | mariadb | mariadb 11.8 | redis | mongo |
+| --- | --: | --: | --: | --: | --: | --: | --: |
+| insert (account + 5 purchases) | 46.7 | 43.6 | 720.8 | 336.6 | | 3418.2 | 7741.3 |
+| get by id | 5.1 | 6.8 | 95.2 | 62.6 | | 48.1 | 254.1 |
+| filter on an indexed column | 5.9 | 7.6 | 96.3 | 76.8 | | 84.2 | 1136.9 |
+| same filter, no index (raw SQL) | 647.9 | 654.4 | 1487.8 | 5958.3 | | | |
+| filter + order_by + limit 20 | 26.4 | 29.5 | 135.0 | 133.7 | | 247.4 | 1277.7 |
+| rows of a reference (5 each) | 11.2 | 14.2 | 107.0 | 85.4 | | 107.3 | 3983.2 |
+| 500 rows + their references, batched | 2729 | 2668 | 4842 | 3782 | | 17202 | 21738 |
+| 500 rows + a lookup per row (rewritten) | 5292 | 4822 | 7279 | 5837 | | 20145 | 24079 |
+| insert 2 rows with a vector of 64 | 186.1 | 175.1 | 918.7 | | 674.3 | 3191.0 | 3063.7 |
+| 10 nearest, no index | 162013 | 158185 | 3198 | | 4191 | 272420 | 634595 |
+| 10 nearest, `(index)` | 162427 | 156115 | 666 | | 882 | 276672 | 633880 |
+
+| Redis (`keys.dst`) | µs per call |
+| --- | --: |
+| store in memory: `change` | 0.5 |
+| store on Redis: `change` | 69.2 |
+| counter key: `add` | 32.0 |
+| value key: `put` + `get` (JSON) | 69.6 |
+| list key: `push`, then `pop` | 34.6 |
+
+What this shows, beyond the SQL numbers of item 161 below (this host is slower; the ratios between backends hold):
+
+- **Redis bulk inserts slow down as an atomic block grows.** The block keeps one transaction that watches every key it read, and each `WATCH` costs more as the list grows: per account and its 5 purchases, 2.2 ms at 1,000 accounts, 3.6 ms at 2,000, 7.9 ms at 4,000; 20,000 had not finished after 3 minutes. Hence `--small-rows`.
+- **MongoDB aborts the 20,000-account fill** (`Transaction ... has been aborted`, error 251): 100,000 inserts in one transaction outlive the server's 60-second transaction limit. At 2,000 accounts it works.
+- **MongoDB has no derived indexes yet.** Only `_id` is indexed (checked with `getIndexes()`), so a filter on `email` scans the collection: 1,137 µs against 254 µs by id at 2,000 accounts, and 7,900 µs at 22,000. Derived indexes (item 158) cover the SQL backends and Redis.
+- **Vector search without a server index is slow.** SQLite, Redis and MongoDB measure every row: 158 ms per search over 10,000 vectors on SQLite, where Postgres takes 3.2 ms without its index and 0.67 ms with HNSW. On SQLite 55% of the time is `strtod` reading the vector text `[0.1,...]` back for each row of each search (perf); keeping vectors as binary would remove it. MariaDB 11.8's vector index cuts 4.2 ms to 0.88 ms.
+- **A store kept in Redis costs a round trip** (69 µs for `change`) against 0.5 µs in memory.
+
+### N+1 (item 161)
+
+The last line, a helper calling `Account.get(Account.id == purchase.account_id)` for each of 500 rows, ran 501 queries before item 161: 2001, 2260, 39338 and 23913 µs. It now runs 2 (the rows, then every account they name with one `IN`): 9 times faster on Postgres, 6 on MariaDB. On SQLite, where a query costs about 4 µs, the bookkeeping per row (finding the row's part of the shared result) makes it 1.35 to 1.5 times slower than the 501 tiny queries were; a reference read (`purchase.account!`, the line above) costs no more than before. A first version wrote the `IN` as `COALESCE(id IN (...), FALSE)`, which no database serves with an index (4800 µs on SQLite); the rewritten query now writes a plain `IN`.
 
 ## Build settings: optimization level, LTO, PGO
 

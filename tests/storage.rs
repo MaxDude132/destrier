@@ -441,19 +441,19 @@ fn the_client_puts_gets_and_deletes() {
     build(
         &work,
         r#"from storage import Bucket
-from files import read_file, write_file
+from files import read_bytes, write_file
 from http import get
 
 bucket = Bucket.from_environment(prefix = "TEST_") ?? panic("no bucket")
-blob = read_file("blob.bin")!
+blob = read_bytes("blob.bin")!
 bucket.put("files/blob.bin", blob)!
 bucket.put("notes/hello world.txt", "Hello, bucket", content_type = "text/plain")!
 read = bucket.get("files/blob.bin")!
 write_file("back.bin", read.body)!
 note = bucket.get("notes/hello world.txt")!
-print("{note.body} {note.content_type}")
+print("{note.text()!} {note.content_type}")
 print(bucket.get_if_changed("notes/hello world.txt", note.etag)! ? "changed" : "unchanged")
-print(get(bucket.signed_url("notes/hello world.txt"))!.body)
+print(get(bucket.signed_url("notes/hello world.txt"))!.text()!)
 bucket.delete("notes/hello world.txt")!
 match bucket.get("notes/hello world.txt") {
     Failure(error) => print("{error.status ?? 0} {error}")

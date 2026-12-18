@@ -18,7 +18,7 @@ Options go after `sh -s --`:
 curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh | sh -s -- --nightly
 
 # one release, somewhere else
-curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh | sh -s -- --version 1.0.1 --dir /usr/local/bin
+curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh | sh -s -- --version 1.0.2 --dir /usr/local/bin
 ```
 
 Until the first version is tagged, only the nightly build exists, and the script says so: use `--nightly`. A nightly `dst --version` names its commit and date.
@@ -48,7 +48,7 @@ docker run --rm -v "$PWD:/src" maxdude132/destrier build hello.dst   # writes ./
 To build an app's image, use it as the build stage and copy the program into a small runtime image:
 
 ```dockerfile
-FROM maxdude132/destrier:1.0.1 AS build
+FROM maxdude132/destrier:1 AS build
 COPY . /src
 RUN dst build app.dst
 
@@ -76,7 +76,7 @@ On macOS, a file downloaded with a browser is quarantined: run `xattr -d com.app
 - **`dst` itself** needs only the system's C library: LLVM, SQLite, Mbed TLS and mimalloc are built into it. Linux builds need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, RHEL 10 or later); macOS builds need macOS 11 or newer.
 - **A C compiler.** `dst` uses one to compile its small runtime and link each program: on macOS, the Xcode Command Line Tools (`xcode-select --install`); on Linux, `gcc` or `clang` (`sudo apt install gcc`). `CC` names another one.
 - **For pages** (`dst build --target web`, see [Pages in the browser](../library/browser.md)), clang with the WebAssembly target, `wasm-ld` and wasi-libc: on Debian or Ubuntu `sudo apt install clang lld wasi-libc libclang-rt-18-dev-wasm32`; elsewhere the [wasi-sdk](https://github.com/WebAssembly/wasi-sdk), with `DESTRIER_WEB_CC` naming its `clang`.
-- **The programs `dst` builds** need only the C library too, including those that use SQLite or Postgres. Programs using the `http` module load libcurl when they make their first request; most systems have it, and minimal containers can add it with `apt install libcurl4`.
+- **The programs `dst` builds** need only the C library too, including those that use SQLite, Postgres, MySQL or MariaDB. Programs using the `http` module load libcurl when they make their first request; most systems have it, and minimal containers can add it with `apt install libcurl4`.
 - **Windows** has no native build yet, because the runtime uses POSIX threads and files. Install the Linux build inside [WSL](https://learn.microsoft.com/windows/wsl/install).
 
 ## Building from source

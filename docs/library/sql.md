@@ -1,8 +1,8 @@
 # SQL databases
 
-`from sql import sqlite, postgres, connect, SqlError, Translated`
+`from sql import sqlite, postgres, mysql, mariadb, connect, SqlError, Translated`
 
-A program declares each database it uses: where it lives and its schema. Every table becomes a class of rows with functions to find, add, change and delete them, and the database runs raw SQL that the compiler reads. SQLite and Postgres are both built into `dst`: a program needs no database library or client installed to run.
+A program declares each database it uses: where it lives and its schema. Every table becomes a class of rows with functions to find, add, change and delete them, and the database runs raw SQL that the compiler reads. SQLite, Postgres, MySQL and MariaDB are all built into `dst`: a program needs no database library or client installed to run.
 
 ```destrier
 from sql import sqlite, SqlError
@@ -54,20 +54,23 @@ database Name on location {
 
 **Tables.** Each table is a class named like the table, usable anywhere in the program (and importable from other files, like any class). Its fields are its columns:
 
-| Field type | SQLite column | Postgres column |
-| --- | --- | --- |
-| `Int` | `INTEGER` | `BIGINT` |
-| `Float` | `REAL` | `DOUBLE PRECISION` |
-| `String` | `TEXT` | `TEXT` |
-| `Bool` | `INTEGER` (0 or 1) | `BOOLEAN` |
-| `Date` (from `time`) | `TEXT`: `2026-12-14` | `DATE` |
-| `Instant` (from `time`) | `TEXT`: UTC `2026-12-14 09:30:00.250000` | `TIMESTAMPTZ` |
-| `Translated<T>`, `T` one of the above but an enum | rows of the table's translation table, one per language (see [Translated columns](#translated-columns)) | the same |
-| an enum of the program (not generic) | `TEXT`: the variant's name, or the JSON object of a variant with fields (as [`to_json`](json.md) writes it) | `TEXT`, the same |
-| `T?` | the same, allowing `NULL` | the same, allowing `NULL` |
+| Field type | SQLite column | Postgres column | MySQL and MariaDB column |
+| --- | --- | --- | --- |
+| `Int` | `INTEGER` | `BIGINT` | `BIGINT` |
+| `Float` | `REAL` | `DOUBLE PRECISION` | `DOUBLE` |
+| `String` | `TEXT` | `TEXT` | `TEXT`; `VARCHAR(255)` when unique (alone or with others) |
+| `Bool` | `INTEGER` (0 or 1) | `BOOLEAN` | `BOOLEAN` |
+| `Date` (from `time`) | `TEXT`: `2026-12-14` | `DATE` | `DATE` |
+| `Instant` (from `time`) | `TEXT`: UTC `2026-12-14 09:30:00.250000` | `TIMESTAMPTZ` | `DATETIME(6)`, in UTC |
+| `Uuid` (from [`uuid`](hashes-and-ids.md#uuids)) | `TEXT`: lowercase `0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0f` | `UUID` | `CHAR(36)`, lowercase |
+| `Vector(n)`, `n` numbers (see [Vector columns](#vector-columns)) | `TEXT`: `[0.1,0.2,0.3]` | `vector(n)`, from pgvector | `VECTOR(n)`: MySQL 9 or newer, MariaDB 11.7 or newer |
+| `Translated<T>`, `T` one of the above but a `Uuid`, a `Vector` or an enum | rows of the table's translation table, one per language (see [Translated columns](#translated-columns)) | the same | the same |
+| an enum of the program (not generic) | `TEXT`: the variant's name, or the JSON object of a variant with fields (as [`to_json`](json.md) writes it) | `TEXT`, the same | `TEXT` (`VARCHAR(255)` when unique), the same |
+| `T?` | the same, allowing `NULL` | the same, allowing `NULL` | the same, allowing `NULL` |
 
 - Every table has an `id: Int` key, added for you and given by the database when a row is created.
 - `unique` after a field's type makes the column unique.
+- `(index)` after it keeps an index on the column, for raw SQL; the queries the compiler reads get their [indexes](#indexes) without it.
 - A default value (`active: Bool = true`) becomes the column's SQL default when it is a literal, and makes the argument optional in `create`.
 - In SQL, a table's name is its class name in snake case (`OrderItem` is `order_item`), and a column's name is its field's name. Generated SQL always quotes names, so `user` and `order` are fine as table names.
 - An enum column compares and updates by value: `Task.filter(Task.status == Status.Done)`, `.update(status = Status.Open)`. Its default (`status: Status = Status.Open`) is given by `create`, not by SQL. Changing a `String` column to an enum is a change of type for `dst migrations make`.
@@ -162,7 +165,7 @@ database Shop on postgres(environment("SHOP_DATABASE") ?? "postgres://shop@local
 }
 ```
 
-- `connect(url)`: either kind, chosen by the URL, so that one program can use SQLite in one place and Postgres in another with no change to its code: `sqlite:path` (also `sqlite:///absolute/path`, and `sqlite::memory:`) or `postgres://...` (also `postgresql://...`), read as below. Any other URL fails every statement with a `SqlError`. The compiler checks every statement for both kinds of database; raw SQL that only one of them understands fails on the other when it runs.
+- `connect(url)`: any kind, chosen by the URL, so that one program can use SQLite in one place and Postgres or MySQL in another with no change to its code: `sqlite:path` (also `sqlite:///absolute/path`, and `sqlite::memory:`), `postgres://...` (also `postgresql://...`), `mysql://...`, `mariadb://...`, `mongodb://...` or `redis://...` (also `rediss://...`), read as below. Any other URL fails every statement with a `SqlError`. The compiler writes every statement for each kind of database; raw SQL that only some of them understand fails on the others when it runs. A database that runs raw SQL, or has views or triggers, cannot be on MongoDB or Redis: such a URL then fails when the database is first used, naming why.
 
 ```destrier check
 from sql import connect, SqlError
@@ -177,18 +180,57 @@ database Shop on connect(environment("SHOP_DATABASE") ?? "sqlite:shop.db") {
 
 - `sqlite(path)`: a SQLite database in a file, created if missing; `":memory:"` for one that lives only while the program runs (one database for the whole program, which every connection of the pool opens). Files use write-ahead logging, so readers and a writer can work at once; in memory, reads run at once with each other, and a write waits for the reads running to end (new reads wait for it).
 - `postgres(url)`: `postgres://user:password@host:port/name?sslmode=...`. Every part may be left out, as with libpq: the user defaults to `PGUSER` or `USER`, the password to `PGPASSWORD`, the host to `localhost`, the port to 5432 and the database to the user's name. A host starting with `/` is the folder of the server's Unix socket. Signing in works with `scram-sha-256`, `md5` and `password`.
+- `mysql(url)` (MySQL 8.0 or later) and `mariadb(url)` (MariaDB 10.6 or later): `mysql://user:password@host:port/name?ssl-mode=...` (`mariadb://` the same). The user defaults to `USER`, the password to `MYSQL_PWD` (else none), the host to `localhost` and the port to 3306; a host starting with `/`, or `?socket=/path`, is the server's Unix socket. Signing in works with `caching_sha2_password` (MySQL's default: over TLS or a socket, or else with the server's RSA key) and `mysql_native_password`. The two are separate kinds, as their SQL differs: a `mysql` URL on a MariaDB server (or the other way round) fails with a `SqlError` saying which it is. See [MySQL and MariaDB](#mysql-and-mariadb) for what differs.
+- `mongo(url)` (MongoDB 6.0 or later, run as a replica set): `mongodb://user:password@host:port/name?tls=true&authSource=admin`. A user signs in with `SCRAM-SHA-256`, against `authSource` (`admin` when not given); the host defaults to `localhost` and the port to 27017. `mongodb+srv://` is not read: give the members' address. See [MongoDB](#mongodb) for what differs.
+- `redis(url)`, from the [`redis`](redis.md) module: tables kept in Redis, with the URLs of that module. See [Redis](#redis) for what differs.
+- `ssl-mode` is read as MySQL's client reads it: `DISABLED`, `PREFERRED` (the default), `REQUIRED`, `VERIFY_CA` and `VERIFY_IDENTITY`, with the trusted authorities in `ssl-ca=path` (libpq's words, `sslmode=require` and so on, work too).
 - `sslmode` is read as libpq reads it: `disable`, `prefer` (the default: TLS when the server offers it, with no certificate check), `require` (TLS, no certificate check unless `sslrootcert` is given), `verify-ca` (the certificate must be signed by a trusted authority) and `verify-full` (and must name the host). Trusted authorities are the system's, or those in the file `sslrootcert=path`. TLS is Mbed TLS, compiled into `dst`.
 
-Each database keeps a pool of connections, shared by the statements that run at the same time. Each connection keeps the statements it has prepared (up to 64), so a statement that runs again is not parsed again.
+Each database keeps a pool of connections, shared by the statements that run at the same time. Each connection keeps the statements it has prepared (up to 64; 256 on MySQL and MariaDB), so a statement that runs again is not parsed again.
 
 ### The schema is checked
 
 The declaration is the database's schema: the compiler knows every table, reference, view and trigger, and so every table a statement can reach. When a program first uses a database:
 
 - if it holds none of the declared tables, they are all created (with their views and triggers), all or nothing;
-- otherwise it must match the declaration exactly: the same tables, columns, types, keys, unique columns, references and triggers, and no other trigger (or rule) on those tables. If not, the first statement fails with a `SqlError` naming the difference. Other tables may be there.
+- otherwise it must match the declaration exactly: the same tables, columns, types, keys, unique columns, references and triggers, and no other trigger (or rule) on those tables. If not, the first statement fails with a `SqlError` naming the difference. Other tables may be there, and other indexes.
+
+Then the [indexes](#indexes) the program's queries need are made, those the database does not have yet.
 
 To change a schema that a database already has, write [migrations](#migrations). Once a database has migrations, a program also checks that the database has had exactly its migrations.
+
+### MySQL and MariaDB
+
+Every connection is set up so that the compiler's SQL means the same as on the other databases: ANSI mode (`"name"` is a name, `||` joins text), standard string literals (a `\` is a backslash), strict, in UTC, and comparing text exactly (`utf8mb4_bin`): `==` and unique columns care about case and accents, as on SQLite and Postgres, and `icontains` is the way to ignore case. What still differs:
+
+- A unique `String` column is `VARCHAR(255)`, because neither server can key a `TEXT` column: writing a longer value there fails with a `SqlError`. Other `String` columns are `TEXT`, of any length.
+- `create` and `save` read the row back: MariaDB with `INSERT ... RETURNING`, MySQL (which has no `RETURNING`) with the row of `LAST_INSERT_ID()`; `save` reads the row again after the `UPDATE` on both. Raw SQL is run as written: `RETURNING` (on MySQL, and in an `UPDATE` on MariaDB) and `ON CONFLICT` are not theirs (`ON DUPLICATE KEY UPDATE` is).
+- A change of the schema cannot be rolled back: the tables of a new database are created one after the other, and a migration applies its statements one by one. When one fails, `dst migrate` stops and lists those of the migration that were applied; the migration is not recorded, so undo them (or take them out of the migration) and run it again. One program applies migrations at a time (a named lock).
+- `atomic` blocks run `SERIALIZABLE`, as on Postgres; two transactions waiting for each other (a deadlock) or a lock waited for too long make one of them run again, as a conflict does.
+
+### MongoDB
+
+Tables are collections, with the same functions as on the other databases: the compiler writes each statement once, and the runtime turns it into MongoDB's commands (an aggregation for a query, with `$lookup` for references and subqueries) the first time it runs. What differs:
+
+- Rows are documents whose `_id` is the row's `id`, an `Int` counted per collection (in `destrier_counters`), as SQL databases count theirs.
+- The schema is enforced: each collection has a `$jsonSchema` validator (the column types, which columns may be `none`), and unique indexes for unique columns. Defaults, and what deleting a referenced row does, are kept by the runtime, which also checks that references exist. A database is checked against its validators and indexes when first used, as SQL databases are against their catalog; migrations change the documents (`updateMany`) and then the validators.
+- `atomic` blocks are MongoDB transactions, which need a replica set: a single server (even one alone) is started as a replica set of one (`mongod --replSet rs0`, then `rs.initiate()`). Connecting to a server that is not fails, saying so. A block whose transaction meets another's runs again, as on Postgres. An `atomic` block inside another that fails after writing undoes the whole outer block, since MongoDB cannot undo part of a transaction.
+- MongoDB ends a transaction that runs longer than 60 seconds (its `transactionLifetimeLimitSeconds`), and the block fails, saying so. Inside a block, inserts into a table with no unique column are sent to MongoDB together (up to 1,000 at once) rather than one by one, and ids are counted in blocks, so a block inserting 100,000 rows takes seconds; ids unused at the end are given back, so they are the same as one at a time would give unless another program inserted meanwhile.
+- The derived [indexes](#indexes) are MongoDB indexes (`createIndexes`), named as on the other databases, each ending with `_id` so that rows come in order with no sort.
+- A change of the schema (a migration's) commits what came before it, as on MySQL: when a migration fails after one, `dst migrate` lists what was applied.
+- There is no raw SQL, no views and no triggers: a database fixed to `mongo(...)` that has them does not compile. Instead, `Shop.command(json)` sends a MongoDB command written as JSON (`"\{\"count\": \"user\"}"`) and gives the reply as JSON; it exists only on a database fixed to `mongo(...)`. In a migration's `data` block, the SQL that `dst migrations make` writes runs on MongoDB too.
+- Text compares exactly, as on the other databases; `contains`, `starts_with` and `icontains` are regular expressions.
+
+### Redis
+
+A database fixed to `redis(url)` (from the [`redis`](redis.md) module) keeps its tables in Redis, with the same functions as on the other databases, and may also declare Redis's own keys and channels (see [Redis](redis.md)). Redis runs no queries: the runtime runs each statement itself, reading only what Redis's own structures point it to. What differs:
+
+- A row is a hash, `t:<table>:<id>`; its `id` is an `Int` counted per table. Every column but vectors is indexed: a set of the ids of the rows holding each value, and for `Int` and `Float` columns a sorted set by value. A condition `==`, `in`, `== none`, or a range on a number or on `id` reads only those sets; the rows found are then checked against the whole condition, and what the sets cannot answer (`contains`, a computed value) is worked out on those rows. A filter with no such part reads every row of the table, so filter on columns where you can.
+- Defaults, columns that may not be `none`, references (and what deleting a referenced row does) and unique columns are enforced by the runtime. The schema is kept in Redis (`destrier:schema:<database>`) and checked when the database is first used; migrations change the rows, and make a reshaped table's indexes again.
+- `atomic` blocks read with `WATCH` and write in one `MULTI`/`EXEC` when they end: when another client changed what a block read, it runs again, as on Postgres. Each statement outside a block does the same on its own.
+- There is no raw SQL, no views and no triggers, as on MongoDB; `run([...])` sends any Redis command instead. In a migration's `data` block, the SQL that `dst migrations make` writes runs on Redis too.
+- Text compares exactly; `lower` (and so `icontains`) knows the letters of ASCII and Latin-1.
+- `DESTRIER_REDIS_LOG=1` prints each statement the runtime runs.
 
 ## Rows: the table functions
 
@@ -298,7 +340,51 @@ Alice
 
 Reading a reference of a row fetches the row it refers to: `order.user` is a `User ! SqlError`, read from the database when the expression runs. No `get` is needed.
 
-In a `for` loop over a list of rows, reading a reference of the loop's row would run one query per row. The compiler sees it and fetches all the rows the loop needs before it starts, with one query, then reads them from there:
+Reading references one row at a time never runs one query per row (N+1). The rows one query reads (`all()`, a relation's `all()`, raw SQL rows) remember that they were read together: the first time a reference is read on one of them, the rows it refers to are fetched for all of them, with one query, and the others read theirs from there. It does not matter how the row is reached: a `for` loop, a helper function called with the row, `map`, recursion, a list filtered first. A chain (`order.user!.company!`) costs one query per step, not per row:
+
+```destrier
+from sql import sqlite, SqlError
+
+database Shop on sqlite(":memory:") {
+    table User {
+        name: String
+    }
+    table Order {
+        user: User on delete cascade
+        total: Float
+    }
+}
+
+fun line(order: Order) -> String ! SqlError {
+    "{order.total} for {order.user!.name}"
+}
+
+fun run() -> Unit ! SqlError {
+    ana = User.create("Ana")!
+    ben = User.create("Ben")!
+    Order.create(ana.id, 12.5)!
+    Order.create(ben.id, 8.0)!
+    Order.create(ana.id, 40.0)!
+    // Two queries in all: the orders, then their users.
+    for order in Order.order_by(Order.total).all()! {
+        print(line(order)!)
+    }
+}
+
+run()!
+```
+
+```text output
+8.0 for Ben
+12.5 for Ana
+40.0 for Ana
+```
+
+In a `for` loop over a list of rows, references read on the loop's row are also fetched before the loop starts, in loops nested inside too. Reading together never changes what a row sees: if the loop (or anything it calls) writes the table fetched, the rows fetched ahead are dropped and each is fetched again on its own, one query per row. Rows are fetched by groups of at most 10000 ids per query. `DESTRIER_SQL_LOG=1` prints every statement to standard error as it runs, and the `BEGIN` of each `atomic` block's transaction, to see what a program sends.
+
+### Queries per row
+
+A query written for each row, comparing a column with a field of the row, is read for all the rows of the row's query at once too: the compiler rewrites it into one query with `IN (...)`, made the first time, and each row takes its part:
 
 ```destrier
 from sql import sqlite, SqlError
@@ -317,11 +403,10 @@ fun run() -> Unit ! SqlError {
     ana = User.create("Ana")!
     ben = User.create("Ben")!
     Order.create(ana.id, 12.5)!
-    Order.create(ben.id, 8.0)!
     Order.create(ana.id, 40.0)!
-    // Two queries in all: the orders, then their users.
-    for order in Order.order_by(Order.total).all()! {
-        print("{order.total} for {order.user!.name}")
+    // Two queries in all: the users, then the orders of all of them.
+    for user in User.all()! {
+        print("{user.name}: {Order.filter(Order.user_id == user.id).count()!}")
     }
 }
 
@@ -329,12 +414,11 @@ run()!
 ```
 
 ```text output
-8.0 for Ben
-12.5 for Ana
-40.0 for Ana
+Ana: 2
+Ben: 0
 ```
 
-This happens for `for` statements (and `name = for ...` bindings) over a `List` of rows, for references read on the loop's row, in loops nested inside too. Fetching ahead never changes what the loop sees: if the loop (or anything it calls) writes the table fetched, the rows fetched ahead are dropped and each is fetched again on its own. `DESTRIER_SQL_LOG=1` prints every statement to standard error as it runs, and the `BEGIN` of each `atomic` block's transaction, to see what a program sends.
+This is done for `filter` and `get` whose condition holds `Table.column == name.field` (an `Int` or `String` column, and the field of a row read by a query), joined with `&&` to anything else that does not read the row; `order_by`, `skip`, `limit` and `count` after it are applied to each row's part. Any other query that reads the row of a `for` loop over rows (`Order.total > user.cap`, a value computed from the row first, raw SQL) would run once per row: it is a compile error, with a way out in its help. Writes (`update`, `delete`, `execute`) per row are allowed.
 
 ## Many-to-many relations
 
@@ -438,7 +522,7 @@ The link table is an ordinary table too: `Role.filter(Role.hours > 10)`.
 
 The rows themselves are never deleted by these: `technology.delete()` deletes a technology (and its links).
 
-In a `for` loop over a list of rows, `project.technologies.all()` (or `first`, `count`, `exists`) on the loop's row is read from one query made before the loop for every row of the list, as [references](#references-are-fetched) are; if the loop writes either table, each is read again on its own.
+`project.technologies.all()` (or `first`, `count`, `exists`) on a row read by a query is read from one query for every row of that query, as [references](#references-are-fetched) are, whether in a `for` loop, a helper or `map`; if a loop writes either table, each is read again on its own.
 
 ### Conditions through relations
 
@@ -515,6 +599,101 @@ A language the database does not list fails with a `SqlError`. `update` on a que
 
 **Migrations.** `dst migrations make` writes translated columns like any other (`add Post.summary: Translated<String?>`), and the translation table follows its table through renames and drops. A column that becomes translated keeps its values as the default language's: a new `title_new: Translated<String>`, a `data` step copying each row's text into the translation table in SQL, then the old column dropped and the new one renamed. The way back (no longer translated) copies the default language's values the same way. A new required translated column on a table that has rows gets a `TODO_` value for them in the `data` step. The list of languages is not part of the migrations: adding one needs none.
 
+## Vector columns
+
+A `Vector(n)` column holds `n` numbers, such as an embedding of a text, and a query finds the rows whose vector is nearest to another: similarity search. A row's field is a `List<Float>`.
+
+```destrier
+from sql import sqlite, SqlError
+
+database Library on sqlite(":memory:") {
+    table Doc {
+        title: String
+        embedding: Vector(3) (index)
+    }
+}
+
+fun title_of(doc: Doc) -> String {
+    doc.title
+}
+
+fun run() -> Unit ! SqlError {
+    Doc.create("cats", [1.0, 0.0, 0.0])!
+    Doc.create("dogs", [0.9, 0.1, 0.0])!
+    Doc.create("cars", [0.0, 0.0, 1.0])!
+    query = [1.0, 0.0, 0.1]
+    nearest = Doc.order_by(Doc.embedding.distance(query)).limit(2).all()!
+    print(nearest.map(title_of))
+    close = Doc.filter(Doc.embedding.distance(query) < 0.1 && Doc.title != "cats").count()!
+    print(close)
+}
+
+run()!
+```
+
+```text output
+["cats", "dogs"]
+1
+```
+
+**Distances.** A vector column has three, each a number that is smaller for nearer vectors, used in `order_by` (nearest first; `.descending()` for farthest) and compared with a number in `filter`, `exclude` and the rest of a condition:
+
+| | |
+| --- | --- |
+| `Doc.embedding.distance(v)` | cosine distance: one minus the cosine of the angle between them, from 0 (same direction) to 2 |
+| `Doc.embedding.l2_distance(v)` | straight-line (Euclidean) distance |
+| `Doc.embedding.inner_product(v)` | the inner product, negated (as pgvector gives it), so that a larger product sorts first |
+
+**Sizes.** Every vector written to the column or searched with has its `n` numbers: another size fails with a `SqlError` (`a vector of size 2 where one of size 3 goes`) before the database is asked. `n` is 1 to 16000.
+
+**Each database's own vectors.** Postgres uses pgvector (`vector(n)` and its operators `<=>`, `<->`, `<#>`): its extension must be installed on the server, and the schema creates it (`CREATE EXTENSION IF NOT EXISTS vector`, which needs a superuser where the extension is not trusted: a superuser can create it once beforehand). MariaDB uses its `VECTOR(n)` with `VEC_DISTANCE_COSINE` and `VEC_DISTANCE_EUCLIDEAN`; MySQL its `VECTOR(n)`, with the distances written as plain SQL over the numbers, since its own distance function comes only with HeatWave; SQLite keeps the text `[0.1,0.2,0.3]` and measures with a function of the runtime. All give the same rows. Only a schema with a vector column needs MySQL 9 or MariaDB 11.7; older servers serve the others.
+
+**Indexes.** Without an index a search measures every row: exact, and fine for thousands of rows. `(index)` after the type (cosine) or `(index = l2)`, `(index = inner_product)` asks for an approximate index where the database has one, which is much faster on large tables but may miss a few of the nearest rows:
+
+- Postgres: an HNSW index for that distance (`doc_embedding_cosine`), at most 2000 numbers;
+- MariaDB: its `VECTOR INDEX`, for cosine or `l2`, one a table (the first column asking for one), on a column that is not optional;
+- MySQL and SQLite have none: the search stays exact.
+
+A search uses the index when it orders by the distance the index is for and has a `limit`. An indexed column cannot be optional. `dst migrations make` writes `Vector(n)` and `(index)` in its steps, and a migration makes and drops the indexes the schema gains and loses.
+
+Raw SQL reads a vector column as the database gives it: text on SQLite and Postgres, bytes on MySQL and MariaDB (write `VECTOR_TO_STRING(embedding)` or `VEC_ToText(embedding)` there).
+
+## Indexes
+
+The compiler reads every query of the program, so it knows which indexes they need: each table gets them when the program first uses its database, on SQLite, Postgres, MySQL, MariaDB and MongoDB. Redis needs none: it keeps a set of ids for each value of every plain column. Nothing is written for it.
+
+- A query's index holds the columns it compares with `==` (or reads with `contains` on a list of values, or compares with `none`), then the columns of its `order_by`, or else one column it compares with `<`, `<=`, `>` or `>=`. `Task.filter(Task.team == team && Task.status == "open").order_by(Task.created)` gives an index on `(team_id, status, created)`.
+- The columns of an `order_by` keep their directions, so that the database sorts nothing: `order_by(Project.position, Project.created_at.descending())` gives `(position, created_at DESC)`. An index is read backwards too, so when every column goes the same way (`order_by(Post.published.descending(), Post.created.descending())`) its columns are all ascending, and `(position, created_at DESC)` also serves `order_by(Project.position.descending(), Project.created_at)`.
+- A column that may be `none` sorts its `none` rows first going up and last going down on every database. Postgres puts `NULL` the other way unless told, so there the index says where they go, as the order does: `order_by(Task.due, Task.title.descending())` on a `due: Int?` gives `(due NULLS FIRST, title DESC)`, which serves that order and the opposite one with no sort.
+- One index serves every query whose `==` columns it starts with, in any order, followed by its order: the query above's index also serves `Task.filter(Task.status == "done" && Task.team == team)` and `Task.filter(Task.team == team)`, so they make none of their own. The compiler orders an index's columns so that it serves as many queries as it can.
+- A query comparing `id`, a `unique` column or a unique key's columns with `==` needs no index: the database has one already.
+- `||` gives an index for each side, when each side narrows the table: a side with only a text match (`contains`, `starts_with`...) reads every row anyway, so the other side gets none. Text matches, `!=` and `!` make no index, since an ordinary one would not help them.
+- Every reference column is indexed: deleting the row it refers to reads it, and so do queries through it. The link tables of [many-to-many relations](#many-to-many-relations) and the tables of [translated columns](#translated-columns) get the indexes their queries need too.
+- Rows come in the order of an `order_by` only: without one, the database picks, and an index can change its pick (an `||` read through two indexes, for example). Sort the rows whose order matters.
+- A query is read as one chain of calls: `Task.filter(...).order_by(...).limit(10)`. A query kept in a variable and narrowed later gives an index for each part.
+- A call of a function whose body is one query chain is read as the start of its caller's chain: with `fun projects_in_order() -> Project.Query { Project.order_by(Project.position, Project.created_at.descending()) }`, `projects_in_order().filter(Project.featured).limit(3)` gives one index, `(featured, position, created_at DESC)`. The caller's `order_by`, if it has one, replaces the function's. A function the program never calls counts as its own query.
+
+[Raw SQL](#raw-sql) is not read, so a column can be marked to be indexed whatever the queries are:
+
+```destrier check
+from sql import sqlite
+
+database Shop on sqlite(":memory:") {
+    table Item {
+        code: String (index)
+        price: Float
+    }
+}
+```
+
+The indexes are named `dst_`, the table's name, then the columns', each descending one followed by `desc` (`dst_task_team_id_status_created`, `dst_project_position_created_at_desc`), and are only ever added: a program never drops one, since another program using the same database may need it. `dst migrate` lists the indexes named so that the program no longer uses, with the statement dropping each, for you to run when no program needs it:
+
+```text
+Shop: index dst_task_status_created of table task is not used by this program; to drop it: DROP INDEX "dst_task_status_created"
+```
+
+The schema check ignores indexes, so adding them never makes a database differ from its declaration, and a migration does not list them. An index that cannot be made is said on standard error, and the program goes on without it. On MySQL and MariaDB a `TEXT` column (a `String` that is not `unique`) is indexed by its first 191 characters, which keeps four of them within InnoDB's limit; on MySQL the index a reference gets replaces the one the server makes for it. On a large table, making an index takes a while and holds writes to the table (on Postgres, it is not made `CONCURRENTLY`), so deploy a program with new queries when the table can wait, or make the index yourself first under its name: a program finds it there and leaves it.
+
 ## Raw SQL
 
 `Shop.query(sql)` runs a statement that gives rows, and `Shop.execute(sql)` one that changes them:
@@ -559,7 +738,7 @@ Tolkien: 2 books, 675 pages
 - `execute` gives the number of rows changed.
 - The compiler reads `SELECT`, `INSERT`, `UPDATE` and `DELETE` (with `WITH`, joins, subqueries, `UNION`, `RETURNING`, `ON CONFLICT` and the common functions). Anything else needs the list of tables it may change, which the compiler then trusts: `Shop.execute("VACUUM", tables = [])`, `Shop.execute("DELETE FROM ...", tables = [Order])`. Without it, such a statement is a compile error.
 
-At run time, SQLite checks every statement against the tables the compiler expected it to reach, and fails one that reaches another (which would mean the database does not match the schema). Postgres is checked once, against its catalog, when the program connects.
+At run time, SQLite checks every statement against the tables the compiler expected it to reach, and fails one that reaches another (which would mean the database does not match the schema). Postgres, MySQL and MariaDB are checked once, against their catalogs, when the program connects.
 
 ## Effects run in order per table
 
@@ -609,7 +788,7 @@ refused: Bank: no account matches
 70
 ```
 
-Two programs (or two threads) running `atomic` blocks on the same rows at once get what running them one after the other would give. SQLite lets one writing transaction run at a time; a block that only reads a database (as far as the compiler can follow its calls) reads one snapshot of it instead, alongside the others, which gives the same as running it alone. Postgres runs the block's transaction `SERIALIZABLE`: when it conflicts with another (it read rows another changed meanwhile), the block runs again from its start, after a short random pause, and the retry runs alone, holding the others back until it ends. Nothing the block did is visible before it ends (its prints and files are held), so a block that ran again cannot be told from one that ran once. After five tries, the conflict fails the block with a `SqlError`, like any other failure. Only the outermost `atomic` block runs again; a block inside another is part of its try.
+Two programs (or two threads) running `atomic` blocks on the same rows at once get what running them one after the other would give. SQLite lets one writing transaction run at a time; a block that only reads a database (as far as the compiler can follow its calls) reads one snapshot of it instead, alongside the others, which gives the same as running it alone. Postgres runs the block's transaction `SERIALIZABLE`, or `SERIALIZABLE READ ONLY DEFERRABLE` when the block only reads the database: such a block may wait a moment for a snapshot no running writer can make wrong, then reads it without the bookkeeping serializable transactions keep, so it never conflicts and never makes another conflict. When a block that writes conflicts with another (it read rows another changed meanwhile), the block runs again from its start, after a short random pause, and the retry runs alone, holding the others back until it ends. Nothing the block did is visible before it ends (its prints and files are held), so a block that ran again cannot be told from one that ran once. After five tries, the conflict fails the block with a `SqlError`, like any other failure. Only the outermost `atomic` block runs again; a block inside another is part of its try. A block that finds Postgres out of room for that bookkeeping ("out of shared memory", SQLSTATE 53200) runs again the same way. MySQL and MariaDB also run the block `SERIALIZABLE`, with a deadlock as the conflict (see [MySQL and MariaDB](#mysql-and-mariadb)). A statement that fails inside a block (a `unique` column already taken, a check) is undone alone, on both databases: the block may let the failure go (with `match`) and go on, and its other writes are committed. On Postgres, a plain `SELECT` is the exception, as it writes nothing and is not wrapped in a savepoint: when one fails and the block lets the failure go, the transaction is over, so the block's later statements fail at once with that same failure, and so does its commit, rather than dropping its writes silently.
 
 An `atomic` block may use only one database, since two databases cannot commit together: one that uses two is a compile error. When the block also writes files, the database commits first, then the files are put in place.
 
@@ -744,13 +923,14 @@ class SqlError {
 }
 ```
 
-Its `to_string()` is `"database: message"`, with the database's own message: `Shop: UNIQUE constraint failed: user.email` on SQLite, `Shop: duplicate key value violates unique constraint "user_email_key" (Key (email)=(a@x.com) already exists.)` on Postgres. A database that cannot be reached or does not match its schema fails each statement that uses it with a `SqlError`, too.
+Its `to_string()` is `"database: message"`, with the database's own message: `Shop: UNIQUE constraint failed: user.email` on SQLite, `Shop: duplicate key value violates unique constraint "user_email_key" (Key (email)=(a@x.com) already exists.)` on Postgres, `Shop: Duplicate entry 'a@x.com' for key 'user.email' (error 1062)` on MySQL. A database that cannot be reached or does not match its schema fails each statement that uses it with a `SqlError`, too.
 
 ## Not in this version
 
 - Undoing a migration: a mistake is fixed by a new migration.
 - Column types beyond those in the table above (times of day, bytes, JSON), and keys other than `id`.
-- Fetching ahead for loops written as `map` with a function, rather than `for`.
+- Changing a vector column's size in a migration: add a new column instead. Half-precision and sparse vectors.
+- Reading per-row queries together beyond `Table.column == row.field` (ranges, values computed from the row): those are compile errors inside a `for` loop over rows, and not checked for rows reached otherwise (a helper called with one row).
 - Translated enums and references, and removing one language of a row's translated values (`translate` and `save` add and change languages; raw SQL can delete from the translation table).
 - Functions and conversions (`to_float()`, `length()`) in `update` values: write them in raw SQL with `execute`.
 - Sorting by the rows of a relation (`order_by(Project.technologies.name)`), and relations in `update` values.

@@ -26,6 +26,7 @@ use crate::diagnostic::Diagnostic;
 use crate::lexer::{self, StringPiece, Token, TokenKind};
 use crate::source::Span;
 use crate::syntax::*;
+use std::collections::HashMap;
 
 /// Stop after this many errors: past this point they are mostly noise.
 const MAXIMUM_ERRORS: usize = 50;
@@ -76,6 +77,7 @@ pub fn parse_as_written(text: &str) -> (Program, Vec<Diagnostic>) {
     let (tokens, mut diagnostics) = lexer::lex(text);
     let mut parser = Parser::new(tokens);
     parser.resolve_enums = false;
+    parser.lower_items = false;
     let program = parser.program();
     diagnostics.append(&mut parser.diagnostics);
     diagnostics.sort_by_key(|diagnostic| diagnostic.span.start);
@@ -112,6 +114,9 @@ struct Parser {
     /// Whether to resolve `Enum.Variant` names after parsing (see
     /// [`crate::enums`]). The formatter wants the program as written.
     resolve_enums: bool,
+    /// Whether to lower list blocks and conditional list items to plain
+    /// lists (see [`crate::items`]). The formatter wants them as written.
+    lower_items: bool,
 }
 
 impl Parser {
@@ -122,6 +127,7 @@ impl Parser {
             diagnostics: Vec::new(),
             no_block: false,
             resolve_enums: true,
+            lower_items: true,
         }
     }
 
@@ -321,7 +327,13 @@ impl Parser {
                     self.nth_kind(1),
                     TokenKind::Fun | TokenKind::Class | TokenKind::Type
                 ) || (matches!(self.nth_kind(1), TokenKind::Identifier(word) if word == "enum")
-                    && matches!(self.nth_kind(2), TokenKind::Identifier(_))));
+                    && matches!(self.nth_kind(2), TokenKind::Identifier(_)))
+                    || (matches!(self.nth_kind(1), TokenKind::Identifier(word) if word == "store")
+                        && matches!(self.nth_kind(2), TokenKind::Identifier(_))
+                        && matches!(self.nth_kind(3), TokenKind::Colon))
+                    || (matches!(self.nth_kind(1), TokenKind::Identifier(word) if word == "redis")
+                        && matches!(self.nth_kind(2), TokenKind::Identifier(_))
+                        && matches!(self.nth_kind(3), TokenKind::Identifier(on) if on == "on")));
             if is_private {
                 self.advance();
                 let first = items.len();
@@ -340,7 +352,12 @@ impl Parser {
                             _ => None,
                         },
                         Item::App(app) => Some(&app.name),
-                        Item::Statement(_) | Item::Import(_) | Item::Migration(_) => None,
+                        Item::Store(store) => Some(&store.name),
+                        Item::Redis(block) => Some(&block.name),
+                        Item::Statement(_)
+                        | Item::Import(_)
+                        | Item::Migration(_)
+                        | Item::Foreign(_) => None,
                     };
                     private.extend(name.cloned());
                 }
@@ -364,10 +381,13 @@ impl Parser {
             page_paths: Vec::new(),
             admin_accounts: Vec::new(),
             listed_tables: Vec::new(),
+            imported_names: Vec::new(),
+            set_aside: Vec::new(),
         };
         if self.resolve_enums {
             crate::enums::resolve(&mut program);
         }
+        resolve_handles(&mut program, &mut self.diagnostics);
         program
     }
 
@@ -410,6 +430,32 @@ impl Parser {
                 Ok(Item::Database(self.database()?))
             }
             TokenKind::Identifier(word)
+                if word == "store"
+                    && matches!(self.nth_kind(1), TokenKind::Identifier(_))
+                    && matches!(self.nth_kind(2), TokenKind::Colon) =>
+            {
+                Ok(Item::Store(self.store()?))
+            }
+            TokenKind::Identifier(word)
+                if word == "redis"
+                    && matches!(self.nth_kind(1), TokenKind::Identifier(_))
+                    && matches!(self.nth_kind(2), TokenKind::Identifier(on) if on == "on") =>
+            {
+                let span = self.peek().span;
+                let block = self.redis()?;
+                Err(Diagnostic::error("Redis keys are declared in a database", span)
+                    .with_label("a `redis` block")
+                    .with_help(format!(
+                        "write `database {} on redis(url) {{ ... }}`: a database on Redis holds its keys and tables",
+                        block.name.name
+                    )))
+            }
+            TokenKind::Identifier(word)
+                if word == "foreign" && matches!(self.nth_kind(1), TokenKind::String(_)) =>
+            {
+                Ok(Item::Foreign(self.foreign()?))
+            }
+            TokenKind::Identifier(word)
                 if word == "migration"
                     && matches!(self.nth_kind(1), TokenKind::Identifier(_))
                     && matches!(self.nth_kind(2), TokenKind::LeftBrace) =>
@@ -437,6 +483,188 @@ impl Parser {
             }
             _ => Ok(Item::Statement(self.statement()?)),
         }
+    }
+
+    /// `foreign "library" { fun name(parameter: CType) -> CType = "symbol" }`.
+    /// `foreign` is not a reserved word: it starts a block only at the top
+    /// level, followed by a string.
+    fn foreign(&mut self) -> Result<Foreign> {
+        let start = self.advance().span.start;
+        let library = self.plain_string("the library's name")?;
+        self.expect(&TokenKind::LeftBrace, "`{` to start the foreign block")?;
+        self.skip_newlines();
+        let mut functions = Vec::new();
+        let mut handles = Vec::new();
+        while !self.at(&TokenKind::RightBrace) && !self.at_end() {
+            if matches!(self.peek_kind(), TokenKind::Identifier(word) if word == "handle") {
+                match self.foreign_handle() {
+                    Ok(handle) => {
+                        handles.push(handle);
+                        if let Err(diagnostic) = self.end_of_statement("handle") {
+                            self.recover(diagnostic);
+                        }
+                    }
+                    Err(diagnostic) => self.recover(diagnostic),
+                }
+                self.skip_newlines();
+                continue;
+            }
+            match self.foreign_function() {
+                Ok(function) => {
+                    functions.push(function);
+                    if let Err(diagnostic) = self.end_of_statement("foreign function") {
+                        self.recover(diagnostic);
+                    }
+                }
+                Err(diagnostic) => self.recover(diagnostic),
+            }
+            self.skip_newlines();
+        }
+        self.expect(&TokenKind::RightBrace, "`}` to end the foreign block")?;
+        Ok(Foreign {
+            library,
+            handles,
+            functions,
+            span: self.span_from(start),
+        })
+    }
+
+    /// `handle Name = "release"` in a foreign block.
+    fn foreign_handle(&mut self) -> Result<ForeignHandle> {
+        let start = self.advance().span.start;
+        let name = self.identifier("the handle's name")?;
+        if !self.eat(&TokenKind::Equal) {
+            return Err(self
+                .expected("`=` and the C function releasing it")
+                .with_help(format!(
+                    "name the function that frees a {0}: `handle {0} = \"{1}_free\"`",
+                    name.name,
+                    name.name.to_lowercase()
+                )));
+        }
+        let span = self.peek().span;
+        let release = self.plain_string("the release function's name")?;
+        check_c_name(&release, span)?;
+        Ok(ForeignHandle {
+            name,
+            release,
+            span: self.span_from(start),
+        })
+    }
+
+    /// `fun name(parameter: CType, ...) -> CType = "symbol"` in a foreign block.
+    fn foreign_function(&mut self) -> Result<ForeignFunction> {
+        let start = self.peek().span.start;
+        let pure = matches!(self.peek_kind(), TokenKind::Identifier(word) if word == "pure")
+            && self.nth_kind(1) == &TokenKind::Fun;
+        if pure {
+            self.advance();
+        }
+        if !self.at(&TokenKind::Fun) {
+            return Err(self.expected("`fun` in the foreign block").with_help(
+                "a foreign block declares C functions: `fun cosine(x: Float) -> Float = \"cos\"`",
+            ));
+        }
+        self.advance();
+        let name = self.identifier("a function name")?;
+        self.expect(
+            &TokenKind::LeftParenthesis,
+            "`(` to start the parameter list",
+        )?;
+        let mut parameters = Vec::new();
+        while !self.at(&TokenKind::RightParenthesis) {
+            let parameter = self.identifier("a parameter name")?;
+            if !self.eat(&TokenKind::Colon) {
+                return Err(Diagnostic::error(
+                    format!("parameter `{}` needs a C type", parameter.name),
+                    parameter.span,
+                )
+                .with_label("missing type")
+                .with_help(format!(
+                    "write `{}: Int32` or another C type",
+                    parameter.name
+                )));
+            }
+            let ty = self.foreign_type()?;
+            parameters.push((parameter, ty));
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+            self.skip_newlines();
+        }
+        self.expect(
+            &TokenKind::RightParenthesis,
+            "`)` to end the parameter list",
+        )?;
+        let result = if self.eat(&TokenKind::Arrow) {
+            Some(self.foreign_type()?)
+        } else {
+            None
+        };
+        let symbol = if self.eat(&TokenKind::Equal) {
+            let span = self.peek().span;
+            let symbol = self.plain_string("the C function's name")?;
+            check_c_name(&symbol, span)?;
+            Some(symbol)
+        } else {
+            check_c_name(&name.name, name.span)?;
+            None
+        };
+        if self.at(&TokenKind::LeftBrace) {
+            return Err(self
+                .expected("a new line")
+                .with_help("a foreign function has no body: its code is the C function's"));
+        }
+        Ok(ForeignFunction {
+            name,
+            parameters,
+            result,
+            symbol,
+            pure,
+            span: self.span_from(start),
+        })
+    }
+
+    /// One of the C type names of a foreign declaration (`Int32`, `String`,
+    /// ...), or a handle's name, with `?` after it when null stands for none.
+    /// Handles are looked up once the file is read ([`resolve_handles`]).
+    fn foreign_type(&mut self) -> Result<ForeignTypeExpression> {
+        let name = self.identifier("a C type")?;
+        let (ty, handle) = match ForeignType::from_name(&name.name) {
+            Some(ty) => (ty, None),
+            None => (
+                ForeignType::Handle,
+                Some((name.name.clone(), String::new())),
+            ),
+        };
+        let optional = self.eat(&TokenKind::Question);
+        Ok(ForeignTypeExpression {
+            ty,
+            handle,
+            optional,
+            span: self.span_from(name.span.start),
+        })
+    }
+
+    /// A string without interpolation.
+    fn plain_string(&mut self, what: &str) -> Result<String> {
+        let token = self.peek().clone();
+        if let TokenKind::String(pieces) = &token.kind {
+            let text = match pieces.as_slice() {
+                [] => String::new(),
+                [StringPiece::Text(text)] => text.clone(),
+                _ => {
+                    return Err(Diagnostic::error(
+                        format!("{what} can't contain interpolation"),
+                        token.span,
+                    )
+                    .with_label("a plain string is needed here"));
+                }
+            };
+            self.advance();
+            return Ok(text);
+        }
+        Err(self.expected(what))
     }
 
     /// `@expression` lines before a function or a class.
@@ -927,6 +1155,156 @@ impl Parser {
 
     /// `database Name on location { members }`. None of `database`, `on`,
     /// `table`, `view`, `trigger`, `unique` or `delete` is a reserved word.
+    /// `store Visits: Int`, then settings in parentheses: `(limit = 1000)`.
+    fn store(&mut self) -> Result<StoreDeclaration> {
+        let start = self.advance().span.start;
+        let name = self.identifier("a store name")?;
+        self.expect(
+            &TokenKind::Colon,
+            "`:` before the type of the store's values",
+        )?;
+        let value_type = self.type_expression()?;
+        let mut location = None;
+        let mut limit = None;
+        if matches!(self.peek_kind(), TokenKind::Identifier(on) if on == "on") {
+            self.advance();
+            let mut place = self.expression()?;
+            // `on redis(url) (limit = 10)` reads as a call of the location:
+            // its named arguments are the settings.
+            if let ExpressionKind::Call { callee, arguments } = &place.kind
+                && matches!(callee.kind, ExpressionKind::Call { .. })
+                && !arguments.is_empty()
+                && arguments.iter().all(|argument| argument.name.is_some())
+            {
+                for argument in arguments {
+                    let setting = argument.name.clone().expect("named");
+                    if setting.name != "limit" {
+                        return Err(Diagnostic::error(
+                            format!("a store has no setting `{}`", setting.name),
+                            setting.span,
+                        )
+                        .with_label("unknown setting")
+                        .with_help("the setting of a store is `limit`, the most keys it keeps"));
+                    }
+                    limit = Some(argument.value.clone());
+                }
+                place = callee.as_ref().clone();
+            }
+            location = Some(place);
+        }
+        if self.at(&TokenKind::LeftParenthesis) {
+            self.advance();
+            self.skip_newlines();
+            while !self.at(&TokenKind::RightParenthesis) && !self.at_end() {
+                let setting = self.identifier("a store setting")?;
+                self.expect(&TokenKind::Equal, "`=` after the setting's name")?;
+                let value = self.expression()?;
+                if setting.name == "limit" {
+                    if limit.is_some() {
+                        return Err(Diagnostic::error("`limit` is given twice", setting.span)
+                            .with_label("again here"));
+                    }
+                    limit = Some(value);
+                } else {
+                    return Err(Diagnostic::error(
+                        format!("a store has no setting `{}`", setting.name),
+                        setting.span,
+                    )
+                    .with_label("unknown setting")
+                    .with_help("the setting of a store is `limit`, the most keys it keeps"));
+                }
+                self.skip_newlines();
+                if self.at(&TokenKind::Comma) {
+                    self.advance();
+                    self.skip_newlines();
+                } else {
+                    break;
+                }
+            }
+            self.expect(
+                &TokenKind::RightParenthesis,
+                "`)` to end the store's settings",
+            )?;
+        }
+        Ok(StoreDeclaration {
+            name,
+            value_type,
+            limit,
+            location,
+            span: self.span_from(start),
+        })
+    }
+
+    /// `redis Cache on redis(url) { list Inbox(user: Int): Message ... }`,
+    /// one key per line. None of the kind words is reserved.
+    fn redis(&mut self) -> Result<RedisBlock> {
+        let start = self.advance().span.start;
+        let name = self.identifier("a name for the Redis keys")?;
+        self.advance(); // `on`
+        let location = self.with_no_block(true, |parser| parser.expression())?;
+        let open = self
+            .expect(&TokenKind::LeftBrace, "`{` to start the Redis keys")?
+            .span;
+        self.skip_newlines();
+        let mut keys = Vec::new();
+        while !self.at(&TokenKind::RightBrace) && !self.at_end() {
+            match self
+                .redis_key()
+                .and_then(|key| self.end_of_statement("Redis key").map(|()| key))
+            {
+                Ok(key) => keys.push(key),
+                Err(diagnostic) => self.recover(diagnostic),
+            }
+        }
+        self.expect_closing(&TokenKind::RightBrace, open, "`}` to end the Redis keys")?;
+        Ok(RedisBlock {
+            name,
+            location,
+            keys,
+            span: self.span_from(start),
+        })
+    }
+
+    /// `kind Name(parameters): Type`; a counter has no type.
+    fn redis_key(&mut self) -> Result<RedisKey> {
+        let kind = match self.peek_kind() {
+            TokenKind::Identifier(word) => RedisKind::from_word(word),
+            _ => None,
+        };
+        let Some(kind) = kind else {
+            return Err(self.expected(
+                "a Redis key: `value`, `counter`, `list`, `set`, `hash` or `channel`, then its name",
+            ));
+        };
+        let start = self.advance().span.start;
+        let name = self.identifier("the key's name")?;
+        let parameters = if self.at(&TokenKind::LeftParenthesis) {
+            self.parameters()?
+        } else {
+            Vec::new()
+        };
+        let value_type = if kind == RedisKind::Counter {
+            if self.at(&TokenKind::Colon) {
+                return Err(Diagnostic::error(
+                    "a counter holds an `Int`, so it has no type",
+                    self.peek().span,
+                )
+                .with_label("remove the type"));
+            }
+            None
+        } else {
+            self.expect(&TokenKind::Colon, "`:` before the type of the key's values")?;
+            Some(self.type_expression()?)
+        };
+        Ok(RedisKey {
+            kind,
+            name,
+            parameters,
+            value_type,
+            span: self.span_from(start),
+        })
+    }
+
     fn database(&mut self) -> Result<Database> {
         let start = self.advance().span.start;
         let name = self.identifier("a database name")?;
@@ -993,8 +1371,14 @@ impl Parser {
                     "table" => self.table().map(DatabaseMember::Table),
                     "view" => self.view().map(DatabaseMember::View),
                     "trigger" => self.trigger().map(DatabaseMember::Trigger),
-                    _ => Err(self
-                        .expected("`table`, `view`, `trigger`, `languages` or `migrate on open`")),
+                    word if RedisKind::from_word(word).is_some()
+                        && matches!(self.nth_kind(1), TokenKind::Identifier(_)) =>
+                    {
+                        self.redis_key().map(DatabaseMember::Key)
+                    }
+                    _ => Err(self.expected(
+                        "`table`, `view`, `trigger`, a Redis key (`value`, `counter`, `list`, `set`, `hash`, `channel`), `languages` or `migrate on open`",
+                    )),
                 };
             match member.and_then(|member| {
                 self.end_of_statement("table, view and trigger")
@@ -1238,10 +1622,59 @@ impl Parser {
         })
     }
 
-    /// `name: Type [= default] [unique] [on delete cascade|clear|restrict]`,
+    /// `name: Type [= default] [unique] [(index)] [on delete cascade|clear|restrict]`,
     /// or `name: List<Table> [through Table] [back name]`.
     fn column(&mut self) -> Result<Column> {
-        let field = self.field()?;
+        let sized = matches!(self.nth_kind(2), TokenKind::Identifier(word) if word == "Vector")
+            && matches!(self.nth_kind(3), TokenKind::LeftParenthesis);
+        let mut dimensions = None;
+        let field = if sized {
+            // `embedding: Vector(1536)`: a vector column with its size.
+            let name = self.identifier("a field name")?;
+            self.expect(&TokenKind::Colon, "`:` and a type")?;
+            let type_name = self.identifier("a type")?;
+            let mut type_expression = TypeExpression {
+                span: type_name.span,
+                kind: TypeKind::Named {
+                    name: type_name,
+                    arguments: Vec::new(),
+                },
+            };
+            let start = self.advance().span.start;
+            let size = match self.peek_kind() {
+                TokenKind::Integer(size) => *size,
+                _ => {
+                    return Err(self
+                        .expected("the vector's number of dimensions")
+                        .with_help("like `Vector(1536)`"));
+                }
+            };
+            self.advance();
+            self.expect(&TokenKind::RightParenthesis, "`)`")?;
+            dimensions = Some((size, self.span_from(start)));
+            // `Vector(3)?`: a vector a row may not have.
+            if self.eat(&TokenKind::Question) {
+                type_expression = TypeExpression {
+                    span: self.span_from(type_expression.span.start),
+                    kind: TypeKind::Optional(Box::new(type_expression)),
+                };
+            }
+            let default = if self.eat(&TokenKind::Equal) {
+                self.skip_newlines();
+                Some(self.expression()?)
+            } else {
+                None
+            };
+            Field {
+                name,
+                type_expression,
+                exposed: false,
+                default,
+            }
+        } else {
+            self.field()?
+        };
+        let mut index = None;
         let mut unique = false;
         let mut on_delete = None;
         let mut through = None;
@@ -1267,6 +1700,21 @@ impl Parser {
                 TokenKind::Identifier(word) if word == "unique" && !unique => {
                     self.advance();
                     unique = true;
+                }
+                TokenKind::LeftParenthesis
+                    if index.is_none()
+                        && matches!(self.nth_kind(1), TokenKind::Identifier(word) if word == "index") =>
+                {
+                    // `(index)` or `(index = l2)`.
+                    let start = self.advance().span.start;
+                    self.advance();
+                    let distance = if self.eat(&TokenKind::Equal) {
+                        Some(self.identifier("`cosine`, `l2` or `inner_product`")?)
+                    } else {
+                        None
+                    };
+                    self.expect(&TokenKind::RightParenthesis, "`)`")?;
+                    index = Some((distance, self.span_from(start)));
                 }
                 TokenKind::Identifier(word)
                     if word == "on"
@@ -1299,6 +1747,8 @@ impl Parser {
             on_delete,
             through,
             back,
+            dimensions,
+            index,
         })
     }
 
@@ -1374,11 +1824,13 @@ impl Parser {
     fn type_declaration(&mut self) -> Result<TypeDeclaration> {
         let start = self.expect(&TokenKind::Type, "`type`")?.span.start;
         let name = self.identifier("a type name")?;
+        let type_parameters = self.type_parameters()?;
         self.expect(&TokenKind::Equal, "`=`")?;
         self.skip_newlines();
         let value = self.type_expression()?;
         Ok(TypeDeclaration {
             name,
+            type_parameters,
             value,
             span: self.span_from(start),
         })
@@ -1930,7 +2382,10 @@ impl Parser {
             }
             match self.peek_kind() {
                 TokenKind::LeftParenthesis => {
-                    let arguments = self.arguments()?;
+                    let mut arguments = self.arguments()?;
+                    if self.at(&TokenKind::LeftBrace) && !self.no_block {
+                        arguments.push(self.block_argument()?);
+                    }
                     let span = self.span_from(expression.span.start);
                     expression = Expression {
                         kind: ExpressionKind::Call {
@@ -1948,6 +2403,17 @@ impl Parser {
                         kind: ExpressionKind::Field {
                             object: Box::new(expression),
                             field,
+                        },
+                        span,
+                    };
+                }
+                TokenKind::LeftBrace if !self.no_block && is_callable_name(&expression) => {
+                    let arguments = vec![self.block_argument()?];
+                    let span = self.span_from(expression.span.start);
+                    expression = Expression {
+                        kind: ExpressionKind::Call {
+                            callee: Box::new(expression),
+                            arguments,
                         },
                         span,
                     };
@@ -2107,6 +2573,29 @@ impl Parser {
         })
     }
 
+    /// A block after a call: its lines are the items of the call's last
+    /// list argument (see [`crate::items`]).
+    fn block_argument(&mut self) -> Result<Argument> {
+        let open = self.peek().span;
+        let block = self.block()?;
+        let span = block.span;
+        let value = if self.lower_items {
+            crate::items::lower(block.statements, span)
+        } else {
+            Expression {
+                kind: ExpressionKind::Block(block),
+                span,
+            }
+        };
+        Ok(Argument {
+            name: Some(Identifier {
+                name: crate::items::BLOCK_ARGUMENT.to_string(),
+                span: open,
+            }),
+            value,
+        })
+    }
+
     fn arguments(&mut self) -> Result<Vec<Argument>> {
         let open = self.expect(&TokenKind::LeftParenthesis, "`(`")?.span;
         let mut arguments = Vec::new();
@@ -2250,6 +2739,15 @@ impl Parser {
                     Ok(())
                 })?;
                 self.expect_closing(&TokenKind::RightBracket, open, "`,` or `]` in the list")?;
+                if self.lower_items {
+                    for element in &elements {
+                        crate::items::mark_item(element.span);
+                    }
+                }
+                if self.lower_items && elements.iter().any(crate::items::is_conditional) {
+                    let statements = elements.into_iter().map(Statement::Expression).collect();
+                    return Ok(crate::items::lower(statements, self.span_from(start)));
+                }
                 ExpressionKind::List(elements)
             }
             TokenKind::LeftBrace => ExpressionKind::Block(self.block()?),
@@ -2682,6 +3180,109 @@ static NEXT_CLOSE_SPAN: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(1 << 42);
 
 /// `name.close()` for a resource of `with`, with spans of its own.
+/// Fails unless `name` can name a C function.
+fn check_c_name(name: &str, span: Span) -> Result<()> {
+    let valid = name
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_');
+    if valid {
+        Ok(())
+    } else {
+        Err(
+            Diagnostic::error(format!("`{name}` is not a C function's name"), span)
+                .with_label("C names are letters, digits and `_`")
+                .with_help("give the C name after `=`: `fun name(...) -> Int32 = \"c_name\"`"),
+        )
+    }
+}
+
+/// Gives each handle named in the foreign blocks of a file its release
+/// function, and checks what a foreign function may take and give.
+fn resolve_handles(program: &mut Program, diagnostics: &mut Vec<Diagnostic>) {
+    let mut handles: HashMap<String, String> = HashMap::new();
+    for item in &program.items {
+        if let Item::Foreign(foreign) = item {
+            for handle in &foreign.handles {
+                if ForeignType::from_name(&handle.name.name).is_some() {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            format!("`{}` is a C type already", handle.name.name),
+                            handle.name.span,
+                        )
+                        .with_label("pick another name for the handle"),
+                    );
+                }
+                handles.insert(handle.name.name.clone(), handle.release.clone());
+            }
+        }
+    }
+    for item in &mut program.items {
+        let Item::Foreign(foreign) = item else {
+            continue;
+        };
+        for function in &mut foreign.functions {
+            let types = function
+                .parameters
+                .iter_mut()
+                .map(|(_, ty)| ty)
+                .chain(function.result.iter_mut());
+            for ty in types {
+                if let Some((name, release)) = &mut ty.handle {
+                    match handles.get(name.as_str()) {
+                        Some(found) => *release = found.clone(),
+                        None => {
+                            let names: Vec<&str> =
+                                ForeignType::ALL.iter().map(|(name, _)| *name).collect();
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "`{name}` is not a C type a foreign function can use"
+                                    ),
+                                    ty.span,
+                                )
+                                .with_label("unknown C type")
+                                .with_help(format!(
+                                    "use one of {}, or a handle declared in a foreign block of this file: `handle {name} = \"release_function\"`",
+                                    names.join(", ")
+                                )),
+                            );
+                        }
+                    }
+                }
+                if ty.optional
+                    && !matches!(
+                        ty.ty,
+                        ForeignType::String | ForeignType::Pointer | ForeignType::Handle
+                    )
+                {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            format!("a C `{}` can't be absent", ty.ty.name()),
+                            ty.span,
+                        )
+                        .with_label("only pointers can be null")
+                        .with_help("`?` goes after String, Pointer or a handle"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Whether a block after `expression` makes it a call: a name, or names
+/// joined by dots (`browser.div { ... }`).
+fn is_callable_name(expression: &Expression) -> bool {
+    match &expression.kind {
+        ExpressionKind::Name(_) => true,
+        ExpressionKind::Field { object, .. } => is_callable_name(object),
+        _ => false,
+    }
+}
+
 pub fn closing_call(name: &Identifier) -> Expression {
     let span = || {
         let start = NEXT_CLOSE_SPAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

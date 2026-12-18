@@ -69,6 +69,8 @@ Every design decision, newest areas last, with the date it was made and a link t
 | `now()` waits for the work above it | 2026-12-14 | [item 78](spec-questions.md#item-78) |
 | Items with effects run together when targets differ | 2026-12-14 | [item 79](spec-questions.md#item-79) |
 | Optional chaining left out for now; strings may span lines | 2026-12-14 | [item 80](spec-questions.md#item-80), [item 83](spec-questions.md#item-83) |
+| A block after a call fills its last `List` parameter; list items may be `if`, `?` and `for`; items convert through the item type's `from`. Page elements take attributes by name and children as a block; `dst fix` rewrites old pages | 2026-12-17 | [item 159](spec-questions.md#item-159) |
+| N+1 cannot happen: rows of one query load references and relations together, however reached; `filter`/`get` comparing a column with a row's field is rewritten into one `IN` query; any other query per row of a `for` loop over rows is a compile error | 2026-12-17 | [item 161](spec-questions.md#item-161) |
 
 ## Tooling
 
@@ -79,6 +81,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Releases for four platforms, nightly builds, install script | 2026-12-14 | [Releasing](releasing.md) |
 | Intel Macs dropped from releases; three platforms | 2026-12-16 | [Releasing](releasing.md) |
 | Documentation site built with mdBook, published on GitHub Pages | 2026-12-14 | [Writing these docs](contributing/docs.md) |
+| Packages from git repositories by URL: `destrier.toml`, Go-style minimal versions, `destrier.lock` checksums, allowed effects, `dst add` | 2026-12-16 | [item 151](spec-questions.md#item-151) |
 
 ## Standard library
 
@@ -92,6 +95,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | JSON: both `Json` values and typed classes, exact key names | 2026-12-13 | [item 69](spec-questions.md#item-69) |
 | HTTP: exact URL targets, status 400+ fails, simple and full forms | 2026-12-13 | [item 70](spec-questions.md#item-70) |
 | Library additions from the sample programs; `system` module | 2026-12-14 | [item 73](spec-questions.md#item-73), [item 74](spec-questions.md#item-74) |
+| Binary data: built-in `Bytes`, `to_text()` fails with `TextError`, bodies are bytes and take text or bytes | 2026-12-16 | [item 146](spec-questions.md#item-146) |
 
 ## Applications
 
@@ -125,5 +129,21 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Tables declared in files of their own, listed in their database as `table User`; the database's file is loaded with a table that a program imports | 2026-12-16 | [item 130](spec-questions.md#item-130) |
 | Uploads in S3-compatible buckets: `media` takes `Folder(path)` or a `storage.Bucket` (a shape both fit; `dst fix` rewrites `media = "..."`); `/media/` answered from the bucket through the server | 2026-12-16 | [item 135](spec-questions.md#item-135) |
 | Statements, schemas and migrations built database-neutral, then written per kind of database (`Backend`: SQLite, Postgres) at compile time; `connect(URL)` holds each backend's text and picks by driver; only values, list lengths and chained queries are put together when the program runs | 2026-12-16 | [item 136](spec-questions.md#item-136) |
+| Generic shapes (`type Source<T>`); `==` on lists, maps and sets; `for` over a map gives `Pair`s in key order; `Int.power` fails with `NegativeExponent` unless the exponent is a literal; `first<Int>([])`; `Int.to_string` as a function | 2026-12-16 | [item 137](spec-questions.md#item-137) |
+| Classes as map keys, set items and sorted items when they have `equals` and `compare(other) -> Int`; maps order by `compare` | 2026-12-16 | [item 139](spec-questions.md#item-139) |
+| Stores, shared state in memory: `store Visits: Int (limit = 1000)` declared like a database, `get`/`put`/`change`/`forget` by text key with optional expiry; writes held in atomic blocks and handlers (a clash reruns them); optional limit drops the least recently used key | 2026-12-16 | [item 140](spec-questions.md#item-140) |
+| OAuth sign-in: an `oauth([google(), github(), oidc(name, issuer)], secret)` middleware handles state, PKCE and the code exchange, and the app's own callback handler gets `who: OAuthUser` and answers `SignIn`; the app links identities to its users; websockets read `SignedIn` (upgrades go through the middleware) | 2026-12-16 | [item 141](spec-questions.md#item-141) |
+| Calling C libraries: `foreign "m" { fun cosine(x: Float) -> Float = "cos" }` with sized C types (`Int32`, `Size`, `Float32`, `String`, `Pointer`), `handle Name = "release"` freed after last use or by `with`, every call `T ! ForeignError` (range, NUL, `errno`, null), one target per library with `pure fun`, libraries by name, C file or library file | 2026-12-16 | [item 142](spec-questions.md#item-142) |
+| Process basics: `eprint` beside `print`; `system.exit(code)` (a barrier, drops open atomic blocks); `system.run(program, arguments, ...)` gives `Output ! RunError`, a non-zero exit code being a failure, and is a barrier like `sleep`; `run_all(commands)` runs several at once as one barrier | 2026-12-16 | [item 144](spec-questions.md#item-144) |
+| Postgres: atomic blocks that only read run `SERIALIZABLE READ ONLY DEFERRABLE` (no predicate locks); "out of shared memory" (53200) runs the block again; a failed statement in an atomic block is undone alone (statement savepoints, except plain `SELECT`s), so the block's other writes commit as on SQLite | 2026-12-16 | [item 145](spec-questions.md#item-145) |
+| Regular expressions in linear time with RE2's syntax (`regex` module), written as raw strings `r"..."` (a literal of the whole language); `hashing` module (SHA-2, SHA-3, MD5, SHA-1, HMAC) of text; UUIDs as a `Uuid` class (`random`, `time_ordered`, `parse`) that JSON, database columns (`UUID` in Postgres), route parameters and the admin know | 2026-12-16 | [item 147](spec-questions.md#item-147) |
+| Tests: `@test` on a function, a soft built-in `expect(condition)` showing both sides of a comparison, `dst test` finding tests in every `.dst` file and running each in its own process, in parallel, with fresh databases of the declared kind; no fixture system | 2026-12-16 | [item 148](spec-questions.md#item-148) |
+| Logging: named `Logger` objects (`name`, `fields`, `level`, `format`, `output`) with `debug`/`info`/`warning`/`error`; text on a terminal, JSON lines otherwise; standard output by default (standard error or a file by parameter); held like `print` in atomic blocks; `DESTRIER_LOG_LEVEL`/`DESTRIER_LOG_FORMAT` as defaults the code overrides; the server's request lines through `Server(logger = ...)`, on by default | 2026-12-16 | [item 149](spec-questions.md#item-149) |
+| Background jobs `@app.job(retries = 3)` queued with `job.later(...)`/`job.after(delay, ...)` once the handler succeeds; kept in memory or in `Server(jobs = Shop)`'s tables; schedules as typed values `@app.schedule(Every(minutes = 5))`, `Daily`, `Weekly`, `Monthly`; failed runs undone and retried with backoff, then kept as failed | 2026-12-16 | [item 150](spec-questions.md#item-150) |
+| MySQL and MariaDB: `mysql(url)` and `mariadb(url)` backends (or `connect` with `mysql://`, `mariadb://`), each writing its own SQL, spoken natively; tables `utf8mb4_bin` so text compares exactly; blocks `SERIALIZABLE`, a deadlock running them again | 2026-12-16 | [item 152](spec-questions.md#item-152) |
+| Effects wait for every earlier statement of their block holding a `return` or `fail` written out (a guard clause), whatever their target; `!` and `?` keep item 44's rule (issue #143) | 2026-12-16 | [item 153](spec-questions.md#item-153) |
+| Vector columns: `embedding: Vector(1536) (index)` with each database's own vectors (pgvector, MariaDB 11.7 and MySQL 9 `VECTOR`, exact on SQLite; newer servers only for a schema with vectors); `order_by(Doc.embedding.distance(v))`, `l2_distance`, `inner_product`, distances compared in conditions; MySQL measures in plain SQL; approximate indexes only when asked | 2026-12-16 | [item 155](spec-questions.md#item-155) |
+| MongoDB: one more backend (`mongo(url)`, `connect` with `mongodb://`) with the same table functions; raw SQL, views and triggers only where every backend has them, `Shop.command(json)` only on `mongo(...)`; `Int` ids; real transactions on a replica set; `$jsonSchema` validators and unique indexes, with migrations | 2026-12-16 | [item 156](spec-questions.md#item-156) |
+| Redis: `database Cache on redis(url) { table Visit {...}  list Inbox(user: Int): Message }` holds tables (the functions of every backend; filters narrowed by a set of ids per column value) and typed keys (value, counter, list, set, hash, channel; parameters make families, `Inbox(5)` is `Inbox:5`), values as JSON, `run(words)` for any command; channel handlers `@Cache.on(News)` and `listen()` loops; writes held until an atomic group commits (`MULTI`/`EXEC`, read keys watched, a clash reruns); `store X: T on redis(url)` keeps a store in Redis | 2026-12-16 | [item 157](spec-questions.md#item-157) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

@@ -1,4 +1,5 @@
-// SQL databases: SQLite and Postgres, both built into the runtime.
+// SQL databases: SQLite, Postgres, MySQL and MariaDB, all built into the
+// runtime.
 //
 // A database is declared with its schema and where it lives:
 //
@@ -17,8 +18,10 @@
 // Enum columns are stored as text through their JSON form.
 from json import parse, to_json
 // Date and Instant columns are stored as text in SQLite, as DATE and
-// TIMESTAMPTZ in Postgres.
+// TIMESTAMPTZ in Postgres, as DATE and DATETIME(6) (in UTC) in MySQL and
+// MariaDB.
 from time import Date, DateTime, Instant, TimeError, Zone
+from uuid import Uuid
 
 // Why a statement failed: the database's name and the database's message.
 class SqlError {
@@ -30,7 +33,8 @@ class SqlError {
     }
 }
 
-// Where a database lives: made by `sqlite`, `postgres` or `connect`.
+// Where a database lives: made by `sqlite`, `postgres`, `mysql`, `mariadb`
+// or `connect`.
 class Location {
     driver: String
     address: String
@@ -48,17 +52,51 @@ fun postgres(url: String) -> Location {
     Location("postgres", url)
 }
 
-// A database of either kind, by a URL whose start chooses it, so one program
+// A MySQL database (8.0 or later), by its URL:
+// `mysql://user:password@host:3306/name?ssl-mode=REQUIRED`.
+fun mysql(url: String) -> Location {
+    Location("mysql", url)
+}
+
+// A MariaDB database (10.6 or later), by its URL:
+// `mariadb://user:password@host:3306/name?ssl-mode=REQUIRED`.
+fun mariadb(url: String) -> Location {
+    Location("mariadb", url)
+}
+
+// A MongoDB database (6.0 or later, run as a replica set so writes can be
+// grouped in transactions), by its URL:
+// `mongodb://user:password@host:27017/name?tls=true`. Tables are
+// collections; raw SQL, views and triggers are not available on it.
+fun mongo(url: String) -> Location {
+    Location("mongo", url)
+}
+
+// A database of any kind, by a URL whose start chooses it, so one program
 // can use SQLite in one place and Postgres in another:
 //
 //     database Shop on connect(environment("SHOP_DATABASE") ?? "sqlite:shop.db") { ... }
 //
-// `sqlite:path` (also `sqlite:///absolute/path`, and `sqlite::memory:`) or
-// `postgres://...` (also `postgresql://...`). Any other URL fails every
-// statement with a `SqlError`.
+// `sqlite:path` (also `sqlite:///absolute/path`, and `sqlite::memory:`),
+// `postgres://...` (also `postgresql://...`), `mysql://...`,
+// `mariadb://...`, `mongodb://...` or `redis://...` (also `rediss://...`;
+// MongoDB and Redis are left out when the schema uses raw SQL, views or
+// triggers). Any other URL fails every statement with a `SqlError`.
 fun connect(url: String) -> Location {
     if url.starts_with("postgres://") || url.starts_with("postgresql://") {
         return Location("postgres", url)
+    }
+    if url.starts_with("mysql://") {
+        return Location("mysql", url)
+    }
+    if url.starts_with("mariadb://") {
+        return Location("mariadb", url)
+    }
+    if url.starts_with("mongodb://") {
+        return Location("mongo", url)
+    }
+    if url.starts_with("redis://") || url.starts_with("rediss://") {
+        return Location("redis", url)
     }
     if url.starts_with("sqlite:") {
         path = url.slice(7, url.length())
@@ -135,6 +173,36 @@ fun translated_default<T>(value: T) -> Translated<T> {
 
 // What a statement gave back: a flat list of cells, row after row, after the
 // number of columns, the number of rows changed and the number of rows.
+// A query comparing a column with a value of a row that one query read
+// with others: the generated code reads it for all of them at once (see
+// `runtime/sql.c`, "Rows read together").
+class Site {
+    // The rows' batch, and the place of the query in the program.
+    batch: String
+    // The column of the rows (in their query's cells) holding the value.
+    column: Int
+    slot: Int
+    // This row's value, encoded.
+    key: String
+    // The query's conditions before this one.
+    where_sql: String
+    parameters: List<String>
+    // This condition with a list in the value's place, and its values.
+    text: String
+    values: List<String>
+    place: Int
+    // The column compared, in the cells of the queried table.
+    far: Int
+}
+
+// The cells of a column, every row of `rows`.
+fun cells_of(rows: Rows, column: Int, index: Int, done: List<String>) -> List<String> {
+    if index >= rows.count {
+        return done
+    }
+    cells_of(rows, column, index + 1, done.append(rows.cell(index, column)))
+}
+
 class Rows {
     database: String
     columns: Int
@@ -249,6 +317,37 @@ class Rows {
         none
     }
 
+    fun uuid(row: Int, column: Int) -> Uuid ! SqlError {
+        self.optional_uuid(row, column)! ?? fail self.failure(row, column, "a Uuid")
+    }
+
+    fun optional_uuid(row: Int, column: Int) -> Uuid? ! SqlError {
+        text = self.optional_string(row, column)!
+        text? {
+            return match Uuid.parse(text) {
+                Failure(error) => fail SqlError(
+                    self.database,
+                    "column {column + 1}: {error.message}",
+                )
+                found => found
+            }
+        }
+        none
+    }
+
+    fun vector(row: Int, column: Int) -> List<Float> ! SqlError {
+        self.optional_vector(row, column)! ?? fail self.failure(row, column, "a vector")
+    }
+
+    // A vector as its text, `[1,2.5,3]` (MySQL writes `1.00000e+00`).
+    fun optional_vector(row: Int, column: Int) -> List<Float>? ! SqlError {
+        text = self.optional_string(row, column)!
+        text? {
+            return vector_of(text) ?? fail self.failure(row, column, "a vector")
+        }
+        none
+    }
+
     fun instant(row: Int, column: Int) -> Instant ! SqlError {
         self.optional_instant(row, column)! ?? fail self.failure(row, column, "an Instant")
     }
@@ -337,6 +436,64 @@ fun encode_instant(value: Instant) -> String {
     time = moment.time
     micro = time.nanosecond / 1000
     "s{moment.date} {padded(time.hour, 2)}:{padded(time.minute, 2)}:{padded(time.second, 2)}.{padded(micro, 6)}"
+}
+
+// A UUID as its lowercase text, tagged `u`: a `UUID` in Postgres, text in
+// SQLite.
+fun encode_uuid(value: Uuid) -> String {
+    "u{value.text}"
+}
+
+fun encode_optional_uuid(value: Uuid?) -> String {
+    value ? encode_uuid(value) : "n"
+}
+
+// A vector as its text, `[1,2.5,3]`, tagged `v`: MySQL and MariaDB are
+// given it as their binary form by the runtime.
+fun encode_vector(value: List<Float>) -> String {
+    "v[" + value.map(number_text).join(",") + "]"
+}
+
+fun encode_optional_vector(value: List<Float>?) -> String {
+    value ? encode_vector(value) : "n"
+}
+
+// A vector written or searched with, which must have its column's number
+// of dimensions: else a value tagged `e`, which the runtime fails with
+// before the database is asked.
+fun encode_vector_sized(value: List<Float>, size: Int) -> String {
+    if value.length() != size {
+        return "ea vector of size {value.length()} where one of size {size} goes"
+    }
+    encode_vector(value)
+}
+
+fun encode_optional_vector_sized(value: List<Float>?, size: Int) -> String {
+    value ? encode_vector_sized(value, size) : "n"
+}
+
+private fun number_text(number: Float) -> String {
+    "{number}"
+}
+
+// The numbers of a vector's text, `[1,2.5,3]`.
+fun vector_of(text: String) -> List<Float>? {
+    inside = text.trim()
+    if !inside.starts_with("[") || !inside.ends_with("]") {
+        return none
+    }
+    body = inside.slice(1, inside.length() - 1).trim()
+    if body.is_empty() {
+        empty: List<Float> = []
+        return empty
+    }
+    numbers_of(body.split(","), 0, [])
+}
+
+private fun numbers_of(pieces: List<String>, index: Int, done: List<Float>) -> List<Float>? {
+    piece = pieces.get(index) ?? return done
+    number = piece.trim().to_float() ?? return none
+    numbers_of(pieces, index + 1, done.append(number))
 }
 
 fun encode_optional_date(value: Date?) -> String {

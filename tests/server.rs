@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-const PROGRAM: &str = r#"from server import Server, Reply, Header, Tls, publish, Invalid, depends
+const PROGRAM: &str = r#"from server import Server, Reply, Header, Tls, publish, Invalid, depends, Every
 from system import environment
 from files import append_file, write_file
 from http import Request, Response
@@ -36,6 +36,11 @@ class NotFound {
 
 @app.middleware
 fun tag(request: Request, next: (Request) -> Response) -> Response {
+    // Bytes in, bytes out: the body back after a 0 and a 255.
+    if request.url == "/echo" {
+        marks = Bytes.from_list([0, 255]) ?? panic("bytes")
+        return Response(200, "OK", Map("content-type" -> "application/octet-stream"), marks + request.body)
+    }
     response = next(request)
     response.with(headers = response.headers.with("x-tag", "seen"))
 }
@@ -134,6 +139,46 @@ class Room {
     }
 }
 
+class Refused {
+    message: String
+
+    fun to_string() -> String {
+        self.message
+    }
+}
+
+// Runs after the request that queues it, on a job runner.
+@app.job(retries = 0)
+fun note(text: String) -> () ! Refused {
+    if text == "refuse" { fail Refused("refused on purpose") }
+    match append_file("jobs.log", "{text}\n") {
+        Failure(_) => ()
+        _ => ()
+    }
+}
+
+@app.post("/notes")
+fun queue_note(text: String) -> String {
+    note.later(text)
+    note.after(Duration.of_milliseconds(300), "{text} later")
+    "queued"
+}
+
+// A request that fails queues nothing.
+@app.post("/notes/undone")
+fun undone_note(text: String) -> String ! Invalid {
+    note.later(text)
+    fail Invalid("undone")
+}
+
+@app.schedule(Every(seconds = 1))
+fun beat() {
+    match append_file("beats.log", "beat\n") {
+        Failure(_) => ()
+        _ => ()
+    }
+}
+
 tls = if (environment("TEST_TLS") ?? "").is_empty() { none } else { Tls("cert.pem", "key.pem") }
 app.serve(port = 0, tls = tls)!
 "#;
@@ -148,6 +193,12 @@ struct Served {
 
 impl Served {
     fn start(name: &str, tls: bool) -> Served {
+        let environment: &[(&str, &str)] = if tls { &[("TEST_TLS", "1")] } else { &[] };
+        Served::start_program(name, PROGRAM, environment)
+    }
+
+    /// Builds `program` as `live.dst` in a new folder and runs it.
+    fn start_program(name: &str, program: &str, environment: &[(&str, &str)]) -> Served {
         let work =
             std::env::temp_dir().join(format!("destrier-server-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&work);
@@ -155,7 +206,7 @@ impl Served {
         std::fs::write(work.join("public/index.html"), "<h1>hi</h1>\n").unwrap();
         std::fs::write(work.join("public/sub/style.css"), "body {}\n").unwrap();
         std::fs::write(work.join("secret.txt"), "do not serve\n").unwrap();
-        std::fs::write(work.join("live.dst"), PROGRAM).unwrap();
+        std::fs::write(work.join("live.dst"), program).unwrap();
         let built = Command::new(env!("CARGO_BIN_EXE_dst"))
             .arg("build")
             .arg("live.dst")
@@ -167,7 +218,6 @@ impl Served {
             "live.dst does not compile:\n{}",
             String::from_utf8_lossy(&built.stderr)
         );
-        let environment: &[(&str, &str)] = if tls { &[("TEST_TLS", "1")] } else { &[] };
         Served::launch(work, "live", environment)
     }
 
@@ -354,6 +404,41 @@ fn routes_answer_over_the_network() {
 }
 
 #[test]
+fn bodies_that_are_not_text_go_through_unchanged() {
+    // Since spec item 146 a request's body reaches the program as it was
+    // sent (the runtime used to replace bytes that are not UTF-8), and an
+    // answer's bytes go out as they are.
+    let served = Served::start("bytes", false);
+    let body: Vec<u8> = (0..=255u8).rev().chain(0..=255u8).collect();
+    let mut stream = served.connect();
+    stream
+        .write_all(
+            format!(
+                "POST /echo HTTP/1.1\r\nHost: test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    stream.write_all(&body).unwrap();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    let split = answer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("an HTTP answer");
+    let head = String::from_utf8_lossy(&answer[..split]).to_lowercase();
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(
+        head.contains("content-type: application/octet-stream"),
+        "{head}"
+    );
+    let mut expected = vec![0u8, 255];
+    expected.extend(&body);
+    assert_eq!(&answer[split + 4..], expected.as_slice());
+}
+
+#[test]
 fn connections_are_kept_alive_and_bodies_may_be_chunked() {
     let served = Served::start("keep_alive", false);
     let text = served.raw(concat!(
@@ -406,6 +491,83 @@ fn a_panic_is_a_500_and_undoes_the_handler() {
     assert_eq!(served.get("/boom").status, 500);
     assert!(!served.work.join("boom.txt").exists());
     assert_eq!(served.get("/hello/after").body, "hello after");
+}
+
+#[test]
+fn jobs_and_schedules_run_while_serving() {
+    let served = Served::start("jobs", false);
+    assert_eq!(served.post("/notes?text=first", "").body, "queued");
+    assert_eq!(served.post("/notes/undone?text=undone", "").status, 422);
+    assert_eq!(served.post("/notes?text=refuse", "").body, "queued");
+    let read = |name: &str| std::fs::read_to_string(served.work.join(name)).unwrap_or_default();
+    let mut waited = 0;
+    while (!read("jobs.log").contains("first later") || read("beats.log").is_empty()) && waited < 50
+    {
+        std::thread::sleep(Duration::from_millis(100));
+        waited += 1;
+    }
+    let log = read("jobs.log");
+    assert!(log.starts_with("first\n"), "{log}");
+    assert!(log.contains("first later\n"), "{log}");
+    assert!(!log.contains("undone"), "{log}");
+    assert!(read("beats.log").starts_with("beat\n"));
+    let (code, printed) = served.stop();
+    assert_eq!(code, 0, "{printed}");
+    assert!(
+        printed.contains("server: job note failed, run 1 of 1, kept as failed: refused on purpose"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn job_runners_start_as_jobs_come() {
+    let served = Served::start_program(
+        "job-runners",
+        r#"from server import Server
+from files import write_file
+from time import sleep, Duration
+
+app = Server()
+
+@app.job(retries = 0)
+fun nap(name: String) {
+    sleep(Duration.of_milliseconds(1000))
+    match write_file("nap-{name}.txt", "done\n") {
+        Failure(_) => ()
+        _ => ()
+    }
+}
+
+@app.post("/naps")
+fun queue_naps() -> String {
+    nap.later("a")
+    nap.later("b")
+    nap.later("c")
+    nap.later("d")
+    "queued"
+}
+
+app.serve(port = 0)!
+"#,
+        &[],
+    );
+    let started = std::time::Instant::now();
+    assert_eq!(served.post("/naps", "").body, "queued");
+    let done = |name: &str| served.work.join(format!("nap-{name}.txt")).exists();
+    while !["a", "b", "c", "d"].iter().all(|name| done(name)) {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the naps never ended"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Four jobs of a second each: one runner waited for them, and three
+    // more started as they were taken.
+    assert!(
+        started.elapsed() < Duration::from_millis(2500),
+        "{:?} for four naps",
+        started.elapsed()
+    );
 }
 
 #[test]
@@ -585,6 +747,101 @@ fn websockets_read_path_query_headers_and_dependencies() {
     // A path that fits no websocket is an ordinary request.
     let (_, head) = upgrade(&served, "/rooms", "Token: ada-token\r\n");
     assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    let (code, printed) = served.stop();
+    assert_eq!(code, 0, "{printed}");
+}
+
+const SIGNED_IN_SOCKETS: &str = r#"from server import Server, Reply, SignIn, SignedIn, sessions
+
+app = Server(middleware = [sessions("a secret of at least thirty-two characters")])
+
+@app.post("/sign-in/{id}")
+fun sign_in(id: Int) -> SignIn<Int> {
+    SignIn(id, token = true)
+}
+
+// `on_open` reads who is signed in, from the cookie or a bearer token.
+@app.websocket("/inbox")
+class Inbox {
+    user: Int = 0
+
+    fun on_open(user: SignedIn<Int>) -> Reply<Inbox> {
+        Reply(self.with(user = user), send = ["hello user {user}"])
+    }
+
+    fun on_message(text: String) -> Reply<Inbox> {
+        Reply(self, send = ["{self.user}: {text}"])
+    }
+}
+
+// `SignedIn<Int>?` lets anyone in.
+@app.websocket("/lobby")
+class Lobby {
+    fun on_open(user: SignedIn<Int>?) -> Reply<Lobby> {
+        who = user? { "user {user}" } else { "a guest" }
+        Reply(self, send = ["hello {who}"])
+    }
+
+    fun on_message(text: String) -> Reply<Lobby> {
+        Reply(self)
+    }
+}
+
+app.serve(port = 0)!
+"#;
+
+#[test]
+fn websockets_read_who_is_signed_in() {
+    let served = Served::start_program("websocket-signed-in", SIGNED_IN_SOCKETS, &[]);
+    let signed = served.post("/sign-in/7", "");
+    assert_eq!(signed.status, 200, "{}", signed.body);
+    assert!(
+        signed.head.contains("set-cookie: session="),
+        "{}",
+        signed.head
+    );
+    let token = signed
+        .body
+        .split("\"access_token\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("a bearer token")
+        .to_string();
+    // The cookie holds the same sealed value as the token (the answer's
+    // head is in small letters here, so it is taken from the body).
+    let cookie = format!("session={token}");
+    // The session cookie.
+    let (mut stream, head) = upgrade(&served, "/inbox", &format!("Cookie: {cookie}\r\n"));
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    assert_eq!(read_frame(&mut stream).1, "hello user 7");
+    send_frame(&mut stream, 1, b"hi");
+    assert_eq!(read_frame(&mut stream).1, "7: hi");
+    // A bearer token.
+    let (mut stream, head) = upgrade(
+        &served,
+        "/inbox",
+        &format!("Authorization: Bearer {token}\r\n"),
+    );
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    assert_eq!(read_frame(&mut stream).1, "hello user 7");
+    // Nobody signed in: a 401.
+    let (mut refused, head) = upgrade(&served, "/inbox", "");
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    assert!(refusal_body(&mut refused, &head).contains("not signed in"));
+    // Another site's page may not open one with the user's cookie.
+    let (_, head) = upgrade(
+        &served,
+        "/inbox",
+        &format!("Cookie: {cookie}\r\nOrigin: https://evil.example\r\n"),
+    );
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    // An optional `SignedIn`.
+    let (mut stream, head) = upgrade(&served, "/lobby", "");
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    assert_eq!(read_frame(&mut stream).1, "hello a guest");
+    let (mut stream, head) = upgrade(&served, "/lobby", &format!("Cookie: {cookie}\r\n"));
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    assert_eq!(read_frame(&mut stream).1, "hello user 7");
     let (code, printed) = served.stop();
     assert_eq!(code, 0, "{printed}");
 }

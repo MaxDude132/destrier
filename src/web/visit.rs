@@ -79,6 +79,36 @@ pub fn walk_item<V: Visitor + ?Sized>(visitor: &mut V, item: &mut Item) {
         }
         Item::Statement(statement) => visitor.statement(statement),
         Item::TypeDeclaration(declaration) => visitor.type_expression(&mut declaration.value),
+        Item::Store(store) => {
+            visitor.type_expression(&mut store.value_type);
+            if let Some(limit) = &mut store.limit {
+                visitor.expression(limit);
+            }
+            if let Some(location) = &mut store.location {
+                visitor.expression(location);
+            }
+        }
+        Item::Redis(block) => {
+            visitor.expression(&mut block.location);
+            for key in &mut block.keys {
+                for parameter in &mut key.parameters {
+                    if let Parameter::Named {
+                        type_expression,
+                        default,
+                        ..
+                    } = parameter
+                    {
+                        visitor.type_expression(type_expression);
+                        if let Some(default) = default {
+                            visitor.expression(default);
+                        }
+                    }
+                }
+                if let Some(value_type) = &mut key.value_type {
+                    visitor.type_expression(value_type);
+                }
+            }
+        }
         Item::Table(table) => {
             for column in &mut table.columns {
                 visitor.type_expression(&mut column.field.type_expression);
@@ -109,7 +139,7 @@ pub fn walk_item<V: Visitor + ?Sized>(visitor: &mut V, item: &mut Item) {
         Item::App(app) => {
             visitor.arguments(&mut app.arguments);
         }
-        Item::Enum(_) | Item::Import(_) | Item::Migration(_) => {}
+        Item::Enum(_) | Item::Import(_) | Item::Migration(_) | Item::Foreign(_) => {}
     }
 }
 
@@ -259,6 +289,11 @@ pub fn walk_expression<V: Visitor + ?Sized>(visitor: &mut V, expression: &mut Ex
         }
         ExpressionKind::Partial { captured, .. } => {
             for value in captured {
+                visitor.expression(value);
+            }
+        }
+        ExpressionKind::Foreign(call) => {
+            for value in &mut call.arguments {
                 visitor.expression(value);
             }
         }

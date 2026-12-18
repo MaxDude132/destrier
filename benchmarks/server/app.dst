@@ -14,7 +14,15 @@ database Bench on sqlite("bench.db") {
         price: Float
         stock: Int
     }
+    table Sale {
+        item: Item
+        day: Int
+        quantity: Int
+    }
 }
+
+// Shared in-memory state (spec: stores): a counter every request bumps.
+store Visits: Int
 
 class Greeting {
     message: String
@@ -31,6 +39,14 @@ class Received {
     name: String
     lines: Int
     characters: Int
+}
+
+class NotText {
+    message: String
+
+    fun status() -> Int {
+        400
+    }
 }
 
 class Missing {
@@ -56,6 +72,41 @@ fun item(id: Int) -> Item ! Missing {
     }
 }
 
+class Visit {
+    visits: Int
+}
+
+class SaleLine {
+    item: String
+    quantity: Int
+}
+
+// A store shared by every request, changed atomically.
+@app.get("/visit")
+fun visit() -> Visit {
+    fun bump(count: Int?) -> Int {
+        (count ?? 0) + 1
+    }
+    Visit(Visits.change("home", bump))
+}
+
+// 20 rows and the row each one references: the references are read
+// together in one query (item 161), not one query per row.
+fun sales_of(day: Int) -> List<SaleLine> ! SqlError {
+    found = Sale.filter(Sale.day == day).order_by(Sale.id).limit(20).all()!
+    for sale in found {
+        SaleLine(sale.item!.name, sale.quantity)
+    }.to_list()
+}
+
+@app.get("/sales/{day}")
+fun sales(day: Int) -> List<SaleLine> ! Missing {
+    match sales_of(day % 50) {
+        Failure(_) => fail Missing("no sales {day}")
+        found => found
+    }
+}
+
 // A large JSON body read into a class.
 @app.post("/upload", status = 200)
 fun upload(body: Upload) -> Received {
@@ -67,8 +118,11 @@ fun upload(body: Upload) -> Received {
 
 // A large plain body, answered with a large plain body.
 @app.post("/echo", media_type = "text/plain", status = 200)
-fun echo(request: Request) -> String {
-    request.body
+fun echo(request: Request) -> String ! NotText {
+    match request.text() {
+        Failure(_) => fail NotText("the body is not UTF-8")
+        text => text
+    }
 }
 
 @app.websocket("/echo")
@@ -84,6 +138,11 @@ fun fill() -> () ! SqlError {
     if Item.count()! == 0 {
         for n in 1..=1000 {
             Item.create("item {n}", n.to_float() / 4.0, n % 17)!
+        }
+    }
+    if Sale.count()! == 0 {
+        for n in 0..20000 {
+            Sale.create(n % 1000 + 1, n % 50, n % 7 + 1)!
         }
     }
     ()

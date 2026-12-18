@@ -218,6 +218,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         span: Span,
     ) -> Result<(PointerValue<'ctx>, usize)> {
         let class = self.class_of(instance);
+        // A generic class's default instance holds the type arguments of
+        // wherever it was first made (`Handler.Message<Msg>`): an instance
+        // for other arguments (`Handler.Message<Never>`) keeps its own.
+        if !self.checked.types.classes[class].type_parameters.is_empty() {
+            return Ok((object, instance));
+        }
         let Some(default) = self.default_instance(class) else {
             return Ok((object, instance));
         };
@@ -589,6 +595,29 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         ))
     }
 
+    /// The instance an object of `instance` counts as once converted to the
+    /// shape `target`: the variant's instance for the shape's type
+    /// arguments when its fields are laid out the same. A piece built
+    /// before its type was known (`Html<Never>`, holding no message) then
+    /// matches the patterns of the `Html<Msg>` it joins.
+    fn converted_instance(&mut self, instance: usize, target: usize) -> usize {
+        let class = self.instances[instance].class;
+        let Some(wanted) = self.shape_value_instance(class, target) else {
+            return instance;
+        };
+        if wanted == instance {
+            return instance;
+        }
+        let have = self.instances[instance].fields.clone();
+        let want = self.instances[wanted].fields.clone();
+        let same = have.len() == want.len()
+            && have
+                .iter()
+                .zip(&want)
+                .all(|(a, b)| self.llvm_type(a) == self.llvm_type(b));
+        if same { wanted } else { instance }
+    }
+
     /// `ptr convert(ptr table)`: the table of the same object for another
     /// shape. Its body is written by [`Self::finish_dynamic_conversions`].
     fn dynamic_conversion(&mut self, source: usize, target: usize) -> FunctionValue<'ctx> {
@@ -614,11 +643,20 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.lower_function_body(&key)?;
             }
             let mut missing = Vec::new();
-            for (source, target) in self.dynamic_conversions.keys() {
-                for (instance, shape) in self.vtables.keys() {
-                    if shape == source && !self.vtables.contains_key(&(*instance, *target)) {
-                        missing.push((*instance, *target));
-                    }
+            let pairs: Vec<(usize, usize)> = self
+                .dynamic_conversions
+                .keys()
+                .flat_map(|(source, target)| {
+                    self.vtables
+                        .keys()
+                        .filter(move |(_, shape)| shape == source)
+                        .map(move |(instance, _)| (*instance, *target))
+                })
+                .collect();
+            for (instance, target) in pairs {
+                let instance = self.converted_instance(instance, target);
+                if !self.vtables.contains_key(&(instance, target)) {
+                    missing.push((instance, target));
                 }
             }
             if missing.is_empty() && self.pending.is_empty() {
@@ -657,7 +695,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             for held in instances {
                 let block = self.context.append_basic_block(function, "case");
                 self.builder.position_at_end(block);
-                let converted = self.vtables[&(held, target)].as_pointer_value();
+                let as_instance = self.converted_instance(held, target);
+                let converted = self.vtables[&(as_instance, target)].as_pointer_value();
                 self.builder.build_return(Some(&converted))?;
                 cases.push((self.context.i64_type().const_int(held as u64, false), block));
             }

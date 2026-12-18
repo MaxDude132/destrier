@@ -1,0 +1,167 @@
+// A portfolio site's pages, like the Django port that measured the page path:
+// a home page, a project list, a blog list and a post, each from the API.
+from browser import Page,
+    Html,
+    Step,
+    Fetched,
+    Location,
+    div,
+    h1,
+    h2,
+    h3,
+    p,
+    ul,
+    li,
+    a,
+    span,
+    section,
+    article,
+    header,
+    footer,
+    nav,
+    main,
+    strong,
+    small,
+    fetch,
+    title,
+    set_meta,
+    link_to,
+    url_for,
+    status
+from json import parse
+from shared import Home, Technology, Feature, Project, Post
+
+enum Msg {
+    Opened { at: Location }
+    Loaded { reply: Fetched }
+}
+
+class Site {
+    home: Home = Home()
+    found: Bool = true
+}
+
+app = Page(Site(), missing, update, opened = Msg.Opened)
+
+fun frame(site: Site, content: List<Html<Msg>>) -> Html<Msg> {
+    div(classes = "site") {
+        header(classes = "top") {
+            nav {
+                link_to(url_for(home)) { "Home" }
+                link_to(url_for(projects)) { "Projects" }
+                link_to(url_for(blog)) { "Blog" }
+            }
+        }
+        main(classes = "content", children = content)
+        footer(classes = "bottom") { small { "Made with Destrier" } }
+    }
+}
+
+fun technology(each: Technology) -> Html<Msg> {
+    li(classes = "technology level-{each.level}") {
+        strong { each.name }
+        span(classes = "level") { "{each.level} / 5" }
+    }
+}
+
+fun feature(each: Feature) -> Html<Msg> {
+    article(classes = "feature") {
+        h3 { each.title }
+        p { each.text }
+    }
+}
+
+fun project(each: Project) -> Html<Msg> {
+    fun used(name: String) -> Html<Msg> {
+        li(classes = "tag") { name }
+    }
+    article(classes = "project") {
+        h3 { a(href = "/en/projects/{each.slug}/") { each.name } }
+        p(classes = "summary") { each.summary }
+        ul(classes = "tags", children = each.technologies.map(used))
+    }
+}
+
+fun post_item(each: Post) -> Html<Msg> {
+    article(classes = "post-item") {
+        h3 { link_to(url_for(post, slug = each.slug)) { each.title } }
+        p { each.summary }
+    }
+}
+
+@app.route("/en/")
+fun home(site: Site) -> Html<Msg> {
+    frame(
+        site,
+        [
+            section(classes = "hero") {
+                h1 { "Hello, I build things" }
+                p { "A portfolio of projects, notes and posts." }
+            },
+            section(classes = "technologies") {
+                h2 { "Technologies" }
+                ul(children = site.home.technologies.map(technology))
+            },
+            section(
+                classes = "features",
+                children = [h2 { "What I do" }] + site.home.features.map(feature),
+            ),
+            section(
+                classes = "projects",
+                children = [h2 { "Projects" }] + site.home.projects.map(project),
+            ),
+            section(
+                classes = "posts",
+                children = [h2 { "Latest posts" }] + site.home.posts.map(post_item),
+            ),
+        ],
+    )
+}
+
+@app.route("/en/projects/")
+fun projects(site: Site) -> Html<Msg> {
+    frame(site, [h1 { "Projects" }] + site.home.projects.map(project))
+}
+
+@app.route("/en/blog/")
+fun blog(site: Site) -> Html<Msg> {
+    frame(site, [h1 { "Blog" }] + site.home.posts.map(post_item))
+}
+
+@app.route("/en/blog/{slug}/")
+fun post(site: Site, slug: String) -> Html<Msg> {
+    fun named(each: Post) -> Bool {
+        each.slug == slug
+    }
+    match site.home.posts.filter(named).first() {
+        none => missing(site)
+        found => frame(
+            site,
+            [
+                article(classes = "post") {
+                    h1 { found.title }
+                    p { found.body }
+                },
+            ],
+        )
+    }
+}
+
+fun missing(site: Site) -> Html<Msg> {
+    h1 { "Not found" }
+}
+
+fun update(site: Site, message: Msg) -> Step<Site, Msg> {
+    match message {
+        Msg.Opened { at } => Step(site, [fetch("/api/home?lang=en", Msg.Loaded)])
+        Msg.Loaded { reply } => match parse<Home>(reply.body) {
+            Failure(_) => Step(site.with(found = false), [status(500)])
+            loaded => Step(
+                site.with(home = loaded),
+                [title("Portfolio"), set_meta("description", "Projects and posts")],
+            )
+        }
+    }
+}
+
+app.start()

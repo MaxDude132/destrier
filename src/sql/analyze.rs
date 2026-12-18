@@ -23,6 +23,12 @@ pub enum Kind {
     /// A `time.Instant`: `TIMESTAMPTZ` in Postgres, UTC text
     /// `YYYY-MM-DD HH:MM:SS.ffffff` in SQLite.
     Instant,
+    /// A `uuid.Uuid`: `UUID` in Postgres, lowercase text in SQLite (spec
+    /// item 147).
+    Uuid,
+    /// A `Vector(n)` of `n` Floats: pgvector's `vector(n)` in Postgres,
+    /// `VECTOR(n)` in MySQL and MariaDB, `[1,2.5,3]` text in SQLite.
+    Vector(u32),
 }
 
 impl Kind {
@@ -34,6 +40,8 @@ impl Kind {
             Kind::Bool => "Bool",
             Kind::Date => "Date",
             Kind::Instant => "Instant",
+            Kind::Uuid => "Uuid",
+            Kind::Vector(_) => "List<Float>",
         }
     }
 }
@@ -1533,6 +1541,7 @@ impl Parser<'_> {
             "text" | "varchar" | "char" | "character" | "string" => Kind::String,
             "boolean" | "bool" => Kind::Bool,
             "date" => Kind::Date,
+            "uuid" => Kind::Uuid,
             "timestamptz" | "datetime" => Kind::Instant,
             "timestamp" => {
                 // `TIMESTAMP WITH TIME ZONE`, `TIMESTAMP WITHOUT TIME ZONE`

@@ -19,13 +19,24 @@ use std::process::Command;
 use std::sync::Once;
 
 /// The runtime's source, compiled and linked into every program.
-const RUNTIME: &str = include_str!("../runtime/runtime.c");
+const RUNTIME: &str = concat!(
+    include_str!("../runtime/runtime.c"),
+    "\n",
+    // Regular expressions (spec item 147), in every program and page.
+    include_str!("../runtime/regex.c")
+);
 
 /// The runtime's stand-ins for threads and signals in a browser.
 const WEB_HEADER: &str = include_str!("../runtime/web.h");
 
 /// The runtime's part for SQL databases, added to programs that use them.
 const SQL_RUNTIME: &str = include_str!("../runtime/sql.c");
+
+/// Its MySQL and MariaDB driver, included by `sql.c`.
+const MYSQL_RUNTIME: &str = include_str!("../runtime/mysql.c");
+
+/// Its MongoDB driver, included by `sql.c`.
+const MONGO_RUNTIME: &str = include_str!("../runtime/mongo.c");
 
 /// The runtime's part for web servers, added to programs that serve.
 const SERVER_RUNTIME: &str = include_str!("../runtime/server.c");
@@ -35,6 +46,10 @@ const SECURITY_RUNTIME: &str = include_str!("../runtime/security.c");
 
 /// The runtime's mail part: an SMTP client.
 const MAIL_RUNTIME: &str = include_str!("../runtime/mail.c");
+/// The Redis client, for programs that declare Redis keys or keep a store
+/// in Redis.
+const REDIS_RUNTIME: &str = include_str!("../runtime/redis.c");
+const REDIS_TABLES_RUNTIME: &str = include_str!("../runtime/redis_tables.c");
 
 /// SQLite (and the other bundled C libraries), compiled when `dst` was built.
 const SQL_LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libdestrier_bundled.a"));
@@ -148,6 +163,24 @@ fn optimized_module<'ctx>(
         codegen::generate_for(context, program, checked, source, threads).map_err(program_error)?;
     module.set_triple(&machine.get_triple());
     module.set_data_layout(&machine.get_target_data().get_data_layout());
+    // The debugger's stack has a frame per call: nothing is inlined.
+    if crate::probes::mode() == Some(crate::probes::Mode::Debug) {
+        use inkwell::attributes::{Attribute, AttributeLoc};
+        let never = Attribute::get_named_enum_kind_id("noinline");
+        let always = Attribute::get_named_enum_kind_id("alwaysinline");
+        for function in module.get_functions() {
+            if function.count_basic_blocks() > 0
+                && function
+                    .get_enum_attribute(AttributeLoc::Function, always)
+                    .is_none()
+            {
+                function.add_attribute(
+                    AttributeLoc::Function,
+                    context.create_enum_attribute(never, 0),
+                );
+            }
+        }
+    }
     module
         .run_passes("default<O2>", machine, PassBuilderOptions::create())
         .map_err(|error| BuildError::Tool(format!("LLVM optimization failed: {error}")))?;
@@ -335,6 +368,7 @@ struct Uses {
     server: bool,
     security: bool,
     mail: bool,
+    redis: bool,
 }
 
 impl Uses {
@@ -350,8 +384,17 @@ impl Uses {
             ]
             .iter()
             .any(|name| module.get_function(name).is_some()),
-            security: module.get_function("destrier_security_run").is_some(),
+            security: ["destrier_security_run", "destrier_hash_run"]
+                .iter()
+                .any(|name| module.get_function(name).is_some()),
             mail: module.get_function("destrier_mail_run").is_some(),
+            redis: [
+                "destrier_redis_run",
+                "destrier_redis_listen",
+                "destrier_redis_subscribe",
+            ]
+            .iter()
+            .any(|name| module.get_function(name).is_some()),
         }
     }
 
@@ -362,6 +405,7 @@ impl Uses {
             (self.server, 's'),
             (self.security, 'c'),
             (self.mail, 'm'),
+            (self.redis, 'r'),
         ]
         .iter()
         .filter(|(used, _)| *used)
@@ -375,6 +419,7 @@ impl Uses {
             server: text.contains('s'),
             security: text.contains('c'),
             mail: text.contains('m'),
+            redis: text.contains('r'),
         }
     }
 }
@@ -392,6 +437,24 @@ pub struct ProgramObject {
     work: WorkDirectory,
     object: PathBuf,
     uses: Uses,
+    foreign: Foreign,
+}
+
+/// The C side of a program's `foreign` blocks: the functions written for
+/// its calls (`None` without foreign functions) and the libraries to link.
+#[derive(Clone, Default)]
+struct Foreign {
+    source: Option<String>,
+    libraries: Vec<String>,
+}
+
+impl Foreign {
+    fn of(program: &Program) -> Self {
+        Foreign {
+            source: crate::foreign::source(program),
+            libraries: crate::foreign::libraries(program),
+        }
+    }
 }
 
 /// Compiles a program to an object file. With `key` (a [`cache_key`] of
@@ -427,6 +490,7 @@ pub fn compile_program(
             work,
             object,
             uses: Uses::read(&uses),
+            foreign: Foreign::of(program),
         });
     }
     let machine = target_machine()?;
@@ -452,7 +516,12 @@ pub fn compile_program(
             keep_in_cache(&object, object_name);
         }
     }
-    Ok(ProgramObject { work, object, uses })
+    Ok(ProgramObject {
+        work,
+        object,
+        uses,
+        foreign: Foreign::of(program),
+    })
 }
 
 /// Links a compiled program with the runtime into the executable `output`,
@@ -476,6 +545,8 @@ pub fn link_program(
     if uses.sql {
         source.push_str("\n#include \"sql.c\"\n");
         std::fs::write(work.path.join("sql.c"), SQL_RUNTIME).map_err(write_error)?;
+        std::fs::write(work.path.join("mysql.c"), MYSQL_RUNTIME).map_err(write_error)?;
+        std::fs::write(work.path.join("mongo.c"), MONGO_RUNTIME).map_err(write_error)?;
         extra.push("-DDESTRIER_SQL".into());
     }
     let mut objects = vec![compiled.object.clone()];
@@ -502,9 +573,18 @@ pub fn link_program(
         std::fs::write(work.path.join("mail.c"), MAIL_RUNTIME).map_err(write_error)?;
         extra.push("-DDESTRIER_MAIL".into());
     }
+    // Tables may be kept in Redis: a program using SQL gets the Redis part
+    // too, with its tables (redis_tables.c).
+    if uses.redis || uses.sql {
+        source.push_str("\n#include \"redis.c\"\n");
+        std::fs::write(work.path.join("redis.c"), REDIS_RUNTIME).map_err(write_error)?;
+        std::fs::write(work.path.join("redis_tables.c"), REDIS_TABLES_RUNTIME)
+            .map_err(write_error)?;
+        extra.push("-DDESTRIER_REDIS".into());
+    }
     std::fs::write(&runtime, &source).map_err(write_error)?;
     let defines: Vec<std::ffi::OsString> = std::mem::take(&mut extra);
-    if uses.sql || uses.server || uses.security || uses.mail {
+    if uses.sql || uses.server || uses.security || uses.mail || uses.redis {
         let library = work.path.join("libdestrier_bundled.a");
         std::fs::write(&library, SQL_LIBRARY).map_err(write_error)?;
         extra.push(library.into_os_string());
@@ -525,12 +605,38 @@ pub fn link_program(
     }
     let runtime_object = compiled_runtime(&compiler, &flags, &source, work)?;
     timed("program: runtime", started);
+    // The functions calling C libraries, compiled with the program (they
+    // are small, and change with its declarations), then the libraries.
+    if let Some(glue) = &compiled.foreign.source {
+        let glue_source = work.path.join("foreign.c");
+        std::fs::write(&glue_source, glue).map_err(write_error)?;
+        let glue_object = work.path.join("foreign.o");
+        let result = Command::new(&compiler)
+            .args(["-O2", "-std=c11", "-w", "-fno-builtin", "-fPIC", "-c", "-o"])
+            .arg(&glue_object)
+            .arg(&glue_source)
+            .output()
+            .map_err(|error| {
+                BuildError::Tool(format!(
+                    "cannot run the C compiler `{compiler}` for the foreign functions: {error}"
+                ))
+            })?;
+        if !result.status.success() {
+            return Err(BuildError::Tool(format!(
+                "compiling the foreign functions with `{compiler}` failed:\n{}",
+                String::from_utf8_lossy(&result.stderr)
+            )));
+        }
+        objects.push(glue_object);
+    }
+    let libraries = foreign_libraries(&compiler, &compiled.foreign.libraries, work)?;
     let result = Command::new(&compiler)
         .arg("-O2")
         .arg("-o")
         .arg(output)
         .args(&objects)
         .arg(&runtime_object)
+        .args(&libraries)
         .args(&extra)
         .arg("-lm")
         .arg("-pthread")
@@ -549,6 +655,69 @@ pub fn link_program(
     }
     timed("program: linked", started);
     Ok(())
+}
+
+/// What the linker is given for the libraries of foreign blocks: `-lm` for
+/// a name, the file for a path (a C file compiled first), and the folders
+/// of `DESTRIER_LIBRARY_PATH` to search, also when the program runs.
+fn foreign_libraries(
+    compiler: &str,
+    libraries: &[String],
+    work: &WorkDirectory,
+) -> Result<Vec<std::ffi::OsString>, BuildError> {
+    let mut arguments: Vec<std::ffi::OsString> = Vec::new();
+    if libraries.is_empty() {
+        return Ok(arguments);
+    }
+    let mut folders: Vec<PathBuf> = std::env::var_os("DESTRIER_LIBRARY_PATH")
+        .map(|paths| std::env::split_paths(&paths).collect())
+        .unwrap_or_default();
+    for (index, library) in libraries.iter().enumerate() {
+        if !crate::modules::is_library_path(library) {
+            arguments.push(format!("-l{library}").into());
+            continue;
+        }
+        let path = PathBuf::from(library);
+        if !path.is_file() {
+            return Err(BuildError::Tool(format!(
+                "the foreign block's library `{library}` does not exist"
+            )));
+        }
+        if library.ends_with(".c") {
+            let object = work.path.join(format!("foreign-{index}.o"));
+            let result = Command::new(compiler)
+                .args(["-O2", "-fPIC", "-c", "-o"])
+                .arg(&object)
+                .arg(&path)
+                .output()
+                .map_err(|error| {
+                    BuildError::Tool(format!("cannot run the C compiler `{compiler}`: {error}"))
+                })?;
+            if !result.status.success() {
+                return Err(BuildError::Tool(format!(
+                    "compiling `{library}` with `{compiler}` failed:\n{}",
+                    String::from_utf8_lossy(&result.stderr)
+                )));
+            }
+            arguments.push(object.into_os_string());
+        } else {
+            if (library.ends_with(".so") || library.ends_with(".dylib"))
+                && let Some(folder) = path.parent()
+            {
+                folders.push(folder.to_path_buf());
+            }
+            arguments.push(path.into_os_string());
+        }
+    }
+    for folder in folders {
+        let mut search = std::ffi::OsString::from("-L");
+        search.push(&folder);
+        arguments.insert(0, search);
+        let mut run = std::ffi::OsString::from("-Wl,-rpath,");
+        run.push(&folder);
+        arguments.push(run);
+    }
+    Ok(arguments)
 }
 
 /// The runtime compiled to an object file: `runtime.c` in `work` (`source`,
@@ -609,9 +778,13 @@ fn compiled_runtime(
         source,
         WEB_HEADER,
         SQL_RUNTIME,
+        MYSQL_RUNTIME,
+        MONGO_RUNTIME,
         SERVER_RUNTIME,
         SECURITY_RUNTIME,
         MAIL_RUNTIME,
+        REDIS_RUNTIME,
+        REDIS_TABLES_RUNTIME,
         EMBEDDED_DECLARATIONS,
     ] {
         key.add(part.as_bytes());
@@ -759,6 +932,13 @@ fn cache_folder() -> Option<PathBuf> {
         }
         return Some(PathBuf::from(folder));
     }
+    user_cache_folder()
+}
+
+/// The user's cache folder for dst, whatever `DESTRIER_CACHE` says:
+/// `$XDG_CACHE_HOME/destrier`, `~/Library/Caches/destrier` on macOS, or
+/// `~/.cache/destrier`.
+pub fn user_cache_folder() -> Option<PathBuf> {
     if let Some(folder) = std::env::var_os("XDG_CACHE_HOME").filter(|folder| !folder.is_empty()) {
         return Some(PathBuf::from(folder).join("destrier"));
     }
@@ -832,8 +1012,9 @@ pub const PAGE_SCRIPT: &str = include_str!("../runtime/destrier.js");
 
 /// The modules a page cannot use: they need files, a network server or the
 /// process (spec item: what runs in the browser).
-pub const NOT_IN_BROWSER: [&str; 8] = [
-    "files", "system", "sql", "server", "http", "security", "mail", "storage",
+pub const NOT_IN_BROWSER: [&str; 12] = [
+    "files", "system", "sql", "server", "http", "security", "mail", "storage", "oauth", "log",
+    "hashing", "uuid",
 ];
 
 /// What a page's renderer gives for one path: the head's HTML (its title,
@@ -956,6 +1137,12 @@ pub fn build_web(
     reload: Option<u16>,
     head: &crate::head::PageHead,
 ) -> Result<(), BuildError> {
+    if let Some(call) = crate::foreign::calls(program).first() {
+        return Err(BuildError::Tool(format!(
+            "a page in the browser cannot call C libraries: `{}` of the foreign block `{}` is in its code (keep foreign blocks in files only the server imports)",
+            call.symbol, call.library
+        )));
+    }
     let machine = web_machine()?;
     let context = Context::create();
     let module = optimized_module(&context, program, checked, None, &machine)?;

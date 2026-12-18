@@ -59,7 +59,7 @@ fun run() -> Unit ! SqlError {
     print(titles(Post.order_by(Post.edited.descending()).all()!))
     cutoff = day(2024, 3, 1)
     print(
-        titles(Post.filter(Post.published >= cutoff || Post.published == day(1999, 12, 31)).all()!),
+        titles(Post.filter(Post.published >= cutoff || Post.published == day(1999, 12, 31)).order_by(Post.published.descending()).all()!),
     )
     print(titles(Post.filter(Post.edited < noon && Post.archived == none).all()!))
     leap = Post.get(Post.published == day(2024, 2, 29))!

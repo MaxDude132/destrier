@@ -18,6 +18,7 @@
 //! cycles: files only declare things, so their order does not matter.
 
 use crate::diagnostic::Diagnostic;
+use crate::packages::Packages;
 use crate::parser;
 use crate::source::{SourceFile, SourceMap, Span};
 use crate::syntax::*;
@@ -26,38 +27,50 @@ use std::path::{Path, PathBuf};
 
 /// Declarations every program has, written in Destrier. They keep their
 /// plain names, like the entry script's.
-pub const BUILT_IN: &str = "class Pair<A, B> {\n    first: A\n    second: B\n}\n";
+pub const BUILT_IN: &str = "class Pair<A, B> {\n    first: A\n    second: B\n}\n\
+class Pointer {\n    address: Int\n\n    fun equals(other: Pointer) -> Bool {\n        self.address == other.address\n    }\n}\n\
+class ForeignError {\n    function: String\n    message: String\n    code: Int\n\n    fun to_string() -> String {\n        \"{self.function}: {self.message}\"\n    }\n}\n\
+class TextError {\n    position: Int\n\n    fun to_string() -> String {\n        \"not UTF-8 text at byte {self.position}\"\n    }\n}\n";
 
 /// The name shown for the file of built-in declarations.
 pub const BUILT_IN_FILE: &str = "<built-in>";
 
 /// The names `BUILT_IN` declares, left out of summaries and outlines.
-pub const BUILT_IN_NAMES: [&str; 1] = ["Pair"];
+pub const BUILT_IN_NAMES: [&str; 4] = ["Pair", "Pointer", "ForeignError", "TextError"];
 
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 14] = [
+const LIBRARY: [(&str, &str); 21] = [
     ("admin", include_str!("../library/admin.dst")),
     ("browser", include_str!("../library/browser.dst")),
     ("files", include_str!("../library/files.dst")),
+    ("hashing", include_str!("../library/hashing.dst")),
     ("http", include_str!("../library/http.dst")),
     ("i18n", include_str!("../library/i18n.dst")),
     ("json", include_str!("../library/json.dst")),
+    ("log", include_str!("../library/log.dst")),
     ("mail", include_str!("../library/mail.dst")),
+    ("oauth", include_str!("../library/oauth.dst")),
     ("path", include_str!("../library/path.dst")),
     ("random", include_str!("../library/random.dst")),
+    ("redis", include_str!("../library/redis.dst")),
+    ("regex", include_str!("../library/regex.dst")),
     ("security", include_str!("../library/security.dst")),
     ("server", include_str!("../library/server.dst")),
     ("sql", include_str!("../library/sql.dst")),
     ("storage", include_str!("../library/storage.dst")),
+    ("system", include_str!("../library/system.dst")),
     ("time", include_str!("../library/time.dst")),
+    ("uuid", include_str!("../library/uuid.dst")),
 ];
 
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Destrier
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 15] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 24] = [
+    (crate::stores::MODULE, &crate::stores::FUNCTIONS, true),
+    (crate::redis::MODULE, &crate::redis::FUNCTIONS, true),
     ("browser", &["browser_next", "browser_fetch"], true),
     (
         "http",
@@ -72,6 +85,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 15] = [
         true,
     ),
     ("sql", &["sql_run"], true),
+    ("sql", &crate::sql::BATCH_FUNCTIONS, true),
     (
         "server",
         &[
@@ -80,6 +94,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 15] = [
             "server_stream",
             "server_fields",
             "server_state",
+            "bytes_text",
         ],
         true,
     ),
@@ -98,13 +113,36 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 15] = [
     ("files", &FILE_FUNCTIONS, false),
     ("files", &["temporary_folder_path"], true),
     ("system", &SYSTEM_FUNCTIONS, false),
+    ("system", &["process_run"], true),
     ("random", &["system_seed"], true),
+    ("regex", &["regex_run", "regex_error", "regex_names"], true),
     ("security", &["security_run"], true),
-    ("storage", &["security_run"], true),
+    ("storage", &["security_run", "bytes_text"], true),
+    ("oauth", &["security_run"], true),
+    ("hashing", &["hash_run"], true),
+    ("uuid", &["security_run"], true),
     ("mail", &["mail_run"], true),
+    ("log", &["log_run"], true),
     ("time", &["now"], false),
     ("time", &["local_zone", "zone_data", "pause"], true),
 ];
+
+/// The names of the library modules, for completion in imports.
+pub fn library_names() -> Vec<&'static str> {
+    let mut names: Vec<&str> = LIBRARY.iter().map(|(name, _)| *name).collect();
+    names.sort_unstable();
+    names
+}
+
+/// The functions a library module offers that the compiler provides
+/// itself (`files.read_file`), leaving out those private to the module.
+pub fn compiler_functions(module: &str) -> Vec<&'static str> {
+    COMPILER_FUNCTIONS
+        .iter()
+        .filter(|(owner, _, private)| *owner == module && !private)
+        .flat_map(|(_, functions, _)| functions.iter().copied())
+        .collect()
+}
 
 /// Whether a full name (`json.Json`, `time.Date.of`) belongs to a library
 /// module.
@@ -126,8 +164,9 @@ pub fn library_module(name: &str) -> Option<&'static str> {
 /// The functions of the built-in `files` module. They are part of the
 /// compiler, which orders their effects by path; importing one gives its
 /// full name, `files.read_file`.
-pub const FILE_FUNCTIONS: [&str; 8] = [
+pub const FILE_FUNCTIONS: [&str; 9] = [
     "read_file",
+    "read_bytes",
     "write_file",
     "append_file",
     "delete_file",
@@ -139,14 +178,10 @@ pub const FILE_FUNCTIONS: [&str; 8] = [
 
 /// The functions of the built-in `system` module: the program's
 /// command-line arguments and its environment variables.
-pub const SYSTEM_FUNCTIONS: [&str; 2] = ["arguments", "environment"];
-
-/// Library modules made only of functions the compiler provides, with no
-/// Destrier source.
-const VIRTUAL_MODULES: [&str; 1] = ["system"];
+pub const SYSTEM_FUNCTIONS: [&str; 3] = ["arguments", "environment", "exit"];
 
 /// The built-in function a name in the merged program stands for, by its
-/// short name: `print`, `read_line` and `panic` are always there; the file
+/// short name: `print`, `eprint`, `read_line` and `panic` are always there; the file
 /// functions come from `files`.
 pub fn built_in_function(name: &str) -> Option<&'static str> {
     if let Some((module, short)) = name.rsplit_once('.') {
@@ -156,9 +191,247 @@ pub fn built_in_function(name: &str) -> Option<&'static str> {
             .flat_map(|(_, functions, _)| functions.iter().copied())
             .find(|function| *function == short);
     }
-    ["print", "read_line", "panic"]
-        .into_iter()
-        .find(|function| *function == name)
+    [
+        "print",
+        "eprint",
+        "read_line",
+        "panic",
+        "expect",
+        crate::expect::COMPARED,
+    ]
+    .into_iter()
+    .find(|function| *function == name)
+}
+
+/// The hidden field of a handle's class, holding the runtime's object for
+/// its pointer. No program can write a name starting with `#`.
+pub const HANDLE_FIELD: &str = "#resource";
+
+/// Turns each function of a `foreign` block into a plain function, taking
+/// and giving the Destrier types of its C types, whose body is the call of
+/// the C function ([`ExpressionKind::Foreign`]), and each handle into a
+/// class with a `close()` method.
+fn expand_foreign(program: &mut Program) {
+    if !program
+        .items
+        .iter()
+        .any(|item| matches!(item, Item::Foreign(_)))
+    {
+        return;
+    }
+    let items = std::mem::take(&mut program.items);
+    for item in items {
+        let Item::Foreign(foreign) = item else {
+            program.items.push(item);
+            continue;
+        };
+        for handle in &foreign.handles {
+            program
+                .items
+                .push(Item::Class(handle_class(&foreign.library, handle)));
+        }
+        for function in foreign.functions {
+            program
+                .items
+                .push(Item::Function(foreign_function(&foreign.library, function)));
+        }
+    }
+}
+
+fn named_type(name: &str, span: Span) -> TypeExpression {
+    TypeExpression {
+        kind: TypeKind::Named {
+            name: Identifier {
+                name: name.to_string(),
+                span,
+            },
+            arguments: Vec::new(),
+        },
+        span,
+    }
+}
+
+/// Whether a foreign block's library is a file (`"./native/blur.c"`,
+/// `"lib/libx.a"`) rather than a library name (`"m"`).
+pub fn is_library_path(library: &str) -> bool {
+    library.contains('/')
+        || [".c", ".a", ".so", ".dylib", ".o"]
+            .iter()
+            .any(|extension| library.ends_with(extension))
+}
+
+/// Makes the file a foreign block names relative to the file declaring it.
+fn resolve_foreign_paths(items: &mut [Item], sources: &SourceMap) {
+    for item in items {
+        let functions: Vec<&mut Function> = match item {
+            Item::Function(function) => vec![function],
+            Item::Class(class) => class.methods.iter_mut().collect(),
+            _ => continue,
+        };
+        for function in functions {
+            let [Statement::Expression(expression)] = function.body.statements.as_mut_slice()
+            else {
+                continue;
+            };
+            let span = expression.span;
+            let ExpressionKind::Foreign(call) = &mut expression.kind else {
+                continue;
+            };
+            if !is_library_path(&call.library) || Path::new(&call.library).is_absolute() {
+                continue;
+            }
+            let file = Path::new(&sources.file(span.start).name);
+            let folder = file.parent().unwrap_or(Path::new(""));
+            let joined = folder.join(&call.library);
+            let resolved = std::fs::canonicalize(&joined).unwrap_or(joined);
+            call.library = resolved.display().to_string();
+        }
+    }
+}
+
+/// The Destrier type a C type is seen as.
+pub fn foreign_type_expression(ty: &ForeignTypeExpression) -> TypeExpression {
+    let name = match (ty.ty, &ty.handle) {
+        (ForeignType::Handle, Some((name, _))) => name.as_str(),
+        (ForeignType::Float32 | ForeignType::Float, _) => "Float",
+        (ForeignType::Bool, _) => "Bool",
+        (ForeignType::String, _) => "String",
+        (ForeignType::Pointer | ForeignType::Handle, _) => "Pointer",
+        _ => "Int",
+    };
+    let named = named_type(name, ty.span);
+    if ty.optional {
+        TypeExpression {
+            kind: TypeKind::Optional(Box::new(named)),
+            span: ty.span,
+        }
+    } else {
+        named
+    }
+}
+
+/// `class Name { #resource: String; fun close() { release } }` for a handle.
+fn handle_class(library: &str, handle: &ForeignHandle) -> Class {
+    let span = handle.span;
+    let ty = ForeignTypeExpression {
+        ty: ForeignType::Handle,
+        handle: Some((handle.name.name.clone(), handle.release.clone())),
+        optional: false,
+        span,
+    };
+    let call = ForeignCall {
+        library: library.to_string(),
+        symbol: handle.release.clone(),
+        parameters: vec![ty],
+        result: None,
+        arguments: vec![Expression {
+            kind: ExpressionKind::SelfValue,
+            span,
+        }],
+        closes: true,
+        pure: false,
+    };
+    let close = Function {
+        name: Identifier {
+            name: "close".to_string(),
+            span: handle.name.span,
+        },
+        type_parameters: Vec::new(),
+        parameters: vec![Parameter::SelfParameter(span)],
+        return_type: None,
+        body: Block {
+            statements: vec![Statement::Expression(Expression {
+                kind: ExpressionKind::Foreign(Box::new(call)),
+                span,
+            })],
+            span,
+        },
+        span,
+    };
+    Class {
+        name: handle.name.clone(),
+        type_parameters: Vec::new(),
+        fields: vec![Field {
+            name: Identifier {
+                name: HANDLE_FIELD.to_string(),
+                span,
+            },
+            type_expression: named_type("String", span),
+            exposed: false,
+            default: None,
+        }],
+        methods: vec![close],
+        span,
+    }
+}
+
+/// `T ! ForeignError`: every call of a C function can fail.
+fn fallible_foreign(success: Option<TypeExpression>, span: Span) -> TypeExpression {
+    let success = success.unwrap_or(TypeExpression {
+        kind: TypeKind::Unit,
+        span,
+    });
+    TypeExpression {
+        kind: TypeKind::Fallible {
+            success: Box::new(success),
+            error: Box::new(named_type("ForeignError", span)),
+        },
+        span,
+    }
+}
+
+fn foreign_function(library: &str, function: ForeignFunction) -> Function {
+    let span = function.span;
+    let arguments = function
+        .parameters
+        .iter()
+        .map(|(name, _)| Expression {
+            kind: ExpressionKind::Name(name.name.clone()),
+            span: name.span,
+        })
+        .collect();
+    let call = ForeignCall {
+        library: library.to_string(),
+        symbol: function
+            .symbol
+            .clone()
+            .unwrap_or_else(|| function.name.name.clone()),
+        parameters: function
+            .parameters
+            .iter()
+            .map(|(_, ty)| ty.clone())
+            .collect(),
+        result: function.result.clone(),
+        arguments,
+        closes: false,
+        pure: function.pure,
+    };
+    let body = Block {
+        statements: vec![Statement::Expression(Expression {
+            kind: ExpressionKind::Foreign(Box::new(call)),
+            span,
+        })],
+        span,
+    };
+    Function {
+        parameters: function
+            .parameters
+            .iter()
+            .map(|(name, ty)| Parameter::Named {
+                name: name.clone(),
+                type_expression: foreign_type_expression(ty),
+                default: None,
+            })
+            .collect(),
+        return_type: Some(fallible_foreign(
+            function.result.as_ref().map(foreign_type_expression),
+            span,
+        )),
+        name: function.name,
+        type_parameters: Vec::new(),
+        body,
+        span,
+    }
 }
 
 /// Turns each top-level `name = Server(...)` or `name = Router(...)` of a
@@ -241,6 +514,8 @@ struct Module {
     /// declared.
     declared: HashMap<String, Span>,
     private: HashSet<String>,
+    /// Where its `foreign` blocks are: a package needs `allow = ["foreign"]`.
+    foreign: Vec<Span>,
 }
 
 /// Loads the program whose entry script is `path`, holding `text`. On
@@ -266,11 +541,46 @@ pub fn load_with(
     root: &Path,
     read: &dyn Fn(&Path) -> std::io::Result<String>,
 ) -> Result<Loaded, (Vec<Diagnostic>, SourceMap)> {
+    load_options(path, text, root, read, false)
+}
+
+/// Loads the test program `dst test` writes (spec item 148): `text`
+/// imports the `@test` functions of the project's files, private ones
+/// included, and calls the one its argument names. The statements of the
+/// files it imports, which may be scripts of their own, are left out.
+pub fn load_tests(
+    path: &str,
+    text: String,
+    root: &Path,
+) -> Result<Loaded, (Vec<Diagnostic>, SourceMap)> {
+    load_options(
+        path,
+        text,
+        root,
+        &|file| std::fs::read_to_string(file),
+        true,
+    )
+}
+
+fn load_options(
+    path: &str,
+    text: String,
+    root: &Path,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+    testing: bool,
+) -> Result<Loaded, (Vec<Diagnostic>, SourceMap)> {
     let root = root.to_path_buf();
     let entry_path = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
     let entry_name = entry_module_name(&root, Path::new(path));
     let (program, mut diagnostics) = parser::parse_program_at(&text, 0);
     let mut sources = SourceMap::single(SourceFile::new(path, text));
+    let packages = match crate::packages::resolve(&root, &mut sources) {
+        Ok(packages) => packages,
+        Err(mut problems) => {
+            diagnostics.append(&mut problems);
+            return Err((diagnostics, sources));
+        }
+    };
     let mut modules = vec![Module::new(entry_name.clone(), program)];
     let mut index_of: HashMap<String, usize> = HashMap::new();
     index_of.insert(entry_name, 0);
@@ -291,7 +601,7 @@ pub fn load_with(
                 })
                 .collect();
             for database in databases {
-                let folder = migration_folder(&root, path, &modules[next].name, &database.name);
+                let folder = migration_folder(&packages, path, &modules[next].name, &database.name);
                 let prefix = match modules[next].name.rsplit_once('.') {
                     Some((parent, _)) => format!("{parent}.migrations.{}", database.name),
                     None if modules[next].name.is_empty() => {
@@ -355,7 +665,7 @@ pub fn load_with(
                 })
                 .collect();
             for import in imports {
-                let name = match module_name(&modules[next].name, &import) {
+                let name = match module_name(&modules[next].name, &import, &packages) {
                     Ok(name) => name,
                     Err(diagnostic) => {
                         diagnostics.push(diagnostic);
@@ -365,7 +675,7 @@ pub fn load_with(
                 if index_of.contains_key(&name) {
                     continue;
                 }
-                let file = module_file(&root, &name);
+                let file = packages.file_of(&name);
                 let shown = file.display().to_string();
                 if std::fs::canonicalize(&file).is_ok_and(|file| file == entry_path) {
                     diagnostics.push(
@@ -381,11 +691,6 @@ pub fn load_with(
                     library_module(&name)
                 } else {
                     None
-                };
-                let library = if import.level == 0 && VIRTUAL_MODULES.contains(&name.as_str()) {
-                    Some("")
-                } else {
-                    library
                 };
                 let found = match (read(&file), library) {
                     (Err(error), Some(text)) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -463,8 +768,16 @@ pub fn load_with(
         // A table declared in a file of its own belongs to the database that
         // lists it: when no file loaded lists it, the file that does is loaded
         // too, as if imported.
-        let (_, _, unlisted) = find_listings(&modules, &index_of);
-        let owners = database_files(&root, &entry_path, &modules, &unlisted, &index_of, read);
+        let (_, _, unlisted) = find_listings(&modules, &index_of, &packages);
+        let owners = database_files(
+            &root,
+            &entry_path,
+            &modules,
+            &unlisted,
+            &index_of,
+            read,
+            &packages,
+        );
         if owners.is_empty() {
             break;
         }
@@ -480,7 +793,16 @@ pub fn load_with(
         }
     }
 
-    // Imported files only declare things.
+    // Imported files only declare things. The test program leaves out
+    // the statements of the scripts it imports.
+    if testing {
+        for module in &mut modules[1..] {
+            module
+                .program
+                .items
+                .retain(|item| !matches!(item, Item::Statement(_)));
+        }
+    }
     for module in &modules[1..] {
         for item in &module.program.items {
             if let Item::Statement(statement) = item {
@@ -498,7 +820,7 @@ pub fn load_with(
 
     // Each `table User` line of a database names a table declared at the
     // top level of a file.
-    let (listings, mut problems, unlisted) = find_listings(&modules, &index_of);
+    let (listings, mut problems, unlisted) = find_listings(&modules, &index_of, &packages);
     diagnostics.append(&mut problems);
     for (module, item) in unlisted {
         let Item::Table(table) = &modules[module].program.items[item] else {
@@ -538,16 +860,29 @@ pub fn load_with(
     // What each name of each file stands for.
     let mut renames: Vec<HashMap<String, String>> = Vec::new();
     let mut library_imports = Vec::new();
-    for module in &modules {
+    let mut imported_names = Vec::new();
+    for (module_index, module) in modules.iter().enumerate() {
         let mut names: HashMap<String, String> = module
             .declared
             .keys()
             .map(|name| (name.clone(), module.full_name(name)))
             .collect();
+        for &span in &module.foreign {
+            let unit = packages.unit_of(&module.name).0;
+            if let Some(problem) = refused(
+                &packages,
+                unit,
+                crate::packages::Effect::Foreign,
+                span,
+                || "a `foreign` block calls C code".to_string(),
+            ) {
+                diagnostics.push(problem);
+            }
+        }
         let mut imported: HashMap<String, Span> = HashMap::new();
         for item in &module.program.items {
             let Item::Import(import) = item else { continue };
-            let Ok(target) = module_name(&module.name, import) else {
+            let Ok(target) = module_name(&module.name, import, &packages) else {
                 continue;
             };
             let library = library_module(&target).is_some()
@@ -556,6 +891,18 @@ pub fn load_with(
                     .any(|(name, _, _)| *name == target);
             if library && library_module(&module.name).is_none() {
                 library_imports.push((target.clone(), import.span));
+            }
+            if library {
+                let unit = packages.unit_of(&module.name).0;
+                for name in &import.names {
+                    for &effect in crate::packages::library_effects(&target, &name.name) {
+                        if let Some(problem) = refused(&packages, unit, effect, name.span, || {
+                            format!("`{}` comes from `{target}`", name.name)
+                        }) {
+                            diagnostics.push(problem);
+                        }
+                    }
+                }
             }
             let Some(&target) = index_of.get(&target) else {
                 continue;
@@ -591,7 +938,7 @@ pub fn load_with(
                     diagnostics.push(diagnostic);
                     continue;
                 };
-                if target.private.contains(&name.name) {
+                if target.private.contains(&name.name) && !(testing && module_index == 0) {
                     diagnostics.push(
                         Diagnostic::error(
                             format!("`{}` is private to `{}`", name.name, target.name),
@@ -601,6 +948,10 @@ pub fn load_with(
                         .with_related(declared, "declared `private` here"),
                     );
                     continue;
+                }
+                imported_names.push((name.span, declared));
+                if let Some(alias) = &name.alias {
+                    imported_names.push((alias.span, declared));
                 }
                 let (bound, bound_span) = name.bound();
                 if let Some(&earlier) = module.declared.get(bound) {
@@ -682,6 +1033,7 @@ pub fn load_with(
             type_parameters: Vec::new(),
             calls: HashMap::new(),
             replacements: HashMap::new(),
+            free: Vec::new(),
         };
         for mut item in module.program.items {
             if matches!(item, Item::Import(_)) {
@@ -691,6 +1043,28 @@ pub fn load_with(
             items.push(item);
         }
         private.extend(module.program.private);
+        let unit = packages.unit_of(&module.name).0;
+        if unit != 0 {
+            for (name, span) in std::mem::take(&mut renamer.free) {
+                let effects = match name.split_once('.') {
+                    Some((module, rest)) => crate::packages::library_effects(
+                        module,
+                        rest.split('.').next().unwrap_or(rest),
+                    ),
+                    None => crate::packages::built_in_effects(&name),
+                };
+                for &effect in effects {
+                    if let Some(problem) = refused(&packages, unit, effect, span, || {
+                        format!("it uses `{name}`")
+                    }) {
+                        diagnostics.push(problem);
+                    }
+                }
+            }
+        }
+    }
+    if !diagnostics.is_empty() {
+        return Err((diagnostics, sources));
     }
     let listed_tables = move_listed_tables(&mut items);
     // The built-in declarations written in Destrier, after the program's own.
@@ -701,6 +1075,7 @@ pub fn load_with(
         .files
         .push(SourceFile::new(BUILT_IN_FILE, BUILT_IN.to_string()).at(base));
     items.extend(built_in.items);
+    resolve_foreign_paths(&mut items, &sources);
     let mut program = Program {
         items,
         private,
@@ -709,6 +1084,8 @@ pub fn load_with(
         page_paths: Vec::new(),
         admin_accounts: Vec::new(),
         listed_tables,
+        imported_names,
+        set_aside: Vec::new(),
     };
     // `Shape.Circle` where `Shape` was imported is resolved only now.
     crate::enums::resolve(&mut program);
@@ -721,7 +1098,82 @@ pub fn load_with(
 
 impl Module {
     fn new(name: String, mut program: Program) -> Self {
+        let foreign = program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Foreign(block) => Some(block.span),
+                _ => None,
+            })
+            .collect();
+        expand_foreign(&mut program);
         make_apps(&mut program);
+        // A store's `put` and `change` take a `time.Duration`: its module
+        // comes along, under a name no file can write.
+        if let Some(span) = program.items.iter().find_map(|item| match item {
+            Item::Store(store) => Some(store.span),
+            Item::Redis(block) => Some(block.span),
+            Item::Database(database)
+                if database
+                    .members
+                    .iter()
+                    .any(|member| matches!(member, DatabaseMember::Key(_))) =>
+            {
+                Some(database.span)
+            }
+            _ => None,
+        }) {
+            program.items.push(Item::Import(Import {
+                level: 0,
+                path: vec![Identifier {
+                    name: "time".to_string(),
+                    span,
+                }],
+                names: vec![ImportName {
+                    name: "Duration".to_string(),
+                    span,
+                    alias: Some(Identifier {
+                        name: "Duration#store".to_string(),
+                        span,
+                    }),
+                }],
+                span,
+            }));
+        }
+        // Redis keys, and stores kept in Redis, read and write their values
+        // as JSON through the `redis` module: both come along the same way.
+        if let Some(span) = program.items.iter().find_map(|item| match item {
+            Item::Store(store) if store.location.is_some() => Some(store.span),
+            Item::Redis(block) => Some(block.span),
+            Item::Database(database)
+                if database
+                    .members
+                    .iter()
+                    .any(|member| matches!(member, DatabaseMember::Key(_))) =>
+            {
+                Some(database.span)
+            }
+            _ => None,
+        }) {
+            for (module, name) in [("json", "Json"), ("redis", "RedisError")] {
+                program.items.push(Item::Import(Import {
+                    level: 0,
+                    path: vec![Identifier {
+                        name: module.to_string(),
+                        span,
+                    }],
+                    names: vec![ImportName {
+                        name: name.to_string(),
+                        span,
+                        alias: Some(Identifier {
+                            name: format!("{name}#redis"),
+                            span,
+                        }),
+                    }],
+                    span,
+                }));
+            }
+        }
         let mut declared = HashMap::new();
         for item in &program.items {
             let name = match item {
@@ -736,18 +1188,39 @@ impl Module {
                 Item::Enum(enumeration) => &enumeration.name,
                 Item::TypeDeclaration(declaration) => &declaration.name,
                 Item::Table(table) => &table.name,
+                Item::Store(store) => &store.name,
+                Item::Redis(block) => {
+                    // The keys are declared names too.
+                    for key in &block.keys {
+                        declared
+                            .entry(key.name.name.clone())
+                            .or_insert(key.name.span);
+                    }
+                    &block.name
+                }
                 Item::Database(database) => {
                     // The tables are declared names too.
                     for member in &database.members {
-                        if let DatabaseMember::Table(table) = member {
-                            declared
-                                .entry(table.name.name.clone())
-                                .or_insert(table.name.span);
+                        match member {
+                            DatabaseMember::Table(table) => {
+                                declared
+                                    .entry(table.name.name.clone())
+                                    .or_insert(table.name.span);
+                            }
+                            // The keys of a database on Redis too.
+                            DatabaseMember::Key(key) => {
+                                declared
+                                    .entry(key.name.name.clone())
+                                    .or_insert(key.name.span);
+                            }
+                            _ => {}
                         }
                     }
                     &database.name
                 }
-                Item::Statement(_) | Item::Import(_) | Item::Migration(_) => continue,
+                Item::Statement(_) | Item::Import(_) | Item::Migration(_) | Item::Foreign(_) => {
+                    continue;
+                }
             };
             // `Shape.Circle` and `Shape.area` come with their enum.
             if !name.name.contains('.') {
@@ -764,6 +1237,7 @@ impl Module {
             program,
             declared,
             private,
+            foreign,
         }
     }
 
@@ -775,6 +1249,39 @@ impl Module {
             format!("{}.{name}", self.name)
         }
     }
+}
+
+/// The error for a package file using an effect its package is not
+/// allowed, if it is not.
+fn refused(
+    packages: &Packages,
+    unit: usize,
+    effect: crate::packages::Effect,
+    span: Span,
+    why: impl FnOnce() -> String,
+) -> Option<Diagnostic> {
+    let package = &packages.units[unit];
+    let allowed = package
+        .allow
+        .as_ref()
+        .is_none_or(|allow| allow.contains(&effect));
+    if allowed {
+        return None;
+    }
+    let mut problem = Diagnostic::error(
+        format!(
+            "the package {} may not use {}",
+            package.label,
+            crate::packages::describe(effect)
+        ),
+        span,
+    )
+    .with_label(why())
+    .with_help(crate::packages::allow_help(package, effect));
+    if let Some(line) = package.line {
+        problem = problem.with_related(line, "listed here");
+    }
+    Some(problem)
 }
 
 /// `geometry.shapes` for `root/geometry/shapes.dst`; empty for a file
@@ -803,34 +1310,49 @@ fn entry_module_name(root: &Path, path: &Path) -> String {
 /// The full name of the module an import names, `geometry.shapes`: its
 /// path from the entry script's folder. `importer` is the importing file's
 /// own full name, which relative imports start from.
-fn module_name(importer: &str, import: &Import) -> Result<String, Diagnostic> {
-    let mut parts: Vec<&str> = Vec::new();
+fn module_name(importer: &str, import: &Import, packages: &Packages) -> Result<String, Diagnostic> {
+    let (unit, mut parts) = packages.unit_of(importer);
     if import.level > 0 {
-        // The importing file's folder: its name without its last part.
-        parts = importer
-            .split('.')
-            .filter(|part| !part.is_empty())
-            .collect();
-        parts.pop();
+        // The importing file's folder: its path without its last part (a
+        // package's `lib.dst` is right in the package's folder).
+        if unit == 0 || !parts.is_empty() {
+            parts.pop();
+        }
         for _ in 1..import.level {
             if parts.pop().is_none() {
-                return Err(Diagnostic::error(
-                    "this import goes above the entry script's folder",
-                    import.span,
-                )
-                .with_label("too many dots")
-                .with_help(
-                    "modules are found from the folder of the script being run; \
-                     each dot after the first goes up one folder",
-                ));
+                let (message, help) = if unit == 0 {
+                    (
+                        "this import goes above the entry script's folder",
+                        "modules are found from the folder of the script being run; \
+                         each dot after the first goes up one folder",
+                    )
+                } else {
+                    (
+                        "this import goes above the package's folder",
+                        "a package's modules are found from its own folder; \
+                         each dot after the first goes up one folder",
+                    )
+                };
+                return Err(Diagnostic::error(message, import.span)
+                    .with_label("too many dots")
+                    .with_help(help));
             }
         }
+        parts.extend(import.path.iter().map(|part| part.name.as_str()));
+        return Ok(packages.full_name(unit, &parts));
     }
-    parts.extend(import.path.iter().map(|part| part.name.as_str()));
-    Ok(parts.join("."))
+    let path: Vec<&str> = import.path.iter().map(|part| part.name.as_str()).collect();
+    if let Some(&package) = packages.units[unit].dependencies.get(path[0]) {
+        return Ok(packages.full_name(package, &path[1..]));
+    }
+    let joined = path.join(".");
+    if unit != 0 && library_module(&joined).is_some() {
+        // A package's files reach the library by its plain names too.
+        return Ok(joined);
+    }
+    Ok(packages.full_name(unit, &path))
 }
 
-/// `root/geometry/shapes.dst` for `geometry.shapes`.
 /// A `table User` line of a database, and the top-level table it names.
 struct Listing {
     /// The module declaring the database, and the database's name.
@@ -856,6 +1378,7 @@ fn listed_table(
     index_of: &HashMap<String, usize>,
     module: usize,
     name: &Identifier,
+    packages: &Packages,
 ) -> Result<(usize, usize), Diagnostic> {
     if let Some(item) = top_table(&modules[module], &name.name) {
         return Ok((module, item));
@@ -889,7 +1412,7 @@ fn listed_table(
                 .with_label("imported under another name")
                 .with_help(format!("import it as `{}`", imported.name)));
             }
-            let target = module_name(&modules[module].name, import)
+            let target = module_name(&modules[module].name, import, packages)
                 .ok()
                 .and_then(|target| index_of.get(&target).copied())
                 .filter(|&target| target < modules.len());
@@ -912,6 +1435,7 @@ fn listed_table(
 fn find_listings(
     modules: &[Module],
     index_of: &HashMap<String, usize>,
+    packages: &Packages,
 ) -> (Vec<Listing>, Vec<Diagnostic>, Vec<(usize, usize)>) {
     let mut listings = Vec::new();
     let mut problems = Vec::new();
@@ -925,7 +1449,7 @@ fn find_listings(
                 let DatabaseMember::Listed(name) = member else {
                     continue;
                 };
-                match listed_table(modules, index_of, module, name) {
+                match listed_table(modules, index_of, module, name, packages) {
                     Ok(table) => {
                         if let Some(&earlier) = claimed.get(&table) {
                             problems.push(
@@ -1000,6 +1524,7 @@ fn database_files(
     unlisted: &[(usize, usize)],
     index_of: &HashMap<String, usize>,
     read: &dyn Fn(&Path) -> std::io::Result<String>,
+    packages: &Packages,
 ) -> Vec<(String, PathBuf, String)> {
     if unlisted.is_empty() {
         return Vec::new();
@@ -1055,7 +1580,7 @@ fn database_files(
                     let Item::Import(import) = item else {
                         return false;
                     };
-                    let Ok(target) = module_name(&name, import) else {
+                    let Ok(target) = module_name(&name, import, packages) else {
                         return false;
                     };
                     import.names.iter().any(|imported| {
@@ -1076,7 +1601,7 @@ fn database_files(
 
 /// The Destrier files below `folder`, leaving out migrations, hidden
 /// folders and build output.
-fn project_files(folder: &Path, depth: usize, files: &mut Vec<PathBuf>) {
+pub fn project_files(folder: &Path, depth: usize, files: &mut Vec<PathBuf>) {
     if depth > 8 {
         return;
     }
@@ -1144,11 +1669,11 @@ struct MigrationModule {
 }
 
 /// `migrations/Shop` in the folder of the file that declares `Shop`.
-fn migration_folder(root: &Path, entry: &str, module: &str, database: &str) -> PathBuf {
+fn migration_folder(packages: &Packages, entry: &str, module: &str, database: &str) -> PathBuf {
     let file = if module.is_empty() {
         PathBuf::from(entry)
     } else {
-        module_file(root, module)
+        packages.file_of(module)
     };
     let folder = file
         .parent()
@@ -1301,15 +1826,6 @@ fn replay_migrations(
     })
 }
 
-fn module_file(root: &Path, name: &str) -> PathBuf {
-    let mut file = root.to_path_buf();
-    for part in name.split('.') {
-        file.push(part);
-    }
-    file.set_extension(EXTENSION);
-    file
-}
-
 fn path_span(import: &Import) -> Span {
     let first = import.path[0].span;
     let last = import.path[import.path.len() - 1].span;
@@ -1337,6 +1853,9 @@ struct Renamer {
     calls: HashMap<Span, String>,
     /// Built-ins used as values, by their span, and what they become.
     replacements: HashMap<Span, crate::values::Replacement>,
+    /// The names used that are neither local nor declared or imported by
+    /// the file (`print`), with where: a package may not use some.
+    free: Vec<(String, Span)>,
 }
 
 /// Renames the names of generated declarations (`names`: name as written ->
@@ -1352,6 +1871,7 @@ pub fn rename_items(
         type_parameters: Vec::new(),
         calls,
         replacements: HashMap::new(),
+        free: Vec::new(),
     };
     for item in items {
         renamer.item(item);
@@ -1369,6 +1889,7 @@ pub fn replace_expressions(
         type_parameters: Vec::new(),
         calls: HashMap::new(),
         replacements: replacements.clone(),
+        free: Vec::new(),
     };
     for item in items {
         renamer.item(item);
@@ -1378,6 +1899,30 @@ pub fn replace_expressions(
 impl Renamer {
     /// A table's name, and the types, defaults and link tables of its
     /// columns.
+    /// A Redis key's name and the types it holds.
+    fn redis_key(&mut self, key: &mut RedisKey) {
+        self.rename(&mut key.name);
+        for parameter in &mut key.parameters {
+            if let Parameter::Named {
+                type_expression,
+                default,
+                ..
+            } = parameter
+            {
+                self.type_expression(type_expression);
+                if let Some(default) = default {
+                    let saved = std::mem::take(&mut self.locals);
+                    self.locals.push(HashSet::new());
+                    self.expression(default);
+                    self.locals = saved;
+                }
+            }
+        }
+        if let Some(value_type) = &mut key.value_type {
+            self.type_expression(value_type);
+        }
+    }
+
     fn table(&mut self, table: &mut Table) {
         self.rename(&mut table.name);
         for column in &mut table.columns {
@@ -1483,7 +2028,10 @@ impl Renamer {
             }
             Item::TypeDeclaration(declaration) => {
                 self.rename(&mut declaration.name);
-                self.type_expression(&mut declaration.value);
+                let value = &mut declaration.value;
+                self.with_type_parameters(&mut declaration.type_parameters, |renamer| {
+                    renamer.type_expression(value);
+                });
             }
             Item::Statement(statement) => {
                 // Top-level bindings of the entry script are not visible in
@@ -1504,6 +2052,11 @@ impl Renamer {
                         DatabaseMember::Listed(name) => self.rename(name),
                         DatabaseMember::Trigger(trigger) => self.rename(&mut trigger.table),
                         DatabaseMember::View(_) => {}
+                        DatabaseMember::Key(key) => {
+                            let saved = std::mem::take(&mut self.locals);
+                            self.redis_key(key);
+                            self.locals = saved;
+                        }
                     }
                 }
                 self.locals = saved;
@@ -1512,6 +2065,26 @@ impl Renamer {
                 let saved = std::mem::take(&mut self.locals);
                 self.table(table);
                 self.locals = saved;
+            }
+            Item::Store(store) => {
+                self.rename(&mut store.name);
+                self.type_expression(&mut store.value_type);
+                if let Some(location) = &mut store.location {
+                    let saved = std::mem::take(&mut self.locals);
+                    self.locals.push(HashSet::new());
+                    self.expression(location);
+                    self.locals = saved;
+                }
+            }
+            Item::Redis(block) => {
+                self.rename(&mut block.name);
+                let saved = std::mem::take(&mut self.locals);
+                self.locals.push(HashSet::new());
+                self.expression(&mut block.location);
+                self.locals = saved;
+                for key in &mut block.keys {
+                    self.redis_key(key);
+                }
             }
             Item::Annotated(annotated) => {
                 for annotation in &mut annotated.annotations {
@@ -1533,7 +2106,7 @@ impl Renamer {
                 }
                 self.locals = saved;
             }
-            Item::Import(_) | Item::Migration(_) => {}
+            Item::Import(_) | Item::Migration(_) | Item::Foreign(_) => {}
         }
     }
 
@@ -1695,10 +2268,11 @@ impl Renamer {
         match &mut expression.kind {
             ExpressionKind::Name(name) => {
                 let first = name.split('.').next().unwrap_or(name);
-                if !self.is_local(first)
-                    && let Some(full) = self.full(name)
-                {
-                    *name = full;
+                if !self.is_local(first) {
+                    match self.full(name) {
+                        Some(full) => *name = full,
+                        None => self.free.push((name.clone(), expression.span)),
+                    }
                 }
             }
             ExpressionKind::TypeApplied { name, types } => {
@@ -1716,6 +2290,11 @@ impl Renamer {
             | ExpressionKind::None
             | ExpressionKind::Unit
             | ExpressionKind::SelfValue => {}
+            ExpressionKind::Foreign(call) => {
+                for value in &mut call.arguments {
+                    self.expression(value);
+                }
+            }
             ExpressionKind::Partial { captured, .. } => {
                 for value in captured {
                     self.expression(value);

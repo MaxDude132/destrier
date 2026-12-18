@@ -10,20 +10,41 @@ use crate::sql::schema::{self, Schema, quote};
 pub struct Sqlite;
 
 impl Backend for Sqlite {
+    fn indexes_query(&self, tables: &[String]) -> String {
+        format!(
+            "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index' AND name LIKE {} AND tbl_name IN ({})",
+            super::prefix_pattern(),
+            super::text_list(tables)
+        )
+    }
+
     fn driver(&self) -> &'static str {
         "sqlite"
     }
 
-    fn column_type(&self, kind: Kind) -> &'static str {
+    fn column_type(&self, kind: Kind) -> String {
         match kind {
             Kind::Int | Kind::Bool => "INTEGER",
             Kind::Float => "REAL",
-            Kind::String | Kind::Date | Kind::Instant => "TEXT",
+            // A vector as its text, `[1,2.5,3]`.
+            Kind::String | Kind::Date | Kind::Instant | Kind::Uuid | Kind::Vector(_) => "TEXT",
         }
+        .to_string()
     }
 
     fn id_column(&self) -> &'static str {
         "INTEGER PRIMARY KEY"
+    }
+
+    /// A vector's text has its column's number of dimensions.
+    fn column_check(&self, column: &crate::sql::schema::TableColumn) -> Option<String> {
+        let Kind::Vector(size) = column.kind else {
+            return None;
+        };
+        Some(format!(
+            "CHECK (json_array_length({}) = {size})",
+            quote(&column.name)
+        ))
     }
 
     fn bool_literal(&self, value: bool) -> &'static str {

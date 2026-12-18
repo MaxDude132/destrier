@@ -7,7 +7,7 @@
 #
 # or, in a Dockerfile that builds an app:
 #
-#     FROM maxdude132/destrier:1.0.1 AS build
+#     FROM maxdude132/destrier:1 AS build
 #     COPY . /src
 #     RUN dst build app.dst
 #

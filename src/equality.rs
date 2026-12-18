@@ -22,7 +22,7 @@ pub const GENERATED_FILE: &str = "<equality>";
 /// Checks the program, adding the `equals` methods its enum comparisons
 /// need first.
 pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Diagnostic>) {
-    let (checked, diagnostics) = checker::check_program(program);
+    let (checked, diagnostics) = crate::items::check_with(program, sources);
     if !diagnostics.is_empty() || checked.equality_requests.is_empty() {
         return (checked, diagnostics);
     }

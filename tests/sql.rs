@@ -6,6 +6,17 @@
 //! `DESTRIER_POSTGRES_URL` (`postgres://user:password@localhost/name`); they
 //! are skipped when it is not set. They drop everything the user owns in
 //! that database first, so give them a database of their own.
+//!
+//! The MySQL and MariaDB tests do the same with `DESTRIER_MYSQL_URL`
+//! (`mysql://user:password@127.0.0.1:3306/name`) and `DESTRIER_MARIADB_URL`
+//! (`mariadb://...`); they drop and create again the database named.
+//! The MongoDB test does the same with `DESTRIER_MONGO_URL`
+//! (`mongodb://127.0.0.1:27017/name`, a replica set), dropping the
+//! database named; raw SQL and views are left out of the cases it runs.
+//! Vectors need MySQL 9 and MariaDB 11.7: their case runs on the servers
+//! named by `DESTRIER_MYSQL_VECTOR_URL` and `DESTRIER_MARIADB_VECTOR_URL`,
+//! and on Postgres, which needs pgvector (`CREATE EXTENSION vector` made by
+//! a superuser when the user cannot).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -47,6 +58,15 @@ fn run(work: &Path, program: &Path, threads: usize) -> Output {
         .env("DESTRIER_CHECK_LEAKS", "1")
         .output()
         .expect("the program runs")
+}
+
+/// The tests that use Postgres share its database (`DESTRIER_POSTGRES_URL`)
+/// and empty it: they take turns.
+fn postgres_lock() -> std::sync::MutexGuard<'static, ()> {
+    static DATABASE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    DATABASE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn case(name: &str) -> (String, String) {
@@ -147,6 +167,7 @@ fn sqlite_pool_and_threads() {
         "sql_update_order",
         "sql_dates",
         "sql_relations",
+        "sql_uuids",
     ] {
         let (source, expected) = case(name);
         let program = build(&work, name, &source.replace("\":memory:\"", "\"cases.db\""));
@@ -173,6 +194,7 @@ fn postgres() {
         eprintln!("skipped: set DESTRIER_POSTGRES_URL to test Postgres");
         return;
     };
+    let _database = postgres_lock();
     let work = work("postgres");
     let location = format!("postgres({url:?})");
     let reset = build(
@@ -202,6 +224,8 @@ fn postgres() {
         "sql_translated_relations",
         "sql_relations",
         "sql_case",
+        "sql_uuids",
+        "sql_vectors",
     ] {
         let (source, expected) = case(name);
         let source = source
@@ -249,6 +273,653 @@ fn postgres() {
         errors.contains("it has no column user.age bigint not null"),
         "{errors}"
     );
+    clear();
+    race(&work, &url);
+    clear();
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// The `run/sql_*` cases, the schema check, and atomic blocks racing, on
+/// the MySQL or MariaDB server of `variable`'s URL (`kind` is `mysql` or
+/// `mariadb`, the function making the location).
+fn mysql_like(variable: &str, kind: &str) {
+    let Ok(url) = std::env::var(variable) else {
+        eprintln!("skipped: set {variable} to test {kind}");
+        return;
+    };
+    let work = work(kind);
+    let location = format!("{kind}({url:?})");
+    let name = url
+        .rsplit('/')
+        .next()
+        .and_then(|last| last.split('?').next())
+        .expect("the URL names a database")
+        .to_string();
+    let reset = build(
+        &work,
+        "reset",
+        &format!(
+            "from sql import {kind}, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
+             fun run() -> Unit ! SqlError {{\n    Reset.execute(\"DROP DATABASE IF EXISTS `{name}`\", tables = [])!\n    \
+             Reset.execute(\"CREATE DATABASE `{name}`\", tables = [])!\n}}\n\nrun()!\n"
+        ),
+    );
+    let clear = || {
+        let output = run(&work, &reset, 1);
+        assert!(
+            output.status.success(),
+            "cannot empty the database:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    for case_name in [
+        "sql_models",
+        "sql_references",
+        "sql_atomic",
+        "sql_raw",
+        "sql_query_functions",
+        "sql_update_order",
+        "sql_translated",
+        "sql_translated_relations",
+        "sql_relations",
+        "sql_case",
+        "sql_dates",
+        "sql_enums",
+        "sql_column_names",
+    ] {
+        let (source, expected) = case(case_name);
+        let source = source
+            .replace("sqlite(\":memory:\")", &location)
+            .replace(
+                "from sql import sqlite, ",
+                &format!("from sql import {kind}, "),
+            )
+            // A statement of no table, which they have no VACUUM for.
+            .replace("\"VACUUM\"", "\"DO 0\"");
+        let program = build(&work, case_name, &source);
+        for threads in [1, 4] {
+            clear();
+            let output = run(&work, &program, threads);
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                expected,
+                "{case_name} on {kind} with {threads} threads; errors:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.status.success(), "{case_name} on {kind}");
+        }
+    }
+
+    // The schema is checked against the database's catalog.
+    clear();
+    let first = build(
+        &work,
+        "first",
+        &shop("", "")
+            .replace("sqlite(\"shop.db\")", &location)
+            .replace("import sqlite,", &format!("import {kind},")),
+    );
+    let output = run(&work, &first, 1);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "1\n",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let changed = build(
+        &work,
+        "changed",
+        &shop("", "")
+            .replace(
+                "name: String unique",
+                "name: String unique\n        age: Int = 0",
+            )
+            .replace("sqlite(\"shop.db\")", &location)
+            .replace("import sqlite,", &format!("import {kind},")),
+    );
+    let output = run(&work, &changed, 1);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        errors.contains("it has no column user.age bigint not null"),
+        "{errors}"
+    );
+    clear();
+    race(&work, &url);
+    clear();
+    indexes_checked(&work, kind, &url);
+    let (source, _) = case("sql_batches");
+    let program = build(&work, "batches", &source);
+    batches_counted(&work, &program, &url, &clear);
+    clear();
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// The vector case on a MySQL (9 or newer) or MariaDB (11.7 or newer)
+/// server, named by its own variable: older servers have no vectors, and
+/// need them only for a schema with a vector column.
+fn vectors_on(variable: &str, kind: &str) {
+    let Ok(url) = std::env::var(variable) else {
+        eprintln!("skipped: set {variable} to test vectors on {kind}");
+        return;
+    };
+    let work = work(&format!("{kind}-vectors"));
+    let location = format!("{kind}({url:?})");
+    let reset = build(
+        &work,
+        "reset",
+        &format!(
+            "from sql import {kind}, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
+             fun run() -> Unit ! SqlError {{\n    Reset.execute(\"DROP TABLE IF EXISTS doc, destrier_migration\", tables = [])!\n}}\n\nrun()!\n"
+        ),
+    );
+    let (source, expected) = case("sql_vectors");
+    let source = source.replace("sqlite(\":memory:\")", &location).replace(
+        "from sql import sqlite, ",
+        &format!("from sql import {kind}, "),
+    );
+    let program = build(&work, "sql_vectors", &source);
+    for threads in [1, 4] {
+        let output = run(&work, &reset, 1);
+        assert!(
+            output.status.success(),
+            "cannot empty the database:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output = run(&work, &program, threads);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected,
+            "sql_vectors on {kind} with {threads} threads; errors:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "sql_vectors on {kind}");
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn mysql_vectors() {
+    vectors_on("DESTRIER_MYSQL_VECTOR_URL", "mysql");
+}
+
+#[test]
+fn mariadb_vectors() {
+    vectors_on("DESTRIER_MARIADB_VECTOR_URL", "mariadb");
+}
+
+#[test]
+fn mysql() {
+    mysql_like("DESTRIER_MYSQL_URL", "mysql");
+}
+
+#[test]
+fn mariadb() {
+    mysql_like("DESTRIER_MARIADB_URL", "mariadb");
+}
+
+/// `source` without the text from `from` up to `to` (not included).
+fn without(source: &str, from: &str, to: &str) -> String {
+    let start = source.find(from).expect("the part to leave out");
+    let end = start
+        + source[start..]
+            .find(to)
+            .expect("the end of the part to leave out");
+    format!("{}{}", &source[..start], &source[end..])
+}
+
+/// `output` without the lines `from..to` (counted from 0).
+fn without_lines(output: &str, from: usize, to: usize) -> String {
+    output
+        .lines()
+        .enumerate()
+        .filter(|(index, _)| *index < from || *index >= to)
+        .map(|(_, line)| format!("{line}\n"))
+        .collect()
+}
+
+#[test]
+fn mongo() {
+    let Ok(url) = std::env::var("DESTRIER_MONGO_URL") else {
+        eprintln!("skipped: set DESTRIER_MONGO_URL to test MongoDB");
+        return;
+    };
+    let work = work("mongo");
+    let location = format!("mongo({url:?})");
+    let reset = build(
+        &work,
+        "reset",
+        &format!(
+            "from sql import mongo, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
+             fun run() -> Unit ! SqlError {{\n    Reset.command(\"\\{{\\\"dropDatabase\\\": 1}}\")!\n}}\n\nrun()!\n"
+        ),
+    );
+    let clear = || {
+        let output = run(&work, &reset, 1);
+        assert!(
+            output.status.success(),
+            "cannot empty the database:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let mut cases: Vec<(&str, String, String)> = [
+        "sql_references",
+        "sql_atomic",
+        "sql_query_functions",
+        "sql_update_order",
+        "sql_translated_relations",
+        "sql_relations",
+        "sql_case",
+        "sql_column_names",
+        "sql_bulk",
+    ]
+    .into_iter()
+    .map(|name| {
+        let (source, expected) = case(name);
+        (name, source, expected)
+    })
+    .collect();
+    // The cases that also run raw SQL, without it.
+    let (source, expected) = case("sql_dates");
+    cases.push((
+        "sql_dates",
+        without(&source, "    rows = Blog.query(", "    print(to_json(leap"),
+        without_lines(&expected, 8, 12),
+    ));
+    let (source, expected) = case("sql_enums");
+    let lines = expected.lines().count();
+    cases.push((
+        "sql_enums",
+        without(&source, "    print(Board.query(", "}\n"),
+        without_lines(&expected, lines - 1, lines),
+    ));
+    let (source, expected) = case("sql_uuids");
+    cases.push((
+        "sql_uuids",
+        without(
+            &source,
+            "    rows = Shop.query(",
+            "    print(to_json(lamp))",
+        ),
+        without_lines(&expected, 4, 5),
+    ));
+    let (source, expected) = case("sql_translated");
+    let lines = expected.lines().count();
+    cases.push((
+        "sql_translated",
+        without(&source, "    // Raw SQL sees", "    news.delete()!").replace(
+            "    print(Site.query(\"SELECT language FROM post_translation\")!.length())\n",
+            "",
+        ),
+        without_lines(&expected, lines - 3, lines),
+    ));
+    for (case_name, source, expected) in cases {
+        let source = source
+            .replace("sqlite(\":memory:\")", &location)
+            .replace("from sql import sqlite, ", "from sql import mongo, ");
+        let program = build(&work, case_name, &source);
+        for threads in [1, 4] {
+            clear();
+            let output = run(&work, &program, threads);
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                expected,
+                "{case_name} on MongoDB with {threads} threads; errors:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.status.success(), "{case_name} on MongoDB");
+        }
+    }
+
+    // The schema is checked against the collections' validators.
+    clear();
+    let first = build(
+        &work,
+        "first",
+        &shop("", "")
+            .replace("sqlite(\"shop.db\")", &location)
+            .replace("import sqlite,", "import mongo,"),
+    );
+    let output = run(&work, &first, 1);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "1\n",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let changed = build(
+        &work,
+        "changed",
+        &shop("", "")
+            .replace(
+                "name: String unique",
+                "name: String unique\n        age: Int = 0",
+            )
+            .replace("sqlite(\"shop.db\")", &location)
+            .replace("import sqlite,", "import mongo,"),
+    );
+    let output = run(&work, &changed, 1);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(errors.contains("user.age"), "{errors}");
+
+    // Commands as JSON; raw SQL is refused when the program is compiled,
+    // and leaves MongoDB out of a database `connect` chooses.
+    clear();
+    let commands = build(
+        &work,
+        "commands",
+        &format!(
+            r#"from sql import mongo, SqlError
+
+database Notes on {location} {{
+    table Note {{
+        text: String
+    }}
+}}
+
+fun run() -> Unit ! SqlError {{
+    Note.create("one")!
+    Note.create("two")!
+    reply = Notes.command("\{{\"count\": \"note\", \"query\": \{{\"text\": $1}}}}".replace("$1", "\"two\""))!
+    print(reply.contains("\"n\":1"))
+    failed = match Notes.command("\{{\"nonsense\": 1}}") {{
+        Failure(_) => "failed"
+        _ => "ran"
+    }}
+    print(failed)
+}}
+
+run()!
+"#
+        ),
+    );
+    let output = run(&work, &commands, 1);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "true\nfailed\n",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let file = work.join("raw.dst");
+    std::fs::write(
+        &file,
+        format!(
+            "from sql import mongo, SqlError\n\ndatabase Notes on {location} {{\n    table Note {{\n        text: String\n    }}\n}}\n\n\
+             fun run() -> Unit ! SqlError {{\n    Notes.execute(\"DELETE FROM note\")!\n}}\n\nrun()!\n"
+        ),
+    )
+    .expect("written");
+    let built = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .arg("build")
+        .arg(&file)
+        .current_dir(&work)
+        .output()
+        .expect("the dst binary runs");
+    let errors = String::from_utf8_lossy(&built.stderr);
+    assert!(!built.status.success());
+    assert!(
+        errors.contains("`execute` runs SQL, which MongoDB has not got"),
+        "{errors}"
+    );
+    let either = build(
+        &work,
+        "either",
+        "from sql import connect, SqlError\nfrom system import environment\n\n\
+         database Notes on connect(environment(\"NOTES\") ?? \"sqlite::memory:\") {\n    table Note {\n        text: String\n    }\n}\n\n\
+         fun run() -> Unit ! SqlError {\n    print(Notes.execute(\"DELETE FROM note\")!)\n}\n\nrun()!\n",
+    );
+    let output = Command::new(&either)
+        .current_dir(&work)
+        .env("NOTES", &url)
+        .output()
+        .expect("the program runs");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        errors.contains("runs raw SQL, which MongoDB has not got"),
+        "{errors}"
+    );
+
+    clear();
+    race(&work, &url);
+    clear();
+    mongo_indexes_checked(&work, &url);
+    clear();
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// The derived indexes of `INDEXED` on an empty MongoDB database: made
+/// with `createIndexes`, the fields in the queries' directions (-1 going
+/// down), once.
+fn mongo_indexes_checked(work: &Path, url: &str) {
+    let program = build(work, "indexed", INDEXED);
+    let made = |program: &Path| -> Vec<String> {
+        let output = Command::new(program)
+            .current_dir(work)
+            .env("INDEX_DATABASE", url)
+            .env("DESTRIER_MONGO_LOG", "1")
+            .output()
+            .expect("the program runs");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            INDEXED_OUTPUT,
+            "on MongoDB; errors:\n{errors}"
+        );
+        assert!(!errors.contains("cannot create the index"), "{errors}");
+        let mut made: Vec<String> = errors
+            .lines()
+            .filter(|line| line.contains("\"createIndexes\"") && line.contains("\"name\":\"dst_"))
+            .map(|line| line.to_string())
+            .collect();
+        made.sort();
+        made
+    };
+    let first = made(&program);
+    let names: Vec<&str> = first
+        .iter()
+        .filter_map(|command| command.split("\"name\":\"").nth(1)?.split('"').next())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "dst_task_code",
+            "dst_task_team_id_due_title_desc",
+            "dst_task_team_id_status_created",
+            "dst_task_title_status_created_desc",
+        ],
+        "{first:?}"
+    );
+    assert!(
+        first
+            .iter()
+            .any(|command| command.contains("{\"title\":1,\"status\":1,\"created\":-1,\"_id\":1}")),
+        "a descending field: {first:?}"
+    );
+    assert!(
+        first
+            .iter()
+            .any(|command| command.contains("{\"team_id\":1,\"due\":1,\"title\":-1,\"_id\":1}")),
+        "{first:?}"
+    );
+    assert!(made(&program).is_empty(), "made again on MongoDB");
+}
+
+/// Tables kept in Redis: the cases above (those with raw SQL without it),
+/// the schema's check, raw SQL refused, and the race of atomic blocks.
+#[test]
+fn redis() {
+    let Ok(url) = std::env::var("DESTRIER_REDIS_URL") else {
+        eprintln!("skipped: set DESTRIER_REDIS_URL to test tables on Redis");
+        return;
+    };
+    let work = work("redis-tables");
+    let location = format!("redis({url:?})");
+    let reset = build(
+        &work,
+        "reset",
+        &format!(
+            "from redis import redis, RedisError\n\ndatabase Reset on {location} {{\n}}\n\n\
+             fun run() -> Unit ! RedisError {{\n    Reset.run([\"FLUSHDB\"])!\n}}\n\nrun()!\n"
+        ),
+    );
+    let clear = || {
+        let output = run(&work, &reset, 1);
+        assert!(
+            output.status.success(),
+            "cannot empty the database:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let mut cases: Vec<(&str, String, String)> = [
+        "sql_references",
+        "sql_atomic",
+        "sql_query_functions",
+        "sql_update_order",
+        "sql_translated_relations",
+        "sql_relations",
+        "sql_case",
+        "sql_column_names",
+        "sql_bulk",
+    ]
+    .into_iter()
+    .map(|name| {
+        let (source, expected) = case(name);
+        (name, source, expected)
+    })
+    .collect();
+    let (source, expected) = case("sql_dates");
+    cases.push((
+        "sql_dates",
+        without(&source, "    rows = Blog.query(", "    print(to_json(leap"),
+        without_lines(&expected, 8, 12),
+    ));
+    let (source, expected) = case("sql_enums");
+    let lines = expected.lines().count();
+    cases.push((
+        "sql_enums",
+        without(&source, "    print(Board.query(", "}\n"),
+        without_lines(&expected, lines - 1, lines),
+    ));
+    let (source, expected) = case("sql_uuids");
+    cases.push((
+        "sql_uuids",
+        without(
+            &source,
+            "    rows = Shop.query(",
+            "    print(to_json(lamp))",
+        ),
+        without_lines(&expected, 4, 5),
+    ));
+    let (source, expected) = case("sql_translated");
+    let lines = expected.lines().count();
+    cases.push((
+        "sql_translated",
+        without(&source, "    // Raw SQL sees", "    news.delete()!").replace(
+            "    print(Site.query(\"SELECT language FROM post_translation\")!.length())\n",
+            "",
+        ),
+        without_lines(&expected, lines - 3, lines),
+    ));
+    for (case_name, source, expected) in cases {
+        let source = source.replace("sqlite(\":memory:\")", &location).replace(
+            "from sql import sqlite, ",
+            "from redis import redis\nfrom sql import ",
+        );
+        let program = build(&work, case_name, &source);
+        for threads in [1, 4] {
+            clear();
+            let output = run(&work, &program, threads);
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                expected,
+                "{case_name} on Redis with {threads} threads; errors:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.status.success(), "{case_name} on Redis");
+        }
+    }
+
+    // The schema kept in Redis is checked against the declared one.
+    clear();
+    let first = build(
+        &work,
+        "first",
+        &shop("", "")
+            .replace("sqlite(\"shop.db\")", &location)
+            .replace(
+                "from sql import sqlite, ",
+                "from redis import redis\nfrom sql import ",
+            ),
+    );
+    let output = run(&work, &first, 1);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "1\n",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let changed = build(
+        &work,
+        "changed",
+        &shop("", "")
+            .replace(
+                "name: String unique",
+                "name: String unique\n        age: Int = 0",
+            )
+            .replace("sqlite(\"shop.db\")", &location)
+            .replace(
+                "from sql import sqlite, ",
+                "from redis import redis\nfrom sql import ",
+            ),
+    );
+    let output = run(&work, &changed, 1);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(errors.contains("user.age"), "{errors}");
+
+    // Raw SQL is refused when the program is compiled, and leaves Redis out
+    // of a database `connect` chooses.
+    let file = work.join("raw.dst");
+    std::fs::write(
+        &file,
+        format!(
+            "from redis import redis\nfrom sql import SqlError\n\ndatabase Notes on {location} {{\n    table Note {{\n        text: String\n    }}\n}}\n\n\
+             fun run() -> Unit ! SqlError {{\n    Notes.execute(\"DELETE FROM note\")!\n}}\n\nrun()!\n"
+        ),
+    )
+    .expect("written");
+    let built = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .arg("build")
+        .arg(&file)
+        .current_dir(&work)
+        .output()
+        .expect("the dst binary runs");
+    let errors = String::from_utf8_lossy(&built.stderr);
+    assert!(!built.status.success());
+    assert!(
+        errors.contains("`execute` runs SQL, which Redis has not got"),
+        "{errors}"
+    );
+    let either = build(
+        &work,
+        "either",
+        "from sql import connect, SqlError\nfrom system import environment\n\n\
+         database Notes on connect(environment(\"NOTES\") ?? \"sqlite::memory:\") {\n    table Note {\n        text: String\n    }\n}\n\n\
+         fun run() -> Unit ! SqlError {\n    print(Notes.execute(\"DELETE FROM note\")!)\n}\n\nrun()!\n",
+    );
+    let output = Command::new(&either)
+        .current_dir(&work)
+        .env("NOTES", &url)
+        .output()
+        .expect("the program runs");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        errors.contains("runs raw SQL, which Redis has not got"),
+        "{errors}"
+    );
+
     clear();
     race(&work, &url);
     clear();
@@ -325,12 +996,9 @@ fn sqlite_atomic_race() {
     let _ = std::fs::remove_dir_all(&work);
 }
 
-/// An atomic block that only reads a SQLite database begins a plain
-/// transaction, which does not take the database's write lock; one that may
-/// write, even through a function value, takes it at once.
-#[test]
-fn sqlite_reading_blocks_do_not_lock() {
-    const BLOCKS: &str = r#"from sql import sqlite, SqlError
+/// The program of `reading_blocks_do_not_lock`: five atomic blocks, of
+/// which the second and fourth only read.
+const BLOCKS: &str = r#"from sql import sqlite, SqlError
 
 database Shop on sqlite("blocks.db") {
     table Item {
@@ -359,10 +1027,12 @@ fun run() -> () ! SqlError {
 
 run()!
 "#;
-    let work = work("blocks");
-    let program = build(&work, "blocks", BLOCKS);
-    let output = Command::new(&program)
-        .current_dir(&work)
+
+/// The statements that begin the atomic blocks' transactions, from
+/// `DESTRIER_SQL_LOG`, after checking the program's output.
+fn begins(work: &Path, program: &Path) -> Vec<String> {
+    let output = Command::new(program)
+        .current_dir(work)
         .env("DESTRIER_SQL_LOG", "1")
         .env("DESTRIER_CHECK_LEAKS", "1")
         .output()
@@ -373,13 +1043,22 @@ run()!
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n1\n");
-    let begins: Vec<String> = String::from_utf8_lossy(&output.stderr)
+    String::from_utf8_lossy(&output.stderr)
         .lines()
         .filter(|line| line.starts_with("sql Shop: BEGIN"))
         .map(|line| line.to_string())
-        .collect();
+        .collect()
+}
+
+/// An atomic block that only reads a SQLite database begins a plain
+/// transaction, which does not take the database's write lock; one that may
+/// write, even through a function value, takes it at once.
+#[test]
+fn sqlite_reading_blocks_do_not_lock() {
+    let work = work("blocks");
+    let program = build(&work, "blocks", BLOCKS);
     assert_eq!(
-        begins,
+        begins(&work, &program),
         [
             "sql Shop: BEGIN IMMEDIATE",
             "sql Shop: BEGIN",
@@ -388,6 +1067,155 @@ run()!
             "sql Shop: BEGIN IMMEDIATE",
         ]
     );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Empties the Postgres database at `url` (every table of its user).
+fn postgres_clear(work: &Path, url: &str) {
+    let clear = build(
+        work,
+        "clear",
+        &format!(
+            "from sql import postgres, SqlError\n\ndatabase Reset on postgres({url:?}) {{\n}}\n\n\
+             fun run() -> Unit ! SqlError {{\n    Reset.execute(\"DROP OWNED BY CURRENT_USER\", tables = [])!\n}}\n\nrun()!\n"
+        ),
+    );
+    let cleared = run(work, &clear, 1);
+    assert!(
+        cleared.status.success(),
+        "cannot empty the database:\n{}",
+        String::from_utf8_lossy(&cleared.stderr)
+    );
+}
+
+/// On Postgres, an atomic block that only reads is `READ ONLY DEFERRABLE`:
+/// it takes no predicate locks, which filled the server's table under
+/// concurrent reads ("out of shared memory", issue #124), and no share of
+/// the lock a block running again takes alone.
+#[test]
+fn postgres_reading_blocks_take_no_predicate_locks() {
+    let Ok(url) = std::env::var("DESTRIER_POSTGRES_URL") else {
+        eprintln!("skipped: set DESTRIER_POSTGRES_URL to test Postgres");
+        return;
+    };
+    let _database = postgres_lock();
+    let work = work("postgres-blocks");
+    postgres_clear(&work, &url);
+    let program = build(
+        &work,
+        "blocks",
+        &BLOCKS
+            .replace("sqlite(\"blocks.db\")", &format!("postgres({url:?})"))
+            .replace("import sqlite,", "import postgres,"),
+    );
+    let writing = "sql Shop: BEGIN ISOLATION LEVEL SERIALIZABLE";
+    let reading = "sql Shop: BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE";
+    assert_eq!(
+        begins(&work, &program),
+        [writing, reading, writing, reading, writing]
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// A statement that fails inside an atomic block on Postgres is undone
+/// alone: the block may let the failure go and go on, and its other writes
+/// are committed, as on SQLite. (Postgres ends the whole transaction at the
+/// first failure; each statement now runs inside a savepoint of its own.)
+#[test]
+fn postgres_a_failed_statement_does_not_end_the_block() {
+    let Ok(url) = std::env::var("DESTRIER_POSTGRES_URL") else {
+        eprintln!("skipped: set DESTRIER_POSTGRES_URL to test Postgres");
+        return;
+    };
+    let _database = postgres_lock();
+    let work = work("postgres-aborted");
+    postgres_clear(&work, &url);
+    let source = r#"from sql import sqlite, SqlError
+
+database Shop on sqlite("aborted.db") {
+    table Item {
+        name: String unique
+    }
+}
+
+fun run() -> () ! SqlError {
+    Item.create("a")!
+    seen = atomic {
+        Item.create("b")!
+        first = match Item.create("a") {
+            Failure(problem) => problem.message
+            item => "made {item.name}"
+        }
+        print(first.contains("made"))
+        count = Item.filter(Item.name != first).count()!
+        Item.create("c")!
+        "{count}"
+    }
+    print(seen)
+    print(Item.count()!)
+}
+
+run()!
+"#;
+    let expected = "false\n2\n3\n";
+    let on_sqlite = build(&work, "aborted_sqlite", source);
+    let output = run(&work, &on_sqlite, 1);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected,
+        "on SQLite: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let program = build(
+        &work,
+        "aborted",
+        &source
+            .replace("sqlite(\"aborted.db\")", &format!("postgres({url:?})"))
+            .replace("import sqlite,", "import postgres,"),
+    );
+    let output = run(&work, &program, 1);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected,
+        "on Postgres: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // A plain SELECT has no savepoint: when one fails and the block lets it
+    // go, the transaction is over, and the commit fails rather than
+    // dropping the block's writes without a word.
+    let select = build(
+        &work,
+        "select",
+        &format!(
+            r#"from sql import postgres, SqlError
+
+database Shop on postgres({url:?}) {{
+    table Item {{
+        name: String unique
+    }}
+}}
+
+fun run() -> () ! SqlError {{
+    atomic {{
+        Item.create("d")!
+        tried = match Shop.query("SELECT 1 / (count(*) - count(*)) AS n FROM item") {{
+            Failure(problem) => problem.message
+            rows => "{{rows.length()}} rows"
+        }}
+        print(tried)
+    }}
+}}
+
+run()!
+"#
+        ),
+    );
+    let output = run(&work, &select, 1);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{errors}");
+    assert!(errors.contains("division by zero"), "{errors}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "", "{errors}");
     let _ = std::fs::remove_dir_all(&work);
 }
 
@@ -689,6 +1517,7 @@ fn statements_are_written_per_backend() {
         let _ = std::fs::remove_dir_all(&work);
         return;
     };
+    let _database = postgres_lock();
     for program in [&either, &postgres_only] {
         // Each run starts from an empty table.
         let clear = build(
@@ -714,5 +1543,242 @@ fn statements_are_written_per_backend() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Queries whose indexes the compiler derives (spec item 158).
+const INDEXED: &str = r#"from sql import connect, SqlError
+from system import environment
+
+database Board on connect(environment("INDEX_DATABASE") ?? "sqlite:board.db") {
+    table Team {
+        name: String unique
+    }
+    table Task {
+        team: Team on delete cascade
+        status: String
+        created: Int
+        title: String
+        code: String (index)
+        due: Int?
+    }
+}
+
+fun run() -> Unit ! SqlError {
+    // Rows of an earlier run go first; the indexes stay.
+    Team.filter(Team.id > 0).delete()!
+    team = Team.create("core")!
+    Task.create(team.id, "open", 1, "first", "a", 4)!
+    Task.create(team.id, "done", 2, "second", "b", none)!
+    Task.create(team.id, "late", 3, "third", "c", 9)!
+    open = Task.filter(Task.team == team && Task.status == "open").order_by(Task.created).all()!
+    // Served by the index above: it starts with `status` and `team_id`.
+    print(Task.filter(Task.status == "done" && Task.team == team).count()!)
+    print(Task.filter(Task.title.contains("e") || Task.created > 1).count()!)
+    first = Task.filter(Task.created < 5).order_by(Task.title).limit(1).all()!
+    print(first.map(title_of).join(""))
+    print(Team.get(Team.name == "core")!.name)
+    print(open.length())
+    // The function's order and the caller's filter make one index, in the
+    // directions of the order.
+    latest = tasks_in_order().filter(Task.title == "second").limit(1).all()!
+    print(latest.map(title_of).join(""))
+    // A column that may be none: none first going up and last going down,
+    // on every database, read from one index both ways.
+    up = Task.filter(Task.team == team).order_by(Task.due, Task.title.descending()).all()!
+    print(up.map(title_of).join(" "))
+    down = Task.filter(Task.team == team).order_by(Task.due.descending(), Task.title).all()!
+    print(down.map(title_of).join(" "))
+}
+
+fun title_of(task: Task) -> String {
+    task.title
+}
+
+fun tasks_in_order() -> Task.Query {
+    Task.order_by(Task.status, Task.created.descending())
+}
+
+run()!
+"#;
+
+const INDEXED_OUTPUT: &str =
+    "1\n2\nfirst\ncore\n1\nsecond\nsecond first third\nthird first second\n";
+
+/// The `CREATE INDEX` statements a run of `program` sent to `url`.
+fn indexes_made(work: &Path, program: &Path, url: &str) -> Vec<String> {
+    let output = Command::new(program)
+        .current_dir(work)
+        .env("INDEX_DATABASE", url)
+        .env("DESTRIER_SQL_LOG", "1")
+        .output()
+        .expect("the program runs");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        INDEXED_OUTPUT,
+        "on {url}; errors:\n{errors}"
+    );
+    assert!(!errors.contains("cannot create the index"), "{errors}");
+    let mut made: Vec<String> = errors
+        .lines()
+        .filter_map(|line| {
+            let start = line.find("CREATE INDEX")?;
+            Some(line[start..].to_string())
+        })
+        .collect();
+    made.sort();
+    made
+}
+
+/// Checks the indexes `INDEXED` makes on an empty database at `url`.
+fn indexes_checked(work: &Path, kind: &str, url: &str) {
+    let program = build(work, "indexed", INDEXED);
+    let made = indexes_made(work, &program, url);
+    let names: Vec<&str> = made
+        .iter()
+        .filter_map(|statement| statement.split('"').nth(1))
+        .collect();
+    // Equality columns, then the order: the reference column and the
+    // `status`-and-`team` count are served by that index too. An order
+    // comes before a range (`title`, not `created`); `||` with a text
+    // match makes none; `Team.name` is unique already, and `id > 0` reads
+    // the key. `tasks_in_order()` narrowed by its caller is one query, its
+    // order kept with its directions; that index serves `order_by(title)`
+    // too.
+    assert_eq!(
+        names,
+        [
+            "dst_task_code",
+            "dst_task_team_id_due_title_desc",
+            "dst_task_team_id_status_created",
+            "dst_task_title_status_created_desc",
+        ],
+        "on {kind}: {made:?}"
+    );
+    assert!(
+        made.iter()
+            .any(|statement| statement.contains("\"created\" DESC)")),
+        "a descending column on {kind}: {made:?}"
+    );
+    // Postgres puts NULL last going up unless told: the index says where,
+    // as the order does, so that it is read with no sort after it.
+    let nullable = if kind == "postgres" {
+        "\"due\" NULLS FIRST, \"title\" DESC)"
+    } else if kind.starts_with('m') {
+        "\"due\", \"title\"(191) DESC)"
+    } else {
+        "\"due\", \"title\" DESC)"
+    };
+    assert!(
+        made.iter().any(|statement| statement.contains(nullable)),
+        "a column that may be none on {kind}: {made:?}"
+    );
+    if kind.starts_with('m') {
+        assert!(
+            made.iter()
+                .any(|statement| statement.contains("\"code\"(191)")),
+            "a TEXT column is indexed by its start on {kind}: {made:?}"
+        );
+    }
+    // Indexes are made once: the next run finds them.
+    assert!(
+        indexes_made(work, &program, url).is_empty(),
+        "made again on {kind}"
+    );
+}
+
+#[test]
+fn indexes_are_derived_from_queries() {
+    let work = work("indexes");
+    indexes_checked(&work, "sqlite", "sqlite:board.db");
+    // MySQL and MariaDB are checked by their own tests, which empty their
+    // databases.
+    let Ok(url) = std::env::var("DESTRIER_POSTGRES_URL") else {
+        eprintln!("skipped: set DESTRIER_POSTGRES_URL to test Postgres");
+        return;
+    };
+    let _database = postgres_lock();
+    let clear = build(
+        &work,
+        "clear",
+        &format!(
+            "from sql import postgres, SqlError\n\ndatabase Reset on postgres({url:?}) {{\n}}\n\n\
+             fun run() -> Unit ! SqlError {{\n    Reset.execute(\"DROP OWNED BY CURRENT_USER\", tables = [])!\n}}\n\nrun()!\n"
+        ),
+    );
+    assert!(
+        run(&work, &clear, 1).status.success(),
+        "Postgres is emptied"
+    );
+    indexes_checked(&work, "postgres", &url);
+    assert!(
+        run(&work, &clear, 1).status.success(),
+        "Postgres is emptied"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// The statements each case of `run/sql_batches.dst` runs after reading
+/// the orders: what rows of one query read together costs, whatever reaches
+/// the row (a loop, a helper, `map`, recursion). The loop that writes
+/// (case 11) reads per row, by design.
+const BATCH_STATEMENTS: [(&str, usize); 12] = [
+    ("1", 1),
+    ("2", 1),
+    ("3", 1),
+    ("4", 2),
+    ("5", 2),
+    ("6", 3),
+    ("7", 1),
+    ("8", 1),
+    ("9", 1),
+    ("10", 0),
+    ("11", 54),
+    ("12", 1),
+];
+
+/// Counts the statements of each batch case on the database at `url`,
+/// emptied by `clear` before each run.
+fn batches_counted(work: &Path, program: &Path, url: &str, clear: &dyn Fn()) {
+    for (scenario, expected) in BATCH_STATEMENTS {
+        clear();
+        let output = Command::new(program)
+            .current_dir(work)
+            .env("BATCH_DATABASE", url)
+            .env("CASE", scenario)
+            .env("DESTRIER_SQL_LOG", "1")
+            .env("DESTRIER_CHECK_LEAKS", "1")
+            .output()
+            .expect("the program runs");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "case {scenario} on {url}:\n{errors}"
+        );
+        let statements = errors
+            .lines()
+            .skip_while(|line| !line.starts_with("=== orders"))
+            .filter(|line| line.starts_with("sql "))
+            .count();
+        assert_eq!(statements, expected, "case {scenario} on {url}:\n{errors}");
+    }
+}
+
+#[test]
+fn rows_read_together_load_together() {
+    let work = work("batches");
+    let (source, _) = case("sql_batches");
+    let program = build(&work, "batches", &source);
+    batches_counted(&work, &program, "sqlite::memory:", &|| {});
+    // MySQL and MariaDB are counted by their own tests, which empty their
+    // databases.
+    let Ok(url) = std::env::var("DESTRIER_POSTGRES_URL") else {
+        eprintln!("skipped: set DESTRIER_POSTGRES_URL to test Postgres");
+        return;
+    };
+    let _database = postgres_lock();
+    batches_counted(&work, &program, &url, &|| postgres_clear(&work, &url));
+    postgres_clear(&work, &url);
     let _ = std::fs::remove_dir_all(&work);
 }

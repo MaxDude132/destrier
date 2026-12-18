@@ -38,7 +38,7 @@ The global functions are here too:
 | `pad_start(width, fill = " ")`, `pad_end(width, fill = " ")` | `String` | Adds characters of `fill`, repeated and cut as needed, before or after the text until it is `width` characters long |
 | `slice(start, end)` | `String` | From `start` up to, not including, `end`; bounds are clamped |
 
-Strings are joined with `+` or interpolation: `"{name} is {age}"`. `<`, `>` and the other comparisons order strings character by character. Escapes are `\n`, `\t`, `\"`, `\\` and `\{`.
+Strings are joined with `+` or interpolation: `"{name} is {age}"`. `<`, `>` and the other comparisons order strings character by character. Escapes are `\n`, `\r`, `\t`, `\"`, `\\` and `\{`; a raw string, `r"..."` or `r#"..."#`, has none and no interpolation. Patterns are in the [`regex` module](regex.md).
 
 ```destrier
 line = "  Hello, Wörld!  "
@@ -78,6 +78,56 @@ the|quick|fox
 [007] [ab  ]
 ```
 
+## `Bytes`
+
+Data that is not text: a picture, a zip, a hash. Like `String`, a `Bytes` value never changes, but its positions and lengths count bytes, and each byte is an `Int` from 0 to 255. Files ([`read_bytes`](files-and-paths.md)), HTTP bodies and bucket files give bytes; text becomes bytes with `text.to_bytes()`, which copies nothing.
+
+| Method | Gives | Notes |
+| --- | --- | --- |
+| `length()` | `Int` | Bytes |
+| `is_empty()` | `Bool` | |
+| `get(index)` | `Int?` | The byte at `index`, 0 to 255; `none` past the end |
+| `slice(start, end)` | `Bytes` | From `start` up to, not including, `end`; bounds are clamped |
+| `contains(part)`, `starts_with(prefix)`, `ends_with(suffix)` | `Bool` | `part` is `Bytes` |
+| `index_of(part)` | `Int?` | Byte position of the first match |
+| `to_text()` | `String ! TextError` | The bytes as text; fails with a `TextError` whose `position` is the first byte that starts no UTF-8 character |
+| `to_list()` | `List<Int>` | One `Int` per byte |
+| `to_hex()` | `String` | Two lowercase hexadecimal digits per byte |
+| `to_base64()`, `to_base64url()` | `String` | Base64, padded; or the URL-safe alphabet, unpadded |
+| `to_bytes()` | `Bytes` | The bytes themselves: `Bytes` fits wherever text or bytes are taken |
+
+`Bytes.from_hex(text)`, `Bytes.from_base64(text)` (either alphabet, padded or not, line breaks skipped) and `Bytes.from_list(items)` make bytes, or give `none` when the text or the list holds no bytes. Bytes join with `+` and compare with `==`. They have no `to_string`: show them with `to_hex()`, or read them as text with `to_text()`, so that a body is never printed as text by accident.
+
+```destrier
+data = "héllo".to_bytes()
+print(data.length())
+print(data.to_hex())
+print(data.get(1) ?? -1)
+print(data.slice(0, 3).to_hex())
+print(data.to_text()!)
+match data.slice(0, 2).to_text() {
+    Failure(error) => print("{error}, at {error.position}")
+    text => print(text)
+}
+print(data.to_base64())
+print((Bytes.from_base64("aMOpbGxv") ?? "".to_bytes()) == data)
+print((Bytes.from_list([0, 255]) ?? "".to_bytes()).to_hex())
+print(Bytes.from_hex("not hex") is none)
+```
+
+```text output
+6
+68c3a96c6c6f
+195
+68c3a9
+héllo
+not UTF-8 text at byte 1, at 1
+aMOpbGxv
+true
+00ff
+true
+```
+
 ## `List<T>`
 
 Lists are written `[1, 2, 3]`. An empty list needs its type written somewhere: `empty: List<Int> = []`, unless the items next to it give it: `[[1, 2], []]` is a `List<List<Int>>`.
@@ -107,16 +157,18 @@ A list whose items can be printed prints the way it is written: `print([1, 2])` 
 | `sorted_by_descending(key)` | `List<T>` | The same, largest key first; still stable |
 | `with_index()` | `List<Pair<Int, T>>` | Each item with its position from 0 as `first` |
 
+Two lists are `==` when they have the same length and their items are `==` in order; this needs items `==` works on, as `contains` does.
+
 Some methods only exist for some items:
 
 | Method | Items | Gives |
 | --- | --- | --- |
-| `contains(item)`, `index_of(item)` | Anything `==` works on (basic types, or classes with `equals`) | `Bool`, `Int?` |
-| `sorted()` | `Int`, `Float` or `String` | `List<T>`, stable |
-| `minimum()`, `maximum()` | `Int`, `Float` or `String` | `T?`, the first of equal items |
+| `contains(item)`, `index_of(item)` | Anything `==` works on (basic types, classes with `equals`, enums, lists and maps of these) | `Bool`, `Int?` |
+| `sorted()` | `Int`, `Float` or `String`, or a class with `equals` and `compare` ([classes as keys](maps-sets-pairs.md#classes-as-keys)) | `List<T>`, stable |
+| `minimum()`, `maximum()` | The same as `sorted()` | `T?`, the first of equal items |
 | `sum()` | `Int` or `Float` | `T` (0 for an empty list) |
 | `join(separator)` | `String` | `String` |
-| `to_set()` | Valid set items (see [maps and sets](maps-sets-pairs.md)) | `Set<T>` |
+| `to_set()` | Valid set items (see [maps and sets](maps-sets-pairs.md)), classes with `equals` and `compare` included | `Set<T>` |
 | `to_map()` | `Pair<K, V>` | `Map<K, V>`, later pairs win |
 | `present()` | `T?` | `List<T>`: the items that are there |
 | `all_or_failure()` | `T ! E` | `List<T> ! E`: every item, or the first failure |
@@ -195,13 +247,14 @@ print((1..=100).fold(0, add))
 
 ## `Int`
 
-`Int` has no limits: it grows as large as needed, so arithmetic never overflows. `/` and `%` give `Int ! DivisionByZero`, unless the divisor is a literal other than zero. Division rounds toward zero and `%` keeps the sign of the left side (`-7 % 3` is `-1`).
+`Int` has no limits: it grows as large as needed, so arithmetic never overflows. `/` and `%` give `Int ! DivisionByZero`, unless the divisor is a literal other than zero; in the same way `power(exponent)` gives `Int ! NegativeExponent`, unless the exponent is a literal. Division rounds toward zero and `%` keeps the sign of the left side (`-7 % 3` is `-1`).
 
 | Method | Gives |
 | --- | --- |
 | `to_string()` | `String` |
 | `to_float()` | `Float` |
 | `absolute()` | `Int` |
+| `power(exponent)` | `Int ! NegativeExponent`, or `Int` when the exponent is a literal (`2.power(10)`) |
 | `minimum(other)`, `maximum(other)` | `Int` |
 
 ```destrier
@@ -210,6 +263,7 @@ print(big)
 print(big * big)
 print((-7).absolute())
 print(3.maximum(10))
+print(2.power(10))
 print(7 / 2)
 print(-7 % 3)
 print(match (10 / 0) {
@@ -223,6 +277,7 @@ print(match (10 / 0) {
 85070591730234615865843651857942052864
 7
 10
+1024
 3
 -1
 -1
@@ -284,4 +339,6 @@ print(2.5.to_string_with(0))
 | `KeyError` | `key: String` | `key not found: Bob` |
 | `DivisionByZero` | `dividend: Int` | `division by zero` |
 | `FloatError` | `value: Float` | `infinity has no Int value` |
+| `NegativeExponent` | `exponent: Int` | `negative exponent` |
 | `FileError` | `path: String`, `message: String` | `notes.txt: No such file or directory` |
+| `TextError` | `position: Int` | `not UTF-8 text at byte 1` |

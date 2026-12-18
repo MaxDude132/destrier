@@ -198,7 +198,7 @@ impl Simulation<'_> {
                     continue;
                 }
                 let keep = edge.reasons.iter().any(|reason| match reason {
-                    Reason::Data(_) | Reason::Target(_) => true,
+                    Reason::Data(_) | Reason::Target(_) | Reason::Guard => true,
                     Reason::MaybeTarget(target) => concrete[index]
                         .iter()
                         .filter(|(symbolic, _)| symbolic == target)

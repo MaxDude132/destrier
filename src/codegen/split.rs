@@ -547,7 +547,7 @@ fn stays(expression: &Expression) -> bool {
         | ExpressionKind::Atomic(_)
         | ExpressionKind::With { .. }
         | ExpressionKind::Spread(_) => stays = false,
-        ExpressionKind::Name(name) if name == "panic" => stays = false,
+        ExpressionKind::Name(name) if name == "panic" || name == "exit" => stays = false,
         _ => {}
     });
     stays
@@ -618,6 +618,7 @@ fn for_each_child(expression: &mut Expression, f: &mut dyn FnMut(&mut Expression
         ExpressionKind::Presence { subject, .. } => f(subject),
         ExpressionKind::For { iterable, .. } => f(iterable),
         ExpressionKind::Partial { captured, .. } => captured.iter_mut().for_each(f),
+        ExpressionKind::Foreign(call) => call.arguments.iter_mut().for_each(f),
         _ => {}
     }
 }

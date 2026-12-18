@@ -1,0 +1,53 @@
+// Bytes: made from text, hex, base64 and lists; read by position; turned
+// back into text only when they are UTF-8.
+
+data = "héllo".to_bytes()
+print(data.length())
+print(data.to_hex())
+print(data.get(1) ?? -1)
+print(data.get(99) ?? -1)
+print(data.slice(-5, 3).to_hex())
+print(data.slice(4, 99).to_hex())
+print(data.to_text()!)
+match data.slice(0, 2).to_text() {
+    Failure(error) => print("{error} ({error.position})")
+    text => print(text)
+}
+print(data.to_base64())
+print("hi?>".to_bytes().to_base64url())
+print(data.index_of("llo".to_bytes()) ?? -1)
+print(data.index_of("z".to_bytes()) ?? -1)
+print(data.contains("él".to_bytes()))
+print(data.starts_with("h".to_bytes()))
+print(data.ends_with("lo".to_bytes()))
+print(data + "!".to_bytes() == "héllo!".to_bytes())
+print(data != "hello".to_bytes())
+print(data.to_list())
+print(Bytes.from_list(data.to_list()) ?? "".to_bytes() == data)
+print("".to_bytes().is_empty())
+
+print((Bytes.from_hex("ff00A1") ?? "".to_bytes()).to_hex())
+print(Bytes.from_hex("f") is none)
+print(Bytes.from_hex("zz") is none)
+print((Bytes.from_base64("aGk_Pg") ?? "".to_bytes()).to_text()!)
+print((Bytes.from_base64("aGk/Pg==") ?? "".to_bytes()).to_text()!)
+print(Bytes.from_base64("a") is none)
+print((Bytes.from_list([0, 255, 16]) ?? "".to_bytes()).to_hex())
+print(Bytes.from_list([256]) is none)
+print(Bytes.from_list([-1]) is none)
+
+// Not UTF-8: a lone continuation byte, an overlong form, a surrogate.
+for hex in ["80", "c0af", "eda080", "f4908080"] {
+    bad = Bytes.from_hex(hex) ?? "".to_bytes()
+    match ("ok".to_bytes() + bad + "!".to_bytes()).to_text() {
+        Failure(error) => print("{hex}: {error}")
+        text => print("{hex}: {text}")
+    }
+}
+
+class Blob {
+    name: String
+    data: Bytes
+}
+blob = Blob("one", Bytes.from_list([1, 2]) ?? "".to_bytes())
+print(blob.data.length())

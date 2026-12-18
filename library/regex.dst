@@ -1,0 +1,279 @@
+// Regular expressions: finding, checking, replacing and splitting text by a
+// pattern.
+//
+//     from regex import Regex
+//
+//     date = Regex(r"(?<year>\d{4})-(\d{2})-(\d{2})")
+//     found = date.find("due 2026-12-16")
+//     print(found ? found.named("year") ?? "" : "no date")   // 2026
+//
+// Patterns use the syntax of RE2, Go and Rust, and matching always takes
+// time in proportion to the text, whatever the pattern and the text: a
+// pattern cannot hang a server on a crafted input. So there are no
+// backreferences (`\1`) and no lookaround (`(?=...)`), which would need
+// backtracking. A pattern written as a literal in `Regex(...)` is checked
+// when the program is compiled; `Regex.parse` checks one built while the
+// program runs.
+
+// Why a pattern is not a valid one, with the character where the problem is.
+class RegexError {
+    message: String
+
+    fun to_string() -> String {
+        self.message
+    }
+}
+
+// One match of a pattern in a text.
+class Match {
+    // The text that was searched.
+    subject: String
+    // The start and end of the match, then of each group, in characters;
+    // -1 for a group that took no part in the match.
+    positions: List<Int>
+    // The name of each group, "" for a group without one.
+    names: List<String>
+
+    // The text matched.
+    fun text() -> String {
+        self.subject.slice(self.start(), self.end())
+    }
+
+    // Where the match starts, in characters from the start of the text.
+    fun start() -> Int {
+        self.positions.get(0) ?? 0
+    }
+
+    // Where the match ends: the position of the first character after it.
+    fun end() -> Int {
+        self.positions.get(1) ?? 0
+    }
+
+    // The text group `number` matched, counting groups from 1 by their `(`
+    // (0 is the whole match); `none` for a group that took no part, as in
+    // `(a)|b` matching "b", or that the pattern does not have.
+    fun group(number: Int) -> String? {
+        if number < 0 {
+            return none
+        }
+        start = self.positions.get(number * 2)?
+        end = self.positions.get(number * 2 + 1)?
+        if start < 0 {
+            return none
+        }
+        self.subject.slice(start, end)
+    }
+
+    // The text the group named `name` (`(?<name>...)`) matched.
+    fun named(name: String) -> String? {
+        if name.is_empty() {
+            return none
+        }
+        index = self.names.index_of(name)?
+        self.group(index + 1)
+    }
+
+    // The text of each group, from group 1.
+    fun groups() -> List<String?> {
+        fun text_of(number: Int) -> String? {
+            self.group(number)
+        }
+        (1..=self.names.length()).map(text_of).to_list()
+    }
+
+    fun to_string() -> String {
+        self.text()
+    }
+}
+
+// A compiled pattern. `Regex(r"\d+")` with a literal pattern is checked by
+// the compiler; a pattern that is not valid makes the methods panic, so use
+// `Regex.parse` for patterns built while the program runs.
+class Regex {
+    pattern: String
+
+    // `pattern` as a `Regex`, or why it is not a valid pattern: for
+    // patterns read or put together while the program runs.
+    fun parse(pattern: String) -> Regex ! RegexError {
+        problem = regex_error(pattern)
+        if !problem.is_empty() {
+            fail RegexError(problem)
+        }
+        Regex(pattern)
+    }
+
+    // `text` written as a pattern that matches exactly it: every character
+    // that means something in a pattern gets a `\`.
+    fun escape(text: String) -> String {
+        fun escaped(character: String) -> String {
+            if "\\.+*?()|[]\{}^$#&-~ ".contains(character) {
+                "\\{character}"
+            } else {
+                character
+            }
+        }
+        text.characters().map(escaped).join("")
+    }
+
+    // Whether the pattern matches the whole of `text`.
+    fun matches(text: String) -> Bool {
+        !regex_run(self.pattern, text, 0, 4).is_empty()
+    }
+
+    // Whether the pattern matches somewhere in `text`.
+    fun found_in(text: String) -> Bool {
+        !regex_run(self.pattern, text, 0, 3).is_empty()
+    }
+
+    // The first match in `text` (the leftmost; between matches starting
+    // there, the one Perl would choose), or `none`.
+    fun find(text: String) -> Match? {
+        self.find_from(text, 0)
+    }
+
+    // The first match in `text` starting at character `start` or after it.
+    // `^` and `\b` still see the characters before `start`.
+    fun find_from(text: String, start: Int) -> Match? {
+        positions = regex_run(self.pattern, text, start, 0)
+        if positions.is_empty() {
+            return none
+        }
+        Match(text, positions, regex_names(self.pattern))
+    }
+
+    // Every match in `text`, from the start, none overlapping the one
+    // before. An empty match right after another one is skipped.
+    fun find_all(text: String) -> List<Match> {
+        positions = regex_run(self.pattern, text, 0, 1)
+        names = regex_names(self.pattern)
+        size = names.length() * 2 + 2
+        fun match_at(index: Int) -> Match {
+            Match(text, positions.slice(index * size, index * size + size), names)
+        }
+        fun from(index: Int, matches: List<Match>) -> List<Match> {
+            if index * size >= positions.length() {
+                return matches
+            }
+            from(index + 1, matches.append(match_at(index)))
+        }
+        from(0, [])
+    }
+
+    // `text` with every match replaced by `replacement`, where `$1` stands
+    // for the text of group 1, `$name` for the group named `name`, `$0` for
+    // the whole match and `$$` for `$`. `${1}` and `${name}` mark where the
+    // name ends, as in `${1}st`: the longest run of letters, digits and `_`
+    // after `$` is the name otherwise. A missing group gives "".
+    fun replace(text: String, replacement: String) -> String {
+        fun written(found: Match) -> String {
+            expand(replacement, found)
+        }
+        self.replace_with(text, written)
+    }
+
+    // `text` with only the first match replaced, as `replace` does.
+    fun replace_first(text: String, replacement: String) -> String {
+        found = self.find(text)
+        found? {
+            "{text.slice(0, found.start())}{expand(replacement, found)}{text.slice(found.end(), text.length())}"
+        } else {
+            text
+        }
+    }
+
+    // `text` with every match replaced by what `replacement` gives for it.
+    fun replace_with(text: String, replacement: (Match) -> String) -> String {
+        found = self.find_all(text)
+        fun piece(index: Int) -> String {
+            this = found.get(index)
+            this? {
+                "{text.slice(end_of(found, index - 1), this.start())}{replacement(this)}"
+            } else {
+                ""
+            }
+        }
+        last = end_of(found, found.length() - 1)
+        (0..found.length()).map(piece).to_list().join("") + text.slice(last, text.length())
+    }
+
+    // The pieces of `text` between the matches.
+    fun split(text: String) -> List<String> {
+        found = self.find_all(text)
+        fun before(index: Int) -> String {
+            this = found.get(index)
+            end = this ? this.start() : text.length()
+            text.slice(end_of(found, index - 1), end)
+        }
+        (0..=found.length()).map(before).to_list()
+    }
+
+    // The name of each group, "" for a group without one.
+    fun group_names() -> List<String> {
+        regex_names(self.pattern)
+    }
+
+    fun to_string() -> String {
+        self.pattern
+    }
+}
+
+// Where match `index` of `found` ends; 0 before the first.
+private fun end_of(found: List<Match>, index: Int) -> Int {
+    this = found.get(index)
+    this ? this.end() : 0
+}
+
+// `replacement` with `$1`, `$name`, `${1}`, `${name}` and `$$` written out
+// for `found`.
+private fun expand(replacement: String, found: Match) -> String {
+    if !replacement.contains("$") {
+        return replacement
+    }
+    characters = replacement.characters()
+    fun is_digit(character: String) -> Bool {
+        character >= "0" && character <= "9"
+    }
+    fun is_name(character: String) -> Bool {
+        is_digit(character) || character == "_" || (character >= "a" && character <= "z") ||
+            (character >= "A" && character <= "Z")
+    }
+    // The text of a group given by number or by name.
+    fun value_of(key: String) -> String {
+        number = key.to_int()
+        number? {
+            found.group(number) ?? ""
+        } else {
+            found.named(key) ?? ""
+        }
+    }
+    // The end of a run of characters passing `test`, from `at`.
+    fun run_end(at: Int, test: (String) -> Bool) -> Int {
+        character = characters.get(at) ?? return at
+        if test(character) { run_end(at + 1, test) } else { at }
+    }
+    fun from(at: Int, written: List<String>) -> List<String> {
+        character = characters.get(at) ?? return written
+        if character != "$" {
+            return from(at + 1, written.append(character))
+        }
+        next = characters.get(at + 1) ?? return written.append("$")
+        if next == "$" {
+            return from(at + 2, written.append("$"))
+        }
+        if next == "\{" {
+            close = run_end(at + 2, is_name)
+            if (characters.get(close) ?? "") == "}" && close > at + 2 {
+                key = characters.slice(at + 2, close).join("")
+                return from(close + 1, written.append(value_of(key)))
+            }
+            return from(at + 1, written.append("$"))
+        }
+        if is_name(next) {
+            end = run_end(at + 1, is_name)
+            key = characters.slice(at + 1, end).join("")
+            return from(end, written.append(value_of(key)))
+        }
+        from(at + 1, written.append("$"))
+    }
+    from(0, []).join("")
+}

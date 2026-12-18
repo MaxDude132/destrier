@@ -207,6 +207,7 @@ fn member_name(member: &DatabaseMember) -> &Identifier {
         DatabaseMember::Listed(name) => name,
         DatabaseMember::View(view) => &view.name,
         DatabaseMember::Trigger(trigger) => &trigger.name,
+        DatabaseMember::Key(key) => &key.name,
     }
 }
 
@@ -229,7 +230,7 @@ fn rename_references(state: &mut Database, from: &str, to: &str) {
                     trigger.table.name = to.to_string();
                 }
             }
-            DatabaseMember::View(_) | DatabaseMember::Listed(_) => {}
+            DatabaseMember::View(_) | DatabaseMember::Listed(_) | DatabaseMember::Key(_) => {}
         }
     }
 }
@@ -780,9 +781,11 @@ pub fn same_schema(first: &str, second: &str) -> bool {
         creation
             .split('\x1e')
             .enumerate()
-            // The check query lists the names in their order; the
-            // description it is compared with is enough.
-            .filter(|(index, _)| *index != 2)
+            // The check queries list the names in their order; the
+            // descriptions they are compared with are enough.
+            .filter(|(index, _)| {
+                !(0..BACKENDS.len()).any(|backend| *index == schema::sections::check(backend))
+            })
             .map(|(_, section)| {
                 let mut statements: Vec<String> =
                     section.split(['\x1f', '\n']).map(str::to_string).collect();

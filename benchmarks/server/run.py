@@ -35,6 +35,14 @@ SCENARIOS = {
         "GET /items/{id}, a SQLite row by key, 64 connections",
         ["http", "64", "GET", "/items/{n}"],
     ),
+    "store": (
+        "GET /visit, a counter in a store shared by every request, 64 connections",
+        ["http", "64", "GET", "/visit"],
+    ),
+    "references": (
+        "GET /sales/{id}, 20 SQLite rows and the rows they reference, 64 connections",
+        ["http", "64", "GET", "/sales/{n}"],
+    ),
     "connections": (
         "GET /json on 1,000 keep-alive connections",
         ["http", "1000", "GET", "/json"],

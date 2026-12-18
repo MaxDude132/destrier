@@ -19,6 +19,8 @@ pub enum CType {
     Float,
     Bool,
     String,
+    /// `Bytes`, the runtime's `String` object holding any bytes.
+    Bytes,
     Unit,
     List(Rc<CType>),
     Generator(Rc<CType>),
@@ -68,7 +70,11 @@ impl CType {
     }
     pub fn optional(inner: CType) -> CType {
         match inner {
-            CType::Unit | CType::Never | CType::None | CType::Optional(_) => inner,
+            // `M?` where `M` holds nothing (`Never`, such as the message type
+            // of a piece of a page built before it is placed) can only be
+            // absent: it is `none`, not a value that never comes.
+            CType::Never => CType::None,
+            CType::Unit | CType::None | CType::Optional(_) => inner,
             _ => CType::Optional(Rc::new(inner)),
         }
     }
@@ -81,6 +87,7 @@ impl CType {
     pub fn is_counted(&self) -> bool {
         match self {
             CType::String
+            | CType::Bytes
             | CType::Int
             | CType::List(_)
             | CType::Generator(_)
@@ -148,6 +155,7 @@ impl fmt::Display for CType {
             CType::Int => write!(formatter, "Int"),
             CType::Float => write!(formatter, "Float"),
             CType::Bool => write!(formatter, "Bool"),
+            CType::Bytes => write!(formatter, "Bytes"),
             CType::String => write!(formatter, "String"),
             CType::Unit => write!(formatter, "Unit"),
             CType::List(element) => write!(formatter, "List<{element}>"),

@@ -1,0 +1,71 @@
+// The lookup of database.dst on a column with no index: `email_copy` is
+// read only by raw SQL, which is not read for indexes, so the compiler
+// derives none for it. SQL databases only (raw SQL).
+from sql import connect, SqlError
+from system import environment
+from time import now, Instant
+
+database Bench on connect(environment("BENCH_DATABASE") ?? "sqlite::memory:") {
+    table Account {
+        email: String
+        email_copy: String
+        team: Int
+        score: Int
+    }
+}
+
+fun size() -> Int {
+    (environment("BENCH_ROWS") ?? "20000").to_int() ?? 20000
+}
+
+fun lookups() -> Int {
+    (environment("BENCH_LOOKUPS") ?? "2000").to_int() ?? 2000
+}
+
+fun spread(index: Int, rows: Int) -> Int {
+    match (index * 7919) % rows {
+        Failure(_) => 0
+        picked => picked
+    }
+}
+
+fun stamp(after: Int) -> Instant {
+    now()
+}
+
+fun report(name: String, count: Int, started: Instant, ended: Instant) -> Unit {
+    seconds = ended.since(started).total_seconds()
+    per = seconds * 1000000.0 / count.to_float()
+    print("{name}\t{count}\t{seconds}\t{per}")
+}
+
+fun fill(accounts: Int) -> Int ! SqlError {
+    fun account(index: Int) -> Int ! SqlError {
+        email = "user{index}@example.com"
+        Account.create(email, email, index % 50, index % 1000)!.id
+    }
+    atomic {
+        (0..accounts).to_list().map(account).all_or_failure()!
+    }.length()
+}
+
+fun by_unindexed_column(count: Int, rows: Int) -> Int ! SqlError {
+    fun one(index: Int) -> Int ! SqlError {
+        email = "user{spread(index, rows)}@example.com"
+        found = Bench.query("SELECT id, score FROM account WHERE email_copy = {email}")!
+        found.length()
+    }
+    (0..count).to_list().map(one).all_or_failure()!.length()
+}
+
+fun run() -> Unit ! SqlError {
+    rows = size()
+    count = lookups()
+    made = fill(rows)!
+    t0 = stamp(made)
+    c = by_unindexed_column(count, rows)!
+    t1 = stamp(c)
+    report("same filter, no index (raw SQL)", count, t0, t1)
+}
+
+run()!

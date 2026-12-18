@@ -53,6 +53,49 @@ pub enum Value {
     /// Text the running program puts here, given as Destrier where the
     /// statement is written (see `Generator::statement`).
     Splice(usize),
+    /// A vector column read as text, `[1,2.5,3]`, whatever the database
+    /// keeps it as.
+    VectorText(Box<Value>),
+    /// The distance between a vector column and a bound vector.
+    Distance {
+        column: Box<Value>,
+        distance: Distance,
+        vector: Box<Value>,
+    },
+}
+
+/// How far apart two vectors are: what `distance`, `l2_distance` and
+/// `inner_product` give, and what a vector index is built for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Distance {
+    /// One minus the cosine of the angle between them.
+    Cosine,
+    /// The straight-line (Euclidean) distance.
+    L2,
+    /// The inner product, negated, so that a smaller value is closer.
+    InnerProduct,
+}
+
+impl Distance {
+    /// The word an index names it by: `(index = l2)`.
+    pub fn from_word(word: &str) -> Option<Distance> {
+        match word {
+            "cosine" => Some(Distance::Cosine),
+            "l2" => Some(Distance::L2),
+            "inner_product" => Some(Distance::InnerProduct),
+            _ => None,
+        }
+    }
+
+    /// The method of a vector column that gives it: `Doc.embedding.distance(v)`.
+    pub fn from_method(method: &str) -> Option<Distance> {
+        match method {
+            "distance" => Some(Distance::Cosine),
+            "l2_distance" => Some(Distance::L2),
+            "inner_product" => Some(Distance::InnerProduct),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -103,12 +146,23 @@ pub enum Condition {
     InList {
         value: Value,
         list: Value,
+        /// The list is never empty and the condition never negated (the
+        /// rows' values of a query read for every row at once): written
+        /// as a plain `IN`, which an index serves.
+        plain: bool,
     },
     /// The value is one of these (or none of them, when `negated`).
     In {
         value: Value,
         values: Vec<Value>,
         negated: bool,
+    },
+    /// The value is one of the rows of a select given as text (a splice),
+    /// in the statement that changes the table it reads (MySQL reads it
+    /// into a table of its own first).
+    InRows {
+        value: Value,
+        rows: Value,
     },
     /// The value is one of those a select gives.
     InSelect {

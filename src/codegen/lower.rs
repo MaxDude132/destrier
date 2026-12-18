@@ -177,6 +177,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         &mut self,
         read_later: &std::collections::HashSet<String>,
     ) -> Result<()> {
+        // The debugger shows every binding in scope.
+        if self.debugging() {
+            return Ok(());
+        }
         let mut released = Vec::new();
         if let Some(scope) = self.state().scopes.last_mut() {
             for local in scope.iter_mut().rev() {
@@ -295,6 +299,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         statement: &Statement,
         used: bool,
     ) -> Result<Value<'ctx>> {
+        self.probe(super::parallel::statement_span(statement).start)?;
         match statement {
             Statement::Function(_) => {
                 unreachable!("local functions are lifted out before this phase")
@@ -792,6 +797,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ExpressionKind::Partial { function, captured } => {
                 self.lower_partial(function, captured, None, span)
             }
+            ExpressionKind::Foreign(call) => self.lower_foreign(call, span),
             ExpressionKind::Return(value) => self.lower_return(value.as_deref(), span),
             ExpressionKind::Fail(value) => self.lower_fail(value, span),
             ExpressionKind::Spread(_) => unreachable!("the annotation pass expands spreads"),
@@ -1289,7 +1295,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     _ => self.builder.build_float_rem(a, b, "")?.into(),
                 }
             }
-            CType::String => {
+            CType::String | CType::Bytes => {
                 self.call_runtime_value("destrier_string_concat", &[left.value, right.value])?
             }
             _ => unreachable!("checked arithmetic operands"),
@@ -1336,6 +1342,73 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let bad_value = self.failure(error.value, &ty)?;
         let bad_end = self.current_block();
         let merge = self.append_block("divide.end");
+        self.builder.position_at_end(good_end);
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(bad_end);
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.llvm_type(&ty), "")?;
+        phi.add_incoming(&[(&good_value, good_end), (&bad_value, bad_end)]);
+        Ok(Value {
+            value: phi.as_basic_value(),
+            ty,
+        })
+    }
+
+    /// `base.power(exponent)` (both borrowed): the power, or, unless the
+    /// exponent is a literal, a `NegativeExponent` failure keeping the
+    /// exponent when it is below zero.
+    pub(super) fn int_power(
+        &mut self,
+        base: BasicValueEnum<'ctx>,
+        exponent: BasicValueEnum<'ctx>,
+        literal: bool,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        if literal {
+            let value = self.call_runtime_value("destrier_int_power", &[base, exponent])?;
+            return Ok(Value {
+                value,
+                ty: CType::Int,
+            });
+        }
+        let instance = self
+            .default_instance(self.negative_exponent)
+            .expect("NegativeExponent has concrete fields");
+        let ty = CType::fallible(CType::Int, CType::Class(instance));
+        let order = self
+            .call_runtime_value(
+                "destrier_int_compare",
+                &[exponent, self.small_int(0).into()],
+            )?
+            .into_int_value();
+        let negative = self.builder.build_int_compare(
+            IntPredicate::SLT,
+            order,
+            self.context.i64_type().const_zero(),
+            "",
+        )?;
+        let good = self.append_block("power.exponent");
+        let bad = self.append_block("power.negative");
+        self.builder.build_conditional_branch(negative, bad, good)?;
+        self.builder.position_at_end(good);
+        let power = self.call_runtime_value("destrier_int_power", &[base, exponent])?;
+        let good_value = self.success(power, &ty)?;
+        let good_end = self.current_block();
+        self.builder.position_at_end(bad);
+        // The error keeps the exponent, which is borrowed here.
+        self.count_int(exponent.into_int_value(), false)?;
+        let error = self.build_object(
+            instance,
+            vec![Value {
+                value: exponent,
+                ty: CType::Int,
+            }],
+            span,
+        )?;
+        let bad_value = self.failure(error.value, &ty)?;
+        let bad_end = self.current_block();
+        let merge = self.append_block("power.end");
         self.builder.position_at_end(good_end);
         self.builder.build_unconditional_branch(merge)?;
         self.builder.position_at_end(bad_end);
@@ -1430,10 +1503,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 right.value.into_float_value(),
                 "",
             )?,
-            CType::String => self
+            CType::String | CType::Bytes => self
                 .call_runtime_value("destrier_string_equal", &[left.value, right.value])?
                 .into_int_value(),
             CType::Unit => self.context.bool_type().const_int(1, false),
+            CType::List(_) | CType::Map(..) | CType::Set(_) => {
+                return self.equal_collections(left, right, left_owned, right_owned, span);
+            }
             CType::Class(_) | CType::Dynamic(_)
                 if self.enum_method(&left.ty, "equals").is_some() =>
             {
@@ -1491,6 +1567,97 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         }
         let copy = self.own(value.clone(), false)?;
         Ok((self.convert(copy, list_type, span)?, true))
+    }
+
+    /// `==` on two lists, maps or sets: the same length and equal items (or
+    /// keys and values) in order. An empty literal (`[]`, `Map()`) compares
+    /// with any list or map.
+    fn equal_collections(
+        &mut self,
+        left: &Value<'ctx>,
+        right: &Value<'ctx>,
+        left_owned: bool,
+        right_owned: bool,
+        span: Span,
+    ) -> Result<IntValue<'ctx>> {
+        let holds_nothing = |ty: &CType| match ty {
+            CType::List(inner) | CType::Set(inner) => matches!(**inner, CType::Never),
+            CType::Map(key, _) => matches!(**key, CType::Never),
+            _ => false,
+        };
+        // Two different types (`[Color.Red] == colors`) are both converted
+        // to the one the checker compares them as.
+        if !holds_nothing(&left.ty)
+            && !holds_nothing(&right.ty)
+            && left.ty != right.ty
+            && let Some(left_side) = self.checked.comparison_types.get(&span).copied()
+        {
+            let target = if left_side {
+                left.ty.clone()
+            } else {
+                right.ty.clone()
+            };
+            let mut converted = Vec::new();
+            for (side, owned) in [(left, left_owned), (right, right_owned)] {
+                let value = if side.ty == target {
+                    self.own(side.clone(), owned)?
+                } else {
+                    let copy = self.own(side.clone(), owned)?;
+                    let value = self.convert(copy, &target, span)?;
+                    Value {
+                        value,
+                        ty: target.clone(),
+                    }
+                };
+                converted.push(value);
+            }
+            return self.equal_collections(&converted[0], &converted[1], true, true, span);
+        }
+        // The type the comparison is made at: the side that holds something.
+        let ty = if holds_nothing(&left.ty) {
+            right.ty.clone()
+        } else {
+            left.ty.clone()
+        };
+        let result = if holds_nothing(&ty) {
+            self.context.bool_type().const_int(1, false)
+        } else if holds_nothing(&left.ty) || holds_nothing(&right.ty) {
+            // One side is an empty literal: equal when the other is empty.
+            let other = if holds_nothing(&left.ty) { right } else { left };
+            let length = match &other.ty {
+                CType::List(_) => self.list_length(other.value.into_pointer_value())?,
+                _ => self
+                    .call_runtime_value("destrier_map_length", &[other.value])?
+                    .into_int_value(),
+            };
+            self.builder.build_int_compare(
+                IntPredicate::EQ,
+                length,
+                self.context.i64_type().const_zero(),
+                "",
+            )?
+        } else {
+            let (function, equal) = match &ty {
+                CType::List(element) => (
+                    "destrier_list_equal",
+                    self.equality_function(element, span)?
+                        .as_global_value()
+                        .as_pointer_value(),
+                ),
+                CType::Map(_, value) => (
+                    "destrier_map_equal",
+                    self.equality_function(value, span)?
+                        .as_global_value()
+                        .as_pointer_value(),
+                ),
+                _ => ("destrier_map_equal", self.null()),
+            };
+            self.call_runtime_value(function, &[left.value, right.value, equal.into()])?
+                .into_int_value()
+        };
+        self.done_with(left, left_owned)?;
+        self.done_with(right, right_owned)?;
+        Ok(result)
     }
 
     /// `==` with an optional on either side: two present values compare as
@@ -2576,9 +2743,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         iterable: &Expression,
         body: &Block,
     ) -> Result<Value<'ctx>> {
+        if let Some(value) = self.lower_map_walk(variable, iterable, body)? {
+            return Ok(value);
+        }
         let (source, owned) = self.lower_operand(iterable)?;
-        if self.lower_keyed_for(variable, &source, owned, body)?
-            || self.lower_pipelined_for(variable, &source, owned, body)?
+        if !self.debugging()
+            && (self.lower_keyed_for(variable, &source, owned, body)?
+                || self.lower_pipelined_for(variable, &source, owned, body)?)
         {
             return Ok(Value {
                 value: self.unit_value(),
@@ -2586,6 +2757,90 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             });
         }
         self.run_for(variable, source, owned, iterable.span, body, None)
+    }
+
+    /// `for entry in map { ... }` (`map.entries()` after type checking) run
+    /// in order: a walk of the map's tree, one pair at a time, instead of a
+    /// list of every entry made first. `None` when the loop is not one.
+    fn lower_map_walk(
+        &mut self,
+        variable: &Identifier,
+        iterable: &Expression,
+        body: &Block,
+    ) -> Result<Option<Value<'ctx>>> {
+        let ExpressionKind::Call { callee, arguments } = &iterable.kind else {
+            return Ok(None);
+        };
+        let ExpressionKind::Field { object, field } = &callee.kind else {
+            return Ok(None);
+        };
+        if field.name != "entries" || !arguments.is_empty() {
+            return Ok(None);
+        }
+        let map_type = self.checked.expression_types.get(&object.span).cloned();
+        if !matches!(
+            map_type.as_ref().and_then(|ty| self.concretize(ty)),
+            Some(CType::Map(..))
+        ) {
+            return Ok(None);
+        }
+        let entries = self.checked.expression_types.get(&iterable.span).cloned();
+        let Some(CType::List(pair)) = entries.as_ref().and_then(|ty| self.concretize(ty)) else {
+            return Ok(None);
+        };
+        let CType::Class(instance) = *pair else {
+            return Ok(None);
+        };
+        if !self.debugging() && !self.for_runs_in_order(variable, &pair, body) {
+            return Ok(None);
+        }
+        let (source, owned) = self.lower_operand(object)?;
+        if source.ty == CType::Never {
+            return Ok(Some(Value {
+                value: self.unit_value(),
+                ty: CType::Unit,
+            }));
+        }
+        self.push_scope();
+        if owned {
+            self.bind(" source", source.value, source.ty.clone(), true);
+        }
+        let cursor = self.call_runtime_value("destrier_map_cursor", &[source.value])?;
+        // An object released at the end of the scope, or when the body
+        // leaves the function early, like a generator's iterator.
+        self.bind(" cursor", cursor, CType::Generator(pair.clone()), true);
+        let builder = self.pair_builder(instance)?;
+        let slot = self.entry_alloca(&pair)?;
+        let header = self.append_block("for.header");
+        let body_start = self.append_block("for.body");
+        let exit = self.append_block("for.exit");
+        self.builder.build_unconditional_branch(header)?;
+        self.builder.position_at_end(header);
+        let more = self
+            .call_runtime_value(
+                "destrier_map_cursor_next",
+                &[
+                    cursor,
+                    builder.as_global_value().as_pointer_value().into(),
+                    slot.into(),
+                ],
+            )?
+            .into_int_value();
+        self.builder
+            .build_conditional_branch(more, body_start, exit)?;
+        self.builder.position_at_end(body_start);
+        let item = self.builder.build_load(self.llvm_type(&pair), slot, "")?;
+        self.push_scope();
+        self.bind(&variable.name, item, (*pair).clone(), true);
+        self.loop_body(body, None)?;
+        self.pop_scope()?;
+        self.builder.build_unconditional_branch(header)?;
+        self.builder.position_at_end(exit);
+        self.pop_scope()?;
+        Ok(Some(Value {
+            value: self.unit_value(),
+            ty: CType::Unit,
+        }))
     }
 
     /// `(for item in items { ... }).to_list()` whose body may leave the
@@ -2858,8 +3113,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         if matches!(result_type, CType::Unit | CType::Never | CType::None) {
             // A body without a value: the loop runs at once, as a statement.
             unsafe { function.delete() };
-            if self.lower_keyed_for(variable, &source, owned, body)?
-                || self.lower_pipelined_for(variable, &source, owned, body)?
+            if !self.debugging()
+                && (self.lower_keyed_for(variable, &source, owned, body)?
+                    || self.lower_pipelined_for(variable, &source, owned, body)?)
             {
                 return Ok(Value {
                     value: self.unit_value(),
@@ -2947,6 +3203,10 @@ pub(super) fn collect_names(expression: &Expression, names: &mut Vec<String>) {
         ExpressionKind::Partial { captured, .. } => {
             captured.iter().for_each(|item| collect_names(item, names))
         }
+        ExpressionKind::Foreign(call) => call
+            .arguments
+            .iter()
+            .for_each(|item| collect_names(item, names)),
         ExpressionKind::Unary { operand, .. } => collect_names(operand, names),
         ExpressionKind::Binary { left, right, .. } => {
             collect_names(left, names);

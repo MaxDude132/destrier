@@ -212,7 +212,7 @@ fn a_panic_in_update_is_shown_and_the_page_keeps_its_state() {
     let work = work("panic");
     std::fs::write(
         work.join("boom.dst"),
-        r#"from browser import Page, Html, Step, div, button, text, on_click
+        r#"from browser import Page, Html, Step, div, button
 
 enum Msg {
     Add
@@ -220,7 +220,11 @@ enum Msg {
 }
 
 fun view(count: Int) -> Html<Msg> {
-    div([], [text("{count}"), button([on_click(Msg.Add)], [text("add")]), button([on_click(Msg.Boom)], [text("boom")])])
+    div {
+        "{count}"
+        button(on_click = Msg.Add) { "add" }
+        button(on_click = Msg.Boom) { "boom" }
+    }
 }
 
 fun update(count: Int, message: Msg) -> Step<Int, Msg> {
@@ -259,14 +263,17 @@ fn a_page_built_for_the_web_has_its_html_ready() {
     let work = work("ready");
     std::fs::write(
         work.join("site.dst"),
-        r#"from browser import Page, Html, Step, Head, div, h1, p, text, title, set_meta, meta
+        r#"from browser import Page, Html, Step, Head, div, h1, p, title, set_meta, meta
 
 enum Msg {
     Nothing
 }
 
 fun view(name: String) -> Html<Msg> {
-    div([], [h1([], [text("Hello, {name} & co")]), p([], [text("A small site.")])])
+    div {
+        h1 { "Hello, {name} & co" }
+        p { "A small site." }
+    }
 }
 
 fun update(name: String, message: Msg) -> Step<String, Msg> {
@@ -417,7 +424,7 @@ fn unsafe_html_puts_markup_in_as_it_is_and_follows_the_state() {
     let work = work("unsafe-html");
     std::fs::write(
         work.join("post.dst"),
-        r#"from browser import Page, Html, Step, div, button, text, unsafe_html, classes, on_click
+        r#"from browser import Page, Html, Step, div, button, unsafe_html, on_click
 
 enum Msg {
     Next
@@ -434,17 +441,17 @@ class Blog {
 fun view(blog: Blog) -> Html<Msg> {
     bodies = ["<p>First <em>post</em></p>", "<h2>Second</h2><p>a <a href=\"/x\">link</a></p>"]
     body: Html<Msg> = if blog.plain {
-        div([classes("post")], [text("<p>escaped</p>")])
+        div(classes = "post") { "<p>escaped</p>" }
     } else {
-        unsafe_html("div", [classes("post")], bodies.get(blog.post) ?? "")
+        unsafe_html(bodies.get(blog.post) ?? "", classes = "post")
     }
-    div([], [
-        body,
-        unsafe_html("button", [on_click(Msg.Picked)], "<b>Pick</b>"),
-        button([on_click(Msg.Next)], [text("Next")]),
-        button([on_click(Msg.Plain)], [text("Plain")]),
-        text("picked {blog.picked}"),
-    ])
+    div {
+        body
+        unsafe_html("<b>Pick</b>", tag = "button", attributes = [on_click(Msg.Picked)])
+        button(on_click = Msg.Next) { "Next" }
+        button(on_click = Msg.Plain) { "Plain" }
+        "picked {blog.picked}"
+    }
 }
 
 fun update(blog: Blog, message: Msg) -> Step<Blog, Msg> {
@@ -500,24 +507,34 @@ fn svg_elements_are_made_in_the_svg_namespace() {
     let work = work("svg");
     std::fs::write(
         work.join("icon.dst"),
-        r#"from browser import Page, Html, Step, div, button, text, on_click, element, attribute
-from browser import svg, g, path, circle, rect, svg_text, view_box, d, fill, stroke_width, width, height
+        r#"from browser import Page, Html, Step, div, button, element, attribute
+from browser import svg, g, path, circle, rect, svg_text
 
 enum Msg {
     Toggle
 }
 
 fun icon(round: Bool) -> Html<Msg> {
-    shape = if round { circle([attribute("cx", "12"), attribute("r", "10")]) } else { path([d("M2 2 L22 22")]) }
-    svg([view_box("0 0 24 24"), width("24")], [
-        g([fill("currentColor"), stroke_width("2")], [shape, rect([height("4")])]),
-        svg_text([], [text("hi")]),
-        element("foreignObject", [], [div([], [text("html")])]),
-    ])
+    shape = if round {
+        circle(attributes = [attribute("cx", "12"), attribute("r", "10")])
+    } else {
+        path(d = "M2 2 L22 22")
+    }
+    svg(view_box = "0 0 24 24", width = "24") {
+        g(fill = "currentColor", stroke_width = "2") {
+            shape
+            rect(height = "4")
+        }
+        svg_text { "hi" }
+        element("foreignObject") { div { "html" } }
+    }
 }
 
 fun view(round: Bool) -> Html<Msg> {
-    div([], [icon(round), button([on_click(Msg.Toggle)], [text("toggle")])])
+    div {
+        icon(round)
+        button(on_click = Msg.Toggle) { "toggle" }
+    }
 }
 
 fun update(round: Bool, message: Msg) -> Step<Bool, Msg> {
@@ -558,8 +575,17 @@ fn a_form_is_read_into_a_class_when_sent() {
     let work = work("form");
     std::fs::write(
         work.join("signup.dst"),
-        r#"from browser import Page, Html, Step, FormProblem, text, form, input, textarea, select, option, button, aside
-from browser import on_submit_form, name, kind, value, multiple
+        r#"from browser import Page,
+    Html,
+    Step,
+    FormProblem,
+    form,
+    input,
+    textarea,
+    select,
+    option,
+    button,
+    aside
 
 class Signup {
     email: String
@@ -580,21 +606,29 @@ fun problem_text(each: FormProblem) -> String {
 }
 
 fun view(shown: String) -> Html<Msg> {
-    form([on_submit_form(Msg.Sent, invalid = Msg.Invalid)], [
-        input([name("email")]),
-        input([name("age"), kind("number")]),
-        textarea([name("bio")], []),
-        select([name("plan"), value("Pro")], [option([value("Free")], [text("Free")]), option([value("Pro")], [text("Pro")])]),
-        select([name("tags"), multiple(true)], [option([], [text("a")]), option([], [text("b")])]),
-        input([name("news"), kind("checkbox")]),
-        button([], [text("Send")]),
-        aside([], [text(shown)]),
-    ])
+    form(on_submit_form = Msg.Sent, on_invalid = Msg.Invalid) {
+        input(name = "email")
+        input(name = "age", kind = "number")
+        textarea(name = "bio")
+        select(name = "plan", value = "Pro") {
+            option(value = "Free") { "Free" }
+            option(value = "Pro") { "Pro" }
+        }
+        select(name = "tags", multiple = true) {
+            option { "a" }
+            option { "b" }
+        }
+        input(name = "news", kind = "checkbox")
+        button { "Send" }
+        aside { shown }
+    }
 }
 
 fun update(shown: String, message: Msg) -> Step<String, Msg> {
     match message {
-        Msg.Sent { signup } => Step("{signup.email} {signup.age} {signup.bio ?? "-"} {signup.plan} {signup.tags.join("+")} {signup.news}")
+        Msg.Sent { signup } => Step(
+            "{signup.email} {signup.age} {signup.bio ?? "-"} {signup.plan} {signup.tags.join("+")} {signup.news}",
+        )
         Msg.Invalid { problems } => Step(problems.map(problem_text).join("; "))
     }
 }
@@ -837,10 +871,10 @@ fn a_head_known_only_at_run_time_is_refused() {
     let work = work("late-head");
     std::fs::write(
         work.join("page.dst"),
-        r#"from browser import Page, Html, Step, Head, div, text, script
+        r#"from browser import Page, Html, Step, Head, div, script
 
 fun view(count: Int) -> Html<Int> {
-    div([], [text("{count}")])
+    div { "{count}" }
 }
 
 fun update(count: Int, message: Int) -> Step<Int, Int> {
@@ -865,10 +899,10 @@ Page(0, view, update, head = Head(title = named())).start()
     );
     std::fs::write(
         work.join("page.dst"),
-        r#"from browser import Page, Html, Step, Head, div, text, inline_script
+        r#"from browser import Page, Html, Step, Head, div, inline_script
 
 fun view(count: Int) -> Html<Int> {
-    div([], [text("{count}")])
+    div { "{count}" }
 }
 
 fun update(count: Int, message: Int) -> Step<Int, Int> {
@@ -1360,14 +1394,14 @@ fn a_server_route_at_the_root_comes_before_its_page() {
     std::fs::create_dir_all(work.join("web")).unwrap();
     std::fs::write(
         work.join("web/app.dst"),
-        r#"from browser import Page, Html, Step, h1, text
+        r#"from browser import Page, Html, Step, h1
 
 enum Msg {
     Nothing
 }
 
 fun view(shown: String) -> Html<Msg> {
-    h1([], [text(shown)])
+    h1 { shown }
 }
 
 fun update(shown: String, message: Msg) -> Step<String, Msg> {
@@ -1387,7 +1421,7 @@ app = Server(frontend = "web/app.dst")
 
 @app.get("/")
 fun root() -> Response {
-    Response(302, "Found", Map("location" -> "/en"), "")
+    Response.of(302, "Found", Map("location" -> "/en"), "")
 }
 
 app.serve(port = 0)!
@@ -1421,7 +1455,7 @@ app.serve(port = 0)!
 }
 
 /// A page with routes for `/{lang}` that answers unknown URLs with a 404.
-const LANGUAGE_PAGE: &str = r#"from browser import Page, Html, Step, Location, h1, text, status
+const LANGUAGE_PAGE: &str = r#"from browser import Page, Html, Step, Location, h1, status
 
 enum Msg {
     Opened { at: Location }
@@ -1431,11 +1465,11 @@ app = Page("", missing, update, opened = Msg.Opened)
 
 @app.route("/{lang}")
 fun home(shown: String, lang: String) -> Html<Msg> {
-    h1([], [text("Home in {lang}")])
+    h1 { "Home in {lang}" }
 }
 
 fun missing(shown: String) -> Html<Msg> {
-    h1([], [text("Not found")])
+    h1 { "Not found" }
 }
 
 fun update(shown: String, message: Msg) -> Step<String, Msg> {
@@ -1468,7 +1502,7 @@ app = Server(frontend = "web/app.dst")
 
 @app.get("/")
 fun root() -> Response {
-    Response(302, "Found", Map("location" -> "/en"), "")
+    Response.of(302, "Found", Map("location" -> "/en"), "")
 }
 
 app.serve(port = 0)!
@@ -1536,7 +1570,7 @@ fn slash_is_built_only_when_the_page_shows_it() {
         work.join("app.dst"),
         LANGUAGE_PAGE.replace(
             "@app.route(\"/{lang}\")",
-            "@app.route(\"/\")\nfun root(shown: String) -> Html<Msg> {\n    h1([], [text(\"Root\")])\n}\n\n@app.route(\"/{lang}\")",
+            "@app.route(\"/\")\nfun root(shown: String) -> Html<Msg> {\n    h1 { \"Root\" }\n}\n\n@app.route(\"/{lang}\")",
         ),
     )
     .unwrap();
@@ -1559,7 +1593,7 @@ fn a_render_runs_a_steps_commands_before_its_fetches_answers() {
     std::fs::create_dir_all(work.join("web")).unwrap();
     std::fs::write(
         work.join("web/app.dst"),
-        r#"from browser import Page, Html, Step, Fetched, Location, h1, text, fetch, title, language
+        r#"from browser import Page, Html, Step, Fetched, Location, h1, fetch, title, language
 
 enum Msg {
     Opened { at: Location }
@@ -1569,7 +1603,7 @@ enum Msg {
 app = Page("loading", view, update, opened = Msg.Opened)
 
 fun view(shown: String) -> Html<Msg> {
-    h1([], [text(shown)])
+    h1 { shown }
 }
 
 fun update(shown: String, message: Msg) -> Step<String, Msg> {
@@ -1646,14 +1680,14 @@ fn a_render_fetches_in_the_visitors_language() {
     std::fs::create_dir_all(work.join("web")).unwrap();
     std::fs::write(
         work.join("web/app.dst"),
-        r#"from browser import Page, Html, Step, Fetched, p, text, fetch
+        r#"from browser import Page, Html, Step, Fetched, p, fetch
 
 enum Msg {
     Loaded { reply: Fetched }
 }
 
 fun view(shown: String) -> Html<Msg> {
-    p([], [text(shown)])
+    p { shown }
 }
 
 fun update(shown: String, message: Msg) -> Step<String, Msg> {
@@ -1796,4 +1830,140 @@ fn a_server_rebuilt_takes_what_did_not_change_from_the_cache() {
         "{server_changed}"
     );
     assert_eq!(cached(&cache, "program-"), 4);
+}
+
+#[test]
+fn a_server_keeps_a_few_renderers_and_replaces_one_that_fails() {
+    if !tools() {
+        return;
+    }
+    let work = work("renderers");
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    std::fs::write(
+        work.join("web/app.dst"),
+        r#"from browser import Page, Html, Step, Fetched, Location, p, fetch
+
+enum Msg {
+    Opened { at: Location }
+    Loaded { reply: Fetched }
+}
+
+app = Page("...", missing, update, opened = Msg.Opened)
+
+// A route ending in `/`: its deep links are the page's too.
+@app.route("/words/{word}/")
+fun word_page(shown: String, word: String) -> Html<Msg> {
+    p { shown }
+}
+
+fun missing(shown: String) -> Html<Msg> {
+    p { "missing" }
+}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Opened { at } => Step(
+            shown,
+            [fetch("/api/words/{at.params.get("word") ?? ""}", Msg.Loaded)],
+        )
+        Msg.Loaded { reply } => if reply.body == "boom" {
+            panic("the render broke")
+        } else {
+            Step(reply.body)
+        }
+    }
+}
+
+app.start()
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("site.dst"),
+        r#"from server import Server
+
+app = Server(frontend = "web/app.dst")
+
+@app.get("/api/words/{word}")
+fun said(word: String) -> String {
+    word
+}
+
+app.serve(port = 0)!
+"#,
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "site.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let mut child = Command::new(work.join("site"))
+        .current_dir(&work)
+        .env("DESTRIER_THREADS", "2")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the server starts");
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let first = lines.next().expect("a line").expect("text");
+    let port: u16 = first
+        .rsplit(':')
+        .next()
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|port| port.parse().ok())
+        .unwrap_or_else(|| panic!("no port in `{first}`"));
+    let (status, body) = get_html(port, "/words/hello/");
+    assert!(status.contains("200"), "{status}");
+    assert!(String::from_utf8_lossy(&body).contains("<p>hello</p>"));
+    // Many requests at once share the renderers: at most one per thread.
+    let asking: Vec<_> = (0..24)
+        .map(|index| {
+            std::thread::spawn(move || {
+                let (status, body) = get_html(port, &format!("/words/w{index}/"));
+                assert!(status.contains("200"), "{status}");
+                let page = String::from_utf8_lossy(&body).into_owned();
+                assert!(page.contains(&format!("<p>w{index}</p>")), "{page}");
+            })
+        })
+        .collect();
+    for each in asking {
+        each.join().unwrap();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let renderers = std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| std::fs::read_to_string(entry.path().join("stat")).ok())
+            .filter(|stat| {
+                // The parent's id is the fourth field, after the name.
+                let after = stat.rsplit(')').next().unwrap_or("");
+                after.split_whitespace().nth(1) == Some(&child.id().to_string())
+            })
+            .count();
+        assert!(
+            (1..=2).contains(&renderers),
+            "{renderers} renderers for 2 threads"
+        );
+    }
+    // A render that panics: the page as built, and why on the server's
+    // standard error; the next render works.
+    let (status, body) = get_html(port, "/words/boom/");
+    assert!(status.contains("200"), "{status}");
+    assert!(!String::from_utf8_lossy(&body).contains("<p>boom</p>"));
+    let said: Vec<String> = lines
+        .by_ref()
+        .map_while(Result::ok)
+        .take_while(|line| !line.contains("served as built"))
+        .collect();
+    assert!(
+        said.iter().any(|line| line.contains("the render broke")),
+        "{said:?}"
+    );
+    let (_, body) = get_html(port, "/words/again/");
+    assert!(String::from_utf8_lossy(&body).contains("<p>again</p>"));
+    let _ = child.kill();
+    let _ = child.wait();
 }

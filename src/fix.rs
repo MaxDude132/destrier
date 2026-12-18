@@ -25,6 +25,10 @@ pub fn fix_destrier(path: &Path, text: &str) -> (String, usize) {
     let formatted = crate::format::format(text).is_ok_and(|formatted| formatted == text);
     let mut text = text.to_string();
     let mut applied = 0;
+    if let Some((migrated, count)) = crate::pages_fix::migrate(&text) {
+        text = migrated;
+        applied += count;
+    }
     for _ in 0..ROUNDS {
         let (fixes, count) = fixes_for(path, &text, &root);
         if fixes.is_empty() {
@@ -127,12 +131,24 @@ fn fixes_for(path: &Path, text: &str, root: &Path) -> (Vec<(Span, String)>, usiz
 /// the end of the line, `)`, `,` or `}`), and the lines of a `match` it
 /// writes are indented like the line it starts on.
 fn tidy(text: &str, mut fixes: Vec<(Span, String)>) -> Vec<(Span, String)> {
+    // `(code).method()` drops the parentheses when the code is one operand
+    // (a name, a call, a literal): `"Hello".to_bytes()`.
+    if let [(open, paren), (close, call)] = fixes.as_slice()
+        && paren == "("
+        && open.is_empty()
+        && close.is_empty()
+        && call.starts_with(").")
+        && one_operand(&text[open.start..close.end])
+    {
+        let call = call[1..].to_string();
+        fixes = vec![(*close, call)];
+    }
     let wraps = fixes.len() >= 2
         && fixes[0].0.is_empty()
         && fixes[0].1.starts_with('(')
-        && fixes
-            .last()
-            .is_some_and(|(span, text)| span.is_empty() && text.ends_with(')'));
+        && fixes.last().is_some_and(|(span, text)| {
+            span.is_empty() && text.ends_with(')') && !text.starts_with(").")
+        });
     if wraps {
         let start = fixes[0].0.start;
         let end = fixes.last().map_or(start, |(span, _)| span.end);
@@ -173,6 +189,35 @@ fn tidy(text: &str, mut fixes: Vec<(Span, String)>) -> Vec<(Span, String)> {
         *replacement = out;
     }
     fixes
+}
+
+/// Whether code is a single operand, which a method call can follow without
+/// parentheses: no operator or space outside brackets and quotes.
+fn one_operand(code: &str) -> bool {
+    let mut depth = 0i32;
+    let mut quoted = false;
+    let mut escaped = false;
+    for c in code.chars() {
+        if quoted {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => quoted = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => quoted = true,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            _ if depth > 0 => {}
+            '.' | '_' => {}
+            _ if c.is_alphanumeric() => {}
+            _ => return false,
+        }
+    }
+    !code.is_empty() && depth == 0 && !quoted
 }
 
 /// `text` importing `Folder` from `storage`, for the fix of a server's

@@ -1,0 +1,141 @@
+// Rows read by one query share a batch: a reference or relation read on one
+// of them loads for all of them, however the row is reached (a loop, a
+// helper, map, recursion), and a query comparing a column with a row's value
+// reads for all the rows at once. tests/sql.rs counts the statements of each
+// case (CASE=n) on every database.
+from sql import connect, SqlError, Translated
+from system import environment
+
+database Shop on connect(environment("BATCH_DATABASE") ?? "sqlite::memory:") {
+    languages ["en", "fr"]
+    table Company {
+        name: String
+    }
+    table User {
+        name: String
+        company: Company on delete cascade
+    }
+    table Tag {
+        name: String
+    }
+    table Order {
+        user: User on delete cascade
+        total: Float
+        label: Translated<String>
+        tags: List<Tag> back orders
+    }
+}
+
+fun describe(order: Order) -> String ! SqlError {
+    "{order.user!.name}"
+}
+
+fun user_name(order: Order) -> String {
+    match order.user {
+        Failure(_) => "?"
+        user => user.name
+    }
+}
+
+fun tag_count(order: Order) -> Int {
+    match order.tags.count() {
+        Failure(_) => 0
+        n => n
+    }
+}
+
+fun walk(orders: List<Order>, index: Int, done: Int) -> Int ! SqlError {
+    order = orders.get(index) ?? return done
+    walk(orders, index + 1, done + order.user!.name.length())
+}
+
+fun fill() -> Unit ! SqlError {
+    for c in [1, 2, 3] {
+        company = Company.create("C{c}")!
+        for u in [1, 2, 3] {
+            user = User.create("U{c}{u}", company.id)!
+            tag = Tag.create("T{c}{u}")!
+            for o in [1, 2] {
+                order = Order.create(user.id, 1.5, "L{o}")!
+                order.tags.add(tag)!
+            }
+        }
+    }
+}
+
+fun run(scenario: String) -> Unit ! SqlError {
+    orders = Order.all()!
+    eprint("=== orders {orders.length()}")
+    print("-- case {scenario}")
+    if scenario == "1" {
+        for order in orders {
+            print(order.user!.name)
+        }
+    }
+    if scenario == "2" {
+        for order in orders {
+            print(describe(order)!)
+        }
+    }
+    if scenario == "3" {
+        print(orders.map(user_name).join(","))
+    }
+    if scenario == "4" {
+        for order in orders {
+            print(order.user!.company!.name)
+        }
+    }
+    if scenario == "5" {
+        for order in orders {
+            user = order.user!
+            print(user.company!.name)
+        }
+    }
+    if scenario == "6" {
+        for user in User.all()! {
+            print(Order.filter(Order.user_id == user.id).count()!)
+        }
+    }
+    if scenario == "7" {
+        for order in orders {
+            print(order.tags.count()!)
+        }
+    }
+    if scenario == "8" {
+        print(orders.map(tag_count))
+    }
+    if scenario == "9" {
+        print(walk(orders, 0, 0)!)
+    }
+    if scenario == "10" {
+        for order in orders {
+            print(order.label.in("fr"))
+        }
+    }
+    if scenario == "11" {
+        for order in orders {
+            print(order.user!.name)
+            Company.create("x")!
+            User.filter(User.id == 0).update(name = "nobody")!
+        }
+    }
+    if scenario == "12" {
+        for order in orders {
+            print(User.get(User.id == order.user_id)!.name)
+        }
+    }
+}
+
+fun main() -> Unit ! SqlError {
+    fill()!
+    match environment("CASE") {
+        none => {
+            for scenario in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "12", "11"] {
+                run(scenario)!
+            }
+        }
+        scenario => run(scenario)!
+    }
+}
+
+main()!

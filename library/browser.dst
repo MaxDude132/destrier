@@ -1,7 +1,7 @@
 // Pages in the browser, Elm style: a state, a pure `view` giving the page's
 // HTML for a state, and a pure `update` giving the next state for a message.
 //
-//     from browser import Page, Html, Step, div, button, text, on_click
+//     from browser import Page, Html, Step, div, button
 //
 //     enum Msg {
 //         Add
@@ -12,7 +12,10 @@
 //     }
 //
 //     fun view(counter: Counter) -> Html<Msg> {
-//         div([], [text("{counter.count}"), button([on_click(Msg.Add)], [text("+")])])
+//         div(classes = "counter") {
+//             "{counter.count}"
+//             button(on_click = Msg.Add) { "+" }
+//         }
 //     }
 //
 //     fun update(counter: Counter, message: Msg) -> Step<Counter, Msg> {
@@ -39,6 +42,12 @@ enum Html<M> {
     // An element whose content is HTML markup put in as it is, not escaped
     // (see `unsafe_html`).
     UnsafeHtml { tag: String, attributes: List<Attribute<M>>, markup: String }
+
+    // Text as a piece of the page: a string written where a piece goes,
+    // such as a line of an element's block (`h1 { "Blog" }`), is this.
+    fun from(text: String) -> Html<M> {
+        Html.Text(text)
+    }
 }
 
 // What an event gives the program.
@@ -62,7 +71,7 @@ enum Attribute<M> {
 }
 
 // An element by tag name, for the ones without a function below.
-fun element<M>(tag: String, attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
+fun element<M>(tag: String, attributes: List<Attribute<M>> = [], children: List<Html<M>> = []) -> Html<M> {
     Html.Element(tag, attributes, children)
 }
 
@@ -79,264 +88,1347 @@ fun text<M>(value: String) -> Html<M> {
 // `<img src=x onerror=...>` in it runs script in the page (cross-site
 // scripting). Use `text` for those. Events inside the markup send nothing;
 // the element's own attributes and events work as usual.
-fun unsafe_html<M>(tag: String, attributes: List<Attribute<M>>, markup: String) -> Html<M> {
-    Html.UnsafeHtml(tag, attributes, markup)
+fun unsafe_html<M>(
+    markup: String,
+    tag: String = "div",
+    classes: String = "",
+    id: String = "",
+    attributes: List<Attribute<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if classes != "" { Attribute.Property("class", classes) },
+        if id != "" { Attribute.Property("id", id) },
+    ]
+    Html.UnsafeHtml(tag, own + attributes, markup)
 }
 
-fun div<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("div", attributes, children)
+// Every element takes its attributes by name and its children as a block:
+//
+//     div(classes = "card", on_click = Msg.Open) {
+//         h2 { post.title }
+//         p(classes = "summary") { post.summary }
+//     }
+//
+// The attributes every element has are `classes`, `id`, `style`, `tooltip`
+// (`title`), `hidden`, `role`, `tab_index`, `aria` and `data` (maps:
+// `data = Map("id" -> "7")` gives `data-id="7"`) and `on_click`; an empty
+// text leaves an attribute out. Others are named for their element (`href`
+// on `a`, `value` on `input`). Any other attribute or event goes in
+// `attributes = [attribute("lang", "fr"), on("dblclick", Msg.Zoom)]`.
+
+// The attributes every element takes, as a list. Most elements set none of
+// them, or only `classes`: those build no list here, in one expression (a
+// function of several statements would run them as a graph of tasks).
+private fun shared<M>(
+    classes: String,
+    id: String,
+    style: String,
+    tooltip: String,
+    hidden: Bool,
+    role: String,
+    tab_index: Int?,
+    aria: Map<String, String>,
+    data: Map<String, String>,
+    on_click: M?,
+) -> List<Attribute<M>> {
+    if id == "" && style == "" && tooltip == "" && !hidden && role == "" && aria.is_empty() && data.is_empty() {
+        tab_index? {
+            all_shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click)
+        } else {
+            on_click? {
+                all_shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click)
+            } else {
+                class_only(classes, on_click)
+            }
+        }
+    } else {
+        all_shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click)
+    }
 }
 
-fun span<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("span", attributes, children)
+// `class="..."` alone, or nothing. (`on_click`, always none here, gives `M`.)
+private fun class_only<M>(classes: String, on_click: M?) -> List<Attribute<M>> {
+    if classes == "" { [] } else { [Attribute.Property("class", classes)] }
 }
 
-fun p<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("p", attributes, children)
+private fun all_shared<M>(
+    classes: String,
+    id: String,
+    style: String,
+    tooltip: String,
+    hidden: Bool,
+    role: String,
+    tab_index: Int?,
+    aria: Map<String, String>,
+    data: Map<String, String>,
+    on_click: M?,
+) -> List<Attribute<M>> {
+    fun aria_attribute(entry: Pair<String, String>) -> Attribute<M> {
+        Attribute.Property("aria-{entry.first}", entry.second)
+    }
+    fun data_attribute(entry: Pair<String, String>) -> Attribute<M> {
+        Attribute.Property("data-{entry.first}", entry.second)
+    }
+    own: List<Attribute<M>> = [
+        if classes != "" { Attribute.Property("class", classes) },
+        if id != "" { Attribute.Property("id", id) },
+        if style != "" { Attribute.Property("style", style) },
+        if tooltip != "" { Attribute.Property("title", tooltip) },
+        if hidden { Attribute.Flag("hidden", true) },
+        if role != "" { Attribute.Property("role", role) },
+        tab_index? { Attribute.Property("tabindex", "{tab_index}") },
+        on_click? { Attribute.Event("click", Handler.Message(on_click)) },
+    ]
+    own + aria.entries().map(aria_attribute) + data.entries().map(data_attribute)
 }
 
-fun h1<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("h1", attributes, children)
+// Layout and page structure.
+
+fun div<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("div", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun h2<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("h2", attributes, children)
+fun span<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("span", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun h3<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("h3", attributes, children)
+fun header<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("header", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun button<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("button", attributes, children)
-}
-
-fun input<M>(attributes: List<Attribute<M>>) -> Html<M> {
-    Html.Element("input", attributes, [])
-}
-
-fun label<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("label", attributes, children)
-}
-
-fun form<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("form", attributes, children)
-}
-
-fun ul<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("ul", attributes, children)
-}
-
-fun ol<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("ol", attributes, children)
-}
-
-fun li<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("li", attributes, children)
-}
-
-fun a<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("a", attributes, children)
-}
-
-// A link to another page of the site: `link_to(url_for(post, slug = "x"),
-// [text("Read")])`. Like any `a` with a same-site `href`, a click changes
-// the page without loading it again. (`link` is the head's `<link>` tag.)
-fun link_to<M>(to: String, children: List<Html<M>>) -> Html<M> {
-    Html.Element("a", [Attribute.Property("href", to)], children)
-}
-
-// Page structure.
-fun header<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("header", attributes, children)
-}
-
-fun footer<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("footer", attributes, children)
+fun footer<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("footer", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
 // The page's main content (`<main>`).
-fun main<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("main", attributes, children)
+fun main<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("main", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun nav<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("nav", attributes, children)
+fun nav<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("nav", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun section<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("section", attributes, children)
+fun section<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("section", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun article<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("article", attributes, children)
+fun article<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("article", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun aside<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("aside", attributes, children)
+fun aside<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("aside", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
-
-fun h4<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("h4", attributes, children)
-}
-
-fun h5<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("h5", attributes, children)
-}
-
-fun h6<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("h6", attributes, children)
-}
-
 
 // Text.
-fun strong<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("strong", attributes, children)
+
+fun p<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("p", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun em<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("em", attributes, children)
+fun h1<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("h1", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun small<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("small", attributes, children)
+fun h2<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("h2", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun code<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("code", attributes, children)
+fun h3<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("h3", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun pre<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("pre", attributes, children)
+fun h4<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("h4", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun blockquote<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("blockquote", attributes, children)
+fun h5<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("h5", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun figure<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("figure", attributes, children)
+fun h6<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("h6", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun figcaption<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("figcaption", attributes, children)
+fun strong<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("strong", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun dl<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("dl", attributes, children)
+fun em<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("em", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun dt<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("dt", attributes, children)
+fun small<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("small", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun dd<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("dd", attributes, children)
+fun code<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("code", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
+fun pre<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("pre", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+}
+
+fun blockquote<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("blockquote", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+}
+
+fun figure<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("figure", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+}
+
+fun figcaption<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("figcaption", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+}
+
+fun ul<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("ul", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+}
+
+fun ol<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    start: Int? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        start? { Attribute.Property("start", "{start}") },
+    ]
+    Html.Element("ol", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+}
+
+fun li<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("li", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+}
+
+fun dl<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("dl", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+}
+
+fun dt<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("dt", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+}
+
+fun dd<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("dd", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+}
+
+// A link: `a(href = "https://example.com") { "Example" }`.
+fun a<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    href: String = "",
+    target: String = "",
+    rel: String = "",
+    download: String = "",
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if href != "" { Attribute.Property("href", href) },
+        if target != "" { Attribute.Property("target", target) },
+        if rel != "" { Attribute.Property("rel", rel) },
+        if download != "" { Attribute.Property("download", download) },
+    ]
+    Html.Element("a", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+}
+
+// A link to another page of the site: `link_to(url_for(post, slug = "x")) { "Read" }`.
+// Like any `a` with a same-site `href`, a click changes the page without
+// loading it again. (`link` is the head's `<link>` tag.)
+fun link_to<M>(
+    to: String,
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    target: String = "",
+    rel: String = "",
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if target != "" { Attribute.Property("target", target) },
+        if rel != "" { Attribute.Property("rel", rel) },
+    ]
+    Html.Element("a", [Attribute.Property("href", to)] + shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+}
 
 // Media.
-fun picture<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("picture", attributes, children)
+
+fun picture<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("picture", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun video<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("video", attributes, children)
+fun video<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    src: String = "",
+    poster: String = "",
+    controls: Bool = false,
+    autoplay: Bool = false,
+    muted: Bool = false,
+    loop: Bool = false,
+    width: String = "",
+    height: String = "",
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if src != "" { Attribute.Property("src", src) },
+        if poster != "" { Attribute.Property("poster", poster) },
+        if controls { Attribute.Flag("controls", true) },
+        if autoplay { Attribute.Flag("autoplay", true) },
+        if muted { Attribute.Flag("muted", true) },
+        if loop { Attribute.Flag("loop", true) },
+        if width != "" { Attribute.Property("width", width) },
+        if height != "" { Attribute.Property("height", height) },
+    ]
+    Html.Element("video", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
 }
 
-fun audio<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("audio", attributes, children)
+fun audio<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    src: String = "",
+    controls: Bool = false,
+    autoplay: Bool = false,
+    muted: Bool = false,
+    loop: Bool = false,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if src != "" { Attribute.Property("src", src) },
+        if controls { Attribute.Flag("controls", true) },
+        if autoplay { Attribute.Flag("autoplay", true) },
+        if muted { Attribute.Flag("muted", true) },
+        if loop { Attribute.Flag("loop", true) },
+    ]
+    Html.Element("audio", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
 }
 
-fun iframe<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("iframe", attributes, children)
+fun iframe<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    src: String = "",
+    sandbox: String = "",
+    allow: String = "",
+    width: String = "",
+    height: String = "",
+    loading: String = "",
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if src != "" { Attribute.Property("src", src) },
+        if sandbox != "" { Attribute.Property("sandbox", sandbox) },
+        if allow != "" { Attribute.Property("allow", allow) },
+        if width != "" { Attribute.Property("width", width) },
+        if height != "" { Attribute.Property("height", height) },
+        if loading != "" { Attribute.Property("loading", loading) },
+    ]
+    Html.Element("iframe", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
 }
-
 
 // Forms.
-// Text over several lines. Its text is `value(...)`, like an `input`'s,
-// kept in step with `on_input`.
-fun textarea<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("textarea", attributes, children)
+
+// A form. `on_submit` sends a message when it is sent; `on_submit_form = Msg.Saved`
+// reads its named fields into the class `Saved` holds (`on_invalid` gets the
+// problems when they do not fit it).
+fun form<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    action: String = "",
+    method: String = "",
+    on_submit: M? = none,
+    on_submit_form: Attribute<M>? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if action != "" { Attribute.Property("action", action) },
+        if method != "" { Attribute.Property("method", method) },
+        on_submit? { Attribute.Event("submit", Handler.Message(on_submit)) },
+        on_submit_form? { on_submit_form },
+    ]
+    Html.Element("form", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
 }
 
-// A choice among `option`s. Its `value(...)` picks the option with that
-// value; `on_change` gives the value chosen.
-fun select<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("select", attributes, children)
+fun button<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    kind: String = "",
+    name: String = "",
+    value: String? = none,
+    disabled: Bool = false,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if kind != "" { Attribute.Property("type", kind) },
+        if name != "" { Attribute.Property("name", name) },
+        value? { Attribute.Property("value", value) },
+        if disabled { Attribute.Flag("disabled", true) },
+    ]
+    Html.Element("button", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
 }
 
-// A choice of a `select`: `option([value("fr")], [text("Français")])`.
-fun option<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("option", attributes, children)
+fun label<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    label_for: String = "",
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if label_for != "" { Attribute.Property("for", label_for) },
+    ]
+    Html.Element("label", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
 }
 
-fun optgroup<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("optgroup", attributes, children)
+// Text over several lines. Its text is `value`, like an `input`'s, kept in
+// step with `on_input`.
+fun textarea<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    name: String = "",
+    value: String? = none,
+    placeholder: String = "",
+    rows: Int? = none,
+    cols: Int? = none,
+    max_length: Int? = none,
+    required: Bool = false,
+    disabled: Bool = false,
+    readonly: Bool = false,
+    autofocus: Bool = false,
+    on_input: ((String) -> M)? = none,
+    on_change: ((String) -> M)? = none,
+    on_key: ((String) -> M)? = none,
+    prevent_keys: List<String> = [],
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if name != "" { Attribute.Property("name", name) },
+        value? { Attribute.Property("value", value) },
+        if placeholder != "" { Attribute.Property("placeholder", placeholder) },
+        rows? { Attribute.Property("rows", "{rows}") },
+        cols? { Attribute.Property("cols", "{cols}") },
+        max_length? { Attribute.Property("maxlength", "{max_length}") },
+        if required { Attribute.Flag("required", true) },
+        if disabled { Attribute.Flag("disabled", true) },
+        if readonly { Attribute.Flag("readonly", true) },
+        if autofocus { Attribute.Flag("autofocus", true) },
+        on_input? { Attribute.Event("input", Handler.Value(on_input)) },
+        on_change? { Attribute.Event("change", Handler.Value(on_change)) },
+        on_key? { Attribute.Event("keydown", Handler.Value(on_key)) },
+        if prevent_keys.length() > 0 { Attribute.Property("data-keys", prevent_keys.join(" ")) },
+    ]
+    Html.Element("textarea", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
 }
 
-fun fieldset<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("fieldset", attributes, children)
+// A choice among `option`s. Its `value` picks the option with that value;
+// `on_change` gives the value chosen.
+fun select<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    name: String = "",
+    value: String? = none,
+    multiple: Bool = false,
+    required: Bool = false,
+    disabled: Bool = false,
+    on_change: ((String) -> M)? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if name != "" { Attribute.Property("name", name) },
+        value? { Attribute.Property("value", value) },
+        if multiple { Attribute.Flag("multiple", true) },
+        if required { Attribute.Flag("required", true) },
+        if disabled { Attribute.Flag("disabled", true) },
+        on_change? { Attribute.Event("change", Handler.Value(on_change)) },
+    ]
+    Html.Element("select", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
 }
 
-fun legend<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("legend", attributes, children)
+// A choice of a `select`: `option(value = "fr") { "Français" }`.
+fun option<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    value: String? = none,
+    selected: Bool? = none,
+    disabled: Bool = false,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        value? { Attribute.Property("value", value) },
+        selected? { Attribute.Flag("selected", selected) },
+        if disabled { Attribute.Flag("disabled", true) },
+    ]
+    Html.Element("option", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
 }
 
+fun optgroup<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    label: String = "",
+    disabled: Bool = false,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if label != "" { Attribute.Property("label", label) },
+        if disabled { Attribute.Flag("disabled", true) },
+    ]
+    Html.Element("optgroup", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+}
+
+fun fieldset<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    disabled: Bool = false,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if disabled { Attribute.Flag("disabled", true) },
+    ]
+    Html.Element("fieldset", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+}
+
+fun legend<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("legend", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+}
 
 // Tables.
-fun table<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("table", attributes, children)
+
+fun table<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("table", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun caption<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("caption", attributes, children)
+fun caption<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("caption", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun thead<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("thead", attributes, children)
+fun thead<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("thead", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun tbody<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("tbody", attributes, children)
+fun tbody<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("tbody", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun tfoot<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("tfoot", attributes, children)
+fun tfoot<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("tfoot", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun tr<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("tr", attributes, children)
+fun tr<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("tr", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
-fun th<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("th", attributes, children)
+fun th<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    colspan: Int? = none,
+    rowspan: Int? = none,
+    scope: String = "",
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        colspan? { Attribute.Property("colspan", "{colspan}") },
+        rowspan? { Attribute.Property("rowspan", "{rowspan}") },
+        if scope != "" { Attribute.Property("scope", scope) },
+    ]
+    Html.Element("th", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
 }
 
-fun td<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("td", attributes, children)
+fun td<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    colspan: Int? = none,
+    rowspan: Int? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        colspan? { Attribute.Property("colspan", "{colspan}") },
+        rowspan? { Attribute.Property("rowspan", "{rowspan}") },
+    ]
+    Html.Element("td", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
 }
 
 // Elements without children.
 
 // A horizontal rule.
-fun hr<M>(attributes: List<Attribute<M>>) -> Html<M> {
-    Html.Element("hr", attributes, [])
+fun hr<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+) -> Html<M> {
+    Html.Element("hr", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, [])
 }
 
 // A line break.
-fun br<M>(attributes: List<Attribute<M>>) -> Html<M> {
-    Html.Element("br", attributes, [])
+fun br<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+) -> Html<M> {
+    Html.Element("br", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, [])
 }
 
-// An image: `img([src("/static/me.jpg"), alt("Maxime")])`.
-fun img<M>(attributes: List<Attribute<M>>) -> Html<M> {
-    Html.Element("img", attributes, [])
+// An image: `img(src = "/static/me.jpg", alt = "Maxime")`.
+fun img<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    src: String = "",
+    alt: String = "",
+    srcset: String = "",
+    sizes: String = "",
+    width: String = "",
+    height: String = "",
+    loading: String = "",
+    attributes: List<Attribute<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if src != "" { Attribute.Property("src", src) },
+        if alt != "" { Attribute.Property("alt", alt) },
+        if srcset != "" { Attribute.Property("srcset", srcset) },
+        if sizes != "" { Attribute.Property("sizes", sizes) },
+        if width != "" { Attribute.Property("width", width) },
+        if height != "" { Attribute.Property("height", height) },
+        if loading != "" { Attribute.Property("loading", loading) },
+    ]
+    Html.Element("img", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, [])
 }
 
 // A source of a `picture`, `video` or `audio`.
-fun source<M>(attributes: List<Attribute<M>>) -> Html<M> {
-    Html.Element("source", attributes, [])
+fun source<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    src: String = "",
+    srcset: String = "",
+    kind: String = "",
+    media: String = "",
+    attributes: List<Attribute<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if src != "" { Attribute.Property("src", src) },
+        if srcset != "" { Attribute.Property("srcset", srcset) },
+        if kind != "" { Attribute.Property("type", kind) },
+        if media != "" { Attribute.Property("media", media) },
+    ]
+    Html.Element("source", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, [])
+}
+
+// A field. `value` is its text, kept in step with `on_input`; a checkbox's
+// state is `checked`, given by `on_check`.
+fun input<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    kind: String = "",
+    name: String = "",
+    value: String? = none,
+    placeholder: String = "",
+    checked: Bool? = none,
+    disabled: Bool = false,
+    required: Bool = false,
+    readonly: Bool = false,
+    autofocus: Bool = false,
+    multiple: Bool = false,
+    autocomplete: String = "",
+    min: String = "",
+    max: String = "",
+    step: String = "",
+    max_length: Int? = none,
+    pattern: String = "",
+    accept: String = "",
+    on_input: ((String) -> M)? = none,
+    on_change: ((String) -> M)? = none,
+    on_check: ((Bool) -> M)? = none,
+    on_key: ((String) -> M)? = none,
+    prevent_keys: List<String> = [],
+    attributes: List<Attribute<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if kind != "" { Attribute.Property("type", kind) },
+        if name != "" { Attribute.Property("name", name) },
+        value? { Attribute.Property("value", value) },
+        if placeholder != "" { Attribute.Property("placeholder", placeholder) },
+        checked? { Attribute.Flag("checked", checked) },
+        if disabled { Attribute.Flag("disabled", true) },
+        if required { Attribute.Flag("required", true) },
+        if readonly { Attribute.Flag("readonly", true) },
+        if autofocus { Attribute.Flag("autofocus", true) },
+        if multiple { Attribute.Flag("multiple", true) },
+        if autocomplete != "" { Attribute.Property("autocomplete", autocomplete) },
+        if min != "" { Attribute.Property("min", min) },
+        if max != "" { Attribute.Property("max", max) },
+        if step != "" { Attribute.Property("step", step) },
+        max_length? { Attribute.Property("maxlength", "{max_length}") },
+        if pattern != "" { Attribute.Property("pattern", pattern) },
+        if accept != "" { Attribute.Property("accept", accept) },
+        on_input? { Attribute.Event("input", Handler.Value(on_input)) },
+        on_change? { Attribute.Event("change", Handler.Value(on_change)) },
+        on_check? { Attribute.Event("change", Handler.Checked(on_check)) },
+        on_key? { Attribute.Event("keydown", Handler.Value(on_key)) },
+        if prevent_keys.length() > 0 { Attribute.Property("data-keys", prevent_keys.join(" ")) },
+    ]
+    Html.Element("input", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, [])
 }
 
 // ----- SVG -------------------------------------------------------------------
@@ -344,59 +1436,345 @@ fun source<M>(attributes: List<Attribute<M>>) -> Html<M> {
 // Drawings and icons in the page. Everything inside `svg` is made as an SVG
 // element, so the browser draws it:
 //
-//     svg([view_box("0 0 24 24"), width("24"), height("24")], [
-//         path([d("M12 2 L22 22 L2 22 Z"), fill("currentColor")]),
-//     ])
+//     svg(view_box = "0 0 24 24", width = "24", height = "24") {
+//         path(d = "M12 2 L22 22 L2 22 Z", fill = "currentColor")
+//     }
 //
-// Other SVG elements go through `element` (`element("linearGradient", ...)`)
-// and other attributes through `attribute` (`attribute("cx", "12")`); names
-// keep their case.
+// Other SVG elements go through `element` (`element("linearGradient") { ... }`)
+// and other attributes through `attributes = [attribute("opacity", "0.5")]`;
+// names keep their case.
 
-fun svg<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("svg", attributes, children)
+fun svg<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    view_box: String = "",
+    width: String = "",
+    height: String = "",
+    fill: String = "",
+    stroke: String = "",
+    stroke_width: String = "",
+    transform: String = "",
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if view_box != "" { Attribute.Property("viewBox", view_box) },
+        if width != "" { Attribute.Property("width", width) },
+        if height != "" { Attribute.Property("height", height) },
+        if fill != "" { Attribute.Property("fill", fill) },
+        if stroke != "" { Attribute.Property("stroke", stroke) },
+        if stroke_width != "" { Attribute.Property("stroke-width", stroke_width) },
+        if transform != "" { Attribute.Property("transform", transform) },
+    ]
+    Html.Element("svg", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
 }
 
 // A group: its attributes (`fill`, `transform`) apply to its children.
-fun g<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("g", attributes, children)
+fun g<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    fill: String = "",
+    stroke: String = "",
+    stroke_width: String = "",
+    transform: String = "",
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if fill != "" { Attribute.Property("fill", fill) },
+        if stroke != "" { Attribute.Property("stroke", stroke) },
+        if stroke_width != "" { Attribute.Property("stroke-width", stroke_width) },
+        if transform != "" { Attribute.Property("transform", transform) },
+    ]
+    Html.Element("g", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
 }
 
-fun defs<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("defs", attributes, children)
+fun defs<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    Html.Element("defs", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
 }
 
 // A shape drawn by `d`.
-fun path<M>(attributes: List<Attribute<M>>) -> Html<M> {
-    Html.Element("path", attributes, [])
+fun path<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    d: String = "",
+    fill: String = "",
+    stroke: String = "",
+    stroke_width: String = "",
+    transform: String = "",
+    attributes: List<Attribute<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if d != "" { Attribute.Property("d", d) },
+        if fill != "" { Attribute.Property("fill", fill) },
+        if stroke != "" { Attribute.Property("stroke", stroke) },
+        if stroke_width != "" { Attribute.Property("stroke-width", stroke_width) },
+        if transform != "" { Attribute.Property("transform", transform) },
+    ]
+    Html.Element("path", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, [])
 }
 
-fun circle<M>(attributes: List<Attribute<M>>) -> Html<M> {
-    Html.Element("circle", attributes, [])
+fun circle<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    cx: String = "",
+    cy: String = "",
+    r: String = "",
+    fill: String = "",
+    stroke: String = "",
+    stroke_width: String = "",
+    transform: String = "",
+    attributes: List<Attribute<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if cx != "" { Attribute.Property("cx", cx) },
+        if cy != "" { Attribute.Property("cy", cy) },
+        if r != "" { Attribute.Property("r", r) },
+        if fill != "" { Attribute.Property("fill", fill) },
+        if stroke != "" { Attribute.Property("stroke", stroke) },
+        if stroke_width != "" { Attribute.Property("stroke-width", stroke_width) },
+        if transform != "" { Attribute.Property("transform", transform) },
+    ]
+    Html.Element("circle", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, [])
 }
 
-fun ellipse<M>(attributes: List<Attribute<M>>) -> Html<M> {
-    Html.Element("ellipse", attributes, [])
+fun ellipse<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    cx: String = "",
+    cy: String = "",
+    rx: String = "",
+    ry: String = "",
+    fill: String = "",
+    stroke: String = "",
+    stroke_width: String = "",
+    transform: String = "",
+    attributes: List<Attribute<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if cx != "" { Attribute.Property("cx", cx) },
+        if cy != "" { Attribute.Property("cy", cy) },
+        if rx != "" { Attribute.Property("rx", rx) },
+        if ry != "" { Attribute.Property("ry", ry) },
+        if fill != "" { Attribute.Property("fill", fill) },
+        if stroke != "" { Attribute.Property("stroke", stroke) },
+        if stroke_width != "" { Attribute.Property("stroke-width", stroke_width) },
+        if transform != "" { Attribute.Property("transform", transform) },
+    ]
+    Html.Element("ellipse", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, [])
 }
 
-fun rect<M>(attributes: List<Attribute<M>>) -> Html<M> {
-    Html.Element("rect", attributes, [])
+fun rect<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    x: String = "",
+    y: String = "",
+    width: String = "",
+    height: String = "",
+    rx: String = "",
+    ry: String = "",
+    fill: String = "",
+    stroke: String = "",
+    stroke_width: String = "",
+    transform: String = "",
+    attributes: List<Attribute<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if x != "" { Attribute.Property("x", x) },
+        if y != "" { Attribute.Property("y", y) },
+        if width != "" { Attribute.Property("width", width) },
+        if height != "" { Attribute.Property("height", height) },
+        if rx != "" { Attribute.Property("rx", rx) },
+        if ry != "" { Attribute.Property("ry", ry) },
+        if fill != "" { Attribute.Property("fill", fill) },
+        if stroke != "" { Attribute.Property("stroke", stroke) },
+        if stroke_width != "" { Attribute.Property("stroke-width", stroke_width) },
+        if transform != "" { Attribute.Property("transform", transform) },
+    ]
+    Html.Element("rect", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, [])
 }
 
-fun line<M>(attributes: List<Attribute<M>>) -> Html<M> {
-    Html.Element("line", attributes, [])
+fun line<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    x1: String = "",
+    y1: String = "",
+    x2: String = "",
+    y2: String = "",
+    fill: String = "",
+    stroke: String = "",
+    stroke_width: String = "",
+    transform: String = "",
+    attributes: List<Attribute<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if x1 != "" { Attribute.Property("x1", x1) },
+        if y1 != "" { Attribute.Property("y1", y1) },
+        if x2 != "" { Attribute.Property("x2", x2) },
+        if y2 != "" { Attribute.Property("y2", y2) },
+        if fill != "" { Attribute.Property("fill", fill) },
+        if stroke != "" { Attribute.Property("stroke", stroke) },
+        if stroke_width != "" { Attribute.Property("stroke-width", stroke_width) },
+        if transform != "" { Attribute.Property("transform", transform) },
+    ]
+    Html.Element("line", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, [])
 }
 
-fun polyline<M>(attributes: List<Attribute<M>>) -> Html<M> {
-    Html.Element("polyline", attributes, [])
+fun polyline<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    points: String = "",
+    fill: String = "",
+    stroke: String = "",
+    stroke_width: String = "",
+    transform: String = "",
+    attributes: List<Attribute<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if points != "" { Attribute.Property("points", points) },
+        if fill != "" { Attribute.Property("fill", fill) },
+        if stroke != "" { Attribute.Property("stroke", stroke) },
+        if stroke_width != "" { Attribute.Property("stroke-width", stroke_width) },
+        if transform != "" { Attribute.Property("transform", transform) },
+    ]
+    Html.Element("polyline", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, [])
 }
 
-fun polygon<M>(attributes: List<Attribute<M>>) -> Html<M> {
-    Html.Element("polygon", attributes, [])
+fun polygon<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    points: String = "",
+    fill: String = "",
+    stroke: String = "",
+    stroke_width: String = "",
+    transform: String = "",
+    attributes: List<Attribute<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if points != "" { Attribute.Property("points", points) },
+        if fill != "" { Attribute.Property("fill", fill) },
+        if stroke != "" { Attribute.Property("stroke", stroke) },
+        if stroke_width != "" { Attribute.Property("stroke-width", stroke_width) },
+        if transform != "" { Attribute.Property("transform", transform) },
+    ]
+    Html.Element("polygon", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, [])
 }
 
 // SVG's `<text>`: words drawn at `x`, `y`.
-fun svg_text<M>(attributes: List<Attribute<M>>, children: List<Html<M>>) -> Html<M> {
-    Html.Element("text", attributes, children)
+fun svg_text<M>(
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    role: String = "",
+    tab_index: Int? = none,
+    aria: Map<String, String> = Map(),
+    data: Map<String, String> = Map(),
+    on_click: M? = none,
+    x: String = "",
+    y: String = "",
+    fill: String = "",
+    stroke: String = "",
+    stroke_width: String = "",
+    transform: String = "",
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
+    own: List<Attribute<M>> = [
+        if x != "" { Attribute.Property("x", x) },
+        if y != "" { Attribute.Property("y", y) },
+        if fill != "" { Attribute.Property("fill", fill) },
+        if stroke != "" { Attribute.Property("stroke", stroke) },
+        if stroke_width != "" { Attribute.Property("stroke-width", stroke_width) },
+        if transform != "" { Attribute.Property("transform", transform) },
+    ]
+    Html.Element("text", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
 }
 
 // The drawing's own coordinates: `view_box("0 0 24 24")`.
@@ -714,7 +2092,7 @@ fun prevent_keys<M>(keys: List<String>) -> Attribute<M> {
 //         Invalid { problems: List<FormProblem> }
 //     }
 //
-// `form([on_submit_form(Msg.SignIn, invalid = Msg.Invalid)], [...])` sends
+// `form(on_submit_form = Msg.SignIn, on_invalid = Msg.Invalid) { ... }` sends
 // `SignIn` with a `Login` made from the form's `email` and `remember` fields
 // when it is sent. The page stays.
 //
@@ -927,7 +2305,7 @@ fun fetch<M>(
 }
 
 // Sends the file chosen in the page's file input with the id `input`
-// (`element("input", [kind("file"), attribute("id", "photo")], [])`) to
+// (`input(kind = "file", id = "photo")`) to
 // `url`, as a form with the file under `field`: a POST the server reads
 // with `Form<...>` and an `Upload` or `Image` field. No file chosen sends an
 // empty form.
@@ -1358,16 +2736,21 @@ fun html_text<M>(html: Html<M>) -> String {
         Html.Text { text } => escape(text)
         Html.UnsafeHtml { tag, attributes, markup } => "<{tag}{attributes_text(attributes)}>{markup}</{tag}>"
         Html.Element { tag, attributes, children } => {
+            if tag != "textarea" && tag != "select" {
+                opened = "<{tag}{attributes_text(attributes)}>"
+                // Void elements have no end tag.
+                return if is_void(tag) {
+                    opened
+                } else {
+                    "{opened}{children.map(html_text).join("")}</{tag}>"
+                }
+            }
             // A textarea's value is its text; a select's picks an option.
             given = property_of(attributes, "value")
-            own = if tag == "textarea" || tag == "select" { without_property(attributes, "value") } else { attributes }
-            opened = "<{tag}{attributes_text(own)}>"
-            // Void elements have no end tag.
-            if ["input", "br", "hr", "img", "source", "wbr", "area", "col", "embed", "track", "meta", "link"].contains(tag) {
-                opened
-            } else if tag == "textarea" {
+            opened = "<{tag}{attributes_text(without_property(attributes, "value"))}>"
+            if tag == "textarea" {
                 "{opened}{escape(given ?? children.map(html_text).join(""))}</{tag}>"
-            } else if tag == "select" {
+            } else {
                 fun chosen(each: Html<M>) -> Html<M> {
                     choose_option(each, given ?? "")
                 }
@@ -1376,11 +2759,15 @@ fun html_text<M>(html: Html<M>) -> String {
                     _ => children.map(chosen)
                 }
                 "{opened}{inner.map(html_text).join("")}</{tag}>"
-            } else {
-                "{opened}{children.map(html_text).join("")}</{tag}>"
             }
         }
     }
+}
+
+// Whether elements named `tag` are written without an end tag.
+private fun is_void(tag: String) -> Bool {
+    tag == "input" || tag == "br" || tag == "hr" || tag == "img" || tag == "source" || tag == "wbr" ||
+        tag == "area" || tag == "col" || tag == "embed" || tag == "track" || tag == "meta" || tag == "link"
 }
 
 private fun property_of<M>(attributes: List<Attribute<M>>, wanted: String) -> String? {

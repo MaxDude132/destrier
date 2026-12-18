@@ -1,0 +1,3 @@
+from redis import redis
+
+store Sessions: String on redis("redis://localhost") (limit = 10)

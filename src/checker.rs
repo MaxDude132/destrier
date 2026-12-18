@@ -30,7 +30,8 @@ use std::rc::Rc;
 pub struct Checked {
     pub summary: String,
     /// The class table: program classes in declaration order, then the
-    /// built-in `FileError`, `IndexError`, `DivisionByZero` and `FloatError`.
+    /// built-in `FileError`, `IndexError`, `KeyError`, `DivisionByZero`,
+    /// `FloatError` and `NegativeExponent`.
     pub types: Types,
     /// Signatures of the top-level functions, in declaration order.
     pub functions: Vec<Rc<Signature>>,
@@ -56,6 +57,14 @@ pub struct Checked {
     /// Built-in functions and methods used as values, for which wrapper
     /// functions are generated (see [`crate::values`]).
     pub value_requests: Vec<ValueRequest>,
+    /// For each block written after a call (an argument named `#block`, by
+    /// the span of its `{`), the parameter it fills: the last one taking a
+    /// list (see [`crate::items`]).
+    pub block_parameters: HashMap<Span, String>,
+    /// List items the list's item type converts with its static `from`, by
+    /// span, with the name of that type.
+    /// The flag tells an enum (called as `Enum.from`) from a class.
+    pub item_conversions: HashMap<Span, (String, bool)>,
     /// `.map_failure(f)` calls and `!` that convert a failure through the
     /// target class's `from`, rewritten to calls of a helper (see
     /// [`crate::failures`]).
@@ -68,10 +77,24 @@ pub struct Checked {
     /// leave the function (`?`, `!`, `return`, `fail`), by span. They run as a
     /// loop in place instead of as a generator.
     pub eager_fors: HashSet<Span>,
+    /// `==` and `!=` between lists, maps or sets of two different types
+    /// (`[Color.Red] == colors`), by the comparison's span: the type both
+    /// sides are compared as: `true` for the left side's, `false` for the
+    /// right's.
+    pub comparison_types: HashMap<Span, bool>,
+    /// Calls writing their type arguments (`first<Int>([])`), by the call's
+    /// span: the type of each parameter with them filled in. The type
+    /// arguments are then taken off the call (see [`crate::lift`]).
+    pub explicit_calls: HashMap<Span, Vec<Type>>,
     /// Reads of a reference of a database row (`order.user`), by the span
     /// of the field's name: the generated method that fetches the row
     /// (`fetch#user`). See [`crate::sql::fetch`].
     pub fetches: HashMap<Span, String>,
+    /// `sql.sql_batch_of(value)` and `sql.sql_column_of(value, "field")`
+    /// calls, by their span: the position of the field in the value's
+    /// class when the value is a table's row (it has `batch#`), else none.
+    /// [`crate::sql::fetch`] writes them out.
+    pub batch_values: HashMap<Span, Option<usize>>,
     /// For each match arm, by the span of its pattern: whether the arms
     /// above it covered absence and failure, so its bindings are narrowed.
     pub match_covers: HashMap<Span, (bool, bool)>,
@@ -99,6 +122,9 @@ pub struct ValueRequest {
     pub receiver: Option<Type>,
     pub parameters: Vec<(String, Type)>,
     pub return_type: Type,
+    /// A method taken from its type rather than from a value
+    /// (`Int.to_string`): a function taking the value first.
+    pub unbound: bool,
 }
 
 /// The full name of the `sql` module's class of translated values.
@@ -118,6 +144,9 @@ pub enum FailureRequest {
     /// becomes the default language's value.
     /// Whether its `T` is optional.
     Translated(Span, bool),
+    /// Not a failure, but rewritten the same way: the map a `for` goes
+    /// through, by its span. It becomes `map.entries()`.
+    Entries(Span),
 }
 
 /// One call needing JSON code generated for a type.
@@ -150,10 +179,15 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         equality_requests: std::mem::take(&mut checker.equality_requests),
         default_requests: std::mem::take(&mut checker.default_requests),
         value_requests: std::mem::take(&mut checker.value_requests),
+        block_parameters: std::mem::take(&mut checker.block_parameters),
+        item_conversions: std::mem::take(&mut checker.item_conversions),
         failure_requests: std::mem::take(&mut checker.failure_requests),
         narrowed_fields: std::mem::take(&mut checker.narrowed_fields),
         eager_fors: std::mem::take(&mut checker.eager_fors),
+        comparison_types: std::mem::take(&mut checker.comparison_types),
+        explicit_calls: std::mem::take(&mut checker.explicit_calls),
         fetches: std::mem::take(&mut checker.fetches),
+        batch_values: std::mem::take(&mut checker.batch_values),
         match_covers: std::mem::take(&mut checker.match_covers),
     };
     (checked, checker.diagnostics)
@@ -258,8 +292,8 @@ enum Resolution {
 }
 
 /// The built-in functions of V1.
-const BUILT_IN_FUNCTIONS: [&str; 3] = ["print", "read_line", "panic"];
-const BUILT_IN_TYPES: [&str; 14] = [
+const BUILT_IN_FUNCTIONS: [&str; 5] = ["print", "eprint", "read_line", "panic", "expect"];
+const BUILT_IN_TYPES: [&str; 15] = [
     "Int",
     "Float",
     "Bool",
@@ -274,6 +308,7 @@ const BUILT_IN_TYPES: [&str; 14] = [
     "IndexError",
     "DivisionByZero",
     "FloatError",
+    "NegativeExponent",
 ];
 
 struct Local {
@@ -433,6 +468,15 @@ struct Checker {
     /// Indexed like the program's type declarations.
     type_declarations: Vec<(String, Span)>,
     type_resolutions: Vec<Resolution>,
+    /// A generic type declaration's parameters (`type Source<T> = ...`),
+    /// indexed like `type_declarations`: how many at first, their bounds
+    /// once the declaration is resolved.
+    type_declaration_parameters: Vec<Vec<Rc<TypeParameter>>>,
+    /// Each top-level function's type parameters in declaration order,
+    /// indexed like `functions`, for calls that write them (`first<Int>(...)`).
+    function_type_parameters: Vec<Vec<Rc<TypeParameter>>>,
+    /// The type parameters of the last signature resolved.
+    last_type_parameters: Vec<Rc<TypeParameter>>,
     /// Signatures of top-level functions, indexed like `functions`.
     functions: Vec<Rc<Signature>>,
     /// Class name spans, for messages.
@@ -455,6 +499,11 @@ struct Checker {
     equality_requests: Vec<EnumId>,
     default_requests: Vec<DefaultRequest>,
     value_requests: Vec<ValueRequest>,
+    block_parameters: HashMap<Span, String>,
+    item_conversions: HashMap<Span, (String, bool)>,
+    /// The item type of the list argument being checked, for the items its
+    /// static `from` converts (see [`crate::items`]).
+    item_hint: Option<Type>,
     failure_requests: Vec<FailureRequest>,
     narrowed_fields: HashMap<Span, (bool, bool)>,
     match_covers: HashMap<Span, (bool, bool)>,
@@ -471,10 +520,51 @@ struct Checker {
     /// body may leave the function.
     consumed_fors: HashSet<Span>,
     eager_fors: HashSet<Span>,
+    comparison_types: HashMap<Span, bool>,
+    explicit_calls: HashMap<Span, Vec<Type>>,
     fetches: HashMap<Span, String>,
+    batch_values: HashMap<Span, Option<usize>>,
 }
 
 impl Checker {
+    /// Reports a pattern written as a literal in `Regex(...)` that is not
+    /// a valid one, with the parser the program uses (spec item 147).
+    fn check_regex_literal(&mut self, arguments: &[Argument]) {
+        let pattern = arguments
+            .iter()
+            .find(|argument| {
+                argument
+                    .name
+                    .as_ref()
+                    .is_none_or(|name| name.name == "pattern")
+            })
+            .map(|argument| &argument.value);
+        let Some(Expression {
+            kind: ExpressionKind::String(parts),
+            span,
+            ..
+        }) = pattern
+        else {
+            return;
+        };
+        let mut text = String::new();
+        for part in parts {
+            match part {
+                StringPart::Text(piece) => text.push_str(piece),
+                StringPart::Interpolation(_) => return,
+            }
+        }
+        if let Some(problem) = crate::regex::pattern_error(&text) {
+            self.error(
+                Diagnostic::error(format!("not a valid pattern: {problem}"), *span)
+                    .with_label("this pattern")
+                    .with_help(
+                        "patterns use the syntax of RE2, Go and Rust (see the regex module's page)",
+                    ),
+            );
+        }
+    }
+
     fn error(&mut self, diagnostic: Diagnostic) {
         self.diagnostics.push(diagnostic);
     }
@@ -507,6 +597,18 @@ impl Checker {
                     self.type_declarations
                         .push((declaration.name.name.clone(), declaration.name.span));
                     self.type_resolutions.push(Resolution::Unresolved);
+                    self.type_declaration_parameters.push(
+                        declaration
+                            .type_parameters
+                            .iter()
+                            .map(|parameter| {
+                                Rc::new(TypeParameter {
+                                    name: parameter.name.name.clone(),
+                                    bound: None,
+                                })
+                            })
+                            .collect(),
+                    );
                     (
                         &declaration.name,
                         Declaration::Type(self.type_declarations.len() - 1),
@@ -574,8 +676,11 @@ impl Checker {
                 | Item::Database(_)
                 | Item::Table(_)
                 | Item::Migration(_)
+                | Item::Foreign(_)
                 | Item::Annotated(_)
-                | Item::App(_) => {
+                | Item::App(_)
+                | Item::Store(_)
+                | Item::Redis(_) => {
                     continue;
                 }
             };
@@ -705,6 +810,21 @@ impl Checker {
         });
         self.declarations.insert(
             "FloatError".to_string(),
+            Declaration::Class(self.types.classes.len() - 1),
+        );
+        self.types.classes.push(ClassInfo {
+            name: "NegativeExponent".to_string(),
+            fields: vec![("exponent".to_string(), Type::Int)],
+            methods: vec![Signature {
+                defaults: None,
+                name: "to_string".to_string(),
+                parameters: Vec::new(),
+                return_type: Type::String,
+            }],
+            ..ClassInfo::default()
+        });
+        self.declarations.insert(
+            "NegativeExponent".to_string(),
             Declaration::Class(self.types.classes.len() - 1),
         );
     }
@@ -843,19 +963,58 @@ impl Checker {
 
     /// Map keys and set items must be ordered basic values.
     fn require_key(&mut self, ty: &Type, span: Span, what: &str) {
-        if !is_key(ty) {
+        if !self.is_key_type(ty) {
+            let help = if matches!(ty, Type::Class(_)) {
+                format!(
+                    "give `{0}` the methods `fun equals(other: {0}) -> Bool` and `fun compare(other: {0}) -> Int`, or use a field of it as the key, such as an id or a name",
+                    self.display(ty)
+                )
+            } else {
+                "use a field of it as the key, such as an id or a name".to_string()
+            };
             self.error(
                 Diagnostic::error(
                     format!(
-                        "{what} must be `Int`, `Float`, `String` or `Bool`, not `{}`",
+                        "{what} must be `Int`, `Float`, `String`, `Bool` or a class with `equals` and `compare`, not `{}`",
                         self.display(ty)
                     ),
                     span,
                 )
                 .with_label("cannot be a key")
-                .with_help("use a field of it as the key, such as an id or a name"),
+                .with_help(help),
             );
         }
+    }
+
+    /// Map keys and set items: basic values, or a class ordered by its
+    /// `compare` method (spec-questions item 139).
+    fn is_key_type(&mut self, ty: &Type) -> bool {
+        is_key(ty) || self.ordered_class(ty)
+    }
+
+    /// What `sorted`, `minimum` and `maximum` order.
+    fn is_ordered_type(&mut self, ty: &Type) -> bool {
+        is_ordered(ty) || self.ordered_class(ty)
+    }
+
+    /// A class with `fun equals(other: C) -> Bool` and
+    /// `fun compare(other: C) -> Int`: a negative number when `self` comes
+    /// first, zero when the two are the same key, a positive one otherwise.
+    fn ordered_class(&mut self, ty: &Type) -> bool {
+        if !matches!(ty, Type::Class(_)) {
+            return false;
+        }
+        let compare = self
+            .types
+            .members(ty)
+            .and_then(|members| members.method("compare").cloned());
+        let Some(compare) = compare else {
+            return false;
+        };
+        compare.parameters.len() == 1
+            && compare.return_type == Type::Int
+            && self.types.fits(ty, &compare.parameters[0].1)
+            && self.supports_equality(ty)
     }
 
     fn index_error(&self) -> Type {
@@ -912,6 +1071,12 @@ impl Checker {
                 Item::Function(function) => {
                     let (signature, _) = self.signature(function, &declarations, None);
                     self.functions[function_index] = Rc::new(signature);
+                    if self.function_type_parameters.len() <= function_index {
+                        self.function_type_parameters
+                            .resize(function_index + 1, Vec::new());
+                    }
+                    self.function_type_parameters[function_index] =
+                        std::mem::take(&mut self.last_type_parameters);
                     function_index += 1;
                 }
                 _ => {}
@@ -1133,7 +1298,13 @@ impl Checker {
         }
         self.type_resolutions[index] = Resolution::Resolving;
         let declaration = declarations[index];
+        // The declaration sees only its own type parameters, never those of
+        // the function or class where it is first used.
+        let outer = std::mem::take(&mut self.type_parameters);
+        self.push_type_parameters(&declaration.type_parameters, declarations);
+        self.type_declaration_parameters[index] = self.type_parameters.clone();
         let mut ty = self.resolve_type(&declaration.value, declarations);
+        self.type_parameters = outer;
         if let Type::Shape(shape) = &ty {
             let mut named = (**shape).clone();
             named.name = Some(declaration.name.name.clone());
@@ -1278,6 +1449,8 @@ impl Checker {
             Some(ty) => self.resolve_type(ty, declarations),
             None => Type::Unit,
         };
+        self.last_type_parameters =
+            self.type_parameters[self.type_parameters.len() - pushed..].to_vec();
         self.type_parameters
             .truncate(self.type_parameters.len() - pushed);
         let required = function
@@ -1588,6 +1761,15 @@ impl Checker {
         {
             return self.generic_class_type(generic, name, arguments, span, declarations);
         }
+        if let Some(Declaration::Type(index)) = self.declarations.get(&name.name).copied()
+            && !self.type_declaration_parameters[index].is_empty()
+            && !self
+                .type_parameters
+                .iter()
+                .any(|parameter| parameter.name == name.name)
+        {
+            return self.generic_declaration_type(index, name, arguments, span, declarations);
+        }
         let expected_arguments = match name.name.as_str() {
             "Map" => 2,
             _ => usize::from(generic),
@@ -1633,6 +1815,7 @@ impl Checker {
             "Float" => return Type::Float,
             "Bool" => return Type::Bool,
             "String" => return Type::String,
+            "Bytes" => return Type::Bytes,
             "Unit" => return Type::Unit,
             "List" => {
                 let element = self.resolve_type(&arguments[0], declarations);
@@ -1810,6 +1993,61 @@ impl Checker {
             Generic::Enum(enumeration) => {
                 Type::Enum(self.types.instantiate_enum(enumeration, resolved))
             }
+        }
+    }
+
+    /// `Source<Int>` for `type Source<T> = { fun next() -> T? }`: the
+    /// declaration with its parameters replaced by the arguments.
+    fn generic_declaration_type(
+        &mut self,
+        index: usize,
+        name: &Identifier,
+        arguments: &[TypeExpression],
+        span: Span,
+        declarations: &[&TypeDeclaration],
+    ) -> Type {
+        let count = self.type_declaration_parameters[index].len();
+        if arguments.len() != count {
+            let names: Vec<String> = self.type_declaration_parameters[index]
+                .iter()
+                .map(|parameter| parameter.name.clone())
+                .collect();
+            let noun = if count == 1 {
+                "type argument"
+            } else {
+                "type arguments"
+            };
+            self.error(
+                Diagnostic::error(format!("`{}` needs {count} {noun}", name.name), span)
+                    .with_label(format!("given {}", arguments.len()))
+                    .with_help(format!("write `{}<{}>`", name.name, names.join(", "))),
+            );
+            return Type::Error;
+        }
+        let body = self.resolve_type_declaration(index, declarations);
+        let resolved: Vec<Type> = arguments
+            .iter()
+            .map(|argument| self.resolve_type(argument, declarations))
+            .collect();
+        if matches!(body, Type::Error) || resolved.iter().any(|ty| matches!(ty, Type::Error)) {
+            return Type::Error;
+        }
+        let parameters = self.type_declaration_parameters[index].clone();
+        let bindings: Vec<(String, Type)> = parameters
+            .iter()
+            .map(|parameter| parameter.name.clone())
+            .zip(resolved.iter().cloned())
+            .collect();
+        self.check_bounds(&parameters, &bindings, span);
+        let ty = self.types.substitute(&body, &bindings);
+        match ty {
+            Type::Shape(shape) => {
+                let shown: Vec<String> = resolved.iter().map(|ty| self.display(ty)).collect();
+                let mut named = (*shape).clone();
+                named.name = Some(format!("{}<{}>", name.name, shown.join(", ")));
+                Type::Shape(Rc::new(named))
+            }
+            other => other,
         }
     }
 
@@ -2429,7 +2667,9 @@ impl Checker {
                 value,
                 ..
             } => {
+                let hint = self.item_hint.take();
                 let value_type = self.expression(value, true);
+                self.item_hint = hint;
                 let ty = match type_expression {
                     Some(annotation) => {
                         let annotated = self.resolve_type(annotation, &[]);
@@ -2535,9 +2775,73 @@ impl Checker {
     /// value is thrown away, such as a statement in the middle of a block;
     /// branches then do not need to agree on a type.
     fn expression(&mut self, expression: &Expression, used: bool) -> Type {
-        let ty = self.expression_type(expression, used);
+        let mut ty = self.expression_type(expression, used);
+        if let Some(item) = self.item_hint.clone()
+            && crate::items::is_item(expression.span)
+            && let Some((name, converted)) = self.converts_item(&ty, &item)
+        {
+            self.item_conversions.insert(expression.span, name);
+            ty = converted;
+        }
         self.expression_types.insert(expression.span, ty.clone());
         ty
+    }
+
+    /// The type that converts a list item of type `ty` to `item`: `item`'s
+    /// class or enum, when `ty` does not fit it and it has a static
+    /// `from` taking `ty`.
+    fn converts_item(&mut self, ty: &Type, item: &Type) -> Option<((String, bool), Type)> {
+        if ty.is_error() || *ty == Type::Never || self.types.fits(ty, item) {
+            return None;
+        }
+        // What `from` gives: the class or enum, with its type parameters
+        // left to the code around (`Never`, as an empty list's item).
+        let (name, parameter, converted) = match item {
+            Type::Class(class) => {
+                let info = &self.types.classes[*class];
+                let base = info.instance_of.as_ref().map_or(*class, |(base, _)| *base);
+                let info = &self.types.classes[base];
+                let from = info
+                    .static_methods
+                    .iter()
+                    .find(|method| method.name == "from")?;
+                let [(_, parameter)] = from.parameters.as_slice() else {
+                    return None;
+                };
+                let parameter = parameter.clone();
+                let name = info.name.clone();
+                let count = info.type_parameters.len();
+                let converted = if count == 0 {
+                    Type::Class(base)
+                } else {
+                    Type::Class(self.types.instantiate(base, vec![Type::Never; count]))
+                };
+                ((name, false), parameter, converted)
+            }
+            Type::Enum(id) => {
+                let info = &self.types.enums[*id];
+                let base = info.instance_of.as_ref().map_or(*id, |(base, _)| *base);
+                let info = &self.types.enums[base];
+                let from = info
+                    .static_methods
+                    .iter()
+                    .find(|method| method.name == "from")?;
+                let [(_, parameter)] = from.parameters.as_slice() else {
+                    return None;
+                };
+                let parameter = parameter.clone();
+                let name = info.name.clone();
+                let count = info.type_parameters.len();
+                let converted = if count == 0 {
+                    Type::Enum(base)
+                } else {
+                    Type::Enum(self.types.instantiate_enum(base, vec![Type::Never; count]))
+                };
+                ((name, true), parameter, converted)
+            }
+            _ => return None,
+        };
+        self.types.fits(ty, &parameter).then_some((name, converted))
     }
 
     /// `with name = value, ... { body }`: each value is bound for the block
@@ -2991,15 +3295,22 @@ impl Checker {
                 let iterable_type = self.expression(iterable, true);
                 let element = match iterable_type {
                     Type::List(element) | Type::Generator(element) => *element,
+                    // A map's entries in key order, as `.entries()` gives
+                    // them; the loop is rewritten to go through it.
+                    Type::Map(key, value) => {
+                        self.failure_requests
+                            .push(FailureRequest::Entries(iterable.span));
+                        self.pair_type(*key, *value)
+                    }
                     Type::Error | Type::Never => Type::Error,
                     other => {
                         let message =
                             format!("`for` cannot go through a `{}`", self.display(&other));
                         self.error(
                             Diagnostic::error(message, iterable.span)
-                                .with_label("not a list or a generator")
+                                .with_label("not a list, a map or a generator")
                                 .with_help(
-                                    "loop over a list, a range such as `1..=10`, or another `for`",
+                                    "loop over a list, a map, a range such as `1..=10`, or another `for`",
                                 ),
                         );
                         Type::Error
@@ -3056,6 +3367,14 @@ impl Checker {
                 let ty = self.block(block, used);
                 self.context.as_mut().expect("context").atomic_depth -= 1;
                 ty
+            }
+            // The body of a foreign function: its arguments are the
+            // function's parameters and its value the function's result.
+            ExpressionKind::Foreign(call) => {
+                for argument in &call.arguments {
+                    self.expression(argument, true);
+                }
+                self.context().return_type.clone()
             }
             // A built-in method used as a value, after its wrapper was
             // generated: the wrapper with the value filled in first.
@@ -3218,6 +3537,7 @@ impl Checker {
                     receiver: None,
                     parameters: parameters.clone(),
                     return_type: return_type.clone(),
+                    unbound: false,
                 });
                 Type::Function(Rc::new(Signature {
                     defaults: None,
@@ -3476,7 +3796,7 @@ impl Checker {
     /// Whether `==` compares two values of a field's type.
     fn field_comparable(&self, ty: &Type, enums: &mut Vec<EnumId>) -> bool {
         match ty {
-            Type::Int | Type::Float | Type::Bool | Type::String | Type::Unit => true,
+            Type::Int | Type::Float | Type::Bool | Type::String | Type::Bytes | Type::Unit => true,
             Type::Optional(inner) => self.field_comparable(inner, enums),
             _ => {
                 let equals = self
@@ -3542,10 +3862,21 @@ impl Checker {
                     if self.types.fits(&left_type, &right_type) {
                         return right_type;
                     }
+                    // Lists of two variants of one enum (or other types
+                    // with a common type) join as their items would in
+                    // one list.
+                    if let (Type::List(left_item), Type::List(right_item)) =
+                        (&left_type, &right_type)
+                        && let Some(joined) = self.types.join_mut(left_item, right_item)
+                    {
+                        return Type::List(Box::new(joined));
+                    }
                 }
                 let numeric = matches!(left_type, Type::Int | Type::Float);
                 if same
-                    && (numeric || (operator == BinaryOperator::Add && left_type == Type::String))
+                    && (numeric
+                        || (operator == BinaryOperator::Add
+                            && matches!(left_type, Type::String | Type::Bytes)))
                 {
                     // Dividing an `Int` gives a failure when the divisor is
                     // zero, unless it is a literal other than zero.
@@ -3574,6 +3905,10 @@ impl Checker {
                 if both_numbers {
                     diagnostic = diagnostic.with_help(
                         "numbers are never converted implicitly: use `.to_float()` or `.to_int()`",
+                    );
+                } else if left_type == Type::Bytes || right_type == Type::Bytes {
+                    diagnostic = diagnostic.with_help(
+                        "bytes join only bytes: turn text into bytes with `.to_bytes()`",
                     );
                 } else if left_type == Type::String || right_type == Type::String {
                     diagnostic = diagnostic.with_help(
@@ -3605,8 +3940,46 @@ impl Checker {
                 let basic = same
                     && matches!(
                         left_type,
-                        Type::Int | Type::Float | Type::Bool | Type::String | Type::Unit
+                        Type::Int
+                            | Type::Float
+                            | Type::Bool
+                            | Type::String
+                            | Type::Bytes
+                            | Type::Unit
                     );
+                // Lists, maps and sets compare item by item when their items
+                // (a map's values) do; an empty literal compares with any.
+                let collections = match (&left_type, &right_type) {
+                    (Type::List(_), Type::List(_))
+                    | (Type::Map(..), Type::Map(..))
+                    | (Type::Set(_), Type::Set(_)) => {
+                        let joined = self.types.join_mut(&left_type, &right_type);
+                        let common = if let Some(joined) =
+                            joined.filter(|joined| *joined == left_type || *joined == right_type)
+                        {
+                            Some(joined)
+                        } else if self.types.fits(&right_type, &left_type) {
+                            Some(left_type.clone())
+                        } else if self.types.fits(&left_type, &right_type) {
+                            Some(right_type.clone())
+                        } else {
+                            None
+                        };
+                        match common {
+                            Some(common) if self.supports_equality(&common) => {
+                                if left_type != right_type {
+                                    self.comparison_types.insert(span, common == left_type);
+                                }
+                                true
+                            }
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                };
+                if collections {
+                    return Type::Bool;
+                }
                 // Other values opt in with `fun equals(other: T) -> Bool`.
                 let equals = self
                     .types
@@ -3654,6 +4027,15 @@ impl Checker {
                     {
                         diagnostic = diagnostic.with_help(
                             "to test for absence, use `value is none` or `value ? a : b`",
+                        );
+                    } else if matches!(
+                        (&left_type, &right_type),
+                        (Type::List(_), Type::List(_))
+                            | (Type::Map(..), Type::Map(..))
+                            | (Type::Set(_), Type::Set(_))
+                    ) {
+                        diagnostic = diagnostic.with_help(
+                            "lists, maps and sets compare item by item: their items (a map's values) must compare with `==`, and both sides must hold the same type",
                         );
                     } else if let Some(problem) = enum_problem {
                         diagnostic = diagnostic.with_help(problem);
@@ -4201,6 +4583,9 @@ impl Checker {
             Type::List(_) | Type::Set(_) | Type::Map(..) => diagnostic.with_help(
                 "a list, map or set prints when every item has a `fun to_string() -> String` method",
             ),
+            Type::Bytes => diagnostic.with_help(
+                "show bytes with `.to_hex()`, or read them as text with `.to_text()` (a body's `.text()`)",
+            ),
             _ => diagnostic.with_help("give the type a `fun to_string() -> String` method"),
         };
         self.error(diagnostic);
@@ -4244,6 +4629,19 @@ impl Checker {
             self.display(expected).as_str(),
             "storage.Media" | "storage.Media?"
         );
+        // Bodies became bytes (spec item 146): text is turned into bytes
+        // with `.to_bytes()`, which `dst fix` writes.
+        if matches!(actual, Type::String) && matches!(expected, Type::Bytes) {
+            diagnostic = diagnostic
+                .with_help("turn text into bytes with `.to_bytes()`; `dst fix` writes it")
+                .with_fix(Span::at(span.start), "(")
+                .with_fix(Span::at(span.end), ").to_bytes()");
+        }
+        if matches!(actual, Type::Bytes) && matches!(expected, Type::String) {
+            diagnostic = diagnostic.with_help(
+                "read bytes as text with `.to_text()` (or a body's `.text()`), which fails with a `TextError` when they are not UTF-8",
+            );
+        }
         if media && matches!(actual, Type::String) {
             diagnostic = diagnostic
                 .with_help(
@@ -4370,6 +4768,40 @@ impl Checker {
             self.error(diagnostic);
             return Type::Error;
         }
+        // `Int.to_string`: a method of a basic type taken from the type is a
+        // function taking the value first, `(Int) -> String`.
+        if let ExpressionKind::Name(name) = &object.kind
+            && self.lookup(name).is_none()
+            && !self.declarations.contains_key(name.as_str())
+            && let Some(receiver) = match name.as_str() {
+                "Int" => Some(Type::Int),
+                "Float" => Some(Type::Float),
+                "String" => Some(Type::String),
+                "Bool" => Some(Type::Bool),
+                _ => None,
+            }
+        {
+            self.expression_types.insert(object.span, receiver.clone());
+            let Some(Member::Method(signature)) = self.member(&receiver, field, object.span) else {
+                return Type::Error;
+            };
+            self.value_requests.push(ValueRequest {
+                span,
+                name: field.name.clone(),
+                receiver: Some(receiver.clone()),
+                parameters: signature.parameters.clone(),
+                return_type: signature.return_type.clone(),
+                unbound: true,
+            });
+            let mut parameters = vec![("value".to_string(), receiver)];
+            parameters.extend(signature.parameters);
+            return Type::Function(Rc::new(Signature {
+                defaults: None,
+                name: "call".to_string(),
+                parameters,
+                return_type: signature.return_type,
+            }));
+        }
         let object_type = self.expression(object, true);
         // `order.user` on a database row fetches the row it refers to.
         if let Some(members) = self.types.members(&object_type)
@@ -4397,6 +4829,7 @@ impl Checker {
                     receiver: Some(object_type.clone()),
                     parameters: signature.parameters.clone(),
                     return_type: signature.return_type.clone(),
+                    unbound: false,
                 });
                 Type::Function(Rc::new(Signature {
                     defaults: None,
@@ -4491,6 +4924,26 @@ impl Checker {
     }
 
     fn call(&mut self, callee: &Expression, arguments: &[Argument], span: Span) -> Type {
+        // The items of a list argument are those of this call's own
+        // arguments, except through the calls listing a `for`'s items.
+        let keeps_items = match &callee.kind {
+            ExpressionKind::Name(name) => crate::items::is_flatten(name),
+            ExpressionKind::Field { object, field } => {
+                field.name == "to_list" && matches!(object.kind, ExpressionKind::For { .. })
+            }
+            _ => false,
+        };
+        let hint = if keeps_items {
+            self.item_hint.clone()
+        } else {
+            self.item_hint.take()
+        };
+        let ty = self.call_checked(callee, arguments, span);
+        self.item_hint = hint;
+        ty
+    }
+
+    fn call_checked(&mut self, callee: &Expression, arguments: &[Argument], span: Span) -> Type {
         // `(for item in items { ... }).to_list()` runs the loop at once.
         if let ExpressionKind::Field { object, field } = &callee.kind
             && field.name == "to_list"
@@ -4514,7 +4967,12 @@ impl Checker {
                     let signature = self.functions[index].clone();
                     return self.call_signature(&signature, arguments, span, &format!("`{name}`"));
                 }
-                Some(Declaration::Class(id)) => return self.construct(id, arguments, span),
+                Some(Declaration::Class(id)) => {
+                    if name == "regex.Regex" {
+                        self.check_regex_literal(arguments);
+                    }
+                    return self.construct(id, arguments, span);
+                }
                 None if matches!(name.as_str(), "Map" | "Set") => {
                     return self.collection_of(name, arguments, span);
                 }
@@ -4544,6 +5002,31 @@ impl Checker {
             if self.unknown_enum_member(object, field) {
                 self.skip_arguments(arguments);
                 return Type::Error;
+            }
+            // `Bytes.from_hex(...)`
+            if let ExpressionKind::Name(name) = &object.kind
+                && name == "Bytes"
+                && self.lookup(name).is_none()
+                && !self.declarations.contains_key(name)
+            {
+                let Some(signature) = crate::types::bytes_static(&field.name) else {
+                    self.error(
+                        Diagnostic::error(
+                            format!("`Bytes` has no static method `{}`", field.name),
+                            field.span,
+                        )
+                        .with_label("not found")
+                        .with_help("make bytes with `Bytes.from_hex`, `Bytes.from_base64`, `Bytes.from_list` or `text.to_bytes()`"),
+                    );
+                    self.skip_arguments(arguments);
+                    return Type::Error;
+                };
+                return self.call_signature(
+                    &signature,
+                    arguments,
+                    span,
+                    &format!("`Bytes.{}`", field.name),
+                );
             }
             // `Class.static_method(...)`
             if let Some(class) = self.class_named(object) {
@@ -4739,7 +5222,22 @@ impl Checker {
         let required = defaults.map_or(parameters.len(), |defaults| defaults.required);
         let mut matched: Vec<Option<(Type, Span)>> = vec![None; parameters.len()];
         for (position, argument) in arguments.iter().enumerate() {
+            let parameter = match &argument.name {
+                None => parameters.get(position),
+                Some(name) if name.name == crate::items::BLOCK_ARGUMENT => parameters
+                    .iter()
+                    .rfind(|(_, ty)| matches!(ty, Type::List(_))),
+                Some(name) => parameters
+                    .iter()
+                    .find(|(parameter, _)| *parameter == name.name),
+            };
+            let hint = match parameter {
+                Some((_, Type::List(item))) => Some((**item).clone()),
+                _ => None,
+            };
+            let saved = std::mem::replace(&mut self.item_hint, hint);
             let ty = self.expression(&argument.value, true);
+            self.item_hint = saved;
             let slot = match &argument.name {
                 None => {
                     if position >= parameters.len() {
@@ -4761,6 +5259,29 @@ impl Checker {
                         continue;
                     }
                     position
+                }
+                Some(name) if name.name == crate::items::BLOCK_ARGUMENT => {
+                    match parameters
+                        .iter()
+                        .rposition(|(_, ty)| matches!(ty, Type::List(_)))
+                    {
+                        Some(slot) => {
+                            self.block_parameters
+                                .insert(name.span, parameters[slot].0.clone());
+                            slot
+                        }
+                        None => {
+                            self.error(
+                                Diagnostic::error(
+                                    format!("{description} takes no list, so it can't take a block"),
+                                    name.span,
+                                )
+                                .with_label("a block here gives the items of a list")
+                                .with_help("a block after a call fills its last parameter of type `List<T>`"),
+                            );
+                            continue;
+                        }
+                    }
                 }
                 Some(name) => match parameters
                     .iter()
@@ -4831,6 +5352,18 @@ impl Checker {
     /// `Class(field = value, ...)`
     fn construct(&mut self, class: ClassId, arguments: &[Argument], span: Span) -> Type {
         let info = self.types.classes[class].clone();
+        if info
+            .fields
+            .iter()
+            .any(|(name, _)| name == crate::modules::HANDLE_FIELD)
+        {
+            self.error(
+                Diagnostic::error(format!("`{}` is a handle of a C library", info.name), span)
+                    .with_label("it can't be made here")
+                    .with_help("a handle comes from a foreign function that gives it"),
+            );
+            return Type::Class(class);
+        }
         // Fields are passed like function arguments: positional ones in
         // declaration order, then named ones.
         let description = format!("`{}`", info.name);
@@ -4880,8 +5413,60 @@ impl Checker {
         Type::Class(class)
     }
 
+    /// `first<Int>([])`: a generic function called with its type arguments
+    /// written, which are used as they are instead of being worked out from
+    /// the arguments.
+    fn explicit_call(
+        &mut self,
+        index: usize,
+        name: &Identifier,
+        types: &[TypeExpression],
+        arguments: &[Argument],
+        span: Span,
+    ) -> Type {
+        let declared = self.function_type_parameters[index].clone();
+        if types.len() != declared.len() {
+            let names: Vec<&str> = declared.iter().map(|p| p.name.as_str()).collect();
+            let count = declared.len();
+            let noun = if count == 1 {
+                "type argument"
+            } else {
+                "type arguments"
+            };
+            self.error(
+                Diagnostic::error(format!("`{}` takes {count} {noun}", name.name), name.span)
+                    .with_label(format!("given {}", types.len()))
+                    .with_help(format!("write `{}<{}>(...)`", name.name, names.join(", "))),
+            );
+            self.skip_arguments(arguments);
+            return Type::Error;
+        }
+        let resolved: Vec<Type> = types.iter().map(|ty| self.resolve_type(ty, &[])).collect();
+        if resolved.iter().any(|ty| matches!(ty, Type::Error)) {
+            self.skip_arguments(arguments);
+            return Type::Error;
+        }
+        let bindings: Vec<(String, Type)> = declared
+            .iter()
+            .map(|parameter| parameter.name.clone())
+            .zip(resolved)
+            .collect();
+        self.check_bounds(&declared, &bindings, span);
+        let signature = self.functions[index].clone();
+        let signature = self.types.substitute_signature(&signature, &bindings);
+        self.explicit_calls.insert(
+            span,
+            signature
+                .parameters
+                .iter()
+                .map(|(_, ty)| ty.clone())
+                .collect(),
+        );
+        self.call_signature(&signature, arguments, span, &format!("`{}`", name.name))
+    }
+
     /// `print`, `read_line`, `panic`, and the functions of `files`.
-    /// `parse<User>(text)`: the only call that takes type arguments.
+    /// `parse<User>(text)`: the only built-in call that takes type arguments.
     fn type_applied_call(
         &mut self,
         name: &Identifier,
@@ -4889,6 +5474,16 @@ impl Checker {
         arguments: &[Argument],
         span: Span,
     ) -> Type {
+        if name.name != "json.parse"
+            && self.lookup(&name.name).is_none()
+            && let Some(Declaration::Function(index)) = self.declarations.get(&name.name).copied()
+            && self
+                .function_type_parameters
+                .get(index)
+                .is_some_and(|parameters| !parameters.is_empty())
+        {
+            return self.explicit_call(index, name, types, arguments, span);
+        }
         if name.name != "json.parse" || self.lookup(&name.name).is_some() {
             self.error(
                 Diagnostic::error(
@@ -4896,7 +5491,9 @@ impl Checker {
                     name.span,
                 )
                 .with_label("type arguments given here")
-                .with_help("only `parse` of the `json` module takes one: `parse<User>(text)`"),
+                .with_help(
+                    "only generic functions (`fun first<T>(...)`) and `parse` of the `json` module take them",
+                ),
             );
             self.skip_arguments(arguments);
             return Type::Error;
@@ -4985,10 +5582,14 @@ impl Checker {
                 seen.push(*id);
                 let info = &self.types.classes[*id];
                 let fields = info.fields.clone();
-                fields.iter().find_map(|(name, field)| {
-                    self.json_problem(field, seen, reads)
-                        .map(|problem| format!("field `{name}`: {problem}"))
-                })
+                // Generated code's own fields (`batch#`) are not JSON.
+                fields
+                    .iter()
+                    .filter(|(name, _)| !name.contains('#'))
+                    .find_map(|(name, field)| {
+                        self.json_problem(field, seen, reads)
+                            .map(|problem| format!("field `{name}`: {problem}"))
+                    })
             }
             // A shape is written as the fields it requires (what every value
             // of it is sure to have), but cannot be read: no class to make.
@@ -5028,6 +5629,186 @@ impl Checker {
         }
     }
 
+    /// The runtime functions of stores (written only by the `stores` pass):
+    /// the first argument names the store, whose entry class the others
+    /// take and give.
+    fn store_call(&mut self, name: &str, short: &str, arguments: &[Argument], span: Span) -> Type {
+        let store = arguments
+            .first()
+            .and_then(|argument| match &argument.value.kind {
+                ExpressionKind::String(parts) => match parts.as_slice() {
+                    [StringPart::Text(text)] => Some(text.clone()),
+                    _ => None,
+                },
+                _ => None,
+            });
+        let entry = store.and_then(|store| {
+            match self
+                .declarations
+                .get(&format!("{store}{}", crate::stores::ENTRY))
+            {
+                Some(Declaration::Class(id)) => Some(Type::Class(*id)),
+                _ => None,
+            }
+        });
+        let Some(entry) = entry else {
+            self.error(
+                Diagnostic::error(format!("internal error: `{name}` names no store"), span)
+                    .with_label("here"),
+            );
+            self.skip_arguments(arguments);
+            return Type::Error;
+        };
+        let mut parameters = vec![
+            ("store".to_string(), Type::String),
+            ("limit".to_string(), Type::Int),
+            ("key".to_string(), Type::String),
+        ];
+        let return_type = match short {
+            "store_get" => Type::Optional(Box::new(entry)),
+            "store_put" => {
+                parameters.push(("value".to_string(), entry));
+                parameters.push(("nanoseconds".to_string(), Type::Int));
+                Type::Unit
+            }
+            "store_swap" => {
+                parameters.push((
+                    "expected".to_string(),
+                    Type::Optional(Box::new(entry.clone())),
+                ));
+                parameters.push(("value".to_string(), entry));
+                parameters.push(("nanoseconds".to_string(), Type::Int));
+                Type::Bool
+            }
+            _ => Type::Unit,
+        };
+        let signature = Signature {
+            defaults: None,
+            name: name.to_string(),
+            parameters,
+            return_type,
+        };
+        self.call_signature(&signature, arguments, span, &format!("`{name}`"))
+    }
+
+    /// `#sql.sql_batch_*`: the rows a query read together (see
+    /// `runtime/sql.c`, "Rows read together"). Those holding an object
+    /// name its class with a literal first argument.
+    fn sql_batch_call(
+        &mut self,
+        name: &str,
+        short: &str,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Type {
+        if matches!(short, "sql_batch_of" | "sql_column_of") {
+            let mut parameters = vec![("value".to_string(), Type::Error)];
+            if short == "sql_column_of" {
+                parameters.push(("field".to_string(), Type::String));
+            }
+            let field = arguments
+                .get(1)
+                .and_then(|argument| match &argument.value.kind {
+                    ExpressionKind::String(parts) => match parts.as_slice() {
+                        [StringPart::Text(text)] => Some(text.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+            let found = arguments
+                .first()
+                .map(|argument| self.expression(&argument.value, true));
+            for argument in arguments.iter().skip(1) {
+                self.expression(&argument.value, true);
+            }
+            let position = match found {
+                Some(Type::Class(class)) => {
+                    let fields = &self.types.classes[class].fields;
+                    if fields.iter().any(|(name, _)| name == "batch#") {
+                        match &field {
+                            Some(field) => fields.iter().position(|(name, _)| name == field),
+                            None => Some(0),
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let _ = parameters;
+            self.batch_values.insert(span, position);
+            return if short == "sql_batch_of" {
+                Type::Optional(Box::new(Type::String))
+            } else {
+                Type::Int
+            };
+        }
+        let mut parameters = Vec::new();
+        let mut held = Type::Error;
+        if matches!(short, "sql_batch_new" | "sql_batch_get" | "sql_batch_put") {
+            let class = arguments
+                .first()
+                .and_then(|argument| match &argument.value.kind {
+                    ExpressionKind::String(parts) => match parts.as_slice() {
+                        [StringPart::Text(text)] => Some(text.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+            let found = class.and_then(|class| {
+                self.types
+                    .classes
+                    .iter()
+                    .position(|info| info.name == class)
+            });
+            let Some(found) = found else {
+                self.error(
+                    Diagnostic::error(format!("internal error: `{name}` names no class"), span)
+                        .with_label("here"),
+                );
+                self.skip_arguments(arguments);
+                return Type::Error;
+            };
+            held = Type::Class(found);
+            parameters.push(("class".to_string(), Type::String));
+        }
+        let return_type = match short {
+            "sql_batch_new" => {
+                parameters.push(("rows".to_string(), held));
+                parameters.push(("count".to_string(), Type::Int));
+                Type::String
+            }
+            "sql_batch_get" => {
+                parameters.push(("batch".to_string(), Type::String));
+                parameters.push(("slot".to_string(), Type::Int));
+                Type::Optional(Box::new(held))
+            }
+            "sql_batch_put" => {
+                parameters.push(("batch".to_string(), Type::String));
+                parameters.push(("slot".to_string(), Type::Int));
+                parameters.push(("value".to_string(), held));
+                Type::Unit
+            }
+            "sql_batch_claim" => {
+                parameters.push(("batch".to_string(), Type::String));
+                parameters.push(("slot".to_string(), Type::Int));
+                Type::Bool
+            }
+            _ => {
+                parameters.push(("batch".to_string(), Type::String));
+                parameters.push(("slot".to_string(), Type::Int));
+                Type::Unit
+            }
+        };
+        let signature = Signature {
+            defaults: None,
+            name: name.to_string(),
+            parameters,
+            return_type,
+        };
+        self.call_signature(&signature, arguments, span, &format!("`{name}`"))
+    }
+
     fn built_in_call(&mut self, name: &str, arguments: &[Argument], span: Span) -> Option<Type> {
         let short = crate::modules::built_in_function(name)?;
         if short == "to_json" {
@@ -5049,10 +5830,31 @@ impl Checker {
             }
             return Some(Type::String);
         }
+        if crate::stores::FUNCTIONS.contains(&short) {
+            return Some(self.store_call(name, short, arguments, span));
+        }
+        if crate::sql::BATCH_FUNCTIONS.contains(&short) {
+            return Some(self.sql_batch_call(name, short, arguments, span));
+        }
+        if short == crate::expect::COMPARED {
+            // `expect(a == b)` with both sides printable, as rewritten by
+            // [`crate::expect`]: the check and the two sides as text.
+            let parameters = vec![
+                ("condition".to_string(), Type::Bool),
+                ("left".to_string(), Type::Error),
+                ("right".to_string(), Type::Error),
+            ];
+            let matched = self.match_arguments(&parameters, arguments, span, "`expect`");
+            for (ty, value_span) in matched.iter().skip(1).flatten() {
+                let (ty, value_span) = (ty.clone(), *value_span);
+                self.require_printable(&ty, value_span, "shown");
+            }
+            return Some(Type::Unit);
+        }
         let (parameters, return_type) = self.built_in_signature(short)?;
-        if short == "print" {
+        if short == "print" || short == "eprint" {
             // Check printability with the dedicated message.
-            let matched = self.match_arguments(&parameters, arguments, span, "`print`");
+            let matched = self.match_arguments(&parameters, arguments, span, &format!("`{short}`"));
             if let Some(Some((ty, value_span))) = matched.first() {
                 let (ty, value_span) = (ty.clone(), *value_span);
                 self.require_printable(&ty, value_span, "printed");
@@ -5075,7 +5877,8 @@ impl Checker {
         let fallible =
             |success: Type| Type::Fallible(Box::new(success), Box::new(file_error.clone()));
         let path = || ("path".to_string(), Type::String);
-        let contents = || ("contents".to_string(), Type::String);
+        // Text or bytes: anything with `to_bytes()`.
+        let contents = || ("contents".to_string(), Type::body());
         let (parameters, return_type) = match short {
             "append_file" => (vec![path(), contents()], fallible(Type::Unit)),
             "delete_file" | "create_folder" | "delete_folder" => {
@@ -5128,11 +5931,73 @@ impl Checker {
                     Type::String,
                 )
             }
+            "process_run" => (vec![("request".to_string(), Type::String)], Type::String),
+            // The server's own fields hold any bytes (a request's body).
+            "bytes_text" => (vec![("bytes".to_string(), Type::Bytes)], Type::String),
             "server_fields" => (
                 vec![("text".to_string(), Type::String)],
                 Type::List(Box::new(Type::String)),
             ),
-            "server_state" | "security_run" | "mail_run" => (
+            "regex_run" => (
+                vec![
+                    ("pattern".to_string(), Type::String),
+                    ("text".to_string(), Type::String),
+                    ("start".to_string(), Type::Int),
+                    ("mode".to_string(), Type::Int),
+                ],
+                Type::List(Box::new(Type::Int)),
+            ),
+            "regex_error" => (vec![("pattern".to_string(), Type::String)], Type::String),
+            "hash_run" => (
+                vec![
+                    ("algorithm".to_string(), Type::String),
+                    ("secret".to_string(), Type::String),
+                    ("data".to_string(), Type::Bytes),
+                ],
+                Type::String,
+            ),
+            "regex_names" => (
+                vec![("pattern".to_string(), Type::String)],
+                Type::List(Box::new(Type::String)),
+            ),
+            "redis_run" => {
+                let text = |name: &str| (name.to_string(), Type::String);
+                (
+                    vec![
+                        text("target"),
+                        text("operation"),
+                        text("url"),
+                        ("words".to_string(), Type::List(Box::new(Type::String))),
+                    ],
+                    Type::List(Box::new(Type::String)),
+                )
+            }
+            "redis_listen" => {
+                let text = |name: &str| (name.to_string(), Type::String);
+                (
+                    vec![text("target"), text("url"), text("key")],
+                    Type::Generator(Box::new(Type::String)),
+                )
+            }
+            "redis_subscribe" => {
+                let text = |name: &str| (name.to_string(), Type::String);
+                let handler = Type::Function(Rc::new(Signature {
+                    defaults: None,
+                    name: "call".to_string(),
+                    parameters: vec![text("message")],
+                    return_type: Type::String,
+                }));
+                (
+                    vec![
+                        text("target"),
+                        text("url"),
+                        text("key"),
+                        ("handler".to_string(), handler),
+                    ],
+                    Type::Unit,
+                )
+            }
+            "server_state" | "security_run" | "mail_run" | "log_run" => (
                 vec![
                     ("operation".to_string(), Type::String),
                     ("arguments".to_string(), Type::String),
@@ -5187,23 +6052,29 @@ impl Checker {
                         text("method"),
                         text("url"),
                         text("headers"),
-                        text("body"),
+                        ("body".to_string(), Type::Bytes),
                         ("milliseconds".to_string(), Type::Int),
                     ],
-                    fallible(Type::String),
+                    fallible(Type::Bytes),
                 )
             }
+            // Bytes over the network; text from a page.
             "http_read" | "http_write" | "browser_fetch" => {
                 let text = |name: &str| (name.to_string(), Type::String);
+                let body = if short == "browser_fetch" {
+                    Type::String
+                } else {
+                    Type::Bytes
+                };
                 (
                     vec![
                         text("method"),
                         text("url"),
                         text("headers"),
-                        text("body"),
+                        ("body".to_string(), body.clone()),
                         ("milliseconds".to_string(), Type::Int),
                     ],
-                    fallible(Type::String),
+                    fallible(body),
                 )
             }
             "now" => {
@@ -5214,11 +6085,14 @@ impl Checker {
                 (Vec::new(), instant)
             }
             "list_folder" => (vec![path()], fallible(Type::List(Box::new(Type::String)))),
-            "print" => (vec![("value".to_string(), Type::printable())], Type::Unit),
+            "print" | "eprint" => (vec![("value".to_string(), Type::printable())], Type::Unit),
             "read_line" => (Vec::new(), Type::optional(Type::String)),
             "read_file" => (vec![path()], fallible(Type::String)),
+            "read_bytes" => (vec![path()], fallible(Type::Bytes)),
             "write_file" => (vec![path(), contents()], fallible(Type::Unit)),
             "panic" => (vec![("message".to_string(), Type::String)], Type::Never),
+            "exit" => (vec![("code".to_string(), Type::Int)], Type::Never),
+            "expect" => (vec![("condition".to_string(), Type::Bool)], Type::Unit),
             _ => return None,
         };
         Some((parameters, return_type))
@@ -5233,6 +6107,19 @@ impl Checker {
         span: Span,
     ) -> Option<Type> {
         match (object_type, field.name.as_str()) {
+            // `2.power(10)`: an exponent written as a literal cannot be
+            // negative, so the power cannot fail.
+            (Type::Int, "power")
+                if arguments.len() == 1 && arguments[0].value.is_nonnegative_integer_literal() =>
+            {
+                let signature = Signature {
+                    defaults: None,
+                    name: "power".to_string(),
+                    parameters: vec![("exponent".to_string(), Type::Int)],
+                    return_type: Type::Int,
+                };
+                Some(self.call_signature(&signature, arguments, span, "`power`"))
+            }
             (Type::Fallible(success, error), "map_failure") => {
                 let [argument] = arguments else {
                     self.error(
@@ -5617,9 +6504,22 @@ impl Checker {
     fn supports_equality(&mut self, ty: &Type) -> bool {
         if matches!(
             ty,
-            Type::Int | Type::Float | Type::Bool | Type::String | Type::Unit | Type::Error
+            Type::Int
+                | Type::Float
+                | Type::Bool
+                | Type::String
+                | Type::Bytes
+                | Type::Unit
+                | Type::Error
+                | Type::Never
+                | Type::Set(_)
         ) {
             return true;
+        }
+        match ty {
+            Type::List(item) | Type::Optional(item) => return self.supports_equality(item),
+            Type::Map(_, value) => return self.supports_equality(value),
+            _ => {}
         }
         let equals = self
             .types
@@ -5682,16 +6582,16 @@ impl Checker {
                     } else {
                         Type::optional(item.clone())
                     },
-                    is_ordered(&item),
-                    "`Int`, `Float` or `String` items",
-                    "to order other items, use `.sorted_by(key)` with a function giving each item's `Int`, `Float` or `String` key".to_string(),
+                    self.is_ordered_type(&item),
+                    "`Int`, `Float` or `String` items, or classes with `equals` and `compare`",
+                    "give the class `equals` and `compare` methods, or use `.sorted_by(key)` with a function giving each item's `Int`, `Float` or `String` key".to_string(),
                 ),
                 "to_set" => (
                     Vec::new(),
                     Type::Set(Box::new(item.clone())),
-                    is_key(&item),
-                    "`Int`, `Float`, `String` or `Bool` items",
-                    "sets hold basic values; use a field of each item, as in `users.map(name_of).to_set()`".to_string(),
+                    self.is_key_type(&item),
+                    "`Int`, `Float`, `String` or `Bool` items, or classes with `equals` and `compare`",
+                    "give the class `equals` and `compare` methods, or use a field of each item, as in `users.map(name_of).to_set()`".to_string(),
                 ),
                 "join" => (
                     vec![("separator".to_string(), Type::String)],
@@ -6148,7 +7048,11 @@ impl Checker {
             let missing: Vec<String> = info
                 .fields
                 .iter()
-                .filter(|(name, _)| !fields.iter().any(|field| field.name.name == *name))
+                // Generated code's own fields (`batch#` of a table's rows)
+                // cannot be named in source.
+                .filter(|(name, _)| {
+                    !name.contains('#') && !fields.iter().any(|field| field.name.name == *name)
+                })
                 .map(|(name, _)| format!("`{name}`"))
                 .collect();
             if !missing.is_empty() {
@@ -6217,7 +7121,8 @@ impl Checker {
         let mut function_index = 0;
         let mut type_index = 0;
         let bindings = |out: &mut String, list: &[(String, Type)], indent: &str| {
-            for (name, ty) in list {
+            // `expect`'s sides (see [`crate::expect`]) are not the program's.
+            for (name, ty) in list.iter().filter(|(name, _)| !name.starts_with("expect#")) {
                 writeln!(out, "{indent}{name}: {}", self.display(ty)).unwrap();
             }
         };
@@ -6232,7 +7137,17 @@ impl Checker {
                         Type::Shape(shape) => self.types.display_shape(shape),
                         other => self.display(other),
                     };
-                    writeln!(out, "type {} = {shown}", declaration.name.name).unwrap();
+                    let parameters: Vec<&str> = declaration
+                        .type_parameters
+                        .iter()
+                        .map(|parameter| parameter.name.name.as_str())
+                        .collect();
+                    let parameters = if parameters.is_empty() {
+                        String::new()
+                    } else {
+                        format!("<{}>", parameters.join(", "))
+                    };
+                    writeln!(out, "type {}{parameters} = {shown}", declaration.name.name).unwrap();
                     type_index += 1;
                 }
                 Item::Enum(enumeration) => {
@@ -6326,8 +7241,11 @@ impl Checker {
                 | Item::Database(_)
                 | Item::Table(_)
                 | Item::Migration(_)
+                | Item::Foreign(_)
                 | Item::Annotated(_)
-                | Item::App(_) => {}
+                | Item::App(_)
+                | Item::Store(_)
+                | Item::Redis(_) => {}
             }
         }
         if !self.script_bindings.is_empty()

@@ -17,14 +17,48 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      # pgvector for the vector columns, its extension made by a superuser.
+      # The package follows the runner's Postgres version.
       - name: Start Postgres for the sql tests
         run: |
+          version=$(ls /usr/lib/postgresql | sort -n | tail -1)
+          sudo apt-get install -y "postgresql-$version-pgvector"
           sudo systemctl start postgresql.service
-          sudo -u postgres psql -c "CREATE USER destrier WITH PASSWORD 'secret';"
+          sudo -u postgres psql -c "CREATE USER destrier WITH PASSWORD 'secret' CREATEDB;"
           sudo -u postgres createdb -O destrier destrier_test
+          sudo -u postgres psql -d destrier_test -c "CREATE EXTENSION vector;"
+      # The runner's MySQL 8 (user root, password root), and MariaDB in a
+      # container beside it.
+      - name: Start MySQL and MariaDB for the sql tests
+        run: |
+          sudo systemctl start mysql.service
+          mysql -uroot -proot -e "CREATE USER 'destrier'@'%' IDENTIFIED BY 'secret'; GRANT ALL ON *.* TO 'destrier'@'%'; CREATE DATABASE destrier_test;"
+          docker run --detach --name mariadb -p 3307:3306 -e MARIADB_USER=destrier -e MARIADB_PASSWORD=secret -e MARIADB_DATABASE=destrier_test -e MARIADB_ROOT_PASSWORD=root mariadb:10.11
+          for try in $(seq 1 30); do docker exec mariadb mariadb -uroot -proot -e "GRANT ALL ON *.* TO 'destrier'@'%'" && break; sleep 2; done
+      # Vectors need MySQL 9 and MariaDB 11.7: newer servers beside them.
+      - name: Start MySQL 9 and MariaDB 11.8 for vector columns
+        run: |
+          docker run --detach --name mysql9 -p 3308:3306 -e MYSQL_USER=destrier -e MYSQL_PASSWORD=secret -e MYSQL_DATABASE=destrier_test -e MYSQL_ROOT_PASSWORD=root mysql:9
+          docker run --detach --name mariadb11 -p 3309:3306 -e MARIADB_USER=destrier -e MARIADB_PASSWORD=secret -e MARIADB_DATABASE=destrier_test -e MARIADB_ROOT_PASSWORD=root mariadb:11.8
+          for try in $(seq 1 60); do docker exec mysql9 mysql -uroot -proot -e "SELECT 1" && break; sleep 2; done
+          for try in $(seq 1 30); do docker exec mariadb11 mariadb -uroot -proot -e "SELECT 1" && break; sleep 2; done
+      # MongoDB as a replica set of one, which transactions need.
+      - name: Start MongoDB for the sql tests
+        run: |
+          docker run --detach --name mongo -p 27017:27017 mongo:7 --replSet rs0 --bind_ip_all
+          for try in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]})' && break; sleep 2; done
+          for try in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'db.hello().isWritablePrimary' | grep -q true && break; sleep 2; done
+      - name: Start Redis for the redis tests
+        run: docker run -d --name redis -p 6379:6379 redis:7
       - run: cargo test
         env:
           DESTRIER_POSTGRES_URL: postgres://destrier:secret@localhost/destrier_test
+          DESTRIER_MYSQL_URL: mysql://destrier:secret@127.0.0.1:3306/destrier_test
+          DESTRIER_MARIADB_URL: mariadb://destrier:secret@127.0.0.1:3307/destrier_test
+          DESTRIER_MYSQL_VECTOR_URL: mysql://destrier:secret@127.0.0.1:3308/destrier_test
+          DESTRIER_MARIADB_VECTOR_URL: mariadb://destrier:secret@127.0.0.1:3309/destrier_test
+          DESTRIER_MONGO_URL: mongodb://127.0.0.1:27017/destrier_test
+          DESTRIER_REDIS_URL: redis://localhost:6379/15
           # The runner's default `clang` is a newer one without the
           # WebAssembly runtime library; clang-18 has it (installed above).
           DESTRIER_WEB_CC: clang-18

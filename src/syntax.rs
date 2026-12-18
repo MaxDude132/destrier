@@ -27,6 +27,14 @@ pub struct Program {
     /// The `table User` lines of databases, by the table's full name, once
     /// the loader has moved the tables they name into their databases.
     pub listed_tables: Vec<Identifier>,
+    /// Each name written in an import (the imported name, and its `as`
+    /// name), with the span of the declaration's name it stands for: what
+    /// the language server finds, renames and completes. Set by the loader.
+    pub imported_names: Vec<(Span, Span)>,
+    /// The program's own statements when it only applies migrations (`dst
+    /// migrate`): not run, but the indexes derived from its queries are
+    /// read from them too (spec item 158).
+    pub set_aside: Vec<Item>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -64,6 +72,271 @@ pub enum Item {
     /// attach routes to. The loader makes these out of top-level bindings;
     /// the `web` pass turns them into functions before checking.
     App(App),
+    /// `foreign "m" { fun cosine(x: Float) -> Float = "cos" }`: functions of
+    /// a C library. The module loader turns each into a plain function whose
+    /// body calls the C function ([`ExpressionKind::Foreign`]).
+    Foreign(Foreign),
+    /// `store Visits: Int (limit = 1000)`: values kept in the program's
+    /// memory by text key, shared by everything that runs. The `stores`
+    /// pass turns it into a class of functions before checking.
+    Store(StoreDeclaration),
+    /// `redis Cache on redis(url) { keys }`: declared keys of a Redis
+    /// server. The `redis` pass turns them into classes before checking.
+    Redis(RedisBlock),
+}
+
+/// `store Name: Type`, with settings in parentheses after the type.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoreDeclaration {
+    pub name: Identifier,
+    pub value_type: TypeExpression,
+    /// `limit = 1000`: the most keys kept; the least recently used key is
+    /// dropped to make room.
+    pub limit: Option<Expression>,
+    /// `on redis(url)`: the values live in Redis, shared by every instance
+    /// of the program, in place of its memory.
+    pub location: Option<Expression>,
+    pub span: Span,
+}
+
+/// `redis Cache on redis(url) { list Inbox(user: Int): Message ... }`: keys
+/// of a Redis server, each declared with its kind and its values' type. The
+/// `redis` pass turns each key into a class before checking.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RedisBlock {
+    pub name: Identifier,
+    pub location: Expression,
+    pub keys: Vec<RedisKey>,
+    pub span: Span,
+}
+
+/// One key of a [`RedisBlock`]: `list Inbox(user: Int): Message`. With
+/// parameters it stands for a family of keys, one per argument
+/// (`Inbox:5`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RedisKey {
+    pub kind: RedisKind,
+    pub name: Identifier,
+    pub parameters: Vec<Parameter>,
+    /// The values' type; none for a counter.
+    pub value_type: Option<TypeExpression>,
+    pub span: Span,
+}
+
+/// What a [`RedisKey`] holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedisKind {
+    /// One value.
+    Value,
+    /// A whole number, changed in place.
+    Counter,
+    List,
+    Set,
+    /// Values by text field.
+    Hash,
+    /// Messages published to whoever listens; nothing is kept.
+    Channel,
+}
+
+impl RedisKind {
+    /// The word declaring a key of this kind.
+    pub fn word(self) -> &'static str {
+        match self {
+            RedisKind::Value => "value",
+            RedisKind::Counter => "counter",
+            RedisKind::List => "list",
+            RedisKind::Set => "set",
+            RedisKind::Hash => "hash",
+            RedisKind::Channel => "channel",
+        }
+    }
+
+    pub fn from_word(word: &str) -> Option<RedisKind> {
+        [
+            RedisKind::Value,
+            RedisKind::Counter,
+            RedisKind::List,
+            RedisKind::Set,
+            RedisKind::Hash,
+            RedisKind::Channel,
+        ]
+        .into_iter()
+        .find(|kind| kind.word() == word)
+    }
+}
+
+/// `foreign "library" { declarations }`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Foreign {
+    /// What to link, as written: `"m"` links `-lm`.
+    pub library: String,
+    /// `handle Database = "sqlite3_close"` lines.
+    pub handles: Vec<ForeignHandle>,
+    pub functions: Vec<ForeignFunction>,
+    pub span: Span,
+}
+
+/// `handle Name = "release"` in a foreign block: a pointer the program
+/// owns, seen as a class of its own, given to the C function `release`
+/// after its last use (or when a `with` block closes it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignHandle {
+    pub name: Identifier,
+    pub release: String,
+    pub span: Span,
+}
+
+/// `fun name(parameter: CType, ...) -> CType = "c_name"` in a `foreign`
+/// block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignFunction {
+    pub name: Identifier,
+    pub parameters: Vec<(Identifier, ForeignTypeExpression)>,
+    /// `None` when the C function returns nothing (`void`).
+    pub result: Option<ForeignTypeExpression>,
+    /// The C function's name, when it differs from `name`.
+    pub symbol: Option<String>,
+    /// `pure fun`: the C function has no effects, so its calls are ordered
+    /// with nothing.
+    pub pure: bool,
+    pub span: Span,
+}
+
+/// A C type in a foreign declaration, as written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignTypeExpression {
+    pub ty: ForeignType,
+    /// For [`ForeignType::Handle`]: the handle's name, then its release
+    /// function, once the parser has found its declaration.
+    pub handle: Option<(String, String)>,
+    /// `String?`, `Pointer?` or `Database?`: a null pointer stands for none.
+    pub optional: bool,
+    pub span: Span,
+}
+
+impl ForeignTypeExpression {
+    /// As written: `Int32`, `Database?`.
+    pub fn written(&self) -> String {
+        let name = match &self.handle {
+            Some((name, _)) => name.as_str(),
+            None => self.ty.name(),
+        };
+        format!("{name}{}", if self.optional { "?" } else { "" })
+    }
+}
+
+/// The C types a foreign function may take and give.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ForeignType {
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
+    /// `size_t`.
+    Size,
+    /// `float`.
+    Float32,
+    /// `double`.
+    Float,
+    /// `bool` (C99 `_Bool`).
+    Bool,
+    /// `const char *`, text in UTF-8 ending with a NUL.
+    String,
+    /// `void *`.
+    Pointer,
+    /// A `handle` of a foreign block: a `void *` the program owns.
+    Handle,
+}
+
+impl ForeignType {
+    /// Every type, with the name it is written by.
+    pub const ALL: [(&'static str, ForeignType); 14] = [
+        ("Int8", ForeignType::Int8),
+        ("Int16", ForeignType::Int16),
+        ("Int32", ForeignType::Int32),
+        ("Int64", ForeignType::Int64),
+        ("UInt8", ForeignType::UInt8),
+        ("UInt16", ForeignType::UInt16),
+        ("UInt32", ForeignType::UInt32),
+        ("UInt64", ForeignType::UInt64),
+        ("Size", ForeignType::Size),
+        ("Float32", ForeignType::Float32),
+        ("Float", ForeignType::Float),
+        ("Bool", ForeignType::Bool),
+        ("String", ForeignType::String),
+        ("Pointer", ForeignType::Pointer),
+    ];
+
+    pub fn from_name(name: &str) -> Option<ForeignType> {
+        Self::ALL
+            .iter()
+            .find(|(written, _)| *written == name)
+            .map(|(_, ty)| *ty)
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(_, ty)| *ty == self)
+            .map(|(name, _)| *name)
+            .unwrap_or("?")
+    }
+
+    /// The C spelling, for the generated C code.
+    pub fn c_name(self) -> &'static str {
+        match self {
+            ForeignType::Int8 => "int8_t",
+            ForeignType::Int16 => "int16_t",
+            ForeignType::Int32 => "int32_t",
+            ForeignType::Int64 => "int64_t",
+            ForeignType::UInt8 => "uint8_t",
+            ForeignType::UInt16 => "uint16_t",
+            ForeignType::UInt32 => "uint32_t",
+            ForeignType::UInt64 => "uint64_t",
+            ForeignType::Size => "size_t",
+            ForeignType::Float32 => "float",
+            ForeignType::Float => "double",
+            ForeignType::Bool => "bool",
+            ForeignType::String => "const char *",
+            ForeignType::Pointer | ForeignType::Handle => "void *",
+        }
+    }
+
+    /// Whether this is one of the integer types, seen as `Int` in Destrier.
+    pub fn is_integer(self) -> bool {
+        !matches!(
+            self,
+            ForeignType::Float32
+                | ForeignType::Float
+                | ForeignType::Bool
+                | ForeignType::String
+                | ForeignType::Pointer
+                | ForeignType::Handle
+        )
+    }
+}
+
+/// The call of a C function that a foreign function's body is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignCall {
+    /// The library, as written after `foreign`.
+    pub library: String,
+    /// The C function's name.
+    pub symbol: String,
+    /// The C types of the parameters, in order; the arguments are the
+    /// function's parameters, of the matching Destrier types.
+    pub parameters: Vec<ForeignTypeExpression>,
+    pub result: Option<ForeignTypeExpression>,
+    pub arguments: Vec<Expression>,
+    /// The `close()` method of a handle: gives the pointer to its release
+    /// function now (`symbol`), and leaves the handle closed.
+    pub closes: bool,
+    /// Declared `pure fun`: no effects.
+    pub pure: bool,
 }
 
 /// Annotations before a declaration, outermost first.
@@ -131,6 +404,9 @@ pub enum DatabaseMember {
     Listed(Identifier),
     View(View),
     Trigger(Trigger),
+    /// `list Inbox(user: Int): Message`: a key of a database on Redis
+    /// (`redis(url)`), which only Redis has.
+    Key(RedisKey),
 }
 
 /// `table User { name: String unique  team: Team on delete cascade }`. Every
@@ -157,6 +433,14 @@ pub struct Column {
     /// `back projects`, for a many-to-many relation: the name the other
     /// table reads the relation by (`technology.projects`).
     pub back: Option<Identifier>,
+    /// `Vector(1536)`: a vector column's number of dimensions.
+    pub dimensions: Option<(i64, Span)>,
+    /// `(index)`: the database keeps an index on the column, for raw SQL
+    /// the compiler cannot read (it derives the indexes of the queries it
+    /// does read, spec item 158). After a vector column, `(index)` or
+    /// `(index = l2)` is an approximate search index, by the distance given
+    /// (cosine when none is).
+    pub index: Option<(Option<Identifier>, Span)>,
 }
 
 /// What deleting a referenced row does to the rows referring to it.
@@ -401,6 +685,8 @@ pub struct Field {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypeDeclaration {
     pub name: Identifier,
+    /// `type Source<T> = ...`: substituted where the type is used.
+    pub type_parameters: Vec<TypeParameterDeclaration>,
     pub value: TypeExpression,
     pub span: Span,
 }
@@ -643,6 +929,9 @@ pub enum ExpressionKind {
         function: String,
         captured: Vec<Expression>,
     },
+    /// A call of a C function: the whole body of a function declared in a
+    /// `foreign` block. Never written by hand; made by the module loader.
+    Foreign(Box<ForeignCall>),
     Return(Option<Box<Expression>>),
     Fail(Box<Expression>),
     /// `...arguments` as a call argument: passes every value of an argument
@@ -753,6 +1042,7 @@ impl Expression {
                 bindings.iter().any(|binding| binding.value.mentions_self()) || body.mentions_self()
             }
             ExpressionKind::Partial { captured, .. } => any(captured),
+            ExpressionKind::Foreign(call) => any(&call.arguments),
             ExpressionKind::Return(value) => {
                 value.as_ref().is_some_and(|value| value.mentions_self())
             }
@@ -762,6 +1052,14 @@ impl Expression {
 
     /// Whether this is an integer literal other than zero (`2`, `-3`): a
     /// division by it can never fail.
+    /// `0`, `2`, `10`: an exponent `Int.power` cannot fail with.
+    pub fn is_nonnegative_integer_literal(&self) -> bool {
+        matches!(
+            self.kind,
+            ExpressionKind::Integer(_) | ExpressionKind::BigInteger(_)
+        )
+    }
+
     pub fn is_nonzero_integer_literal(&self) -> bool {
         match &self.kind {
             ExpressionKind::Integer(value) => *value != 0,

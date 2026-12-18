@@ -94,14 +94,14 @@ fun health() -> String ! Unavailable {
 }
 
 response = app.test(Request.get("/health"))
-print("{response.status} {response.body}")
+print("{response.status} {response.text()!}")
 ```
 
 ```text output
 200 ok
 ```
 
-**Logs.** The server writes one line per request, and the line saying where it listens, to standard error; what the program prints goes to standard output. Both are plain lines, which Docker, systemd and every log collector read as they are. Nothing is written to files.
+**Logs.** The server's `logger` writes one line per request, and the program's own [loggers](library/log.md) their lines, to standard output by default, beside what the program prints. Away from a terminal (in Docker, under systemd) each is one JSON object per line, which log collectors read field by field; `DESTRIER_LOG_LEVEL=debug` or `DESTRIER_LOG_FORMAT=text` change every logger that does not set its own level or format. The lines saying where the server listens and when it stops go to standard error. Nothing is written to files unless a logger's `output` is a file.
 
 ## Docker
 
@@ -115,8 +115,8 @@ docker run --rm -p 8000:8000 -v notes-data:/data -e DATABASE_URL=sqlite:/data/no
 What the Dockerfile does, and the arguments it takes:
 
 - `--build-arg APP=src/main.dst` names the entry file (default `app.dst`). The files it imports, and its `migrations/` folders, are compiled into the program: the image holds no source.
-- `--build-arg DST_VERSION=1.0.1` installs that release of `dst` with [install.sh](../install.sh); the default, `nightly`, is the newest build of `main`. Pin a release for builds you can repeat.
-- Instead of installing `dst` itself, the build stage can start `FROM maxdude132/destrier:1.0.1 AS build`, the [Docker Hub image](getting-started/installing.md#with-docker) that already has `dst` and `gcc`; then drop its `apt-get` and `install.sh` lines and the `DST_VERSION` argument.
+- `--build-arg DST_VERSION=1.0.2` installs that release of `dst` with [install.sh](../install.sh); the default, `nightly`, is the newest build of `main`. Pin a release for builds you can repeat.
+- Instead of installing `dst` itself, the build stage can start `FROM maxdude132/destrier:1 AS build`, the [Docker Hub image](getting-started/installing.md#with-docker) that already has `dst` and `gcc`; then drop its `apt-get` and `install.sh` lines and the `DST_VERSION` argument.
 - The runtime stage installs `curl`, for the health check, and `ca-certificates`. `curl` brings `libcurl`, which programs using the [http module](library/http.md) load when they run.
 - The program runs as the user `destrier`, in `/app`. `/data` is a volume, owned by that user, for an SQLite database; a Postgres app does not need it.
 - Uploaded files (`upload.store`, the admin's file and picture columns) go to the media folder, which a fresh deploy loses unless it is on a volume. On platforms without volumes, or with several instances, keep them in a bucket with `Server(media = Bucket.from_environment() ?? Folder("media"))` ([files in a bucket](library/server.md#files-in-a-bucket)).
@@ -134,6 +134,8 @@ cd deploy
 docker compose up --build
 curl -X POST localhost:8000/notes -d '{"text": "hello"}'
 ```
+
+**Postgres settings.** `atomic` blocks and handlers that write run `SERIALIZABLE`, and Postgres keeps a record of what each one read (predicate locks) until the transactions that overlapped it end, in a table of fixed size: `max_pred_locks_per_transaction` (64 by default) times `max_connections`. Handlers that only read take none, so a stock Postgres serves any number of concurrent reads. A write-heavy app with many connections can still fill it; a block that does is run again, but if `out of shared memory` shows up often in the logs, raise the setting (`ALTER SYSTEM SET max_pred_locks_per_transaction = 256`, then restart Postgres; managed services such as Railway take it as a server setting).
 
 ## HTTPS
 
@@ -232,7 +234,7 @@ So the program must receive the signal, and be given more than 10 seconds before
 
 A deploy that changes a database's schema brings [migrations](library/sql.md#migrations) with it, and they must run before the new code uses the database. Migrations are compiled into the program, so the image needs no migration files. There are two ways to run them.
 
-**`migrate on open`** in the `database` block makes the program apply its pending migrations itself, before its first statement runs, so a new version migrates as it starts. Nothing else is needed, which suits a single instance and SQLite. With several instances on Postgres, a lock makes the instances that start together take turns, and each later one finds nothing left to do. While a migration runs, the new instance is not yet listening, so its health check fails until it is done; give a long migration a long `start-period`.
+**`migrate on open`** in the `database` block makes the program apply its pending migrations itself, before its first statement runs, so a new version migrates as it starts. Nothing else is needed, which suits a single instance and SQLite. With several instances on Postgres, MySQL or MariaDB, a lock makes the instances that start together take turns, and each later one finds nothing left to do. While a migration runs, the new instance is not yet listening, so its health check fails until it is done; give a long migration a long `start-period`.
 
 **`dst migrate`** as a step of the deploy, before the new version starts, keeps migrations out of the app's start, so a failed migration stops the deploy instead of an instance. It needs `dst` and a C compiler, which the build stage of the Dockerfile has:
 

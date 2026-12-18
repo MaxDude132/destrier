@@ -14,13 +14,15 @@
 // headers, cookies, dependencies) and turns what it gives into a response.
 // What it writes calls the classes and functions below.
 
-from http import Request, Response
+from http import Request, Response, Body
 from json import to_json, JsonError
-from time import Duration, now
-from files import read_file, write_file, create_folder
+from time import Duration, now, Instant, Zone, Time, TimeError, Date, Weekday
+from files import read_bytes, write_file, create_folder
 from security import seal, unseal, random_token
 from i18n import best_language, language_code, Translations, Catalog
 from storage import Bucket, Folder, Media
+from uuid import Uuid
+from log import Logger, use_for_requests
 
 // The settings of a whole server: `app = Server(title = "Shop")`. Besides
 // these, `routers = [users, orders]` adds the routes of routers declared
@@ -62,6 +64,12 @@ class Server {
     // parameters: `translations = read_translations("locale", "en") ??
     // panic(...)`. Read once, when the server starts.
     translations: Translations? = none
+    // Writes a line per request (method and path, then status,
+    // milliseconds and client; an error for a 5xx answer, else info), and
+    // one when a handler panics. `none` writes none.
+    logger: Logger? = Logger(name = "server")
+    // How many jobs run at the same time while serving.
+    job_workers: Int = 4
 }
 
 // A group of routes declared in a file of its own:
@@ -136,7 +144,7 @@ class Upload {
     // Copies the file to `path`. Its bytes are copied as they are, so any
     // file works, not only text.
     fun save(path: String) -> () ! FileError {
-        write_file(path, read_file(self.path)!)!
+        write_file(path, read_bytes(self.path)!)!
     }
 
     // The client's file name, cut to what is safe in a path: no folders,
@@ -184,7 +192,7 @@ class Image {
     }
 
     fun save(path: String) -> () ! FileError {
-        write_file(path, read_file(self.path)!)!
+        write_file(path, read_bytes(self.path)!)!
     }
 
     fun safe_name() -> String {
@@ -444,6 +452,11 @@ class App {
     middleware: List<(Request, (Request) -> Response) -> Response>
     sockets: List<Socket>
     openapi: String
+    // The functions annotated `@app.job(...)` and `@app.schedule(...)`, and
+    // where queued jobs wait.
+    jobs: List<Job> = []
+    schedules: List<Scheduled> = []
+    store: JobStore = memory_jobs()
 
     // Answers requests until the program is stopped (Ctrl-C or SIGTERM),
     // then finishes the requests already started. Fails at once when it
@@ -461,6 +474,25 @@ class App {
         media = if folder.is_empty() { no_media } else { Map("/media" -> folder) }
         mounts = media.with_all(self.settings.files).entries().map(mount).join("")
         socket_paths = self.sockets.map(socket_path).join("")
+        // A schedule that cannot say when it runs stops the server at once.
+        fun schedule_problem(scheduled: Scheduled) -> String? {
+            match scheduled.next(now()) {
+                Failure(error) => "the schedule of {scheduled.name} fails: {error.to_string()}"
+                _ => none
+            }
+        }
+        match self.schedules.map(schedule_problem).present().get(0) {
+            none => ()
+            first => fail ServerError(first)
+        }
+        if !self.jobs.is_empty() || !self.schedules.is_empty() {
+            server_state(
+                "job_start",
+                field("{if self.jobs.is_empty() { 0 } else { self.settings.job_workers }}") +
+                    field(if self.schedules.is_empty() { "" } else { "1" }),
+            )
+        }
+        use_for_requests(self.settings.logger)
         problem = server_run(
             host,
             port,
@@ -491,11 +523,13 @@ class App {
         empty: Map<String, String> = Map()
         headers = request.headers.entries().fold(empty, lower)
         client = if request.client.is_empty() { "127.0.0.1" } else { request.client }
-        attributes = request.attributes.with("scheme", request.attributes.get("scheme") ?? "http")
+        attributes = request.attributes
+            .with("scheme", request.attributes.get("scheme") ?? "http")
+            .with("query", query_fields(query_of(query)))
         media_type = headers.get("content-type") ?? ""
         multipart = media_type.lowercase().starts_with("multipart/form-data")
         parts = if multipart {
-            server_state("multipart", field(media_type) + field(request.body))
+            server_state("multipart", field(media_type) + field_bytes(request.body))
         } else {
             ""
         }
@@ -506,7 +540,7 @@ class App {
         )
         response = self.handle(Context(0, given, path, Map(), query_of(query)))
         // Over the network, the runtime leaves out the body of a HEAD answer.
-        if request.method.uppercase() == "HEAD" { response.with(body = "") } else { response }
+        if request.method.uppercase() == "HEAD" { response.with(body = "".to_bytes()) } else { response }
     }
 
     // The request through the middleware, then the route.
@@ -545,28 +579,15 @@ class App {
         response
     }
 
-    fun through(context: Context, index: Int, request: Request) -> Response {
-        layers = self.settings.middleware.append_all(self.middleware)
-        match layers.get(index) {
-            none => self.route(context.with(request = request))
-            layer => {
-                fun next(inner: Request) -> Response {
-                    self.through(context, index + 1, inner)
-                }
-                layer(request, next)
-            }
-        }
-    }
-
     // The route the request is for.
     fun route(context: Context) -> Response {
         path = context.path
         method = context.request.method.uppercase()
         if self.settings.docs && path == "/openapi.json" {
-            return Response(200, "OK", Map("content-type" -> "application/json"), self.openapi)
+            return Response.of(200, "OK", Map("content-type" -> "application/json"), self.openapi)
         }
         if self.settings.docs && path == "/docs" {
-            return Response(
+            return Response.of(
                 200,
                 "OK",
                 Map("content-type" -> "text/html; charset=utf-8"),
@@ -617,8 +638,107 @@ class App {
         if kind == "socket" {
             return self.socket_raw(given)
         }
+        if kind == "job" {
+            return field("{self.step_job()}")
+        }
+        if kind == "schedule" {
+            return self.step_schedules(given.get(1) ?? "")
+        }
         response = self.handle(context_of(given))
         encode_response(response)
+    }
+
+    // Runs every job that is due now, one after the other, until none is,
+    // and gives how many ran: for tests, and programs that do not serve.
+    // A job that fails is given its next run later, as when serving.
+    fun run_jobs() -> Int {
+        self.run_due(0)
+    }
+
+    fun run_due(count: Int) -> Int {
+        if self.step_job() < 0 { self.run_due(count + 1) } else { count }
+    }
+
+    // The jobs kept as failed, after every run they were given failed.
+    fun failed_jobs() -> List<FailedJob> {
+        self.store.failed()
+    }
+
+    // Runs the next job due, if there is one: gives -1 when one ran, or
+    // else how many milliseconds until one may be due.
+    fun step_job() -> Int {
+        taken = self.store.take(due_now())
+        if taken.name.is_empty() {
+            return taken.wait
+        }
+        // While serving, another runner may start for the jobs after it.
+        server_state("job_running", "")
+        fun named(job: Job) -> Bool {
+            job.name == taken.name
+        }
+        job = self.jobs.find(named)
+        failure = job? { job.run(taken.arguments) } else { "this program has no job {taken.name}" }
+        retries = job? { job.retries } else { 0 }
+        runs = taken.attempts + 1
+        again = if failure.is_empty() {
+            0
+        } else if runs <= retries {
+            due_now() + retry_delay(runs)
+        } else {
+            -1
+        }
+        if !failure.is_empty() {
+            job_log(
+                if again < 0 {
+                    "job {taken.name} failed, run {runs} of {retries + 1}, kept as failed: {failure}"
+                } else {
+                    "job {taken.name} failed, run {runs} of {retries + 1}, runs again later: {failure}"
+                },
+            )
+        }
+        self.store.finish(taken, failure, again)
+        -1
+    }
+
+    // Runs the schedules that are due. `state` holds when each runs next,
+    // in Unix milliseconds ("" at first); gives how many milliseconds to
+    // wait, then the new state.
+    fun step_schedules(state: String) -> String {
+        at = due_now()
+        known = fields(state)
+        fun next_after(scheduled: Scheduled, time: Int) -> Int {
+            match scheduled.next(Instant(nanoseconds = time * 1000000)) {
+                Failure(error) => {
+                    job_log("the schedule of {scheduled.name} fails: {error.to_string()}")
+                    time + 60000
+                }
+                next => milliseconds(next)
+            }
+        }
+        fun step(pair: Pair<Int, Scheduled>) -> Int {
+            scheduled = pair.second
+            due = (known.get(pair.first) ?? "").to_int() ?? next_after(scheduled, at)
+            if due > at {
+                return due
+            }
+            next = next_after(scheduled, at)
+            if self.store.claim(scheduled.name, due, next) {
+                failure = scheduled.run()
+                if !failure.is_empty() {
+                    job_log("scheduled {scheduled.name} failed: {failure}")
+                }
+            }
+            next
+        }
+        nexts = self.schedules.with_index().map(step)
+        fun sooner(soonest: Int, next: Int) -> Int {
+            soonest.minimum(next)
+        }
+        soonest = nexts.fold(at + 60000, sooner)
+        fun number(next: Int) -> String {
+            field("{next}")
+        }
+        field("{(soonest - at).maximum(1)}") + nexts.map(number).join("")
     }
 
     fun socket_raw(given: List<String>) -> String {
@@ -641,19 +761,61 @@ class App {
                     given.get(6) ?? "",
                     opening.with(parameters = values),
                 )
-                step = socket.handle(event)
-                fun publication(pair: Pair<String, String>) -> String {
-                    field(pair.first) + field(pair.second)
+                if event.kind == "open" {
+                    return self.open_socket(socket, event)
                 }
-                [
-                    field(step.state),
-                    field(if step.close { "1" } else { "" }),
-                    field(step.send.map(field).join("")),
-                    field(step.join.map(field).join("")),
-                    field(step.leave.map(field).join("")),
-                    field(step.publish.map(publication).join("")),
-                    field(step.refusal),
-                ].join("")
+                encode_step(socket.handle(event))
+            }
+        }
+    }
+
+    // Opens a websocket: its upgrade request goes through the middleware
+    // first, like any request, so that `sessions(...)` can say who is
+    // signed in and the others may refuse it; then `on_open` runs.
+    fun open_socket(socket: Socket, event: SocketEvent) -> String {
+        context = event.context
+        translations = self.settings.translations
+        spoken = translations? { translations.languages().join(",") } else { "" }
+        given = context.request.with(
+            attributes = context.request.attributes.with("languages", spoken),
+        )
+        settings = self.settings
+        inner = context.with(
+            translations = translations,
+            upload_limit = settings.upload_limit,
+            image_pixels = settings.image_pixels,
+            media = media_folder(settings.media),
+            bucket = media_bucket(settings.media),
+        )
+        fun opened(request: Request) -> Response {
+            step = socket.handle(event.with(context = inner.with(request = request)))
+            Response.of(101, "Switching Protocols", Map("x-destrier-socket" -> "1"), encode_step(step))
+        }
+        response = self.layered(0, given, opened)
+        if response.headers.contains_key("x-destrier-socket") {
+            bytes_text(response.body)
+        } else {
+            encode_step(SocketStep("", [], [], [], [], true, refusal = encode_response(response)))
+        }
+    }
+
+    fun through(context: Context, index: Int, request: Request) -> Response {
+        fun last(inner: Request) -> Response {
+            self.route(context.with(request = inner))
+        }
+        self.layered(index, request, last)
+    }
+
+    // The request through the middleware from `index` on, then `last`.
+    fun layered(index: Int, request: Request, last: (Request) -> Response) -> Response {
+        layers = self.settings.middleware.append_all(self.middleware)
+        match layers.get(index) {
+            none => last(request)
+            layer => {
+                fun next(inner: Request) -> Response {
+                    self.layered(index + 1, inner, last)
+                }
+                layer(request, next)
             }
         }
     }
@@ -664,6 +826,251 @@ class App {
 // atomic, it happens only once the handler has succeeded.
 fun publish(topic: String, text: String) {
     server_publish(topic, text)
+}
+
+// ----- Background jobs and schedules ------------------------------------------
+
+// When a scheduled function runs: `@app.schedule(Every(minutes = 5))`. Any
+// class with this method can be a schedule.
+type Schedule = {
+    fun next(after: Instant) -> Instant ! TimeError
+}
+
+// Every so often, at the multiples of the period counted from
+// 1970-01-01T00:00Z: `Every(minutes = 5)` runs at 12:00, 12:05, 12:10...,
+// whenever the server started.
+class Every {
+    days: Int = 0
+    hours: Int = 0
+    minutes: Int = 0
+    seconds: Int = 0
+
+    fun period() -> Duration {
+        Duration.of_days(self.days)
+            .plus(Duration.of_hours(self.hours))
+            .plus(Duration.of_minutes(self.minutes))
+            .plus(Duration.of_seconds(self.seconds))
+    }
+
+    fun next(after: Instant) -> Instant ! TimeError {
+        step = self.period().nanoseconds
+        if step <= 0 {
+            fail TimeError(message = "a schedule's period must be longer than nothing")
+        }
+        Instant(nanoseconds = (whole_steps(after.nanoseconds, step) + 1) * step)
+    }
+}
+
+// Each day at a time of day, in a zone of the system's zone database:
+// `Daily(hour = 3, zone = "Europe/Paris")`.
+class Daily {
+    hour: Int = 0
+    minute: Int = 0
+    zone: String = "UTC"
+
+    fun next(after: Instant) -> Instant ! TimeError {
+        zone = zone_named(self.zone)!
+        time = Time.of(self.hour, self.minute, 0)!
+        today = after.in_zone(zone).date()
+        first = today.at(time).in_zone(zone)
+        if first.is_after(after) { first } else { today.plus_days(1).at(time).in_zone(zone) }
+    }
+}
+
+// Each week on a day, at a time of day: `Weekly(Weekday.Monday, hour = 9)`.
+class Weekly {
+    day: Weekday
+    hour: Int = 0
+    minute: Int = 0
+    zone: String = "UTC"
+
+    fun next(after: Instant) -> Instant ! TimeError {
+        zone = zone_named(self.zone)!
+        time = Time.of(self.hour, self.minute, 0)!
+        today = after.in_zone(zone).date()
+        ahead = (weekday_number(self.day) - weekday_number(today.weekday()) + 7) % 7
+        first = today.plus_days(ahead).at(time).in_zone(zone)
+        if first.is_after(after) { first } else { today.plus_days(ahead + 7).at(time).in_zone(zone) }
+    }
+}
+
+// Each month on a day, at a time of day: `Monthly(day = 1, hour = 6)`. A day
+// a month does not have (31 in April) is that month's last day.
+class Monthly {
+    day: Int = 1
+    hour: Int = 0
+    minute: Int = 0
+    zone: String = "UTC"
+
+    fun next(after: Instant) -> Instant ! TimeError {
+        if self.day < 1 || self.day > 31 {
+            fail TimeError(message = "there is no day {self.day} in a month")
+        }
+        zone = zone_named(self.zone)!
+        time = Time.of(self.hour, self.minute, 0)!
+        today = after.in_zone(zone).date()
+        fun in_month(months: Int) -> Instant {
+            Date(year = today.year, month = today.month, day = self.day)
+                .plus_months(months)
+                .at(time)
+                .in_zone(zone)
+        }
+        first = in_month(0)
+        if first.is_after(after) { first } else { in_month(1) }
+    }
+}
+
+private fun zone_named(name: String) -> Zone ! TimeError {
+    if name == "UTC" { Zone.utc() } else { Zone.named(name)! }
+}
+
+private fun weekday_number(day: Weekday) -> Int {
+    match day {
+        Weekday.Monday => 0
+        Weekday.Tuesday => 1
+        Weekday.Wednesday => 2
+        Weekday.Thursday => 3
+        Weekday.Friday => 4
+        Weekday.Saturday => 5
+        Weekday.Sunday => 6
+    }
+}
+
+// How many whole `step`s fit in `number` (rounding down, for times before
+// 1970 too).
+private fun whole_steps(number: Int, step: Int) -> Int {
+    quotient = match number / step {
+        Failure(_) => 0
+        quotient => quotient
+    }
+    if quotient * step > number { quotient - 1 } else { quotient }
+}
+
+// A function annotated `@app.job(...)`, as the compiler gathers it: `run`
+// reads the arguments from JSON and calls it in an atomic block, and gives
+// "" when it succeeded or why it failed.
+class Job {
+    name: String
+    retries: Int
+    run: (String) -> String
+}
+
+// A function annotated `@app.schedule(...)`.
+class Scheduled {
+    name: String
+    next: (Instant) -> Instant ! TimeError
+    run: () -> String
+}
+
+// A job taken from where jobs wait: its name is "" when none was due, and
+// then `wait` is how many milliseconds until one may be.
+class Taken {
+    id: String
+    name: String
+    arguments: String
+    // The runs it had before this one.
+    attempts: Int
+    wait: Int
+}
+
+// Where jobs wait to run: the server's memory, or the tables of the
+// database given as `Server(jobs = Shop)` (the compiler writes that one).
+// Times are Unix milliseconds.
+class JobStore {
+    // Takes the next job due at the time given, for this process.
+    take: (Int) -> Taken
+    // A run ended: `failure` is "" when it succeeded; `again` is when to
+    // run it again, or -1 to keep it as failed.
+    finish: (Taken, String, Int) -> ()
+    // Whether this process runs a schedule's run due at a time, and when
+    // the next is due (with a database, one process of all those sharing
+    // it gets each run).
+    claim: (String, Int, Int) -> Bool
+    // Jobs kept as failed: name, arguments and failure of each.
+    failed: () -> List<FailedJob>
+}
+
+// A job that failed every run it was given.
+class FailedJob {
+    name: String
+    arguments: String
+    failure: String
+}
+
+// The pause before the run after a failed one: 10 seconds, a minute, 10
+// minutes, then an hour.
+fun retry_delay(attempts: Int) -> Int {
+    match attempts {
+        1 => 10000
+        2 => 60000
+        3 => 600000
+        _ => 3600000
+    }
+}
+
+// Unix milliseconds.
+fun milliseconds(instant: Instant) -> Int {
+    whole_steps(instant.nanoseconds, 1000000)
+}
+
+// Jobs kept in the server's memory: lost when it stops.
+fun memory_jobs() -> JobStore {
+    fun take(at: Int) -> Taken {
+        given = fields(server_state("job_take", field("{at}")))
+        Taken(
+            given.get(1) ?? "",
+            given.get(2) ?? "",
+            given.get(3) ?? "",
+            (given.get(4) ?? "0").to_int() ?? 0,
+            (given.get(0) ?? "1000").to_int() ?? 1000,
+        )
+    }
+    fun finish(taken: Taken, failure: String, again: Int) {
+        if !failure.is_empty() && again >= 0 {
+            server_state(
+                "job_push",
+                field(taken.name) + field(taken.arguments) + field("{again}") + field("{taken.attempts + 1}"),
+            )
+        } else if !failure.is_empty() {
+            server_state("job_failed", field(taken.name) + field(taken.arguments) + field(failure))
+        }
+    }
+    fun claim(name: String, due: Int, next: Int) -> Bool {
+        true
+    }
+    fun failed() -> List<FailedJob> {
+        given = fields(server_state("job_failures", ""))
+        fun job(index: Int) -> FailedJob {
+            FailedJob(given.get(index * 3) ?? "", given.get(index * 3 + 1) ?? "", given.get(index * 3 + 2) ?? "")
+        }
+        for index in 0..(given.length() / 3) { job(index) }.to_list()
+    }
+    JobStore(take, finish, claim, failed)
+}
+
+// What `job.later(...)` does with the server's memory: the job waits there
+// until it is due, from when the atomic block it is in (a handler) ends well.
+fun queue_in_memory(name: String, arguments: String, due: Int) {
+    server_state("job_push", field(name) + field(arguments) + field("{due}") + field("0"))
+}
+
+// Wakes this process's job runners, once the atomic block it is in ends
+// well: a job was queued in a database.
+fun wake_jobs() {
+    server_state("job_wake", "")
+}
+
+fun job_log(text: String) {
+    server_state("job_log", field(text))
+}
+
+// The time a job queued now with a delay is due.
+fun due_after(delay: Duration) -> Int {
+    milliseconds(now().plus(delay))
+}
+
+fun due_now() -> Int {
+    milliseconds(now())
 }
 
 // ----- Helpers for the generated code ---------------------------------------
@@ -709,7 +1116,7 @@ fun invalid(problems: List<Problem>) -> Failed {
         to_json(shown)
     }
     body = "\{\"detail\":[{problems.map(item).join(",")}]}"
-    Failed(Response(422, "Unprocessable Content", Map("content-type" -> "application/json"), body))
+    Failed(Response.of(422, "Unprocessable Content", Map("content-type" -> "application/json"), body))
 }
 
 // A handler's `Invalid` as the 422 answer; `places` says where each of its
@@ -734,15 +1141,15 @@ fun failure(status: Int, body: String) -> Failed {
 }
 
 fun json_response(status: Int, body: String) -> Response {
-    Response(status, reason_for(status), Map("content-type" -> "application/json"), body)
+    Response.of(status, reason_for(status), Map("content-type" -> "application/json"), body)
 }
 
 fun text_response(status: Int, body: String) -> Response {
-    Response(status, reason_for(status), Map("content-type" -> "text/plain; charset=utf-8"), body)
+    Response.of(status, reason_for(status), Map("content-type" -> "text/plain; charset=utf-8"), body)
 }
 
-fun typed_response(status: Int, media_type: String, body: String) -> Response {
-    Response(status, reason_for(status), Map("content-type" -> media_type), body)
+fun typed_response(status: Int, media_type: String, body: Body) -> Response {
+    Response.of(status, reason_for(status), Map("content-type" -> media_type), body)
 }
 
 // A streamed answer: each text the generator gives is sent as it comes.
@@ -772,12 +1179,12 @@ fun stream(
     if context.connection == 0 {
         typed_response(status, media_type, body)
     } else {
-        Response(status, reason_for(status), Map("x-destrier-streamed" -> "1"), "")
+        Response.of(status, reason_for(status), Map("x-destrier-streamed" -> "1"), "")
     }
 }
 
 fun empty_response(status: Int) -> Response {
-    Response(status, reason_for(status), Map(), "")
+    Response.of(status, reason_for(status), Map(), "")
 }
 
 // ----- Reading parameters ---------------------------------------------------
@@ -827,6 +1234,30 @@ fun read_bool(context: Context, location: String, name: String) -> Bool ! Proble
     bool_of(text) ?? fail not_a(location, name, "true or false", text)
 }
 
+fun read_uuid(context: Context, location: String, name: String) -> Uuid ! Problem {
+    text = text_of(context, location, name) ?? fail missing(location, name)
+    uuid_of(location, name, text)!
+}
+
+fun read_optional_uuid(context: Context, location: String, name: String) -> Uuid? ! Problem {
+    text = text_of(context, location, name)
+    text? { uuid_of(location, name, text)! } else { none }
+}
+
+fun read_uuids(context: Context, name: String) -> List<Uuid> ! Problem {
+    fun one(text: String) -> Uuid ! Problem {
+        uuid_of("query", name, text)!
+    }
+    texts_of(context, name).map(one).all_or_failure()
+}
+
+private fun uuid_of(location: String, name: String, text: String) -> Uuid ! Problem {
+    match Uuid.parse(text) {
+        Failure(_) => fail not_a(location, name, "a UUID", text)
+        found => found
+    }
+}
+
 fun read_optional_string(context: Context, location: String, name: String) -> String? ! Problem {
     text_of(context, location, name)
 }
@@ -873,6 +1304,23 @@ fun read_bools(context: Context, name: String) -> List<Bool> ! Problem {
         bool_of(text) ?? fail not_a("query", name, "true or false", text)
     }
     texts_of(context, name).map(one).all_or_failure()
+}
+
+// The body as text, to read as JSON: "" when it is not UTF-8, which
+// `text_problem` reports.
+fun body_text(context: Context) -> String {
+    match context.request.body.to_text() {
+        Failure(_) => ""
+        text => text
+    }
+}
+
+// `value`, or a problem when the body it was read from is not UTF-8 text.
+fun text_problem<T>(context: Context, value: T ! Problem) -> T ! Problem {
+    match context.request.body.to_text() {
+        Failure(error) => fail Problem("body", "", "the body is {error}")
+        _ => value
+    }
 }
 
 // A JSON body that could not be read, as a problem.
@@ -956,7 +1404,7 @@ fun sessions(
         token = from_header ?? from_cookie
         value = token? { session_value(token, secret, store) } else { none }
         by_cookie = from_header is none && !(value is none)
-        if by_cookie && !is_safe(request.method) && is_cross_site(request) {
+        if by_cookie && (!is_safe(request.method) || is_upgrade(request)) && is_cross_site(request) {
             return problem(403, "Forbidden", "a request from another site cannot use this session")
         }
         inner = value? {
@@ -982,7 +1430,7 @@ fun sessions(
             headers = response.headers.without("x-destrier-sign-in").without("x-destrier-sign-in-token")
             answered = if wants_token && response.status == 204 {
                 body = "\{\"access_token\":{to_json(new_token)},\"token_type\":\"bearer\",\"expires_in\":{seconds}}"
-                Response(200, "OK", headers.with("content-type", "application/json"), body)
+                Response.of(200, "OK", headers.with("content-type", "application/json"), body)
             } else {
                 response.with(headers = headers)
             }
@@ -1051,7 +1499,7 @@ fun cors(
         preflight = request.method.uppercase() == "OPTIONS" &&
             request.headers.contains_key("access-control-request-method")
         if preflight {
-            answer = Response(
+            answer = Response.of(
                 204,
                 "No Content",
                 Map(
@@ -1271,7 +1719,7 @@ fun form_json(context: Context, kinds: String) -> String {
     texts = multipart? {
         part_texts(fields(multipart), "text")
     } else {
-        pairs_of(fields(server_state("form", field(request.body))))
+        pairs_of(fields(server_state("form", field_bytes(request.body))))
     }
     no_files: Map<String, List<String>> = Map()
     files = multipart? { part_texts(fields(multipart), "file") } else { no_files }
@@ -1503,14 +1951,14 @@ private fun store_upload(
     name = "{random_token(18)}.{extension}"
     inside = parts.append(name).join("/")
     bucket? {
-        match bucket.put(inside, read_file(from)!, content_type = media_type) {
+        match bucket.put(inside, read_bytes(from)!, content_type = media_type) {
             Failure(error) => fail FileError(inside, error.message)
             _ => return inside
         }
     }
     target_folder = if parts.is_empty() { media } else { "{media}/{parts.join("/")}" }
     create_folder(target_folder)!
-    write_file("{media}/{inside}", read_file(from)!)!
+    write_file("{media}/{inside}", read_bytes(from)!)!
     inside
 }
 
@@ -1557,7 +2005,7 @@ private fun from_bucket(bucket: Bucket, path: String, request: Request) -> Respo
                 found.body,
             )
         } else {
-            Response(304, "Not Modified", Map("etag" -> etag), "")
+            Response.of(304, "Not Modified", Map("etag" -> etag), "")
         }
     }
 }
@@ -1676,7 +2124,7 @@ private fun sign_answer(redirect: String) -> Response {
     if redirect.is_empty() {
         empty_response(204)
     } else {
-        Response(303, "See Other", Map("location" -> redirect), "")
+        Response.of(303, "See Other", Map("location" -> redirect), "")
     }
 }
 
@@ -1697,6 +2145,13 @@ private fun is_safe(method: String) -> Bool {
     upper == "GET" || upper == "HEAD" || upper == "OPTIONS"
 }
 
+// A websocket's opening request: a GET, but what it opens acts for the
+// user, so another site may not open one with the user's cookie.
+private fun is_upgrade(request: Request) -> Bool {
+    upgrade = request.headers.get("upgrade") ?? ""
+    upgrade.lowercase() == "websocket"
+}
+
 // Whether a browser says the request comes from a page of another site.
 private fun is_cross_site(request: Request) -> Bool {
     origin = request.headers.get("origin") ?? return false
@@ -1704,6 +2159,28 @@ private fun is_cross_site(request: Request) -> Bool {
     scheme_end = origin.index_of("://")
     origin_host = scheme_end? { origin.slice(scheme_end + 3, origin.length()) } else { origin }
     origin_host.lowercase() != host.lowercase()
+}
+
+// For middleware, which sees the request but not its context: the values
+// of the query, by name (`query_values(request).get("next")`).
+fun query_values(request: Request) -> Map<String, List<String>> {
+    pairs_of(fields(request.attributes.get("query") ?? ""))
+}
+
+// For middleware: the request's cookies, by name.
+fun request_cookies(request: Request) -> Map<String, String> {
+    cookies_of(request)
+}
+
+private fun query_fields(query: Map<String, List<String>>) -> String {
+    fun entry(pair: Pair<String, List<String>>) -> String {
+        name = pair.first
+        fun one(value: String) -> String {
+            field(name) + field(value)
+        }
+        pair.second.map(one).join("")
+    }
+    query.entries().map(entry).join("")
 }
 
 private fun cookies_of(request: Request) -> Map<String, String> {
@@ -1793,7 +2270,12 @@ private fun header_map(items: List<String>) -> Map<String, String> {
 
 // A field: its length in characters, `:`, then the text.
 private fun field(text: String) -> String {
-    "{text.length()}:{text}"
+    "{text.to_bytes().length()}:{text}"
+}
+
+// A field holding any bytes: a body.
+private fun field_bytes(bytes: Bytes) -> String {
+    "{bytes.length()}:" + bytes_text(bytes)
 }
 
 // The fields of a text made of fields (read by the runtime, in one pass).
@@ -1811,10 +2293,10 @@ private fun context_of(given: List<String>) -> Context {
     path = given.get(3) ?? "/"
     query = pairs_of(fields(given.get(4) ?? ""))
     headers = header_map(fields(given.get(5) ?? ""))
-    body = given.get(6) ?? ""
+    body = (given.get(6) ?? "").to_bytes()
     client = given.get(7) ?? ""
     scheme = given.get(8) ?? "http"
-    attributes = Map("scheme" -> scheme)
+    attributes = Map("scheme" -> scheme, "query" -> given.get(4) ?? "")
     request = Request(
         method,
         path,
@@ -1836,6 +2318,22 @@ fun refusal_of(failed: Failed) -> String {
     encode_response(failed.response)
 }
 
+// What a socket's handler gave, for the runtime.
+private fun encode_step(step: SocketStep) -> String {
+    fun publication(pair: Pair<String, String>) -> String {
+        field(pair.first) + field(pair.second)
+    }
+    [
+        field(step.state),
+        field(if step.close { "1" } else { "" }),
+        field(step.send.map(field).join("")),
+        field(step.join.map(field).join("")),
+        field(step.leave.map(field).join("")),
+        field(step.publish.map(publication).join("")),
+        field(step.refusal),
+    ].join("")
+}
+
 private fun encode_response(response: Response) -> String {
     fun line(header: Pair<String, String>) -> String {
         field(header.first) + field(header.second)
@@ -1844,7 +2342,7 @@ private fun encode_response(response: Response) -> String {
         field("{response.status}"),
         field(response.reason),
         field(response.headers.entries().map(line).join("")),
-        field(response.body),
+        field_bytes(response.body),
     ].join("")
 }
 
@@ -1858,7 +2356,7 @@ private fun socket_path(socket: Socket) -> String {
 
 // A JSON answer with a `detail` message.
 private fun problem(status: Int, reason: String, message: String) -> Response {
-    Response(
+    Response.of(
         status,
         reason,
         Map("content-type" -> "application/json"),

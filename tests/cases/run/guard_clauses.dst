@@ -1,0 +1,46 @@
+// Nothing written after a `return` or `fail` acts once the function has left
+// there (issue #143): a statement with effects waits for every earlier
+// statement of its block that may `return` or `fail`, even when it needs
+// nothing from it and acts on another target.
+from sql import sqlite, SqlError
+
+database Shop on sqlite(":memory:") {
+    table Item {
+        slug: String unique
+    }
+}
+
+fun add(slug: String) -> Unit ! SqlError {
+    if Item.filter(Item.slug == slug).exists()! {
+        return ()
+    }
+    print("  item {slug}")
+    created = Item.create(slug)!
+    print("  made {created.id}")
+}
+
+fun refuse(slug: String) -> Unit ! String {
+    match Item.filter(Item.slug == slug).exists() {
+        Failure(_) => fail "no database"
+        true => fail "{slug} exists"
+        false => ()
+    }
+    print("  free {slug}")
+}
+
+fun seed() -> Unit ! SqlError {
+    add("a")!
+    add("b")!
+    print("count {Item.count()!}")
+}
+
+for round in [1, 2, 3] {
+    print("round {round}")
+    seed()!
+}
+for slug in ["a", "c"] {
+    match refuse(slug) {
+        Failure(message) => print("refused: {message}")
+        _ => print("added {slug}")
+    }
+}

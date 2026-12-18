@@ -7,6 +7,7 @@ use destrier::{format, graph, json, lexer, lift, modules, parser, tree};
 use std::process::ExitCode;
 
 mod dev;
+mod package_commands;
 
 const USAGE: &str = "\
 Usage: dst <command> <file.dst>
@@ -15,9 +16,16 @@ Usage: dst <command> <file.dst>
        dst build --target web [--api <url> | --data <folder> [--copy-data]]
                 [--site <url>] <file.dst>
        dst dev [--port 8000] <file.dst>
+       dst coverage [--lcov <file>] [--html <folder>] <file.dst> [arguments]...
+       dst debug
        dst admin user add <file.dst> <name>
+       dst add <git URL>[@version] [--name name] [--allow effect,...]
+       dst add --path <folder> [--name name] [--allow effect,...]
+       dst remove <name>...
+       dst update [name]...
        dst format [--check] <file.dst or folder>...
        dst fix <file.dst, file.md or folder>...
+       dst test [file.dst or folder] [--match words] [--jobs n]
        dst lsp
        dst --version
 
@@ -36,6 +44,11 @@ Commands:
   dev      Build a page (or a server with a frontend), serve it, and rebuild
            and reload it each time one of its files is saved
   run      Compile the file and run it
+  coverage Run the file like `run`, then print which of its lines ran;
+           --lcov also writes them as an LCOV file (for editors and CI),
+           --html as an HTML report (index.html in the folder)
+  debug    Run the debugger for an editor: speaks the Debug Adapter
+           Protocol on standard input and output (see docs/tools/debugging.md)
   llvm     Print the LLVM IR generated for the file
   migrate  Apply the pending migrations of the file's databases
   admin user add
@@ -51,6 +64,18 @@ Commands:
   fix      Apply the fixes the compiler suggests, such as `?` to `!` on
            a value that can fail. A folder means every .dst and .md file
            in it; in a .md file, the code of each destrier block is fixed.
+  test     Run every function marked `@test` in the .dst files below the
+           folder (default: the current one), or in the file given, each
+           in its own process, several at once; --match keeps the tests
+           whose name or file contains the words, --jobs sets how many
+           run at once (default: one per core)
+  add      Add a package to the project's destrier.toml: a git repository
+           (its newest version tag, or the version given) or a folder;
+           --allow lets it use the console, files, network, database,
+           mail, environment or foreign (C code)
+  remove   Remove packages from destrier.toml
+  update   Move packages (all, or those named) to their newest version with
+           the same first number
   lsp      Run the language server on standard input and output, for
            editors (see editors/vscode)
   --version
@@ -58,7 +83,99 @@ Commands:
 ";
 
 fn main() -> ExitCode {
+    // How `dst debug` builds the program it debugs.
+    if std::env::var("DESTRIER_PROBES").is_ok_and(|probes| probes == "debug") {
+        destrier::probes::set_mode(destrier::probes::Mode::Debug);
+    }
     run_with(std::env::args().skip(1).collect())
+}
+
+/// Where `dst coverage --lcov <file>` writes its LCOV report.
+static LCOV_FILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// Where `dst coverage --html <folder>` writes its HTML report.
+static HTML_FOLDER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// `dst coverage [--lcov file] [--html folder] app.dst [arguments]`: runs
+/// the program with a counter on each line of code, then reports the lines
+/// that ran.
+fn coverage_command(arguments: &[String]) -> ExitCode {
+    let mut rest = arguments.to_vec();
+    while let Some(option) = rest
+        .first()
+        .filter(|argument| *argument == "--lcov" || *argument == "--html")
+        .cloned()
+    {
+        let Some(value) = rest.get(1).cloned() else {
+            eprintln!(
+                "error: `{option}` needs a {}",
+                if option == "--lcov" { "file" } else { "folder" }
+            );
+            return ExitCode::from(2);
+        };
+        let _ = if option == "--lcov" {
+            LCOV_FILE.set(value)
+        } else {
+            HTML_FOLDER.set(value)
+        };
+        rest.drain(..2);
+    }
+    if rest.is_empty() {
+        eprint!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    destrier::probes::set_mode(destrier::probes::Mode::Coverage);
+    run_with(std::iter::once("run".to_string()).chain(rest).collect())
+}
+
+/// Makes `dst` ignore Ctrl-C (SIGINT) while `child` runs, and the child
+/// take it as usual.
+fn ignore_interrupts(child: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    unsafe extern "C" {
+        fn signal(signal: i32, handler: usize) -> usize;
+    }
+    const SIGINT: i32 = 2;
+    const DEFAULT: usize = 0;
+    const IGNORE: usize = 1;
+    // SAFETY: `signal` with the default and ignore dispositions; in the
+    // child, between fork and exec, it is async-signal-safe.
+    unsafe {
+        signal(SIGINT, IGNORE);
+        child.pre_exec(|| {
+            signal(SIGINT, DEFAULT);
+            Ok(())
+        });
+    }
+}
+
+/// After a run with coverage probes: prints the summary on standard error
+/// and writes the LCOV file asked for.
+fn report_coverage(
+    program: &destrier::syntax::Program,
+    source: &SourceMap,
+    counts: &std::path::Path,
+) -> Result<(), String> {
+    let lines = destrier::probes::Lines::of(program, source);
+    let text = std::fs::read_to_string(counts).unwrap_or_default();
+    let coverage = destrier::coverage::Coverage::read(&lines, source, &text);
+    eprint!("\n{}", coverage.summary());
+    if let Some(file) = LCOV_FILE.get() {
+        std::fs::write(file, coverage.lcov())
+            .map_err(|error| format!("cannot write `{file}`: {error}"))?;
+        eprintln!("wrote {file}");
+    }
+    if let Some(folder) = HTML_FOLDER.get() {
+        let folder = std::path::Path::new(folder);
+        std::fs::create_dir_all(folder)
+            .map_err(|error| format!("cannot create `{}`: {error}", folder.display()))?;
+        for (name, page) in coverage.html() {
+            let path = folder.join(name);
+            std::fs::write(&path, page)
+                .map_err(|error| format!("cannot write `{}`: {error}", path.display()))?;
+        }
+        eprintln!("wrote {}", folder.join("index.html").display());
+    }
+    Ok(())
 }
 
 /// `dst admin user add app.dst <name>`: builds the program as one that adds
@@ -158,6 +275,14 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
             }
         };
     }
+    // Commands may download the packages the program uses.
+    destrier::packages::allow_downloads(true);
+    match arguments.first().map(String::as_str) {
+        Some("add") => return package_commands::add(&arguments[1..]),
+        Some("remove") => return package_commands::remove(&arguments[1..]),
+        Some("update") => return package_commands::update(&arguments[1..]),
+        _ => {}
+    }
     if arguments.first().is_some_and(|command| command == "format") {
         return format_files(&arguments[1..]);
     }
@@ -241,11 +366,53 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
     }
     if arguments
         .first()
+        .is_some_and(|command| command == "coverage")
+    {
+        return coverage_command(&arguments[1..]);
+    }
+    if arguments.first().is_some_and(|command| command == "debug") {
+        return match destrier::debug::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("error: debugger: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if arguments
+        .first()
         .is_some_and(|command| command == "migrations")
     {
         return make_migrations(&arguments[1..]);
     }
+    // `dst test [path] [--match words] [--jobs n]`: the program written to
+    // run the tests found, from the folder they are below.
+    let mut testing: Option<(destrier::testing::Found, usize)> = None;
+    let test_path: String;
+    if arguments.first().is_some_and(|command| command == "test") {
+        match test_options(&arguments[1..]) {
+            Ok((found, jobs)) => {
+                for skipped in &found.skipped {
+                    eprintln!("warning: {skipped}");
+                }
+                if found.tests.is_empty() {
+                    println!("no tests found (a test is a function marked `@test`)");
+                    return ExitCode::SUCCESS;
+                }
+                test_path = found
+                    .root
+                    .join(destrier::testing::ENTRY)
+                    .display()
+                    .to_string();
+                testing = Some((found, jobs));
+            }
+            Err(code) => return code,
+        }
+    } else {
+        test_path = String::new();
+    }
     let (command, path) = match arguments.as_slice() {
+        _ if testing.is_some() => ("test", test_path.as_str()),
         [flag] if flag == "--help" || flag == "-h" || flag == "help" => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -280,12 +447,17 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
             | "migrate"
             | "openapi"
             | "admin-account"
+            | "test"
     ) {
         eprintln!("error: unknown command `{command}`\n");
         eprint!("{USAGE}");
         return ExitCode::from(2);
     }
-    let text = match std::fs::read_to_string(path) {
+    let text = match &testing {
+        Some((found, _)) => Ok(destrier::testing::program_text(&found.tests)),
+        None => std::fs::read_to_string(path),
+    };
+    let text = match text {
         Ok(text) => text,
         Err(error) => {
             eprintln!("error: cannot read `{path}`: {error}");
@@ -299,7 +471,11 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
     // The other commands work on the whole program: the entry script and
     // the files it imports.
     let started = std::time::Instant::now();
-    let (mut program, mut source) = match modules::load(path, text) {
+    let loaded = match &testing {
+        Some((found, _)) => modules::load_tests(path, text, &found.root),
+        None => modules::load(path, text),
+    };
+    let (mut program, mut source) = match loaded {
         Ok(loaded) => (loaded.program, loaded.sources),
         Err((diagnostics, sources)) => {
             eprint!("{}", render_all(&diagnostics, &sources));
@@ -357,9 +533,11 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
             );
             return ExitCode::SUCCESS;
         }
-        program
-            .items
-            .retain(|item| !matches!(item, destrier::syntax::Item::Statement(_)));
+        let (statements, items) = std::mem::take(&mut program.items)
+            .into_iter()
+            .partition(|item| matches!(item, destrier::syntax::Item::Statement(_)));
+        program.items = items;
+        program.set_aside = statements;
     }
     if command == "admin-account"
         && let Err(problem) = destrier::web::admin::adding_account(&mut program, &mut source)
@@ -377,8 +555,8 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
     driver::timed("program: lifted", started);
     // What the program is made from, for the cache: its files as checked.
     // `migrate` and `admin-account` change it, and are not kept.
-    let key = matches!(command, "build" | "run").then(|| {
-        let mut parts: Vec<&[u8]> = vec![b"program"];
+    let key = matches!(command, "build" | "run" | "test").then(|| {
+        let mut parts: Vec<&[u8]> = vec![b"program", destrier::probes::mode_key()];
         let bases: Vec<[u8; 8]> = source
             .files
             .iter()
@@ -463,6 +641,13 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
                 Ok(files) => files,
                 Err(code) => return code,
             };
+            if let Some(table) = std::env::var_os("DESTRIER_PROBES_LINES")
+                && let Err(error) =
+                    std::fs::write(&table, destrier::debug::lines_table(&program, &source))
+            {
+                eprintln!("error: cannot write the table of lines: {error}");
+                return ExitCode::FAILURE;
+            }
             match compiled.and_then(|compiled| {
                 driver::link_program(&compiled, std::path::Path::new(&output), &files)
             }) {
@@ -494,14 +679,36 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
             {
                 return report(error);
             }
-            match std::process::Command::new(&executable)
-                .args(if command == "run" {
-                    &arguments[2..]
+            if let Some((found, jobs)) = &testing {
+                return if destrier::testing::run(&executable, &found.tests, *jobs, &work.path) {
+                    ExitCode::SUCCESS
                 } else {
-                    &[]
-                })
-                .status()
+                    ExitCode::FAILURE
+                };
+            }
+            let counts = work.path.join("coverage.txt");
+            let mut child = std::process::Command::new(&executable);
+            child.args(if command == "run" {
+                &arguments[2..]
+            } else {
+                &[]
+            });
+            let covering = destrier::probes::mode() == Some(destrier::probes::Mode::Coverage);
+            if covering {
+                child.env("DESTRIER_COVERAGE_FILE", &counts);
+                // Ctrl-C stops the program (a server ends and writes its
+                // counters), not `dst`, which then reports them.
+                ignore_interrupts(&mut child);
+            }
+            let status = child.status();
+            if covering
+                && status.is_ok()
+                && let Err(error) = report_coverage(&program, &source, &counts)
             {
+                eprintln!("error: {error}");
+                return ExitCode::FAILURE;
+            }
+            match status {
                 Ok(status) => match status.code() {
                     Some(code) => ExitCode::from(code.clamp(0, 255) as u8),
                     None => {
@@ -546,6 +753,49 @@ fn pages_beside_program(
         });
         (files, compiled)
     })
+}
+
+/// The tests `dst test` runs and how many at once, from its arguments.
+fn test_options(arguments: &[String]) -> Result<(destrier::testing::Found, usize), ExitCode> {
+    let mut path = None;
+    let mut filter = None;
+    let mut jobs = std::thread::available_parallelism().map_or(4, |count| count.get());
+    let mut rest = arguments.iter();
+    while let Some(argument) = rest.next() {
+        match argument.as_str() {
+            "--match" | "--jobs" => {
+                let Some(value) = rest.next() else {
+                    eprintln!("error: `{argument}` needs a value");
+                    return Err(ExitCode::from(2));
+                };
+                if argument == "--match" {
+                    filter = Some(value.clone());
+                } else {
+                    match value.parse::<usize>() {
+                        Ok(count) if count > 0 => jobs = count,
+                        _ => {
+                            eprintln!("error: `--jobs` takes a number of tests, 1 or more");
+                            return Err(ExitCode::from(2));
+                        }
+                    }
+                }
+            }
+            other if path.is_none() && !other.starts_with("--") => path = Some(other.to_string()),
+            other => {
+                eprintln!("error: unexpected `{other}`\n");
+                eprint!("{USAGE}");
+                return Err(ExitCode::from(2));
+            }
+        }
+    }
+    let path = path.unwrap_or_else(|| ".".to_string());
+    match destrier::testing::discover(std::path::Path::new(&path), filter.as_deref()) {
+        Ok(found) => Ok((found, jobs)),
+        Err(problem) => {
+            eprintln!("error: {problem}");
+            Err(ExitCode::from(2))
+        }
+    }
 }
 
 /// `tokens` and `parse` look at the one file given, without its imports.
@@ -768,6 +1018,14 @@ fn make_migrations(arguments: &[String]) -> ExitCode {
         for migrations in &mut program.migrations {
             if migrations.database == admin {
                 destrier::web::admin::add_accounts(&mut migrations.declared);
+            }
+        }
+    }
+    // So do servers keeping their jobs in a database.
+    for database in destrier::web::generate::job_databases(&program) {
+        for migrations in &mut program.migrations {
+            if migrations.database == database {
+                destrier::web::generate::add_job_tables_to(&mut migrations.declared);
             }
         }
     }

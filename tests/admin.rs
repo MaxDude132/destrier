@@ -93,45 +93,45 @@ const API: &str = r#"atomic {
     AdminUser.create(name = "max", password = hash_password("a long secret"), joined = now())!
 }
 
-fun line(name: String, answer: http.Response) -> () {
-    print("{name} {answer.status} {answer.body}")
+fun line(name: String, answer: http.Response) -> () ! TextError {
+    print("{name} {answer.status} {answer.text()!}")
 }
 
-line("anonymous", app.test(Request.get("/admin/api/post")))
+line("anonymous", app.test(Request.get("/admin/api/post")))!
 wrong = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"password\": \"nope\"}"))
-line("wrong", wrong)
+line("wrong", wrong)!
 signed = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"password\": \"a long secret\"}"))
 print("signed {signed.status}")
 cookie = (signed.headers.get("set-cookie") ?? "").split(";").first() ?? ""
 headers = Map("cookie" -> cookie, "content-type" -> "application/json")
-line("me", app.test(Request.get("/admin/api/me").with(headers = headers)))
-line("page1", app.test(Request.get("/admin/api/post?sort=title").with(headers = headers)))
-line("page2", app.test(Request.get("/admin/api/post?sort=title&page=2").with(headers = headers)))
-line("search", app.test(Request.get("/admin/api/post?search=orl").with(headers = headers)))
-line("published", app.test(Request.get("/admin/api/post?where_published=true").with(headers = headers)))
-line("status", app.test(Request.get("/admin/api/post?where_status=Live").with(headers = headers)))
-line("days", app.test(Request.get("/admin/api/post?where_day_from=2026-11-01&where_day_to=2026-12-31").with(headers = headers)))
-line("author", app.test(Request.get("/admin/api/post?where_author_id=1&sort=-id").with(headers = headers)))
-line("one", app.test(Request.get("/admin/api/post/2").with(headers = headers)))
-line("missing", app.test(Request.get("/admin/api/post/99").with(headers = headers)))
-line("invalid", app.test(Request.post("/admin/api/post", "\{\"title\": \"\", \"author_id\": 1}").with(headers = headers)))
-line("unreadable", app.test(Request.post("/admin/api/post", "\{\"title\": \"x\"}").with(headers = headers)))
-line("created", app.test(Request.post("/admin/api/post", "\{\"title\": \"New\", \"author_id\": 1, \"editor_id\": 1}").with(headers = headers)))
-line("changed", app.test(Request("PUT", "/admin/api/post/1", headers, "\{\"title\": \"Changed\", \"author_id\": 1, \"published\": true}")))
-line("refused", app.test(Request("DELETE", "/admin/api/post/1", headers, "")))
-line("deleted", app.test(Request("DELETE", "/admin/api/post/3", headers, "")))
-line("action", app.test(Request.post("/admin/api/post/actions/publish", "\{\"ids\": [1, 2]}").with(headers = headers)))
-line("no action", app.test(Request.post("/admin/api/post/actions/publish", "\{\"ids\": []}").with(headers = headers)))
-line("choices", app.test(Request.get("/admin/api/author/choices?search=A").with(headers = headers)))
-line("jump", app.test(Request.get("/admin/api/search?q=Ne").with(headers = headers)))
+line("me", app.test(Request.get("/admin/api/me").with(headers = headers)))!
+line("page1", app.test(Request.get("/admin/api/post?sort=title").with(headers = headers)))!
+line("page2", app.test(Request.get("/admin/api/post?sort=title&page=2").with(headers = headers)))!
+line("search", app.test(Request.get("/admin/api/post?search=orl").with(headers = headers)))!
+line("published", app.test(Request.get("/admin/api/post?where_published=true").with(headers = headers)))!
+line("status", app.test(Request.get("/admin/api/post?where_status=Live").with(headers = headers)))!
+line("days", app.test(Request.get("/admin/api/post?where_day_from=2026-11-01&where_day_to=2026-12-31").with(headers = headers)))!
+line("author", app.test(Request.get("/admin/api/post?where_author_id=1&sort=-id").with(headers = headers)))!
+line("one", app.test(Request.get("/admin/api/post/2").with(headers = headers)))!
+line("missing", app.test(Request.get("/admin/api/post/99").with(headers = headers)))!
+line("invalid", app.test(Request.post("/admin/api/post", "\{\"title\": \"\", \"author_id\": 1}").with(headers = headers)))!
+line("unreadable", app.test(Request.post("/admin/api/post", "\{\"title\": \"x\"}").with(headers = headers)))!
+line("created", app.test(Request.post("/admin/api/post", "\{\"title\": \"New\", \"author_id\": 1, \"editor_id\": 1}").with(headers = headers)))!
+line("changed", app.test(Request("PUT", "/admin/api/post/1", headers, "\{\"title\": \"Changed\", \"author_id\": 1, \"published\": true}".to_bytes())))!
+line("refused", app.test(Request("DELETE", "/admin/api/post/1", headers, "".to_bytes())))!
+line("deleted", app.test(Request("DELETE", "/admin/api/post/3", headers, "".to_bytes())))!
+line("action", app.test(Request.post("/admin/api/post/actions/publish", "\{\"ids\": [1, 2]}").with(headers = headers)))!
+line("no action", app.test(Request.post("/admin/api/post/actions/publish", "\{\"ids\": []}").with(headers = headers)))!
+line("choices", app.test(Request.get("/admin/api/author/choices?search=A").with(headers = headers)))!
+line("jump", app.test(Request.get("/admin/api/search?q=Ne").with(headers = headers)))!
 fun picture(content: String) -> String {
     "--edge\ncontent-disposition: form-data; name=\"file\"; filename=\"me.gif\"\n\n{content}\n--edge--\n"
 }
 files = headers.with("content-type", "multipart/form-data; boundary=edge")
 photo = app.test(Request.post("/admin/api/author/files/photo", picture("GIF89a \t \t")).with(headers = files))
-print("photo {photo.status} {photo.body.starts_with("\{\"path\":\"author/")} {photo.body.ends_with(".gif\"}")}")
-line("not a picture", app.test(Request.post("/admin/api/author/files/photo", picture("<svg></svg>")).with(headers = files)))
-line("docs", app.test(Request.get("/openapi.json")))
+print("photo {photo.status} {photo.text()!.starts_with("\{\"path\":\"author/")} {photo.text()!.ends_with(".gif\"}")}")
+line("not a picture", app.test(Request.post("/admin/api/author/files/photo", picture("<svg></svg>")).with(headers = files)))!
+line("docs", app.test(Request.get("/openapi.json")))!
 out = app.test(Request.post("/admin/api/sign-out", "").with(headers = headers))
 print("out {out.status} {out.headers.get("set-cookie") ?? ""}")
 "#;
@@ -235,20 +235,20 @@ const SEARCH: &str = r#"atomic {
 signed = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"password\": \"a long secret\"}"))
 cookie = (signed.headers.get("set-cookie") ?? "").split(";").first() ?? ""
 headers = Map("cookie" -> cookie, "content-type" -> "application/json")
-fun total(headers: Map<String, String>, path: String) -> String {
-    body = app.test(Request.get(path).with(headers = headers)).body
+fun total(headers: Map<String, String>, path: String) -> String ! TextError {
+    body = app.test(Request.get(path).with(headers = headers)).text()!
     parts = body.split("\"total\":")
     (parts.get(1) ?? body).split(",").first() ?? body
 }
-fun hits(headers: Map<String, String>, path: String) -> Int {
-    app.test(Request.get(path).with(headers = headers)).body.split("\"id\":").length() - 1
+fun hits(headers: Map<String, String>, path: String) -> Int ! TextError {
+    app.test(Request.get(path).with(headers = headers)).text()!.split("\"id\":").length() - 1
 }
 // `app.test` takes the query as written, not percent-encoded.
 for search in ["djan", "Djan", "DJANGO", "éco", "ÉCO", "élan", "0%", "5_", "x"] {
-    print("{search} {total(headers, "/admin/api/post?search={search}")}")
+    print("{search} {total(headers, "/admin/api/post?search={search}")!}")
 }
-print("jump {hits(headers, "/admin/api/search?q=DJ")}")
-print("choices {hits(headers, "/admin/api/author/choices?search=aN")}")
+print("jump {hits(headers, "/admin/api/search?q=DJ")!}")
+print("choices {hits(headers, "/admin/api/author/choices?search=aN")!}")
 "#;
 
 #[test]
@@ -256,27 +256,63 @@ fn search_ignores_case() {
     let expected =
         "djan 1\nDjan 1\nDJANGO 1\néco 1\nÉCO 1\nélan 1\n0% 1\n5_ 0\nx 0\njump 1\nchoices 1\n";
     let work = work("search-case");
-    let mut runs = vec![("sqlite", blog(":memory:", SEARCH))];
-    if let Ok(url) = std::env::var("DESTRIER_POSTGRES_URL") {
-        // An empty database first.
-        std::fs::write(
-            work.join("reset.dst"),
+    // Each server's run starts from an empty database (Postgres: what the
+    // user owns dropped; MySQL, MariaDB: the database made again; MongoDB:
+    // the database dropped; Redis: emptied).
+    let mut runs = vec![("sqlite", blog(":memory:", SEARCH), None)];
+    for (variable, kind) in [
+        ("DESTRIER_POSTGRES_URL", "postgres"),
+        ("DESTRIER_MYSQL_URL", "mysql"),
+        ("DESTRIER_MARIADB_URL", "mariadb"),
+        ("DESTRIER_MONGO_URL", "mongo"),
+        ("DESTRIER_REDIS_URL", "redis"),
+    ] {
+        let Ok(url) = std::env::var(variable) else {
+            eprintln!("skipped {kind}: set {variable} to test it");
+            continue;
+        };
+        let emptying = if kind == "postgres" {
+            "Reset.execute(\"DROP OWNED BY CURRENT_USER\", tables = [])!\n".to_string()
+        } else if kind == "mongo" {
+            "Reset.command(\"\\{\\\"dropDatabase\\\": 1}\")!\n".to_string()
+        } else {
+            let name = url
+                .rsplit('/')
+                .next()
+                .and_then(|last| last.split('?').next())
+                .unwrap()
+                .to_string();
             format!(
-                "from sql import postgres, SqlError\n\ndatabase Reset on postgres({url:?}) {{\n}}\n\n\
-                 Reset.execute(\"DROP OWNED BY CURRENT_USER\", tables = [])!\n"
-            ),
-        )
-        .unwrap();
-        let reset = dst(&work, &["run", "reset.dst"]);
-        assert!(reset.status.success(), "{}", text(&reset));
+                "Reset.execute(\"DROP DATABASE IF EXISTS `{name}`\", tables = [])!\n\
+                 Reset.execute(\"CREATE DATABASE `{name}`\", tables = [])!\n"
+            )
+        };
+        let import = if kind == "redis" {
+            "from redis import redis\nfrom sql import".to_string()
+        } else {
+            format!("from sql import {kind},")
+        };
+        let reset = if kind == "redis" {
+            format!(
+                "from redis import redis\n\ndatabase Reset on redis({url:?}) {{\n}}\n\n\
+                 Reset.run([\"FLUSHDB\"])!\n"
+            )
+        } else {
+            format!(
+                "from sql import {kind}, SqlError\n\ndatabase Reset on {kind}({url:?}) {{\n}}\n\n{emptying}"
+            )
+        };
         let source = blog(":memory:", SEARCH)
-            .replace("sqlite(\":memory:\")", &format!("postgres({url:?})"))
-            .replace("from sql import sqlite,", "from sql import postgres,");
-        runs.push(("postgres", source));
-    } else {
-        eprintln!("skipped Postgres: set DESTRIER_POSTGRES_URL to test it");
+            .replace("sqlite(\":memory:\")", &format!("{kind}({url:?})"))
+            .replace("from sql import sqlite,", &import);
+        runs.push((kind, source, Some(reset)));
     }
-    for (name, source) in runs {
+    for (name, source, reset) in runs {
+        if let Some(reset) = reset {
+            std::fs::write(work.join("reset.dst"), reset).unwrap();
+            let reset = dst(&work, &["run", "reset.dst"]);
+            assert!(reset.status.success(), "{}", text(&reset));
+        }
         std::fs::write(work.join("blog.dst"), source).unwrap();
         let ran = dst(&work, &["run", "blog.dst"]);
         let output = text(&ran);
@@ -726,12 +762,12 @@ signed = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"pas
 cookie = (signed.headers.get("set-cookie") ?? "").split(";").first() ?? ""
 headers = Map("cookie" -> cookie, "content-type" -> "application/json")
 made = app.test(Request.post("/admin/api/project", "\{\"title\": \"Site\", \"technologies\": [1, 2]}").with(headers = headers))
-print("{made.status} {made.body}")
-changed = app.test(Request("PUT", "/admin/api/project/1", headers, "\{\"title\": \"Site\", \"technologies\": [2]}"))
-print("{changed.status} {changed.body}")
-kept = app.test(Request("PUT", "/admin/api/project/1", headers, "\{\"title\": \"Site 2\"}"))
-print("{kept.status} {kept.body}")
-print(app.test(Request.get("/admin/api/project").with(headers = headers)).body)
+print("{made.status} {made.text()!}")
+changed = app.test(Request("PUT", "/admin/api/project/1", headers, "\{\"title\": \"Site\", \"technologies\": [2]}".to_bytes()))
+print("{changed.status} {changed.text()!}")
+kept = app.test(Request("PUT", "/admin/api/project/1", headers, "\{\"title\": \"Site 2\"}".to_bytes()))
+print("{kept.status} {kept.text()!}")
+print(app.test(Request.get("/admin/api/project").with(headers = headers)).text()!)
 "#;
 
 #[test]
@@ -778,13 +814,13 @@ signed = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"pas
 cookie = (signed.headers.get("set-cookie") ?? "").split(";").first() ?? ""
 headers = Map("cookie" -> cookie, "content-type" -> "application/json")
 made = app.test(Request.post("/admin/api/post", "\{\"slug\": \"news\", \"title\": \{\"en\": \"News\", \"fr\": \"Nouvelles\"}}").with(headers = headers))
-print("{made.status} {made.body}")
-changed = app.test(Request("PUT", "/admin/api/post/2", headers, "\{\"slug\": \"news\", \"title\": \{\"en\": \"News\", \"fr\": \"Infos\"}, \"summary\": \{\"en\": \"All of it\"}}"))
-print("{changed.status} {changed.body}")
+print("{made.status} {made.text()!}")
+changed = app.test(Request("PUT", "/admin/api/post/2", headers, "\{\"slug\": \"news\", \"title\": \{\"en\": \"News\", \"fr\": \"Infos\"}, \"summary\": \{\"en\": \"All of it\"}}".to_bytes()))
+print("{changed.status} {changed.text()!}")
 missing = app.test(Request.post("/admin/api/post", "\{\"slug\": \"x\", \"title\": \{\"fr\": \"Seul\"}}").with(headers = headers))
-print("{missing.status} {missing.body}")
-print(app.test(Request.get("/admin/api/post?search=Hel&sort=-title").with(headers = headers)).body)
-print(app.test(Request.get("/admin/api/post/choices?search=New").with(headers = headers)).body)
+print("{missing.status} {missing.text()!}")
+print(app.test(Request.get("/admin/api/post?search=Hel&sort=-title").with(headers = headers)).text()!)
+print(app.test(Request.get("/admin/api/post/choices?search=New").with(headers = headers)).text()!)
 "#;
 
 /// A schema in its own file, an admin program and a seed script without
@@ -820,7 +856,7 @@ fun count() -> String {
     }
 }
 
-print(app.test(Request.get("/count")).body)
+print(app.test(Request.get("/count")).text()!)
 "#,
     )
     .unwrap();
@@ -953,18 +989,18 @@ atomic {
     AdminUser.create(name = "max", password = hash_password("a long secret"), joined = now())!
 }
 
-fun line(name: String, answer: http.Response) -> () {
-    print("{name} {answer.status} {answer.body}")
+fun line(name: String, answer: http.Response) -> () ! TextError {
+    print("{name} {answer.status} {answer.text()!}")
 }
 
 signed = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"password\": \"a long secret\"}"))
 cookie = (signed.headers.get("set-cookie") ?? "").split(";").first() ?? ""
 headers = Map("cookie" -> cookie, "content-type" -> "application/json")
-line("categories", app.test(Request.get("/admin/api/category").with(headers = headers)))
-line("refused", app.test(Request.post("/admin/api/category", "\{\"name\": \"Coffee\"}").with(headers = headers)))
-line("items", app.test(Request.get("/admin/api/item?sort=id").with(headers = headers)))
-line("cheaper", app.test(Request("PUT", "/admin/api/item/1", headers, "\{\"name\": \"Green\", \"price\": 3, \"featured\": true, \"category_id\": 1}")))
-line("free", app.test(Request("PUT", "/admin/api/item/2", headers, "\{\"name\": \"Black\", \"price\": 0, \"featured\": false, \"category_id\": 1}")))
+line("categories", app.test(Request.get("/admin/api/category").with(headers = headers)))!
+line("refused", app.test(Request.post("/admin/api/category", "\{\"name\": \"Coffee\"}").with(headers = headers)))!
+line("items", app.test(Request.get("/admin/api/item?sort=id").with(headers = headers)))!
+line("cheaper", app.test(Request("PUT", "/admin/api/item/1", headers, "\{\"name\": \"Green\", \"price\": 3, \"featured\": true, \"category_id\": 1}".to_bytes())))!
+line("free", app.test(Request("PUT", "/admin/api/item/2", headers, "\{\"name\": \"Black\", \"price\": 0, \"featured\": false, \"category_id\": 1}".to_bytes())))!
 "#;
 
 /// The page's side of `can_add`, `slugs`, `column_...` and `editable`.
@@ -1155,4 +1191,55 @@ print("accounts: {AdminUser.count()!}")
     assert_eq!(wrong.status.code(), Some(2), "{}", text(&wrong));
     let normal = run(&[], None, b"");
     assert_eq!(text(&normal).trim(), "accounts: 2", "{}", text(&normal));
+}
+
+/// A `Uuid` column (spec item 147): the API writes it as text and reads it
+/// with `Uuid.parse`, refusing a text that is not one.
+#[test]
+fn uuid_columns_are_text_in_the_api() {
+    let work = work("uuids");
+    let source = r#"from sql import sqlite, SqlError
+from time import now
+from server import Server, sessions
+from http import Request
+from security import hash_password
+from admin import Admin
+from uuid import Uuid
+
+database Shop on sqlite(":memory:") {
+    table Order {
+        key: Uuid
+        parent: Uuid?
+    }
+}
+
+admin = Admin(Shop)
+app = Server(admin = admin, middleware = [sessions("0123456789012345678901234567890123456789")])
+
+AdminUser.create(name = "max", password = hash_password("a long secret"), joined = now())!
+signed = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"password\": \"a long secret\"}"))
+cookie = (signed.headers.get("set-cookie") ?? "").split(";").first() ?? ""
+headers = Map("cookie" -> cookie, "content-type" -> "application/json")
+made = app.test(Request.post("/admin/api/order", "\{\"key\": \"0192F1C4-7E3A-7B1E-9C4D-5A6B7C8D9E0F\", \"parent\": null}").with(headers = headers))
+made_body = made.text()!
+print("made {made.status} {made_body}")
+bad = app.test(Request.post("/admin/api/order", "\{\"key\": \"nope\"}").with(headers = headers))
+print("bad {bad.status}")
+listed = app.test(Request.get("/admin/api/order").with(headers = headers))
+listed_body = listed.text()!
+print("listed {listed_body.contains("0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0f")}")
+"#;
+    std::fs::write(work.join("shop.dst"), source).unwrap();
+    let ran = dst(&work, &["run", "shop.dst"]);
+    let output = text(&ran);
+    assert!(ran.status.success(), "{output}");
+    assert!(
+        output.contains(
+            r#"made 201 {"row":{"id":1,"key":"0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0f","parent":null}"#
+        ),
+        "{output}"
+    );
+    assert!(output.contains("bad 422"), "{output}");
+    assert!(output.contains("listed true"), "{output}");
+    let _ = std::fs::remove_dir_all(&work);
 }

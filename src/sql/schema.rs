@@ -4,7 +4,7 @@
 //! tables a statement may reach through triggers, cascades and views.
 
 use super::analyze::{self, Catalog, Column, Kind, Operation, Relation};
-use super::backend::{BACKENDS, Postgres};
+use super::backend::BACKENDS;
 use crate::diagnostic::Diagnostic;
 use crate::source::Span;
 use crate::syntax::*;
@@ -105,12 +105,17 @@ pub struct TableColumn {
     pub kind: Kind,
     pub optional: bool,
     pub unique: bool,
+    /// `(index)`: indexed whatever the program's queries are, for raw SQL.
+    pub index: bool,
     pub default: Option<Expression>,
     pub reference: Option<Reference>,
     /// For a column holding an enum: the enum's name. Its kind is `String`:
     /// the variant's name, or the JSON object of a variant with fields
     /// (spec-questions item 86).
     pub enumeration: Option<String>,
+    /// For a vector column declared with `(index)`: the distance its
+    /// approximate search index is built for.
+    pub vector_index: Option<super::query::Distance>,
 }
 
 #[derive(Clone, Debug)]
@@ -319,14 +324,26 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
             kind: Kind::Int,
             optional: false,
             unique: false,
+            index: false,
             default: None,
             reference: None,
             enumeration: None,
+            vector_index: None,
         }];
         let mut translated = Vec::new();
         for column in &table.columns {
             let field = &column.field;
             let name = &field.name.name;
+            if let Some((_, span)) = &column.index
+                && (relation_target(&field.type_expression).is_some()
+                    || matches!(&field.type_expression.kind, TypeKind::Named { name, .. } if matches!(name.name.as_str(), "Translated" | "sql.Translated")))
+            {
+                errors.push(
+                    Diagnostic::error("only a column of the table itself takes `(index)`", *span)
+                        .with_label("not a column of this table")
+                        .with_help("a relation's link table and a translated column's table are indexed as their queries need"),
+                );
+            }
             if name == "id" {
                 errors.push(
                     Diagnostic::error("every table already has an `id` column", field.name.span)
@@ -391,6 +408,32 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                 }
                 _ => None,
             };
+            let vector = matches!(type_name.as_deref(), Some("Vector" | "sql.Vector"))
+                && !table_index.contains_key(type_name.as_deref().unwrap_or_default());
+            if let Some((_, span)) = column.dimensions
+                && !vector
+            {
+                errors.push(
+                    Diagnostic::error("only a vector column has a number of dimensions", span)
+                        .with_label("not a `Vector`"),
+                );
+            }
+            if let Some((Some(distance), _)) = &column.index
+                && !vector
+            {
+                errors.push(
+                    Diagnostic::error("only vector columns take a distance", distance.span)
+                        .with_label("a distance")
+                        .with_help("write `(index)` for a plain column"),
+                );
+            }
+            if vector {
+                match vector_column(name, column, optional) {
+                    Ok(found) => columns.push(found),
+                    Err(problems) => errors.extend(problems),
+                }
+                continue;
+            }
             let kind = match type_name.as_deref() {
                 Some("Int") => Some(Kind::Int),
                 Some("Float") => Some(Kind::Float),
@@ -399,14 +442,16 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                 // The `time` module's, whether imported by name or not.
                 Some("Date" | "time.Date") => Some(Kind::Date),
                 Some("Instant" | "time.Instant") => Some(Kind::Instant),
+                Some("Uuid" | "uuid.Uuid") => Some(Kind::Uuid),
                 _ => None,
             };
             let referenced = type_name
                 .as_deref()
                 .and_then(|name| table_index.get(name).copied());
-            // A table of the database named `Date` or `Instant` wins.
-            let kind = kind
-                .filter(|kind| !matches!(kind, Kind::Date | Kind::Instant) || referenced.is_none());
+            // A table of the database named `Date`, `Instant` or `Uuid` wins.
+            let kind = kind.filter(|kind| {
+                !matches!(kind, Kind::Date | Kind::Instant | Kind::Uuid) || referenced.is_none()
+            });
             match (kind, referenced) {
                 (Some(kind), _) => {
                     if let Some((_, span)) = column.on_delete {
@@ -423,9 +468,11 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                         kind,
                         optional,
                         unique: column.unique,
+                        index: column.index.is_some(),
                         default: field.default.clone(),
                         reference: None,
                         enumeration: None,
+                vector_index: None,
                     });
                 }
                 (None, Some(target)) => {
@@ -456,6 +503,7 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                         kind: Kind::Int,
                         optional,
                         unique: column.unique,
+                        index: column.index.is_some(),
                         default: None,
                         reference: Some(Reference {
                             name: name.clone(),
@@ -463,6 +511,7 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                             on_delete,
                         }),
                         enumeration: None,
+                vector_index: None,
                     });
                 }
                 // Any other name is taken to be an enum, which the
@@ -473,14 +522,16 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                         kind: Kind::String,
                         optional,
                         unique: column.unique,
+                        index: column.index.is_some(),
                         default: field.default.clone(),
                         reference: None,
                         enumeration: type_name.clone(),
+                        vector_index: None,
                     });
                 }
                 (None, None) => errors.push(
                     Diagnostic::error(
-                        "a column holds an Int, Float, String, Bool, Date, Instant or enum, or refers to a table",
+                        "a column holds an Int, Float, String, Bool, Date, Instant, Vector or enum, or refers to a table",
                         base.span,
                     )
                     .with_label("not a column type")
@@ -680,7 +731,7 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                     });
                 }
             }
-            DatabaseMember::Table(_) | DatabaseMember::Listed(_) => {}
+            DatabaseMember::Table(_) | DatabaseMember::Listed(_) | DatabaseMember::Key(_) => {}
         }
     }
     if errors.is_empty() {
@@ -691,6 +742,107 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
 }
 
 /// A `Translated<T>` column: `T` is a plain column type, maybe optional.
+/// The most dimensions a vector column may have: pgvector's limit.
+pub const MOST_DIMENSIONS: i64 = 16000;
+
+/// The most dimensions of an indexed vector column: pgvector's HNSW limit.
+pub const MOST_INDEXED_DIMENSIONS: i64 = 2000;
+
+/// `embedding: Vector(1536) (index)`.
+fn vector_column(
+    name: &str,
+    column: &crate::syntax::Column,
+    optional: bool,
+) -> Result<TableColumn, Vec<Diagnostic>> {
+    let mut errors = Vec::new();
+    let span = column.field.type_expression.span;
+    let size = match column.dimensions {
+        Some((size, span)) if !(1..=MOST_DIMENSIONS).contains(&size) => {
+            errors.push(
+                Diagnostic::error(
+                    format!("a vector has 1 to {MOST_DIMENSIONS} dimensions"),
+                    span,
+                )
+                .with_label(format!("{size} dimensions")),
+            );
+            1
+        }
+        Some((size, _)) => size,
+        None => {
+            errors.push(
+                Diagnostic::error("a vector column gives its number of dimensions", span)
+                    .with_label("how many?")
+                    .with_help("like `embedding: Vector(1536)`"),
+            );
+            1
+        }
+    };
+    if column.unique {
+        errors.push(
+            Diagnostic::error("a vector column cannot be unique", column.field.name.span)
+                .with_label("a vector")
+                .with_help("search it by distance instead: `order_by(Doc.embedding.distance(v))`"),
+        );
+    }
+    if let Some((_, span)) = column.on_delete {
+        errors.push(
+            Diagnostic::error("only a reference to a table has a delete action", span)
+                .with_label("this column holds a vector"),
+        );
+    }
+    let index = match &column.index {
+        None => None,
+        Some((_, span)) if optional => {
+            errors.push(
+                Diagnostic::error("an indexed vector column cannot be optional", *span)
+                    .with_label("an index")
+                    .with_help(
+                        "MariaDB indexes only vectors every row has: drop the `?` or the index",
+                    ),
+            );
+            None
+        }
+        Some((_, span)) if size > MOST_INDEXED_DIMENSIONS => {
+            errors.push(
+                Diagnostic::error(
+                    format!(
+                        "an indexed vector has at most {MOST_INDEXED_DIMENSIONS} dimensions"
+                    ),
+                    *span,
+                )
+                .with_label("an index")
+                .with_help("pgvector's HNSW index takes no more: search this one exactly, without the index"),
+            );
+            None
+        }
+        Some((None, _)) => Some(super::query::Distance::Cosine),
+        Some((Some(word), _)) => match super::query::Distance::from_word(&word.name) {
+            Some(distance) => Some(distance),
+            None => {
+                errors.push(
+                    Diagnostic::error(format!("unknown distance `{}`", word.name), word.span)
+                        .with_label("expected `cosine`, `l2` or `inner_product`"),
+                );
+                None
+            }
+        },
+    };
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(TableColumn {
+        name: name.to_string(),
+        kind: Kind::Vector(size as u32),
+        optional,
+        unique: false,
+        default: column.field.default.clone(),
+        reference: None,
+        enumeration: None,
+        index: false,
+        vector_index: index,
+    })
+}
+
 fn translated_column(
     column: &crate::syntax::Column,
     arguments: &[TypeExpression],
@@ -894,6 +1046,7 @@ fn read_relation(
                 kind: Kind::Int,
                 optional: false,
                 unique: false,
+                index: false,
                 default: None,
                 reference: Some(Reference {
                     name: name.to_string(),
@@ -901,6 +1054,7 @@ fn read_relation(
                     on_delete: OnDelete::Cascade,
                 }),
                 enumeration: None,
+                vector_index: None,
             };
             let from = format!("{from_name}_id");
             let to = format!("{to_name}_id");
@@ -914,9 +1068,11 @@ fn read_relation(
                         kind: Kind::Int,
                         optional: false,
                         unique: false,
+                        index: false,
                         default: None,
                         reference: None,
                         enumeration: None,
+                        vector_index: None,
                     },
                     reference(&from_name, owner),
                     reference(&to_name, target),
@@ -1250,19 +1406,61 @@ impl Schema {
 
     /// The statements that create the database, in the form the runtime
     /// takes: sections separated by \x1e, statements by \x1f. First each
-    /// backend's statements, in the order of [`BACKENDS`], then the query
-    /// that describes an existing Postgres database and the description
-    /// this schema gives (see [`Postgres::catalog_check`]).
+    /// backend's statements, in the order of [`BACKENDS`], then for each
+    /// backend the query that describes an existing database and the
+    /// description this schema gives (empty for SQLite, which compares the
+    /// text of its tables). See [`sections`] for the sections after these.
     pub fn creation(&self) -> Result<String, String> {
         let order = self.creation_order()?;
         let mut sections: Vec<String> = BACKENDS
             .iter()
             .map(|backend| backend.creation(self, &order).join("\x1f"))
             .collect();
-        let (check, expected) = Postgres.catalog_check(self);
-        sections.push(check);
-        sections.push(expected);
+        for backend in BACKENDS {
+            let (check, expected) = backend.catalog_check(self).unwrap_or_default();
+            sections.push(check);
+            sections.push(expected);
+        }
         Ok(sections.join("\x1e"))
+    }
+}
+
+/// The places of the sections of a schema's text (as the runtime reads
+/// them, `schema_section` in runtime/sql.c, which has the same numbers).
+pub mod sections {
+    use super::BACKENDS;
+
+    /// The query describing a database of the backend at `index`.
+    pub fn check(index: usize) -> usize {
+        BACKENDS.len() + 2 * index
+    }
+
+    /// The database's name and migrations, when it has migrations.
+    pub fn history() -> usize {
+        3 * BACKENDS.len()
+    }
+
+    /// The statements that add the admin's accounts table, for the backend
+    /// at `index`.
+    pub fn added(index: usize) -> usize {
+        3 * BACKENDS.len() + 1 + index
+    }
+
+    /// The statements that create the derived indexes, for the backend at
+    /// `index` (spec item 158).
+    pub fn indexes(index: usize) -> usize {
+        4 * BACKENDS.len() + 1 + index
+    }
+
+    /// The names of the derived indexes, in the order of their statements.
+    pub fn index_names() -> usize {
+        5 * BACKENDS.len() + 1
+    }
+
+    /// The query listing the derived indexes a database has, for the
+    /// backend at `index`.
+    pub fn index_list(index: usize) -> usize {
+        5 * BACKENDS.len() + 2 + index
     }
 }
 
@@ -1274,9 +1472,11 @@ impl TableColumn {
             kind,
             optional,
             unique: false,
+            index: false,
             default: None,
             reference: None,
             enumeration: None,
+            vector_index: None,
         }
     }
 }

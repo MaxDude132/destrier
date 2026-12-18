@@ -43,7 +43,7 @@ const SOURCE: &str = "fun Helper<S, E, F>(value: S ! E, change: (E) -> F) -> S !
 /// Checks the program, rewriting its failure conversions first: `sources`
 /// gains the helper's file and the positions of the code written.
 pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Diagnostic>) {
-    let (checked, diagnostics) = crate::equality::check_with(program, sources);
+    let (checked, diagnostics) = crate::expect::check_with(program, sources);
     if !diagnostics.is_empty() || checked.failure_requests.is_empty() {
         return (checked, diagnostics);
     }
@@ -85,6 +85,12 @@ pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, V
                 replacements.insert(
                     *at,
                     Replacement::Wrapped(helper.to_string(), [span(), span()]),
+                );
+            }
+            FailureRequest::Entries(at) => {
+                replacements.insert(
+                    *at,
+                    Replacement::Method("entries".to_string(), [span(), span()]),
                 );
             }
             FailureRequest::Convert(at, class) => {

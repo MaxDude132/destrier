@@ -31,6 +31,7 @@
 mod borrow;
 mod calls;
 mod dynamic;
+mod foreign;
 pub(crate) mod inline;
 mod integers;
 mod library;
@@ -38,6 +39,7 @@ mod lower;
 mod parallel;
 mod patterns;
 mod pipeline;
+mod probes;
 mod recursion;
 mod reuse;
 pub(crate) mod split;
@@ -139,7 +141,15 @@ pub fn generate_for<'ctx, 'program>(
     threads: bool,
 ) -> Result<Module<'ctx>> {
     let graph = crate::graph::build(program, checked);
-    let split = if threads {
+    let mode = crate::probes::mode().filter(|_| source.is_some() && threads);
+    let lines = match (mode, source) {
+        (Some(_), Some(source)) => Some(crate::probes::Lines::of(program, source)),
+        _ => None,
+    };
+    // Split statements run their parts apart, each with the statement's
+    // line: probes would count it twice. The debugger also runs statements
+    // in order, as written (see `debugging`).
+    let split = if threads && mode.is_none() {
         split::split(program, checked, &graph)
     } else {
         None
@@ -156,6 +166,9 @@ pub fn generate_for<'ctx, 'program>(
     generator.source = source;
     if let Some(split) = &split {
         generator.split_gates = split.gates.clone();
+    }
+    if threads {
+        generator.define_probe_globals(mode.zip(lines));
     }
     generator.generate_program()?;
     if let Err(message) = generator.module.verify() {
@@ -315,6 +328,7 @@ pub struct Generator<'ctx, 'program> {
     key_error: ClassId,
     division_by_zero: ClassId,
     float_error: ClassId,
+    negative_exponent: ClassId,
 
     instances: Vec<ClassInstance<'ctx>>,
     instance_keys: HashMap<(ClassId, Vec<CType>), InstanceId>,
@@ -346,6 +360,8 @@ pub struct Generator<'ctx, 'program> {
     adapters: HashMap<Rc<FunctionType>, FunctionValue<'ctx>>,
     /// `bool equal(ptr, ptr)` helpers for list methods, per item type.
     equality_helpers: HashMap<CType, FunctionValue<'ctx>>,
+    /// `compare` helpers for classes used as keys or sorted, by class.
+    compare_helpers: HashMap<CType, FunctionValue<'ctx>>,
     /// `to_string` of one item, for printing lists, maps and sets.
     text_helpers: HashMap<CType, FunctionValue<'ctx>>,
     static_closures: HashMap<FunctionKey, GlobalValue<'ctx>>,
@@ -365,6 +381,9 @@ pub struct Generator<'ctx, 'program> {
     /// Set while lowering a library method whose receiver is a binding read
     /// for the last time, or a temporary: the method may take the reference.
     consumable_receiver: Option<calls::Consumable>,
+    /// Above 0 while the arguments of a map's `with` are generated: their
+    /// lookups keep where they found their key (library.rs `map_find`).
+    tracked_map_finds: u32,
     /// Set by a library method that took its temporary receiver's reference,
     /// so that it is not released after the call.
     receiver_moved: bool,
@@ -394,6 +413,9 @@ pub struct Generator<'ctx, 'program> {
     /// Functions turning the table of one shape into the table of another,
     /// filled in once every class that can reach them is known.
     dynamic_conversions: HashMap<(usize, usize), FunctionValue<'ctx>>,
+    /// The probes put before each line of the program's own files, for
+    /// `dst coverage` and `dst debug` (see `crate::probes`).
+    probes: Option<probes::Probes<'ctx>>,
 }
 
 impl<'ctx, 'program> Generator<'ctx, 'program> {
@@ -435,6 +457,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         class_items.push(None);
         let float_error = class_items.len();
         class_names.insert("FloatError".to_string(), float_error);
+        class_items.push(None);
+        let negative_exponent = class_items.len();
+        class_names.insert("NegativeExponent".to_string(), negative_exponent);
         class_items.push(None);
 
         let mut callables: Vec<(Callable, &Function)> = function_items
@@ -489,6 +514,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             key_error,
             division_by_zero,
             float_error,
+            negative_exponent,
             instances: Vec::new(),
             instance_keys: HashMap::new(),
             default_instances: HashMap::new(),
@@ -508,6 +534,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             type_infos: HashMap::new(),
             adapters: HashMap::new(),
             equality_helpers: HashMap::new(),
+            compare_helpers: HashMap::new(),
             text_helpers: HashMap::new(),
             static_closures: HashMap::new(),
             bound_methods: HashMap::new(),
@@ -517,6 +544,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             borrowing,
             borrowed_read: None,
             consumable_receiver: None,
+            tracked_map_finds: 0,
             receiver_moved: false,
             plans,
             pure_functions,
@@ -530,6 +558,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             dynamic_enums: HashMap::new(),
             vtables: HashMap::new(),
             dynamic_conversions: HashMap::new(),
+            probes: None,
         }
     }
 
@@ -850,6 +879,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             CType::Bool => self.context.bool_type().into(),
             CType::Unit | CType::None | CType::Never => self.unit_type().into(),
             CType::String
+            | CType::Bytes
             | CType::List(_)
             | CType::Generator(_)
             | CType::Map(_, _)
@@ -1012,6 +1042,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         }
         match (target, &value.ty) {
             (CType::Optional(_), CType::None) => Ok(self.none_of(target)),
+            (CType::Never, CType::None) => {
+                // `none` for an `M?` whose `M` holds nothing (`Never?`,
+                // which is `Never`): a value no code reads.
+                Ok(self.zero(target))
+            }
             (CType::Optional(inner), CType::Optional(actual)) => {
                 let present = self.extract(value.value, 0)?;
                 let payload = self.extract(value.value, 1)?;
@@ -1276,6 +1311,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     ) -> Result<()> {
         match ty {
             CType::String
+            | CType::Bytes
             | CType::List(_)
             | CType::Generator(_)
             | CType::Map(_, _)
@@ -1358,6 +1394,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_retain"
             | "destrier_release"
             | "destrier_print"
+            | "destrier_eprint"
             | "destrier_panic"
             | "destrier_panic_text"
             | "destrier_script_failed" => void.fn_type(&[pointer], false),
@@ -1365,6 +1402,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_float_error_text" => pointer_return.fn_type(&[f64_type], false),
             "destrier_key_error_text" => pointer_return.fn_type(&[pointer], false),
             "destrier_string_new" => pointer_return.fn_type(&[pointer, i64_type], false),
+            "destrier_bytes_text_error" => self.context.i64_type().fn_type(&[pointer], false),
+            "destrier_bytes_get" => self.context.i64_type().fn_type(&[pointer, i64_type], false),
+            "destrier_bytes_slice" => pointer_return.fn_type(&[pointer, i64_type, i64_type], false),
+            "destrier_bytes_index_of" => {
+                self.context.i64_type().fn_type(&[pointer, pointer], false)
+            }
+            "destrier_bytes_to_list" => pointer_return.fn_type(&[pointer, pointer], false),
+            "destrier_bytes_to_base64" => pointer_return.fn_type(&[pointer, i64_type], false),
+            "destrier_bytes_to_hex"
+            | "destrier_bytes_from_hex"
+            | "destrier_bytes_from_base64"
+            | "destrier_bytes_from_list" => pointer_return.fn_type(&[pointer], false),
             "destrier_string_concat" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_string_concat_all" => pointer_return.fn_type(&[pointer, i64_type], false),
             "destrier_string_equal" => bool_type.fn_type(&[pointer, pointer], false),
@@ -1380,6 +1429,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 bool_type.fn_type(&[pointer, pointer], false)
             }
             "destrier_read_line" => pointer_return.fn_type(&[], false),
+            "destrier_process_run" => pointer_return.fn_type(&[pointer], false),
+            "destrier_exit" => void.fn_type(&[i64_type], false),
             "destrier_int_from_i64" | "destrier_int_negate" => {
                 self.context.i64_type().fn_type(&[i64_type], false)
             }
@@ -1429,9 +1480,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_arguments" | "destrier_environment" => {
                 pointer_return.fn_type(&[pointer], false)
             }
-            "destrier_read_file" | "destrier_write_file" | "destrier_append_file" => {
-                pointer_return.fn_type(&[pointer, pointer], false)
-            }
+            "destrier_read_file"
+            | "destrier_read_bytes"
+            | "destrier_write_file"
+            | "destrier_append_file" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_temporary_folder" => pointer_return.fn_type(&[pointer], false),
             "destrier_delete_file" | "destrier_create_folder" | "destrier_delete_folder" => {
                 pointer_return.fn_type(&[pointer], false)
@@ -1441,7 +1493,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_local_zone" => pointer_return.fn_type(&[], false),
             "destrier_string_code" => self.context.i64_type().fn_type(&[pointer], false),
             "destrier_json_quoted" => pointer_return.fn_type(&[pointer], false),
-            "destrier_json_tokens" => pointer_return.fn_type(&[pointer, pointer], false),
+            "destrier_json_tokens" | "destrier_regex_names" => {
+                pointer_return.fn_type(&[pointer, pointer], false)
+            }
+            "destrier_regex_error" => pointer_return.fn_type(&[pointer], false),
+            "destrier_hash_run" => pointer_return.fn_type(&[pointer; 3], false),
+            "destrier_regex_run" => {
+                pointer_return.fn_type(&[pointer, pointer, i64_type, i64_type, pointer], false)
+            }
             "destrier_json_token_position" => {
                 self.context.i64_type().fn_type(&[pointer, i64_type], false)
             }
@@ -1461,9 +1520,21 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ),
             "destrier_http_open" => self.context.i64_type().fn_type(&[], false),
             "destrier_http_close" => void.fn_type(&[i64_type], false),
+            "destrier_store_get" => pointer_return.fn_type(&[pointer, i64_type, pointer], false),
+            "destrier_store_put" => {
+                void.fn_type(&[pointer, i64_type, pointer, pointer, i64_type], false)
+            }
+            "destrier_store_swap" => bool_type.fn_type(
+                &[pointer, i64_type, pointer, pointer, pointer, i64_type],
+                false,
+            ),
             "destrier_zone_data" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "destrier_list_folder" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "destrier_sql_run" => pointer_return.fn_type(&[pointer; 9], false),
+            "destrier_sql_batch_new" => pointer_return.fn_type(&[pointer, i64_type], false),
+            "destrier_sql_batch_get" => pointer_return.fn_type(&[pointer, i64_type], false),
+            "destrier_sql_batch_claim" => bool_type.fn_type(&[pointer, i64_type], false),
+            "destrier_sql_batch_put" => void.fn_type(&[pointer, i64_type, pointer], false),
             "destrier_server_run" => pointer_return.fn_type(
                 &[
                     pointer, i64_type, pointer, pointer, pointer, pointer, i64_type, pointer,
@@ -1475,9 +1546,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 void.fn_type(&[pointer, pointer], false)
             }
             "destrier_server_fields" => pointer_return.fn_type(&[pointer, pointer], false),
-            "destrier_server_state" | "destrier_security_run" | "destrier_mail_run" => {
-                pointer_return.fn_type(&[pointer, pointer], false)
-            }
+            "destrier_redis_run" => pointer_return.fn_type(&[pointer; 5], false),
+            "destrier_redis_listen" => pointer_return.fn_type(&[pointer; 4], false),
+            "destrier_redis_subscribe" => void.fn_type(&[pointer; 5], false),
+            "destrier_server_state"
+            | "destrier_security_run"
+            | "destrier_mail_run"
+            | "destrier_log_run" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_server_stream" => bool_type.fn_type(&[i64_type, pointer], false),
             "destrier_list_new" => pointer_return.fn_type(&[pointer, i64_type], false),
             "destrier_list_map" | "destrier_generator_map" => {
@@ -1536,6 +1611,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_string_slice" | "destrier_list_slice" => {
                 pointer_return.fn_type(&[pointer, i64_type, i64_type], false)
             }
+            "destrier_int_power" => self.context.i64_type().fn_type(
+                &[
+                    self.context.i64_type().into(),
+                    self.context.i64_type().into(),
+                ],
+                false,
+            ),
             "destrier_int_clamp" | "destrier_int_absolute" => {
                 self.context.i64_type().fn_type(&[i64_type], false)
             }
@@ -1556,6 +1638,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .f64_type()
                 .fn_type(&[f64_type, f64_type, i64_type], false),
             "destrier_list_reversed" => pointer_return.fn_type(&[pointer], false),
+            "destrier_list_equal" | "destrier_map_equal" => {
+                bool_type.fn_type(&[pointer, pointer, pointer], false)
+            }
             "destrier_list_index_of" => self
                 .context
                 .i64_type()
@@ -1590,6 +1675,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_map_new" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "destrier_map_length" => self.context.i64_type().fn_type(&[pointer], false),
             "destrier_map_find"
+            | "destrier_map_find_tracked"
             | "destrier_map_without"
             | "destrier_map_without_owned"
             | "destrier_map_with_all" => pointer_return.fn_type(&[pointer, pointer], false),
@@ -1603,10 +1689,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_map_filter_keys" => {
                 pointer_return.fn_type(&[pointer, pointer, i64_type], false)
             }
+            "destrier_map_entries" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
+            "destrier_map_cursor" => pointer_return.fn_type(&[pointer], false),
+            "destrier_map_cursor_next" => bool_type.fn_type(&[pointer, pointer, pointer], false),
             "destrier_list_zip" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer, pointer], false)
             }
             "destrier_compare_bool" => self.context.i64_type().fn_type(&[pointer, pointer], false),
+            "destrier_expect_failed" => void.fn_type(&[pointer, pointer, pointer], false),
             "destrier_list_sum_int" => self.context.i64_type().fn_type(&[pointer], false),
             "destrier_list_sum_float" => self.context.f64_type().fn_type(&[pointer], false),
             other => panic!("unknown runtime function `{other}`"),
@@ -1614,7 +1704,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let function = self.module.add_function(name, function_type, None);
         if matches!(
             name,
-            "destrier_panic" | "destrier_panic_text" | "destrier_script_failed"
+            "destrier_panic" | "destrier_panic_text" | "destrier_script_failed" | "destrier_exit"
         ) {
             let noreturn = inkwell::attributes::Attribute::get_named_enum_kind_id("noreturn");
             function.add_attribute(
@@ -1924,6 +2014,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             Type::Float => CType::Float,
             Type::Bool => CType::Bool,
             Type::String => CType::String,
+            Type::Bytes => CType::Bytes,
             Type::Unit => CType::Unit,
             Type::List(element) => CType::List(Rc::new(self.concretize(element)?)),
             Type::Generator(element) => CType::Generator(Rc::new(self.concretize(element)?)),

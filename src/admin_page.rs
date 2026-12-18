@@ -29,9 +29,9 @@ pub const TAILWIND: &str = "https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"
 const NAME: &str = "admin";
 
 /// The library modules (their full names start with one of these).
-const LIBRARY: [&str; 15] = [
-    "admin", "browser", "files", "http", "i18n", "json", "mail", "path", "random", "security",
-    "server", "sql", "storage", "system", "time",
+const LIBRARY: [&str; 20] = [
+    "admin", "browser", "files", "hashing", "http", "i18n", "json", "log", "mail", "oauth", "path",
+    "random", "regex", "security", "server", "sql", "storage", "system", "time", "uuid",
 ];
 
 /// The files a server keeps to serve its admin, when the program has one:
@@ -321,12 +321,15 @@ fn page_source(spec: &AdminSpec, copier: &Copier) -> (String, HashMap<String, St
     (out, names)
 }
 
-/// `time.Date` as the page's `Date` (imported), any other full name as a
-/// placeholder.
+/// `time.Date` as the page's `Date` (imported), `uuid.Uuid` as `String`,
+/// any other full name as a placeholder.
 fn typed(full: &str, name: &mut impl FnMut(&str) -> String) -> String {
     match full {
         "time.Date" => "Date".to_string(),
         "time.Instant" => "Instant".to_string(),
+        // The page shows and edits a UUID as its text, which the server's
+        // API reads with `Uuid.parse` (the `uuid` module is not in pages).
+        "uuid.Uuid" => "String".to_string(),
         other if other.contains('.') || !matches!(other, "Int" | "Float" | "String" | "Bool") => {
             name(other)
         }

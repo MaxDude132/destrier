@@ -16,20 +16,29 @@ app = Page(Blog(), missing, update, opened = Msg.Opened)
 
 @app.route("/")
 fun home(blog: Blog) -> Html<Msg> {
-    div([], [
-        h1([], [text("Home")]),
-        link_to(url_for(post, slug = "hello world"), [text("hello")]),
-        link_to(url_for(archive, year = 2024, page = 2), [text("2024")]),
-    ])
+    div {
+        h1 { "Home" }
+        link_to(url_for(post, slug = "hello world")) { "hello" }
+        link_to(url_for(archive, year = 2024, page = 2)) { "2024" }
+    }
 }
 
 @app.route("/blog/{slug}")
 fun post(blog: Blog, slug: String) -> Html<Msg> {
-    div([], [h1([], [text("Post {slug}")]), text("opened {blog.opened}, last {blog.last}")])
+    div {
+        h1 { "Post {slug}" }
+        "opened {blog.opened}, last {blog.last}"
+    }
 }
 
 @app.route("/archive/{year}")
-fun archive(blog: Blog, year: Int, page: Int = 1, tag: String? = none, draft: Bool = false) -> Html<Msg> {
+fun archive(
+    blog: Blog,
+    year: Int,
+    page: Int = 1,
+    tag: String? = none,
+    draft: Bool = false,
+) -> Html<Msg> {
     text("archive {year} page {page} tag {tag ?? "-"} draft {draft}")
 }
 

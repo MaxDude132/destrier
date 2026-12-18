@@ -59,6 +59,16 @@ impl Diagnostic {
         }
     }
 
+    /// Changes every span of the diagnostic with `map`.
+    pub fn map_spans(&mut self, map: impl Fn(Span) -> Span) {
+        self.span = map(self.span);
+        if let Some(extra) = &mut self.extra {
+            for (span, _) in extra.related.iter_mut().chain(&mut extra.fixes) {
+                *span = map(*span);
+            }
+        }
+    }
+
     /// A replacement of the text at `span` that fixes the problem.
     pub fn with_fix(mut self, span: Span, replacement: impl Into<String>) -> Self {
         let extra = self.extra.get_or_insert_with(Box::default);

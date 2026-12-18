@@ -3,15 +3,15 @@ error: a form cannot fill the field `taken`
    |
  7 |     taken: Map<String, String>
    |            ^^^^^^^^^^^^^^^^^^^ not a form value
-22 |         form([on_submit_form(Msg.Saved)], []),
-   |               ^^^^^^^^^^^^^^^^^^^^^^^^^ read as a form here
+21 |     [form(on_submit_form = Msg.Saved), form(on_submit_form = Msg.Two), form(on_submit_form = make)]
+   |           ^^^^^^^^^^^^^^ read as a form here
    = help: a form in the page gives texts, numbers, true or false, dates, enums without fields, and lists of them
 
 error: the form's message takes the form's class only
-  --> check/page_form_class.dst:23:30
+  --> check/page_form_class.dst:21:62
    |
-23 |         form([on_submit_form(Msg.Two)], []),
-   |                              ^^^^^^^ 2 values
+21 |     [form(on_submit_form = Msg.Saved), form(on_submit_form = Msg.Two), form(on_submit_form = make)]
+   |                                                              ^^^^^^^ 2 values
    = help: give a message variant holding the form's class, `Msg.Saved` for `Saved { login: Login }`, or a function taking one: `fun saved(login: Login) -> Msg`
 
 error: a form is read into a class

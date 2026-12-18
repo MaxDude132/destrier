@@ -154,6 +154,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         }
 
         if let ExpressionKind::Field { object, field } = &callee.kind {
+            // `Bytes.from_hex(...)`
+            if let ExpressionKind::Name(name) = &object.kind
+                && name == "Bytes"
+                && self.lookup(name).is_none()
+                && !self.class_names.contains_key(name)
+            {
+                return self.bytes_static(&field.name, arguments, span);
+            }
             // `Class.static_method(...)`
             if let ExpressionKind::Name(name) = &object.kind
                 && self.lookup(name).is_none()
@@ -596,6 +604,19 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.call_with_values(callable, Some(receiver), arguments, span, false)
     }
 
+    /// A method called on borrowed values: a borrowed parameter gets the
+    /// value as it is, an owned one a counted reference.
+    pub(super) fn call_borrowing(
+        &mut self,
+        callable: Callable,
+        receiver: Value<'ctx>,
+        arguments: Vec<Value<'ctx>>,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let arguments = arguments.into_iter().map(|value| (value, false)).collect();
+        self.call_with_arguments(callable, Some((receiver, false)), arguments, span, false)
+    }
+
     fn call_with_values(
         &mut self,
         callable: Callable,
@@ -1032,9 +1053,25 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     // ----- Text --------------------------------------------------------------
 
     /// `value.to_string()`, consuming the value.
+    /// What a failed `expect` reports: `file.dst:12:5: expect(total == 42)`.
+    fn expect_place(&self, span: Span) -> String {
+        let Some(source) = self.source else {
+            return "expect".to_string();
+        };
+        let file = source.file(span.start);
+        let (line, column) = file.line_column(span.start);
+        let name = file.name.strip_prefix("./").unwrap_or(&file.name);
+        format!("{name}:{line}:{column}: {}", file.slice(span))
+    }
+
     pub(super) fn text_of(&mut self, value: Value<'ctx>, span: Span) -> Result<Value<'ctx>> {
         let text = match value.ty.clone() {
             CType::String => return Ok(value),
+            CType::Bytes => {
+                let text = self.call_runtime_value("destrier_bytes_to_hex", &[value.value])?;
+                self.release(value.value, &value.ty)?;
+                text
+            }
             CType::Int => {
                 let text = self.call_runtime_value("destrier_int_to_string", &[value.value])?;
                 self.release(value.value, &value.ty)?;
@@ -1066,6 +1103,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             CType::Class(instance) if self.class_of(instance) == self.division_by_zero => {
                 self.release(value.value, &value.ty)?;
                 self.string_literal("division by zero").into()
+            }
+            CType::Class(instance) if self.class_of(instance) == self.negative_exponent => {
+                self.release(value.value, &value.ty)?;
+                self.string_literal("negative exponent").into()
             }
             CType::Class(instance) if self.class_of(instance) == self.float_error => {
                 // `FloatError.to_string()`.
@@ -1145,6 +1186,53 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
     // ----- Built-in functions ------------------------------------------------
 
+    /// The entry class of the store a store function's first argument
+    /// names (see `crate::stores`).
+    fn store_entry(&mut self, arguments: &[Argument], span: Span) -> Result<CType> {
+        let store = arguments
+            .first()
+            .and_then(|argument| match &argument.value.kind {
+                ExpressionKind::String(parts) => match parts.as_slice() {
+                    [StringPart::Text(text)] => Some(text.clone()),
+                    _ => None,
+                },
+                _ => None,
+            });
+        let wanted = format!("{}{}", store.unwrap_or_default(), crate::stores::ENTRY);
+        let class = self
+            .checked
+            .types
+            .classes
+            .iter()
+            .position(|class| class.name == wanted)
+            .ok_or_else(|| CodegenError::new("internal error: no store entry class", span))?;
+        self.concretize(&Type::Class(class))
+            .ok_or_else(|| CodegenError::new("internal error: a store entry is concrete", span))
+    }
+
+    /// The class an `sql_batch_*` call names with its first argument.
+    fn batch_class(&mut self, arguments: &[Argument], span: Span) -> Result<CType> {
+        let wanted = arguments
+            .first()
+            .and_then(|argument| match &argument.value.kind {
+                ExpressionKind::String(parts) => match parts.as_slice() {
+                    [StringPart::Text(text)] => Some(text.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap_or_default();
+        let class = self
+            .checked
+            .types
+            .classes
+            .iter()
+            .position(|class| class.name == wanted)
+            .ok_or_else(|| CodegenError::new("internal error: no class for a batch", span))?;
+        self.concretize(&Type::Class(class))
+            .ok_or_else(|| CodegenError::new("internal error: a batch's class is concrete", span))
+    }
+
     fn built_in_call(
         &mut self,
         name: &str,
@@ -1155,7 +1243,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             return Ok(None);
         };
         let names: Vec<String> = match name {
-            "print" => vec!["value".into()],
+            "print" | "eprint" => vec!["value".into()],
             "read_line"
             | "system_seed"
             | "now"
@@ -1163,12 +1251,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "arguments"
             | "temporary_folder_path" => Vec::new(),
             "environment" => vec!["name".into()],
-            "read_file" | "delete_file" | "file_exists" | "list_folder" | "create_folder"
-            | "delete_folder" | "zone_data" => {
+            "read_file" | "read_bytes" | "delete_file" | "file_exists" | "list_folder"
+            | "create_folder" | "delete_folder" | "zone_data" => {
                 vec!["path".into()]
             }
             "write_file" | "append_file" => vec!["path".into(), "contents".into()],
             "panic" => vec!["message".into()],
+            "exit" => vec!["code".into()],
+            "expect" => vec!["condition".into()],
+            crate::expect::COMPARED => vec!["condition".into(), "left".into(), "right".into()],
             "pause" => vec!["nanoseconds".into()],
             "server_run" => vec![
                 "host".into(),
@@ -1183,10 +1274,33 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "server_publish" => vec!["topic".into(), "text".into()],
             "browser_next" => vec!["handler".into()],
             "server_fields" => vec!["text".into()],
-            "server_state" | "security_run" | "mail_run" => {
+            "process_run" => vec!["request".into()],
+            "bytes_text" => vec!["bytes".into()],
+            "regex_run" => vec![
+                "pattern".into(),
+                "text".into(),
+                "start".into(),
+                "mode".into(),
+            ],
+            "regex_error" | "regex_names" => vec!["pattern".into()],
+            "hash_run" => vec!["algorithm".into(), "secret".into(), "data".into()],
+            "server_state" | "security_run" | "mail_run" | "log_run" => {
                 vec!["operation".into(), "arguments".into()]
             }
             "server_stream" => vec!["connection".into(), "text".into()],
+            "redis_run" => vec![
+                "target".into(),
+                "operation".into(),
+                "url".into(),
+                "words".into(),
+            ],
+            "redis_listen" => vec!["target".into(), "url".into(), "key".into()],
+            "redis_subscribe" => vec![
+                "target".into(),
+                "url".into(),
+                "key".into(),
+                "handler".into(),
+            ],
             "sql_run" => vec![
                 "name".into(),
                 "driver".into(),
@@ -1198,6 +1312,22 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ],
             "http_open" => Vec::new(),
             "http_close" => vec!["client".into()],
+            "store_get" | "store_forget" => vec!["store".into(), "limit".into(), "key".into()],
+            "store_put" => vec![
+                "store".into(),
+                "limit".into(),
+                "key".into(),
+                "value".into(),
+                "nanoseconds".into(),
+            ],
+            "store_swap" => vec![
+                "store".into(),
+                "limit".into(),
+                "key".into(),
+                "expected".into(),
+                "value".into(),
+                "nanoseconds".into(),
+            ],
             "client_read" | "client_write" => vec![
                 "client".into(),
                 "method".into(),
@@ -1213,6 +1343,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "body".into(),
                 "milliseconds".into(),
             ],
+            "sql_batch_new" => vec!["class".into(), "rows".into(), "count".into()],
+            "sql_batch_get" => vec!["class".into(), "batch".into(), "slot".into()],
+            "sql_batch_put" => vec![
+                "class".into(),
+                "batch".into(),
+                "slot".into(),
+                "value".into(),
+            ],
+            "sql_batch_claim" | "sql_batch_drop" => vec!["batch".into(), "slot".into()],
             "code_of" => vec!["character".into()],
             "character_of" => vec!["code".into()],
             "json_quoted" | "json_tokens" => vec!["text".into()],
@@ -1228,10 +1367,58 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ty: CType::Unit,
         };
         Ok(Some(match name {
-            "print" => {
+            "expect" | crate::expect::COMPARED => {
+                let mut values = values.into_iter();
+                let condition = values.next().expect("a condition");
+                // The two sides of a comparison, as text.
+                let mut shown = Vec::new();
+                for side in values {
+                    // Text is shown in quotes, so that `"1"` and `1` differ.
+                    let quoted = matches!(side.ty, CType::String);
+                    let text = self.text_of(side, span)?;
+                    shown.push(if quoted {
+                        let quoted =
+                            self.call_runtime_value("destrier_string_quote", &[text.value])?;
+                        self.release(text.value, &CType::String)?;
+                        Value {
+                            value: quoted,
+                            ty: CType::String,
+                        }
+                    } else {
+                        text
+                    });
+                }
+                let failed = self.append_block("expect.failed");
+                let after = self.append_block("expect.after");
+                self.builder.build_conditional_branch(
+                    condition.value.into_int_value(),
+                    after,
+                    failed,
+                )?;
+                self.builder.position_at_end(failed);
+                let place = self.string_literal(&self.expect_place(span));
+                let null = self.null();
+                let (left, right) = match shown.as_slice() {
+                    [left, right] => (left.value, right.value),
+                    _ => (null.into(), null.into()),
+                };
+                self.call_runtime("destrier_expect_failed", &[place.into(), left, right])?;
+                self.builder.build_unconditional_branch(after)?;
+                self.builder.position_at_end(after);
+                for text in shown {
+                    self.release(text.value, &CType::String)?;
+                }
+                unit
+            }
+            "print" | "eprint" => {
                 let value = values.into_iter().next().expect("one argument");
                 let text = self.text_of(value, span)?;
-                self.call_runtime("destrier_print", &[text.value])?;
+                let function = if name == "print" {
+                    "destrier_print"
+                } else {
+                    "destrier_eprint"
+                };
+                self.call_runtime(function, &[text.value])?;
                 self.release(text.value, &CType::String)?;
                 unit
             }
@@ -1254,6 +1441,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     .into_pointer_value();
                 let failed = self.builder.build_is_null(contents, "")?;
                 self.file_result(path, CType::String, contents.into(), failed, slot, span)?
+            }
+            "read_bytes" => {
+                let path = values[0].clone();
+                let slot = self.entry_alloca(&CType::String)?;
+                let contents = self
+                    .call_runtime_value("destrier_read_bytes", &[path.value, slot.into()])?
+                    .into_pointer_value();
+                let failed = self.builder.build_is_null(contents, "")?;
+                self.file_result(path, CType::Bytes, contents.into(), failed, slot, span)?
             }
             "list_folder" => {
                 let path = values[0].clone();
@@ -1336,6 +1532,64 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::List(Rc::new(CType::String)),
                 }
             }
+            "regex_run" => {
+                let [pattern, text, start, mode] =
+                    <[Value<'ctx>; 4]>::try_from(values).expect("four arguments");
+                let info = self.type_info(&CType::Int)?;
+                let found = self.call_runtime_value(
+                    "destrier_regex_run",
+                    &[
+                        pattern.value,
+                        text.value,
+                        start.value,
+                        mode.value,
+                        info.into(),
+                    ],
+                )?;
+                self.release(pattern.value, &CType::String)?;
+                self.release(text.value, &CType::String)?;
+                self.release(start.value, &CType::Int)?;
+                self.release(mode.value, &CType::Int)?;
+                Value {
+                    value: found,
+                    ty: CType::List(Rc::new(CType::Int)),
+                }
+            }
+            "hash_run" => {
+                let [algorithm, secret, data] =
+                    <[Value<'ctx>; 3]>::try_from(values).expect("three arguments");
+                let digest = self.call_runtime_value(
+                    "destrier_hash_run",
+                    &[algorithm.value, secret.value, data.value],
+                )?;
+                self.release(algorithm.value, &CType::String)?;
+                self.release(secret.value, &CType::String)?;
+                self.release(data.value, &CType::Bytes)?;
+                Value {
+                    value: digest,
+                    ty: CType::String,
+                }
+            }
+            "regex_error" => {
+                let pattern = values[0].clone();
+                let error = self.call_runtime_value("destrier_regex_error", &[pattern.value])?;
+                self.release(pattern.value, &CType::String)?;
+                Value {
+                    value: error,
+                    ty: CType::String,
+                }
+            }
+            "regex_names" => {
+                let pattern = values[0].clone();
+                let info = self.type_info(&CType::String)?;
+                let names =
+                    self.call_runtime_value("destrier_regex_names", &[pattern.value, info.into()])?;
+                self.release(pattern.value, &CType::String)?;
+                Value {
+                    value: names,
+                    ty: CType::List(Rc::new(CType::String)),
+                }
+            }
             "json_token_position" => {
                 let [text, index] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
                 let position = self
@@ -1397,6 +1651,76 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::String,
                 }
             }
+            // The same object, as the server's protocol text.
+            "bytes_text" => Value {
+                value: values[0].value,
+                ty: CType::String,
+            },
+            "redis_run" => {
+                let [target, operation, url, words] =
+                    <[Value<'ctx>; 4]>::try_from(values).expect("four arguments");
+                let info = self.type_info(&CType::String)?;
+                let result = self.call_runtime_value(
+                    "destrier_redis_run",
+                    &[
+                        target.value,
+                        operation.value,
+                        url.value,
+                        words.value,
+                        info.into(),
+                    ],
+                )?;
+                for text in [target, operation, url] {
+                    self.release(text.value, &CType::String)?;
+                }
+                self.release(words.value, &words.ty)?;
+                Value {
+                    value: result,
+                    ty: CType::List(Rc::new(CType::String)),
+                }
+            }
+            "redis_listen" => {
+                let [target, url, key] =
+                    <[Value<'ctx>; 3]>::try_from(values).expect("three arguments");
+                let info = self.type_info(&CType::String)?;
+                let result = self.call_runtime_value(
+                    "destrier_redis_listen",
+                    &[target.value, url.value, key.value, info.into()],
+                )?;
+                for text in [target, url, key] {
+                    self.release(text.value, &CType::String)?;
+                }
+                Value {
+                    value: result,
+                    ty: CType::Generator(Rc::new(CType::String)),
+                }
+            }
+            "redis_subscribe" => {
+                let [target, url, key, handler] =
+                    <[Value<'ctx>; 4]>::try_from(values).expect("four arguments");
+                let CType::Function(function_type) = handler.ty.clone() else {
+                    return Err(CodegenError::new(
+                        "internal error: a channel's handler is a function",
+                        span,
+                    ));
+                };
+                let adapter = self.adapter(&function_type)?;
+                self.call_runtime(
+                    "destrier_redis_subscribe",
+                    &[
+                        target.value,
+                        url.value,
+                        key.value,
+                        handler.value,
+                        adapter.as_global_value().as_pointer_value().into(),
+                    ],
+                )?;
+                for text in [target, url, key] {
+                    self.release(text.value, &CType::String)?;
+                }
+                self.release(handler.value, &handler.ty)?;
+                unit
+            }
             "server_fields" => {
                 let text = values[0].clone();
                 let info = self.type_info(&CType::String)?;
@@ -1408,18 +1732,28 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::List(Rc::new(CType::String)),
                 }
             }
-            short @ ("server_state" | "security_run" | "mail_run") => {
+            short @ ("server_state" | "security_run" | "mail_run" | "log_run") => {
                 let [operation, arguments] =
                     <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
                 let runtime = match short {
                     "server_state" => "destrier_server_state",
                     "security_run" => "destrier_security_run",
+                    "log_run" => "destrier_log_run",
                     _ => "destrier_mail_run",
                 };
                 let result =
                     self.call_runtime_value(runtime, &[operation.value, arguments.value])?;
                 self.release(operation.value, &CType::String)?;
                 self.release(arguments.value, &CType::String)?;
+                Value {
+                    value: result,
+                    ty: CType::String,
+                }
+            }
+            "process_run" => {
+                let [request] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
+                let result = self.call_runtime_value("destrier_process_run", &[request.value])?;
+                self.release(request.value, &CType::String)?;
                 Value {
                     value: result,
                     ty: CType::String,
@@ -1524,6 +1858,159 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let ty = CType::List(Rc::new(CType::String));
                 self.file_result(name, ty, cells.into(), failed, slot, span)?
             }
+            "store_get" => {
+                let [store, limit, key] =
+                    <[Value<'ctx>; 3]>::try_from(values).expect("three arguments");
+                let entry = self.store_entry(arguments, span)?;
+                // The runtime hands out another reference, or null.
+                let found = self
+                    .call_runtime_value(
+                        "destrier_store_get",
+                        &[store.value, limit.value, key.value],
+                    )?
+                    .into_pointer_value();
+                for (value, ty) in [
+                    (store, CType::String),
+                    (limit, CType::Int),
+                    (key, CType::String),
+                ] {
+                    self.release(value.value, &ty)?;
+                }
+                let present = self.builder.build_is_not_null(found, "")?;
+                let ty = CType::Optional(Rc::new(entry));
+                Value {
+                    value: self.build_struct(&ty, &[present.into(), found.into()])?,
+                    ty,
+                }
+            }
+            "store_put" | "store_forget" => {
+                let mut values = values.into_iter();
+                let store = values.next().expect("a store");
+                let limit = values.next().expect("a limit");
+                let key = values.next().expect("a key");
+                // The store takes the entry's reference.
+                let (entry, nanoseconds) = match (values.next(), values.next()) {
+                    (Some(entry), Some(nanoseconds)) => (entry.value, nanoseconds.value),
+                    _ => (
+                        self.pointer_type().const_null().into(),
+                        self.small_int(-1).into(),
+                    ),
+                };
+                self.call_runtime(
+                    "destrier_store_put",
+                    &[store.value, limit.value, key.value, entry, nanoseconds],
+                )?;
+                for (value, ty) in [
+                    (store, CType::String),
+                    (limit, CType::Int),
+                    (key, CType::String),
+                ] {
+                    self.release(value.value, &ty)?;
+                }
+                self.release(nanoseconds, &CType::Int)?;
+                unit
+            }
+            "store_swap" => {
+                let [store, limit, key, expected, entry, nanoseconds] =
+                    <[Value<'ctx>; 6]>::try_from(values).expect("six arguments");
+                // Compared by address: the object read before, or null.
+                let expected_pointer = self.extract(expected.value, 1)?;
+                let present = self.extract(expected.value, 0)?.into_int_value();
+                let null = self.pointer_type().const_null();
+                let expected_address =
+                    self.builder
+                        .build_select(present, expected_pointer, null.into(), "")?;
+                let swapped = self.call_runtime_value(
+                    "destrier_store_swap",
+                    &[
+                        store.value,
+                        limit.value,
+                        key.value,
+                        expected_address,
+                        entry.value,
+                        nanoseconds.value,
+                    ],
+                )?;
+                for (value, ty) in [
+                    (store, CType::String),
+                    (limit, CType::Int),
+                    (key, CType::String),
+                    (nanoseconds, CType::Int),
+                ] {
+                    self.release(value.value, &ty)?;
+                }
+                self.release(expected.value, &expected.ty)?;
+                Value {
+                    value: swapped,
+                    ty: CType::Bool,
+                }
+            }
+            "sql_batch_new" => {
+                let [class, rows, count] =
+                    <[Value<'ctx>; 3]>::try_from(values).expect("three arguments");
+                // The batch takes the rows' reference.
+                let batch =
+                    self.call_runtime_value("destrier_sql_batch_new", &[rows.value, count.value])?;
+                self.release(class.value, &CType::String)?;
+                self.release(count.value, &CType::Int)?;
+                Value {
+                    value: batch,
+                    ty: CType::String,
+                }
+            }
+            "sql_batch_get" => {
+                let [class, batch, slot] =
+                    <[Value<'ctx>; 3]>::try_from(values).expect("three arguments");
+                let held = self.batch_class(arguments, span)?;
+                // Another reference, or null.
+                let found = self
+                    .call_runtime_value("destrier_sql_batch_get", &[batch.value, slot.value])?
+                    .into_pointer_value();
+                self.release(class.value, &CType::String)?;
+                self.release(batch.value, &CType::String)?;
+                self.release(slot.value, &CType::Int)?;
+                let present = self.builder.build_is_not_null(found, "")?;
+                let ty = CType::Optional(Rc::new(held));
+                Value {
+                    value: self.build_struct(&ty, &[present.into(), found.into()])?,
+                    ty,
+                }
+            }
+            "sql_batch_put" => {
+                let [class, batch, slot, held] =
+                    <[Value<'ctx>; 4]>::try_from(values).expect("four arguments");
+                // The batch takes the value's reference.
+                self.call_runtime(
+                    "destrier_sql_batch_put",
+                    &[batch.value, slot.value, held.value],
+                )?;
+                self.release(class.value, &CType::String)?;
+                self.release(batch.value, &CType::String)?;
+                self.release(slot.value, &CType::Int)?;
+                unit
+            }
+            "sql_batch_drop" => {
+                let [batch, slot] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let null = self.pointer_type().const_null();
+                self.call_runtime(
+                    "destrier_sql_batch_put",
+                    &[batch.value, slot.value, null.into()],
+                )?;
+                self.release(batch.value, &CType::String)?;
+                self.release(slot.value, &CType::Int)?;
+                unit
+            }
+            "sql_batch_claim" => {
+                let [batch, slot] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let claimed = self
+                    .call_runtime_value("destrier_sql_batch_claim", &[batch.value, slot.value])?;
+                self.release(batch.value, &CType::String)?;
+                self.release(slot.value, &CType::Int)?;
+                Value {
+                    value: claimed,
+                    ty: CType::Bool,
+                }
+            }
             "http_open" => {
                 let number = self.call_runtime_value("destrier_http_open", &[])?;
                 Value {
@@ -1568,7 +2055,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     self.release(value.value, &ty)?;
                 }
                 let failed = self.builder.build_is_null(answer, "")?;
-                self.file_result(url, CType::String, answer.into(), failed, slot, span)?
+                self.file_result(url, CType::Bytes, answer.into(), failed, slot, span)?
             }
             "http_read" | "http_write" | "browser_fetch" => {
                 let [method, url, headers, body, milliseconds] =
@@ -1596,7 +2083,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     self.release(value.value, &ty)?;
                 }
                 let failed = self.builder.build_is_null(answer, "")?;
-                self.file_result(url, CType::String, answer.into(), failed, slot, span)?
+                let ty = if name == "browser_fetch" {
+                    CType::String
+                } else {
+                    CType::Bytes
+                };
+                self.file_result(url, ty, answer.into(), failed, slot, span)?
             }
             "arguments" => {
                 let info = self.type_info(&CType::String)?;
@@ -1680,6 +2172,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let slot = self.entry_alloca(&CType::String)?;
                 self.builder.build_store(slot, message)?;
                 self.file_result(path, CType::Unit, self.unit_value(), failed, slot, span)?
+            }
+            "exit" => {
+                let code = values.into_iter().next().expect("one argument");
+                self.call_runtime("destrier_exit", &[code.value])?;
+                self.builder.build_unreachable()?;
+                self.start_dead_block();
+                self.never()
             }
             _ => {
                 let message = values.into_iter().next().expect("one argument");
@@ -1812,7 +2311,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     || self.class_of(*instance) == self.index_error
                     || self.class_of(*instance) == self.key_error
                     || self.class_of(*instance) == self.division_by_zero
-                    || self.class_of(*instance) == self.float_error =>
+                    || self.class_of(*instance) == self.float_error
+                    || self.class_of(*instance) == self.negative_exponent =>
             {
                 let value = self.own(receiver.clone(), owned)?;
                 return Ok(Some(self.text_of(value, span)?));

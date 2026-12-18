@@ -1,0 +1,188 @@
+// Redis: keys declared in a database on Redis, and stores kept in Redis.
+//
+//     from redis import redis, RedisError
+//
+//     database Cache on redis(environment("REDIS_URL") ?? "redis://localhost") {
+//         list Inbox(user: Int): Message
+//         counter Visits(page: String)
+//         channel News: String
+//     }
+//
+//     Inbox(5).push(message)!
+//     Visits("/").add()!
+//
+// The compiler turns each key into a class whose functions send Redis
+// commands; values are kept as JSON. All of it is native: the client speaks
+// RESP itself, over TLS (the bundled Mbed TLS) for rediss:// URLs.
+
+from sql import Location
+
+from time import Duration
+from json import JsonError
+
+// Why a Redis command failed: no connection, a refused sign-in, an error
+// reply, or a value that is not of its key's type.
+class RedisError {
+    message: String
+
+    fun to_string() -> String {
+        self.message
+    }
+
+    // A server handler failing with it answers 503 Service Unavailable.
+    fun status() -> Int {
+        503
+    }
+}
+
+// Where a database on Redis (its tables and keys), or a store, lives:
+// `redis(url)`, with a URL redis://[user:password@]host[:port][/database]
+// or rediss:// for TLS.
+fun redis(url: String) -> Location {
+    Location("redis", url)
+}
+
+// What a command sent with a block's `run` gives. `kind` is "nothing",
+// "text", "number", "list" or "error"; `text` holds the text or the error,
+// `number` the number, `items` the list's replies.
+class Reply {
+    kind: String
+    text: String = ""
+    number: Int = 0
+    items: List<Reply> = []
+}
+
+// ----- Used by the code the compiler writes -------------------------------------
+//
+// The runtime answers each command with a list of texts: "ok", "held" (a
+// write inside an atomic group, sent when it commits) or "error" and why,
+// then the reply: "_" for nothing, "$text", ":number", "-error", and "*n"
+// before the n items of a list.
+
+fun reply_checked(tokens: List<String>) -> List<String> ! RedisError {
+    if (tokens.get(0) ?? "") == "error" {
+        fail RedisError(tokens.get(1) ?? "unknown error")
+    }
+    tokens
+}
+
+fun reply_done(tokens: List<String>) -> Unit ! RedisError {
+    if (tokens.get(0) ?? "") == "error" {
+        fail RedisError(tokens.get(1) ?? "unknown error")
+    }
+}
+
+// For stores, whose functions cannot fail: a Redis failure stops the
+// program (or the request).
+fun reply_sure(tokens: List<String>) -> List<String> {
+    if (tokens.get(0) ?? "") == "error" {
+        panic("redis: {tokens.get(1) ?? "unknown error"}")
+    }
+    tokens
+}
+
+fun reply_ensured(tokens: List<String>) {
+    if (tokens.get(0) ?? "") == "error" {
+        panic("redis: {tokens.get(1) ?? "unknown error"}")
+    }
+}
+
+fun reply_held(tokens: List<String>) -> Bool {
+    (tokens.get(0) ?? "") == "held"
+}
+
+fun reply_conflict(tokens: List<String>) -> Bool {
+    (tokens.get(0) ?? "") == "conflict"
+}
+
+fun reply_text(tokens: List<String>) -> String? {
+    token = tokens.get(1) ?? return none
+    if token.starts_with("$") {
+        token.slice(1, token.length())
+    } else {
+        none
+    }
+}
+
+fun reply_number(tokens: List<String>) -> Int {
+    token = tokens.get(1) ?? return 0
+    if token.starts_with(":") || token.starts_with("$") {
+        token.slice(1, token.length()).to_int() ?? 0
+    } else {
+        0
+    }
+}
+
+fun reply_texts(tokens: List<String>) -> List<String> {
+    fun is_text(token: String) -> Bool {
+        token.starts_with("$")
+    }
+    fun text(token: String) -> String {
+        token.slice(1, token.length())
+    }
+    tokens.skip(2).filter(is_text).map(text)
+}
+
+fun reply_pairs(tokens: List<String>) -> List<Pair<String, String>> {
+    texts = reply_texts(tokens)
+    pairs = for index in 0..(texts.length() / 2) {
+        Pair(texts.get(2 * index) ?? "", texts.get(2 * index + 1) ?? "")
+    }
+    pairs.to_list()
+}
+
+fun reply_of(tokens: List<String>) -> Reply ! RedisError {
+    reply_checked(tokens)!
+    reply_at(tokens, 1).reply
+}
+
+class ReplyRead {
+    reply: Reply
+    next: Int
+}
+
+fun reply_at(tokens: List<String>, at: Int) -> ReplyRead {
+    token = tokens.get(at) ?? return ReplyRead(Reply("nothing"), at + 1)
+    rest = token.slice(1, token.length())
+    if token.starts_with("*") {
+        fun gather(found: List<Reply>, position: Int, left: Int) -> ReplyRead {
+            if left <= 0 {
+                return ReplyRead(Reply("list", items = found), position)
+            }
+            item = reply_at(tokens, position)
+            gather(found.append(item.reply), item.next, left - 1)
+        }
+        return gather([], at + 1, rest.to_int() ?? 0)
+    }
+    reply = if token.starts_with("$") {
+        Reply("text", text = rest)
+    } else if token.starts_with(":") {
+        Reply("number", number = rest.to_int() ?? 0)
+    } else if token.starts_with("-") {
+        Reply("error", text = rest)
+    } else {
+        Reply("nothing")
+    }
+    ReplyRead(reply, at + 1)
+}
+
+fun reply_corrupt(error: JsonError) -> RedisError {
+    RedisError("a value in Redis is not of its key's type: {error}")
+}
+
+fun reply_milliseconds(after: Duration) -> String {
+    "{(after.nanoseconds / 1000000).maximum(1)}"
+}
+
+// SET, with the expiry: `expires`, or kept as it was (`keep`), or none.
+fun reply_set(key: String, value: String, expires: Duration?, keep: Bool) -> List<String> {
+    expires? {
+        ["SET", key, value, "PX", reply_milliseconds(expires)]
+    } else {
+        if keep {
+            ["SET", key, value, "KEEPTTL"]
+        } else {
+            ["SET", key, value]
+        }
+    }
+}

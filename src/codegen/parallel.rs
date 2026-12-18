@@ -147,8 +147,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         span: Span,
         used: bool,
     ) -> Result<Option<Value<'ctx>>> {
-        // Working out a return type compiles into a scratch function.
-        if matches!(self.state().returns.base(), Returns::Inferring(_)) {
+        // Working out a return type compiles into a scratch function, and
+        // the debugger runs statements in order.
+        if self.debugging() || matches!(self.state().returns.base(), Returns::Inferring(_)) {
             return Ok(None);
         }
         let Some(plan) = self.plans.get(&span).cloned() else {
@@ -298,11 +299,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ExpressionKind::Call { callee, .. } => match &callee.kind {
                 ExpressionKind::Name(name) => {
                     let built_in = crate::modules::built_in_function(name);
-                    let builtin_file =
-                        built_in.is_some_and(|short| !matches!(short, "print" | "panic"));
+                    let builtin_file = built_in.is_some_and(|short| {
+                        !matches!(short, "print" | "eprint" | "panic" | "exit" | "expect")
+                    });
                     let program_function = self.function_names.contains_key(name);
                     let class = self.class_names.contains_key(name);
-                    let value = !program_function && !class && built_in.is_none();
+                    // `Map(...)` and `Set(...)` build a collection from the
+                    // items written in the call (visited on their own), like
+                    // a list literal: a default `aria: Map<...> = Map()`
+                    // is no task's worth of work.
+                    let collection =
+                        matches!(name.as_str(), "Map" | "Set") && self.lookup(name).is_none();
+                    let value = !program_function && !class && !collection && built_in.is_none();
                     if builtin_file || program_function || value {
                         found = true;
                     }
@@ -479,6 +487,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     this.bind(name, value, ty.clone(), false);
                 }
                 this.narrow_names(&narrowed)?;
+                this.probe(statement_span(statement).start)?;
                 let made = match statement {
                     Statement::Binding { .. } => {
                         let value = this.lower_binding_value(statement)?;
@@ -1222,7 +1231,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 }
 
-fn statement_span(statement: &Statement) -> Span {
+pub(super) fn statement_span(statement: &Statement) -> Span {
     match statement {
         Statement::Binding { span, .. } => *span,
         Statement::Expression(expression) => expression.span,
@@ -1286,6 +1295,7 @@ pub(super) fn visit(expression: &Expression, f: &mut impl FnMut(&Expression)) {
         }
         ExpressionKind::List(items) => items.iter().for_each(|item| visit(item, f)),
         ExpressionKind::Partial { captured, .. } => captured.iter().for_each(|item| visit(item, f)),
+        ExpressionKind::Foreign(call) => call.arguments.iter().for_each(|item| visit(item, f)),
         ExpressionKind::Unary { operand, .. } => visit(operand, f),
         ExpressionKind::Binary { left, right, .. } => {
             visit(left, f);
