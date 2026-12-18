@@ -33,6 +33,7 @@ pub mod json;
 pub mod lexer;
 pub mod lift;
 pub mod modules;
+pub mod objects;
 pub mod packages;
 pub mod pages_fix;
 pub mod parser;

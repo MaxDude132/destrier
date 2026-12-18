@@ -122,12 +122,16 @@ pub fn split(program: &Program, checked: &Checked, graph: &ProgramGraph) -> Opti
                 items.extend(statements.into_iter().map(Item::Statement));
             }
             Item::Function(mut function) => {
-                splitter.block(&mut function.body);
+                if !written_by_the_compiler(&function.name.name) {
+                    splitter.block(&mut function.body);
+                }
                 items.push(Item::Function(function));
             }
             Item::Class(mut class) => {
                 for method in &mut class.methods {
-                    splitter.block(&mut method.body);
+                    if !written_by_the_compiler(&method.name.name) {
+                        splitter.block(&mut method.body);
+                    }
                 }
                 items.push(Item::Class(class));
             }
@@ -145,6 +149,16 @@ pub fn split(program: &Program, checked: &Checked, graph: &ProgramGraph) -> Opti
         checked,
         gates: splitter.gates,
     })
+}
+
+/// Whether a function or method is one the compiler writes (its name has
+/// a `#`: the database's queries and migrations, the admin's handlers).
+/// Their statements build SQL text and parameters around one call of the
+/// database: parts far too small for another thread, and a function with a
+/// split statement is compiled twice (see `lower_function_body_with`), which
+/// for the code written for each table cost more to build than it could win.
+fn written_by_the_compiler(name: &str) -> bool {
+    name.contains('#')
 }
 
 struct Splitter<'a> {

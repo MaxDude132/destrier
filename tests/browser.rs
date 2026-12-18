@@ -1967,3 +1967,45 @@ app.serve(port = 0)!
     let _ = child.kill();
     let _ = child.wait();
 }
+
+/// A program with many functions is written as parts on several threads
+/// (src/objects.rs), and an edit writes again only the parts it changed:
+/// the others come from the cache.
+#[test]
+fn a_big_program_is_written_in_parts_and_an_edit_rewrites_few() {
+    let work = work("parts");
+    let program = |base: usize| {
+        let mut text = String::new();
+        let mut total = String::from("0");
+        for index in 0..300 {
+            let value = if index == 7 { base } else { index };
+            text.push_str(&format!(
+                "fun f{index}(n: Int) -> Int {{\n    if n <= 0 {{\n        return {value}\n    }}\n    f{index}(n - 1) + 1\n}}\n\n"
+            ));
+            total.push_str(&format!(" + f{index}(3)"));
+        }
+        text.push_str(&format!("print({total})\n"));
+        text
+    };
+    std::fs::write(work.join("many.dst"), program(7)).unwrap();
+    let cache = work.join("cache");
+    build_cached(&work, "many.dst", &cache);
+    let parts = cached(&cache, "part-");
+    assert_eq!(parts, 17, "16 parts of functions and one of data");
+    let run = || {
+        let output = Command::new(work.join("many"))
+            .output()
+            .expect("the program runs");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    // 0 + 1 + ... + 299, and 3 for each function.
+    assert_eq!(run(), (299 * 300 / 2 + 3 * 300).to_string());
+    std::fs::write(work.join("many.dst"), program(1007)).unwrap();
+    build_cached(&work, "many.dst", &cache);
+    let written = cached(&cache, "part-") - parts;
+    assert!(
+        (1..=4).contains(&written),
+        "{written} parts written again for one function changed"
+    );
+    assert_eq!(run(), (299 * 300 / 2 + 3 * 300 + 1000).to_string());
+}

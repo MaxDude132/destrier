@@ -415,6 +415,41 @@ pub enum Label {
 
 /// Infers effects and builds the dependency graph of every function and of
 /// the top-level statements. The program must have type checked.
+/// A graph built for a program and kept for code generation, which needs
+/// the same one: by the addresses of the program and its checked
+/// information, which stay put while both are borrowed.
+static KEPT: std::sync::Mutex<Option<(usize, usize, ProgramGraph)>> = std::sync::Mutex::new(None);
+
+fn identity(program: &Program, checked: &Checked) -> (usize, usize) {
+    (
+        program as *const Program as usize,
+        checked as *const Checked as usize,
+    )
+}
+
+/// Keeps `graph`, built for `program`, for [`build_or_kept`] (the atomic
+/// blocks' check builds it before code generation does).
+pub fn keep(program: &Program, checked: &Checked, graph: ProgramGraph) {
+    let (program, checked) = identity(program, checked);
+    if let Ok(mut kept) = KEPT.lock() {
+        *kept = Some((program, checked, graph));
+    }
+}
+
+/// The graph kept for this very program, or a new one.
+pub fn build_or_kept(program: &Program, checked: &Checked) -> ProgramGraph {
+    let wanted = identity(program, checked);
+    // Another program (a page built beside the server) leaves it there.
+    let kept = KEPT.lock().ok().and_then(|mut kept| match kept.as_ref() {
+        Some((program_at, checked_at, _)) if (*program_at, *checked_at) == wanted => kept.take(),
+        _ => None,
+    });
+    match kept {
+        Some((_, _, graph)) => graph,
+        None => build(program, checked),
+    }
+}
+
 pub fn build(program: &Program, checked: &Checked) -> ProgramGraph {
     let mut analyzer = Analyzer::new(program, checked);
     settle(&mut analyzer);

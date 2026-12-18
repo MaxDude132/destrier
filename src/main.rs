@@ -9,6 +9,37 @@ use std::process::ExitCode;
 mod dev;
 mod package_commands;
 
+/// Rust's allocations go to mimalloc (built by build.rs), as do LLVM's on
+/// Linux, where it replaces malloc.
+struct Mimalloc;
+
+unsafe extern "C" {
+    fn mi_malloc_aligned(size: usize, alignment: usize) -> *mut u8;
+    fn mi_zalloc_aligned(size: usize, alignment: usize) -> *mut u8;
+    fn mi_realloc_aligned(pointer: *mut u8, size: usize, alignment: usize) -> *mut u8;
+    fn mi_free(pointer: *mut u8);
+}
+
+// SAFETY: mimalloc's aligned functions honour the layout's size and
+// alignment, and free what they gave.
+unsafe impl std::alloc::GlobalAlloc for Mimalloc {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        unsafe { mi_malloc_aligned(layout.size(), layout.align()) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        unsafe { mi_zalloc_aligned(layout.size(), layout.align()) }
+    }
+    unsafe fn realloc(&self, pointer: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        unsafe { mi_realloc_aligned(pointer, size, layout.align()) }
+    }
+    unsafe fn dealloc(&self, pointer: *mut u8, _layout: std::alloc::Layout) {
+        unsafe { mi_free(pointer) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Mimalloc = Mimalloc;
+
 const USAGE: &str = "\
 Usage: dst <command> <file.dst>
        dst run <file.dst> [arguments for the program]...
@@ -572,10 +603,18 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
     // A program kept in the cache was checked when it was built.
     let kept = key.is_some_and(driver::program_cached);
     if !kept && destrier::sql::uses_databases(&checked) {
-        let problems = destrier::sql::atomic_problems(&graph::build(&program, &checked));
+        let program_graph = graph::build(&program, &checked);
+        let problems = destrier::sql::atomic_problems(&program_graph);
         if !problems.is_empty() {
             eprint!("{}", render_all(&problems, &source));
             return ExitCode::FAILURE;
+        }
+        // Code generation needs the same graph.
+        if matches!(
+            command,
+            "build" | "run" | "test" | "migrate" | "admin-account"
+        ) {
+            graph::keep(&program, &checked, program_graph);
         }
     }
     driver::timed("program: atomic blocks checked", started);
