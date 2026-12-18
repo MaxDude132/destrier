@@ -58,11 +58,34 @@ fun dangling() -> Unit ! SqlError {
     }
 }
 
+// The first rows of a large filter, and their owners read together (one
+// query with hundreds of ids).
+fun first_rows() -> Unit ! SqlError {
+    found = Item.filter(Item.rank == 2).limit(300).all()!
+    owned = for item in found {
+        if item.owner!.id == item.owner_id { 1 } else { 0 }
+    }.to_list()
+    print("{found.length()} rows, {sum(owned)} with their owner")
+    page = Owner.filter(Owner.id > 0).order_by(Owner.name.descending()).limit(2).skip(3).all()!
+    print(page.map(name_of).join(", "))
+    ranked = Item.filter(Item.rank == 1).order_by(Item.owner_id.descending()).limit(3).all()!
+    print(ranked.map(owner_of).join(", "))
+}
+
+fun name_of(owner: Owner) -> String {
+    owner.name
+}
+
+fun owner_of(item: Item) -> String {
+    "{item.owner_id}"
+}
+
 fun run() -> Unit ! SqlError {
     ids = owners(1500)!
     print("{ids.length()} owners, ids from 1 to 1500: {sum(ids) == 1500 * 1501 / 2}")
     print("{items(ids)!} items")
     print(Item.filter(Item.rank == 2).count()!)
+    first_rows()!
     match failing() {
         Failure(problem) => print("refused: {problem}")
         _ => print("made")

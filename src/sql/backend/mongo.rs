@@ -412,11 +412,11 @@ impl Backend for Mongo {
     }
 
     /// A derived index: `createIndexes` with the columns' fields (`id` is
-    /// `_id`), 1 going up and -1 going down. The runtime runs it outside
+    /// `_id`), 1 going up and -1 going down, then `_id`. The runtime runs it outside
     /// any transaction, as it does every change of the schema.
     fn create_index(&self, schema: &Schema, index: &Index) -> String {
         let table = &schema.tables[index.table];
-        let keys: Vec<String> = index
+        let mut keys: Vec<String> = index
             .columns
             .iter()
             .map(|key| {
@@ -428,6 +428,12 @@ impl Backend for Mongo {
                 format!("{}: {}", json(field), if key.descending { -1 } else { 1 })
             })
             .collect();
+        // Rows that tie come in the order they were made (`_id`): a SQL
+        // database's index holds its key already, a MongoDB one must be
+        // given it to serve the order with no sort.
+        if !index.columns.iter().any(|key| key.name == "id") {
+            keys.push(format!("{}: 1", json("_id")));
+        }
         format!(
             "{{\"createIndexes\": {}, \"indexes\": [{{\"key\": {{{}}}, \"name\": {}}}]}}",
             json(&table.sql),

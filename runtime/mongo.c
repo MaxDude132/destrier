@@ -3911,11 +3911,9 @@ static void index_prefix(Builder *builder, Scope *outer, const char *alias, Meta
     char item[16];
     Bson *bson = stages->bson;
     if (listed) {
-        String *values[64];
+        // A batch of references reads up to 10,000 ids at once.
         size_t count = condition->count - 1;
-        if (count > 64) {
-            return;
-        }
+        String **values = allocate_bytes((count + 1) * sizeof(String *));
         size_t made = 0;
         bool known = true;
         for (size_t index = 0; index < count && known; index++) {
@@ -3941,6 +3939,7 @@ static void index_prefix(Builder *builder, Scope *outer, const char *alias, Meta
         for (size_t index = 0; index < made; index++) {
             destrier_release(values[index]);
         }
+        free(values);
         return;
     }
     String *value = constant_of(builder, other);
@@ -3989,6 +3988,133 @@ static void index_prefix(Builder *builder, Scope *outer, const char *alias, Meta
     }
 }
 
+static bool is_aggregate(Node *node);
+
+// The `$sort` of a query of one collection whose order is of its own
+// columns, written on its documents right after the `$match` an index can
+// serve, before each becomes a row (`$replaceWith`): there the index (the
+// order's columns, then `_id`, see the `mongo` backend) gives them in
+// order, and the `$limit` after stops reading once it has its rows; a
+// `$sort` after `$replaceWith` read and sorted every matching document.
+// The stages after keep the order. False when the order is not of the
+// collection's own columns (it is then sorted after the rows are made).
+// Whether the `$match` of `index_prefix` is the whole condition: each part
+// of its conjunction a column of `alias` (not a vector, which MongoDB would
+// match by an element) equal to, or in a list of, values known now.
+static bool prefix_covers(Builder *builder, const char *alias, MetaTable *table,
+                          Node *condition) {
+    if (condition == NULL) {
+        return true;
+    }
+    if (condition->kind == N_AND) {
+        return prefix_covers(builder, alias, table, condition->items[0]) &&
+               prefix_covers(builder, alias, table, condition->items[1]);
+    }
+    bool equal = condition->kind == N_COMPARE && condition->operator == '=';
+    bool listed = condition->kind == N_IN_LIST && !condition->negated;
+    if ((!equal && !listed) || condition->count < 2) {
+        return false;
+    }
+    Node *column = condition->items[0];
+    Node *other = condition->items[1];
+    if (equal && column->kind != N_COLUMN && other->kind == N_COLUMN) {
+        Node *swap = column;
+        column = other;
+        other = swap;
+    }
+    if (column->kind != N_COLUMN ||
+        (column->table != NULL && strcmp(column->table, alias) != 0)) {
+        return false;
+    }
+    if (strcmp(column->name, "id") != 0) {
+        MetaColumn *meta = meta_column(table, column->name);
+        if (meta == NULL || meta->kind == 'v') {
+            return false;
+        }
+    }
+    for (size_t index = 1; index < condition->count; index++) {
+        Node *value = equal ? other : condition->items[index];
+        if (value->kind == N_COLUMN) {
+            return false;
+        }
+        String *known = constant_of(builder, value);
+        bool usable = known != NULL && known->bytes[0] != 'n';
+        if (known != NULL) {
+            destrier_release(known);
+        }
+        if (!usable) {
+            return false;
+        }
+        if (equal) {
+            break;
+        }
+    }
+    return true;
+}
+
+// The `$sort` of a query of one collection (see below); with `covered`
+// (the `$match` before is the whole condition), its `$skip` and `$limit`
+// too, so that MongoDB reads no more than it gives. `*paged` says so.
+static bool sort_documents(Select *select, MetaTable *table, char mode, Stages *stages,
+                           bool covered, bool *paged) {
+    bool sorted = select->order_count > 0 || mode == 'c' || select->limit >= 0 ||
+                  select->offset > 0;
+    if (!sorted || select->join_count > 0 || table == NULL) {
+        return false;
+    }
+    for (size_t index = 0; index < select->column_count; index++) {
+        if (is_aggregate(select->columns[index])) {
+            return false;
+        }
+    }
+    bool by_id = false;
+    for (size_t index = 0; index < select->order_count; index++) {
+        Node *value = select->order[index].value;
+        if (value->kind != N_COLUMN ||
+            (value->table != NULL && strcmp(value->table, select->from.alias) != 0) ||
+            (strcmp(value->name, "id") != 0 && meta_column(table, value->name) == NULL)) {
+            return false;
+        }
+        by_id = by_id || strcmp(value->name, "id") == 0;
+    }
+    char item[16];
+    Bson *bson = stages->bson;
+    bson_document(bson, stage_key(stages, item));
+    bson_document(bson, "$sort");
+    for (size_t index = 0; index < select->order_count; index++) {
+        const char *field = field_of(select->order[index].value->name);
+        // A column named twice sorts by its first place.
+        bool again = false;
+        for (size_t before = 0; before < index; before++) {
+            again = again || strcmp(select->order[before].value->name,
+                                    select->order[index].value->name) == 0;
+        }
+        if (!again) {
+            bson_int32(bson, field, select->order[index].descending ? -1 : 1);
+        }
+    }
+    if (!by_id) {
+        // Rows that tie, in the order they were made.
+        bson_int32(bson, "_id", 1);
+    }
+    bson_close(bson);
+    bson_close(bson);
+    if (covered && select->limit != 0) {
+        if (select->offset > 0) {
+            bson_document(bson, stage_key(stages, item));
+            bson_int64(bson, "$skip", select->offset);
+            bson_close(bson);
+        }
+        if (select->limit > 0) {
+            bson_document(bson, stage_key(stages, item));
+            bson_int64(bson, "$limit", select->limit);
+            bson_close(bson);
+        }
+        *paged = true;
+    }
+    return true;
+}
+
 static void replace_with_row(Stages *stages, int number) {
     char item[16];
     char field[16];
@@ -4025,6 +4151,10 @@ static const char *build_select(Builder *builder, Select *select, Scope *outer, 
     scope->outer = outer;
     const char *collection = NULL;
     int base = builder->next++;
+    // Sorted as the collection's documents, before they become rows.
+    bool early_sorted = false;
+    // Its `$skip` and `$limit` too.
+    bool early_paged = false;
     if (!select->has_from) {
         bson_document(bson, stage_key(stages, item));
         bson_array(bson, "$documents");
@@ -4038,8 +4168,12 @@ static const char *build_select(Builder *builder, Select *select, Scope *outer, 
         scope_add(builder, scope, &select->from, false, base);
     } else {
         collection = select->from.table;
-        index_prefix(builder, outer, select->from.alias, meta_table(builder->meta, collection),
-                     select->where, stages);
+        MetaTable *table = meta_table(builder->meta, collection);
+        index_prefix(builder, outer, select->from.alias, table, select->where, stages);
+        early_sorted =
+            sort_documents(select, table, mode, stages,
+                           prefix_covers(builder, select->from.alias, table, select->where),
+                           &early_paged);
         replace_with_row(stages, base);
         scope_add(builder, scope, &select->from, false, base);
     }
@@ -4173,7 +4307,7 @@ static const char *build_select(Builder *builder, Select *select, Scope *outer, 
     }
     bool sorted = select->order_count > 0 || mode == 'c' || select->limit >= 0 ||
                   select->offset > 0;
-    if (sorted && (select->order_count > 0 || select->from.table != NULL)) {
+    if (sorted && !early_sorted && (select->order_count > 0 || select->from.table != NULL)) {
         for (size_t index = 0; index < select->order_count; index++) {
             place(builder, scope, select->order[index].value, stages);
         }
@@ -4204,12 +4338,12 @@ static const char *build_select(Builder *builder, Select *select, Scope *outer, 
         bson_close(bson);
         bson_close(bson);
     }
-    if (select->offset > 0) {
+    if (select->offset > 0 && !early_paged) {
         bson_document(bson, stage_key(stages, item));
         bson_int64(bson, "$skip", select->offset);
         bson_close(bson);
     }
-    if (select->limit >= 0) {
+    if (select->limit >= 0 && !early_paged) {
         bson_document(bson, stage_key(stages, item));
         if (select->limit == 0) {
             // MongoDB takes no limit of 0.
