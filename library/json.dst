@@ -107,6 +107,43 @@ class JsonError {
 // The JSON value in `text`, which must hold exactly one value (white space
 // around it is fine).
 fun parse(text: String) -> Json ! JsonError {
+    // Plain JSON is read natively, in one pass; text with a problem is
+    // read again below, which finds the problem and words its message.
+    match json_build(text, make_json, make_field).get(0) {
+        none => parse_tokens(text)!
+        value => value
+    }
+}
+
+// Makes the values `json_build` reads: `kind` says which (see
+// `json_build_make` in the runtime); the other arguments not used are empty.
+private fun make_json(
+    kind: Int,
+    number: Float,
+    text: String,
+    items: List<Json>,
+    fields: List<Pair<String, Json>>,
+) -> Json {
+    if kind == 3 {
+        Json.Number(number)
+    } else if kind == 4 {
+        Json.Text(text)
+    } else if kind == 6 {
+        Json.Object(fields)
+    } else if kind == 5 {
+        Json.Array(items)
+    } else if kind == 0 {
+        Json.Null
+    } else {
+        Json.Boolean(kind == 2)
+    }
+}
+
+private fun make_field(key: String, value: Json) -> Pair<String, Json> {
+    key -> value
+}
+
+private fun parse_tokens(text: String) -> Json ! JsonError {
     tokens = json_tokens(text)
     parsed = value_at(text, tokens, 0)!
     if parsed.next < tokens.length() {
@@ -226,13 +263,17 @@ private fun write(json: Json) -> String {
         Json.Boolean { value } => if value { "true" } else { "false" }
         Json.Number { value } => number_text(value)
         Json.Text { value } => quoted(value)
-        Json.Array { items } => "[" + items.map(write).join(",") + "]"
-        Json.Object { fields } => "\{" + fields.map(write_field).join(",") + "}"
+        Json.Array { items } => "[{joined(items.map(write))}]"
+        Json.Object { fields } => "\{{joined(fields.map(write_field))}}"
     }
 }
 
+private fun joined(parts: List<String>) -> String {
+    parts.join(",")
+}
+
 private fun write_field(field: Pair<String, Json>) -> String {
-    quoted(field.first) + ":" + write(field.second)
+    "{quoted(field.first)}:{write(field.second)}"
 }
 
 private fun write_pretty(value: Json, indent: String, outer: String) -> String {
@@ -308,51 +349,69 @@ private fun kind_of(json: Json) -> String {
     }
 }
 
-private fun mismatch(value: Json, path: String, expected: String) -> JsonError {
-    JsonError(path = path, message = "expected {expected}, found {kind_of(value)}")
+private fun mismatch(value: Json, expected: String) -> JsonError {
+    JsonError(path = "", message = "expected {expected}, found {kind_of(value)}")
 }
 
-private fun read_int(value: Json, path: String) -> Int ! JsonError {
-    value.as_int() ?? fail mismatch(value, path, "a whole number")
+// A failure of a part of a value, read with `step` (".name", "[3]") from
+// the value: the step goes before its path and the paths of the problems
+// it carries. Readers give paths relative to what they read, and the
+// containers add their steps only when a read fails.
+private fun prefixed(error: JsonError, step: String) -> JsonError {
+    fun each(problem: JsonError) -> JsonError {
+        prefixed(problem, step)
+    }
+    JsonError(step + error.path, error.message, also = error.also.map(each))
 }
 
-private fun read_float(value: Json, path: String) -> Float ! JsonError {
-    value.as_number() ?? fail mismatch(value, path, "a number")
+private fun at<T>(value: T ! JsonError, step: String) -> T ! JsonError {
+    match value {
+        Failure(error) => fail prefixed(error, step)
+        read => read
+    }
 }
 
-private fun read_bool(value: Json, path: String) -> Bool ! JsonError {
-    value.as_bool() ?? fail mismatch(value, path, "true or false")
+private fun read_int(value: Json) -> Int ! JsonError {
+    value.as_int() ?? fail mismatch(value, "a whole number")
 }
 
-private fun read_text(value: Json, path: String) -> String ! JsonError {
-    value.as_text() ?? fail mismatch(value, path, "text")
+private fun read_float(value: Json) -> Float ! JsonError {
+    value.as_number() ?? fail mismatch(value, "a number")
+}
+
+private fun read_bool(value: Json) -> Bool ! JsonError {
+    value.as_bool() ?? fail mismatch(value, "true or false")
+}
+
+private fun read_text(value: Json) -> String ! JsonError {
+    value.as_text() ?? fail mismatch(value, "text")
 }
 
 // The variant an enum's value names: its text, or the "type" of an object.
-private fun variant_of(json: Json, path: String) -> String ! JsonError {
+private fun variant_of(json: Json) -> String ! JsonError {
     text = json.as_text()
     text? {
         return text
     }
-    fields = json.as_object() ?? fail mismatch(json, path, "text or an object with a \"type\"")
-    tag = value_of(fields, "type", 0) ?? fail JsonError("{path}.type", "missing")
-    tag.as_text() ?? fail mismatch(tag, "{path}.type", "text")
+    fields = json.as_object() ?? fail mismatch(json, "text or an object with a \"type\"")
+    tag = value_of(fields, "type", 0) ?? fail JsonError(".type", "missing")
+    tag.as_text() ?? fail prefixed(mismatch(tag, "text"), ".type")
 }
 
-private fun unknown_variant(path: String, name: String, names: String) -> JsonError {
-    JsonError(path, "\"{name}\" is not one of {names}")
+private fun unknown_variant(name: String, names: String) -> JsonError {
+    JsonError("", "\"{name}\" is not one of {names}")
 }
 
-private fun read_json(value: Json, path: String) -> Json ! JsonError {
+private fun read_json(value: Json) -> Json ! JsonError {
     value
 }
 
-private fun read_items(value: Json, path: String) -> List<Json> ! JsonError {
-    value.as_array() ?? fail mismatch(value, path, "an array")
+private fun read_items(value: Json) -> List<Json> ! JsonError {
+    value.as_array() ?? fail mismatch(value, "an array")
 }
 
-private fun read_fields(value: Json, path: String) -> List<Pair<String, Json>> ! JsonError {
-    value.as_object() ?? fail mismatch(value, path, "an object")
+private fun read_fields(value: Json) -> List<Pair<String, Json>> ! JsonError {
+    value.as_object() ?? fail mismatch(value, "an object")
 }
 
 // The value of a key; `Json.Null` when the object does not have it.

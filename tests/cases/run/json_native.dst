@@ -1,0 +1,30 @@
+// `parse` reads plain JSON natively and anything else with the token
+// reader; both must give the same values and messages (spec item 173).
+from json import parse
+
+fun show(text: String) -> String {
+    match parse(text) {
+        Failure(error) => "error {error}"
+        value => value.to_string()
+    }
+}
+
+texts = [
+    "\{\"a\": [1, 2.5, -0, 1e3, 0.1, 123456789012345678, 1.7976931348623157e308], \"b\": \{}}",
+    " [\"\\u00e9\\ud83d\\ude00\\ud83d x\", \"tab\\there\", \"\\\"q\\\"\", \"\\/\", \"日本\"] ",
+    "[true, false, null, [], \{\"k\": \{\"k\": [null]}}]",
+    "[1e400]",
+    "[1e-400]",
+    "[01]",
+    "\{\"a\" 1}",
+    "[1, 2,]",
+    "\"\\x\"",
+    "[1] 2",
+    "nul",
+    "[" + "[".repeat(450) + "]".repeat(450) + "]",
+    "\{\"k\":\"" + "long text ".repeat(10) + "\",\"k\":2}",
+]
+for text in texts {
+    print(show(text))
+}
+print(show("[" + "[".repeat(450) + "]".repeat(450) + "]").length())

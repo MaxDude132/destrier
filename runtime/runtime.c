@@ -929,6 +929,17 @@ void destrier_int_release(int64_t word) {
     }
 }
 
+// The `retain` and `release` of an Int's type information: the runtime
+// recognizes them, so that a list of Ints is dropped, copied or filtered
+// with only a test of each word (most are small, and own nothing).
+void destrier_retain_int_slot(void *slot) {
+    destrier_int_retain(*(int64_t *)slot);
+}
+
+void destrier_release_int_slot(void *slot) {
+    destrier_int_release(*(int64_t *)slot);
+}
+
 // A number as sign and magnitude, borrowed from a word. Small numbers use
 // the two limbs of `storage`.
 typedef struct Magnitude {
@@ -3793,9 +3804,37 @@ typedef struct List {
     _Alignas(8) char data[];  // at byte 32 on 32- and 64-bit targets alike
 } List;
 
+// Retains the value in `slot` (of the type `info` describes), without a
+// call for the types the runtime knows.
+static inline void slot_retain(const TypeInfo *info, void *slot) {
+    if (info->retain == NULL) {
+        return;
+    }
+    if (info->retain == destrier_retain_slot) {
+        retain_object(*(Object **)slot);
+    } else if (info->retain == destrier_retain_int_slot) {
+        int64_t word = *(int64_t *)slot;
+        if (!is_small(word) && word != 0) {
+            retain_object((Object *)big_of(word));
+        }
+    } else {
+        info->retain(slot);
+    }
+}
+
 static void list_drop(Object *object) {
     List *list = (List *)object;
     if (list->element->release == NULL) {
+        return;
+    }
+    if (list->element->release == destrier_release_int_slot) {
+        const int64_t *words = (const int64_t *)list->data;
+        for (int64_t index = 0; index < list->length; index++) {
+            int64_t word = words[index];
+            if (!is_small(word) && word != 0) {
+                release_object((Object *)big_of(word));
+            }
+        }
         return;
     }
     if (list->element->release == destrier_release_slot) {
@@ -3845,16 +3884,12 @@ static List *list_filter_in_order(List *list, Closure *function, Adapter1 adapte
         char *slot = list->data + index * size;
         char argument[size];
         memcpy(argument, slot, (size_t)size);
-        if (element->retain != NULL) {
-            element->retain(argument);
-        }
+        slot_retain(element, argument);
         bool keep = false;
         adapter(function, argument, &keep);
         if (keep) {
             memcpy(kept->data + kept->length * size, slot, (size_t)size);
-            if (element->retain != NULL) {
-                element->retain(slot);
-            }
+            slot_retain(element, slot);
             kept->length++;
         }
     }
@@ -5908,6 +5943,509 @@ int64_t destrier_json_token_position(String *text, int64_t index_word) {
     return count;
 }
 
+// ----- Json values made natively ----------------------------------------------
+//
+// `parse(text)` of the json module builds its `Json` value here, in one pass
+// over the text, without the token list and the reader in Destrier: each
+// value is made by `make` (a Destrier function of json.dst, called through
+// its adapter) and each object field by `field`, so that this code needs to
+// know nothing of how an enum value is laid out, only its size (from its
+// type information). Anything that is not plain, well-formed JSON (or that
+// nests very deep) gives up: the result is then empty, and json.dst reads
+// the text again the slow way, which finds the problem and words the
+// message.
+
+typedef void (*Adapter5)(Closure *function, void *first, void *second, void *third, void *fourth,
+                         void *fifth, void *result);
+
+#define JSON_BUILD_DEPTH 400
+
+typedef struct JsonBuild {
+    const char *bytes;
+    int64_t length;
+    int64_t at;
+    Closure *make;
+    Adapter5 make_adapter;
+    Closure *field;
+    Adapter2 field_adapter;
+    const TypeInfo *json;   // a `Json` value
+    const TypeInfo *pair;   // a `Pair<String, Json>`
+    String *no_text;
+    List *no_items;
+    List *no_fields;
+    char *buffer;
+    int64_t buffer_length;
+    int64_t buffer_capacity;
+    // Values being gathered for the arrays and objects open around the
+    // current one: one stack for all of them, each container starting
+    // where its first value went.
+    char *stack;
+    int64_t stack_length;  // bytes
+    int64_t stack_capacity;
+    String *seen[JSON_SEEN];
+    int depth;
+} JsonBuild;
+
+static inline void json_build_space(JsonBuild *build) {
+    while (build->at < build->length) {
+        char byte = build->bytes[build->at];
+        if (byte != ' ' && byte != '\n' && byte != '\t' && byte != '\r') {
+            return;
+        }
+        build->at++;
+    }
+}
+
+static void json_build_buffer(JsonBuild *build, const char *bytes, int64_t length) {
+    if (build->buffer_length + length > build->buffer_capacity) {
+        int64_t capacity = build->buffer_capacity == 0 ? 64 : build->buffer_capacity * 2;
+        while (capacity < build->buffer_length + length) {
+            capacity *= 2;
+        }
+        build->buffer = realloc(build->buffer, (size_t)capacity);
+        if (build->buffer == NULL) {
+            out_of_memory();
+        }
+        build->buffer_capacity = capacity;
+    }
+    memcpy(build->buffer + build->buffer_length, bytes, (size_t)length);
+    build->buffer_length += length;
+}
+
+// Room for `size` more bytes on the stack of gathered values.
+static char *json_build_push(JsonBuild *build, int64_t size) {
+    if (build->stack_length + size > build->stack_capacity) {
+        int64_t capacity = build->stack_capacity == 0 ? 1024 : build->stack_capacity * 2;
+        while (capacity < build->stack_length + size) {
+            capacity *= 2;
+        }
+        build->stack = realloc(build->stack, (size_t)capacity);
+        if (build->stack == NULL) {
+            out_of_memory();
+        }
+        build->stack_capacity = capacity;
+    }
+    char *slot = build->stack + build->stack_length;
+    build->stack_length += size;
+    return slot;
+}
+
+// Releases the gathered values from `start` on (when giving up).
+static void json_build_drop(JsonBuild *build, int64_t start, const TypeInfo *info) {
+    for (int64_t at = start; at < build->stack_length; at += info->size) {
+        info->release(build->stack + at);
+    }
+    build->stack_length = start;
+}
+
+// A string's text as a String, short ones shared as `json_add` does.
+static String *json_build_text(JsonBuild *build, const char *bytes, int64_t length) {
+    if (length == 1 && (unsigned char)bytes[0] < 0x80) {
+        return (String *)&ascii_strings[(unsigned char)bytes[0]];
+    }
+    if (length == 0 || length > JSON_SEEN_LENGTH) {
+        return destrier_string_new(bytes, length);
+    }
+    uint64_t hash = 14695981039346656037ULL;
+    for (int64_t index = 0; index < length; index++) {
+        hash = (hash ^ (unsigned char)bytes[index]) * 1099511628211ULL;
+    }
+    String **slot = &build->seen[hash % JSON_SEEN];
+    String *seen = *slot;
+    if (seen == NULL || seen->length != length || memcmp(seen->bytes, bytes, (size_t)length) != 0) {
+        if (seen != NULL) {
+            destrier_release(seen);
+        }
+        seen = destrier_string_new(bytes, length);
+        *slot = seen;
+    }
+    destrier_retain(seen);
+    return seen;
+}
+
+static int64_t json_build_hexadecimal(JsonBuild *build) {
+    if (build->at + 4 > build->length) {
+        return -1;
+    }
+    int64_t value = 0;
+    for (int count = 0; count < 4; count++) {
+        char digit = build->bytes[build->at + count];
+        int64_t number = digit >= '0' && digit <= '9'   ? digit - '0'
+                         : digit >= 'a' && digit <= 'f' ? digit - 'a' + 10
+                         : digit >= 'A' && digit <= 'F' ? digit - 'A' + 10
+                                                        : -1;
+        if (number < 0) {
+            return -1;
+        }
+        value = value * 16 + number;
+    }
+    build->at += 4;
+    return value;
+}
+
+// A string from its opening quote, as `json_string` reads it; NULL when it
+// cannot be read.
+static String *json_build_string(JsonBuild *build) {
+    const char *bytes = build->bytes;
+    build->at++;
+    int64_t run = build->at;
+    build->at += json_plain_words(bytes, build->at, build->length);
+    // The common case: no escape, the text is the bytes between quotes.
+    bool escaped = false;
+    build->buffer_length = 0;
+    for (;;) {
+        while (build->at < build->length) {
+            unsigned char byte = (unsigned char)bytes[build->at];
+            if (byte >= 32 && byte < 0x80 && byte != '"' && byte != '\\') {
+                build->at++;
+                continue;
+            }
+            if (byte < 0x80) {
+                break;
+            }
+            int64_t end = build->at + 1;
+            while (end < build->length && is_continuation(bytes[end])) {
+                end++;
+            }
+            int64_t used;
+            if (decode_character(bytes + build->at, end - build->at, &used) < 32) {
+                return NULL;
+            }
+            build->at = end;
+        }
+        if (build->at >= build->length) {
+            return NULL;
+        }
+        char byte = bytes[build->at];
+        if (byte == '"') {
+            String *text;
+            if (!escaped) {
+                text = json_build_text(build, bytes + run, build->at - run);
+            } else {
+                json_build_buffer(build, bytes + run, build->at - run);
+                text = json_build_text(build, build->buffer, build->buffer_length);
+            }
+            build->at++;
+            return text;
+        }
+        if (byte != '\\') {
+            return NULL;  // a control character
+        }
+        escaped = true;
+        json_build_buffer(build, bytes + run, build->at - run);
+        build->at++;
+        if (build->at >= build->length) {
+            return NULL;
+        }
+        char simple = 0;
+        switch (bytes[build->at]) {
+        case '"': simple = '"'; break;
+        case '\\': simple = '\\'; break;
+        case '/': simple = '/'; break;
+        case 'n': simple = '\n'; break;
+        case 't': simple = '\t'; break;
+        case 'b': simple = '\b'; break;
+        case 'f': simple = '\f'; break;
+        case 'r': simple = '\r'; break;
+        case 'u': break;
+        default: return NULL;
+        }
+        build->at++;
+        if (simple != 0) {
+            json_build_buffer(build, &simple, 1);
+            run = build->at;
+            continue;
+        }
+        int64_t code = json_build_hexadecimal(build);
+        if (code < 0) {
+            return NULL;
+        }
+        if (code >= 0xD800 && code < 0xDC00 && build->at + 1 < build->length &&
+            bytes[build->at] == '\\' && bytes[build->at + 1] == 'u') {
+            int64_t backslash = build->at;
+            build->at += 2;
+            int64_t low = json_build_hexadecimal(build);
+            if (low < 0) {
+                return NULL;
+            }
+            if (low >= 0xDC00 && low < 0xE000) {
+                code = 0x10000 + (code - 0xD800) * 1024 + (low - 0xDC00);
+            } else {
+                // Not a pair: the lone half stands alone, the escape after
+                // it is read next.
+                build->at = backslash;
+            }
+        }
+        if (code >= 0xD800 && code < 0xE000) {
+            code = 0xFFFD;
+        }
+        char encoded[4];
+        json_build_buffer(build, encoded, encode_character((uint32_t)code, encoded));
+        run = build->at;
+    }
+}
+
+// Powers of ten a double holds exactly.
+static const double json_exact_tens[] = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+                                         1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+                                         1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+
+// A number, checked against JSON's grammar and read as `to_float` reads it;
+// false when it is not one (or does not fit a Float).
+static bool json_build_number(JsonBuild *build, double *out) {
+    const char *bytes = build->bytes;
+    int64_t start = build->at;
+    int64_t at = start;
+    while (at < build->length && json_number_character(bytes[at])) {
+        at++;
+    }
+    if (!json_number_text(bytes + start, at - start)) {
+        return false;
+    }
+    build->at = at;
+    // Up to 15 significant digits and a small power of ten: one exact
+    // integer and one correctly rounded multiplication or division give
+    // the closest double, as strtod does.
+    int64_t index = start;
+    bool negative = bytes[index] == '-';
+    if (negative) {
+        index++;
+    }
+    uint64_t mantissa = 0;
+    int digits = 0;
+    int64_t scale = 0;
+    bool simple = true;
+    for (; index < at && bytes[index] >= '0' && bytes[index] <= '9'; index++) {
+        mantissa = mantissa * 10 + (uint64_t)(bytes[index] - '0');
+        digits += mantissa != 0;
+    }
+    if (index < at && bytes[index] == '.') {
+        for (index++; index < at && bytes[index] >= '0' && bytes[index] <= '9'; index++) {
+            mantissa = mantissa * 10 + (uint64_t)(bytes[index] - '0');
+            digits += mantissa != 0;
+            scale--;
+        }
+    }
+    if (index < at) {
+        simple = false;  // an exponent: left to strtod
+    }
+    if (simple && digits <= 15 && scale >= -22) {
+        double value = (double)mantissa;
+        value = scale < 0 ? value / json_exact_tens[-scale] : value;
+        *out = negative ? -value : value;
+        return true;
+    }
+    char small[64];
+    char *text = at - start < (int64_t)sizeof small ? small : allocate_bytes((size_t)(at - start) + 1);
+    memcpy(text, bytes + start, (size_t)(at - start));
+    text[at - start] = '\0';
+    char *end = NULL;
+    errno = 0;
+    double value = strtod(text, &end);
+    bool read = end == text + (at - start) && errno != ERANGE;
+    if (text != small) {
+        free(text);
+    }
+    *out = value;
+    return read;
+}
+
+// Makes a value with `make`: kind 0 null, 1 false, 2 true, 3 a number,
+// 4 text, 5 an array, 6 an object. The text and lists are moved in.
+static void json_build_make(JsonBuild *build, int64_t kind, double number, String *text,
+                            List *items, List *fields, void *out) {
+    int64_t kind_word = small_word(kind);
+    if (text == NULL) {
+        text = build->no_text;
+        destrier_retain(text);
+    }
+    if (items == NULL) {
+        items = build->no_items;
+        destrier_retain(items);
+    }
+    if (fields == NULL) {
+        fields = build->no_fields;
+        destrier_retain(fields);
+    }
+    build->make_adapter(build->make, &kind_word, &number, &text, &items, &fields, out);
+}
+
+// The gathered values from `start` as a list, taken off the stack.
+static List *json_build_list(JsonBuild *build, int64_t start, const TypeInfo *info) {
+    int64_t bytes = build->stack_length - start;
+    List *list = destrier_list_new(info, bytes / info->size);
+    memcpy(list->data, build->stack + start, (size_t)bytes);
+    build->stack_length = start;
+    return list;
+}
+
+// Reads one value into `out`; false when the text is not plain JSON there.
+static bool json_build_value(JsonBuild *build, void *out) {
+    json_build_space(build);
+    if (build->at >= build->length) {
+        return false;
+    }
+    const char *bytes = build->bytes;
+    char first = bytes[build->at];
+    switch (first) {
+    case '"': {
+        String *text = json_build_string(build);
+        if (text == NULL) {
+            return false;
+        }
+        json_build_make(build, 4, 0, text, NULL, NULL, out);
+        return true;
+    }
+    case 't':
+    case 'f':
+    case 'n': {
+        const char *word = first == 't' ? "true" : first == 'f' ? "false" : "null";
+        int64_t length = (int64_t)strlen(word);
+        if (build->at + length > build->length || memcmp(bytes + build->at, word, (size_t)length) != 0) {
+            return false;
+        }
+        build->at += length;
+        json_build_make(build, first == 't' ? 2 : first == 'f' ? 1 : 0, 0, NULL, NULL, NULL, out);
+        return true;
+    }
+    case '[': {
+        if (++build->depth > JSON_BUILD_DEPTH) {
+            return false;
+        }
+        build->at++;
+        int64_t start = build->stack_length;
+        json_build_space(build);
+        if (build->at < build->length && bytes[build->at] == ']') {
+            build->at++;
+        } else {
+            for (;;) {
+                _Alignas(16) char value[64];
+                if (!json_build_value(build, value)) {
+                    json_build_drop(build, start, build->json);
+                    return false;
+                }
+                memcpy(json_build_push(build, build->json->size), value, (size_t)build->json->size);
+                json_build_space(build);
+                char next = build->at < build->length ? bytes[build->at] : 0;
+                build->at++;
+                if (next == ']') {
+                    break;
+                }
+                if (next != ',') {
+                    json_build_drop(build, start, build->json);
+                    return false;
+                }
+            }
+        }
+        build->depth--;
+        List *items = json_build_list(build, start, build->json);
+        json_build_make(build, 5, 0, NULL, items, NULL, out);
+        return true;
+    }
+    case '{': {
+        if (++build->depth > JSON_BUILD_DEPTH) {
+            return false;
+        }
+        build->at++;
+        int64_t start = build->stack_length;
+        json_build_space(build);
+        if (build->at < build->length && bytes[build->at] == '}') {
+            build->at++;
+        } else {
+            for (;;) {
+                json_build_space(build);
+                String *key = build->at < build->length && bytes[build->at] == '"'
+                                  ? json_build_string(build)
+                                  : NULL;
+                if (key == NULL) {
+                    json_build_drop(build, start, build->pair);
+                    return false;
+                }
+                json_build_space(build);
+                _Alignas(16) char value[64];
+                if (build->at >= build->length || bytes[build->at] != ':' ||
+                    (build->at++, !json_build_value(build, value))) {
+                    destrier_release(key);
+                    json_build_drop(build, start, build->pair);
+                    return false;
+                }
+                _Alignas(16) char pair[64];
+                build->field_adapter(build->field, &key, value, pair);
+                memcpy(json_build_push(build, build->pair->size), pair, (size_t)build->pair->size);
+                json_build_space(build);
+                char next = build->at < build->length ? bytes[build->at] : 0;
+                build->at++;
+                if (next == '}') {
+                    break;
+                }
+                if (next != ',') {
+                    json_build_drop(build, start, build->pair);
+                    return false;
+                }
+            }
+        }
+        build->depth--;
+        List *fields = json_build_list(build, start, build->pair);
+        json_build_make(build, 6, 0, NULL, NULL, fields, out);
+        return true;
+    }
+    default: {
+        double number;
+        if (!json_build_number(build, &number)) {
+            return false;
+        }
+        json_build_make(build, 3, number, NULL, NULL, NULL, out);
+        return true;
+    }
+    }
+}
+
+// The `Json` value of the whole text as a list of one value; an empty list
+// when the text is not plain JSON (json.dst then reads it the slow way).
+List *destrier_json_build(String *text, Closure *make, void *make_adapter, Closure *field,
+                          void *field_adapter, const TypeInfo *json, const TypeInfo *pair) {
+    JsonBuild build = {
+        .bytes = text->bytes,
+        .length = text->length,
+        .make = make,
+        .make_adapter = (Adapter5)make_adapter,
+        .field = field,
+        .field_adapter = (Adapter2)field_adapter,
+        .json = json,
+        .pair = pair,
+    };
+    if (json->size > 64 || pair->size > 64) {
+        return destrier_list_new(json, 0);
+    }
+    build.no_text = destrier_string_new("", 0);
+    build.no_items = destrier_list_new(json, 0);
+    build.no_fields = destrier_list_new(pair, 0);
+    _Alignas(16) char value[64];
+    bool read = json_build_value(&build, value);
+    if (read) {
+        json_build_space(&build);
+        if (build.at < build.length) {
+            json->release(value);
+            read = false;
+        }
+    }
+    free(build.buffer);
+    free(build.stack);
+    for (int index = 0; index < JSON_SEEN; index++) {
+        if (build.seen[index] != NULL) {
+            destrier_release(build.seen[index]);
+        }
+    }
+    destrier_release(build.no_text);
+    destrier_release(build.no_items);
+    destrier_release(build.no_fields);
+    List *result = destrier_list_new(json, read ? 1 : 0);
+    if (read) {
+        memcpy(result->data, value, (size_t)json->size);
+    }
+    return result;
+}
+
 // ----- Library: HTTP ---------------------------------------------------------
 
 // Requests go through libcurl, loaded when the first request is made, so
@@ -6590,18 +7128,29 @@ static inline int64_t compare_float_values(void *left, void *right) {
 // word is the number shifted left with 1 below, so words keep the order of
 // their numbers; flipping the sign bit makes that the order of their bits.
 #define RADIX_BITS 11
-#define RADIX_DIGITS 6
 
 static void radix_sort_bits(uint64_t *bits, int64_t *positions, int64_t count) {
-    uint32_t (*counts)[1 << RADIX_BITS] =
-        calloc(RADIX_DIGITS, sizeof(uint32_t[1 << RADIX_BITS]));
+    // Only the bits that differ between the words are sorted on: small
+    // numbers (the common case) need two or three digits of the six, and
+    // an Int word's tag bit is always the same.
+    uint64_t varying = 0;
+    for (int64_t index = 0; index < count; index++) {
+        varying |= bits[index] ^ bits[0];
+    }
+    if (varying == 0) {
+        return;
+    }
+    int low = __builtin_ctzll(varying);
+    int high = 64 - __builtin_clzll(varying);
+    int digits = (high - low + RADIX_BITS - 1) / RADIX_BITS;
+    uint32_t (*counts)[1 << RADIX_BITS] = calloc((size_t)digits, sizeof(uint32_t[1 << RADIX_BITS]));
     if (counts == NULL) {
         out_of_memory();
     }
     const uint64_t mask = (1 << RADIX_BITS) - 1;
     for (int64_t index = 0; index < count; index++) {
-        for (int digit = 0; digit < RADIX_DIGITS; digit++) {
-            counts[digit][(bits[index] >> (digit * RADIX_BITS)) & mask]++;
+        for (int digit = 0; digit < digits; digit++) {
+            counts[digit][(bits[index] >> (low + digit * RADIX_BITS)) & mask]++;
         }
     }
     uint64_t *scratch = allocate_bytes((size_t)count * sizeof(uint64_t));
@@ -6611,9 +7160,10 @@ static void radix_sort_bits(uint64_t *bits, int64_t *positions, int64_t count) {
     uint64_t *to = scratch;
     int64_t *from_positions = positions;
     int64_t *to_positions = scratch_positions;
-    for (int digit = 0; digit < RADIX_DIGITS; digit++) {
+    for (int digit = 0; digit < digits; digit++) {
+        int shift = low + digit * RADIX_BITS;
         uint32_t *count_of = counts[digit];
-        if (count_of[(bits[0] >> (digit * RADIX_BITS)) & mask] == (uint32_t)count) {
+        if (count_of[(bits[0] >> shift) & mask] == (uint32_t)count) {
             continue;  // every word has this digit
         }
         uint32_t start = 0;
@@ -6623,7 +7173,7 @@ static void radix_sort_bits(uint64_t *bits, int64_t *positions, int64_t count) {
             start += here;
         }
         for (int64_t index = 0; index < count; index++) {
-            uint32_t into = count_of[(from[index] >> (digit * RADIX_BITS)) & mask]++;
+            uint32_t into = count_of[(from[index] >> shift) & mask]++;
             to[into] = from[index];
             if (positions != NULL) {
                 to_positions[into] = from_positions[index];
@@ -8469,15 +9019,8 @@ static Iterator *range_start(Generator *generator) {
     return &iterator->iterator;
 }
 
-static void int_retain_slot(void *value) {
-    destrier_int_retain(*(int64_t *)value);
-}
-
-static void int_release_slot(void *value) {
-    destrier_int_release(*(int64_t *)value);
-}
-
-static const TypeInfo int_type = {sizeof(int64_t), int_retain_slot, int_release_slot};
+static const TypeInfo int_type = {sizeof(int64_t), destrier_retain_int_slot,
+                                  destrier_release_int_slot};
 
 static void range_drop(Object *object) {
     Range *range = (Range *)object;
@@ -8677,8 +9220,37 @@ Generator *destrier_generator_filter(Generator *source, Closure *function, Adapt
     return mapped_new(source, function, (void *)adapter, source->element, filter_start, profile);
 }
 
+static List *mapped_range_to_list(Mapped *mapped, int64_t first, int64_t count);
+
+// The first value and the number of values of a range of small Ints.
+static bool range_count(Generator *generator, int64_t *first, int64_t *count) {
+    if (generator->start != range_start) {
+        return false;
+    }
+    Range *range = (Range *)generator;
+    if (!is_small(range->start) || !is_small(range->end)) {
+        return false;
+    }
+    int64_t start = small_value(range->start);
+    int64_t end = small_value(range->end) + (range->inclusive ? 1 : 0);
+    *first = start;
+    *count = end > start ? end - start : 0;
+    return true;
+}
+
 List *destrier_generator_to_list(Generator *generator) {
     const TypeInfo *element = generator->element;
+    // A pure function over a range, `(0..n).map(f)` or `for i in 0..n {...}`:
+    // the length is known, so the calls write their results into the list
+    // itself, in batches, instead of one by one through an iterator into a
+    // list that grows.
+    int64_t first, count;
+    if (generator->start == map_start && generator->pure && !start_in_order &&
+        ((Mapped *)generator)->profile != NULL &&
+        range_count(((Mapped *)generator)->source, &first, &count) && count > 0 &&
+        count <= ((int64_t)1 << 40) / element->size) {
+        return mapped_range_to_list((Mapped *)generator, first, count);
+    }
     int64_t capacity = 8;
     List *list = destrier_list_new(element, capacity);
     list->length = 0;
@@ -9869,7 +10441,7 @@ static char *retained_copies(List *list) {
     memcpy(copies, list->data, (size_t)(list->length * size));
     if (list->element->retain != NULL) {
         for (int64_t index = 0; index < list->length; index++) {
-            list->element->retain(copies + index * size);
+            slot_retain(list->element, copies + index * size);
         }
     }
     return copies;
@@ -9881,6 +10453,51 @@ static char **no_panics(int64_t count) {
         out_of_memory();
     }
     return panics;
+}
+
+// See `destrier_generator_to_list`.
+static List *mapped_range_to_list(Mapped *mapped, int64_t first, int64_t count) {
+    const TypeInfo *element = mapped->generator.element;
+    List *list = destrier_list_new(element, count);
+    list->length = 0;
+    int64_t window = count < 65536 ? count : 65536;
+    int64_t *arguments = allocate_bytes((size_t)window * sizeof(int64_t));
+    for (int64_t done = 0; done < count;) {
+        int64_t size = count - done < window ? count - done : window;
+        for (int64_t index = 0; index < size; index++) {
+            arguments[index] = small_word(first + done + index);
+        }
+        Batch batch = {mapped->function, mapped->adapter, (char *)arguments, sizeof(int64_t),
+                       list->data + done * element->size, element->size, size, 0,
+                       no_panics(size)};
+        run_batch(&batch, mapped->profile);
+        for (int64_t index = 0; index < size; index++) {
+            if (batch.panics[index] == NULL) {
+                continue;
+            }
+            // As the values are handed out in order: those before the
+            // panic are in the list, those after it are dropped.
+            list->length = done + index;
+            for (int64_t later = index + 1; later < size; later++) {
+                if (batch.panics[later] != NULL) {
+                    free(batch.panics[later]);
+                    batch.panics[later] = NULL;
+                } else if (element->release != NULL) {
+                    element->release(list->data + (done + later) * element->size);
+                }
+            }
+            char *message = batch.panics[index];
+            free(batch.panics);
+            free(arguments);
+            destrier_release(list);
+            raise_panic(message);
+        }
+        free(batch.panics);
+        done += size;
+        list->length = done;
+    }
+    free(arguments);
+    return list;
 }
 
 // ----- Folds on the pool ------------------------------------------------------
@@ -10038,9 +10655,7 @@ List *destrier_list_filter(List *list, Closure *function, Adapter1 adapter, Bloc
         }
         char *slot = list->data + index * element->size;
         memcpy(kept->data + kept->length * element->size, slot, (size_t)element->size);
-        if (element->retain != NULL) {
-            element->retain(slot);
-        }
+        slot_retain(element, slot);
         kept->length++;
     }
     free(keep);
