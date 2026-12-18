@@ -1214,7 +1214,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 
     /// Stack memory of any LLVM type, allocated once in the entry block.
-    fn entry_alloca_llvm(
+    pub(super) fn entry_alloca_llvm(
         &self,
         ty: inkwell::types::BasicTypeEnum<'ctx>,
     ) -> Result<PointerValue<'ctx>> {

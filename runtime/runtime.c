@@ -9060,6 +9060,121 @@ static char **no_panics(int64_t count) {
     return panics;
 }
 
+// ----- Folds on the pool ------------------------------------------------------
+//
+// A `fold` whose function adds (or multiplies) a pure value of each item to
+// the total, `total + f(item)` on `Int`, can fold parts of its items apart
+// and add the parts' totals at the end: the result is the same number, as
+// `+` and `*` on `Int` never round and do not care about grouping or order
+// (see src/codegen/fold.rs). The compiler asks `destrier_fold_chunks` how
+// many parts to make; for more than one, it calls `destrier_fold_run` with a
+// function folding one part, starting from `0` (or `1`), into `out`.
+
+typedef void (*FoldChunk)(void *frame, int64_t chunk, void *out);
+
+typedef struct FoldRun {
+    void *frame;
+    FoldChunk chunk;
+    char *partials;
+    int64_t size;
+    char **panics;  // per part: the message of its panic, or NULL
+} FoldRun;
+
+static int32_t fold_chunk_node(void *frame, Block *block, int32_t node) {
+    (void)block;
+    FoldRun *run = frame;
+    Boundary here;
+    here.outer = boundary;
+    if (sigsetjmp(here.jump, 0) == 0) {
+        boundary = &here;
+        run->chunk(run->frame, node, run->partials + (int64_t)node * run->size);
+    } else {
+        run->panics[node] = panic_message;
+        panic_message = NULL;
+    }
+    boundary = here.outer;
+    return 0;
+}
+
+// The most parts a fold is cut into.
+#define FOLD_MOST_CHUNKS 256
+
+// How many parts to fold `count` items in: 1 (fold them in order) unless
+// the pool has room and the fold's past runs held enough work per item
+// (the profile holds the average work of one item, as for `map`).
+int64_t destrier_fold_chunks(int64_t count, BlockProfile *profile) {
+    if (count < 2) {
+        return 1;
+    }
+    ensure_pool();
+    if (thread_count <= 1 || serial_thread ||
+        atomic_load_explicit(&queued, memory_order_relaxed) >= thread_count ||
+        in_atomic_group()) {
+        return 1;
+    }
+    int64_t runs = atomic_load_explicit(&profile->runs, memory_order_relaxed);
+    int64_t average = atomic_load_explicit(&profile->average, memory_order_relaxed);
+    if (runs >= 4 && average * count < BATCH_WORTH_SPLITTING) {
+        return 1;
+    }
+    int64_t chunks = (int64_t)thread_count * 4;
+    if (chunks > FOLD_MOST_CHUNKS) {
+        chunks = FOLD_MOST_CHUNKS;
+    }
+    return chunks < count ? chunks : count;
+}
+
+// Folds `chunks` parts of `count` items on the pool, each part's total
+// (owned, of type `total`) stored in the buffer this returns, in order of
+// the parts; `destrier_fold_free` frees the buffer. A panic in a part is
+// raised once all parts are done: the first part's that panicked, which is
+// the panic of the first item that panics, as in order.
+void *destrier_fold_run(void *frame, int64_t chunks, FoldChunk chunk, BlockProfile *profile,
+                        int64_t count, const TypeInfo *total) {
+    ensure_pool();
+    char *partials = allocate_bytes((size_t)(chunks * total->size) + 1);
+    FoldRun run = {frame, chunk, partials, total->size, no_panics(chunks)};
+    int64_t started = now();
+    int64_t outer_waited = waited;
+    int64_t outer_awaited = awaited_work;
+    NodeInfo *nodes = allocate_bytes((size_t)chunks * sizeof(NodeInfo));
+    for (int64_t index = 0; index < chunks; index++) {
+        nodes[index] = (NodeInfo){fold_chunk_node, 0, 0, NULL};
+    }
+    BlockInfo info = {(int32_t)chunks, 0, nodes, NULL, (int32_t)chunks};
+    run_on_pool(&info, &run);
+    free(nodes);
+    int64_t work = now() - started - (waited - outer_waited) + (awaited_work - outer_awaited);
+    record_average(profile, work / count, 0, BATCH_WORTH_SPLITTING / count);
+    char *first = NULL;
+    for (int64_t index = 0; index < chunks; index++) {
+        if (run.panics[index] == NULL) {
+            continue;
+        }
+        if (first == NULL) {
+            first = run.panics[index];
+        } else {
+            free(run.panics[index]);
+        }
+    }
+    if (first != NULL) {
+        for (int64_t index = 0; index < chunks; index++) {
+            if (run.panics[index] == NULL && total->release != NULL) {
+                total->release(partials + index * total->size);
+            }
+        }
+        free(run.panics);
+        free(partials);
+        raise_panic(first);
+    }
+    free(run.panics);
+    return partials;
+}
+
+void destrier_fold_free(void *partials) {
+    free(partials);
+}
+
 // `profile` is NULL unless the compiler knows the function is pure.
 List *destrier_list_map(List *list, Closure *function, Adapter1 adapter, const TypeInfo *result,
                        BlockProfile *profile) {
