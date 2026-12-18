@@ -6362,49 +6362,94 @@ int64_t destrier_list_search(List *list, Closure *function, Adapter1 adapter, in
     return mode == 2 ? count : -1;
 }
 
-// Sorts positions `order[0..count)` by the values at `keys + position *
-// size`, stable (merge sort).
-static void sort_positions_in(int64_t *order, int64_t count, const char *keys, int64_t size,
-                              CompareFunction compare, int64_t descending);
+// Sorting (spec-questions item 167). `sorted` sorts the elements
+// themselves, not their positions: a copy of the list (or the list itself,
+// when the caller gives up the only reference to it) is merge sorted in
+// place, so that no comparison has to look an element up through its
+// position and no list is gathered at the end. `sorted_by` sorts positions
+// by the keys, which it computes once each. Both are stable: runs of
+// SORT_RUN elements are first sorted by insertion, then merged, the halves
+// taking turns between the data and one scratch buffer (no copy back after
+// every pass), and two runs already in order are not merged at all. A list
+// of small `Int`s, the commonest sort, is sorted by radix instead.
 
-static void sort_positions(int64_t *order, int64_t count, const char *keys, int64_t size,
-                           CompareFunction compare) {
-    sort_positions_in(order, count, keys, size, compare, 0);
-}
+#define SORT_RUN 24
 
-// A stable merge sort of positions by their keys; `descending` puts the
-// largest first, still keeping equal keys in their order. Always inlined, so
-// that each caller passing a known comparison gets a copy that compares
-// directly instead of calling through the pointer for every pair.
-static inline __attribute__((always_inline)) void sort_positions_with(
-    int64_t *order, int64_t count, const char *keys, int64_t size, CompareFunction compare,
-    int64_t descending) {
-    int64_t *scratch = allocate_bytes((size_t)(count > 0 ? count : 1) * sizeof(int64_t));
-    for (int64_t width = 1; width < count; width *= 2) {
+// Whether `left` (taken first) and `right` are out of order: `right` must
+// go before `left`, so a stable sort moves it only then.
+#define SORT_BEFORE(order_of) (descending ? (order_of) > 0 : (order_of) < 0)
+
+// Sorts `count` slots of `size` bytes at `data`, stable, comparing the slots
+// themselves with `compare`. Always inlined, so that each caller passing a
+// known comparison and size compares and moves directly.
+//
+// With `exact`, runs are one element long and every merge compares: the
+// order of the merge sort before item 167, which a comparison that is not a
+// total order (NaN, equal to every number) needs to give the same list.
+static inline __attribute__((always_inline)) void sort_slots_with(
+    char *data, int64_t count, int64_t size, CompareFunction compare, int64_t descending,
+    bool exact) {
+    if (count < 2) {
+        return;
+    }
+    int64_t run = exact ? 1 : SORT_RUN;
+    char held[size];
+    for (int64_t low = 0; low < count && !exact; low += SORT_RUN) {
+        int64_t high = low + SORT_RUN < count ? low + SORT_RUN : count;
+        for (int64_t index = low + 1; index < high; index++) {
+            char *slot = data + index * size;
+            if (!SORT_BEFORE(compare(slot, slot - size))) {
+                continue;
+            }
+            memcpy(held, slot, (size_t)size);
+            int64_t into = index - 1;
+            while (into > low && SORT_BEFORE(compare(held, data + (into - 1) * size))) {
+                into--;
+            }
+            memmove(data + (into + 1) * size, data + into * size, (size_t)((index - into) * size));
+            memcpy(data + into * size, held, (size_t)size);
+        }
+    }
+    if (count <= run) {
+        return;
+    }
+    char *scratch = allocate_bytes((size_t)(count * size));
+    char *from = data;
+    char *to = scratch;
+    for (int64_t width = run; width < count; width *= 2) {
         for (int64_t low = 0; low < count; low += 2 * width) {
             int64_t middle = low + width < count ? low + width : count;
             int64_t high = low + 2 * width < count ? low + 2 * width : count;
+            if (middle == high ||
+                (!exact && !SORT_BEFORE(compare(from + middle * size, from + (middle - 1) * size)))) {
+                // One run, or two already in order.
+                memcpy(to + low * size, from + low * size, (size_t)((high - low) * size));
+                continue;
+            }
             int64_t left = low;
             int64_t right = middle;
-            int64_t out = low;
+            char *out = to + low * size;
             while (left < middle && right < high) {
-                // Take from the right only when strictly smaller: stable.
-                int64_t order_of = compare((void *)(keys + order[right] * size),
-                                           (void *)(keys + order[left] * size));
-                if (descending ? order_of > 0 : order_of < 0) {
-                    scratch[out++] = order[right++];
+                // Take from the right only when it goes strictly first.
+                if (SORT_BEFORE(compare(from + right * size, from + left * size))) {
+                    memcpy(out, from + right * size, (size_t)size);
+                    right++;
                 } else {
-                    scratch[out++] = order[left++];
+                    memcpy(out, from + left * size, (size_t)size);
+                    left++;
                 }
+                out += size;
             }
-            while (left < middle) {
-                scratch[out++] = order[left++];
-            }
-            while (right < high) {
-                scratch[out++] = order[right++];
-            }
+            memcpy(out, from + left * size, (size_t)((middle - left) * size));
+            out += (middle - left) * size;
+            memcpy(out, from + right * size, (size_t)((high - right) * size));
         }
-        memcpy(order, scratch, (size_t)count * sizeof(int64_t));
+        char *swap = from;
+        from = to;
+        to = swap;
+    }
+    if (from != data) {
+        memcpy(data, from, (size_t)(count * size));
     }
     free(scratch);
 }
@@ -6428,64 +6473,226 @@ static inline int64_t compare_float_values(void *left, void *right) {
     return a < b ? -1 : (a > b ? 1 : 0);
 }
 
-// The sort, specialised for the element types the compiler passes a
-// comparison of the runtime for (spec-questions item 115).
-static void sort_positions_in(int64_t *order, int64_t count, const char *keys, int64_t size,
-                              CompareFunction compare, int64_t descending) {
-    if (compare == destrier_compare_int) {
-        sort_positions_with(order, count, keys, size, compare_int_words, descending);
-    } else if (compare == destrier_compare_float) {
-        sort_positions_with(order, count, keys, size, compare_float_values, descending);
-    } else {
-        sort_positions_with(order, count, keys, size, compare, descending);
-    }
-}
+// Small `Int` words, in increasing order, by radix (least significant digit
+// first, 11 bits at a time, skipping the digits all words share). A small
+// word is the number shifted left with 1 below, so words keep the order of
+// their numbers; flipping the sign bit makes that the order of their bits.
+#define RADIX_BITS 11
+#define RADIX_DIGITS 6
 
-static List *list_in_order(List *list, const int64_t *order) {
-    int64_t size = list->element->size;
-    List *sorted = destrier_list_new(list->element, list->length);
-    for (int64_t index = 0; index < list->length; index++) {
-        char *slot = sorted->data + index * size;
-        memcpy(slot, element_at(list, order[index]), (size_t)size);
-        retain_element(list->element, slot);
+static void radix_sort_bits(uint64_t *bits, int64_t *positions, int64_t count) {
+    uint32_t (*counts)[1 << RADIX_BITS] =
+        calloc(RADIX_DIGITS, sizeof(uint32_t[1 << RADIX_BITS]));
+    if (counts == NULL) {
+        out_of_memory();
     }
-    return sorted;
-}
-
-static int64_t *identity_order(int64_t count) {
-    int64_t *order = allocate_bytes((size_t)(count > 0 ? count : 1) * sizeof(int64_t));
+    const uint64_t mask = (1 << RADIX_BITS) - 1;
     for (int64_t index = 0; index < count; index++) {
-        order[index] = index;
+        for (int digit = 0; digit < RADIX_DIGITS; digit++) {
+            counts[digit][(bits[index] >> (digit * RADIX_BITS)) & mask]++;
+        }
     }
-    return order;
+    uint64_t *scratch = allocate_bytes((size_t)count * sizeof(uint64_t));
+    int64_t *scratch_positions =
+        positions != NULL ? allocate_bytes((size_t)count * sizeof(int64_t)) : NULL;
+    uint64_t *from = bits;
+    uint64_t *to = scratch;
+    int64_t *from_positions = positions;
+    int64_t *to_positions = scratch_positions;
+    for (int digit = 0; digit < RADIX_DIGITS; digit++) {
+        uint32_t *count_of = counts[digit];
+        if (count_of[(bits[0] >> (digit * RADIX_BITS)) & mask] == (uint32_t)count) {
+            continue;  // every word has this digit
+        }
+        uint32_t start = 0;
+        for (uint64_t bucket = 0; bucket <= mask; bucket++) {
+            uint32_t here = count_of[bucket];
+            count_of[bucket] = start;
+            start += here;
+        }
+        for (int64_t index = 0; index < count; index++) {
+            uint32_t into = count_of[(from[index] >> (digit * RADIX_BITS)) & mask]++;
+            to[into] = from[index];
+            if (positions != NULL) {
+                to_positions[into] = from_positions[index];
+            }
+        }
+        uint64_t *swap = from;
+        from = to;
+        to = swap;
+        int64_t *swap_positions = from_positions;
+        from_positions = to_positions;
+        to_positions = swap_positions;
+    }
+    if (from != bits) {
+        memcpy(bits, from, (size_t)count * sizeof(uint64_t));
+        if (positions != NULL) {
+            memcpy(positions, from_positions, (size_t)count * sizeof(int64_t));
+        }
+    }
+    free(scratch);
+    free(scratch_positions);
+    free(counts);
 }
 
-List *destrier_list_sorted(List *list, CompareFunction compare) {
-    int64_t *order = identity_order(list->length);
-    sort_positions(order, list->length, list->data, list->element->size, compare);
-    List *sorted = list_in_order(list, order);
-    free(order);
+// Whether a NaN is among `count` slots of `size` bytes (a Float first).
+static bool any_nan(const char *slots, int64_t count, int64_t size) {
+    bool found = false;
+    for (int64_t index = 0; index < count; index++) {
+        double value;
+        memcpy(&value, slots + index * size, sizeof value);
+        found |= isnan(value);
+    }
+    return found;
+}
+
+// Whether all `count` Int words at `words` are small.
+static bool all_small(const int64_t *words, int64_t count) {
+    bool small = true;
+    for (int64_t index = 0; index < count; index++) {
+        small &= is_small(words[index]);
+    }
+    return small;
+}
+
+// The bits of a small Int word, in the order of its number (or the
+// opposite order).
+static inline uint64_t radix_bits(int64_t word, int64_t descending) {
+    uint64_t bits = (uint64_t)word ^ ((uint64_t)1 << 63);
+    return descending ? ~bits : bits;
+}
+
+// Radix sorts count in 32 bits.
+#define RADIX_SMALLEST 64
+#define RADIX_LARGEST ((int64_t)UINT32_MAX)
+
+// Sorts the elements of a list no other value can see, in place.
+static void sort_elements(List *list, CompareFunction compare) {
+    int64_t count = list->length;
+    if (compare == destrier_compare_int) {
+        int64_t *words = (int64_t *)list->data;
+        if (count >= RADIX_SMALLEST && count <= RADIX_LARGEST && all_small(words, count)) {
+            // The bits sorted are the words, with the sign bit flipped.
+            for (int64_t index = 0; index < count; index++) {
+                words[index] = (int64_t)radix_bits(words[index], 0);
+            }
+            radix_sort_bits((uint64_t *)words, NULL, count);
+            for (int64_t index = 0; index < count; index++) {
+                words[index] = (int64_t)radix_bits(words[index], 0);
+            }
+        } else {
+            sort_slots_with(list->data, count, 8, compare_int_words, 0, false);
+        }
+    } else if (compare == destrier_compare_float) {
+        if (any_nan(list->data, count, 8)) {
+            sort_slots_with(list->data, count, 8, compare_float_values, 0, true);
+        } else {
+            sort_slots_with(list->data, count, 8, compare_float_values, 0, false);
+        }
+    } else if (list->element->size == 8) {
+        sort_slots_with(list->data, count, 8, compare, 0, false);
+    } else {
+        sort_slots_with(list->data, count, list->element->size, compare, 0, false);
+    }
+}
+
+// Whether `list` is owned by the caller and by nothing else, so that it can
+// change in place (as in `destrier_list_append_owned`).
+static bool list_alone(List *list, int64_t owned) {
+    return owned && atomic_load_explicit(&list->header.count, memory_order_acquire) == 1;
+}
+
+// `list.sorted()`. With `owned`, the caller gives up its reference (a
+// temporary or a binding read for the last time, see src/codegen/reuse.rs),
+// and a list nothing else holds is sorted in place.
+List *destrier_list_sorted(List *list, CompareFunction compare, int64_t owned) {
+    List *sorted = list;
+    if (!list_alone(list, owned)) {
+        sorted = copy_elements(list->element, list->data, list->length);
+        if (owned) {
+            destrier_release(list);
+        }
+    }
+    sort_elements(sorted, compare);
     return sorted;
+}
+
+// The positions `0..count` in the order of their keys (`count` keys of
+// `key_size` bytes at `keys`), stable. Small `Int` keys are sorted by radix,
+// others as records of the key followed by its position, so that comparing
+// two never looks a key up through its position.
+static void sort_keyed(int64_t *order, const char *keys, int64_t count, int64_t key_size,
+                       CompareFunction compare, int64_t descending) {
+    if (compare == destrier_compare_int && count >= RADIX_SMALLEST && count <= RADIX_LARGEST &&
+        all_small((const int64_t *)keys, count)) {
+        uint64_t *bits = allocate_bytes((size_t)count * sizeof(uint64_t));
+        for (int64_t index = 0; index < count; index++) {
+            bits[index] = radix_bits(((const int64_t *)keys)[index], descending);
+            order[index] = index;
+        }
+        radix_sort_bits(bits, order, count);
+        free(bits);
+        return;
+    }
+    int64_t record = (key_size + 7) / 8 * 8 + 8;
+    char *records = allocate_bytes((size_t)((count > 0 ? count : 1) * record));
+    for (int64_t index = 0; index < count; index++) {
+        memcpy(records + index * record, keys + index * key_size, (size_t)key_size);
+        memcpy(records + index * record + record - 8, &index, 8);
+    }
+    if (compare == destrier_compare_int && record == 16) {
+        sort_slots_with(records, count, 16, compare_int_words, descending, false);
+    } else if (compare == destrier_compare_float && record == 16) {
+        if (any_nan(records, count, 16)) {
+            sort_slots_with(records, count, 16, compare_float_values, descending, true);
+        } else {
+            sort_slots_with(records, count, 16, compare_float_values, descending, false);
+        }
+    } else if (record == 16) {
+        sort_slots_with(records, count, 16, compare, descending, false);
+    } else {
+        sort_slots_with(records, count, record, compare, descending, false);
+    }
+    for (int64_t index = 0; index < count; index++) {
+        memcpy(&order[index], records + index * record + record - 8, 8);
+    }
+    free(records);
 }
 
 // Sorted by the key the function gives for each element, computed once each.
 List *destrier_list_sorted_by(List *list, Closure *function, Adapter1 adapter,
-                            const TypeInfo *key_type, CompareFunction compare,
-                            int64_t descending) {
+                              const TypeInfo *key_type, CompareFunction compare,
+                              int64_t descending, int64_t owned) {
+    int64_t count = list->length;
     int64_t size = list->element->size;
     int64_t key_size = key_type->size;
-    char *keys = allocate_bytes((size_t)(list->length > 0 ? list->length : 1) * (size_t)key_size);
-    for (int64_t index = 0; index < list->length; index++) {
+    char *keys = allocate_bytes((size_t)(count > 0 ? count : 1) * (size_t)key_size);
+    for (int64_t index = 0; index < count; index++) {
         char argument[size];
         memcpy(argument, element_at(list, index), (size_t)size);
         retain_element(list->element, argument);
         adapter(function, argument, keys + index * key_size);
     }
-    int64_t *order = identity_order(list->length);
-    sort_positions_in(order, list->length, keys, key_size, compare, descending);
-    List *sorted = list_in_order(list, order);
+    int64_t *order = allocate_bytes((size_t)(count > 0 ? count : 1) * sizeof(int64_t));
+    sort_keyed(order, keys, count, key_size, compare, descending);
+    List *sorted = destrier_list_new(list->element, count);
+    for (int64_t index = 0; index < count; index++) {
+        memcpy(sorted->data + index * size, element_at(list, order[index]), (size_t)size);
+    }
+    if (list_alone(list, owned)) {
+        // The elements' references move: the old list goes without them.
+        list->length = 0;
+        destrier_release(list);
+    } else {
+        for (int64_t index = 0; index < count; index++) {
+            retain_element(list->element, sorted->data + index * size);
+        }
+        if (owned) {
+            destrier_release(list);
+        }
+    }
     if (key_type->release != NULL) {
-        for (int64_t index = 0; index < list->length; index++) {
+        for (int64_t index = 0; index < count; index++) {
             key_type->release(keys + index * key_size);
         }
     }
