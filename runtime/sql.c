@@ -3617,7 +3617,7 @@ static void indexes_made(Database *database, Connection *connection, const char 
     char *list = schema_section(schema, SECTION_INDEX_LIST(connection->driver));
     bool kept = list[0] != '\0';
     free(list);
-    // A backend with no query listing them (MongoDB, Redis) keeps none.
+    // A backend with no query listing them (Redis) keeps none.
     if (names_text[0] == '\0' || !kept) {
         free(names_text);
         return;
@@ -3690,7 +3690,11 @@ static void indexes_unused(Connection *connection, const char *schema, const cha
         if (has_line(names, count, index_name)) {
             continue;
         }
-        if (driver_is_mysql(connection->driver)) {
+        if (connection->driver == DRIVER_MONGO) {
+            printf("%s: index %s of collection %s is not used by this program; to drop it: "
+                   "db.%s.dropIndex(\"%s\")\n",
+                   name, index_name, table, table, index_name);
+        } else if (driver_is_mysql(connection->driver)) {
             printf("%s: index %s of table %s is not used by this program; to drop it: DROP INDEX "
                    "\"%s\" ON \"%s\"\n",
                    name, index_name, table, index_name, table);
