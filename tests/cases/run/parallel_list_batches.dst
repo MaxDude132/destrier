@@ -1,0 +1,30 @@
+// `map` and `filter` over lists, big enough for the pool on their first
+// runs and then as plain loops: each call gets its own counted copy of a
+// string element, and the first element that panics is the one raised,
+// whichever thread reached it first.
+fun label(n: Int) -> String {
+    "item {n}"
+}
+
+fun shout(text: String) -> String {
+    text.uppercase()
+}
+
+fun long(text: String) -> Bool {
+    text.length() > 9
+}
+
+fun checked(text: String) -> Int {
+    if text.ends_with("7") && text.length() > 9 { panic("bad {text}") }
+    text.length()
+}
+
+labels = (0..20000).map(label).to_list()
+for round in 0..6 {
+    loud = labels.map(shout)
+    kept = labels.filter(long)
+    print("{round}: {loud[19999]!} {kept.length()} {kept[0]!}")
+}
+print(labels.map(checked).length())
+
+// Run again on one thread.
