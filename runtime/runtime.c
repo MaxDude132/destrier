@@ -9155,9 +9155,15 @@ static _Thread_local bool running_split;
 
 // A block runs on the pool when the pool has room and the block's past runs
 // held enough work that could overlap. Its first runs always use the pool, and now and then
-// (one block in 1024 per thread) one is tried again while threads are idle,
-// so a block whose work grew (or whose first calls were the short ones of a
-// recursion) gets another chance.
+// (one block in 1024 per thread) one that came close to the line is tried
+// again while threads are idle, so a block whose work grew (or whose first
+// calls were the short ones of a recursion) gets another chance. A block far
+// below the line is not: waking a thread for it costs more than its whole
+// run (in a JSON parse, 400 such tries of blocks gaining 1 us each cost 30
+// ms on 4 threads), and its timed runs in order (`run_in_order`, one in 256)
+// already move its average when its work grows.
+#define WORTH_TRYING_AGAIN (WORTH_SPLITTING / 4)
+
 static bool should_run_in_parallel(const BlockInfo *info) {
     if (thread_count <= 1 || serial_thread ||
         atomic_load_explicit(&queued, memory_order_relaxed) >= thread_count ||
@@ -9173,10 +9179,12 @@ static bool should_run_in_parallel(const BlockInfo *info) {
     if (atomic_load_explicit(&info->profile->runs, memory_order_relaxed) < 4) {
         return true;
     }
-    if (atomic_load_explicit(&info->profile->average, memory_order_relaxed) >= WORTH_SPLITTING) {
+    int64_t average = atomic_load_explicit(&info->profile->average, memory_order_relaxed);
+    if (average >= WORTH_SPLITTING) {
         return true;
     }
-    return (tick & 1023) == 0 && atomic_load_explicit(&sleepers, memory_order_relaxed) > 0;
+    return (tick & 1023) == 0 && average >= WORTH_TRYING_AGAIN &&
+           atomic_load_explicit(&sleepers, memory_order_relaxed) > 0;
 }
 
 static int64_t stack_depth(void);
@@ -9656,34 +9664,74 @@ bool destrier_same_file(const String *first, const String *second) {
 typedef struct Batch {
     Closure *function;
     void *adapter;
-    char *arguments;  // moved into the calls
+    char *arguments;  // moved into the calls, or borrowed when `copied` is set
     int64_t argument_size;
     char *results;
     int64_t result_size;
     int64_t count;
     int64_t chunk;
-    char **panics;  // per element: the message of its panic, or NULL
+    // Per element: the message of its panic, or NULL. NULL until a call
+    // panics when no array was given (a million elements made it 8 MB).
+    _Atomic(char **) panics;
+    // When set, each call gets a retained copy of its argument, made by the
+    // thread running it (the elements of a list stay in the list).
+    const TypeInfo *copied;
 } Batch;
 
+static char **no_panics(int64_t count);
+
+static void batch_panicked(Batch *batch, int64_t index, char *message) {
+    char **panics = atomic_load(&batch->panics);
+    if (panics == NULL) {
+        char **fresh = no_panics(batch->count);
+        if (atomic_compare_exchange_strong(&batch->panics, &panics, fresh)) {
+            panics = fresh;
+        } else {
+            free(fresh);
+        }
+    }
+    panics[index] = message;
+}
+
+// Runs the calls of one chunk. One jump point serves the whole chunk: a
+// panic records its message at the element that raised it and the calls go
+// on from the next element (a jump point per call cost more than the call
+// in a `map` over a short function).
 static int32_t batch_chunk(void *frame, Block *block, int32_t node) {
     (void)block;
     Batch *batch = frame;
     int64_t first = (int64_t)node * batch->chunk;
     int64_t last = first + batch->chunk < batch->count ? first + batch->chunk : batch->count;
-    for (volatile int64_t index = first; index < last; index++) {
-        Boundary here;
-        here.outer = boundary;
+    Adapter1 adapter = (Adapter1)batch->adapter;
+    const TypeInfo *copied = batch->copied;
+    int64_t size = batch->argument_size;
+    _Alignas(16) char copy[size > 0 ? size : 1];
+    volatile int64_t next = first;  // read again after a panic jumps back
+    Boundary here;
+    here.outer = boundary;
+    while (next < last) {
         if (sigsetjmp(here.jump, 0) == 0) {
             boundary = &here;
-            ((Adapter1)batch->adapter)(batch->function,
-                                       batch->arguments + index * batch->argument_size,
-                                       batch->results + index * batch->result_size);
+            for (int64_t index = next; index < last; index++) {
+                next = index;
+                char *argument = batch->arguments + index * size;
+                if (copied != NULL) {
+                    memcpy(copy, argument, (size_t)size);
+                    if (copied->retain != NULL) {
+                        copied->retain(copy);
+                    }
+                    argument = copy;
+                }
+                adapter(batch->function, argument, batch->results + index * batch->result_size);
+            }
+            next = last;
         } else {
-            batch->panics[index] = panic_message;
+            batch_panicked(batch, next, panic_message);
             panic_message = NULL;
+            next = next + 1;
         }
-        boundary = here.outer;
     }
+    boundary = here.outer;
     return 0;
 }
 
@@ -9702,6 +9750,19 @@ static inline bool runs_alone(void) {
 // than alone.
 #define BATCH_WORTH_SPLITTING (4 * WORTH_SPLITTING)
 
+// Whether `count` calls whose profile holds the average work of one call
+// should run on the pool: the pool has room, and their first runs, or
+// enough work in all.
+static bool batch_wanted(BlockProfile *profile, int64_t count) {
+    if (count < 2 || runs_alone() ||
+        atomic_load_explicit(&queued, memory_order_relaxed) >= thread_count) {
+        return false;
+    }
+    int64_t runs = atomic_load_explicit(&profile->runs, memory_order_relaxed);
+    int64_t average = atomic_load_explicit(&profile->average, memory_order_relaxed);
+    return runs < 4 || average * count >= BATCH_WORTH_SPLITTING;
+}
+
 // Runs the calls of a batch, on the pool when the calls are long enough.
 // The profile holds the average work of one call.
 static void run_batch(Batch *batch, BlockProfile *profile) {
@@ -9712,11 +9773,7 @@ static void run_batch(Batch *batch, BlockProfile *profile) {
         batch_chunk(batch, NULL, 0);
         return;
     }
-    int64_t runs = atomic_load_explicit(&profile->runs, memory_order_relaxed);
-    int64_t average = atomic_load_explicit(&profile->average, memory_order_relaxed);
-    bool parallel = thread_count > 1 && !serial_thread && batch->count >= 2 &&
-                    atomic_load(&queued) < thread_count &&
-                    (runs < 4 || average * batch->count >= BATCH_WORTH_SPLITTING);
+    bool parallel = batch_wanted(profile, batch->count);
     int64_t started = now();
     int64_t outer_waited = waited;
     int64_t outer_awaited = awaited_work;
@@ -9745,21 +9802,26 @@ static void run_batch(Batch *batch, BlockProfile *profile) {
 }
 
 // Raises the first panic of a batch, after freeing the other messages.
+// Raises the first panic of a batch whose panics array it made, after
+// freeing the array and the other messages.
 static void raise_first_panic(Batch *batch) {
+    char **panics = atomic_load(&batch->panics);
+    if (panics == NULL) {
+        return;
+    }
     char *first = NULL;
     for (int64_t index = 0; index < batch->count; index++) {
-        if (batch->panics[index] == NULL) {
+        if (panics[index] == NULL) {
             continue;
         }
         if (first == NULL) {
-            first = batch->panics[index];
+            first = panics[index];
         } else {
-            free(batch->panics[index]);
+            free(panics[index]);
         }
     }
-    if (first != NULL) {
-        raise_panic(first);
-    }
+    free(panics);
+    raise_panic(first);
 }
 
 // Copies of a list's elements, each retained, to move into calls.
@@ -9898,20 +9960,57 @@ void destrier_fold_free(void *partials) {
     free(partials);
 }
 
+// A `map` or `filter` over a list that stays on this thread is a plain
+// loop, like on one thread: setting up a batch (copies of the elements, a
+// slot for each one's panic) cost more than the calls of a short function.
+// One such loop in 16 per thread is timed, so that the profile learns when
+// the calls grow worth the pool.
+static _Thread_local uint32_t list_loops;
+
+typedef struct LoopTiming {
+    int64_t started;
+    int64_t waited;
+    int64_t awaited;
+} LoopTiming;
+
+static inline bool loop_timed(LoopTiming *timing) {
+    if ((++list_loops & 15) != 0) {
+        return false;
+    }
+    timing->started = now();
+    timing->waited = waited;
+    timing->awaited = awaited_work;
+    return true;
+}
+
+static void loop_record(LoopTiming *timing, BlockProfile *profile, int64_t count) {
+    int64_t work = now() - timing->started - (waited - timing->waited) +
+                   (awaited_work - timing->awaited);
+    record_average(profile, work / count, 0, BATCH_WORTH_SPLITTING / count);
+}
+
 // `profile` is NULL unless the compiler knows the function is pure.
 List *destrier_list_map(List *list, Closure *function, Adapter1 adapter, const TypeInfo *result,
                        BlockProfile *profile) {
     if (profile == NULL || list->length < 2 || runs_alone()) {
         return list_map_in_order(list, function, adapter, result);
     }
+    if (!batch_wanted(profile, list->length)) {
+        LoopTiming timing;
+        bool timed = loop_timed(&timing);
+        List *mapped = list_map_in_order(list, function, adapter, result);
+        if (timed) {
+            loop_record(&timing, profile, list->length);
+        }
+        return mapped;
+    }
     List *mapped = destrier_list_new(result, list->length);
     memset(mapped->data, 0, (size_t)(list->length * result->size));
-    Batch batch = {function, (void *)adapter, retained_copies(list), list->element->size,
-                   mapped->data, result->size, list->length, 0, no_panics(list->length)};
+    Batch batch = {function,     (void *)adapter, list->data,   list->element->size,
+                   mapped->data, result->size,    list->length, 0,
+                   NULL,         list->element};
     run_batch(&batch, profile);
-    free(batch.arguments);
     raise_first_panic(&batch);
-    free(batch.panics);
     return mapped;
 }
 
@@ -9919,17 +10018,25 @@ List *destrier_list_filter(List *list, Closure *function, Adapter1 adapter, Bloc
     if (profile == NULL || list->length < 2 || runs_alone()) {
         return list_filter_in_order(list, function, adapter);
     }
+    if (!batch_wanted(profile, list->length)) {
+        LoopTiming timing;
+        bool timed = loop_timed(&timing);
+        List *kept = list_filter_in_order(list, function, adapter);
+        if (timed) {
+            loop_record(&timing, profile, list->length);
+        }
+        return kept;
+    }
     const TypeInfo *element = list->element;
     bool *keep = calloc((size_t)list->length, sizeof(bool));
     if (keep == NULL) {
         out_of_memory();
     }
-    Batch batch = {function, (void *)adapter, retained_copies(list), element->size,
-                   (char *)keep, sizeof(bool), list->length, 0, no_panics(list->length)};
+    Batch batch = {function,     (void *)adapter, list->data,   element->size,
+                   (char *)keep, sizeof(bool),    list->length, 0,
+                   NULL,         element};
     run_batch(&batch, profile);
-    free(batch.arguments);
     raise_first_panic(&batch);
-    free(batch.panics);
     List *kept = destrier_list_new(element, list->length);
     kept->length = 0;
     for (int64_t index = 0; index < list->length; index++) {
@@ -10228,23 +10335,12 @@ static bool batch_refill(BatchIterator *batch) {
     if (batch->results == NULL) {
         out_of_memory();
     }
-    char *arguments = batch->items;
-    if (batch->filter) {
-        // The predicate takes copies; the values stay here until handed out.
-        arguments = allocate_bytes((size_t)(count * size) + 1);
-        memcpy(arguments, batch->items, (size_t)(count * size));
-        if (batch->source_element->retain != NULL) {
-            for (int64_t index = 0; index < count; index++) {
-                batch->source_element->retain(arguments + index * size);
-            }
-        }
-    }
-    Batch job = {batch->function, batch->adapter, arguments, size, batch->results,
-                 result_size, count, 0, batch->panics};
+    // The predicate of a filter takes copies; the values stay here until
+    // handed out.
+    Batch job = {batch->function, batch->adapter, batch->items, size, batch->results,
+                 result_size, count, 0, batch->panics,
+                 batch->filter ? batch->source_element : NULL};
     run_batch(&job, batch->profile);
-    if (batch->filter) {
-        free(arguments);
-    }
     batch->count = count;
     batch->position = 0;
     return true;
