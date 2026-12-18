@@ -734,13 +734,23 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
             }
             "sorted" => {
+                // A receiver given up (a temporary, or a binding read for
+                // the last time) is sorted in place when nothing else holds
+                // it.
+                let consumed = self.consumable_receiver.take();
                 let compare = self.compare_function(element, span)?;
+                let owned = self.flag(consumed.is_some());
+                let value =
+                    self.call_runtime_value("destrier_list_sorted", &[list, compare, owned])?;
+                self.receiver_taken(consumed);
                 Value {
-                    value: self.call_runtime_value("destrier_list_sorted", &[list, compare])?,
+                    value,
                     ty: list_type,
                 }
             }
             "sorted_by" | "sorted_by_descending" => {
+                // Taken before the arguments, whose own calls set it again.
+                let consumed = self.consumable_receiver.take();
                 let Some(function) = self.test_function(element, arguments, span)? else {
                     return Ok(Some(self.never_value()));
                 };
@@ -755,6 +765,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let info = self.type_info(&key)?;
                 let compare = self.compare_function(&key, span)?;
                 let descending = self.flag(name == "sorted_by_descending");
+                let owned = self.flag(consumed.is_some());
                 let sorted = self.call_runtime_value(
                     "destrier_list_sorted_by",
                     &[
@@ -764,8 +775,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                         info.into(),
                         compare,
                         descending,
+                        owned,
                     ],
                 )?;
+                self.receiver_taken(consumed);
                 self.release(function.value, &function.ty)?;
                 Value {
                     value: sorted,

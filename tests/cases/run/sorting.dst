@@ -1,0 +1,169 @@
+// Sorts give the same lists whichever way the runtime sorts (spec-questions
+// item 167): in place for a list nothing else holds, a copy otherwise, by
+// radix for small numbers, and stable for keys and values that compare equal.
+// The expected output was recorded with the compiler before the change.
+class Item {
+    key: Int
+    at: Int
+
+    fun to_string() -> String { "{self.key}@{self.at}" }
+}
+
+class Version {
+    major: Int
+    note: String
+
+    fun equals(other: Version) -> Bool { self.major == other.major }
+    fun compare(other: Version) -> Int { self.major - other.major }
+    fun to_string() -> String { "{self.major}{self.note}" }
+}
+
+fun scramble(n: Int) -> Int {
+    n * 7919 % 100003 - 50000
+}
+
+fun key_of(item: Item) -> Int {
+    item.key
+}
+
+fun float_key(item: Item) -> Float {
+    item.key.to_float() / 4.0
+}
+
+fun text_key(item: Item) -> String {
+    "k{item.key % 7}"
+}
+
+fun item_of(n: Int) -> Item {
+    Item(scramble(n) % 13, n)
+}
+
+fun version_of(n: Int) -> Version {
+    Version(scramble(n) % 5, "v{n}")
+}
+
+class Seen {
+    last: Int
+    at: Int
+    good: Bool
+}
+
+// Whether each number is at most the next.
+fun in_order(numbers: List<Int>) -> Bool {
+    fun step(seen: Seen, n: Int) -> Seen {
+        Seen(n, 0, seen.good && seen.last <= n)
+    }
+    numbers.fold(Seen(-big_number(), 0, true), step).good
+}
+
+fun big_number() -> Int {
+    4611686018427387900 * 8
+}
+
+// Whether items with equal keys keep the order they had.
+fun stable(items: List<Item>, descending: Bool) -> Bool {
+    fun step(seen: Seen, item: Item) -> Seen {
+        keys = if descending { seen.last >= item.key } else { seen.last <= item.key }
+        Seen(item.key, item.at, seen.good && keys && (seen.last != item.key || seen.at < item.at))
+    }
+    start = if descending { big_number() } else { -big_number() }
+    items.fold(Seen(start, -1, true), step).good
+}
+
+fun eighth(n: Int) -> Float {
+    scramble(n).to_float() / 8.0
+}
+
+fun word_of(n: Int) -> String {
+    "w{scramble(n) % 300}"
+}
+
+fun first_at(list: List<Item>) -> Int {
+    list.sorted_by(key_of).take(1).fold(-1, last_at)
+}
+
+fun last_at(total: Int, item: Item) -> Int {
+    item.at
+}
+
+fun add(total: Int, n: Int) -> Int {
+    total + n
+}
+
+// Sorting a list it owns, read for the last time: in place.
+fun sorted_copy_of(count: Int) -> List<Int> {
+    numbers = (0..count).map(scramble).to_list()
+    numbers.sorted()
+}
+
+big = 4611686018427387900
+
+// Many small numbers (radix), negative ones among them.
+many = (0..20000).map(scramble).to_list()
+sorted = many.sorted()
+print(sorted.length())
+print(in_order(sorted))
+print(sorted.fold(0, add) == many.fold(0, add))
+print(sorted.take(5))
+print(sorted.reversed().take(5))
+// The list sorted is still as it was.
+print(many.take(5))
+print(in_order(sorted_copy_of(5000)))
+print(sorted_copy_of(10))
+print(sorted_copy_of(0))
+print(sorted_copy_of(1))
+
+// Big numbers among many small ones (no radix).
+with_big = many.append(big * 3).append(-big * 2).append(big)
+sorted_big = with_big.sorted()
+print(in_order(sorted_big))
+print(sorted_big.take(2))
+print(sorted_big.reversed().take(2))
+
+// Short lists, already sorted, reversed, all equal.
+print([3, 1, 2].sorted())
+print((0..100).to_list().sorted().take(3))
+print((0..100).to_list().reversed().sorted().take(3))
+print(in_order((0..3000).to_list().reversed().sorted()))
+print([7, 7, 7, 7].sorted())
+
+// Floats: zeros of both signs keep their order.
+print([0.0, -0.0, 1.5, -0.0, 0.0, -2.0].sorted())
+floats = (0..500).map(eighth).to_list()
+print(floats.sorted().take(3))
+
+// Strings and classes with `compare`, equal ones keeping their order.
+words = (0..3000).map(word_of).to_list()
+print(words.sorted().take(6))
+print(words.sorted().reversed().take(3))
+versions = (0..200).map(version_of).to_list()
+print(versions.sorted().take(8))
+print(versions.sorted().reversed().take(4))
+pinned = versions
+print(pinned.sorted().length() == versions.length())
+
+// Keys: stable both ways, of every kind, owned or shared.
+items = (0..5000).map(item_of).to_list()
+print(stable(items.sorted_by(key_of), false))
+print(stable(items.sorted_by_descending(key_of), true))
+print(stable(items.sorted_by(float_key), false))
+print(items.sorted_by(key_of).take(4))
+print(items.sorted_by_descending(float_key).take(4))
+print(items.sorted_by(text_key).take(4))
+print(items.take(3))
+print((0..40).map(item_of).to_list().sorted_by(key_of).take(6))
+print([items, items].map(first_at))
+
+// NaN compares equal to every number: lists holding one sort as they did.
+fun with_nan(n: Int) -> Float {
+    if n % 9 == 0 { 0.0 / 0.0 } else { (n * 7919 % 1003).to_float() }
+}
+
+fun nan_key(item: Item) -> Float {
+    with_nan(item.at)
+}
+
+print([3.0, 0.0 / 0.0, 1.0, 2.0].sorted())
+print((0..200).map(with_nan).to_list().sorted())
+print(items.take(100).sorted_by(nan_key).map(nan_key))
+print(items.take(100).sorted_by_descending(nan_key).map(nan_key))

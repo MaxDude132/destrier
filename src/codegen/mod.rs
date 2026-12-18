@@ -1649,9 +1649,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .context
                 .i64_type()
                 .fn_type(&[pointer, pointer, pointer, i64_type], false),
-            "destrier_list_sorted" => pointer_return.fn_type(&[pointer, pointer], false),
+            "destrier_list_sorted" => pointer_return.fn_type(&[pointer, pointer, i64_type], false),
             "destrier_list_sorted_by" => pointer_return.fn_type(
-                &[pointer, pointer, pointer, pointer, pointer, i64_type],
+                &[
+                    pointer, pointer, pointer, pointer, pointer, i64_type, i64_type,
+                ],
                 false,
             ),
             "destrier_string_pad" => {
