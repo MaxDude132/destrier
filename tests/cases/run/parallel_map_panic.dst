@@ -13,3 +13,5 @@ values = (10..20).map(checked)
 for value in values {
     print(value)
 }
+
+// Run again on one thread.

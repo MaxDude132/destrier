@@ -46,3 +46,5 @@ atomic {
     }
 }
 print(read_file("/tmp/destrier-with-atomic.txt")!)
+
+// Run again on one thread.
