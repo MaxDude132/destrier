@@ -81,3 +81,18 @@ print(Regex.parse("[a-z]+")!.matches("abc"))
 long = "a".repeat(5000)
 print(Regex("(a*)*b").found_in(long))
 print(Regex("(a|aa)+$").matches(long))
+
+// Searches skip ahead to where a match can start (a literal start, or the
+// characters a match can start with), on short texts and on long ones.
+lines = "id=7 user12@x.org; user305@y.net paid 40 EUR; user9@z"
+paid = Regex(r"user(\d+)@\w+\.\w+ paid (\d+) EUR")
+print(paid.find(lines) ? found_start(paid.find(lines)) : -1)
+print(Regex(r"user\d*5@").found_in(lines))
+print(Regex(r"user\d*8@").found_in(lines))
+print(Regex(r"[xyz]\.").find_all(lines).map(text_of))
+print(Regex(r"user\d+").find_from(lines, 10) ? "found" : "none")
+far = "ab ".repeat(20000) + "user42@example.com paid 7 EUR"
+print(paid.find(far) ? (paid.find(far) ?? panic("no")).group(1) ?? "" : "none")
+print(Regex(r"(?i)USER4").found_in(far))
+print(Regex(r"[0-9]+ EUR$").matches(far))
+print(Regex(r".*7 EUR").matches(far))

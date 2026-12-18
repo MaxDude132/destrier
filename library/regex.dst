@@ -117,12 +117,12 @@ class Regex {
 
     // Whether the pattern matches the whole of `text`.
     fun matches(text: String) -> Bool {
-        !regex_run(self.pattern, text, 0, 2).is_empty()
+        !regex_run(self.pattern, text, 0, 4).is_empty()
     }
 
     // Whether the pattern matches somewhere in `text`.
     fun found_in(text: String) -> Bool {
-        !regex_run(self.pattern, text, 0, 0).is_empty()
+        !regex_run(self.pattern, text, 0, 3).is_empty()
     }
 
     // The first match in `text` (the leftmost; between matches starting
