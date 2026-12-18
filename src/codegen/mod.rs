@@ -31,6 +31,7 @@
 mod borrow;
 mod calls;
 mod dynamic;
+mod fold;
 mod foreign;
 pub(crate) mod inline;
 mod integers;
@@ -1573,6 +1574,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_list_filter" | "destrier_generator_filter" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer, pointer], false)
             }
+            "destrier_fold_chunks" => self.context.i64_type().fn_type(&[i64_type, pointer], false),
+            "destrier_fold_run" => pointer_return.fn_type(
+                &[pointer, i64_type, pointer, pointer, i64_type, pointer],
+                false,
+            ),
+            "destrier_fold_free" => void.fn_type(&[pointer], false),
             "destrier_list_fold" | "destrier_generator_fold" => {
                 void.fn_type(&[pointer, pointer, pointer, pointer, pointer], false)
             }

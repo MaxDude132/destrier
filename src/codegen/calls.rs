@@ -1,5 +1,6 @@
 //! Calls, fields, constructors, function values and built-in functions.
 
+use super::fold::SplitSource;
 use super::types::CType;
 use super::{Callable, CodegenError, FAST_CALL, Generator, Result, Returns, Value};
 use crate::source::Span;
@@ -2682,6 +2683,38 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // The loops pass items as they are; a function taking another
         // type for them (a shape the item fits) folds in the runtime.
         let direct = function_type.parameters[1] == *element;
+        // A fold that only adds up a value of each item may be cut into
+        // parts folded on the pool (see fold.rs); the plain loop below
+        // runs otherwise.
+        let split_source = match &source {
+            FoldSource::List(list) if direct => Some(SplitSource::List {
+                list: *list,
+                element: element.clone(),
+            }),
+            FoldSource::Range {
+                start,
+                end,
+                inclusive,
+            } => Some(SplitSource::Range {
+                start: *start,
+                end: *end,
+                inclusive: *inclusive,
+            }),
+            _ => None,
+        };
+        let after = match self
+            .fold_split_operator(function_expression, &function_type, &total_type)
+            .zip(split_source)
+        {
+            Some((operator, split)) => Some(self.begin_split_fold(
+                operator,
+                &split,
+                function.value.into_pointer_value(),
+                &function_type,
+                slot,
+            )?),
+            None => None,
+        };
         match source {
             FoldSource::List(list) if direct => {
                 let closure = function.value.into_pointer_value();
@@ -2791,6 +2824,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ],
                 )?;
             }
+        }
+        if let Some(after) = after {
+            self.builder.build_unconditional_branch(after)?;
+            self.builder.position_at_end(after);
         }
         self.release(function.value, &function.ty)?;
         let total = self

@@ -139,7 +139,7 @@ Iterations share no bindings, so only effects tie them together:
 - `map` and `filter` with a function that has no effects, and `for` expressions with such a body, compute many items at once: a list in chunks, a generator a window of items ahead.
 - `map` over a list, and a `for` statement over a list, run items with effects at the same time when the items act on different targets: `urls.map(fetch)` sends every request at once when the URLs differ. Items that share a target keep their order, so a body that prints runs its items one after the other.
 - A `for` statement whose body starts with pure bindings doing real work (`value = fibonacci(n)` before `print(value)`) computes them for items ahead, on the pool, and runs the rest item after item.
-- `fold` stays in order, since each step needs the previous total.
+- `fold` runs in order, since each step needs the previous total, except a fold that only adds up a value of each item. When the total is an `Int`, the function has no effects, and its body is `total + value` (or `value + total`, `total - value`, `total * value`, `value * total`) with `total` read nowhere else, the items of a list or range are cut into parts folded on different threads, and the parts' totals are added at the end. `Int` arithmetic never rounds, so the result is the same number; a `Float` total always folds in order, since grouping changes its last digits.
 
 ```destrier
 from files import append_file, read_file
