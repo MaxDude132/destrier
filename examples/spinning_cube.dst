@@ -1,0 +1,53 @@
+// A window (or, built with `--target web`, a page) with a turning cube over
+// a 2D scene: click the blue square to stop or start the cube, press Space
+// to turn it the other way, Escape to quit.
+//
+//     dst run examples/spinning_cube.dst
+//     dst build --target web examples/spinning_cube.dst
+
+from graphics import App, Scene, Step, Key, Color, Point, Vector, Camera
+from graphics import scene, group, polygon, rectangle, circle, scene3d, cube, sphere, title, quit
+
+enum Msg {
+    Frame { seconds: Float }
+    Pressed { key: Key }
+    Toggle
+}
+
+class Spin {
+    angle: Float = 0.5
+    speed: Float = 1.0
+    turning: Bool = true
+}
+
+fun draw(spin: Spin) -> Scene<Msg> {
+    scene(background = Color.hex("#1f2130")) {
+        scene3d(camera = Camera(eye = Vector(2.5, 2.0, 3.5))) {
+            cube(rotate = Vector(0.0, spin.angle, 0.0), size = 1.5, color = Color.hex("#e6812f"))
+            sphere(at = Vector(0.0, 1.3, 0.0), radius = 0.3, color = Color.hex("#7fd18b"))
+        }
+        polygon([Point(40.0, 40.0), Point(200.0, 60.0), Point(90.0, 200.0)], fill = Color.hex("#33ccee"))
+        group(x = 680.0, y = 80.0, rotate = spin.angle) {
+            rectangle(x = -40.0, y = -40.0, width = 80.0, height = 80.0, fill = Color.hex("#3d6df2"), on_click = Msg.Toggle)
+        }
+        circle(x = 600.0, y = 480.0, radius = 30.0, fill = Color(1.0, 1.0, 1.0, 0.8))
+    }
+}
+
+fun update(spin: Spin, message: Msg) -> Step<Spin, Msg> {
+    match message {
+        Msg.Frame { seconds } => if spin.turning {
+            Step(spin.with(angle = spin.angle + spin.speed * seconds))
+        } else {
+            Step(spin)
+        }
+        Msg.Toggle => Step(spin.with(turning = !spin.turning))
+        Msg.Pressed { key } => match key {
+            Key.Space => Step(spin.with(speed = 0.0 - spin.speed), [title("Spinning cube (reversed)")])
+            Key.Escape => Step(spin, [quit()])
+            _ => Step(spin)
+        }
+    }
+}
+
+App(Spin(), draw, update, title = "Spinning cube", on_frame = Msg.Frame, on_key_down = Msg.Pressed).start()

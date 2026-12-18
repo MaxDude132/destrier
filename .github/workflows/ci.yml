@@ -50,6 +50,14 @@ jobs:
           for try in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'db.hello().isWritablePrimary' | grep -q true && break; sleep 2; done
       - name: Start Redis for the redis tests
         run: docker run -d --name redis -p 6379:6379 redis:7
+      # tests/graphics.rs draws off screen: wgpu-native on Mesa's software
+      # Vulkan (lavapipe).
+      - name: Install wgpu-native and lavapipe for the graphics tests
+        run: |
+          sudo apt-get install -y mesa-vulkan-drivers
+          curl -sSfL -o wgpu.zip https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+          echo "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  wgpu.zip" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/wgpu" && unzip -q wgpu.zip -d "$RUNNER_TEMP/wgpu" && rm wgpu.zip
       - run: cargo test
         env:
           DESTRIER_POSTGRES_URL: postgres://destrier:secret@localhost/destrier_test
@@ -59,6 +67,7 @@ jobs:
           DESTRIER_MARIADB_VECTOR_URL: mariadb://destrier:secret@127.0.0.1:3309/destrier_test
           DESTRIER_MONGO_URL: mongodb://127.0.0.1:27017/destrier_test
           DESTRIER_REDIS_URL: redis://localhost:6379/15
+          DESTRIER_GRAPHICS_LIBRARIES: ${{ runner.temp }}/wgpu/lib
           # The runner's default `clang` is a newer one without the
           # WebAssembly runtime library; clang-18 has it (installed above).
           DESTRIER_WEB_CC: clang-18

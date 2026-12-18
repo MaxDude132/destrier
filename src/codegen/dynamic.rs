@@ -189,6 +189,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             CType::Class(instance) => {
                 let (object, instance) =
                     self.canonical(value.value.into_pointer_value(), instance, span)?;
+                // A variant built before its type was known (`D<Never>.G`
+                // returned as a `D<Int>`) counts as the shape's own variant.
+                let instance = self.converted_instance(instance, target);
                 let table = self.vtable(instance, target, span)?;
                 self.build_struct(&ty, &[object.into(), table.into()])
             }
@@ -258,12 +261,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         global.set_linkage(Linkage::Private);
         self.vtables.insert((instance, shape), global);
 
-        let mut entries: Vec<BasicValueEnum<'ctx>> = vec![
-            self.context
-                .i64_type()
-                .const_int(instance as u64, false)
-                .into(),
-        ];
+        let key = self.instance_key(instance);
+        let mut entries: Vec<BasicValueEnum<'ctx>> =
+            vec![self.context.i64_type().const_int(key as u64, false).into()];
         let fields = self.dynamics[shape].fields.clone();
         for (field, ty) in &fields {
             let getter = self.field_getter(instance, field, ty, span)?;
@@ -579,10 +579,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .builder
             .build_load(self.context.i64_type(), slot, "")?
             .into_int_value();
+        let key = self.instance_key(instance);
         let test = self.builder.build_int_compare(
             IntPredicate::EQ,
             held,
-            self.context.i64_type().const_int(instance as u64, false),
+            self.context.i64_type().const_int(key as u64, false),
             "",
         )?;
         let object = self.extract(value, 0)?;
@@ -616,6 +617,30 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .zip(&want)
                 .all(|(a, b)| self.llvm_type(a) == self.llvm_type(b));
         if same { wanted } else { instance }
+    }
+
+    /// The id a shape's table holds for an object of `instance`, which
+    /// patterns compare: the first instance of its class laid out the same.
+    /// Instances of one variant that differ only in type arguments that
+    /// change no field's layout (`Html<Never>` built before its message
+    /// type was known, inside an `Html<Msg>`) then match the same patterns,
+    /// however deep in the value they are.
+    pub(super) fn instance_key(&mut self, instance: usize) -> usize {
+        if let Some(key) = self.layout_keys.get(&instance) {
+            return *key;
+        }
+        let class = self.instances[instance].class;
+        let fields = self.instances[instance].fields.clone();
+        let layout: Vec<String> = fields
+            .iter()
+            .map(|field| self.llvm_type(field).print_to_string().to_string())
+            .collect();
+        let key = *self
+            .first_of_layout
+            .entry((class, layout))
+            .or_insert(instance);
+        self.layout_keys.insert(instance, key);
+        key
     }
 
     /// `ptr convert(ptr table)`: the table of the same object for another
@@ -692,13 +717,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .filter(|(_, shape)| *shape == source)
                 .map(|(instance, _)| *instance)
                 .collect();
+            let mut seen = std::collections::HashSet::new();
             for held in instances {
+                let key = self.instance_key(held);
+                if !seen.insert(key) {
+                    continue;
+                }
                 let block = self.context.append_basic_block(function, "case");
                 self.builder.position_at_end(block);
                 let as_instance = self.converted_instance(held, target);
                 let converted = self.vtables[&(as_instance, target)].as_pointer_value();
                 self.builder.build_return(Some(&converted))?;
-                cases.push((self.context.i64_type().const_int(held as u64, false), block));
+                cases.push((self.context.i64_type().const_int(key as u64, false), block));
             }
             self.builder.position_at_end(unknown);
             self.builder.build_unreachable()?;

@@ -37,6 +37,7 @@
 - [Stores: shared state in memory](library/stores.md)
 - [Redis](library/redis.md)
 - [Pages in the browser](library/browser.md)
+- [Graphics: apps that draw](library/graphics.md)
 - [The admin](library/admin.md)
 - [Security](library/security.md)
 - [Signing in with Google, GitHub and others](library/oauth.md)
@@ -69,6 +70,7 @@
 - [Databases](rationale/databases.md)
 - [Web servers](rationale/web.md)
 - [Pages in the browser](rationale/browser.md)
+- [Graphics](rationale/graphics.md)
 - [Tooling](rationale/tooling.md)
 
 # Reference

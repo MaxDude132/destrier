@@ -1,0 +1,41 @@
+# Graphics
+
+The `graphics` module was designed with Maxime one question at a time on 2026-12-18, to draw desktop and web apps with one engine and one program. Seven questions were decided before anything was built.
+
+## Scenes first, widgets later
+
+An app draws a scene of shapes and solids; buttons, text fields and layouts are not part of this module yet. A widget toolkit (focus, text input, accessibility, layout) is a project of its own, and it is best built on a working renderer, as a later layer over the same scenes. Pages already have HTML for forms.
+
+## 2D and 3D from the start
+
+A 3D view is an item of a 2D scene, drawn where it stands among the 2D items. Both share one renderer, one draw list and one GPU pass order from the first version, so neither is bolted on later: a 3D game has a 2D overlay, and a 2D editor can show a 3D preview.
+
+## The Elm architecture, like pages
+
+```text
+fun draw(game: Game) -> Scene<Msg> { ... }
+fun update(game: Game, message: Msg) -> Step<Game, Msg> { ... }
+App(Game(), draw, update, on_frame = Msg.Frame).start()
+```
+
+An app is a state, a pure `draw` and a pure `update`, exactly like a [page](browser.md): [nothing changes](immutability.md) in Destrier, so a scene graph of objects moved in place, the usual engine design, would not fit. Frames are messages like any other event, so a test can drive an app frame by frame (`app.test().frames(60)`) with no window and no clock. Redrawing the whole scene each frame is affordable because the scene is turned into a flat list of numbers once, and the GPU draws it.
+
+## WebGPU on both sides
+
+The renderer speaks one GPU API, WebGPU, everywhere: through wgpu-native on the desktop (Vulkan on Linux, Metal on macOS) and through the browser's own `navigator.gpu` in a page. One API means one set of pipelines and shaders' behaviour to get right. OpenGL was rejected as old and deprecated on macOS; Vulkan and Metal directly would be two renderers. Browsers without WebGPU will get a WebGL2 path in a later stage.
+
+The renderer is C in the runtime (`runtime/graphics.c`), like the SQL and HTTP parts: the scene's encoding into triangles is the same C compiled into the program on the desktop and into WebAssembly in a page. Calling the GPU through Destrier's [C library calls](../language/foreign.md) was rejected: they take no structs and no callbacks, which WebGPU needs everywhere, and pages refuse foreign libraries. The Rust `wgpu` crate was rejected too: its web side needs `wasm-bindgen`, which does not fit Destrier's wasm32-wasi build.
+
+SDL3 and wgpu-native are **loaded when the app starts**, not linked: a program that never opens a window needs neither, `dst` itself does not ship them, and the same build runs on any machine that has them. (The design first said they would be linked statically; loading them was simpler for the first stage and is kept until apps ship as bundles, a later stage.)
+
+## SDL3 for windows
+
+SDL3 opens the window and gives keys, the pointer and resizes on Linux (X11 and Wayland) and macOS, and will give sound in the `sound` module. GLFW was rejected: it has no sound and no touch input, so a second library would be needed for both.
+
+## Numbers between the program and the GPU
+
+`draw` gives a scene, which the module turns into a draw list, a `List<Float>`, kept in the program's memory as plain numbers. The runtime and `destrier.js` read it there, with no JSON or text in between: pages send JSON because the DOM is text, but a frame of a game is drawn 60 times a second.
+
+## What comes next
+
+Text, images and models, the WebGL2 fallback, drawings inside pages, sound, shipping apps as bundles, then widgets. The plan, with the reasons for each choice, is in the design document of 2026-12-18; each stage is its own change.
