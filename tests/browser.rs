@@ -2089,17 +2089,21 @@ fn a_graphics_app_copies_its_images_to_the_gpu_once() {
         &root().join("examples/gallery.dst"),
         &work.join("gallery.dst"),
     );
-    std::fs::create_dir_all(work.join("images")).unwrap();
-    for image in ["checker.png", "blobs.png"] {
+    for (folder, file) in [
+        ("images", "checker.png"),
+        ("images", "blobs.png"),
+        ("models", "toys.glb"),
+    ] {
+        std::fs::create_dir_all(work.join(folder)).unwrap();
         copy(
-            &root().join("examples/images").join(image),
-            &work.join("images").join(image),
+            &root().join("examples").join(folder).join(file),
+            &work.join(folder).join(file),
         );
     }
     let shown = app(
         &work,
         "gallery.dst",
-        r#"[{"frames":3},{"click":[100,65]},{"frames":2}]"#,
+        r#"[{"frames":3},{"click":[290,300]},{"frames":2}]"#,
     );
     let atlas = |line: &str| {
         line.split(" | ")
@@ -2124,7 +2128,8 @@ fn a_graphics_app_copies_its_images_to_the_gpu_once() {
     // again while they are drawn.
     assert_ne!(atlas(&shown[0]), "0 rows", "{}", shown[0]);
     assert_eq!(atlas(&shown[0]), atlas(&shown[3]), "{shown:?}");
-    // Frames turn the box; a click on the blue rectangle stops it.
+    // Frames turn the box; a click on it (a 3D solid, found by the runtime
+    // in the page) stops it.
     assert_ne!(sum(&shown[0]), sum(&shown[1]), "{shown:?}");
     assert_eq!(sum(&shown[2]), sum(&shown[3]), "{shown:?}");
 }

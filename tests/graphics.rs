@@ -175,18 +175,22 @@ fn the_spinning_cube_draws_2d_and_3d() {
 }
 
 #[test]
-fn the_gallery_draws_outlines_lines_sprites_textures_and_lights() {
+fn the_gallery_draws_outlines_lines_sprites_textures_lights_and_models() {
     let work = work("gallery");
     std::fs::copy(
         root().join("examples/gallery.dst"),
         work.join("gallery.dst"),
     )
     .unwrap();
-    std::fs::create_dir_all(work.join("images")).unwrap();
-    for image in ["checker.png", "blobs.png"] {
+    for (folder, file) in [
+        ("images", "checker.png"),
+        ("images", "blobs.png"),
+        ("models", "toys.glb"),
+    ] {
+        std::fs::create_dir_all(work.join(folder)).unwrap();
         std::fs::copy(
-            root().join("examples/images").join(image),
-            work.join("images").join(image),
+            root().join("examples").join(folder).join(file),
+            work.join(folder).join(file),
         )
         .unwrap();
     }
@@ -246,6 +250,12 @@ fn the_gallery_draws_outlines_lines_sprites_textures_and_lights() {
     assert!(
         highlights > 50 && pink > 2000,
         "the sphere: {highlights} highlights, {pink} pink"
+    );
+    // The glTF model's red pyramid, lit.
+    let pyramid = image.at(110, 298);
+    assert!(
+        pyramid[0] > 180 && pyramid[1] < 110 && pyramid[2] < 110,
+        "the model's pyramid is red: {pyramid:?}"
     );
     // The lamp lights the floor under it more than far from it.
     let near_lamp = image.at(400, 500);

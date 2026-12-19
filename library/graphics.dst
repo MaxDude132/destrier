@@ -353,6 +353,7 @@ enum Solid<M> {
         material: Material
         clicked: List<Click<M>>
     }
+    Model { pose: Pose, file: Bytes, color: Color, clicked: List<Click<M>> }
     Sun { direction: Vector, color: Color, intensity: Float }
     Lamp { at: Vector, color: Color, intensity: Float, range: Float }
 }
@@ -446,6 +447,22 @@ fun mesh<M>(
     on_click: M? = none,
 ) -> Solid<M> {
     Solid.Mesh(Pose(at, rotate, scale), points, triangles, color, material, listed(on_click))
+}
+
+// A model from a glTF file (`asset("ship.glb")`: binary glTF, or a .gltf
+// file whose buffers and images are inside it as data: URIs), with its
+// meshes, their nodes' places, materials (base color, its image, how rough
+// and metallic) and normals; its colors multiplied by `color`. A file that
+// cannot be read draws nothing (and says why on standard error).
+fun model<M>(
+    file: Bytes,
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    scale: Float = 1.0,
+    color: Color = Color(1.0, 1.0, 1.0),
+    on_click: M? = none,
+) -> Solid<M> {
+    Solid.Model(Pose(at, rotate, scale), file, color, listed(on_click))
 }
 
 // A light from far away, shining along `direction` everywhere alike.
@@ -739,7 +756,7 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
     // A click goes first to the topmost drawing under the pointer that
     // has `on_click`, then to `on_pointer_down`.
     clicks = if kind == "pointer_down" {
-        clicked_at(app.draw(running.state).items, identity_affine(), point).map(click_command)
+        clicked_at(app.draw(running.state).items, identity_affine(), point, running.size).map(click_command)
     } else {
         []
     }
@@ -765,10 +782,11 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
 //     12 ellipse: transform(6) fill(4) stroke(5) x y radius_x radius_y
 //     13 sprite: transform(6) tint(4) image x y width height part(4)
 //     14 line: transform(6) color(4) width closed count points(2 * count)
-//     20 box: model(16, by columns) material(8) width height depth
-//     21 sphere: model(16) material(8) radius
-//     22 plane: model(16) material(8) width depth
-//     23 mesh: model(16) material(8) count points(3 * count) triangles indices(3 * triangles)
+//     20 box: model(16, by columns) material(9) width height depth
+//     21 sphere: model(16) material(9) radius
+//     22 plane: model(16) material(9) width depth
+//     23 mesh: model(16) material(9) count points(3 * count) triangles indices(3 * triangles)
+//     24 model: model(16) tint(4) file pick
 //     30 sun: direction(3) color(3) intensity
 //     31 lamp: model(16) color(3) intensity range
 //     100 quit
@@ -776,16 +794,20 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
 //
 // A 2D transform (a b c d e f) takes (x, y) to (a x + c y + e, b x + d y + f).
 // A stroke is a color and a width (0 for none); a material is a color,
-// specular, shininess, emissive (1 or 0) and an image (-1 for none); a
-// missing width or height is -1.
+// specular, shininess, emissive (1 or 0), an image (-1 for none) and a pick;
+// a missing width or height is -1. A pick numbers the 3D scene's solids
+// that take clicks, in order from 0 (-1 for one that takes none): a click
+// asks the runtime which is drawn at the pointer (`graphics_pick`).
 
-// What a scene becomes: its numbers, and the images they name.
+// What a scene becomes: its numbers, the images (and models) they name,
+// and how many solids take clicks.
 private class Encoded {
     numbers: List<Float>
     images: List<Bytes>
+    picks: Int = 0
 
     fun then(more: Encoded) -> Encoded {
-        Encoded(self.numbers + more.numbers, self.images + more.images)
+        Encoded(self.numbers + more.numbers, self.images + more.images, self.picks + more.picks)
     }
 }
 
@@ -899,7 +921,7 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
                 light.color.red, light.color.green, light.color.blue, light.intensity,
             ]
             fun add(done: Encoded, solid: Solid<M>) -> Encoded {
-                done.then(solid_list(solid, identity(), first + done.images.length()))
+                done.then(solid_list(solid, identity(), first + done.images.length(), done.picks))
             }
             solids.fold(plain(start + sun_numbers), add).then(plain([3.0]))
         }
@@ -938,40 +960,49 @@ private fun posed(pose: Pose) -> List<Float> {
     multiplied(moved, multiplied(around_z, multiplied(around_y, around_x)))
 }
 
-// A material's numbers; its texture, if any, is the frame's image `first`.
-private fun material_list(color: Color, material: Material, first: Int) -> Encoded {
+// A material's numbers; its texture, if any, is the frame's image `first`;
+// the solid is pick number `pick` when it takes clicks.
+private fun material_list<M>(color: Color, material: Material, first: Int, pick: Int, clicked: List<Click<M>>) -> Encoded {
     emissive = if material.emissive { 1.0 } else { 0.0 }
     base = color_numbers(color) + [material.specular, material.shininess, emissive]
+    picked = picked_list(pick, clicked)
     match material.texture {
-        none => plain(base + [-1.0])
-        texture => Encoded(base + [first.to_float()], [texture])
+        none => Encoded(base + [-1.0] + picked.numbers, [], picked.picks)
+        texture => Encoded(base + [first.to_float()] + picked.numbers, [texture], picked.picks)
     }
 }
 
-private fun solid_list<M>(solid: Solid<M>, around: List<Float>, first: Int) -> Encoded {
+// A solid's pick: `pick`, counted, when it takes clicks; -1 otherwise.
+private fun picked_list<M>(pick: Int, clicked: List<Click<M>>) -> Encoded {
+    if clicked.is_empty() { plain([-1.0]) } else { Encoded([pick.to_float()], [], 1) }
+}
+
+// A solid's numbers and images; its first image is the frame's image
+// `first`, and its first solid taking clicks is pick number `pick`.
+private fun solid_list<M>(solid: Solid<M>, around: List<Float>, first: Int, pick: Int) -> Encoded {
     match solid {
         Solid.Group3 { pose, solids } => {
             inner = multiplied(around, posed(pose))
             fun add(done: Encoded, each: Solid<M>) -> Encoded {
-                done.then(solid_list(each, inner, first + done.images.length()))
+                done.then(solid_list(each, inner, first + done.images.length(), pick + done.picks))
             }
             none_yet: List<Float> = []
             solids.fold(plain(none_yet), add)
         }
         Solid.Box { pose, width, height, depth, color, material, clicked } => {
-            body = material_list(color, material, first)
+            body = material_list(color, material, first, pick, clicked)
             plain([20.0] + multiplied(around, posed(pose))).then(body).then(plain([width, height, depth]))
         }
         Solid.Sphere { pose, radius, color, material, clicked } => {
-            body = material_list(color, material, first)
+            body = material_list(color, material, first, pick, clicked)
             plain([21.0] + multiplied(around, posed(pose))).then(body).then(plain([radius]))
         }
         Solid.Plane { pose, width, depth, color, material, clicked } => {
-            body = material_list(color, material, first)
+            body = material_list(color, material, first, pick, clicked)
             plain([22.0] + multiplied(around, posed(pose))).then(body).then(plain([width, depth]))
         }
         Solid.Mesh { pose, points, triangles, color, material, clicked } => {
-            body = material_list(color, material, first)
+            body = material_list(color, material, first, pick, clicked)
             fun add_point(done: List<Float>, point: Vector) -> List<Float> {
                 done + [point.x, point.y, point.z]
             }
@@ -982,6 +1013,10 @@ private fun solid_list<M>(solid: Solid<M>, around: List<Float>, first: Int) -> E
             count = triangles.length() / 3
             indices = triangles.slice(0, count * 3).fold([count.to_float()], add_index)
             plain([23.0] + multiplied(around, posed(pose))).then(body).then(plain(corners + indices))
+        }
+        Solid.Model { pose, file, color, clicked } => {
+            head = [24.0] + multiplied(around, posed(pose)) + color_numbers(color) + [first.to_float()]
+            Encoded(head, [file]).then(picked_list(pick, clicked))
         }
         Solid.Sun { direction, color, intensity } =>
             plain([30.0, direction.x, direction.y, direction.z, color.red, color.green, color.blue, intensity])
@@ -1154,6 +1189,11 @@ private fun solid_text<M>(solid: Solid<M>, indent: String) -> String {
             "{indent}plane {shown_pose(pose)} {shown(width)}x{shown(depth)}{shown_material(color, material)}{shown_click(clicked)}\n"
         Solid.Mesh { pose, points, triangles, color, material, clicked } =>
             "{indent}mesh {shown_pose(pose)} {points.length()} points {triangles.length() / 3} triangles{shown_material(color, material)}{shown_click(clicked)}\n"
+        Solid.Model { pose, file, color, clicked } => {
+            white = color.red == 1.0 && color.green == 1.0 && color.blue == 1.0 && color.alpha == 1.0
+            tint = if white { "" } else { " color {color.to_hex()}" }
+            "{indent}model {file.length()} bytes {shown_pose(pose)}{tint}{shown_click(clicked)}\n"
+        }
         Solid.Sun { direction, color, intensity } =>
             "{indent}sun {shown_vector(direction)} {color.to_hex()} {shown(intensity)}\n"
         Solid.Lamp { at, color, intensity, range } =>
@@ -1169,18 +1209,18 @@ private fun click_command<M>(click: Click<M>) -> Command<M> {
 
 // The clicks of the topmost drawing of `items` (placed by `around`) under
 // `point` that has `on_click`; none when there is none.
-private fun clicked_at<M>(items: List<Drawing<M>>, around: Affine, point: Point) -> List<Click<M>> {
+private fun clicked_at<M>(items: List<Drawing<M>>, around: Affine, point: Point, size: Size) -> List<Click<M>> {
     fun look(found: List<Click<M>>, item: Drawing<M>) -> List<Click<M>> {
-        if found.length() > 0 { found } else { item_clicked_at(item, around, point) }
+        if found.length() > 0 { found } else { item_clicked_at(item, around, point, size) }
     }
     none_yet: List<Click<M>> = []
     items.reversed().fold(none_yet, look)
 }
 
-private fun item_clicked_at<M>(item: Drawing<M>, around: Affine, point: Point) -> List<Click<M>> {
+private fun item_clicked_at<M>(item: Drawing<M>, around: Affine, point: Point, size: Size) -> List<Click<M>> {
     none_yet: List<Click<M>> = []
     match item {
-        Drawing.Group { place, items } => clicked_at(items, around.times(placed(place)), point)
+        Drawing.Group { place, items } => clicked_at(items, around.times(placed(place)), point, size)
         Drawing.Polygon { points, fill, stroke, clicked } =>
             if clicked.length() > 0 && inside_polygon(points, local(around, point)) { clicked } else { none_yet }
         Drawing.Rectangle { x, y, width, height, corner_radius, fill, stroke, clicked } => {
@@ -1208,7 +1248,46 @@ private fun item_clicked_at<M>(item: Drawing<M>, around: Affine, point: Point) -
             if at.x >= x && at.x <= right && at.y >= y && at.y <= bottom { clicked } else { none_yet }
         }
         Drawing.Line { points, width, color, closed } => none_yet
-        Drawing.View { camera, light, solids } => none_yet
+        // The runtime finds the solid drawn nearest at the pointer, as it
+        // draws the scene: over the whole surface, whatever group it is in.
+        Drawing.View { camera, light, solids } => {
+            clickable = solid_clicks(solids)
+            if clickable.is_empty() {
+                return none_yet
+            }
+            encoded = drawing_list(item, identity_affine(), 0)
+            found = graphics_pick(encoded.numbers, encoded.images, size.width, size.height, point.x, point.y)
+            clickable.get(found) ?? none_yet
+        }
+    }
+}
+
+// The clicks of the solids that take them, in the order their picks are
+// numbered (see `solid_list`).
+private fun solid_clicks<M>(solids: List<Solid<M>>) -> List<List<Click<M>>> {
+    fun add(done: List<List<Click<M>>>, solid: Solid<M>) -> List<List<Click<M>>> {
+        match solid {
+            Solid.Group3 { pose, solids: inner } => done + solid_clicks(inner)
+            _ => {
+                clicked = solid_clicked(solid)
+                if clicked.is_empty() { done } else { done.append(clicked) }
+            }
+        }
+    }
+    none_yet: List<List<Click<M>>> = []
+    solids.fold(none_yet, add)
+}
+
+// What a solid sends when clicked (none for groups and lights).
+private fun solid_clicked<M>(solid: Solid<M>) -> List<Click<M>> {
+    none_yet: List<Click<M>> = []
+    match solid {
+        Solid.Box { pose, width, height, depth, color, material, clicked } => clicked
+        Solid.Sphere { pose, radius, color, material, clicked } => clicked
+        Solid.Plane { pose, width, depth, color, material, clicked } => clicked
+        Solid.Mesh { pose, points, triangles, color, material, clicked } => clicked
+        Solid.Model { pose, file, color, clicked } => clicked
+        _ => none_yet
     }
 }
 

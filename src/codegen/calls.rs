@@ -1311,6 +1311,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "bytes_text" => vec!["bytes".into()],
             "asset" => vec!["path".into()],
             "graphics_images" => vec!["images".into()],
+            "graphics_pick" => vec![
+                "list".into(),
+                "files".into(),
+                "width".into(),
+                "height".into(),
+                "x".into(),
+                "y".into(),
+            ],
             "regex_run" => vec![
                 "pattern".into(),
                 "text".into(),
@@ -1769,6 +1777,29 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Value {
                     value: problem,
                     ty: CType::String,
+                }
+            }
+            "graphics_pick" => {
+                let [list, files, width, height, x, y] =
+                    <[Value<'ctx>; 6]>::try_from(values).expect("six arguments");
+                let found = self
+                    .call_runtime_value(
+                        "destrier_graphics_pick",
+                        &[
+                            list.value,
+                            files.value,
+                            width.value,
+                            height.value,
+                            x.value,
+                            y.value,
+                        ],
+                    )?
+                    .into_int_value();
+                self.release(list.value, &list.ty)?;
+                self.release(files.value, &files.ty)?;
+                Value {
+                    value: self.int_from_count(found)?.into(),
+                    ty: CType::Int,
                 }
             }
             "graphics_images" => {

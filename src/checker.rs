@@ -6036,6 +6036,17 @@ impl Checker {
             // The server's own fields hold any bytes (a request's body).
             "bytes_text" => (vec![("bytes".to_string(), Type::Bytes)], Type::String),
             "asset" => (vec![("path".to_string(), Type::String)], Type::Bytes),
+            "graphics_pick" => (
+                vec![
+                    ("list".to_string(), Type::List(Box::new(Type::Float))),
+                    ("files".to_string(), Type::List(Box::new(Type::Bytes))),
+                    ("width".to_string(), Type::Float),
+                    ("height".to_string(), Type::Float),
+                    ("x".to_string(), Type::Float),
+                    ("y".to_string(), Type::Float),
+                ],
+                Type::Int,
+            ),
             "graphics_images" => (
                 vec![("images".to_string(), Type::List(Box::new(Type::Bytes)))],
                 Type::Unit,

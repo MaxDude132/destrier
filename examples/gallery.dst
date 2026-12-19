@@ -1,15 +1,15 @@
 // What the graphics module draws, in one window (or, built with `--target
 // web`, one page): outlined and rounded shapes, lines, a concave polygon,
 // sprites from a sprite sheet, and a 3D scene with a floor, a textured box,
-// a shiny sphere, a mesh and a lamp. Click the blue rectangle to stop or
-// start the box; press Escape to quit.
+// a shiny sphere, a mesh, a glTF model and a lamp. Click the box (or the
+// blue rectangle) to stop or start it; press Escape to quit.
 //
 //     dst run examples/gallery.dst
 //     dst build --target web examples/gallery.dst
 
 from graphics import App, Scene, Step, Key, Color, Point, Vector, Camera, Light, Material, Area
 from graphics import scene, group, polygon, rectangle, circle, line, sprite, asset, quit
-from graphics import scene3d, box, sphere, plane, mesh, lamp
+from graphics import scene3d, box, sphere, plane, mesh, model, lamp
 
 enum Msg {
     Frame { seconds: Float }
@@ -44,6 +44,7 @@ fun draw(gallery: Gallery) -> Scene<Msg> {
                 height = 1.2,
                 depth = 1.2,
                 material = Material(texture = checker()),
+                on_click = Msg.Toggle,
             )
             sphere(at = Vector(0.9, 0.7, 0.3), radius = 0.7, color = Color.hex("#d94f70"), material = Material(specular = 0.8, shininess = 64.0))
             mesh(
@@ -52,6 +53,7 @@ fun draw(gallery: Gallery) -> Scene<Msg> {
                 at = Vector(2.2, 0.0, 1.2),
                 color = Color.hex("#f2c14e"),
             )
+            model(asset("models/toys.glb"), at = Vector(-2.3, 0.0, -1.2), rotate = Vector(0.0, 0.5, 0.0), scale = 0.7)
             lamp(at = Vector(0.0, 2.0, 1.5), color = Color.hex("#9fc3ff"), intensity = 1.2, range = 6.0)
             sphere(at = Vector(0.0, 2.0, 1.5), radius = 0.08, color = Color.hex("#9fc3ff"), material = Material(emissive = true))
         }

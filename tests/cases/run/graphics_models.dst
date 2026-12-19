@@ -1,0 +1,41 @@
+// glTF models in 3D scenes, and clicks on 3D solids: the nearest solid
+// drawn under the pointer gets the click, models included; solids without
+// `on_click` hide what is behind them; 2D items over a 3D scene come first.
+from graphics import App, Scene, Step, Color, Vector, Camera, scene, scene3d, group3d, model, sphere, plane, box, rectangle, asset
+
+enum Msg {
+    Hit { name: String }
+}
+
+fun draw(hits: List<String>) -> Scene<Msg> {
+    scene(background = Color.hex("#1b1e2b")) {
+        scene3d(camera = Camera(eye = Vector(3.0, 2.0, 4.0), target = Vector(0.0, 0.5, 0.0))) {
+            plane(width = 6.0, depth = 6.0, color = Color.hex("#3a4a3f"), on_click = Msg.Hit("floor"))
+            model(asset("models/toys.glb"), on_click = Msg.Hit("toys"))
+            group3d(at = Vector(0.0, 0.5, 1.5)) {
+                sphere(radius = 0.4, color = Color.hex("#7fd18b"), on_click = Msg.Hit("ball"))
+            }
+            model(asset("models/toys.gltf"), at = Vector(0.0, 0.0, -2.0), scale = 0.5, color = Color.hex("#8080ff"))
+        }
+        rectangle(x = 240.0, y = 340.0, width = 20.0, height = 20.0, on_click = Msg.Hit("button"))
+    }
+}
+
+fun update(hits: List<String>, message: Msg) -> Step<List<String>, Msg> {
+    match message {
+        Msg.Hit { name } => Step(hits.append(name))
+    }
+}
+
+empty: List<String> = []
+app = App(empty, draw, update)
+print(app.test().scene_text())
+
+// The floor, nothing (the sky), the ball, the model's pyramid and its
+// panel, the second model (no `on_click`: nothing), the button over the ball.
+clicks = app.test().click(400.0, 300.0).click(5.0, 5.0).click(280.0, 380.0).click(350.0, 300.0)
+print(clicks.click(505.0, 330.0).click(468.0, 285.0).click(250.0, 350.0).state.join(" | "))
+
+// The same on a smaller surface: the scene shrinks with it.
+small = App(empty, draw, update, width = 400, height = 300)
+print(small.test().click(140.0, 190.0).click(200.0, 150.0).state.join(" | "))

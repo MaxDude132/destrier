@@ -75,7 +75,12 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 26] = [
     ("browser", &["browser_next", "browser_fetch"], true),
     (
         "graphics",
-        &["graphics_run", "graphics_next", "graphics_images"],
+        &[
+            "graphics_run",
+            "graphics_next",
+            "graphics_images",
+            "graphics_pick",
+        ],
         true,
     ),
     ("graphics", &["asset"], false),

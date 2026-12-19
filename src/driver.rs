@@ -58,8 +58,10 @@ const GRAPHICS_RUNTIME: &str = include_str!("../runtime/graphics.c");
 /// The `webgpu.h` API that wgpu-native implements, for the graphics part.
 const WEBGPU_HEADER: &str = include_str!("../runtime/webgpu/webgpu.h");
 const WGPU_HEADER: &str = include_str!("../runtime/webgpu/wgpu.h");
-/// stb_image, which decodes the PNG and JPEG images apps draw.
+/// stb_image, which decodes the PNG and JPEG images apps draw, and cgltf,
+/// which reads their glTF models.
 const STB_IMAGE_HEADER: &str = include_str!("../runtime/stb/stb_image.h");
+const CGLTF_HEADER: &str = include_str!("../runtime/stb/cgltf.h");
 
 /// Writes the graphics part of the runtime, with its headers, into `folder`.
 fn write_graphics(folder: &Path) -> std::io::Result<()> {
@@ -68,6 +70,7 @@ fn write_graphics(folder: &Path) -> std::io::Result<()> {
     std::fs::write(folder.join("webgpu").join("webgpu.h"), WEBGPU_HEADER)?;
     std::fs::write(folder.join("webgpu").join("wgpu.h"), WGPU_HEADER)?;
     std::fs::create_dir_all(folder.join("stb"))?;
+    std::fs::write(folder.join("stb").join("cgltf.h"), CGLTF_HEADER)?;
     std::fs::write(folder.join("stb").join("stb_image.h"), STB_IMAGE_HEADER)
 }
 const REDIS_TABLES_RUNTIME: &str = include_str!("../runtime/redis_tables.c");
@@ -438,7 +441,9 @@ impl Uses {
             ]
             .iter()
             .any(|name| module.get_function(name).is_some()),
-            graphics: module.get_function("destrier_graphics_run").is_some()
+            graphics: ["destrier_graphics_run", "destrier_graphics_pick"]
+                .iter()
+                .any(|name| module.get_function(name).is_some())
                 || module.get_function("destrier_graphics_next").is_some(),
         }
     }
