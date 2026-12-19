@@ -62,7 +62,7 @@ You need Rust 1.88 or newer ([rustup.rs](https://rustup.rs)), LLVM 18 with its d
 
 - Ubuntu or Debian: `sudo apt install llvm-18-dev libpolly-18-dev libzstd-dev`
 - macOS: `brew install llvm@18`, then `export LLVM_SYS_181_PREFIX=$(brew --prefix llvm@18)`
-- Windows: unpack `clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz` from [LLVM's releases](https://github.com/llvm/llvm-project/releases/tag/llvmorg-18.1.8) and set `LLVM_SYS_181_PREFIX` to its folder; Rust's MSVC toolchain builds `dst`, and MinGW-w64's GCC (above) its programs
+- Windows: unpack `clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz` from [LLVM's releases](https://github.com/llvm/llvm-project/releases/tag/llvmorg-18.1.8) and set `LLVM_SYS_181_PREFIX` to its folder (it asks for `libxml2s.lib`, which `dst` does not use: an empty one does, made in its `lib` folder with `clang --target=x86_64-pc-windows-msvc -c empty.c` and `llvm-lib /out:libxml2s.lib empty.obj`); Rust's MSVC toolchain builds `dst`, and MinGW-w64's GCC (above) its programs
 
 ```sh
 git clone https://github.com/MaxDude132/destrier.git

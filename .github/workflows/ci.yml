@@ -178,6 +178,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/llvm" && cd "$RUNNER_TEMP/llvm"
           curl -sSfL -o llvm.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz
           tar -xf llvm.tar.xz --strip-components=1 && rm llvm.tar.xz
+          # LLVM's Windows build lists libxml2 (for lld's manifests, which
+          # dst never uses) among its libraries: an empty one stands in.
+          echo > lib/empty.c
+          bin/clang.exe --target=x86_64-pc-windows-msvc -c lib/empty.c -o lib/empty.obj
+          bin/llvm-lib.exe /out:lib/libxml2s.lib lib/empty.obj
           echo "LLVM_SYS_181_PREFIX=$RUNNER_TEMP\llvm" >> "$GITHUB_ENV"
       - uses: msys2/setup-msys2@v2
         id: msys2
