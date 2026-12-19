@@ -3,17 +3,19 @@
 // what runtime/destrier.js draws, then follows a script of steps given as
 // JSON: `{"key": "ArrowLeft"}` (pressed and released), `{"click": [x, y]}`,
 // `{"frames": n}` (n animation frames, 1/60 s apart), `{"resize": [w, h]}`.
+// With `webgl2` after the steps, the browser has no WebGPU and a fake
+// WebGL2 records the draws instead (a pass for each draw call).
 // Prints what the last draw drew after the start and after each step:
 //
 //     title <title> | <vertices> vertices | <passes> passes | draws <2d|3d> <first>+<count> view <view>, ... | atlas <rows copied so far> rows | sum <the vertices' x + y + z, weighted by place>
 //
-//     node tests/browser/app.mjs <folder> <name> '<steps>'
+//     node tests/browser/app.mjs <folder> <name> '<steps>' [webgl2]
 
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
 
-const [folder, name, stepsText = "[]"] = process.argv.slice(2);
+const [folder, name, stepsText = "[]", drawer = "webgpu"] = process.argv.slice(2);
 const { run } = await import(pathToFileURL(path.join(folder, "destrier.js")).href);
 
 const listeners = {};
@@ -59,7 +61,8 @@ class Canvas {
     return { left: 0, top: 0, width, height };
   }
   getContext(kind) {
-    if (kind !== "webgpu") return null;
+    if (kind === "webgl2" && drawer === "webgl2") return gl;
+    if (kind !== "webgpu" || drawer !== "webgpu") return null;
     return { configure() {}, getCurrentTexture: () => ({ createView: () => ({ canvas: true }) }) };
   }
 }
@@ -147,8 +150,48 @@ const device = {
     },
   },
 };
+// A WebGL2 that keeps what it is asked to draw.
+const glState = { cull: false, depthMask: true, view: 0, buffer: null };
+const gl = new Proxy(
+  {
+    ARRAY_BUFFER: 1, UNIFORM_BUFFER: 2, CULL_FACE: 3, COLOR_BUFFER_BIT: 16384, DEPTH_BUFFER_BIT: 256,
+    COMPILE_STATUS: 4, LINK_STATUS: 5, UNIFORM_BUFFER_OFFSET_ALIGNMENT: 6,
+    getShaderParameter: () => true,
+    getProgramParameter: () => true,
+    getParameter: () => 256,
+    bindBuffer: (target) => {
+      glState.buffer = target;
+    },
+    bufferData: (target, data) => {
+      if (target === 1) vertexData = Float32Array.from(data);
+    },
+    texSubImage2D: (target, level, x, y, width, rows) => {
+      atlasRows += rows;
+    },
+    enable: (what) => {
+      if (what === 3) glState.cull = true;
+    },
+    disable: (what) => {
+      if (what === 3) glState.cull = false;
+    },
+    depthMask: (on) => {
+      glState.depthMask = on;
+    },
+    clear: (bits) => {
+      if (bits & 16384) last = { passes: [] };
+    },
+    bindBufferRange: (target, index, buffer, offset) => {
+      glState.view = offset / 512;
+    },
+    drawArrays: (mode, first, count) => {
+      last.passes.push({ deep: glState.cull && glState.depthMask, draws: [`${first}+${count} view ${glState.view}`] });
+    },
+  },
+  { get: (target, key) => (key in target ? target[key] : () => ({})) },
+);
+
 Object.defineProperty(globalThis, "navigator", {
-  value: {
+  value: drawer === "webgl2" ? {} : {
     gpu: {
       requestAdapter: async () => ({ requestDevice: async () => device }),
       getPreferredCanvasFormat: () => "bgra8unorm",

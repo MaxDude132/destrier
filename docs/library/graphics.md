@@ -15,7 +15,7 @@ An app is built the way [pages](browser.md) are:
 
 Frames, keys, clicks and resizes become messages. The runtime calls `update`, then `draw`, and the GPU draws the scene. Nothing in the program draws directly, and nothing waits.
 
-> The module is built in stages. It has 2D shapes with outlines, lines, images and sprite sheets; boxes, spheres, floors, meshes and glTF models in 3D, with materials, textures, suns and lamps; keys, the pointer, clicks on 2D shapes and 3D solids, and the window's title. Text, the WebGL2 fallback and sound come in the next stages.
+> The module is built in stages. It has 2D shapes with outlines, lines, images and sprite sheets; boxes, spheres, floors, meshes and glTF models in 3D, with materials, textures, suns and lamps; keys, the pointer, clicks on 2D shapes and 3D solids, and the window's title; in a browser it draws with WebGPU, or WebGL2 where WebGPU is missing. Text and sound come in the next stages.
 
 ## A spinning cube
 
@@ -333,13 +333,13 @@ On the desktop, apps need two libraries at run time, loaded when the app starts 
 
 `DESTRIER_GRAPHICS_LIBRARIES` is a list of folders separated by `:` where the libraries are looked for first; then the program's own folder, then the system's. wgpu-native draws with Vulkan on Linux and Metal on macOS. A Linux machine without a GPU can draw with Mesa's software Vulkan (`apt install mesa-vulkan-drivers`).
 
-In a browser, apps draw with WebGPU, which current versions of Chrome, Edge, Safari and Firefox have (on some systems, not yet on Linux, or behind a setting). A browser without it shows a message in the page instead; drawing with WebGL2 there comes in a later stage.
+In a browser, apps draw with WebGPU, which current versions of Chrome, Edge, Safari and Firefox have (on some systems, not yet on Linux, or behind a setting). A browser without it draws the app with WebGL2 instead, which every current browser has: the same triangles, lights, images and clicks, so the picture is the same and the program does not change (it cannot tell which one draws). A browser with neither shows a message in the page.
 
 Two variables draw without a window, for tests and screenshots: `DESTRIER_GRAPHICS_CAPTURE=shot.png` draws off screen (no SDL3 needed) and writes the last frame to a PNG, after `DESTRIER_GRAPHICS_FRAMES` frames (default 1) of 1/60 second each.
 
 ## How it works
 
-Each time the app changes, the module turns the scene into a **draw list**, a `List<Float>`: each item is a kind number followed by its values (a rectangle is `11`, its 2D transform, its fill color, its outline, then `x y width height corner_radius`; a 3D view starts with `2` and its camera and light, and ends with `3`), plus the images the items name. The runtime (`runtime/graphics.c`, the same C on the desktop and in WebAssembly) turns the list into triangles: 2D shapes in pixels to the GPU's coordinates (concave polygons cut into triangles, outlines and lines into strips), 3D solids through the camera with their normals and places in the world, models read with cgltf, images decoded (stb_image) into the atlas. A click on a 3D scene encodes it the same way and tests the triangles under the pointer. The triangles are drawn with the WebGPU API: wgpu-native on the desktop, the browser's own `navigator.gpu` in a page (`destrier.js` reads the triangles, the lights and the atlas's changed rows straight from the program's memory). The same shader lights 3D pixels and samples images on both sides. Pictures are smoothed with 4x multisampling.
+Each time the app changes, the module turns the scene into a **draw list**, a `List<Float>`: each item is a kind number followed by its values (a rectangle is `11`, its 2D transform, its fill color, its outline, then `x y width height corner_radius`; a 3D view starts with `2` and its camera and light, and ends with `3`), plus the images the items name. The runtime (`runtime/graphics.c`, the same C on the desktop and in WebAssembly) turns the list into triangles: 2D shapes in pixels to the GPU's coordinates (concave polygons cut into triangles, outlines and lines into strips), 3D solids through the camera with their normals and places in the world, models read with cgltf, images decoded (stb_image) into the atlas. A click on a 3D scene encodes it the same way and tests the triangles under the pointer. The triangles are drawn with the WebGPU API: wgpu-native on the desktop, the browser's own `navigator.gpu` in a page, or WebGL2 when the page has no WebGPU (`destrier.js` reads the triangles, the lights and the atlas's changed rows straight from the program's memory). The same shader (in GLSL for WebGL2) lights 3D pixels and samples images everywhere. Pictures are smoothed with 4x multisampling.
 
 `examples/gallery.dst` draws one of everything.
 

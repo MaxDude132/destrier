@@ -22,7 +22,7 @@ An app is a state, a pure `draw` and a pure `update`, exactly like a [page](brow
 
 ## WebGPU on both sides
 
-The renderer speaks one GPU API, WebGPU, everywhere: through wgpu-native on the desktop (Vulkan on Linux, Metal on macOS) and through the browser's own `navigator.gpu` in a page. One API means one set of pipelines and shaders' behaviour to get right. OpenGL was rejected as old and deprecated on macOS; Vulkan and Metal directly would be two renderers. Browsers without WebGPU will get a WebGL2 path in a later stage.
+The renderer speaks one GPU API, WebGPU, everywhere: through wgpu-native on the desktop (Vulkan on Linux, Metal on macOS) and through the browser's own `navigator.gpu` in a page. One API means one set of pipelines and shaders' behaviour to get right. OpenGL was rejected as old and deprecated on macOS; Vulkan and Metal directly would be two renderers. Browsers without WebGPU draw with WebGL2 (see below).
 
 The renderer is C in the runtime (`runtime/graphics.c`), like the SQL and HTTP parts: the scene's encoding into triangles is the same C compiled into the program on the desktop and into WebAssembly in a page. Calling the GPU through Destrier's [C library calls](../language/foreign.md) was rejected: they take no structs and no callbacks, which WebGPU needs everywhere, and pages refuse foreign libraries. The Rust `wgpu` crate was rejected too: its web side needs `wasm-bindgen`, which does not fit Destrier's wasm32-wasi build.
 
@@ -52,6 +52,10 @@ A click on a 3D scene is tested against the triangles the runtime made to draw i
 
 The design document named a `Model` handle. A model is plain `Bytes` instead, like an image: `asset("ship.glb")` gives it, and the runtime reads it once, the first time it is drawn, and keeps it, known by its bytes. That keeps scenes plain values (a test compares them, `scene_text` shows them) and needs no handle type in the module.
 
+## WebGL2 where WebGPU is missing
+
+WebGPU is not in every browser yet (Firefox on Linux, older Safari, some phones), while WebGL2 is in all of them. A page tries WebGPU first, then WebGL2. The fallback lives only in `destrier.js`: the runtime already hands the page plain triangles, a block of lights per view and the atlas's changed rows, so a second drawer is one vertex layout, one uniform block and the shader written again in GLSL, with WebGL's depth range (-1 to 1) mapped from WebGPU's (0 to 1). Nothing moves to the program: clicks are found in C from the same triangles, so they agree with the picture whichever API drew it. Drawing every app with WebGL2 was rejected because it would give up WebGPU's lower cost per draw on browsers that have it. Having the program choose was rejected too, because the choice depends on the browser and not on the app. The desktop keeps wgpu-native, which picks Vulkan or Metal itself.
+
 ## What comes next
 
-Text, the WebGL2 fallback, drawings inside pages, sound, shipping apps as bundles, then widgets. The plan, with the reasons for each choice, is in the design document of 2026-12-18; each stage is its own change.
+Text, drawings inside pages, sound, shipping apps as bundles, then widgets. The plan, with the reasons for each choice, is in the design document of 2026-12-18; each stage is its own change.
