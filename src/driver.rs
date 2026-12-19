@@ -23,7 +23,11 @@ const RUNTIME: &str = concat!(
     include_str!("../runtime/runtime.c"),
     "\n",
     // Regular expressions (spec item 147), in every program and page.
-    include_str!("../runtime/regex.c")
+    include_str!("../runtime/regex.c"),
+    "\n",
+    // The fewest digits of a Float, for `to_string` and every Float written
+    // as text (adapted from Ryu, Boost Software License).
+    include_str!("../runtime/ryu.c")
 );
 
 /// The runtime's stand-ins for threads and signals in a browser.
@@ -54,13 +58,17 @@ const GRAPHICS_RUNTIME: &str = include_str!("../runtime/graphics.c");
 /// The `webgpu.h` API that wgpu-native implements, for the graphics part.
 const WEBGPU_HEADER: &str = include_str!("../runtime/webgpu/webgpu.h");
 const WGPU_HEADER: &str = include_str!("../runtime/webgpu/wgpu.h");
+/// stb_image, which decodes the PNG and JPEG images apps draw.
+const STB_IMAGE_HEADER: &str = include_str!("../runtime/stb/stb_image.h");
 
 /// Writes the graphics part of the runtime, with its headers, into `folder`.
 fn write_graphics(folder: &Path) -> std::io::Result<()> {
     std::fs::write(folder.join("graphics.c"), GRAPHICS_RUNTIME)?;
     std::fs::create_dir_all(folder.join("webgpu"))?;
     std::fs::write(folder.join("webgpu").join("webgpu.h"), WEBGPU_HEADER)?;
-    std::fs::write(folder.join("webgpu").join("wgpu.h"), WGPU_HEADER)
+    std::fs::write(folder.join("webgpu").join("wgpu.h"), WGPU_HEADER)?;
+    std::fs::create_dir_all(folder.join("stb"))?;
+    std::fs::write(folder.join("stb").join("stb_image.h"), STB_IMAGE_HEADER)
 }
 const REDIS_TABLES_RUNTIME: &str = include_str!("../runtime/redis_tables.c");
 

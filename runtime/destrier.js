@@ -523,29 +523,73 @@ function showProblem(root, text) {
   (root.ownerDocument || document).body.appendChild(box);
 }
 
-// ----- Apps of the `graphics` module ----------------------------------------------
-//
-// A program that starts an `App` draws in a canvas filling the page. Each
-// event goes to the program as text, as for pages (`destrier_graphics_event`
-// in runtime/graphics.c); the program answers with the frame, which the
-// runtime has already turned into triangles in its memory: vertices of 8
-// floats (the position in clip space, then the color) and segments of 4
-// numbers (first vertex, count, drawn with depth, depth cleared). They are
-// drawn here with WebGPU, as wgpu-native draws them on the desktop.
+// An app (the graphics module) draws in a canvas. Each event goes to the
+// program as text (see `destrier_graphics_event` in runtime/graphics.c); the
+// program answers with the frame, which the runtime has already turned into
+// triangles in its memory: vertices of 20 floats (the position in clip
+// space, the color, the place in the image atlas, the normal, the place in
+// the world), segments of 5 numbers (first vertex, count, drawn with depth,
+// depth cleared, view), a block of 128 floats of lights for each view, and
+// the atlas of images, whose changed rows are copied to the GPU. They are
+// drawn here with WebGPU, as wgpu-native draws them on the desktop, with the
+// same shaders.
 
 const GRAPHICS_SHADER = `
+struct Light { position: vec4f, color: vec4f }
+struct View { eye: vec4f, ambient: vec4f, lights: array<Light, 8> }
+@group(0) @binding(0) var<uniform> scene: View;
+@group(0) @binding(1) var atlas: texture_2d<f32>;
+@group(0) @binding(2) var atlas_sampler: sampler;
 struct Out {
     @builtin(position) position: vec4f,
     @location(0) color: vec4f,
+    @location(1) surface: vec4f,
+    @location(2) normal: vec4f,
+    @location(3) world: vec4f,
 }
-@vertex fn vertex_main(@location(0) position: vec4f, @location(1) color: vec4f) -> Out {
+@vertex fn vertex_main(@location(0) position: vec4f, @location(1) color: vec4f,
+        @location(2) surface: vec4f, @location(3) normal: vec4f,
+        @location(4) world: vec4f) -> Out {
     var out: Out;
     out.position = position;
     out.color = color;
+    out.surface = surface;
+    out.normal = normal;
+    out.world = world;
     return out;
 }
-@fragment fn fragment_main(input: Out) -> @location(0) vec4f {
-    return input.color;
+@fragment fn fragment_main(in: Out) -> @location(0) vec4f {
+    let sampled = textureSample(atlas, atlas_sampler, in.surface.xy);
+    let base = in.color * mix(vec4f(1.0), sampled, in.surface.z);
+    if (scene.eye.w < 0.5 || in.surface.w > 0.5) {
+        return base;
+    }
+    let normal = normalize(in.normal.xyz);
+    let to_eye = normalize(scene.eye.xyz - in.world.xyz);
+    var lit = scene.ambient.rgb * base.rgb;
+    let count = u32(scene.ambient.w);
+    for (var index = 0u; index < count; index++) {
+        let light = scene.lights[index];
+        var toward = light.position.xyz;
+        var strength = 1.0;
+        if (light.position.w > 0.5) {
+            let offset = light.position.xyz - in.world.xyz;
+            let distance = length(offset);
+            toward = offset / max(distance, 0.0001);
+            if (light.color.w > 0.0) {
+                let fade = clamp(1.0 - distance / light.color.w, 0.0, 1.0);
+                strength = fade * fade;
+            }
+        }
+        let diffuse = max(dot(normal, toward), 0.0);
+        var shine = 0.0;
+        if (diffuse > 0.0) {
+            let half_way = normalize(toward + to_eye);
+            shine = pow(max(dot(normal, half_way), 0.0), in.world.w) * in.normal.w;
+        }
+        lit += (base.rgb * diffuse + vec3f(shine)) * light.color.rgb * strength;
+    }
+    return vec4f(lit, base.a);
 }
 `;
 
@@ -595,18 +639,39 @@ async function runApp(instance, memory, root, settings) {
   const context = canvas.getContext("webgpu");
   const format = navigator.gpu.getPreferredCanvasFormat();
   const module = device.createShaderModule({ code: GRAPHICS_SHADER });
+  const ATLAS = 2048;
+  const VIEW_BYTES = 512;
+  const bindings = device.createBindGroupLayout({
+    entries: [
+      {
+        binding: 0,
+        visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+        buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 288 },
+      },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+      { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+    ],
+  });
+  const layout = device.createPipelineLayout({ bindGroupLayouts: [bindings] });
+  const atlas = device.createTexture({
+    size: [ATLAS, ATLAS],
+    format: "rgba8unorm",
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+  });
+  const sampler = device.createSampler({ magFilter: "linear", minFilter: "linear" });
   const pipeline = (depth) =>
     device.createRenderPipeline({
-      layout: "auto",
+      layout,
       vertex: {
         module,
         entryPoint: "vertex_main",
         buffers: [{
-          arrayStride: 32,
-          attributes: [
-            { shaderLocation: 0, offset: 0, format: "float32x4" },
-            { shaderLocation: 1, offset: 16, format: "float32x4" },
-          ],
+          arrayStride: 80,
+          attributes: [0, 1, 2, 3, 4].map((index) => ({
+            shaderLocation: index,
+            offset: index * 16,
+            format: "float32x4",
+          })),
         }],
       },
       fragment: {
@@ -631,6 +696,8 @@ async function runApp(instance, memory, root, settings) {
   const flat = pipeline(false);
   const deep = pipeline(true);
   let vertices = null;
+  let uniforms = null;
+  let group = null;
   let size = { width: 0, height: 0, pixelWidth: 0, pixelHeight: 0 };
   let color = null;
   let depth = null;
@@ -660,23 +727,58 @@ async function runApp(instance, memory, root, settings) {
   };
   resize();
 
+  // A buffer at least `bytes` long, made anew (twice as long) when `old`
+  // is too short.
+  const grown = (old, bytes, usage) => {
+    if (old && old.size >= bytes) return old;
+    if (old) old.destroy();
+    let room = 65536;
+    while (room < bytes) room *= 2;
+    return device.createBuffer({ size: room, usage: usage | GPUBufferUsage.COPY_DST });
+  };
   const draw = (segmentCount) => {
     const buffer = memory().buffer;
     const vertexCount = exports.destrier_graphics_vertex_count();
-    const data = new Float32Array(buffer, exports.destrier_graphics_vertices(), vertexCount * 8);
-    const segments = new Int32Array(buffer, exports.destrier_graphics_segments(), segmentCount * 4);
+    const data = new Float32Array(buffer, exports.destrier_graphics_vertices(), vertexCount * 20);
+    const segments = new Int32Array(buffer, exports.destrier_graphics_segments(), segmentCount * 5);
     const clear = new Float32Array(buffer, exports.destrier_graphics_clear(), 4);
-    if (vertexCount > 0 && (!vertices || vertices.size < data.byteLength)) {
-      if (vertices) vertices.destroy();
-      let room = 65536;
-      while (room < data.byteLength) room *= 2;
-      vertices = device.createBuffer({ size: room, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    const viewCount = exports.destrier_graphics_view_count();
+    const views = new Float32Array(buffer, exports.destrier_graphics_views(), viewCount * 128);
+    if (vertexCount > 0) {
+      vertices = grown(vertices, data.byteLength, GPUBufferUsage.VERTEX);
+      device.queue.writeBuffer(vertices, 0, data);
     }
-    if (vertexCount > 0) device.queue.writeBuffer(vertices, 0, data);
+    if (viewCount > 0) {
+      const before = uniforms;
+      uniforms = grown(uniforms, views.byteLength, GPUBufferUsage.UNIFORM);
+      if (uniforms !== before) {
+        group = device.createBindGroup({
+          layout: bindings,
+          entries: [
+            { binding: 0, resource: { buffer: uniforms, offset: 0, size: 288 } },
+            { binding: 1, resource: atlas.createView() },
+            { binding: 2, resource: sampler },
+          ],
+        });
+      }
+      device.queue.writeBuffer(uniforms, 0, views);
+    }
+    const changed = exports.destrier_graphics_atlas_changed();
+    if (changed > 0) {
+      const top = Math.floor(changed / 65536);
+      const rows = (changed % 65536) - top;
+      const pixels = new Uint8Array(buffer, exports.destrier_graphics_atlas() + top * ATLAS * 4, rows * ATLAS * 4);
+      device.queue.writeTexture(
+        { texture: atlas, origin: [0, top] },
+        pixels,
+        { bytesPerRow: ATLAS * 4, rowsPerImage: rows },
+        [ATLAS, rows],
+      );
+    }
     const commands = device.createCommandEncoder();
     const view = context.getCurrentTexture().createView();
     for (let index = 0; index < segmentCount; index++) {
-      const [first, count, deepSegment, clearDepth] = segments.subarray(index * 4, index * 4 + 4);
+      const [first, count, deepSegment, clearDepth, segmentView] = segments.subarray(index * 5, index * 5 + 5);
       if (index > 0 && count === 0 && !clearDepth) continue;
       const pass = commands.beginRenderPass({
         colorAttachments: [{
@@ -693,8 +795,9 @@ async function runApp(instance, memory, root, settings) {
           depthClearValue: 1,
         },
       });
-      if (count > 0) {
+      if (count > 0 && group) {
         pass.setPipeline(deepSegment ? deep : flat);
+        pass.setBindGroup(0, group, [segmentView * VIEW_BYTES]);
         pass.setVertexBuffer(0, vertices);
         pass.draw(count, 1, first, 0);
       }

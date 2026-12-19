@@ -1,0 +1,6 @@
+// `asset` reads its file when the program is built: its path is written
+// out as a string literal.
+from graphics import asset
+
+name = "images/blobs.png"
+from_a_name = asset(name)

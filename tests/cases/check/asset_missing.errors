@@ -1,0 +1,7 @@
+error: cannot read the asset `check/images/missing.png`: No such file or directory (os error 2)
+ --> check/asset_missing.dst:5:11
+  |
+5 | missing = asset("images/missing.png")
+  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^ read when the program is built
+
+1 error found in check/asset_missing.dst

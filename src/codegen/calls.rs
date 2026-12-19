@@ -1234,6 +1234,23 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .ok_or_else(|| CodegenError::new("internal error: a batch's class is concrete", span))
     }
 
+    /// `asset("images/hero.png")`: the file's bytes, read now and kept in
+    /// the program as a constant.
+    fn asset(&mut self, span: Span) -> Result<Value<'ctx>> {
+        let Some(bytes) = self.checked.assets.get(&span) else {
+            return Err(CodegenError::new(
+                "internal error: an asset that was not read",
+                span,
+            ));
+        };
+        let bytes = bytes.clone();
+        let pointer = self.bytes_literal(&bytes);
+        Ok(Value {
+            value: pointer.into(),
+            ty: CType::Bytes,
+        })
+    }
+
     fn built_in_call(
         &mut self,
         name: &str,
@@ -1278,6 +1295,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "server_fields" => vec!["text".into()],
             "process_run" => vec!["request".into()],
             "bytes_text" => vec!["bytes".into()],
+            "asset" => vec!["path".into()],
+            "graphics_images" => vec!["images".into()],
             "regex_run" => vec![
                 "pattern".into(),
                 "text".into(),
@@ -1361,6 +1380,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "json_build" => vec!["text".into(), "make".into(), "field".into()],
             _ => return Ok(None),
         };
+        if name == "asset" {
+            return self.asset(span).map(Some);
+        }
         let hints = vec![None; names.len()];
         let Some(values) = self.evaluate_arguments(&names, &hints, arguments, span)? else {
             return Ok(Some(self.never()));
@@ -1689,6 +1711,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     value: problem,
                     ty: CType::String,
                 }
+            }
+            "graphics_images" => {
+                let [images] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
+                self.call_runtime("destrier_graphics_images", &[images.value])?;
+                self.release(images.value, &images.ty)?;
+                unit
             }
             // The same object, as the server's protocol text.
             "bytes_text" => Value {

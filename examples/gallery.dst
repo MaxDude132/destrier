@@ -1,0 +1,87 @@
+// What the graphics module draws, in one window (or, built with `--target
+// web`, one page): outlined and rounded shapes, lines, a concave polygon,
+// sprites from a sprite sheet, and a 3D scene with a floor, a textured box,
+// a shiny sphere, a mesh and a lamp. Click the blue rectangle to stop or
+// start the box; press Escape to quit.
+//
+//     dst run examples/gallery.dst
+//     dst build --target web examples/gallery.dst
+
+from graphics import App, Scene, Step, Key, Color, Point, Vector, Camera, Light, Material, Area
+from graphics import scene, group, polygon, rectangle, circle, line, sprite, asset, quit
+from graphics import scene3d, box, sphere, plane, mesh, lamp
+
+enum Msg {
+    Frame { seconds: Float }
+    Pressed { key: Key }
+    Toggle
+}
+
+class Gallery {
+    seconds: Float = 0.0
+    turning: Bool = true
+    angle: Float = 0.6
+}
+
+// Read when the program is built, and kept in it.
+fun checker() -> Bytes {
+    asset("images/checker.png")
+}
+
+fun blobs() -> Bytes {
+    asset("images/blobs.png")
+}
+
+fun draw(gallery: Gallery) -> Scene<Msg> {
+    frame = (gallery.seconds * 4.0).floor() - (gallery.seconds).floor() * 4.0
+    scene(background = Color.hex("#1b1e2b")) {
+        scene3d(camera = Camera(eye = Vector(0.0, 2.2, 5.5), target = Vector(0.0, 0.4, 0.0)), light = Light(ambient = 0.25)) {
+            plane(width = 8.0, depth = 6.0, color = Color.hex("#3a4a3f"))
+            box(
+                at = Vector(-1.2, 0.6, 0.0),
+                rotate = Vector(0.0, gallery.angle, 0.0),
+                width = 1.2,
+                height = 1.2,
+                depth = 1.2,
+                material = Material(texture = checker()),
+            )
+            sphere(at = Vector(0.9, 0.7, 0.3), radius = 0.7, color = Color.hex("#d94f70"), material = Material(specular = 0.8, shininess = 64.0))
+            mesh(
+                [Vector(0.0, 0.0, 0.0), Vector(0.6, 0.0, 0.0), Vector(0.3, 0.0, -0.5), Vector(0.3, 0.8, -0.2)],
+                [0, 1, 3, 1, 2, 3, 2, 0, 3, 0, 2, 1],
+                at = Vector(2.2, 0.0, 1.2),
+                color = Color.hex("#f2c14e"),
+            )
+            lamp(at = Vector(0.0, 2.0, 1.5), color = Color.hex("#9fc3ff"), intensity = 1.2, range = 6.0)
+            sphere(at = Vector(0.0, 2.0, 1.5), radius = 0.08, color = Color.hex("#9fc3ff"), material = Material(emissive = true))
+        }
+        rectangle(x = 20.0, y = 20.0, width = 160.0, height = 90.0, corner_radius = 18.0, fill = Color.hex("#2d6cdf"), stroke = Color.hex("#ffffff"), stroke_width = 3.0, on_click = Msg.Toggle)
+        circle(x = 250.0, y = 65.0, radius = 40.0, fill = Color.hex("#7fd18b"), stroke = Color.hex("#14532d"), stroke_width = 6.0)
+        polygon(
+            [Point(320.0, 25.0), Point(400.0, 25.0), Point(360.0, 60.0), Point(400.0, 105.0), Point(320.0, 105.0)],
+            fill = Color.hex("#e6812f"),
+        )
+        line([Point(430.0, 100.0), Point(470.0, 30.0), Point(510.0, 100.0), Point(550.0, 30.0)], width = 6.0, color = Color.hex("#f2c14e"))
+        line([Point(580.0, 30.0), Point(660.0, 30.0), Point(660.0, 100.0), Point(580.0, 100.0)], width = 2.0, color = Color.hex("#ffffff"), closed = true)
+        group(x = 700.0, y = 30.0) {
+            sprite(blobs(), part = Area(frame * 32.0, 0.0, 32.0, 32.0), width = 64.0, height = 64.0)
+        }
+        sprite(checker(), x = 20.0, y = 520.0, width = 48.0, height = 48.0, tint = Color.hex("#ff9999"))
+    }
+}
+
+fun update(gallery: Gallery, message: Msg) -> Step<Gallery, Msg> {
+    match message {
+        Msg.Frame { seconds } => {
+            angle = if gallery.turning { gallery.angle + seconds * 0.8 } else { gallery.angle }
+            Step(gallery.with(seconds = gallery.seconds + seconds, angle = angle))
+        }
+        Msg.Toggle => Step(gallery.with(turning = !gallery.turning))
+        Msg.Pressed { key } => match key {
+            Key.Escape => Step(gallery, [quit()])
+            _ => Step(gallery)
+        }
+    }
+}
+
+App(Gallery(), draw, update, title = "Gallery", on_frame = Msg.Frame, on_key_down = Msg.Pressed).start()
