@@ -1288,11 +1288,25 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "sockets".into(),
                 "body_limit".into(),
                 "answer".into(),
+                "request".into(),
             ],
             "server_publish" => vec!["topic".into(), "text".into()],
             "browser_next" | "graphics_next" => vec!["handler".into()],
             "graphics_run" => vec!["settings".into(), "handler".into()],
             "server_fields" => vec!["text".into()],
+            "server_request_text" => vec!["request".into(), "part".into()],
+            "server_request_connection"
+            | "server_request_body"
+            | "server_request_headers"
+            | "server_request_query" => vec!["request".into()],
+            "server_request_attributes" => vec!["request".into(), "languages".into()],
+            "server_reply" => vec![
+                "request".into(),
+                "status".into(),
+                "reason".into(),
+                "headers".into(),
+                "body".into(),
+            ],
             "process_run" => vec!["request".into()],
             "bytes_text" => vec!["bytes".into()],
             "asset" => vec!["path".into()],
@@ -1711,14 +1725,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     sockets,
                     body_limit,
                     answer,
-                ] = <[Value<'ctx>; 8]>::try_from(values).expect("eight arguments");
-                let CType::Function(function_type) = answer.ty.clone() else {
+                    request,
+                ] = <[Value<'ctx>; 9]>::try_from(values).expect("nine arguments");
+                let (CType::Function(function_type), CType::Function(request_type)) =
+                    (answer.ty.clone(), request.ty.clone())
+                else {
                     return Err(CodegenError::new(
                         "internal error: a server answers with a function",
                         span,
                     ));
                 };
                 let adapter = self.adapter(&function_type)?;
+                let request_adapter = self.adapter(&request_type)?;
                 let problem = self.call_runtime_value(
                     "destrier_server_run",
                     &[
@@ -1731,6 +1749,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                         body_limit.value,
                         answer.value,
                         adapter.as_global_value().as_pointer_value().into(),
+                        request.value,
+                        request_adapter.as_global_value().as_pointer_value().into(),
                     ],
                 )?;
                 for (value, ty) in [
@@ -1745,6 +1765,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     self.release(value.value, &ty)?;
                 }
                 self.release(answer.value, &answer.ty)?;
+                self.release(request.value, &request.ty)?;
                 Value {
                     value: problem,
                     ty: CType::String,
@@ -1825,6 +1846,81 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
                 self.release(handler.value, &handler.ty)?;
                 unit
+            }
+            // The request is the runtime's pointer as a small Int, which
+            // holds nothing to release.
+            "server_request_text" => {
+                let [request, part] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let text = self.call_runtime_value(
+                    "destrier_server_request_text",
+                    &[request.value, part.value],
+                )?;
+                self.release(part.value, &CType::Int)?;
+                Value {
+                    value: text,
+                    ty: CType::String,
+                }
+            }
+            "server_request_connection" => Value {
+                value: self
+                    .call_runtime_value("destrier_server_request_connection", &[values[0].value])?,
+                ty: CType::Int,
+            },
+            "server_request_body" => Value {
+                value: self.call_runtime_value("destrier_server_request_body", &[values[0].value])?,
+                ty: CType::Bytes,
+            },
+            "server_request_headers" => {
+                let empty = self.new_map(&CType::String, Some(&CType::String), span)?;
+                let map = self.call_runtime_value(
+                    "destrier_server_request_headers",
+                    &[values[0].value, empty.into()],
+                )?;
+                Value {
+                    value: map,
+                    ty: CType::Map(Rc::new(CType::String), Rc::new(CType::String)),
+                }
+            }
+            // Takes over the languages.
+            "server_request_attributes" => {
+                let [request, languages] =
+                    <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let empty = self.new_map(&CType::String, Some(&CType::String), span)?;
+                let map = self.call_runtime_value(
+                    "destrier_server_request_attributes",
+                    &[request.value, languages.value, empty.into()],
+                )?;
+                Value {
+                    value: map,
+                    ty: CType::Map(Rc::new(CType::String), Rc::new(CType::String)),
+                }
+            }
+            "server_request_query" => {
+                let list = CType::List(Rc::new(CType::String));
+                let empty = self.new_map(&CType::String, Some(&list), span)?;
+                let info = self.type_info(&CType::String)?;
+                let map = self.call_runtime_value(
+                    "destrier_server_request_query",
+                    &[values[0].value, empty.into(), info.into()],
+                )?;
+                Value {
+                    value: map,
+                    ty: CType::Map(Rc::new(CType::String), Rc::new(list)),
+                }
+            }
+            // Takes over the reason, headers and body.
+            "server_reply" => {
+                let [request, status, reason, headers, body] =
+                    <[Value<'ctx>; 5]>::try_from(values).expect("five arguments");
+                let text = self.call_runtime_value(
+                    "destrier_server_reply",
+                    &[request.value, status.value, reason.value, headers.value, body.value],
+                )?;
+                self.release(status.value, &CType::Int)?;
+                Value {
+                    value: text,
+                    ty: CType::String,
+                }
             }
             "server_fields" => {
                 let text = values[0].clone();

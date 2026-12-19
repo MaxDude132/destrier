@@ -6009,6 +6009,14 @@ impl Checker {
                     parameters: vec![text("request")],
                     return_type: Type::String,
                 }));
+                // HTTP requests: given the runtime's request (see
+                // `server_request_*`), gives `server_reply`'s "".
+                let request = Type::Function(Rc::new(Signature {
+                    defaults: None,
+                    name: "call".to_string(),
+                    parameters: vec![("request".to_string(), Type::Int)],
+                    return_type: Type::String,
+                }));
                 (
                     vec![
                         text("host"),
@@ -6019,6 +6027,7 @@ impl Checker {
                         text("sockets"),
                         ("body_limit".to_string(), Type::Int),
                         ("answer".to_string(), answer),
+                        ("request".to_string(), request),
                     ],
                     Type::String,
                 )
@@ -6034,6 +6043,48 @@ impl Checker {
             "server_fields" => (
                 vec![("text".to_string(), Type::String)],
                 Type::List(Box::new(Type::String)),
+            ),
+            "server_request_text" => (
+                vec![
+                    ("request".to_string(), Type::Int),
+                    ("part".to_string(), Type::Int),
+                ],
+                Type::String,
+            ),
+            "server_request_connection" => {
+                (vec![("request".to_string(), Type::Int)], Type::Int)
+            }
+            "server_request_body" => (vec![("request".to_string(), Type::Int)], Type::Bytes),
+            "server_request_headers" => (
+                vec![("request".to_string(), Type::Int)],
+                Type::Map(Box::new(Type::String), Box::new(Type::String)),
+            ),
+            "server_request_attributes" => (
+                vec![
+                    ("request".to_string(), Type::Int),
+                    ("languages".to_string(), Type::String),
+                ],
+                Type::Map(Box::new(Type::String), Box::new(Type::String)),
+            ),
+            "server_request_query" => (
+                vec![("request".to_string(), Type::Int)],
+                Type::Map(
+                    Box::new(Type::String),
+                    Box::new(Type::List(Box::new(Type::String))),
+                ),
+            ),
+            "server_reply" => (
+                vec![
+                    ("request".to_string(), Type::Int),
+                    ("status".to_string(), Type::Int),
+                    ("reason".to_string(), Type::String),
+                    (
+                        "headers".to_string(),
+                        Type::Map(Box::new(Type::String), Box::new(Type::String)),
+                    ),
+                    ("body".to_string(), Type::Bytes),
+                ],
+                Type::String,
             ),
             "regex_run" => (
                 vec![
