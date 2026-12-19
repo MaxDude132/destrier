@@ -670,6 +670,8 @@ enum Command<M> {
     Remove { key: String }
     // Reads the clock and sends `done` of the time (see `clock`).
     Clock { done: (Instant) -> M }
+    // Sends `message` once, `milliseconds` later (see `after`).
+    After { milliseconds: Int, message: M }
 
     // A sound command, as one of the app's: `[play(asset("ding.ogg"))]`.
     fun from(sound: SoundCommand) -> Command<M> {
@@ -705,6 +707,18 @@ fun load<M>(key: String, done: (String?) -> M) -> Command<M> {
 // Forgets what `save` kept under `key`.
 fun remove<M>(key: String) -> Command<M> {
     Command.Remove(key)
+}
+
+// Sends `message` once, `milliseconds` from now, the same as a page's
+// `after`. For a steady tick, see `App.every`.
+fun after<M>(milliseconds: Int, message: M) -> Command<M> {
+    Command.After(milliseconds, message)
+}
+
+// A repeating timer of `App.every`: `message` every `milliseconds`.
+class Every<M> {
+    milliseconds: Int
+    message: M
 }
 
 // Reads the wall clock (as `time`'s `now()` does) and sends `done` of the
@@ -745,6 +759,12 @@ class App<S, M> {
     // the page going away are hidden too, the last moment to `save`.
     on_show: M? = none
     on_hide: M? = none
+    // The repeating timers the state wants, read after each update (so a
+    // timer stops when the state no longer asks for it): each sends its
+    // message every so many milliseconds, at a steady rate, without
+    // `on_frame` and without a burst of missed ticks after the app was
+    // hidden.
+    every: ((S) -> List<Every<M>>)? = none
     run: List<Command<M>> = []
 
     // Opens the window (or, in a page, fills the canvas) and runs the app
@@ -786,6 +806,17 @@ class AppTest<S, M> {
     storage: Map<String, String> = Map()
     // The time `clock` gives.
     now: Instant = Instant(0)
+    // The milliseconds `wait` went through, and the timers of `after`
+    // waiting then.
+    waited: Int = 0
+    timers: List<Timer<M>> = []
+
+    // The app after `milliseconds` more: the timers of `after` and `every`
+    // due by then send their messages, in the order they come, and the
+    // clock moves on as much.
+    fun wait(milliseconds: Int) -> AppTest<S, M> {
+        waited_until(self, self.waited + milliseconds)
+    }
 
     // The test with its clock set to `now`.
     fun clock(now: Instant) -> AppTest<S, M> {
@@ -878,11 +909,102 @@ private fun served<S, M>(test: AppTest<S, M>) -> AppTest<S, M> {
                 step = settle(sofar.app, Step(sofar.state, [Command.Send(done(sofar.now))]))
                 served(sofar.with(state = step.state, run = sofar.run + step.run))
             }
+            Command.After { milliseconds, message } => {
+                sofar.with(timers = sofar.timers.append(Timer(sofar.waited + milliseconds, message)))
+            }
             _ => sofar.with(run = sofar.run.append(command))
         }
     }
     none_yet: List<Command<M>> = []
     test.run.fold(test.with(run = none_yet), serve)
+}
+
+// A timer of `after` in a test: when it is due (in the test's
+// milliseconds) and its message.
+private class Timer<M> {
+    due: Int
+    message: M
+}
+
+// The milliseconds of the repeating timers `state` wants, each once, in
+// order.
+private fun periods<S, M>(app: App<S, M>, state: S) -> List<Int> {
+    fun milliseconds(each: Every<M>) -> Int {
+        each.milliseconds
+    }
+    fun positive(each: Int) -> Bool {
+        each > 0
+    }
+    match app.every {
+        none => []
+        timers => timers(state).map(milliseconds).filter(positive).to_set().to_list()
+    }
+}
+
+// The messages of the repeating timers of `milliseconds` that `state` wants.
+private fun ticks<S, M>(app: App<S, M>, state: S, milliseconds: Int) -> List<Command<M>> {
+    fun due(each: Every<M>) -> Bool {
+        each.milliseconds == milliseconds
+    }
+    fun sent(each: Every<M>) -> Command<M> {
+        Command.Send(each.message)
+    }
+    match app.every {
+        none => []
+        timers => timers(state).filter(due).map(sent)
+    }
+}
+
+// A test after its time went on to `target`: the next timer due first,
+// then the rest.
+private fun waited_until<S, M>(test: AppTest<S, M>, target: Int) -> AppTest<S, M> {
+    // A repeating timer ticks at each multiple of its milliseconds.
+    fun next_tick(period: Int) -> Int {
+        (whole_times(test.waited, period) + 1) * period
+    }
+    fun due_of(timer: Timer<M>) -> Int {
+        timer.due
+    }
+    ticks_due = periods(test.app, test.state).map(next_tick)
+    afters_due = test.timers.map(due_of)
+    soonest = (ticks_due + afters_due).minimum() ?? target + 1
+    if soonest > target {
+        return moved(test, target)
+    }
+    at = moved(test, soonest)
+    fun is_due(timer: Timer<M>) -> Bool {
+        timer.due == soonest
+    }
+    fun is_later(timer: Timer<M>) -> Bool {
+        timer.due != soonest
+    }
+    fun timer_sent(timer: Timer<M>) -> Command<M> {
+        Command.Send(timer.message)
+    }
+    fun ticked(period: Int) -> List<Command<M>> {
+        if whole_times(soonest, period) * period == soonest { ticks(at.app, at.state, period) } else { [] }
+    }
+    fun gather(done: List<Command<M>>, period: Int) -> List<Command<M>> {
+        done + ticked(period)
+    }
+    none_yet: List<Command<M>> = []
+    sent = at.timers.filter(is_due).map(timer_sent) + periods(at.app, at.state).fold(none_yet, gather)
+    step = settle(at.app, Step(at.state, sent))
+    waited_until(served(at.with(state = step.state, run = at.run + step.run, timers = at.timers.filter(is_later))), target)
+}
+
+// How many whole times `part` (above 0) goes into `whole`.
+private fun whole_times(whole: Int, part: Int) -> Int {
+    match whole / part {
+        Failure(_) => 0
+        times => times
+    }
+}
+
+// A test at `milliseconds`, its clock moved on as much.
+private fun moved<S, M>(test: AppTest<S, M>, milliseconds: Int) -> AppTest<S, M> {
+    gone = milliseconds - test.waited
+    test.with(waited = milliseconds, now = Instant(test.now.nanoseconds + gone * 1000000))
 }
 
 // A running app: the app, its state, the size it is drawn at, the
@@ -895,6 +1017,8 @@ private class Running<S, M> {
     run: List<Command<M>>
     waiting: Map<Int, Command<M>> = Map()
     next_id: Int = 0
+    // The milliseconds of the repeating timers the runtime runs.
+    periods: List<Int> = []
 }
 
 // The requests of the commands the runtime does for the app (`save`,
@@ -923,10 +1047,26 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
                 waiting = sofar.running.waiting.with(at, command)
                 Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("clock", at, "", ""))
             }
+            Command.After { milliseconds, .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("after", at, "{milliseconds}", ""))
+            }
             _ => sofar
         }
     }
-    running.run.fold(Requests(running, ""), add)
+    asked = running.run.fold(Requests(running, ""), add)
+    // The repeating timers, when the state wants others: "every" with
+    // their milliseconds, joined by ",".
+    wanted = periods(running.app, running.state)
+    if wanted == running.periods {
+        asked
+    } else {
+        fun shown_period(each: Int) -> String {
+            "{each}"
+        }
+        text = asked.text + request("every", 0, wanted.map(shown_period).join(","), "")
+        Requests(asked.running.with(periods = wanted), text)
+    }
 }
 
 // The state after `step`, its `Send` commands handled; the other commands.
@@ -1001,6 +1141,11 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
         "start" => app.on_show
         "shown" => app.on_show
         "hidden" => app.on_hide
+        // "timer number": an `after` is due.
+        "timer" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.After { milliseconds, message } => message
+            _ => none
+        }
         // "clock number nanoseconds": what `clock` asked for.
         "clock" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
             Command.Clock { done } => done(Instant((lines.get(2) ?? "").to_int() ?? 0))
@@ -1025,13 +1170,15 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
     } else {
         []
     }
+    // "tick milliseconds": the repeating timers of so many milliseconds.
+    ticked = if kind == "tick" { ticks(app, running.state, (lines.get(1) ?? "").to_int() ?? 0) } else { [] }
     sent = match message {
-        none => Step(running.state, running.run + clicks)
-        given => Step(running.state, running.run + clicks + [Command.Send(given)])
+        none => Step(running.state, running.run + clicks + ticked)
+        given => Step(running.state, running.run + clicks + [Command.Send(given)] + ticked)
     }
     step = settle(app, sent)
-    waiting = if kind == "loaded" || kind == "clock" { running.waiting.without((lines.get(1) ?? "").to_int() ?? -1) } else { running.waiting }
-    Running(app, step.state, size, step.run, waiting, running.next_id)
+    waiting = if kind == "loaded" || kind == "clock" || kind == "timer" { running.waiting.without((lines.get(1) ?? "").to_int() ?? -1) } else { running.waiting }
+    Running(app, step.state, size, step.run, waiting, running.next_id, running.periods)
 }
 
 // ----- The draw list -----------------------------------------------------------------

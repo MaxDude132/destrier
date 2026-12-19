@@ -247,6 +247,9 @@ for (const step of JSON.parse(stepsText)) {
     document.visibilityState = step.hide !== undefined ? "hidden" : "visible";
     fire("document", "visibilitychange", {});
     flushFrames();
+  } else if (step.sleep !== undefined) {
+    await new Promise((done) => setTimeout(done, step.sleep));
+    flushFrames();
   } else if (step.leave !== undefined) {
     fire("window", "pagehide", {});
     flushFrames();

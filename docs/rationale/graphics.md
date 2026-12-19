@@ -88,6 +88,10 @@ Apps keep data with the commands pages already have, `save`, `load` and `remove`
 
 `update` is pure, so it cannot read the clock; `clock(done)` reads it as a command, like `load`, and a test sets the time it gives. Being shown and hidden are events like a key or a click, so an app saves when it is hidden and reads the clock when it is shown. `on_show` also comes as the app starts, so that a cold start and a return go through one path. The time away is counted from the clock, not from frames: a hidden page gets no frames, and the first frame after a return gives a frame's seconds, so code run each frame never sees a gap of hours. Sounds wait while the app is hidden, as a phone expects.
 
+## Timers as part of the state
+
+A one-off timer is a command, `after`, as in pages. A repeating one is not: `every` is a function of the state, read after each update, as Elm's subscriptions are. The state says which timers it wants (a game ticks only while it runs), so there is no timer to name, keep and stop by hand, and a test sees the timers from the state alone. The runtime keeps each period at a steady rate, a period after the last tick was due, and starts afresh when it fell behind, so that a laptop waking or a tab coming back gets one tick, not hundreds; the time away comes from `clock` and `on_show`. Without `on_frame`, the native loop sleeps until the next event or timer, so an idle game ticking once a second draws once a second.
+
 ## What comes next
 
 Widgets. The plan, with the reasons for each choice, is in the design document of 2026-12-18; each stage is its own change.

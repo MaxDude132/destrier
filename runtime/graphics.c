@@ -2429,6 +2429,7 @@ static struct {
     bool (*GetWindowSizeInPixels)(SDLWindow *window, int *width, int *height);
     bool (*PollEvent)(SDLEvent *event);
     bool (*WaitEvent)(SDLEvent *event);
+    bool (*WaitEventTimeout)(SDLEvent *event, int32_t milliseconds);
     SDLPropertiesID (*GetWindowProperties)(SDLWindow *window);
     void *(*GetPointerProperty)(SDLPropertiesID properties, const char *name, void *otherwise);
     int64_t (*GetNumberProperty)(SDLPropertiesID properties, const char *name, int64_t otherwise);
@@ -2555,6 +2556,7 @@ static void graphics_load_sdl(void) {
     GRAPHICS_SDL(GetWindowSizeInPixels, "GetWindowSizeInPixels")
     GRAPHICS_SDL(PollEvent, "PollEvent")
     GRAPHICS_SDL(WaitEvent, "WaitEvent")
+    GRAPHICS_SDL(WaitEventTimeout, "WaitEventTimeout")
     GRAPHICS_SDL(GetWindowProperties, "GetWindowProperties")
     GRAPHICS_SDL(GetPointerProperty, "GetPointerProperty")
     GRAPHICS_SDL(GetNumberProperty, "GetNumberProperty")
@@ -3329,6 +3331,127 @@ static void graphics_store(const char *key, int64_t key_length, const char *valu
     }
 }
 
+// ----- Timers (`after`, `App.every`) ------------------------------------------------
+
+// The timers of `after` waiting (by number) and the repeating timers of
+// `App.every` (by milliseconds), each with when it is due, in milliseconds
+// of `graphics_now`.
+typedef struct GraphicsTimer {
+    long long key;
+    double due;
+} GraphicsTimer;
+
+static GraphicsTimer *graphics_afters = NULL;
+static size_t graphics_after_count = 0;
+static GraphicsTimer graphics_periods[64];
+static size_t graphics_period_count = 0;
+// An app captured off screen keeps its own time: 1/60 s a frame.
+static double graphics_captured_time = -1.0;
+
+static double graphics_now(void) {
+    if (graphics_captured_time >= 0) {
+        return graphics_captured_time;
+    }
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)now.tv_sec * 1000.0 + (double)now.tv_nsec / 1e6;
+}
+
+// The repeating timers become those of `list` ("1000,30000"): those kept
+// keep their rate, new ones start now.
+static void graphics_set_periods(const char *list, size_t length) {
+    GraphicsTimer kept[64];
+    size_t count = 0;
+    double now = graphics_now();
+    size_t at = 0;
+    while (at < length && count < 64) {
+        long long period = 0;
+        while (at < length && list[at] >= '0' && list[at] <= '9') {
+            period = period * 10 + (list[at] - '0');
+            at++;
+        }
+        at++;
+        if (period <= 0) {
+            continue;
+        }
+        double due = now + (double)period;
+        for (size_t index = 0; index < graphics_period_count; index++) {
+            if (graphics_periods[index].key == period) {
+                due = graphics_periods[index].due;
+            }
+        }
+        kept[count++] = (GraphicsTimer){period, due};
+    }
+    memcpy(graphics_periods, kept, sizeof(GraphicsTimer) * count);
+    graphics_period_count = count;
+}
+
+// Sends the timers due by now, the earliest first; gives whether any was.
+// A repeating timer's next tick is a period after the last one was due,
+// or a period from now when it fell behind (no burst after the app was
+// hidden or busy).
+static void graphics_send(const char *event);
+
+static bool graphics_fire_timers(void) {
+    bool fired = false;
+    for (;;) {
+        double now = graphics_now();
+        double soonest = now + 1;
+        int after = -1, period = -1;
+        for (size_t index = 0; index < graphics_after_count; index++) {
+            if (graphics_afters[index].due <= now && graphics_afters[index].due < soonest) {
+                soonest = graphics_afters[index].due;
+                after = (int)index;
+                period = -1;
+            }
+        }
+        for (size_t index = 0; index < graphics_period_count; index++) {
+            if (graphics_periods[index].due <= now && graphics_periods[index].due < soonest) {
+                soonest = graphics_periods[index].due;
+                period = (int)index;
+                after = -1;
+            }
+        }
+        char event[64];
+        if (after >= 0) {
+            snprintf(event, sizeof event, "timer\n%lld", graphics_afters[after].key);
+            graphics_afters[after] = graphics_afters[--graphics_after_count];
+        } else if (period >= 0) {
+            GraphicsTimer *timer = &graphics_periods[period];
+            snprintf(event, sizeof event, "tick\n%lld", timer->key);
+            timer->due += (double)timer->key;
+            if (timer->due <= now) {
+                timer->due = now + (double)timer->key;
+            }
+        } else {
+            return fired;
+        }
+        graphics_send(event);
+        fired = true;
+    }
+}
+
+// Milliseconds until the next timer is due (0 if one is), or -1 if none
+// waits.
+static int32_t graphics_timer_wait(void) {
+    double soonest = -1;
+    for (size_t index = 0; index < graphics_after_count; index++) {
+        if (soonest < 0 || graphics_afters[index].due < soonest) {
+            soonest = graphics_afters[index].due;
+        }
+    }
+    for (size_t index = 0; index < graphics_period_count; index++) {
+        if (soonest < 0 || graphics_periods[index].due < soonest) {
+            soonest = graphics_periods[index].due;
+        }
+    }
+    if (soonest < 0) {
+        return -1;
+    }
+    double left = soonest - graphics_now();
+    return left <= 0 ? 0 : (int32_t)(left + 1);
+}
+
 // Does the requests gathered so far, and sends the answers of `load`;
 // those may make more requests, done in turn.
 static void graphics_serve(void) {
@@ -3357,6 +3480,13 @@ static void graphics_serve(void) {
                 graphics_store(key, key_length, value, value_length);
             } else if (strcmp(kind, "remove") == 0) {
                 unlink(path);
+            } else if (strcmp(kind, "after") == 0) {
+                graphics_afters = realloc(graphics_afters,
+                                          sizeof(GraphicsTimer) * (graphics_after_count + 1));
+                graphics_afters[graphics_after_count++] =
+                    (GraphicsTimer){number, graphics_now() + strtod(key, NULL)};
+            } else if (strcmp(kind, "every") == 0) {
+                graphics_set_periods(key, (size_t)key_length);
             } else if (strcmp(kind, "clock") == 0) {
                 struct timespec now;
                 clock_gettime(CLOCK_REALTIME, &now);
@@ -3407,11 +3537,18 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
         graphics_start_gpu();
         graphics_start_pipelines();
         graphics_size_textures();
+        graphics_captured_time = 0;
         snprintf(event, sizeof event, "start\n%d\n%d", settings.width, settings.height);
         graphics_send(event);
         const char *count = getenv("DESTRIER_GRAPHICS_FRAMES");
         int frames = count != NULL ? atoi(count) : 0;
-        for (int index = 0; index < frames && settings.frames; index++) {
+        for (int index = 0; index < frames; index++) {
+            // Time moves on a frame at a time, and timers come when due.
+            graphics_captured_time = (index + 1) * 1000.0 / 60.0;
+            graphics_fire_timers();
+            if (!settings.frames) {
+                continue;
+            }
             snprintf(event, sizeof event, "frame\n%.17g\n%d\n%d", 1.0 / 60.0, settings.width,
                      settings.height);
             graphics_send(event);
@@ -3497,7 +3634,12 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
         SDLEvent happened;
         // An app without frame events sleeps until something happens.
         bool waiting = !settings.frames && !changed;
-        while (waiting ? sdl.WaitEvent(&happened) : sdl.PollEvent(&happened)) {
+        // Without frames, it sleeps until something happens or a timer is
+        // due.
+        int32_t timer = graphics_timer_wait();
+        while (waiting ? (timer < 0 ? sdl.WaitEvent(&happened)
+                                    : sdl.WaitEventTimeout(&happened, timer))
+                       : sdl.PollEvent(&happened)) {
             waiting = false;
             char key[64];
             event[0] = '\0';
@@ -3574,6 +3716,9 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
         }
         if (!running) {
             break;
+        }
+        if (graphics_fire_timers()) {
+            changed = true;
         }
         uint64_t now = sdl.GetTicksNS();
         if (settings.frames) {

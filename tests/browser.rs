@@ -2485,3 +2485,56 @@ App(Seen(), draw, update, on_show = Msg.Shown, on_hide = Msg.Hidden).start()
     );
     assert_eq!(shown.last().unwrap(), r#"storage {"hidden":"2"}"#);
 }
+
+#[test]
+fn an_app_in_a_page_ticks_and_waits() {
+    if !tools() {
+        return;
+    }
+    let work = work("ticking-app");
+    std::fs::write(
+        work.join("tick.dst"),
+        r#"from graphics import App, Scene, Step, Every, scene, after, title
+
+class Ticks {
+    count: Int = 0
+    done: Bool = false
+}
+
+enum Msg {
+    Tick
+    Done
+}
+
+fun draw(ticks: Ticks) -> Scene<Msg> {
+    scene {}
+}
+
+fun timers(ticks: Ticks) -> List<Every<Msg>> {
+    if ticks.count < 3 { [Every(40, Msg.Tick)] } else { [] }
+}
+
+fun update(ticks: Ticks, message: Msg) -> Step<Ticks, Msg> {
+    next = match message {
+        Msg.Tick => ticks.with(count = ticks.count + 1)
+        Msg.Done => ticks.with(done = true)
+    }
+    Step(next, [title("ticks {next.count} done {next.done}")])
+}
+
+App(Ticks(), draw, update, every = timers, run = [after(300, Msg.Done)]).start()
+"#,
+    )
+    .unwrap();
+    // Three ticks of 40 ms, then none (the state stops asking); the
+    // `after` comes at 300 ms.
+    let shown = app(&work, "tick.dst", r#"[{"sleep": 200}, {"sleep": 300}]"#);
+    assert!(
+        shown[1].starts_with("title ticks 3 done false |"),
+        "{shown:?}"
+    );
+    assert!(
+        shown[2].starts_with("title ticks 3 done true |"),
+        "{shown:?}"
+    );
+}

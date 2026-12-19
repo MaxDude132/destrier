@@ -1,0 +1,53 @@
+// Apps have timers: `after` sends a message once, later; `App.every`
+// gives the repeating timers the state wants, read after each update.
+// A test steps time with `wait`.
+from graphics import App, Scene, Step, Every, scene, after
+
+class Game {
+    ticks: Int = 0
+    saves: Int = 0
+    toast: Bool = false
+    running: Bool = true
+    seen: List<String> = []
+}
+
+enum Msg {
+    Tick
+    Autosave
+    Bought
+    HideToast
+    Pause
+}
+
+fun draw(game: Game) -> Scene<Msg> {
+    scene {}
+}
+
+fun timers(game: Game) -> List<Every<Msg>> {
+    if game.running { [Every(1000, Msg.Tick), Every(30000, Msg.Autosave)] } else { [] }
+}
+
+fun update(game: Game, message: Msg) -> Step<Game, Msg> {
+    match message {
+        Msg.Tick => Step(game.with(ticks = game.ticks + 1))
+        Msg.Autosave => Step(game.with(saves = game.saves + 1, seen = game.seen.append("save at {game.ticks}")))
+        Msg.Bought => Step(game.with(toast = true), [after(1500, Msg.HideToast)])
+        Msg.HideToast => Step(game.with(toast = false, seen = game.seen.append("toast gone at {game.ticks}")))
+        Msg.Pause => Step(game.with(running = false))
+    }
+}
+
+app = App(Game(), draw, update, every = timers)
+// Nothing before a second; then a tick a second.
+print(app.test().wait(999).state.ticks)
+print(app.test().wait(1000).state.ticks)
+// A minute: 60 ticks and 2 saves, the save at 30 s after the 30th tick.
+minute = app.test().wait(60000)
+print("{minute.state.ticks} {minute.state.saves} {minute.state.seen.join(", ")}")
+// `after` once, 1.5 s later, among the ticks.
+bought = app.test().wait(200).send(Msg.Bought)
+print(bought.state.toast)
+later = bought.wait(1600)
+print("{later.state.toast} {later.state.seen.join(", ")}")
+// The state stops asking for timers: no more ticks.
+print(app.test().wait(3000).send(Msg.Pause).wait(10000).state.ticks)

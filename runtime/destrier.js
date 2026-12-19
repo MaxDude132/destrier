@@ -1148,6 +1148,32 @@ async function runApp(instance, memory, root, settings) {
     if (titled) page.title = titled;
     pending = segmentCount;
   };
+  // The repeating timers of `App.every`, by milliseconds: each ticks a
+  // period after its last tick was due, or a period from now when it fell
+  // behind (no burst after the page was hidden).
+  const periods = new Map();
+  const setPeriods = (wanted) => {
+    for (const [period, timer] of periods) {
+      if (!wanted.includes(period)) {
+        clearTimeout(timer.handle);
+        periods.delete(period);
+      }
+    }
+    for (const period of wanted) {
+      if (periods.has(period)) continue;
+      const timer = { due: performance.now() + period, handle: 0 };
+      const tick = () => {
+        if (periods.get(period) !== timer) return;
+        const now = performance.now();
+        timer.due = timer.due + period > now ? timer.due + period : now + period;
+        timer.handle = setTimeout(tick, timer.due - now);
+        send(`tick\n${period}`);
+        requestAnimationFrame(show);
+      };
+      timer.handle = setTimeout(tick, period);
+      periods.set(period, timer);
+    }
+  };
   // The requests of `save`, `load` and `remove` (see `graphics_requests_text`
   // in runtime/graphics.c): kept in local storage, as a page's are; what
   // `load` reads comes back as an event.
@@ -1169,6 +1195,13 @@ async function runApp(instance, memory, root, settings) {
         localStorage.setItem(key, value);
       } else if (kind === "remove") {
         localStorage.removeItem(key);
+      } else if (kind === "after") {
+        setTimeout(() => {
+          send(`timer\n${number}`);
+          requestAnimationFrame(show);
+        }, Number(key));
+      } else if (kind === "every") {
+        setPeriods(key === "" ? [] : key.split(",").map(Number));
       } else if (kind === "clock") {
         queueMicrotask(() => {
           send(`clock\n${number}\n${Date.now()}000000`);

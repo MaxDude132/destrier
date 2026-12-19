@@ -460,3 +460,48 @@ App(0, draw, update, width = 64, height = 64, on_show = Msg.Shown).start()
     };
     assert!(near(shot.at(32, 32), [0, 0xff, 0], 2));
 }
+
+#[test]
+fn an_app_ticks_without_frames() {
+    let work = work("ticks");
+    std::fs::write(
+        work.join("ticks.dst"),
+        r##"from graphics import App, Scene, Step, Every, Color, scene, after
+
+class Ticks {
+    count: Int = 0
+    done: Bool = false
+}
+
+enum Msg {
+    Tick
+    Done
+}
+
+fun draw(ticks: Ticks) -> Scene<Msg> {
+    // Green after 5 ticks of 100 ms and the `after` of 250 ms.
+    good = ticks.count == 5 && ticks.done
+    scene(background = if good { Color.hex("#00ff00") } else { Color.hex("#ff0000") }) {}
+}
+
+fun timers(ticks: Ticks) -> List<Every<Msg>> {
+    [Every(100, Msg.Tick)]
+}
+
+fun update(ticks: Ticks, message: Msg) -> Step<Ticks, Msg> {
+    match message {
+        Msg.Tick => Step(ticks.with(count = ticks.count + 1))
+        Msg.Done => Step(ticks.with(done = true))
+    }
+}
+
+App(Ticks(), draw, update, width = 64, height = 64, every = timers, run = [after(250, Msg.Done)]).start()
+"##,
+    )
+    .unwrap();
+    // 30 frames are half a second of the captured app's own time.
+    let Some(shot) = capture(&work, "ticks.dst", 30) else {
+        return;
+    };
+    assert!(near(shot.at(32, 32), [0, 0xff, 0], 2));
+}
