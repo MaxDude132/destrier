@@ -7,9 +7,8 @@
 //! `fetch_status.dst` is run against a small server started by the test; the
 //! server's address and the timings it prints are left out of the comparison.
 //!
-//! Pages (examples that import `browser`) are tried by tests/browser.rs, and
-//! apps (examples that import `graphics`) by tests/browser.rs and
-//! tests/graphics.rs.
+//! Apps (examples that import `ui`, `browser` or `graphics`) are tried by
+//! tests/browser.rs and tests/graphics.rs.
 //!
 //! To record the current output, run `DESTRIER_BLESS=1 cargo test --test
 //! examples` and review the diff.
@@ -32,7 +31,14 @@ fn main() {
             // Pages run in a browser and apps in a window: tests/browser.rs
             // and tests/graphics.rs try them.
             let text = std::fs::read_to_string(&path).ok()?;
-            if text.contains("from browser import") || text.contains("from graphics import") {
+            if [
+                "from ui import",
+                "from browser import",
+                "from graphics import",
+            ]
+            .iter()
+            .any(|import| text.contains(import))
+            {
                 return None;
             }
             Some(path.file_stem()?.to_string_lossy().into_owned())

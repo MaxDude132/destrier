@@ -1,14 +1,14 @@
-// A scene drawn in a page (`canvas`): an element like the others, its
-// clicks sent to the page's `update` as the scene's `on_click` messages,
+// A scene drawn in an app (`drawing`): a widget like the others, its
+// clicks sent to the app's `update` as the scene's `on_click` messages,
 // found in the scene's own pixels, 2D items and 3D solids alike.
-from browser import Page, Html, Step, div, p
-from graphics import Scene, Color, Vector, Camera, scene, rectangle, label, scene3d, sphere, canvas
+from ui import Step, Ui, App, drawing, paragraph, column
+from graphics import Scene, Color, Vector, Camera, scene, rectangle, label, scene3d, sphere
 
 enum Msg {
     Hit { name: String }
 }
 
-fun drawing(hits: List<String>) -> Scene<Msg> {
+fun board(hits: List<String>) -> Scene<Msg> {
     scene(background = Color.hex("#101010")) {
         scene3d(camera = Camera(eye = Vector(0.0, 0.0, 4.0))) {
             sphere(radius = 0.8, color = Color.hex("#7fd18b"), on_click = Msg.Hit("ball"))
@@ -18,10 +18,10 @@ fun drawing(hits: List<String>) -> Scene<Msg> {
     }
 }
 
-fun view(hits: List<String>) -> Html<Msg> {
-    div {
-        canvas(drawing(hits), width = 200.0, height = 200.0, classes = "board", style = "border:1px solid")
-        p { hits.join(", ") }
+fun view(hits: List<String>) -> Ui<Msg> {
+    column {
+        drawing(board(hits), width = 200.0, height = 200.0)
+        paragraph(hits.join(", "))
     }
 }
 
@@ -32,8 +32,12 @@ fun update(hits: List<String>, message: Msg) -> Step<List<String>, Msg> {
 }
 
 empty: List<String> = []
-page = Page(empty, view, update)
-print(page.test().html())
+page = App(empty, view, update)
+print(page.test().ui_text())
 // The button, the ball, nothing (a corner), the label.
-clicks = page.test().click_drawing(20.0, 20.0).click_drawing(100.0, 100.0).click_drawing(195.0, 195.0)
-print(clicks.click_drawing(20.0, 180.0).html())
+clicks = page
+    .test()
+    .click_drawing(20.0, 20.0)
+    .click_drawing(100.0, 100.0)
+    .click_drawing(195.0, 195.0)
+print(clicks.click_drawing(20.0, 180.0).ui_text())

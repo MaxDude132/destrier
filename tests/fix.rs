@@ -175,3 +175,154 @@ fun card(title: String, body: String, more: List<Html<String>>) -> Html<String> 
     assert_eq!(count, 7);
     assert_eq!(fix_destrier(&path, &fixed), (after.to_string(), 0));
 }
+
+#[test]
+fn fixes_pages_into_widgets() {
+    // Since spec item 203 pages are written with the ui module's widgets.
+    let path = place("widgets");
+    let before = r#"from browser import Page,
+    Html,
+    Step,
+    PageTest,
+    div,
+    h1,
+    h2,
+    p,
+    ul,
+    li,
+    a,
+    img,
+    form,
+    input,
+    button,
+    unsafe_html,
+    span,
+    strong,
+    fetch
+
+enum Msg {
+    Typed { text: String }
+    Add
+}
+
+fun view(items: List<String>) -> Html<Msg> {
+    div(classes = "card wide", id = "main") {
+        h1 { "Items ({items.length()})" }
+        h2 { "Add one" }
+        form(on_submit = Msg.Add) {
+            input(value = "", placeholder = "New item", on_input = Msg.Typed)
+            button { "Add" }
+        }
+        ul {
+            for item in items {
+                li { item }
+            }
+        }
+        p { if items.is_empty() { "Nothing yet." } else { "Keep going." } }
+        span {
+            strong { "Note:" }
+            " saved on the server"
+        }
+        a(href = "/help") { "Help" }
+        img(src = "/logo.png", alt = "Logo")
+        unsafe_html("<b>bold</b>")
+    }
+}
+
+fun update(items: List<String>, message: Msg) -> Step<List<String>, Msg> {
+    Step(items)
+}
+
+empty: List<String> = []
+tested: PageTest<List<String>, Msg> = Page(empty, view, update).test()
+"#;
+    let after = r#"from ui import Step,
+    Ui,
+    AppTest,
+    App,
+    Style,
+    fetch,
+    heading,
+    text_field,
+    button,
+    column,
+    list,
+    paragraph,
+    text,
+    row,
+    link,
+    image,
+    web_html,
+    on_target
+
+enum Msg {
+    Typed { text: String }
+    Add
+}
+
+fun view(items: List<String>) -> Ui<Msg> {
+    column(style = card_style().merge(wide_style()), id = "main") {
+        heading("Items ({items.length()})")
+        heading("Add one", level = 2)
+        column {
+            text_field("", placeholder = "New item", on_change = Msg.Typed, on_submit = Msg.Add)
+            button("Add", on_click = Msg.Add)
+        }
+        list {
+            for item in items {
+                item
+            }
+        }
+        paragraph(if items.is_empty() { "Nothing yet." } else { "Keep going." })
+        row {
+            text("Note:", bold = true)
+            " saved on the server"
+        }
+        link("Help", to = "/help")
+        image(source = "/logo.png", description = "Logo")
+        on_target(web = web_html("<b>bold</b>"), other = text(""))
+    }
+}
+
+fun update(items: List<String>, message: Msg) -> Step<List<String>, Msg> {
+    Step(items)
+}
+
+empty: List<String> = []
+tested: AppTest<List<String>, Msg> = App(empty, view, update).test()
+
+// The look of the CSS class "card", written by `dst fix`: fill it in.
+fun card_style() -> Style {
+    Style()
+}
+
+// The look of the CSS class "wide", written by `dst fix`: fill it in.
+fun wide_style() -> Style {
+    Style()
+}
+"#;
+    let (fixed, count) = fix_destrier(&path, before);
+    assert_eq!(fixed, after);
+    assert_eq!(count, 14);
+    assert_eq!(fix_destrier(&path, &fixed), (after.to_string(), 0));
+}
+
+#[test]
+fn keeps_a_page_with_an_element_that_has_no_widget() {
+    // Rewritten whole or not at all: a table of elements stays as it is.
+    let path = place("kept-widgets");
+    let before = r#"from browser import Html, div, h1, table, tr, td
+
+fun view(rows: List<String>) -> Html<String> {
+    div {
+        h1 { "Rows" }
+        table {
+            for row in rows {
+                tr { td { row } }
+            }
+        }
+    }
+}
+"#;
+    assert_eq!(fix_destrier(&path, before), (before.to_string(), 0));
+}

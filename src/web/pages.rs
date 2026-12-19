@@ -109,7 +109,7 @@ pub fn expand(
                     .with_label("not a page")
                     .with_help(
                         "a server's routes are `@app.get(path)`, `@app.post(path)`...; \
-                         `@app.route(path)` is for `app = Page(...)` of the `browser` module",
+                         `@app.route(path)` is for `app = App(...)` of the `ui` module",
                     ),
             );
         }

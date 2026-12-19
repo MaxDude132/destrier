@@ -1,6 +1,7 @@
 // A page with routes tried without a browser: `@app.route` views, the
 // `opened` message, `url_for`, and URLs no route matches.
-from browser import Page, Html, Step, Location, div, h1, text, link_to, url_for, go, location_of
+from ui import Step, Location, App, Ui, url_for, go, heading, link, column, text
+from browser import location_of
 
 enum Msg {
     Opened { at: Location }
@@ -12,21 +13,21 @@ class Blog {
     last: String = ""
 }
 
-app = Page(Blog(), missing, update, opened = Msg.Opened)
+app = App(Blog(), missing, update, opened = Msg.Opened)
 
 @app.route("/")
-fun home(blog: Blog) -> Html<Msg> {
-    div {
-        h1 { "Home" }
-        link_to(url_for(post, slug = "hello world")) { "hello" }
-        link_to(url_for(archive, year = 2024, page = 2)) { "2024" }
+fun home(blog: Blog) -> Ui<Msg> {
+    column {
+        heading("Home")
+        link("hello", to = url_for(post, slug = "hello world"))
+        link("2024", to = url_for(archive, year = 2024, page = 2))
     }
 }
 
 @app.route("/blog/{slug}")
-fun post(blog: Blog, slug: String) -> Html<Msg> {
-    div {
-        h1 { "Post {slug}" }
+fun post(blog: Blog, slug: String) -> Ui<Msg> {
+    column {
+        heading("Post {slug}")
         "opened {blog.opened}, last {blog.last}"
     }
 }
@@ -38,11 +39,11 @@ fun archive(
     page: Int = 1,
     tag: String? = none,
     draft: Bool = false,
-) -> Html<Msg> {
+) -> Ui<Msg> {
     text("archive {year} page {page} tag {tag ?? "-"} draft {draft}")
 }
 
-fun missing(blog: Blog) -> Html<Msg> {
+fun missing(blog: Blog) -> Ui<Msg> {
     text("Not found")
 }
 
@@ -54,15 +55,15 @@ fun update(blog: Blog, message: Msg) -> Step<Blog, Msg> {
 }
 
 page = app.test()
-print(page.html())
-print(page.open("/blog/hello%20world").html())
-print(page.open("/blog/a%2Fb/").html())
-print(page.open("/archive/2024").html())
-print(page.open("/archive/2024?page=3&tag=go&draft=true").html())
+print(page.ui_text())
+print(page.open("/blog/hello%20world").ui_text())
+print(page.open("/blog/a%2Fb/").ui_text())
+print(page.open("/archive/2024").ui_text())
+print(page.open("/archive/2024?page=3&tag=go&draft=true").ui_text())
 // Values that don't fit the view's types: the page's own view.
-print(page.open("/archive/abc").html())
-print(page.open("/archive/2024?page=x").html())
-print(page.open("/nope").html())
+print(page.open("/archive/abc").ui_text())
+print(page.open("/archive/2024?page=x").ui_text())
+print(page.open("/nope").ui_text())
 print(page.open("/nope").location.route.is_empty())
 print(page.send(Msg.Visit("x")).run.length())
 print(url_for(archive, year = 1999, tag = "a&b c"))

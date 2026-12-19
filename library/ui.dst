@@ -1696,6 +1696,19 @@ class AppTest<S, M> {
         self.page.html()
     }
 
+    // The page's head as the web build writes it into index.html (without
+    // the tags the build adds itself).
+    fun head_html() -> String {
+        self.page.head_html()
+    }
+
+    // The app after a click at (`x`, `y`) in its first drawing, in the
+    // drawing's own pixels: the item there with `on_click` sends its
+    // message; unchanged when there is none.
+    fun click_drawing(x: Float, y: Float) -> AppTest<S, M> {
+        tested(self.app, self.page.click_drawing(x, y))
+    }
+
     // What the app's window shows, `width` by `height` pixels, as
     // `graphics`'s `scene_text` writes a scene: where each widget is drawn
     // on the desktop.

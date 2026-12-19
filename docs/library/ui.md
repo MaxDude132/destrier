@@ -9,7 +9,7 @@ from ui import ui_text, fetch, after, go, Head, meta
 
 The `ui` module builds screens from **widgets**: `column`, `row`, `text`, `button` and the rest. A program never names an HTML tag. It gives a tree of widgets, styled with `Style` values and a `Theme`, and the build target decides how the tree is shown. Built with `dst build --target web`, widgets become HTML elements with a generated stylesheet, rendered ahead for search engines like any [page](browser.md). Built natively (`dst run`, `dst build`, `dst dev`, `dst bundle`), the same program opens a window of the [graphics](graphics.md) engine and draws the same widgets there.
 
-> The module is built in stages. Today it has layout (`column`, `row`, `stack`, `scroll`, `spacer`, `divider`, `list`), text, images, buttons and links, the structure widgets, styles, themes with dark mode, routes and tests, on the web and in desktop windows. Input fields and forms, lists that load as they scroll, dialogs and Markdown come next; the [design](../spec-questions.md#item-198) lists them.
+> Widgets replace the [browser](browser.md) module's HTML elements and `Page`: `dst fix` rewrites a page written with elements (see [From HTML elements to widgets](browser.md#from-html-elements-to-widgets)). Input methods for languages typed in several keystrokes, screen readers on the desktop and animations come later; the [design](../spec-questions.md#item-198) lists them.
 
 An app is Elm style, as pages are: a **state**, a pure **view** from the state to widgets, and a pure **update** from the state and a **message** to a `Step` (the next state, and commands such as `fetch`, `after`, `save` or `go`).
 
@@ -337,7 +337,7 @@ Links to paths of the app (`/about`) change the app's URL as in a page: routes, 
 
 ## Tests
 
-`app.test()` gives the app without a screen. `click(target)` clicks the first widget sending a message whose `id` or text is `target` (a button turned off sends nothing), `send(message)` sends a message, `open(url)` goes to a URL; `type_into(target, text)`, `submit(target)`, `check(target)`, `choose(target, option)` and `slide(target, value)` fill in the input whose `id` or label is `target`. `state`, `run` (the commands the last update gave), `view()`, `ui_text()` (the tree as an outline) and `html()` (the web build's HTML) show the result.
+`app.test()` gives the app without a screen. `click(target)` clicks the first widget sending a message whose `id` or text is `target` (a button turned off sends nothing), `send(message)` sends a message, `open(url)` goes to a URL; `type_into(target, text)`, `submit(target)`, `check(target)`, `choose(target, option)` and `slide(target, value)` fill in the input whose `id` or label is `target`. `state`, `run` (the commands the last update gave), `view()`, `ui_text()` (the tree as an outline), `html()` (the web build's HTML) and `head_html()` (the head it writes) show the result; `click_drawing(x, y)` clicks the first drawing at a point of its scene.
 
 For the desktop, `window_text(width, height)` gives what the window shows at that size (960 by 720 by default), each drawing a line as graphics' `scene_text` writes them, and `click_at(x, y, width, height)` clicks where a widget is drawn:
 

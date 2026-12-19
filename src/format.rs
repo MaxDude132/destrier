@@ -1396,6 +1396,10 @@ impl Formatter<'_> {
 
     fn expression_doc(&self, expression: &Expression) -> Doc {
         match &expression.kind {
+            // A literal a fix wrote has no text of its own (an empty span).
+            ExpressionKind::Integer(value) if expression.span.start == expression.span.end => {
+                text(value.to_string())
+            }
             ExpressionKind::Integer(_)
             | ExpressionKind::BigInteger(_)
             | ExpressionKind::Float(_) => text(self.slice(expression.span)),
@@ -1805,7 +1809,7 @@ impl Formatter<'_> {
     /// A string literal: as written when it has no interpolation, else its
     /// text re-escaped around the formatted expressions.
     fn string(&self, span: Span, parts: &[StringPart]) -> Doc {
-        if parts.iter().all(|part| matches!(part, StringPart::Text(_))) {
+        if parts.iter().all(|part| matches!(part, StringPart::Text(_))) && span.start != span.end {
             return text(self.slice(span));
         }
         // A string written over several lines keeps its line breaks.

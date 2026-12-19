@@ -162,5 +162,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Graphics stage 9c: inputs (`text_field`, `text_area`, `checkbox`, `choice`, `slider`) kept in the state; on the desktop focus, caret, selection and clipboard kept by the renderer; `graphics` gains `on_key`, `on_text`, `copy`, `paste` | 2026-12-19 | [item 200](spec-questions.md#item-200) |
 | Graphics stage 9d: `grid`, `table`, `lazy_list` (fixed row height, only rows in sight built in a window), `switch`, `select`, `menu`, `dialog`, `toast`; dialogs and toasts shown while the view gives them, menus kept open by the renderer | 2026-12-19 | [item 201](spec-questions.md#item-201) |
 | Graphics stage 9e: `rich_text` with spans, `markdown` parsed into widgets (HTML escaped), `drawing(scene)`, `video`, `audio`, and raw HTML only through `on_target(web = web_html(...), other = ...)` | 2026-12-19 | [item 202](spec-questions.md#item-202) |
+| Graphics stage 9f: `dst fix` rewrites pages written with HTML elements into widgets, whole files only, CSS classes as empty style functions; examples, benchmark and docs moved to `ui` | 2026-12-19 | [item 203](spec-questions.md#item-203) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

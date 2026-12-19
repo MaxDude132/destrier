@@ -1,4 +1,4 @@
-from browser import Page, Html, Step, text
+from ui import Step, App, Ui, text
 from server import Server
 
 enum Msg {
@@ -9,26 +9,26 @@ class Blog {
     count: Int = 0
 }
 
-app = Page(Blog(), missing, update)
+app = App(Blog(), missing, update)
 api = Server()
 
 @app.route("/blog/{slug}")
-fun post(blog: Blog) -> Html<Msg> {
+fun post(blog: Blog) -> Ui<Msg> {
     text("post")
 }
 
 @app.route("/tags")
-fun tags(blog: Blog, names: List<String>) -> Html<Msg> {
+fun tags(blog: Blog, names: List<String>) -> Ui<Msg> {
     text("tags")
 }
 
 @app.route("/a")
-fun a(blog: Blog) -> Html<Msg> {
+fun a(blog: Blog) -> Ui<Msg> {
     text("a")
 }
 
 @app.route("/a")
-fun a_again(blog: Blog) -> Html<Msg> {
+fun a_again(blog: Blog) -> Ui<Msg> {
     text("a")
 }
 
@@ -38,11 +38,11 @@ fun b() -> String {
 }
 
 @api.route("/c")
-fun c(blog: Blog) -> Html<Msg> {
+fun c(blog: Blog) -> Ui<Msg> {
     text("c")
 }
 
-fun missing(blog: Blog) -> Html<Msg> {
+fun missing(blog: Blog) -> Ui<Msg> {
     text("missing")
 }
 
