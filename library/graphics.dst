@@ -792,6 +792,9 @@ enum Command<M> {
     Download { url: String, done: (Bytes?) -> M }
     // Opens `url` in the system's browser (see `open_url`).
     Open { url: String }
+    // Plays, pauses, moves or stops a video or sound player (see
+    // `play_media`).
+    Media { action: String, id: String, url: String, video: Bool, seconds: Float }
 
     // A sound command, as one of the app's: `[play(asset("ding.ogg"))]`.
     fun from(sound: SoundCommand) -> Command<M> {
@@ -883,6 +886,52 @@ fun opens(url: String) -> Bool {
     lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:") || lower.starts_with("tel:")
 }
 
+// Plays the video or sound file at `url` (a file of any kind `ffmpeg`
+// reads: MP4, WebM, MP3, Ogg...) in the player `id` (the URL when empty),
+// from where it was paused (the start the first time, and after it
+// ended). A video's picture is drawn with `sprite(media_picture(id), ...)`;
+// its sound, and a sound file's, go to the speakers. `on_media` tells how
+// it is doing. On the desktop only: it needs the `ffmpeg` program (see the
+// graphics docs); in a page, pages show `video` and `audio` elements.
+fun play_media<M>(url: String, video: Bool = true, id: String = "") -> Command<M> {
+    Command.Media("play", if id == "" { url } else { id }, url, video, 0.0)
+}
+
+// Pauses the player `id`.
+fun pause_media<M>(id: String) -> Command<M> {
+    Command.Media("pause", id, "", false, 0.0)
+}
+
+// Moves the player `id` to `seconds` from the start of `url`, playing on if
+// it played.
+fun seek_media<M>(url: String, seconds: Float, video: Bool = true, id: String = "") -> Command<M> {
+    Command.Media("seek", if id == "" { url } else { id }, url, video, seconds)
+}
+
+// Stops the player `id`: the next `play_media` starts again from the start.
+fun stop_media<M>(id: String) -> Command<M> {
+    Command.Media("stop", id, "", false, 0.0)
+}
+
+// Stands for the picture the player `id` shows now, in a `sprite` (640 by
+// 360 pixels, the video letterboxed in it); nothing is drawn before its
+// first picture.
+fun media_picture(id: String) -> Bytes {
+    (Bytes.from_list([0]) ?? "".to_bytes()) + "media:{id}".to_bytes()
+}
+
+// How a player of `play_media` is doing: where it is and how long its file
+// is, in seconds (0 when unknown), and why it cannot play (`ffmpeg`
+// missing), empty when it can.
+class MediaState {
+    id: String
+    playing: Bool
+    ended: Bool
+    position: Float
+    duration: Float
+    problem: String = ""
+}
+
 // A repeating timer of `App.every`: `message` every `milliseconds`.
 class Every<M> {
     milliseconds: Int
@@ -945,6 +994,9 @@ class App<S, M> {
     // hidden.
     every: ((S) -> List<Every<M>>)? = none
     run: List<Command<M>> = []
+    // How the video and sound players are doing (see `play_media`): sent
+    // when one starts, pauses or ends, and a few times a second as it plays.
+    on_media: ((MediaState) -> M)? = none
 
     // Opens the window (or, in a page, fills the canvas) and runs the app
     // until it is closed or quits.
@@ -1306,6 +1358,10 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
             Command.Save { key, value } => sofar.with(text = sofar.text + request("save", 0, key, value))
             Command.Remove { key } => sofar.with(text = sofar.text + request("remove", 0, key, ""))
             Command.Copy { text } => sofar.with(text = sofar.text + request("copy", 0, text, ""))
+            Command.Media { action, id, url, video, seconds } => {
+                flag = if video { "1" } else { "0" }
+                sofar.with(text = sofar.text + request(action, 0, "{id}\n{url}\n{flag}", "{seconds}"))
+            }
             Command.Open { url } => if opens(url) && !url.contains("\n") {
                 sofar.with(text = sofar.text + request("open", 0, url, ""))
             } else {
@@ -1496,6 +1552,15 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
                 done(if status == 0 { Fetched(0, "", problem = text) } else { Fetched(status, text) })
             }
             _ => none
+        }
+        // "media id state position duration problem": a player's news,
+        // state 0 paused, 1 playing, 2 ended.
+        "media" => match app.on_media {
+            none => none
+            make => {
+                state = lines.get(2) ?? "0"
+                make(MediaState(lines.get(1) ?? "", state == "1", state == "2", number(lines, 3), number(lines, 4), lines.skip(5).join("\n")))
+            }
         }
         // "downloaded number status base64": what `download` asked for.
         "downloaded" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {

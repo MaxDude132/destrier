@@ -1703,3 +1703,12 @@ Build step 5 (the thread pool) needed these.
     - **Only `https:`, `http:`, `mailto:` and `tel:` URLs are opened** (`opens(url)`), so that a link from data an app shows cannot start a file or another app's scheme.
     - **ui links, `go` and `replace` to such URLs open them**, and the window stays where it is (no history entry). A window test lists them in `opened`.
     - **Tests:** `tests/cases/run/ui_window_links.dst`; `tests/graphics.rs` with `DESTRIER_OPEN_CAPTURE` (a file the runtime writes the opened URLs to instead).
+
+
+208. **Video and sound in a window.** The fourth gap of [item 205](#item-205). Built on 2026-12-19, on the option I recommended on Maxime's card (the `ffmpeg` program, not FFmpeg's libraries or built-in decoders only):
+    - **Decoding with the `ffmpeg` program:** one process writes the pictures (640 by 360, letterboxed, 30 a second, RGBA) to a pipe, another the sound (48 kHz stereo, 16-bit); `ffprobe` gives the length. It reads every format browsers play, across FFmpeg versions (its command line is stable; its library structures change at each major version). Found through `DESTRIER_FFMPEG`, then the program's folder, then the `PATH`.
+    - **graphics gains players:** `play_media`, `pause_media`, `seek_media`, `stop_media`, `media_picture(id)` (bytes standing for the current picture in a `sprite`, copied into the atlas when a new one comes) and `App.on_media` with `MediaState`. The sound goes to an SDL audio stream of its own (not the mixer of the sound module, which only a program calling `play` carries); what was heard is the clock the pictures follow, the wall clock without sound. Pausing stops reading the pipes, and ffmpeg waits; a seek starts the processes again from there.
+    - **ui `video` and `audio` in a window:** drawn with a bar of controls (play or pause, a track, the time, or the problem); a click plays or pauses, a click on the track seeks; the picture above the bar. A path source needs `App(server = ...)`. Window tests: `players` and `news(...)`.
+    - **`dst bundle`** ships `ffmpeg` and `ffprobe` from `DESTRIER_FFMPEG` beside the program when the app plays media, and says the app needs them otherwise.
+    - **Not done:** volume, full screen, subtitles, a picture before it plays (a poster); players in pages of graphics apps (`ui` pages use the browser's elements).
+    - **Tests:** `tests/cases/run/ui_window_media.dst`; `tests/graphics.rs` (a video served by a local server drawn in a captured frame); `tests/bundle.rs`.

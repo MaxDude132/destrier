@@ -773,3 +773,83 @@ App(0, view, update, run = asked).start()
         "https://example.com/a b\nmailto:team@example.com\n"
     );
 }
+
+#[test]
+fn a_player_draws_a_video_from_a_server() {
+    let work = work("video");
+    // A red video of two seconds with a tone, made by ffmpeg, which the
+    // players need.
+    let made = Command::new("ffmpeg")
+        .args([
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=320x180:d=2",
+        ])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=2",
+            "-shortest",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(work.join("red.mp4"))
+        .output();
+    if !made.is_ok_and(|made| made.status.success()) {
+        eprintln!("skipped: no ffmpeg here");
+        return;
+    }
+    let video: &'static [u8] = std::fs::read(work.join("red.mp4")).unwrap().leak();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    serve_bytes(listener, "video/mp4", video);
+    std::fs::write(
+        work.join("player.dst"),
+        format!(
+            r##"from graphics import App, Scene, Step, Color, MediaState, scene, sprite, play_media, media_picture, save
+
+enum Msg {{
+    News {{ state: MediaState }}
+}}
+
+fun draw(seen: String) -> Scene<Msg> {{
+    scene(background = Color.hex("#000000")) {{
+        sprite(media_picture("red"), width = 64.0, height = 36.0)
+    }}
+}}
+
+fun update(seen: String, message: Msg) -> Step<String, Msg> {{
+    match message {{
+        Msg.News {{ state }} => {{
+            told = "{{state.id}} {{state.playing}} {{state.duration}} {{state.problem}}"
+            Step(told, [save("news", told)])
+        }}
+    }}
+}}
+
+asked = play_media("http://127.0.0.1:{port}/red.mp4", id = "red")
+App("", draw, update, width = 64, height = 64, on_media = Msg.News, run = [asked]).start()
+"##
+        ),
+    )
+    .unwrap();
+    let data = work.join("data");
+    let variables = [("DESTRIER_APP_DATA", data.as_path())];
+    let Some(shot) = capture_with(&work, "player.dst", 3, &variables) else {
+        return;
+    };
+    // The picture (red) over the top 36 rows, black under it.
+    assert!(
+        near(shot.at(32, 18), [0xff, 0, 0], 12),
+        "{:?}",
+        shot.at(32, 18)
+    );
+    assert!(near(shot.at(32, 50), [0, 0, 0], 4), "{:?}", shot.at(32, 50));
+    let news = std::fs::read_to_string(data.join("news")).unwrap();
+    assert!(news.starts_with("red true 2."), "{news}");
+}

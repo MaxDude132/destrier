@@ -113,6 +113,12 @@ built spinning_cube-web
 - `open_url(url)`: opens a web page in the system's browser (a new tab in a page), `mailto:` and `tel:` in the system's app for them; other kinds of URLs are not opened (`opens(url)` says which are);
 - `clock(done)`: reads the wall clock and sends `done(time)`, an `Instant` of the [time](random-and-time.md) module. With `on_show`, it is how an idle game counts the time it was away: `Msg.Shown => Step(game, [clock(Msg.Now)])`.
 
+### Video and sound files
+
+`play_media(url, video = true, id = url)` plays a video or sound file of any kind the `ffmpeg` program reads (MP4, WebM, MP3, Ogg...), from a URL or a file, in the player `id`: `pause_media(id)` pauses it, `play_media` again plays on, `seek_media(url, seconds)` moves it, `stop_media(id)` stops it. A video's picture (640 by 360, letterboxed) is drawn with `sprite(media_picture(id), x, y, width, height)`; its sound goes to the speakers. `App(..., on_media = Msg.Media)` gets a `MediaState` when a player starts, pauses or ends, and a few times a second as it plays: `id`, `playing`, `ended`, `position` and `duration` (seconds), and `problem` (why it cannot play, empty when it can). The sound is the clock the pictures follow.
+
+Players run on the desktop: in a page, use the `ui` module's `video` and `audio`, which the browser plays. They need `ffmpeg` and `ffprobe`: the folder `DESTRIER_FFMPEG` names, else the program's own folder (where `dst bundle` puts them), else the `PATH`.
+
 ### Keeping data between runs
 
 `save(key, value)` keeps a string under a key, `load(key, done)` reads it back and sends `done(value)` (a `String?`: `none` when nothing is kept), and `remove(key)` forgets it. They are the same commands as a page's, so a game saves its state as JSON with `to_json` and reads it with `parse<T>`, and loads it at start with `run`:
@@ -514,6 +520,8 @@ dst bundle --name "Spinning Cube" --icon icon.png --id org.example.cube --versio
 On **macOS** it writes `Spinning Cube.app`: the program in `Contents/MacOS`, the libraries in `Contents/Frameworks` (where the program looks for them), the icon as `.icns` in `Contents/Resources`, and an `Info.plist`. To hand it to people outside your own Mac, sign it with your Developer ID and have Apple notarize it (`codesign --deep --options runtime`, then `xcrun notarytool submit` and `xcrun stapler staple`); without that, macOS asks them to open it from the Finder's menu the first time.
 
 On **Linux** it writes the folder `spinning_cube-linux/`: the program with the libraries beside it, the icon, a `spinning_cube.desktop` menu entry, and `install.sh`, which copies the folder to `~/.local/share/spinning_cube` and puts the app in the person's menu. Archive the folder (`tar czf spinning_cube-linux.tar.gz spinning_cube-linux`) to hand it out. The machine needs Vulkan drivers (Mesa's are in every distribution).
+
+An app that plays video or sound (`video`, `audio`, `play_media` in its file) needs `ffmpeg` and `ffprobe`. Set `DESTRIER_FFMPEG` to a folder of builds of them that run alone (static builds, from ffmpeg.org's download page) and the bundle ships them beside the program; without it, `dst bundle` says the app needs them installed.
 
 Windows is not a system Destrier builds for; a browser runs the same app from `dst build --target web`.
 

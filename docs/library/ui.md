@@ -218,7 +218,7 @@ App(Files(), view, update)
 | `rich_text { "Read " span("this", bold = true) ... }` | A paragraph in pieces that look different: `span(text, bold, italic, code, strike, link)`; a string is a plain piece | `p` with `strong`, `em`, `code`, `s`, `a` |
 | `markdown(text)` | Markdown shown with widgets: headings, paragraphs, bold, italic, code, links, lists, quotations, code blocks, rules and images on their own line. HTML in it is shown as text, so Markdown from anyone is safe to show | the matching elements |
 | `drawing(scene, width, height)` | A [graphics](graphics.md) scene: shapes, sprites, text, 3D, their `on_click` messages sent to the app | `canvas` |
-| `video(source, description)`, `audio(source)` | A video or a sound with the browser's controls (in a window, an outlined box with the description for now) | `video`, `audio` |
+| `video(source, description)`, `audio(source)` | A video or a sound with the browser's controls (in a window, Destrier's: play and pause, a track to click, the time; see below) | `video`, `audio` |
 | `on_target(web = ..., other = ...)` | Raw HTML on the web, a widget everywhere else | the HTML as written |
 
 Raw HTML and CSS exist only for the web, so they go through `on_target`, which also takes what to show on the other targets: a program always builds and shows something everywhere. `web_html(markup, tag = "div", css = "")` is HTML written as is (never put text from users in it: use `text` or `markdown` for that), and `web_style(css)` adds rules to the page's stylesheet. Neither is a widget, so neither can be used anywhere else.
@@ -338,6 +338,8 @@ Links to paths of the app (`/about`) change the app's URL as in a page: routes, 
 ### Fetching in a window
 
 `fetch` works in a window too: the request runs beside the app, which keeps drawing and taking clicks, and `done` gets the answer as in a page. A page's paths (`/api/items`) reach the server that serves it; a window has none, so `App(..., server = "https://example.com")` says where they go (`https://example.com/api/items`). Whole URLs go where they say. Without `server`, a path answers status 0 and says why. `upload` needs a file input of a page, so in a window it answers status 0 too.
+
+Videos and sounds (`video`, `audio`) play in a window too, with a bar of controls drawn by Destrier: a click plays or pauses, a click on the track moves there, and the time shows where it is. Their sources are found as fetches' are (paths through `server`). The window decodes them with the `ffmpeg` program, which plays what browsers play (MP4, WebM, MP3, Ogg...): it needs `ffmpeg` and `ffprobe` installed, or shipped inside the app (see [Shipping apps](graphics.md#shipping-apps)); without them the bar says so. A window test lists what was asked of the players in `players` (`"play https://example.com/intro.mp4"`, `"pause /intro.mp4"`, `"seek /intro.mp4 12.5"`), and `news(source, playing, position, duration)` gives the window a player's news, as the runtime does.
 
 Images from URLs are read the same way: whole URLs as they are, paths of the site from `server`, and an image inside its URL (`data:image/png;base64,...`) at once. Until it comes (or when it is not found) an outlined box with the description stands in. It is drawn at its own size, made smaller to fit, or to the style's `width` or `height` with its shape kept, as a browser draws an `img`. A window test lists image reads among `fetched()`, and `answer_bytes(bytes)` gives the oldest its file.
 

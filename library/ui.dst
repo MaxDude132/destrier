@@ -52,7 +52,9 @@ from graphics import Color,
     map_drawings,
     clicks_at,
     image_size,
-    opens
+    opens,
+    MediaState,
+    media_picture
 from graphics import canvas as web_canvas
 from graphics import App as Window, Step as Moved, Command as Order, Align as Lined, Key, Every, KeyPress
 from browser import Html, Attribute, Handler, Page, PageRoute, PageTest, Location, Head, HeadTag
@@ -1765,6 +1767,15 @@ class WindowTest<S, M> {
     // The URLs opened in the system's browser (links to other sites), in
     // order.
     opened: List<String> = []
+    // What was asked of the video and sound players, in order: "play
+    // https://...", "pause /intro.mp4", "seek /intro.mp4 12.5".
+    players: List<String> = []
+
+    // The window after the player of `source` told how it is doing (as
+    // the runtime does a few times a second while it plays).
+    fun news(source: String, playing: Bool, position: Float, duration: Float, ended: Bool = false) -> WindowTest<S, M> {
+        self.felt(of_app(self.app, Felt.Played(MediaState(source, playing, ended, position, duration))))
+    }
 
     // The URLs the waiting fetches (and image reads) ask, oldest first:
     // "GET https://...".
@@ -1871,6 +1882,10 @@ class WindowTest<S, M> {
                 Order.Fetch { .. } => sofar.with(fetches = sofar.fetches.append(order))
                 Order.Download { .. } => sofar.with(fetches = sofar.fetches.append(order))
                 Order.Open { url } => sofar.with(opened = sofar.opened.append(url))
+                Order.Media { action, id, url, seconds, .. } => {
+                    asked = if action == "play" { "play {url}" } else if action == "seek" { "seek {id} {seconds}" } else { "{action} {id}" }
+                    sofar.with(players = sofar.players.append(asked))
+                }
                 _ => sofar
             }
         }
@@ -2896,6 +2911,8 @@ private class Desk<S> {
     // for (read, being read, or not found).
     pictures: Map<String, Bytes> = Map()
     asked: List<String> = []
+    // How the video and sound players are doing, by source.
+    media: Map<String, MediaState> = Map()
 }
 
 // What reaches the window's `update`: the app's messages, and the events
@@ -2912,6 +2929,8 @@ private enum Felt<M> {
     Typed { text: String }
     // An image read from its URL (`none`: not found).
     Pictured { source: String, bytes: Bytes? }
+    // How a video or sound player is doing.
+    Played { state: MediaState }
 }
 
 // Runs the app in a window until it is closed.
@@ -2959,6 +2978,9 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
     fun typed(text: String) -> Felt<M> {
         of_app(app, Felt.Typed(text))
     }
+    fun played(state: MediaState) -> Felt<M> {
+        of_app(app, Felt.Played(state))
+    }
     title = if app.head.title == "" { "Destrier" } else { app.head.title }
     started: Felt<M> = Felt.Started
     no_frames: ((Float) -> Felt<M>)? = none
@@ -2988,6 +3010,7 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
         no_message,
         no_timers,
         [Order.Send(started)],
+        on_media = played,
     )
     window.start()
 }
@@ -3084,6 +3107,7 @@ private fun felt_moved<S, M>(
     felt: Felt<M>,
 ) -> Moved<Desk<S>, Felt<M>> {
     match felt {
+        Felt.Played { state } => stay(app, desk.with(media = desk.media.with(state.id, state)))
         Felt.Pictured { source, bytes } => {
             bytes? { stay(app, desk.with(pictures = desk.pictures.with(source, bytes))) } else { stay(app, desk) }
         }
@@ -3227,11 +3251,153 @@ private fun pressed_on<S, M>(app: App<S, M>, desk: Desk<S>, hit: Hit<M>) -> Move
         }
         Ui.Field { .. } => stay(app, desk)
         Ui.Slider { .. } => stay(app, desk)
+        Ui.Media { video, source, .. } => media_pressed(app, desk, hit, video, source)
         _ => match hit.clicked.first() {
             none => if hit.link != "" { obeyed(app, desk, [Command.Go(hit.link)]) } else { stay(app, desk) }
             tap => sending(app, desk, tap.message)
         }
     }
+}
+
+// A click on a player (or Enter or Space on it): on its bar's track, it
+// moves there; anywhere else, it plays or pauses.
+private fun media_pressed<S, M>(
+    app: App<S, M>,
+    desk: Desk<S>,
+    hit: Hit<M>,
+    video: Bool,
+    source: String,
+) -> Moved<Desk<S>, Felt<M>> {
+    url = server_url(app.server, source)
+    state = desk.media.get(source)
+    if source.starts_with("/") && app.server.is_empty() {
+        problem = "a path needs `App(server = ...)`"
+        return stay(app, desk.with(media = desk.media.with(source, MediaState(source, false, false, 0.0, 0.0, problem))))
+    }
+    playing = state? { state.playing } else { false }
+    bar = media_bar(hit.x, hit.y, hit.width, hit.height)
+    point = desk.pointer
+    on_track = point.x >= bar.track_x && point.x <= bar.track_x + bar.track_width && point.y >= bar.y && point.y <= hit.y + hit.height
+    length = state? { state.duration } else { 0.0 }
+    if on_track && length > 0.0 {
+        seconds = (point.x - bar.track_x) / bar.track_width * length
+        moving: Order<Felt<M>> = Order.Media("seek", source, url, video, seconds)
+        return Moved(desk, [moving])
+    }
+    toggling: Order<Felt<M>> = if playing {
+        Order.Media("pause", source, "", video, 0.0)
+    } else {
+        Order.Media("play", source, url, video, 0.0)
+    }
+    // Shown as playing at once; the player's news follows.
+    shown = state? { state.with(playing = !playing) } else { MediaState(source, !playing, false, 0.0, 0.0) }
+    Moved(desk.with(media = desk.media.with(source, shown)), [toggling])
+}
+
+// Where a player's bar of controls is: its top, its play button's left,
+// and its track.
+private class MediaBar {
+    y: Float
+    button_x: Float
+    track_x: Float
+    track_width: Float
+    time_x: Float
+}
+
+private fun media_bar(x: Float, y: Float, width: Float, height: Float) -> MediaBar {
+    top = y + height - 40.0
+    track_x = x + 44.0
+    // The time on the right ("12:34 / 56:07"), about 110 pixels.
+    track_width = (width - 44.0 - 124.0).maximum(20.0)
+    MediaBar(top, x + 8.0, track_x, track_width, track_x + track_width + 12.0)
+}
+
+// Seconds as "m:ss" ("h:mm:ss" from an hour).
+private fun clock_text(seconds: Float) -> String {
+    fun truncated(value: Float) -> Int {
+        match value.to_int() {
+            Failure(_) => 0
+            count => count
+        }
+    }
+    whole = truncated(seconds.maximum(0.0))
+    hours = truncated(whole.to_float() / 3600.0)
+    minutes = truncated((whole - hours * 3600).to_float() / 60.0)
+    rest = whole - hours * 3600 - minutes * 60
+    two = if rest < 10 { "0{rest}" } else { "{rest}" }
+    if hours > 0 {
+        mm = if minutes < 10 { "0{minutes}" } else { "{minutes}" }
+        "{hours}:{mm}:{two}"
+    } else {
+        "{minutes}:{two}"
+    }
+}
+
+// A video (its picture, black before the first) or a sound player, with a
+// bar of controls at its bottom: play or pause, the track (where it is),
+// and the time. Clicks anywhere on it play or pause; on the track, move.
+private fun media_laid<M>(
+    ui: Ui<M>,
+    video: Bool,
+    source: String,
+    description: String,
+    pen: Pen,
+    scope: Scope,
+    path: String,
+    x: Float,
+    y: Float,
+    width: Float,
+    height: Float,
+) -> Laid<M> {
+    theme = scope.theme
+    state = scope.media.get(source)
+    playing = state? { state.playing } else { false }
+    position = state? { state.position } else { 0.0 }
+    length = state? { state.duration } else { 0.0 }
+    problem = state? { state.problem } else { "" }
+    started = state? { true } else { false }
+    bar = media_bar(x, y, width, height)
+    no_taps: List<Tap<M>> = []
+    hit = Hit(path, x, y, width, height, no_taps, "", 0.0, ui)
+    back_color = if video { Color(0.0, 0.0, 0.0) } else { brightened(theme.surface, -0.05) }
+    fore = if video { Color(1.0, 1.0, 1.0) } else { theme.on_surface }
+    back = plain_rectangle(x, y, width, height, 6.0, back_color)
+    no_clicks: List<Click<Felt<M>>> = []
+    picture: List<Drawing<Felt<M>>> = if video && started {
+        // The picture above the bar, 16 by 9 as the player gives it.
+        [Drawing.Sprite(media_picture(source), x, y, width, (height - 40.0).maximum(0.0), none, Color(1.0, 1.0, 1.0), no_clicks)]
+    } else {
+        []
+    }
+    // Before it plays: the description in the video's box.
+    described: List<Drawing<Felt<M>>> = if video && !started && description != "" {
+        words_drawings(description, pen.with(color = Color(0.8, 0.8, 0.8)), theme, x + 12.0, y + 12.0, (width - 24.0).maximum(0.0))
+    } else {
+        []
+    }
+    button_y = bar.y + 12.0
+    button: List<Drawing<Felt<M>>> = if playing {
+        [plain_rectangle(bar.button_x + 6.0, button_y, 5.0, 16.0, 0.0, fore), plain_rectangle(bar.button_x + 15.0, button_y, 5.0, 16.0, 0.0, fore)]
+    } else {
+        left = bar.button_x + 6.0
+        triangle: Drawing<Felt<M>> = Drawing.Polygon([Point(left, button_y), Point(left + 14.0, button_y + 8.0), Point(left, button_y + 16.0)], fore, Stroke(Color(0.0, 0.0, 0.0, 0.0), 0.0), no_clicks)
+        [triangle]
+    }
+    done = if length > 0.0 { (position / length).maximum(0.0).minimum(1.0) } else { 0.0 }
+    track_y = bar.y + 18.0
+    track = [
+        plain_rectangle(bar.track_x, track_y, bar.track_width, 4.0, 2.0, fore.with(alpha = 0.3)),
+        plain_rectangle(bar.track_x, track_y, bar.track_width * done, 4.0, 2.0, theme.primary),
+    ]
+    shown_time = if problem != "" { problem } else if length > 0.0 { "{clock_text(position)} / {clock_text(length)}" } else { clock_text(position) }
+    time_pen = pen.with(size = 13.0, line_height = 1.2)
+    time = [raw_text(shown_time, time_pen, fore, bar.time_x, bar.y + 12.0)]
+    ring = if scope.ringed && scope.focus == path && path != "" {
+        [focus_ring(x, y, width, height, 6.0, theme)]
+    } else {
+        []
+    }
+    Laid([back] + picture + described + button + track + time + ring, [hit])
 }
 
 private fun sending<S, M>(app: App<S, M>, desk: Desk<S>, message: M) -> Moved<Desk<S>, Felt<M>> {
@@ -3695,6 +3861,7 @@ private class Hit<M> {
             // A dialog's panel and backdrop stop clicks reaching what is
             // under them; a menu's button opens it.
             Ui.Layer => true
+            Ui.Media => true
             _ => self.scroll <= 0.0 && (self.clicked.length() > 0 || self.link != "")
         }
     }
@@ -3787,6 +3954,8 @@ private class Scope {
     opened: String = ""
     // The images read from their URLs, by source.
     pictures: Map<String, Bytes> = Map()
+    // How the video and sound players are doing, by source.
+    media: Map<String, MediaState> = Map()
 }
 
 // What a widget passes on to the widgets inside it: its text's look, and
@@ -3819,6 +3988,7 @@ private fun laid_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
         desk.ringed,
         desk.opened,
         desk.pictures,
+        desk.media,
     )
     // (Through an optional, so that the pen's alignment can be any.)
     unset: TextAlign? = none
@@ -4474,34 +4644,7 @@ private fun place<M>(
             moved = Drawing.Group(Place(inner_x, inner_y), map_drawings(scene.items, felt))
             Laid([Drawing.Clip(Area(inner_x, inner_y, wide, tall), back + [moved])], [])
         }
-        Ui.Media { description, .. } => {
-            // Not played on the desktop yet: its box, outlined, with the
-            // description.
-            outline = Stroke(painted(theme.outline, theme, opacity), 1.0)
-            frame = Drawing.Rectangle(
-                inner_x,
-                inner_y,
-                inner_width,
-                inner_height,
-                corner,
-                Color(0.0, 0.0, 0.0, 0.0),
-                outline,
-                no_clicks,
-            )
-            Laid([frame], []).then(
-                Laid(
-                    words_drawings(
-                        description,
-                        inner_pen.with(color = theme.muted),
-                        theme,
-                        inner_x + 8.0,
-                        inner_y + 8.0,
-                        (inner_width - 16.0).maximum(0.0),
-                    ),
-                    [],
-                ),
-            )
-        }
+        Ui.Media { video, source, description, .. } => media_laid(ui, video, source, description, inner_pen, scope, path, inner_x, inner_y, inner_width, inner_height)
         Ui.Picture { source, description, .. } => {
             match scope.pictures.get(source) {
                 none => {}

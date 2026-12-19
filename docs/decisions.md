@@ -167,5 +167,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | `fetch` in a window: graphics `fetch` on a thread beside the app, `App(server = ...)` for paths, `fetched()`/`answer()` in tests | 2026-12-19 | [item 205](spec-questions.md#item-205) |
 | Images from URLs in a window: graphics `download`, images read once by source, sized as a browser's `img` | 2026-12-19 | [item 206](spec-questions.md#item-206) |
 | Links to other sites in a window open in the system's browser (`open_url`), web, mail and phone URLs only | 2026-12-19 | [item 207](spec-questions.md#item-207) |
+| Video and sound in a window, decoded by the `ffmpeg` program; graphics players (`play_media`...), ui controls; `dst bundle` ships ffmpeg from `DESTRIER_FFMPEG` | 2026-12-19 | [item 208](spec-questions.md#item-208) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

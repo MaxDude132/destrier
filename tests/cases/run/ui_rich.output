@@ -94,10 +94,17 @@ scene #ffffff
     group at 20,424.4
       rectangle 10,10 40x40 fill #ff0000 clickable
   text "0 hits" at 20,496.4 width 44.461 size 16 line height 1.5 color #1d2030
-  rectangle 20,532.4 460x270 fill #00000000 stroke #d0d4dc 1
-  text "The intro" at 28,540.4 width 444 size 16 line height 1.5 color #5c6370
-  rectangle 20,814.4 300x40 fill #00000000 stroke #d0d4dc 1
-  text "" at 28,822.4 width 284 size 16 line height 1.5 color #5c6370
+  rectangle 20,532.4 460x270 corners 6 fill #000000
+  text "The intro" at 32,544.4 width 436 size 16 line height 1.5 color #cccccc
+  polygon 34,774.4 48,782.4 34,790.4 fill #ffffff
+  rectangle 64,780.4 292x4 corners 2 fill #ffffff4d
+  rectangle 64,780.4 0x4 corners 2 fill #3b5bdb
+  text "0:00" at 368,774.4 size 13 line height 1.2 color #ffffff
+  rectangle 20,814.4 300x40 corners 6 fill #f2f2f2
+  polygon 34,826.4 48,834.4 34,842.4 fill #1d2030
+  rectangle 64,832.4 132x4 corners 2 fill #1d20304d
+  rectangle 64,832.4 0x4 corners 2 fill #3b5bdb
+  text "0:00" at 208,826.4 size 13 line height 1.2 color #1d2030
   text "Watch it" at 20,866.4 width 65.617 size 16 line height 1.5 color #3b5bdb
   rectangle 20,885.6 65.617x1 fill #3b5bdb
   text "plain" at 20,902.4 width 38.992 size 16 line height 1.5 color #1d2030
