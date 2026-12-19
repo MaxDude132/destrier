@@ -90,6 +90,9 @@ built spinning_cube-web
 | `on_key_down`, `on_key_up` | `(Key) -> M`: a key pressed or released (repeats are left out). |
 | `on_pointer_down`, `on_pointer_up`, `on_pointer_move` | `(Point) -> M`: the mouse or a finger, in logical pixels from the top left. |
 | `on_resize` | `(Size) -> M`: the window or page changed size. |
+| `on_show`, `on_hide` | `M`: the app was shown (once as it starts, then each time it comes back) or hidden: the window minimized or restored, the page's tab left or opened again, the phone locked. The window closing and the page going away are hidden too: the last moment to `save`. Sounds wait while the app is hidden, and the first frame after it comes back gives a frame's seconds, not the time away. |
+| `every` | `(S) -> List<Every<M>>`: the repeating timers the state wants, read after each update; `Every(1000, Msg.Tick)` sends `Msg.Tick` every second. A timer runs while the state asks for it, at a steady rate (each tick a period after the last was due), without `on_frame`, and with no burst of missed ticks after the app was hidden. Between ticks an app without `on_frame` uses no CPU. |
+| `run` | Commands done as the app starts, as if `update` had given them (`run = [load("save", Msg.Loaded)]`). |
 
 `.start()` opens the window and runs the app until the window is closed or `update` gives `quit()`.
 
@@ -98,7 +101,43 @@ built spinning_cube-web
 - `title(text)`: sets the window's title (the page's in a browser);
 - `quit()`: closes the window and ends the program (nothing in a page);
 - `send(message)`: runs `update` again right away with `message`;
-- `play(file)`, `stop(channel)` and `volume(level)` of the [sound](sound.md) module: sounds and music.
+- `play(file)`, `stop(channel)` and `volume(level)` of the [sound](sound.md) module: sounds and music;
+- `save(key, value)`, `load(key, done)` and `remove(key)`: data kept between runs (see below);
+- `after(milliseconds, message)`: sends `message` once, later (the same as a page's `after`);
+- `clock(done)`: reads the wall clock and sends `done(time)`, an `Instant` of the [time](random-and-time.md) module. With `on_show`, it is how an idle game counts the time it was away: `Msg.Shown => Step(game, [clock(Msg.Now)])`.
+
+### Keeping data between runs
+
+`save(key, value)` keeps a string under a key, `load(key, done)` reads it back and sends `done(value)` (a `String?`: `none` when nothing is kept), and `remove(key)` forgets it. They are the same commands as a page's, so a game saves its state as JSON with `to_json` and reads it with `parse<T>`, and loads it at start with `run`:
+
+```destrier
+from graphics import App, Scene, Step, scene, save, load
+
+enum Msg {
+    Loaded { saved: String? }
+    Earn
+}
+
+fun draw(ink: Int) -> Scene<Msg> {
+    scene {}
+}
+
+fun update(ink: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Loaded { saved } => Step((saved ?? "0").to_int() ?? 0)
+        Msg.Earn => Step(ink + 1, [save("ink", "{ink + 1}")])
+    }
+}
+
+app = App(0, draw, update, run = [load("ink", Msg.Loaded)])
+print(app.test(storage = ["ink" -> "41"].to_map()).send(Msg.Earn).storage.get("ink") ?? "")
+```
+
+```text output
+42
+```
+
+In a page, the data is in the browser's local storage, as a page's `save` keeps it. On the desktop, each key is a file of the app's data folder: `~/Library/Application Support/<title>` on macOS, `$XDG_DATA_HOME/<title>` (or `~/.local/share/<title>`) on Linux, named after the app's `title`, or the folder `DESTRIER_APP_DATA` names. A save is written to a new file renamed over the old one, so a crash leaves the old value or the new one, never half of one. `load`'s answer comes as the next message, right after the update that asked for it.
 
 `Key` is an enum: `Left`, `Right`, `Up`, `Down`, `Space`, `Enter`, `Escape`, `Tab`, `Backspace`, `Shift`, `Control`, `Alt`, `Meta`, `Letter { letter }` (`"a"` to `"z"`, lowercase whatever the Shift key), `Digit { digit }`, and `Other { name }` for the rest (`"F1"`, `"Delete"`, ...). The same keys come in a window and in a page.
 
@@ -384,7 +423,7 @@ print(app.test().frames(60).send(Msg.Clicked).state.clicks)
 1
 ```
 
-`send(message)`, `frames(count, seconds = 1/60)`, `key_down(key)`, `key_up(key)`, `click(x, y)` and `pointer_move(x, y)` each give the test after it; `state` is the state, `scene()` the scene `draw` gives, `scene_text()` that scene as text, and `draw_list()` the numbers the GPU is sent (see below).
+`app.test(storage = ..., now = ...)` starts the test as the app starts, its `run` commands done and `on_show` sent, with `storage` (a `Map<String, String>`) as what `save` kept before and its clock at `now` (an `Instant`); the test keeps storage in memory, in its `storage` field. `clock(now)` sets the time `clock` gives, and `hide()` and `show()` send `on_hide` and `on_show`, so that a test checks time away without waiting. `wait(milliseconds)` moves the test's time on: the timers of `after` and `every` due by then send their messages in the order they come, and its clock moves on as much. `send(message)`, `frames(count, seconds = 1/60)`, `key_down(key)`, `key_up(key)`, `click(x, y)` and `pointer_move(x, y)` each give the test after it; `state` is the state, `scene()` the scene `draw` gives, `scene_text()` that scene as text, and `draw_list()` the numbers the GPU is sent (see below).
 
 `scene_text` (also a function: `scene_text(scene)`) writes one item a line, a group's items indented under it, colors in hex, numbers without trailing zeros and images by their size, so that a test can compare a whole scene at once:
 

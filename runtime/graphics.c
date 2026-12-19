@@ -26,8 +26,10 @@
 // Tests use it, with a software GPU (Mesa's lavapipe) when there is none.
 
 #ifdef DESTRIER_SOUND_PLAYER
-// A captured app's sound, moved on with its frames (sound.c, after this file).
+// A captured app's sound, moved on with its frames, and paused while the
+// app is hidden (sound.c, after this file).
 static void sound_advance(double seconds);
+static void sound_pause(bool paused);
 #endif
 
 #ifndef DESTRIER_WEB
@@ -1999,6 +2001,24 @@ void destrier_graphics_images(List *images) {
     graphics_images_pending = images;
 }
 
+// The requests of the commands the runtime does for the app (`save`,
+// `load`, `remove`; `graphics_requests` in Destrier), gathered until they
+// are done: for each, a line "kind number key_bytes value_bytes", then the
+// key and the value.
+static char *graphics_requests_text = NULL;
+static size_t graphics_requests_length = 0;
+
+void destrier_graphics_requests(String *text) {
+    if (text->length == 0) {
+        return;
+    }
+    graphics_requests_text =
+        realloc(graphics_requests_text, graphics_requests_length + (size_t)text->length + 1);
+    memcpy(graphics_requests_text + graphics_requests_length, text->bytes, (size_t)text->length);
+    graphics_requests_length += (size_t)text->length;
+    graphics_requests_text[graphics_requests_length] = '\0';
+}
+
 // What is clicked at (`x`, `y`) of a surface of `width` by `height` logical
 // pixels drawing `list` with `files` (`graphics_pick` in Destrier): the
 // number of the nearest 3D solid there, as the draw list numbers the solids
@@ -2132,6 +2152,10 @@ void destrier_graphics_next(Closure *handler, Adapter1 adapter) {
 }
 
 // Sends `event` to the app; its answer becomes the frame to show.
+#ifndef DESTRIER_WEB
+static void graphics_serve(void);
+#endif
+
 static void graphics_send(const char *event) {
     if (graphics_handler == NULL) {
         return;
@@ -2155,6 +2179,9 @@ static void graphics_send(const char *event) {
         graphics_images_list = graphics_images_pending;
         graphics_images_pending = NULL;
     }
+#ifndef DESTRIER_WEB
+    graphics_serve();
+#endif
 }
 
 static void graphics_encode_last(double width, double height) {
@@ -2315,6 +2342,24 @@ __attribute__((export_name("destrier_graphics_title"))) const char *destrier_gra
     return graphics_frame.titled ? graphics_frame.title : "";
 }
 
+// The requests gathered since the last call (see `graphics_requests_text`),
+// and how many bytes they take; the page does them, then calls
+// `destrier_graphics_requests_done`.
+__attribute__((export_name("destrier_graphics_requests_text"))) const char *
+destrier_graphics_requests_text(void) {
+    return graphics_requests_text != NULL ? graphics_requests_text : "";
+}
+
+__attribute__((export_name("destrier_graphics_requests_length"))) int32_t
+destrier_graphics_requests_length(void) {
+    return (int32_t)graphics_requests_length;
+}
+
+__attribute__((export_name("destrier_graphics_requests_done"))) void
+destrier_graphics_requests_done(void) {
+    graphics_requests_length = 0;
+}
+
 #else
 
 // ----- Natively: SDL3 and wgpu-native ----------------------------------------------
@@ -2363,6 +2408,8 @@ enum {
     SDL_EVENT_QUIT_TYPE = 0x100,
     SDL_EVENT_WINDOW_RESIZED_TYPE = 0x206,
     SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED_TYPE = 0x207,
+    SDL_EVENT_WINDOW_MINIMIZED_TYPE = 0x209,
+    SDL_EVENT_WINDOW_RESTORED_TYPE = 0x20B,
     SDL_EVENT_WINDOW_CLOSE_REQUESTED_TYPE = 0x210,
     SDL_EVENT_KEY_DOWN_TYPE = 0x300,
     SDL_EVENT_KEY_UP_TYPE = 0x301,
@@ -2382,6 +2429,7 @@ static struct {
     bool (*GetWindowSizeInPixels)(SDLWindow *window, int *width, int *height);
     bool (*PollEvent)(SDLEvent *event);
     bool (*WaitEvent)(SDLEvent *event);
+    bool (*WaitEventTimeout)(SDLEvent *event, int32_t milliseconds);
     SDLPropertiesID (*GetWindowProperties)(SDLWindow *window);
     void *(*GetPointerProperty)(SDLPropertiesID properties, const char *name, void *otherwise);
     int64_t (*GetNumberProperty)(SDLPropertiesID properties, const char *name, int64_t otherwise);
@@ -2508,6 +2556,7 @@ static void graphics_load_sdl(void) {
     GRAPHICS_SDL(GetWindowSizeInPixels, "GetWindowSizeInPixels")
     GRAPHICS_SDL(PollEvent, "PollEvent")
     GRAPHICS_SDL(WaitEvent, "WaitEvent")
+    GRAPHICS_SDL(WaitEventTimeout, "WaitEventTimeout")
     GRAPHICS_SDL(GetWindowProperties, "GetWindowProperties")
     GRAPHICS_SDL(GetPointerProperty, "GetPointerProperty")
     GRAPHICS_SDL(GetNumberProperty, "GetNumberProperty")
@@ -3194,8 +3243,284 @@ static void graphics_key_name(uint32_t key, char *out, size_t room) {
     snprintf(out, room, "%s", name);
 }
 
+// ----- Storage (`save`, `load`, `remove`) ---------------------------------------------
+
+// The app's data folder: DESTRIER_APP_DATA when set, else a folder named
+// after the app's title in the system's place for app data.
+static char graphics_data_folder[PATH_MAX];
+
+static void graphics_find_data_folder(const char *title) {
+    const char *given = getenv("DESTRIER_APP_DATA");
+    char name[256];
+    size_t length = 0;
+    for (const char *at = title; *at != '\0' && length < sizeof name - 1; at++) {
+        name[length++] = *at == '/' || *at == '\\' ? '-' : *at;
+    }
+    name[length] = '\0';
+    if (length == 0 || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        snprintf(name, sizeof name, "Destrier");
+    }
+    const char *home = getenv("HOME");
+    if (given != NULL && given[0] != '\0') {
+        snprintf(graphics_data_folder, sizeof graphics_data_folder, "%s", given);
+    } else {
+#ifdef __APPLE__
+        snprintf(graphics_data_folder, sizeof graphics_data_folder,
+                 "%s/Library/Application Support/%s", home != NULL ? home : ".", name);
+#else
+        const char *data = getenv("XDG_DATA_HOME");
+        if (data != NULL && data[0] == '/') {
+            snprintf(graphics_data_folder, sizeof graphics_data_folder, "%s/%s", data, name);
+        } else {
+            snprintf(graphics_data_folder, sizeof graphics_data_folder, "%s/.local/share/%s",
+                     home != NULL ? home : ".", name);
+        }
+#endif
+    }
+}
+
+// The file kept for `key`: its bytes other than letters, digits, "-" and
+// "_" written as "%xx", so that any key names one file of the folder.
+static void graphics_data_path(char *out, size_t room, const char *key, int64_t length) {
+    size_t at = (size_t)snprintf(out, room, "%s/", graphics_data_folder);
+    for (int64_t index = 0; index < length && at + 4 < room; index++) {
+        unsigned char byte = (unsigned char)key[index];
+        if ((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
+            (byte >= '0' && byte <= '9') || byte == '-' || byte == '_') {
+            out[at++] = (char)byte;
+        } else {
+            at += (size_t)snprintf(out + at, room - at, "%%%02x", byte);
+        }
+    }
+    out[at] = '\0';
+}
+
+static void graphics_make_folder(const char *folder) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s", folder);
+    for (char *at = path + 1; *at != '\0'; at++) {
+        if (*at == '/') {
+            *at = '\0';
+            mkdir(path, 0755);
+            *at = '/';
+        }
+    }
+    mkdir(path, 0755);
+}
+
+// Writes `value` for `key`: into a new file, then renamed over the old one,
+// so that a crash leaves the old value or the new one, never half of one.
+static void graphics_store(const char *key, int64_t key_length, const char *value,
+                           int64_t length) {
+    char path[PATH_MAX], temporary[PATH_MAX + 32];
+    graphics_make_folder(graphics_data_folder);
+    graphics_data_path(path, sizeof path, key, key_length);
+    snprintf(temporary, sizeof temporary, "%s.%d.new", path, (int)getpid());
+    FILE *file = fopen(temporary, "wb");
+    if (file == NULL) {
+        fprintf(stderr, "graphics: cannot save in %s: %s\n", graphics_data_folder, strerror(errno));
+        return;
+    }
+    bool written = fwrite(value, 1, (size_t)length, file) == (size_t)length;
+    written = fflush(file) == 0 && written;
+    written = fsync(fileno(file)) == 0 && written;
+    written = fclose(file) == 0 && written;
+    if (!written || rename(temporary, path) != 0) {
+        fprintf(stderr, "graphics: cannot save in %s: %s\n", graphics_data_folder, strerror(errno));
+        unlink(temporary);
+    }
+}
+
+// ----- Timers (`after`, `App.every`) ------------------------------------------------
+
+// The timers of `after` waiting (by number) and the repeating timers of
+// `App.every` (by milliseconds), each with when it is due, in milliseconds
+// of `graphics_now`.
+typedef struct GraphicsTimer {
+    long long key;
+    double due;
+} GraphicsTimer;
+
+static GraphicsTimer *graphics_afters = NULL;
+static size_t graphics_after_count = 0;
+static GraphicsTimer graphics_periods[64];
+static size_t graphics_period_count = 0;
+// An app captured off screen keeps its own time: 1/60 s a frame.
+static double graphics_captured_time = -1.0;
+
+static double graphics_now(void) {
+    if (graphics_captured_time >= 0) {
+        return graphics_captured_time;
+    }
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)now.tv_sec * 1000.0 + (double)now.tv_nsec / 1e6;
+}
+
+// The repeating timers become those of `list` ("1000,30000"): those kept
+// keep their rate, new ones start now.
+static void graphics_set_periods(const char *list, size_t length) {
+    GraphicsTimer kept[64];
+    size_t count = 0;
+    double now = graphics_now();
+    size_t at = 0;
+    while (at < length && count < 64) {
+        long long period = 0;
+        while (at < length && list[at] >= '0' && list[at] <= '9') {
+            period = period * 10 + (list[at] - '0');
+            at++;
+        }
+        at++;
+        if (period <= 0) {
+            continue;
+        }
+        double due = now + (double)period;
+        for (size_t index = 0; index < graphics_period_count; index++) {
+            if (graphics_periods[index].key == period) {
+                due = graphics_periods[index].due;
+            }
+        }
+        kept[count++] = (GraphicsTimer){period, due};
+    }
+    memcpy(graphics_periods, kept, sizeof(GraphicsTimer) * count);
+    graphics_period_count = count;
+}
+
+// Sends the timers due by now, the earliest first; gives whether any was.
+// A repeating timer's next tick is a period after the last one was due,
+// or a period from now when it fell behind (no burst after the app was
+// hidden or busy).
+static void graphics_send(const char *event);
+
+static bool graphics_fire_timers(void) {
+    bool fired = false;
+    for (;;) {
+        double now = graphics_now();
+        double soonest = now + 1;
+        int after = -1, period = -1;
+        for (size_t index = 0; index < graphics_after_count; index++) {
+            if (graphics_afters[index].due <= now && graphics_afters[index].due < soonest) {
+                soonest = graphics_afters[index].due;
+                after = (int)index;
+                period = -1;
+            }
+        }
+        for (size_t index = 0; index < graphics_period_count; index++) {
+            if (graphics_periods[index].due <= now && graphics_periods[index].due < soonest) {
+                soonest = graphics_periods[index].due;
+                period = (int)index;
+                after = -1;
+            }
+        }
+        char event[64];
+        if (after >= 0) {
+            snprintf(event, sizeof event, "timer\n%lld", graphics_afters[after].key);
+            graphics_afters[after] = graphics_afters[--graphics_after_count];
+        } else if (period >= 0) {
+            GraphicsTimer *timer = &graphics_periods[period];
+            snprintf(event, sizeof event, "tick\n%lld", timer->key);
+            timer->due += (double)timer->key;
+            if (timer->due <= now) {
+                timer->due = now + (double)timer->key;
+            }
+        } else {
+            return fired;
+        }
+        graphics_send(event);
+        fired = true;
+    }
+}
+
+// Milliseconds until the next timer is due (0 if one is), or -1 if none
+// waits.
+static int32_t graphics_timer_wait(void) {
+    double soonest = -1;
+    for (size_t index = 0; index < graphics_after_count; index++) {
+        if (soonest < 0 || graphics_afters[index].due < soonest) {
+            soonest = graphics_afters[index].due;
+        }
+    }
+    for (size_t index = 0; index < graphics_period_count; index++) {
+        if (soonest < 0 || graphics_periods[index].due < soonest) {
+            soonest = graphics_periods[index].due;
+        }
+    }
+    if (soonest < 0) {
+        return -1;
+    }
+    double left = soonest - graphics_now();
+    return left <= 0 ? 0 : (int32_t)(left + 1);
+}
+
+// Does the requests gathered so far, and sends the answers of `load`;
+// those may make more requests, done in turn.
+static void graphics_serve(void) {
+    while (graphics_requests_length > 0) {
+        char *text = graphics_requests_text;
+        size_t length = graphics_requests_length;
+        graphics_requests_text = NULL;
+        graphics_requests_length = 0;
+        size_t at = 0;
+        while (at < length) {
+            char kind[16];
+            long long number = 0, key_length = 0, value_length = 0;
+            int used = 0;
+            if (sscanf(text + at, "%15s %lld %lld %lld\n%n", kind, &number, &key_length,
+                       &value_length, &used) != 4 ||
+                used <= 0 || key_length < 0 || value_length < 0 ||
+                at + (size_t)used + (size_t)key_length + (size_t)value_length > length) {
+                break;
+            }
+            const char *key = text + at + used;
+            const char *value = key + key_length;
+            at += (size_t)used + (size_t)key_length + (size_t)value_length;
+            char path[PATH_MAX];
+            graphics_data_path(path, sizeof path, key, key_length);
+            if (strcmp(kind, "save") == 0) {
+                graphics_store(key, key_length, value, value_length);
+            } else if (strcmp(kind, "remove") == 0) {
+                unlink(path);
+            } else if (strcmp(kind, "after") == 0) {
+                graphics_afters = realloc(graphics_afters,
+                                          sizeof(GraphicsTimer) * (graphics_after_count + 1));
+                graphics_afters[graphics_after_count++] =
+                    (GraphicsTimer){number, graphics_now() + strtod(key, NULL)};
+            } else if (strcmp(kind, "every") == 0) {
+                graphics_set_periods(key, (size_t)key_length);
+            } else if (strcmp(kind, "clock") == 0) {
+                struct timespec now;
+                clock_gettime(CLOCK_REALTIME, &now);
+                char event[96];
+                snprintf(event, sizeof event, "clock\n%lld\n%lld", number,
+                         (long long)now.tv_sec * 1000000000LL + (long long)now.tv_nsec);
+                graphics_send(event);
+            } else if (strcmp(kind, "load") == 0) {
+                FILE *file = fopen(path, "rb");
+                char *event = NULL;
+                if (file == NULL) {
+                    event = malloc(64);
+                    snprintf(event, 64, "loaded\n%lld\n0", number);
+                } else {
+                    fseek(file, 0, SEEK_END);
+                    long size = ftell(file);
+                    fseek(file, 0, SEEK_SET);
+                    event = malloc((size_t)(size > 0 ? size : 0) + 64);
+                    int head = snprintf(event, 64, "loaded\n%lld\n1\n", number);
+                    size_t read = size > 0 ? fread(event + head, 1, (size_t)size, file) : 0;
+                    event[head + (int)read] = '\0';
+                    fclose(file);
+                }
+                graphics_send(event);
+                free(event);
+            }
+        }
+        free(text);
+    }
+}
+
 void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
     GraphicsSettings settings = graphics_settings_read(text);
+    graphics_find_data_folder(settings.title);
     destrier_graphics_next(handler, adapter);
     const char *capture = getenv("DESTRIER_GRAPHICS_CAPTURE");
     graphics_load_wgpu();
@@ -3212,11 +3537,18 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
         graphics_start_gpu();
         graphics_start_pipelines();
         graphics_size_textures();
+        graphics_captured_time = 0;
         snprintf(event, sizeof event, "start\n%d\n%d", settings.width, settings.height);
         graphics_send(event);
         const char *count = getenv("DESTRIER_GRAPHICS_FRAMES");
         int frames = count != NULL ? atoi(count) : 0;
-        for (int index = 0; index < frames && settings.frames; index++) {
+        for (int index = 0; index < frames; index++) {
+            // Time moves on a frame at a time, and timers come when due.
+            graphics_captured_time = (index + 1) * 1000.0 / 60.0;
+            graphics_fire_timers();
+            if (!settings.frames) {
+                continue;
+            }
             snprintf(event, sizeof event, "frame\n%.17g\n%d\n%d", 1.0 / 60.0, settings.width,
                      settings.height);
             graphics_send(event);
@@ -3295,20 +3627,51 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
     snprintf(event, sizeof event, "start\n%d\n%d", width, height);
     graphics_send(event);
     uint64_t last = sdl.GetTicksNS();
+    bool hidden = false;
     bool running = true;
     bool changed = true;
     while (running) {
         SDLEvent happened;
         // An app without frame events sleeps until something happens.
         bool waiting = !settings.frames && !changed;
-        while (waiting ? sdl.WaitEvent(&happened) : sdl.PollEvent(&happened)) {
+        // Without frames, it sleeps until something happens or a timer is
+        // due.
+        int32_t timer = graphics_timer_wait();
+        while (waiting ? (timer < 0 ? sdl.WaitEvent(&happened)
+                                    : sdl.WaitEventTimeout(&happened, timer))
+                       : sdl.PollEvent(&happened)) {
             waiting = false;
             char key[64];
             event[0] = '\0';
             switch (happened.type) {
             case SDL_EVENT_QUIT_TYPE:
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED_TYPE:
+                // The last moment to save: the app is hidden for good.
+                if (!hidden) {
+                    graphics_send("hidden");
+                }
                 running = false;
+                break;
+            case SDL_EVENT_WINDOW_MINIMIZED_TYPE:
+                if (!hidden) {
+                    hidden = true;
+                    snprintf(event, sizeof event, "hidden");
+#ifdef DESTRIER_SOUND_PLAYER
+                    sound_pause(true);
+#endif
+                }
+                break;
+            case SDL_EVENT_WINDOW_RESTORED_TYPE:
+                if (hidden) {
+                    hidden = false;
+                    snprintf(event, sizeof event, "shown");
+                    // The next frame's seconds start now, not when it was
+                    // hidden.
+                    last = sdl.GetTicksNS();
+#ifdef DESTRIER_SOUND_PLAYER
+                    sound_pause(false);
+#endif
+                }
                 break;
             case SDL_EVENT_WINDOW_RESIZED_TYPE:
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED_TYPE:
@@ -3353,6 +3716,9 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
         }
         if (!running) {
             break;
+        }
+        if (graphics_fire_timers()) {
+            changed = true;
         }
         uint64_t now = sdl.GetTicksNS();
         if (settings.frames) {

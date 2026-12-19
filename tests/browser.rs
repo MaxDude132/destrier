@@ -2020,6 +2020,12 @@ fn app(folder: &Path, file: &str, steps: &str) -> Vec<String> {
 /// `app`, drawn with `drawer`: "webgpu", or "webgl2" for a browser without
 /// WebGPU.
 fn app_drawn_with(folder: &Path, file: &str, steps: &str, drawer: &str) -> Vec<String> {
+    app_stored(folder, file, steps, drawer, "{}")
+}
+
+/// `app_drawn_with`, its local storage holding `storage` (a JSON object) at
+/// the start; the last line shows what it holds at the end.
+fn app_stored(folder: &Path, file: &str, steps: &str, drawer: &str, storage: &str) -> Vec<String> {
     let built = dst(folder, &["build", "--target", "web", file]);
     assert!(
         built.status.success(),
@@ -2035,6 +2041,7 @@ fn app_drawn_with(folder: &Path, file: &str, steps: &str, drawer: &str) -> Vec<S
         .arg(&stem)
         .arg(steps)
         .arg(drawer)
+        .env("APP_STORAGE", storage)
         .output()
         .expect("node runs");
     assert!(
@@ -2351,4 +2358,183 @@ Page(0, view, update, run = [after(300, Msg.Tick)]).start()
     let shown = page(&work, "ticks.dst", r#"[{"click": "0", "wait": 450}]"#);
     assert!(shown[0].contains("Ticks: 0"), "{shown:?}");
     assert!(shown[1].contains("Ticks: 1"), "{shown:?}");
+}
+
+#[test]
+fn an_app_in_a_page_keeps_what_it_saves_in_local_storage() {
+    if !tools() {
+        return;
+    }
+    let work = work("stored-app");
+    std::fs::write(
+        work.join("count.dst"),
+        r#"from graphics import App, Scene, Step, Point, scene, save, load, remove, title
+
+enum Msg {
+    Loaded { saved: String? }
+    Count { at: Point }
+    Forget
+}
+
+fun draw(count: Int) -> Scene<Msg> {
+    scene {}
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Loaded { saved } => {
+            loaded = (saved ?? "0").to_int() ?? 0
+            Step(loaded, [title("count {loaded}")])
+        }
+        Msg.Count { at } => Step(count + 1, [save("count", "{count + 1}"), title("count {count + 1}")])
+        Msg.Forget => Step(count, [remove("count"), load("count", Msg.Loaded)])
+    }
+}
+
+App(0, draw, update, on_pointer_down = Msg.Count, run = [load("count", Msg.Loaded)]).start()
+"#,
+    )
+    .unwrap();
+    // What an earlier visit saved is loaded at the start; a save writes
+    // local storage.
+    let shown = app_stored(
+        &work,
+        "count.dst",
+        r#"[{"click": [5, 5]}, {"click": [5, 5]}]"#,
+        "webgpu",
+        r#"{"count": "4"}"#,
+    );
+    assert!(shown[0].starts_with("title count 4 |"), "{shown:?}");
+    assert!(shown[2].starts_with("title count 6 |"), "{shown:?}");
+    assert_eq!(shown.last().unwrap(), r#"storage {"count":"6"}"#);
+}
+
+#[test]
+fn an_app_in_a_page_hears_when_it_is_hidden_and_reads_the_clock() {
+    if !tools() {
+        return;
+    }
+    let work = work("hidden-app");
+    std::fs::write(
+        work.join("seen.dst"),
+        r#"from graphics import App, Scene, Step, scene, clock, save, title
+from time import Instant
+
+class Seen {
+    shown: Int = 0
+    hidden: Int = 0
+    now: Bool = false
+}
+
+enum Msg {
+    Shown
+    Hidden
+    Now { at: Instant }
+}
+
+fun draw(seen: Seen) -> Scene<Msg> {
+    scene {}
+}
+
+fun named(seen: Seen) -> String {
+    "shown {seen.shown} hidden {seen.hidden} clock {seen.now}"
+}
+
+fun update(seen: Seen, message: Msg) -> Step<Seen, Msg> {
+    next = match message {
+        Msg.Shown => seen.with(shown = seen.shown + 1)
+        Msg.Hidden => seen.with(hidden = seen.hidden + 1)
+        Msg.Now { at } => seen.with(now = at.unix_seconds() > 1577836800)
+    }
+    run = match message {
+        Msg.Shown => [clock(Msg.Now), title(named(next))]
+        Msg.Hidden => [save("hidden", "{next.hidden}"), title(named(next))]
+        Msg.Now { at } => [title(named(next))]
+    }
+    Step(next, run)
+}
+
+App(Seen(), draw, update, on_show = Msg.Shown, on_hide = Msg.Hidden).start()
+"#,
+    )
+    .unwrap();
+    // Shown as it starts; the tab left and opened again; the page left:
+    // hidden, and what it saves then is kept.
+    let shown = app_stored(
+        &work,
+        "seen.dst",
+        r#"[{"hide": true}, {"show": true}, {"leave": true}]"#,
+        "webgpu",
+        "{}",
+    );
+    assert!(
+        shown[0].starts_with("title shown 1 hidden 0 clock true |"),
+        "{shown:?}"
+    );
+    assert!(
+        shown[1].starts_with("title shown 1 hidden 1 clock true |"),
+        "{shown:?}"
+    );
+    assert!(
+        shown[2].starts_with("title shown 2 hidden 1 clock true |"),
+        "{shown:?}"
+    );
+    assert!(
+        shown[3].starts_with("title shown 2 hidden 2 clock true |"),
+        "{shown:?}"
+    );
+    assert_eq!(shown.last().unwrap(), r#"storage {"hidden":"2"}"#);
+}
+
+#[test]
+fn an_app_in_a_page_ticks_and_waits() {
+    if !tools() {
+        return;
+    }
+    let work = work("ticking-app");
+    std::fs::write(
+        work.join("tick.dst"),
+        r#"from graphics import App, Scene, Step, Every, scene, after, title
+
+class Ticks {
+    count: Int = 0
+    done: Bool = false
+}
+
+enum Msg {
+    Tick
+    Done
+}
+
+fun draw(ticks: Ticks) -> Scene<Msg> {
+    scene {}
+}
+
+fun timers(ticks: Ticks) -> List<Every<Msg>> {
+    if ticks.count < 3 { [Every(40, Msg.Tick)] } else { [] }
+}
+
+fun update(ticks: Ticks, message: Msg) -> Step<Ticks, Msg> {
+    next = match message {
+        Msg.Tick => ticks.with(count = ticks.count + 1)
+        Msg.Done => ticks.with(done = true)
+    }
+    Step(next, [title("ticks {next.count} done {next.done}")])
+}
+
+App(Ticks(), draw, update, every = timers, run = [after(300, Msg.Done)]).start()
+"#,
+    )
+    .unwrap();
+    // Three ticks of 40 ms, then none (the state stops asking); the
+    // `after` comes at 300 ms.
+    let shown = app(&work, "tick.dst", r#"[{"sleep": 200}, {"sleep": 300}]"#);
+    assert!(
+        shown[1].starts_with("title ticks 3 done false |"),
+        "{shown:?}"
+    );
+    assert!(
+        shown[2].starts_with("title ticks 3 done true |"),
+        "{shown:?}"
+    );
 }

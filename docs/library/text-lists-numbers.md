@@ -256,6 +256,7 @@ print((1..=100).fold(0, add))
 | `absolute()` | `Int` |
 | `power(exponent)` | `Int ! NegativeExponent`, or `Int` when the exponent is a literal (`2.power(10)`) |
 | `minimum(other)`, `maximum(other)` | `Int` |
+| `to_short()`, `to_short_with(digits)` | `String`: as `Float`'s (below) |
 
 ```destrier
 big = 9223372036854775807 + 1
@@ -297,6 +298,7 @@ A 64-bit floating point number, written `2.5`, or with an exponent: `1.5e3`, `2e
 | `floor()`, `ceiling()`, `round()` | `Float` | `round` goes half away from zero |
 | `power(exponent)` | `Float` | |
 | `minimum(other)`, `maximum(other)` | `Float` | |
+| `to_short()`, `to_short_with(digits)` | `String` | Short enough to read at a glance: `digits` significant digits (3 by default), trailing zeros dropped, and a suffix for each thousand: `1.23K`, `45.6M`, `7.1B`, then `T`, `Qa`, `Qi`, `Sx`, `Sp`, `Oc`, `No` and `Dc` (10^33); past that, `1.23e36`. Rounding that reaches the next thousand takes its suffix: 999,999 is `1M`, never `1000K` |
 
 ```destrier
 print(2.0.square_root())
@@ -312,6 +314,7 @@ print(match (1.0 / 0.0).to_int() {
 print(3.to_float() / 2.0)
 print((1.1 * 3.0).to_string_with(2))
 print(2.5.to_string_with(0))
+print("{1234567.0.to_short()} Ink, {999999.to_short()} lines, {4.71e15.to_short()} pages")
 ```
 
 ```text output
@@ -325,6 +328,7 @@ print(2.5.to_string_with(0))
 1.5
 3.30
 3
+1.23M Ink, 1M lines, 4.71Qa pages
 ```
 
 ## `Bool`

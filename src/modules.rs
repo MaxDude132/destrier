@@ -80,6 +80,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 27] = [
             "graphics_run",
             "graphics_next",
             "graphics_images",
+            "graphics_requests",
             "graphics_pick",
             "graphics_measure",
             "graphics_frame",

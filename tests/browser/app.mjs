@@ -90,11 +90,19 @@ globalThis.document = {
   body: { style: {} },
   createElement: (tag) => (tag === "canvas" ? new Canvas() : new Root()),
   createTextNode: (text) => ({ textContent: text }),
-  addEventListener() {},
+  addEventListener: listen("document"),
+  visibilityState: "visible",
 };
 globalThis.window = { addEventListener: listen("window"), devicePixelRatio: 1 };
 globalThis.location = { href: "http://localhost/", hash: "", pathname: "/", search: "" };
 globalThis.requestAnimationFrame = (callback) => frameQueue.push(callback);
+// Local storage, filled from APP_STORAGE (JSON) and shown at the end.
+const stored = new Map(Object.entries(JSON.parse(process.env.APP_STORAGE ?? "{}")));
+globalThis.localStorage = {
+  getItem: (key) => (stored.has(key) ? stored.get(key) : null),
+  setItem: (key, value) => stored.set(key, String(value)),
+  removeItem: (key) => stored.delete(key),
+};
 globalThis.GPUTextureUsage = { RENDER_ATTACHMENT: 16, COPY_SRC: 1 };
 globalThis.GPUBufferUsage = { VERTEX: 32, UNIFORM: 64, COPY_DST: 8 };
 globalThis.GPUShaderStage = { VERTEX: 1, FRAGMENT: 2 };
@@ -202,6 +210,8 @@ Object.defineProperty(globalThis, "navigator", {
 
 const root = new Root();
 await run(`${name}.wasm`, root);
+// Answers that come back later (what `load` read).
+await new Promise((done) => setTimeout(done, 0));
 flushFrames();
 
 const shown = () => {
@@ -233,10 +243,23 @@ for (const step of JSON.parse(stepsText)) {
     flushFrames();
   } else if (step.frames !== undefined) {
     for (let index = 0; index < step.frames; index++) flushFrames();
+  } else if (step.hide !== undefined || step.show !== undefined) {
+    document.visibilityState = step.hide !== undefined ? "hidden" : "visible";
+    fire("document", "visibilitychange", {});
+    flushFrames();
+  } else if (step.sleep !== undefined) {
+    await new Promise((done) => setTimeout(done, step.sleep));
+    flushFrames();
+  } else if (step.leave !== undefined) {
+    fire("window", "pagehide", {});
+    flushFrames();
   } else if (step.resize !== undefined) {
     [width, height] = step.resize;
     fire("window", "resize", {});
     flushFrames();
   }
+  await new Promise((done) => setTimeout(done, 0));
+  flushFrames();
   console.log(shown());
 }
+if (stored.size > 0) console.log(`storage ${JSON.stringify(Object.fromEntries(stored))}`);

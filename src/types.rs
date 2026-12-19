@@ -351,6 +351,8 @@ impl Types {
                 taking("power", &[("exponent", Type::Int)], self.int_power_type()),
                 taking("minimum", &[("other", Type::Int)], Type::Int),
                 taking("maximum", &[("other", Type::Int)], Type::Int),
+                method("to_short", Type::String),
+                taking("to_short_with", &[("digits", Type::Int)], Type::String),
             ],
             Type::Float => vec![
                 method("to_string", Type::String),
@@ -370,6 +372,8 @@ impl Types {
                 method("arc_tangent", Type::Float),
                 taking("power", &[("exponent", Type::Float)], Type::Float),
                 taking("to_string_with", &[("decimals", Type::Int)], Type::String),
+                method("to_short", Type::String),
+                taking("to_short_with", &[("digits", Type::Int)], Type::String),
                 taking("minimum", &[("other", Type::Float)], Type::Float),
                 taking("maximum", &[("other", Type::Float)], Type::Float),
             ],

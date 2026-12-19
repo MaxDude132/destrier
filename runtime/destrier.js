@@ -1142,10 +1142,79 @@ async function runApp(instance, memory, root, settings) {
       stopped = true;
       return;
     }
+    serve();
     if (segmentCount < 0) return;
     const titled = cText(memory, exports.destrier_graphics_title());
     if (titled) page.title = titled;
     pending = segmentCount;
+  };
+  // The repeating timers of `App.every`, by milliseconds: each ticks a
+  // period after its last tick was due, or a period from now when it fell
+  // behind (no burst after the page was hidden).
+  const periods = new Map();
+  const setPeriods = (wanted) => {
+    for (const [period, timer] of periods) {
+      if (!wanted.includes(period)) {
+        clearTimeout(timer.handle);
+        periods.delete(period);
+      }
+    }
+    for (const period of wanted) {
+      if (periods.has(period)) continue;
+      const timer = { due: performance.now() + period, handle: 0 };
+      const tick = () => {
+        if (periods.get(period) !== timer) return;
+        const now = performance.now();
+        timer.due = timer.due + period > now ? timer.due + period : now + period;
+        timer.handle = setTimeout(tick, timer.due - now);
+        send(`tick\n${period}`);
+        requestAnimationFrame(show);
+      };
+      timer.handle = setTimeout(tick, period);
+      periods.set(period, timer);
+    }
+  };
+  // The requests of `save`, `load` and `remove` (see `graphics_requests_text`
+  // in runtime/graphics.c): kept in local storage, as a page's are; what
+  // `load` reads comes back as an event.
+  const serve = () => {
+    const length = exports.destrier_graphics_requests_length();
+    if (length === 0) return;
+    const bytes = new Uint8Array(memory().buffer, exports.destrier_graphics_requests_text(), length).slice();
+    exports.destrier_graphics_requests_done();
+    let at = 0;
+    while (at < bytes.length) {
+      const end = bytes.indexOf(10, at);
+      if (end < 0) break;
+      const [kind, number, keyLength, valueLength] = decoder.decode(bytes.subarray(at, end)).split(" ");
+      const keyEnd = end + 1 + Number(keyLength);
+      const key = decoder.decode(bytes.subarray(end + 1, keyEnd));
+      const value = decoder.decode(bytes.subarray(keyEnd, keyEnd + Number(valueLength)));
+      at = keyEnd + Number(valueLength);
+      if (kind === "save") {
+        localStorage.setItem(key, value);
+      } else if (kind === "remove") {
+        localStorage.removeItem(key);
+      } else if (kind === "after") {
+        setTimeout(() => {
+          send(`timer\n${number}`);
+          requestAnimationFrame(show);
+        }, Number(key));
+      } else if (kind === "every") {
+        setPeriods(key === "" ? [] : key.split(",").map(Number));
+      } else if (kind === "clock") {
+        queueMicrotask(() => {
+          send(`clock\n${number}\n${Date.now()}000000`);
+          requestAnimationFrame(show);
+        });
+      } else if (kind === "load") {
+        const found = localStorage.getItem(key);
+        queueMicrotask(() => {
+          send(found === null ? `loaded\n${number}\n0` : `loaded\n${number}\n1\n${found}`);
+          requestAnimationFrame(show);
+        });
+      }
+    }
   };
   const show = () => {
     if (pending !== false && !stopped) {
@@ -1184,8 +1253,22 @@ async function runApp(instance, memory, root, settings) {
       requestAnimationFrame(show);
     }
   });
+  // Hidden: the tab left or the phone locked; shown again. Leaving the page
+  // is hidden too (pagehide: the last moment to save on a phone).
+  let hidden = false;
+  let last = performance.now();
+  const visibility = (shown) => {
+    if (shown === !hidden) return;
+    hidden = !shown;
+    // The next frame's seconds start now, not when the page was hidden.
+    if (shown) last = performance.now();
+    send(shown ? "shown" : "hidden");
+    requestAnimationFrame(show);
+  };
+  page.addEventListener("visibilitychange", () => visibility(page.visibilityState !== "hidden"));
+  window.addEventListener("pagehide", () => visibility(false));
+  window.addEventListener("pageshow", () => visibility(true));
   if (frames === "1") {
-    let last = performance.now();
     const tick = (now) => {
       if (stopped) return;
       send(`frame\n${Math.max(0, (now - last) / 1000)}\n${size.width}\n${size.height}`);
@@ -1244,9 +1327,15 @@ function startSound(exports, memory, page) {
       exports.destrier_sound_rate(context.sampleRate);
       setInterval(pump, 25);
     }
-    if (context.state === "suspended") context.resume().then(pump, () => {});
+    if (context.state === "suspended" && page?.visibilityState !== "hidden") context.resume().then(pump, () => {});
     pump();
   };
+  // Sounds wait while the page is hidden.
+  page?.addEventListener?.("visibilitychange", () => {
+    if (!context) return;
+    if (page.visibilityState === "hidden") context.suspend();
+    else context.resume().then(pump, () => {});
+  });
   const target = (page && page.defaultView) || globalThis;
   for (const name of ["pointerdown", "keydown", "touchstart"]) {
     target.addEventListener(name, begin, { capture: true });

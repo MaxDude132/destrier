@@ -80,6 +80,18 @@ The icon is one square PNG. macOS reads PNG images inside `.icns` files and scal
 
 `dst dev` on an app opens its window and opens it again after each save, as it restarts a server: the app starts from its first state, since a program's state cannot outlive the program.
 
+## Data kept between runs
+
+Apps keep data with the commands pages already have, `save`, `load` and `remove`, so that a game's code moves between a page and an app unchanged, and so that `update` stays pure: `load`'s value comes back as a message. The runtime does them after the update, in local storage in a browser and in one file per key on the desktop; `load` is answered at once (local storage and small files are quick), as the next message. A key is a file of its own, written to a new file and renamed, so that a save never leaves half a file and several keys never compete for one. The data folder is named after the app's title, the one name every app has; `DESTRIER_APP_DATA` sets it for tests and for apps that want their own place. In tests, storage is a map in the test, filled in as the test starts, so that loading an old save is a test like any other.
+
+## The clock and time away
+
+`update` is pure, so it cannot read the clock; `clock(done)` reads it as a command, like `load`, and a test sets the time it gives. Being shown and hidden are events like a key or a click, so an app saves when it is hidden and reads the clock when it is shown. `on_show` also comes as the app starts, so that a cold start and a return go through one path. The time away is counted from the clock, not from frames: a hidden page gets no frames, and the first frame after a return gives a frame's seconds, so code run each frame never sees a gap of hours. Sounds wait while the app is hidden, as a phone expects.
+
+## Timers as part of the state
+
+A one-off timer is a command, `after`, as in pages. A repeating one is not: `every` is a function of the state, read after each update, as Elm's subscriptions are. The state says which timers it wants (a game ticks only while it runs), so there is no timer to name, keep and stop by hand, and a test sees the timers from the state alone. The runtime keeps each period at a steady rate, a period after the last tick was due, and starts afresh when it fell behind, so that a laptop waking or a tab coming back gets one tick, not hundreds; the time away comes from `clock` and `on_show`. Without `on_frame`, the native loop sleeps until the next event or timer, so an idle game ticking once a second draws once a second.
+
 ## What comes next
 
 Widgets. The plan, with the reasons for each choice, is in the design document of 2026-12-18; each stage is its own change.
