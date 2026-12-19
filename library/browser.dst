@@ -31,6 +31,7 @@
 // what they give back as messages, so `update` stays pure.
 
 from json import Json, JsonError, parse, to_json
+from sound import SoundCommand, perform
 
 // ----- HTML ----------------------------------------------------------------
 
@@ -2295,6 +2296,13 @@ enum Command<M> {
     Meta { name: String, content: String }
     Status { code: Int }
     Language { code: String }
+    // Plays or stops sounds (`play`, `stop` and `volume` of `sound`).
+    Sound { sound: SoundCommand }
+
+    // A sound command, as one of the page's: `[play(asset("ding.ogg"))]`.
+    fun from(sound: SoundCommand) -> Command<M> {
+        Command.Sound(sound)
+    }
 }
 
 // An HTTP request from the page. A body is sent as JSON unless a
@@ -3123,10 +3131,25 @@ private fun render<S, M>(
     run: List<Command<M>>,
     starting: Bool,
 ) -> Reacted<S, M> {
+    // Sounds start at once; the script does the other commands.
+    fun sound_of(command: Command<M>) -> SoundCommand? {
+        match command {
+            Command.Sound { sound } => sound
+            _ => none
+        }
+    }
+    fun scripted(command: Command<M>) -> Bool {
+        match command {
+            Command.Sound { .. } => false
+            _ => true
+        }
+    }
+    perform(run.map(sound_of).present())
+    others = run.filter(scripted)
     html = page_view(running.page, state, running.location)
     handlers = handlers_of(html)
     view = node(html, 0).json
-    numbered = run.with_index()
+    numbered = others.with_index()
     fun waits(found: Map<Int, Command<M>>, each: Pair<Int, Command<M>>) -> Map<Int, Command<M>> {
         found.with(running.next_id + each.first, each.second)
     }
@@ -3159,7 +3182,7 @@ private fun render<S, M>(
             state,
             handlers,
             waiting,
-            running.next_id + run.length(),
+            running.next_id + others.length(),
             running.location,
         ),
         answer.to_string(),
@@ -3289,6 +3312,8 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
             ["do" -> text_json("status"), "code" -> number_json(code.to_float())],
         )
         Command.Language { code } => object(["do" -> text_json("language"), "code" -> text_json(code)])
+        // Played by the program (`render`), never sent to the script.
+        Command.Sound { sound } => object(["do" -> text_json("none")])
     }
 }
 

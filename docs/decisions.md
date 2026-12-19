@@ -151,5 +151,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Graphics stage 4: a page draws an app with WebGL2 when the browser has no WebGPU (same triangles, lights, images and clicks; nothing changes for the program) | 2026-12-19 | [item 189](spec-questions.md#item-189) |
 | Graphics stage 5: `label`, `paragraph`, `text_size` and `label3d` draw text laid out by the runtime (distance-field glyphs in the atlas, DejaVu Sans by default, fonts as bytes) | 2026-12-19 | [item 190](spec-questions.md#item-190) |
 | Graphics stage 6: `canvas(scene, width, height)` shows a scene in a page as an `Html<M>` element, its clicks sent to the page's `update` | 2026-12-19 | [item 191](spec-questions.md#item-191) |
+| Graphics stage 7: the `sound` module: `play`, `stop` and `volume` commands for apps and pages (`perform` and `wait` in other programs), WAV and Ogg Vorbis mixed by the runtime, named channels, SDL3 or Web Audio | 2026-12-19 | [item 192](spec-questions.md#item-192) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

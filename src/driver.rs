@@ -63,6 +63,9 @@ const WGPU_HEADER: &str = include_str!("../runtime/webgpu/wgpu.h");
 const STB_IMAGE_HEADER: &str = include_str!("../runtime/stb/stb_image.h");
 const CGLTF_HEADER: &str = include_str!("../runtime/stb/cgltf.h");
 const STB_TRUETYPE_HEADER: &str = include_str!("../runtime/stb/stb_truetype.h");
+/// The sound module's mixer, and stb_vorbis, which decodes its Ogg files.
+const SOUND_RUNTIME: &str = include_str!("../runtime/sound.c");
+const STB_VORBIS_HEADER: &str = include_str!("../runtime/stb/stb_vorbis.h");
 /// The graphics module's default font (runtime/fonts/README.md).
 const DEFAULT_FONT: &[u8] = include_bytes!("../runtime/fonts/DejaVuSans-subset.ttf");
 
@@ -444,6 +447,22 @@ struct Uses {
     mail: bool,
     redis: bool,
     graphics: bool,
+    /// Sound commands passed along (an app's or a page's).
+    sound: bool,
+    /// Sounds played: the mixer itself.
+    sound_player: bool,
+}
+
+/// Whether `module` passes sound commands along, and whether it plays
+/// sounds (`play` and `wait` are the only ways to make one heard).
+fn sound_uses(module: &Module) -> (bool, bool) {
+    let player = ["destrier_sound_kind", "destrier_sound_wait"]
+        .iter()
+        .any(|name| module.get_function(name).is_some());
+    (
+        player || module.get_function("destrier_sound_run").is_some(),
+        player,
+    )
 }
 
 impl Uses {
@@ -480,6 +499,8 @@ impl Uses {
             .iter()
             .any(|name| module.get_function(name).is_some())
                 || module.get_function("destrier_graphics_next").is_some(),
+            sound: sound_uses(module).0,
+            sound_player: sound_uses(module).1,
         }
     }
 
@@ -492,6 +513,8 @@ impl Uses {
             (self.mail, 'm'),
             (self.redis, 'r'),
             (self.graphics, 'g'),
+            (self.sound, 'a'),
+            (self.sound_player, 'p'),
         ]
         .iter()
         .filter(|(used, _)| *used)
@@ -507,6 +530,8 @@ impl Uses {
             mail: text.contains('m'),
             redis: text.contains('r'),
             graphics: text.contains('g'),
+            sound: text.contains('a'),
+            sound_player: text.contains('p'),
         }
     }
 }
@@ -727,6 +752,16 @@ impl RuntimeSource {
         if uses.graphics {
             source.push_str("\n#include \"graphics.c\"\n");
             flags.push("-DDESTRIER_GRAPHICS".into());
+        }
+        // Last: it ends with stb_vorbis, whose macros nothing after sees.
+        if uses.sound {
+            source.push_str("\n#include \"sound.c\"\n");
+            parts.push(("sound.c", SOUND_RUNTIME));
+            flags.push("-DDESTRIER_SOUND".into());
+        }
+        if uses.sound_player {
+            parts.push(("stb_vorbis.h", STB_VORBIS_HEADER));
+            flags.push("-DDESTRIER_SOUND_PLAYER".into());
         }
         // Part of the cache's key, so a build without frame pointers has its own.
         if keep_frame_pointers() {
@@ -1042,6 +1077,8 @@ fn compiled_runtime(
         EMBEDDED_DECLARATIONS,
         GRAPHICS_RUNTIME,
         STB_TRUETYPE_HEADER,
+        SOUND_RUNTIME,
+        STB_VORBIS_HEADER,
     ] {
         key.add(part.as_bytes());
     }
@@ -1486,9 +1523,19 @@ pub fn build_web(
     .iter()
     .any(|name| module.get_function(name).is_some());
     let mut source = RUNTIME.to_string();
+    // A page passing sound commands along, or playing sounds: the mixer
+    // (`destrier.js` asks it for samples).
+    let (sound, sound_player) = sound_uses(&module);
     if graphics {
         source.push_str("\n#include \"graphics.c\"\n");
         write_graphics(&work.path).map_err(write_error)?;
+    }
+    if sound {
+        source.push_str("\n#include \"sound.c\"\n");
+        std::fs::write(work.path.join("sound.c"), SOUND_RUNTIME).map_err(write_error)?;
+    }
+    if sound_player {
+        std::fs::write(work.path.join("stb_vorbis.h"), STB_VORBIS_HEADER).map_err(write_error)?;
     }
     std::fs::write(&runtime, &source).map_err(write_error)?;
     std::fs::write(work.path.join("web.h"), WEB_HEADER).map_err(write_error)?;
@@ -1508,6 +1555,12 @@ pub fn build_web(
     }
     if graphics {
         flags.push("-DDESTRIER_GRAPHICS".into());
+    }
+    if sound {
+        flags.push("-DDESTRIER_SOUND".into());
+    }
+    if sound_player {
+        flags.push("-DDESTRIER_SOUND_PLAYER".into());
     }
     let runtime_object = compiled_runtime(&compiler, &flags, &source, &work.path, false)?;
     let mut command = Command::new(&compiler);

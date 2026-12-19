@@ -1,0 +1,157 @@
+// Sound: short sounds and music, in apps, pages and programs alike.
+//
+//     from graphics import Step, asset
+//     from sound import play, stop
+//
+//     Msg.Clicked => Step(game.with(score = game.score + 1), [play(asset("sounds/ding.ogg"))])
+//     Msg.Started => Step(game, [play(asset("music/theme.ogg"), channel = "music", loop = true)])
+//
+// `play`, `stop` and `volume` give commands: an app's or a page's `update`
+// returns them in its `Step`, like its other commands, and the runtime
+// plays them. A program without a window or page plays them with `perform`
+// and waits for them with `wait`.
+//
+// Files are WAV (PCM of 8, 16, 24 or 32 bits, or 32-bit floats) or Ogg
+// Vorbis, as bytes (usually `asset("x.ogg")`, read when the program is
+// built). The runtime decodes and mixes them itself, the same way on the
+// desktop (through SDL3) and in a browser (through Web Audio); an Ogg file
+// is decoded while it plays, so music takes little memory. Browsers let a
+// page make sound only after the person clicks or presses a key: sounds
+// started before that wait for it.
+
+// What `update` can ask of the speakers.
+enum SoundCommand {
+    // Plays `file`. On a named channel it replaces what plays there; on
+    // `""` sounds play over each other (up to 32 at once).
+    Play {
+        file: Bytes
+        format: String
+        volume: Float
+        loop: Bool
+        channel: String
+        pitch: Float
+        pan: Float
+        fade: Float
+    }
+    // Stops what plays on `channel` (`""`: every sound), fading out over
+    // `fade` seconds.
+    Stop { channel: String, fade: Float }
+    // Sets the volume of `channel` (`""`: of everything), 0 to 1.
+    Volume { channel: String, level: Float }
+
+    fun to_string() -> String {
+        fun named(channel: String) -> String {
+            if channel.is_empty() { "" } else { " on {channel}" }
+        }
+        fun faded(seconds: Float) -> String {
+            if seconds > 0.0 { " fade {seconds}" } else { "" }
+        }
+        match self {
+            SoundCommand.Play { file, format, volume, loop, channel, pitch, pan, fade } => {
+                shown = if format.is_empty() { "unknown" } else { format }
+                looped = if loop { " looped" } else { "" }
+                pitched = if pitch == 1.0 { "" } else { " pitch {pitch}" }
+                panned = if pan == 0.0 { "" } else { " pan {pan}" }
+                "play {shown} {file.length()} bytes{named(channel)} volume {volume}{pitched}{panned}{looped}{faded(fade)}"
+            }
+            SoundCommand.Stop { channel, fade } => if channel.is_empty() {
+                "stop all{faded(fade)}"
+            } else {
+                "stop{named(channel)}{faded(fade)}"
+            }
+            SoundCommand.Volume { channel, level } => if channel.is_empty() {
+                "volume {level}"
+            } else {
+                "volume{named(channel)} {level}"
+            }
+        }
+    }
+}
+
+// Plays `file` (WAV or Ogg Vorbis bytes) at `volume` (0 to 1), over and
+// over when `loop`, on `channel` (a named channel plays one sound at a
+// time: music, a voice). `pitch` plays it faster and higher (2.0: an
+// octave up) or slower and lower; `pan` places it from the left (-1) to the
+// right (1); `fade` brings it in over that many seconds, and on a channel
+// fades out what played there over the same time.
+fun play(
+    file: Bytes,
+    volume: Float = 1.0,
+    loop: Bool = false,
+    channel: String = "",
+    pitch: Float = 1.0,
+    pan: Float = 0.0,
+    fade: Float = 0.0,
+) -> SoundCommand {
+    format = match sound_kind(file) {
+        1 => "wav"
+        2 => "ogg"
+        _ => ""
+    }
+    SoundCommand.Play(file, format, volume, loop, channel, pitch, pan, fade)
+}
+
+// Stops what plays on `channel`; every sound when it is `""`. With `fade`,
+// it fades out over that many seconds.
+fun stop(channel: String = "", fade: Float = 0.0) -> SoundCommand {
+    SoundCommand.Stop(channel, fade)
+}
+
+// Sets the volume of `channel` (0 to 1); of everything when it is `""`.
+fun volume(level: Float, channel: String = "") -> SoundCommand {
+    SoundCommand.Volume(channel, level)
+}
+
+// Does `commands` at once, in a program of its own (apps and pages do
+// their `update`'s commands themselves).
+fun perform(commands: List<SoundCommand>) -> () {
+    numbers: List<Float> = []
+    files: List<Bytes> = []
+    names: List<String> = []
+    fun add(done: Encoded, command: SoundCommand) -> Encoded {
+        match command {
+            SoundCommand.Play { file, format, volume, loop, channel, pitch, pan, fade } => Encoded(
+                done.numbers +
+                    [
+                        1.0,
+                        done.files.length().to_float(),
+                        done.names.length().to_float(),
+                        volume,
+                        if loop { 1.0 } else { 0.0 },
+                        pitch,
+                        pan,
+                        fade,
+                    ],
+                done.files.append(file),
+                done.names.append(channel),
+            )
+            SoundCommand.Stop { channel, fade } => Encoded(
+                done.numbers + [2.0, 0.0, done.names.length().to_float(), 0.0, 0.0, 1.0, 0.0, fade],
+                done.files,
+                done.names.append(channel),
+            )
+            SoundCommand.Volume { channel, level } => Encoded(
+                done.numbers + [3.0, 0.0, done.names.length().to_float(), level, 0.0, 1.0, 0.0, 0.0],
+                done.files,
+                done.names.append(channel),
+            )
+        }
+    }
+    encoded = commands.fold(Encoded(numbers, files, names), add)
+    sound_run(encoded.numbers, encoded.files, encoded.names)
+}
+
+// Waits until the sounds on `channel` have ended (on `""`: every sound
+// that does not loop). Ends at once in a page.
+fun wait(channel: String = "") -> () {
+    sound_wait(channel)
+}
+
+// Commands for the runtime: eight numbers each (what, file, channel,
+// volume or level, loop, pitch, pan, fade), with the files and channel
+// names they point to.
+private class Encoded {
+    numbers: List<Float>
+    files: List<Bytes>
+    names: List<String>
+}

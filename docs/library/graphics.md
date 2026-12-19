@@ -15,7 +15,7 @@ An app is built the way [pages](browser.md) are:
 
 Frames, keys, clicks and resizes become messages. The runtime calls `update`, then `draw`, and the GPU draws the scene. Nothing in the program draws directly, and nothing waits.
 
-> The module is built in stages. It has 2D shapes with outlines, lines, images and sprite sheets; boxes, spheres, floors, meshes and glTF models in 3D, with materials, textures, suns and lamps; text (labels, paragraphs, measuring, labels in 3D); keys, the pointer, clicks on 2D shapes, text and 3D solids, and the window's title; in a browser it draws with WebGPU, or WebGL2 where WebGPU is missing. A scene can also be drawn inside a page, as one of its elements. Sound comes in the next stage.
+> The module is built in stages. It has 2D shapes with outlines, lines, images and sprite sheets; boxes, spheres, floors, meshes and glTF models in 3D, with materials, textures, suns and lamps; text (labels, paragraphs, measuring, labels in 3D); keys, the pointer, clicks on 2D shapes, text and 3D solids, and the window's title; in a browser it draws with WebGPU, or WebGL2 where WebGPU is missing. A scene can also be drawn inside a page, as one of its elements. Sounds are commands of the [sound](sound.md) module.
 
 ## A spinning cube
 
@@ -97,7 +97,8 @@ built spinning_cube-web
 
 - `title(text)`: sets the window's title (the page's in a browser);
 - `quit()`: closes the window and ends the program (nothing in a page);
-- `send(message)`: runs `update` again right away with `message`.
+- `send(message)`: runs `update` again right away with `message`;
+- `play(file)`, `stop(channel)` and `volume(level)` of the [sound](sound.md) module: sounds and music.
 
 `Key` is an enum: `Left`, `Right`, `Up`, `Down`, `Space`, `Enter`, `Escape`, `Tab`, `Backspace`, `Shift`, `Control`, `Alt`, `Meta`, `Letter { letter }` (`"a"` to `"z"`, lowercase whatever the Shift key), `Digit { digit }`, and `Other { name }` for the rest (`"F1"`, `"Delete"`, ...). The same keys come in a window and in a page.
 

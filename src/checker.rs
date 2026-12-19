@@ -6067,6 +6067,16 @@ impl Checker {
                 ],
                 Type::Float,
             ),
+            "sound_kind" => (vec![("file".to_string(), Type::Bytes)], Type::Int),
+            "sound_run" => (
+                vec![
+                    ("numbers".to_string(), Type::List(Box::new(Type::Float))),
+                    ("files".to_string(), Type::List(Box::new(Type::Bytes))),
+                    ("names".to_string(), Type::List(Box::new(Type::String))),
+                ],
+                Type::Unit,
+            ),
+            "sound_wait" => (vec![("channel".to_string(), Type::String)], Type::Unit),
             "graphics_images" => (
                 vec![("images".to_string(), Type::List(Box::new(Type::Bytes)))],
                 Type::Unit,

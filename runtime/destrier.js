@@ -1197,6 +1197,62 @@ async function runApp(instance, memory, root, settings) {
   }
 }
 
+// ----- Sound (the `sound` module) --------------------------------------------
+
+// Plays what the program's mixer (runtime/sound.c) gives: once the person
+// has clicked or pressed a key (browsers allow sound only then), pieces of
+// samples are asked for a little ahead of Web Audio's clock and queued
+// one after the other. Nothing is asked while no sound plays.
+const SOUND_PIECE = 2048;
+const SOUND_AHEAD = 0.15;
+
+function startSound(exports, memory, page) {
+  if (!exports.destrier_sound_mix) return;
+  const Context = globalThis.AudioContext || globalThis.webkitAudioContext;
+  if (!Context) return;
+  let context = null;
+  let queued = 0;
+  const pump = () => {
+    if (!context || context.state !== "running") return;
+    if (exports.destrier_sound_playing() === 0 && queued <= context.currentTime) return;
+    if (queued < context.currentTime + 0.02) queued = context.currentTime + 0.05;
+    while (queued < context.currentTime + SOUND_AHEAD) {
+      const pointer = exports.destrier_sound_mix(SOUND_PIECE);
+      const samples = new Float32Array(memory().buffer, pointer, SOUND_PIECE * 2);
+      const buffer = context.createBuffer(2, SOUND_PIECE, context.sampleRate);
+      const left = buffer.getChannelData(0);
+      const right = buffer.getChannelData(1);
+      for (let at = 0; at < SOUND_PIECE; at++) {
+        left[at] = samples[2 * at];
+        right[at] = samples[2 * at + 1];
+      }
+      const source = context.createBufferSource();
+      source.buffer = buffer;
+      source.connect(context.destination);
+      source.start(queued);
+      queued += SOUND_PIECE / context.sampleRate;
+    }
+  };
+  const begin = () => {
+    if (!context) {
+      try {
+        context = new Context();
+      } catch (problem) {
+        console.error(`this browser cannot play sound: ${problem.message || problem}`);
+        return;
+      }
+      exports.destrier_sound_rate(context.sampleRate);
+      setInterval(pump, 25);
+    }
+    if (context.state === "suspended") context.resume().then(pump, () => {});
+    pump();
+  };
+  const target = (page && page.defaultView) || globalThis;
+  for (const name of ["pointerdown", "keydown", "touchstart"]) {
+    target.addEventListener(name, begin, { capture: true });
+  }
+}
+
 // Loads the program from `url` and runs it in `root` (an element, emptied).
 // Gives a function that sends an event by hand (for tests).
 export async function run(url, root) {
@@ -1219,6 +1275,7 @@ export async function run(url, root) {
         )
       : await WebAssembly.instantiate(await (await response).arrayBuffer(), imports);
   instance = compiled.instance;
+  startSound(instance.exports, memory, root.ownerDocument);
 
   // A page rendered ahead (by `dst build --target web`, or by its server
   // for each request) holds what its first fetches gave: the program gets

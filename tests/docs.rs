@@ -20,9 +20,9 @@
 //! print: its standard output, or, with `fails` or `error`, its standard
 //! error. Each program runs in a new folder, as `example.dst`, so snippets
 //! that write files start from nothing and error messages name
-//! `example.dst`; the folder holds only `images/` and `models/`, copies of
-//! `examples/images` and `examples/models`, for the snippets that draw
-//! them (graphics `asset`).
+//! `example.dst`; the folder holds only `images/`, `models/` and `sounds/`,
+//! copies of `examples/images`, `examples/models` and `examples/sounds`, for
+//! the snippets that draw or play them (graphics `asset`).
 //!
 //! Pass a filter to run only the files whose path contains it:
 //! `cargo test --test docs -- http`.
@@ -198,7 +198,7 @@ fn run(snippet: &Snippet) -> Result<(), String> {
         snippet.line
     ));
     let _ = std::fs::remove_dir_all(&folder);
-    for kind in ["images", "models"] {
+    for kind in ["images", "models", "sounds"] {
         std::fs::create_dir_all(folder.join(kind)).map_err(|error| error.to_string())?;
         let files = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("examples")
