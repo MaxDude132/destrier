@@ -910,6 +910,73 @@ String *destrier_float_to_string(double value) {
     return string_from_c(text);
 }
 
+// `value` rounded half away from zero to `decimals` digits after the point,
+// written without trailing zeros (or a point when none are left).
+static void float_short_digits(char *out, size_t room, double value, int decimals) {
+    double scale = pow(10.0, decimals);
+    double rounded = round(value * scale) / scale;
+    snprintf(out, room, "%.*f", decimals, rounded);
+    if (strchr(out, '.') != NULL) {
+        size_t length = strlen(out);
+        while (length > 0 && out[length - 1] == '0') {
+            out[--length] = '\0';
+        }
+        if (length > 0 && out[length - 1] == '.') {
+            out[--length] = '\0';
+        }
+    }
+}
+
+// Digits before the point of `value` (at least 1).
+static int float_whole_digits(double value) {
+    return value < 1.0 ? 1 : (int)floor(log10(value)) + 1;
+}
+
+// A number short enough to read at a glance (`to_short`): `digits`
+// significant digits (3 by default, at least 1), trailing zeros dropped,
+// and a suffix for each thousand: 1.23K, 45.6M, 7.1B, then T, Qa, Qi, Sx,
+// Sp, Oc, No and Dc (10^33); past that, 1.23e36. Rounding that reaches the
+// next thousand moves to its suffix (999,999 is "1M", never "1000K").
+String *destrier_float_to_short(double value, int64_t digits) {
+    if (isnan(value) || isinf(value)) {
+        return destrier_float_to_string(value);
+    }
+    static const char *const suffixes[] = {"",   "K",  "M",  "B",  "T",  "Qa",
+                                           "Qi", "Sx", "Sp", "Oc", "No", "Dc"};
+    int wanted = digits < 1 ? 1 : digits > 17 ? 17 : (int)digits;
+    const char *sign = value < 0 ? "-" : "";
+    double size = fabs(value);
+    char number[64], text[96];
+    int group = size < 1000.0 ? 0 : (int)floor(log10(size) / 3.0);
+    for (;;) {
+        double part = size / pow(1000.0, group);
+        int decimals = wanted - float_whole_digits(part);
+        float_short_digits(number, sizeof number, part, decimals < 0 ? 0 : decimals);
+        if (strtod(number, NULL) >= 1000.0 && group < 12) {
+            group++;
+            continue;
+        }
+        break;
+    }
+    if (group <= 11) {
+        // "-0" is "0".
+        if (strtod(number, NULL) == 0.0) {
+            sign = "";
+        }
+        snprintf(text, sizeof text, "%s%s%s", sign, number, suffixes[group]);
+        return string_from_c(text);
+    }
+    int exponent = (int)floor(log10(size));
+    double mantissa = size / pow(10.0, exponent);
+    float_short_digits(number, sizeof number, mantissa, wanted - 1);
+    if (strtod(number, NULL) >= 10.0) {
+        exponent++;
+        float_short_digits(number, sizeof number, mantissa / 10.0, wanted - 1);
+    }
+    snprintf(text, sizeof text, "%s%se%d", sign, number, exponent);
+    return string_from_c(text);
+}
+
 // The number with exactly `decimals` digits after the point (none for 0).
 // It rounds the number's shortest decimal form (the digits `to_string`
 // shows), half away from zero like `round`, so 2.5 gives "3" and 1.005 with

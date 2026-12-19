@@ -117,6 +117,30 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::Float,
                 })
             }
+            (CType::Int | CType::Float, "to_short" | "to_short_with") => {
+                let digits = if name == "to_short_with" {
+                    let Some(values) =
+                        self.arguments_of(&["digits"], &[CType::Int], arguments, span)?
+                    else {
+                        return Ok(Some(self.never_value()));
+                    };
+                    let digits = self.plain_number(&values[0])?;
+                    self.discard(values[0].clone())?;
+                    digits
+                } else {
+                    self.context.i64_type().const_int(3, false)
+                };
+                let number = if receiver.ty == CType::Int {
+                    self.call_runtime_value("destrier_int_to_float", &[receiver.value])?
+                } else {
+                    receiver.value
+                };
+                Some(Value {
+                    value: self
+                        .call_runtime_value("destrier_float_to_short", &[number, digits.into()])?,
+                    ty: CType::String,
+                })
+            }
             (CType::Float, "to_string_with") => {
                 let Some(values) =
                     self.arguments_of(&["decimals"], &[CType::Int], arguments, span)?

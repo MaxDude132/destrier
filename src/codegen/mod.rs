@@ -1757,6 +1757,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 pointer_return.fn_type(&[pointer, i64_type, pointer, i64_type], false)
             }
             "destrier_float_to_string_with" => pointer_return.fn_type(&[f64_type, i64_type], false),
+            "destrier_float_to_short" => pointer_return.fn_type(&[f64_type, i64_type], false),
             "destrier_list_builder_new" | "destrier_list_builder_finish" => {
                 pointer_return.fn_type(&[pointer], false)
             }
