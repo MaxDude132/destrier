@@ -58,6 +58,27 @@ What a release needs on your machine:
 - **Programs calling C libraries** ([`foreign` blocks](docs/language/foreign.md)) also need the shared libraries they name, where they run; libraries given as a C file or a `.a` file are built into the program.
 - **Windows**: there is no native build yet, because the runtime uses POSIX threads and files. Install the Linux build inside [WSL](https://learn.microsoft.com/windows/wsl/install).
 
+### With Homebrew
+
+On macOS (Apple Silicon) or Linux:
+
+```sh
+brew install maxdude132/tap/destrier
+dst --version
+```
+
+`brew upgrade destrier` moves to each new release.
+
+### With Docker
+
+The `maxdude132/destrier` image on Docker Hub holds `dst` and the C compiler it links with, for `linux/amd64` and `linux/arm64`. Tags name a release (`1.0.0`, `1.0`, `1`) or the newest one (`latest`):
+
+```sh
+docker run --rm -v "$PWD:/src" maxdude132/destrier run hello.dst
+```
+
+It also works as the build stage of an app's own image (`FROM maxdude132/destrier:1 AS build`); see [docs/deployment.md](docs/deployment.md) for a complete Dockerfile.
+
 To build from source instead, see [Building](#building).
 
 ## Getting started
