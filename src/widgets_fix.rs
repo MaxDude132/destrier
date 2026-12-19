@@ -1102,6 +1102,7 @@ impl Rewriter {
                 // What only a submitted HTML form reads, and labels' links
                 // to their fields (a field takes its label itself).
                 (_, "name" | "autocomplete" | "label_for") => continue,
+                // `disabled = x` is `enabled = !x`.
                 (_, "disabled") if accepts.contains("enabled") => {
                     given.push(("enabled".to_string(), negated(value)));
                     continue;
@@ -1434,6 +1435,43 @@ fn submitted(block: &mut Block, message: &Expression) {
     }
 }
 
+/// `!value`, or the other literal for `true` and `false`.
+fn negated(value: Expression) -> Expression {
+    match value.kind {
+        ExpressionKind::Bool(literal) => boolean(!literal, value.span),
+        ExpressionKind::Unary {
+            operator: UnaryOperator::Not,
+            operand,
+        } => *operand,
+        ExpressionKind::Binary {
+            operator: operator @ (BinaryOperator::Equal | BinaryOperator::NotEqual),
+            left,
+            right,
+        } => Expression {
+            kind: ExpressionKind::Binary {
+                operator: if operator == BinaryOperator::Equal {
+                    BinaryOperator::NotEqual
+                } else {
+                    BinaryOperator::Equal
+                },
+                left,
+                right,
+            },
+            span: value.span,
+        },
+        _ => {
+            let span = value.span;
+            Expression {
+                kind: ExpressionKind::Unary {
+                    operator: UnaryOperator::Not,
+                    operand: Box::new(value),
+                },
+                span,
+            }
+        }
+    }
+}
+
 fn boolean(value: bool, span: Span) -> Expression {
     Expression {
         kind: ExpressionKind::Bool(value),
@@ -1539,21 +1577,6 @@ fn field_of(type_name: &str, variant: &str, span: Span) -> Expression {
             },
         },
         span,
-    }
-}
-
-/// `!value` (`disabled` as `enabled`): a written-out `true` or `false`
-/// turned over.
-fn negated(value: Expression) -> Expression {
-    match value.kind {
-        ExpressionKind::Bool(on) => boolean(!on, Span::default()),
-        _ => Expression {
-            span: value.span,
-            kind: ExpressionKind::Unary {
-                operator: UnaryOperator::Not,
-                operand: Box::new(value),
-            },
-        },
     }
 }
 

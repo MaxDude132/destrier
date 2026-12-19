@@ -297,8 +297,32 @@ A 64-bit floating point number, written `2.5`, or with an exponent: `1.5e3`, `2e
 | `square_root()` | `Float` | |
 | `floor()`, `ceiling()`, `round()` | `Float` | `round` goes half away from zero |
 | `power(exponent)` | `Float` | |
+| `sine()`, `cosine()`, `tangent()` | `Float` | Of an angle in radians |
+| `arc_sine()`, `arc_cosine()`, `arc_tangent()` | `Float` | An angle in radians (`asin`, `acos`, `atan`) |
+| `exponential()` | `Float` | e to the power of the number |
+| `log()`, `log10()` | `Float` | The natural and base 10 logarithms; `-inf` for 0, NaN below it |
 | `minimum(other)`, `maximum(other)` | `Float` | |
 | `to_short()`, `to_short_with(digits)` | `String` | Short enough to read at a glance: `digits` significant digits (3 by default), trailing zeros dropped, and a suffix for each thousand: `1.23K`, `45.6M`, `7.1B`, then `T`, `Qa`, `Qi`, `Sx`, `Sp`, `Oc`, `No` and `Dc` (10^33); past that, `1.23e36`. Rounding that reaches the next thousand takes its suffix: 999,999 is `1M`, never `1000K` |
+
+Three functions belong to `Float` itself: `Float.pi()`, `Float.tau()` (two pi, a full turn) and `Float.arc_tangent2(y, x)`, the angle of the point (x, y) from the x axis, from -pi to pi (C's `atan2`). They give the same results natively and in a page.
+
+```destrier
+// A point on a circle of radius 100, a quarter of a turn on, and back.
+turn = 0.25 * Float.tau()
+x = (100.0 * turn.cosine()).round()
+y = (100.0 * turn.sine()).round()
+print("{x} {y}")
+print(Float.arc_tangent2(y, x) == Float.pi() / 2.0)
+print(1.0.exponential().log())
+print(1000.0.log10())
+```
+
+```text output
+0.0 100.0
+true
+1.0
+3.0
+```
 
 ```destrier
 print(2.0.square_root())
@@ -329,6 +353,49 @@ print("{1234567.0.to_short()} Ink, {999999.to_short()} lines, {4.71e15.to_short(
 3.30
 3
 1.23M Ink, 1M lines, 4.71Qa pages
+```
+
+## Big numbers: `BigFloat`
+
+Idle and incremental games let numbers grow far past `1.8e308`, where a `Float` becomes `inf`. The `bignum` module's `BigFloat` keeps a number as a mantissa from 1 to under 10 and a power of ten that is an `Int`, the way break_infinity.js does. It has about the same 15 significant digits as a `Float` and a range that never runs out. It is not for money, where an `Int` of cents is exact.
+
+| Function | Gives |
+| --- | --- |
+| `BigFloat.from(f)`, `BigFloat.from_int(n)` | the number a `Float` or `Int` holds |
+| `BigFloat.of(mantissa, exponent)` | mantissa × 10^exponent, with any mantissa |
+| `BigFloat.zero()`, `BigFloat.one()` | 0 and 1 |
+| `plus`, `minus`, `times`, `divided_by` | arithmetic with another `BigFloat` (dividing by zero gives `inf`, as a `Float` does) |
+| `power(f)` | the number to a `Float` power |
+| `negated()`, `absolute()`, `floor()` | as on `Float` |
+| `log10()` | the base-10 logarithm, as a `Float` |
+| `compare(other)`, `equals(other)`, `is_less_than`, `is_more_than`, `minimum`, `maximum` | comparing |
+| `to_float()` | the nearest `Float` (`inf` past its range) |
+| `to_short()`, `to_short_with(digits)` | `"1.23M"` as `Float.to_short()` gives it, then `"4.63e303"` |
+| `to_string()` | `"1500.0"`, then `"1e+1000"` past a `Float`'s range |
+
+A `BigFloat` is a plain class, so `to_json` saves it as `{"mantissa":...,"exponent":...}` and `parse<BigFloat>` reads it back.
+
+```destrier
+from bignum import BigFloat
+
+// A building whose price grows by 15% with each one owned.
+fun price(owned: Int) -> BigFloat {
+    BigFloat.from(15.0).times(BigFloat.from(1.15).power(owned.to_float()))
+}
+
+print(price(10).to_short())
+print(price(10000).to_short())
+print(price(10000).to_float())
+print(price(10000).is_more_than(price(9999)))
+print(BigFloat.of(2.5, 1000).times(BigFloat.from(4.0)).to_string())
+```
+
+```text output
+60.7
+1.43e608
+inf
+true
+1e+1001
 ```
 
 ## `Bool`

@@ -45,7 +45,23 @@ print(test.click(20.0, 20.0).click(20.0, 120.0).click(20.0, 80.0).state.hits)
 scrolled = test.wheel(20.0, 20.0, 0.0, 30.0)
 print(scrolled.state.offset)
 print(scrolled.scene_text())
-// The draw list: 16 opens the clip (transform, then x y width height), 17
+// The draw list: 16 opens the clip (transform, then x y width height and
+// the radius of its corners), 17
 // closes it.
-print(test.draw_list().slice(5, 16))
-print(test.draw_list().slice(37, 38))
+print(test.draw_list().slice(5, 17))
+print(test.draw_list().slice(38, 39))
+
+// A clip with round corners.
+fun rounded(state: Int) -> Scene<Int> {
+    scene {
+        clip(0.0, 0.0, 40.0, 30.0, corner_radius = 8.0) {
+            rectangle(width = 50.0, height = 50.0)
+        }
+    }
+}
+fun kept(state: Int, message: Int) -> Step<Int, Int> {
+    Step(state)
+}
+round = App(0, rounded, kept).test()
+print(round.scene_text())
+print(round.draw_list().slice(5, 17))

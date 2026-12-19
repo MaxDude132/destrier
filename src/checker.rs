@@ -5036,6 +5036,31 @@ impl Checker {
                     &format!("`Bytes.{}`", field.name),
                 );
             }
+            // `Float.pi()`, `Float.arc_tangent2(y, x)`
+            if let ExpressionKind::Name(name) = &object.kind
+                && name == "Float"
+                && self.lookup(name).is_none()
+                && !self.declarations.contains_key(name)
+            {
+                let Some(signature) = crate::types::float_static(&field.name) else {
+                    self.error(
+                        Diagnostic::error(
+                            format!("`Float` has no static method `{}`", field.name),
+                            field.span,
+                        )
+                        .with_label("not found")
+                        .with_help("`Float` has `Float.pi()`, `Float.tau()` and `Float.arc_tangent2(y, x)`"),
+                    );
+                    self.skip_arguments(arguments);
+                    return Type::Error;
+                };
+                return self.call_signature(
+                    &signature,
+                    arguments,
+                    span,
+                    &format!("`Float.{}`", field.name),
+                );
+            }
             // `Class.static_method(...)`
             if let Some(class) = self.class_named(object) {
                 let info = &self.types.classes[class];
@@ -6063,6 +6088,7 @@ impl Checker {
                     ("size".to_string(), Type::Float),
                     ("width".to_string(), Type::Float),
                     ("line_height".to_string(), Type::Float),
+                    ("spacing".to_string(), Type::Float),
                     ("part".to_string(), Type::Int),
                 ],
                 Type::Float,

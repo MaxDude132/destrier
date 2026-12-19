@@ -1,6 +1,6 @@
 // The graphics module without a window: an app's test, its clicks, keys and
 // frames, and the draw list its scene becomes.
-from graphics import App, Scene, Step, Key, Color, Point, Vector, Camera
+from graphics import App, Scene, Step, Key, Color, Point, Vector, Camera, Size
 from graphics import scene, group, rectangle, circle, polygon, scene3d, cube, title
 
 enum Msg {
@@ -88,3 +88,24 @@ print(plain().items.length())
 print(0.0.sine())
 print(0.0.cosine())
 print((1.0.arc_tangent() * 4.0 * 1000.0).round())
+
+// At start an app hears its size (`on_resize`), then `on_show`.
+enum Heard {
+    Resized { size: Size }
+    Shown
+}
+
+fun heard_draw(lines: List<String>) -> Scene<Heard> {
+    scene()
+}
+
+fun heard_update(lines: List<String>, message: Heard) -> Step<List<String>, Heard> {
+    match message {
+        Heard.Resized { size } => Step(lines.append("resized {size.width}x{size.height}"))
+        Heard.Shown => Step(lines.append("shown"))
+    }
+}
+
+empty: List<String> = []
+heard = App(empty, heard_draw, heard_update, width = 390, height = 844, on_resize = Heard.Resized, on_show = Heard.Shown)
+print(heard.test().state.join(" | "))

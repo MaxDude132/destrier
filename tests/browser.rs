@@ -82,7 +82,7 @@ fn dst(folder: &Path, arguments: &[&str]) -> std::process::Output {
 fn bare(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
-    while let Some(start) = rest.find("<style>body{margin:0}:root{--ui-") {
+    while let Some(start) = rest.find("<style>@layer ui{body{margin:0}:root{--ui-") {
         out.push_str(&rest[..start]);
         rest = rest[start..]
             .find("</style>")
@@ -725,6 +725,85 @@ fn a_page_cannot_import_files() {
     assert!(
         errors.contains("`files` is not available in the browser"),
         "{errors}"
+    );
+}
+
+#[test]
+fn a_page_knows_the_browsers_time_zone() {
+    // Issue #213: a page has no zone files; `Zone.local()` and
+    // `Zone.named` ask the browser's own database.
+    let work = work("zones");
+    std::fs::write(
+        work.join("clock.dst"),
+        r#"from ui import App, Ui, Step, column, text
+from time import Zone, Instant
+
+fun shown(zone: Zone) -> String {
+    summer = Instant(1782928800 * 1000000000).in_zone(zone)
+    winter = Instant(1768500000 * 1000000000).in_zone(zone)
+    "{zone.name}: {summer} {winter}"
+}
+
+fun view(count: Int) -> Ui<Int> {
+    local = match Zone.local() {
+        Failure(error) => error.to_string()
+        zone => shown(zone)
+    }
+    paris = match Zone.named("Europe/Paris") {
+        Failure(error) => error.to_string()
+        zone => shown(zone)
+    }
+    mars = match Zone.named("Mars/Olympus") {
+        Failure(error) => error.to_string()
+        zone => zone.name
+    }
+    column {
+        text(local)
+        text(paris)
+        text(mars)
+    }
+}
+
+fun update(count: Int, message: Int) -> Step<Int, Int> {
+    Step(count + message)
+}
+
+App(0, view, update).start()
+"#,
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "--target", "web", "clock.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let ran = Command::new("node")
+        .arg(root().join("tests/browser/page.mjs"))
+        .arg(work.join("clock-web"))
+        .arg("clock")
+        .arg("[]")
+        .env("TZ", "America/Toronto")
+        .env("PAGE_URL", "/")
+        .output()
+        .expect("node runs");
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let shown = bare(
+        String::from_utf8_lossy(&ran.stdout)
+            .lines()
+            .next()
+            .unwrap_or(""),
+    );
+    assert_eq!(
+        shown,
+        "<div><div><span>America/Toronto: 2026-07-01T14:00:00-04:00 2026-01-15T13:00:00-05:00</span>\
+         <span>Europe/Paris: 2026-07-01T20:00:00+02:00 2026-01-15T19:00:00+01:00</span>\
+         <span>unknown time zone `Mars/Olympus`: the browser does not know this time zone</span>\
+         </div></div>"
     );
 }
 

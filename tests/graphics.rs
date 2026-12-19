@@ -991,3 +991,107 @@ App(0, draw, update, width = 64, height = 64).start()
         left(bottom)
     );
 }
+
+#[test]
+fn gradients_blend_and_letters_space_out() {
+    // Issue #224: a gradient from red at the top to blue at the bottom over
+    // the left half, and the same two letters close and spaced out.
+    let work = work("gradient");
+    std::fs::write(
+        work.join("blend.dst"),
+        r##"from graphics import App, Scene, Step, Color, scene, gradient, label
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    scene(background = Color.hex("#000000")) {
+        gradient(width = 32.0, height = 64.0, colors = [Color.hex("#ff0000"), Color.hex("#0000ff")], angle = Float.pi() / 2.0)
+        label("II", x = 34.0, y = 0.0, size = 20.0, color = Color.hex("#ffffff"))
+        label("II", x = 34.0, y = 32.0, size = 20.0, color = Color.hex("#ffffff"), spacing = 12.0)
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 64, height = 64).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "blend.dst", 1) else {
+        return;
+    };
+    assert!(
+        near(shot.at(16, 1), [250, 0, 5], 12),
+        "{:?}",
+        shot.at(16, 1)
+    );
+    assert!(
+        near(shot.at(16, 62), [5, 0, 250], 12),
+        "{:?}",
+        shot.at(16, 62)
+    );
+    assert!(
+        near(shot.at(16, 32), [127, 0, 128], 16),
+        "{:?}",
+        shot.at(16, 32)
+    );
+    // How far the lit pixels of a band of rows reach to the right.
+    let reach = |from: usize, to: usize| {
+        (34..64)
+            .filter(|&x| (from..to).any(|y| shot.at(x, y)[1] > 128))
+            .max()
+            .unwrap_or(0)
+    };
+    let (close, spaced) = (reach(0, 28), reach(32, 60));
+    assert!(spaced >= close + 10, "close to {close}, spaced to {spaced}");
+}
+
+#[test]
+fn a_clip_with_round_corners_cuts_them() {
+    let work = work("round-clip");
+    std::fs::write(
+        work.join("round.dst"),
+        r##"from graphics import App, Scene, Step, Color, scene, clip, rectangle
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    scene(background = Color.hex("#000000")) {
+        clip(8.0, 8.0, 48.0, 48.0, corner_radius = 16.0) {
+            rectangle(width = 64.0, height = 64.0, fill = Color.hex("#ffffff"))
+        }
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 64, height = 64).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "round.dst", 1) else {
+        return;
+    };
+    // Inside, outside the box, and in the box's corner past its curve.
+    assert!(
+        near(shot.at(32, 32), [255, 255, 255], 8),
+        "{:?}",
+        shot.at(32, 32)
+    );
+    assert!(near(shot.at(4, 32), [0, 0, 0], 8), "{:?}", shot.at(4, 32));
+    assert!(near(shot.at(10, 10), [0, 0, 0], 8), "{:?}", shot.at(10, 10));
+    assert!(near(shot.at(53, 53), [0, 0, 0], 8), "{:?}", shot.at(53, 53));
+    assert!(
+        near(shot.at(32, 9), [255, 255, 255], 8),
+        "{:?}",
+        shot.at(32, 9)
+    );
+}

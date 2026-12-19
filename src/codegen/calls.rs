@@ -163,6 +163,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             {
                 return self.bytes_static(&field.name, arguments, span);
             }
+            // `Float.pi()`, `Float.arc_tangent2(y, x)`
+            if let ExpressionKind::Name(name) = &object.kind
+                && name == "Float"
+                && self.lookup(name).is_none()
+                && !self.class_names.contains_key(name)
+            {
+                return self.float_static(&field.name, arguments, span);
+            }
             // `Class.static_method(...)`
             if let ExpressionKind::Name(name) = &object.kind
                 && self.lookup(name).is_none()
@@ -1328,6 +1336,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "size".into(),
                 "width".into(),
                 "line_height".into(),
+                "spacing".into(),
                 "part".into(),
             ],
             "graphics_pick" => vec![
@@ -1838,8 +1847,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
             }
             "graphics_measure" => {
-                let [text, font, size, width, line_height, part] =
-                    <[Value<'ctx>; 6]>::try_from(values).expect("six arguments");
+                let [text, font, size, width, line_height, spacing, part] =
+                    <[Value<'ctx>; 7]>::try_from(values).expect("seven arguments");
                 let measured = self.call_runtime_value(
                     "destrier_graphics_measure",
                     &[
@@ -1848,6 +1857,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                         size.value,
                         width.value,
                         line_height.value,
+                        spacing.value,
                         part.value,
                     ],
                 )?;

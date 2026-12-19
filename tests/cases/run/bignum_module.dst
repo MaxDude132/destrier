@@ -1,0 +1,73 @@
+// BigFloat: numbers past Float's range for idle games (issue #216).
+from bignum import BigFloat
+from json import to_json, parse
+
+// Costs that grow by 15% each: 15 * 1.15^n, far past 1e308.
+fun cost(owned: Int) -> BigFloat {
+    BigFloat.from(15.0).times(BigFloat.from(1.15).power(owned.to_float()))
+}
+
+// Close to the exact value where a Float still holds it.
+fun relative(big: BigFloat, exact: Float) -> Float {
+    (big.to_float() - exact).absolute() / exact
+}
+print(relative(cost(100), 15.0 * 1.15.power(100.0)) < 1e-12)
+print(relative(cost(4000), 15.0 * 1.15.power(4000.0)) < 1e-12)
+
+// Far past it: 1.15^10000 = 10^606.98..., checked through its logarithm
+// (10000 * log10(1.15) + log10(15) is 608.153...).
+far = cost(10000)
+print(far.exponent)
+print((far.log10() - (10000.0 * 1.15.log10() + 15.0.log10())).absolute() < 1e-12)
+print(far.to_short())
+print(far.to_float())
+
+// Adding up a thousand costs one at a time, by repeated multiplication.
+fun add_costs(sofar: BigFloat, owned: Int) -> BigFloat {
+    sofar.plus(cost(owned))
+}
+total = (0..1000).to_list().fold(BigFloat.zero(), add_costs)
+// The sum of a geometric series: 15 * (1.15^1000 - 1) / 0.15.
+expected = BigFloat
+    .from(15.0)
+    .times(BigFloat.from(1.15).power(1000.0).minus(BigFloat.one()))
+    .divided_by(BigFloat.from(0.15))
+print((total.divided_by(expected).to_float() - 1.0).absolute() < 1e-12)
+
+// Arithmetic, zero and small numbers.
+print(BigFloat.from(1500.0).to_string())
+print(BigFloat.from(2.0).minus(BigFloat.from(2.0)).to_string())
+print(BigFloat.from(3.0).times(BigFloat.zero()).to_string())
+print(BigFloat.from(1e-300).times(BigFloat.from(1e-300)).exponent)
+print(BigFloat.from(1e-300).times(BigFloat.from(1e-300)).to_string())
+print(BigFloat.from(5e-324).exponent)
+print(BigFloat.from(-7.5).times(BigFloat.from(1e200)).times(BigFloat.from(1e200)).to_string())
+print(BigFloat.from(1e300).plus(BigFloat.from(1.0)).to_string())
+print(BigFloat.from(9.99).plus(BigFloat.from(0.01)).to_string())
+print(BigFloat.from(2.0).power(0.5).to_float() == 2.0.square_root())
+print(BigFloat.from(1234.5).floor().to_string())
+print(BigFloat.from(-0.5).floor().to_string())
+print(BigFloat.from(1.0).divided_by(BigFloat.zero()).to_float())
+
+// Comparing.
+small = BigFloat.from(1e10)
+print(small.compare(far))
+print(far.compare(small))
+print(far.compare(cost(10000)))
+print(far.equals(cost(10000)))
+print(BigFloat.from(-5.0).is_less_than(BigFloat.from(-4.0)))
+print(BigFloat.from(-5.0).times(far).is_less_than(BigFloat.from(-5.0)))
+print(small.maximum(far).exponent)
+print(small.minimum(far).to_string())
+
+// Short forms: as Float gives them, then with an exponent.
+print(BigFloat.from(1234567.0).to_short())
+print(BigFloat.from(999999.0).to_short())
+print(BigFloat.of(9.9996, 40).to_short())
+print(BigFloat.of(1.0, 1000).to_short_with(2))
+
+// Saved as JSON and read back.
+saved = to_json(far)
+print(saved)
+read = parse<BigFloat>(saved)!
+print(read.equals(far))

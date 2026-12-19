@@ -199,6 +199,16 @@ pub fn bytes_static(name: &str) -> Option<Signature> {
     })
 }
 
+/// The static functions of `Float`: `Float.pi()`, `Float.tau()` and
+/// `Float.arc_tangent2(y, x)`.
+pub fn float_static(name: &str) -> Option<Signature> {
+    Some(match name {
+        "pi" | "tau" => taking(name, &[], Type::Float),
+        "arc_tangent2" => taking(name, &[("y", Type::Float), ("x", Type::Float)], Type::Float),
+        _ => return None,
+    })
+}
+
 /// `pad_start` and `pad_end`: `(width: Int, fill: String = " ")`.
 fn padding(name: &str) -> Signature {
     Signature {
@@ -370,6 +380,9 @@ impl Types {
                 method("arc_sine", Type::Float),
                 method("arc_cosine", Type::Float),
                 method("arc_tangent", Type::Float),
+                method("exponential", Type::Float),
+                method("log", Type::Float),
+                method("log10", Type::Float),
                 taking("power", &[("exponent", Type::Float)], Type::Float),
                 taking("to_string_with", &[("decimals", Type::Int)], Type::String),
                 method("to_short", Type::String),
