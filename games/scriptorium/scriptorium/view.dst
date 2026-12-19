@@ -16,7 +16,20 @@ from graphics import Scene,
     label,
     paragraph,
     text_size
-from .economy import Ledger, Monk, Upgrade, Away, monks, upgrades, lines_per_page
+from .economy import Ledger,
+    Monk,
+    Upgrade,
+    Building,
+    Away,
+    monks,
+    upgrades,
+    buildings,
+    lines_per_page,
+    herb_garden_lines_per_level,
+    library_bonus_per_level,
+    bell_boost,
+    bell_seconds,
+    bell_rest_seconds
 from .world import World, Msg, Tab, Floater, floater_life
 
 fun hex(text: String) -> Color {
@@ -440,12 +453,66 @@ fun floater(item: Floater, at: Layout) -> Drawing<Msg> {
     )
 }
 
+// Pots of herbs on the window sill, one for each level of the Herb Garden
+// (up to three).
+fun herb_pots(world: World, x: Float, y: Float, width: Float) -> Drawing<Msg> {
+    count = world.ledger.herb_garden.minimum(3)
+    dark = darkness(world.hour)
+    leaf = mix(hex("#7fa35a"), hex("#33452c"), dark * 0.6)
+    group {
+        if count > 0 {
+            rectangle(x = x - 8.0, y = y, width = width + 16.0, height = 4.0, fill = hex("#6b5a48"))
+        }
+        for index in 0..count {
+            px = x + width * (index.to_float() + 0.5) / 3.0
+            group(x = px, y = y) {
+                ellipse(x = -4.0, y = -14.0, radius_x = 4.0, radius_y = 6.0, fill = leaf)
+                ellipse(x = 4.0, y = -13.0, radius_x = 4.0, radius_y = 5.0, fill = leaf)
+                ellipse(x = 0.0, y = -18.0, radius_x = 3.0, radius_y = 6.0, fill = leaf)
+                polygon(
+                    [Point(-7.0, -8.0), Point(7.0, -8.0), Point(5.0, 0.0), Point(-5.0, 0.0)],
+                    fill = hex("#a0582f"),
+                )
+            }
+        }
+    }
+}
+
+// A shelf of books, more of them with each level of the Library (up to
+// seven).
+fun bookshelf(world: World, x: Float, y: Float, width: Float) -> Drawing<Msg> {
+    level = world.ledger.library
+    count = (level * 2).minimum(7)
+    spines = ["#7a2e2e", "#2e4a6e", "#5b6b2e", "#8a6a2a", "#4a2e5b", "#2e5b55", "#6e3f2e"]
+    group {
+        if level > 0 {
+            rectangle(x = x, y = y, width = width, height = 4.0, fill = hex("#6b4a2e"))
+            for index in 0..count {
+                tall = 16.0 + (index * 5 % 3).to_float() * 3.0
+                rectangle(
+                    x = x + 4.0 + index.to_float() * (width - 8.0) / 7.0,
+                    y = y - tall,
+                    width = (width - 8.0) / 7.0 - 1.5,
+                    height = tall,
+                    fill = hex(spines.get(index) ?? "#7a2e2e"),
+                )
+            }
+        }
+    }
+}
+
 fun room(world: World, at: Layout) -> Drawing<Msg> {
     wall = mix(hex("#4a4038"), hex("#2a2530"), darkness(world.hour) * 0.6)
     desk_y = at.room_bottom() - 34.0
     side = at.page_x
     window_width = (side - 36.0).minimum(70.0).maximum(30.0)
     right = at.page_x + at.page_width
+    window_x = side / 2.0 - window_width / 2.0
+    window_y = at.room_top + 22.0 + window_width / 2.0
+    window_height = at.room_height * 0.3
+    sill = window_y + window_height + 6.0
+    // The shelf sits halfway between the sill and the monks' heads.
+    shelf = (sill + desk_y - 38.0) / 2.0 + 10.0
     group {
         rectangle(y = at.room_top, width = at.width, height = at.room_height, fill = wall)
         // Rows of stone.
@@ -455,13 +522,9 @@ fun room(world: World, at: Layout) -> Drawing<Msg> {
                 line([Point(0.0, y), Point(at.width, y)], width = 1.0, color = hex("#00000022"))
             }
         }
-        window(
-            world,
-            side / 2.0 - window_width / 2.0,
-            at.room_top + 22.0 + window_width / 2.0,
-            window_width,
-            at.room_height * 0.3,
-        )
+        window(world, window_x, window_y, window_width, window_height)
+        herb_pots(world, window_x, sill, window_width)
+        bookshelf(world, 12.0, shelf, side - 24.0)
         rectangle(y = desk_y, width = at.width, height = 34.0, fill = hex("#5a3a22"))
         rectangle(y = desk_y, width = at.width, height = 4.0, fill = hex("#7a5532"))
         candle(world, right + (at.width - right) / 2.0, at.room_top + at.room_height * 0.36)
@@ -472,6 +535,15 @@ fun room(world: World, at: Layout) -> Drawing<Msg> {
         page(world, at)
         for item in world.floaters {
             floater(item, at)
+        }
+        // While the bells ring the room warms a little, gently pulsing.
+        if world.ledger.bell_ringing() {
+            rectangle(
+                y = at.room_top,
+                width = at.width,
+                height = at.room_height,
+                fill = gold().with_alpha(0.06 + 0.06 * wave(world.alive, 1.0)),
+            )
         }
         // Night falls over the whole room; the candle's glow stays.
         rectangle(
@@ -486,16 +558,22 @@ fun room(world: World, at: Layout) -> Drawing<Msg> {
 fun info(world: World, at: Layout) -> Drawing<Msg> {
     ledger = world.ledger
     rate = ledger.lines_per_second()
-    text = "{rate.to_short()} lines/s  ·  page sells for {ledger.page_price().to_short()} silver  ·  {ledger.pages_sold.to_short()} sold"
+    ringing = ledger.bell_ringing()
+    text = if ringing {
+        "The bells ring: x{bell_boost().to_short()} for {clock_text(ledger.bell_left)}  ·  {rate.to_short()} lines/s"
+    } else {
+        "{rate.to_short()} lines/s  ·  page sells for {ledger.page_price().to_short()} silver  ·  {ledger.pages_sold.to_short()} sold"
+    }
     group {
         rectangle(y = at.info_top, width = at.width, height = 30.0, fill = hex("#2b1d14"))
-        centered(text, at.width / 2.0, at.info_top + 8.0, 12.0, muted())
+        centered(text, at.width / 2.0, at.info_top + 8.0, 12.0, if ringing { gold() } else { muted() })
     }
 }
 
-fun tab_button(world: World, at: Layout, tab: Tab, name: String, x: Float) -> Drawing<Msg> {
+fun tab_button(world: World, at: Layout, tab: Tab, name: String, index: Int) -> Drawing<Msg> {
     chosen = world.tab == tab
-    width = at.width / 2.0
+    width = at.width / 3.0
+    x = width * index.to_float()
     size = text_size(name, size = 16.0)
     group {
         rectangle(
@@ -633,6 +711,86 @@ fun upgrade_rows(world: World, at: Layout) -> List<Drawing<Msg>> {
     }).to_list()
 }
 
+// Seconds as "m:ss".
+fun clock_text(seconds: Float) -> String {
+    whole_seconds = seconds.ceiling().to_int()
+    whole = whole_seconds ! whole_seconds : 0
+    minutes = whole / 60
+    rest = whole % 60
+    padded = if rest < 10 { "0{rest}" } else { "{rest}" }
+    "{minutes}:{padded}"
+}
+
+// What a building does, for its row.
+fun building_about(ledger: Ledger, building: Building) -> String {
+    level = ledger.level(building)
+    match building {
+        Building.HerbGarden => {
+            if level > 0 {
+                "Level {level} · {(ledger.garden_rate() * ledger.library_multiplier()).to_short()} lines/s of fresh ink"
+            } else {
+                "Herbs for ink: +{herb_garden_lines_per_level().to_short()} line/s each level."
+            }
+        }
+        Building.BellTower => {
+            if level == 0 {
+                "Ring for x{bell_boost().to_short()} writing, {clock_text(bell_seconds())}."
+            } else if ledger.bell_ringing() {
+                "Ringing: x{bell_boost().to_short()} for {clock_text(ledger.bell_left)}"
+            } else if ledger.can_ring_bell() {
+                "Rested. Ring for x{bell_boost().to_short()}, {clock_text(bell_seconds())}."
+            } else {
+                "The bell rests: rings again in {clock_text(ledger.bell_rest)}"
+            }
+        }
+        Building.Library => {
+            percent = (library_bonus_per_level() * 100.0).to_short()
+            if level > 0 {
+                "Level {level} · all writing x{ledger.library_multiplier().to_short()}"
+            } else {
+                "Old books to copy: +{percent}% writing a level."
+            }
+        }
+    }
+}
+
+fun building_rows(world: World, at: Layout) -> List<Drawing<Msg>> {
+    ledger = world.ledger
+    (for pair in buildings().with_index() {
+        building = pair.second
+        level = ledger.level(building)
+        // A built bell tower's button rings it instead.
+        bell = building == Building.BellTower && level > 0
+        price = if bell {
+            if ledger.bell_ringing() {
+                "Ringing"
+            } else if ledger.can_ring_bell() {
+                "Ring"
+            } else {
+                clock_text(ledger.bell_rest)
+            }
+        } else if ledger.maxed(building) {
+            "Built"
+        } else {
+            ledger.building_cost(building).to_short()
+        }
+        ready = if bell { ledger.can_ring_bell() } else { ledger.can_buy_building(building) }
+        clicked = if bell { Msg.RingBell } else { Msg.BuyBuilding(building) }
+        swatch = if level > 0 { hex(building.color()) } else { hex("#6b5a48") }
+        row(
+            at,
+            pair.first,
+            building.name(),
+            building_about(ledger, building),
+            price,
+            ready,
+            false,
+            swatch,
+            clicked,
+        )
+    }).to_list()
+}
+
 fun duration_text(seconds: Float) -> String {
     minutes_away = (seconds / 60.0).floor().to_int()
     whole = minutes_away ! minutes_away : 0
@@ -683,13 +841,15 @@ fun draw(world: World) -> Scene<Msg> {
     rows = match world.tab {
         Tab.Monks => monk_rows(world, at)
         Tab.Upgrades => upgrade_rows(world, at)
+        Tab.Buildings => building_rows(world, at)
     }
     scene(background = hex("#1e1611")) {
         room(world, at)
         header(world, at)
         info(world, at)
-        tab_button(world, at, Tab.Monks, "Monks", 0.0)
-        tab_button(world, at, Tab.Upgrades, "Upgrades", at.width / 2.0)
+        tab_button(world, at, Tab.Monks, "Monks", 0)
+        tab_button(world, at, Tab.Upgrades, "Upgrades", 1)
+        tab_button(world, at, Tab.Buildings, "Buildings", 2)
         group(items = rows)
         world.away? {
             away_panel(world.away, at)
