@@ -19,7 +19,7 @@ from server import Server, sessions, Invalid
 from http import Request
 from security import hash_password
 from admin import Admin, Administrator, Message
-from browser import Html, text
+from ui import Ui, text
 
 database Blog on sqlite("{database}") {
     table Author {
@@ -71,7 +71,7 @@ class PostAdmin {
         !post.published
     }
 
-    fun view_title(post: Post) -> Html<Message> {
+    fun view_title(post: Post) -> Ui<Message> {
         text(post.title.uppercase())
     }
 

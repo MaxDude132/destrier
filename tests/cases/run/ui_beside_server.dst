@@ -1,0 +1,16 @@
+// A server named `app` beside widgets: the `ui` module's own `app`
+// parameters stay its own (the server's name is replaced only in the
+// program's code).
+from server import Server
+from ui import App, Ui, Step, text
+
+fun view(count: Int) -> Ui<Int> {
+    text("{count}")
+}
+
+fun update(count: Int, message: Int) -> Step<Int, Int> {
+    Step(count + message)
+}
+
+app = Server()
+print(App(0, view, update).test().send(2).ui_text())

@@ -248,6 +248,7 @@ fn page_source(spec: &AdminSpec, copier: &Copier) -> (String, HashMap<String, St
     out.push_str(
         "from admin import Schema, Table, Column, Views, Message, admin_state, admin_view, admin_update\n\
          from browser import Page, Head, Html, script\n\
+         from ui import web_piece, web_base_css\n\
          from json import Json, parse\n\
          from time import Date, Instant\n",
     );
@@ -286,7 +287,11 @@ fn page_source(spec: &AdminSpec, copier: &Copier) -> (String, HashMap<String, St
                 &format!("view_{}", view_method(table, field)),
                 "found",
             );
-            let _ = writeln!(out, "                {} => {call}", quoted(field));
+            let _ = writeln!(
+                out,
+                "                {} => web_piece({call})",
+                quoted(field)
+            );
         }
         out.push_str("                _ => none\n            }\n        }\n");
     }
@@ -304,7 +309,7 @@ fn page_source(spec: &AdminSpec, copier: &Copier) -> (String, HashMap<String, St
         let call = method_call(table, &admin, "view_panel", "found");
         let _ = write!(
             out,
-            "        {slug} => match parse<{class}>(row.to_string()) {{\n            Failure(error) => none\n            found => {call}\n        }}\n",
+            "        {slug} => match parse<{class}>(row.to_string()) {{\n            Failure(error) => none\n            found => web_piece({call})\n        }}\n",
             slug = quoted(&table.slug),
         );
     }
@@ -319,10 +324,20 @@ fn page_source(spec: &AdminSpec, copier: &Copier) -> (String, HashMap<String, St
         out,
         "schema = Schema({title}, [\n{tables}\n])\n\
          head = Head(title = {title}, tags = [script({tailwind})])\n\
-         Page(admin_state(schema, Views(admin_cell, admin_panel)), admin_view, admin_update, opened = Message.Opened, head = head).start()\n",
+         Page(admin_state(schema, Views(admin_cell, admin_panel, {style})), admin_view, admin_update, opened = Message.Opened, head = head).start()\n",
         title = quoted(&spec.title),
         tables = tables.join(",\n"),
         tailwind = quoted(TAILWIND),
+        // The widgets' stylesheet, when a view gives widgets.
+        style = if spec
+            .tables
+            .iter()
+            .any(|table| !table.views.is_empty() || table.methods.contains_key("view_panel"))
+        {
+            "web_base_css()"
+        } else {
+            "\"\""
+        },
     );
     (out, names)
 }

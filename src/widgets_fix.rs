@@ -134,9 +134,6 @@ pub fn migrate(text: &str) -> Option<Migrated> {
                     browser.insert(bound, name.name.clone());
                 }
                 "graphics" if name.name == "canvas" => canvas = Some(bound),
-                // The admin's views are still HTML (until it is built on
-                // widgets).
-                "admin" => return None,
                 _ => {}
             }
         }

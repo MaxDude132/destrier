@@ -1568,14 +1568,14 @@ class App<S, M> {
 
     // The app as a page of the browser: its widgets as HTML.
     fun page() -> Page<S, M> {
-        app = self
+        shown_app = self
         fun shown(state: S) -> Html<M> {
-            web_root(app.view(state), app.theme, app.dark_theme)
+            web_root(shown_app.view(state), shown_app.theme, shown_app.dark_theme)
         }
         fun routed(route: Route<S, M>) -> PageRoute<S, M> {
             fun show(state: S, location: Location) -> Html<M>? {
                 found = route.show(state, location)
-                found? { web_root(found, app.theme, app.dark_theme) } else { none }
+                found? { web_root(found, shown_app.theme, shown_app.dark_theme) } else { none }
             }
             PageRoute(route.path, show)
         }
@@ -2110,6 +2110,24 @@ fun web_root<M>(ui: Ui<M>, theme: Theme, dark: Theme?) -> Html<M> {
     css = base_css(theme, dark) + rules.join("")
     sheet: Html<M> = Html.UnsafeHtml("style", [], css)
     Html.Element("div", [Attribute.Property("class", "ui-root")], [sheet, lowered.html])
+}
+
+// A widget as a piece of a page that is not an app, such as a cell of the
+// admin: its HTML after a `style` element with its own rules. The page
+// holds `web_base_css()` once.
+fun web_piece<M>(ui: Ui<M>) -> Html<M> {
+    lowered = lower(ui, Theme())
+    if lowered.rules.is_empty() {
+        return lowered.html
+    }
+    sheet: Html<M> = Html.UnsafeHtml("style", [], lowered.rules.join(""))
+    Html.Element("span", [Attribute.Property("style", "display:contents")], [sheet, lowered.html])
+}
+
+// The stylesheet every widget's kind needs (`ui-column`, `ui-button`...),
+// for a page holding `web_piece`s.
+fun web_base_css() -> String {
+    base_css(Theme(), none)
 }
 
 private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
