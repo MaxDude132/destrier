@@ -1311,6 +1311,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "bytes_text" => vec!["bytes".into()],
             "asset" => vec!["path".into()],
             "graphics_images" => vec!["images".into()],
+            "graphics_frame" => vec![
+                "list".into(),
+                "files".into(),
+                "width".into(),
+                "height".into(),
+            ],
             "graphics_measure" => vec![
                 "text".into(),
                 "font".into(),
@@ -1807,6 +1813,22 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.release(files.value, &files.ty)?;
                 Value {
                     value: self.int_from_count(found)?.into(),
+                    ty: CType::Int,
+                }
+            }
+            "graphics_frame" => {
+                let [list, files, width, height] =
+                    <[Value<'ctx>; 4]>::try_from(values).expect("four arguments");
+                let count = self
+                    .call_runtime_value(
+                        "destrier_graphics_frame",
+                        &[list.value, files.value, width.value, height.value],
+                    )?
+                    .into_int_value();
+                self.release(list.value, &list.ty)?;
+                self.release(files.value, &files.ty)?;
+                Value {
+                    value: self.int_from_count(count)?.into(),
                     ty: CType::Int,
                 }
             }

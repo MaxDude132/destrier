@@ -15,7 +15,7 @@ An app is built the way [pages](browser.md) are:
 
 Frames, keys, clicks and resizes become messages. The runtime calls `update`, then `draw`, and the GPU draws the scene. Nothing in the program draws directly, and nothing waits.
 
-> The module is built in stages. It has 2D shapes with outlines, lines, images and sprite sheets; boxes, spheres, floors, meshes and glTF models in 3D, with materials, textures, suns and lamps; text (labels, paragraphs, measuring, labels in 3D); keys, the pointer, clicks on 2D shapes, text and 3D solids, and the window's title; in a browser it draws with WebGPU, or WebGL2 where WebGPU is missing. Drawings inside pages and sound come in the next stages.
+> The module is built in stages. It has 2D shapes with outlines, lines, images and sprite sheets; boxes, spheres, floors, meshes and glTF models in 3D, with materials, textures, suns and lamps; text (labels, paragraphs, measuring, labels in 3D); keys, the pointer, clicks on 2D shapes, text and 3D solids, and the window's title; in a browser it draws with WebGPU, or WebGL2 where WebGPU is missing. A scene can also be drawn inside a page, as one of its elements. Sound comes in the next stage.
 
 ## A spinning cube
 
@@ -290,6 +290,48 @@ scene #000000
 ```
 
 A model is read once, the first time it is drawn, and kept; its images go into the atlas like other images.
+
+## Drawings in pages
+
+`canvas(scene, width, height)` shows a scene inside a page (see [browser](browser.md)): it is an `Html<M>` element like `div` or `button`, so a page can put a board, a chart or a 3D view among its text and forms. The scene's `on_click` messages go to the page's `update`, found in the scene's own pixels, 2D items and 3D solids alike. `width` and `height` are the drawing's size in CSS pixels (default 300 by 150); `classes`, `id` and `style` are added to the element.
+
+```destrier
+from browser import Page, Html, Step, div, p
+from graphics import Scene, Color, scene, rectangle, canvas
+
+enum Msg {
+    Pick { name: String }
+}
+
+fun palette() -> Scene<Msg> {
+    scene {
+        rectangle(x = 10.0, y = 10.0, width = 60.0, height = 60.0, fill = Color.hex("#c0392b"), on_click = Msg.Pick("red"))
+        rectangle(x = 80.0, y = 10.0, width = 60.0, height = 60.0, fill = Color.hex("#27ae60"), on_click = Msg.Pick("green"))
+    }
+}
+
+fun view(picked: String) -> Html<Msg> {
+    div {
+        canvas(palette(), width = 150.0, height = 80.0)
+        p { "Picked: {picked}" }
+    }
+}
+
+fun update(picked: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Pick { name } => Step(name)
+    }
+}
+
+page = Page("nothing", view, update)
+print(page.test().click_drawing(100.0, 40.0).html())
+```
+
+```text output
+<div><canvas data-width="150" data-height="80" style="display:block;width:150px;height:80px;touch-action:none"></canvas><p>Picked: green</p></div>
+```
+
+The page draws the scene again each time its view changes, with WebGPU or WebGL2 like an app; a page may hold several drawings. The scene is a plain value of the view, so it changes with the state, as the rest of the page does. A drawing has no `on_frame` or keys of its own: the page's commands (timers) and events are used for that. `click_drawing(x, y)` on a `PageTest` clicks the page's first drawing at a point of its scene. `examples/seat_picker.dst` picks seats in a drawing and lists them beside it.
 
 ## Testing an app
 

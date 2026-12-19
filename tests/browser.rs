@@ -2214,3 +2214,37 @@ fn a_graphics_app_draws_text_the_same_with_webgpu_and_webgl2() {
         assert_eq!(atlas(gpu), atlas(gl));
     }
 }
+
+#[test]
+fn a_page_shows_a_drawing_and_sends_its_clicks() {
+    if !tools() {
+        return;
+    }
+    let work = work("seats");
+    copy(
+        &root().join("examples/seat_picker.dst"),
+        &work.join("seat_picker.dst"),
+    );
+    // Seat A1, seat C3, nothing (above the seats), A1 again (put back), then
+    // the page's own button.
+    let shown = page(
+        &work,
+        "seat_picker.dst",
+        r#"[{"point":[45,145]},{"point":[125,225]},{"point":[10,10]},{"point":[45,145]},{"click":"Clear"}]"#,
+    );
+    assert!(
+        shown[0].contains(r#"<canvas data-width="400" data-height="320" style="display:block;width:400px;height:320px;touch-action:none"></canvas>"#),
+        "{}",
+        shown[0]
+    );
+    assert!(shown[0].contains("No seat picked yet."), "{}", shown[0]);
+    assert!(shown[1].contains("<li>A1</li>"), "{}", shown[1]);
+    assert!(
+        shown[2].contains("<ul><li>A1</li><li>C3</li></ul>"),
+        "{}",
+        shown[2]
+    );
+    assert_eq!(shown[3], shown[2]);
+    assert!(shown[4].contains("<ul><li>C3</li></ul>"), "{}", shown[4]);
+    assert!(shown[5].contains("No seat picked yet."), "{}", shown[5]);
+}

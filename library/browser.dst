@@ -60,6 +60,12 @@ enum Handler<M> {
     Checked { make: (Bool) -> M }
     // A message made from a form's named fields (`on_submit_form`).
     Form { make: (String) -> M }
+    // A message, or none, made from what the event gives (a click on a
+    // drawing: where it is).
+    Maybe { make: (String) -> M? }
+    // A drawing's frame (graphics `canvas`): made for the page to draw
+    // when it shows the element; gives the frame's number of segments.
+    Draw { paint: () -> Int }
 }
 
 // An attribute of an element, or an event it listens to.
@@ -2683,6 +2689,19 @@ class PageTest<S, M> {
         }
     }
 
+    // The page after a click at (`x`, `y`) in its first drawing (a graphics
+    // `canvas`), in the drawing's own pixels: the item there with `on_click`
+    // sends its message; unchanged when there is none.
+    fun click_drawing(x: Float, y: Float) -> PageTest<S, M> {
+        match first_drawing(page_view(self.page, self.state, self.location)) {
+            none => self
+            make => match make("{x}\n{y}") {
+                none => self
+                message => self.send(message)
+            }
+        }
+    }
+
     // The page's head as the build writes it into index.html (without the
     // tags the build adds itself: charset, viewport and the page's script).
     fun head_html() -> String {
@@ -2692,6 +2711,30 @@ class PageTest<S, M> {
     // The view of the current state as HTML text.
     fun html() -> String {
         html_text(page_view(self.page, self.state, self.location))
+    }
+}
+
+// The click handler of the first drawing in a view.
+private fun first_drawing<M>(html: Html<M>) -> ((String) -> M?)? {
+    fun own(each: Attribute<M>) -> ((String) -> M?)? {
+        match each {
+            Attribute.Event { name, handler } => match handler {
+                Handler.Maybe { make } => make
+                _ => none
+            }
+            _ => none
+        }
+    }
+    match html {
+        Html.Element { tag, attributes, children } => {
+            found = if tag == "canvas" { attributes.map(own).present().first() } else { none }
+            found? {
+                found
+            } else {
+                children.map(first_drawing).present().first()
+            }
+        }
+        _ => none
     }
 }
 
@@ -2986,6 +3029,14 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
             }
         }
     }
+    if kind == "draw" {
+        // A drawing's frame, for the page to draw (see graphics `canvas`).
+        painted = match running.handlers.get(number) {
+            Handler.Draw { paint } => paint()
+            _ => -1
+        }
+        return Reacted(running, painted.to_string())
+    }
     if kind == "render" {
         return Reacted(running, ready_made(running.page, rest.get(0) ?? "/", rest.get(1) ?? ""))
     }
@@ -3022,6 +3073,8 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
             Handler.Value { make } => make(rest.join("\n"))
             Handler.Checked { make } => make(rest.get(0) ?? "" == "true")
             Handler.Form { make } => make(rest.join("\n"))
+            Handler.Maybe { make } => make(rest.join("\n"))
+            Handler.Draw { paint } => none
             none => none
         }
         "fetched" => match running.waiting.get(number) {

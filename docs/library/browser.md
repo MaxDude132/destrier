@@ -627,7 +627,7 @@ Map("name" -> "destrier")
 
 ## Testing a page
 
-`page.test()` gives a `PageTest` that runs without a browser: `send(message)` gives the page after `update`, `submit(fields)` the page after its form read into a class was sent, `open(url)` the page after it went to a URL, `state` is its state, `location` where it is, `run` the commands the last update gave, and `html()` its view as HTML text. Commands are not run; send the message they would send instead, as above.
+`page.test()` gives a `PageTest` that runs without a browser: `send(message)` gives the page after `update`, `submit(fields)` the page after its form read into a class was sent, `open(url)` the page after it went to a URL, `state` is its state, `location` where it is, `run` the commands the last update gave, `html()` its view as HTML text, and `click_drawing(x, y)` the page after a click on its first drawing (`canvas` of [graphics](graphics.md)) at a point of its scene. Commands are not run; send the message they would send instead, as above.
 
 ## With a Destrier server
 
