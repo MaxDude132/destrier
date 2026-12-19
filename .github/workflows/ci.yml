@@ -147,13 +147,16 @@ jobs:
         if: matrix.wine
         run: |
           sudo apt-get install -y gcc-mingw-w64-x86-64-posix wine64
+          # Wine 9 names its 64-bit loader wine64; Wine 10 has one `wine`.
+          wine=$(command -v wine64 || command -v wine)
+          if [ -x /usr/lib/wine/wine64 ]; then wine=/usr/lib/wine/wine64; fi
           mkdir -p "$RUNNER_TEMP/wine"
           {
             echo "WINEPREFIX=$RUNNER_TEMP/wine"
-            echo "DESTRIER_WINE=/usr/lib/wine/wine64"
+            echo "DESTRIER_WINE=$wine"
             echo "DESTRIER_CASES_WINE=1"
           } >> "$GITHUB_ENV"
-          WINEPREFIX="$RUNNER_TEMP/wine" WINEDEBUG=-all /usr/lib/wine/wine64 wineboot -i || true
+          WINEPREFIX="$RUNNER_TEMP/wine" WINEDEBUG=-all "$wine" wineboot -i || true
       - run: cargo test --no-fail-fast ${{ matrix.tests }}
       - name: Doc tests
         if: matrix.group == 'runtime'
