@@ -112,6 +112,7 @@ built spinning_cube-web
 - `download(url, done)`: reads a file from the web as `Bytes` (an image for `sprite`, say), beside the app; `done` gets `none` when there is no answer or it is not a success;
 - `open_url(url)`: opens a web page in the system's browser (a new tab in a page), `mailto:` and `tel:` in the system's app for them; other kinds of URLs are not opened (`opens(url)` says which are);
 - `text_area(x, y, width, height, cursor)`: tells the system's input methods (for Chinese, Japanese, Korean...) where the text being typed is, so that their candidates show by it; `App.on_composing` gets the text one composes before it is typed (`""` when it ends);
+- `window_icon(image)`: sets the window's icon (in its title bar and the task bar) from an image's `Bytes`, such as `asset("icon.png")`; nothing in a page, nor on macOS, where an app's icon is its bundle's;
 - `access_tree(tree)`: tells screen readers what the window shows (see below); `App.on_access` gets what they ask for;
 - `clock(done)`: reads the wall clock and sends `done(time)`, an `Instant` of the [time](random-and-time.md) module. With `on_show`, it is how an idle game counts the time it was away: `Msg.Shown => Step(game, [clock(Msg.Now)])`.
 
@@ -134,6 +135,8 @@ The [`ui`](ui.md#screen-readers) module tells screen readers about its widgets b
 | level | A heading's level; 0 for none. |
 | states | Letters: `f` takes the focus, `c` can be pressed, `t`/`o` toggled on/off, `d` turned off, `e`/`x` expanded/collapsed, `s` selected, `+` steps up and down. |
 | label, value, tooltip | Text (a slider's value is between 0 and 1). |
+
+A line `language <code>` after the first one (`language fr`) says which language the window speaks.
 
 `App(..., on_access = Msg.Asked)` gets what a screen reader asks for: `"0 on"` when one starts listening (until then, there is no need to tell the tree), `"<id> press"`, `"<id> focus"`, `"<id> up"`, `"<id> down"` and `"<id> set <text>"` (a field's new text).
 

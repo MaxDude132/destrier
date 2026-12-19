@@ -1932,6 +1932,7 @@ private fun desk_of<S, M>(test: AppTest<S, M>, width: Float, height: Float) -> D
         Point(-1.0, -1.0),
         "",
         Map(),
+        language = test.app.head.language,
     )
 }
 
@@ -2959,6 +2960,9 @@ private class Desk<S> {
     reader: Bool = false
     told: String = ""
     ids: Map<String, Int> = Map()
+    // The language of what it shows, for screen readers: the head's, then
+    // `language`'s.
+    language: String = ""
 }
 
 // What reaches the window's `update`: the app's messages, and the events
@@ -2983,6 +2987,8 @@ private enum Felt<M> {
     Composing { text: String }
     // What a screen reader asks for (see `graphics`'s `App.on_access`).
     Access { line: String }
+    // The image of the head's `icon`, read from its URL.
+    Iconed { bytes: Bytes? }
 }
 
 // Runs the app in a window until it is closed.
@@ -3125,6 +3131,55 @@ private fun access_told<S, M>(app: App<S, M>, moved: Moved<Desk<S>, Felt<M>>) ->
     Moved(kept, moved.run.append(telling))
 }
 
+// The window's icon, from the head's `icon` (`<link rel="icon">`): an
+// image inside its URL at once, else read from its URL (a path through
+// `server`), as images are.
+private fun icon_orders<S, M>(app: App<S, M>) -> List<Order<Felt<M>>> {
+    fun href(tag: HeadTag) -> String? {
+        fun named(pair: Pair<String, String>) -> Bool {
+            pair.first == "rel"
+        }
+        fun linked(pair: Pair<String, String>) -> Bool {
+            pair.first == "href"
+        }
+        rel = tag.attributes.filter(named).first()
+        is_icon = rel? { rel.second.split(" ").contains("icon") } else { false }
+        if tag.tag != "link" || !is_icon {
+            return none
+        }
+        found = tag.attributes.filter(linked).first()
+        found? { found.second } else { none }
+    }
+    none_yet: List<Order<Felt<M>>> = []
+    source = app.head.tags.map(href).filter(present).first()
+    url = source? { source } else {
+        return none_yet
+    }
+    if url.starts_with("data:") {
+        comma = url.index_of(",") ?? url.length()
+        read = Bytes.from_base64(url.slice(comma + 1, url.length()))
+        return read? {
+            setting: Order<Felt<M>> = Order.Icon(read)
+            [setting]
+        } else {
+            none_yet
+        }
+    }
+    if url.starts_with("/") && app.server.is_empty() {
+        return none_yet
+    }
+    full = if url.starts_with("/") { server_url(app.server, url) } else { url }
+    fun read(bytes: Bytes?) -> Felt<M> {
+        of_app(app, Felt.Iconed(bytes))
+    }
+    reading: Order<Felt<M>> = Order.Download(full, read)
+    [reading]
+}
+
+private fun present(value: String?) -> Bool {
+    value? { true } else { false }
+}
+
 // The window after a screen reader asked for `line` (see `graphics`'s
 // `App.on_access`): to listen ("0 on"), or to press, focus, step or set
 // the text of the widget of a node.
@@ -3221,7 +3276,8 @@ private fun access_text<S, M>(app: App<S, M>, desk: Desk<S>, laid: Laid<M>) -> T
     first = Walk([], desk.ids.with("", 1), [], Map(), "")
     walked = laid.boxes.fold(first, add)
     focus = walked.done.get(desk.focus) ?? 1
-    Told((["focus {focus}"] + walked.lines).join("\n") + "\n", walked.ids)
+    language = if desk.language == "" { [] } else { ["language {access_clean(desk.language)}"] }
+    Told((["focus {focus}"] + language + walked.lines).join("\n") + "\n", walked.ids)
 }
 
 // Text on one line of the tree: no tabs or line breaks.
@@ -3446,7 +3502,16 @@ private fun felt_moved<S, M>(
                 none => []
                 make => [Command.After(0, make(desk.location))]
             }
-            obeyed(app, desk, app.run + opening)
+            started = obeyed(app, desk.with(language = app.head.language), app.run + opening)
+            Moved(started.state, icon_orders(app) + started.run)
+        }
+        Felt.Iconed { bytes } => {
+            bytes? {
+                setting: Order<Felt<M>> = Order.Icon(bytes)
+                Moved(desk, [setting])
+            } else {
+                stay(app, desk)
+            }
         }
         Felt.Message { message } => {
             step = app.update(desk.state, message)
@@ -4155,6 +4220,7 @@ private fun obeyed<S, M>(
             Command.Load { key, done } => with(Order.Load(key, felt_of(done)))
             Command.Remove { key } => with(Order.Remove(key))
             Command.Title { text } => with(Order.Title(text))
+            Command.Language { code } => sofar.with(state = sofar.state.with(language = code))
             Command.Sound { sound } => with(Order.Sound(sound))
             Command.Go { url } => went(sofar, url, sofar.state.history.append(sofar.state.url))
             Command.Replace { url } => went(sofar, url, sofar.state.history)

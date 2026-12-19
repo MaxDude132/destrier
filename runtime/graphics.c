@@ -2624,6 +2624,9 @@ static struct {
     void *(*Metal_CreateView)(SDLWindow *window);
     void *(*Metal_GetLayer)(void *view);
     bool (*SetTextInputArea)(SDLWindow *window, const int *rect, int cursor);
+    void *(*CreateSurfaceFrom)(int width, int height, uint32_t format, void *pixels, int pitch);
+    void (*DestroySurface)(void *surface);
+    bool (*SetWindowIcon)(SDLWindow *window, void *surface);
 } sdl;
 
 // The window, once open (for the input methods' area).
@@ -2761,6 +2764,9 @@ static void graphics_load_sdl(void) {
     *(void **)&sdl.Metal_CreateView = dlsym(library, "SDL_Metal_CreateView");
     *(void **)&sdl.Metal_GetLayer = dlsym(library, "SDL_Metal_GetLayer");
     *(void **)&sdl.SetTextInputArea = dlsym(library, "SDL_SetTextInputArea");
+    *(void **)&sdl.CreateSurfaceFrom = dlsym(library, "SDL_CreateSurfaceFrom");
+    *(void **)&sdl.DestroySurface = dlsym(library, "SDL_DestroySurface");
+    *(void **)&sdl.SetWindowIcon = dlsym(library, "SDL_SetWindowIcon");
 }
 
 static void graphics_load_wgpu(void) {
@@ -4373,6 +4379,45 @@ static bool graphics_fetches_running(void) {
     return running;
 }
 
+// Sets the window's icon from an image's file, given as base64 (`icon`
+// requests). DESTRIER_ICON_CAPTURE names a file that gets the image's
+// size instead ("width height"), for tests.
+static void graphics_window_icon(const char *text, size_t length) {
+    String *encoded = destrier_string_new(text, (int64_t)length);
+    String *bytes = destrier_bytes_from_base64(encoded);
+    destrier_release(encoded);
+    if (bytes == NULL) {
+        return;
+    }
+    int width = 0, height = 0, channels = 0;
+    unsigned char *pixels = NULL;
+    if (bytes->length > 0 && bytes->length < INT32_MAX) {
+        pixels = stbi_load_from_memory((const unsigned char *)bytes->bytes, (int)bytes->length,
+                                       &width, &height, &channels, 4);
+    }
+    destrier_release(bytes);
+    if (pixels == NULL) {
+        return;
+    }
+    const char *capture = getenv("DESTRIER_ICON_CAPTURE");
+    if (capture != NULL && capture[0] != '\0') {
+        FILE *file = fopen(capture, "w");
+        if (file != NULL) {
+            fprintf(file, "%d %d\n", width, height);
+            fclose(file);
+        }
+    } else if (graphics_window != NULL && sdl.CreateSurfaceFrom != NULL &&
+               sdl.SetWindowIcon != NULL && sdl.DestroySurface != NULL) {
+        // SDL_PIXELFORMAT_ABGR8888: the bytes R, G, B, A in order.
+        void *surface = sdl.CreateSurfaceFrom(width, height, 0x16762004u, pixels, width * 4);
+        if (surface != NULL) {
+            sdl.SetWindowIcon(graphics_window, surface);
+            sdl.DestroySurface(surface);
+        }
+    }
+    stbi_image_free(pixels);
+}
+
 // Screen readers: the runtime's accessibility library (`destrier_access`,
 // AccessKit behind four C functions) loaded as the window opens. `ui`
 // tells it the window's tree ("access" requests) and gets back what a
@@ -4581,6 +4626,8 @@ static void graphics_serve(void) {
                 graphics_open_url(key, (size_t)key_length);
             } else if (strcmp(kind, "access") == 0) {
                 graphics_access_tell(key, (size_t)key_length);
+            } else if (strcmp(kind, "icon") == 0) {
+                graphics_window_icon(key, (size_t)key_length);
             } else if (strcmp(kind, "copy") == 0) {
                 graphics_copy(key, (size_t)key_length);
             } else if (strcmp(kind, "paste") == 0) {

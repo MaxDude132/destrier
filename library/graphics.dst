@@ -804,6 +804,8 @@ enum Command<M> {
     Media { action: String, id: String, url: String, video: Bool, seconds: Float }
     // What the window shows, for screen readers (see `access_tree`).
     Access { tree: String }
+    // The window's icon (see `window_icon`).
+    Icon { image: Bytes }
 
     // A sound command, as one of the app's: `[play(asset("ding.ogg"))]`.
     fun from(sound: SoundCommand) -> Command<M> {
@@ -918,6 +920,14 @@ fun text_area<M>(x: Float, y: Float, width: Float, height: Float, cursor: Float 
 // nothing happens.
 fun access_tree<M>(tree: String) -> Command<M> {
     Command.Access(tree)
+}
+
+// Sets the window's icon, shown in its title bar and the task bar: an
+// image's file (PNG, JPEG...), `asset("icon.png")` or downloaded. Nothing
+// in a page (its head's `icon` is the tab's) nor on macOS, where an app's
+// icon is its bundle's (`dst bundle --icon`).
+fun window_icon<M>(image: Bytes) -> Command<M> {
+    Command.Icon(image)
 }
 
 // Whether `open_url` opens `url`: web pages, mail and phone numbers.
@@ -1413,6 +1423,7 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
             }
             Command.TextArea { x, y, width, height, cursor } => sofar.with(text = sofar.text + request("text_area", 0, "{x} {y} {width} {height} {cursor}", ""))
             Command.Access { tree } => sofar.with(text = sofar.text + request("access", 0, tree, ""))
+            Command.Icon { image } => sofar.with(text = sofar.text + request("icon", 0, image.to_base64(), ""))
             Command.Open { url } => if opens(url) && !url.contains("\n") {
                 sofar.with(text = sofar.text + request("open", 0, url, ""))
             } else {

@@ -171,5 +171,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Italic (slanted), tooltips, nested menus and input methods in a window | 2026-12-19 | [item 209](spec-questions.md#item-209) |
 | Screen readers in a window, through AccessKit in a library loaded at run time | 2026-12-19 | [item 210](spec-questions.md#item-210) |
 | `dst fix` rewrites tables, selects, labels and other input kinds into widgets | 2026-12-19 | [item 211](spec-questions.md#item-211) |
+| A window takes its icon and language from the head; status and meta stay web-only | 2026-12-19 | [item 212](spec-questions.md#item-212) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

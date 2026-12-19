@@ -12,10 +12,12 @@
 //!
 //! ```text
 //! focus <id>
+//! language <code>
 //! <id>\t<parent>\t<role>\t<x> <y> <width> <height>\t<level>\t<states>\t<label>\t<value>\t<tooltip>
 //! ```
 //!
-//! The first node is the root (its parent is `-`); a parent comes before its
+//! The `language` line (the window's, such as `en` or `fr`) may be left
+//! out. The first node is the root (its parent is `-`); a parent comes before its
 //! children, and children keep their order. States are letters: `f` can take
 //! focus, `c` can be pressed, `t`/`o` toggled on/off, `d` disabled, `e`/`x`
 //! expanded/collapsed, `s` selected, `+` can go up and down (sliders).
@@ -31,11 +33,16 @@ use std::sync::{Arc, Mutex};
 /// Reads the tree text into a full AccessKit update, or says which line is wrong.
 pub fn parse_tree(text: &str) -> Result<TreeUpdate, String> {
     let mut focus = None;
+    let mut language: Option<String> = None;
     let mut root = None;
     let mut order: Vec<(u64, Node)> = Vec::new();
     let mut children: Vec<(u64, u64)> = Vec::new();
     for (number, line) in text.lines().enumerate() {
         if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("language ") {
+            language = Some(rest.trim().to_string());
             continue;
         }
         if let Some(rest) = line.strip_prefix("focus ") {
@@ -140,6 +147,11 @@ pub fn parse_tree(text: &str) -> Result<TreeUpdate, String> {
             .collect();
         if !own.is_empty() {
             node.set_children(own);
+        }
+        if id == root
+            && let Some(language) = &language
+        {
+            node.set_language(language.as_str());
         }
         nodes.push((NodeId(id), node));
     }
@@ -405,7 +417,7 @@ pub unsafe extern "C" fn destrier_access_take(buffer: *mut c_char, size: usize) 
 mod tests {
     use super::*;
 
-    const TREE: &str = "focus 3\n\
+    const TREE: &str = "focus 3\nlanguage fr\n\
         1\t-\twindow\t0 0 400 300\t0\t\tNotes\t\t\n\
         2\t1\theading\t10 10 200 30\t1\t\tToday\t\t\n\
         3\t1\ttext_input\t10 50 200 30\t0\tf\tTitle\tMilk\tWhat to buy\n\
@@ -418,6 +430,7 @@ mod tests {
         assert_eq!(update.tree.unwrap().root, NodeId(1));
         let (_, window) = &update.nodes[0];
         assert_eq!(window.role(), Role::Window);
+        assert_eq!(window.language(), Some("fr"));
         assert_eq!(window.children(), &[NodeId(2), NodeId(3), NodeId(4)]);
         let (_, heading) = &update.nodes[1];
         assert_eq!(heading.level(), Some(1));
