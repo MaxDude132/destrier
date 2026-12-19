@@ -2058,6 +2058,22 @@ int64_t destrier_graphics_pick(List *list, List *files, double width, double hei
     return found >= 0 ? found : -1;
 }
 
+// A drawing's frame in a page (`graphics_frame` in Destrier, for graphics
+// `canvas`): encodes `list`, drawing `files`, for a surface of `width` by
+// `height` logical pixels, as the frame `destrier.js` reads next; gives its
+// number of segments (0 for a malformed list). The files are kept until
+// the next frame.
+int64_t destrier_graphics_frame(List *list, List *files, double width, double height) {
+    destrier_retain(files);
+    if (graphics_images_list != NULL) {
+        destrier_release(graphics_images_list);
+    }
+    graphics_images_list = files;
+    graphics_encode(&graphics_frame, (const double *)list->data, list->length,
+                    width > 0 ? width : 1.0, height > 0 ? height : 1.0);
+    return graphics_frame.problem != NULL ? 0 : (int64_t)graphics_frame.segment_count;
+}
+
 #ifndef DESTRIER_WEB
 // Lets go of the images and models read, and of the last frame (at the
 // end of the program, so that they are not counted as leaks).

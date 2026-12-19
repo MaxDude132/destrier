@@ -62,6 +62,10 @@ Text is laid out and drawn by the runtime, the same C on the desktop and in a pa
 
 A 3D label always faces the eye and is sized in metres: a name over a character or a price over a shelf reads from every side, and it is hidden by what stands in front of it, like the solids around it.
 
+## Drawings in pages
+
+A scene in a page is an element (`canvas(scene)` gives an `Html<M>`), not a second app: the page keeps one state, one `update` and one set of messages, and the scene is part of its view, like a list or a form. A separate app mounted in a page was set aside because two states would have to be kept in step by messages between them. The runtime draws the scenes after each patch of the page, with the same drawers as apps; clicks are found in C from the same triangles and come back as the scene's own messages, so `on_click` means the same in a window and in a page. A drawing is drawn only when the page's view changes, so a still drawing costs nothing.
+
 ## What comes next
 
-Drawings inside pages, sound, shipping apps as bundles, then widgets. The plan, with the reasons for each choice, is in the design document of 2026-12-18; each stage is its own change.
+Sound, shipping apps as bundles, then widgets. The plan, with the reasons for each choice, is in the design document of 2026-12-18; each stage is its own change.

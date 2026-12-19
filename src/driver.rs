@@ -475,6 +475,7 @@ impl Uses {
                 "destrier_graphics_run",
                 "destrier_graphics_pick",
                 "destrier_graphics_measure",
+                "destrier_graphics_frame",
             ]
             .iter()
             .any(|name| module.get_function(name).is_some())
@@ -1474,8 +1475,16 @@ pub fn build_web(
     let write_error =
         |error: std::io::Error| BuildError::Tool(format!("cannot write the runtime: {error}"));
     let runtime = work.path.join("runtime.c");
-    // An app's page gets the graphics part (its encoder and exports).
-    let graphics = module.get_function("destrier_graphics_run").is_some();
+    // An app's page, or a page drawing scenes (graphics `canvas`, text
+    // measured), gets the graphics part (its encoder and exports).
+    let graphics = [
+        "destrier_graphics_run",
+        "destrier_graphics_pick",
+        "destrier_graphics_measure",
+        "destrier_graphics_frame",
+    ]
+    .iter()
+    .any(|name| module.get_function(name).is_some());
     let mut source = RUNTIME.to_string();
     if graphics {
         source.push_str("\n#include \"graphics.c\"\n");

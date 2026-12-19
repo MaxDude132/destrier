@@ -243,13 +243,27 @@ function setAttributes(element, old, attributes, send) {
     }
   }
   for (const [name, value] of Object.entries(attributes)) {
-    if (name.startsWith("on:")) {
+    if (name === "on:draw") {
+      // A drawing (graphics `canvas`): drawn after the view is patched.
+      element.__destrier.draw = value;
+      drawings.add(element);
+    } else if (name.startsWith("on:")) {
       const event = name.slice(3);
       if (!(event in element.__destrier)) {
         element.addEventListener(event, (happened) => {
           const id = element.__destrier[event];
           if (id === undefined) return;
           if (event === "submit") happened.preventDefault();
+          if (element.__destrier.draw !== undefined && event.startsWith("pointer")) {
+            // A drawing's point, in the scene's own pixels.
+            const box = element.getBoundingClientRect();
+            const width = Number(element.getAttribute("data-width")) || box.width;
+            const height = Number(element.getAttribute("data-height")) || box.height;
+            const x = ((happened.clientX - box.left) * width) / (box.width || 1);
+            const y = ((happened.clientY - box.top) * height) / (box.height || 1);
+            send(`event ${id}\n${x}\n${y}`);
+            return;
+          }
           const target = happened.target;
           if (event === "keydown" || event === "keyup") {
             const key = keyName(happened);
@@ -721,6 +735,14 @@ async function webGpuDrawer(canvas) {
     while (room < bytes) room *= 2;
     return device.createBuffer({ size: room, usage: usage | GPUBufferUsage.COPY_DST });
   };
+  const upload = (top, rows, pixels) => {
+    device.queue.writeTexture(
+      { texture: atlas, origin: [0, top] },
+      pixels,
+      { bytesPerRow: GRAPHICS_ATLAS * 4, rowsPerImage: rows },
+      [GRAPHICS_ATLAS, rows],
+    );
+  };
   let vertices = null;
   let uniforms = null;
   let group = null;
@@ -744,14 +766,7 @@ async function webGpuDrawer(canvas) {
       }
       device.queue.writeBuffer(uniforms, 0, views);
     }
-    if (atlasRows > 0) {
-      device.queue.writeTexture(
-        { texture: atlas, origin: [0, atlasTop] },
-        pixels,
-        { bytesPerRow: GRAPHICS_ATLAS * 4, rowsPerImage: atlasRows },
-        [GRAPHICS_ATLAS, atlasRows],
-      );
-    }
+    if (atlasRows > 0) upload(atlasTop, atlasRows, pixels);
     const commands = device.createCommandEncoder();
     const view = context.getCurrentTexture().createView();
     for (let index = 0; index < segmentCount; index++) {
@@ -782,7 +797,7 @@ async function webGpuDrawer(canvas) {
     }
     device.queue.submit([commands.finish()]);
   };
-  return { resize, draw };
+  return { resize, draw, upload };
 }
 
 // The same shader in GLSL for WebGL2. WebGL's clip space goes from -1 to 1
@@ -909,6 +924,10 @@ function webGl2Drawer(canvas) {
   gl.cullFace(gl.BACK);
 
   const resize = (pixelWidth, pixelHeight) => gl.viewport(0, 0, pixelWidth, pixelHeight);
+  const upload = (top, rows, pixels) => {
+    gl.bindTexture(gl.TEXTURE_2D, atlas);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, top, GRAPHICS_ATLAS, rows, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+  };
   const draw = ({ vertices: data, segments, segmentCount, clear, views: blocks, atlasTop, atlasRows, atlas: pixels }) => {
     gl.bindBuffer(gl.ARRAY_BUFFER, vertices);
     if (data.length > 0) gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
@@ -918,9 +937,7 @@ function webGl2Drawer(canvas) {
     } else {
       views = Float32Array.from(blocks);
     }
-    if (atlasRows > 0) {
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, atlasTop, GRAPHICS_ATLAS, atlasRows, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-    }
+    if (atlasRows > 0) upload(atlasTop, atlasRows, pixels);
     let shownView = -1;
     for (let index = 0; index < segmentCount; index++) {
       const [first, count, deepSegment, clearDepth, segmentView] = segments.subarray(index * 5, index * 5 + 5);
@@ -953,7 +970,118 @@ function webGl2Drawer(canvas) {
       gl.drawArrays(gl.TRIANGLES, first, count);
     }
   };
-  return { resize, draw };
+  return { resize, draw, upload };
+}
+
+// What the runtime made of the frame, read from its memory (copied when
+// `copy`, to draw later): its vertices, segments, clear color and views,
+// and the atlas's rows changed since the last frame read.
+function readFrame(exports, memory, segmentCount, copy) {
+  const buffer = memory().buffer;
+  const vertexCount = exports.destrier_graphics_vertex_count();
+  const viewCount = exports.destrier_graphics_view_count();
+  const changed = exports.destrier_graphics_atlas_changed();
+  const top = Math.floor(changed / 65536);
+  const rows = changed > 0 ? (changed % 65536) - top : 0;
+  const view = (Kind, pointer, length) => {
+    const found = new Kind(buffer, pointer, length);
+    return copy ? found.slice() : found;
+  };
+  return {
+    vertices: view(Float32Array, exports.destrier_graphics_vertices(), vertexCount * 20),
+    segments: view(Int32Array, exports.destrier_graphics_segments(), segmentCount * 5),
+    segmentCount,
+    clear: view(Float32Array, exports.destrier_graphics_clear(), 4),
+    views: view(Float32Array, exports.destrier_graphics_views(), viewCount * 128),
+    atlasTop: top,
+    atlasRows: rows,
+    atlas: rows > 0
+      ? view(Uint8Array, exports.destrier_graphics_atlas() + top * GRAPHICS_ATLAS * 4, rows * GRAPHICS_ATLAS * 4)
+      : null,
+  };
+}
+
+// ----- Drawings in pages -----------------------------------------------------
+//
+// A graphics `canvas` is an element with `on:draw`: after each view, the
+// page asks the program for its frame (`draw <id>`, answered with its number
+// of segments) and draws it with a drawer of its own, made when the element
+// first shows (WebGPU, else WebGL2). Its clicks go to the program as the
+// logical point clicked. The atlas is the program's, one for all drawings:
+// the rows a frame changes are copied to every drawer, and a new drawer
+// starts with all of it.
+
+const drawings = new Set();
+
+async function startDrawing(canvas, memory, exports) {
+  const state = { drawer: null, frame: null, full: true, size: "" };
+  canvas.__drawing = state;
+  try {
+    state.drawer = (await webGpuDrawer(canvas)) || webGl2Drawer(canvas);
+  } catch (problem) {
+    console.error(`this browser cannot draw: ${problem.message || problem}`);
+  }
+  if (!state.drawer) {
+    if (state.drawer === null) console.error("this browser cannot draw: it has neither WebGPU nor WebGL2");
+    return;
+  }
+  state.memory = memory;
+  state.exports = exports;
+  showDrawing(canvas);
+}
+
+function showDrawing(canvas) {
+  const state = canvas.__drawing;
+  if (!state || !state.drawer || !state.frame) return;
+  const ratio = window.devicePixelRatio || 1;
+  const width = Number(canvas.getAttribute("data-width")) || 300;
+  const height = Number(canvas.getAttribute("data-height")) || 150;
+  const pixelWidth = Math.max(1, Math.round((canvas.clientWidth || width) * ratio));
+  const pixelHeight = Math.max(1, Math.round((canvas.clientHeight || height) * ratio));
+  if (`${pixelWidth}x${pixelHeight}` !== state.size) {
+    state.size = `${pixelWidth}x${pixelHeight}`;
+    canvas.width = pixelWidth;
+    canvas.height = pixelHeight;
+    state.drawer.resize(pixelWidth, pixelHeight);
+  }
+  let frame = state.frame;
+  if (state.full) {
+    state.full = false;
+    const pointer = state.exports.destrier_graphics_atlas();
+    frame = {
+      ...frame,
+      atlasTop: 0,
+      atlasRows: pointer ? GRAPHICS_ATLAS : 0,
+      atlas: pointer ? new Uint8Array(state.memory().buffer, pointer, GRAPHICS_ATLAS * GRAPHICS_ATLAS * 4) : null,
+    };
+  }
+  state.drawer.draw(frame);
+}
+
+function drawDrawings(exports, memory, ask) {
+  if (!exports.destrier_graphics_vertices) return;
+  for (const canvas of [...drawings]) {
+    if (!canvas.isConnected) {
+      drawings.delete(canvas);
+      continue;
+    }
+    const id = canvas.__destrier && canvas.__destrier.draw;
+    if (id === undefined) continue;
+    const count = Number(ask(`draw ${id}`));
+    if (!(count >= 0)) continue;
+    const frame = readFrame(exports, memory, count, true);
+    if (frame.atlasRows > 0) {
+      for (const other of drawings) {
+        const state = other.__drawing;
+        if (other !== canvas && state && state.drawer && !state.full) {
+          state.drawer.upload(frame.atlasTop, frame.atlasRows, frame.atlas);
+        }
+      }
+    }
+    if (!canvas.__drawing) startDrawing(canvas, memory, exports);
+    canvas.__drawing.frame = frame;
+    showDrawing(canvas);
+  }
 }
 
 async function runApp(instance, memory, root, settings) {
@@ -995,27 +1123,7 @@ async function runApp(instance, memory, root, settings) {
     return true;
   };
   resize();
-  // What the runtime made of the frame, read from its memory.
-  const draw = (segmentCount) => {
-    const buffer = memory().buffer;
-    const vertexCount = exports.destrier_graphics_vertex_count();
-    const viewCount = exports.destrier_graphics_view_count();
-    const changed = exports.destrier_graphics_atlas_changed();
-    const top = Math.floor(changed / 65536);
-    const rows = changed > 0 ? (changed % 65536) - top : 0;
-    drawer.draw({
-      vertices: new Float32Array(buffer, exports.destrier_graphics_vertices(), vertexCount * 20),
-      segments: new Int32Array(buffer, exports.destrier_graphics_segments(), segmentCount * 5),
-      segmentCount,
-      clear: new Float32Array(buffer, exports.destrier_graphics_clear(), 4),
-      views: new Float32Array(buffer, exports.destrier_graphics_views(), viewCount * 128),
-      atlasTop: top,
-      atlasRows: rows,
-      atlas: rows > 0
-        ? new Uint8Array(buffer, exports.destrier_graphics_atlas() + top * GRAPHICS_ATLAS * 4, rows * GRAPHICS_ATLAS * 4)
-        : null,
-    });
-  };
+  const draw = (segmentCount) => drawer.draw(readFrame(exports, memory, segmentCount, false));
 
   let stopped = false;
   let pending = false;
@@ -1145,16 +1253,20 @@ export async function run(url, root) {
       busy = false;
     }
   };
-  const answer = (event) => {
+  // The program's answer to `event`.
+  const ask = (event) => {
     const exports = instance.exports;
     const data = encoder.encode(event);
     const pointer = exports.destrier_page_buffer(data.length);
     new Uint8Array(memory().buffer, pointer, data.length).set(data);
+    const at = exports.destrier_page_event(pointer, data.length);
+    const length = exports.destrier_page_answer_length();
+    return decoder.decode(new Uint8Array(memory().buffer, at, length));
+  };
+  const answer = (event) => {
     let text;
     try {
-      const at = exports.destrier_page_event(pointer, data.length);
-      const length = exports.destrier_page_answer_length();
-      text = decoder.decode(new Uint8Array(memory().buffer, at, length));
+      text = ask(event);
     } catch (problem) {
       const message = problem instanceof Panic ? `panic: ${problem.message}` : String(problem);
       console.error(message);
@@ -1169,6 +1281,15 @@ export async function run(url, root) {
     }
     patch(root, root.firstChild, shown, reply.view, send);
     shown = reply.view;
+    if (drawings.size > 0) {
+      try {
+        drawDrawings(instance.exports, memory, ask);
+      } catch (problem) {
+        const message = problem instanceof Panic ? `panic: ${problem.message}` : String(problem);
+        console.error(message);
+        showProblem(root, message);
+      }
+    }
     for (const command of reply.run) perform(command, send, replay);
   };
 

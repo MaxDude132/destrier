@@ -6047,6 +6047,15 @@ impl Checker {
                 ],
                 Type::Int,
             ),
+            "graphics_frame" => (
+                vec![
+                    ("list".to_string(), Type::List(Box::new(Type::Float))),
+                    ("files".to_string(), Type::List(Box::new(Type::Bytes))),
+                    ("width".to_string(), Type::Float),
+                    ("height".to_string(), Type::Float),
+                ],
+                Type::Int,
+            ),
             "graphics_measure" => (
                 vec![
                     ("text".to_string(), Type::String),

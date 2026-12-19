@@ -17,6 +17,12 @@
 //
 // Each frame, the scene is turned into a draw list (a `List<Float>`, see
 // "The draw list" below) that the runtime draws with the GPU.
+//
+// A page (the `browser` module) can show a scene too, as one of its
+// elements: `canvas(scene, width, height)`, its clicks sent to the page's
+// `update`.
+
+from browser import Html, Attribute, Handler
 
 // ----- Colors and points ---------------------------------------------------------
 
@@ -1186,6 +1192,48 @@ private fun commands_list<M>(commands: List<Command<M>>) -> List<Float> {
     }
     none_yet: List<Float> = []
     commands.fold(none_yet, add)
+}
+
+// ----- Drawings in pages -------------------------------------------------------
+
+// A scene drawn in a page, as an element `width` by `height` pixels (the
+// scene's own size: CSS may show it bigger or smaller, scaled). Clicks on
+// its items send their `on_click` messages to the page's `update`, as in an
+// app. It is drawn again each time the page's view changes; a scene that
+// moves by itself needs messages that change the state (`after`).
+fun canvas<M>(
+    scene: Scene<M>,
+    width: Float = 300.0,
+    height: Float = 150.0,
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+) -> Html<M> {
+    size = Size(width, height)
+    fun paint() -> Int {
+        encoded = encode(scene, size)
+        graphics_frame(encoded.numbers, encoded.images, width, height)
+    }
+    fun clicked(given: String) -> M? {
+        lines = given.split("\n")
+        point = Point(number(lines, 0), number(lines, 1))
+        found = clicked_at(scene.items, identity_affine(), point, size)
+        match found.first() {
+            none => none
+            first => first.message
+        }
+    }
+    sizing = "display:block;width:{shown(width)}px;height:{shown(height)}px;touch-action:none"
+    own: List<Attribute<M>> = [
+        Attribute.Property("data-width", shown(width)),
+        Attribute.Property("data-height", shown(height)),
+        Attribute.Property("style", if style == "" { sizing } else { sizing + ";" + style }),
+        if classes != "" { Attribute.Property("class", classes) },
+        if id != "" { Attribute.Property("id", id) },
+        Attribute.Event("draw", Handler.Draw(paint)),
+        Attribute.Event("pointerdown", Handler.Maybe(clicked)),
+    ]
+    Html.Element("canvas", own, [])
 }
 
 // ----- Scenes as text ------------------------------------------------------------
