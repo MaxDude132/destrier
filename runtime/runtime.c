@@ -557,6 +557,52 @@ String *destrier_string_concat_all(String **pieces, int64_t count) {
     return string;
 }
 
+// The memory an object may grow into without moving, when the allocator
+// says (0 when it does not).
+static inline size_t object_room(const void *object) {
+#if defined(DESTRIER_MIMALLOC)
+    return mi_usable_size(object);
+#elif defined(__GLIBC__)
+    return malloc_usable_size((void *)object);
+#elif defined(__APPLE__)
+    return malloc_size(object);
+#else
+    (void)object;
+    return 0;
+#endif
+}
+
+// An interpolated string whose first piece is a string the code gives up
+// (`"{out},"` reading `out` for the last time, see reuse.rs): when nothing
+// else holds that string, the other pieces are added to its end in place,
+// growing it by half again when it is full, so that text built a piece at a
+// time (the JSON writers, json.rs) takes linear time instead of copying
+// everything written so far at every step. Otherwise it joins the pieces as
+// `destrier_string_concat_all` does. Releases the pieces.
+String *destrier_string_append_all(String **pieces, int64_t count) {
+    String *first = pieces[0];
+    if (atomic_load_explicit(&first->header.count, memory_order_acquire) != 1) {
+        return destrier_string_concat_all(pieces, count);
+    }
+    int64_t length = first->length;
+    for (int64_t index = 1; index < count; index++) {
+        length += pieces[index]->length;
+    }
+    size_t needed = sizeof(String) + (size_t)length + 1;
+    if (object_room(first) < needed) {
+        first = object_resize(first, needed + needed / 2);
+    }
+    int64_t written = first->length;
+    for (int64_t index = 1; index < count; index++) {
+        memcpy(first->bytes + written, pieces[index]->bytes, (size_t)pieces[index]->length);
+        written += pieces[index]->length;
+        destrier_release(pieces[index]);
+    }
+    first->length = length;
+    first->bytes[length] = '\0';
+    return first;
+}
+
 bool destrier_string_equal(String *left, String *right) {
     return left->length == right->length &&
            memcmp(left->bytes, right->bytes, (size_t)left->length) == 0;
@@ -645,10 +691,31 @@ static inline int64_t ascii_run(const unsigned char *bytes, int64_t length) {
     return index;
 }
 
-// The characters in UTF-8 text, 8 bytes at a time.
+// The characters in UTF-8 text, 8 bytes at a time. Long text adds up its
+// continuation bytes per byte lane in one word, 32 bytes a step, and sums
+// the lanes every 248 words, before any lane can pass 255.
 static int64_t utf8_characters(const char *bytes, int64_t length) {
     int64_t count = 0;
     int64_t index = 0;
+    const uint64_t high = 0x8080808080808080ULL;
+    const uint64_t lanes = 0x00FF00FF00FF00FFULL;
+    while (index + 32 <= length) {
+        int64_t words = (length - index) / 8;
+        words = words > 248 ? 248 : words & ~(int64_t)3;
+        uint64_t sums = 0;
+        for (int64_t end = index + words * 8; index < end; index += 32) {
+            uint64_t a, b, c, d;
+            memcpy(&a, bytes + index, 8);
+            memcpy(&b, bytes + index + 8, 8);
+            memcpy(&c, bytes + index + 16, 8);
+            memcpy(&d, bytes + index + 24, 8);
+            sums += ((a & ~(a << 1) & high) >> 7) + ((b & ~(b << 1) & high) >> 7) +
+                    ((c & ~(c << 1) & high) >> 7) + ((d & ~(d << 1) & high) >> 7);
+        }
+        uint64_t pairs = (sums & lanes) + ((sums >> 8) & lanes);
+        int64_t continuations = (int64_t)((pairs * 0x0001000100010001ULL) >> 48);
+        count += words * 8 - continuations;
+    }
     for (; index + 8 <= length; index += 8) {
         uint64_t word;
         memcpy(&word, bytes + index, 8);
@@ -4039,6 +4106,16 @@ typedef struct Closure {
 
 typedef void (*Adapter1)(Closure *function, void *argument, void *result);
 typedef void (*Adapter2)(Closure *function, void *first, void *second, void *result);
+// The calls of a `map` or `filter` over a named function, compiled as one
+// loop (codegen, `bulk_function`) so that the function is inlined into it:
+// for each `index` from `from` to `to`, stores `index` at `next` (where a
+// panic left off), calls the function with the argument at `arguments +
+// index * argument_size` (retained first when `retain` is set: the
+// argument stays where it is) and stores the result at `results + index *
+// result_size`, as the adapter would.
+typedef void (*Bulk)(Closure *function, char *arguments, int64_t argument_size, char *results,
+                     int64_t result_size, int64_t from, int64_t to, volatile int64_t *next,
+                     int64_t retain);
 
 // ----- Lists -----------------------------------------------------------------
 
@@ -4064,6 +4141,21 @@ static inline void slot_retain(const TypeInfo *info, void *slot) {
         }
     } else {
         info->retain(slot);
+    }
+}
+
+// Releases the value in `slot`, without a call for the types the runtime
+// knows.
+static inline void slot_release(const TypeInfo *info, void *slot) {
+    if (info->release == destrier_release_slot) {
+        release_object(*(Object **)slot);
+    } else if (info->release == destrier_release_int_slot) {
+        int64_t word = *(int64_t *)slot;
+        if (!is_small(word) && word != 0) {
+            release_object((Object *)big_of(word));
+        }
+    } else if (info->release != NULL) {
+        info->release(slot);
     }
 }
 
@@ -4103,11 +4195,17 @@ List *destrier_list_new(const TypeInfo *element, int64_t length) {
 }
 
 static List *list_map_in_order(List *list, Closure *function, Adapter1 adapter,
-                               const TypeInfo *result) {
+                               const TypeInfo *result, Bulk bulk) {
     List *mapped = destrier_list_new(result, list->length);
     // Only count elements that exist, in case the function panics midway.
     mapped->length = 0;
     int64_t size = list->element->size;
+    if (bulk != NULL) {
+        bulk(function, list->data, size, mapped->data, result->size, 0, list->length,
+             &mapped->length, 1);
+        mapped->length = list->length;
+        return mapped;
+    }
     for (int64_t index = 0; index < list->length; index++) {
         char argument[size];
         memcpy(argument, list->data + index * size, (size_t)size);
@@ -4120,11 +4218,59 @@ static List *list_map_in_order(List *list, Closure *function, Adapter1 adapter,
     return mapped;
 }
 
-static List *list_filter_in_order(List *list, Closure *function, Adapter1 adapter) {
+// The elements of `list` whose flag in `keep` is set, retained, in a new
+// list.
+static List *list_kept(List *list, const bool *keep) {
     const TypeInfo *element = list->element;
     List *kept = destrier_list_new(element, list->length);
     kept->length = 0;
     int64_t size = element->size;
+    if (size == 8) {
+        // One word each (Int, Float, any object): no copy of unknown size.
+        const uint64_t *from = (const uint64_t *)list->data;
+        uint64_t *to = (uint64_t *)kept->data;
+        int64_t length = 0;
+        uint64_t all = 1;
+        for (int64_t index = 0; index < list->length; index++) {
+            to[length] = from[index];
+            all &= from[index];
+            length += keep[index];
+        }
+        kept->length = length;
+        // Small Ints (low bit set) hold nothing to retain.
+        bool plain = element->retain == destrier_retain_int_slot && (all & 1);
+        if (element->retain != NULL && !plain) {
+            for (int64_t index = 0; index < length; index++) {
+                slot_retain(element, &to[index]);
+            }
+        }
+        return kept;
+    }
+    for (int64_t index = 0; index < list->length; index++) {
+        if (!keep[index]) {
+            continue;
+        }
+        char *slot = list->data + index * size;
+        memcpy(kept->data + kept->length * size, slot, (size_t)size);
+        slot_retain(element, slot);
+        kept->length++;
+    }
+    return kept;
+}
+
+static List *list_filter_in_order(List *list, Closure *function, Adapter1 adapter, Bulk bulk) {
+    const TypeInfo *element = list->element;
+    int64_t size = element->size;
+    if (bulk != NULL) {
+        bool *keep = allocate_bytes((size_t)list->length + 1);
+        volatile int64_t next = 0;
+        bulk(function, list->data, size, (char *)keep, sizeof(bool), 0, list->length, &next, 1);
+        List *kept = list_kept(list, keep);
+        free(keep);
+        return kept;
+    }
+    List *kept = destrier_list_new(element, list->length);
+    kept->length = 0;
     for (int64_t index = 0; index < list->length; index++) {
         char *slot = list->data + index * size;
         char argument[size];
@@ -5774,6 +5920,28 @@ String *destrier_json_quoted(String *text) {
     result->length = length;
     json_quote_into(text, result->bytes);
     result->bytes[length] = '\0';
+    return result;
+}
+
+// `out` (owned) followed by `text` in quotes, as `destrier_json_quoted`
+// writes it: added to `out` in place when nothing else holds it, as
+// `destrier_string_append_all` does.
+String *destrier_json_quoted_onto(String *out, String *text) {
+    int64_t length = json_quote_into(text, NULL);
+    int64_t total = out->length + length;
+    size_t needed = sizeof(String) + (size_t)total + 1;
+    String *result = out;
+    if (atomic_load_explicit(&out->header.count, memory_order_acquire) != 1) {
+        result = destrier_allocate((int64_t)needed, NULL);
+        memcpy(result->bytes, out->bytes, (size_t)out->length);
+        result->length = out->length;
+        destrier_release(out);
+    } else if (object_room(out) < needed) {
+        result = object_resize(out, needed + needed / 2);
+    }
+    json_quote_into(text, result->bytes + result->length);
+    result->length = total;
+    result->bytes[total] = '\0';
     return result;
 }
 
@@ -7598,6 +7766,23 @@ List *destrier_list_slice(List *list, int64_t start, int64_t end) {
 List *destrier_list_reversed(List *list) {
     int64_t size = list->element->size;
     List *reversed = destrier_list_new(list->element, list->length);
+    if (size == 8) {
+        const uint64_t *from = (const uint64_t *)list->data;
+        uint64_t *to = (uint64_t *)reversed->data;
+        uint64_t all = 1;
+        for (int64_t index = 0; index < list->length; index++) {
+            to[list->length - 1 - index] = from[index];
+            all &= from[index];
+        }
+        // Small Ints (low bit set) hold nothing to retain.
+        bool plain = list->element->retain == destrier_retain_int_slot && (all & 1);
+        if (list->element->retain != NULL && !plain) {
+            for (int64_t index = 0; index < list->length; index++) {
+                slot_retain(list->element, &to[index]);
+            }
+        }
+        return reversed;
+    }
     for (int64_t index = 0; index < list->length; index++) {
         char *slot = reversed->data + (list->length - 1 - index) * size;
         memcpy(slot, element_at(list, index), (size_t)size);
@@ -7833,10 +8018,12 @@ static inline int64_t compare_float_values(void *left, void *right) {
 }
 
 // Small `Int` words, in increasing order, by radix (least significant digit
-// first, 11 bits at a time, skipping the digits all words share). A small
+// first, at most 8 bits at a time with the differing bits shared out evenly
+// between the digits, skipping those all words share: 256 buckets stay in
+// cache where 2048 did not). A small
 // word is the number shifted left with 1 below, so words keep the order of
 // their numbers; flipping the sign bit makes that the order of their bits.
-#define RADIX_BITS 11
+#define RADIX_BITS 8
 
 static void radix_sort_bits(uint64_t *bits, int64_t *positions, int64_t count) {
     // Only the bits that differ between the words are sorted on: small
@@ -7852,14 +8039,17 @@ static void radix_sort_bits(uint64_t *bits, int64_t *positions, int64_t count) {
     int low = __builtin_ctzll(varying);
     int high = 64 - __builtin_clzll(varying);
     int digits = (high - low + RADIX_BITS - 1) / RADIX_BITS;
+    // The bits shared out evenly: 20 bits are two digits of 10, whose
+    // buckets stay in cache better than 11 and 9.
+    int width = (high - low + digits - 1) / digits;
     uint32_t (*counts)[1 << RADIX_BITS] = calloc((size_t)digits, sizeof(uint32_t[1 << RADIX_BITS]));
     if (counts == NULL) {
         out_of_memory();
     }
-    const uint64_t mask = (1 << RADIX_BITS) - 1;
+    const uint64_t mask = ((uint64_t)1 << width) - 1;
     for (int64_t index = 0; index < count; index++) {
         for (int digit = 0; digit < digits; digit++) {
-            counts[digit][(bits[index] >> (low + digit * RADIX_BITS)) & mask]++;
+            counts[digit][(bits[index] >> (low + digit * width)) & mask]++;
         }
     }
     uint64_t *scratch = allocate_bytes((size_t)count * sizeof(uint64_t));
@@ -7870,7 +8060,7 @@ static void radix_sort_bits(uint64_t *bits, int64_t *positions, int64_t count) {
     int64_t *from_positions = positions;
     int64_t *to_positions = scratch_positions;
     for (int digit = 0; digit < digits; digit++) {
-        int shift = low + digit * RADIX_BITS;
+        int shift = low + digit * width;
         uint32_t *count_of = counts[digit];
         if (count_of[(bits[0] >> shift) & mask] == (uint32_t)count) {
             continue;  // every word has this digit
@@ -8079,6 +8269,50 @@ int64_t destrier_list_extreme(List *list, CompareFunction compare, int64_t want_
         return -1;
     }
     int64_t best = 0;
+    if (compare == destrier_compare_int) {
+        // Small Int words are in the order of their numbers: one pass finds
+        // the best word and whether all were small.
+        // Four running values, without positions, keep the loop free of
+        // one long chain; a second pass finds the first position holding
+        // the best.
+        const int64_t *words = (const int64_t *)list->data;
+        int64_t length = list->length;
+        int64_t lanes[4] = {words[0], words[0], words[0], words[0]};
+        int64_t small[4] = {words[0], words[0], words[0], words[0]};
+        int64_t index = 0;
+        if (want_larger) {
+            for (; index + 4 <= length; index += 4) {
+                for (int lane = 0; lane < 4; lane++) {
+                    int64_t word = words[index + lane];
+                    lanes[lane] = word > lanes[lane] ? word : lanes[lane];
+                    small[lane] &= word;
+                }
+            }
+        } else {
+            for (; index + 4 <= length; index += 4) {
+                for (int lane = 0; lane < 4; lane++) {
+                    int64_t word = words[index + lane];
+                    lanes[lane] = word < lanes[lane] ? word : lanes[lane];
+                    small[lane] &= word;
+                }
+            }
+        }
+        for (; index < length; index++) {
+            int64_t word = words[index];
+            lanes[0] = (want_larger ? word > lanes[0] : word < lanes[0]) ? word : lanes[0];
+            small[0] &= word;
+        }
+        int64_t value = lanes[0];
+        for (int lane = 1; lane < 4; lane++) {
+            value = (want_larger ? lanes[lane] > value : lanes[lane] < value) ? lanes[lane] : value;
+        }
+        if (is_small(small[0] & small[1] & small[2] & small[3])) {
+            while (words[best] != value) {
+                best++;
+            }
+            return best;
+        }
+    }
     for (int64_t index = 1; index < list->length; index++) {
         int64_t order = compare(element_at(list, index), element_at(list, best));
         if (want_larger ? order > 0 : order < 0) {
@@ -9955,6 +10189,8 @@ typedef struct Mapped {
     void *adapter;
     // Set when the function is pure: how long calls take, for the pool.
     BlockProfile *profile;
+    // Set for a named function: its calls as one loop (see `Bulk`).
+    Bulk bulk;
 } Mapped;
 
 static Iterator *batch_start(Generator *generator, bool filter);
@@ -10053,6 +10289,7 @@ static Generator *mapped_new(Generator *source, Closure *function, void *adapter
     destrier_retain(function);
     mapped->function = function;
     mapped->adapter = adapter;
+    mapped->bulk = NULL;
     return &mapped->generator;
 }
 
@@ -10060,6 +10297,15 @@ static Generator *mapped_new(Generator *source, Closure *function, void *adapter
 Generator *destrier_generator_map(Generator *source, Closure *function, Adapter1 adapter,
                                  const TypeInfo *result, BlockProfile *profile) {
     return mapped_new(source, function, (void *)adapter, result, map_start, profile);
+}
+
+// `map` over a named function, whose calls the compiler gave as one loop.
+Generator *destrier_generator_map_bulk(Generator *source, Closure *function, Adapter1 adapter,
+                                      const TypeInfo *result, BlockProfile *profile, Bulk bulk) {
+    Generator *generator =
+        mapped_new(source, function, (void *)adapter, result, map_start, profile);
+    ((Mapped *)generator)->bulk = bulk;
+    return generator;
 }
 
 Generator *destrier_generator_filter(Generator *source, Closure *function, Adapter1 adapter,
@@ -11195,6 +11441,8 @@ typedef struct Batch {
     // When set, each call gets a retained copy of its argument, made by the
     // thread running it (the elements of a list stay in the list).
     const TypeInfo *copied;
+    // When set, the calls of a chunk run as one loop (see `Bulk`).
+    Bulk bulk;
 } Batch;
 
 static char **no_panics(int64_t count);
@@ -11231,6 +11479,12 @@ static int32_t batch_chunk(void *frame, Block *block, int32_t node) {
     while (next < last) {
         if (sigsetjmp(here.jump, 0) == 0) {
             boundary = &here;
+            if (batch->bulk != NULL) {
+                batch->bulk(batch->function, batch->arguments, size, batch->results,
+                            batch->result_size, next, last, &next, copied != NULL);
+                next = last;
+                continue;
+            }
             for (int64_t index = next; index < last; index++) {
                 next = index;
                 char *argument = batch->arguments + index * size;
@@ -11378,7 +11632,7 @@ static List *mapped_range_to_list(Mapped *mapped, int64_t first, int64_t count) 
         }
         Batch batch = {mapped->function, mapped->adapter, (char *)arguments, sizeof(int64_t),
                        list->data + done * element->size, element->size, size, 0,
-                       no_panics(size)};
+                       no_panics(size), NULL, mapped->bulk};
         run_batch(&batch, mapped->profile);
         for (int64_t index = 0; index < size; index++) {
             if (batch.panics[index] == NULL) {
@@ -11554,15 +11808,15 @@ static void loop_record(LoopTiming *timing, BlockProfile *profile, int64_t count
 }
 
 // `profile` is NULL unless the compiler knows the function is pure.
-List *destrier_list_map(List *list, Closure *function, Adapter1 adapter, const TypeInfo *result,
-                       BlockProfile *profile) {
+static List *list_map(List *list, Closure *function, Adapter1 adapter, const TypeInfo *result,
+                      BlockProfile *profile, Bulk bulk) {
     if (profile == NULL || list->length < 2 || runs_alone()) {
-        return list_map_in_order(list, function, adapter, result);
+        return list_map_in_order(list, function, adapter, result, bulk);
     }
     if (!batch_wanted(profile, list->length)) {
         LoopTiming timing;
         bool timed = loop_timed(&timing);
-        List *mapped = list_map_in_order(list, function, adapter, result);
+        List *mapped = list_map_in_order(list, function, adapter, result, bulk);
         if (timed) {
             loop_record(&timing, profile, list->length);
         }
@@ -11572,20 +11826,32 @@ List *destrier_list_map(List *list, Closure *function, Adapter1 adapter, const T
     memset(mapped->data, 0, (size_t)(list->length * result->size));
     Batch batch = {function,     (void *)adapter, list->data,   list->element->size,
                    mapped->data, result->size,    list->length, 0,
-                   NULL,         list->element};
+                   NULL,         list->element,   bulk};
     run_batch(&batch, profile);
     raise_first_panic(&batch);
     return mapped;
 }
 
-List *destrier_list_filter(List *list, Closure *function, Adapter1 adapter, BlockProfile *profile) {
+List *destrier_list_map(List *list, Closure *function, Adapter1 adapter, const TypeInfo *result,
+                        BlockProfile *profile) {
+    return list_map(list, function, adapter, result, profile, NULL);
+}
+
+// `map` over a named function, whose calls the compiler gave as one loop.
+List *destrier_list_map_bulk(List *list, Closure *function, Adapter1 adapter,
+                             const TypeInfo *result, BlockProfile *profile, Bulk bulk) {
+    return list_map(list, function, adapter, result, profile, bulk);
+}
+
+static List *list_filter(List *list, Closure *function, Adapter1 adapter, BlockProfile *profile,
+                         Bulk bulk) {
     if (profile == NULL || list->length < 2 || runs_alone()) {
-        return list_filter_in_order(list, function, adapter);
+        return list_filter_in_order(list, function, adapter, bulk);
     }
     if (!batch_wanted(profile, list->length)) {
         LoopTiming timing;
         bool timed = loop_timed(&timing);
-        List *kept = list_filter_in_order(list, function, adapter);
+        List *kept = list_filter_in_order(list, function, adapter, bulk);
         if (timed) {
             loop_record(&timing, profile, list->length);
         }
@@ -11598,22 +11864,114 @@ List *destrier_list_filter(List *list, Closure *function, Adapter1 adapter, Bloc
     }
     Batch batch = {function,     (void *)adapter, list->data,   element->size,
                    (char *)keep, sizeof(bool),    list->length, 0,
-                   NULL,         element};
+                   NULL,         element,         bulk};
     run_batch(&batch, profile);
     raise_first_panic(&batch);
-    List *kept = destrier_list_new(element, list->length);
-    kept->length = 0;
-    for (int64_t index = 0; index < list->length; index++) {
-        if (!keep[index]) {
-            continue;
-        }
-        char *slot = list->data + index * element->size;
-        memcpy(kept->data + kept->length * element->size, slot, (size_t)element->size);
-        slot_retain(element, slot);
-        kept->length++;
-    }
+    List *kept = list_kept(list, keep);
     free(keep);
     return kept;
+}
+
+// `map` over a named function on a list the caller gives up (a temporary,
+// or a binding read for the last time). When nothing else holds the list
+// and the results take as much room as the elements, each result goes in
+// the slot of its element, which the call takes: no second list.
+List *destrier_list_map_owned_bulk(List *list, Closure *function, Adapter1 adapter,
+                                   const TypeInfo *result, BlockProfile *profile, Bulk bulk) {
+    if (!list_alone(list, 1) || list->element->size != result->size) {
+        List *mapped = list_map(list, function, adapter, result, profile, bulk);
+        destrier_release(list);
+        return mapped;
+    }
+    // From here the slots hold the results, as each call is made.
+    list->element = result;
+    int64_t size = result->size;
+    if (profile == NULL || list->length < 2 || runs_alone() ||
+        !batch_wanted(profile, list->length)) {
+        LoopTiming timing;
+        bool timed = profile != NULL && list->length >= 2 && !runs_alone() && loop_timed(&timing);
+        volatile int64_t next = 0;
+        bulk(function, list->data, size, list->data, size, 0, list->length, &next, 0);
+        if (timed) {
+            loop_record(&timing, profile, list->length);
+        }
+        return list;
+    }
+    Batch batch = {function, (void *)adapter, list->data, size, list->data, size, list->length,
+                   0,        NULL,            NULL,       bulk};
+    run_batch(&batch, profile);
+    raise_first_panic(&batch);
+    return list;
+}
+
+// `filter` over a named function on a list the caller gives up: when
+// nothing else holds it, the kept elements move to its front.
+List *destrier_list_filter_owned_bulk(List *list, Closure *function, Adapter1 adapter,
+                                      BlockProfile *profile, Bulk bulk) {
+    if (!list_alone(list, 1) || list->length < 2) {
+        List *kept = list_filter(list, function, adapter, profile, bulk);
+        destrier_release(list);
+        return kept;
+    }
+    const TypeInfo *element = list->element;
+    int64_t size = element->size;
+    bool *keep = allocate_bytes((size_t)list->length + 1);
+    if (profile == NULL || runs_alone() || !batch_wanted(profile, list->length)) {
+        LoopTiming timing;
+        bool timed = profile != NULL && !runs_alone() && loop_timed(&timing);
+        volatile int64_t next = 0;
+        bulk(function, list->data, size, (char *)keep, sizeof(bool), 0, list->length, &next, 1);
+        if (timed) {
+            loop_record(&timing, profile, list->length);
+        }
+    } else {
+        memset(keep, 0, (size_t)list->length);
+        Batch batch = {function,     (void *)adapter, list->data,   size,
+                       (char *)keep, sizeof(bool),    list->length, 0,
+                       NULL,         element,         bulk};
+        run_batch(&batch, profile);
+        raise_first_panic(&batch);
+    }
+    int64_t length = 0;
+    if (size == 8) {
+        uint64_t *words = (uint64_t *)list->data;
+        if (element->release != NULL) {
+            for (int64_t index = 0; index < list->length; index++) {
+                if (!keep[index]) {
+                    slot_release(element, &words[index]);
+                }
+            }
+        }
+        for (int64_t index = 0; index < list->length; index++) {
+            words[length] = words[index];
+            length += keep[index];
+        }
+    } else {
+        for (int64_t index = 0; index < list->length; index++) {
+            char *slot = list->data + index * size;
+            if (!keep[index]) {
+                slot_release(element, slot);
+                continue;
+            }
+            if (length != index) {
+                memcpy(list->data + length * size, slot, (size_t)size);
+            }
+            length++;
+        }
+    }
+    free(keep);
+    list->length = length;
+    return list;
+}
+
+List *destrier_list_filter(List *list, Closure *function, Adapter1 adapter, BlockProfile *profile) {
+    return list_filter(list, function, adapter, profile, NULL);
+}
+
+// `filter` over a named function, whose calls the compiler gave as one loop.
+List *destrier_list_filter_bulk(List *list, Closure *function, Adapter1 adapter,
+                                BlockProfile *profile, Bulk bulk) {
+    return list_filter(list, function, adapter, profile, bulk);
 }
 
 
@@ -11720,7 +12078,7 @@ List *destrier_list_map_keyed(List *list, Closure *function, Adapter1 adapter,
                             BlockProfile *profile) {
     int64_t count = list->length;
     if (count < 2 || count > INT32_MAX / 2) {
-        return list_map_in_order(list, function, adapter, result);
+        return list_map_in_order(list, function, adapter, result, NULL);
     }
     // Two keys conflict only when one of them writes. When the compiler found
     // no target an item may write (reads of tables, files or URLs), no two
@@ -11811,7 +12169,7 @@ List *destrier_list_map_keyed(List *list, Closure *function, Adapter1 adapter,
     }
     if (chain) {
         free(edges);
-        return list_map_in_order(list, function, adapter, result);
+        return list_map_in_order(list, function, adapter, result, NULL);
     }
 
     return keyed_run(list, function, adapter, result, edges, edge_count, profile);

@@ -1,0 +1,18 @@
+// A `map` over a named function runs as one compiled loop; a panic midway
+// keeps the results made before it and frees them, as the calls one by one
+// did.
+fun label(n: Int) -> String {
+    if n == 700 {
+        panic("stop at {n}")
+    }
+    "n{n}"
+}
+
+fun keep(text: String) -> Bool {
+    text.length() > 2
+}
+
+numbers = (0..1000).to_list()
+labels = (0..500).to_list().map(label)
+print(labels.filter(keep).length())
+print(numbers.map(label).length())

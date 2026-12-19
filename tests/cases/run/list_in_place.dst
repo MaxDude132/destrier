@@ -1,0 +1,77 @@
+// map and filter on lists given up: the results go in the list's own slots
+// when nothing else holds it.
+fun label(n: Int) -> String {
+    "n{n}"
+}
+
+fun is_even(n: Int) -> Bool {
+    n % 2 == 0
+}
+
+fun shout(text: String) -> String {
+    "{text}!"
+}
+
+fun long_text(text: String) -> Bool {
+    text.length() > 2
+}
+
+fun double(n: Int) -> Int {
+    n * 2
+}
+
+fun huge(n: Int) -> Int {
+    n * 4611686018427387904
+}
+
+fun positive(n: Int) -> Bool {
+    n > 0
+}
+
+fun itself(b: Bool) -> Bool {
+    b
+}
+
+fun make() -> List<Int> {
+    (1..20).to_list()
+}
+
+// A temporary: in place.
+print(make().map(label).filter(long_text).map(shout))
+// A binding read for the last time.
+numbers = make()
+evens = numbers.filter(is_even)
+print(evens.map(double))
+// Shared: the first list stays as it was.
+shared = make()
+kept = shared
+print(shared.map(double))
+print(kept)
+other = kept.filter(is_even)
+print(kept.length())
+print(other)
+// Big Ints in place, dropped and kept.
+bigs = make().map(huge)
+print(bigs.filter(positive).map(label).length())
+mixed = [1, 4611686018427387904 * 8, -3, 4611686018427387904 * -8, 5]
+print(mixed.filter(positive))
+// Results of another size.
+print(make().map(is_even).filter(itself).length())
+// Empty and one element.
+empty: List<Int> = []
+print(empty.map(double).filter(is_even))
+print([7].filter(is_even))
+print(["a", "abcd"].filter(long_text))
+// Given to a function, which gives it up.
+fun again(list: List<Int>) -> List<Int> {
+    list.map(double).filter(positive)
+}
+
+print(again(again(make())).sum())
+// Long enough to run on several threads.
+fun many() -> List<Int> {
+    (0..200000).to_list()
+}
+
+print(many().map(label).filter(long_text).map(shout).length())
+print(many().map(huge).filter(positive).map(double).length())

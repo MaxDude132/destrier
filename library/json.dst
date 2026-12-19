@@ -453,24 +453,29 @@ private fun failed_fields(lists: List<List<JsonError>>) -> Bool ! JsonError {
     fail JsonError(first.path, first.message, also = errors.skip(1))
 }
 
-// The compact JSON text of a field's value, as `Json.to_string` writes the
-// value's `Json`.
-private fun write_int(value: Int) -> String {
-    number_text(value.to_float())
+// `out` followed by the compact JSON text of a field's value, as
+// `Json.to_string` writes the value's `Json`. The generated writers hand
+// these the text written so far, which grows in place.
+private fun write_int(out: String, value: Int) -> String {
+    // Below 2^53 a number is its digits, as number_text writes the Float.
+    if value > -9007199254740992 && value < 9007199254740992 {
+        return "{out}{value}"
+    }
+    "{out}{number_text(value.to_float())}"
 }
 
-private fun write_float(value: Float) -> String {
-    number_text(value)
+private fun write_float(out: String, value: Float) -> String {
+    "{out}{number_text(value)}"
 }
 
-private fun write_bool(value: Bool) -> String {
-    if value { "true" } else { "false" }
+private fun write_bool(out: String, value: Bool) -> String {
+    if value { "{out}true" } else { "{out}false" }
 }
 
-private fun write_text(value: String) -> String {
-    quoted(value)
+private fun write_text(out: String, value: String) -> String {
+    json_quoted_onto("{out}", value)
 }
 
-private fun write_json(value: Json) -> String {
-    write(value)
+private fun write_json(out: String, value: Json) -> String {
+    "{out}{write(value)}"
 }
