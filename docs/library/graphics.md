@@ -560,3 +560,5 @@ Each time the app changes, the module turns the scene into a **draw list**, a `L
 `examples/gallery.dst` draws one of everything.
 
 See [the design rationale](../rationale/graphics.md) for why apps are built this way.
+
+`map_drawings(items, change)` gives a scene's drawings with their `on_click` messages passed through `change`, for a part of a program that draws with its own messages; `clicks_at(items, point, size)` gives the messages a click at `point` would send.

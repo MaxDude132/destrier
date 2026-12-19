@@ -211,6 +211,53 @@ fun update(files: Files, message: Msg) -> Step<Files, Msg> {
 App(Files(), view, update)
 ```
 
+## Rich content
+
+| Widget | What it is | On the web |
+| --- | --- | --- |
+| `rich_text { "Read " span("this", bold = true) ... }` | A paragraph in pieces that look different: `span(text, bold, italic, code, strike, link)`; a string is a plain piece | `p` with `strong`, `em`, `code`, `s`, `a` |
+| `markdown(text)` | Markdown shown with widgets: headings, paragraphs, bold, italic, code, links, lists, quotations, code blocks, rules and images on their own line. HTML in it is shown as text, so Markdown from anyone is safe to show | the matching elements |
+| `drawing(scene, width, height)` | A [graphics](graphics.md) scene: shapes, sprites, text, 3D, their `on_click` messages sent to the app | `canvas` |
+| `video(source, description)`, `audio(source)` | A video or a sound with the browser's controls (in a window, an outlined box with the description for now) | `video`, `audio` |
+| `on_target(web = ..., other = ...)` | Raw HTML on the web, a widget everywhere else | the HTML as written |
+
+Raw HTML and CSS exist only for the web, so they go through `on_target`, which also takes what to show on the other targets: a program always builds and shows something everywhere. `web_html(markup, tag = "div", css = "")` is HTML written as is (never put text from users in it: use `text` or `markdown` for that), and `web_style(css)` adds rules to the page's stylesheet. Neither is a widget, so neither can be used anywhere else.
+
+```destrier check
+from ui import App, Ui, Step, column, rich_text, span, markdown, drawing, on_target, web_html, link
+from graphics import scene, circle, Color
+
+enum Msg {
+    Clicked
+}
+
+fun view(clicks: Int) -> Ui<Msg> {
+    column(gap = 12, padding = 24) {
+        rich_text {
+            "Clicked "
+            span("{clicks}", bold = true)
+            " times. See "
+            span("the guide", link = "/guide")
+            "."
+        }
+        markdown("## Notes\n\n- **Fast**: builds in seconds\n- Runs `everywhere`")
+        drawing(scene(background = Color.hex("#f1f3f5")) {
+            circle(x = 50.0, y = 50.0, radius = 30.0, fill = Color.hex("#3b5bdb"), on_click = Msg.Clicked)
+        }, width = 100.0, height = 100.0)
+        on_target(
+            web = web_html("<iframe src=\"https://www.youtube.com/embed/xyz\" allowfullscreen></iframe>"),
+            other = link("Watch the video", to = "https://www.youtube.com/watch?v=xyz"),
+        )
+    }
+}
+
+fun update(clicks: Int, message: Msg) -> Step<Int, Msg> {
+    Step(clicks + 1)
+}
+
+App(0, view, update)
+```
+
 ## Styles
 
 A `Style` sets how a widget looks and takes room. Every field is optional: a style sets only what it names. Sizes are whole logical pixels.
@@ -323,7 +370,7 @@ scene #ffffff
   text "Add 0" at 36,28 width 46.242 size 16 line height 1.5 color #ffffff
 ```
 
-`window(width, height)` goes further: it keeps what only the window knows (the focus, the caret, the selection, the scroll and the clipboard) from one step to the next. `tap(x, y)`, `drag(x, y, to_x, to_y)`, `press(key, shift, shortcut)`, `type_text(text)` and `wheel(x, y, dy)` each give the window after them; `state()`, `text()` and `clipboard` show the result:
+`window(width, height)` goes further: it keeps what only the window knows (the focus, the caret, the selection, the scroll, open lists and menus, and the clipboard) from one step to the next. `tap(x, y)` (a drawing's `on_click` there first, as the window sends it), `drag(x, y, to_x, to_y)`, `press(key, shift, shortcut)`, `type_text(text)` and `wheel(x, y, dy)` each give the window after them; `state()`, `text()`, `url()` and `clipboard` show the result:
 
 ```destrier
 from ui import App, Ui, Step, Key, column, text_field

@@ -1,0 +1,50 @@
+// Rich content: rich text, Markdown, a drawing, video and audio, and raw
+// HTML behind `on_target`; as an outline, as HTML and in a window.
+from ui import App, Ui, Step, column, rich_text, span, markdown, drawing, video, audio, on_target, web_html, web_style, link, text
+from graphics import scene, rectangle, Color
+
+enum Msg {
+    Hit
+}
+
+fun view(hits: Int) -> Ui<Msg> {
+    column(gap = 12, padding = 20) {
+        rich_text {
+            "Read "
+            span("the guide", link = "/guide")
+            ", it is "
+            span("short", bold = true)
+            " and "
+            span("free", italic = true)
+            ": run "
+            span("dst dev", code = true)
+            "."
+        }
+        markdown("# Title\n\nSome **bold** and *italic* text with `code` and a [link](https://example.com).\n\n- one\n- two\n  going on\n\n1. first\n2. second\n\n> A quote\n> on two lines\n\n```\nfun main() \{}\n```\n\n---\n\n![A cat](/cat.png)\n\n<b>not html</b>")
+        drawing(scene(background = Color.hex("#102030")) {
+            rectangle(x = 10.0, y = 10.0, width = 40.0, height = 40.0, fill = Color.hex("#ff0000"), on_click = Msg.Hit)
+        }, width = 100.0, height = 60.0)
+        text("{hits} hits")
+        video("/intro.mp4", description = "The intro")
+        audio("/theme.ogg")
+        on_target(web = web_html("<iframe src=\"https://example.com/embed\"></iframe>", css = ".embed\{border:0}"), other = link("Watch it", to = "https://example.com"))
+        on_target(web = web_style("body\{background:#fff}"), other = text("plain"))
+    }
+}
+
+fun update(hits: Int, message: Msg) -> Step<Int, Msg> {
+    Step(hits + 1)
+}
+
+app = App(0, view, update)
+test = app.test()
+print(test.ui_text())
+html = test.html()
+print(html.split("</style>").get(1) ?? "")
+print(html.contains(".embed\{border:0}"))
+print(html.contains("body\{background:#fff}"))
+window = test.window(500.0, 1200.0)
+print(window.text())
+print(window.tap(40.0, 450.0).tap(40.0, 450.0).state())
+// A link in rich text opens its page.
+print(window.tap(100.0, 30.0).url())

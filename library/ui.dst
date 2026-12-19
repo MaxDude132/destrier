@@ -47,7 +47,11 @@ from graphics import Color,
     Stroke,
     TextStyle,
     text_size,
-    scene_text
+    scene_text,
+    Place,
+    map_drawings,
+    clicks_at
+from graphics import canvas as web_canvas
 from graphics import App as Window, Step as Moved, Command as Order, Align as Lined, Key, Every, KeyPress
 from browser import Html, Attribute, Handler, Page, PageRoute, PageTest, Location, Head, HeadTag
 from browser import Step, Command, Fetched, FormProblem, url_for, html_text
@@ -130,6 +134,16 @@ enum Ui<M> {
     // Widgets over the page: a dialog, a toast, a menu's items. `closed` is
     // sent when the person dismisses it.
     Layer { kind: Layer, items: List<Ui<M>>, closed: List<Tap<M>>, look: Look<M> }
+    // Text in pieces of different looks (bold, italic, code, links).
+    Rich { spans: List<Span>, role: Role, look: Look<M> }
+    // A graphics scene `width` by `height` pixels, its clicks sending their
+    // messages.
+    Drawn { scene: Scene<M>, width: Float, height: Float, look: Look<M> }
+    // A video or a sound with the browser's controls.
+    Media { video: Bool, source: String, description: String, look: Look<M> }
+    // Raw HTML on the web, `other` (one widget) everywhere else. (A list,
+    // so that the tree's analysis does not follow the widget in itself.)
+    Target { web: WebOnly<M>, other: List<Ui<M>>, look: Look<M> }
 
     // Text as a widget: a string written where a widget goes, such as a
     // line of a block (`column { "Hello" }`), is this.
@@ -181,6 +195,31 @@ enum Role {
     Table
     HeaderCell
     Cell
+    // Code shown as written, and a quotation.
+    Code
+    Quote
+}
+
+// A piece of `rich_text`: its text and how it looks; `link` makes it a
+// link to that address. A string written where a span goes is a plain one.
+class Span {
+    text: String
+    bold: Bool = false
+    italic: Bool = false
+    code: Bool = false
+    strike: Bool = false
+    link: String = ""
+
+    fun from(text: String) -> Span {
+        Span(text)
+    }
+}
+
+// What only the web build shows (`web_html`, `web_style`): given to
+// `on_target` with a widget for the other targets.
+class WebOnly<M> {
+    html: Html<M>
+    css: String = ""
 }
 
 // What every widget has: its style, a stable `id` (for lists and tests),
@@ -1015,6 +1054,331 @@ private fun listed<M>(message: M?) -> List<Tap<M>> {
     message? { [Tap(message)] } else { [] }
 }
 
+// ----- Rich content -----------------------------------------------------------------
+
+// A piece of `rich_text`: `span("this", bold = true)`, `span("here", link
+// = "/docs")`.
+fun span(
+    text: String,
+    bold: Bool = false,
+    italic: Bool = false,
+    code: Bool = false,
+    strike: Bool = false,
+    link: String = "",
+) -> Span {
+    Span(text, bold, italic, code, strike, link)
+}
+
+// A paragraph of text in pieces that look different, given as a block of
+// spans and strings: `rich_text { "Read " span("the guide", link = "/guide") }`.
+fun rich_text<M>(
+    style: Style = Style(),
+    size: Int? = none,
+    color: Color? = none,
+    id: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    items: List<Span> = [],
+) -> Ui<M> {
+    given = Style(size = size, color = color)
+    Ui.Rich(items, Role.Paragraph, Look(style.merge(given), id, tooltip, hidden))
+}
+
+// Markdown, shown with widgets on every target: headings (`#`), paragraphs,
+// `**bold**`, `*italic*`, `` `code` ``, `[links](/to)`, lists (`-`, `1.`),
+// quotations (`>`), code blocks (```` ``` ````), rules (`---`) and images on
+// a line of their own (`![description](/image.png)`). HTML in it is shown
+// as text, so Markdown from anyone is safe to show.
+fun markdown<M>(
+    text: String,
+    style: Style = Style(),
+    gap: Int? = none,
+    id: String = "",
+    hidden: Bool = false,
+) -> Ui<M> {
+    anchor: List<Ui<M>> = []
+    blocks = markdown_blocks(text.lines(), 0)
+    fun one(block: Block) -> Ui<M> {
+        block_ui(block, anchor)
+    }
+    given = Style(gap = gap ?? 12)
+    Ui.Layout(Kind.Column, Role.Plain, Look(given.merge(style), id, "", hidden), blocks.map(one))
+}
+
+// A graphics scene (`scene { ... }` of the graphics module), `width` by
+// `height` pixels: shapes, sprites, text and 3D, their `on_click`
+// messages sent to the app. On the web it is a canvas.
+fun drawing<M>(
+    scene: Scene<M>,
+    width: Float = 300.0,
+    height: Float = 150.0,
+    style: Style = Style(),
+    id: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    label: String = "",
+) -> Ui<M> {
+    Ui.Drawn(scene, width, height, Look(style, id, tooltip, hidden, label))
+}
+
+// A video from a URL or a path of the site, with the browser's controls;
+// `description` is shown where it cannot play (in a window, for now).
+fun video<M>(source: String, description: String = "", style: Style = Style(), id: String = "") -> Ui<M> {
+    Ui.Media(true, source, description, Look(style, id))
+}
+
+// A sound from a URL or a path of the site, with the browser's controls.
+fun audio<M>(source: String, description: String = "", style: Style = Style(), id: String = "") -> Ui<M> {
+    Ui.Media(false, source, description, Look(style, id))
+}
+
+// `web` on the web, `other` on every other target: the one way to put raw
+// HTML (`web_html`) or CSS (`web_style`) in a program, so that it still
+// builds and shows something everywhere.
+fun on_target<M>(web: WebOnly<M>, other: Ui<M>) -> Ui<M> {
+    Ui.Target(web, [other], Look())
+}
+
+// HTML written as is, in an element `tag` (for `on_target`'s `web`), with
+// `css` rules added to the page's stylesheet. The markup is not escaped:
+// never put text from users in it.
+fun web_html<M>(markup: String, tag: String = "div", css: String = "") -> WebOnly<M> {
+    no_attributes: List<Attribute<M>> = []
+    raw: Html<M> = Html.UnsafeHtml(tag, no_attributes, markup)
+    WebOnly(raw, css)
+}
+
+// CSS rules added to the page's stylesheet (for `on_target`'s `web`).
+fun web_style<M>(css: String) -> WebOnly<M> {
+    nothing: Html<M> = Html.Text("")
+    WebOnly(nothing, css)
+}
+
+// A block of Markdown, before it becomes widgets.
+private class Block {
+    kind: String
+    text: String = ""
+    level: Int = 0
+    items: List<String> = []
+    ordered: Bool = false
+}
+
+private fun block_ui<M>(block: Block, anchor: List<Ui<M>>) -> Ui<M> {
+    kind = block.kind
+    if kind == "heading" {
+        heading: Ui<M> = Ui.Rich(inline_spans(block.text), Role.Heading(block.level), Look())
+        heading
+    } else if kind == "code" {
+        code: Ui<M> = Ui.Words(block.text, Role.Code, Look())
+        code
+    } else if kind == "rule" {
+        rule: Ui<M> = Ui.Rule(Look())
+        rule
+    } else if kind == "image" {
+        picture: Ui<M> = Ui.Picture(block.text, block.items.first() ?? "", Look())
+        picture
+    } else if kind == "quote" {
+        inner: Ui<M> = Ui.Rich(inline_spans(block.text), Role.Paragraph, Look())
+        quote: Ui<M> = Ui.Layout(Kind.Column, Role.Quote, Look(), anchor + [inner])
+        quote
+    } else if kind == "list" {
+        fun item(text: String) -> Ui<M> {
+            words: Ui<M> = Ui.Rich(inline_spans(text), Role.Plain, Look())
+            Ui.Layout(Kind.Column, Role.Item, Look(), anchor + [words])
+        }
+        listed_items: Ui<M> = Ui.Layout(Kind.Column, Role.List(block.ordered), Look(Style(gap = 4)), block.items.map(item))
+        listed_items
+    } else {
+        paragraph: Ui<M> = Ui.Rich(inline_spans(block.text), Role.Paragraph, Look())
+        paragraph
+    }
+}
+
+// Markdown's blocks from line `at` on.
+private fun markdown_blocks(lines: List<String>, at: Int) -> List<Block> {
+    line = lines.get(at)
+    line? {
+        trimmed = line.trim()
+        if trimmed == "" {
+            return markdown_blocks(lines, at + 1)
+        }
+        if trimmed.starts_with("```") {
+            end = closing_fence(lines, at + 1)
+            code = lines.slice(at + 1, end).join("\n")
+            return [Block("code", code)] + markdown_blocks(lines, end + 1)
+        }
+        level = heading_level(trimmed)
+        if level > 0 {
+            title = trimmed.slice(level + 1, trimmed.length()).trim()
+            return [Block("heading", title, level)] + markdown_blocks(lines, at + 1)
+        }
+        if is_rule(trimmed) {
+            return [Block("rule")] + markdown_blocks(lines, at + 1)
+        }
+        middle = trimmed.index_of("](") ?? -1
+        if trimmed.starts_with("![") && trimmed.ends_with(")") && middle > 1 {
+            alt = trimmed.slice(2, middle)
+            source = trimmed.slice(middle + 2, trimmed.length() - 1)
+            return [Block("image", source, 0, [alt])] + markdown_blocks(lines, at + 1)
+        }
+        if trimmed.starts_with(">") {
+            end = run_end(lines, at, "quote")
+            fun unquoted(each: String) -> String {
+                plain = each.trim()
+                plain.slice(1, plain.length()).trim()
+            }
+            text = lines.slice(at, end).map(unquoted).join(" ")
+            return [Block("quote", text)] + markdown_blocks(lines, end)
+        }
+        marker = item_marker(trimmed)
+        if marker != "" {
+            end = run_end(lines, at, "list")
+            fun added(found: List<String>, each: String) -> List<String> {
+                plain = each.trim()
+                start = item_start(plain)
+                if start > 0 {
+                    found.append(plain.slice(start, plain.length()).trim())
+                } else {
+                    // A line going on with the item before.
+                    last = found.last() ?? ""
+                    found.slice(0, found.length() - 1).append((last + " " + plain).trim())
+                }
+            }
+            none_yet: List<String> = []
+            items = lines.slice(at, end).fold(none_yet, added)
+            return [Block("list", "", 0, items, marker != "-")] + markdown_blocks(lines, end)
+        }
+        end = run_end(lines, at, "paragraph")
+        fun trimmed_line(each: String) -> String {
+            each.trim()
+        }
+        text = lines.slice(at, end).map(trimmed_line).join(" ")
+        [Block("paragraph", text)] + markdown_blocks(lines, end)
+    } else {
+        []
+    }
+}
+
+// The line closing a code block from `at` (the end when there is none).
+private fun closing_fence(lines: List<String>, at: Int) -> Int {
+    match lines.get(at) {
+        none => at
+        line => if line.trim().starts_with("```") { at } else { closing_fence(lines, at + 1) }
+    }
+}
+
+// Whether the line at `index` goes on with a run of `kind` (a quotation,
+// a list, a paragraph).
+private fun goes_on(lines: List<String>, index: Int, kind: String) -> Bool {
+    match lines.get(index) {
+        none => false
+        line => {
+            trimmed = line.trim()
+            opens = trimmed.starts_with("```") || heading_level(trimmed) > 0
+            if trimmed == "" || opens {
+                false
+            } else if kind == "quote" {
+                trimmed.starts_with(">")
+            } else if kind == "list" {
+                // Items, and lines going on with them.
+                !trimmed.starts_with(">")
+            } else {
+                !trimmed.starts_with(">") && item_marker(trimmed) == "" && !is_rule(trimmed)
+            }
+        }
+    }
+}
+
+// Where a run of lines of one kind that starts at `at` ends.
+private fun run_end(lines: List<String>, at: Int, kind: String) -> Int {
+    if goes_on(lines, at + 1, kind) { run_end(lines, at + 1, kind) } else { at + 1 }
+}
+
+private fun heading_level(line: String) -> Int {
+    fun found(level: Int, size: Int) -> Int {
+        if level == 0 && line.starts_with("#".repeat(size) + " ") { size } else { level }
+    }
+    [6, 5, 4, 3, 2, 1].fold(0, found)
+}
+
+private fun is_rule(line: String) -> Bool {
+    plain = line.replace(" ", "")
+    count = plain.length()
+    count >= 3 && (plain == "-".repeat(count) || plain == "*".repeat(count) || plain == "_".repeat(count))
+}
+
+// "-" for a list item's marker (`-`, `*`, `+`), "1" for a numbered one,
+// "" for none.
+private fun item_marker(line: String) -> String {
+    if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") {
+        "-"
+    } else {
+        dot = line.index_of(". ") ?? -1
+        if dot > 0 && dot <= 9 && (line.slice(0, dot).to_int() ?? -1) >= 0 { "1" } else { "" }
+    }
+}
+
+// Where an item's text starts after its marker; 0 when the line has none.
+private fun item_start(line: String) -> Int {
+    marker = item_marker(line)
+    if marker == "-" {
+        2
+    } else if marker == "1" {
+        (line.index_of(". ") ?? -2) + 2
+    } else {
+        0
+    }
+}
+
+// Markdown's inline marks as spans: `**bold**`, `*italic*` or `_italic_`,
+// `` `code` `` and `[text](link)`.
+private fun inline_spans(text: String) -> List<Span> {
+    marked(text, Span(""))
+}
+
+private fun marked(text: String, look: Span) -> List<Span> {
+    if text == "" {
+        return []
+    }
+    fun earliest(found: Pair<Int, String>, mark: String) -> Pair<Int, String> {
+        at = text.index_of(mark) ?? -1
+        if at >= 0 && (found.first < 0 || at < found.first) { at -> mark } else { found }
+    }
+    first = ["**", "`", "[", "*", "_"].fold(-1 -> "", earliest)
+    at = first.first
+    mark = first.second
+    if at < 0 {
+        return [look.with(text = text)]
+    }
+    before = if at > 0 { [look.with(text = text.slice(0, at))] } else { [] }
+    rest = text.slice(at + mark.length(), text.length())
+    if mark == "[" {
+        middle = rest.index_of("](") ?? -1
+        after = if middle >= 0 { rest.slice(middle + 2, rest.length()).index_of(")") ?? -1 } else { -1 }
+        if middle >= 0 && after >= 0 {
+            words = rest.slice(0, middle)
+            link = rest.slice(middle + 2, middle + 2 + after)
+            tail = rest.slice(middle + 3 + after, rest.length())
+            return before + marked(words, look.with(link = link)) + marked(tail, look)
+        }
+        return before + [look.with(text = "[")] + marked(rest, look)
+    }
+    closing = rest.index_of(mark) ?? -1
+    if closing < 0 || (mark != "`" && closing == 0) {
+        return before + [look.with(text = mark)] + marked(rest, look)
+    }
+    inside = rest.slice(0, closing)
+    tail = rest.slice(closing + mark.length(), rest.length())
+    inner = if mark == "`" {
+        [look.with(text = inside, code = true)]
+    } else if mark == "**" {
+        marked(inside, look.with(bold = true))
+    } else {
+        marked(inside, look.with(italic = true))
+    }
+    before + inner + marked(tail, look)
+}
+
 // ----- Collections and overlays ------------------------------------------------
 
 // Widgets in `columns` equal columns, row after row.
@@ -1376,15 +1740,25 @@ class WindowTest<S, M> {
     desk: Desk<S>
     clipboard: String = ""
 
+    // The URL the window shows (links and `go` change it).
+    fun url() -> String {
+        self.desk.url
+    }
+
     // The app's state.
     fun state() -> S {
         self.desk.state
     }
 
-    // The window after a click at (`x`, `y`): the pointer down, then up.
+    // The window after a click at (`x`, `y`): a drawing's `on_click` there
+    // first, as the window sends it, then the pointer down and up.
     fun tap(x: Float, y: Float) -> WindowTest<S, M> {
         at = Point(x, y)
-        self.felt(of_app(self.app, Felt.Down(at))).felt(of_app(self.app, Felt.Up(at)))
+        fun clicked(sofar: WindowTest<S, M>, felt: Felt<M>) -> WindowTest<S, M> {
+            sofar.felt(felt)
+        }
+        drawn = clicks_at(laid_out(self.app, self.desk).drawings, at, self.desk.size).fold(self, clicked)
+        drawn.felt(of_app(self.app, Felt.Down(at))).felt(of_app(self.app, Felt.Up(at)))
     }
 
     // The window after the pointer went down at (`x`, `y`), moved to
@@ -1502,6 +1876,10 @@ private fun look_of<M>(ui: Ui<M>) -> Look<M> {
         Ui.Slider { look, .. } => look
         Ui.Lazy { look, .. } => look
         Ui.Layer { look, .. } => look
+        Ui.Rich { look, .. } => look
+        Ui.Drawn { look, .. } => look
+        Ui.Media { look, .. } => look
+        Ui.Target { look, .. } => look
     }
 }
 
@@ -1512,6 +1890,7 @@ private fun children_of<M>(ui: Ui<M>) -> List<Ui<M>> {
         Ui.Link { to, items, look } => items
         Ui.Lazy { count, build, .. } => (0..count).map(build).to_list()
         Ui.Layer { items, .. } => items
+        Ui.Target { other, .. } => other
         _ => []
     }
 }
@@ -1525,12 +1904,18 @@ private fun words_of<M>(ui: Ui<M>) -> String {
         Ui.Check { label, .. } => label
         Ui.Choice { label, .. } => label
         Ui.Slider { label, .. } => label
+        Ui.Rich { spans, .. } => spans.map(span_text).join("")
+        Ui.Media { description, .. } => description
         Ui.Layer { kind, items, .. } => match kind {
             Layer.Menu { label } => label
             _ => items.map(words_of).join(" ")
         }
         _ => children_of(ui).map(words_of).join(" ")
     }
+}
+
+private fun span_text(span: Span) -> String {
+    span.text
 }
 
 // The widget tree as an indented outline, one widget a line, for tests.
@@ -1620,6 +2005,30 @@ private fun outline<M>(ui: Ui<M>, indent: String) -> List<String> {
             closing = if closed.is_empty() { "" } else { " [closable]" }
             items.fold(["{indent}{name}{closing}{look_text(look)}"], inner)
         }
+        Ui.Rich { spans, role, look } => {
+            name = match role {
+                Role.Paragraph => "rich_text"
+                _ => role_name(role)
+            }
+            fun shown(span: Span) -> String {
+                marks = [
+                    if span.bold { "b" } else { "" },
+                    if span.italic { "i" } else { "" },
+                    if span.code { "code" } else { "" },
+                    if span.strike { "s" } else { "" },
+                    if span.link != "" { "-> {span.link}" } else { "" },
+                ]
+                    .filter(not_empty)
+                if marks.is_empty() { "\"{span.text}\"" } else { "\"{span.text}\" ({marks.join(" ")})" }
+            }
+            ["{indent}{name} {spans.map(shown).join(" ")}{look_text(look)}"]
+        }
+        Ui.Drawn { width, height, look, .. } => ["{indent}drawing {width}x{height}{look_text(look)}"]
+        Ui.Media { video, source, look, .. } => {
+            name = if video { "video" } else { "audio" }
+            ["{indent}{name} {source}{look_text(look)}"]
+        }
+        Ui.Target { other, look, .. } => other.fold(["{indent}on_target (web: html)"], inner)
     }
 }
 
@@ -1639,6 +2048,8 @@ private fun role_name(role: Role) -> String {
         Role.Table => "table"
         Role.HeaderCell => "header_cell"
         Role.Cell => "cell"
+        Role.Code => "code"
+        Role.Quote => "quote"
     }
 }
 
@@ -1726,6 +2137,7 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
             }
             match role {
                 Role.Table => element("table", "table", look, [], table_rows(all(items), look.style.columns ?? 1))
+                Role.Quote => element("blockquote", "quote", look, [], all(items))
                 _ => element(role_tag(role, "div"), kind_name, look, [], all(items))
             }
         }
@@ -1733,6 +2145,7 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
             kind_name = match role {
                 Role.Heading { level } => "h{level}"
                 Role.Paragraph => "paragraph"
+                Role.Code => "pre"
                 _ => "text"
             }
             words: Html<M> = Html.Text(text)
@@ -1905,6 +2318,31 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
             }
             element("div", "lazy", look, [], (0..count).map(row).to_list())
         }
+        Ui.Rich { spans, role, look } => {
+            kind_name = match role {
+                Role.Heading { level } => "h{level}"
+                Role.Paragraph => "paragraph"
+                _ => "text"
+            }
+            element(role_tag(role, "span"), kind_name, look, [], spans.map(span_html))
+        }
+        Ui.Drawn { scene, width, height, look } => {
+            css = style_css(look.style, theme)
+            name = if css.is_empty() { "" } else { "s" + digest(css.join("")) }
+            classes = if name == "" { "ui-drawing" } else { "ui-drawing {name}" }
+            Lowered(web_canvas(scene, width, height, classes = classes, id = look.id), css.map(scoped(name)))
+        }
+        Ui.Media { video, source, description, look } => {
+            words: Html<M> = Html.Text(description)
+            element(
+                if video { "video" } else { "audio" },
+                if video { "video" } else { "audio" },
+                look,
+                [Attribute.Property("src", source), Attribute.Flag("controls", true)],
+                [Lowered(words, [])],
+            )
+        }
+        Ui.Target { web, .. } => Lowered(web.html, if web.css == "" { [] } else { [web.css] })
         Ui.Layer { kind, items, closed, look } => match kind {
             Layer.Dialog => {
                 fun clicked(tap: Tap<M>) -> Attribute<M> {
@@ -1949,6 +2387,26 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
             }
         }
     }
+}
+
+// A span as HTML: its text in `code`, `strong`, `em`, `s` and `a` as it
+// says.
+private fun span_html<M>(span: Span) -> Lowered<M> {
+    words: Html<M> = Html.Text(span.text)
+    fun wrapped(inner: Html<M>, on: Bool, tag: String, classes: String) -> Html<M> {
+        given: List<Attribute<M>> = if classes == "" { [] } else { [Attribute.Property("class", classes)] }
+        if on { Html.Element(tag, given, [inner]) } else { inner }
+    }
+    coded = wrapped(words, span.code, "code", "ui-code")
+    bold = wrapped(coded, span.bold, "strong", "")
+    italic = wrapped(bold, span.italic, "em", "")
+    struck = wrapped(italic, span.strike, "s", "")
+    linked = if span.link != "" {
+        Html.Element("a", [Attribute.Property("class", "ui-link"), Attribute.Property("href", span.link)], [struck])
+    } else {
+        struck
+    }
+    Lowered(linked, [])
 }
 
 // A table's cells in rows of `columns`: the first row its head.
@@ -2018,6 +2476,8 @@ private fun role_tag(role: Role, plain: String) -> String {
         Role.Table => "table"
         Role.HeaderCell => "th"
         Role.Cell => "td"
+        Role.Code => "pre"
+        Role.Quote => "blockquote"
     }
 }
 
@@ -2280,7 +2740,14 @@ private fun base_css(theme: Theme, dark: Theme?) -> String {
         ".ui-menu>summary::-webkit-details-marker\{display:none}" +
         ".ui-menu-items\{position:absolute;top:calc(100% + 4px);left:0;min-width:200px;display:flex;" +
         "flex-direction:column;background:var(--ui-surface);border:1px solid var(--ui-outline);" +
-        "border-radius:var(--ui-corner);padding:4px 0;z-index:50;box-shadow:{shadow_css(2)}}"
+        "border-radius:var(--ui-corner);padding:4px 0;z-index:50;box-shadow:{shadow_css(2)}}" +
+        ".ui-code,.ui-pre\{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.9em}" +
+        ".ui-code\{background:var(--ui-outline);padding:.1em .3em;border-radius:4px}" +
+        ".ui-pre\{margin:0;padding:12px 16px;background:var(--ui-outline);border-radius:var(--ui-corner);" +
+        "overflow:auto;white-space:pre;align-self:stretch}" +
+        ".ui-quote\{margin:0;padding-left:16px;border-left:3px solid var(--ui-outline);color:var(--ui-muted);" +
+        "display:flex;flex-direction:column;gap:8px}" +
+        ".ui-drawing\{max-width:100%}.ui-video\{max-width:100%;display:block}"
 }
 
 private fun theme_variables(theme: Theme) -> String {
@@ -3252,6 +3719,7 @@ private fun styled<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Style {
     own = look_of(ui).style
     theme = scope.theme
     start = match ui {
+        Ui.Layout { role: Role.Quote, .. } => Style(align = Align.Start, padding_x = 16, color = theme.muted, gap = 8)
         Ui.Layout { kind, role: Role.Cell, .. } => Style(
             align = Align.Start,
             padding_x = whole(pen.size * 0.75, 12),
@@ -3281,8 +3749,17 @@ private fun styled<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Style {
             )
         }
         Ui.Link { to, .. } => Style(color = theme.primary, underline = true, align = Align.Center)
+        Ui.Rich { role: Role.Heading, .. } => Style(bold = true, line_height = 1.2)
         Ui.Words { text, role, .. } => match role {
             Role.Heading { level } => Style(bold = true, line_height = 1.2)
+            Role.Code => Style(
+                background = theme.outline,
+                padding_x = 16,
+                padding_y = 12,
+                corner = theme.corner,
+                fill_width = true,
+                size = whole(pen.size * 0.9, 14),
+            )
             Role.HeaderCell => Style(
                 bold = true,
                 size = whole(pen.size * 0.875, 14),
@@ -3318,6 +3795,10 @@ private fun styled<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Style {
 // The pen a widget writes with and passes on.
 private fun pen_of<M>(ui: Ui<M>, style: Style, pen: Pen) -> Pen {
     heading = match ui {
+        Ui.Rich { role: Role.Heading { level }, .. } => {
+            factors = [2.0, 1.5, 1.25, 1.1, 1.0, 1.0]
+            factors.get(level - 1) ?? 1.0
+        }
         Ui.Words { text, role, .. } => match role {
             Role.Heading { level } => {
                 factors = [2.0, 1.5, 1.25, 1.1, 1.0, 1.0]
@@ -3429,6 +3910,21 @@ private fun menu_button<M>(ui: Ui<M>) -> Ui<M> {
     }
 }
 
+private fun is_target<M>(ui: Ui<M>) -> Bool {
+    match ui {
+        Ui.Target => true
+        _ => false
+    }
+}
+
+// What `on_target` shows off the web.
+private fun fallback_of<M>(ui: Ui<M>) -> Ui<M> {
+    match ui {
+        Ui.Target { other, .. } => other.first() ?? Ui.Space(0, Look())
+        _ => ui
+    }
+}
+
 private fun is_menu<M>(ui: Ui<M>) -> Bool {
     match ui {
         Ui.Layer { kind, .. } => match kind {
@@ -3457,6 +3953,9 @@ private fun clamped(value: Float, low: Float?, high: Float?) -> Float {
 private fun measure<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, room: Float) -> Size {
     if is_menu(ui) {
         return measure(menu_button(ui), pen, scope, path, room)
+    }
+    if is_target(ui) {
+        return measure(fallback_of(ui), pen, scope, path, room)
     }
     style = styled(ui, pen, scope)
     inner_pen = pen_of(ui, style, pen)
@@ -3495,6 +3994,9 @@ private fun content_size<M>(
 ) -> Size {
     match ui {
         Ui.Words { text, role, .. } => words_size(text, pen, room)
+        Ui.Rich { spans, .. } => rich_flow(ui, spans, pen, scope, path, 0.0, 0.0, room).size
+        Ui.Drawn { width, height, .. } => Size(width, height)
+        Ui.Media { video, .. } => if video { Size(480.0.minimum(room), 270.0) } else { Size(300.0.minimum(room), 40.0) }
         Ui.Picture { description, .. } => Size(0.0, 0.0)
         Ui.Rule => Size(0.0, 1.0)
         Ui.Space { grow, look } => Size(0.0, 0.0)
@@ -3646,6 +4148,9 @@ private fun place<M>(
     if is_menu(ui) {
         return menu_laid(ui, pen, scope, path, x, y, width, height)
     }
+    if is_target(ui) {
+        return place(fallback_of(ui), pen, scope, path, x, y, width, height)
+    }
     base = styled(ui, pen, scope)
     margin = pixels(base.margin, 0.0)
     left = x + margin
@@ -3737,6 +4242,47 @@ private fun place<M>(
                     ),
                 ],
                 [],
+            )
+        }
+        Ui.Rich { spans, .. } => rich_flow(ui, spans, inner_pen, scope, path, inner_x, inner_y, inner_width).laid
+        Ui.Drawn { scene, width: wide, height: tall, .. } => {
+            fun felt(message: M) -> Felt<M> {
+                Felt.Message(message)
+            }
+            back: List<Drawing<Felt<M>>> = if scene.background.alpha > 0.0 {
+                [plain_rectangle(inner_x, inner_y, wide, tall, 0.0, scene.background)]
+            } else {
+                []
+            }
+            moved = Drawing.Group(Place(inner_x, inner_y), map_drawings(scene.items, felt))
+            Laid([Drawing.Clip(Area(inner_x, inner_y, wide, tall), back + [moved])], [])
+        }
+        Ui.Media { description, .. } => {
+            // Not played on the desktop yet: its box, outlined, with the
+            // description.
+            outline = Stroke(painted(theme.outline, theme, opacity), 1.0)
+            frame = Drawing.Rectangle(
+                inner_x,
+                inner_y,
+                inner_width,
+                inner_height,
+                corner,
+                Color(0.0, 0.0, 0.0, 0.0),
+                outline,
+                no_clicks,
+            )
+            Laid([frame], []).then(
+                Laid(
+                    words_drawings(
+                        description,
+                        inner_pen.with(color = theme.muted),
+                        theme,
+                        inner_x + 8.0,
+                        inner_y + 8.0,
+                        (inner_width - 16.0).maximum(0.0),
+                    ),
+                    [],
+                ),
             )
         }
         Ui.Picture { description, .. } => {
@@ -4526,6 +5072,93 @@ private fun layer_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String) -> La
         }
         _ => nothing_laid(shown_items(ui, path))
     }
+}
+
+// ----- Rich text on the desktop -------------------------------------------------
+
+// Rich text laid out word by word, and where it ended.
+private class Flow<M> {
+    x: Float
+    y: Float
+    widest: Float
+    laid: Laid<M>
+    size: Size = Size(0.0, 0.0)
+}
+
+// `spans` written from (`left`, `top`), wrapped between words at `width`:
+// bold, struck, code on a light box, links in the theme's color,
+// underlined and clickable. (Italic is drawn upright: the window's font has
+// no italic yet.)
+private fun rich_flow<M>(
+    ui: Ui<M>,
+    spans: List<Span>,
+    pen: Pen,
+    scope: Scope,
+    path: String,
+    left: Float,
+    top: Float,
+    width: Float,
+) -> Flow<M> {
+    theme = scope.theme
+    line = pen.size * pen.line_height
+    fun tokens_of(found: List<Pair<Int, String>>, index: Int) -> List<Pair<Int, String>> {
+        text = (spans.get(index) ?? Span("")).text
+        parts = text.split("\n")
+        fun part(inner: List<Pair<Int, String>>, at: Int) -> List<Pair<Int, String>> {
+            broken = if at > 0 { inner.append(index -> "\n") } else { inner }
+            words = (parts.get(at) ?? "").split(" ")
+            fun word(more: List<Pair<Int, String>>, place: Int) -> List<Pair<Int, String>> {
+                spaced = if place > 0 { more.append(index -> " ") } else { more }
+                each = words.get(place) ?? ""
+                if each == "" { spaced } else { spaced.append(index -> each) }
+            }
+            (0..words.length()).fold(broken, word)
+        }
+        (0..parts.length()).fold(found, part)
+    }
+    none_yet: List<Pair<Int, String>> = []
+    tokens = (0..spans.length()).fold(none_yet, tokens_of)
+    no_taps: List<Tap<M>> = []
+    no_hits: List<Hit<M>> = []
+    fun one(flow: Flow<M>, token: Pair<Int, String>) -> Flow<M> {
+        text = token.second
+        if text == "\n" {
+            return flow.with(x = left, y = flow.y + line)
+        }
+        starting = flow.x <= left
+        if text == " " && starting {
+            return flow
+        }
+        if text == " " {
+            // A space moves on; only code and links show it.
+            gap = text_size(" ", size = pen.size).width
+            return flow.with(x = flow.x + gap)
+        }
+        span = spans.get(token.first) ?? Span("")
+        wide = text_size(text, size = pen.size).width
+        wraps = !starting && text != " " && flow.x + wide > left + width
+        x = if wraps { left } else { flow.x }
+        y = if wraps { flow.y + line } else { flow.y }
+        linked = span.link != ""
+        written = pen.with(
+            bold = pen.bold || span.bold,
+            strike = pen.strike || span.strike,
+            underline = pen.underline || linked,
+            color = if linked { theme.primary } else { pen.color },
+        )
+        box: List<Drawing<Felt<M>>> = if span.code && text != " " {
+            tall = pen.size * 1.3
+            [plain_rectangle(x - 2.0, y + (line - tall) / 2.0, wide + 4.0, tall, 3.0, painted(theme.outline, theme, pen.opacity))]
+        } else {
+            []
+        }
+        drawn = box + words_drawings(text, written, theme, x, y, wide + 1.0)
+        hits = if linked { [Hit("{path}~{token.first}", x, y, wide, line, no_taps, span.link, 0.0, ui)] } else { no_hits }
+        Flow(x + wide, y, flow.widest.maximum(x + wide - left), flow.laid.then(Laid(drawn, hits)))
+    }
+    start = Flow(left, top, 0.0, nothing_laid(shown_items(ui, path)))
+    ended = tokens.fold(start, one)
+    ended.with(size = Size(ended.widest, ended.y - top + line))
 }
 
 // ----- Inputs on the desktop -----------------------------------------------------

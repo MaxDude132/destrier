@@ -356,6 +356,82 @@ class Click<M> {
     message: M
 }
 
+// A scene's drawings sending other messages: each `on_click` message
+// passed through `change` (as when a part of a program draws with its own
+// messages, or a widget wraps a scene).
+fun map_drawings<M, N>(items: List<Drawing<M>>, change: (M) -> N) -> List<Drawing<N>> {
+    fun one(item: Drawing<M>) -> Drawing<N> {
+        mapped_drawing(item, change)
+    }
+    items.map(one)
+}
+
+// The `on_click` messages of the topmost drawing at `point` (none or one),
+// as a click there would send them, for a window `size` big.
+fun clicks_at<M>(items: List<Drawing<M>>, point: Point, size: Size) -> List<M> {
+    fun message(click: Click<M>) -> M {
+        click.message
+    }
+    clicked_at(items, identity_affine(), point, size).map(message)
+}
+
+private fun mapped_clicks<M, N>(clicked: List<Click<M>>, change: (M) -> N) -> List<Click<N>> {
+    fun one(click: Click<M>) -> Click<N> {
+        Click(change(click.message))
+    }
+    clicked.map(one)
+}
+
+private fun mapped_drawing<M, N>(item: Drawing<M>, change: (M) -> N) -> Drawing<N> {
+    match item {
+        Drawing.Group { place, items } => Drawing.Group(place, map_drawings(items, change))
+        Drawing.Polygon { points, fill, stroke, clicked } =>
+            Drawing.Polygon(points, fill, stroke, mapped_clicks(clicked, change))
+        Drawing.Rectangle { x, y, width, height, corner_radius, fill, stroke, clicked } => {
+            moved = mapped_clicks(clicked, change)
+            Drawing.Rectangle(x, y, width, height, corner_radius, fill, stroke, moved)
+        }
+        Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } =>
+            Drawing.Ellipse(x, y, radius_x, radius_y, fill, stroke, mapped_clicks(clicked, change))
+        Drawing.Line { points, width, color, closed } => Drawing.Line(points, width, color, closed)
+        Drawing.Sprite { image, x, y, width, height, part, tint, clicked } =>
+            Drawing.Sprite(image, x, y, width, height, part, tint, mapped_clicks(clicked, change))
+        Drawing.Text { text, x, y, style, width, color, clicked } =>
+            Drawing.Text(text, x, y, style, width, color, mapped_clicks(clicked, change))
+        Drawing.View { camera, light, solids } => {
+            fun solid(each: Solid<M>) -> Solid<N> {
+                mapped_solid(each, change)
+            }
+            Drawing.View(camera, light, solids.map(solid))
+        }
+        Drawing.Clip { area, items } => Drawing.Clip(area, map_drawings(items, change))
+    }
+}
+
+private fun mapped_solid<M, N>(item: Solid<M>, change: (M) -> N) -> Solid<N> {
+    match item {
+        Solid.Group3 { pose, solids } => {
+            fun solid(each: Solid<M>) -> Solid<N> {
+                mapped_solid(each, change)
+            }
+            Solid.Group3(pose, solids.map(solid))
+        }
+        Solid.Box { pose, width, height, depth, color, material, clicked } =>
+            Solid.Box(pose, width, height, depth, color, material, mapped_clicks(clicked, change))
+        Solid.Sphere { pose, radius, color, material, clicked } =>
+            Solid.Sphere(pose, radius, color, material, mapped_clicks(clicked, change))
+        Solid.Plane { pose, width, depth, color, material, clicked } =>
+            Solid.Plane(pose, width, depth, color, material, mapped_clicks(clicked, change))
+        Solid.Mesh { pose, points, triangles, color, material, clicked } =>
+            Solid.Mesh(pose, points, triangles, color, material, mapped_clicks(clicked, change))
+        Solid.Model { pose, file, color, clicked } => Solid.Model(pose, file, color, mapped_clicks(clicked, change))
+        Solid.Label { at, text, style, color, clicked } =>
+            Solid.Label(at, text, style, color, mapped_clicks(clicked, change))
+        Solid.Sun { direction, color, intensity } => Solid.Sun(direction, color, intensity)
+        Solid.Lamp { at, color, intensity, range } => Solid.Lamp(at, color, intensity, range)
+    }
+}
+
 // The message of `on_click`, as a list of none or one.
 private fun listed<M>(message: M?) -> List<Click<M>> {
     message? { [Click(message)] } else { [] }
