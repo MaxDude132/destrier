@@ -23,7 +23,11 @@ const RUNTIME: &str = concat!(
     include_str!("../runtime/runtime.c"),
     "\n",
     // Regular expressions (spec item 147), in every program and page.
-    include_str!("../runtime/regex.c")
+    include_str!("../runtime/regex.c"),
+    "\n",
+    // The fewest digits of a Float, for `to_string` and every Float written
+    // as text (adapted from Ryu, Boost Software License).
+    include_str!("../runtime/ryu.c")
 );
 
 /// The runtime's stand-ins for threads and signals in a browser.

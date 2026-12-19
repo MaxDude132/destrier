@@ -4066,6 +4066,12 @@ static bool prefix_covers(Builder *builder, const char *alias, MetaTable *table,
         return prefix_covers(builder, alias, table, condition->items[0]) &&
                prefix_covers(builder, alias, table, condition->items[1]);
     }
+    if (condition->kind == N_CALL && strcmp(condition->name, "destrier_nearest") == 0) {
+        // The rows a vector index proposes: `{"_id": {"$in": [...]}}`.
+        Node *column = condition->count == 1 ? condition->items[0] : NULL;
+        return column != NULL && column->kind == N_COLUMN && strcmp(column->name, "id") == 0 &&
+               (column->table == NULL || strcmp(column->table, alias) == 0);
+    }
     condition = filtered(condition);
     bool equal = condition->kind == N_COMPARE && condition->operator == '=';
     bool listed = condition->kind == N_IN_LIST && !condition->negated;
@@ -4637,6 +4643,198 @@ static void collect_cells(void *context, const unsigned char *document) {
     gathered->rows++;
 }
 
+// ----- Ranking the rows a vector index proposes ---------------------------------------
+//
+// A search by an indexed vector (`order_by(T.v.distance(q)).limit(n)`, see
+// vectors.c) runs on the few dozen rows the graph proposes. MongoDB
+// measuring them in a pipeline (a `$map` and `$sum` per sum of the
+// distance, for each document) took most of its time: about 1.3 ms of the
+// server's CPU a search, against 0.3 ms to read the documents. So those
+// documents are read with `find`, as they are now (the graph's own copy of
+// a vector may be behind), and measured here, as SQLite and Redis measure
+// theirs (`vector_distance`); then sorted, null first as MongoDB sorts it,
+// ties in `_id` order, and cut to the offset and limit.
+
+typedef struct RankedDocument {
+    unsigned char *document;
+    double distance;  // NAN: none (not a vector of the size searched)
+    int64_t id;
+} RankedDocument;
+
+typedef struct RankedContext {
+    RankedDocument *documents;
+    size_t count;
+    size_t room;
+    const char *field;
+    const double *query;
+    int64_t size;
+    double norm;
+    char kind;
+    double *numbers;
+} RankedContext;
+
+static void ranked_collect(void *context, const unsigned char *document) {
+    RankedContext *ranked = context;
+    double distance = NAN;
+    BsonIter found;
+    if (bson_find(document, ranked->field, &found) && found.type == 0x04) {
+        BsonIter item;
+        bson_iter_start(&item, found.value);
+        int64_t size = 0;
+        bool numbers = true;
+        while (numbers && bson_next(&item)) {
+            double number = 0;
+            numbers = size < ranked->size &&
+                      (item.type == 0x01 || item.type == 0x10 || item.type == 0x12) &&
+                      bson_number(&item, &number);
+            if (numbers) {
+                ranked->numbers[size++] = number;
+            }
+        }
+        if (numbers && size == ranked->size && size > 0) {
+            distance = vector_distance(ranked->numbers, ranked->query, size, ranked->kind,
+                                       ranked->norm);
+        }
+    }
+    BsonIter id;
+    if (ranked->count == ranked->room) {
+        ranked->room = ranked->room == 0 ? 64 : ranked->room * 2;
+        ranked->documents = realloc(ranked->documents, ranked->room * sizeof(RankedDocument));
+        if (ranked->documents == NULL) {
+            out_of_memory();
+        }
+    }
+    size_t length = bson_read_32(document);
+    unsigned char *copy = allocate_bytes(length);
+    memcpy(copy, document, length);
+    ranked->documents[ranked->count++] = (RankedDocument){
+        copy, distance, bson_find(document, "_id", &id) ? bson_integer(&id) : 0};
+}
+
+static int ranked_order(const void *a, const void *b) {
+    const RankedDocument *x = a;
+    const RankedDocument *y = b;
+    bool x_none = isnan(x->distance);
+    bool y_none = isnan(y->distance);
+    if (x_none != y_none) {
+        return x_none ? -1 : 1;
+    }
+    if (!x_none && x->distance != y->distance) {
+        return x->distance < y->distance ? -1 : 1;
+    }
+    return x->id < y->id ? -1 : x->id > y->id ? 1 : 0;
+}
+
+// The search ranked here: true when `select` is one (a `find` of the rows
+// the graph proposes, ordered by the distance of one of the table's vector
+// columns to a vector known now), its rows then in `cells`.
+static bool ranked_find(Builder *builder, Select *select, MetaTable *table, Cells *cells) {
+    if (vector_nearest == NULL || select->order_count != 1 || select->order[0].descending ||
+        select->limit <= 0 ||
+        !prefix_covers(builder, select->from.alias, table, select->where)) {
+        return false;
+    }
+    Node *order = select->order[0].value;
+    if (order->kind != N_CALL || strcmp(order->name, "destrier_vector_distance") != 0 ||
+        order->count != 3) {
+        return false;
+    }
+    Node *column = order->items[0];
+    if (column->kind != N_COLUMN ||
+        (column->table != NULL && strcmp(column->table, select->from.alias) != 0)) {
+        return false;
+    }
+    MetaColumn *meta = meta_column(table, column->name);
+    if (meta == NULL || meta->kind != 'v') {
+        return false;
+    }
+    String *known = constant_of(builder, order->items[1]);
+    String *kind = constant_of(builder, order->items[2]);
+    double *query = NULL;
+    int64_t size = known != NULL && known->length > 0 && known->bytes[0] == 'v'
+                       ? vector_numbers(known->bytes + 1, (size_t)known->length - 1, &query)
+                       : -1;
+    char which = kind != NULL && kind->length > 1 ? kind->bytes[1] : 0;
+    if (known != NULL) {
+        destrier_release(known);
+    }
+    if (kind != NULL) {
+        destrier_release(kind);
+    }
+    if (size <= 0 || (which != 'c' && which != 'l' && which != 'i')) {
+        free(query);
+        return false;
+    }
+    RankedContext ranked = {.field = column->name, .query = query, .size = size, .kind = which};
+    for (int64_t index = 0; index < size; index++) {
+        ranked.norm += query[index] * query[index];
+    }
+    ranked.numbers = malloc((size_t)size * sizeof(double));
+    if (ranked.numbers == NULL) {
+        out_of_memory();
+    }
+    // The documents, whole fields as they are: the columns', the vector's.
+    Bson matches = {0};
+    bson_open(&matches);
+    Stages stages = {&matches, 0};
+    index_prefix(builder, NULL, select->from.alias, table, select->where, &stages);
+    bson_close(&matches);
+    Bson command = {0};
+    bson_open(&command);
+    bson_string(&command, "find", select->from.table);
+    const unsigned char *written = (const unsigned char *)matches.text.bytes;
+    BsonIter stage;
+    BsonIter match;
+    if (stages.count == 1) {
+        bson_iter_start(&stage, written);
+        bson_next(&stage);
+        bson_find(stage.value, "$match", &match);
+        bson_value(&command, "filter", 0x03, match.value, match.length);
+    } else if (stages.count > 1) {
+        char item[16];
+        int made = 0;
+        bson_document(&command, "filter");
+        bson_array(&command, "$and");
+        bson_iter_start(&stage, written);
+        while (bson_next(&stage)) {
+            bson_find(stage.value, "$match", &match);
+            bson_value(&command, bson_index(made++, item), 0x03, match.value, match.length);
+        }
+        bson_close(&command);
+        bson_close(&command);
+    }
+    bson_free(&matches);
+    bson_int64(&command, "batchSize", INT32_MAX);
+    bson_document(&command, "projection");
+    bson_int32(&command, field_of(column->name), 1);
+    for (size_t index = 0; index < select->column_count; index++) {
+        const char *name = select->columns[index]->name;
+        bool again = strcmp(name, "id") == 0 || strcmp(name, column->name) == 0;
+        for (size_t before = 0; before < index && !again; before++) {
+            again = strcmp(select->columns[before]->name, name) == 0;
+        }
+        if (!again) {
+            bson_int32(&command, field_of(name), 1);
+        }
+    }
+    bson_close(&command);
+    run_cursor(builder, select->from.table, &command, ranked_collect, &ranked);
+    qsort(ranked.documents, ranked.count, sizeof(RankedDocument), ranked_order);
+    FieldCellsContext context = {cells, select};
+    size_t start = select->offset > 0 ? (size_t)select->offset : 0;
+    for (size_t index = start; index < ranked.count && index - start < (size_t)select->limit;
+         index++) {
+        collect_field_cells(&context, ranked.documents[index].document);
+    }
+    for (size_t index = 0; index < ranked.count; index++) {
+        free(ranked.documents[index].document);
+    }
+    free(ranked.documents);
+    free(ranked.numbers);
+    free(query);
+    return true;
+}
+
 // A plain query, read with `find` rather than an aggregation: one table,
 // no joins, no aggregates, its columns the table's own, its condition the
 // equalities (and `IN` lists) of values known now that `index_prefix`
@@ -4662,6 +4860,9 @@ static bool find_select(Builder *builder, Select *select, Cells *cells) {
             (strcmp(column->name, "id") != 0 && meta_column(table, column->name) == NULL)) {
             return false;
         }
+    }
+    if (ranked_find(builder, select, table, cells)) {
+        return true;
     }
     for (size_t index = 0; index < select->order_count; index++) {
         Node *value = select->order[index].value;

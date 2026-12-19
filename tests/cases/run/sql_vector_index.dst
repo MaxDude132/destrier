@@ -67,6 +67,11 @@ fun searches(name: String, query: List<Float>) -> Unit ! SqlError {
         Plain.order_by(Plain.embedding.l2_distance(query)).skip(5).limit(5).all()!,
         Indexed.order_by(Indexed.embedding.l2_distance(query)).skip(5).limit(5).all()!,
     )
+    same(
+        "{name}, inner product",
+        Plain.order_by(Plain.embedding.inner_product(query)).limit(4).all()!,
+        Indexed.order_by(Indexed.embedding.inner_product(query)).limit(4).all()!,
+    )
 }
 
 fun run() -> Unit ! SqlError {

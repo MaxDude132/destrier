@@ -655,149 +655,133 @@ int64_t destrier_string_length(String *string) {
     return utf8_characters(string->bytes, string->length);
 }
 
-// The shortest text that reads back as the same number, always with a
-// decimal point or an exponent so that it reads as a Float: 3.0, 0.1, 1e+20.
-// Whether `value` printed with `precision` significant digits reads back as
-// itself; the text is left in `text`.
-static bool float_round_trips(double value, int precision, char *text, size_t size) {
-    snprintf(text, size, "%.*g", precision, value);
-    return strtod(text, NULL) == value;
+// The fewest decimal digits that read back as a double (runtime/ryu.c,
+// appended to this file).
+static void ryu_shortest(double value, uint64_t *digits, int32_t *exponent);
+
+// A whole number below 10^15 shows all its digits, then `.0`: 40.0, -0.0.
+static void float_whole_text(double value, char *text) {
+    uint64_t whole = (uint64_t)fabs(value);
+    char digits[24];
+    int count = 0;
+    do {
+        digits[count++] = (char)('0' + whole % 10);
+        whole /= 10;
+    } while (whole != 0);
+    size_t length = 0;
+    if (signbit(value)) {
+        text[length++] = '-';
+    }
+    while (count > 0) {
+        text[length++] = digits[--count];
+    }
+    memcpy(text + length, ".0", 3);
 }
 
-// The fewest significant digits that read back as `value`, found without
-// trying each count in turn; 0 when not found that way. Only for a value
-// whose neighbours are equally far on both sides (its significand is not a
-// power of two): then more digits never stop reading back, so the count is
-// the fewest when it reads back and one digit fewer does not.
-static int float_fewest_digits(double value) {
-    double magnitude = fabs(value);
-    if (!isfinite(value) || magnitude < 1e-5 || magnitude >= 1e15 || value == floor(value)) {
-        return 0;
+// The text `float_text` gives for a finite value that is not 0, from its
+// fewest digits (Ryu): what `%.*g` gives with that many digits, a whole
+// number below 10^17 with all its digits and `.0`.
+static void float_text_shortest(double value, char *text) {
+    uint64_t mantissa;
+    int32_t exponent;
+    ryu_shortest(value, &mantissa, &exponent);
+    char digits[24];
+    int count = 0;
+    char backward[24];
+    do {
+        backward[count++] = (char)('0' + mantissa % 10);
+        mantissa /= 10;
+    } while (mantissa != 0);
+    for (int index = 0; index < count; index++) {
+        digits[index] = backward[count - 1 - index];
     }
-    int exponent;
-    double fraction = frexp(magnitude, &exponent);
-    if (fraction == 0.5) {
-        return 0;
+    // The power of ten of the first digit.
+    int leading = exponent + count - 1;
+    size_t length = 0;
+    if (value < 0) {
+        text[length++] = '-';
     }
-    // A guess: the fewest decimals d with round(value * 10^d) / 10^d giving
-    // the value back.
-    double scale = 1.0;
-    for (int decimals = 1; decimals <= 17; decimals++) {
-        scale *= 10.0;
-        if (round(value * scale) / scale == value) {
-            int leading = (int)floor(log10(magnitude));
-            int digits = leading + 1 + decimals;
-            if (digits < 1 || digits > 17) {
-                return 0;
+    if (leading >= count && leading < 17) {
+        // Whole: every digit, then `.0`. From 2^53 on, doubles are whole
+        // numbers and their exact digits are shown; below, the fewest
+        // digits and zeros are those digits.
+        double magnitude = fabs(value);
+        if (magnitude >= 9007199254740992.0) {
+            uint64_t whole = (uint64_t)magnitude;
+            count = 0;
+            do {
+                backward[count++] = (char)('0' + whole % 10);
+                whole /= 10;
+            } while (whole != 0);
+            while (count > 0) {
+                text[length++] = backward[--count];
             }
-            char text[64];
-            if (!float_round_trips(value, digits, text, sizeof text)) {
-                return 0;
+        } else {
+            memcpy(text + length, digits, (size_t)count);
+            length += (size_t)count;
+            for (int index = count; index <= leading; index++) {
+                text[length++] = '0';
             }
-            if (digits > 1 && float_round_trips(value, digits - 1, text, sizeof text)) {
-                return 0;
-            }
-            return digits;
-        }
-    }
-    return 0;
-}
-
-// The common case, without printf: a whole number below 10^15, or a value
-// with at most 15 significant digits, written as `m / 10^d` with whole numbers m and d, no exponent
-// (from 1e-4 up to 1e15) and not whole. Then m and 10^d are exact doubles,
-// and their quotient, rounded as IEEE division rounds, is the value exactly
-// when the decimal text reads back as the value; the fewest decimals d that
-// work give the text `%.*g` gives for the fewest digits (below 16 digits, a
-// unit in the last place is under a hundredth of the scaled value's unit,
-// so the nearest whole number is the only one that can read back).
-static bool float_exact_decimals(double value, char *text) {
-    double magnitude = fabs(value);
-    // A whole number shows all its digits, then `.0`: 40.0, -0.0.
-    if (magnitude < 1e15 && value == floor(value)) {
-        uint64_t whole = (uint64_t)magnitude;
-        char digits[24];
-        int count = 0;
-        do {
-            digits[count++] = (char)('0' + whole % 10);
-            whole /= 10;
-        } while (whole != 0);
-        size_t length = 0;
-        if (signbit(value)) {
-            text[length++] = '-';
-        }
-        while (count > 0) {
-            text[length++] = digits[--count];
         }
         memcpy(text + length, ".0", 3);
-        return true;
+        return;
     }
-    if (!isfinite(value) || magnitude < 1e-4 || magnitude >= 1e15 || value == floor(value)) {
-        return false;
-    }
-    double scale = 1.0;
-    for (int decimals = 1; decimals <= 15; decimals++) {
-        scale *= 10.0;
-        double scaled = round(magnitude * scale);
-        if (scaled >= 1e15) {
-            return false;
+    if (leading < -4 || leading >= count) {
+        // d.ddde+XX, as %g writes it.
+        text[length++] = digits[0];
+        if (count > 1) {
+            text[length++] = '.';
+            memcpy(text + length, digits + 1, (size_t)count - 1);
+            length += (size_t)count - 1;
         }
-        if (scaled / scale != magnitude) {
-            continue;
+        text[length++] = 'e';
+        text[length++] = leading < 0 ? '-' : '+';
+        int power = leading < 0 ? -leading : leading;
+        if (power >= 100) {
+            text[length++] = (char)('0' + power / 100);
         }
-        uint64_t whole = (uint64_t)scaled;
-        if (whole % 10 == 0) {
-            return false;
-        }
-        char digits[24];
-        int count = 0;
-        while (whole != 0 || count <= decimals) {
-            digits[count++] = (char)('0' + whole % 10);
-            whole /= 10;
-        }
-        size_t length = 0;
-        if (value < 0) {
-            text[length++] = '-';
-        }
-        while (count > decimals) {
-            text[length++] = digits[--count];
-        }
-        text[length++] = '.';
-        while (count > 0) {
-            text[length++] = digits[--count];
-        }
+        text[length++] = (char)('0' + power / 10 % 10);
+        text[length++] = (char)('0' + power % 10);
         text[length] = '\0';
-        return true;
+        return;
     }
-    return false;
+    if (leading < 0) {
+        text[length++] = '0';
+        text[length++] = '.';
+        for (int index = leading + 1; index < 0; index++) {
+            text[length++] = '0';
+        }
+        memcpy(text + length, digits, (size_t)count);
+        length += (size_t)count;
+        text[length] = '\0';
+        return;
+    }
+    memcpy(text + length, digits, (size_t)leading + 1);
+    length += (size_t)leading + 1;
+    text[length++] = '.';
+    if (count > leading + 1) {
+        memcpy(text + length, digits + leading + 1, (size_t)(count - leading - 1));
+        length += (size_t)(count - leading - 1);
+    } else {
+        text[length++] = '0';
+    }
+    text[length] = '\0';
 }
 
 // Writes the shortest text that reads back as `value` into `text` (at least
-// 64 bytes), as `to_string` shows it.
+// 64 bytes), as `to_string` shows it: always with a decimal point or an
+// exponent so that it reads as a Float (3.0, 0.1, 1e+20); whole numbers
+// below 10^17 with all their digits (40.0, not 4e+01).
 static void float_text(double value, char *text) {
-    if (float_exact_decimals(value, text)) {
+    if (value == floor(value) && fabs(value) < 1e15) {
+        float_whole_text(value, text);
         return;
     }
-    int precision = float_fewest_digits(value);
-    if (precision > 0) {
-        snprintf(text, 64, "%.*g", precision, value);
-    } else {
-        for (precision = 1; precision <= 17; precision++) {
-            if (float_round_trips(value, precision, text, 64)) {
-                break;
-            }
-        }
+    if (!isfinite(value)) {
+        snprintf(text, 64, "%g", value);
+        return;
     }
-    // Whole numbers below 10^17 keep all their digits: 40.0, not 4e+01.
-    if (isfinite(value) && value != 0.0) {
-        int exponent = (int)floor(log10(fabs(value)));
-        if (exponent >= -5 && exponent < 17 && exponent + 1 > precision) {
-            snprintf(text, 64, "%.*g", exponent + 1, value);
-        }
-    }
-    if (strpbrk(text, ".enai") == NULL) {
-        strcat(text, ".0");
-    }
+    float_text_shortest(value, text);
 }
 
 String *destrier_float_to_string(double value) {
@@ -1469,6 +1453,208 @@ static int64_t int_as_count(int64_t word) {
     return is_small(word) ? small_value(word) : -1;
 }
 
+// ----- Reading decimal numbers -----
+
+// Whether `text` starts with eight decimal digits, and their value (read
+// eight at a time, as fast_float does).
+static inline bool eight_digits(const char *text) {
+    uint64_t value;
+    memcpy(&value, text, 8);
+    return ((value & UINT64_C(0xF0F0F0F0F0F0F0F0)) |
+            (((value + UINT64_C(0x0606060606060606)) & UINT64_C(0xF0F0F0F0F0F0F0F0)) >> 4)) ==
+           UINT64_C(0x3333333333333333);
+}
+
+static inline uint64_t eight_digits_value(const char *text) {
+    uint64_t value;
+    memcpy(&value, text, 8);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    value = __builtin_bswap64(value);
+#endif
+    value -= UINT64_C(0x3030303030303030);
+    value = value * 10 + (value >> 8);
+    value = (((value & UINT64_C(0x000000FF000000FF)) * UINT64_C(0x000F424000000064)) +
+             (((value >> 16) & UINT64_C(0x000000FF000000FF)) * UINT64_C(0x0000271000000001))) >>
+            32;
+    return value;
+}
+
+// Reads the digits at `*at` into `*mantissa` (at most 19 significant
+// digits in all, counted by `*digits`); their count, or -1 past 19.
+static inline int decimal_digits(const char *text, size_t length, size_t *at,
+                                 uint64_t *mantissa, int *digits) {
+    int count = 0;
+    while (*at + 8 <= length && *digits + 8 <= 19 && eight_digits(text + *at)) {
+        *mantissa = *mantissa * 100000000 + eight_digits_value(text + *at);
+        *digits += 8;
+        *at += 8;
+        count += 8;
+    }
+    while (*at < length && text[*at] >= '0' && text[*at] <= '9') {
+        if (*digits == 19) {
+            return -1;
+        }
+        *mantissa = *mantissa * 10 + (uint64_t)(text[*at] - '0');
+        (*digits)++;
+        (*at)++;
+        count++;
+    }
+    return count;
+}
+
+// A number at the start of a vector's text, read exactly as `strtod`
+// reads it, faster for the plain decimals the runtime writes
+// (`-0.22899999999999998`, `3`, `1.5e-7`):
+// `[-]digits[.digits][e[+-]digits]`, at most 19 significant digits,
+// written as a whole number below 2^64 or as one divided by 10^k,
+// k <= 19. The quotient is worked out with 128-bit integers and rounded
+// to nearest, ties to even, as `strtod` rounds. `*used`: the characters
+// read. False when the text is not of that shape: the caller reads it
+// with `strtod` then.
+static bool vector_decimal(const char *text, size_t length, size_t *used, double *out) {
+#ifdef __SIZEOF_INT128__
+    static const uint64_t powers[] = {1,
+                                      10,
+                                      100,
+                                      1000,
+                                      10000,
+                                      100000,
+                                      1000000,
+                                      10000000,
+                                      100000000,
+                                      1000000000,
+                                      10000000000,
+                                      100000000000,
+                                      1000000000000,
+                                      10000000000000,
+                                      100000000000000,
+                                      1000000000000000,
+                                      10000000000000000,
+                                      100000000000000000,
+                                      1000000000000000000,
+                                      10000000000000000000u};
+    size_t at = 0;
+    bool negative = false;
+    if (at < length && (text[at] == '-' || text[at] == '+')) {
+        negative = text[at] == '-';
+        at++;
+    }
+    uint64_t mantissa = 0;
+    int digits = 0;    // significant digits in `mantissa`
+    int exponent = 0;  // of ten
+    size_t start = at;
+    while (at < length && text[at] == '0') {
+        at++;
+    }
+    int whole = decimal_digits(text, length, &at, &mantissa, &digits);
+    if (whole < 0) {
+        return false;
+    }
+    bool any = at > start;
+    if (at < length && text[at] == '.') {
+        at++;
+        size_t fraction = at;
+        if (mantissa == 0) {
+            while (at < length && text[at] == '0') {
+                at++;
+                exponent--;
+            }
+        }
+        int count = decimal_digits(text, length, &at, &mantissa, &digits);
+        if (count < 0) {
+            return false;
+        }
+        exponent -= count;
+        any = any || at > fraction;
+    }
+    if (!any) {
+        return false;
+    }
+    if (at < length && (text[at] == 'e' || text[at] == 'E')) {
+        at++;
+        bool down = false;
+        if (at < length && (text[at] == '-' || text[at] == '+')) {
+            down = text[at] == '-';
+            at++;
+        }
+        if (at >= length || text[at] < '0' || text[at] > '9') {
+            return false;
+        }
+        int power = 0;
+        while (at < length && text[at] >= '0' && text[at] <= '9') {
+            if (power > 10000) {
+                return false;
+            }
+            power = power * 10 + (text[at] - '0');
+            at++;
+        }
+        exponent += down ? -power : power;
+    }
+    double value;
+    if (mantissa == 0) {
+        value = 0;
+    } else if (exponent >= 0) {
+        // A whole number: exact below 2^64, then rounded once by the
+        // conversion.
+        if (exponent > 19 || mantissa > UINT64_MAX / powers[exponent]) {
+            return false;
+        }
+        value = (double)(mantissa * powers[exponent]);
+    } else if (exponent >= -22 && mantissa <= (UINT64_C(1) << 53)) {
+        // Both exact as doubles: one division, rounded as IEEE 754 rounds.
+        static const double tens[] = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+                                      1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+                                      1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+        value = (double)mantissa / tens[-exponent];
+    } else if (exponent >= -19) {
+        uint64_t divisor = powers[-exponent];
+        // The quotient (mantissa << shift) / divisor in [2^63, 2^64).
+        int shift = 63 + (64 - __builtin_clzll(divisor)) - (64 - __builtin_clzll(mantissa));
+        if (shift < 0) {
+            shift = 0;
+        }
+        unsigned __int128 numerator = (unsigned __int128)mantissa << shift;
+        unsigned __int128 quotient = numerator / divisor;
+        while (quotient < ((unsigned __int128)1 << 63)) {
+            shift++;
+            numerator <<= 1;
+            quotient = numerator / divisor;
+        }
+        while (quotient >= ((unsigned __int128)1 << 64)) {
+            shift--;
+            numerator >>= 1;
+            quotient = numerator / divisor;
+        }
+        bool sticky = numerator - quotient * divisor != 0;
+        uint64_t kept = (uint64_t)quotient >> 11;
+        uint64_t rest = (uint64_t)quotient & 0x7FF;
+        if (rest > 0x400 || (rest == 0x400 && (sticky || (kept & 1) != 0))) {
+            kept++;
+        }
+        // kept * 2^(11 - shift), a normal number (at least 10^-19).
+        int power = 11 - shift;
+        if (kept == (UINT64_C(1) << 53)) {
+            kept >>= 1;
+            power++;
+        }
+        uint64_t bits =
+            ((uint64_t)(1023 + 52 + power) << 52) | (kept & ((UINT64_C(1) << 52) - 1));
+        memcpy(&value, &bits, sizeof value);
+    } else {
+        return false;
+    }
+    *out = negative ? -value : value;
+    *used = at;
+    return true;
+#else
+    (void)text;
+    (void)length;
+    (void)used;
+    (void)out;
+    return false;
+#endif
+}
+
 bool destrier_string_to_float(String *string, double *out) {
     const char *text = string->bytes;
     if (string->length == 0 || text[0] == ' ' || text[0] == '\t' || text[0] == '\n') {
@@ -1477,9 +1663,18 @@ bool destrier_string_to_float(String *string, double *out) {
     if ((int64_t)strlen(text) != string->length) {
         return false;
     }
+    // Plain decimals (`-0.22899999999999998`, `3`, `1.5e-7`) are read
+    // without strtod, giving the same double; the rest with it.
+    size_t used = 0;
+    double value;
+    if (vector_decimal(text, (size_t)string->length, &used, &value) &&
+        used == (size_t)string->length) {
+        *out = value;
+        return true;
+    }
     char *end = NULL;
     errno = 0;
-    double value = strtod(text, &end);
+    value = strtod(text, &end);
     if (end != text + string->length || errno == ERANGE) {
         return false;
     }
