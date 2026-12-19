@@ -2517,6 +2517,37 @@ static bool sqlite_vector_search(Connection *connection, const char *statement,
     return served;
 }
 
+// The key kept prepared commands go under, in place of the tables of a
+// statement the compiler wrote (which never holds this byte).
+#define SQLITE_COMMAND_KEY "\x1e"
+
+// Whether a plain command is one of an atomic group's, kept prepared: one
+// statement, run again and again with the same text.
+static bool sqlite_kept_command(const char *statement) {
+    static const char *const exact[] = {"BEGIN", "BEGIN IMMEDIATE", "COMMIT", "ROLLBACK"};
+    for (size_t index = 0; index < sizeof exact / sizeof exact[0]; index++) {
+        if (strcmp(statement, exact[index]) == 0) {
+            return true;
+        }
+    }
+    static const char *const numbered[] = {"SAVEPOINT destrier_", "RELEASE SAVEPOINT destrier_",
+                                           "ROLLBACK TO SAVEPOINT destrier_"};
+    for (size_t index = 0; index < sizeof numbered / sizeof numbered[0]; index++) {
+        size_t length = strlen(numbered[index]);
+        if (strncmp(statement, numbered[index], length) == 0) {
+            const char *rest = statement + length;
+            if (*rest == '\0') {
+                return false;
+            }
+            while (*rest >= '0' && *rest <= '9') {
+                rest++;
+            }
+            return *rest == '\0';
+        }
+    }
+    return false;
+}
+
 // Runs a statement. `gate`, for a statement outside any atomic group, is
 // its database: the statement then takes its turn to write if it writes
 // (`writer_take`), or to read on a `:memory:` database (`reader_take`),
@@ -2548,13 +2579,16 @@ static char *sqlite_execute_gated(Connection *connection, const char *statement,
     }
     sqlite3_stmt *prepared = NULL;
     sqlite3_stmt *then = NULL;
-    // Statements the compiler wrote are kept prepared; plain commands
-    // (`BEGIN`, `SAVEPOINT destrier_12`, migrations) are not.
-    bool keep = expected != NULL;
+    // Statements the compiler wrote are kept prepared, and so are the
+    // commands of atomic groups (`BEGIN`, `COMMIT`, `SAVEPOINT
+    // destrier_2`), run around every request's queries; other plain
+    // commands (migrations, set-up) are not.
+    bool keep = expected != NULL || sqlite_kept_command(statement);
+    const char *tables = expected != NULL ? expected->text : SQLITE_COMMAND_KEY;
     uint64_t hash = 0;
     if (keep) {
-        hash = statement_hash(statement, expected->text);
-        Prepared *found = prepared_find(sqlite, hash, statement, expected->text);
+        hash = statement_hash(statement, tables);
+        Prepared *found = prepared_find(sqlite, hash, statement, tables);
         if (found != NULL) {
             prepared = found->statement;
             then = found->then;
@@ -2577,7 +2611,7 @@ static char *sqlite_execute_gated(Connection *connection, const char *statement,
             return NULL;  // nothing but space or comments
         }
         if (keep) {
-            prepared_keep(sqlite, hash, statement, expected->text, prepared, then);
+            prepared_keep(sqlite, hash, statement, tables, prepared, then);
         }
     }
     bool writer = false;

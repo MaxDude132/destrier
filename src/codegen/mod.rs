@@ -35,6 +35,7 @@ mod fold;
 mod foreign;
 pub(crate) mod inline;
 mod integers;
+mod json_plan;
 mod library;
 mod lower;
 mod parallel;
@@ -358,6 +359,9 @@ pub struct Generator<'ctx, 'program> {
     inferring: Vec<FunctionKey>,
 
     type_infos: HashMap<CType, GlobalValue<'ctx>>,
+    /// Plans for `json_decode` by type (json_plan.rs); `None` for a type
+    /// the runtime does not build directly.
+    json_plans: HashMap<CType, Option<GlobalValue<'ctx>>>,
     adapters: HashMap<Rc<FunctionType>, FunctionValue<'ctx>>,
     /// `bool equal(ptr, ptr)` helpers for list methods, per item type.
     equality_helpers: HashMap<CType, FunctionValue<'ctx>>,
@@ -539,6 +543,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             result_hint: None,
             inferring: Vec::new(),
             type_infos: HashMap::new(),
+            json_plans: HashMap::new(),
             adapters: HashMap::new(),
             equality_helpers: HashMap::new(),
             compare_helpers: HashMap::new(),
@@ -1516,6 +1521,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 pointer_return.fn_type(&[pointer, pointer, i64_type, i64_type, pointer], false)
             }
             "destrier_json_build" => pointer_return.fn_type(&[pointer; 7], false),
+            "destrier_json_decode" => pointer_return.fn_type(&[pointer; 3], false),
             "destrier_json_token_position" => {
                 self.context.i64_type().fn_type(&[pointer, i64_type], false)
             }

@@ -292,6 +292,26 @@ line and the job runner are the two places to look.
 same key, so they wait for each other. `references` reads 20 rows and the
 20 rows they reference in 2 queries.
 
+### Database rows, stores and JSON bodies (item 180)
+
+The app on cores 0-1 and the load on 2-3 (`taskset`), median of 5 runs of
+3 s; "cpu" is the app's CPU time per request in microseconds. Main 382b15c
+against this change, and the axum app of `versus_python/rust`:
+
+| Scenario | main per s | now per s | axum per s | main cpu | now cpu | axum cpu |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `json` | 151,408 | 164,949 | 218,686 | 12.6 | 11.9 | 8.5 |
+| `database` | 96,729 | 99,273 | 135,011 | 19.8 | 19.2 | 13.2 |
+| `store` | 127,999 | 130,236 | 209,874 | 14.7 | 14.8 | 8.8 |
+| `body_json` | 874 | 1,971 | 1,685 | 2,236 | 950 | 1,159 |
+
+`parse<T>` now builds the class straight from the text (no `Json` value in
+between), which was 70% of `body_json`. The small requests gained little:
+the kernel's share is the same as axum's, but the app's user CPU is about
+twice axum's on every request (the request crosses into Destrier as
+length-prefixed text, is read into maps, and the answer goes back as
+text), which is where the rest of the gap is.
+
 ## Pages rendered per request
 
 `pages/` is a small portfolio site like the one a Django site was ported to:
