@@ -601,6 +601,7 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
             parts.push(base);
             parts.push(file.text.as_bytes());
         }
+        parts.extend(destrier::assets::contents(&checked));
         driver::cache_key(&parts)
     });
     // A program kept in the cache was checked when it was built.

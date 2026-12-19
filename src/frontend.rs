@@ -321,6 +321,7 @@ fn build_from(
         parts.push(file.name.as_bytes());
         parts.push(file.text.as_bytes());
     }
+    parts.extend(crate::assets::contents(&checked));
     let key = driver::cache_key(&parts);
     let wasm = folder.join(format!("{name}.wasm"));
     let cached_wasm = format!("page-{key:016x}.wasm");

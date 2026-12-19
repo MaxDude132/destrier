@@ -1,0 +1,69 @@
+// Every drawing and solid of the graphics module, as `scene_text` shows it,
+// images read with `asset`, their sizes, and clicks on sprites.
+from graphics import App, Scene, Step, Color, Point, Vector, Camera, Light, Material, Area
+from graphics import scene, group, polygon, rectangle, circle, ellipse, line, sprite, asset, image_size, scene_text
+from graphics import scene3d, group3d, box, cube, sphere, plane, mesh, sun, lamp
+
+enum Msg {
+    Hit { name: String }
+}
+
+fun sheet() -> Bytes {
+    asset("images/blobs.png")
+}
+
+fun draw(hits: List<String>) -> Scene<Msg> {
+    scene(background = Color.hex("#102030")) {
+        rectangle(x = 10.0, y = 20.0, width = 100.0, height = 50.0, corner_radius = 8.0, stroke = Color.hex("#ff0000"), stroke_width = 2.0)
+        circle(x = 50.0, y = 50.0, radius = 20.0, fill = Color(0.0, 0.5, 1.0, 0.5), on_click = Msg.Hit("circle"))
+        ellipse(x = 1.5, y = 2.25, radius_x = 3.0, radius_y = 1.0 / 3.0)
+        polygon([Point(0.0, 0.0), Point(10.0, 0.0), Point(5.0, 5.0)], fill = Color.hex("#0f0"))
+        line([Point(0.0, 0.0), Point(5.0, 5.0)], width = 3.0, color = Color.hex("#abcdef"), closed = true)
+        group(x = 300.0, y = 10.0, rotate = 0.5, scale = 2.0) {
+            sprite(sheet(), x = 0.0, y = 0.0, part = Area(32.0, 0.0, 32.0, 32.0), on_click = Msg.Hit("blob"))
+        }
+        sprite(sheet(), x = 500.0, y = 500.0, width = 64.0, height = 16.0, tint = Color.hex("#ff8080"), on_click = Msg.Hit("sheet"))
+        scene3d(camera = Camera(eye = Vector(1.0, 2.0, 3.0)), light = Light(ambient = 0.5)) {
+            plane(width = 4.0, depth = 2.0, color = Color.hex("#333333"))
+            group3d(at = Vector(0.0, 1.0, 0.0), rotate = Vector(0.0, 0.5, 0.0), scale = 2.0) {
+                box(width = 1.0, height = 2.0, depth = 3.0, material = Material(texture = sheet()))
+                cube(at = Vector(1.0, 0.0, 0.0), size = 0.5, color = Color.hex("#ff8800"))
+            }
+            sphere(radius = 0.25, material = Material(emissive = true))
+            mesh([Vector(0.0, 0.0, 0.0), Vector(1.0, 0.0, 0.0), Vector(0.0, 1.0, 0.0)], [0, 1, 2])
+            sun(direction = Vector(0.0, -1.0, 0.0), intensity = 0.5)
+            lamp(at = Vector(0.0, 3.0, 0.0), color = Color.hex("#ffeeaa"), range = 5.0)
+        }
+    }
+}
+
+fun update(hits: List<String>, message: Msg) -> Step<List<String>, Msg> {
+    match message {
+        Msg.Hit { name } => Step(hits.append(name))
+    }
+}
+
+empty: List<String> = []
+app = App(empty, draw, update)
+print(app.test().scene_text())
+
+// Sizes read from the images' headers.
+size = image_size(sheet()) ?? panic("no size")
+print("{size.width} x {size.height}, {sheet().length()} bytes")
+jpeg = Bytes.from_list([255, 216, 255, 224, 0, 4, 0, 0, 255, 192, 0, 11, 8, 1, 44, 2, 88, 3]) ?? panic("bytes")
+jpeg_size = image_size(jpeg) ?? panic("no JPEG size")
+print("{jpeg_size.width} x {jpeg_size.height}")
+print(image_size("not an image".to_bytes()) is none)
+
+// A sprite is clicked inside the rectangle it is drawn in: the sheet's second
+// frame, turned and scaled with its group, and a stretched sprite.
+clicks = app.test().click(301.0, 12.0).click(330.0, 60.0).click(560.0, 510.0).click(560.0, 520.0)
+print(clicks.state.join(" | "))
+
+// Colors as hex.
+print(Color.hex("#12abef").to_hex())
+print(Color(1.0, 0.0, 0.0, 0.5).to_hex())
+print(Color(2.0, -1.0, 0.5).to_hex())
+
+// The draw list starts with the clear and names each image once per use.
+print(app.test().draw_list().slice(0, 5))

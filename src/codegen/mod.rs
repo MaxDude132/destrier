@@ -1558,6 +1558,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 false,
             ),
             "destrier_graphics_run" => void.fn_type(&[pointer, pointer, pointer], false),
+            "destrier_graphics_images" => void.fn_type(&[pointer], false),
             "destrier_server_publish" | "destrier_browser_next" | "destrier_graphics_next" => {
                 void.fn_type(&[pointer, pointer], false)
             }
@@ -1807,6 +1808,27 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let pointer = global.as_pointer_value();
         self.strings.insert(text.to_string(), pointer);
         pointer
+    }
+
+    /// Bytes kept in the program as an immortal constant (`asset`).
+    fn bytes_literal(&mut self, bytes: &[u8]) -> PointerValue<'ctx> {
+        let i64_type = self.context.i64_type();
+        let data = self.context.const_string(bytes, true);
+        let value = self.context.const_struct(
+            &[
+                i64_type.const_int(-1i64 as u64, true).into(),
+                self.null().into(),
+                i64_type.const_int(bytes.len() as u64, false).into(),
+                data.into(),
+            ],
+            false,
+        );
+        let name = self.fresh("asset");
+        let global = self.module.add_global(value.get_type(), None, &name);
+        global.set_initializer(&value);
+        global.set_constant(true);
+        global.set_linkage(Linkage::Private);
+        global.as_pointer_value()
     }
 
     /// Hands the runtime the string literals longer than 8 bytes, so that

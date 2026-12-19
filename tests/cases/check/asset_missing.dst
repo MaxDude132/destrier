@@ -1,0 +1,5 @@
+// `asset` reads its file when the program is built: a file that is not
+// there is an error.
+from graphics import asset
+
+missing = asset("images/missing.png")

@@ -173,3 +173,85 @@ fn the_spinning_cube_draws_2d_and_3d() {
         "the sphere is green: {sphere:?}"
     );
 }
+
+#[test]
+fn the_gallery_draws_outlines_lines_sprites_textures_and_lights() {
+    let work = work("gallery");
+    std::fs::copy(
+        root().join("examples/gallery.dst"),
+        work.join("gallery.dst"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(work.join("images")).unwrap();
+    for image in ["checker.png", "blobs.png"] {
+        std::fs::copy(
+            root().join("examples/images").join(image),
+            work.join("images").join(image),
+        )
+        .unwrap();
+    }
+    let Some(image) = capture(&work, "gallery.dst", 3) else {
+        return;
+    };
+    let expect = |x: usize, y: usize, color: [u8; 3], what: &str| {
+        let pixel = image.at(x, y);
+        assert!(near(pixel, color, 3), "{what} at ({x}, {y}): {pixel:?}");
+    };
+    expect(5, 595, [0x1b, 0x1e, 0x2b], "the background");
+    // The rounded rectangle, its white outline, and its cut corner.
+    expect(100, 65, [0x2d, 0x6c, 0xdf], "the rectangle");
+    expect(100, 20, [0xff, 0xff, 0xff], "the rectangle's outline");
+    expect(21, 21, [0x1b, 0x1e, 0x2b], "the rounded corner");
+    // The circle and its outline.
+    expect(250, 65, [0x7f, 0xd1, 0x8b], "the circle");
+    expect(250, 27, [0x14, 0x53, 0x2d], "the circle's outline");
+    // The concave polygon, with its notch.
+    expect(330, 65, [0xe6, 0x81, 0x2f], "the polygon");
+    expect(390, 65, [0x1b, 0x1e, 0x2b], "the polygon's notch");
+    // The zigzag line and the closed one.
+    expect(450, 65, [0xf2, 0xc1, 0x4e], "the zigzag");
+    expect(620, 30, [0xff, 0xff, 0xff], "the closed line");
+    expect(620, 65, [0x1b, 0x1e, 0x2b], "inside the closed line");
+    // The sprite sheet's first frame (a red blob), and the tinted checker.
+    expect(732, 62, [0xe6, 0x5a, 0x50], "the blob");
+    expect(22, 522, [238, 139, 128], "the tinted sprite");
+    // The textured box shows both of the checker's colors.
+    let row: Vec<[u8; 4]> = (170..350).map(|x| image.at(x, 300)).collect();
+    let blue = row
+        .iter()
+        .filter(|pixel| u16::from(pixel[2]) > u16::from(pixel[0]) + 40)
+        .count();
+    let light = row
+        .iter()
+        .filter(|pixel| pixel[0] > 150 && pixel[1] > 150)
+        .count();
+    assert!(
+        blue > 20 && light > 20,
+        "the box's texture: {blue} blue, {light} light"
+    );
+    // The shiny sphere: pink, with white highlights.
+    let sphere: Vec<[u8; 4]> = (430..590)
+        .step_by(2)
+        .flat_map(|x| (200..350).step_by(2).map(move |y| (x, y)))
+        .map(|(x, y)| image.at(x, y))
+        .collect();
+    let highlights = sphere
+        .iter()
+        .filter(|pixel| pixel[0] > 240 && pixel[1] > 150)
+        .count();
+    let pink = sphere
+        .iter()
+        .filter(|pixel| u16::from(pixel[0]) > u16::from(pixel[1]) + 80)
+        .count();
+    assert!(
+        highlights > 50 && pink > 2000,
+        "the sphere: {highlights} highlights, {pink} pink"
+    );
+    // The lamp lights the floor under it more than far from it.
+    let near_lamp = image.at(400, 500);
+    let far = image.at(60, 340);
+    assert!(
+        near_lamp[1] > far[1] + 15,
+        "the lamp's light: {near_lamp:?} near, {far:?} far"
+    );
+}
