@@ -23,6 +23,7 @@
 // `update`.
 
 from browser import Html, Attribute, Handler
+from sound import SoundCommand, perform
 
 // ----- Colors and points ---------------------------------------------------------
 
@@ -656,6 +657,13 @@ enum Command<M> {
     Title { text: String }
     // Sends `message` right after this update.
     Send { message: M }
+    // Plays or stops sounds (`play`, `stop` and `volume` of `sound`).
+    Sound { sound: SoundCommand }
+
+    // A sound command, as one of the app's: `[play(asset("ding.ogg"))]`.
+    fun from(sound: SoundCommand) -> Command<M> {
+        Command.Sound(sound)
+    }
 }
 
 fun quit<M>() -> Command<M> {
@@ -812,6 +820,7 @@ private fun app_handler<S, M>(running: Running<S, M>) -> (String) -> List<Float>
         graphics_next(app_handler(next.with(run = [])))
         encoded = encode(running.app.draw(next.state), next.size)
         graphics_images(encoded.images)
+        perform(sounds_in(next.run))
         encoded.numbers + commands_list(next.run)
     }
     react
@@ -1176,6 +1185,16 @@ private fun text_numbers(text: String) -> List<Float> {
     [bytes.length().to_float()] + bytes.map(byte)
 }
 
+private fun sounds_in<M>(commands: List<Command<M>>) -> List<SoundCommand> {
+    fun sound_of(command: Command<M>) -> SoundCommand? {
+        match command {
+            Command.Sound { sound } => sound
+            _ => none
+        }
+    }
+    commands.map(sound_of).present()
+}
+
 private fun commands_list<M>(commands: List<Command<M>>) -> List<Float> {
     fun add(done: List<Float>, command: Command<M>) -> List<Float> {
         match command {
@@ -1188,6 +1207,7 @@ private fun commands_list<M>(commands: List<Command<M>>) -> List<Float> {
                 done + [101.0, bytes.length().to_float()] + bytes.map(byte)
             }
             Command.Send { message } => done
+            Command.Sound { sound } => done
         }
     }
     none_yet: List<Float> = []

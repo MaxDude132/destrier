@@ -1,13 +1,15 @@
 // A small quiz drawn with text: a question in a paragraph, answers as
 // labels on buttons (centered with `text_size`), the score in the corner,
-// and a 3D label floating over a turning cube. Click an answer.
+// and a 3D label floating over a turning cube. Click an answer: a right
+// one dings, over a tune that loops (the `sound` module).
 //
 //     dst run examples/quiz.dst
 //     dst build --target web examples/quiz.dst
 
 from graphics import App, Scene, Step, Color, Vector, Camera, Align, Drawing
 from graphics import scene, group, rectangle, label, paragraph, text_size
-from graphics import scene3d, cube, label3d
+from graphics import scene3d, cube, label3d, asset
+from sound import play
 
 enum Msg {
     Frame { seconds: Float }
@@ -66,9 +68,11 @@ fun update(quiz: Quiz, message: Msg) -> Step<Quiz, Msg> {
                 none => false
                 question => question.right == index
             }
-            Step(quiz.with(at = quiz.at + 1, score = quiz.score + if right { 1 } else { 0 }))
+            next = quiz.with(at = quiz.at + 1, score = quiz.score + if right { 1 } else { 0 })
+            if right { Step(next, [play(asset("sounds/ding.wav"))]) } else { Step(next) }
         }
     }
 }
 
-App(Quiz(), draw, update, title = "Quiz", width = 800, height = 600, on_frame = Msg.Frame).start()
+music = play(asset("sounds/tune.ogg"), channel = "music", loop = true, volume = 0.4)
+App(Quiz(), draw, update, title = "Quiz", width = 800, height = 600, on_frame = Msg.Frame, run = [music]).start()

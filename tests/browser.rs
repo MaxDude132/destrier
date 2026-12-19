@@ -2195,6 +2195,13 @@ fn a_graphics_app_draws_text_the_same_with_webgpu_and_webgl2() {
     }
     let work = work("quiz");
     copy(&root().join("examples/quiz.dst"), &work.join("quiz.dst"));
+    std::fs::create_dir_all(work.join("sounds")).unwrap();
+    for file in ["ding.wav", "tune.ogg"] {
+        copy(
+            &root().join("examples/sounds").join(file),
+            &work.join("sounds").join(file),
+        );
+    }
     // A click on the second answer moves to the next question.
     let steps = r#"[{"frames":1},{"click":[600,334]},{"frames":1}]"#;
     let webgpu = app_drawn_with(&work, "quiz.dst", steps, "webgpu");
@@ -2247,4 +2254,55 @@ fn a_page_shows_a_drawing_and_sends_its_clicks() {
     assert_eq!(shown[3], shown[2]);
     assert!(shown[4].contains("<ul><li>C3</li></ul>"), "{}", shown[4]);
     assert!(shown[5].contains("No seat picked yet."), "{}", shown[5]);
+}
+
+#[test]
+fn a_page_plays_sounds_after_a_click() {
+    if !tools() {
+        return;
+    }
+    let work = work("ding");
+    std::fs::create_dir_all(work.join("sounds")).unwrap();
+    copy(
+        &root().join("examples/sounds/ding.wav"),
+        &work.join("sounds/ding.wav"),
+    );
+    std::fs::write(
+        work.join("ding.dst"),
+        r#"from browser import Page, Html, Step, div, button, p
+from graphics import asset
+from sound import play
+
+enum Msg {
+    Ding
+}
+
+fun view(count: Int) -> Html<Msg> {
+    div {
+        button(on_click = Msg.Ding) { "Ding" }
+        p { "Dings: {count}" }
+    }
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Ding => Step(count + 1, [play(asset("sounds/ding.wav"))])
+    }
+}
+
+Page(0, view, update).start()
+"#,
+    )
+    .unwrap();
+    // The click lets the page make sound (Web Audio), and plays the ding:
+    // the script queues the mixer's samples.
+    let shown = page_with(&work, "ding.dst", r#"[{"click":"Ding","wait":300}]"#, None, "/");
+    assert!(shown[1].contains("Dings: 1"), "{}", shown[1]);
+    let heard = shown
+        .iter()
+        .find_map(|line| line.strip_prefix("sound: "))
+        .and_then(|rest| rest.strip_suffix(" at most"))
+        .and_then(|peak| peak.parse::<f32>().ok())
+        .expect("sound was queued");
+    assert!(heard > 0.5 && heard <= 1.0, "{heard}");
 }

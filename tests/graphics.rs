@@ -95,6 +95,16 @@ fn read_png(path: &Path) -> Image {
 /// Builds `file` (in `folder`) and runs it for `frames` frames off screen;
 /// the last frame, or none (with why) when nothing here can draw.
 fn capture(folder: &Path, file: &str, frames: u32) -> Option<Image> {
+    capture_with(folder, file, frames, &[])
+}
+
+/// [`capture`], with more variables set for the program.
+fn capture_with(
+    folder: &Path,
+    file: &str,
+    frames: u32,
+    variables: &[(&str, &Path)],
+) -> Option<Image> {
     let Some(libraries) = std::env::var_os("DESTRIER_GRAPHICS_LIBRARIES") else {
         eprintln!("skipped: DESTRIER_GRAPHICS_LIBRARIES does not name the folder of wgpu-native");
         return None;
@@ -115,6 +125,7 @@ fn capture(folder: &Path, file: &str, frames: u32) -> Option<Image> {
         .env("DESTRIER_GRAPHICS_LIBRARIES", libraries)
         .env("DESTRIER_GRAPHICS_CAPTURE", &shot)
         .env("DESTRIER_GRAPHICS_FRAMES", frames.to_string())
+        .envs(variables.iter().copied())
         .output()
         .expect("the program runs");
     let errors = String::from_utf8_lossy(&ran.stderr);
@@ -276,7 +287,7 @@ fn any_near(image: &Image, box_: [usize; 4], expected: [u8; 3], slack: u8) -> bo
 #[test]
 fn the_quiz_draws_text_in_2d_and_3d() {
     let work = work("quiz");
-    std::fs::copy(root().join("examples/quiz.dst"), work.join("quiz.dst")).unwrap();
+    copy_quiz(&work);
     let Some(image) = capture(&work, "quiz.dst", 1) else {
         return;
     };
@@ -322,4 +333,43 @@ fn the_quiz_draws_text_in_2d_and_3d() {
         })
     });
     assert!(between, "the glyphs' edges are smoothed");
+}
+
+/// The quiz and its sounds, in `work`.
+fn copy_quiz(work: &Path) {
+    std::fs::copy(root().join("examples/quiz.dst"), work.join("quiz.dst")).unwrap();
+    std::fs::create_dir_all(work.join("sounds")).unwrap();
+    for file in ["ding.wav", "tune.ogg"] {
+        std::fs::copy(
+            root().join("examples/sounds").join(file),
+            work.join("sounds").join(file),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn the_quiz_plays_its_tune_as_it_draws() {
+    let work = work("quiz-sound");
+    copy_quiz(&work);
+    let heard = work.join("heard.wav");
+    if capture_with(
+        &work,
+        "quiz.dst",
+        30,
+        &[("DESTRIER_SOUND_CAPTURE", heard.as_path())],
+    )
+    .is_none()
+    {
+        return;
+    }
+    // Half a second of the tune (30 frames of 1/60 s), at 0.4 of its volume.
+    let bytes = std::fs::read(&heard).expect("the sound was captured");
+    let samples: Vec<f32> = bytes[44..]
+        .chunks_exact(4)
+        .map(|sample| f32::from_le_bytes(sample.try_into().unwrap()))
+        .collect();
+    assert_eq!(samples.len(), 2 * 24000);
+    let peak = samples.iter().fold(0.0f32, |most, sample| most.max(sample.abs()));
+    assert!(peak > 0.1 && peak < 0.25, "{peak}");
 }

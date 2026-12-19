@@ -1,0 +1,49 @@
+// The sound module's commands as values: what `play`, `stop` and `volume`
+// give, and the same in an app's steps (a sound command is one of its
+// commands, `[play(...)]`). Nothing is played here.
+from graphics import App, Scene, Step, Command, scene, asset, title
+from sound import SoundCommand, play, stop, volume
+
+ding = asset("sounds/ding.wav")
+tune = asset("sounds/tune.ogg")
+print(play(ding).to_string())
+print(play(tune, volume = 0.5, loop = true, channel = "music").to_string())
+print(play("not a sound".to_bytes()).to_string())
+print(stop().to_string())
+print(stop("music").to_string())
+print(volume(0.25).to_string())
+print(volume(0.0, channel = "music").to_string())
+match play(ding) {
+    SoundCommand.Play { file, format, volume, loop, channel } => print("{format} {file == ding} {loop}")
+    _ => print("not played")
+}
+
+enum Msg {
+    Hit
+    Quiet
+}
+
+fun draw(hits: Int) -> Scene<Msg> {
+    scene()
+}
+
+fun update(hits: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Hit => Step(hits + 1, [play(asset("sounds/ding.wav")), title("Hit")])
+        Msg.Quiet => Step(hits, [stop()])
+    }
+}
+
+fun shown(command: Command<Msg>) -> String {
+    match command {
+        Command.Sound { sound } => sound.to_string()
+        Command.Title { text } => "title {text}"
+        _ => "other"
+    }
+}
+
+app = App(0, draw, update, run = [play(tune, loop = true, channel = "music")])
+print(app.run.map(shown).join(", "))
+hit = app.test().send(Msg.Hit)
+print("{hit.state}: {hit.run.map(shown).join(", ")}")
+print(hit.send(Msg.Quiet).run.map(shown).join(", "))

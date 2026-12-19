@@ -353,6 +353,9 @@ static void stores_clear(void);
 #if defined(DESTRIER_GRAPHICS) && !defined(DESTRIER_WEB)
 static void graphics_clear(void);
 #endif
+#if defined(DESTRIER_SOUND_PLAYER) && !defined(DESTRIER_WEB)
+static void sound_clear(void);
+#endif
 
 // Called when the script reaches its end. Returns the exit code.
 // How many `expect` checks failed: the program then ends with code 1.
@@ -367,6 +370,10 @@ int32_t destrier_finish(void) {
     // Nor are the images and models apps keep once read. (A page's app
     // goes on after its script ends.)
     graphics_clear();
+#endif
+#if defined(DESTRIER_SOUND_PLAYER) && !defined(DESTRIER_WEB)
+    // Nor the sounds still playing.
+    sound_clear();
 #endif
     int64_t live = live_total();
     if (getenv("DESTRIER_CHECK_LEAKS") != NULL && live != 0) {

@@ -25,6 +25,11 @@
 // draws the last one off screen and writes it there as a PNG, then stops.
 // Tests use it, with a software GPU (Mesa's lavapipe) when there is none.
 
+#ifdef DESTRIER_SOUND_PLAYER
+// A captured app's sound, moved on with its frames (sound.c, after this file).
+static void sound_advance(double seconds);
+#endif
+
 #ifndef DESTRIER_WEB
 #include <dlfcn.h>
 #include "webgpu/wgpu.h"
@@ -3231,6 +3236,9 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
             snprintf(event, sizeof event, "frame\n%.17g\n%d\n%d", 1.0 / 60.0, settings.width,
                      settings.height);
             graphics_send(event);
+#ifdef DESTRIER_SOUND_PLAYER
+            sound_advance(1.0 / 60.0);
+#endif
         }
         graphics_encode_last(settings.width, settings.height);
         if (graphics_frame.problem != NULL) {

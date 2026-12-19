@@ -1311,6 +1311,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "bytes_text" => vec!["bytes".into()],
             "asset" => vec!["path".into()],
             "graphics_images" => vec!["images".into()],
+            "sound_kind" => vec!["file".into()],
+            "sound_run" => vec!["numbers".into(), "files".into(), "names".into()],
+            "sound_wait" => vec!["channel".into()],
             "graphics_frame" => vec![
                 "list".into(),
                 "files".into(),
@@ -1853,6 +1856,35 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     value: measured,
                     ty: CType::Float,
                 }
+            }
+            "sound_kind" => {
+                let [file] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
+                let kind = self
+                    .call_runtime_value("destrier_sound_kind", &[file.value])?
+                    .into_int_value();
+                self.release(file.value, &file.ty)?;
+                Value {
+                    value: self.int_from_count(kind)?.into(),
+                    ty: CType::Int,
+                }
+            }
+            "sound_run" => {
+                let [numbers, files, names] =
+                    <[Value<'ctx>; 3]>::try_from(values).expect("three arguments");
+                self.call_runtime(
+                    "destrier_sound_run",
+                    &[numbers.value, files.value, names.value],
+                )?;
+                self.release(numbers.value, &numbers.ty)?;
+                self.release(files.value, &files.ty)?;
+                self.release(names.value, &names.ty)?;
+                unit
+            }
+            "sound_wait" => {
+                let [channel] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
+                self.call_runtime("destrier_sound_wait", &[channel.value])?;
+                self.release(channel.value, &channel.ty)?;
+                unit
             }
             "graphics_images" => {
                 let [images] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");

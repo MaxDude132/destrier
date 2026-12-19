@@ -1,0 +1,692 @@
+// The `sound` module's runtime part: a mixer that plays WAV and Ogg Vorbis
+// files, the same C on the desktop and in a page.
+//
+// Commands cross from Destrier as numbers (`sound_run`, five a command:
+// what, file, channel, volume or level, loop), with the files and channel
+// names they point to. Each sound playing is a voice reading its file's
+// bytes as it goes: WAV samples straight from the file, Ogg Vorbis decoded a
+// piece at a time by stb_vorbis, so that music takes little memory. Voices
+// are resampled to the output's rate (linearly), mixed in stereo and
+// clipped.
+//
+// - natively, SDL3's audio (loaded when the first sound plays, like the
+//   window in graphics.c) asks for samples from its own thread; the mixer's
+//   lock keeps it apart from the commands;
+// - in a page, `destrier.js` asks for samples (`destrier_sound_mix`) a
+//   little ahead of Web Audio's clock, once the person has clicked or
+//   pressed a key.
+//
+// With DESTRIER_SOUND_CAPTURE set to a path, a native program opens no
+// device: what it plays is mixed into that file (32-bit float WAV), 1/60 s
+// for each frame of an app captured by graphics.c, and `wait` mixes until
+// the sounds it waits for end. Tests use it.
+//
+// A program that only passes commands along (a page or an app that never
+// calls `play`) gets the first part alone: commands that do nothing.
+
+#ifndef DESTRIER_SOUND_PLAYER
+
+void destrier_sound_run(List *numbers, List *files, List *names) {
+    (void)numbers;
+    (void)files;
+    (void)names;
+}
+
+#else
+
+// stb_vorbis's declarations; its code is at the end of this file (and of
+// the runtime): it leaves macros behind, such as `L` and `CHECK`.
+#define STB_VORBIS_NO_STDIO
+#define STB_VORBIS_NO_PUSHDATA_API
+#define STB_VORBIS_HEADER_ONLY
+#include "stb_vorbis.h"
+#undef STB_VORBIS_HEADER_ONLY
+
+#define SOUND_VOICES 32
+#define SOUND_CHANNELS 32
+#define SOUND_PIECE 2048
+#define SOUND_MIX 4096
+
+typedef struct SoundVoice {
+    int used;
+    // Set by the mixer when it ends: its file is let go by the next command.
+    int finished;
+    String *bytes;
+    int kind;  // 1 WAV, 2 Ogg Vorbis
+    // WAV
+    const unsigned char *data;
+    int64_t frames;
+    int channels;
+    int bits;
+    int is_float;
+    int block;
+    // Ogg Vorbis: frames [start, start + length) decoded, in stereo.
+    stb_vorbis *vorbis;
+    float piece[2 * (SOUND_PIECE + 1)];
+    int64_t start;
+    int length;
+    double rate;
+    double position;
+    double volume;
+    int loop;
+    int channel;  // in sound_channels, or -1
+    uint64_t order;
+} SoundVoice;
+
+typedef struct SoundChannel {
+    char *name;
+    double volume;
+} SoundChannel;
+
+static pthread_mutex_t sound_lock = PTHREAD_MUTEX_INITIALIZER;
+static SoundVoice sound_voices[SOUND_VOICES];
+static SoundChannel sound_channels[SOUND_CHANNELS];
+static int sound_channel_count = 0;
+static double sound_master = 1.0;
+static double sound_rate = 48000.0;
+static uint64_t sound_order = 0;
+static float sound_mixed[2 * SOUND_MIX];
+// 0 not started, 1 playing (a device, a capture or a page), -1 no sound.
+static int sound_state = 0;
+
+// What kind of file `bytes` holds: 1 WAV, 2 Ogg, 0 neither (`sound_kind`).
+int64_t destrier_sound_kind(String *bytes) {
+    const unsigned char *at = (const unsigned char *)bytes->bytes;
+    if (bytes->length >= 12 && memcmp(at, "RIFF", 4) == 0 && memcmp(at + 8, "WAVE", 4) == 0) {
+        return 1;
+    }
+    if (bytes->length >= 4 && memcmp(at, "OggS", 4) == 0) {
+        return 2;
+    }
+    return 0;
+}
+
+static uint32_t sound_u32(const unsigned char *at) {
+    return (uint32_t)at[0] | (uint32_t)at[1] << 8 | (uint32_t)at[2] << 16 | (uint32_t)at[3] << 24;
+}
+
+static uint16_t sound_u16(const unsigned char *at) {
+    return (uint16_t)(at[0] | at[1] << 8);
+}
+
+// Reads a WAV file's format and samples into `voice`; 0 when it cannot.
+static int sound_open_wav(SoundVoice *voice, String *bytes) {
+    const unsigned char *at = (const unsigned char *)bytes->bytes;
+    int64_t length = bytes->length;
+    int64_t offset = 12;
+    int format = 0;
+    voice->data = NULL;
+    while (offset + 8 <= length) {
+        uint32_t size = sound_u32(at + offset + 4);
+        const unsigned char *body = at + offset + 8;
+        int64_t left = length - offset - 8;
+        if (memcmp(at + offset, "fmt ", 4) == 0 && size >= 16 && left >= 16) {
+            format = sound_u16(body);
+            voice->channels = sound_u16(body + 2);
+            voice->rate = (double)sound_u32(body + 4);
+            voice->block = sound_u16(body + 12);
+            voice->bits = sound_u16(body + 14);
+            if (format == 0xFFFE && size >= 26 && left >= 26) {
+                format = sound_u16(body + 24);
+            }
+        } else if (memcmp(at + offset, "data", 4) == 0) {
+            int64_t taken = (int64_t)size < left ? (int64_t)size : left;
+            voice->data = body;
+            voice->frames = voice->block > 0 ? taken / voice->block : 0;
+            break;
+        }
+        offset += 8 + (int64_t)size + (size & 1);
+    }
+    if (voice->data == NULL || voice->channels < 1 || voice->rate <= 0 || voice->block <= 0 ||
+        voice->block < voice->channels * (voice->bits / 8)) {
+        return 0;
+    }
+    if (format == 3 && voice->bits == 32) {
+        voice->is_float = 1;
+        return 1;
+    }
+    voice->is_float = 0;
+    return format == 1 && (voice->bits == 8 || voice->bits == 16 || voice->bits == 24 ||
+                           voice->bits == 32);
+}
+
+static float sound_wav_sample(const SoundVoice *voice, const unsigned char *at) {
+    if (voice->is_float) {
+        float value;
+        memcpy(&value, at, 4);
+        return value;
+    }
+    switch (voice->bits) {
+    case 8:
+        return ((float)at[0] - 128.0f) / 128.0f;
+    case 16:
+        return (float)(int16_t)sound_u16(at) / 32768.0f;
+    case 24: {
+        int32_t value = (int32_t)((uint32_t)at[0] << 8 | (uint32_t)at[1] << 16 | (uint32_t)at[2] << 24);
+        return (float)(value >> 8) / 8388608.0f;
+    }
+    default:
+        return (float)(int32_t)sound_u32(at) / 2147483648.0f;
+    }
+}
+
+// Frame `index` of `voice` in stereo; 0 past its end.
+static int sound_frame(SoundVoice *voice, int64_t index, float *left, float *right) {
+    if (voice->kind == 1) {
+        if (index < 0 || index >= voice->frames) {
+            return 0;
+        }
+        const unsigned char *at = voice->data + index * voice->block;
+        *left = sound_wav_sample(voice, at);
+        *right = voice->channels > 1 ? sound_wav_sample(voice, at + voice->bits / 8) : *left;
+        return 1;
+    }
+    while (index >= voice->start + voice->length) {
+        // The next piece, after the last frame of this one (kept for the
+        // step between them).
+        int kept = voice->length > 0;
+        if (kept) {
+            voice->piece[0] = voice->piece[2 * (voice->length - 1)];
+            voice->piece[1] = voice->piece[2 * (voice->length - 1) + 1];
+        }
+        int got = stb_vorbis_get_samples_float_interleaved(voice->vorbis, 2, voice->piece + 2 * kept,
+                                                           2 * SOUND_PIECE);
+        if (got <= 0) {
+            return 0;
+        }
+        voice->start = voice->start + voice->length - kept;
+        voice->length = kept + got;
+    }
+    if (index < voice->start) {
+        index = voice->start;
+    }
+    float *frame = voice->piece + 2 * (index - voice->start);
+    *left = frame[0];
+    *right = frame[1];
+    return 1;
+}
+
+// Back to the start of a looping voice; 0 when it cannot.
+static int sound_restart(SoundVoice *voice) {
+    if (voice->kind == 2) {
+        if (!stb_vorbis_seek_start(voice->vorbis)) {
+            return 0;
+        }
+        voice->start = 0;
+        voice->length = 0;
+    }
+    return 1;
+}
+
+static double sound_channel_volume(int channel) {
+    return channel >= 0 ? sound_channels[channel].volume : 1.0;
+}
+
+// Mixes `frames` frames into `out` (stereo, interleaved). Under the lock.
+static void sound_mix_into(float *out, int frames) {
+    memset(out, 0, sizeof(float) * 2 * (size_t)frames);
+    for (int number = 0; number < SOUND_VOICES; number++) {
+        SoundVoice *voice = &sound_voices[number];
+        if (!voice->used || voice->finished) {
+            continue;
+        }
+        double gain = voice->volume * sound_channel_volume(voice->channel) * sound_master;
+        double step = voice->rate / sound_rate;
+        for (int frame = 0; frame < frames; frame++) {
+            int64_t index = (int64_t)voice->position;
+            double part = voice->position - (double)index;
+            float left, right;
+            if (!sound_frame(voice, index, &left, &right)) {
+                if (voice->loop && index > 0 && sound_restart(voice)) {
+                    voice->position = part;
+                    index = 0;
+                    if (!sound_frame(voice, 0, &left, &right)) {
+                        voice->finished = 1;
+                        break;
+                    }
+                } else {
+                    voice->finished = 1;
+                    break;
+                }
+            }
+            float next_left = left, next_right = right;
+            if (part > 0) {
+                sound_frame(voice, index + 1, &next_left, &next_right);
+            }
+            out[2 * frame] += (float)(gain * (left + (next_left - left) * part));
+            out[2 * frame + 1] += (float)(gain * (right + (next_right - right) * part));
+            voice->position += step;
+        }
+    }
+    for (int at = 0; at < 2 * frames; at++) {
+        out[at] = out[at] > 1.0f ? 1.0f : out[at] < -1.0f ? -1.0f : out[at];
+    }
+}
+
+// Lets go of the files of voices that ended. Under the lock, on the
+// program's side.
+static void sound_collect(void) {
+    for (int number = 0; number < SOUND_VOICES; number++) {
+        SoundVoice *voice = &sound_voices[number];
+        if (voice->used && voice->finished) {
+            if (voice->vorbis != NULL) {
+                stb_vorbis_close(voice->vorbis);
+                voice->vorbis = NULL;
+            }
+            destrier_release(voice->bytes);
+            voice->bytes = NULL;
+            voice->used = 0;
+        }
+    }
+}
+
+static int sound_channel(String *name, int make) {
+    if (name->length == 0) {
+        return -1;
+    }
+    for (int number = 0; number < sound_channel_count; number++) {
+        if (strcmp(sound_channels[number].name, name->bytes) == 0) {
+            return number;
+        }
+    }
+    if (!make || sound_channel_count == SOUND_CHANNELS) {
+        return -1;
+    }
+    sound_channels[sound_channel_count].name = strdup(name->bytes);
+    sound_channels[sound_channel_count].volume = 1.0;
+    return sound_channel_count++;
+}
+
+static void sound_stop_channel(int channel, int every) {
+    for (int number = 0; number < SOUND_VOICES; number++) {
+        SoundVoice *voice = &sound_voices[number];
+        if (voice->used && (every || voice->channel == channel)) {
+            voice->finished = 1;
+        }
+    }
+}
+
+static void sound_play(String *bytes, int channel, double volume, int loop) {
+    SoundVoice found = {0};
+    found.kind = (int)destrier_sound_kind(bytes);
+    if (found.kind == 1) {
+        if (!sound_open_wav(&found, bytes)) {
+            fprintf(stderr, "sound: cannot play a WAV file of this kind (PCM or 32-bit floats only)\n");
+            return;
+        }
+    } else if (found.kind == 2) {
+        int problem = 0;
+        found.vorbis =
+            stb_vorbis_open_memory((const unsigned char *)bytes->bytes, (int)bytes->length, &problem, NULL);
+        if (found.vorbis == NULL) {
+            fprintf(stderr, "sound: cannot read an Ogg Vorbis file (stb_vorbis error %d)\n", problem);
+            return;
+        }
+        found.rate = (double)stb_vorbis_get_info(found.vorbis).sample_rate;
+    } else {
+        fprintf(stderr, "sound: cannot play a file that is neither WAV nor Ogg Vorbis\n");
+        return;
+    }
+    if (channel >= 0) {
+        sound_stop_channel(channel, 0);
+    }
+    sound_collect();
+    int free_voice = -1;
+    for (int number = 0; number < SOUND_VOICES && free_voice < 0; number++) {
+        if (!sound_voices[number].used) {
+            free_voice = number;
+        }
+    }
+    if (free_voice < 0) {
+        // The oldest sound gives way.
+        free_voice = 0;
+        for (int number = 1; number < SOUND_VOICES; number++) {
+            if (sound_voices[number].order < sound_voices[free_voice].order) {
+                free_voice = number;
+            }
+        }
+        sound_voices[free_voice].finished = 1;
+        sound_collect();
+    }
+    destrier_retain(bytes);
+    found.used = 1;
+    found.bytes = bytes;
+    found.channel = channel;
+    found.volume = volume < 0 ? 0 : volume;
+    found.loop = loop;
+    found.order = ++sound_order;
+    sound_voices[free_voice] = found;
+}
+
+#ifndef DESTRIER_WEB
+
+#include <dlfcn.h>
+
+static FILE *sound_capture_file = NULL;
+static int64_t sound_captured = 0;
+
+// The WAV header of the capture, its sizes as far as written.
+static void sound_capture_header(void) {
+    unsigned char header[44];
+    uint32_t data = (uint32_t)(sound_captured * 8);
+    memcpy(header, "RIFF", 4);
+    uint32_t values[] = {36 + data};
+    memcpy(header + 4, values, 4);
+    memcpy(header + 8, "WAVEfmt ", 8);
+    uint32_t format_size = 16;
+    memcpy(header + 16, &format_size, 4);
+    uint16_t format = 3, channels = 2, block = 8, bits = 32;
+    uint32_t rate = (uint32_t)sound_rate, per_second = (uint32_t)sound_rate * 8;
+    memcpy(header + 20, &format, 2);
+    memcpy(header + 22, &channels, 2);
+    memcpy(header + 24, &rate, 4);
+    memcpy(header + 28, &per_second, 4);
+    memcpy(header + 32, &block, 2);
+    memcpy(header + 34, &bits, 2);
+    memcpy(header + 36, "data", 4);
+    memcpy(header + 40, &data, 4);
+    fseek(sound_capture_file, 0, SEEK_SET);
+    fwrite(header, 1, sizeof header, sound_capture_file);
+    fseek(sound_capture_file, 0, SEEK_END);
+}
+
+static void sound_capture_end(void) {
+    if (sound_capture_file != NULL) {
+        sound_capture_header();
+        fclose(sound_capture_file);
+        sound_capture_file = NULL;
+    }
+}
+
+// Mixes `frames` frames into the capture. Under the lock.
+static void sound_capture(int64_t frames) {
+    while (frames > 0) {
+        int piece = frames < SOUND_MIX ? (int)frames : SOUND_MIX;
+        sound_mix_into(sound_mixed, piece);
+        fwrite(sound_mixed, sizeof(float), 2 * (size_t)piece, sound_capture_file);
+        sound_captured += piece;
+        frames -= piece;
+    }
+}
+
+// An app's frame of `seconds`, captured (graphics.c).
+static void sound_advance(double seconds) {
+    pthread_mutex_lock(&sound_lock);
+    if (sound_capture_file != NULL) {
+        sound_capture((int64_t)(seconds * sound_rate + 0.5));
+    }
+    pthread_mutex_unlock(&sound_lock);
+}
+
+typedef struct SDLSoundSpec {
+    int format;
+    int channels;
+    int freq;
+} SDLSoundSpec;
+
+static struct {
+    bool (*InitSubSystem)(uint32_t flags);
+    const char *(*GetError)(void);
+    void *(*OpenAudioDeviceStream)(uint32_t device, const SDLSoundSpec *spec,
+                                   void (*callback)(void *, void *, int, int), void *data);
+    bool (*PutAudioStreamData)(void *stream, const void *buffer, int length);
+    bool (*ResumeAudioStreamDevice)(void *stream);
+} sound_sdl;
+
+// SDL asks for `wanted` more bytes, on its own thread.
+static void sound_feed(void *data, void *stream, int wanted, int total) {
+    (void)data;
+    (void)total;
+    static float mixed[2 * SOUND_MIX];
+    pthread_mutex_lock(&sound_lock);
+    int frames = wanted / 8;
+    while (frames > 0) {
+        int piece = frames < SOUND_MIX ? frames : SOUND_MIX;
+        sound_mix_into(mixed, piece);
+        sound_sdl.PutAudioStreamData(stream, mixed, piece * 8);
+        frames -= piece;
+    }
+    pthread_mutex_unlock(&sound_lock);
+}
+
+// Opens SDL3 as graphics.c does: first in DESTRIER_GRAPHICS_LIBRARIES's
+// folders, then beside the program, then where the system looks.
+static void *sound_open_sdl(void) {
+    static const char *const names[] = {"libSDL3.so.0", "libSDL3.so", "libSDL3.0.dylib",
+                                        "libSDL3.dylib", NULL};
+    char folders[4096] = "";
+    const char *listed = getenv("DESTRIER_GRAPHICS_LIBRARIES");
+    if (listed != NULL) {
+        snprintf(folders, sizeof folders, "%s", listed);
+    }
+#ifdef __linux__
+    char own[4096];
+    ssize_t length = readlink("/proc/self/exe", own, sizeof own - 1);
+    if (length > 0) {
+        own[length] = '\0';
+        char *slash = strrchr(own, '/');
+        if (slash != NULL) {
+            *slash = '\0';
+            size_t used = strlen(folders);
+            snprintf(folders + used, sizeof folders - used, "%s%s", used > 0 ? ":" : "", own);
+        }
+    }
+#endif
+    char path[4096];
+    for (const char *const *name = names; *name != NULL; name++) {
+        const char *folder = folders;
+        while (*folder != '\0') {
+            const char *end = strchr(folder, ':');
+            size_t size = end != NULL ? (size_t)(end - folder) : strlen(folder);
+            if (size > 0) {
+                snprintf(path, sizeof path, "%.*s/%s", (int)size, folder, *name);
+                void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+                if (library != NULL) {
+                    return library;
+                }
+            }
+            folder += size;
+            if (*folder == ':') {
+                folder++;
+            }
+        }
+    }
+    for (const char *const *name = names; *name != NULL; name++) {
+        void *library = dlopen(*name, RTLD_NOW | RTLD_LOCAL);
+        if (library != NULL) {
+            return library;
+        }
+    }
+    return NULL;
+}
+
+// The speakers, the first time a sound plays: 1 when sounds can play.
+static int sound_start(void) {
+    if (sound_state != 0) {
+        return sound_state > 0;
+    }
+    sound_state = -1;
+    const char *capture = getenv("DESTRIER_SOUND_CAPTURE");
+    if (capture != NULL && capture[0] != '\0') {
+        sound_capture_file = fopen(capture, "wb");
+        if (sound_capture_file == NULL) {
+            fprintf(stderr, "sound: cannot write %s\n", capture);
+            return 0;
+        }
+        sound_capture_header();
+        atexit(sound_capture_end);
+        sound_state = 1;
+        return 1;
+    }
+    // An app drawn off screen for a test makes no sound.
+    const char *graphics = getenv("DESTRIER_GRAPHICS_CAPTURE");
+    if (graphics != NULL && graphics[0] != '\0') {
+        return 0;
+    }
+    void *library = sound_open_sdl();
+    if (library == NULL) {
+        fprintf(stderr, "sound: cannot load SDL3 (libSDL3): install it, or set "
+                        "DESTRIER_GRAPHICS_LIBRARIES to the folder that holds it\n");
+        return 0;
+    }
+    *(void **)&sound_sdl.InitSubSystem = dlsym(library, "SDL_InitSubSystem");
+    *(void **)&sound_sdl.GetError = dlsym(library, "SDL_GetError");
+    *(void **)&sound_sdl.OpenAudioDeviceStream = dlsym(library, "SDL_OpenAudioDeviceStream");
+    *(void **)&sound_sdl.PutAudioStreamData = dlsym(library, "SDL_PutAudioStreamData");
+    *(void **)&sound_sdl.ResumeAudioStreamDevice = dlsym(library, "SDL_ResumeAudioStreamDevice");
+    if (sound_sdl.InitSubSystem == NULL || sound_sdl.GetError == NULL ||
+        sound_sdl.OpenAudioDeviceStream == NULL || sound_sdl.PutAudioStreamData == NULL ||
+        sound_sdl.ResumeAudioStreamDevice == NULL) {
+        fprintf(stderr, "sound: this SDL3 lacks its audio functions\n");
+        return 0;
+    }
+    if (!sound_sdl.InitSubSystem(0x10u /* SDL_INIT_AUDIO */)) {
+        fprintf(stderr, "sound: cannot use the speakers: %s\n", sound_sdl.GetError());
+        return 0;
+    }
+    SDLSoundSpec spec = {0x8120 /* SDL_AUDIO_F32LE */, 2, (int)sound_rate};
+    void *stream =
+        sound_sdl.OpenAudioDeviceStream(0xFFFFFFFFu /* default playback */, &spec, sound_feed, NULL);
+    if (stream == NULL || !sound_sdl.ResumeAudioStreamDevice(stream)) {
+        fprintf(stderr, "sound: cannot open the speakers: %s\n", sound_sdl.GetError());
+        return 0;
+    }
+    sound_state = 1;
+    return 1;
+}
+
+#else
+
+// In a page the speakers are Web Audio's: always there, started by the
+// script after a click or a key.
+static int sound_start(void) {
+    sound_state = 1;
+    return 1;
+}
+
+// Sets the output's rate (Web Audio's), before the first mix.
+__attribute__((export_name("destrier_sound_rate"))) void destrier_sound_rate(double rate) {
+    if (rate > 0) {
+        sound_rate = rate;
+    }
+}
+
+// The next `frames` frames (at most 4096), stereo and interleaved.
+__attribute__((export_name("destrier_sound_mix"))) float *destrier_sound_mix(int32_t frames) {
+    if (frames > SOUND_MIX) {
+        frames = SOUND_MIX;
+    }
+    sound_mix_into(sound_mixed, frames < 0 ? 0 : frames);
+    return sound_mixed;
+}
+
+// How many sounds are playing: the script asks for samples only then.
+__attribute__((export_name("destrier_sound_playing"))) int32_t destrier_sound_playing(void) {
+    int32_t count = 0;
+    for (int number = 0; number < SOUND_VOICES; number++) {
+        count += sound_voices[number].used && !sound_voices[number].finished;
+    }
+    return count;
+}
+
+#endif
+
+void destrier_sound_run(List *numbers, List *files, List *names) {
+    const double *at = (const double *)numbers->data;
+    String **file_items = (String **)files->data;
+    String **name_items = (String **)names->data;
+    pthread_mutex_lock(&sound_lock);
+    sound_collect();
+    for (int64_t index = 0; index + 5 <= numbers->length; index += 5) {
+        int what = (int)at[index];
+        int64_t file = (int64_t)at[index + 1];
+        int64_t name = (int64_t)at[index + 2];
+        if (name < 0 || name >= names->length) {
+            continue;
+        }
+        String *channel_name = name_items[name];
+        if (what == 1) {
+            if (file < 0 || file >= files->length || !sound_start()) {
+                continue;
+            }
+            sound_play(file_items[file], sound_channel(channel_name, 1), at[index + 3],
+                       at[index + 4] != 0);
+        } else if (what == 2) {
+            sound_stop_channel(sound_channel(channel_name, 0), channel_name->length == 0);
+            sound_collect();
+        } else if (what == 3) {
+            double level = at[index + 3] < 0 ? 0 : at[index + 3];
+            if (channel_name->length == 0) {
+                sound_master = level;
+            } else {
+                int channel = sound_channel(channel_name, 1);
+                if (channel >= 0) {
+                    sound_channels[channel].volume = level;
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&sound_lock);
+}
+
+// Whether a sound waited for (on `channel`; on -2, any that does not loop)
+// is still playing. Under the lock.
+static int sound_waiting(int channel) {
+    for (int number = 0; number < SOUND_VOICES; number++) {
+        SoundVoice *voice = &sound_voices[number];
+        if (voice->used && !voice->finished &&
+            (channel == -2 ? !voice->loop : voice->channel == channel)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void destrier_sound_wait(String *channel_name) {
+#ifdef DESTRIER_WEB
+    (void)channel_name;
+#else
+    pthread_mutex_lock(&sound_lock);
+    int channel = channel_name->length == 0 ? -2 : sound_channel(channel_name, 0);
+    if (channel == -1 || sound_state <= 0) {
+        pthread_mutex_unlock(&sound_lock);
+        return;
+    }
+    if (sound_capture_file != NULL) {
+        // At most ten minutes of a sound that never ends.
+        for (int64_t piece = 0; sound_waiting(channel) && piece < 600 * 60; piece++) {
+            sound_capture((int64_t)(sound_rate / 60.0 + 0.5));
+        }
+        sound_collect();
+        pthread_mutex_unlock(&sound_lock);
+        return;
+    }
+    while (sound_waiting(channel)) {
+        pthread_mutex_unlock(&sound_lock);
+        struct timespec pause = {0, 10 * 1000 * 1000};
+        nanosleep(&pause, NULL);
+        pthread_mutex_lock(&sound_lock);
+    }
+    sound_collect();
+    pthread_mutex_unlock(&sound_lock);
+#endif
+}
+
+#ifndef DESTRIER_WEB
+// At the program's end: the files still playing are not leaks.
+static void sound_clear(void) {
+    pthread_mutex_lock(&sound_lock);
+    for (int number = 0; number < SOUND_VOICES; number++) {
+        if (sound_voices[number].used) {
+            sound_voices[number].finished = 1;
+        }
+    }
+    sound_collect();
+    pthread_mutex_unlock(&sound_lock);
+}
+
+#endif
+
+#include "stb_vorbis.h"
+
+#endif

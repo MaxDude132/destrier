@@ -66,6 +66,12 @@ A 3D label always faces the eye and is sized in metres: a name over a character 
 
 A scene in a page is an element (`canvas(scene)` gives an `Html<M>`), not a second app: the page keeps one state, one `update` and one set of messages, and the scene is part of its view, like a list or a form. A separate app mounted in a page was set aside because two states would have to be kept in step by messages between them. The runtime draws the scenes after each patch of the page, with the same drawers as apps; clicks are found in C from the same triangles and come back as the scene's own messages, so `on_click` means the same in a window and in a page. A drawing is drawn only when the page's view changes, so a still drawing costs nothing.
 
+## Sound mixed by the runtime
+
+Sound is a module of its own (`sound`), as decided with the design, because pages and programs without a window use it too: its commands are plain values that an app's and a page's command lists take as they are, the way a string is a piece of a page. The runtime decodes and mixes every sound itself, in C, on the desktop and in a page alike, so a file plays the same everywhere and needs no decoder from the browser (Ogg Vorbis is not in every browser's). SDL3 or Web Audio only take the mixed samples. Named channels replace a handle for each sound playing: with `update` pure, a handle would have to come back as a message before it could be stopped, while music on `"music"` is stopped or turned down by its name. Ogg files are decoded while they play, so music stays small in memory; WAV files are read in place.
+
+In a page, the mixer runs on the page's thread and its samples are queued a little ahead (0.15 s) of Web Audio's clock, as pieces of 2,048 frames. An AudioWorklet would make it steadier when the page is busy, but needs the program's memory shared with a worker thread; it is left for when a page needs it.
+
 ## What comes next
 
-Sound, shipping apps as bundles, then widgets. The plan, with the reasons for each choice, is in the design document of 2026-12-18; each stage is its own change.
+Shipping apps as bundles, then widgets. The plan, with the reasons for each choice, is in the design document of 2026-12-18; each stage is its own change.

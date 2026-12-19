@@ -38,6 +38,7 @@
 - [Redis](library/redis.md)
 - [Pages in the browser](library/browser.md)
 - [Graphics: apps that draw](library/graphics.md)
+- [Sound](library/sound.md)
 - [The admin](library/admin.md)
 - [Security](library/security.md)
 - [Signing in with Google, GitHub and others](library/oauth.md)
