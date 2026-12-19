@@ -2447,8 +2447,8 @@ static struct {
 } wgpu;
 
 // Opens the first of `names` that loads: first in the folders listed in
-// DESTRIER_GRAPHICS_LIBRARIES (separated by `:`), then beside the program,
-// then where the system looks.
+// DESTRIER_GRAPHICS_LIBRARIES (separated by `:`), then beside the program
+// (and in its app bundle's Frameworks on macOS), then where the system looks.
 static void *graphics_open(const char *const *names) {
     char path[4096];
     char folders[4096] = "";
@@ -2456,23 +2456,7 @@ static void *graphics_open(const char *const *names) {
     if (listed != NULL) {
         snprintf(folders, sizeof folders, "%s", listed);
     }
-    char own[4096] = "";
-#ifdef __linux__
-    ssize_t length = readlink("/proc/self/exe", own, sizeof own - 1);
-    if (length > 0) {
-        own[length] = '\0';
-        char *slash = strrchr(own, '/');
-        if (slash != NULL) {
-            *slash = '\0';
-        }
-    } else {
-        own[0] = '\0';
-    }
-#endif
-    if (own[0] != '\0') {
-        size_t used = strlen(folders);
-        snprintf(folders + used, sizeof folders - used, "%s%s", used > 0 ? ":" : "", own);
-    }
+    program_library_folders(folders, sizeof folders);
     for (const char *const *name = names; *name != NULL; name++) {
         const char *folder = folders;
         while (*folder != '\0') {

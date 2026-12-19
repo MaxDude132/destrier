@@ -72,6 +72,14 @@ Sound is a module of its own (`sound`), as decided with the design, because page
 
 In a page, the mixer runs on the page's thread and its samples are queued a little ahead (0.15 s) of Web Audio's clock, as pieces of 2,048 frames. An AudioWorklet would make it steadier when the page is busy, but needs the program's memory shared with a worker thread; it is left for when a page needs it.
 
+## Apps handed out as bundles
+
+An app is a native program that loads SDL3 and wgpu-native when it starts (`dlopen`), so `dst` itself never needs them. To hand an app to people, `dst bundle` puts the two libraries beside the program, where it looks first: in `Contents/Frameworks` of a macOS `.app`, beside the program in a Linux folder. Linking them in statically, as the design first said, was set aside: wgpu-native ships as a shared library for each system, SDL3's static build pulls in every system library it might use, and `dst` would have to carry both for every platform it builds on. A bundle holds only what its program loads, found by the library names in the program itself (a program that only plays sounds takes SDL3 alone).
+
+The icon is one square PNG. macOS reads PNG images inside `.icns` files and scales the largest it has, so the bundle stores the PNG as it is rather than making every size; Linux menus take the PNG itself. A `.desktop` entry cannot name files relative to itself, so the Linux folder carries `install.sh`, which writes the entry with the paths where it copied the app. Windows is not a platform Destrier builds for (its runtime needs POSIX); the same app runs in a browser.
+
+`dst dev` on an app opens its window and opens it again after each save, as it restarts a server: the app starts from its first state, since a program's state cannot outlive the program.
+
 ## What comes next
 
-Shipping apps as bundles, then widgets. The plan, with the reasons for each choice, is in the design document of 2026-12-18; each stage is its own change.
+Widgets. The plan, with the reasons for each choice, is in the design document of 2026-12-18; each stage is its own change.

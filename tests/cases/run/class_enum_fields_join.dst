@@ -1,0 +1,38 @@
+// Copies of one class whose enum field holds different variants join into
+// the class as declared (issue #201): in a list, from an if, five fields.
+enum Id {
+    X
+    Y { label: String }
+}
+
+class J {
+    id: Id
+    n: Int
+}
+
+class Wide {
+    kind: Id
+    a: Int
+    b: String
+    c: Float
+    d: Bool
+}
+
+fun one() -> List<J> { [J(Id.X, 1), J(Id.Y("why"), 2)] }
+
+fun name(j: J) -> String {
+    match j.id {
+        Id.X => "x{j.n}"
+        Id.Y { label } => "{label}{j.n}"
+    }
+}
+
+fun pick(first: Bool) -> J {
+    if first { J(Id.X, 3) } else { J(Id.Y("y"), 4) }
+}
+
+print(one().map(name).join(" "))
+print(name(pick(true)) + " " + name(pick(false)))
+wide = [Wide(Id.Y("w"), 1, "b", 1.5, true), Wide(Id.X, 2, "c", 2.5, false)]
+fun score(w: Wide) -> Int { w.a + w.b.length() }
+print(wide.map(score).sum())

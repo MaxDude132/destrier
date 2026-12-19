@@ -15,7 +15,7 @@ An app is built the way [pages](browser.md) are:
 
 Frames, keys, clicks and resizes become messages. The runtime calls `update`, then `draw`, and the GPU draws the scene. Nothing in the program draws directly, and nothing waits.
 
-> The module is built in stages. It has 2D shapes with outlines, lines, images and sprite sheets; boxes, spheres, floors, meshes and glTF models in 3D, with materials, textures, suns and lamps; text (labels, paragraphs, measuring, labels in 3D); keys, the pointer, clicks on 2D shapes, text and 3D solids, and the window's title; in a browser it draws with WebGPU, or WebGL2 where WebGPU is missing. A scene can also be drawn inside a page, as one of its elements. Sounds are commands of the [sound](sound.md) module.
+> The module is built in stages. It has 2D shapes with outlines, lines, images and sprite sheets; boxes, spheres, floors, meshes and glTF models in 3D, with materials, textures, suns and lamps; text (labels, paragraphs, measuring, labels in 3D); keys, the pointer, clicks on 2D shapes, text and 3D solids, and the window's title; in a browser it draws with WebGPU, or WebGL2 where WebGPU is missing. A scene can also be drawn inside a page, as one of its elements. Sounds are commands of the [sound](sound.md) module. `dst bundle` makes an app ready to hand out (see [Shipping apps](#shipping-apps)).
 
 ## A spinning cube
 
@@ -76,7 +76,7 @@ $ dst build --target web examples/spinning_cube.dst
 built spinning_cube-web
 ```
 
-`spinning_cube-web/` holds `index.html`, the program's `.wasm` and `destrier.js`; serve the folder (`dst dev examples/spinning_cube.dst` serves it and rebuilds on save). The canvas fills the page.
+`spinning_cube-web/` holds `index.html`, the program's `.wasm` and `destrier.js`; serve the folder (`dst dev --target web examples/spinning_cube.dst` serves it and rebuilds on save; without `--target web`, `dst dev` opens the window and opens it again after each save). The canvas fills the page.
 
 ## Apps
 
@@ -213,7 +213,7 @@ scene #000000
 
 ```
 
-Text is drawn with **DejaVu Sans** unless `font` gives the bytes of a TrueType or OpenType file (`font = asset("fonts/title.ttf")`). The default font is in every app that draws text (62 KB) and has Latin, Greek and Cyrillic letters and common punctuation; a character a font lacks shows as its "missing" box. Text goes left to right with the font's kerning; ligatures, right-to-left scripts and emoji are not drawn yet. Each glyph is drawn once into the atlas as a distance field (distances to its edge), so text stays sharp at any size, turned or scaled, and is the same on the desktop and in a page. A `label` takes `on_click` (its box: as wide as `text_size` gives, from its top left corner).
+Text is drawn with **DejaVu Sans** unless `font` gives the bytes of a TrueType or OpenType file (`font = asset("fonts/title.ttf")`). The default font is in every app that draws text (62 KB) and has Latin, Greek and Cyrillic letters and common punctuation; a character a font lacks shows as its "missing" box. Text goes left to right with the font's kerning; ligatures, right-to-left scripts and emoji are not drawn yet. Each glyph is drawn once into the atlas as a distance field (distances to its edge), so text stays sharp at any size, turned or scaled, and is the same on the desktop and in a page. A `label` takes `on_click` (its box: as wide as `text_size` gives, from its top left corner), and so does a `paragraph` (its box: `width` wide and as tall as its lines).
 
 In 3D, `label3d(text, at, size, color)` draws text whose box is centered on `at`, always facing the eye, `size` metres to the em; solids in front of it hide it, and it takes `on_click` like a solid.
 
@@ -429,6 +429,82 @@ On the desktop, apps need two libraries at run time, loaded when the app starts 
 In a browser, apps draw with WebGPU, which current versions of Chrome, Edge, Safari and Firefox have (on some systems, not yet on Linux, or behind a setting). A browser without it draws the app with WebGL2 instead, which every current browser has: the same triangles, lights, images and clicks, so the picture is the same and the program does not change (it cannot tell which one draws). A browser with neither shows a message in the page.
 
 Two variables draw without a window, for tests and screenshots: `DESTRIER_GRAPHICS_CAPTURE=shot.png` draws off screen (no SDL3 needed) and writes the last frame to a PNG, after `DESTRIER_GRAPHICS_FRAMES` frames (default 1) of 1/60 second each.
+
+## Shipping apps
+
+`dst bundle app.dst` builds an app ready to hand to people, for the system it runs on. The app's images, models, fonts and sounds are in the program already (`asset`); the bundle adds the libraries it loads, SDL3 and wgpu-native (only those it uses: a program that only plays sounds takes SDL3 alone), taken from the folders of `DESTRIER_GRAPHICS_LIBRARIES`, then from where the system keeps them. A library not found is left out with a warning, and the app then needs it installed where it runs.
+
+```text
+dst bundle --name "Spinning Cube" --icon icon.png --id org.example.cube --version 1.2.0 spinning_cube.dst
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--name` | The app's name, as people see it. Default: the file's name in words (`spinning_cube.dst` gives `Spinning Cube`). |
+| `--icon` | A square PNG of 16, 32, 64, 128, 256, 512 or 1024 pixels (1024 is best: the system scales it down). |
+| `--id` | The bundle identifier on macOS (`org.example.cube`). Default: `org.destrier.` and the file's name. |
+| `--version` | The version macOS shows. Default `1.0.0`. |
+
+On **macOS** it writes `Spinning Cube.app`: the program in `Contents/MacOS`, the libraries in `Contents/Frameworks` (where the program looks for them), the icon as `.icns` in `Contents/Resources`, and an `Info.plist`. To hand it to people outside your own Mac, sign it with your Developer ID and have Apple notarize it (`codesign --deep --options runtime`, then `xcrun notarytool submit` and `xcrun stapler staple`); without that, macOS asks them to open it from the Finder's menu the first time.
+
+On **Linux** it writes the folder `spinning_cube-linux/`: the program with the libraries beside it, the icon, a `spinning_cube.desktop` menu entry, and `install.sh`, which copies the folder to `~/.local/share/spinning_cube` and puts the app in the person's menu. Archive the folder (`tar czf spinning_cube-linux.tar.gz spinning_cube-linux`) to hand it out. The machine needs Vulkan drivers (Mesa's are in every distribution).
+
+Windows is not a system Destrier builds for; a browser runs the same app from `dst build --target web`.
+
+### Building bundles on GitHub Actions
+
+A workflow that builds the app for macOS and Linux each time a version tag is pushed, and attaches the bundles to the release. It installs `dst` with the [install script](../getting-started/installing.md), and SDL3 and wgpu-native for the bundle to take:
+
+```yaml
+name: App release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  bundle:
+    strategy:
+      matrix:
+        include:
+          - runner: macos-latest
+            wgpu: wgpu-macos-aarch64-release.zip
+          - runner: ubuntu-latest
+            wgpu: wgpu-linux-x86_64-release.zip
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dst
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install SDL3 and wgpu-native
+        run: |
+          curl -fsSL -o wgpu.zip "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/${{ matrix.wgpu }}"
+          mkdir -p libs && unzip -j -o wgpu.zip 'lib/*' -d libs
+          if [ "$RUNNER_OS" = macOS ]; then
+            brew install sdl3 && cp "$(brew --prefix sdl3)"/lib/libSDL3.0.dylib libs/
+          else
+            sudo apt-get install -y cmake ninja-build libx11-dev libxext-dev libwayland-dev libxkbcommon-dev libpulse-dev
+            curl -fsSL https://github.com/libsdl-org/SDL/releases/download/release-3.4.8/SDL3-3.4.8.tar.gz | tar xz
+            cmake -S SDL3-3.4.8 -B sdl -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build sdl
+            cp sdl/libSDL3.so.0 libs/
+          fi
+      - name: Bundle
+        env:
+          DESTRIER_GRAPHICS_LIBRARIES: ${{ github.workspace }}/libs
+        run: |
+          dst bundle --icon icon.png --version "${GITHUB_REF_NAME#v}" game.dst
+          if [ "$RUNNER_OS" = macOS ]; then
+            ditto -c -k --keepParent Game.app game-macos.zip
+          else
+            tar czf game-linux.tar.gz game-linux
+          fi
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" game-* --clobber || gh release create "$GITHUB_REF_NAME" game-*
+```
 
 ## How it works
 

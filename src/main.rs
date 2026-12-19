@@ -6,6 +6,7 @@ use destrier::source::{SourceFile, SourceMap};
 use destrier::{format, graph, json, lexer, lift, modules, parser, tree};
 use std::process::ExitCode;
 
+mod bundle;
 mod dev;
 mod package_commands;
 
@@ -46,7 +47,9 @@ Usage: dst <command> <file.dst>
        dst migrations make [--name label] <file.dst>
        dst build --target web [--api <url> | --data <folder> [--copy-data]]
                 [--site <url>] <file.dst>
-       dst dev [--port 8000] <file.dst>
+       dst dev [--port 8000] [--target web] <file.dst>
+       dst bundle [--name <name>] [--icon <icon.png>] [--id <id>]
+                  [--version <1.0.0>] <app.dst>
        dst coverage [--lcov <file>] [--html <folder>] <file.dst> [arguments]...
        dst debug
        dst admin user add <file.dst> <name>
@@ -73,7 +76,12 @@ Commands:
            --copy-data copies the data folder into the site; --site gives
            the site's address, for absolute canonical links on redirects
   dev      Build a page (or a server with a frontend), serve it, and rebuild
-           and reload it each time one of its files is saved
+           and reload it each time one of its files is saved; an app of the
+           graphics module opens its window instead, closed and opened again
+           after each rebuild (--target web serves its page)
+  bundle   Build an app to hand out: on macOS an .app bundle, on Linux a
+           folder with a .desktop entry and install.sh; the libraries it
+           loads (SDL3, wgpu-native) go in it, and --icon (a square PNG)
   run      Compile the file and run it
   coverage Run the file like `run`, then print which of its lines ran;
            --lcov also writes them as an LCOV file (for editors and CI),
@@ -394,6 +402,9 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
     }
     if arguments.first().is_some_and(|command| command == "dev") {
         return dev::run(&arguments[1..]);
+    }
+    if arguments.first().is_some_and(|command| command == "bundle") {
+        return bundle::run(&arguments[1..]);
     }
     if arguments
         .first()

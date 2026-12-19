@@ -1,0 +1,12 @@
+// A function returning `Unit ! E` throws its last value away, so a `for` at
+// its end runs at once and its effects are the function's: the call waits
+// for the print before it.
+fun remind(names: List<String>) -> Unit ! String {
+    first = names.get(0) ?? fail "no names"
+    for name in names {
+        print("{first}: {name}")
+    }
+}
+
+print("Reminders:")
+remind(["ana", "ben"])!

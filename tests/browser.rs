@@ -2312,3 +2312,43 @@ Page(0, view, update).start()
         .expect("sound was queued");
     assert!(heard > 0.5 && heard <= 1.0, "{heard}");
 }
+
+#[test]
+fn a_click_keeps_the_timer_whose_id_is_its_handlers_number() {
+    if !tools() {
+        return;
+    }
+    let work = work("ticks");
+    std::fs::write(
+        work.join("ticks.dst"),
+        r#"from browser import Html, Page, Step, after, button, div, p
+
+enum Msg {
+    Tick
+    Nothing
+}
+
+fun update(ticks: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Tick => Step(ticks + 1, [after(300, Msg.Tick)])
+        Msg.Nothing => Step(ticks)
+    }
+}
+
+fun view(ticks: Int) -> Html<Msg> {
+    div {
+        p { "Ticks: {ticks}" }
+        for number in 0..3 { button(on_click = Msg.Nothing) { "{number}" } }
+    }
+}
+
+Page(0, view, update, run = [after(300, Msg.Tick)]).start()
+"#,
+    )
+    .unwrap();
+    // The first timer is command 0, and the first button is handler 0
+    // (issue #205): the click must not drop the timer.
+    let shown = page(&work, "ticks.dst", r#"[{"click": "0", "wait": 450}]"#);
+    assert!(shown[0].contains("Ticks: 0"), "{shown:?}");
+    assert!(shown[1].contains("Ticks: 1"), "{shown:?}");
+}

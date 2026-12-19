@@ -12,7 +12,7 @@ fun draw(hits: List<String>) -> Scene<Msg> {
     scene(background = Color.hex("#202030")) {
         label("Score: {hits.length()}", x = 20.0, y = 20.0, size = 24.0, on_click = Msg.Hit("score"))
         label("Two\nlines", x = 600.0, y = 20.0, align = Align.Right, color = Color.hex("#ffcc00"))
-        paragraph("A paragraph is wrapped between its words to the width it is given.", x = 20.0, y = 500.0, width = 200.0, font = asset("fonts/sans.ttf"))
+        paragraph("A paragraph is wrapped between its words to the width it is given.", x = 20.0, y = 500.0, width = 200.0, font = asset("fonts/sans.ttf"), on_click = Msg.Hit("paragraph"))
         scene3d(camera = Camera(eye = Vector(0.0, 0.0, 5.0))) {
             label3d("Front", at = Vector(-1.0, 0.0, 0.0), size = 0.5, on_click = Msg.Hit("front"))
             box(at = Vector(1.0, 0.0, 1.0), width = 1.0, height = 1.0, depth = 0.1)
@@ -57,3 +57,9 @@ print(app.test().scene_text())
 // to be seen.
 clicks = app.test().click(30.0, 30.0).click(200.0, 30.0).click(250.0, 300.0).click(500.0, 300.0)
 print(clicks.click(430.0, 300.0).state.join(" | "))
+// A paragraph's box is its width wide (a short last line too) and as tall
+// as its lines.
+print(app.test().click(200.0, 550.0).click(240.0, 550.0).click(100.0, 570.0).state.join(" | "))
+// Accented letters are in the default font: as wide as their plain twins
+// or close to it, never the missing box twice over.
+print(text_size("Écritoire").width > 0.0 && text_size("Mönch").width < text_size("MMMMM").width)
