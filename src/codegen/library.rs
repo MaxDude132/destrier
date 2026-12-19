@@ -6,10 +6,21 @@ use super::types::CType;
 use super::{CodegenError, Generator, Result, Returns, Value};
 use crate::source::Span;
 use crate::syntax::*;
-use inkwell::IntPredicate;
+use inkwell::attributes::{Attribute, AttributeLoc};
 use inkwell::module::Linkage;
-use inkwell::values::{BasicValueEnum, FunctionValue, IntValue, PointerValue};
+use inkwell::values::{BasicValueEnum, CallSiteValue, FunctionValue, IntValue, PointerValue};
+use inkwell::{AtomicOrdering, IntPredicate};
 use std::rc::Rc;
+
+// The fields of the runtime's `Map` and `MapNode` (runtime/runtime.c) that
+// the lookups generated for class keys read, by their place in the structs
+// `class_find_function` mirrors (so their offsets follow the target's
+// pointer size: the browser's are 4 bytes).
+const MAP_ROOT: u32 = 5;
+const MAP_STAMP: u32 = 7;
+const NODE_LEFT: u32 = 5;
+const NODE_RIGHT: u32 = 6;
+const NODE_ENTRY: u32 = 8;
 
 impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// A library method on a built-in value (borrowed), or `None` when
@@ -79,13 +90,23 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::Int,
                 })
             }
-            (CType::Float, "absolute" | "square_root" | "floor" | "ceiling" | "round") => {
+            (
+                CType::Float,
+                "absolute" | "square_root" | "floor" | "ceiling" | "round" | "sine" | "cosine"
+                | "tangent" | "arc_sine" | "arc_cosine" | "arc_tangent",
+            ) => {
                 let operation = match name {
                     "absolute" => 0,
                     "square_root" => 1,
                     "floor" => 2,
                     "ceiling" => 3,
-                    _ => 4,
+                    "round" => 4,
+                    "sine" => 5,
+                    "cosine" => 6,
+                    "tangent" => 7,
+                    "arc_sine" => 8,
+                    "arc_cosine" => 9,
+                    _ => 10,
                 };
                 let operation = self.context.i64_type().const_int(operation, false);
                 Some(Value {
@@ -94,6 +115,30 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                         &[receiver.value, operation.into()],
                     )?,
                     ty: CType::Float,
+                })
+            }
+            (CType::Int | CType::Float, "to_short" | "to_short_with") => {
+                let digits = if name == "to_short_with" {
+                    let Some(values) =
+                        self.arguments_of(&["digits"], &[CType::Int], arguments, span)?
+                    else {
+                        return Ok(Some(self.never_value()));
+                    };
+                    let digits = self.plain_number(&values[0])?;
+                    self.discard(values[0].clone())?;
+                    digits
+                } else {
+                    self.context.i64_type().const_int(3, false)
+                };
+                let number = if receiver.ty == CType::Int {
+                    self.call_runtime_value("destrier_int_to_float", &[receiver.value])?
+                } else {
+                    receiver.value
+                };
+                Some(Value {
+                    value: self
+                        .call_runtime_value("destrier_float_to_short", &[number, digits.into()])?,
+                    ty: CType::String,
                 })
             }
             (CType::Float, "to_string_with") => {
@@ -215,8 +260,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             "uppercase" | "lowercase" => {
                 let upper = self.flag(name == "uppercase");
+                // A string nothing else holds (a temporary, or a binding read
+                // for the last time) changes in place when it can.
+                let consumed = self.consumable_receiver.take();
+                let function = if consumed.is_some() {
+                    "destrier_string_case_owned"
+                } else {
+                    "destrier_string_case"
+                };
+                let value = self.call_runtime_value(function, &[string, upper])?;
+                self.receiver_taken(consumed);
                 Value {
-                    value: self.call_runtime_value("destrier_string_case", &[string, upper])?,
+                    value,
                     ty: CType::String,
                 }
             }
@@ -734,13 +789,23 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
             }
             "sorted" => {
+                // A receiver given up (a temporary, or a binding read for
+                // the last time) is sorted in place when nothing else holds
+                // it.
+                let consumed = self.consumable_receiver.take();
                 let compare = self.compare_function(element, span)?;
+                let owned = self.flag(consumed.is_some());
+                let value =
+                    self.call_runtime_value("destrier_list_sorted", &[list, compare, owned])?;
+                self.receiver_taken(consumed);
                 Value {
-                    value: self.call_runtime_value("destrier_list_sorted", &[list, compare])?,
+                    value,
                     ty: list_type,
                 }
             }
             "sorted_by" | "sorted_by_descending" => {
+                // Taken before the arguments, whose own calls set it again.
+                let consumed = self.consumable_receiver.take();
                 let Some(function) = self.test_function(element, arguments, span)? else {
                     return Ok(Some(self.never_value()));
                 };
@@ -755,6 +820,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let info = self.type_info(&key)?;
                 let compare = self.compare_function(&key, span)?;
                 let descending = self.flag(name == "sorted_by_descending");
+                let owned = self.flag(consumed.is_some());
                 let sorted = self.call_runtime_value(
                     "destrier_list_sorted_by",
                     &[
@@ -764,8 +830,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                         info.into(),
                         compare,
                         descending,
+                        owned,
                     ],
                 )?;
+                self.receiver_taken(consumed);
                 self.release(function.value, &function.ty)?;
                 Value {
                     value: sorted,
@@ -1296,16 +1364,298 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.builder.build_store(slot, key)?;
         // Inside a `with`'s arguments, the lookup keeps where it found the
         // key, so that the `with` replaces the value without a second descent.
-        let function = if self.tracked_map_finds > 0 {
-            "destrier_map_find_tracked"
+        let tracked = self.tracked_map_finds > 0;
+        let found = if matches!(key_type, CType::Class(_)) {
+            let function = self.class_find_function(key_type, tracked, span)?;
+            self.builder
+                .build_call(function, &[map.into(), slot.into()], "")?
+                .try_as_basic_value()
+                .basic()
+                .expect("a pointer")
+                .into_pointer_value()
         } else {
-            "destrier_map_find"
+            let function = if tracked {
+                "destrier_map_find_tracked"
+            } else {
+                "destrier_map_find"
+            };
+            self.call_runtime_value(function, &[map, slot.into()])?
+                .into_pointer_value()
         };
-        let found = self
-            .call_runtime_value(function, &[map, slot.into()])?
-            .into_pointer_value();
         self.release(key, key_type)?;
         Ok(found)
+    }
+
+    /// `ptr find(ptr map, ptr key)` for a map with class keys: the value
+    /// slot for the key, or null, like the runtime's `destrier_map_find`
+    /// (`destrier_map_find_tracked` when `tracked`), with the class's
+    /// `compare` inlined in the loop down the tree. The runtime can only
+    /// call it through a pointer, once per node, which was most of the time
+    /// of a lookup. The loop reads the runtime's `Map` and `MapNode` (see
+    /// `MAP_ROOT` and the others).
+    fn class_find_function(
+        &mut self,
+        ty: &CType,
+        tracked: bool,
+        span: Span,
+    ) -> Result<FunctionValue<'ctx>> {
+        if let Some(function) = self.class_find_helpers.get(&(ty.clone(), tracked)) {
+            return Ok(*function);
+        }
+        let compare = self.class_compare_function(ty, span)?;
+        let inline = Attribute::get_named_enum_kind_id("alwaysinline");
+        let inline = self.context.create_enum_attribute(inline, 0);
+        compare.add_attribute(AttributeLoc::Function, inline);
+        // The `compare` method too, at its call in the helper (and not
+        // everywhere it is called): the loop then reads the probe's fields
+        // once, not at each node.
+        for block in compare.get_basic_blocks() {
+            let mut instruction = block.get_first_instruction();
+            while let Some(current) = instruction {
+                // Not the runtime's functions, which have no body here; the
+                // method may not have its body yet.
+                if let Ok(call) = CallSiteValue::try_from(current)
+                    && call.get_called_fn_value().is_some_and(|callee| {
+                        let name = callee.get_name().to_bytes();
+                        callee != compare
+                            && !name.starts_with(b"destrier")
+                            && !name.starts_with(b"llvm.")
+                    })
+                {
+                    call.add_attribute(AttributeLoc::Function, inline);
+                }
+                instruction = current.get_next_instruction();
+            }
+        }
+        let context = self.context;
+        let pointer = self.pointer_type();
+        let i64_type = context.i64_type();
+        let i8_type = context.i8_type();
+        let function_type = pointer.fn_type(&[pointer.into(), pointer.into()], false);
+        let name = self.fresh(if tracked { "find.tracked" } else { "find" });
+        let function = self
+            .module
+            .add_function(&name, function_type, Some(Linkage::Private));
+        self.class_find_helpers
+            .insert((ty.clone(), tracked), function);
+        let found_runtime = if tracked {
+            Some(self.runtime("destrier_map_found"))
+        } else {
+            None
+        };
+        let builder = context.create_builder();
+        let entry = context.append_basic_block(function, "entry");
+        let step = context.append_basic_block(function, "step");
+        let compare_block = context.append_basic_block(function, "compare");
+        let next = context.append_basic_block(function, "next");
+        let done = context.append_basic_block(function, "done");
+        let map = function.get_nth_param(0).expect("map").into_pointer_value();
+        let key = function.get_nth_param(1).expect("key").into_pointer_value();
+        // `Object`, `Map` and `MapNode` as runtime/runtime.c declares them.
+        let i16_type = context.i16_type();
+        let i32_type = context.i32_type();
+        let object = context.struct_type(&[i64_type.into(), pointer.into()], false);
+        let map_struct = context.struct_type(
+            &[
+                object.into(),
+                pointer.into(),
+                pointer.into(),
+                pointer.into(),
+                pointer.into(),
+                pointer.into(),
+                i64_type.into(),
+                i64_type.into(),
+            ],
+            false,
+        );
+        let node_struct = context.struct_type(
+            &[
+                object.into(),
+                pointer.into(),
+                i16_type.into(),
+                i16_type.into(),
+                i32_type.into(),
+                pointer.into(),
+                pointer.into(),
+                i64_type.into(),
+                i64_type.array_type(0).into(),
+            ],
+            false,
+        );
+        let map_field = |index: u32| -> Result<PointerValue<'ctx>> {
+            Ok(builder.build_struct_gep(map_struct, map, index, "")?)
+        };
+        let node_field = |node: PointerValue<'ctx>, index: u32| -> Result<PointerValue<'ctx>> {
+            Ok(builder.build_struct_gep(node_struct, node, index, "")?)
+        };
+
+        builder.position_at_end(entry);
+        // Read before the counts (see `destrier_map_find_tracked`).
+        let stamp = if tracked {
+            let load = builder
+                .build_load(i64_type, map_field(MAP_STAMP)?, "stamp")?
+                .into_int_value();
+            let instruction = load.as_instruction().expect("a load");
+            instruction
+                .set_atomic_ordering(AtomicOrdering::Acquire)
+                .expect("an atomic load");
+            instruction.set_alignment(8).expect("an aligned load");
+            Some(load)
+        } else {
+            None
+        };
+        let root = builder
+            .build_load(pointer, map_field(MAP_ROOT)?, "root")?
+            .into_pointer_value();
+        builder.build_unconditional_branch(step)?;
+
+        builder.position_at_end(step);
+        let node = builder.build_phi(pointer, "node")?;
+        let owned = builder.build_phi(context.bool_type(), "owned")?;
+        node.add_incoming(&[(&root, entry)]);
+        owned.add_incoming(&[(&context.bool_type().const_int(1, false), entry)]);
+        let node_value = node.as_basic_value().into_pointer_value();
+        let owned_value = owned.as_basic_value().into_int_value();
+        let missing = builder.build_is_null(node_value, "")?;
+        builder.build_conditional_branch(missing, done, compare_block)?;
+
+        builder.position_at_end(compare_block);
+        let owned_here = if tracked {
+            let count = builder
+                .build_load(i64_type, node_value, "count")?
+                .into_int_value();
+            let instruction = count.as_instruction().expect("a load");
+            instruction
+                .set_atomic_ordering(AtomicOrdering::Monotonic)
+                .expect("an atomic load");
+            instruction.set_alignment(8).expect("an aligned load");
+            let alone = builder.build_int_compare(
+                IntPredicate::EQ,
+                count,
+                i64_type.const_int(1, false),
+                "",
+            )?;
+            builder.build_and(owned_value, alone, "")?
+        } else {
+            owned_value
+        };
+        // The memory is the slow part: each step waits for its node, then
+        // for the key object the node points to. Ask for the nodes and keys
+        // of the next steps now, so the waits overlap.
+        let prefetch = self
+            .module
+            .get_function("llvm.prefetch.p0")
+            .unwrap_or_else(|| {
+                self.module.add_function(
+                    "llvm.prefetch.p0",
+                    context.void_type().fn_type(
+                        &[
+                            pointer.into(),
+                            i32_type.into(),
+                            i32_type.into(),
+                            i32_type.into(),
+                        ],
+                        false,
+                    ),
+                    None,
+                )
+            });
+        let fetch = |address: PointerValue<'ctx>| -> Result<()> {
+            builder.build_call(
+                prefetch,
+                &[
+                    address.into(),
+                    i32_type.const_zero().into(),
+                    i32_type.const_int(3, false).into(),
+                    i32_type.const_int(1, false).into(),
+                ],
+                "",
+            )?;
+            Ok(())
+        };
+        let mut children = Vec::new();
+        for side in [NODE_LEFT, NODE_RIGHT] {
+            children.push(
+                builder
+                    .build_load(pointer, node_field(node_value, side)?, "")?
+                    .into_pointer_value(),
+            );
+        }
+        for &child in &children {
+            // A missing child: its parent's fields are read instead.
+            let none = builder.build_is_null(child, "")?;
+            let child = builder
+                .build_select(none, node_value, child, "")?
+                .into_pointer_value();
+            let child_key = builder
+                .build_load(pointer, node_field(child, NODE_ENTRY)?, "")?
+                .into_pointer_value();
+            fetch(child_key)?;
+            for below in [NODE_LEFT, NODE_RIGHT] {
+                let grandchild = builder
+                    .build_load(pointer, node_field(child, below)?, "")?
+                    .into_pointer_value();
+                fetch(grandchild)?;
+            }
+        }
+        let node_entry = node_field(node_value, NODE_ENTRY)?;
+        let order = builder
+            .build_call(compare, &[key.into(), node_entry.into()], "order")?
+            .try_as_basic_value()
+            .basic()
+            .expect("an Int")
+            .into_int_value();
+        let equal =
+            builder.build_int_compare(IntPredicate::EQ, order, i64_type.const_zero(), "")?;
+        builder.build_conditional_branch(equal, done, next)?;
+
+        builder.position_at_end(next);
+        let below =
+            builder.build_int_compare(IntPredicate::SLT, order, i64_type.const_zero(), "")?;
+        let child = builder.build_select(below, children[0], children[1], "child")?;
+        node.add_incoming(&[(&child, next)]);
+        owned.add_incoming(&[(&owned_here, next)]);
+        builder.build_unconditional_branch(step)?;
+
+        builder.position_at_end(done);
+        let found = builder.build_phi(pointer, "found")?;
+        found.add_incoming(&[(&node_value, step), (&node_value, compare_block)]);
+        let found_owned = builder.build_phi(context.bool_type(), "found.owned")?;
+        found_owned.add_incoming(&[(&owned_value, step), (&owned_here, compare_block)]);
+        let found = found.as_basic_value().into_pointer_value();
+        let result = match stamp {
+            Some(stamp) => builder
+                .build_call(
+                    found_runtime.expect("declared when tracked"),
+                    &[
+                        map.into(),
+                        found.into(),
+                        stamp.into(),
+                        found_owned.as_basic_value().into_int_value().into(),
+                    ],
+                    "",
+                )?
+                .try_as_basic_value()
+                .basic()
+                .expect("a pointer"),
+            None => {
+                // The value follows the key, a class pointer, at 8 bytes
+                // (`value_offset` in the runtime).
+                // SAFETY: the value slot inside the found node's entry.
+                let slot = unsafe {
+                    builder.build_in_bounds_gep(
+                        i8_type,
+                        node_field(found, NODE_ENTRY)?,
+                        &[i64_type.const_int(8, false)],
+                        "",
+                    )?
+                };
+                let missing = builder.build_is_null(found, "")?;
+                builder.build_select(missing, pointer.const_null(), slot, "")?
+            }
+        };
+        builder.build_return(Some(&result))?;
+        Ok(function)
     }
 
     /// Whether a runtime pointer is not null.

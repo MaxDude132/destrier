@@ -221,6 +221,17 @@ fn one_thread_never_splits_a_statement() {
 }
 
 #[test]
+fn calls_of_small_leaf_functions_never_split() {
+    let (work, executable) = overlap_program("small_leaf_calls");
+    let result = run(&executable, &work, 4, true);
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_eq!(result.stdout, "29141773494.0\n");
+    // `distance(start, end) + area(...)`, 100,000 times: no block at all.
+    assert_eq!(statistic(&result.stderr, "parallel blocks"), 0);
+    assert_eq!(statistic(&result.stderr, "sequential blocks"), 0);
+}
+
+#[test]
 fn effects_on_different_targets_overlap() {
     let result = eventually("overlapping_targets", 4, |run| {
         statistic(&run.stderr, "peak busy threads") >= 2

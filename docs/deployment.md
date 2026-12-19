@@ -115,8 +115,7 @@ docker run --rm -p 8000:8000 -v notes-data:/data -e DATABASE_URL=sqlite:/data/no
 What the Dockerfile does, and the arguments it takes:
 
 - `--build-arg APP=src/main.dst` names the entry file (default `app.dst`). The files it imports, and its `migrations/` folders, are compiled into the program: the image holds no source.
-- `--build-arg DST_VERSION=1.0.2` installs that release of `dst` with [install.sh](../install.sh); the default, `nightly`, is the newest build of `main`. Pin a release for builds you can repeat.
-- Instead of installing `dst` itself, the build stage can start `FROM maxdude132/destrier:1 AS build`, the [Docker Hub image](getting-started/installing.md#with-docker) that already has `dst` and `gcc`; then drop its `apt-get` and `install.sh` lines and the `DST_VERSION` argument.
+- `--build-arg DST_VERSION=1.1.0` installs that release of `dst` with [install.sh](../install.sh); the default, `nightly`, is the newest build of `main`. Pin a release for builds you can repeat.
 - The runtime stage installs `curl`, for the health check, and `ca-certificates`. `curl` brings `libcurl`, which programs using the [http module](library/http.md) load when they run.
 - The program runs as the user `destrier`, in `/app`. `/data` is a volume, owned by that user, for an SQLite database; a Postgres app does not need it.
 - Uploaded files (`upload.store`, the admin's file and picture columns) go to the media folder, which a fresh deploy loses unless it is on a volume. On platforms without volumes, or with several instances, keep them in a bucket with `Server(media = Bucket.from_environment() ?? Folder("media"))` ([files in a bucket](library/server.md#files-in-a-bucket)).
@@ -124,6 +123,8 @@ What the Dockerfile does, and the arguments it takes:
 - `HEALTHCHECK` asks `http://127.0.0.1:$PORT/health` every 30 seconds, so `docker ps` shows the container as `healthy` or `unhealthy`. Change the path if your health check is elsewhere, or delete the line if there is none.
 - The program is started in the exec form, as process 1, so `docker stop` sends SIGTERM to the server itself (see [Shutting down](#shutting-down)).
 - Folders the app serves as files (`Server(files = Map("/assets" -> "public"))`) are read when the app runs, from its working directory: uncomment the `COPY` line for them in the runtime stage.
+
+Instead of installing `dst` itself, the build stage can start `FROM maxdude132/destrier:1 AS build`, the [Docker Hub image](getting-started/installing.md#with-docker) that already has `dst` and `gcc`; then drop its `apt-get` and `install.sh` lines and the `DST_VERSION` argument.
 
 The images are built for the machine that builds them; `docker buildx build --platform linux/amd64,linux/arm64` builds both kinds of Linux, since `dst` has a release for each.
 

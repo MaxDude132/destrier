@@ -18,8 +18,31 @@ Python program (and `name_processes.py` with one process per thread, when
 there is one), and prints the median wall time, CPU time and peak memory
 (GNU `time`, `/usr/bin/time`). It stops if any two outputs differ.
 `server.py` runs the scenarios of `../server/run.py` against
-`../server/app.dst` and against `server_app.py` under uvicorn with 1 and 2
-workers.
+`../server/app.dst`, against `server_app.py` under uvicorn with 1 and 2
+workers, and against the Rust app.
+
+## Rust twins
+
+`rust/` is a Cargo crate (its own workspace, not the compiler's) with a Rust
+twin of each program: `rust/src/bin/name.rs`, plus `parallel_threads.rs`,
+the twelve calls spread over `DESTRIER_THREADS` threads as
+`parallel_processes.py` does with processes. They are written the way a Rust
+programmer would write them: `Vec`, `HashMap`, iterators, structs that
+derive `Hash`, and the usual crates where the others use a library
+(`regex`, `sha2`, `serde_json`, `rusqlite` with cached statements). The
+release profile adds `lto = true` and `codegen-units = 1`. `parallel.rs`
+passes its arguments through `std::hint::black_box`: without it LLVM sees
+that `fibonacci` has no effects and calls it once per distinct argument.
+
+`rust/src/bin/server.rs` is the web app with axum 0.8 on tokio (one worker
+thread per core), the same routes and SQLite tables as `server_app.py`, one
+rusqlite connection per worker thread, and the store as a `Mutex<HashMap>`
+shared by every request.
+
+`run.py` and `server.py` build the crate with `cargo build --release` and
+add a `rust` row (and `rust N threads` for `parallel`); `--no-rust` leaves
+it out. Every Rust twin prints the same output as its Python twin (checked
+on 18 December); none has been timed yet.
 
 | Benchmark | What it does |
 | --- | --- |

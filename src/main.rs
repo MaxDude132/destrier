@@ -6,8 +6,40 @@ use destrier::source::{SourceFile, SourceMap};
 use destrier::{format, graph, json, lexer, lift, modules, parser, tree};
 use std::process::ExitCode;
 
+mod bundle;
 mod dev;
 mod package_commands;
+
+/// Rust's allocations go to mimalloc (built by build.rs), as do LLVM's on
+/// Linux, where it replaces malloc.
+struct Mimalloc;
+
+unsafe extern "C" {
+    fn mi_malloc_aligned(size: usize, alignment: usize) -> *mut u8;
+    fn mi_zalloc_aligned(size: usize, alignment: usize) -> *mut u8;
+    fn mi_realloc_aligned(pointer: *mut u8, size: usize, alignment: usize) -> *mut u8;
+    fn mi_free(pointer: *mut u8);
+}
+
+// SAFETY: mimalloc's aligned functions honour the layout's size and
+// alignment, and free what they gave.
+unsafe impl std::alloc::GlobalAlloc for Mimalloc {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        unsafe { mi_malloc_aligned(layout.size(), layout.align()) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        unsafe { mi_zalloc_aligned(layout.size(), layout.align()) }
+    }
+    unsafe fn realloc(&self, pointer: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        unsafe { mi_realloc_aligned(pointer, size, layout.align()) }
+    }
+    unsafe fn dealloc(&self, pointer: *mut u8, _layout: std::alloc::Layout) {
+        unsafe { mi_free(pointer) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Mimalloc = Mimalloc;
 
 const USAGE: &str = "\
 Usage: dst <command> <file.dst>
@@ -15,7 +47,9 @@ Usage: dst <command> <file.dst>
        dst migrations make [--name label] <file.dst>
        dst build --target web [--api <url> | --data <folder> [--copy-data]]
                 [--site <url>] <file.dst>
-       dst dev [--port 8000] <file.dst>
+       dst dev [--port 8000] [--target web] <file.dst>
+       dst bundle [--name <name>] [--icon <icon.png>] [--id <id>]
+                  [--version <1.0.0>] <app.dst>
        dst coverage [--lcov <file>] [--html <folder>] <file.dst> [arguments]...
        dst debug
        dst admin user add <file.dst> <name>
@@ -42,7 +76,12 @@ Commands:
            --copy-data copies the data folder into the site; --site gives
            the site's address, for absolute canonical links on redirects
   dev      Build a page (or a server with a frontend), serve it, and rebuild
-           and reload it each time one of its files is saved
+           and reload it each time one of its files is saved; an app of the
+           graphics module opens its window instead, closed and opened again
+           after each rebuild (--target web serves its page)
+  bundle   Build an app to hand out: on macOS an .app bundle, on Linux a
+           folder with a .desktop entry and install.sh; the libraries it
+           loads (SDL3, wgpu-native) go in it, and --icon (a square PNG)
   run      Compile the file and run it
   coverage Run the file like `run`, then print which of its lines ran;
            --lcov also writes them as an LCOV file (for editors and CI),
@@ -364,6 +403,9 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
     if arguments.first().is_some_and(|command| command == "dev") {
         return dev::run(&arguments[1..]);
     }
+    if arguments.first().is_some_and(|command| command == "bundle") {
+        return bundle::run(&arguments[1..]);
+    }
     if arguments
         .first()
         .is_some_and(|command| command == "coverage")
@@ -493,6 +535,9 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
     };
     // The admin's page, built from the program as loaded.
     let loaded_program = program.clone();
+    // Whether the server will serve files built in: the runtime starts
+    // compiling before they are built.
+    let serves_files = !pages.is_empty() || destrier::admin_page::builds_page(&loaded_program);
     let embedded =
         |loaded_sources: &destrier::source::SourceMap| -> Result<Vec<(String, Vec<u8>)>, ExitCode> {
             // `dst dev` runs servers with a page that reloads itself.
@@ -567,15 +612,24 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
             parts.push(base);
             parts.push(file.text.as_bytes());
         }
+        parts.extend(destrier::assets::contents(&checked));
         driver::cache_key(&parts)
     });
     // A program kept in the cache was checked when it was built.
     let kept = key.is_some_and(driver::program_cached);
     if !kept && destrier::sql::uses_databases(&checked) {
-        let problems = destrier::sql::atomic_problems(&graph::build(&program, &checked));
+        let program_graph = graph::build(&program, &checked);
+        let problems = destrier::sql::atomic_problems(&program_graph);
         if !problems.is_empty() {
             eprint!("{}", render_all(&problems, &source));
             return ExitCode::FAILURE;
+        }
+        // Code generation needs the same graph.
+        if matches!(
+            command,
+            "build" | "run" | "test" | "migrate" | "admin-account"
+        ) {
+            graph::keep(&program, &checked, program_graph);
         }
     }
     driver::timed("program: atomic blocks checked", started);
@@ -636,7 +690,7 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
                 .map_or_else(|| "program".into(), |stem| stem.to_owned());
             let output = std::env::var_os("DESTRIER_DEV_OUTPUT").unwrap_or(stem);
             let (files, compiled) =
-                pages_beside_program(&embedded, &program, &checked, &source, key);
+                pages_beside_program(&embedded, &program, &checked, &source, key, serves_files);
             let files = match files {
                 Ok(files) => files,
                 Err(code) => return code,
@@ -665,10 +719,10 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
             let (files, compiled) = if command == "admin-account" {
                 (
                     Ok(Vec::new()),
-                    driver::compile_program(&program, &checked, Some(&source), key),
+                    driver::compile_program(&program, &checked, Some(&source), key, false),
                 )
             } else {
-                pages_beside_program(&embedded, &program, &checked, &source, key)
+                pages_beside_program(&embedded, &program, &checked, &source, key, serves_files)
             };
             let files = match files {
                 Ok(files) => files,
@@ -738,6 +792,7 @@ fn pages_beside_program(
     checked: &destrier::checker::Checked,
     source: &SourceMap,
     key: Option<u64>,
+    serves_files: bool,
 ) -> (PageFiles, Result<driver::ProgramObject, BuildError>) {
     std::thread::scope(|scope| {
         let pages = scope.spawn(|| {
@@ -746,7 +801,7 @@ fn pages_beside_program(
             driver::timed("pages (frontend and admin)", started);
             files
         });
-        let compiled = driver::compile_program(program, checked, Some(source), key);
+        let compiled = driver::compile_program(program, checked, Some(source), key, serves_files);
         let files = pages.join().unwrap_or_else(|_| {
             eprintln!("error: building the pages stopped unexpectedly");
             Err(ExitCode::FAILURE)

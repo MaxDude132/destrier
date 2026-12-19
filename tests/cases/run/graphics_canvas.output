@@ -1,0 +1,2 @@
+<div><canvas data-width="200" data-height="200" style="display:block;width:200px;height:200px;touch-action:none;border:1px solid" class="board"></canvas><p></p></div>
+<div><canvas data-width="200" data-height="200" style="display:block;width:200px;height:200px;touch-action:none;border:1px solid" class="board"></canvas><p>button, ball, label</p></div>

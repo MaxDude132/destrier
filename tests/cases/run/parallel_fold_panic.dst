@@ -1,0 +1,10 @@
+// A fold cut into parts on the pool raises the panic of the first item that
+// panics, as in order, though later parts may panic first.
+fun checked(total: Int, n: Int) -> Int {
+    if n == 30000 { panic("early") }
+    if n == 90000 { panic("late") }
+    total + n
+}
+
+print("before")
+print((0..100000).fold(0, checked))

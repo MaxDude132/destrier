@@ -32,7 +32,14 @@
 //!   are (the blocks of branches and loops are split on their own);
 //! - it does real work: it calls a function of the program, a function
 //!   value, or a library method that is not one of the cheap ones
-//!   (`length`, `to_string`, ...). Additions and field reads stay in place;
+//!   (`length`, `to_string`, ...). Additions and field reads stay in place,
+//!   and so do calls of small leaf functions ([`Splitter::small`]): a
+//!   function with no loop, no recursion, no call of a function value or of
+//!   a costly library method, and a short body, counting the bodies of the
+//!   functions it calls. Such a call takes far less than handing it to
+//!   another thread, and a function that splits one gets a second copy that
+//!   is entered whenever a thread is idle, and whose objects cannot stay on
+//!   the stack (they go through the block's frame);
 //! - the statement has at least two such calls, so that they can overlap.
 //!
 //! Statements inside `atomic` blocks are left alone: those run in order.
@@ -42,12 +49,20 @@ use crate::graph::ProgramGraph;
 use crate::source::Span;
 use crate::syntax::*;
 use crate::types::Type;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 /// The name of the condition of a split statement, which code generation
 /// turns into a call of `destrier_split_wanted`. Not a name a program can
 /// write.
 pub const GATE: &str = "split#wanted";
+
+/// The most expressions a small leaf function may hold, counting those of
+/// the functions it calls (see [`Splitter::small`]). Without a loop or a
+/// recursion, that many run in well under a microsecond, while handing a
+/// call to another thread costs several, and the pool only takes a block
+/// whose parts could overlap for 20 microseconds or more.
+const SMALL_LEAF: usize = 300;
 
 /// A program with statements split.
 pub struct Split {
@@ -65,13 +80,29 @@ pub fn split(program: &Program, checked: &Checked, graph: &ProgramGraph) -> Opti
         return None;
     }
     let mut classes = HashSet::new();
+    let mut bodies = HashMap::new();
     for item in &program.items {
-        if let Item::Class(class) = item {
-            classes.insert(class.name.name.clone());
+        match item {
+            Item::Class(class) => {
+                classes.insert(class.name.name.clone());
+                for method in &class.methods {
+                    bodies.insert(
+                        format!("{}.{}", class.name.name, method.name.name),
+                        &method.body,
+                    );
+                }
+            }
+            Item::Function(function) => {
+                bodies.insert(function.name.name.clone(), &function.body);
+            }
+            _ => {}
         }
     }
     let mut splitter = Splitter {
         pure: &graph.pure_calls,
+        bodies,
+        sizes: RefCell::new(HashMap::new()),
+        class_types: &checked.types,
         types: HashMap::new(),
         classes,
         next_span: 1 << 44,
@@ -91,12 +122,16 @@ pub fn split(program: &Program, checked: &Checked, graph: &ProgramGraph) -> Opti
                 items.extend(statements.into_iter().map(Item::Statement));
             }
             Item::Function(mut function) => {
-                splitter.block(&mut function.body);
+                if !written_by_the_compiler(&function.name.name) {
+                    splitter.block(&mut function.body);
+                }
                 items.push(Item::Function(function));
             }
             Item::Class(mut class) => {
                 for method in &mut class.methods {
-                    splitter.block(&mut method.body);
+                    if !written_by_the_compiler(&method.name.name) {
+                        splitter.block(&mut method.body);
+                    }
                 }
                 items.push(Item::Class(class));
             }
@@ -116,8 +151,25 @@ pub fn split(program: &Program, checked: &Checked, graph: &ProgramGraph) -> Opti
     })
 }
 
+/// Whether a function or method is one the compiler writes (its name has
+/// a `#`: the database's queries and migrations, the admin's handlers).
+/// Their statements build SQL text and parameters around one call of the
+/// database: parts far too small for another thread, and a function with a
+/// split statement is compiled twice (see `lower_function_body_with`), which
+/// for the code written for each table cost more to build than it could win.
+fn written_by_the_compiler(name: &str) -> bool {
+    name.contains('#')
+}
+
 struct Splitter<'a> {
     pure: &'a HashSet<Span>,
+    /// The body of each function of the program by its name, and of each
+    /// method by `Class.method`.
+    bodies: HashMap<String, &'a Block>,
+    /// The size of each function found small so far, `None` for the others
+    /// (and for those being measured, so that a recursion is never small).
+    sizes: RefCell<HashMap<String, Option<usize>>>,
+    class_types: &'a crate::types::Types,
     expression_types: &'a HashMap<Span, Type>,
     /// Types of the expressions made here, by their (new) span.
     types: HashMap<Span, Type>,
@@ -411,13 +463,101 @@ impl Splitter<'_> {
                     false
                 } else {
                     // A function of the program, or a function value.
-                    true
+                    self.call_size(expression).is_none()
                 }
             }
-            ExpressionKind::Field { field, .. } => !cheap_method(&field.name),
+            ExpressionKind::Field { field, .. } => {
+                !cheap_method(&field.name) && self.call_size(expression).is_none()
+            }
             _ => false,
         };
         work && stays(expression)
+    }
+
+    /// The function or method a call runs, by its key in `bodies`: `None`
+    /// for a function value, a library method, or anything not found.
+    fn callee_of(&self, call: &Expression) -> Option<String> {
+        let ExpressionKind::Call { callee, .. } = &call.kind else {
+            return None;
+        };
+        match &callee.kind {
+            ExpressionKind::Name(name) => self.bodies.contains_key(name).then(|| name.clone()),
+            ExpressionKind::Field { object, field } => {
+                let owner = match self.type_of(object.span)? {
+                    Type::Class(id) => {
+                        let class = &self.class_types.classes[id];
+                        let id = class
+                            .instance_of
+                            .as_ref()
+                            .map_or(id, |(template, _)| *template);
+                        self.class_types.classes[id].name.clone()
+                    }
+                    Type::Enum(id) => {
+                        let enumeration = &self.class_types.enums[id];
+                        let id = enumeration
+                            .instance_of
+                            .as_ref()
+                            .map_or(id, |(template, _)| *template);
+                        self.class_types.enums[id].name.clone()
+                    }
+                    _ => return None,
+                };
+                let key = format!("{owner}.{}", field.name);
+                self.bodies.contains_key(&key).then_some(key)
+            }
+            _ => None,
+        }
+    }
+
+    /// How many expressions a call runs when it calls a small leaf
+    /// function, counting the bodies it calls in turn; `None` when it may
+    /// run long: a loop, a recursion, a function value or a library method
+    /// that is not a cheap one, or more than [`SMALL_LEAF`] expressions.
+    fn call_size(&self, call: &Expression) -> Option<usize> {
+        let name = self.callee_of(call)?;
+        if let Some(size) = self.sizes.borrow().get(&name) {
+            return *size;
+        }
+        // Being measured: a recursion, never small.
+        self.sizes.borrow_mut().insert(name.clone(), None);
+        let body = self.bodies[&name];
+        let mut size = Some(0usize);
+        for statement in &body.statements {
+            let expression = match statement {
+                Statement::Binding { value, .. } => value,
+                Statement::Expression(expression) => expression,
+                // Lifted out of the body before this pass.
+                Statement::Function(_) => continue,
+            };
+            super::parallel::visit(expression, &mut |inner| {
+                let Some(total) = size else {
+                    return;
+                };
+                let cost = match &inner.kind {
+                    ExpressionKind::For { .. }
+                    | ExpressionKind::Atomic(_)
+                    | ExpressionKind::With { .. }
+                    | ExpressionKind::Foreign(_)
+                    | ExpressionKind::Spread(_) => None,
+                    ExpressionKind::Call { callee, .. } => match &callee.kind {
+                        ExpressionKind::Name(name) if self.classes.contains(name) => Some(1),
+                        ExpressionKind::Name(_) => self.call_size(inner),
+                        ExpressionKind::Field { field, .. } => match self.callee_of(inner) {
+                            Some(_) => self.call_size(inner),
+                            None if cheap_method(&field.name) => Some(1),
+                            None => None,
+                        },
+                        _ => None,
+                    },
+                    _ => Some(1),
+                };
+                size = cost
+                    .map(|cost| total + cost)
+                    .filter(|total| *total <= SMALL_LEAF);
+            });
+        }
+        self.sizes.borrow_mut().insert(name, size);
+        size
     }
 
     /// Replaces the found calls by names, in the same order as [`Self::find`].
@@ -481,6 +621,12 @@ fn cheap_method(name: &str) -> bool {
             | "last"
             | "absolute"
             | "square_root"
+            | "sine"
+            | "cosine"
+            | "tangent"
+            | "arc_sine"
+            | "arc_cosine"
+            | "arc_tangent"
             | "floor"
             | "ceiling"
             | "round"

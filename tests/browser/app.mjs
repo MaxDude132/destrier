@@ -1,0 +1,265 @@
+// Runs an app built with `dst build --target web` (a program that starts a
+// graphics `App`) in Node, with a fake canvas and a fake WebGPU that record
+// what runtime/destrier.js draws, then follows a script of steps given as
+// JSON: `{"key": "ArrowLeft"}` (pressed and released), `{"click": [x, y]}`,
+// `{"frames": n}` (n animation frames, 1/60 s apart), `{"resize": [w, h]}`.
+// With `webgl2` after the steps, the browser has no WebGPU and a fake
+// WebGL2 records the draws instead (a pass for each draw call).
+// Prints what the last draw drew after the start and after each step:
+//
+//     title <title> | <vertices> vertices | <passes> passes | draws <2d|3d> <first>+<count> view <view>, ... | atlas <rows copied so far> rows | sum <the vertices' x + y + z, weighted by place>
+//
+//     node tests/browser/app.mjs <folder> <name> '<steps>' [webgl2]
+
+import { readFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+import path from "node:path";
+
+const [folder, name, stepsText = "[]", drawer = "webgpu"] = process.argv.slice(2);
+const { run } = await import(pathToFileURL(path.join(folder, "destrier.js")).href);
+
+const listeners = {};
+const listen = (target) => (kind, handler) => {
+  (listeners[`${target}:${kind}`] ??= []).push(handler);
+};
+const fire = (target, kind, happened) => {
+  for (const handler of listeners[`${target}:${kind}`] ?? []) handler(happened);
+};
+
+let frameQueue = [];
+// Time stands still between frames, which are 1/60 s apart.
+let clock = 0;
+Object.defineProperty(globalThis, "performance", { value: { now: () => clock }, configurable: true });
+const flushFrames = () => {
+  const queued = frameQueue;
+  frameQueue = [];
+  clock += 1000 / 60;
+  for (const callback of queued) callback(clock);
+};
+
+let width = 800;
+let height = 600;
+let last = null;
+let vertexData = null;
+let atlasRows = 0;
+const passes = [];
+
+class Canvas {
+  constructor() {
+    this.style = {};
+    this.width = 300;
+    this.height = 150;
+    this.addEventListener = listen("canvas");
+  }
+  get clientWidth() {
+    return width;
+  }
+  get clientHeight() {
+    return height;
+  }
+  getBoundingClientRect() {
+    return { left: 0, top: 0, width, height };
+  }
+  getContext(kind) {
+    if (kind === "webgl2" && drawer === "webgl2") return gl;
+    if (kind !== "webgpu" || drawer !== "webgpu") return null;
+    return { configure() {}, getCurrentTexture: () => ({ createView: () => ({ canvas: true }) }) };
+  }
+}
+
+class Root {
+  constructor() {
+    this.childNodes = [];
+    this.ownerDocument = undefined;
+    this.textContent = "";
+  }
+  appendChild(child) {
+    this.childNodes.push(child);
+    return child;
+  }
+  querySelector() {
+    return null;
+  }
+  replaceChildren(...children) {
+    this.childNodes = children;
+  }
+}
+
+globalThis.document = {
+  title: "",
+  body: { style: {} },
+  createElement: (tag) => (tag === "canvas" ? new Canvas() : new Root()),
+  createTextNode: (text) => ({ textContent: text }),
+  addEventListener: listen("document"),
+  visibilityState: "visible",
+};
+globalThis.window = { addEventListener: listen("window"), devicePixelRatio: 1 };
+globalThis.location = { href: "http://localhost/", hash: "", pathname: "/", search: "" };
+globalThis.requestAnimationFrame = (callback) => frameQueue.push(callback);
+// Local storage, filled from APP_STORAGE (JSON) and shown at the end.
+const stored = new Map(Object.entries(JSON.parse(process.env.APP_STORAGE ?? "{}")));
+globalThis.localStorage = {
+  getItem: (key) => (stored.has(key) ? stored.get(key) : null),
+  setItem: (key, value) => stored.set(key, String(value)),
+  removeItem: (key) => stored.delete(key),
+};
+globalThis.GPUTextureUsage = { RENDER_ATTACHMENT: 16, COPY_SRC: 1 };
+globalThis.GPUBufferUsage = { VERTEX: 32, UNIFORM: 64, COPY_DST: 8 };
+globalThis.GPUShaderStage = { VERTEX: 1, FRAGMENT: 2 };
+globalThis.Response = undefined;
+globalThis.fetch = async (url) => {
+  const bytes = await readFile(path.join(folder, String(url)));
+  return { ok: true, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) };
+};
+
+// A WebGPU that keeps what it is asked to draw.
+const device = {
+  createShaderModule: () => ({}),
+  createRenderPipeline: (description) => ({ deep: description.depthStencil.depthWriteEnabled }),
+  createBindGroupLayout: () => ({}),
+  createPipelineLayout: () => ({}),
+  createBindGroup: () => ({}),
+  createSampler: () => ({}),
+  createTexture: () => ({ createView: () => ({}), destroy() {} }),
+  createBuffer: ({ size, usage }) => ({ size, usage, data: null, destroy() {} }),
+  createCommandEncoder: () => {
+    const recorded = [];
+    return {
+      beginRenderPass: (description) => {
+        const pass = { load: description.colorAttachments[0].loadOp, draws: [] };
+        recorded.push(pass);
+        return {
+          setPipeline: (pipeline) => {
+            pass.deep = pipeline.deep;
+          },
+          setBindGroup: (index, group, offsets) => {
+            pass.view = offsets[0] / 512;
+          },
+          setVertexBuffer: () => {},
+          draw: (count, instances, first) => pass.draws.push(`${first}+${count} view ${pass.view}`),
+          end: () => {},
+        };
+      },
+      finish: () => recorded,
+    };
+  },
+  queue: {
+    writeBuffer: (buffer, offset, data) => {
+      buffer.data = Float32Array.from(data);
+      if (buffer.usage & GPUBufferUsage.VERTEX) vertexData = buffer.data;
+    },
+    writeTexture: (destination, data, layout, [, rows]) => {
+      atlasRows += rows;
+    },
+    submit: ([recorded]) => {
+      passes.length = 0;
+      passes.push(...recorded);
+      last = { passes: recorded };
+    },
+  },
+};
+// A WebGL2 that keeps what it is asked to draw.
+const glState = { cull: false, depthMask: true, view: 0, buffer: null };
+const gl = new Proxy(
+  {
+    ARRAY_BUFFER: 1, UNIFORM_BUFFER: 2, CULL_FACE: 3, COLOR_BUFFER_BIT: 16384, DEPTH_BUFFER_BIT: 256,
+    COMPILE_STATUS: 4, LINK_STATUS: 5, UNIFORM_BUFFER_OFFSET_ALIGNMENT: 6,
+    getShaderParameter: () => true,
+    getProgramParameter: () => true,
+    getParameter: () => 256,
+    bindBuffer: (target) => {
+      glState.buffer = target;
+    },
+    bufferData: (target, data) => {
+      if (target === 1) vertexData = Float32Array.from(data);
+    },
+    texSubImage2D: (target, level, x, y, width, rows) => {
+      atlasRows += rows;
+    },
+    enable: (what) => {
+      if (what === 3) glState.cull = true;
+    },
+    disable: (what) => {
+      if (what === 3) glState.cull = false;
+    },
+    depthMask: (on) => {
+      glState.depthMask = on;
+    },
+    clear: (bits) => {
+      if (bits & 16384) last = { passes: [] };
+    },
+    bindBufferRange: (target, index, buffer, offset) => {
+      glState.view = offset / 512;
+    },
+    drawArrays: (mode, first, count) => {
+      last.passes.push({ deep: glState.cull && glState.depthMask, draws: [`${first}+${count} view ${glState.view}`] });
+    },
+  },
+  { get: (target, key) => (key in target ? target[key] : () => ({})) },
+);
+
+Object.defineProperty(globalThis, "navigator", {
+  value: drawer === "webgl2" ? {} : {
+    gpu: {
+      requestAdapter: async () => ({ requestDevice: async () => device }),
+      getPreferredCanvasFormat: () => "bgra8unorm",
+    },
+  },
+  configurable: true,
+});
+
+const root = new Root();
+await run(`${name}.wasm`, root);
+// Answers that come back later (what `load` read).
+await new Promise((done) => setTimeout(done, 0));
+flushFrames();
+
+const shown = () => {
+  if (!last) return `title ${document.title} | nothing drawn`;
+  const vertices = last.passes.reduce(
+    (most, pass) =>
+      Math.max(most, ...pass.draws.map((draw) => draw.split(" ")[0].split("+").map(Number).reduce((a, b) => a + b))),
+    0,
+  );
+  const draws = last.passes.flatMap((pass) => pass.draws.map((draw) => `${pass.deep ? "3d" : "2d"} ${draw}`));
+  // A sum of the drawn vertices' x, y and z (in clip space), each weighted by
+  // its place, to see them move.
+  let sum = 0;
+  for (let index = 0; index < vertices * 20; index += 20) {
+    sum += (vertexData[index] + vertexData[index + 1] + vertexData[index + 2]) * (index / 20 + 1);
+  }
+  return `title ${document.title} | ${vertices} vertices | ${last.passes.length} passes | draws ${draws.join(", ")} | atlas ${atlasRows} rows | sum ${sum.toFixed(2)}`;
+};
+console.log(shown());
+for (const step of JSON.parse(stepsText)) {
+  if (step.key !== undefined) {
+    fire("window", "keydown", { key: step.key, repeat: false, preventDefault() {} });
+    fire("window", "keyup", { key: step.key, preventDefault() {} });
+    flushFrames();
+  } else if (step.click !== undefined) {
+    const [x, y] = step.click;
+    fire("canvas", "pointerdown", { clientX: x, clientY: y, button: 0 });
+    fire("canvas", "pointerup", { clientX: x, clientY: y, button: 0 });
+    flushFrames();
+  } else if (step.frames !== undefined) {
+    for (let index = 0; index < step.frames; index++) flushFrames();
+  } else if (step.hide !== undefined || step.show !== undefined) {
+    document.visibilityState = step.hide !== undefined ? "hidden" : "visible";
+    fire("document", "visibilitychange", {});
+    flushFrames();
+  } else if (step.sleep !== undefined) {
+    await new Promise((done) => setTimeout(done, step.sleep));
+    flushFrames();
+  } else if (step.leave !== undefined) {
+    fire("window", "pagehide", {});
+    flushFrames();
+  } else if (step.resize !== undefined) {
+    [width, height] = step.resize;
+    fire("window", "resize", {});
+    flushFrames();
+  }
+  await new Promise((done) => setTimeout(done, 0));
+  flushFrames();
+  console.log(shown());
+}
+if (stored.size > 0) console.log(`storage ${JSON.stringify(Object.fromEntries(stored))}`);

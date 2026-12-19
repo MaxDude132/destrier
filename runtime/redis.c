@@ -263,10 +263,17 @@ typedef struct RdReply {
     size_t length;
     size_t count;
     struct RdReply **items;
+    // One allocation holds the reply, its items and their bytes (an array
+    // of bulk strings read whole from the buffer: rd_read_packed).
+    bool packed;
 } RdReply;
 
 static void rd_reply_free(RdReply *reply) {
     if (reply == NULL) {
+        return;
+    }
+    if (reply->packed) {
+        free(reply);
         return;
     }
     for (size_t i = 0; i < reply->count; i++) {
@@ -409,6 +416,70 @@ static RdReply *rd_new_reply(char kind) {
     return reply;
 }
 
+// An array of `count` bulk strings whose bytes are all in the buffer
+// already (a row's fields and values, a set's members), read into one
+// allocation: NULL, with nothing read, when it is not one.
+static RdReply *rd_read_packed(Redis *redis, size_t count) {
+    if (count == 0 || count > 4096) {
+        return NULL;
+    }
+    const char *bytes = (const char *)redis->received;
+    size_t at = redis->start;
+    size_t end = redis->end;
+    size_t text = 0;
+    // First pass: every item is `$<size>\r\n<bytes>\r\n` and in the buffer.
+    for (size_t i = 0; i < count; i++) {
+        if (at >= end || bytes[at] != '$') {
+            return NULL;
+        }
+        size_t size = 0;
+        size_t digits = 0;
+        at++;
+        while (at < end && bytes[at] >= '0' && bytes[at] <= '9' && digits < 18) {
+            size = size * 10 + (size_t)(bytes[at] - '0');
+            at++;
+            digits++;
+        }
+        if (digits == 0 || at + 1 >= end || bytes[at] != '\r' || bytes[at + 1] != '\n') {
+            return NULL;
+        }
+        at += 2;
+        if (end - at < size + 2) {
+            return NULL;
+        }
+        at += size + 2;
+        text += size + 1;
+    }
+    size_t header = sizeof(RdReply) + count * (sizeof(RdReply *) + sizeof(RdReply));
+    char *block = malloc(header + text);
+    if (block == NULL) {
+        out_of_memory();
+    }
+    RdReply *reply = (RdReply *)block;
+    RdReply **items = (RdReply **)(block + sizeof(RdReply));
+    RdReply *children = (RdReply *)(block + sizeof(RdReply) + count * sizeof(RdReply *));
+    char *texts = block + header;
+    *reply = (RdReply){.kind = '*', .count = count, .items = items, .packed = true};
+    at = redis->start;
+    for (size_t i = 0; i < count; i++) {
+        size_t size = 0;
+        at++;
+        while (bytes[at] != '\r') {
+            size = size * 10 + (size_t)(bytes[at] - '0');
+            at++;
+        }
+        at += 2;
+        memcpy(texts, bytes + at, size);
+        texts[size] = '\0';
+        children[i] = (RdReply){.kind = '$', .text = texts, .length = size};
+        items[i] = &children[i];
+        texts += size + 1;
+        at += size + 2;
+    }
+    redis->start = at;
+    return reply;
+}
+
 // Reads one reply; NULL when the connection broke.
 static RdReply *rd_read(Redis *redis) {
     size_t length;
@@ -470,6 +541,12 @@ static RdReply *rd_read(Redis *redis) {
         }
         if (kind == '%' || kind == '|') {
             count *= 2;
+        }
+        if (kind != '|') {
+            RdReply *packed = rd_read_packed(redis, (size_t)count);
+            if (packed != NULL) {
+                return packed;
+            }
         }
         RdReply *reply = rd_new_reply('*');
         reply->items = calloc(count > 0 ? (size_t)count : 1, sizeof *reply->items);
@@ -1364,6 +1441,7 @@ void destrier_redis_subscribe(String *target, String *url, String *key, Closure 
     subscription->handler = handler;
     subscription->adapter = adapter;
     pthread_t thread;
+    destrier_sharing_forever();
     if (pthread_create(&thread, NULL, rd_handler_thread, subscription) != 0) {
         destrier_panic_text("redis: cannot start a channel's handler");
     }

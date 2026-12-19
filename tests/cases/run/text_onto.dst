@@ -1,0 +1,127 @@
+// Text built a piece at a time grows in place when nothing else holds it
+// (destrier_string_append_all); the result is the same as copying, whoever
+// else holds the text. `map` and `filter` over a named function run as one
+// compiled loop (Bulk in the runtime).
+from json import to_json, parse
+
+fun build(out: String, index: Int) -> String {
+    if index == 100000 {
+        return "{out}]"
+    }
+    build("{out}{index},", index + 1)
+}
+
+fun shared(out: String) -> String {
+    kept = out
+    grown = "{out}, grown"
+    "{kept} / {grown}"
+}
+
+fun twice(out: String) -> List<String> {
+    first = "{out}!"
+    [first, "{first}?"]
+}
+
+class Point {
+    x: Int
+    y: Float
+    name: String
+    tags: List<String>
+    note: String?
+}
+
+enum Shape {
+    Circle { radius: Float }
+    Square { side: Int, label: String }
+    Empty
+}
+
+enum Color {
+    Red
+    Green
+}
+
+fun scramble(n: Int) -> Int {
+    n * 7919 % 1000003
+}
+
+fun is_odd(n: Int) -> Bool {
+    n % 2 == 1
+}
+
+fun shout(text: String) -> String {
+    "{text}!"
+}
+
+fun short(text: String) -> Bool {
+    text.length() < 3
+}
+
+fun huge(n: Int) -> Int {
+    n * 4611686018427387903
+}
+
+fun is_big(n: Int) -> Bool {
+    n > 1000
+}
+
+fun half(n: Int) -> Float {
+    n.to_float() / 2.0
+}
+
+fun point(n: Int) -> Point {
+    Point(n, n.to_float() * 0.5, "p\"{n}\"\n", ["a{n}"], if n % 2 == 0 { "even" } else { none })
+}
+
+fun x_of(p: Point) -> Int {
+    p.x
+}
+
+text = build("[", 0)
+print(text.length())
+print(text.slice(0, 20))
+base = "start"
+print(shared(base))
+print(base)
+print(twice(base))
+print(base)
+
+points = (0..3).map(point).to_list()
+print(to_json(points))
+print(to_json(points[1]!))
+print(to_json(points.map(x_of)))
+print(to_json([Shape.Circle(1.5), Shape.Square(2, "s\\q"), Shape.Empty]))
+print(to_json([Color.Red, Color.Green]))
+none_yet: List<Int> = []
+lists: Map<String, List<Int>> = Map()
+print(to_json(lists.with("a", [1, 2]).with("b\"", none_yet)))
+print(to_json(lists))
+numbers_set: Set<Int> = Set()
+print(to_json(numbers_set.with(3).with(1)))
+word_set: Set<String> = Set()
+print(to_json(word_set.with("b").with("a")))
+empty: List<Point> = []
+print(to_json(empty))
+print(to_json([9007199254740993, -9007199254740992, 12, -3]))
+print(to_json([0.1, 2.0, -1.5e300]))
+print(to_json(["é", "tab\there", ""]))
+back = parse<List<Point>>(to_json(points))!
+print(to_json(back) == to_json(points))
+
+numbers = (0..20).map(scramble).to_list()
+print(numbers)
+print(numbers.filter(is_odd))
+words = ["a", "bbb", "cc", "dddd"]
+print(words.map(shout))
+print(words.filter(short))
+print(words)
+bigs = (0..5).map(huge).to_list()
+print(bigs.filter(is_big))
+print(bigs.map(half))
+print(bigs.reversed())
+print(bigs.maximum() ?? 0)
+print(bigs.minimum() ?? 0)
+print(numbers.reversed().take(3))
+print(numbers.maximum() ?? 0)
+print(numbers.minimum() ?? 0)
+print(points.map(x_of))

@@ -1,5 +1,6 @@
 //! Calls, fields, constructors, function values and built-in functions.
 
+use super::fold::SplitSource;
 use super::types::CType;
 use super::{Callable, CodegenError, FAST_CALL, Generator, Result, Returns, Value};
 use crate::source::Span;
@@ -1233,6 +1234,23 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .ok_or_else(|| CodegenError::new("internal error: a batch's class is concrete", span))
     }
 
+    /// `asset("images/hero.png")`: the file's bytes, read now and kept in
+    /// the program as a constant.
+    fn asset(&mut self, span: Span) -> Result<Value<'ctx>> {
+        let Some(bytes) = self.checked.assets.get(&span) else {
+            return Err(CodegenError::new(
+                "internal error: an asset that was not read",
+                span,
+            ));
+        };
+        let bytes = bytes.clone();
+        let pointer = self.bytes_literal(&bytes);
+        Ok(Value {
+            value: pointer.into(),
+            ty: CType::Bytes,
+        })
+    }
+
     fn built_in_call(
         &mut self,
         name: &str,
@@ -1270,12 +1288,55 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "sockets".into(),
                 "body_limit".into(),
                 "answer".into(),
+                "request".into(),
             ],
             "server_publish" => vec!["topic".into(), "text".into()],
-            "browser_next" => vec!["handler".into()],
+            "browser_next" | "graphics_next" => vec!["handler".into()],
+            "graphics_run" => vec!["settings".into(), "handler".into()],
             "server_fields" => vec!["text".into()],
+            "server_request_text" => vec!["request".into(), "part".into()],
+            "server_request_connection"
+            | "server_request_body"
+            | "server_request_headers"
+            | "server_request_query" => vec!["request".into()],
+            "server_request_attributes" => vec!["request".into(), "languages".into()],
+            "server_reply" => vec![
+                "request".into(),
+                "status".into(),
+                "reason".into(),
+                "headers".into(),
+                "body".into(),
+            ],
             "process_run" => vec!["request".into()],
             "bytes_text" => vec!["bytes".into()],
+            "asset" => vec!["path".into()],
+            "graphics_images" => vec!["images".into()],
+            "graphics_requests" => vec!["text".into()],
+            "sound_kind" => vec!["file".into()],
+            "sound_run" => vec!["numbers".into(), "files".into(), "names".into()],
+            "sound_wait" => vec!["channel".into()],
+            "graphics_frame" => vec![
+                "list".into(),
+                "files".into(),
+                "width".into(),
+                "height".into(),
+            ],
+            "graphics_measure" => vec![
+                "text".into(),
+                "font".into(),
+                "size".into(),
+                "width".into(),
+                "line_height".into(),
+                "part".into(),
+            ],
+            "graphics_pick" => vec![
+                "list".into(),
+                "files".into(),
+                "width".into(),
+                "height".into(),
+                "x".into(),
+                "y".into(),
+            ],
             "regex_run" => vec![
                 "pattern".into(),
                 "text".into(),
@@ -1355,9 +1416,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "code_of" => vec!["character".into()],
             "character_of" => vec!["code".into()],
             "json_quoted" | "json_tokens" => vec!["text".into()],
+            "json_quoted_onto" => vec!["out".into(), "text".into()],
             "json_token_position" => vec!["text".into(), "index".into()],
+            "json_build" => vec!["text".into(), "make".into(), "field".into()],
+            "json_decode" => vec!["text".into(), "like".into()],
             _ => return Ok(None),
         };
+        if name == "asset" {
+            return self.asset(span).map(Some);
+        }
         let hints = vec![None; names.len()];
         let Some(values) = self.evaluate_arguments(&names, &hints, arguments, span)? else {
             return Ok(Some(self.never()));
@@ -1521,6 +1588,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::String,
                 }
             }
+            // `out` (owned) followed by the text in quotes, in place when
+            // nothing else holds `out` (see `destrier_string_append_all`).
+            "json_quoted_onto" => {
+                let (out, text) = (values[0].clone(), values[1].clone());
+                let quoted =
+                    self.call_runtime_value("destrier_json_quoted_onto", &[out.value, text.value])?;
+                self.release(text.value, &CType::String)?;
+                Value {
+                    value: quoted,
+                    ty: CType::String,
+                }
+            }
             "json_tokens" => {
                 let text = values[0].clone();
                 let info = self.type_info(&CType::String)?;
@@ -1530,6 +1609,66 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Value {
                     value: tokens,
                     ty: CType::List(Rc::new(CType::String)),
+                }
+            }
+            "json_build" => {
+                let [text, make, field] =
+                    <[Value<'ctx>; 3]>::try_from(values).expect("three arguments");
+                let (CType::Function(make_type), CType::Function(field_type)) =
+                    (make.ty.clone(), field.ty.clone())
+                else {
+                    return Err(CodegenError::new(
+                        "internal error: JSON values are made by functions",
+                        span,
+                    ));
+                };
+                let json = make_type.return_type.clone();
+                let json_info = self.type_info(&json)?;
+                let pair_info = self.type_info(&field_type.return_type)?;
+                let make_adapter = self.adapter(&make_type)?;
+                let field_adapter = self.adapter(&field_type)?;
+                let built = self.call_runtime_value(
+                    "destrier_json_build",
+                    &[
+                        text.value,
+                        make.value,
+                        make_adapter.as_global_value().as_pointer_value().into(),
+                        field.value,
+                        field_adapter.as_global_value().as_pointer_value().into(),
+                        json_info.into(),
+                        pair_info.into(),
+                    ],
+                )?;
+                self.release(text.value, &CType::String)?;
+                self.release(make.value, &make.ty)?;
+                self.release(field.value, &field.ty)?;
+                Value {
+                    value: built,
+                    ty: CType::List(Rc::new(json)),
+                }
+            }
+            // The value of a JSON text built directly by the runtime from
+            // the plan of the type `like` gives (json_plan.rs): a list of
+            // one value, or empty when the runtime gives up.
+            "json_decode" => {
+                let [text, like] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let CType::List(item) = like.ty.clone() else {
+                    return Err(CodegenError::new(
+                        "internal error: `json_decode` reads into a list",
+                        span,
+                    ));
+                };
+                let plan = self.json_plan(&item)?;
+                let info = self.type_info(&item)?;
+                let decoded = self.call_runtime_value(
+                    "destrier_json_decode",
+                    &[text.value, plan.into(), info.into()],
+                )?;
+                self.release(text.value, &CType::String)?;
+                self.release(like.value, &like.ty)?;
+                Value {
+                    value: decoded,
+                    ty: like.ty,
                 }
             }
             "regex_run" => {
@@ -1612,14 +1751,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     sockets,
                     body_limit,
                     answer,
-                ] = <[Value<'ctx>; 8]>::try_from(values).expect("eight arguments");
-                let CType::Function(function_type) = answer.ty.clone() else {
+                    request,
+                ] = <[Value<'ctx>; 9]>::try_from(values).expect("nine arguments");
+                let (CType::Function(function_type), CType::Function(request_type)) =
+                    (answer.ty.clone(), request.ty.clone())
+                else {
                     return Err(CodegenError::new(
                         "internal error: a server answers with a function",
                         span,
                     ));
                 };
                 let adapter = self.adapter(&function_type)?;
+                let request_adapter = self.adapter(&request_type)?;
                 let problem = self.call_runtime_value(
                     "destrier_server_run",
                     &[
@@ -1632,6 +1775,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                         body_limit.value,
                         answer.value,
                         adapter.as_global_value().as_pointer_value().into(),
+                        request.value,
+                        request_adapter.as_global_value().as_pointer_value().into(),
                     ],
                 )?;
                 for (value, ty) in [
@@ -1646,10 +1791,113 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     self.release(value.value, &ty)?;
                 }
                 self.release(answer.value, &answer.ty)?;
+                self.release(request.value, &request.ty)?;
                 Value {
                     value: problem,
                     ty: CType::String,
                 }
+            }
+            "graphics_pick" => {
+                let [list, files, width, height, x, y] =
+                    <[Value<'ctx>; 6]>::try_from(values).expect("six arguments");
+                let found = self
+                    .call_runtime_value(
+                        "destrier_graphics_pick",
+                        &[
+                            list.value,
+                            files.value,
+                            width.value,
+                            height.value,
+                            x.value,
+                            y.value,
+                        ],
+                    )?
+                    .into_int_value();
+                self.release(list.value, &list.ty)?;
+                self.release(files.value, &files.ty)?;
+                Value {
+                    value: self.int_from_count(found)?.into(),
+                    ty: CType::Int,
+                }
+            }
+            "graphics_frame" => {
+                let [list, files, width, height] =
+                    <[Value<'ctx>; 4]>::try_from(values).expect("four arguments");
+                let count = self
+                    .call_runtime_value(
+                        "destrier_graphics_frame",
+                        &[list.value, files.value, width.value, height.value],
+                    )?
+                    .into_int_value();
+                self.release(list.value, &list.ty)?;
+                self.release(files.value, &files.ty)?;
+                Value {
+                    value: self.int_from_count(count)?.into(),
+                    ty: CType::Int,
+                }
+            }
+            "graphics_measure" => {
+                let [text, font, size, width, line_height, part] =
+                    <[Value<'ctx>; 6]>::try_from(values).expect("six arguments");
+                let measured = self.call_runtime_value(
+                    "destrier_graphics_measure",
+                    &[
+                        text.value,
+                        font.value,
+                        size.value,
+                        width.value,
+                        line_height.value,
+                        part.value,
+                    ],
+                )?;
+                self.release(part.value, &CType::Int)?;
+                self.release(text.value, &text.ty)?;
+                self.release(font.value, &font.ty)?;
+                Value {
+                    value: measured,
+                    ty: CType::Float,
+                }
+            }
+            "sound_kind" => {
+                let [file] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
+                let kind = self
+                    .call_runtime_value("destrier_sound_kind", &[file.value])?
+                    .into_int_value();
+                self.release(file.value, &file.ty)?;
+                Value {
+                    value: self.int_from_count(kind)?.into(),
+                    ty: CType::Int,
+                }
+            }
+            "sound_run" => {
+                let [numbers, files, names] =
+                    <[Value<'ctx>; 3]>::try_from(values).expect("three arguments");
+                self.call_runtime(
+                    "destrier_sound_run",
+                    &[numbers.value, files.value, names.value],
+                )?;
+                self.release(numbers.value, &numbers.ty)?;
+                self.release(files.value, &files.ty)?;
+                self.release(names.value, &names.ty)?;
+                unit
+            }
+            "sound_wait" => {
+                let [channel] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
+                self.call_runtime("destrier_sound_wait", &[channel.value])?;
+                self.release(channel.value, &channel.ty)?;
+                unit
+            }
+            "graphics_images" => {
+                let [images] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
+                self.call_runtime("destrier_graphics_images", &[images.value])?;
+                self.release(images.value, &images.ty)?;
+                unit
+            }
+            "graphics_requests" => {
+                let [text] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
+                self.call_runtime("destrier_graphics_requests", &[text.value])?;
+                self.release(text.value, &text.ty)?;
+                unit
             }
             // The same object, as the server's protocol text.
             "bytes_text" => Value {
@@ -1721,6 +1969,88 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.release(handler.value, &handler.ty)?;
                 unit
             }
+            // The request is the runtime's pointer as a small Int, which
+            // holds nothing to release.
+            "server_request_text" => {
+                let [request, part] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let text = self.call_runtime_value(
+                    "destrier_server_request_text",
+                    &[request.value, part.value],
+                )?;
+                self.release(part.value, &CType::Int)?;
+                Value {
+                    value: text,
+                    ty: CType::String,
+                }
+            }
+            "server_request_connection" => Value {
+                value: self
+                    .call_runtime_value("destrier_server_request_connection", &[values[0].value])?,
+                ty: CType::Int,
+            },
+            "server_request_body" => Value {
+                value: self
+                    .call_runtime_value("destrier_server_request_body", &[values[0].value])?,
+                ty: CType::Bytes,
+            },
+            "server_request_headers" => {
+                let empty = self.new_map(&CType::String, Some(&CType::String), span)?;
+                let map = self.call_runtime_value(
+                    "destrier_server_request_headers",
+                    &[values[0].value, empty],
+                )?;
+                Value {
+                    value: map,
+                    ty: CType::Map(Rc::new(CType::String), Rc::new(CType::String)),
+                }
+            }
+            // Takes over the languages.
+            "server_request_attributes" => {
+                let [request, languages] =
+                    <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let empty = self.new_map(&CType::String, Some(&CType::String), span)?;
+                let map = self.call_runtime_value(
+                    "destrier_server_request_attributes",
+                    &[request.value, languages.value, empty],
+                )?;
+                Value {
+                    value: map,
+                    ty: CType::Map(Rc::new(CType::String), Rc::new(CType::String)),
+                }
+            }
+            "server_request_query" => {
+                let list = CType::List(Rc::new(CType::String));
+                let empty = self.new_map(&CType::String, Some(&list), span)?;
+                let info = self.type_info(&CType::String)?;
+                let map = self.call_runtime_value(
+                    "destrier_server_request_query",
+                    &[values[0].value, empty, info.into()],
+                )?;
+                Value {
+                    value: map,
+                    ty: CType::Map(Rc::new(CType::String), Rc::new(list)),
+                }
+            }
+            // Takes over the reason, headers and body.
+            "server_reply" => {
+                let [request, status, reason, headers, body] =
+                    <[Value<'ctx>; 5]>::try_from(values).expect("five arguments");
+                let text = self.call_runtime_value(
+                    "destrier_server_reply",
+                    &[
+                        request.value,
+                        status.value,
+                        reason.value,
+                        headers.value,
+                        body.value,
+                    ],
+                )?;
+                self.release(status.value, &CType::Int)?;
+                Value {
+                    value: text,
+                    ty: CType::String,
+                }
+            }
             "server_fields" => {
                 let text = values[0].clone();
                 let info = self.type_info(&CType::String)?;
@@ -1758,6 +2088,38 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     value: result,
                     ty: CType::String,
                 }
+            }
+            "graphics_next" | "graphics_run" => {
+                let (settings, handler) = if name == "graphics_run" {
+                    let [settings, handler] =
+                        <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                    (Some(settings), handler)
+                } else {
+                    let [handler] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
+                    (None, handler)
+                };
+                let CType::Function(function_type) = handler.ty.clone() else {
+                    return Err(CodegenError::new(
+                        "internal error: an app answers with a function",
+                        span,
+                    ));
+                };
+                let adapter = self.adapter(&function_type)?;
+                let adapter = adapter.as_global_value().as_pointer_value().into();
+                match &settings {
+                    Some(settings) => self.call_runtime(
+                        "destrier_graphics_run",
+                        &[settings.value, handler.value, adapter],
+                    )?,
+                    None => {
+                        self.call_runtime("destrier_graphics_next", &[handler.value, adapter])?
+                    }
+                };
+                if let Some(settings) = settings {
+                    self.release(settings.value, &CType::String)?;
+                }
+                self.release(handler.value, &handler.ty)?;
+                unit
             }
             "browser_next" => {
                 let [handler] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
@@ -2502,6 +2864,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             return self.fold(source, element, arguments, span);
         }
 
+        // A list given up (a temporary, or a binding read for the last
+        // time) can hold the results itself. Taken before the arguments,
+        // whose own calls set it again.
+        let consumed = if lazy {
+            None
+        } else {
+            self.consumable_receiver.take()
+        };
         let names = vec![if name == "map" { "transform" } else { "keep" }.to_string()];
         let ordered = order_arguments(&names, arguments, span)?;
         let function_expression = ordered[0].1;
@@ -2551,16 +2921,29 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 )?
             } else {
                 let profile = self.purity_profile(function_expression);
-                self.call_runtime_value(
-                    runtime,
-                    &[
-                        sequence,
-                        function.value,
-                        adapter.into(),
-                        info.into(),
-                        profile,
-                    ],
-                )?
+                let mut arguments = vec![
+                    sequence,
+                    function.value,
+                    adapter.into(),
+                    info.into(),
+                    profile,
+                ];
+                let runtime = match self.bulk_function(&function, &function_type, element)? {
+                    Some(bulk) => {
+                        arguments.push(bulk.as_global_value().as_pointer_value().into());
+                        if consumed.is_some() {
+                            format!("{runtime}_owned_bulk")
+                        } else {
+                            format!("{runtime}_bulk")
+                        }
+                    }
+                    None => runtime.to_string(),
+                };
+                let value = self.call_runtime_value(&runtime, &arguments)?;
+                if runtime.ends_with("_owned_bulk") {
+                    self.receiver_taken(consumed);
+                }
+                value
             };
             Value {
                 value,
@@ -2577,10 +2960,27 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "destrier_list_filter"
             };
             let profile = self.purity_profile(function_expression);
-            let value = self.call_runtime_value(
-                runtime,
-                &[sequence, function.value, adapter.into(), profile],
-            )?;
+            let mut arguments = vec![sequence, function.value, adapter.into(), profile];
+            let bulk = if lazy {
+                None
+            } else {
+                self.bulk_function(&function, &function_type, element)?
+            };
+            let runtime = match bulk {
+                Some(bulk) => {
+                    arguments.push(bulk.as_global_value().as_pointer_value().into());
+                    if consumed.is_some() {
+                        format!("{runtime}_owned_bulk")
+                    } else {
+                        format!("{runtime}_bulk")
+                    }
+                }
+                None => runtime.to_string(),
+            };
+            let value = self.call_runtime_value(&runtime, &arguments)?;
+            if runtime.ends_with("_owned_bulk") {
+                self.receiver_taken(consumed);
+            }
             Value {
                 value,
                 ty: if lazy {
@@ -2592,6 +2992,115 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         };
         self.release(function.value, &function.ty)?;
         Ok(Some(value))
+    }
+
+    /// For a `map` or `filter` over a named function (a constant closure),
+    /// the runtime's `Bulk`: a loop making the calls the adapter would make
+    /// one by one, in which LLVM sees the function and can inline it.
+    fn bulk_function(
+        &mut self,
+        function: &Value<'ctx>,
+        function_type: &Rc<super::types::FunctionType>,
+        element: &CType,
+    ) -> Result<Option<inkwell::values::FunctionValue<'ctx>>> {
+        if !is_constant(function.value) || function_type.parameters.len() != 1 {
+            return Ok(None);
+        }
+        let closure = function.value.into_pointer_value();
+        let pointer = self.pointer_type();
+        let i64_type = self.context.i64_type();
+        let signature = self.context.void_type().fn_type(
+            &[
+                pointer.into(),
+                pointer.into(),
+                i64_type.into(),
+                pointer.into(),
+                i64_type.into(),
+                i64_type.into(),
+                i64_type.into(),
+                pointer.into(),
+                i64_type.into(),
+            ],
+            false,
+        );
+        let name = self.fresh_inside("bulk");
+        let bulk =
+            self.module
+                .add_function(&name, signature, Some(inkwell::module::Linkage::Private));
+        let element = element.clone();
+        let result_type = function_type.return_type.clone();
+        let function_type = function_type.clone();
+        let (result, _) = self.with_function(bulk, Returns::Known(CType::Unit), |this| {
+            let parameter = |index: u32| bulk.get_nth_param(index).expect("parameter");
+            let arguments = parameter(1).into_pointer_value();
+            let argument_size = parameter(2).into_int_value();
+            let results = parameter(3).into_pointer_value();
+            let result_size = parameter(4).into_int_value();
+            let from = parameter(5).into_int_value();
+            let to = parameter(6).into_int_value();
+            let next = parameter(7).into_pointer_value();
+            let retain = parameter(8).into_int_value();
+            let byte = this.context.i8_type();
+            let before = this.current_block();
+            let header = this.append_block("bulk.header");
+            let body = this.append_block("bulk.body");
+            let retained = this.append_block("bulk.retain");
+            let call = this.append_block("bulk.call");
+            let exit = this.append_block("bulk.exit");
+            this.builder.build_unconditional_branch(header)?;
+            this.builder.position_at_end(header);
+            let index = this.builder.build_phi(i64_type, "index")?;
+            index.add_incoming(&[(&from, before)]);
+            let index_value = index.as_basic_value().into_int_value();
+            let more = this
+                .builder
+                .build_int_compare(IntPredicate::SLT, index_value, to, "")?;
+            this.builder.build_conditional_branch(more, body, exit)?;
+            this.builder.position_at_end(body);
+            this.builder
+                .build_store(next, index_value)?
+                .set_volatile(true)
+                .map_err(|error| CodegenError::new(error.to_string(), Span::default()))?;
+            let offset = this.builder.build_int_mul(index_value, argument_size, "")?;
+            let slot = unsafe {
+                this.builder
+                    .build_in_bounds_gep(byte, arguments, &[offset], "")?
+            };
+            let argument = this
+                .builder
+                .build_load(this.llvm_type(&element), slot, "")?;
+            let wanted = this.builder.build_int_compare(
+                IntPredicate::NE,
+                retain,
+                i64_type.const_zero(),
+                "",
+            )?;
+            this.builder
+                .build_conditional_branch(wanted, retained, call)?;
+            this.builder.position_at_end(retained);
+            this.retain(argument, &element)?;
+            this.builder.build_unconditional_branch(call)?;
+            this.builder.position_at_end(call);
+            let value = this.call_closure(closure, &function_type, &[argument])?;
+            let offset = this.builder.build_int_mul(index_value, result_size, "")?;
+            let out = unsafe {
+                this.builder
+                    .build_in_bounds_gep(byte, results, &[offset], "")?
+            };
+            let _ = &result_type;
+            this.builder.build_store(out, value)?;
+            let following =
+                this.builder
+                    .build_int_add(index_value, i64_type.const_int(1, false), "")?;
+            let end = this.current_block();
+            index.add_incoming(&[(&following, end)]);
+            this.builder.build_unconditional_branch(header)?;
+            this.builder.position_at_end(exit);
+            this.builder.build_return(None)?;
+            Ok(())
+        })?;
+        let _: () = result;
+        Ok(Some(bulk))
     }
 
     /// `(start..end).fold(...)` or `(start..=end).fold(...)`. Folds the
@@ -2682,6 +3191,38 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // The loops pass items as they are; a function taking another
         // type for them (a shape the item fits) folds in the runtime.
         let direct = function_type.parameters[1] == *element;
+        // A fold that only adds up a value of each item may be cut into
+        // parts folded on the pool (see fold.rs); the plain loop below
+        // runs otherwise.
+        let split_source = match &source {
+            FoldSource::List(list) if direct => Some(SplitSource::List {
+                list: *list,
+                element: element.clone(),
+            }),
+            FoldSource::Range {
+                start,
+                end,
+                inclusive,
+            } => Some(SplitSource::Range {
+                start: *start,
+                end: *end,
+                inclusive: *inclusive,
+            }),
+            _ => None,
+        };
+        let after = match self
+            .fold_split_operator(function_expression, &function_type, &total_type)
+            .zip(split_source)
+        {
+            Some((operator, split)) => Some(self.begin_split_fold(
+                operator,
+                &split,
+                function.value.into_pointer_value(),
+                &function_type,
+                slot,
+            )?),
+            None => None,
+        };
         match source {
             FoldSource::List(list) if direct => {
                 let closure = function.value.into_pointer_value();
@@ -2721,7 +3262,79 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 end,
                 inclusive,
             } => {
+                // A range of small numbers (the common case) counts with a
+                // plain number: no tag test or overflow check per item,
+                // and its numbers need no counting.
                 let current = self.context.i64_type();
+                let one_bit = current.const_int(1, false);
+                let both = self.builder.build_and(start, end, "")?;
+                let both_bit = self.builder.build_and(both, one_bit, "")?;
+                let small = self.builder.build_int_compare(
+                    IntPredicate::NE,
+                    both_bit,
+                    current.const_zero(),
+                    "",
+                )?;
+                let small_block = self.append_block("fold.small");
+                let big_block = self.append_block("fold.big");
+                let joined = self.append_block("fold.joined");
+                let branch =
+                    self.builder
+                        .build_conditional_branch(small, small_block, big_block)?;
+                self.usually(branch)?;
+                self.builder.position_at_end(small_block);
+                let first = self.builder.build_right_shift(start, one_bit, true, "")?;
+                let last = self.builder.build_right_shift(end, one_bit, true, "")?;
+                let before = self.current_block();
+                let small_header = self.append_block("fold.small.header");
+                let small_body = self.append_block("fold.small.body");
+                self.builder.build_unconditional_branch(small_header)?;
+                self.builder.position_at_end(small_header);
+                let number = self.builder.build_phi(current, "number")?;
+                number.add_incoming(&[(&first, before)]);
+                let number_value = number.as_basic_value().into_int_value();
+                let more = self.builder.build_int_compare(
+                    if inclusive {
+                        IntPredicate::SLE
+                    } else {
+                        IntPredicate::SLT
+                    },
+                    number_value,
+                    last,
+                    "",
+                )?;
+                self.builder
+                    .build_conditional_branch(more, small_body, joined)?;
+                self.builder.position_at_end(small_body);
+                let word = self.int_from_count(number_value)?;
+                let item = if direct {
+                    word.into()
+                } else {
+                    self.convert(
+                        Value {
+                            value: word.into(),
+                            ty: CType::Int,
+                        },
+                        &function_type.parameters[1],
+                        span,
+                    )?
+                };
+                let total = self
+                    .builder
+                    .build_load(self.llvm_type(&total_type), slot, "")?;
+                let next = self.call_closure(
+                    function.value.into_pointer_value(),
+                    &function_type,
+                    &[total, item],
+                )?;
+                self.builder.build_store(slot, next)?;
+                // `last` is at most the largest small number, so this
+                // never wraps.
+                let following = self.builder.build_int_add(number_value, one_bit, "")?;
+                let small_end = self.current_block();
+                self.builder.build_unconditional_branch(small_header)?;
+                number.add_incoming(&[(&following, small_end)]);
+                self.builder.position_at_end(big_block);
                 let current_slot = self.entry_alloca(&CType::Int)?;
                 self.builder.build_store(current_slot, start)?;
                 let header = self.append_block("fold.header");
@@ -2771,6 +3384,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.builder.position_at_end(exit);
                 let last = self.builder.build_load(current, current_slot, "")?;
                 self.release(last, &CType::Int)?;
+                self.builder.build_unconditional_branch(joined)?;
+                self.builder.position_at_end(joined);
             }
             other => {
                 let (sequence, runtime) = match other {
@@ -2791,6 +3406,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ],
                 )?;
             }
+        }
+        if let Some(after) = after {
+            self.builder.build_unconditional_branch(after)?;
+            self.builder.position_at_end(after);
         }
         self.release(function.value, &function.ty)?;
         let total = self

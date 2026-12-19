@@ -1,0 +1,18 @@
+// Numbers short enough to read at a glance: 3 significant digits by
+// default, trailing zeros dropped, a suffix for each thousand, scientific
+// past 10^36. Rounding that reaches the next thousand takes its suffix.
+fun show(values: List<Float>) -> String {
+    fun shortened(value: Float) -> String {
+        value.to_short()
+    }
+    values.map(shortened).join(" ")
+}
+
+print(show([0.0, 0.5, 12.5, 999.0, 999.4, 999.5, 1000.0, 1500.0, 1234.0]))
+print(show([999999.0, 1234567.0, 4.71e15, 1e33, 999.9e33, 3.5e45, -1500.0, -0.0001]))
+print(1234567.0.to_short_with(2))
+print(1234567.0.to_short_with(5))
+print(3.5e45.to_short_with(2))
+print(1500.to_short())
+print(999.to_short())
+print(1000000000000.to_short())

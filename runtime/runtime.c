@@ -35,6 +35,9 @@
 #include <sys/types.h>
 #include <inttypes.h>
 #include <math.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -172,12 +175,74 @@ void *destrier_allocate(int64_t size, void (*drop)(Object *)) {
     return object;
 }
 
-void destrier_retain(void *value) {
-    Object *object = value;
-    if (object == NULL || atomic_load_explicit(&object->count, memory_order_relaxed) < 0) {
+// Whether another thread may touch objects this one touches: 1 while a
+// block runs on the pool (`run_on_pool`, which `map` and `filter` on the pool
+// use too) or once the runtime has started threads of its own that run
+// Destrier code (a web server's workers, job runners, a Redis channel's
+// handler, the debugger's listener); 0 otherwise. While it is 0, exactly one
+// thread runs Destrier code, so counting a reference needs no atomic step: a
+// plain load and store do, which costs a fraction of a locked instruction
+// (strings and json_data in benchmarks/versus_python spent 10 to 16% of
+// their time on the locked steps, on one thread).
+//
+// `sharing_reasons` counts the blocks on the pool and, as one, the threads of
+// the runtime's own. It only changes on a thread that touches objects: a
+// block's owner adds one before it queues the block's first node, and takes
+// it back once every node has finished (it read the block's count of nodes
+// left at zero, so it comes after each node's last count); a thread starting
+// threads of its own adds one before the first starts, for good. The flag
+// changes only when the count leaves or reaches zero, which only the one
+// running thread can do, so that recursions splitting into blocks on many
+// threads do not make its cache line bounce between them. A thread that
+// reads 0 is the only one running, and stays so until it changes the flag
+// itself. Generated code counts inline the same way
+// (src/codegen/inline.rs), reading the flag first, before the object's count.
+_Alignas(64) _Atomic int32_t destrier_sharing;
+static _Alignas(64) _Atomic int32_t sharing_reasons;
+
+static inline bool counting_alone(void) {
+    return atomic_load_explicit(&destrier_sharing, memory_order_acquire) == 0;
+}
+
+static void sharing_begin(void) {
+    if (atomic_fetch_add(&sharing_reasons, 1) == 0) {
+        atomic_store(&destrier_sharing, 1);
+    }
+}
+
+static void sharing_end(void) {
+    if (atomic_fetch_sub(&sharing_reasons, 1) == 1) {
+        atomic_store(&destrier_sharing, 0);
+    }
+}
+
+// For the threads of the runtime's own that run Destrier code, before the
+// first of them starts: from then on, counts are always atomic.
+void destrier_sharing_forever(void) {
+    static _Atomic bool shared;
+    if (!atomic_exchange(&shared, true)) {
+        sharing_begin();
+    }
+}
+
+static inline void retain_object(Object *object) {
+    if (object == NULL) {
         return;
     }
-    atomic_fetch_add_explicit(&object->count, 1, memory_order_relaxed);
+    bool alone = counting_alone();
+    int64_t count = atomic_load_explicit(&object->count, memory_order_relaxed);
+    if (count < 0) {
+        return;
+    }
+    if (alone) {
+        atomic_store_explicit(&object->count, count + 1, memory_order_relaxed);
+    } else {
+        atomic_fetch_add_explicit(&object->count, 1, memory_order_relaxed);
+    }
+}
+
+void destrier_retain(void *value) {
+    retain_object(value);
 }
 
 // An object the compiler put in the stack frame of the function that made
@@ -209,12 +274,20 @@ static _Thread_local bool draining;
 
 void destrier_release_last(void *value);
 
-void destrier_release(void *value) {
-    Object *object = value;
-    if (object == NULL || atomic_load_explicit(&object->count, memory_order_relaxed) < 0) {
+static inline void release_object(Object *object) {
+    if (object == NULL) {
         return;
     }
-    int64_t previous = atomic_fetch_sub_explicit(&object->count, 1, memory_order_acq_rel);
+    bool alone = counting_alone();
+    int64_t previous = atomic_load_explicit(&object->count, memory_order_relaxed);
+    if (previous < 0) {
+        return;
+    }
+    if (alone) {
+        atomic_store_explicit(&object->count, previous - 1, memory_order_relaxed);
+    } else {
+        previous = atomic_fetch_sub_explicit(&object->count, 1, memory_order_acq_rel);
+    }
     if (previous != 1) {
         if (previous == STACK_OBJECT + 1) {
             drop_stack_object(object);
@@ -224,49 +297,119 @@ void destrier_release(void *value) {
     destrier_release_last(object);
 }
 
+void destrier_release(void *value) {
+    release_object(value);
+}
+
+// The `retain` and `release` of the type information (see `TypeInfo`) of
+// every type whose value is one object (strings, lists, maps, class
+// instances, functions...): a list of them is dropped with no call per
+// element (`list_drop`).
+void destrier_retain_slot(void *slot) {
+    retain_object(*(Object **)slot);
+}
+
+void destrier_release_slot(void *slot) {
+    release_object(*(Object **)slot);
+}
+
+static inline void free_object(Object *object) {
+    if (object->drop != NULL) {
+        object->drop(object);
+    }
+    object_free(object);
+    count_live(-1);
+    if (track_peak) {
+        atomic_fetch_sub_explicit(&tracked_objects, 1, memory_order_relaxed);
+    }
+}
+
 // The end of a release that took the count to zero: drops the object. The
 // compiler inlines the start of `destrier_release` (the tests and the
 // decrement) into generated code and calls this only for the last one.
 void destrier_release_last(void *value) {
     Object *object = value;
-    if (pending_count == pending_capacity) {
-        pending_capacity = pending_capacity == 0 ? 64 : pending_capacity * 2;
-        pending = realloc(pending, pending_capacity * sizeof(Object *));
-        if (pending == NULL) {
-            out_of_memory();
-        }
-    }
-    pending[pending_count++] = object;
     if (draining) {
+        if (pending_count == pending_capacity) {
+            pending_capacity = pending_capacity == 0 ? 64 : pending_capacity * 2;
+            pending = realloc(pending, pending_capacity * sizeof(Object *));
+            if (pending == NULL) {
+                out_of_memory();
+            }
+        }
+        pending[pending_count++] = object;
         return;
     }
     draining = true;
+    free_object(object);
     while (pending_count > 0) {
-        Object *next = pending[--pending_count];
-        if (next->drop != NULL) {
-            next->drop(next);
-        }
-        object_free(next);
-        count_live(-1);
-        if (track_peak) {
-            atomic_fetch_sub_explicit(&tracked_objects, 1, memory_order_relaxed);
-        }
+        free_object(pending[--pending_count]);
     }
     draining = false;
 }
 
 static void print_statistics(void);
 static void stores_clear(void);
+#if defined(DESTRIER_GRAPHICS) && !defined(DESTRIER_WEB)
+static void graphics_clear(void);
+#endif
+#if defined(DESTRIER_SOUND_PLAYER) && !defined(DESTRIER_WEB)
+static void sound_clear(void);
+#endif
 
 // Called when the script reaches its end. Returns the exit code.
 // How many `expect` checks failed: the program then ends with code 1.
 static atomic_int_fast64_t expect_failures;
+
+#ifndef DESTRIER_WEB
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+// The folders beside the program where the libraries it loads may be (the
+// graphics and sound parts), separated by `:`, appended to `folders`: its
+// own folder, and on macOS also the `Frameworks` folder of its app bundle.
+__attribute__((unused)) static void program_library_folders(char *folders, size_t size) {
+    char own[4096] = "";
+#if defined(__linux__)
+    ssize_t length = readlink("/proc/self/exe", own, sizeof own - 1);
+    own[length > 0 ? length : 0] = '\0';
+#elif defined(__APPLE__)
+    uint32_t length = sizeof own;
+    char found[4096];
+    if (_NSGetExecutablePath(own, &length) != 0 || realpath(own, found) == NULL) {
+        own[0] = '\0';
+    } else {
+        snprintf(own, sizeof own, "%s", found);
+    }
+#endif
+    char *slash = strrchr(own, '/');
+    if (slash == NULL) {
+        return;
+    }
+    *slash = '\0';
+    size_t used = strlen(folders);
+    snprintf(folders + used, size - used, "%s%s", used > 0 ? ":" : "", own);
+#ifdef __APPLE__
+    used = strlen(folders);
+    snprintf(folders + used, size - used, ":%s/../Frameworks", own);
+#endif
+}
+#endif
 
 int32_t destrier_finish(void) {
     fflush(stdout);
     print_statistics();
     // What stores hold lives until the end, and is not a leak.
     stores_clear();
+#if defined(DESTRIER_GRAPHICS) && !defined(DESTRIER_WEB)
+    // Nor are the images and models apps keep once read. (A page's app
+    // goes on after its script ends.)
+    graphics_clear();
+#endif
+#if defined(DESTRIER_SOUND_PLAYER) && !defined(DESTRIER_WEB)
+    // Nor the sounds still playing.
+    sound_clear();
+#endif
     int64_t live = live_total();
     if (getenv("DESTRIER_CHECK_LEAKS") != NULL && live != 0) {
         fprintf(stderr, "leak: %" PRId64 " objects were never freed\n", live);
@@ -456,6 +599,52 @@ String *destrier_string_concat_all(String **pieces, int64_t count) {
     return string;
 }
 
+// The memory an object may grow into without moving, when the allocator
+// says (0 when it does not).
+static inline size_t object_room(const void *object) {
+#if defined(DESTRIER_MIMALLOC)
+    return mi_usable_size(object);
+#elif defined(__GLIBC__)
+    return malloc_usable_size((void *)object);
+#elif defined(__APPLE__)
+    return malloc_size(object);
+#else
+    (void)object;
+    return 0;
+#endif
+}
+
+// An interpolated string whose first piece is a string the code gives up
+// (`"{out},"` reading `out` for the last time, see reuse.rs): when nothing
+// else holds that string, the other pieces are added to its end in place,
+// growing it by half again when it is full, so that text built a piece at a
+// time (the JSON writers, json.rs) takes linear time instead of copying
+// everything written so far at every step. Otherwise it joins the pieces as
+// `destrier_string_concat_all` does. Releases the pieces.
+String *destrier_string_append_all(String **pieces, int64_t count) {
+    String *first = pieces[0];
+    if (atomic_load_explicit(&first->header.count, memory_order_acquire) != 1) {
+        return destrier_string_concat_all(pieces, count);
+    }
+    int64_t length = first->length;
+    for (int64_t index = 1; index < count; index++) {
+        length += pieces[index]->length;
+    }
+    size_t needed = sizeof(String) + (size_t)length + 1;
+    if (object_room(first) < needed) {
+        first = object_resize(first, needed + needed / 2);
+    }
+    int64_t written = first->length;
+    for (int64_t index = 1; index < count; index++) {
+        memcpy(first->bytes + written, pieces[index]->bytes, (size_t)pieces[index]->length);
+        written += pieces[index]->length;
+        destrier_release(pieces[index]);
+    }
+    first->length = length;
+    first->bytes[length] = '\0';
+    return first;
+}
+
 bool destrier_string_equal(String *left, String *right) {
     return left->length == right->length &&
            memcmp(left->bytes, right->bytes, (size_t)left->length) == 0;
@@ -481,6 +670,18 @@ static inline int64_t string_order(const String *left, const String *right) {
             return a < b ? -1 : 1;
         }
     }
+    if (index < shorter && shorter >= 8) {
+        // The last 8 bytes, whose start was already found equal.
+        uint64_t a, b;
+        memcpy(&a, left->bytes + shorter - 8, 8);
+        memcpy(&b, right->bytes + shorter - 8, 8);
+        if (a != b) {
+            a = __builtin_bswap64(a);
+            b = __builtin_bswap64(b);
+            return a < b ? -1 : 1;
+        }
+        index = shorter;
+    }
     for (; index < shorter; index++) {
         unsigned char a = (unsigned char)left->bytes[index];
         unsigned char b = (unsigned char)right->bytes[index];
@@ -505,10 +706,58 @@ static inline int64_t starts_in_word(uint64_t word) {
     return 8 - (int64_t)((continuations * 0x0101010101010101ULL) >> 56);
 }
 
-// The characters in UTF-8 text, 8 bytes at a time.
+// How many bytes at the start of `bytes` are ASCII (below 0x80), looked at
+// 32 bytes at a time: most text, and most of every request and body, is.
+static inline int64_t ascii_run(const unsigned char *bytes, int64_t length) {
+    int64_t index = 0;
+    for (; index + 32 <= length; index += 32) {
+        uint64_t a, b, c, d;
+        memcpy(&a, bytes + index, 8);
+        memcpy(&b, bytes + index + 8, 8);
+        memcpy(&c, bytes + index + 16, 8);
+        memcpy(&d, bytes + index + 24, 8);
+        if (((a | b | c | d) & 0x8080808080808080ULL) != 0) {
+            break;
+        }
+    }
+    for (; index + 8 <= length; index += 8) {
+        uint64_t word;
+        memcpy(&word, bytes + index, 8);
+        if ((word & 0x8080808080808080ULL) != 0) {
+            break;
+        }
+    }
+    while (index < length && bytes[index] < 0x80) {
+        index++;
+    }
+    return index;
+}
+
+// The characters in UTF-8 text, 8 bytes at a time. Long text adds up its
+// continuation bytes per byte lane in one word, 32 bytes a step, and sums
+// the lanes every 248 words, before any lane can pass 255.
 static int64_t utf8_characters(const char *bytes, int64_t length) {
     int64_t count = 0;
     int64_t index = 0;
+    const uint64_t high = 0x8080808080808080ULL;
+    const uint64_t lanes = 0x00FF00FF00FF00FFULL;
+    while (index + 32 <= length) {
+        int64_t words = (length - index) / 8;
+        words = words > 248 ? 248 : words & ~(int64_t)3;
+        uint64_t sums = 0;
+        for (int64_t end = index + words * 8; index < end; index += 32) {
+            uint64_t a, b, c, d;
+            memcpy(&a, bytes + index, 8);
+            memcpy(&b, bytes + index + 8, 8);
+            memcpy(&c, bytes + index + 16, 8);
+            memcpy(&d, bytes + index + 24, 8);
+            sums += ((a & ~(a << 1) & high) >> 7) + ((b & ~(b << 1) & high) >> 7) +
+                    ((c & ~(c << 1) & high) >> 7) + ((d & ~(d << 1) & high) >> 7);
+        }
+        uint64_t pairs = (sums & lanes) + ((sums >> 8) & lanes);
+        int64_t continuations = (int64_t)((pairs * 0x0001000100010001ULL) >> 48);
+        count += words * 8 - continuations;
+    }
     for (; index + 8 <= length; index += 8) {
         uint64_t word;
         memcpy(&word, bytes + index, 8);
@@ -526,154 +775,205 @@ int64_t destrier_string_length(String *string) {
     return utf8_characters(string->bytes, string->length);
 }
 
-// The shortest text that reads back as the same number, always with a
-// decimal point or an exponent so that it reads as a Float: 3.0, 0.1, 1e+20.
-// Whether `value` printed with `precision` significant digits reads back as
-// itself; the text is left in `text`.
-static bool float_round_trips(double value, int precision, char *text, size_t size) {
-    snprintf(text, size, "%.*g", precision, value);
-    return strtod(text, NULL) == value;
+// The fewest decimal digits that read back as a double (runtime/ryu.c,
+// appended to this file).
+static void ryu_shortest(double value, uint64_t *digits, int32_t *exponent);
+
+// A whole number below 10^15 shows all its digits, then `.0`: 40.0, -0.0.
+static void float_whole_text(double value, char *text) {
+    uint64_t whole = (uint64_t)fabs(value);
+    char digits[24];
+    int count = 0;
+    do {
+        digits[count++] = (char)('0' + whole % 10);
+        whole /= 10;
+    } while (whole != 0);
+    size_t length = 0;
+    if (signbit(value)) {
+        text[length++] = '-';
+    }
+    while (count > 0) {
+        text[length++] = digits[--count];
+    }
+    memcpy(text + length, ".0", 3);
 }
 
-// The fewest significant digits that read back as `value`, found without
-// trying each count in turn; 0 when not found that way. Only for a value
-// whose neighbours are equally far on both sides (its significand is not a
-// power of two): then more digits never stop reading back, so the count is
-// the fewest when it reads back and one digit fewer does not.
-static int float_fewest_digits(double value) {
-    double magnitude = fabs(value);
-    if (!isfinite(value) || magnitude < 1e-5 || magnitude >= 1e15 || value == floor(value)) {
-        return 0;
+// The text `float_text` gives for a finite value that is not 0, from its
+// fewest digits (Ryu): what `%.*g` gives with that many digits, a whole
+// number below 10^17 with all its digits and `.0`.
+static void float_text_shortest(double value, char *text) {
+    uint64_t mantissa;
+    int32_t exponent;
+    ryu_shortest(value, &mantissa, &exponent);
+    char digits[24];
+    int count = 0;
+    char backward[24];
+    do {
+        backward[count++] = (char)('0' + mantissa % 10);
+        mantissa /= 10;
+    } while (mantissa != 0);
+    for (int index = 0; index < count; index++) {
+        digits[index] = backward[count - 1 - index];
     }
-    int exponent;
-    double fraction = frexp(magnitude, &exponent);
-    if (fraction == 0.5) {
-        return 0;
+    // The power of ten of the first digit.
+    int leading = exponent + count - 1;
+    size_t length = 0;
+    if (value < 0) {
+        text[length++] = '-';
     }
-    // A guess: the fewest decimals d with round(value * 10^d) / 10^d giving
-    // the value back.
-    double scale = 1.0;
-    for (int decimals = 1; decimals <= 17; decimals++) {
-        scale *= 10.0;
-        if (round(value * scale) / scale == value) {
-            int leading = (int)floor(log10(magnitude));
-            int digits = leading + 1 + decimals;
-            if (digits < 1 || digits > 17) {
-                return 0;
+    if (leading >= count && leading < 17) {
+        // Whole: every digit, then `.0`. From 2^53 on, doubles are whole
+        // numbers and their exact digits are shown; below, the fewest
+        // digits and zeros are those digits.
+        double magnitude = fabs(value);
+        if (magnitude >= 9007199254740992.0) {
+            uint64_t whole = (uint64_t)magnitude;
+            count = 0;
+            do {
+                backward[count++] = (char)('0' + whole % 10);
+                whole /= 10;
+            } while (whole != 0);
+            while (count > 0) {
+                text[length++] = backward[--count];
             }
-            char text[64];
-            if (!float_round_trips(value, digits, text, sizeof text)) {
-                return 0;
+        } else {
+            memcpy(text + length, digits, (size_t)count);
+            length += (size_t)count;
+            for (int index = count; index <= leading; index++) {
+                text[length++] = '0';
             }
-            if (digits > 1 && float_round_trips(value, digits - 1, text, sizeof text)) {
-                return 0;
-            }
-            return digits;
-        }
-    }
-    return 0;
-}
-
-// The common case, without printf: a whole number below 10^15, or a value
-// with at most 15 significant digits, written as `m / 10^d` with whole numbers m and d, no exponent
-// (from 1e-4 up to 1e15) and not whole. Then m and 10^d are exact doubles,
-// and their quotient, rounded as IEEE division rounds, is the value exactly
-// when the decimal text reads back as the value; the fewest decimals d that
-// work give the text `%.*g` gives for the fewest digits (below 16 digits, a
-// unit in the last place is under a hundredth of the scaled value's unit,
-// so the nearest whole number is the only one that can read back).
-static bool float_exact_decimals(double value, char *text) {
-    double magnitude = fabs(value);
-    // A whole number shows all its digits, then `.0`: 40.0, -0.0.
-    if (magnitude < 1e15 && value == floor(value)) {
-        uint64_t whole = (uint64_t)magnitude;
-        char digits[24];
-        int count = 0;
-        do {
-            digits[count++] = (char)('0' + whole % 10);
-            whole /= 10;
-        } while (whole != 0);
-        size_t length = 0;
-        if (signbit(value)) {
-            text[length++] = '-';
-        }
-        while (count > 0) {
-            text[length++] = digits[--count];
         }
         memcpy(text + length, ".0", 3);
-        return true;
+        return;
     }
-    if (!isfinite(value) || magnitude < 1e-4 || magnitude >= 1e15 || value == floor(value)) {
-        return false;
-    }
-    double scale = 1.0;
-    for (int decimals = 1; decimals <= 15; decimals++) {
-        scale *= 10.0;
-        double scaled = round(magnitude * scale);
-        if (scaled >= 1e15) {
-            return false;
+    if (leading < -4 || leading >= count) {
+        // d.ddde+XX, as %g writes it.
+        text[length++] = digits[0];
+        if (count > 1) {
+            text[length++] = '.';
+            memcpy(text + length, digits + 1, (size_t)count - 1);
+            length += (size_t)count - 1;
         }
-        if (scaled / scale != magnitude) {
-            continue;
+        text[length++] = 'e';
+        text[length++] = leading < 0 ? '-' : '+';
+        int power = leading < 0 ? -leading : leading;
+        if (power >= 100) {
+            text[length++] = (char)('0' + power / 100);
         }
-        uint64_t whole = (uint64_t)scaled;
-        if (whole % 10 == 0) {
-            return false;
-        }
-        char digits[24];
-        int count = 0;
-        while (whole != 0 || count <= decimals) {
-            digits[count++] = (char)('0' + whole % 10);
-            whole /= 10;
-        }
-        size_t length = 0;
-        if (value < 0) {
-            text[length++] = '-';
-        }
-        while (count > decimals) {
-            text[length++] = digits[--count];
-        }
-        text[length++] = '.';
-        while (count > 0) {
-            text[length++] = digits[--count];
-        }
+        text[length++] = (char)('0' + power / 10 % 10);
+        text[length++] = (char)('0' + power % 10);
         text[length] = '\0';
-        return true;
+        return;
     }
-    return false;
+    if (leading < 0) {
+        text[length++] = '0';
+        text[length++] = '.';
+        for (int index = leading + 1; index < 0; index++) {
+            text[length++] = '0';
+        }
+        memcpy(text + length, digits, (size_t)count);
+        length += (size_t)count;
+        text[length] = '\0';
+        return;
+    }
+    memcpy(text + length, digits, (size_t)leading + 1);
+    length += (size_t)leading + 1;
+    text[length++] = '.';
+    if (count > leading + 1) {
+        memcpy(text + length, digits + leading + 1, (size_t)(count - leading - 1));
+        length += (size_t)(count - leading - 1);
+    } else {
+        text[length++] = '0';
+    }
+    text[length] = '\0';
 }
 
 // Writes the shortest text that reads back as `value` into `text` (at least
-// 64 bytes), as `to_string` shows it.
+// 64 bytes), as `to_string` shows it: always with a decimal point or an
+// exponent so that it reads as a Float (3.0, 0.1, 1e+20); whole numbers
+// below 10^17 with all their digits (40.0, not 4e+01).
 static void float_text(double value, char *text) {
-    if (float_exact_decimals(value, text)) {
+    if (value == floor(value) && fabs(value) < 1e15) {
+        float_whole_text(value, text);
         return;
     }
-    int precision = float_fewest_digits(value);
-    if (precision > 0) {
-        snprintf(text, 64, "%.*g", precision, value);
-    } else {
-        for (precision = 1; precision <= 17; precision++) {
-            if (float_round_trips(value, precision, text, 64)) {
-                break;
-            }
-        }
+    if (!isfinite(value)) {
+        snprintf(text, 64, "%g", value);
+        return;
     }
-    // Whole numbers below 10^17 keep all their digits: 40.0, not 4e+01.
-    if (isfinite(value) && value != 0.0) {
-        int exponent = (int)floor(log10(fabs(value)));
-        if (exponent >= -5 && exponent < 17 && exponent + 1 > precision) {
-            snprintf(text, 64, "%.*g", exponent + 1, value);
-        }
-    }
-    if (strpbrk(text, ".enai") == NULL) {
-        strcat(text, ".0");
-    }
+    float_text_shortest(value, text);
 }
 
 String *destrier_float_to_string(double value) {
     char text[64];
     float_text(value, text);
+    return string_from_c(text);
+}
+
+// `value` rounded half away from zero to `decimals` digits after the point,
+// written without trailing zeros (or a point when none are left).
+static void float_short_digits(char *out, size_t room, double value, int decimals) {
+    double scale = pow(10.0, decimals);
+    double rounded = round(value * scale) / scale;
+    snprintf(out, room, "%.*f", decimals, rounded);
+    if (strchr(out, '.') != NULL) {
+        size_t length = strlen(out);
+        while (length > 0 && out[length - 1] == '0') {
+            out[--length] = '\0';
+        }
+        if (length > 0 && out[length - 1] == '.') {
+            out[--length] = '\0';
+        }
+    }
+}
+
+// Digits before the point of `value` (at least 1).
+static int float_whole_digits(double value) {
+    return value < 1.0 ? 1 : (int)floor(log10(value)) + 1;
+}
+
+// A number short enough to read at a glance (`to_short`): `digits`
+// significant digits (3 by default, at least 1), trailing zeros dropped,
+// and a suffix for each thousand: 1.23K, 45.6M, 7.1B, then T, Qa, Qi, Sx,
+// Sp, Oc, No and Dc (10^33); past that, 1.23e36. Rounding that reaches the
+// next thousand moves to its suffix (999,999 is "1M", never "1000K").
+String *destrier_float_to_short(double value, int64_t digits) {
+    if (isnan(value) || isinf(value)) {
+        return destrier_float_to_string(value);
+    }
+    static const char *const suffixes[] = {"",   "K",  "M",  "B",  "T",  "Qa",
+                                           "Qi", "Sx", "Sp", "Oc", "No", "Dc"};
+    int wanted = digits < 1 ? 1 : digits > 17 ? 17 : (int)digits;
+    const char *sign = value < 0 ? "-" : "";
+    double size = fabs(value);
+    char number[64], text[96];
+    int group = size < 1000.0 ? 0 : (int)floor(log10(size) / 3.0);
+    for (;;) {
+        double part = size / pow(1000.0, group);
+        int decimals = wanted - float_whole_digits(part);
+        float_short_digits(number, sizeof number, part, decimals < 0 ? 0 : decimals);
+        if (strtod(number, NULL) >= 1000.0 && group < 12) {
+            group++;
+            continue;
+        }
+        break;
+    }
+    if (group <= 11) {
+        // "-0" is "0".
+        if (strtod(number, NULL) == 0.0) {
+            sign = "";
+        }
+        snprintf(text, sizeof text, "%s%s%s", sign, number, suffixes[group]);
+        return string_from_c(text);
+    }
+    int exponent = (int)floor(log10(size));
+    double mantissa = size / pow(10.0, exponent);
+    float_short_digits(number, sizeof number, mantissa, wanted - 1);
+    if (strtod(number, NULL) >= 10.0) {
+        exponent++;
+        float_short_digits(number, sizeof number, mantissa / 10.0, wanted - 1);
+    }
+    snprintf(text, sizeof text, "%s%se%d", sign, number, exponent);
     return string_from_c(text);
 }
 
@@ -825,6 +1125,17 @@ void destrier_int_release(int64_t word) {
     if (!is_small(word) && word != 0) {
         destrier_release(big_of(word));
     }
+}
+
+// The `retain` and `release` of an Int's type information: the runtime
+// recognizes them, so that a list of Ints is dropped, copied or filtered
+// with only a test of each word (most are small, and own nothing).
+void destrier_retain_int_slot(void *slot) {
+    destrier_int_retain(*(int64_t *)slot);
+}
+
+void destrier_release_int_slot(void *slot) {
+    destrier_int_release(*(int64_t *)slot);
 }
 
 // A number as sign and magnitude, borrowed from a word. Small numbers use
@@ -1329,6 +1640,208 @@ static int64_t int_as_count(int64_t word) {
     return is_small(word) ? small_value(word) : -1;
 }
 
+// ----- Reading decimal numbers -----
+
+// Whether `text` starts with eight decimal digits, and their value (read
+// eight at a time, as fast_float does).
+static inline bool eight_digits(const char *text) {
+    uint64_t value;
+    memcpy(&value, text, 8);
+    return ((value & UINT64_C(0xF0F0F0F0F0F0F0F0)) |
+            (((value + UINT64_C(0x0606060606060606)) & UINT64_C(0xF0F0F0F0F0F0F0F0)) >> 4)) ==
+           UINT64_C(0x3333333333333333);
+}
+
+static inline uint64_t eight_digits_value(const char *text) {
+    uint64_t value;
+    memcpy(&value, text, 8);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    value = __builtin_bswap64(value);
+#endif
+    value -= UINT64_C(0x3030303030303030);
+    value = value * 10 + (value >> 8);
+    value = (((value & UINT64_C(0x000000FF000000FF)) * UINT64_C(0x000F424000000064)) +
+             (((value >> 16) & UINT64_C(0x000000FF000000FF)) * UINT64_C(0x0000271000000001))) >>
+            32;
+    return value;
+}
+
+// Reads the digits at `*at` into `*mantissa` (at most 19 significant
+// digits in all, counted by `*digits`); their count, or -1 past 19.
+static inline int decimal_digits(const char *text, size_t length, size_t *at,
+                                 uint64_t *mantissa, int *digits) {
+    int count = 0;
+    while (*at + 8 <= length && *digits + 8 <= 19 && eight_digits(text + *at)) {
+        *mantissa = *mantissa * 100000000 + eight_digits_value(text + *at);
+        *digits += 8;
+        *at += 8;
+        count += 8;
+    }
+    while (*at < length && text[*at] >= '0' && text[*at] <= '9') {
+        if (*digits == 19) {
+            return -1;
+        }
+        *mantissa = *mantissa * 10 + (uint64_t)(text[*at] - '0');
+        (*digits)++;
+        (*at)++;
+        count++;
+    }
+    return count;
+}
+
+// A number at the start of a vector's text, read exactly as `strtod`
+// reads it, faster for the plain decimals the runtime writes
+// (`-0.22899999999999998`, `3`, `1.5e-7`):
+// `[-]digits[.digits][e[+-]digits]`, at most 19 significant digits,
+// written as a whole number below 2^64 or as one divided by 10^k,
+// k <= 19. The quotient is worked out with 128-bit integers and rounded
+// to nearest, ties to even, as `strtod` rounds. `*used`: the characters
+// read. False when the text is not of that shape: the caller reads it
+// with `strtod` then.
+static bool vector_decimal(const char *text, size_t length, size_t *used, double *out) {
+#ifdef __SIZEOF_INT128__
+    static const uint64_t powers[] = {1,
+                                      10,
+                                      100,
+                                      1000,
+                                      10000,
+                                      100000,
+                                      1000000,
+                                      10000000,
+                                      100000000,
+                                      1000000000,
+                                      10000000000,
+                                      100000000000,
+                                      1000000000000,
+                                      10000000000000,
+                                      100000000000000,
+                                      1000000000000000,
+                                      10000000000000000,
+                                      100000000000000000,
+                                      1000000000000000000,
+                                      10000000000000000000u};
+    size_t at = 0;
+    bool negative = false;
+    if (at < length && (text[at] == '-' || text[at] == '+')) {
+        negative = text[at] == '-';
+        at++;
+    }
+    uint64_t mantissa = 0;
+    int digits = 0;    // significant digits in `mantissa`
+    int exponent = 0;  // of ten
+    size_t start = at;
+    while (at < length && text[at] == '0') {
+        at++;
+    }
+    int whole = decimal_digits(text, length, &at, &mantissa, &digits);
+    if (whole < 0) {
+        return false;
+    }
+    bool any = at > start;
+    if (at < length && text[at] == '.') {
+        at++;
+        size_t fraction = at;
+        if (mantissa == 0) {
+            while (at < length && text[at] == '0') {
+                at++;
+                exponent--;
+            }
+        }
+        int count = decimal_digits(text, length, &at, &mantissa, &digits);
+        if (count < 0) {
+            return false;
+        }
+        exponent -= count;
+        any = any || at > fraction;
+    }
+    if (!any) {
+        return false;
+    }
+    if (at < length && (text[at] == 'e' || text[at] == 'E')) {
+        at++;
+        bool down = false;
+        if (at < length && (text[at] == '-' || text[at] == '+')) {
+            down = text[at] == '-';
+            at++;
+        }
+        if (at >= length || text[at] < '0' || text[at] > '9') {
+            return false;
+        }
+        int power = 0;
+        while (at < length && text[at] >= '0' && text[at] <= '9') {
+            if (power > 10000) {
+                return false;
+            }
+            power = power * 10 + (text[at] - '0');
+            at++;
+        }
+        exponent += down ? -power : power;
+    }
+    double value;
+    if (mantissa == 0) {
+        value = 0;
+    } else if (exponent >= 0) {
+        // A whole number: exact below 2^64, then rounded once by the
+        // conversion.
+        if (exponent > 19 || mantissa > UINT64_MAX / powers[exponent]) {
+            return false;
+        }
+        value = (double)(mantissa * powers[exponent]);
+    } else if (exponent >= -22 && mantissa <= (UINT64_C(1) << 53)) {
+        // Both exact as doubles: one division, rounded as IEEE 754 rounds.
+        static const double tens[] = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+                                      1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+                                      1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+        value = (double)mantissa / tens[-exponent];
+    } else if (exponent >= -19) {
+        uint64_t divisor = powers[-exponent];
+        // The quotient (mantissa << shift) / divisor in [2^63, 2^64).
+        int shift = 63 + (64 - __builtin_clzll(divisor)) - (64 - __builtin_clzll(mantissa));
+        if (shift < 0) {
+            shift = 0;
+        }
+        unsigned __int128 numerator = (unsigned __int128)mantissa << shift;
+        unsigned __int128 quotient = numerator / divisor;
+        while (quotient < ((unsigned __int128)1 << 63)) {
+            shift++;
+            numerator <<= 1;
+            quotient = numerator / divisor;
+        }
+        while (quotient >= ((unsigned __int128)1 << 64)) {
+            shift--;
+            numerator >>= 1;
+            quotient = numerator / divisor;
+        }
+        bool sticky = numerator - quotient * divisor != 0;
+        uint64_t kept = (uint64_t)quotient >> 11;
+        uint64_t rest = (uint64_t)quotient & 0x7FF;
+        if (rest > 0x400 || (rest == 0x400 && (sticky || (kept & 1) != 0))) {
+            kept++;
+        }
+        // kept * 2^(11 - shift), a normal number (at least 10^-19).
+        int power = 11 - shift;
+        if (kept == (UINT64_C(1) << 53)) {
+            kept >>= 1;
+            power++;
+        }
+        uint64_t bits =
+            ((uint64_t)(1023 + 52 + power) << 52) | (kept & ((UINT64_C(1) << 52) - 1));
+        memcpy(&value, &bits, sizeof value);
+    } else {
+        return false;
+    }
+    *out = negative ? -value : value;
+    *used = at;
+    return true;
+#else
+    (void)text;
+    (void)length;
+    (void)used;
+    (void)out;
+    return false;
+#endif
+}
+
 bool destrier_string_to_float(String *string, double *out) {
     const char *text = string->bytes;
     if (string->length == 0 || text[0] == ' ' || text[0] == '\t' || text[0] == '\n') {
@@ -1337,9 +1850,18 @@ bool destrier_string_to_float(String *string, double *out) {
     if ((int64_t)strlen(text) != string->length) {
         return false;
     }
+    // Plain decimals (`-0.22899999999999998`, `3`, `1.5e-7`) are read
+    // without strtod, giving the same double; the rest with it.
+    size_t used = 0;
+    double value;
+    if (vector_decimal(text, (size_t)string->length, &used, &value) &&
+        used == (size_t)string->length) {
+        *out = value;
+        return true;
+    }
     char *end = NULL;
     errno = 0;
-    double value = strtod(text, &end);
+    value = strtod(text, &end);
     if (end != text + string->length || errno == ERANGE) {
         return false;
     }
@@ -1407,6 +1929,12 @@ typedef struct Group {
     // Set while the outermost group holds the stores' lock between checking
     // what it read and making its writes.
     bool stores_locked;
+    // The outermost group's place among those writing to stores (see
+    // "Running alone" under "Stores"): counted as writing, running alone,
+    // or bound to run again because one runs alone.
+    bool store_writer;
+    bool store_alone;
+    bool store_doomed;
 } Group;
 
 static void log_put(const char *path, const char *text, size_t length);
@@ -1497,6 +2025,95 @@ typedef struct StoreChange {
 // while an outermost group checks its reads and makes its writes.
 static pthread_mutex_t stores_lock = PTHREAD_MUTEX_INITIALIZER;
 static Store *stores = NULL;
+
+// Running alone. Many requests changing one key (a counter every request
+// bumps) can keep meeting: each check finds that another wrote first, and
+// a request could run again and again until it gave up (a panic, a 500
+// and a closed connection). So a group that ran again because of the
+// stores runs alone, as a database transaction does after a conflict: it
+// waits, before it begins, for those writing to stores to end, and while
+// it runs no other group's store writes are made. A group that comes to
+// write to a store meanwhile goes on, but runs again at its end (and then
+// waits its turn, holding nothing). A group running alone meets nobody,
+// so it gets through on its next try. Groups that only read stores never
+// run again because of them and take no part in this.
+static pthread_mutex_t stores_alone_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t stores_alone_changed = PTHREAD_COND_INITIALIZER;
+// Outermost groups that wrote to a store and have not ended.
+static int64_t stores_writers = 0;
+// Groups waiting in `store_group_begin`: a group leaving wakes them only
+// when there are some (most leave with nobody waiting).
+static int64_t stores_waiting = 0;
+// Whether a group runs alone (or waits for the writers to end, to).
+static bool stores_alone = false;
+// Set when the thread's outermost group runs again because of the stores:
+// its next try runs alone.
+static _Thread_local bool store_must_run_alone = false;
+
+static Group *outermost_group(Group *group) {
+    while (group->parent != NULL) {
+        group = group->parent;
+    }
+    return group;
+}
+
+// The start of a thread's outermost group: alone, after a try that met
+// others on the stores.
+static void store_group_begin(Group *group) {
+    if (!store_must_run_alone) {
+        return;
+    }
+    store_must_run_alone = false;
+    pthread_mutex_lock(&stores_alone_lock);
+    stores_waiting++;
+    while (stores_alone) {
+        pthread_cond_wait(&stores_alone_changed, &stores_alone_lock);
+    }
+    stores_alone = true;
+    while (stores_writers > 0) {
+        pthread_cond_wait(&stores_alone_changed, &stores_alone_lock);
+    }
+    stores_waiting--;
+    pthread_mutex_unlock(&stores_alone_lock);
+    group->store_alone = true;
+}
+
+// A group writes to a store: it counts as writing, unless one runs alone,
+// in which case it will run again.
+static void store_group_writes(Group *group) {
+    Group *outermost = outermost_group(group);
+    if (outermost->store_writer || outermost->store_alone || outermost->store_doomed) {
+        return;
+    }
+    pthread_mutex_lock(&stores_alone_lock);
+    if (stores_alone) {
+        outermost->store_doomed = true;
+    } else {
+        outermost->store_writer = true;
+        stores_writers++;
+    }
+    pthread_mutex_unlock(&stores_alone_lock);
+}
+
+// The thread's outermost group ended (its writes made or dropped).
+static void store_group_leave(Group *group) {
+    if (!group->store_writer && !group->store_alone) {
+        return;
+    }
+    pthread_mutex_lock(&stores_alone_lock);
+    if (group->store_writer) {
+        stores_writers--;
+    }
+    if (group->store_alone) {
+        stores_alone = false;
+    }
+    if (stores_waiting > 0) {
+        pthread_cond_broadcast(&stores_alone_changed);
+    }
+    pthread_mutex_unlock(&stores_alone_lock);
+    group->store_writer = false;
+    group->store_alone = false;
+}
 
 static int64_t store_clock(void) {
     struct timespec time;
@@ -1745,6 +2362,7 @@ static bool store_group_has_read(Group *group, Store *store, const String *key) 
 
 static void store_group_add_change(Group *group, Store *store, const String *key, void *value,
                                    int64_t expires) {
+    store_group_writes(group);
     StoreChange *change = allocate_bytes(sizeof(StoreChange));
     change->store = store;
     change->key = allocate_bytes((size_t)key->length + 1);
@@ -1764,15 +2382,15 @@ static void store_group_add_change(Group *group, Store *store, const String *key
 void *destrier_store_get(String *name, int64_t limit, String *key) {
     Group *group = current_group;
     if (group != NULL) {
+        // One turn of the lock: the group's own changes are its thread's.
         pthread_mutex_lock(&stores_lock);
         Store *store = store_named(name, limit);
-        pthread_mutex_unlock(&stores_lock);
         StoreChange *change = store_group_change(group, store, key);
         if (change != NULL) {
+            pthread_mutex_unlock(&stores_lock);
             destrier_retain(change->value);
             return change->value;
         }
-        pthread_mutex_lock(&stores_lock);
         StoreEntry *entry =
             store_find(store, key->bytes, (size_t)key->length, store_clock());
         void *value = entry == NULL ? NULL : entry->value;
@@ -1879,6 +2497,9 @@ static bool store_group_prepare(Group *group) {
     if (group->store_changes == NULL) {
         return false;
     }
+    if (group->store_doomed) {
+        return true;
+    }
     pthread_mutex_lock(&stores_lock);
     int64_t clock = store_clock();
     for (StoreRead *read = group->store_reads; read != NULL; read = read->next) {
@@ -1931,6 +2552,7 @@ static void store_group_done(Group *group, Group *parent) {
         group->stores_locked = false;
     }
     store_free_reads(group->store_reads);
+    store_group_leave(group);
 }
 
 // The group failed: its writes are dropped.
@@ -1941,6 +2563,9 @@ static void store_group_abort(Group *group) {
     }
     store_free_changes(group->store_changes);
     store_free_reads(group->store_reads);
+    if (group->parent == NULL) {
+        store_group_leave(group);
+    }
 }
 
 
@@ -2140,6 +2765,9 @@ void destrier_atomic_begin(const String *writes) {
     group->writes = writes;
     group->parent = current_group;
     current_group = group;
+    if (group->parent == NULL) {
+        store_group_begin(group);
+    }
 }
 
 static void add_deleted_folder(Group *group, char *folder) {
@@ -2244,7 +2872,8 @@ int64_t destrier_atomic_end(int64_t succeeded, int64_t tries) {
         atomic_retrying = true;
         return 1;
     }
-    // Something the group read from a store changed since: it runs again.
+    // Something the group read from a store changed since (or another
+    // group runs alone): it runs again, alone (see "Running alone").
     if (outermost && store_group_prepare(group)) {
         if (!again_allowed) {
             char message[128];
@@ -2255,8 +2884,8 @@ int64_t destrier_atomic_end(int64_t succeeded, int64_t tries) {
         }
         destrier_atomic_abort();
         atomic_conflict = false;
-        atomic_pause(tries);
         atomic_retrying = true;
+        store_must_run_alone = true;
         return 1;
     }
     // A Redis key the group read changed since: it runs again. Redis has
@@ -2524,6 +3153,11 @@ static void log_pass_on(Group *group) {
             slot = &(*slot)->next;
         }
         *slot = held;
+        return;
+    }
+    if (held == NULL) {
+        // Nothing to write after what was printed: `fflush` would only
+        // take `stdout`'s lock, which every thread's groups would wait on.
         return;
     }
     fflush(stdout);
@@ -3581,6 +4215,16 @@ typedef struct Closure {
 
 typedef void (*Adapter1)(Closure *function, void *argument, void *result);
 typedef void (*Adapter2)(Closure *function, void *first, void *second, void *result);
+// The calls of a `map` or `filter` over a named function, compiled as one
+// loop (codegen, `bulk_function`) so that the function is inlined into it:
+// for each `index` from `from` to `to`, stores `index` at `next` (where a
+// panic left off), calls the function with the argument at `arguments +
+// index * argument_size` (retained first when `retain` is set: the
+// argument stays where it is) and stores the result at `results + index *
+// result_size`, as the adapter would.
+typedef void (*Bulk)(Closure *function, char *arguments, int64_t argument_size, char *results,
+                     int64_t result_size, int64_t from, int64_t to, volatile int64_t *next,
+                     int64_t retain);
 
 // ----- Lists -----------------------------------------------------------------
 
@@ -3591,9 +4235,59 @@ typedef struct List {
     _Alignas(8) char data[];  // at byte 32 on 32- and 64-bit targets alike
 } List;
 
+// Retains the value in `slot` (of the type `info` describes), without a
+// call for the types the runtime knows.
+static inline void slot_retain(const TypeInfo *info, void *slot) {
+    if (info->retain == NULL) {
+        return;
+    }
+    if (info->retain == destrier_retain_slot) {
+        retain_object(*(Object **)slot);
+    } else if (info->retain == destrier_retain_int_slot) {
+        int64_t word = *(int64_t *)slot;
+        if (!is_small(word) && word != 0) {
+            retain_object((Object *)big_of(word));
+        }
+    } else {
+        info->retain(slot);
+    }
+}
+
+// Releases the value in `slot`, without a call for the types the runtime
+// knows.
+static inline void slot_release(const TypeInfo *info, void *slot) {
+    if (info->release == destrier_release_slot) {
+        release_object(*(Object **)slot);
+    } else if (info->release == destrier_release_int_slot) {
+        int64_t word = *(int64_t *)slot;
+        if (!is_small(word) && word != 0) {
+            release_object((Object *)big_of(word));
+        }
+    } else if (info->release != NULL) {
+        info->release(slot);
+    }
+}
+
 static void list_drop(Object *object) {
     List *list = (List *)object;
     if (list->element->release == NULL) {
+        return;
+    }
+    if (list->element->release == destrier_release_int_slot) {
+        const int64_t *words = (const int64_t *)list->data;
+        for (int64_t index = 0; index < list->length; index++) {
+            int64_t word = words[index];
+            if (!is_small(word) && word != 0) {
+                release_object((Object *)big_of(word));
+            }
+        }
+        return;
+    }
+    if (list->element->release == destrier_release_slot) {
+        Object **items = (Object **)list->data;
+        for (int64_t index = 0; index < list->length; index++) {
+            release_object(items[index]);
+        }
         return;
     }
     for (int64_t index = 0; index < list->length; index++) {
@@ -3610,11 +4304,17 @@ List *destrier_list_new(const TypeInfo *element, int64_t length) {
 }
 
 static List *list_map_in_order(List *list, Closure *function, Adapter1 adapter,
-                               const TypeInfo *result) {
+                               const TypeInfo *result, Bulk bulk) {
     List *mapped = destrier_list_new(result, list->length);
     // Only count elements that exist, in case the function panics midway.
     mapped->length = 0;
     int64_t size = list->element->size;
+    if (bulk != NULL) {
+        bulk(function, list->data, size, mapped->data, result->size, 0, list->length,
+             &mapped->length, 1);
+        mapped->length = list->length;
+        return mapped;
+    }
     for (int64_t index = 0; index < list->length; index++) {
         char argument[size];
         memcpy(argument, list->data + index * size, (size_t)size);
@@ -3627,25 +4327,69 @@ static List *list_map_in_order(List *list, Closure *function, Adapter1 adapter,
     return mapped;
 }
 
-static List *list_filter_in_order(List *list, Closure *function, Adapter1 adapter) {
+// The elements of `list` whose flag in `keep` is set, retained, in a new
+// list.
+static List *list_kept(List *list, const bool *keep) {
     const TypeInfo *element = list->element;
     List *kept = destrier_list_new(element, list->length);
     kept->length = 0;
     int64_t size = element->size;
+    if (size == 8) {
+        // One word each (Int, Float, any object): no copy of unknown size.
+        const uint64_t *from = (const uint64_t *)list->data;
+        uint64_t *to = (uint64_t *)kept->data;
+        int64_t length = 0;
+        uint64_t all = 1;
+        for (int64_t index = 0; index < list->length; index++) {
+            to[length] = from[index];
+            all &= from[index];
+            length += keep[index];
+        }
+        kept->length = length;
+        // Small Ints (low bit set) hold nothing to retain.
+        bool plain = element->retain == destrier_retain_int_slot && (all & 1);
+        if (element->retain != NULL && !plain) {
+            for (int64_t index = 0; index < length; index++) {
+                slot_retain(element, &to[index]);
+            }
+        }
+        return kept;
+    }
+    for (int64_t index = 0; index < list->length; index++) {
+        if (!keep[index]) {
+            continue;
+        }
+        char *slot = list->data + index * size;
+        memcpy(kept->data + kept->length * size, slot, (size_t)size);
+        slot_retain(element, slot);
+        kept->length++;
+    }
+    return kept;
+}
+
+static List *list_filter_in_order(List *list, Closure *function, Adapter1 adapter, Bulk bulk) {
+    const TypeInfo *element = list->element;
+    int64_t size = element->size;
+    if (bulk != NULL) {
+        bool *keep = allocate_bytes((size_t)list->length + 1);
+        volatile int64_t next = 0;
+        bulk(function, list->data, size, (char *)keep, sizeof(bool), 0, list->length, &next, 1);
+        List *kept = list_kept(list, keep);
+        free(keep);
+        return kept;
+    }
+    List *kept = destrier_list_new(element, list->length);
+    kept->length = 0;
     for (int64_t index = 0; index < list->length; index++) {
         char *slot = list->data + index * size;
         char argument[size];
         memcpy(argument, slot, (size_t)size);
-        if (element->retain != NULL) {
-            element->retain(argument);
-        }
+        slot_retain(element, argument);
         bool keep = false;
         adapter(function, argument, &keep);
         if (keep) {
             memcpy(kept->data + kept->length * size, slot, (size_t)size);
-            if (element->retain != NULL) {
-                element->retain(slot);
-            }
+            slot_retain(element, slot);
             kept->length++;
         }
     }
@@ -3790,17 +4534,14 @@ __attribute__((constructor)) static void make_ascii_strings(void) {
 static void pieces_add_string(Pieces *pieces, const TypeInfo *info, String *piece) {
     if (pieces->list == NULL || pieces->list->length == pieces->capacity) {
         int64_t capacity = pieces->capacity == 0 ? 8 : pieces->capacity * 2;
-        List *grown = destrier_list_new(info, capacity);
-        grown->length = 0;
-        if (pieces->list != NULL) {
-            memcpy(grown->data, pieces->list->data,
-                   (size_t)(pieces->list->length * (int64_t)sizeof(String *)));
-            grown->length = pieces->list->length;
-            // The strings moved to the new list.
+        if (pieces->list == NULL) {
+            pieces->list = destrier_list_new(info, capacity);
             pieces->list->length = 0;
-            destrier_release(pieces->list);
+        } else {
+            // Nothing else holds the list yet: it grows where it is when
+            // the allocator has room.
+            pieces->list = object_resize(pieces->list, sizeof(List) + (size_t)capacity * sizeof(String *));
         }
-        pieces->list = grown;
         pieces->capacity = capacity;
     }
     memcpy(pieces->list->data + pieces->list->length * (int64_t)sizeof(String *), &piece,
@@ -4110,6 +4851,29 @@ String *destrier_string_case(String *string, int64_t upper) {
     return result;
 }
 
+// `destrier_string_case` for a string whose reference the caller hands
+// over: when nothing else holds it and it is ASCII, its letters change in
+// place (`text.replace(...).uppercase()` makes one string, not two).
+String *destrier_string_case_owned(String *string, int64_t upper) {
+    if (atomic_load_explicit(&string->header.count, memory_order_acquire) == 1) {
+        int64_t ascii = 0;
+        while (ascii < string->length && (unsigned char)string->bytes[ascii] < 0x80) {
+            ascii++;
+        }
+        if (ascii == string->length) {
+            char from = upper ? 'a' : 'A';
+            for (int64_t index = 0; index < string->length; index++) {
+                char byte = string->bytes[index];
+                string->bytes[index] = (char)((unsigned char)(byte - from) < 26 ? byte ^ 0x20 : byte);
+            }
+            return string;
+        }
+    }
+    String *result = destrier_string_case(string, upper);
+    destrier_release(string);
+    return result;
+}
+
 // Every occurrence of `old` replaced by `new`; an empty `old` changes nothing.
 String *destrier_string_replace(String *string, String *old, String *new) {
     if (old->length == 0 || find_bytes(string, old, 0) < 0) {
@@ -4326,6 +5090,10 @@ static int64_t utf8_sequence(const unsigned char *bytes, int64_t at, int64_t len
 int64_t destrier_bytes_text_error(String *bytes) {
     const unsigned char *data = (const unsigned char *)bytes->bytes;
     for (int64_t at = 0; at < bytes->length;) {
+        at += ascii_run(data + at, bytes->length - at);
+        if (at == bytes->length) {
+            break;
+        }
         int64_t size = utf8_sequence(data, at, bytes->length);
         if (size == 0) {
             return at;
@@ -4542,9 +5310,22 @@ int64_t destrier_int_pick(int64_t a, int64_t b, int64_t want_larger) {
 }
 
 // `operation`: 0 absolute, 1 square root, 2 floor, 3 ceiling, 4 round (half
-// away from zero).
+// away from zero), then 5 sine, 6 cosine, 7 tangent, 8 arc sine, 9 arc
+// cosine, 10 arc tangent (angles in radians).
 double destrier_float_math(double value, int64_t operation) {
     switch (operation) {
+    case 5:
+        return sin(value);
+    case 6:
+        return cos(value);
+    case 7:
+        return tan(value);
+    case 8:
+        return asin(value);
+    case 9:
+        return acos(value);
+    case 10:
+        return atan(value);
     case 0:
         return fabs(value);
     case 1:
@@ -5119,6 +5900,23 @@ static int64_t json_code(const String *text, int64_t start, int64_t end) {
 static inline int64_t json_plain_words(const char *bytes, int64_t at, int64_t length) {
     const uint64_t ones = 0x0101010101010101ULL, highs = 0x8080808080808080ULL;
     int64_t start = at;
+#if defined(__SSE2__)
+    // Sixteen at a time where the machine has the instructions for it
+    // (long texts in request bodies): a signed comparison with 32 also
+    // finds the bytes at or above 0x80.
+    const __m128i quotes = _mm_set1_epi8('"'), backslashes = _mm_set1_epi8('\\'),
+                  space = _mm_set1_epi8(32);
+    while (at + 16 <= length) {
+        __m128i block = _mm_loadu_si128((const __m128i *)(const void *)(bytes + at));
+        __m128i special = _mm_or_si128(
+            _mm_or_si128(_mm_cmpeq_epi8(block, quotes), _mm_cmpeq_epi8(block, backslashes)),
+            _mm_cmplt_epi8(block, space));
+        if (_mm_movemask_epi8(special) != 0) {
+            break;
+        }
+        at += 16;
+    }
+#endif
     while (at + 8 <= length) {
         uint64_t word;
         memcpy(&word, bytes + at, 8);
@@ -5231,6 +6029,28 @@ String *destrier_json_quoted(String *text) {
     result->length = length;
     json_quote_into(text, result->bytes);
     result->bytes[length] = '\0';
+    return result;
+}
+
+// `out` (owned) followed by `text` in quotes, as `destrier_json_quoted`
+// writes it: added to `out` in place when nothing else holds it, as
+// `destrier_string_append_all` does.
+String *destrier_json_quoted_onto(String *out, String *text) {
+    int64_t length = json_quote_into(text, NULL);
+    int64_t total = out->length + length;
+    size_t needed = sizeof(String) + (size_t)total + 1;
+    String *result = out;
+    if (atomic_load_explicit(&out->header.count, memory_order_acquire) != 1) {
+        result = destrier_allocate((int64_t)needed, NULL);
+        memcpy(result->bytes, out->bytes, (size_t)out->length);
+        result->length = out->length;
+        destrier_release(out);
+    } else if (object_room(out) < needed) {
+        result = object_resize(out, needed + needed / 2);
+    }
+    json_quote_into(text, result->bytes + result->length);
+    result->length = total;
+    result->bytes[total] = '\0';
     return result;
 }
 
@@ -5679,6 +6499,939 @@ int64_t destrier_json_token_position(String *text, int64_t index_word) {
     return count;
 }
 
+// ----- Json values made natively ----------------------------------------------
+//
+// `parse(text)` of the json module builds its `Json` value here, in one pass
+// over the text, without the token list and the reader in Destrier: each
+// value is made by `make` (a Destrier function of json.dst, called through
+// its adapter) and each object field by `field`, so that this code needs to
+// know nothing of how an enum value is laid out, only its size (from its
+// type information). Anything that is not plain, well-formed JSON (or that
+// nests very deep) gives up: the result is then empty, and json.dst reads
+// the text again the slow way, which finds the problem and words the
+// message.
+
+typedef void (*Adapter5)(Closure *function, void *first, void *second, void *third, void *fourth,
+                         void *fifth, void *result);
+
+#define JSON_BUILD_DEPTH 400
+
+typedef struct JsonBuild {
+    const char *bytes;
+    int64_t length;
+    int64_t at;
+    Closure *make;
+    Adapter5 make_adapter;
+    Closure *field;
+    Adapter2 field_adapter;
+    const TypeInfo *json;   // a `Json` value
+    const TypeInfo *pair;   // a `Pair<String, Json>`
+    String *no_text;
+    List *no_items;
+    List *no_fields;
+    char *buffer;
+    int64_t buffer_length;
+    int64_t buffer_capacity;
+    // Values being gathered for the arrays and objects open around the
+    // current one: one stack for all of them, each container starting
+    // where its first value went.
+    char *stack;
+    int64_t stack_length;  // bytes
+    int64_t stack_capacity;
+    String *seen[JSON_SEEN];
+    int depth;
+} JsonBuild;
+
+static inline void json_build_space(JsonBuild *build) {
+    while (build->at < build->length) {
+        char byte = build->bytes[build->at];
+        if (byte != ' ' && byte != '\n' && byte != '\t' && byte != '\r') {
+            return;
+        }
+        build->at++;
+    }
+}
+
+static void json_build_buffer(JsonBuild *build, const char *bytes, int64_t length) {
+    if (build->buffer_length + length > build->buffer_capacity) {
+        int64_t capacity = build->buffer_capacity == 0 ? 64 : build->buffer_capacity * 2;
+        while (capacity < build->buffer_length + length) {
+            capacity *= 2;
+        }
+        build->buffer = realloc(build->buffer, (size_t)capacity);
+        if (build->buffer == NULL) {
+            out_of_memory();
+        }
+        build->buffer_capacity = capacity;
+    }
+    memcpy(build->buffer + build->buffer_length, bytes, (size_t)length);
+    build->buffer_length += length;
+}
+
+// Room for `size` more bytes on the stack of gathered values.
+static char *json_build_push(JsonBuild *build, int64_t size) {
+    if (build->stack_length + size > build->stack_capacity) {
+        int64_t capacity = build->stack_capacity == 0 ? 1024 : build->stack_capacity * 2;
+        while (capacity < build->stack_length + size) {
+            capacity *= 2;
+        }
+        build->stack = realloc(build->stack, (size_t)capacity);
+        if (build->stack == NULL) {
+            out_of_memory();
+        }
+        build->stack_capacity = capacity;
+    }
+    char *slot = build->stack + build->stack_length;
+    build->stack_length += size;
+    return slot;
+}
+
+// Releases the gathered values from `start` on (when giving up).
+static void json_build_drop(JsonBuild *build, int64_t start, const TypeInfo *info) {
+    for (int64_t at = start; at < build->stack_length; at += info->size) {
+        info->release(build->stack + at);
+    }
+    build->stack_length = start;
+}
+
+// A string's text as a String, short ones shared as `json_add` does.
+static String *json_build_text(JsonBuild *build, const char *bytes, int64_t length) {
+    if (length == 1 && (unsigned char)bytes[0] < 0x80) {
+        return (String *)&ascii_strings[(unsigned char)bytes[0]];
+    }
+    if (length == 0 || length > JSON_SEEN_LENGTH) {
+        return destrier_string_new(bytes, length);
+    }
+    uint64_t hash = 14695981039346656037ULL;
+    for (int64_t index = 0; index < length; index++) {
+        hash = (hash ^ (unsigned char)bytes[index]) * 1099511628211ULL;
+    }
+    String **slot = &build->seen[hash % JSON_SEEN];
+    String *seen = *slot;
+    if (seen == NULL || seen->length != length || memcmp(seen->bytes, bytes, (size_t)length) != 0) {
+        if (seen != NULL) {
+            destrier_release(seen);
+        }
+        seen = destrier_string_new(bytes, length);
+        *slot = seen;
+    }
+    destrier_retain(seen);
+    return seen;
+}
+
+static int64_t json_build_hexadecimal(JsonBuild *build) {
+    if (build->at + 4 > build->length) {
+        return -1;
+    }
+    int64_t value = 0;
+    for (int count = 0; count < 4; count++) {
+        char digit = build->bytes[build->at + count];
+        int64_t number = digit >= '0' && digit <= '9'   ? digit - '0'
+                         : digit >= 'a' && digit <= 'f' ? digit - 'a' + 10
+                         : digit >= 'A' && digit <= 'F' ? digit - 'A' + 10
+                                                        : -1;
+        if (number < 0) {
+            return -1;
+        }
+        value = value * 16 + number;
+    }
+    build->at += 4;
+    return value;
+}
+
+// A string from its opening quote, as `json_string` reads it; NULL when it
+// cannot be read.
+static String *json_build_string(JsonBuild *build) {
+    const char *bytes = build->bytes;
+    build->at++;
+    int64_t run = build->at;
+    build->at += json_plain_words(bytes, build->at, build->length);
+    // The common case: no escape, the text is the bytes between quotes.
+    bool escaped = false;
+    build->buffer_length = 0;
+    for (;;) {
+        while (build->at < build->length) {
+            unsigned char byte = (unsigned char)bytes[build->at];
+            if (byte >= 32 && byte < 0x80 && byte != '"' && byte != '\\') {
+                build->at++;
+                continue;
+            }
+            if (byte < 0x80) {
+                break;
+            }
+            int64_t end = build->at + 1;
+            while (end < build->length && is_continuation(bytes[end])) {
+                end++;
+            }
+            int64_t used;
+            if (decode_character(bytes + build->at, end - build->at, &used) < 32) {
+                return NULL;
+            }
+            build->at = end;
+        }
+        if (build->at >= build->length) {
+            return NULL;
+        }
+        char byte = bytes[build->at];
+        if (byte == '"') {
+            String *text;
+            if (!escaped) {
+                text = json_build_text(build, bytes + run, build->at - run);
+            } else {
+                json_build_buffer(build, bytes + run, build->at - run);
+                text = json_build_text(build, build->buffer, build->buffer_length);
+            }
+            build->at++;
+            return text;
+        }
+        if (byte != '\\') {
+            return NULL;  // a control character
+        }
+        escaped = true;
+        json_build_buffer(build, bytes + run, build->at - run);
+        build->at++;
+        if (build->at >= build->length) {
+            return NULL;
+        }
+        char simple = 0;
+        switch (bytes[build->at]) {
+        case '"': simple = '"'; break;
+        case '\\': simple = '\\'; break;
+        case '/': simple = '/'; break;
+        case 'n': simple = '\n'; break;
+        case 't': simple = '\t'; break;
+        case 'b': simple = '\b'; break;
+        case 'f': simple = '\f'; break;
+        case 'r': simple = '\r'; break;
+        case 'u': break;
+        default: return NULL;
+        }
+        build->at++;
+        if (simple != 0) {
+            json_build_buffer(build, &simple, 1);
+            run = build->at;
+            continue;
+        }
+        int64_t code = json_build_hexadecimal(build);
+        if (code < 0) {
+            return NULL;
+        }
+        if (code >= 0xD800 && code < 0xDC00 && build->at + 1 < build->length &&
+            bytes[build->at] == '\\' && bytes[build->at + 1] == 'u') {
+            int64_t backslash = build->at;
+            build->at += 2;
+            int64_t low = json_build_hexadecimal(build);
+            if (low < 0) {
+                return NULL;
+            }
+            if (low >= 0xDC00 && low < 0xE000) {
+                code = 0x10000 + (code - 0xD800) * 1024 + (low - 0xDC00);
+            } else {
+                // Not a pair: the lone half stands alone, the escape after
+                // it is read next.
+                build->at = backslash;
+            }
+        }
+        if (code >= 0xD800 && code < 0xE000) {
+            code = 0xFFFD;
+        }
+        char encoded[4];
+        json_build_buffer(build, encoded, encode_character((uint32_t)code, encoded));
+        run = build->at;
+    }
+}
+
+// Powers of ten a double holds exactly.
+static const double json_exact_tens[] = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+                                         1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+                                         1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+
+// A number, checked against JSON's grammar and read as `to_float` reads it;
+// false when it is not one (or does not fit a Float).
+static bool json_build_number(JsonBuild *build, double *out) {
+    const char *bytes = build->bytes;
+    int64_t start = build->at;
+    int64_t at = start;
+    while (at < build->length && json_number_character(bytes[at])) {
+        at++;
+    }
+    if (!json_number_text(bytes + start, at - start)) {
+        return false;
+    }
+    build->at = at;
+    // Up to 15 significant digits and a small power of ten: one exact
+    // integer and one correctly rounded multiplication or division give
+    // the closest double, as strtod does.
+    int64_t index = start;
+    bool negative = bytes[index] == '-';
+    if (negative) {
+        index++;
+    }
+    uint64_t mantissa = 0;
+    int digits = 0;
+    int64_t scale = 0;
+    bool simple = true;
+    for (; index < at && bytes[index] >= '0' && bytes[index] <= '9'; index++) {
+        mantissa = mantissa * 10 + (uint64_t)(bytes[index] - '0');
+        digits += mantissa != 0;
+    }
+    if (index < at && bytes[index] == '.') {
+        for (index++; index < at && bytes[index] >= '0' && bytes[index] <= '9'; index++) {
+            mantissa = mantissa * 10 + (uint64_t)(bytes[index] - '0');
+            digits += mantissa != 0;
+            scale--;
+        }
+    }
+    if (index < at) {
+        simple = false;  // an exponent: left to strtod
+    }
+    if (simple && digits <= 15 && scale >= -22) {
+        double value = (double)mantissa;
+        value = scale < 0 ? value / json_exact_tens[-scale] : value;
+        *out = negative ? -value : value;
+        return true;
+    }
+    char small[64];
+    char *text = at - start < (int64_t)sizeof small ? small : allocate_bytes((size_t)(at - start) + 1);
+    memcpy(text, bytes + start, (size_t)(at - start));
+    text[at - start] = '\0';
+    char *end = NULL;
+    errno = 0;
+    double value = strtod(text, &end);
+    bool read = end == text + (at - start) && errno != ERANGE;
+    if (text != small) {
+        free(text);
+    }
+    *out = value;
+    return read;
+}
+
+// Makes a value with `make`: kind 0 null, 1 false, 2 true, 3 a number,
+// 4 text, 5 an array, 6 an object. The text and lists are moved in.
+static void json_build_make(JsonBuild *build, int64_t kind, double number, String *text,
+                            List *items, List *fields, void *out) {
+    int64_t kind_word = small_word(kind);
+    if (text == NULL) {
+        text = build->no_text;
+        destrier_retain(text);
+    }
+    if (items == NULL) {
+        items = build->no_items;
+        destrier_retain(items);
+    }
+    if (fields == NULL) {
+        fields = build->no_fields;
+        destrier_retain(fields);
+    }
+    build->make_adapter(build->make, &kind_word, &number, &text, &items, &fields, out);
+}
+
+// The gathered values from `start` as a list, taken off the stack.
+static List *json_build_list(JsonBuild *build, int64_t start, const TypeInfo *info) {
+    int64_t bytes = build->stack_length - start;
+    List *list = destrier_list_new(info, bytes / info->size);
+    memcpy(list->data, build->stack + start, (size_t)bytes);
+    build->stack_length = start;
+    return list;
+}
+
+// Reads one value into `out`; false when the text is not plain JSON there.
+static bool json_build_value(JsonBuild *build, void *out) {
+    json_build_space(build);
+    if (build->at >= build->length) {
+        return false;
+    }
+    const char *bytes = build->bytes;
+    char first = bytes[build->at];
+    switch (first) {
+    case '"': {
+        String *text = json_build_string(build);
+        if (text == NULL) {
+            return false;
+        }
+        json_build_make(build, 4, 0, text, NULL, NULL, out);
+        return true;
+    }
+    case 't':
+    case 'f':
+    case 'n': {
+        const char *word = first == 't' ? "true" : first == 'f' ? "false" : "null";
+        int64_t length = (int64_t)strlen(word);
+        if (build->at + length > build->length || memcmp(bytes + build->at, word, (size_t)length) != 0) {
+            return false;
+        }
+        build->at += length;
+        json_build_make(build, first == 't' ? 2 : first == 'f' ? 1 : 0, 0, NULL, NULL, NULL, out);
+        return true;
+    }
+    case '[': {
+        if (++build->depth > JSON_BUILD_DEPTH) {
+            return false;
+        }
+        build->at++;
+        int64_t start = build->stack_length;
+        json_build_space(build);
+        if (build->at < build->length && bytes[build->at] == ']') {
+            build->at++;
+        } else {
+            for (;;) {
+                _Alignas(16) char value[64];
+                if (!json_build_value(build, value)) {
+                    json_build_drop(build, start, build->json);
+                    return false;
+                }
+                memcpy(json_build_push(build, build->json->size), value, (size_t)build->json->size);
+                json_build_space(build);
+                char next = build->at < build->length ? bytes[build->at] : 0;
+                build->at++;
+                if (next == ']') {
+                    break;
+                }
+                if (next != ',') {
+                    json_build_drop(build, start, build->json);
+                    return false;
+                }
+            }
+        }
+        build->depth--;
+        List *items = json_build_list(build, start, build->json);
+        json_build_make(build, 5, 0, NULL, items, NULL, out);
+        return true;
+    }
+    case '{': {
+        if (++build->depth > JSON_BUILD_DEPTH) {
+            return false;
+        }
+        build->at++;
+        int64_t start = build->stack_length;
+        json_build_space(build);
+        if (build->at < build->length && bytes[build->at] == '}') {
+            build->at++;
+        } else {
+            for (;;) {
+                json_build_space(build);
+                String *key = build->at < build->length && bytes[build->at] == '"'
+                                  ? json_build_string(build)
+                                  : NULL;
+                if (key == NULL) {
+                    json_build_drop(build, start, build->pair);
+                    return false;
+                }
+                json_build_space(build);
+                _Alignas(16) char value[64];
+                if (build->at >= build->length || bytes[build->at] != ':' ||
+                    (build->at++, !json_build_value(build, value))) {
+                    destrier_release(key);
+                    json_build_drop(build, start, build->pair);
+                    return false;
+                }
+                _Alignas(16) char pair[64];
+                build->field_adapter(build->field, &key, value, pair);
+                memcpy(json_build_push(build, build->pair->size), pair, (size_t)build->pair->size);
+                json_build_space(build);
+                char next = build->at < build->length ? bytes[build->at] : 0;
+                build->at++;
+                if (next == '}') {
+                    break;
+                }
+                if (next != ',') {
+                    json_build_drop(build, start, build->pair);
+                    return false;
+                }
+            }
+        }
+        build->depth--;
+        List *fields = json_build_list(build, start, build->pair);
+        json_build_make(build, 6, 0, NULL, NULL, fields, out);
+        return true;
+    }
+    default: {
+        double number;
+        if (!json_build_number(build, &number)) {
+            return false;
+        }
+        json_build_make(build, 3, number, NULL, NULL, NULL, out);
+        return true;
+    }
+    }
+}
+
+// The `Json` value of the whole text as a list of one value; an empty list
+// when the text is not plain JSON (json.dst then reads it the slow way).
+List *destrier_json_build(String *text, Closure *make, void *make_adapter, Closure *field,
+                          void *field_adapter, const TypeInfo *json, const TypeInfo *pair) {
+    JsonBuild build = {
+        .bytes = text->bytes,
+        .length = text->length,
+        .make = make,
+        .make_adapter = (Adapter5)make_adapter,
+        .field = field,
+        .field_adapter = (Adapter2)field_adapter,
+        .json = json,
+        .pair = pair,
+    };
+    if (json->size > 64 || pair->size > 64) {
+        return destrier_list_new(json, 0);
+    }
+    build.no_text = destrier_string_new("", 0);
+    build.no_items = destrier_list_new(json, 0);
+    build.no_fields = destrier_list_new(pair, 0);
+    _Alignas(16) char value[64];
+    bool read = json_build_value(&build, value);
+    if (read) {
+        json_build_space(&build);
+        if (build.at < build.length) {
+            json->release(value);
+            read = false;
+        }
+    }
+    free(build.buffer);
+    free(build.stack);
+    for (int index = 0; index < JSON_SEEN; index++) {
+        if (build.seen[index] != NULL) {
+            destrier_release(build.seen[index]);
+        }
+    }
+    destrier_release(build.no_text);
+    destrier_release(build.no_items);
+    destrier_release(build.no_fields);
+    List *result = destrier_list_new(json, read ? 1 : 0);
+    if (read) {
+        memcpy(result->data, value, (size_t)json->size);
+    }
+    return result;
+}
+
+// ----- Values read from JSON directly --------------------------------------
+//
+// `parse<T>(text)` first tries to build the program's own value here, in
+// one pass over the text, from a plan the compiler writes for `T`
+// (src/codegen/json_plan.rs): no `Json` value is made, read and dropped.
+// It takes only what the generated reader would read without a problem,
+// with the same values (the same string, number and grammar rules as
+// `json_build` above): anything else (a value of another kind, a field
+// missing, a key given twice, text that is not plain JSON) gives up, and
+// the generated reader reads the text again and words the message.
+
+enum {
+    PLAN_INT = 1,
+    PLAN_FLOAT = 2,
+    PLAN_BOOL = 3,
+    PLAN_STRING = 4,
+    PLAN_LIST = 5,
+    PLAN_OPTIONAL = 6,
+    PLAN_CLASS = 7,
+};
+
+typedef struct JsonPlan JsonPlan;
+
+typedef struct JsonPlanField {
+    const char *name;  // not ended by a zero byte
+    int64_t length;
+    int64_t offset;    // in the object
+    const JsonPlan *plan;
+    int64_t missing;   // 1: left out of the text, the field is `none`
+} JsonPlanField;
+
+struct JsonPlan {
+    int64_t kind;
+    int64_t size;            // of the value; of the object for a class
+    const TypeInfo *info;    // of the value
+    const JsonPlan *inner;   // a list's items, an optional's value
+    int64_t offset;          // of an optional's value
+    void (*drop)(Object *);  // a class's
+    int64_t count;           // a class's fields
+    const JsonPlanField *fields;
+    int64_t spare;
+};
+
+#define JSON_SLOT 64
+
+// Releases the gathered items from `start` on: Floats and Bools own
+// nothing and have no `release`.
+static void json_decode_drop(JsonBuild *build, int64_t start, const TypeInfo *info) {
+    if (info->release == NULL) {
+        build->stack_length = start;
+        return;
+    }
+    json_build_drop(build, start, info);
+}
+
+static bool json_decode_value(JsonBuild *build, const JsonPlan *plan, void *out);
+
+// Checks and passes over one value of any kind (an object's key the class
+// does not have).
+static bool json_skip_value(JsonBuild *build) {
+    json_build_space(build);
+    if (build->at >= build->length) {
+        return false;
+    }
+    const char *bytes = build->bytes;
+    char first = bytes[build->at];
+    switch (first) {
+    case '"': {
+        String *text = json_build_string(build);
+        if (text == NULL) {
+            return false;
+        }
+        destrier_release(text);
+        return true;
+    }
+    case 't':
+    case 'f':
+    case 'n': {
+        const char *word = first == 't' ? "true" : first == 'f' ? "false" : "null";
+        int64_t length = (int64_t)strlen(word);
+        if (build->at + length > build->length || memcmp(bytes + build->at, word, (size_t)length) != 0) {
+            return false;
+        }
+        build->at += length;
+        return true;
+    }
+    case '[':
+    case '{': {
+        bool object = first == '{';
+        char close = object ? '}' : ']';
+        if (++build->depth > JSON_BUILD_DEPTH) {
+            return false;
+        }
+        build->at++;
+        json_build_space(build);
+        if (build->at < build->length && bytes[build->at] == close) {
+            build->at++;
+            build->depth--;
+            return true;
+        }
+        for (;;) {
+            if (object) {
+                json_build_space(build);
+                if (build->at >= build->length || bytes[build->at] != '"' ||
+                    !json_skip_value(build)) {
+                    return false;
+                }
+                json_build_space(build);
+                if (build->at >= build->length || bytes[build->at] != ':') {
+                    return false;
+                }
+                build->at++;
+            }
+            if (!json_skip_value(build)) {
+                return false;
+            }
+            json_build_space(build);
+            char next = build->at < build->length ? bytes[build->at] : 0;
+            build->at++;
+            if (next == close) {
+                break;
+            }
+            if (next != ',') {
+                return false;
+            }
+        }
+        build->depth--;
+        return true;
+    }
+    default: {
+        double number;
+        return json_build_number(build, &number);
+    }
+    }
+}
+
+// An object's key, from its opening quote: the bytes between the quotes
+// when the key is plain ASCII without escapes (`*text` NULL), or the
+// String `json_build_string` reads (`*text` set, to release). False when
+// it is not a string.
+static bool json_decode_key(JsonBuild *build, const char **key, int64_t *length, String **text) {
+    const char *bytes = build->bytes;
+    int64_t start = build->at + 1;
+    int64_t at = start;
+    while (at < build->length) {
+        unsigned char byte = (unsigned char)bytes[at];
+        if (byte == '"') {
+            *key = bytes + start;
+            *length = at - start;
+            *text = NULL;
+            build->at = at + 1;
+            return true;
+        }
+        if (byte < 32 || byte >= 0x80 || byte == '\\') {
+            break;
+        }
+        at++;
+    }
+    String *read = json_build_string(build);
+    if (read == NULL) {
+        return false;
+    }
+    *key = read->bytes;
+    *length = read->length;
+    *text = read;
+    return true;
+}
+
+// Releases the fields of a class value being gathered (`filled` marks
+// them), at `start` on the stack.
+static void json_decode_drop_fields(JsonBuild *build, const JsonPlan *plan, int64_t start,
+                                    uint64_t filled) {
+    for (int64_t index = 0; index < plan->count; index++) {
+        if (filled & ((uint64_t)1 << index)) {
+            const JsonPlanField *field = &plan->fields[index];
+            if (field->plan->info->release != NULL) {
+                field->plan->info->release(build->stack + start + field->offset);
+            }
+        }
+    }
+    build->stack_length = start;
+}
+
+static bool json_decode_object(JsonBuild *build, const JsonPlan *plan, void *out) {
+    const char *bytes = build->bytes;
+    if (build->at >= build->length || bytes[build->at] != '{' || ++build->depth > JSON_BUILD_DEPTH) {
+        return false;
+    }
+    build->at++;
+    // The fields are gathered in place, in an object's layout on the
+    // stack, and moved into the object once all are read.
+    int64_t start = build->stack_length;
+    memset(json_build_push(build, plan->size), 0, (size_t)plan->size);
+    uint64_t filled = 0;
+    int64_t next_field = 0;
+    json_build_space(build);
+    if (build->at < build->length && bytes[build->at] == '}') {
+        build->at++;
+    } else {
+        for (;;) {
+            json_build_space(build);
+            const char *key;
+            int64_t length;
+            String *text;
+            if (build->at >= build->length || bytes[build->at] != '"' ||
+                !json_decode_key(build, &key, &length, &text)) {
+                json_decode_drop_fields(build, plan, start, filled);
+                return false;
+            }
+            // Keys usually come in the class's order: look from the one
+            // after the last first.
+            int64_t found = -1;
+            for (int64_t step = 0; step < plan->count; step++) {
+                int64_t index = (next_field + step) % plan->count;
+                const JsonPlanField *field = &plan->fields[index];
+                if (field->length == length && memcmp(field->name, key, (size_t)length) == 0) {
+                    found = index;
+                    break;
+                }
+            }
+            if (text != NULL) {
+                destrier_release(text);
+            }
+            json_build_space(build);
+            if (build->at >= build->length || bytes[build->at] != ':') {
+                json_decode_drop_fields(build, plan, start, filled);
+                return false;
+            }
+            build->at++;
+            bool read;
+            if (found < 0) {
+                read = json_skip_value(build);
+            } else if (filled & ((uint64_t)1 << found)) {
+                read = false;  // given twice: the reader takes the first
+            } else {
+                const JsonPlanField *field = &plan->fields[found];
+                _Alignas(16) char value[JSON_SLOT];
+                read = json_decode_value(build, field->plan, value);
+                if (read) {
+                    memcpy(build->stack + start + field->offset, value,
+                           (size_t)field->plan->info->size);
+                    filled |= (uint64_t)1 << found;
+                    next_field = found + 1;
+                }
+            }
+            if (!read) {
+                json_decode_drop_fields(build, plan, start, filled);
+                return false;
+            }
+            json_build_space(build);
+            char next = build->at < build->length ? bytes[build->at] : 0;
+            build->at++;
+            if (next == '}') {
+                break;
+            }
+            if (next != ',') {
+                json_decode_drop_fields(build, plan, start, filled);
+                return false;
+            }
+        }
+    }
+    for (int64_t index = 0; index < plan->count; index++) {
+        if (!(filled & ((uint64_t)1 << index)) && !plan->fields[index].missing) {
+            json_decode_drop_fields(build, plan, start, filled);
+            return false;
+        }
+    }
+    build->depth--;
+    char *object = destrier_allocate(plan->size, plan->drop);
+    if (plan->count > 0) {
+        // Everything from the first field on, after the object's count and
+        // drop function (the first field may sit inside the padding
+        // `sizeof(Object)` counts, where pointers are 4 bytes).
+        int64_t first = plan->size;
+        for (int64_t index = 0; index < plan->count; index++) {
+            if (plan->fields[index].offset < first) {
+                first = plan->fields[index].offset;
+            }
+        }
+        memcpy(object + first, build->stack + start + first, (size_t)(plan->size - first));
+    }
+    build->stack_length = start;
+    *(void **)out = object;
+    return true;
+}
+
+static bool json_decode_value(JsonBuild *build, const JsonPlan *plan, void *out) {
+    json_build_space(build);
+    if (build->at >= build->length) {
+        return false;
+    }
+    const char *bytes = build->bytes;
+    char first = bytes[build->at];
+    switch (plan->kind) {
+    case PLAN_INT:
+    case PLAN_FLOAT: {
+        if (first != '-' && (first < '0' || first > '9')) {
+            return false;
+        }
+        double number;
+        if (!json_build_number(build, &number)) {
+            return false;
+        }
+        if (plan->kind == PLAN_FLOAT) {
+            *(double *)out = number;
+            return true;
+        }
+        // As `whole` in json.dst: no fraction, and exact in a Float.
+        if (floor(number) != number || !(fabs(number) < 9007199254740992.0)) {
+            return false;
+        }
+        *(int64_t *)out = destrier_int_from_i64((int64_t)number);
+        return true;
+    }
+    case PLAN_BOOL: {
+        if (build->at + 4 <= build->length && memcmp(bytes + build->at, "true", 4) == 0) {
+            build->at += 4;
+            *(bool *)out = true;
+            return true;
+        }
+        if (build->at + 5 <= build->length && memcmp(bytes + build->at, "false", 5) == 0) {
+            build->at += 5;
+            *(bool *)out = false;
+            return true;
+        }
+        return false;
+    }
+    case PLAN_STRING: {
+        if (first != '"') {
+            return false;
+        }
+        String *text = json_build_string(build);
+        if (text == NULL) {
+            return false;
+        }
+        *(String **)out = text;
+        return true;
+    }
+    case PLAN_OPTIONAL: {
+        memset(out, 0, (size_t)plan->size);
+        if (first == 'n') {
+            if (build->at + 4 > build->length || memcmp(bytes + build->at, "null", 4) != 0) {
+                return false;
+            }
+            build->at += 4;
+            return true;
+        }
+        if (!json_decode_value(build, plan->inner, (char *)out + plan->offset)) {
+            return false;
+        }
+        *(bool *)out = true;
+        return true;
+    }
+    case PLAN_LIST: {
+        if (first != '[' || ++build->depth > JSON_BUILD_DEPTH) {
+            return false;
+        }
+        build->at++;
+        const TypeInfo *item = plan->inner->info;
+        int64_t start = build->stack_length;
+        json_build_space(build);
+        if (build->at < build->length && bytes[build->at] == ']') {
+            build->at++;
+        } else {
+            for (;;) {
+                _Alignas(16) char value[JSON_SLOT];
+                if (!json_decode_value(build, plan->inner, value)) {
+                    json_decode_drop(build, start, item);
+                    return false;
+                }
+                memcpy(json_build_push(build, item->size), value, (size_t)item->size);
+                json_build_space(build);
+                char next = build->at < build->length ? bytes[build->at] : 0;
+                build->at++;
+                if (next == ']') {
+                    break;
+                }
+                if (next != ',') {
+                    json_decode_drop(build, start, item);
+                    return false;
+                }
+            }
+        }
+        build->depth--;
+        *(List **)out = json_build_list(build, start, item);
+        return true;
+    }
+    case PLAN_CLASS:
+        return json_decode_object(build, plan, out);
+    default:
+        return false;
+    }
+}
+
+// The value of a JSON text read with `plan` as a list of one value (of
+// type `info`); an empty list when there is no plan or the reading gives
+// up (json.dst then reads the text the usual way).
+List *destrier_json_decode(String *text, const JsonPlan *plan, const TypeInfo *info) {
+    if (plan == NULL || info->size > JSON_SLOT) {
+        return destrier_list_new(info, 0);
+    }
+    JsonBuild build = {
+        .bytes = text->bytes,
+        .length = text->length,
+    };
+    _Alignas(16) char value[JSON_SLOT];
+    bool read = json_decode_value(&build, plan, value);
+    if (read) {
+        json_build_space(&build);
+        if (build.at < build.length) {
+            if (info->release != NULL) {
+                info->release(value);
+            }
+            read = false;
+        }
+    }
+    free(build.buffer);
+    free(build.stack);
+    for (int index = 0; index < JSON_SEEN; index++) {
+        if (build.seen[index] != NULL) {
+            destrier_release(build.seen[index]);
+        }
+    }
+    List *result = destrier_list_new(info, read ? 1 : 0);
+    if (read) {
+        memcpy(result->data, value, (size_t)info->size);
+    }
+    return result;
+}
+
 // ----- Library: HTTP ---------------------------------------------------------
 
 // Requests go through libcurl, loaded when the first request is made, so
@@ -6122,6 +7875,23 @@ List *destrier_list_slice(List *list, int64_t start, int64_t end) {
 List *destrier_list_reversed(List *list) {
     int64_t size = list->element->size;
     List *reversed = destrier_list_new(list->element, list->length);
+    if (size == 8) {
+        const uint64_t *from = (const uint64_t *)list->data;
+        uint64_t *to = (uint64_t *)reversed->data;
+        uint64_t all = 1;
+        for (int64_t index = 0; index < list->length; index++) {
+            to[list->length - 1 - index] = from[index];
+            all &= from[index];
+        }
+        // Small Ints (low bit set) hold nothing to retain.
+        bool plain = list->element->retain == destrier_retain_int_slot && (all & 1);
+        if (list->element->retain != NULL && !plain) {
+            for (int64_t index = 0; index < list->length; index++) {
+                slot_retain(list->element, &to[index]);
+            }
+        }
+        return reversed;
+    }
     for (int64_t index = 0; index < list->length; index++) {
         char *slot = reversed->data + (list->length - 1 - index) * size;
         memcpy(slot, element_at(list, index), (size_t)size);
@@ -6245,49 +8015,94 @@ int64_t destrier_list_search(List *list, Closure *function, Adapter1 adapter, in
     return mode == 2 ? count : -1;
 }
 
-// Sorts positions `order[0..count)` by the values at `keys + position *
-// size`, stable (merge sort).
-static void sort_positions_in(int64_t *order, int64_t count, const char *keys, int64_t size,
-                              CompareFunction compare, int64_t descending);
+// Sorting (spec-questions item 167). `sorted` sorts the elements
+// themselves, not their positions: a copy of the list (or the list itself,
+// when the caller gives up the only reference to it) is merge sorted in
+// place, so that no comparison has to look an element up through its
+// position and no list is gathered at the end. `sorted_by` sorts positions
+// by the keys, which it computes once each. Both are stable: runs of
+// SORT_RUN elements are first sorted by insertion, then merged, the halves
+// taking turns between the data and one scratch buffer (no copy back after
+// every pass), and two runs already in order are not merged at all. A list
+// of small `Int`s, the commonest sort, is sorted by radix instead.
 
-static void sort_positions(int64_t *order, int64_t count, const char *keys, int64_t size,
-                           CompareFunction compare) {
-    sort_positions_in(order, count, keys, size, compare, 0);
-}
+#define SORT_RUN 24
 
-// A stable merge sort of positions by their keys; `descending` puts the
-// largest first, still keeping equal keys in their order. Always inlined, so
-// that each caller passing a known comparison gets a copy that compares
-// directly instead of calling through the pointer for every pair.
-static inline __attribute__((always_inline)) void sort_positions_with(
-    int64_t *order, int64_t count, const char *keys, int64_t size, CompareFunction compare,
-    int64_t descending) {
-    int64_t *scratch = allocate_bytes((size_t)(count > 0 ? count : 1) * sizeof(int64_t));
-    for (int64_t width = 1; width < count; width *= 2) {
+// Whether `left` (taken first) and `right` are out of order: `right` must
+// go before `left`, so a stable sort moves it only then.
+#define SORT_BEFORE(order_of) (descending ? (order_of) > 0 : (order_of) < 0)
+
+// Sorts `count` slots of `size` bytes at `data`, stable, comparing the slots
+// themselves with `compare`. Always inlined, so that each caller passing a
+// known comparison and size compares and moves directly.
+//
+// With `exact`, runs are one element long and every merge compares: the
+// order of the merge sort before item 167, which a comparison that is not a
+// total order (NaN, equal to every number) needs to give the same list.
+static inline __attribute__((always_inline)) void sort_slots_with(
+    char *data, int64_t count, int64_t size, CompareFunction compare, int64_t descending,
+    bool exact) {
+    if (count < 2) {
+        return;
+    }
+    int64_t run = exact ? 1 : SORT_RUN;
+    char held[size];
+    for (int64_t low = 0; low < count && !exact; low += SORT_RUN) {
+        int64_t high = low + SORT_RUN < count ? low + SORT_RUN : count;
+        for (int64_t index = low + 1; index < high; index++) {
+            char *slot = data + index * size;
+            if (!SORT_BEFORE(compare(slot, slot - size))) {
+                continue;
+            }
+            memcpy(held, slot, (size_t)size);
+            int64_t into = index - 1;
+            while (into > low && SORT_BEFORE(compare(held, data + (into - 1) * size))) {
+                into--;
+            }
+            memmove(data + (into + 1) * size, data + into * size, (size_t)((index - into) * size));
+            memcpy(data + into * size, held, (size_t)size);
+        }
+    }
+    if (count <= run) {
+        return;
+    }
+    char *scratch = allocate_bytes((size_t)(count * size));
+    char *from = data;
+    char *to = scratch;
+    for (int64_t width = run; width < count; width *= 2) {
         for (int64_t low = 0; low < count; low += 2 * width) {
             int64_t middle = low + width < count ? low + width : count;
             int64_t high = low + 2 * width < count ? low + 2 * width : count;
+            if (middle == high ||
+                (!exact && !SORT_BEFORE(compare(from + middle * size, from + (middle - 1) * size)))) {
+                // One run, or two already in order.
+                memcpy(to + low * size, from + low * size, (size_t)((high - low) * size));
+                continue;
+            }
             int64_t left = low;
             int64_t right = middle;
-            int64_t out = low;
+            char *out = to + low * size;
             while (left < middle && right < high) {
-                // Take from the right only when strictly smaller: stable.
-                int64_t order_of = compare((void *)(keys + order[right] * size),
-                                           (void *)(keys + order[left] * size));
-                if (descending ? order_of > 0 : order_of < 0) {
-                    scratch[out++] = order[right++];
+                // Take from the right only when it goes strictly first.
+                if (SORT_BEFORE(compare(from + right * size, from + left * size))) {
+                    memcpy(out, from + right * size, (size_t)size);
+                    right++;
                 } else {
-                    scratch[out++] = order[left++];
+                    memcpy(out, from + left * size, (size_t)size);
+                    left++;
                 }
+                out += size;
             }
-            while (left < middle) {
-                scratch[out++] = order[left++];
-            }
-            while (right < high) {
-                scratch[out++] = order[right++];
-            }
+            memcpy(out, from + left * size, (size_t)((middle - left) * size));
+            out += (middle - left) * size;
+            memcpy(out, from + right * size, (size_t)((high - right) * size));
         }
-        memcpy(order, scratch, (size_t)count * sizeof(int64_t));
+        char *swap = from;
+        from = to;
+        to = swap;
+    }
+    if (from != data) {
+        memcpy(data, from, (size_t)(count * size));
     }
     free(scratch);
 }
@@ -6311,64 +8126,243 @@ static inline int64_t compare_float_values(void *left, void *right) {
     return a < b ? -1 : (a > b ? 1 : 0);
 }
 
-// The sort, specialised for the element types the compiler passes a
-// comparison of the runtime for (spec-questions item 115).
-static void sort_positions_in(int64_t *order, int64_t count, const char *keys, int64_t size,
-                              CompareFunction compare, int64_t descending) {
-    if (compare == destrier_compare_int) {
-        sort_positions_with(order, count, keys, size, compare_int_words, descending);
-    } else if (compare == destrier_compare_float) {
-        sort_positions_with(order, count, keys, size, compare_float_values, descending);
-    } else {
-        sort_positions_with(order, count, keys, size, compare, descending);
-    }
-}
+// Small `Int` words, in increasing order, by radix (least significant digit
+// first, at most 8 bits at a time with the differing bits shared out evenly
+// between the digits, skipping those all words share: 256 buckets stay in
+// cache where 2048 did not). A small
+// word is the number shifted left with 1 below, so words keep the order of
+// their numbers; flipping the sign bit makes that the order of their bits.
+#define RADIX_BITS 8
 
-static List *list_in_order(List *list, const int64_t *order) {
-    int64_t size = list->element->size;
-    List *sorted = destrier_list_new(list->element, list->length);
-    for (int64_t index = 0; index < list->length; index++) {
-        char *slot = sorted->data + index * size;
-        memcpy(slot, element_at(list, order[index]), (size_t)size);
-        retain_element(list->element, slot);
-    }
-    return sorted;
-}
-
-static int64_t *identity_order(int64_t count) {
-    int64_t *order = allocate_bytes((size_t)(count > 0 ? count : 1) * sizeof(int64_t));
+static void radix_sort_bits(uint64_t *bits, int64_t *positions, int64_t count) {
+    // Only the bits that differ between the words are sorted on: small
+    // numbers (the common case) need two or three digits of the six, and
+    // an Int word's tag bit is always the same.
+    uint64_t varying = 0;
     for (int64_t index = 0; index < count; index++) {
-        order[index] = index;
+        varying |= bits[index] ^ bits[0];
     }
-    return order;
+    if (varying == 0) {
+        return;
+    }
+    int low = __builtin_ctzll(varying);
+    int high = 64 - __builtin_clzll(varying);
+    int digits = (high - low + RADIX_BITS - 1) / RADIX_BITS;
+    // The bits shared out evenly: 20 bits are two digits of 10, whose
+    // buckets stay in cache better than 11 and 9.
+    int width = (high - low + digits - 1) / digits;
+    uint32_t (*counts)[1 << RADIX_BITS] = calloc((size_t)digits, sizeof(uint32_t[1 << RADIX_BITS]));
+    if (counts == NULL) {
+        out_of_memory();
+    }
+    const uint64_t mask = ((uint64_t)1 << width) - 1;
+    for (int64_t index = 0; index < count; index++) {
+        for (int digit = 0; digit < digits; digit++) {
+            counts[digit][(bits[index] >> (low + digit * width)) & mask]++;
+        }
+    }
+    uint64_t *scratch = allocate_bytes((size_t)count * sizeof(uint64_t));
+    int64_t *scratch_positions =
+        positions != NULL ? allocate_bytes((size_t)count * sizeof(int64_t)) : NULL;
+    uint64_t *from = bits;
+    uint64_t *to = scratch;
+    int64_t *from_positions = positions;
+    int64_t *to_positions = scratch_positions;
+    for (int digit = 0; digit < digits; digit++) {
+        int shift = low + digit * width;
+        uint32_t *count_of = counts[digit];
+        if (count_of[(bits[0] >> shift) & mask] == (uint32_t)count) {
+            continue;  // every word has this digit
+        }
+        uint32_t start = 0;
+        for (uint64_t bucket = 0; bucket <= mask; bucket++) {
+            uint32_t here = count_of[bucket];
+            count_of[bucket] = start;
+            start += here;
+        }
+        for (int64_t index = 0; index < count; index++) {
+            uint32_t into = count_of[(from[index] >> shift) & mask]++;
+            to[into] = from[index];
+            if (positions != NULL) {
+                to_positions[into] = from_positions[index];
+            }
+        }
+        uint64_t *swap = from;
+        from = to;
+        to = swap;
+        int64_t *swap_positions = from_positions;
+        from_positions = to_positions;
+        to_positions = swap_positions;
+    }
+    if (from != bits) {
+        memcpy(bits, from, (size_t)count * sizeof(uint64_t));
+        if (positions != NULL) {
+            memcpy(positions, from_positions, (size_t)count * sizeof(int64_t));
+        }
+    }
+    free(scratch);
+    free(scratch_positions);
+    free(counts);
 }
 
-List *destrier_list_sorted(List *list, CompareFunction compare) {
-    int64_t *order = identity_order(list->length);
-    sort_positions(order, list->length, list->data, list->element->size, compare);
-    List *sorted = list_in_order(list, order);
-    free(order);
+// Whether a NaN is among `count` slots of `size` bytes (a Float first).
+static bool any_nan(const char *slots, int64_t count, int64_t size) {
+    bool found = false;
+    for (int64_t index = 0; index < count; index++) {
+        double value;
+        memcpy(&value, slots + index * size, sizeof value);
+        found |= isnan(value);
+    }
+    return found;
+}
+
+// Whether all `count` Int words at `words` are small.
+static bool all_small(const int64_t *words, int64_t count) {
+    bool small = true;
+    for (int64_t index = 0; index < count; index++) {
+        small &= is_small(words[index]);
+    }
+    return small;
+}
+
+// The bits of a small Int word, in the order of its number (or the
+// opposite order).
+static inline uint64_t radix_bits(int64_t word, int64_t descending) {
+    uint64_t bits = (uint64_t)word ^ ((uint64_t)1 << 63);
+    return descending ? ~bits : bits;
+}
+
+// Radix sorts count in 32 bits.
+#define RADIX_SMALLEST 64
+#define RADIX_LARGEST ((int64_t)UINT32_MAX)
+
+// Sorts the elements of a list no other value can see, in place.
+static void sort_elements(List *list, CompareFunction compare) {
+    int64_t count = list->length;
+    if (compare == destrier_compare_int) {
+        int64_t *words = (int64_t *)list->data;
+        if (count >= RADIX_SMALLEST && count <= RADIX_LARGEST && all_small(words, count)) {
+            // The bits sorted are the words, with the sign bit flipped.
+            for (int64_t index = 0; index < count; index++) {
+                words[index] = (int64_t)radix_bits(words[index], 0);
+            }
+            radix_sort_bits((uint64_t *)words, NULL, count);
+            for (int64_t index = 0; index < count; index++) {
+                words[index] = (int64_t)radix_bits(words[index], 0);
+            }
+        } else {
+            sort_slots_with(list->data, count, 8, compare_int_words, 0, false);
+        }
+    } else if (compare == destrier_compare_float) {
+        if (any_nan(list->data, count, 8)) {
+            sort_slots_with(list->data, count, 8, compare_float_values, 0, true);
+        } else {
+            sort_slots_with(list->data, count, 8, compare_float_values, 0, false);
+        }
+    } else if (list->element->size == 8) {
+        sort_slots_with(list->data, count, 8, compare, 0, false);
+    } else {
+        sort_slots_with(list->data, count, list->element->size, compare, 0, false);
+    }
+}
+
+// Whether `list` is owned by the caller and by nothing else, so that it can
+// change in place (as in `destrier_list_append_owned`).
+static bool list_alone(List *list, int64_t owned) {
+    return owned && atomic_load_explicit(&list->header.count, memory_order_acquire) == 1;
+}
+
+// `list.sorted()`. With `owned`, the caller gives up its reference (a
+// temporary or a binding read for the last time, see src/codegen/reuse.rs),
+// and a list nothing else holds is sorted in place.
+List *destrier_list_sorted(List *list, CompareFunction compare, int64_t owned) {
+    List *sorted = list;
+    if (!list_alone(list, owned)) {
+        sorted = copy_elements(list->element, list->data, list->length);
+        if (owned) {
+            destrier_release(list);
+        }
+    }
+    sort_elements(sorted, compare);
     return sorted;
+}
+
+// The positions `0..count` in the order of their keys (`count` keys of
+// `key_size` bytes at `keys`), stable. Small `Int` keys are sorted by radix,
+// others as records of the key followed by its position, so that comparing
+// two never looks a key up through its position.
+static void sort_keyed(int64_t *order, const char *keys, int64_t count, int64_t key_size,
+                       CompareFunction compare, int64_t descending) {
+    if (compare == destrier_compare_int && count >= RADIX_SMALLEST && count <= RADIX_LARGEST &&
+        all_small((const int64_t *)keys, count)) {
+        uint64_t *bits = allocate_bytes((size_t)count * sizeof(uint64_t));
+        for (int64_t index = 0; index < count; index++) {
+            bits[index] = radix_bits(((const int64_t *)keys)[index], descending);
+            order[index] = index;
+        }
+        radix_sort_bits(bits, order, count);
+        free(bits);
+        return;
+    }
+    int64_t record = (key_size + 7) / 8 * 8 + 8;
+    char *records = allocate_bytes((size_t)((count > 0 ? count : 1) * record));
+    for (int64_t index = 0; index < count; index++) {
+        memcpy(records + index * record, keys + index * key_size, (size_t)key_size);
+        memcpy(records + index * record + record - 8, &index, 8);
+    }
+    if (compare == destrier_compare_int && record == 16) {
+        sort_slots_with(records, count, 16, compare_int_words, descending, false);
+    } else if (compare == destrier_compare_float && record == 16) {
+        if (any_nan(records, count, 16)) {
+            sort_slots_with(records, count, 16, compare_float_values, descending, true);
+        } else {
+            sort_slots_with(records, count, 16, compare_float_values, descending, false);
+        }
+    } else if (record == 16) {
+        sort_slots_with(records, count, 16, compare, descending, false);
+    } else {
+        sort_slots_with(records, count, record, compare, descending, false);
+    }
+    for (int64_t index = 0; index < count; index++) {
+        memcpy(&order[index], records + index * record + record - 8, 8);
+    }
+    free(records);
 }
 
 // Sorted by the key the function gives for each element, computed once each.
 List *destrier_list_sorted_by(List *list, Closure *function, Adapter1 adapter,
-                            const TypeInfo *key_type, CompareFunction compare,
-                            int64_t descending) {
+                              const TypeInfo *key_type, CompareFunction compare,
+                              int64_t descending, int64_t owned) {
+    int64_t count = list->length;
     int64_t size = list->element->size;
     int64_t key_size = key_type->size;
-    char *keys = allocate_bytes((size_t)(list->length > 0 ? list->length : 1) * (size_t)key_size);
-    for (int64_t index = 0; index < list->length; index++) {
+    char *keys = allocate_bytes((size_t)(count > 0 ? count : 1) * (size_t)key_size);
+    for (int64_t index = 0; index < count; index++) {
         char argument[size];
         memcpy(argument, element_at(list, index), (size_t)size);
         retain_element(list->element, argument);
         adapter(function, argument, keys + index * key_size);
     }
-    int64_t *order = identity_order(list->length);
-    sort_positions_in(order, list->length, keys, key_size, compare, descending);
-    List *sorted = list_in_order(list, order);
+    int64_t *order = allocate_bytes((size_t)(count > 0 ? count : 1) * sizeof(int64_t));
+    sort_keyed(order, keys, count, key_size, compare, descending);
+    List *sorted = destrier_list_new(list->element, count);
+    for (int64_t index = 0; index < count; index++) {
+        memcpy(sorted->data + index * size, element_at(list, order[index]), (size_t)size);
+    }
+    if (list_alone(list, owned)) {
+        // The elements' references move: the old list goes without them.
+        list->length = 0;
+        destrier_release(list);
+    } else {
+        for (int64_t index = 0; index < count; index++) {
+            retain_element(list->element, sorted->data + index * size);
+        }
+        if (owned) {
+            destrier_release(list);
+        }
+    }
     if (key_type->release != NULL) {
-        for (int64_t index = 0; index < list->length; index++) {
+        for (int64_t index = 0; index < count; index++) {
             key_type->release(keys + index * key_size);
         }
     }
@@ -6384,6 +8378,50 @@ int64_t destrier_list_extreme(List *list, CompareFunction compare, int64_t want_
         return -1;
     }
     int64_t best = 0;
+    if (compare == destrier_compare_int) {
+        // Small Int words are in the order of their numbers: one pass finds
+        // the best word and whether all were small.
+        // Four running values, without positions, keep the loop free of
+        // one long chain; a second pass finds the first position holding
+        // the best.
+        const int64_t *words = (const int64_t *)list->data;
+        int64_t length = list->length;
+        int64_t lanes[4] = {words[0], words[0], words[0], words[0]};
+        int64_t small[4] = {words[0], words[0], words[0], words[0]};
+        int64_t index = 0;
+        if (want_larger) {
+            for (; index + 4 <= length; index += 4) {
+                for (int lane = 0; lane < 4; lane++) {
+                    int64_t word = words[index + lane];
+                    lanes[lane] = word > lanes[lane] ? word : lanes[lane];
+                    small[lane] &= word;
+                }
+            }
+        } else {
+            for (; index + 4 <= length; index += 4) {
+                for (int lane = 0; lane < 4; lane++) {
+                    int64_t word = words[index + lane];
+                    lanes[lane] = word < lanes[lane] ? word : lanes[lane];
+                    small[lane] &= word;
+                }
+            }
+        }
+        for (; index < length; index++) {
+            int64_t word = words[index];
+            lanes[0] = (want_larger ? word > lanes[0] : word < lanes[0]) ? word : lanes[0];
+            small[0] &= word;
+        }
+        int64_t value = lanes[0];
+        for (int lane = 1; lane < 4; lane++) {
+            value = (want_larger ? lanes[lane] > value : lanes[lane] < value) ? lanes[lane] : value;
+        }
+        if (is_small(small[0] & small[1] & small[2] & small[3])) {
+            while (words[best] != value) {
+                best++;
+            }
+            return best;
+        }
+    }
     for (int64_t index = 1; index < list->length; index++) {
         int64_t order = compare(element_at(list, index), element_at(list, best));
         if (want_larger ? order > 0 : order < 0) {
@@ -6469,14 +8507,17 @@ typedef struct MapTypes {
 typedef struct MapNode {
     Object header;
     const MapTypes *types;
-    int32_t height;
-    // For string keys, the key's first 8 bytes and its length (at most
-    // UINT32_MAX, enough to compare with keys of up to 8 bytes; see
-    // `compare_to_node`), so a lookup rarely has to read the key itself.
+    int16_t height;
+    // For string keys: `key_word` is 8 bytes of the key from byte
+    // `key_skip`, and `key_length` its length (at most
+    // UINT32_MAX, enough to compare with keys of up to `key_skip` + 8
+    // bytes); see `compare_to_node`. A lookup rarely has to read the key
+    // itself.
+    uint16_t key_skip;
     uint32_t key_length;
     struct MapNode *left;
     struct MapNode *right;
-    uint64_t key_prefix;
+    uint64_t key_word;
     // The key, then the value at `value_offset`.
     _Alignas(8) char entry[];
 } MapNode;
@@ -6493,7 +8534,43 @@ typedef struct Map {
     CompareFunction compare;
     MapNode *root;
     int64_t length;
+    // Changes whenever the tree may have changed in place or had nodes
+    // shared with another map (`restamp`): a lookup's `last_found` is
+    // still good while the stamp it read stays. Never the same for two
+    // maps, so a new map at the address of a freed one is told apart.
+    _Atomic uint64_t stamp;
 } Map;
+
+// Read by the lookups the compiler generates for class keys, which mirror
+// `Object`, `Map` and `MapNode` field by field (src/codegen/library.rs,
+// `class_find_function`): a change to these structs goes there too.
+_Static_assert(offsetof(Map, root) == sizeof(Object) + 4 * sizeof(void *), "Map changed");
+_Static_assert(offsetof(Map, stamp) == offsetof(Map, length) + 8, "Map changed");
+_Static_assert(offsetof(MapNode, left) == sizeof(Object) + sizeof(void *) + 8, "MapNode changed");
+_Static_assert(offsetof(MapNode, entry) == offsetof(MapNode, key_word) + 8, "MapNode changed");
+
+// Stamps: each thread hands out its own block of numbers, so no stamp is
+// given twice and making one takes no atomic step.
+#define STAMP_BLOCK_BITS 40
+static _Atomic uint64_t stamp_blocks;
+static _Thread_local uint64_t next_stamp;
+
+static inline uint64_t fresh_stamp(void) {
+    if (__builtin_expect((next_stamp & ((UINT64_C(1) << STAMP_BLOCK_BITS) - 1)) == 0, 0)) {
+        next_stamp =
+            (atomic_fetch_add_explicit(&stamp_blocks, 1, memory_order_relaxed) + 1)
+            << STAMP_BLOCK_BITS;
+        next_stamp++;
+    }
+    return next_stamp++;
+}
+
+// Gives `map` a new stamp, after a change to its tree or after its nodes
+// were shared: a release store, so that a lookup reading the new stamp
+// (acquire) sees the counts the sharing raised.
+static inline void restamp(Map *map) {
+    atomic_store_explicit(&map->stamp, fresh_stamp(), memory_order_release);
+}
 
 static const TypeInfo no_value = {0, NULL, NULL};
 
@@ -6603,53 +8680,229 @@ static inline int64_t compare_keys(const Map *map, const void *left, const void 
 }
 
 // String keys are ordered by their bytes (`string_order`). Each node keeps
-// its key's first 8 bytes as a big-endian number, padded with zeros, and
-// the key's length, and a lookup works out the same for its key once, so
-// most steps down the tree compare two numbers and never read the node's key
-// string, which is the cache miss that made lookups slow. When the two
-// prefixes are equal and either key has at most 8 bytes, the shorter key is
-// the start of the longer one, so the lengths decide; only two longer keys
-// with the same first 8 bytes read the strings. The order is unchanged.
+// 8 bytes of its key as a big-endian number, padded with zeros, and the
+// key's length, so most steps down the tree compare two numbers and never
+// read the node's key string, which is the cache miss that made lookups
+// slow. The order is unchanged.
+//
+// Which 8 bytes: keys often share a long start ("customer_name",
+// "customer_email", ...), where the first 8 bytes tell nothing apart. A
+// lookup keeps how many bytes its key shares with the nearest smaller and
+// the nearest larger key it passed (`KeyProbe`): every key in the subtree
+// below lies between those two, so it shares at least the smaller of the
+// two counts with the key looked up. A node keeps the 8 bytes after the
+// start that all keys that can reach it share (`key_skip`, the bytes its
+// two bounding keys share when it was placed; 0 for keys of up to 8
+// bytes, whose first 8 bytes are the whole key), so a
+// lookup that knows its key shares that start compares the next 8 bytes
+// at once. Rotations give the nodes they move the skip of their new
+// bounds. When the lookup cannot tell (on the two edges of the tree, which
+// have one bound only, or at a node a removal moved up under wider bounds),
+// it compares the strings from the start it knows is shared, which is always
+// right: `key_skip` only decides how fast a step is, never its answer.
 static inline bool string_keys(const Map *map) {
     return map->compare == destrier_compare_string;
 }
 
-static inline uint64_t string_prefix(const String *text) {
+// Bytes `skip` to `skip + 8` of `text` (which has at least `skip` bytes),
+// big-endian, padded with zeros.
+static inline uint64_t string_word(const String *text, int64_t skip) {
     uint64_t value = 0;
-    memcpy(&value, text->bytes, text->length < 8 ? (size_t)text->length : 8);
+    int64_t left = text->length - skip;
+    if (left >= 8) {
+        memcpy(&value, text->bytes + skip, 8);
+    } else if (text->length >= 8) {
+        // The last 8 bytes, shifted down to the `left` wanted.
+        memcpy(&value, text->bytes + text->length - 8, 8);
+        value = left > 0 ? value >> (8 * (8 - left)) : 0;
+    } else {
+        for (int64_t index = 0; index < left; index++) {
+            value |= (uint64_t)(unsigned char)text->bytes[skip + index] << (8 * index);
+        }
+    }
     return __builtin_bswap64(value);
 }
 
-// The prefix of a key being looked up, inserted or removed (0 when the keys
-// are not strings, where it is not used).
-static inline uint64_t key_prefix(const Map *map, const void *key) {
-    return string_keys(map) ? string_prefix(*(String *const *)key) : 0;
+#define KEY_SKIP_LIMIT UINT16_MAX
+
+// A string key being looked up, inserted or removed, and what the steps
+// so far learnt about it.
+typedef struct KeyProbe {
+    const void *key;
+    // The key's word at `skip` (see `string_word`): steps under one node
+    // mostly use the same skip, so it is worked out again only on change.
+    uint64_t word;
+    int64_t skip;
+    // Bytes the key shares with the nearest smaller (`low`) and larger
+    // (`high`) key passed on the way down; 0 while there is none.
+    int64_t low;
+    int64_t high;
+} KeyProbe;
+
+static inline KeyProbe key_probe(const Map *map, const void *key) {
+    KeyProbe probe = {key, 0, 0, 0, 0};
+    if (string_keys(map)) {
+        probe.word = string_word(*(String *const *)key, 0);
+    }
+    return probe;
+}
+
+// The skip a node placed where `probe` ended gets: the shared start of its
+// two bounding keys.
+static inline uint16_t probe_skip(const KeyProbe *probe) {
+    int64_t shared = probe->low < probe->high ? probe->low : probe->high;
+    return (uint16_t)(shared > KEY_SKIP_LIMIT ? KEY_SKIP_LIMIT : shared);
+}
+
+// The byte order of two strings that share their first `from` bytes, and
+// how many bytes they share (`*shared`).
+static inline int64_t string_order_from(const String *left, const String *right, int64_t from,
+                                        int64_t *shared) {
+    int64_t shorter = left->length < right->length ? left->length : right->length;
+    if (left == right) {
+        *shared = shorter;
+        return 0;
+    }
+    int64_t index = from;
+    for (; index + 8 <= shorter; index += 8) {
+        uint64_t a, b;
+        memcpy(&a, left->bytes + index, 8);
+        memcpy(&b, right->bytes + index, 8);
+        if (a != b) {
+            a = __builtin_bswap64(a);
+            b = __builtin_bswap64(b);
+            *shared = index + __builtin_clzll(a ^ b) / 8;
+            return a < b ? -1 : 1;
+        }
+    }
+    if (index < shorter && shorter >= 8) {
+        // The last bytes: the 8 that end at `shorter`, whose start was
+        // already found equal, instead of a loop over each byte.
+        uint64_t a, b;
+        memcpy(&a, left->bytes + shorter - 8, 8);
+        memcpy(&b, right->bytes + shorter - 8, 8);
+        if (a != b) {
+            a = __builtin_bswap64(a);
+            b = __builtin_bswap64(b);
+            *shared = shorter - 8 + __builtin_clzll(a ^ b) / 8;
+            return a < b ? -1 : 1;
+        }
+        index = shorter;
+    }
+    for (; index < shorter; index++) {
+        unsigned char a = (unsigned char)left->bytes[index];
+        unsigned char b = (unsigned char)right->bytes[index];
+        if (a != b) {
+            *shared = index;
+            return a < b ? -1 : 1;
+        }
+    }
+    *shared = shorter;
+    return left->length < right->length ? -1 : (left->length > right->length ? 1 : 0);
+}
+
+// The place of a node in the tree: the entries of the nearest smaller and
+// larger keys above it (NULL while there is none), between which every key
+// below it lies.
+typedef struct KeyRange {
+    const char *low;
+    const char *high;
+} KeyRange;
+
+static const KeyRange whole_tree = {NULL, NULL};
+
+static inline KeyRange below_left(KeyRange range, const char *entry) {
+    return (KeyRange){range.low, entry};
+}
+
+static inline KeyRange below_right(KeyRange range, const char *entry) {
+    return (KeyRange){entry, range.high};
+}
+
+// The skip of the node with `entry` at `range`: the start its two bounding
+// keys share. Rotations and removals move nodes to a new range, where this
+// gives them the skip a new node there would get; it reads both keys, unless
+// the node's key has at most 8 bytes (always skip 0).
+static inline uint16_t range_skip(const Map *map, const char *entry, KeyRange range) {
+    if (!string_keys(map) || range.low == NULL || range.high == NULL ||
+        (*(String *const *)entry)->length <= 8) {
+        return 0;
+    }
+    int64_t shared;
+    string_order_from(*(String *const *)range.low, *(String *const *)range.high, 0, &shared);
+    return (uint16_t)(shared > KEY_SKIP_LIMIT ? KEY_SKIP_LIMIT : shared);
 }
 
 static inline void set_key_summary(const Map *map, MapNode *node) {
     if (string_keys(map)) {
         const String *key = *(String *const *)node->entry;
-        node->key_prefix = string_prefix(key);
+        if (key->length <= 8) {
+            node->key_skip = 0;
+        }
+        node->key_word = string_word(key, node->key_skip);
         node->key_length = key->length > (int64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)key->length;
     }
 }
 
-// `compare_keys(map, key, node->entry)`, where `prefix` is
-// `key_prefix(map, key)`.
-static inline int64_t compare_to_node(const Map *map, const void *key, uint64_t prefix,
-                                      const MapNode *node) {
-    if (string_keys(map)) {
-        if (prefix != node->key_prefix) {
-            return prefix < node->key_prefix ? -1 : 1;
-        }
-        const String *text = *(String *const *)key;
-        if (text->length <= 8 || node->key_length <= 8) {
-            int64_t length = (int64_t)node->key_length;
-            return text->length < length ? -1 : (text->length > length ? 1 : 0);
-        }
-        return string_order(text, *(String *const *)node->entry);
+// `compare_keys(map, probe->key, node->entry)`, keeping what the step
+// tells about the key in `probe`.
+static inline __attribute__((always_inline)) int64_t compare_to_node(const Map *map, KeyProbe *probe,
+                                                                    const MapNode *node) {
+    if (!string_keys(map)) {
+        return compare_keys(map, probe->key, node->entry);
     }
-    return compare_keys(map, key, node->entry);
+    const String *text = *(String *const *)probe->key;
+    if (text->length <= 8) {
+        // The first 8 bytes are the whole key: compared with those of a
+        // node they decide (with the lengths when equal), and there is
+        // nothing to keep for later steps, as a node placed by this key
+        // gets skip 0.
+        if (node->key_skip != 0) {
+            return string_order(text, *(String *const *)node->entry);
+        }
+        if (probe->word != node->key_word) {
+            return probe->word < node->key_word ? -1 : 1;
+        }
+        int64_t length = (int64_t)node->key_length;
+        return text->length < length ? -1 : (text->length > length ? 1 : 0);
+    }
+    int64_t known = probe->low < probe->high ? probe->low : probe->high;
+    int64_t skip = (int64_t)node->key_skip;
+    int64_t order;
+    int64_t shared;
+    if (skip <= known) {
+        if (skip != probe->skip) {
+            probe->skip = skip;
+            probe->word = string_word(text, skip);
+        }
+        uint64_t word = probe->word;
+        int64_t length = (int64_t)node->key_length;
+        if (word != node->key_word) {
+            order = word < node->key_word ? -1 : 1;
+            shared = skip + __builtin_clzll(word ^ node->key_word) / 8;
+            // Padding zeros are not bytes of the key.
+            int64_t shorter = text->length < length ? text->length : length;
+            if (shared > shorter) {
+                shared = shorter;
+            }
+        } else if (text->length <= skip + 8 || length <= skip + 8) {
+            // The two keys share their first `skip` bytes and the next
+            // bytes up to the end of the shorter one, which is the start
+            // of the other: the lengths decide.
+            order = text->length < length ? -1 : (text->length > length ? 1 : 0);
+            shared = text->length < length ? text->length : length;
+        } else {
+            order = string_order_from(text, *(String *const *)node->entry, skip + 8, &shared);
+        }
+    } else {
+        order = string_order_from(text, *(String *const *)node->entry, known, &shared);
+    }
+    if (order < 0) {
+        probe->high = shared;
+    } else if (order > 0) {
+        probe->low = shared;
+    }
+    return order;
 }
 
 // ----- Interned keys -----
@@ -6766,10 +9019,11 @@ static inline MapNode *share(MapNode *node) {
     return node;
 }
 
-// A node over two owned subtrees. The entry is copied: retained when
-// `retain`, else its references move in.
+// A node over two owned subtrees, with `skip` for its key summary (see
+// `compare_to_node`). The entry is copied: retained when `retain`, else its
+// references move in.
 static MapNode *build(const Map *map, MapNode *left, MapNode *right, const char *entry,
-                      bool retain) {
+                      bool retain, uint16_t skip) {
     int64_t size = entry_size(map->key_type, map->value_type);
     MapNode *node = destrier_allocate((int64_t)sizeof(MapNode) + size, map_node_drop);
     node->types = map->types;
@@ -6777,7 +9031,8 @@ static MapNode *build(const Map *map, MapNode *left, MapNode *right, const char 
     node->right = right;
     int64_t left_height = node_height(left);
     int64_t right_height = node_height(right);
-    node->height = (int32_t)(1 + (left_height > right_height ? left_height : right_height));
+    node->height = (int16_t)(1 + (left_height > right_height ? left_height : right_height));
+    node->key_skip = skip;
     memcpy(node->entry, entry, (size_t)size);
     set_key_summary(map, node);
     if (retain) {
@@ -6786,21 +9041,28 @@ static MapNode *build(const Map *map, MapNode *left, MapNode *right, const char 
     return node;
 }
 
-// `build`, rotating when one side is more than one level taller.
+// `build`, rotating when one side is more than one level taller. `skip`
+// belongs to the place of the node, at `range`: the node rotated up into it
+// takes it, and nodes rotated down get the skip of their new range.
 static MapNode *balance(const Map *map, MapNode *left, MapNode *right, const char *entry,
-                        bool retain) {
+                        bool retain, uint16_t skip, KeyRange range) {
     int64_t left_height = node_height(left);
     int64_t right_height = node_height(right);
     if (left_height > right_height + 1) {
         MapNode *result;
         if (node_height(left->left) >= node_height(left->right)) {
             result = build(map, share(left->left),
-                           build(map, share(left->right), right, entry, retain), left->entry, true);
+                           build(map, share(left->right), right, entry, retain,
+                                 range_skip(map, entry, below_right(range, left->entry))),
+                           left->entry, true, skip);
         } else {
             MapNode *middle = left->right;
-            result = build(map, build(map, share(left->left), share(middle->left), left->entry, true),
-                           build(map, share(middle->right), right, entry, retain), middle->entry,
-                           true);
+            result = build(map,
+                           build(map, share(left->left), share(middle->left), left->entry, true,
+                                 range_skip(map, left->entry, below_left(range, middle->entry))),
+                           build(map, share(middle->right), right, entry, retain,
+                                 range_skip(map, entry, below_right(range, middle->entry))),
+                           middle->entry, true, skip);
         }
         destrier_release(left);
         return result;
@@ -6808,63 +9070,73 @@ static MapNode *balance(const Map *map, MapNode *left, MapNode *right, const cha
     if (right_height > left_height + 1) {
         MapNode *result;
         if (node_height(right->right) >= node_height(right->left)) {
-            result = build(map, build(map, left, share(right->left), entry, retain),
-                           share(right->right), right->entry, true);
+            result = build(map,
+                           build(map, left, share(right->left), entry, retain,
+                                 range_skip(map, entry, below_left(range, right->entry))),
+                           share(right->right), right->entry, true, skip);
         } else {
             MapNode *middle = right->left;
-            result = build(map, build(map, left, share(middle->left), entry, retain),
-                           build(map, share(middle->right), share(right->right), right->entry, true),
-                           middle->entry, true);
+            result = build(map,
+                           build(map, left, share(middle->left), entry, retain,
+                                 range_skip(map, entry, below_left(range, middle->entry))),
+                           build(map, share(middle->right), share(right->right), right->entry,
+                                 true, range_skip(map, right->entry, below_right(range, middle->entry))),
+                           middle->entry, true, skip);
         }
         destrier_release(right);
         return result;
     }
-    return build(map, left, right, entry, retain);
+    return build(map, left, right, entry, retain, skip);
 }
 
 // The tree with an owned entry added or replacing the one with its key.
-static MapNode *map_insert(const Map *map, MapNode *node, char *entry, uint64_t prefix,
-                           bool *added) {
+static MapNode *map_insert(const Map *map, MapNode *node, char *entry, KeyProbe *probe,
+                           bool *added, KeyRange range) {
     if (node == NULL) {
         *added = true;
         intern_key(map, entry);
-        return build(map, NULL, NULL, entry, false);
+        return build(map, NULL, NULL, entry, false, probe_skip(probe));
     }
-    int64_t order = compare_to_node(map, entry, prefix, node);
+    int64_t order = compare_to_node(map, probe, node);
     if (order < 0) {
-        return balance(map, map_insert(map, node->left, entry, prefix, added), share(node->right),
-                       node->entry, true);
+        return balance(map,
+                       map_insert(map, node->left, entry, probe, added,
+                                  below_left(range, node->entry)),
+                       share(node->right), node->entry, true, node->key_skip, range);
     }
     if (order > 0) {
-        return balance(map, share(node->left), map_insert(map, node->right, entry, prefix, added),
-                       node->entry, true);
+        return balance(map, share(node->left),
+                       map_insert(map, node->right, entry, probe, added,
+                                  below_right(range, node->entry)),
+                       node->entry, true, node->key_skip, range);
     }
     *added = false;
     keep_stored_key(map, entry, node);
-    return build(map, share(node->left), share(node->right), entry, false);
+    return build(map, share(node->left), share(node->right), entry, false, node->key_skip);
 }
 
 // The tree without its smallest entry, which is copied (retained) to `out`.
-static MapNode *map_remove_smallest(const Map *map, MapNode *node, char *out) {
+static MapNode *map_remove_smallest(const Map *map, MapNode *node, char *out, KeyRange range) {
     if (node->left == NULL) {
         memcpy(out, node->entry, (size_t)entry_size(map->key_type, map->value_type));
         retain_entry(map->key_type, map->value_type, out);
         return share(node->right);
     }
-    return balance(map, map_remove_smallest(map, node->left, out), share(node->right),
-                   node->entry, true);
+    return balance(map, map_remove_smallest(map, node->left, out, below_left(range, node->entry)),
+                   share(node->right), node->entry, true, node->key_skip, range);
 }
 
 // The tree without the entry for `key`, which must be in it.
-static MapNode *map_remove(const Map *map, MapNode *node, void *key, uint64_t prefix) {
-    int64_t order = compare_to_node(map, key, prefix, node);
+static MapNode *map_remove(const Map *map, MapNode *node, KeyProbe *probe, KeyRange range) {
+    int64_t order = compare_to_node(map, probe, node);
     if (order < 0) {
-        return balance(map, map_remove(map, node->left, key, prefix), share(node->right),
-                       node->entry, true);
+        return balance(map, map_remove(map, node->left, probe, below_left(range, node->entry)),
+                       share(node->right), node->entry, true, node->key_skip, range);
     }
     if (order > 0) {
-        return balance(map, share(node->left), map_remove(map, node->right, key, prefix),
-                       node->entry, true);
+        return balance(map, share(node->left),
+                       map_remove(map, node->right, probe, below_right(range, node->entry)),
+                       node->entry, true, node->key_skip, range);
     }
     if (node->left == NULL) {
         return share(node->right);
@@ -6873,8 +9145,9 @@ static MapNode *map_remove(const Map *map, MapNode *node, void *key, uint64_t pr
         return share(node->left);
     }
     char entry[entry_size(map->key_type, map->value_type)];
-    MapNode *right = map_remove_smallest(map, node->right, entry);
-    return balance(map, share(node->left), right, entry, false);
+    MapNode *right = map_remove_smallest(map, node->right, entry, below_right(range, node->entry));
+    // The next key takes the removed key's place, and its range.
+    return balance(map, share(node->left), right, entry, false, range_skip(map, entry, range), range);
 }
 
 static Map *map_with_root(const Map *map, MapNode *root, int64_t length) {
@@ -6885,6 +9158,7 @@ static Map *map_with_root(const Map *map, MapNode *root, int64_t length) {
     result->compare = map->compare;
     result->root = root;
     result->length = length;
+    atomic_init(&result->stamp, fresh_stamp());
     return result;
 }
 
@@ -6923,6 +9197,7 @@ Map *destrier_map_new(const TypeInfo *key_type, const TypeInfo *value_type,
         made->compare = compare;
         made->root = NULL;
         made->length = 0;
+        atomic_init(&made->stamp, 0);
         Map *expected = NULL;
         if (atomic_compare_exchange_strong_explicit(&empty_maps[slot], &expected, made,
                                                     memory_order_acq_rel,
@@ -6942,6 +9217,7 @@ Map *destrier_map_new(const TypeInfo *key_type, const TypeInfo *value_type,
     map->compare = compare;
     map->root = NULL;
     map->length = 0;
+    atomic_init(&map->stamp, fresh_stamp());
     return map;
 }
 
@@ -6949,58 +9225,229 @@ int64_t destrier_map_length(Map *map) {
     return map->length;
 }
 
-// Where this thread's last lookup found its key, as the turns taken from the
-// root: `map.with(key, f(map.get(key)))`, the usual way to update a value,
-// then replaces the value without comparing keys down the tree again
-// (`replace_found`), which checks that the turns still lead to an equal key.
+// The node where this thread's last tracked lookup found its key, when only
+// its parent held each node on the way (so the map could change it in place),
+// with the map's stamp then: `map.with(key, f(map.get(key)))`, the usual way
+// to update a value, then replaces the value in that node without going down
+// the tree again (`replace_found`), as long as the map's stamp is the same.
 static _Thread_local struct {
     const Map *map;
-    const MapNode *node;
-    int64_t depth;
-    uint64_t turns;
+    uint64_t stamp;
+    MapNode *node;
 } last_found;
 
-// The value slot for `key` (borrowed) inside the map, or NULL.
-void *destrier_map_find(Map *map, void *key) {
-    MapNode *node = map->root;
-    uint64_t prefix = key_prefix(map, key);
+// Asks the memory for the nodes two steps below `node`: a lookup waits for
+// one node at each step, and the children of `node` were asked for one step
+// before, so their own children can be asked for now and the waits overlap.
+// It reads both children, though, the one the lookup leaves too: in a small
+// map, whose nodes stay in the cache, nothing is waited for and those reads
+// are only extra work (a third of the time of six literal keys read again
+// and again in a map of 2,000, a sixth for Int keys in one of 2,000). So
+// lookups ask ahead only in maps of `FETCH_BELOW_FROM` keys or more; the two
+// kinds of loop are separate functions or inlined copies, as one loop
+// testing a flag at each step compiled to slower code for both.
+#define FETCH_BELOW_FROM 4096
+
+static inline __attribute__((always_inline)) void fetch_below(const MapNode *node) {
+    const MapNode *left = node->left;
+    const MapNode *right = node->right;
+    if (left != NULL) {
+        __builtin_prefetch(left->left);
+        __builtin_prefetch(left->right);
+    }
+    if (right != NULL) {
+        __builtin_prefetch(right->left);
+        __builtin_prefetch(right->right);
+    }
+}
+
+// Whether `node` is held by its parent only, for a tracked lookup: false
+// once any node on the way is shared. Without `owned`, nothing is read.
+static inline __attribute__((always_inline)) void note_holders(const MapNode *node,
+                                                               bool *owned) {
+    if (owned != NULL &&
+        atomic_load_explicit(&node->header.count, memory_order_relaxed) != 1) {
+        *owned = false;
+    }
+}
+
+// `destrier_map_find` for string keys: `compare_to_node` with its steps
+// kept in locals, as lookups are most of what maps do. With `owned`, it
+// also notes whether each node on the way has one holder (`note_holders`).
+// `fetch`, a constant at each use, asks ahead (`fetch_below`).
+static inline __attribute__((always_inline)) const MapNode *
+find_string_in(const MapNode *node, const String *text, bool *owned, bool fetch) {
+    uint64_t word = string_word(text, 0);
+    int64_t length = text->length;
+    if (length <= 8) {
+        while (node != NULL) {
+            note_holders(node, owned);
+            if (fetch) {
+                fetch_below(node);
+            }
+            int64_t order;
+            if (__builtin_expect(node->key_skip != 0, 0)) {
+                order = string_order(text, *(String *const *)node->entry);
+            } else if (word != node->key_word) {
+                order = word < node->key_word ? -1 : 1;
+            } else {
+                int64_t other = (int64_t)node->key_length;
+                order = length < other ? -1 : (length > other ? 1 : 0);
+            }
+            if (order == 0) {
+                return node;
+            }
+            node = order < 0 ? node->left : node->right;
+        }
+        return NULL;
+    }
+    int64_t low = 0;
+    int64_t high = 0;
+    int64_t word_skip = 0;
     while (node != NULL) {
-        int64_t order = compare_to_node(map, key, prefix, node);
+        note_holders(node, owned);
+        if (fetch) {
+            fetch_below(node);
+        }
+        int64_t known = low < high ? low : high;
+        int64_t skip = (int64_t)node->key_skip;
+        int64_t other = (int64_t)node->key_length;
+        int64_t order;
+        int64_t shared;
+        if (__builtin_expect(skip <= known, 1)) {
+            if (skip != word_skip) {
+                word_skip = skip;
+                word = string_word(text, skip);
+            }
+            uint64_t stored = node->key_word;
+            if (word != stored) {
+                order = word < stored ? -1 : 1;
+                shared = skip + __builtin_clzll(word ^ stored) / 8;
+                // Padding zeros are not bytes of either key.
+                shared = shared < other ? shared : other;
+                shared = shared < length ? shared : length;
+            } else if (other <= skip + 8 || length <= skip + 8) {
+                order = length < other ? -1 : (length > other ? 1 : 0);
+                shared = length < other ? length : other;
+            } else {
+                order = string_order_from(text, *(String *const *)node->entry, skip + 8, &shared);
+            }
+        } else {
+            order = string_order_from(text, *(String *const *)node->entry, known, &shared);
+        }
         if (order == 0) {
-            return node->entry + value_offset(map->key_type);
+            return node;
+        }
+        if (order < 0) {
+            high = shared;
+            node = node->left;
+        } else {
+            low = shared;
+            node = node->right;
+        }
+    }
+    return NULL;
+}
+
+// `destrier_map_find` for keys that are not strings (`owned` and `fetch` as
+// in `find_string_in`).
+static inline __attribute__((always_inline)) const MapNode *
+find_other_in(const Map *map, const MapNode *node, const void *key, bool *owned, bool fetch) {
+    KeyProbe probe = key_probe(map, key);
+    while (node != NULL) {
+        note_holders(node, owned);
+        if (fetch) {
+            fetch_below(node);
+        }
+        int64_t order = compare_to_node(map, &probe, node);
+        if (order == 0) {
+            return node;
         }
         node = order < 0 ? node->left : node->right;
     }
     return NULL;
 }
 
+// `find_string_in` for a plain lookup, in functions of their own (inlined in
+// `destrier_map_find`, its loop compiled to slower code): without asking
+// ahead for small maps, with it for big ones (`FETCH_BELOW_FROM`).
+static __attribute__((noinline)) const MapNode *find_string_near(const MapNode *node,
+                                                                 const String *text) {
+    return find_string_in(node, text, NULL, false);
+}
+
+static __attribute__((noinline)) const MapNode *find_string_far(const MapNode *node,
+                                                                const String *text) {
+    return find_string_in(node, text, NULL, true);
+}
+
+// `find_other_in` for a plain lookup, the same way.
+static __attribute__((noinline)) const MapNode *find_other_near(const Map *map, const void *key) {
+    return find_other_in(map, map->root, key, NULL, false);
+}
+
+static __attribute__((noinline)) const MapNode *find_other_far(const Map *map, const void *key) {
+    return find_other_in(map, map->root, key, NULL, true);
+}
+
+// The value slot for `key` (borrowed) inside the map, or NULL.
+void *destrier_map_find(Map *map, void *key) {
+    if (string_keys(map)) {
+        const String *text = *(String *const *)key;
+        const MapNode *found = map->length >= FETCH_BELOW_FROM ? find_string_far(map->root, text)
+                                                               : find_string_near(map->root, text);
+        return found == NULL ? NULL : (void *)(found->entry + value_offset(map->key_type));
+    }
+    const MapNode *found = map->length >= FETCH_BELOW_FROM ? find_other_far(map, key)
+                                                           : find_other_near(map, key);
+    return found == NULL ? NULL : (void *)(found->entry + value_offset(map->key_type));
+}
+
 // `destrier_map_find` that also keeps where it found the key, for a
 // `with` of the same key right after it. The compiler calls it for a `get`
 // inside the arguments of a `with` (`counts.with(key, (counts.get(key) ??
-// 0) + 1)`): keeping the turns costs plain lookups about a tenth.
+// 0) + 1)`). The lookup notes whether each node on the way has one holder,
+// so the `with` can change the found node without going down again.
 void *destrier_map_find_tracked(Map *map, void *key) {
-    MapNode *node = map->root;
-    uint64_t prefix = key_prefix(map, key);
-    // Directions taken, one bit per level (left = 0), kept only when the
-    // key is found. An AVL tree 64 levels deep would hold over 2^44 nodes,
-    // more than any memory, so one word is enough.
-    uint64_t turns = 0;
-    int64_t depth = 0;
-    while (node != NULL) {
-        int64_t order = compare_to_node(map, key, prefix, node);
-        if (order == 0) {
-            last_found.map = map;
-            last_found.node = node;
-            last_found.depth = depth;
-            last_found.turns = turns;
-            return node->entry + value_offset(map->key_type);
-        }
-        turns |= (uint64_t)(order > 0) << (depth & 63);
-        node = order < 0 ? node->left : node->right;
-        depth++;
+    // Read before the counts: a map sharing its nodes after this read
+    // changes the stamp, and one that did before it raised the counts
+    // read below (see `restamp`).
+    uint64_t stamp = atomic_load_explicit(&map->stamp, memory_order_acquire);
+    bool owned = true;
+    const MapNode *found;
+    if (string_keys(map)) {
+        const String *text = *(String *const *)key;
+        found = map->length >= FETCH_BELOW_FROM ? find_string_in(map->root, text, &owned, true)
+                                                : find_string_in(map->root, text, &owned, false);
+    } else {
+        found = map->length >= FETCH_BELOW_FROM
+                    ? find_other_in(map, map->root, key, &owned, true)
+                    : find_other_in(map, map->root, key, &owned, false);
     }
-    last_found.map = NULL;
-    return NULL;
+    if (found == NULL) {
+        last_found.map = NULL;
+        return NULL;
+    }
+    last_found.map = owned ? map : NULL;
+    last_found.stamp = stamp;
+    last_found.node = (MapNode *)found;
+    return (void *)(found->entry + value_offset(map->key_type));
+}
+
+// The end of a tracked lookup generated for class keys (src/codegen/library.rs,
+// `class_find_function`), which goes down the tree itself with the class's
+// `compare` inlined: the value slot of `node` (NULL when not found), kept as
+// `destrier_map_find_tracked` keeps it. `stamp` is the map's stamp read
+// before the lookup, `owned` whether each node on the way had one holder.
+void *destrier_map_found(Map *map, MapNode *node, uint64_t stamp, bool owned) {
+    if (node == NULL) {
+        last_found.map = NULL;
+        return NULL;
+    }
+    last_found.map = owned ? map : NULL;
+    last_found.stamp = stamp;
+    last_found.node = node;
+    return node->entry + value_offset(map->key_type);
 }
 
 // A copy with `key` set to `value`; both are owned and move in. `value` is
@@ -7012,7 +9459,12 @@ Map *destrier_map_with(Map *map, void *key, void *value) {
         memcpy(entry + value_offset(map->key_type), value, (size_t)map->value_type->size);
     }
     bool added = false;
-    MapNode *root = map_insert(map, map->root, entry, key_prefix(map, entry), &added);
+    KeyProbe probe = key_probe(map, entry);
+    MapNode *root = map_insert(map, map->root, entry, &probe, &added, whole_tree);
+    if (map->root != NULL) {
+        // Its nodes are now shared with the new map.
+        restamp(map);
+    }
     return map_with_root(map, root, map->length + (added ? 1 : 0));
 }
 
@@ -7022,8 +9474,11 @@ Map *destrier_map_without(Map *map, void *key) {
         destrier_retain(map);
         return map;
     }
-    return map_with_root(map, map_remove(map, map->root, key, key_prefix(map, key)),
-                        map->length - 1);
+    KeyProbe probe = key_probe(map, key);
+    MapNode *root = map_remove(map, map->root, &probe, whole_tree);
+    // Its nodes are now shared with the new map.
+    restamp(map);
+    return map_with_root(map, root, map->length - 1);
 }
 
 // ----- Maps changed in place --------------------------------------------------
@@ -7046,7 +9501,8 @@ static MapNode *own_node(const Map *map, MapNode *node) {
     if (only_holder(node)) {
         return node;
     }
-    MapNode *copy = build(map, share(node->left), share(node->right), node->entry, true);
+    MapNode *copy =
+        build(map, share(node->left), share(node->right), node->entry, true, node->key_skip);
     destrier_release(node);
     return copy;
 }
@@ -7054,27 +9510,48 @@ static MapNode *own_node(const Map *map, MapNode *node) {
 static inline void set_height(MapNode *node) {
     int64_t left = node_height(node->left);
     int64_t right = node_height(node->right);
-    node->height = (int32_t)(1 + (left > right ? left : right));
+    node->height = (int16_t)(1 + (left > right ? left : right));
 }
 
-// A node only its parent holds whose children changed, rotated in place when
-// one side is more than one level taller.
-static MapNode *rebalance_owned(const Map *map, MapNode *node) {
+// Gives a node only its parent holds the skip of a new place (see
+// `balance`). Keys of up to 8 bytes (and keys that are not strings, whose
+// `key_length` is 0) keep skip 0.
+static inline void move_skip(const Map *map, MapNode *node, uint16_t skip) {
+    if (node->key_length > 8 && node->key_skip != skip) {
+        node->key_skip = skip;
+        set_key_summary(map, node);
+    }
+}
+
+// `move_skip` to the skip of a new range.
+static inline void move_range(const Map *map, MapNode *node, KeyRange range) {
+    if (node->key_length > 8) {
+        move_skip(map, node, range_skip(map, node->entry, range));
+    }
+}
+
+// A node only its parent holds, at `range`, whose children changed,
+// rotated in place when one side is more than one level taller.
+static MapNode *rebalance_owned(const Map *map, MapNode *node, KeyRange range) {
     int64_t left_height = node_height(node->left);
     int64_t right_height = node_height(node->right);
+    uint16_t skip = node->key_skip;
     if (left_height > right_height + 1) {
         MapNode *left = own_node(map, node->left);
         if (node_height(left->left) < node_height(left->right)) {
             MapNode *middle = own_node(map, left->right);
             left->right = middle->left;
             set_height(left);
+            move_range(map, left, below_left(range, middle->entry));
             middle->left = left;
             left = middle;
         }
         node->left = left->right;
         set_height(node);
+        move_range(map, node, below_right(range, left->entry));
         left->right = node;
         set_height(left);
+        move_skip(map, left, skip);
         return left;
     }
     if (right_height > left_height + 1) {
@@ -7083,13 +9560,16 @@ static MapNode *rebalance_owned(const Map *map, MapNode *node) {
             MapNode *middle = own_node(map, right->left);
             right->left = middle->right;
             set_height(right);
+            move_range(map, right, below_right(range, middle->entry));
             middle->right = right;
             right = middle;
         }
         node->right = right->left;
         set_height(node);
+        move_range(map, node, below_left(range, right->entry));
         right->left = node;
         set_height(right);
+        move_skip(map, right, skip);
         return right;
     }
     set_height(node);
@@ -7097,19 +9577,21 @@ static MapNode *rebalance_owned(const Map *map, MapNode *node) {
 }
 
 // `map_insert` on an owned subtree that only its parent holds.
-static MapNode *map_insert_owned(const Map *map, MapNode *node, char *entry, uint64_t prefix,
-                                 bool *added) {
+static MapNode *map_insert_owned(const Map *map, MapNode *node, char *entry, KeyProbe *probe,
+                                 bool *added, KeyRange range) {
     if (node == NULL) {
         *added = true;
         intern_key(map, entry);
-        return build(map, NULL, NULL, entry, false);
+        return build(map, NULL, NULL, entry, false, probe_skip(probe));
     }
     node = own_node(map, node);
-    int64_t order = compare_to_node(map, entry, prefix, node);
+    int64_t order = compare_to_node(map, probe, node);
     if (order < 0) {
-        node->left = map_insert_owned(map, node->left, entry, prefix, added);
+        node->left =
+            map_insert_owned(map, node->left, entry, probe, added, below_left(range, node->entry));
     } else if (order > 0) {
-        node->right = map_insert_owned(map, node->right, entry, prefix, added);
+        node->right = map_insert_owned(map, node->right, entry, probe, added,
+                                       below_right(range, node->entry));
     } else {
         *added = false;
         keep_stored_key(map, entry, node);
@@ -7119,11 +9601,12 @@ static MapNode *map_insert_owned(const Map *map, MapNode *node, char *entry, uin
     }
     // A replaced value leaves every height as it was: no need to read the
     // children of each node on the path again.
-    return *added ? rebalance_owned(map, node) : node;
+    return *added ? rebalance_owned(map, node, range) : node;
 }
 
 // The smallest entry moved out to `out`, and the subtree without it.
-static MapNode *map_remove_smallest_owned(const Map *map, MapNode *node, char *out) {
+static MapNode *map_remove_smallest_owned(const Map *map, MapNode *node, char *out,
+                                          KeyRange range) {
     node = own_node(map, node);
     if (node->left == NULL) {
         MapNode *right = node->right;
@@ -7134,21 +9617,21 @@ static MapNode *map_remove_smallest_owned(const Map *map, MapNode *node, char *o
         destrier_release(node);
         return right;
     }
-    node->left = map_remove_smallest_owned(map, node->left, out);
-    return rebalance_owned(map, node);
+    node->left = map_remove_smallest_owned(map, node->left, out, below_left(range, node->entry));
+    return rebalance_owned(map, node, range);
 }
 
 // `map_remove` on an owned subtree that only its parent holds.
-static MapNode *map_remove_owned(const Map *map, MapNode *node, void *key, uint64_t prefix) {
+static MapNode *map_remove_owned(const Map *map, MapNode *node, KeyProbe *probe, KeyRange range) {
     node = own_node(map, node);
-    int64_t order = compare_to_node(map, key, prefix, node);
+    int64_t order = compare_to_node(map, probe, node);
     if (order < 0) {
-        node->left = map_remove_owned(map, node->left, key, prefix);
-        return rebalance_owned(map, node);
+        node->left = map_remove_owned(map, node->left, probe, below_left(range, node->entry));
+        return rebalance_owned(map, node, range);
     }
     if (order > 0) {
-        node->right = map_remove_owned(map, node->right, key, prefix);
-        return rebalance_owned(map, node);
+        node->right = map_remove_owned(map, node->right, probe, below_right(range, node->entry));
+        return rebalance_owned(map, node, range);
     }
     if (node->left == NULL || node->right == NULL) {
         MapNode *child = node->left == NULL ? node->right : node->left;
@@ -7158,35 +9641,32 @@ static MapNode *map_remove_owned(const Map *map, MapNode *node, void *key, uint6
         return child;
     }
     release_entry(map->key_type, map->value_type, node->entry);
-    node->right = map_remove_smallest_owned(map, node->right, node->entry);
+    // The next key moves into the entry; the rotations on the way back up
+    // run after it did, so they read it as the bound of the right side.
+    node->right =
+        map_remove_smallest_owned(map, node->right, node->entry, below_right(range, node->entry));
     set_key_summary(map, node);
-    return rebalance_owned(map, node);
+    return rebalance_owned(map, node, range);
 }
 
-// Replaces the entry of the key the thread's last lookup found in `map`
-// (which only the caller holds) when following that lookup's turns from the
-// root still leads to an equal key and only its parent holds each node on
-// the way; false, changing nothing, otherwise. A key has one place in the
-// tree, so a path from the root ending at an equal key is the key's path,
-// whatever happened to the map since the lookup.
-static bool replace_found(Map *map, char *entry, uint64_t prefix) {
+// Replaces the entry of the key the thread's last tracked lookup found in
+// `map` (which only the caller holds), when the map's stamp is the one that
+// lookup read (nothing changed the tree or shared its nodes since, and the
+// map is the same, not a new one at the same address) and the node's key is
+// equal to the new key; false, changing nothing, otherwise.
+static bool replace_found(Map *map, char *entry, const KeyProbe *probe) {
     if (last_found.map != map) {
         return false;
     }
     last_found.map = NULL;
-    if (last_found.depth >= 64) {
+    if (atomic_load_explicit(&map->stamp, memory_order_relaxed) != last_found.stamp) {
         return false;
     }
-    MapNode *node = map->root;
-    for (int64_t level = 0; level < last_found.depth; level++) {
-        if (node == NULL || !only_holder(node)) {
-            return false;
-        }
-        bool right = (last_found.turns >> level) & 1;
-        node = right ? node->right : node->left;
-    }
-    if (node != last_found.node || !only_holder(node) ||
-        compare_to_node(map, entry, prefix, node) != 0) {
+    MapNode *node = last_found.node;
+    // A copy: what this step learns is not about the place the key's
+    // insert goes down to.
+    KeyProbe fresh = *probe;
+    if (compare_to_node(map, &fresh, node) != 0) {
         return false;
     }
     keep_stored_key(map, entry, node);
@@ -7208,13 +9688,13 @@ Map *destrier_map_with_owned(Map *map, void *key, void *value) {
     if (map->value_type->size > 0) {
         memcpy(entry + value_offset(map->key_type), value, (size_t)map->value_type->size);
     }
-    uint64_t prefix = key_prefix(map, entry);
-    if (replace_found(map, entry, prefix)) {
-        return map;
+    KeyProbe probe = key_probe(map, entry);
+    if (!replace_found(map, entry, &probe)) {
+        bool added = false;
+        map->root = map_insert_owned(map, map->root, entry, &probe, &added, whole_tree);
+        map->length += added ? 1 : 0;
     }
-    bool added = false;
-    map->root = map_insert_owned(map, map->root, entry, prefix, &added);
-    map->length += added ? 1 : 0;
+    restamp(map);
     return map;
 }
 
@@ -7225,8 +9705,10 @@ Map *destrier_map_without_owned(Map *map, void *key) {
         destrier_release(map);
         return result;
     }
-    map->root = map_remove_owned(map, map->root, key, key_prefix(map, key));
+    KeyProbe probe = key_probe(map, key);
+    map->root = map_remove_owned(map, map->root, &probe, whole_tree);
     map->length--;
+    restamp(map);
     return map;
 }
 
@@ -7727,15 +10209,8 @@ static Iterator *range_start(Generator *generator) {
     return &iterator->iterator;
 }
 
-static void int_retain_slot(void *value) {
-    destrier_int_retain(*(int64_t *)value);
-}
-
-static void int_release_slot(void *value) {
-    destrier_int_release(*(int64_t *)value);
-}
-
-static const TypeInfo int_type = {sizeof(int64_t), int_retain_slot, int_release_slot};
+static const TypeInfo int_type = {sizeof(int64_t), destrier_retain_int_slot,
+                                  destrier_release_int_slot};
 
 static void range_drop(Object *object) {
     Range *range = (Range *)object;
@@ -7823,6 +10298,8 @@ typedef struct Mapped {
     void *adapter;
     // Set when the function is pure: how long calls take, for the pool.
     BlockProfile *profile;
+    // Set for a named function: its calls as one loop (see `Bulk`).
+    Bulk bulk;
 } Mapped;
 
 static Iterator *batch_start(Generator *generator, bool filter);
@@ -7921,6 +10398,7 @@ static Generator *mapped_new(Generator *source, Closure *function, void *adapter
     destrier_retain(function);
     mapped->function = function;
     mapped->adapter = adapter;
+    mapped->bulk = NULL;
     return &mapped->generator;
 }
 
@@ -7930,13 +10408,51 @@ Generator *destrier_generator_map(Generator *source, Closure *function, Adapter1
     return mapped_new(source, function, (void *)adapter, result, map_start, profile);
 }
 
+// `map` over a named function, whose calls the compiler gave as one loop.
+Generator *destrier_generator_map_bulk(Generator *source, Closure *function, Adapter1 adapter,
+                                      const TypeInfo *result, BlockProfile *profile, Bulk bulk) {
+    Generator *generator =
+        mapped_new(source, function, (void *)adapter, result, map_start, profile);
+    ((Mapped *)generator)->bulk = bulk;
+    return generator;
+}
+
 Generator *destrier_generator_filter(Generator *source, Closure *function, Adapter1 adapter,
                                     BlockProfile *profile) {
     return mapped_new(source, function, (void *)adapter, source->element, filter_start, profile);
 }
 
+static List *mapped_range_to_list(Mapped *mapped, int64_t first, int64_t count);
+
+// The first value and the number of values of a range of small Ints.
+static bool range_count(Generator *generator, int64_t *first, int64_t *count) {
+    if (generator->start != range_start) {
+        return false;
+    }
+    Range *range = (Range *)generator;
+    if (!is_small(range->start) || !is_small(range->end)) {
+        return false;
+    }
+    int64_t start = small_value(range->start);
+    int64_t end = small_value(range->end) + (range->inclusive ? 1 : 0);
+    *first = start;
+    *count = end > start ? end - start : 0;
+    return true;
+}
+
 List *destrier_generator_to_list(Generator *generator) {
     const TypeInfo *element = generator->element;
+    // A pure function over a range, `(0..n).map(f)` or `for i in 0..n {...}`:
+    // the length is known, so the calls write their results into the list
+    // itself, in batches, instead of one by one through an iterator into a
+    // list that grows.
+    int64_t first, count;
+    if (generator->start == map_start && generator->pure && !start_in_order &&
+        ((Mapped *)generator)->profile != NULL &&
+        range_count(((Mapped *)generator)->source, &first, &count) && count > 0 &&
+        count <= ((int64_t)1 << 40) / element->size) {
+        return mapped_range_to_list((Mapped *)generator, first, count);
+    }
     int64_t capacity = 8;
     List *list = destrier_list_new(element, capacity);
     list->length = 0;
@@ -8024,6 +10540,9 @@ struct BlockProfile {
     // shallowest stack depth (see `stack_depth`) at which a run gained too
     // little, or 0 while no run did.
     _Atomic int64_t depth_limit;
+    // The order `run_in_order` runs the block's nodes in, worked out on its
+    // first run in order (see `in_order_plan`), or NULL.
+    _Atomic(int32_t *) order;
 };
 
 typedef struct BlockInfo {
@@ -8510,9 +11029,15 @@ static _Thread_local bool running_split;
 
 // A block runs on the pool when the pool has room and the block's past runs
 // held enough work that could overlap. Its first runs always use the pool, and now and then
-// (one block in 1024 per thread) one is tried again while threads are idle,
-// so a block whose work grew (or whose first calls were the short ones of a
-// recursion) gets another chance.
+// (one block in 1024 per thread) one that came close to the line is tried
+// again while threads are idle, so a block whose work grew (or whose first
+// calls were the short ones of a recursion) gets another chance. A block far
+// below the line is not: waking a thread for it costs more than its whole
+// run (in a JSON parse, 400 such tries of blocks gaining 1 us each cost 30
+// ms on 4 threads), and its timed runs in order (`run_in_order`, one in 256)
+// already move its average when its work grows.
+#define WORTH_TRYING_AGAIN (WORTH_SPLITTING / 4)
+
 static bool should_run_in_parallel(const BlockInfo *info) {
     if (thread_count <= 1 || serial_thread ||
         atomic_load_explicit(&queued, memory_order_relaxed) >= thread_count ||
@@ -8528,10 +11053,12 @@ static bool should_run_in_parallel(const BlockInfo *info) {
     if (atomic_load_explicit(&info->profile->runs, memory_order_relaxed) < 4) {
         return true;
     }
-    if (atomic_load_explicit(&info->profile->average, memory_order_relaxed) >= WORTH_SPLITTING) {
+    int64_t average = atomic_load_explicit(&info->profile->average, memory_order_relaxed);
+    if (average >= WORTH_SPLITTING) {
         return true;
     }
-    return (tick & 1023) == 0 && atomic_load_explicit(&sleepers, memory_order_relaxed) > 0;
+    return (tick & 1023) == 0 && average >= WORTH_TRYING_AGAIN &&
+           atomic_load_explicit(&sleepers, memory_order_relaxed) > 0;
 }
 
 static int64_t stack_depth(void);
@@ -8651,50 +11178,106 @@ int32_t destrier_run_block(const BlockInfo *info, void *frame) {
     return run_in_order(info, frame);
 }
 
-// What a block run in order keeps track of.
-typedef struct InOrder {
-    const BlockInfo *info;
-    void *frame;
-    Block *block;
-    int32_t *waiting;  // per helper: edges not done yet, or -1 once it ran
-    int64_t *work;     // per node, when the run is measured, or NULL
-} InOrder;
-
-static int32_t run_measured(InOrder *run, int32_t node) {
-    if (run->work == NULL) {
-        return run->info->nodes[node].run(run->frame, run->block, node);
+// The order a block's nodes run in on one thread: each statement in source
+// order, each followed by the helpers that it was the last thing they waited
+// for (and the helpers waiting for those in turn), then the helpers that
+// wait for no statement. The edges are the same on every run, so this is
+// worked out once per block and kept in its profile; running in order is
+// then a loop over the plan. The plan is its length, then that many nodes.
+static int32_t *plan_in_order(const BlockInfo *info) {
+    int32_t count = info->node_count;
+    int32_t statements = info->statement_count;
+    int32_t helper_count = count - statements;
+    int32_t *waiting = allocate_bytes((size_t)helper_count * sizeof(int32_t) + 1);
+    for (int32_t index = 0; index < helper_count; index++) {
+        waiting[index] = info->nodes[statements + index].predecessors;
     }
-    int64_t started = now();
-    int64_t outer_waited = waited;
-    int64_t outer_awaited = awaited_work;
-    int32_t result = run->info->nodes[node].run(run->frame, run->block, node);
-    run->work[node] = now() - started - (waited - outer_waited) + (awaited_work - outer_awaited);
-    return result;
+    int64_t capacity = (int64_t)count + 1;
+    int32_t *plan = allocate_bytes((size_t)capacity * sizeof(int32_t));
+    int64_t length = 0;
+    // The nodes whose helpers are still to look at, deepest last.
+    int32_t *stack = allocate_bytes((size_t)count * sizeof(int32_t) + 1);
+    int32_t *positions = allocate_bytes((size_t)count * sizeof(int32_t) + 1);
+    for (int32_t statement = 0; statement <= statements; statement++) {
+        int32_t depth = 0;
+        if (statement < statements) {
+            plan[++length] = statement;
+            stack[0] = statement;
+            positions[0] = 0;
+            depth = 1;
+        } else {
+            // Helpers waiting for no statement (run without the ones they
+            // release, as before).
+            for (int32_t index = 0; index < helper_count; index++) {
+                if (waiting[index] != -1) {
+                    if (length + 1 >= capacity) {
+                        capacity *= 2;
+                        plan = realloc(plan, (size_t)capacity * sizeof(int32_t));
+                        if (plan == NULL) {
+                            out_of_memory();
+                        }
+                    }
+                    plan[++length] = statements + index;
+                }
+            }
+        }
+        while (depth > 0) {
+            const NodeInfo *node_info = &info->nodes[stack[depth - 1]];
+            if (positions[depth - 1] == node_info->successor_count) {
+                depth--;
+                continue;
+            }
+            int32_t helper = node_info->successors[positions[depth - 1]++].node;
+            if (helper < statements || --waiting[helper - statements] != 0) {
+                continue;
+            }
+            waiting[helper - statements] = -1;
+            if (length + 1 >= capacity) {
+                capacity *= 2;
+                plan = realloc(plan, (size_t)capacity * sizeof(int32_t));
+                if (plan == NULL) {
+                    out_of_memory();
+                }
+            }
+            plan[++length] = helper;
+            if (depth < count) {
+                stack[depth] = helper;
+                positions[depth] = 0;
+                depth++;
+            }
+        }
+    }
+    plan[0] = (int32_t)length;
+    free(stack);
+    free(positions);
+    free(waiting);
+    return plan;
 }
 
-// Runs the helpers waiting for `node` that wait for nothing else any more,
-// and those waiting for them in turn.
-static void run_ready_helpers(InOrder *run, int32_t node) {
-    const BlockInfo *info = run->info;
-    const NodeInfo *node_info = &info->nodes[node];
-    for (int32_t index = 0; index < node_info->successor_count; index++) {
-        int32_t helper = node_info->successors[index].node;
-        if (helper < info->statement_count) {
-            continue;
-        }
-        if (--run->waiting[helper - info->statement_count] == 0) {
-            run_measured(run, helper);
-            run->waiting[helper - info->statement_count] = -1;
-            run_ready_helpers(run, helper);
-        }
+// The block's plan, kept in its profile. Only for blocks the compiler made:
+// a block the runtime builds (`keyed_run`) has no helpers and needs none.
+static const int32_t *in_order_plan(const BlockInfo *info) {
+    int32_t *plan = atomic_load_explicit(&info->profile->order, memory_order_acquire);
+    if (plan != NULL) {
+        return plan;
     }
+    plan = plan_in_order(info);
+    int32_t *expected = NULL;
+    if (!atomic_compare_exchange_strong_explicit(&info->profile->order, &expected, plan,
+                                                 memory_order_acq_rel, memory_order_acquire)) {
+        // Another thread kept its own, which is the same.
+        free(plan);
+        plan = expected;
+    }
+    return plan;
 }
 
 // Runs a block's nodes in source order on this thread, returning like
 // `run_on_pool`. No node runs elsewhere, so nothing here is shared, and a
 // panic in a node goes straight up: the nodes before it are done, and the
-// ones after it would be skipped. One run in 256 times each node, to learn
-// what the pool could gain.
+// ones after it would be skipped. With more than one thread, one run in 256
+// times each node, to learn what the pool could gain; with one thread there
+// is nothing to learn, and a run is a loop of calls.
 static int32_t run_in_order(const BlockInfo *info, void *frame) {
     if (statistics) {
         atomic_fetch_add(&sequential_blocks, 1);
@@ -8704,54 +11287,59 @@ static int32_t run_in_order(const BlockInfo *info, void *frame) {
         }
     }
     int32_t count = info->node_count;
-    int32_t helper_count = count - info->statement_count;
-    bool timed = info->profile != NULL && (tick & 255) == 0;
-    // Room for the helpers' counts and, when measured, two numbers a node.
-    size_t bytes = (size_t)helper_count * sizeof(int32_t) +
-                   (timed ? (size_t)count * 2 * sizeof(int64_t) : 0);
-    _Alignas(8) char few[256];
-    char *memory = bytes <= sizeof(few) ? few : allocate_bytes(bytes);
+    int32_t statements = info->statement_count;
+    const NodeInfo *nodes = info->nodes;
+    const int32_t *plan = NULL;
+    int32_t *own_plan = NULL;
+    if (statements < count) {
+        if (info->profile != NULL) {
+            plan = in_order_plan(info);
+        } else {
+            plan = own_plan = plan_in_order(info);
+        }
+    }
+    int32_t steps = plan != NULL ? plan[0] : count;
     Block block;
     block.info = info;
     block.frame = frame;
     block.parallel = false;
-    InOrder run = {info, frame, &block, NULL, NULL};
-    if (timed) {
-        run.work = (int64_t *)memory;
-        memset(run.work, 0, (size_t)count * sizeof(int64_t));
-        run.waiting = (int32_t *)(memory + (size_t)count * 2 * sizeof(int64_t));
-    } else {
-        run.waiting = (int32_t *)memory;
-    }
-    for (int32_t index = 0; index < helper_count; index++) {
-        run.waiting[index] = info->nodes[info->statement_count + index].predecessors;
-    }
     int32_t exit = -1;
-    for (int32_t node = 0; node < info->statement_count; node++) {
-        if (run_measured(&run, node) != 0) {
-            exit = node;
-            break;
-        }
-        if (helper_count > 0) {
-            run_ready_helpers(&run, node);
-        }
-    }
-    if (exit < 0) {
-        // Helpers waiting for no statement.
-        for (int32_t index = 0; index < helper_count; index++) {
-            if (run.waiting[index] != -1) {
-                run_measured(&run, info->statement_count + index);
+    bool timed = info->profile != NULL && thread_count > 1 && (tick & 255) == 0;
+    if (!timed) {
+        for (int32_t step = 0; step < steps; step++) {
+            int32_t node = plan != NULL ? plan[step + 1] : step;
+            if (nodes[node].run(frame, &block, node) != 0 && node < statements) {
+                exit = node;
+                break;
             }
         }
-    }
-    if (timed) {
-        int64_t gain = parallel_gain(info, run.work, run.work + count);
+    } else {
+        // Two numbers a node: its work, and room for `parallel_gain`.
+        // On the stack when small, as a panic leaves without freeing.
+        _Alignas(8) char few[256];
+        size_t bytes = (size_t)count * 2 * sizeof(int64_t);
+        int64_t *work = bytes <= sizeof(few) ? (int64_t *)few : allocate_bytes(bytes);
+        memset(work, 0, (size_t)count * sizeof(int64_t));
+        for (int32_t step = 0; step < steps; step++) {
+            int32_t node = plan != NULL ? plan[step + 1] : step;
+            int64_t started = now();
+            int64_t outer_waited = waited;
+            int64_t outer_awaited = awaited_work;
+            int32_t result = nodes[node].run(frame, &block, node);
+            work[node] = now() - started - (waited - outer_waited) + (awaited_work - outer_awaited);
+            if (result != 0 && node < statements) {
+                exit = node;
+                break;
+            }
+        }
+        int64_t gain = parallel_gain(info, work, work + count);
         record_run(info->profile, gain);
         record_depth(info->profile, stack_depth(), gain);
+        if (work != (int64_t *)few) {
+            free(work);
+        }
     }
-    if (memory != few) {
-        free(memory);
-    }
+    free(own_plan);
     if (statistics && --node_depth == 0) {
         atomic_fetch_sub(&busy_threads, 1);
     }
@@ -8802,6 +11390,8 @@ static int32_t run_on_pool(const BlockInfo *info, void *frame) {
         atomic_init(&block.released[edge], false);
     }
 
+    // Other threads may touch objects from now on (see `destrier_sharing`).
+    sharing_begin();
     // Pushed last to first, so this thread takes them in source order and
     // other threads steal from the end.
     for (int32_t node = count - 1; node >= 0; node--) {
@@ -8815,6 +11405,7 @@ static int32_t run_on_pool(const BlockInfo *info, void *frame) {
     // around the recursion, say) could keep it long after its own block is
     // done, holding up whatever waits for the statement.
     help_until_done(&block.remaining, false, split ? block.depth : INT64_MIN);
+    sharing_end();
     waited += now() - started;
     awaited_work += atomic_load_explicit(&block.work, memory_order_relaxed);
     if (info->profile != NULL) {
@@ -8947,35 +11538,91 @@ bool destrier_same_file(const String *first, const String *second) {
 typedef struct Batch {
     Closure *function;
     void *adapter;
-    char *arguments;  // moved into the calls
+    char *arguments;  // moved into the calls, or borrowed when `copied` is set
     int64_t argument_size;
     char *results;
     int64_t result_size;
     int64_t count;
     int64_t chunk;
-    char **panics;  // per element: the message of its panic, or NULL
+    // Per element: the message of its panic, or NULL. NULL until a call
+    // panics when no array was given (a million elements made it 8 MB).
+    _Atomic(char **) panics;
+    // When set, each call gets a retained copy of its argument, made by the
+    // thread running it (the elements of a list stay in the list).
+    const TypeInfo *copied;
+    // When set, the calls of a chunk run as one loop (see `Bulk`).
+    Bulk bulk;
 } Batch;
 
+static char **no_panics(int64_t count);
+
+static void batch_panicked(Batch *batch, int64_t index, char *message) {
+    char **panics = atomic_load(&batch->panics);
+    if (panics == NULL) {
+        char **fresh = no_panics(batch->count);
+        if (atomic_compare_exchange_strong(&batch->panics, &panics, fresh)) {
+            panics = fresh;
+        } else {
+            free(fresh);
+        }
+    }
+    panics[index] = message;
+}
+
+// Runs the calls of one chunk. One jump point serves the whole chunk: a
+// panic records its message at the element that raised it and the calls go
+// on from the next element (a jump point per call cost more than the call
+// in a `map` over a short function).
 static int32_t batch_chunk(void *frame, Block *block, int32_t node) {
     (void)block;
     Batch *batch = frame;
     int64_t first = (int64_t)node * batch->chunk;
     int64_t last = first + batch->chunk < batch->count ? first + batch->chunk : batch->count;
-    for (volatile int64_t index = first; index < last; index++) {
-        Boundary here;
-        here.outer = boundary;
+    Adapter1 adapter = (Adapter1)batch->adapter;
+    const TypeInfo *copied = batch->copied;
+    int64_t size = batch->argument_size;
+    _Alignas(16) char copy[size > 0 ? size : 1];
+    volatile int64_t next = first;  // read again after a panic jumps back
+    Boundary here;
+    here.outer = boundary;
+    while (next < last) {
         if (sigsetjmp(here.jump, 0) == 0) {
             boundary = &here;
-            ((Adapter1)batch->adapter)(batch->function,
-                                       batch->arguments + index * batch->argument_size,
-                                       batch->results + index * batch->result_size);
+            if (batch->bulk != NULL) {
+                batch->bulk(batch->function, batch->arguments, size, batch->results,
+                            batch->result_size, next, last, &next, copied != NULL);
+                next = last;
+                continue;
+            }
+            for (int64_t index = next; index < last; index++) {
+                next = index;
+                char *argument = batch->arguments + index * size;
+                if (copied != NULL) {
+                    memcpy(copy, argument, (size_t)size);
+                    if (copied->retain != NULL) {
+                        copied->retain(copy);
+                    }
+                    argument = copy;
+                }
+                adapter(batch->function, argument, batch->results + index * batch->result_size);
+            }
+            next = last;
         } else {
-            batch->panics[index] = panic_message;
+            batch_panicked(batch, next, panic_message);
             panic_message = NULL;
+            next = next + 1;
         }
-        boundary = here.outer;
     }
+    boundary = here.outer;
     return 0;
+}
+
+// Whether this thread's blocks and batches can only run here: the pool has
+// one thread, or the thread is outside it. Then nothing is timed, and a
+// `map` or `filter` over a list is a plain loop.
+static inline bool runs_alone(void) {
+    ensure_pool();
+    return thread_count <= 1 || serial_thread;
 }
 
 // Below this many nanoseconds of work in its calls, a batch runs on the
@@ -8985,15 +11632,30 @@ static int32_t batch_chunk(void *frame, Block *block, int32_t node) {
 // than alone.
 #define BATCH_WORTH_SPLITTING (4 * WORTH_SPLITTING)
 
+// Whether `count` calls whose profile holds the average work of one call
+// should run on the pool: the pool has room, and their first runs, or
+// enough work in all.
+static bool batch_wanted(BlockProfile *profile, int64_t count) {
+    if (count < 2 || runs_alone() ||
+        atomic_load_explicit(&queued, memory_order_relaxed) >= thread_count) {
+        return false;
+    }
+    int64_t runs = atomic_load_explicit(&profile->runs, memory_order_relaxed);
+    int64_t average = atomic_load_explicit(&profile->average, memory_order_relaxed);
+    return runs < 4 || average * count >= BATCH_WORTH_SPLITTING;
+}
+
 // Runs the calls of a batch, on the pool when the calls are long enough.
 // The profile holds the average work of one call.
 static void run_batch(Batch *batch, BlockProfile *profile) {
     ensure_pool();
-    int64_t runs = atomic_load_explicit(&profile->runs, memory_order_relaxed);
-    int64_t average = atomic_load_explicit(&profile->average, memory_order_relaxed);
-    bool parallel = thread_count > 1 && !serial_thread && batch->count >= 2 &&
-                    atomic_load(&queued) < thread_count &&
-                    (runs < 4 || average * batch->count >= BATCH_WORTH_SPLITTING);
+    if (runs_alone()) {
+        // Nothing to learn: the calls run here whatever they cost.
+        batch->chunk = batch->count;
+        batch_chunk(batch, NULL, 0);
+        return;
+    }
+    bool parallel = batch_wanted(profile, batch->count);
     int64_t started = now();
     int64_t outer_waited = waited;
     int64_t outer_awaited = awaited_work;
@@ -9022,21 +11684,26 @@ static void run_batch(Batch *batch, BlockProfile *profile) {
 }
 
 // Raises the first panic of a batch, after freeing the other messages.
+// Raises the first panic of a batch whose panics array it made, after
+// freeing the array and the other messages.
 static void raise_first_panic(Batch *batch) {
+    char **panics = atomic_load(&batch->panics);
+    if (panics == NULL) {
+        return;
+    }
     char *first = NULL;
     for (int64_t index = 0; index < batch->count; index++) {
-        if (batch->panics[index] == NULL) {
+        if (panics[index] == NULL) {
             continue;
         }
         if (first == NULL) {
-            first = batch->panics[index];
+            first = panics[index];
         } else {
-            free(batch->panics[index]);
+            free(panics[index]);
         }
     }
-    if (first != NULL) {
-        raise_panic(first);
-    }
+    free(panics);
+    raise_panic(first);
 }
 
 // Copies of a list's elements, each retained, to move into calls.
@@ -9046,7 +11713,7 @@ static char *retained_copies(List *list) {
     memcpy(copies, list->data, (size_t)(list->length * size));
     if (list->element->retain != NULL) {
         for (int64_t index = 0; index < list->length; index++) {
-            list->element->retain(copies + index * size);
+            slot_retain(list->element, copies + index * size);
         }
     }
     return copies;
@@ -9060,53 +11727,360 @@ static char **no_panics(int64_t count) {
     return panics;
 }
 
+// See `destrier_generator_to_list`.
+static List *mapped_range_to_list(Mapped *mapped, int64_t first, int64_t count) {
+    const TypeInfo *element = mapped->generator.element;
+    List *list = destrier_list_new(element, count);
+    list->length = 0;
+    int64_t window = count < 65536 ? count : 65536;
+    int64_t *arguments = allocate_bytes((size_t)window * sizeof(int64_t));
+    for (int64_t done = 0; done < count;) {
+        int64_t size = count - done < window ? count - done : window;
+        for (int64_t index = 0; index < size; index++) {
+            arguments[index] = small_word(first + done + index);
+        }
+        Batch batch = {mapped->function, mapped->adapter, (char *)arguments, sizeof(int64_t),
+                       list->data + done * element->size, element->size, size, 0,
+                       no_panics(size), NULL, mapped->bulk};
+        run_batch(&batch, mapped->profile);
+        for (int64_t index = 0; index < size; index++) {
+            if (batch.panics[index] == NULL) {
+                continue;
+            }
+            // As the values are handed out in order: those before the
+            // panic are in the list, those after it are dropped.
+            list->length = done + index;
+            for (int64_t later = index + 1; later < size; later++) {
+                if (batch.panics[later] != NULL) {
+                    free(batch.panics[later]);
+                    batch.panics[later] = NULL;
+                } else if (element->release != NULL) {
+                    element->release(list->data + (done + later) * element->size);
+                }
+            }
+            char *message = batch.panics[index];
+            free(batch.panics);
+            free(arguments);
+            destrier_release(list);
+            raise_panic(message);
+        }
+        free(batch.panics);
+        done += size;
+        list->length = done;
+    }
+    free(arguments);
+    return list;
+}
+
+// ----- Folds on the pool ------------------------------------------------------
+//
+// A `fold` whose function adds (or multiplies) a pure value of each item to
+// the total, `total + f(item)` on `Int`, can fold parts of its items apart
+// and add the parts' totals at the end: the result is the same number, as
+// `+` and `*` on `Int` never round and do not care about grouping or order
+// (see src/codegen/fold.rs). The compiler asks `destrier_fold_chunks` how
+// many parts to make; for more than one, it calls `destrier_fold_run` with a
+// function folding one part, starting from `0` (or `1`), into `out`.
+
+typedef void (*FoldChunk)(void *frame, int64_t chunk, void *out);
+
+typedef struct FoldRun {
+    void *frame;
+    FoldChunk chunk;
+    char *partials;
+    int64_t size;
+    char **panics;  // per part: the message of its panic, or NULL
+} FoldRun;
+
+static int32_t fold_chunk_node(void *frame, Block *block, int32_t node) {
+    (void)block;
+    FoldRun *run = frame;
+    Boundary here;
+    here.outer = boundary;
+    if (sigsetjmp(here.jump, 0) == 0) {
+        boundary = &here;
+        run->chunk(run->frame, node, run->partials + (int64_t)node * run->size);
+    } else {
+        run->panics[node] = panic_message;
+        panic_message = NULL;
+    }
+    boundary = here.outer;
+    return 0;
+}
+
+// The most parts a fold is cut into.
+#define FOLD_MOST_CHUNKS 256
+
+// How many parts to fold `count` items in: 1 (fold them in order) unless
+// the pool has room and the fold's past runs held enough work per item
+// (the profile holds the average work of one item, as for `map`).
+int64_t destrier_fold_chunks(int64_t count, BlockProfile *profile) {
+    if (count < 2) {
+        return 1;
+    }
+    ensure_pool();
+    if (thread_count <= 1 || serial_thread ||
+        atomic_load_explicit(&queued, memory_order_relaxed) >= thread_count ||
+        in_atomic_group()) {
+        return 1;
+    }
+    int64_t runs = atomic_load_explicit(&profile->runs, memory_order_relaxed);
+    int64_t average = atomic_load_explicit(&profile->average, memory_order_relaxed);
+    if (runs >= 4 && average * count < BATCH_WORTH_SPLITTING) {
+        return 1;
+    }
+    int64_t chunks = (int64_t)thread_count * 4;
+    if (chunks > FOLD_MOST_CHUNKS) {
+        chunks = FOLD_MOST_CHUNKS;
+    }
+    return chunks < count ? chunks : count;
+}
+
+// Folds `chunks` parts of `count` items on the pool, each part's total
+// (owned, of type `total`) stored in the buffer this returns, in order of
+// the parts; `destrier_fold_free` frees the buffer. A panic in a part is
+// raised once all parts are done: the first part's that panicked, which is
+// the panic of the first item that panics, as in order.
+void *destrier_fold_run(void *frame, int64_t chunks, FoldChunk chunk, BlockProfile *profile,
+                        int64_t count, const TypeInfo *total) {
+    ensure_pool();
+    char *partials = allocate_bytes((size_t)(chunks * total->size) + 1);
+    FoldRun run = {frame, chunk, partials, total->size, no_panics(chunks)};
+    int64_t started = now();
+    int64_t outer_waited = waited;
+    int64_t outer_awaited = awaited_work;
+    NodeInfo *nodes = allocate_bytes((size_t)chunks * sizeof(NodeInfo));
+    for (int64_t index = 0; index < chunks; index++) {
+        nodes[index] = (NodeInfo){fold_chunk_node, 0, 0, NULL};
+    }
+    BlockInfo info = {(int32_t)chunks, 0, nodes, NULL, (int32_t)chunks};
+    run_on_pool(&info, &run);
+    free(nodes);
+    int64_t work = now() - started - (waited - outer_waited) + (awaited_work - outer_awaited);
+    record_average(profile, work / count, 0, BATCH_WORTH_SPLITTING / count);
+    char *first = NULL;
+    for (int64_t index = 0; index < chunks; index++) {
+        if (run.panics[index] == NULL) {
+            continue;
+        }
+        if (first == NULL) {
+            first = run.panics[index];
+        } else {
+            free(run.panics[index]);
+        }
+    }
+    if (first != NULL) {
+        for (int64_t index = 0; index < chunks; index++) {
+            if (run.panics[index] == NULL && total->release != NULL) {
+                total->release(partials + index * total->size);
+            }
+        }
+        free(run.panics);
+        free(partials);
+        raise_panic(first);
+    }
+    free(run.panics);
+    return partials;
+}
+
+void destrier_fold_free(void *partials) {
+    free(partials);
+}
+
+// A `map` or `filter` over a list that stays on this thread is a plain
+// loop, like on one thread: setting up a batch (copies of the elements, a
+// slot for each one's panic) cost more than the calls of a short function.
+// One such loop in 16 per thread is timed, so that the profile learns when
+// the calls grow worth the pool.
+static _Thread_local uint32_t list_loops;
+
+typedef struct LoopTiming {
+    int64_t started;
+    int64_t waited;
+    int64_t awaited;
+} LoopTiming;
+
+static inline bool loop_timed(LoopTiming *timing) {
+    if ((++list_loops & 15) != 0) {
+        return false;
+    }
+    timing->started = now();
+    timing->waited = waited;
+    timing->awaited = awaited_work;
+    return true;
+}
+
+static void loop_record(LoopTiming *timing, BlockProfile *profile, int64_t count) {
+    int64_t work = now() - timing->started - (waited - timing->waited) +
+                   (awaited_work - timing->awaited);
+    record_average(profile, work / count, 0, BATCH_WORTH_SPLITTING / count);
+}
+
 // `profile` is NULL unless the compiler knows the function is pure.
-List *destrier_list_map(List *list, Closure *function, Adapter1 adapter, const TypeInfo *result,
-                       BlockProfile *profile) {
-    if (profile == NULL || list->length < 2) {
-        return list_map_in_order(list, function, adapter, result);
+static List *list_map(List *list, Closure *function, Adapter1 adapter, const TypeInfo *result,
+                      BlockProfile *profile, Bulk bulk) {
+    if (profile == NULL || list->length < 2 || runs_alone()) {
+        return list_map_in_order(list, function, adapter, result, bulk);
+    }
+    if (!batch_wanted(profile, list->length)) {
+        LoopTiming timing;
+        bool timed = loop_timed(&timing);
+        List *mapped = list_map_in_order(list, function, adapter, result, bulk);
+        if (timed) {
+            loop_record(&timing, profile, list->length);
+        }
+        return mapped;
     }
     List *mapped = destrier_list_new(result, list->length);
     memset(mapped->data, 0, (size_t)(list->length * result->size));
-    Batch batch = {function, (void *)adapter, retained_copies(list), list->element->size,
-                   mapped->data, result->size, list->length, 0, no_panics(list->length)};
+    Batch batch = {function,     (void *)adapter, list->data,   list->element->size,
+                   mapped->data, result->size,    list->length, 0,
+                   NULL,         list->element,   bulk};
     run_batch(&batch, profile);
-    free(batch.arguments);
     raise_first_panic(&batch);
-    free(batch.panics);
     return mapped;
 }
 
-List *destrier_list_filter(List *list, Closure *function, Adapter1 adapter, BlockProfile *profile) {
-    if (profile == NULL || list->length < 2) {
-        return list_filter_in_order(list, function, adapter);
+List *destrier_list_map(List *list, Closure *function, Adapter1 adapter, const TypeInfo *result,
+                        BlockProfile *profile) {
+    return list_map(list, function, adapter, result, profile, NULL);
+}
+
+// `map` over a named function, whose calls the compiler gave as one loop.
+List *destrier_list_map_bulk(List *list, Closure *function, Adapter1 adapter,
+                             const TypeInfo *result, BlockProfile *profile, Bulk bulk) {
+    return list_map(list, function, adapter, result, profile, bulk);
+}
+
+static List *list_filter(List *list, Closure *function, Adapter1 adapter, BlockProfile *profile,
+                         Bulk bulk) {
+    if (profile == NULL || list->length < 2 || runs_alone()) {
+        return list_filter_in_order(list, function, adapter, bulk);
+    }
+    if (!batch_wanted(profile, list->length)) {
+        LoopTiming timing;
+        bool timed = loop_timed(&timing);
+        List *kept = list_filter_in_order(list, function, adapter, bulk);
+        if (timed) {
+            loop_record(&timing, profile, list->length);
+        }
+        return kept;
     }
     const TypeInfo *element = list->element;
     bool *keep = calloc((size_t)list->length, sizeof(bool));
     if (keep == NULL) {
         out_of_memory();
     }
-    Batch batch = {function, (void *)adapter, retained_copies(list), element->size,
-                   (char *)keep, sizeof(bool), list->length, 0, no_panics(list->length)};
+    Batch batch = {function,     (void *)adapter, list->data,   element->size,
+                   (char *)keep, sizeof(bool),    list->length, 0,
+                   NULL,         element,         bulk};
     run_batch(&batch, profile);
-    free(batch.arguments);
     raise_first_panic(&batch);
-    free(batch.panics);
-    List *kept = destrier_list_new(element, list->length);
-    kept->length = 0;
-    for (int64_t index = 0; index < list->length; index++) {
-        if (!keep[index]) {
-            continue;
-        }
-        char *slot = list->data + index * element->size;
-        memcpy(kept->data + kept->length * element->size, slot, (size_t)element->size);
-        if (element->retain != NULL) {
-            element->retain(slot);
-        }
-        kept->length++;
-    }
+    List *kept = list_kept(list, keep);
     free(keep);
     return kept;
+}
+
+// `map` over a named function on a list the caller gives up (a temporary,
+// or a binding read for the last time). When nothing else holds the list
+// and the results take as much room as the elements, each result goes in
+// the slot of its element, which the call takes: no second list.
+List *destrier_list_map_owned_bulk(List *list, Closure *function, Adapter1 adapter,
+                                   const TypeInfo *result, BlockProfile *profile, Bulk bulk) {
+    if (!list_alone(list, 1) || list->element->size != result->size) {
+        List *mapped = list_map(list, function, adapter, result, profile, bulk);
+        destrier_release(list);
+        return mapped;
+    }
+    // From here the slots hold the results, as each call is made.
+    list->element = result;
+    int64_t size = result->size;
+    if (profile == NULL || list->length < 2 || runs_alone() ||
+        !batch_wanted(profile, list->length)) {
+        LoopTiming timing;
+        bool timed = profile != NULL && list->length >= 2 && !runs_alone() && loop_timed(&timing);
+        volatile int64_t next = 0;
+        bulk(function, list->data, size, list->data, size, 0, list->length, &next, 0);
+        if (timed) {
+            loop_record(&timing, profile, list->length);
+        }
+        return list;
+    }
+    Batch batch = {function, (void *)adapter, list->data, size, list->data, size, list->length,
+                   0,        NULL,            NULL,       bulk};
+    run_batch(&batch, profile);
+    raise_first_panic(&batch);
+    return list;
+}
+
+// `filter` over a named function on a list the caller gives up: when
+// nothing else holds it, the kept elements move to its front.
+List *destrier_list_filter_owned_bulk(List *list, Closure *function, Adapter1 adapter,
+                                      BlockProfile *profile, Bulk bulk) {
+    if (!list_alone(list, 1) || list->length < 2) {
+        List *kept = list_filter(list, function, adapter, profile, bulk);
+        destrier_release(list);
+        return kept;
+    }
+    const TypeInfo *element = list->element;
+    int64_t size = element->size;
+    bool *keep = allocate_bytes((size_t)list->length + 1);
+    if (profile == NULL || runs_alone() || !batch_wanted(profile, list->length)) {
+        LoopTiming timing;
+        bool timed = profile != NULL && !runs_alone() && loop_timed(&timing);
+        volatile int64_t next = 0;
+        bulk(function, list->data, size, (char *)keep, sizeof(bool), 0, list->length, &next, 1);
+        if (timed) {
+            loop_record(&timing, profile, list->length);
+        }
+    } else {
+        memset(keep, 0, (size_t)list->length);
+        Batch batch = {function,     (void *)adapter, list->data,   size,
+                       (char *)keep, sizeof(bool),    list->length, 0,
+                       NULL,         element,         bulk};
+        run_batch(&batch, profile);
+        raise_first_panic(&batch);
+    }
+    int64_t length = 0;
+    if (size == 8) {
+        uint64_t *words = (uint64_t *)list->data;
+        if (element->release != NULL) {
+            for (int64_t index = 0; index < list->length; index++) {
+                if (!keep[index]) {
+                    slot_release(element, &words[index]);
+                }
+            }
+        }
+        for (int64_t index = 0; index < list->length; index++) {
+            words[length] = words[index];
+            length += keep[index];
+        }
+    } else {
+        for (int64_t index = 0; index < list->length; index++) {
+            char *slot = list->data + index * size;
+            if (!keep[index]) {
+                slot_release(element, slot);
+                continue;
+            }
+            if (length != index) {
+                memcpy(list->data + length * size, slot, (size_t)size);
+            }
+            length++;
+        }
+    }
+    free(keep);
+    list->length = length;
+    return list;
+}
+
+List *destrier_list_filter(List *list, Closure *function, Adapter1 adapter, BlockProfile *profile) {
+    return list_filter(list, function, adapter, profile, NULL);
+}
+
+// `filter` over a named function, whose calls the compiler gave as one loop.
+List *destrier_list_filter_bulk(List *list, Closure *function, Adapter1 adapter,
+                                BlockProfile *profile, Bulk bulk) {
+    return list_filter(list, function, adapter, profile, bulk);
 }
 
 
@@ -9213,7 +12187,7 @@ List *destrier_list_map_keyed(List *list, Closure *function, Adapter1 adapter,
                             BlockProfile *profile) {
     int64_t count = list->length;
     if (count < 2 || count > INT32_MAX / 2) {
-        return list_map_in_order(list, function, adapter, result);
+        return list_map_in_order(list, function, adapter, result, NULL);
     }
     // Two keys conflict only when one of them writes. When the compiler found
     // no target an item may write (reads of tables, files or URLs), no two
@@ -9304,7 +12278,7 @@ List *destrier_list_map_keyed(List *list, Closure *function, Adapter1 adapter,
     }
     if (chain) {
         free(edges);
-        return list_map_in_order(list, function, adapter, result);
+        return list_map_in_order(list, function, adapter, result, NULL);
     }
 
     return keyed_run(list, function, adapter, result, edges, edge_count, profile);
@@ -9390,23 +12364,12 @@ static bool batch_refill(BatchIterator *batch) {
     if (batch->results == NULL) {
         out_of_memory();
     }
-    char *arguments = batch->items;
-    if (batch->filter) {
-        // The predicate takes copies; the values stay here until handed out.
-        arguments = allocate_bytes((size_t)(count * size) + 1);
-        memcpy(arguments, batch->items, (size_t)(count * size));
-        if (batch->source_element->retain != NULL) {
-            for (int64_t index = 0; index < count; index++) {
-                batch->source_element->retain(arguments + index * size);
-            }
-        }
-    }
-    Batch job = {batch->function, batch->adapter, arguments, size, batch->results,
-                 result_size, count, 0, batch->panics};
+    // The predicate of a filter takes copies; the values stay here until
+    // handed out.
+    Batch job = {batch->function, batch->adapter, batch->items, size, batch->results,
+                 result_size, count, 0, batch->panics,
+                 batch->filter ? batch->source_element : NULL};
     run_batch(&job, batch->profile);
-    if (batch->filter) {
-        free(arguments);
-    }
     batch->count = count;
     batch->position = 0;
     return true;
@@ -10655,6 +13618,7 @@ static void start_debugger(void) {
         exit(0);
     }
     pthread_t listener;
+    destrier_sharing_forever();
     pthread_create(&listener, NULL, debug_listener, NULL);
     pthread_detach(listener);
 }

@@ -1,0 +1,507 @@
+//! Apps of the `graphics` module drawn for real, without a window: the
+//! program is built with `dst build`, then run with
+//! `DESTRIER_GRAPHICS_CAPTURE` set, so that it draws its frames off screen
+//! and writes the last one to a PNG, which the tests look at.
+//!
+//! Drawing needs wgpu-native (libwgpu_native) and a GPU, or a software one
+//! such as Mesa's lavapipe (`apt install mesa-vulkan-drivers`). Point
+//! `DESTRIER_GRAPHICS_LIBRARIES` at the folder holding libwgpu_native; without
+//! it, or when nothing can draw, the tests print why and pass.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn work(name: &str) -> PathBuf {
+    let work =
+        std::env::temp_dir().join(format!("destrier-graphics-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).expect("a temporary directory");
+    work
+}
+
+/// An image: its width, height and RGBA pixels.
+struct Image {
+    width: usize,
+    height: usize,
+    pixels: Vec<u8>,
+}
+
+impl Image {
+    fn at(&self, x: usize, y: usize) -> [u8; 4] {
+        let at = (y * self.width + x) * 4;
+        [
+            self.pixels[at],
+            self.pixels[at + 1],
+            self.pixels[at + 2],
+            self.pixels[at + 3],
+        ]
+    }
+}
+
+/// Reads a PNG as the runtime writes them: RGBA, 8 bits, one IDAT chunk of
+/// stored (not compressed) deflate blocks, no filters.
+fn read_png(path: &Path) -> Image {
+    let bytes = std::fs::read(path).expect("the capture was written");
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "not a PNG");
+    let mut at = 8;
+    let mut width = 0;
+    let mut height = 0;
+    let mut data = Vec::new();
+    while at + 8 <= bytes.len() {
+        let length = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[at + 4..at + 8];
+        let body = &bytes[at + 8..at + 8 + length];
+        match kind {
+            b"IHDR" => {
+                width = u32::from_be_bytes(body[0..4].try_into().unwrap()) as usize;
+                height = u32::from_be_bytes(body[4..8].try_into().unwrap()) as usize;
+                assert_eq!(&body[8..10], &[8, 6], "8 bit RGBA");
+            }
+            b"IDAT" => data.extend_from_slice(body),
+            _ => {}
+        }
+        at += 12 + length;
+    }
+    // zlib: a 2 byte header, stored blocks, then the checksum.
+    let mut raw = Vec::new();
+    let mut at = 2;
+    loop {
+        let last = data[at] & 1 == 1;
+        assert_eq!(data[at] & 6, 0, "a stored block");
+        let length = u16::from_le_bytes([data[at + 1], data[at + 2]]) as usize;
+        raw.extend_from_slice(&data[at + 5..at + 5 + length]);
+        at += 5 + length;
+        if last {
+            break;
+        }
+    }
+    let row = width * 4 + 1;
+    let mut pixels = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        assert_eq!(raw[y * row], 0, "no filter");
+        pixels.extend_from_slice(&raw[y * row + 1..(y + 1) * row]);
+    }
+    Image {
+        width,
+        height,
+        pixels,
+    }
+}
+
+/// Builds `file` (in `folder`) and runs it for `frames` frames off screen;
+/// the last frame, or none (with why) when nothing here can draw.
+fn capture(folder: &Path, file: &str, frames: u32) -> Option<Image> {
+    capture_with(folder, file, frames, &[])
+}
+
+/// [`capture`], with more variables set for the program.
+fn capture_with(
+    folder: &Path,
+    file: &str,
+    frames: u32,
+    variables: &[(&str, &Path)],
+) -> Option<Image> {
+    let Some(libraries) = std::env::var_os("DESTRIER_GRAPHICS_LIBRARIES") else {
+        eprintln!("skipped: DESTRIER_GRAPHICS_LIBRARIES does not name the folder of wgpu-native");
+        return None;
+    };
+    let built = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .args(["build", file])
+        .current_dir(folder)
+        .output()
+        .expect("dst runs");
+    assert!(
+        built.status.success(),
+        "{file} does not build:\n{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let program = folder.join(Path::new(file).file_stem().unwrap());
+    let shot = folder.join("shot.png");
+    let ran = Command::new(&program)
+        .env("DESTRIER_GRAPHICS_LIBRARIES", libraries)
+        .env("DESTRIER_GRAPHICS_CAPTURE", &shot)
+        .env("DESTRIER_GRAPHICS_FRAMES", frames.to_string())
+        .envs(variables.iter().copied())
+        .output()
+        .expect("the program runs");
+    let errors = String::from_utf8_lossy(&ran.stderr);
+    if !ran.status.success() && (errors.contains("cannot load") || errors.contains("no GPU")) {
+        eprintln!("skipped: nothing here can draw:\n{errors}");
+        return None;
+    }
+    assert!(ran.status.success(), "the app failed:\n{errors}");
+    Some(read_png(&shot))
+}
+
+/// Whether `pixel` is within `slack` of `expected` in each of red, green
+/// and blue.
+fn near(pixel: [u8; 4], expected: [u8; 3], slack: u8) -> bool {
+    (0..3).all(|index| pixel[index].abs_diff(expected[index]) <= slack)
+}
+
+#[test]
+fn the_spinning_cube_draws_2d_and_3d() {
+    let work = work("cube");
+    std::fs::copy(
+        root().join("examples/spinning_cube.dst"),
+        work.join("spinning_cube.dst"),
+    )
+    .unwrap();
+    let Some(image) = capture(&work, "spinning_cube.dst", 3) else {
+        return;
+    };
+    assert_eq!((image.width, image.height), (800, 600));
+    // The background (#1f2130), the triangle (#33ccee), the circle (white
+    // at 0.8 over the background), and the cube, lit (orange, darker).
+    assert!(
+        near(image.at(5, 595), [0x1f, 0x21, 0x30], 2),
+        "{:?}",
+        image.at(5, 595)
+    );
+    assert!(
+        near(image.at(90, 80), [0x33, 0xcc, 0xee], 2),
+        "{:?}",
+        image.at(90, 80)
+    );
+    assert!(
+        near(image.at(600, 480), [0xd2, 0xd3, 0xd6], 3),
+        "{:?}",
+        image.at(600, 480)
+    );
+    let cube = image.at(390, 340);
+    assert!(
+        cube[0] > 120 && cube[1] > 50 && cube[1] < cube[0] && cube[2] < 60,
+        "the cube is orange: {cube:?}"
+    );
+    // The sphere over the cube is green.
+    let sphere = image.at(400, 110);
+    assert!(
+        sphere[1] > sphere[0] && sphere[1] > sphere[2],
+        "the sphere is green: {sphere:?}"
+    );
+}
+
+#[test]
+fn the_gallery_draws_outlines_lines_sprites_textures_lights_and_models() {
+    let work = work("gallery");
+    std::fs::copy(
+        root().join("examples/gallery.dst"),
+        work.join("gallery.dst"),
+    )
+    .unwrap();
+    for (folder, file) in [
+        ("images", "checker.png"),
+        ("images", "blobs.png"),
+        ("models", "toys.glb"),
+    ] {
+        std::fs::create_dir_all(work.join(folder)).unwrap();
+        std::fs::copy(
+            root().join("examples").join(folder).join(file),
+            work.join(folder).join(file),
+        )
+        .unwrap();
+    }
+    let Some(image) = capture(&work, "gallery.dst", 3) else {
+        return;
+    };
+    let expect = |x: usize, y: usize, color: [u8; 3], what: &str| {
+        let pixel = image.at(x, y);
+        assert!(near(pixel, color, 3), "{what} at ({x}, {y}): {pixel:?}");
+    };
+    expect(5, 595, [0x1b, 0x1e, 0x2b], "the background");
+    // The rounded rectangle, its white outline, and its cut corner.
+    expect(100, 65, [0x2d, 0x6c, 0xdf], "the rectangle");
+    expect(100, 20, [0xff, 0xff, 0xff], "the rectangle's outline");
+    expect(21, 21, [0x1b, 0x1e, 0x2b], "the rounded corner");
+    // The circle and its outline.
+    expect(250, 65, [0x7f, 0xd1, 0x8b], "the circle");
+    expect(250, 27, [0x14, 0x53, 0x2d], "the circle's outline");
+    // The concave polygon, with its notch.
+    expect(330, 65, [0xe6, 0x81, 0x2f], "the polygon");
+    expect(390, 65, [0x1b, 0x1e, 0x2b], "the polygon's notch");
+    // The zigzag line and the closed one.
+    expect(450, 65, [0xf2, 0xc1, 0x4e], "the zigzag");
+    expect(620, 30, [0xff, 0xff, 0xff], "the closed line");
+    expect(620, 65, [0x1b, 0x1e, 0x2b], "inside the closed line");
+    // The sprite sheet's first frame (a red blob), and the tinted checker.
+    expect(732, 62, [0xe6, 0x5a, 0x50], "the blob");
+    expect(22, 522, [238, 139, 128], "the tinted sprite");
+    // The textured box shows both of the checker's colors.
+    let row: Vec<[u8; 4]> = (170..350).map(|x| image.at(x, 300)).collect();
+    let blue = row
+        .iter()
+        .filter(|pixel| u16::from(pixel[2]) > u16::from(pixel[0]) + 40)
+        .count();
+    let light = row
+        .iter()
+        .filter(|pixel| pixel[0] > 150 && pixel[1] > 150)
+        .count();
+    assert!(
+        blue > 20 && light > 20,
+        "the box's texture: {blue} blue, {light} light"
+    );
+    // The shiny sphere: pink, with white highlights.
+    let sphere: Vec<[u8; 4]> = (430..590)
+        .step_by(2)
+        .flat_map(|x| (200..350).step_by(2).map(move |y| (x, y)))
+        .map(|(x, y)| image.at(x, y))
+        .collect();
+    let highlights = sphere
+        .iter()
+        .filter(|pixel| pixel[0] > 240 && pixel[1] > 150)
+        .count();
+    let pink = sphere
+        .iter()
+        .filter(|pixel| u16::from(pixel[0]) > u16::from(pixel[1]) + 80)
+        .count();
+    assert!(
+        highlights > 50 && pink > 2000,
+        "the sphere: {highlights} highlights, {pink} pink"
+    );
+    // The glTF model's red pyramid, lit.
+    let pyramid = image.at(110, 298);
+    assert!(
+        pyramid[0] > 180 && pyramid[1] < 110 && pyramid[2] < 110,
+        "the model's pyramid is red: {pyramid:?}"
+    );
+    // The lamp lights the floor under it more than far from it.
+    let near_lamp = image.at(400, 500);
+    let far = image.at(60, 340);
+    assert!(
+        near_lamp[1] > far[1] + 15,
+        "the lamp's light: {near_lamp:?} near, {far:?} far"
+    );
+}
+
+/// Whether some pixel of the box from (`left`, `top`) to (`right`,
+/// `bottom`) is within `slack` of `expected`.
+fn any_near(image: &Image, box_: [usize; 4], expected: [u8; 3], slack: u8) -> bool {
+    let [left, top, right, bottom] = box_;
+    (top..bottom).any(|y| (left..right).any(|x| near(image.at(x, y), expected, slack)))
+}
+
+#[test]
+fn the_quiz_draws_text_in_2d_and_3d() {
+    let work = work("quiz");
+    copy_quiz(&work);
+    let Some(image) = capture(&work, "quiz.dst", 1) else {
+        return;
+    };
+    // The background, and a button's fill beside its label.
+    assert!(
+        near(image.at(5, 595), [0x1b, 0x1e, 0x2b], 2),
+        "{:?}",
+        image.at(5, 595)
+    );
+    assert!(
+        near(image.at(480, 240), [0x3d, 0x5a, 0x80], 2),
+        "{:?}",
+        image.at(480, 240)
+    );
+    // The labels' glyphs, white on the button, and the score; the 3D
+    // label, yellow over the cube; nothing drawn between the lines of the
+    // question.
+    assert!(any_near(
+        &image,
+        [570, 245, 650, 272],
+        [0xff, 0xff, 0xff],
+        8
+    ));
+    assert!(any_near(&image, [640, 20, 760, 42], [0x98, 0xc1, 0xd9], 8));
+    assert!(any_near(
+        &image,
+        [110, 150, 270, 215],
+        [0xf2, 0xcc, 0x8f],
+        8
+    ));
+    assert!(!any_near(
+        &image,
+        [470, 70, 760, 86],
+        [0xff, 0xff, 0xff],
+        60
+    ));
+    // Smoothed edges: some pixels of a label are between white and the
+    // button's blue.
+    let between = (245..272).any(|y| {
+        (570..650).any(|x| {
+            let pixel = image.at(x, y);
+            pixel[0] > 0x50 && pixel[0] < 0xe0 && pixel[2] > pixel[0]
+        })
+    });
+    assert!(between, "the glyphs' edges are smoothed");
+}
+
+/// The quiz and its sounds, in `work`.
+fn copy_quiz(work: &Path) {
+    std::fs::copy(root().join("examples/quiz.dst"), work.join("quiz.dst")).unwrap();
+    std::fs::create_dir_all(work.join("sounds")).unwrap();
+    for file in ["ding.wav", "tune.ogg"] {
+        std::fs::copy(
+            root().join("examples/sounds").join(file),
+            work.join("sounds").join(file),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn the_quiz_plays_its_tune_as_it_draws() {
+    let work = work("quiz-sound");
+    copy_quiz(&work);
+    let heard = work.join("heard.wav");
+    if capture_with(
+        &work,
+        "quiz.dst",
+        30,
+        &[("DESTRIER_SOUND_CAPTURE", heard.as_path())],
+    )
+    .is_none()
+    {
+        return;
+    }
+    // Half a second of the tune (30 frames of 1/60 s), at 0.4 of its volume.
+    let bytes = std::fs::read(&heard).expect("the sound was captured");
+    let samples: Vec<f32> = bytes[44..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|sample| f32::from_le_bytes(*sample))
+        .collect();
+    assert_eq!(samples.len(), 2 * 24000);
+    let peak = samples
+        .iter()
+        .fold(0.0f32, |most, sample| most.max(sample.abs()));
+    assert!(peak > 0.1 && peak < 0.25, "{peak}");
+}
+
+#[test]
+fn an_app_keeps_what_it_saves_between_runs() {
+    let work = work("saves");
+    std::fs::write(
+        work.join("count.dst"),
+        r##"from graphics import App, Scene, Step, Color, scene, save, load
+
+enum Msg {
+    Loaded { saved: String? }
+    Tick { seconds: Float }
+}
+
+fun draw(count: Int) -> Scene<Msg> {
+    scene(background = if count >= 1 { Color.hex("#00ff00") } else { Color.hex("#ff0000") }) {}
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Loaded { saved } => Step((saved ?? "0").to_int() ?? 0)
+        Msg.Tick { seconds } => Step(count, [save("count", "{count + 1}")])
+    }
+}
+
+App(0, draw, update, width = 64, height = 64, on_frame = Msg.Tick, run = [load("count", Msg.Loaded)]).start()
+"##,
+    )
+    .unwrap();
+    let data = work.join("data");
+    let variables = [("DESTRIER_APP_DATA", data.as_path())];
+    // The first run finds nothing (red) and saves 1; the second loads it
+    // (green) and saves 2.
+    let Some(first) = capture_with(&work, "count.dst", 1, &variables) else {
+        return;
+    };
+    assert!(near(first.at(32, 32), [0xff, 0, 0], 2));
+    assert_eq!(std::fs::read_to_string(data.join("count")).unwrap(), "1");
+    let second = capture_with(&work, "count.dst", 1, &variables).unwrap();
+    assert!(near(second.at(32, 32), [0, 0xff, 0], 2));
+    assert_eq!(std::fs::read_to_string(data.join("count")).unwrap(), "2");
+    // Saves are written to a new file renamed over the old one: none is
+    // left behind.
+    let files: Vec<_> = std::fs::read_dir(&data)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(files, ["count"]);
+}
+
+#[test]
+fn an_app_reads_the_clock_as_it_is_shown() {
+    let work = work("clock");
+    std::fs::write(
+        work.join("clock.dst"),
+        r##"from graphics import App, Scene, Step, Color, scene, clock
+from time import Instant
+
+enum Msg {
+    Shown
+    Now { at: Instant }
+}
+
+fun draw(seconds: Int) -> Scene<Msg> {
+    // Green once the clock was read (after 2020), red before.
+    scene(background = if seconds > 1577836800 { Color.hex("#00ff00") } else { Color.hex("#ff0000") }) {}
+}
+
+fun update(seconds: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Shown => Step(seconds, [clock(Msg.Now)])
+        Msg.Now { at } => Step(at.unix_seconds())
+    }
+}
+
+App(0, draw, update, width = 64, height = 64, on_show = Msg.Shown).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "clock.dst", 0) else {
+        return;
+    };
+    assert!(near(shot.at(32, 32), [0, 0xff, 0], 2));
+}
+
+#[test]
+fn an_app_ticks_without_frames() {
+    let work = work("ticks");
+    std::fs::write(
+        work.join("ticks.dst"),
+        r##"from graphics import App, Scene, Step, Every, Color, scene, after
+
+class Ticks {
+    count: Int = 0
+    done: Bool = false
+}
+
+enum Msg {
+    Tick
+    Done
+}
+
+fun draw(ticks: Ticks) -> Scene<Msg> {
+    // Green after 5 ticks of 100 ms and the `after` of 250 ms.
+    good = ticks.count == 5 && ticks.done
+    scene(background = if good { Color.hex("#00ff00") } else { Color.hex("#ff0000") }) {}
+}
+
+fun timers(ticks: Ticks) -> List<Every<Msg>> {
+    [Every(100, Msg.Tick)]
+}
+
+fun update(ticks: Ticks, message: Msg) -> Step<Ticks, Msg> {
+    match message {
+        Msg.Tick => Step(ticks.with(count = ticks.count + 1))
+        Msg.Done => Step(ticks.with(done = true))
+    }
+}
+
+App(Ticks(), draw, update, width = 64, height = 64, every = timers, run = [after(250, Msg.Done)]).start()
+"##,
+    )
+    .unwrap();
+    // 30 frames are half a second of the captured app's own time.
+    let Some(shot) = capture(&work, "ticks.dst", 30) else {
+        return;
+    };
+    assert!(near(shot.at(32, 32), [0, 0xff, 0], 2));
+}

@@ -1,0 +1,7 @@
+error: `asset` takes its file's path as a string literal: the file is read when the program is built
+ --> check/asset_errors.dst:6:15
+  |
+6 | from_a_name = asset(name)
+  |               ^^^^^^^^^^^ not a string literal
+
+1 error found in check/asset_errors.dst

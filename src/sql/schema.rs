@@ -1462,6 +1462,12 @@ pub mod sections {
     pub fn index_list(index: usize) -> usize {
         5 * BACKENDS.len() + 2 + index
     }
+
+    /// The vector columns with an index, for the backends whose index the
+    /// running program keeps (SQLite, MongoDB, Redis).
+    pub fn vectors() -> usize {
+        6 * BACKENDS.len() + 2
+    }
 }
 
 impl TableColumn {

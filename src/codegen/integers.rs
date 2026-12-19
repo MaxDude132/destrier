@@ -111,8 +111,10 @@ impl<'ctx> Generator<'ctx, '_> {
         let fast_block = self.block_here(&format!("{name}.fast"));
         let slow_block = self.block_here(&format!("{name}.slow"));
         let merge = self.block_here(&format!("{name}.end"));
-        self.builder
+        let branch = self
+            .builder
             .build_conditional_branch(condition, fast_block, slow_block)?;
+        self.usually(branch)?;
         self.builder.position_at_end(fast_block);
         let fast_value = fast(self)?;
         let fast_end = self.current_block();
@@ -133,6 +135,21 @@ impl<'ctx> Generator<'ctx, '_> {
         operator: BinaryOperator,
         a: IntValue<'ctx>,
         b: IntValue<'ctx>,
+    ) -> Result<IntValue<'ctx>> {
+        self.int_arithmetic_owned(operator, a, b, [false, false])
+    }
+
+    /// `+`, `-` or `*` on two `Int` words, releasing those `owned` says
+    /// the caller owns. Only the slow path can hold a big number to
+    /// release, so the release is made there: the fast path, which knows
+    /// both words are small, has nothing left to test once it is done
+    /// (a release after the paths join would test each tag again).
+    pub(super) fn int_arithmetic_owned(
+        &mut self,
+        operator: BinaryOperator,
+        a: IntValue<'ctx>,
+        b: IntValue<'ctx>,
+        owned: [bool; 2],
     ) -> Result<IntValue<'ctx>> {
         let i64_type = self.context.i64_type();
         let one = i64_type.const_int(1, false);
@@ -162,8 +179,10 @@ impl<'ctx> Generator<'ctx, '_> {
         let fast_block = self.block_here("int.fast");
         let slow_block = self.block_here("int.slow");
         let merge = self.block_here("int.end");
-        self.builder
+        let branch = self
+            .builder
             .build_conditional_branch(small, fast_block, slow_block)?;
+        self.usually(branch)?;
         self.builder.position_at_end(fast_block);
         let result = self.call_runtime_value(intrinsic, &[left.into(), right.into()])?;
         let raw = self.extract(result, 0)?.into_int_value();
@@ -173,12 +192,16 @@ impl<'ctx> Generator<'ctx, '_> {
             _ => self.builder.build_or(raw, one, "")?,
         };
         let done_block = self.current_block();
-        self.builder
+        let branch = self
+            .builder
             .build_conditional_branch(overflowed, slow_block, merge)?;
+        self.rarely(branch)?;
         self.builder.position_at_end(slow_block);
         let slow = self
-            .call_runtime_value(runtime, &[a.into(), b.into()])?
+            .call_runtime_value(runtime, &[a.into(), b.into()])
+            .and_then(|value| self.cold_call(value))?
             .into_int_value();
+        self.release_owned_ints(a, b, owned)?;
         let slow_end = self.current_block();
         self.builder.build_unconditional_branch(merge)?;
         self.builder.position_at_end(merge);
@@ -193,12 +216,39 @@ impl<'ctx> Generator<'ctx, '_> {
         self.int_arithmetic(BinaryOperator::Subtract, zero, a)
     }
 
+    /// Releases the words of a slow path that the caller owns.
+    fn release_owned_ints(
+        &mut self,
+        a: IntValue<'ctx>,
+        b: IntValue<'ctx>,
+        owned: [bool; 2],
+    ) -> Result<()> {
+        for (word, owned) in [(a, owned[0]), (b, owned[1])] {
+            if owned && !word.is_const() {
+                self.count_int(word, true)?;
+            }
+        }
+        Ok(())
+    }
+
     /// `/` or `%` on two borrowed words, the divisor not zero; owned.
     pub(super) fn int_divide(
         &mut self,
         operator: BinaryOperator,
         a: IntValue<'ctx>,
         b: IntValue<'ctx>,
+    ) -> Result<IntValue<'ctx>> {
+        self.int_divide_owned(operator, a, b, [false, false])
+    }
+
+    /// `/` or `%`, releasing the words `owned` names (see
+    /// `int_arithmetic_owned`).
+    pub(super) fn int_divide_owned(
+        &mut self,
+        operator: BinaryOperator,
+        a: IntValue<'ctx>,
+        b: IntValue<'ctx>,
+        owned: [bool; 2],
     ) -> Result<IntValue<'ctx>> {
         let divide = operator == BinaryOperator::Divide;
         let name = if divide {
@@ -216,8 +266,10 @@ impl<'ctx> Generator<'ctx, '_> {
         let fast_block = self.block_here("int.divide.fast");
         let slow_block = self.block_here("int.divide.slow");
         let merge = self.block_here("int.divide.end");
-        self.builder
+        let branch = self
+            .builder
             .build_conditional_branch(small, fast_block, slow_block)?;
+        self.usually(branch)?;
         self.builder.position_at_end(fast_block);
         let x = self.builder.build_right_shift(a, one, true, "")?;
         let y = self.builder.build_right_shift(b, one, true, "")?;
@@ -236,15 +288,19 @@ impl<'ctx> Generator<'ctx, '_> {
                 i64_type.const_int((SMALL_MAX as u64) + 1, false),
                 "",
             )?;
-            self.builder
+            let branch = self
+                .builder
                 .build_conditional_branch(too_big, slow_block, merge)?;
+            self.rarely(branch)?;
         } else {
             self.builder.build_unconditional_branch(merge)?;
         }
         self.builder.position_at_end(slow_block);
         let slow = self
-            .call_runtime_value(name, &[a.into(), b.into()])?
+            .call_runtime_value(name, &[a.into(), b.into()])
+            .and_then(|value| self.cold_call(value))?
             .into_int_value();
+        self.release_owned_ints(a, b, owned)?;
         let slow_end = self.current_block();
         self.builder.build_unconditional_branch(merge)?;
         self.builder.position_at_end(merge);
@@ -279,7 +335,11 @@ impl<'ctx> Generator<'ctx, '_> {
                         .build_int_compare(IntPredicate::EQ, a, b, "")?
                         .into())
                 },
-                |this| this.call_runtime_value("destrier_int_equal", &[a.into(), b.into()]),
+                |this| {
+                    let equal =
+                        this.call_runtime_value("destrier_int_equal", &[a.into(), b.into()])?;
+                    this.cold_call(equal)
+                },
             )?
             .into_int_value())
     }
@@ -292,6 +352,18 @@ impl<'ctx> Generator<'ctx, '_> {
         a: IntValue<'ctx>,
         b: IntValue<'ctx>,
     ) -> Result<IntValue<'ctx>> {
+        self.int_compare_owned(predicate, a, b, [false, false])
+    }
+
+    /// A comparison releasing the words `owned` names (see
+    /// `int_arithmetic_owned`).
+    pub(super) fn int_compare_owned(
+        &mut self,
+        predicate: IntPredicate,
+        a: IntValue<'ctx>,
+        b: IntValue<'ctx>,
+        owned: [bool; 2],
+    ) -> Result<IntValue<'ctx>> {
         let small = self.both_small(a, b)?;
         Ok(self
             .choose_path(
@@ -300,8 +372,10 @@ impl<'ctx> Generator<'ctx, '_> {
                 |this| Ok(this.builder.build_int_compare(predicate, a, b, "")?.into()),
                 |this| {
                     let order = this
-                        .call_runtime_value("destrier_int_compare", &[a.into(), b.into()])?
+                        .call_runtime_value("destrier_int_compare", &[a.into(), b.into()])
+                        .and_then(|value| this.cold_call(value))?
                         .into_int_value();
+                    this.release_owned_ints(a, b, owned)?;
                     Ok(this
                         .builder
                         .build_int_compare(
@@ -321,8 +395,10 @@ impl<'ctx> Generator<'ctx, '_> {
         let small = self.is_small(word)?;
         let big_block = self.block_here("int.big");
         let done = self.block_here("int.counted");
-        self.builder
+        let branch = self
+            .builder
             .build_conditional_branch(small, done, big_block)?;
+        self.usually(branch)?;
         self.builder.position_at_end(big_block);
         let pointer = self
             .builder
@@ -333,6 +409,7 @@ impl<'ctx> Generator<'ctx, '_> {
             "destrier_retain"
         });
         let call = self.builder.build_call(function, &[pointer.into()], "")?;
+        self.mark_cold(call);
         // Big numbers are rare: this count stays a call when the others
         // are inlined (inline.rs), so the common path stays short.
         let noinline = inkwell::attributes::Attribute::get_named_enum_kind_id("noinline");

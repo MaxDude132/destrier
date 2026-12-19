@@ -1,0 +1,32 @@
+// Calls of small leaf functions (no loop, no recursion, a short body) are
+// never split into parts of their own: handing one to another thread costs
+// far more than running it.
+class Vector {
+    x: Float
+    y: Float
+}
+
+fun dot(a: Vector, b: Vector) -> Float {
+    a.x * b.x + a.y * b.y
+}
+
+fun length(vector: Vector) -> Float {
+    dot(vector, vector).square_root()
+}
+
+fun distance(a: Vector, b: Vector) -> Float {
+    length(Vector(b.x - a.x, b.y - a.y))
+}
+
+fun area(size: Vector) -> Float {
+    size.x * size.y
+}
+
+fun step(total: Float, n: Int) -> Float {
+    f = n.to_float()
+    start = Vector(f, f * 2.0)
+    end = Vector(f * 3.0, 1.0)
+    total + distance(start, end) + area(Vector(2.0, f)) + start.x.absolute()
+}
+
+print((0..100000).fold(0.0, step).floor())

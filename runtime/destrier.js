@@ -243,13 +243,27 @@ function setAttributes(element, old, attributes, send) {
     }
   }
   for (const [name, value] of Object.entries(attributes)) {
-    if (name.startsWith("on:")) {
+    if (name === "on:draw") {
+      // A drawing (graphics `canvas`): drawn after the view is patched.
+      element.__destrier.draw = value;
+      drawings.add(element);
+    } else if (name.startsWith("on:")) {
       const event = name.slice(3);
       if (!(event in element.__destrier)) {
         element.addEventListener(event, (happened) => {
           const id = element.__destrier[event];
           if (id === undefined) return;
           if (event === "submit") happened.preventDefault();
+          if (element.__destrier.draw !== undefined && event.startsWith("pointer")) {
+            // A drawing's point, in the scene's own pixels.
+            const box = element.getBoundingClientRect();
+            const width = Number(element.getAttribute("data-width")) || box.width;
+            const height = Number(element.getAttribute("data-height")) || box.height;
+            const x = ((happened.clientX - box.left) * width) / (box.width || 1);
+            const y = ((happened.clientY - box.top) * height) / (box.height || 1);
+            send(`event ${id}\n${x}\n${y}`);
+            return;
+          }
           const target = happened.target;
           if (event === "keydown" || event === "keyup") {
             const key = keyName(happened);
@@ -523,6 +537,811 @@ function showProblem(root, text) {
   (root.ownerDocument || document).body.appendChild(box);
 }
 
+// An app (the graphics module) draws in a canvas. Each event goes to the
+// program as text (see `destrier_graphics_event` in runtime/graphics.c); the
+// program answers with the frame, which the runtime has already turned into
+// triangles in its memory: vertices of 20 floats (the position in clip
+// space, the color, the place in the image atlas, the normal, the place in
+// the world), segments of 5 numbers (first vertex, count, drawn with depth,
+// depth cleared, view), a block of 128 floats of lights for each view, and
+// the atlas of images, whose changed rows are copied to the GPU. They are
+// drawn here with WebGPU, as wgpu-native draws them on the desktop, with the
+// same shaders.
+
+const GRAPHICS_SHADER = `
+struct Light { position: vec4f, color: vec4f }
+struct View { eye: vec4f, ambient: vec4f, lights: array<Light, 8> }
+@group(0) @binding(0) var<uniform> scene: View;
+@group(0) @binding(1) var atlas: texture_2d<f32>;
+@group(0) @binding(2) var atlas_sampler: sampler;
+struct Out {
+    @builtin(position) position: vec4f,
+    @location(0) color: vec4f,
+    @location(1) surface: vec4f,
+    @location(2) normal: vec4f,
+    @location(3) world: vec4f,
+}
+@vertex fn vertex_main(@location(0) position: vec4f, @location(1) color: vec4f,
+        @location(2) surface: vec4f, @location(3) normal: vec4f,
+        @location(4) world: vec4f) -> Out {
+    var out: Out;
+    out.position = position;
+    out.color = color;
+    out.surface = surface;
+    out.normal = normal;
+    out.world = world;
+    return out;
+}
+@fragment fn fragment_main(in: Out) -> @location(0) vec4f {
+    let sampled = textureSample(atlas, atlas_sampler, in.surface.xy);
+    // A glyph's alpha is its distance to the glyph's edge (0.5 on it).
+    let edge = max(fwidth(sampled.a), 0.0001) * 0.75;
+    var base = in.color * mix(vec4f(1.0), sampled, min(in.surface.z, 1.0));
+    if (in.surface.z > 1.5) {
+        let coverage = smoothstep(0.5 - edge, 0.5 + edge, sampled.a);
+        if (coverage < 0.004) {
+            discard;
+        }
+        base = vec4f(in.color.rgb, in.color.a * coverage);
+    }
+    if (scene.eye.w < 0.5 || in.surface.w > 0.5) {
+        return base;
+    }
+    let normal = normalize(in.normal.xyz);
+    let to_eye = normalize(scene.eye.xyz - in.world.xyz);
+    var lit = scene.ambient.rgb * base.rgb;
+    let count = u32(scene.ambient.w);
+    for (var index = 0u; index < count; index++) {
+        let light = scene.lights[index];
+        var toward = light.position.xyz;
+        var strength = 1.0;
+        if (light.position.w > 0.5) {
+            let offset = light.position.xyz - in.world.xyz;
+            let distance = length(offset);
+            toward = offset / max(distance, 0.0001);
+            if (light.color.w > 0.0) {
+                let fade = clamp(1.0 - distance / light.color.w, 0.0, 1.0);
+                strength = fade * fade;
+            }
+        }
+        let diffuse = max(dot(normal, toward), 0.0);
+        var shine = 0.0;
+        if (diffuse > 0.0) {
+            let half_way = normalize(toward + to_eye);
+            shine = pow(max(dot(normal, half_way), 0.0), in.world.w) * in.normal.w;
+        }
+        lit += (base.rgb * diffuse + vec3f(shine)) * light.color.rgb * strength;
+    }
+    return vec4f(lit, base.a);
+}
+`;
+
+// The name the program gets for a key: "Left", "Space", "Enter", "a", "7".
+function graphicsKey(happened) {
+  const key = happened.key || "";
+  const named = {
+    ArrowLeft: "Left", ArrowRight: "Right", ArrowUp: "Up", ArrowDown: "Down",
+    " ": "Space", Enter: "Enter", Escape: "Escape", Tab: "Tab", Backspace: "Backspace",
+    Shift: "Shift", Control: "Control", Alt: "Alt", Meta: "Meta",
+  };
+  if (named[key]) return named[key];
+  return key.length === 1 ? key.toLowerCase() : key;
+}
+
+// The text at `pointer` in the program's memory, up to its NUL byte.
+function cText(memory, pointer) {
+  const bytes = new Uint8Array(memory().buffer, pointer);
+  let end = 0;
+  while (bytes[end] !== 0) end++;
+  return decoder.decode(bytes.subarray(0, end));
+}
+
+// The atlas of images is 2048 pixels on each side; each view's lights are a
+// block of 128 floats (512 bytes), of which the shaders read the first 72.
+const GRAPHICS_ATLAS = 2048;
+
+// Draws with WebGPU, as wgpu-native draws on the desktop, with the same
+// shader; null when the browser has no WebGPU or it finds no GPU.
+async function webGpuDrawer(canvas) {
+  if (typeof navigator === "undefined" || !navigator.gpu) return null;
+  let device;
+  try {
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) return null;
+    device = await adapter.requestDevice();
+  } catch {
+    return null;
+  }
+  const context = canvas.getContext("webgpu");
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  const module = device.createShaderModule({ code: GRAPHICS_SHADER });
+  const bindings = device.createBindGroupLayout({
+    entries: [
+      {
+        binding: 0,
+        visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+        buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 288 },
+      },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+      { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+    ],
+  });
+  const layout = device.createPipelineLayout({ bindGroupLayouts: [bindings] });
+  const atlas = device.createTexture({
+    size: [GRAPHICS_ATLAS, GRAPHICS_ATLAS],
+    format: "rgba8unorm",
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+  });
+  const sampler = device.createSampler({ magFilter: "linear", minFilter: "linear" });
+  const pipeline = (depth) =>
+    device.createRenderPipeline({
+      layout,
+      vertex: {
+        module,
+        entryPoint: "vertex_main",
+        buffers: [{
+          arrayStride: 80,
+          attributes: [0, 1, 2, 3, 4].map((index) => ({
+            shaderLocation: index,
+            offset: index * 16,
+            format: "float32x4",
+          })),
+        }],
+      },
+      fragment: {
+        module,
+        entryPoint: "fragment_main",
+        targets: [{
+          format,
+          blend: {
+            color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+            alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+          },
+        }],
+      },
+      primitive: { topology: "triangle-list", cullMode: depth ? "back" : "none", frontFace: "ccw" },
+      depthStencil: {
+        format: "depth24plus",
+        depthWriteEnabled: depth,
+        depthCompare: depth ? "less" : "always",
+      },
+      multisample: { count: 4 },
+    });
+  const flat = pipeline(false);
+  const deep = pipeline(true);
+  let color = null;
+  let depth = null;
+  const resize = (pixelWidth, pixelHeight) => {
+    context.configure({ device, format, alphaMode: "opaque" });
+    if (color) color.destroy();
+    if (depth) depth.destroy();
+    const texture = (textureFormat) =>
+      device.createTexture({
+        size: [pixelWidth, pixelHeight],
+        format: textureFormat,
+        sampleCount: 4,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+    color = texture(format);
+    depth = texture("depth24plus");
+  };
+
+  // A buffer at least `bytes` long, made anew (twice as long) when `old`
+  // is too short.
+  const grown = (old, bytes, usage) => {
+    if (old && old.size >= bytes) return old;
+    if (old) old.destroy();
+    let room = 65536;
+    while (room < bytes) room *= 2;
+    return device.createBuffer({ size: room, usage: usage | GPUBufferUsage.COPY_DST });
+  };
+  const upload = (top, rows, pixels) => {
+    device.queue.writeTexture(
+      { texture: atlas, origin: [0, top] },
+      pixels,
+      { bytesPerRow: GRAPHICS_ATLAS * 4, rowsPerImage: rows },
+      [GRAPHICS_ATLAS, rows],
+    );
+  };
+  let vertices = null;
+  let uniforms = null;
+  let group = null;
+  const draw = ({ vertices: data, segments, segmentCount, clear, views, atlasTop, atlasRows, atlas: pixels }) => {
+    if (data.length > 0) {
+      vertices = grown(vertices, data.byteLength, GPUBufferUsage.VERTEX);
+      device.queue.writeBuffer(vertices, 0, data);
+    }
+    if (views.length > 0) {
+      const before = uniforms;
+      uniforms = grown(uniforms, views.byteLength, GPUBufferUsage.UNIFORM);
+      if (uniforms !== before) {
+        group = device.createBindGroup({
+          layout: bindings,
+          entries: [
+            { binding: 0, resource: { buffer: uniforms, offset: 0, size: 288 } },
+            { binding: 1, resource: atlas.createView() },
+            { binding: 2, resource: sampler },
+          ],
+        });
+      }
+      device.queue.writeBuffer(uniforms, 0, views);
+    }
+    if (atlasRows > 0) upload(atlasTop, atlasRows, pixels);
+    const commands = device.createCommandEncoder();
+    const view = context.getCurrentTexture().createView();
+    for (let index = 0; index < segmentCount; index++) {
+      const [first, count, deepSegment, clearDepth, segmentView] = segments.subarray(index * 5, index * 5 + 5);
+      if (index > 0 && count === 0 && !clearDepth) continue;
+      const pass = commands.beginRenderPass({
+        colorAttachments: [{
+          view: color.createView(),
+          resolveTarget: view,
+          loadOp: index === 0 ? "clear" : "load",
+          storeOp: "store",
+          clearValue: { r: clear[0], g: clear[1], b: clear[2], a: clear[3] },
+        }],
+        depthStencilAttachment: {
+          view: depth.createView(),
+          depthLoadOp: index === 0 || clearDepth ? "clear" : "load",
+          depthStoreOp: "store",
+          depthClearValue: 1,
+        },
+      });
+      if (count > 0 && group) {
+        pass.setPipeline(deepSegment ? deep : flat);
+        pass.setBindGroup(0, group, [segmentView * 512]);
+        pass.setVertexBuffer(0, vertices);
+        pass.draw(count, 1, first, 0);
+      }
+      pass.end();
+    }
+    device.queue.submit([commands.finish()]);
+  };
+  return { resize, draw, upload };
+}
+
+// The same shader in GLSL for WebGL2. WebGL's clip space goes from -1 to 1
+// in depth where WebGPU's goes from 0 to 1; the rest is the same.
+const GRAPHICS_GL_VERTEX = `#version 300 es
+layout(location = 0) in vec4 position;
+layout(location = 1) in vec4 color;
+layout(location = 2) in vec4 surface;
+layout(location = 3) in vec4 normal;
+layout(location = 4) in vec4 world;
+out vec4 v_color;
+out vec4 v_surface;
+out vec4 v_normal;
+out vec4 v_world;
+void main() {
+    v_color = color;
+    v_surface = surface;
+    v_normal = normal;
+    v_world = world;
+    gl_Position = vec4(position.xy, position.z * 2.0 - position.w, position.w);
+}
+`;
+
+const GRAPHICS_GL_FRAGMENT = `#version 300 es
+precision highp float;
+struct Light { vec4 position; vec4 color; };
+layout(std140) uniform View { vec4 eye; vec4 ambient; Light lights[8]; } scene;
+uniform sampler2D atlas;
+in vec4 v_color;
+in vec4 v_surface;
+in vec4 v_normal;
+in vec4 v_world;
+out vec4 result;
+void main() {
+    vec4 sampled = texture(atlas, v_surface.xy);
+    float edge = max(fwidth(sampled.a), 0.0001) * 0.75;
+    vec4 base = v_color * mix(vec4(1.0), sampled, min(v_surface.z, 1.0));
+    if (v_surface.z > 1.5) {
+        float coverage = smoothstep(0.5 - edge, 0.5 + edge, sampled.a);
+        if (coverage < 0.004) {
+            discard;
+        }
+        base = vec4(v_color.rgb, v_color.a * coverage);
+    }
+    if (scene.eye.w < 0.5 || v_surface.w > 0.5) {
+        result = base;
+        return;
+    }
+    vec3 normal = normalize(v_normal.xyz);
+    vec3 to_eye = normalize(scene.eye.xyz - v_world.xyz);
+    vec3 lit = scene.ambient.rgb * base.rgb;
+    int count = int(scene.ambient.w);
+    for (int index = 0; index < 8; index++) {
+        if (index >= count) break;
+        Light light = scene.lights[index];
+        vec3 toward = light.position.xyz;
+        float strength = 1.0;
+        if (light.position.w > 0.5) {
+            vec3 offset = light.position.xyz - v_world.xyz;
+            float distance = length(offset);
+            toward = offset / max(distance, 0.0001);
+            if (light.color.w > 0.0) {
+                float fade = clamp(1.0 - distance / light.color.w, 0.0, 1.0);
+                strength = fade * fade;
+            }
+        }
+        float diffuse = max(dot(normal, toward), 0.0);
+        float shine = 0.0;
+        if (diffuse > 0.0) {
+            vec3 half_way = normalize(toward + to_eye);
+            shine = pow(max(dot(normal, half_way), 0.0), v_world.w) * v_normal.w;
+        }
+        lit += (base.rgb * diffuse + vec3(shine)) * light.color.rgb * strength;
+    }
+    result = vec4(lit, base.a);
+}
+`;
+
+// Draws with WebGL2 where the browser has no WebGPU: the same triangles,
+// lights and atlas, each segment one draw call. Null without WebGL2.
+function webGl2Drawer(canvas) {
+  const gl = canvas.getContext("webgl2", { alpha: false, antialias: true, depth: true });
+  if (!gl) return null;
+  const shader = (kind, source) => {
+    const made = gl.createShader(kind);
+    gl.shaderSource(made, source);
+    gl.compileShader(made);
+    if (!gl.getShaderParameter(made, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(made));
+    return made;
+  };
+  const program = gl.createProgram();
+  gl.attachShader(program, shader(gl.VERTEX_SHADER, GRAPHICS_GL_VERTEX));
+  gl.attachShader(program, shader(gl.FRAGMENT_SHADER, GRAPHICS_GL_FRAGMENT));
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+  gl.useProgram(program);
+  gl.uniformBlockBinding(program, gl.getUniformBlockIndex(program, "View"), 0);
+  gl.uniform1i(gl.getUniformLocation(program, "atlas"), 0);
+
+  const vertices = gl.createBuffer();
+  gl.bindVertexArray(gl.createVertexArray());
+  gl.bindBuffer(gl.ARRAY_BUFFER, vertices);
+  for (let index = 0; index < 5; index++) {
+    gl.enableVertexAttribArray(index);
+    gl.vertexAttribPointer(index, 4, gl.FLOAT, false, 80, index * 16);
+  }
+  const uniforms = gl.createBuffer();
+  // Each view is bound where it lies in the block of all views when the GPU
+  // allows that offset (most do); otherwise it is copied alone.
+  const aligned = 512 % gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT) === 0;
+  let views = new Float32Array(0);
+  const atlas = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, atlas);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, GRAPHICS_ATLAS, GRAPHICS_ATLAS);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.enable(gl.BLEND);
+  gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  gl.enable(gl.DEPTH_TEST);
+  gl.frontFace(gl.CCW);
+  gl.cullFace(gl.BACK);
+
+  const resize = (pixelWidth, pixelHeight) => gl.viewport(0, 0, pixelWidth, pixelHeight);
+  const upload = (top, rows, pixels) => {
+    gl.bindTexture(gl.TEXTURE_2D, atlas);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, top, GRAPHICS_ATLAS, rows, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+  };
+  const draw = ({ vertices: data, segments, segmentCount, clear, views: blocks, atlasTop, atlasRows, atlas: pixels }) => {
+    gl.bindBuffer(gl.ARRAY_BUFFER, vertices);
+    if (data.length > 0) gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.UNIFORM_BUFFER, uniforms);
+    if (aligned) {
+      if (blocks.length > 0) gl.bufferData(gl.UNIFORM_BUFFER, blocks, gl.DYNAMIC_DRAW);
+    } else {
+      views = Float32Array.from(blocks);
+    }
+    if (atlasRows > 0) upload(atlasTop, atlasRows, pixels);
+    let shownView = -1;
+    for (let index = 0; index < segmentCount; index++) {
+      const [first, count, deepSegment, clearDepth, segmentView] = segments.subarray(index * 5, index * 5 + 5);
+      if (index === 0) {
+        gl.depthMask(true);
+        gl.clearColor(clear[0], clear[1], clear[2], clear[3]);
+        gl.clearDepth(1);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      } else if (clearDepth) {
+        gl.depthMask(true);
+        gl.clear(gl.DEPTH_BUFFER_BIT);
+      }
+      if (count === 0 || blocks.length === 0) continue;
+      if (deepSegment) {
+        gl.enable(gl.CULL_FACE);
+        gl.depthFunc(gl.LESS);
+        gl.depthMask(true);
+      } else {
+        gl.disable(gl.CULL_FACE);
+        gl.depthFunc(gl.ALWAYS);
+        gl.depthMask(false);
+      }
+      if (aligned) {
+        gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, uniforms, segmentView * 512, 288);
+      } else if (segmentView !== shownView) {
+        gl.bufferData(gl.UNIFORM_BUFFER, views.subarray(segmentView * 128, segmentView * 128 + 72), gl.DYNAMIC_DRAW);
+        gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, uniforms);
+        shownView = segmentView;
+      }
+      gl.drawArrays(gl.TRIANGLES, first, count);
+    }
+  };
+  return { resize, draw, upload };
+}
+
+// What the runtime made of the frame, read from its memory (copied when
+// `copy`, to draw later): its vertices, segments, clear color and views,
+// and the atlas's rows changed since the last frame read.
+function readFrame(exports, memory, segmentCount, copy) {
+  const buffer = memory().buffer;
+  const vertexCount = exports.destrier_graphics_vertex_count();
+  const viewCount = exports.destrier_graphics_view_count();
+  const changed = exports.destrier_graphics_atlas_changed();
+  const top = Math.floor(changed / 65536);
+  const rows = changed > 0 ? (changed % 65536) - top : 0;
+  const view = (Kind, pointer, length) => {
+    const found = new Kind(buffer, pointer, length);
+    return copy ? found.slice() : found;
+  };
+  return {
+    vertices: view(Float32Array, exports.destrier_graphics_vertices(), vertexCount * 20),
+    segments: view(Int32Array, exports.destrier_graphics_segments(), segmentCount * 5),
+    segmentCount,
+    clear: view(Float32Array, exports.destrier_graphics_clear(), 4),
+    views: view(Float32Array, exports.destrier_graphics_views(), viewCount * 128),
+    atlasTop: top,
+    atlasRows: rows,
+    atlas: rows > 0
+      ? view(Uint8Array, exports.destrier_graphics_atlas() + top * GRAPHICS_ATLAS * 4, rows * GRAPHICS_ATLAS * 4)
+      : null,
+  };
+}
+
+// ----- Drawings in pages -----------------------------------------------------
+//
+// A graphics `canvas` is an element with `on:draw`: after each view, the
+// page asks the program for its frame (`draw <id>`, answered with its number
+// of segments) and draws it with a drawer of its own, made when the element
+// first shows (WebGPU, else WebGL2). Its clicks go to the program as the
+// logical point clicked. The atlas is the program's, one for all drawings:
+// the rows a frame changes are copied to every drawer, and a new drawer
+// starts with all of it.
+
+const drawings = new Set();
+
+async function startDrawing(canvas, memory, exports) {
+  const state = { drawer: null, frame: null, full: true, size: "" };
+  canvas.__drawing = state;
+  try {
+    state.drawer = (await webGpuDrawer(canvas)) || webGl2Drawer(canvas);
+  } catch (problem) {
+    console.error(`this browser cannot draw: ${problem.message || problem}`);
+  }
+  if (!state.drawer) {
+    if (state.drawer === null) console.error("this browser cannot draw: it has neither WebGPU nor WebGL2");
+    return;
+  }
+  state.memory = memory;
+  state.exports = exports;
+  showDrawing(canvas);
+}
+
+function showDrawing(canvas) {
+  const state = canvas.__drawing;
+  if (!state || !state.drawer || !state.frame) return;
+  const ratio = window.devicePixelRatio || 1;
+  const width = Number(canvas.getAttribute("data-width")) || 300;
+  const height = Number(canvas.getAttribute("data-height")) || 150;
+  const pixelWidth = Math.max(1, Math.round((canvas.clientWidth || width) * ratio));
+  const pixelHeight = Math.max(1, Math.round((canvas.clientHeight || height) * ratio));
+  if (`${pixelWidth}x${pixelHeight}` !== state.size) {
+    state.size = `${pixelWidth}x${pixelHeight}`;
+    canvas.width = pixelWidth;
+    canvas.height = pixelHeight;
+    state.drawer.resize(pixelWidth, pixelHeight);
+  }
+  let frame = state.frame;
+  if (state.full) {
+    state.full = false;
+    const pointer = state.exports.destrier_graphics_atlas();
+    frame = {
+      ...frame,
+      atlasTop: 0,
+      atlasRows: pointer ? GRAPHICS_ATLAS : 0,
+      atlas: pointer ? new Uint8Array(state.memory().buffer, pointer, GRAPHICS_ATLAS * GRAPHICS_ATLAS * 4) : null,
+    };
+  }
+  state.drawer.draw(frame);
+}
+
+function drawDrawings(exports, memory, ask) {
+  if (!exports.destrier_graphics_vertices) return;
+  for (const canvas of [...drawings]) {
+    if (!canvas.isConnected) {
+      drawings.delete(canvas);
+      continue;
+    }
+    const id = canvas.__destrier && canvas.__destrier.draw;
+    if (id === undefined) continue;
+    const count = Number(ask(`draw ${id}`));
+    if (!(count >= 0)) continue;
+    const frame = readFrame(exports, memory, count, true);
+    if (frame.atlasRows > 0) {
+      for (const other of drawings) {
+        const state = other.__drawing;
+        if (other !== canvas && state && state.drawer && !state.full) {
+          state.drawer.upload(frame.atlasTop, frame.atlasRows, frame.atlas);
+        }
+      }
+    }
+    if (!canvas.__drawing) startDrawing(canvas, memory, exports);
+    canvas.__drawing.frame = frame;
+    showDrawing(canvas);
+  }
+}
+
+async function runApp(instance, memory, root, settings) {
+  const exports = instance.exports;
+  const [title, , , frames] = settings.split("\n");
+  const page = root.ownerDocument || document;
+  if (title) page.title = title;
+  page.body.style.margin = "0";
+  const canvas = page.createElement("canvas");
+  canvas.style.display = "block";
+  canvas.style.width = "100vw";
+  canvas.style.height = "100vh";
+  canvas.style.touchAction = "none";
+  canvas.tabIndex = 0;
+  root.appendChild(canvas);
+  let drawer;
+  try {
+    drawer = (await webGpuDrawer(canvas)) || webGl2Drawer(canvas);
+  } catch (problem) {
+    showProblem(root, `this browser cannot draw the app: ${problem.message || problem}`);
+    return;
+  }
+  if (!drawer) {
+    showProblem(root, "this browser cannot draw the app: it has neither WebGPU nor WebGL2");
+    return;
+  }
+  let size = { width: 0, height: 0, pixelWidth: 0, pixelHeight: 0 };
+  const resize = () => {
+    const width = canvas.clientWidth || 1;
+    const height = canvas.clientHeight || 1;
+    const ratio = window.devicePixelRatio || 1;
+    const pixelWidth = Math.max(1, Math.round(width * ratio));
+    const pixelHeight = Math.max(1, Math.round(height * ratio));
+    if (pixelWidth === size.pixelWidth && pixelHeight === size.pixelHeight) return false;
+    size = { width, height, pixelWidth, pixelHeight };
+    canvas.width = pixelWidth;
+    canvas.height = pixelHeight;
+    drawer.resize(pixelWidth, pixelHeight);
+    return true;
+  };
+  resize();
+  const draw = (segmentCount) => drawer.draw(readFrame(exports, memory, segmentCount, false));
+
+  let stopped = false;
+  let pending = false;
+  const send = (event) => {
+    if (stopped) return;
+    const data = encoder.encode(event);
+    const pointer = exports.destrier_page_buffer(data.length);
+    new Uint8Array(memory().buffer, pointer, data.length).set(data);
+    let segmentCount;
+    try {
+      segmentCount = exports.destrier_graphics_event(pointer, data.length, size.width, size.height);
+    } catch (problem) {
+      const message = problem instanceof Panic ? `panic: ${problem.message}` : String(problem);
+      console.error(message);
+      showProblem(root, message);
+      stopped = true;
+      return;
+    }
+    serve();
+    if (segmentCount < 0) return;
+    const titled = cText(memory, exports.destrier_graphics_title());
+    if (titled) page.title = titled;
+    pending = segmentCount;
+  };
+  // The repeating timers of `App.every`, by milliseconds: each ticks a
+  // period after its last tick was due, or a period from now when it fell
+  // behind (no burst after the page was hidden).
+  const periods = new Map();
+  const setPeriods = (wanted) => {
+    for (const [period, timer] of periods) {
+      if (!wanted.includes(period)) {
+        clearTimeout(timer.handle);
+        periods.delete(period);
+      }
+    }
+    for (const period of wanted) {
+      if (periods.has(period)) continue;
+      const timer = { due: performance.now() + period, handle: 0 };
+      const tick = () => {
+        if (periods.get(period) !== timer) return;
+        const now = performance.now();
+        timer.due = timer.due + period > now ? timer.due + period : now + period;
+        timer.handle = setTimeout(tick, timer.due - now);
+        send(`tick\n${period}`);
+        requestAnimationFrame(show);
+      };
+      timer.handle = setTimeout(tick, period);
+      periods.set(period, timer);
+    }
+  };
+  // The requests of `save`, `load` and `remove` (see `graphics_requests_text`
+  // in runtime/graphics.c): kept in local storage, as a page's are; what
+  // `load` reads comes back as an event.
+  const serve = () => {
+    const length = exports.destrier_graphics_requests_length();
+    if (length === 0) return;
+    const bytes = new Uint8Array(memory().buffer, exports.destrier_graphics_requests_text(), length).slice();
+    exports.destrier_graphics_requests_done();
+    let at = 0;
+    while (at < bytes.length) {
+      const end = bytes.indexOf(10, at);
+      if (end < 0) break;
+      const [kind, number, keyLength, valueLength] = decoder.decode(bytes.subarray(at, end)).split(" ");
+      const keyEnd = end + 1 + Number(keyLength);
+      const key = decoder.decode(bytes.subarray(end + 1, keyEnd));
+      const value = decoder.decode(bytes.subarray(keyEnd, keyEnd + Number(valueLength)));
+      at = keyEnd + Number(valueLength);
+      if (kind === "save") {
+        localStorage.setItem(key, value);
+      } else if (kind === "remove") {
+        localStorage.removeItem(key);
+      } else if (kind === "after") {
+        setTimeout(() => {
+          send(`timer\n${number}`);
+          requestAnimationFrame(show);
+        }, Number(key));
+      } else if (kind === "every") {
+        setPeriods(key === "" ? [] : key.split(",").map(Number));
+      } else if (kind === "clock") {
+        queueMicrotask(() => {
+          send(`clock\n${number}\n${Date.now()}000000`);
+          requestAnimationFrame(show);
+        });
+      } else if (kind === "load") {
+        const found = localStorage.getItem(key);
+        queueMicrotask(() => {
+          send(found === null ? `loaded\n${number}\n0` : `loaded\n${number}\n1\n${found}`);
+          requestAnimationFrame(show);
+        });
+      }
+    }
+  };
+  const show = () => {
+    if (pending !== false && !stopped) {
+      draw(pending);
+      pending = false;
+    }
+  };
+
+  send(`start\n${size.width}\n${size.height}`);
+  show();
+  window.addEventListener("keydown", (happened) => {
+    if (happened.repeat) return;
+    send(`key_down\n${graphicsKey(happened)}`);
+    if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", " ", "Tab", "Backspace"].includes(happened.key)) {
+      happened.preventDefault();
+    }
+    requestAnimationFrame(show);
+  });
+  window.addEventListener("keyup", (happened) => {
+    send(`key_up\n${graphicsKey(happened)}`);
+    requestAnimationFrame(show);
+  });
+  const pointer = (kind) => (happened) => {
+    const box = canvas.getBoundingClientRect();
+    const x = happened.clientX - box.left;
+    const y = happened.clientY - box.top;
+    send(kind === "pointer_move" ? `${kind}\n${x}\n${y}` : `${kind}\n${x}\n${y}\n${happened.button + 1}`);
+    requestAnimationFrame(show);
+  };
+  canvas.addEventListener("pointerdown", pointer("pointer_down"));
+  canvas.addEventListener("pointerup", pointer("pointer_up"));
+  canvas.addEventListener("pointermove", pointer("pointer_move"));
+  window.addEventListener("resize", () => {
+    if (resize()) {
+      send(`resize\n${size.width}\n${size.height}`);
+      requestAnimationFrame(show);
+    }
+  });
+  // Hidden: the tab left or the phone locked; shown again. Leaving the page
+  // is hidden too (pagehide: the last moment to save on a phone).
+  let hidden = false;
+  let last = performance.now();
+  const visibility = (shown) => {
+    if (shown === !hidden) return;
+    hidden = !shown;
+    // The next frame's seconds start now, not when the page was hidden.
+    if (shown) last = performance.now();
+    send(shown ? "shown" : "hidden");
+    requestAnimationFrame(show);
+  };
+  page.addEventListener("visibilitychange", () => visibility(page.visibilityState !== "hidden"));
+  window.addEventListener("pagehide", () => visibility(false));
+  window.addEventListener("pageshow", () => visibility(true));
+  if (frames === "1") {
+    const tick = (now) => {
+      if (stopped) return;
+      send(`frame\n${Math.max(0, (now - last) / 1000)}\n${size.width}\n${size.height}`);
+      last = now;
+      show();
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
+}
+
+// ----- Sound (the `sound` module) --------------------------------------------
+
+// Plays what the program's mixer (runtime/sound.c) gives: once the person
+// has clicked or pressed a key (browsers allow sound only then), pieces of
+// samples are asked for a little ahead of Web Audio's clock and queued
+// one after the other. Nothing is asked while no sound plays.
+const SOUND_PIECE = 2048;
+const SOUND_AHEAD = 0.15;
+
+function startSound(exports, memory, page) {
+  if (!exports.destrier_sound_mix) return;
+  const Context = globalThis.AudioContext || globalThis.webkitAudioContext;
+  if (!Context) return;
+  let context = null;
+  let queued = 0;
+  const pump = () => {
+    if (!context || context.state !== "running") return;
+    if (exports.destrier_sound_playing() === 0 && queued <= context.currentTime) return;
+    if (queued < context.currentTime + 0.02) queued = context.currentTime + 0.05;
+    while (queued < context.currentTime + SOUND_AHEAD) {
+      const pointer = exports.destrier_sound_mix(SOUND_PIECE);
+      const samples = new Float32Array(memory().buffer, pointer, SOUND_PIECE * 2);
+      const buffer = context.createBuffer(2, SOUND_PIECE, context.sampleRate);
+      const left = buffer.getChannelData(0);
+      const right = buffer.getChannelData(1);
+      for (let at = 0; at < SOUND_PIECE; at++) {
+        left[at] = samples[2 * at];
+        right[at] = samples[2 * at + 1];
+      }
+      const source = context.createBufferSource();
+      source.buffer = buffer;
+      source.connect(context.destination);
+      source.start(queued);
+      queued += SOUND_PIECE / context.sampleRate;
+    }
+  };
+  const begin = () => {
+    if (!context) {
+      try {
+        context = new Context();
+      } catch (problem) {
+        console.error(`this browser cannot play sound: ${problem.message || problem}`);
+        return;
+      }
+      exports.destrier_sound_rate(context.sampleRate);
+      setInterval(pump, 25);
+    }
+    if (context.state === "suspended" && page?.visibilityState !== "hidden") context.resume().then(pump, () => {});
+    pump();
+  };
+  // Sounds wait while the page is hidden.
+  page?.addEventListener?.("visibilitychange", () => {
+    if (!context) return;
+    if (page.visibilityState === "hidden") context.suspend();
+    else context.resume().then(pump, () => {});
+  });
+  const target = (page && page.defaultView) || globalThis;
+  for (const name of ["pointerdown", "keydown", "touchstart"]) {
+    target.addEventListener(name, begin, { capture: true });
+  }
+}
+
 // Loads the program from `url` and runs it in `root` (an element, emptied).
 // Gives a function that sends an event by hand (for tests).
 export async function run(url, root) {
@@ -545,6 +1364,7 @@ export async function run(url, root) {
         )
       : await WebAssembly.instantiate(await (await response).arrayBuffer(), imports);
   instance = compiled.instance;
+  startSound(instance.exports, memory, root.ownerDocument);
 
   // A page rendered ahead (by `dst build --target web`, or by its server
   // for each request) holds what its first fetches gave: the program gets
@@ -579,16 +1399,20 @@ export async function run(url, root) {
       busy = false;
     }
   };
-  const answer = (event) => {
+  // The program's answer to `event`.
+  const ask = (event) => {
     const exports = instance.exports;
     const data = encoder.encode(event);
     const pointer = exports.destrier_page_buffer(data.length);
     new Uint8Array(memory().buffer, pointer, data.length).set(data);
+    const at = exports.destrier_page_event(pointer, data.length);
+    const length = exports.destrier_page_answer_length();
+    return decoder.decode(new Uint8Array(memory().buffer, at, length));
+  };
+  const answer = (event) => {
     let text;
     try {
-      const at = exports.destrier_page_event(pointer, data.length);
-      const length = exports.destrier_page_answer_length();
-      text = decoder.decode(new Uint8Array(memory().buffer, at, length));
+      text = ask(event);
     } catch (problem) {
       const message = problem instanceof Panic ? `panic: ${problem.message}` : String(problem);
       console.error(message);
@@ -603,6 +1427,15 @@ export async function run(url, root) {
     }
     patch(root, root.firstChild, shown, reply.view, send);
     shown = reply.view;
+    if (drawings.size > 0) {
+      try {
+        drawDrawings(instance.exports, memory, ask);
+      } catch (problem) {
+        const message = problem instanceof Panic ? `panic: ${problem.message}` : String(problem);
+        console.error(message);
+        showProblem(root, message);
+      }
+    }
     for (const command of reply.run) perform(command, send, replay);
   };
 
@@ -621,6 +1454,14 @@ export async function run(url, root) {
       showProblem(root, `the program stopped with code ${problem.code} (see the console)`);
       return send;
     }
+  }
+  // A program that started an app draws in a canvas instead.
+  const settings = instance.exports.destrier_graphics_settings
+    ? cText(memory, instance.exports.destrier_graphics_settings())
+    : "";
+  if (settings !== "") {
+    await runApp(instance, memory, root, settings);
+    return send;
   }
   followLinks(root, send);
   // Keys pressed when nothing has the focus go to the view's outermost

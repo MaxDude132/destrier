@@ -413,6 +413,9 @@ class Route {
     method: String
     path: String
     handle: (Context) -> Response ! Failed
+    // The path split at `/` when it has a `{name}` part, made once by the
+    // compiler; empty for a path compared whole.
+    parts: List<String> = []
 }
 
 class Socket {
@@ -465,6 +468,9 @@ class App {
         fun answer(text: String) -> String {
             self.answer_raw(text)
         }
+        fun request(call: Int) -> String {
+            self.answer_request(call)
+        }
         certificate = tls ? tls.certificate : ""
         key = tls ? tls.key : ""
         // The media folder, when files are kept in one (a bucket's are
@@ -502,6 +508,7 @@ class App {
             socket_paths,
             self.settings.body_limit,
             answer,
+            request,
         )
         if problem.is_empty() {
             ()
@@ -546,30 +553,39 @@ class App {
     // The request through the middleware, then the route.
     fun handle(context: Context) -> Response {
         if context.request.body.length() > self.settings.body_limit {
-            return problem(
-                413,
-                "Content Too Large",
-                "the body is larger than {self.settings.body_limit} bytes",
-            )
+            return self.too_large()
         }
-        translations = self.settings.translations
-        // `languages()` with no list speaks the translations' languages.
-        spoken = translations? { translations.languages().join(",") } else { "" }
         given = context.request.with(
-            attributes = context.request.attributes.with("languages", spoken),
+            attributes = context.request.attributes.with("languages", self.spoken()),
         )
         settings = self.settings
-        response = self.through(
+        self.handle_given(
             context.with(
-                translations = translations,
+                translations = settings.translations,
                 upload_limit = settings.upload_limit,
                 image_pixels = settings.image_pixels,
                 media = media_folder(settings.media),
                 bucket = media_bucket(settings.media),
             ),
-            0,
             given,
         )
+    }
+
+    fun too_large() -> Response {
+        problem(413, "Content Too Large", "the body is larger than {self.settings.body_limit} bytes")
+    }
+
+    // The "languages" attribute: `languages()` with no list speaks the
+    // translations' languages.
+    fun spoken() -> String {
+        translations = self.settings.translations
+        translations? { translations.languages().join(",") } else { "" }
+    }
+
+    // `given` through the middleware and the route, in a context with the
+    // server's settings.
+    fun handle_given(context: Context, given: Request) -> Response {
+        response = self.through(context, 0, given)
         if response.headers.contains_key("x-destrier-sign-in") ||
             response.headers.contains_key("x-destrier-sign-out") {
             panic(
@@ -601,15 +617,35 @@ class App {
             }
         }
         parts = path.split("/")
+        no_values: Map<String, String> = Map()
+        // The values of the path's `{name}` parts when the route fits the
+        // path. A route with no `{name}` part fits only its own path:
+        // compared whole, without splitting it.
+        fun values_of(route: Route) -> Map<String, String>? {
+            if route.parts.is_empty() {
+                if route.path == path { no_values } else { none }
+            } else {
+                path_values(route.parts, parts)
+            }
+        }
         fun fits(route: Route) -> Bool {
-            path_values(route.path.split("/"), parts) ? true : false
+            values_of(route) ? true : false
         }
-        fun fits_method(route: Route) -> Bool {
-            fits(route) && (route.method == method || method == "HEAD" && route.method == "GET")
+        // The first route for the method that fits, with the path's values.
+        fun search(index: Int) -> Pair<Route, Map<String, String>>? {
+            route = self.routes.get(index) ?? return none
+            if route.method == method || method == "HEAD" && route.method == "GET" {
+                values = values_of(route)
+                values? {
+                    return Pair(route, values)
+                }
+            }
+            search(index + 1)
         }
-        found = self.routes.find(fits_method)
-        found? {
-            values = path_values(found.path.split("/"), parts) ?? Map()
+        chosen = search(0)
+        chosen? {
+            found = chosen.first
+            values = chosen.second
             answer = found.handle(context.with(parameters = values))
             match answer {
                 Failure(failed) => failed.response
@@ -630,8 +666,43 @@ class App {
         }
     }
 
-    // What the runtime calls with each request or websocket event, written
-    // as length-prefixed fields.
+    // What the runtime calls with each HTTP request: the request is read
+    // from the runtime as values and the response given back the same way,
+    // with no text in between.
+    fun answer_request(call: Int) -> String {
+        settings = self.settings
+        path = server_request_text(call, 1)
+        request = Request(
+            server_request_text(call, 0),
+            path,
+            server_request_headers(call),
+            server_request_body(call),
+            Duration.of_seconds(30),
+            client = server_request_text(call, 2),
+            attributes = server_request_attributes(call, self.spoken()),
+        )
+        response = if request.body.length() > settings.body_limit {
+            self.too_large()
+        } else {
+            context = Context(
+                server_request_connection(call),
+                request,
+                path,
+                Map(),
+                server_request_query(call),
+                translations = settings.translations,
+                upload_limit = settings.upload_limit,
+                image_pixels = settings.image_pixels,
+                media = media_folder(settings.media),
+                bucket = media_bucket(settings.media),
+            )
+            self.handle_given(context, request)
+        }
+        server_reply(call, response.status, response.reason, response.headers, response.body)
+    }
+
+    // What the runtime calls with each websocket event, job or schedule
+    // step ("schedule"), written as length-prefixed fields.
     fun answer_raw(text: String) -> String {
         given = fields(text)
         kind = given.get(0) ?? ""
@@ -641,11 +712,7 @@ class App {
         if kind == "job" {
             return field("{self.step_job()}")
         }
-        if kind == "schedule" {
-            return self.step_schedules(given.get(1) ?? "")
-        }
-        response = self.handle(context_of(given))
-        encode_response(response)
+        self.step_schedules(given.get(1) ?? "")
     }
 
     // Runs every job that is due now, one after the other, until none is,
@@ -791,7 +858,7 @@ class App {
             step = socket.handle(event.with(context = inner.with(request = request)))
             Response.of(101, "Switching Protocols", Map("x-destrier-socket" -> "1"), encode_step(step))
         }
-        response = self.layered(0, given, opened)
+        response = self.layered(self.layers(), 0, given, opened)
         if response.headers.contains_key("x-destrier-socket") {
             bytes_text(response.body)
         } else {
@@ -803,17 +870,32 @@ class App {
         fun last(inner: Request) -> Response {
             self.route(context.with(request = inner))
         }
-        self.layered(index, request, last)
+        self.layered(self.layers(), index, request, last)
     }
 
-    // The request through the middleware from `index` on, then `last`.
-    fun layered(index: Int, request: Request, last: (Request) -> Response) -> Response {
-        layers = self.settings.middleware.append_all(self.middleware)
+    // The server's middleware, then the app's.
+    fun layers() -> List<(Request, (Request) -> Response) -> Response> {
+        if self.middleware.is_empty() {
+            self.settings.middleware
+        } else if self.settings.middleware.is_empty() {
+            self.middleware
+        } else {
+            self.settings.middleware.append_all(self.middleware)
+        }
+    }
+
+    // The request through `layers` from `index` on, then `last`.
+    fun layered(
+        layers: List<(Request, (Request) -> Response) -> Response>,
+        index: Int,
+        request: Request,
+        last: (Request) -> Response,
+    ) -> Response {
         match layers.get(index) {
             none => last(request)
             layer => {
                 fun next(inner: Request) -> Response {
-                    self.layered(index + 1, inner, last)
+                    self.layered(layers, index + 1, inner, last)
                 }
                 layer(request, next)
             }
@@ -2200,25 +2282,29 @@ private fun path_values(route: List<String>, path: List<String>) -> Map<String, 
     if route.length() != path.length() {
         return none
     }
-    fun step(found: Map<String, String>?, pair: Pair<Int, String>) -> Map<String, String>? {
-        so_far = found ?? return none
-        given = path.get(pair.first) ?? ""
-        part = pair.second
-        if part.starts_with("\{") && part.ends_with("}") {
-            if given.is_empty() {
-                none
-            } else {
-                so_far.with(part.slice(1, part.length() - 1), given)
-            }
-        } else if part == given {
-            so_far
-        } else {
-            none
-        }
-    }
     empty: Map<String, String> = Map()
-    start: Map<String, String>? = empty
-    route.with_index().fold(start, step)
+    values_from(route, path, 0, empty)
+}
+
+// The values of the `{name}` parts from `index` on, added to `found`.
+private fun values_from(
+    route: List<String>,
+    path: List<String>,
+    index: Int,
+    found: Map<String, String>,
+) -> Map<String, String>? {
+    part = route.get(index) ?? return found
+    given = path.get(index) ?? ""
+    if part.starts_with("\{") && part.ends_with("}") {
+        if given.is_empty() {
+            return none
+        }
+        values_from(route, path, index + 1, found.with(part.slice(1, part.length() - 1), given))
+    } else if part == given {
+        values_from(route, path, index + 1, found)
+    } else {
+        none
+    }
 }
 
 private fun query_of(text: String) -> Map<String, List<String>> {
@@ -2338,11 +2424,14 @@ private fun encode_response(response: Response) -> String {
     fun line(header: Pair<String, String>) -> String {
         field(header.first) + field(header.second)
     }
+    // The body is joined as it is, after its length: a large one is copied
+    // once.
     [
         field("{response.status}"),
         field(response.reason),
         field(response.headers.entries().map(line).join("")),
-        field_bytes(response.body),
+        "{response.body.length()}:",
+        bytes_text(response.body),
     ].join("")
 }
 

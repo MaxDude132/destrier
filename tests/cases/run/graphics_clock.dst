@@ -1,0 +1,52 @@
+// Apps read the clock with a command, and hear when they are hidden and
+// shown (`on_hide`, `on_show`, which also comes as they start): an idle
+// game counts the time it was away, at most 8 hours. A test sets the clock.
+from graphics import App, Scene, Step, scene, clock, save
+from time import Instant, Duration
+
+class Game {
+    lines: Int = 0
+    seen: Instant? = none
+    events: List<String> = []
+}
+
+enum Msg {
+    Shown
+    Hidden
+    Now { at: Instant }
+}
+
+fun draw(game: Game) -> Scene<Msg> {
+    scene {}
+}
+
+fun away(game: Game, at: Instant) -> Int {
+    match game.seen {
+        none => 0
+        seen => {
+            seconds = at.since(seen).whole_seconds()
+            if seconds > 8 * 3600 { 8 * 3600 } else { seconds }
+        }
+    }
+}
+
+fun update(game: Game, message: Msg) -> Step<Game, Msg> {
+    match message {
+        Msg.Shown => Step(game.with(events = game.events.append("shown")), [clock(Msg.Now)])
+        Msg.Hidden => Step(game.with(events = game.events.append("hidden")), [save("lines", "{game.lines}")])
+        Msg.Now { at } => Step(game.with(lines = game.lines + away(game, at), seen = at, events = game.events.append("clock {at.unix_seconds()}")))
+    }
+}
+
+app = App(Game(), draw, update, on_show = Msg.Shown, on_hide = Msg.Hidden)
+start = Instant.of_unix_seconds(1000)
+// Shown as it starts, and the clock read then.
+started = app.test(now = start)
+print(started.state.events.join(", "))
+// An hour away: an hour's lines; hidden saves.
+back = started.hide().clock(start.plus(Duration.of_hours(1))).show()
+print("{back.state.lines} {back.storage.get("lines") ?? "-"}")
+// Ten days away: 8 hours at most.
+later = back.hide().clock(start.plus(Duration.of_days(10))).show()
+print(later.state.lines - back.state.lines)
+print(later.state.events.join(", "))

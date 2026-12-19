@@ -3,7 +3,8 @@
 // JSON: `{"click": "button text"}`, `{"type": ["input index", "text"]}`,
 // `{"fill": ["field name", "text"]}` (an input or textarea; for a select,
 // the value or list of values to choose), `{"tick": "field name"}` (a
-// checkbox), `{"submit": form index}`, `{"wait": milliseconds}`, `{"head": 1}` (prints
+// checkbox), `{"point": [x, y]}` (a click at that point of the first
+// canvas, in its own pixels), `{"submit": form index}`, `{"wait": milliseconds}`, `{"head": 1}` (prints
 // the title and the tags added to the head instead), `{"link": "link text"}`
 // (a click on an `a`), `{"back": true}`, `{"forward": true}`. Prints the
 // page's text (`#app`'s HTML) after the start and after each step; after a
@@ -186,6 +187,19 @@ class Element extends Node {
     }
     return event.defaultPrevented;
   }
+  // Elements are laid out at their own size, at the page's top left.
+  getBoundingClientRect() {
+    return {
+      left: 0,
+      top: 0,
+      width: Number(this.getAttribute("data-width") ?? 0),
+      height: Number(this.getAttribute("data-height") ?? 0),
+    };
+  }
+  get isConnected() {
+    for (let node = this; node; node = node.parentNode) if (node === document.body) return true;
+    return false;
+  }
   scrollIntoView() {
     scrolled = `#${this.getAttribute("id")}`;
   }
@@ -292,6 +306,37 @@ globalThis.window = {
   addEventListener: (name, listener) => (windowListeners[name] ??= []).push(listener),
   scrollTo: () => (scrolled = "top"),
 };
+// Web Audio, as far as destrier.js uses it: the pieces of sound it queues
+// are noted (how many, and the loudest sample), and shown at the end.
+const sounds = { pieces: 0, peak: 0 };
+const started = performance.now();
+globalThis.addEventListener = window.addEventListener;
+globalThis.AudioContext = class {
+  state = "running";
+  sampleRate = 48000;
+  destination = {};
+  get currentTime() {
+    return (performance.now() - started) / 1000;
+  }
+  createBuffer(channels, length) {
+    const data = Array.from({ length: channels }, () => new Float32Array(length));
+    return { getChannelData: (channel) => data[channel] };
+  }
+  createBufferSource() {
+    return {
+      connect() {},
+      start() {
+        sounds.pieces++;
+        for (const sample of this.buffer.getChannelData(0)) {
+          sounds.peak = Math.max(sounds.peak, Math.abs(sample));
+        }
+      },
+    };
+  }
+  resume() {
+    return Promise.resolve();
+  }
+};
 document.body = new Element("body");
 document.head = new Element("head");
 const storage = new Map();
@@ -357,6 +402,7 @@ const shown = () => root.childNodes.map((child) => child.html).join("");
 console.log(shown());
 for (const step of JSON.parse(stepsText)) {
   if (step.click !== undefined) {
+    for (const listener of windowListeners.pointerdown ?? []) listener({});
     const button = all(root, "button").find((each) => each.textContent === step.click);
     button.dispatch("click");
   } else if (step.type !== undefined) {
@@ -376,6 +422,12 @@ for (const step of JSON.parse(stepsText)) {
     } else {
       found.value = text;
       found.dispatch("input");
+    }
+  } else if (step.point !== undefined) {
+    const [x, y] = step.point;
+    const canvas = all(root, "canvas")[0];
+    for (const listener of canvas.listeners.pointerdown ?? []) {
+      listener({ target: canvas, clientX: x, clientY: y, button: 0, preventDefault() {} });
     }
   } else if (step.tick !== undefined) {
     const found = named(root, step.tick);
@@ -407,3 +459,6 @@ for (const step of JSON.parse(stepsText)) {
 const problems = document.body.childNodes.filter((child) => child !== root);
 for (const problem of problems) console.log(`problem: ${problem.textContent}`);
 console.log(`network: ${network}`);
+if (sounds.pieces > 0) console.log(`sound: ${sounds.peak.toFixed(2)} at most`);
+// Sound's timer would keep the script going.
+process.exit(0);

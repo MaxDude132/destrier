@@ -1,6 +1,7 @@
 //! Stores (`store Visits: Int`) shared by the requests of a real server:
-//! many clients changing one key at once lose no change, and a handler that
-//! fails leaves the store as it was.
+//! many clients changing one key at once lose no change, none of them is
+//! turned away however often they meet, and a handler that fails leaves the
+//! store as it was.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -9,7 +10,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 const PROGRAM: &str = r#"from server import Server
-from time import Duration
+from time import Duration, sleep
 
 app = Server(title = "Counter")
 
@@ -32,6 +33,16 @@ fun bump(count: Int?) -> Int {
 fun visit(page: String) -> Int {
     Recent.put(page, page)
     Visits.change(page, bump)
+}
+
+// Reads, waits, then writes: under many clients nearly every try meets
+// another's write.
+@app.post("/slow/{page}")
+fun slow(page: String) -> Int {
+    seen = Visits.get(page) ?? 0
+    sleep(Duration.of_milliseconds(1))
+    Visits.put(page, seen + 1)
+    seen + 1
 }
 
 @app.post("/broken")
@@ -69,7 +80,11 @@ impl Drop for Served {
 }
 
 fn start() -> Served {
-    let work = std::env::temp_dir().join(format!("destrier-stores-{}", std::process::id()));
+    // Tests run in parallel, each with its own server and folder.
+    static STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let number = STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let work =
+        std::env::temp_dir().join(format!("destrier-stores-{}-{number}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).expect("a temporary directory");
     std::fs::write(work.join("counter.dst"), PROGRAM).unwrap();
@@ -208,5 +223,36 @@ fn requests_share_a_store_and_lose_no_change() {
     assert_eq!(
         send(&mut stream, "GET", "/recent/c"),
         (200, "c".to_string())
+    );
+}
+
+/// Requests that keep meeting on one key all get through: one that met
+/// others runs alone on its next try, rather than trying until it gives up
+/// (a 500, and the connection closed: the web benchmark's `store` load
+/// lost a connection about one run in five).
+#[test]
+fn requests_that_keep_meeting_on_a_key_all_get_through() {
+    let served = start();
+    let port = served.port;
+    let clients = 12;
+    let each = 40;
+    let threads: Vec<_> = (0..clients)
+        .map(|_| {
+            std::thread::spawn(move || {
+                let mut stream = connect(port);
+                for _ in 0..each {
+                    let (status, body) = send(&mut stream, "POST", "/slow/busy");
+                    assert_eq!(status, 201, "a request was turned away: {body}");
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    let mut stream = connect(port);
+    assert_eq!(
+        send(&mut stream, "GET", "/count/busy"),
+        (200, (clients * each).to_string())
     );
 }

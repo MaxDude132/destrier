@@ -1,0 +1,78 @@
+// A page with a drawing in it: a theatre's seats drawn by the graphics
+// module inside an ordinary page, with HTML around it. Click a seat to pick
+// it or put it back; the list under the drawing follows. The stage is a
+// 3D scene with a 3D label, in the same drawing.
+//
+//     dst build --target web examples/seat_picker.dst
+
+from browser import Page, Html, Step, div, h1, p, ul, li, button
+from graphics import Scene, Color, Vector, Camera, scene, rectangle, scene3d, box, label3d, canvas
+
+enum Msg {
+    Pick { seat: String }
+    Clear
+}
+
+class Seats {
+    picked: List<String> = []
+}
+
+fun seat_name(row: Int, column: Int) -> String {
+    letter = ["A", "B", "C", "D"].get(row) ?? "?"
+    "{letter}{column + 1}"
+}
+
+fun seats(state: Seats) -> Scene<Msg> {
+    scene(background = Color.hex("#16181f")) {
+        scene3d(camera = Camera(eye = Vector(0.0, 0.8, 4.0), target = Vector(0.0, 0.5, 0.0))) {
+            box(at = Vector(0.0, 1.3, -0.5), rotate = Vector(0.2, 0.0, 0.0), width = 3.0, height = 0.25, depth = 1.0, color = Color.hex("#8d5524"))
+            label3d("Stage", at = Vector(0.0, 1.62, -0.3), size = 0.22, color = Color.hex("#f2cc8f"))
+        }
+        for row in 0..4 {
+            for column in 0..8 {
+                name = seat_name(row, column)
+                taken = state.picked.contains(name)
+                rectangle(
+                    x = 40.0 + column.to_float() * 40.0,
+                    y = 140.0 + row.to_float() * 40.0,
+                    width = 30.0,
+                    height = 30.0,
+                    corner_radius = 6.0,
+                    fill = if taken { Color.hex("#e07a5f") } else { Color.hex("#3d5a80") },
+                    on_click = Msg.Pick(name),
+                )
+            }
+        }
+    }
+}
+
+fun view(state: Seats) -> Html<Msg> {
+    div(classes = "seats") {
+        h1 { "Pick your seats" }
+        canvas(seats(state), width = 400.0, height = 320.0)
+        p { if state.picked.is_empty() { "No seat picked yet." } else { "Picked: {state.picked.length()}" } }
+        ul {
+            for seat in state.picked {
+                li { seat }
+            }
+        }
+        button(on_click = Msg.Clear) { "Clear" }
+    }
+}
+
+fun update(state: Seats, message: Msg) -> Step<Seats, Msg> {
+    match message {
+        Msg.Pick { seat } => if state.picked.contains(seat) {
+            fun other(each: String) -> Bool {
+                each != seat
+            }
+            Step(state.with(picked = state.picked.filter(other)))
+        } else {
+            Step(state.with(picked = state.picked.append(seat)))
+        }
+        Msg.Clear => Step(Seats())
+    }
+}
+
+page = Page(Seats(), view, update)
+page.start()

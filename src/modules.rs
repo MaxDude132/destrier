@@ -41,10 +41,11 @@ pub const BUILT_IN_NAMES: [&str; 4] = ["Pair", "Pointer", "ForeignError", "TextE
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 21] = [
+const LIBRARY: [(&str, &str); 23] = [
     ("admin", include_str!("../library/admin.dst")),
     ("browser", include_str!("../library/browser.dst")),
     ("files", include_str!("../library/files.dst")),
+    ("graphics", include_str!("../library/graphics.dst")),
     ("hashing", include_str!("../library/hashing.dst")),
     ("http", include_str!("../library/http.dst")),
     ("i18n", include_str!("../library/i18n.dst")),
@@ -58,6 +59,7 @@ const LIBRARY: [(&str, &str); 21] = [
     ("regex", include_str!("../library/regex.dst")),
     ("security", include_str!("../library/security.dst")),
     ("server", include_str!("../library/server.dst")),
+    ("sound", include_str!("../library/sound.dst")),
     ("sql", include_str!("../library/sql.dst")),
     ("storage", include_str!("../library/storage.dst")),
     ("system", include_str!("../library/system.dst")),
@@ -68,10 +70,25 @@ const LIBRARY: [(&str, &str); 21] = [
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Destrier
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 24] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 27] = [
     (crate::stores::MODULE, &crate::stores::FUNCTIONS, true),
     (crate::redis::MODULE, &crate::redis::FUNCTIONS, true),
     ("browser", &["browser_next", "browser_fetch"], true),
+    (
+        "graphics",
+        &[
+            "graphics_run",
+            "graphics_next",
+            "graphics_images",
+            "graphics_requests",
+            "graphics_pick",
+            "graphics_measure",
+            "graphics_frame",
+        ],
+        true,
+    ),
+    ("graphics", &["asset"], false),
+    ("sound", &["sound_kind", "sound_run", "sound_wait"], true),
     (
         "http",
         &[
@@ -93,6 +110,13 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 24] = [
             "server_publish",
             "server_stream",
             "server_fields",
+            "server_request_text",
+            "server_request_connection",
+            "server_request_body",
+            "server_request_headers",
+            "server_request_query",
+            "server_request_attributes",
+            "server_reply",
             "server_state",
             "bytes_text",
         ],
@@ -105,7 +129,10 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 24] = [
             "code_of",
             "character_of",
             "json_quoted",
+            "json_quoted_onto",
             "json_tokens",
+            "json_build",
+            "json_decode",
             "json_token_position",
         ],
         true,

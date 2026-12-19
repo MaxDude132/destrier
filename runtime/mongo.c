@@ -302,20 +302,13 @@ static void mjson_string(Text *out, const char *text, size_t length) {
 }
 
 static void mjson_number(Text *out, double number) {
-    char digits[40];
+    char digits[64];
     if (number == (double)(int64_t)number && number > -1e15 && number < 1e15) {
         snprintf(digits, sizeof digits, "%" PRId64 ".0", (int64_t)number);
     } else {
-        snprintf(digits, sizeof digits, "%.17g", number);
-        // The shortest text that reads back the same.
-        for (int precision = 1; precision < 17; precision++) {
-            char shorter[40];
-            snprintf(shorter, sizeof shorter, "%.*g", precision, number);
-            if (strtod(shorter, NULL) == number) {
-                snprintf(digits, sizeof digits, "%s", shorter);
-                break;
-            }
-        }
+        // The shortest text that reads back the same, as `to_string` finds
+        // it (runtime.c).
+        float_text(number, digits);
     }
     text_add_c(out, digits);
 }
@@ -730,6 +723,8 @@ typedef struct Mongo {
     // Ids taken from `destrier_counters` and not used yet (see `next_id`).
     struct MongoIds *ids;
     size_t ids_count;
+    // `mongo_writes` when the transaction began (see `mongo_vector_search`).
+    int64_t writes_at_begin;
 } Mongo;
 
 // Inserts of one collection held back in a transaction, sent together.
@@ -3230,6 +3225,9 @@ static bool nullable_of(Builder *builder, Scope *scope, Node *node) {
         if (strcmp(node->name, "coalesce") == 0 && node->count > 0) {
             return nullable_of(builder, scope, node->items[node->count - 1]);
         }
+        if (strcmp(node->name, "destrier_nearest") == 0) {
+            return false;
+        }
         if ((strcmp(node->name, "lower") == 0 || strcmp(node->name, "upper") == 0) &&
             node->count == 1) {
             return nullable_of(builder, scope, node->items[0]);
@@ -3601,6 +3599,21 @@ static bool emit(Builder *builder, Scope *scope, Node *node, Bson *bson, const c
             let_close(bson);
             return true;
         }
+        if (strcmp(node->name, "destrier_nearest") == 0 && node->count == 1) {
+            // Among the rows a vector index proposes (vectors.c).
+            bson_document(bson, key);
+            bson_array(bson, "$in");
+            emit(builder, scope, node->items[0], bson, "0");
+            bson_array(bson, "1");
+            char item[16];
+            for (size_t at = 0; at < vector_nearest_count; at++) {
+                bson_int64(bson, bson_index((int)at, item), vector_nearest[at]);
+            }
+            bson_close(bson);
+            bson_close(bson);
+            bson_close(bson);
+            return false;
+        }
         if (strcmp(node->name, "destrier_vector_distance") == 0 && node->count == 3) {
             String *kind = constant_of(builder, node->items[2]);
             char which = kind != NULL ? kind->bytes[1] : 'c';
@@ -3876,6 +3889,20 @@ static void match_stage(Builder *builder, Scope *scope, Node *condition, Stages 
     bson_close(bson);
 }
 
+// A part of a condition as a filter reads it: `COALESCE(x IN (...),
+// FALSE)` (a list given by the program, `ids.contains(User.id)`) keeps
+// the same rows as `x IN (...)`, since a row whose condition is none is
+// left out as one whose condition is false.
+static Node *filtered(Node *condition) {
+    if (condition != NULL && condition->kind == N_CALL &&
+        strcmp(condition->name, "coalesce") == 0 && condition->count == 2 &&
+        condition->items[0]->kind == N_IN_LIST && !condition->items[0]->negated &&
+        condition->items[1]->kind == N_FALSE) {
+        return condition->items[0];
+    }
+    return condition;
+}
+
 // Matches a table's own documents first, where an index can find them:
 // each `column = value` (and `column IN (values)`) of the condition's
 // conjunction, for a column of `alias` and a value known now; and each
@@ -3890,6 +3917,26 @@ static void index_prefix(Builder *builder, Scope *outer, const char *alias, Meta
         index_prefix(builder, outer, alias, table, condition->items[1], stages);
         return;
     }
+    if (condition->kind == N_CALL && strcmp(condition->name, "destrier_nearest") == 0 &&
+        condition->count == 1 && condition->items[0]->kind == N_COLUMN &&
+        (condition->items[0]->table == NULL || strcmp(condition->items[0]->table, alias) == 0)) {
+        // The rows a vector index proposes (vectors.c), by id.
+        char item[16];
+        Bson *bson = stages->bson;
+        bson_document(bson, stage_key(stages, item));
+        bson_document(bson, "$match");
+        bson_document(bson, field_of(condition->items[0]->name));
+        bson_array(bson, "$in");
+        for (size_t at = 0; at < vector_nearest_count; at++) {
+            bson_int64(bson, bson_index((int)at, item), vector_nearest[at]);
+        }
+        bson_close(bson);
+        bson_close(bson);
+        bson_close(bson);
+        bson_close(bson);
+        return;
+    }
+    condition = filtered(condition);
     bool equal = condition->kind == N_COMPARE && condition->operator == '=';
     bool listed = condition->kind == N_IN_LIST && !condition->negated;
     if (!equal && !listed) {
@@ -3990,6 +4037,15 @@ static void index_prefix(Builder *builder, Scope *outer, const char *alias, Meta
 
 static bool is_aggregate(Node *node);
 
+// The direction of `_id` after an order's columns, for rows that tie: the
+// order they were made in, or the opposite when the order's first column
+// goes down. A derived index (the order's columns, then `_id`, see the
+// `mongo` backend) read backwards then gives `order_by(score.descending())`
+// with no sort, as a SQL database's index read backwards does.
+static int32_t tie_direction(Select *select) {
+    return select->order_count > 0 && select->order[0].descending ? -1 : 1;
+}
+
 // The `$sort` of a query of one collection whose order is of its own
 // columns, written on its documents right after the `$match` an index can
 // serve, before each becomes a row (`$replaceWith`): there the index (the
@@ -4010,6 +4066,13 @@ static bool prefix_covers(Builder *builder, const char *alias, MetaTable *table,
         return prefix_covers(builder, alias, table, condition->items[0]) &&
                prefix_covers(builder, alias, table, condition->items[1]);
     }
+    if (condition->kind == N_CALL && strcmp(condition->name, "destrier_nearest") == 0) {
+        // The rows a vector index proposes: `{"_id": {"$in": [...]}}`.
+        Node *column = condition->count == 1 ? condition->items[0] : NULL;
+        return column != NULL && column->kind == N_COLUMN && strcmp(column->name, "id") == 0 &&
+               (column->table == NULL || strcmp(column->table, alias) == 0);
+    }
+    condition = filtered(condition);
     bool equal = condition->kind == N_COMPARE && condition->operator == '=';
     bool listed = condition->kind == N_IN_LIST && !condition->negated;
     if ((!equal && !listed) || condition->count < 2) {
@@ -4094,8 +4157,8 @@ static bool sort_documents(Select *select, MetaTable *table, char mode, Stages *
         }
     }
     if (!by_id) {
-        // Rows that tie, in the order they were made.
-        bson_int32(bson, "_id", 1);
+        // Rows that tie, see `tie_direction`.
+        bson_int32(bson, "_id", tie_direction(select));
     }
     bson_close(bson);
     bson_close(bson);
@@ -4330,10 +4393,10 @@ static const char *build_select(Builder *builder, Select *select, Scope *outer, 
             bson_int32(bson, name, select->order[index].descending ? -1 : 1);
         }
         if (select->has_from && select->from.table != NULL) {
-            // Rows that tie, in the order they were made.
+            // Rows that tie, see `tie_direction`.
             char name[24];
             snprintf(name, sizeof name, "a%d._id", base);
-            bson_int32(bson, name, 1);
+            bson_int32(bson, name, tie_direction(select));
         }
         bson_close(bson);
         bson_close(bson);
@@ -4393,33 +4456,25 @@ static const char *build_select(Builder *builder, Select *select, Scope *outer, 
 // Runs an aggregation; calls `each` for every document it gives.
 typedef void (*EachDocument)(void *context, const unsigned char *document);
 
-static void run_aggregate(Builder *builder, const char *collection, Bson *pipeline,
-                          EachDocument each, void *context) {
-    Bson command = {0};
-    bson_open(&command);
-    if (collection != NULL) {
-        bson_string(&command, "aggregate", collection);
-    } else {
-        bson_int32(&command, "aggregate", 1);
-    }
-    bson_value(&command, "pipeline", 0x04, (const unsigned char *)pipeline->text.bytes,
-               pipeline->text.length);
-    bson_document(&command, "cursor");
-    bson_close(&command);
+// Runs a command that answers with a cursor (an aggregation or a `find`
+// of `collection`, NULL for none); calls `each` for every document it
+// gives.
+static void run_cursor(Builder *builder, const char *collection, Bson *command,
+                       EachDocument each, void *context) {
     const unsigned char *reply = NULL;
-    char *failure = mongo_run(builder->mongo, &command, &reply, NULL, true);
+    char *failure = mongo_run(builder->mongo, command, &reply, NULL, true);
     for (;;) {
         if (failure != NULL) {
             build_fail(builder, failure);
         }
         BsonIter cursor;
         if (!bson_find(reply, "cursor", &cursor) || cursor.type != 0x03) {
-            build_fail(builder, copy_text("MongoDB answered an aggregation with no cursor"));
+            build_fail(builder, copy_text("MongoDB answered a query with no cursor"));
         }
         BsonIter batch;
         if (!bson_find(cursor.value, "firstBatch", &batch) &&
             !bson_find(cursor.value, "nextBatch", &batch)) {
-            build_fail(builder, copy_text("MongoDB answered an aggregation with no rows"));
+            build_fail(builder, copy_text("MongoDB answered a query with no rows"));
         }
         // The reply is overwritten by the next command: the rows are
         // handled first.
@@ -4445,6 +4500,22 @@ static void run_aggregate(Builder *builder, const char *collection, Bson *pipeli
         bson_string(&more, "collection", collection != NULL ? collection : "$cmd.aggregate");
         failure = mongo_run(builder->mongo, &more, &reply, NULL, true);
     }
+}
+
+static void run_aggregate(Builder *builder, const char *collection, Bson *pipeline,
+                          EachDocument each, void *context) {
+    Bson command = {0};
+    bson_open(&command);
+    if (collection != NULL) {
+        bson_string(&command, "aggregate", collection);
+    } else {
+        bson_int32(&command, "aggregate", 1);
+    }
+    bson_value(&command, "pipeline", 0x04, (const unsigned char *)pipeline->text.bytes,
+               pipeline->text.length);
+    bson_document(&command, "cursor");
+    bson_close(&command);
+    run_cursor(builder, collection, &command, each, context);
 }
 
 typedef struct ValuesContext {
@@ -4525,6 +4596,38 @@ typedef struct CellsContext {
     int64_t rows;
 } CellsContext;
 
+// The columns of a `find`, each read from its table's field (the
+// projection keeps the fields as they are, see `find_select`).
+typedef struct FieldCellsContext {
+    Cells *cells;
+    Select *select;
+} FieldCellsContext;
+
+static void collect_field_cells(void *context, const unsigned char *document) {
+    FieldCellsContext *gathered = context;
+    for (size_t index = 0; index < gathered->select->column_count; index++) {
+        BsonIter found;
+        if (bson_find(document, field_of(gathered->select->columns[index]->name), &found)) {
+            cells_add(gathered->cells, cell_of(found.type, found.value, found.length));
+        } else {
+            cells_add(gathered->cells, tagged_c('n', ""));
+        }
+    }
+}
+
+// Whether a `find` filter matches one `_id` by equality (`{"_id": 7}`):
+// at most one document, which MongoDB fetches straight from the `_id`
+// index when the command has no sort.
+static bool one_id_filter(const unsigned char *filter) {
+    BsonIter field;
+    bson_iter_start(&field, filter);
+    if (!bson_next(&field) || strcmp(field.key, "_id") != 0 || field.type == 0x03 ||
+        field.type == 0x04) {
+        return false;
+    }
+    return !bson_next(&field);
+}
+
 static void collect_cells(void *context, const unsigned char *document) {
     CellsContext *gathered = context;
     for (size_t index = 0; index < gathered->columns; index++) {
@@ -4540,7 +4643,336 @@ static void collect_cells(void *context, const unsigned char *document) {
     gathered->rows++;
 }
 
+// ----- Ranking the rows a vector index proposes ---------------------------------------
+//
+// A search by an indexed vector (`order_by(T.v.distance(q)).limit(n)`, see
+// vectors.c) runs on the few dozen rows the graph proposes. MongoDB
+// measuring them in a pipeline (a `$map` and `$sum` per sum of the
+// distance, for each document) took most of its time: about 1.3 ms of the
+// server's CPU a search, against 0.3 ms to read the documents. So those
+// documents are read with `find`, as they are now (the graph's own copy of
+// a vector may be behind), and measured here, as SQLite and Redis measure
+// theirs (`vector_distance`); then sorted, null first as MongoDB sorts it,
+// ties in `_id` order, and cut to the offset and limit.
+
+typedef struct RankedDocument {
+    unsigned char *document;
+    double distance;  // NAN: none (not a vector of the size searched)
+    int64_t id;
+} RankedDocument;
+
+typedef struct RankedContext {
+    RankedDocument *documents;
+    size_t count;
+    size_t room;
+    const char *field;
+    const double *query;
+    int64_t size;
+    double norm;
+    char kind;
+    double *numbers;
+} RankedContext;
+
+static void ranked_collect(void *context, const unsigned char *document) {
+    RankedContext *ranked = context;
+    double distance = NAN;
+    BsonIter found;
+    if (bson_find(document, ranked->field, &found) && found.type == 0x04) {
+        BsonIter item;
+        bson_iter_start(&item, found.value);
+        int64_t size = 0;
+        bool numbers = true;
+        while (numbers && bson_next(&item)) {
+            double number = 0;
+            numbers = size < ranked->size &&
+                      (item.type == 0x01 || item.type == 0x10 || item.type == 0x12) &&
+                      bson_number(&item, &number);
+            if (numbers) {
+                ranked->numbers[size++] = number;
+            }
+        }
+        if (numbers && size == ranked->size && size > 0) {
+            distance = vector_distance(ranked->numbers, ranked->query, size, ranked->kind,
+                                       ranked->norm);
+        }
+    }
+    BsonIter id;
+    if (ranked->count == ranked->room) {
+        ranked->room = ranked->room == 0 ? 64 : ranked->room * 2;
+        ranked->documents = realloc(ranked->documents, ranked->room * sizeof(RankedDocument));
+        if (ranked->documents == NULL) {
+            out_of_memory();
+        }
+    }
+    size_t length = bson_read_32(document);
+    unsigned char *copy = allocate_bytes(length);
+    memcpy(copy, document, length);
+    ranked->documents[ranked->count++] = (RankedDocument){
+        copy, distance, bson_find(document, "_id", &id) ? bson_integer(&id) : 0};
+}
+
+static int ranked_order(const void *a, const void *b) {
+    const RankedDocument *x = a;
+    const RankedDocument *y = b;
+    bool x_none = isnan(x->distance);
+    bool y_none = isnan(y->distance);
+    if (x_none != y_none) {
+        return x_none ? -1 : 1;
+    }
+    if (!x_none && x->distance != y->distance) {
+        return x->distance < y->distance ? -1 : 1;
+    }
+    return x->id < y->id ? -1 : x->id > y->id ? 1 : 0;
+}
+
+// The search ranked here: true when `select` is one (a `find` of the rows
+// the graph proposes, ordered by the distance of one of the table's vector
+// columns to a vector known now), its rows then in `cells`.
+static bool ranked_find(Builder *builder, Select *select, MetaTable *table, Cells *cells) {
+    if (vector_nearest == NULL || select->order_count != 1 || select->order[0].descending ||
+        select->limit <= 0 ||
+        !prefix_covers(builder, select->from.alias, table, select->where)) {
+        return false;
+    }
+    Node *order = select->order[0].value;
+    if (order->kind != N_CALL || strcmp(order->name, "destrier_vector_distance") != 0 ||
+        order->count != 3) {
+        return false;
+    }
+    Node *column = order->items[0];
+    if (column->kind != N_COLUMN ||
+        (column->table != NULL && strcmp(column->table, select->from.alias) != 0)) {
+        return false;
+    }
+    MetaColumn *meta = meta_column(table, column->name);
+    if (meta == NULL || meta->kind != 'v') {
+        return false;
+    }
+    String *known = constant_of(builder, order->items[1]);
+    String *kind = constant_of(builder, order->items[2]);
+    double *query = NULL;
+    int64_t size = known != NULL && known->length > 0 && known->bytes[0] == 'v'
+                       ? vector_numbers(known->bytes + 1, (size_t)known->length - 1, &query)
+                       : -1;
+    char which = kind != NULL && kind->length > 1 ? kind->bytes[1] : 0;
+    if (known != NULL) {
+        destrier_release(known);
+    }
+    if (kind != NULL) {
+        destrier_release(kind);
+    }
+    if (size <= 0 || (which != 'c' && which != 'l' && which != 'i')) {
+        free(query);
+        return false;
+    }
+    RankedContext ranked = {.field = column->name, .query = query, .size = size, .kind = which};
+    for (int64_t index = 0; index < size; index++) {
+        ranked.norm += query[index] * query[index];
+    }
+    ranked.numbers = malloc((size_t)size * sizeof(double));
+    if (ranked.numbers == NULL) {
+        out_of_memory();
+    }
+    // The documents, whole fields as they are: the columns', the vector's.
+    Bson matches = {0};
+    bson_open(&matches);
+    Stages stages = {&matches, 0};
+    index_prefix(builder, NULL, select->from.alias, table, select->where, &stages);
+    bson_close(&matches);
+    Bson command = {0};
+    bson_open(&command);
+    bson_string(&command, "find", select->from.table);
+    const unsigned char *written = (const unsigned char *)matches.text.bytes;
+    BsonIter stage;
+    BsonIter match;
+    if (stages.count == 1) {
+        bson_iter_start(&stage, written);
+        bson_next(&stage);
+        bson_find(stage.value, "$match", &match);
+        bson_value(&command, "filter", 0x03, match.value, match.length);
+    } else if (stages.count > 1) {
+        char item[16];
+        int made = 0;
+        bson_document(&command, "filter");
+        bson_array(&command, "$and");
+        bson_iter_start(&stage, written);
+        while (bson_next(&stage)) {
+            bson_find(stage.value, "$match", &match);
+            bson_value(&command, bson_index(made++, item), 0x03, match.value, match.length);
+        }
+        bson_close(&command);
+        bson_close(&command);
+    }
+    bson_free(&matches);
+    bson_int64(&command, "batchSize", INT32_MAX);
+    bson_document(&command, "projection");
+    bson_int32(&command, field_of(column->name), 1);
+    for (size_t index = 0; index < select->column_count; index++) {
+        const char *name = select->columns[index]->name;
+        bool again = strcmp(name, "id") == 0 || strcmp(name, column->name) == 0;
+        for (size_t before = 0; before < index && !again; before++) {
+            again = strcmp(select->columns[before]->name, name) == 0;
+        }
+        if (!again) {
+            bson_int32(&command, field_of(name), 1);
+        }
+    }
+    bson_close(&command);
+    run_cursor(builder, select->from.table, &command, ranked_collect, &ranked);
+    qsort(ranked.documents, ranked.count, sizeof(RankedDocument), ranked_order);
+    FieldCellsContext context = {cells, select};
+    size_t start = select->offset > 0 ? (size_t)select->offset : 0;
+    for (size_t index = start; index < ranked.count && index - start < (size_t)select->limit;
+         index++) {
+        collect_field_cells(&context, ranked.documents[index].document);
+    }
+    for (size_t index = 0; index < ranked.count; index++) {
+        free(ranked.documents[index].document);
+    }
+    free(ranked.documents);
+    free(ranked.numbers);
+    free(query);
+    return true;
+}
+
+// A plain query, read with `find` rather than an aggregation: one table,
+// no joins, no aggregates, its columns the table's own, its condition the
+// equalities (and `IN` lists) of values known now that `index_prefix`
+// matches documents by (`prefix_covers`), its order of its own columns.
+// MongoDB then reads the documents through the index with no pipeline:
+// no `$replaceWith` making each a row, no `$expr` matching it again
+// (about half the time of a lookup by id). False when the query is not
+// plain (it is then an aggregation).
+static bool find_select(Builder *builder, Select *select, Cells *cells) {
+    if (!select->has_from || select->from.table == NULL || select->from.select != NULL ||
+        select->join_count > 0 || select->column_count == 0) {
+        return false;
+    }
+    const char *alias = select->from.alias;
+    MetaTable *table = meta_table(builder->meta, select->from.table);
+    if (table == NULL) {
+        return false;
+    }
+    for (size_t index = 0; index < select->column_count; index++) {
+        Node *column = select->columns[index];
+        if (column->kind != N_COLUMN ||
+            (column->table != NULL && strcmp(column->table, alias) != 0) ||
+            (strcmp(column->name, "id") != 0 && meta_column(table, column->name) == NULL)) {
+            return false;
+        }
+    }
+    if (ranked_find(builder, select, table, cells)) {
+        return true;
+    }
+    for (size_t index = 0; index < select->order_count; index++) {
+        Node *value = select->order[index].value;
+        if (value->kind != N_COLUMN ||
+            (value->table != NULL && strcmp(value->table, alias) != 0) ||
+            (strcmp(value->name, "id") != 0 && meta_column(table, value->name) == NULL)) {
+            return false;
+        }
+    }
+    if (!prefix_covers(builder, alias, table, select->where)) {
+        return false;
+    }
+    if (select->limit == 0) {
+        return true;
+    }
+    // The condition, as the `$match` stages `index_prefix` writes.
+    Bson matches = {0};
+    bson_open(&matches);
+    Stages stages = {&matches, 0};
+    index_prefix(builder, NULL, alias, table, select->where, &stages);
+    bson_close(&matches);
+    const unsigned char *written = (const unsigned char *)matches.text.bytes;
+    Bson command = {0};
+    bson_open(&command);
+    bson_string(&command, "find", select->from.table);
+    BsonIter stage;
+    BsonIter match;
+    bool one_id = false;
+    if (stages.count == 1) {
+        bson_iter_start(&stage, written);
+        bson_next(&stage);
+        bson_find(stage.value, "$match", &match);
+        bson_value(&command, "filter", 0x03, match.value, match.length);
+        one_id = one_id_filter(match.value);
+    } else if (stages.count > 1) {
+        char item[16];
+        int made = 0;
+        bson_document(&command, "filter");
+        bson_array(&command, "$and");
+        bson_iter_start(&stage, written);
+        while (bson_next(&stage)) {
+            bson_find(stage.value, "$match", &match);
+            bson_value(&command, bson_index(made++, item), 0x03, match.value, match.length);
+        }
+        bson_close(&command);
+        bson_close(&command);
+    }
+    bson_free(&matches);
+    // Rows that tie, see `tie_direction`. A lookup of one `_id` has no
+    // order to keep: without a sort MongoDB reads its document straight
+    // from the `_id` index, with no query plan.
+    if (!one_id) {
+        bson_document(&command, "sort");
+        bool by_id = false;
+        for (size_t index = 0; index < select->order_count; index++) {
+            const char *name = select->order[index].value->name;
+            bool again = false;
+            for (size_t before = 0; before < index; before++) {
+                again = again || strcmp(select->order[before].value->name, name) == 0;
+            }
+            if (!again) {
+                bson_int32(&command, field_of(name), select->order[index].descending ? -1 : 1);
+            }
+            by_id = by_id || strcmp(name, "id") == 0;
+        }
+        if (!by_id) {
+            bson_int32(&command, "_id", tie_direction(select));
+        }
+        bson_close(&command);
+    }
+    if (select->offset > 0) {
+        bson_int64(&command, "skip", select->offset);
+    }
+    if (select->limit > 0) {
+        bson_int64(&command, "limit", select->limit);
+    }
+    // All the rows in the first answer (up to MongoDB's 16 MB a batch),
+    // not 101 and the rest after a `getMore`.
+    bson_int64(&command, "batchSize", select->limit > 0 ? select->limit : INT32_MAX);
+    // The fields the columns read, kept as they are (an inclusion, which
+    // MongoDB applies without evaluating an expression per field, unlike
+    // renaming each to `c0`, `c1`, ...); `collect_field_cells` reads each
+    // column from its field, a missing field giving none (null).
+    bson_document(&command, "projection");
+    bool with_id = false;
+    for (size_t index = 0; index < select->column_count; index++) {
+        with_id = with_id || strcmp(select->columns[index]->name, "id") == 0;
+    }
+    bson_int32(&command, "_id", with_id ? 1 : 0);
+    for (size_t index = 0; index < select->column_count; index++) {
+        const char *name = select->columns[index]->name;
+        bool again = strcmp(name, "id") == 0;
+        for (size_t before = 0; before < index && !again; before++) {
+            again = strcmp(select->columns[before]->name, name) == 0;
+        }
+        if (!again) {
+            bson_int32(&command, field_of(name), 1);
+        }
+    }
+    bson_close(&command);
+    FieldCellsContext context = {cells, select};
+    run_cursor(builder, select->from.table, &command, collect_field_cells, &context);
+    return true;
+}
+
 static void exec_select(Builder *builder, Select *select, Cells *cells, int64_t *columns) {
+    if (find_select(builder, select, cells)) {
+        *columns = (int64_t)select->column_count;
+        return;
+    }
     Bson pipeline = {0};
     bson_open(&pipeline);
     Stages stages = {&pipeline, 0};
@@ -4598,23 +5030,16 @@ static void count_document(void *context, const unsigned char *document) {
 // Whether `collection` has a document matching `filter` (a whole BSON
 // document).
 static bool any_matching(Builder *builder, const char *collection, const unsigned char *filter) {
-    Bson pipeline = {0};
-    bson_open(&pipeline);
-    bson_document(&pipeline, "0");
-    bson_value(&pipeline, "$match", 0x03, filter, bson_read_32(filter));
-    bson_close(&pipeline);
-    bson_document(&pipeline, "1");
-    bson_int32(&pipeline, "$limit", 1);
-    bson_close(&pipeline);
-    bson_document(&pipeline, "2");
-    bson_document(&pipeline, "$project");
-    bson_int32(&pipeline, "_id", 1);
-    bson_close(&pipeline);
-    bson_close(&pipeline);
-    bson_close(&pipeline);
+    Bson command = {0};
+    bson_open(&command);
+    bson_string(&command, "find", collection);
+    bson_value(&command, "filter", 0x03, filter, bson_read_32(filter));
+    bson_int32(&command, "limit", 1);
+    bson_document(&command, "projection");
+    bson_int32(&command, "_id", 1);
+    bson_close(&command);
     int64_t found = 0;
-    run_aggregate(builder, collection, &pipeline, count_document, &found);
-    bson_free(&pipeline);
+    run_cursor(builder, collection, &command, count_document, &found);
     return found > 0;
 }
 
@@ -5851,6 +6276,7 @@ static char *mongo_transaction_statement(Mongo *mongo, Parsed *parsed) {
             return failure;
         }
         mongo_begin(mongo);
+        mongo->writes_at_begin = mongo_writes;
         savepoint_mark_count = 0;
         return NULL;
     }
@@ -5895,6 +6321,10 @@ static char *mongo_transaction_statement(Mongo *mongo, Parsed *parsed) {
         return NULL;
     }
 }
+
+static bool mongo_vector_search(Connection *connection, const char *statement, List *parameters,
+                                Expected *expected, Cells *cells, int64_t *columns,
+                                int64_t *changed, char **failure);
 
 static char *mongo_execute(Connection *connection, const char *statement, List *parameters,
                            Expected *expected, Cells *cells, int64_t *columns, int64_t *changed) {
@@ -5942,6 +6372,13 @@ static char *mongo_execute(Connection *connection, const char *statement, List *
             mongo_writes++;
         }
         connection->broken = mongo->broken;
+        return failure;
+    }
+    // A search by an indexed vector column, on the documents its graph
+    // proposes (vectors.c).
+    if (start[0] == 'S' && strstr(start, "destrier_vector_distance(") != NULL &&
+        mongo_vector_search(connection, start, parameters, expected, cells, columns, changed,
+                            &failure)) {
         return failure;
     }
     Parsed *parsed = NULL;
@@ -6276,4 +6713,441 @@ static char *mongo_create(Connection *connection, const char *schema, const char
         return message;
     }
     return NULL;
+}
+
+// ----- Vector indexes kept by the program (vectors.c) ---------------------------------------
+//
+// MongoDB tells of every change to a collection through a change stream
+// (which needs a replica set, as transactions do). Each index keeps a
+// connection of its own with the collection's stream open: a search first
+// asks it for the changes since the last search (a `getMore` that does not
+// wait), reads the vectors of the documents changed, and takes them into
+// the graph. A stream that fails (its history gone, the connection lost)
+// makes the graph be built again, the stream opened before the documents
+// are read so that no change is missed.
+//
+// The stream only tells of committed changes: inside a transaction that
+// wrote, a search reads every document.
+
+// The command's cursor: its first batch (copied) and its id.
+static char *mongo_vector_cursor(Mongo *mongo, Bson *command, unsigned char **batch,
+                                 int64_t *cursor_id) {
+    const unsigned char *reply = NULL;
+    int code = 0;
+    char *failure = mongo_run(mongo, command, &reply, &code, false);
+    if (failure != NULL) {
+        return failure;
+    }
+    BsonIter cursor;
+    BsonIter rows;
+    if (!bson_find(reply, "cursor", &cursor) || cursor.type != 0x03 ||
+        (!bson_find(cursor.value, "firstBatch", &rows) &&
+         !bson_find(cursor.value, "nextBatch", &rows))) {
+        return copy_text("MongoDB answered a query with no cursor");
+    }
+    size_t length = bson_read_32(rows.value);
+    *batch = allocate_bytes(length);
+    memcpy(*batch, rows.value, length);
+    BsonIter id;
+    *cursor_id = bson_find(cursor.value, "id", &id) ? bson_integer(&id) : 0;
+    return NULL;
+}
+
+// Lets go of the index's stream and its connection.
+static void mongo_vector_close(VectorIndex *index) {
+    Connection *stream = index->stream;
+    if (stream == NULL) {
+        return;
+    }
+    Mongo *mongo = stream->handle;
+    if (index->cursor != 0 && mongo != NULL && !mongo->broken) {
+        Bson command = {0};
+        bson_open(&command);
+        bson_string(&command, "killCursors", index->table);
+        bson_array(&command, "cursors");
+        bson_int64(&command, "0", index->cursor);
+        bson_close(&command);
+        const unsigned char *reply = NULL;
+        free(mongo_run(mongo, &command, &reply, NULL, false));
+    }
+    mongo_disconnect(stream);
+    free(stream);
+    index->stream = NULL;
+    index->cursor = 0;
+}
+
+// Opens a connection of the index's own and the collection's change stream
+// on it, from now.
+static char *mongo_vector_open(Database *database, VectorIndex *index) {
+    mongo_vector_close(index);
+    Connection *stream = allocate_bytes(sizeof(Connection));
+    memset(stream, 0, sizeof(Connection));
+    stream->driver = DRIVER_MONGO;
+    stream->database = database;
+    char *failure = mongo_connect(database, stream);
+    if (failure != NULL) {
+        free(stream);
+        return failure;
+    }
+    index->stream = stream;
+    Bson command = {0};
+    bson_open(&command);
+    bson_string(&command, "aggregate", index->table);
+    bson_array(&command, "pipeline");
+    bson_document(&command, "0");
+    bson_document(&command, "$changeStream");
+    bson_close(&command);
+    bson_close(&command);
+    bson_document(&command, "1");
+    bson_document(&command, "$project");
+    bson_int32(&command, "documentKey", 1);
+    bson_close(&command);
+    bson_close(&command);
+    bson_close(&command);
+    bson_document(&command, "cursor");
+    bson_int32(&command, "batchSize", 0);
+    bson_close(&command);
+    unsigned char *batch = NULL;
+    failure = mongo_vector_cursor(stream->handle, &command, &batch, &index->cursor);
+    free(batch);
+    if (failure == NULL && index->cursor == 0) {
+        failure = copy_text("MongoDB gave a change stream no cursor");
+    }
+    if (failure != NULL) {
+        mongo_vector_close(index);
+    }
+    return failure;
+}
+
+#define MONGO_VECTOR_CHANGES 10000
+
+// The ids of the documents changed since the stream was last read, without
+// waiting for more. `*more`: there were more than one batch holds.
+static char *mongo_vector_poll(VectorIndex *index, int64_t **ids, size_t *count, bool *more) {
+    Mongo *mongo = ((Connection *)index->stream)->handle;
+    Bson command = {0};
+    bson_open(&command);
+    bson_int64(&command, "getMore", index->cursor);
+    bson_string(&command, "collection", index->table);
+    bson_int32(&command, "batchSize", MONGO_VECTOR_CHANGES);
+    bson_int32(&command, "maxTimeMS", 0);
+    unsigned char *batch = NULL;
+    int64_t cursor_id = 0;
+    char *failure = mongo_vector_cursor(mongo, &command, &batch, &cursor_id);
+    if (failure != NULL) {
+        return failure;
+    }
+    *count = 0;
+    *ids = NULL;
+    BsonIter row;
+    bson_iter_start(&row, batch);
+    while (bson_next(&row)) {
+        BsonIter key;
+        BsonIter id;
+        if (row.type == 0x03 && bson_find(row.value, "documentKey", &key) && key.type == 0x03 &&
+            bson_find(key.value, "_id", &id)) {
+            *ids = realloc(*ids, (*count + 1) * sizeof(int64_t));
+            if (*ids == NULL) {
+                out_of_memory();
+            }
+            (*ids)[(*count)++] = bson_integer(&id);
+        }
+    }
+    free(batch);
+    *more = *count >= MONGO_VECTOR_CHANGES;
+    if (cursor_id == 0) {
+        index->cursor = 0;
+        free(*ids);
+        *ids = NULL;
+        return copy_text("MongoDB closed the change stream");
+    }
+    return NULL;
+}
+
+// Reads the vectors of `collection`'s documents (those of `ids`, or all
+// when NULL) into `graph`; a document of `ids` not found, or without a
+// vector, leaves it.
+typedef struct MongoVectors {
+    // Each row: its id, then its vector (NULL: none, so taken out).
+    int64_t *ids;
+    double **vectors;
+    int64_t *sizes;
+    size_t count;
+} MongoVectors;
+
+static void mongo_vectors_add(MongoVectors *rows, int64_t id, const double *numbers, int64_t size) {
+    rows->ids = realloc(rows->ids, (rows->count + 1) * sizeof(int64_t));
+    rows->vectors = realloc(rows->vectors, (rows->count + 1) * sizeof(double *));
+    rows->sizes = realloc(rows->sizes, (rows->count + 1) * sizeof(int64_t));
+    if (rows->ids == NULL || rows->vectors == NULL || rows->sizes == NULL) {
+        out_of_memory();
+    }
+    double *copy = NULL;
+    if (numbers != NULL && size > 0) {
+        copy = malloc((size_t)size * sizeof(double));
+        if (copy == NULL) {
+            out_of_memory();
+        }
+        memcpy(copy, numbers, (size_t)size * sizeof(double));
+    }
+    rows->ids[rows->count] = id;
+    rows->vectors[rows->count] = copy;
+    rows->sizes[rows->count] = size;
+    rows->count++;
+}
+
+// Takes the rows read into `graph` (unless NULL), and lets go of them.
+static void mongo_vectors_apply(MongoVectors *rows, Hnsw *graph) {
+    for (size_t at = 0; at < rows->count; at++) {
+        if (graph == NULL) {
+        } else if (rows->vectors[at] == NULL) {
+            hnsw_remove(graph, rows->ids[at]);
+        } else {
+            hnsw_add(graph, rows->ids[at], rows->vectors[at], rows->sizes[at]);
+        }
+        free(rows->vectors[at]);
+    }
+    free(rows->ids);
+    free(rows->vectors);
+    free(rows->sizes);
+    memset(rows, 0, sizeof(MongoVectors));
+}
+
+static char *mongo_vector_read(Mongo *mongo, const char *collection, const char *column,
+                               const int64_t *ids, size_t count, MongoVectors *graph) {
+    Bson command = {0};
+    bson_open(&command);
+    bson_string(&command, "aggregate", collection);
+    bson_array(&command, "pipeline");
+    char item[16];
+    int stage = 0;
+    if (ids != NULL) {
+        bson_document(&command, bson_index(stage++, item));
+        bson_document(&command, "$match");
+        bson_document(&command, "_id");
+        bson_array(&command, "$in");
+        for (size_t at = 0; at < count; at++) {
+            bson_int64(&command, bson_index((int)at, item), ids[at]);
+        }
+        bson_close(&command);
+        bson_close(&command);
+        bson_close(&command);
+        bson_close(&command);
+    }
+    bson_document(&command, bson_index(stage++, item));
+    bson_document(&command, "$project");
+    bson_int32(&command, column, 1);
+    bson_close(&command);
+    bson_close(&command);
+    bson_close(&command);
+    bson_document(&command, "cursor");
+    bson_close(&command);
+    // Rows found, to know those gone.
+    bool *found = ids != NULL ? calloc(count + 1, sizeof(bool)) : NULL;
+    double *numbers = NULL;
+    size_t room = 0;
+    char *failure = NULL;
+    Bson *next = &command;
+    Bson more = {0};
+    for (;;) {
+        unsigned char *batch = NULL;
+        int64_t cursor_id = 0;
+        failure = mongo_vector_cursor(mongo, next, &batch, &cursor_id);
+        if (failure != NULL) {
+            break;
+        }
+        BsonIter row;
+        bson_iter_start(&row, batch);
+        while (bson_next(&row)) {
+            BsonIter id;
+            if (row.type != 0x03 || !bson_find(row.value, "_id", &id)) {
+                continue;
+            }
+            int64_t key = bson_integer(&id);
+            if (found != NULL) {
+                for (size_t at = 0; at < count; at++) {
+                    if (ids[at] == key) {
+                        found[at] = true;
+                    }
+                }
+            }
+            BsonIter vector;
+            if (!bson_find(row.value, column, &vector) || vector.type != 0x04) {
+                mongo_vectors_add(graph, key, NULL, 0);
+                continue;
+            }
+            size_t size = 0;
+            BsonIter number;
+            bson_iter_start(&number, vector.value);
+            while (bson_next(&number)) {
+                if (size == room) {
+                    room = room == 0 ? 64 : room * 2;
+                    numbers = realloc(numbers, room * sizeof(double));
+                    if (numbers == NULL) {
+                        out_of_memory();
+                    }
+                }
+                double value = 0;
+                if (!bson_number(&number, &value)) {
+                    value = NAN;
+                }
+                numbers[size++] = value;
+            }
+            mongo_vectors_add(graph, key, size > 0 ? numbers : NULL, (int64_t)size);
+        }
+        free(batch);
+        if (cursor_id == 0) {
+            break;
+        }
+        more = (Bson){0};
+        bson_open(&more);
+        bson_int64(&more, "getMore", cursor_id);
+        bson_string(&more, "collection", collection);
+        next = &more;
+    }
+    if (failure == NULL && found != NULL) {
+        for (size_t at = 0; at < count; at++) {
+            if (!found[at]) {
+                mongo_vectors_add(graph, ids[at], NULL, 0);
+            }
+        }
+    }
+    free(found);
+    free(numbers);
+    return failure;
+}
+
+// Builds the graph from every document, the stream opened first: a change
+// made while the documents are read is taken in at the next search (one
+// taken twice is harmless).
+static char *mongo_vector_build(Database *database, VectorIndex *index) {
+    char *failure = mongo_vector_open(database, index);
+    if (failure != NULL) {
+        return failure;
+    }
+    Mongo *mongo = ((Connection *)index->stream)->handle;
+    MongoVectors rows = {0};
+    failure = mongo_vector_read(mongo, index->table, index->column, NULL, 0, &rows);
+    Hnsw graph;
+    hnsw_init(&graph, index->kind);
+    mongo_vectors_apply(&rows, failure == NULL ? &graph : NULL);
+    if (failure != NULL) {
+        hnsw_free(&graph);
+        mongo_vector_close(index);
+        return failure;
+    }
+    pthread_rwlock_wrlock(&index->lock);
+    hnsw_free(&index->graph);
+    index->graph = graph;
+    index->built = true;
+    pthread_rwlock_unlock(&index->lock);
+    return NULL;
+}
+
+// Brings the graph up to date with the collection's change stream. A graph
+// not built, or whose stream is lost, is built in the background
+// (`vector_index_build_later`, sql.c), searches reading every document
+// meanwhile.
+static char *mongo_vector_sync(Database *database, VectorIndex *index) {
+    if (!index->built || index->stream == NULL || vector_index_worn(index) ||
+        atomic_load_explicit(&index->building, memory_order_acquire)) {
+        vector_index_build_later(database, index);
+        return copy_text("the index is being built");
+    }
+    pthread_mutex_lock(&index->syncing);
+    // A build may have closed the stream while this waited.
+    if (!index->built || index->stream == NULL) {
+        pthread_mutex_unlock(&index->syncing);
+        vector_index_build_later(database, index);
+        return copy_text("the index is being built");
+    }
+    int64_t *ids = NULL;
+    size_t count = 0;
+    bool more = false;
+    char *failure = mongo_vector_poll(index, &ids, &count, &more);
+    if (failure != NULL || more || count > VECTOR_SYNC_INLINE) {
+        // Its history gone, the connection lost, or many changes (documents
+        // loaded in bulk): built again, in the background (the changes read
+        // are in the documents it reads).
+        free(ids);
+        free(failure);
+        pthread_rwlock_wrlock(&index->lock);
+        index->built = false;
+        pthread_rwlock_unlock(&index->lock);
+        pthread_mutex_unlock(&index->syncing);
+        vector_index_build_later(database, index);
+        return copy_text("the index is being built");
+    }
+    if (count > 0) {
+        Mongo *mongo = ((Connection *)index->stream)->handle;
+        MongoVectors rows = {0};
+        failure = mongo_vector_read(mongo, index->table, index->column, ids, count, &rows);
+        pthread_rwlock_wrlock(&index->lock);
+        mongo_vectors_apply(&rows, failure == NULL ? &index->graph : NULL);
+        pthread_rwlock_unlock(&index->lock);
+        if (failure != NULL) {
+            mongo_vector_close(index);
+        }
+    }
+    free(ids);
+    pthread_mutex_unlock(&index->syncing);
+    return failure;
+}
+
+typedef struct MongoVectorRun {
+    Connection *connection;
+    List *parameters;
+    Expected *expected;
+} MongoVectorRun;
+
+static char *mongo_execute(Connection *connection, const char *statement, List *parameters,
+                           Expected *expected, Cells *cells, int64_t *columns, int64_t *changed);
+
+static char *mongo_vector_run(void *context, const char *narrowed, Cells *cells, int64_t *columns,
+                              int64_t *changed) {
+    MongoVectorRun *run = context;
+    return mongo_execute(run->connection, narrowed, run->parameters, run->expected, cells, columns,
+                         changed);
+}
+
+// A search by an indexed vector column, on the documents the graph
+// proposes: false when the index cannot serve it.
+static bool mongo_vector_search(Connection *connection, const char *statement, List *parameters,
+                                Expected *expected, Cells *cells, int64_t *columns,
+                                int64_t *changed, char **failure) {
+    Mongo *mongo = connection->handle;
+    Database *database = connection->database;
+    VectorSearch search;
+    if (database == NULL || database->vectors == NULL || vector_nearest != NULL ||
+        !vector_search_read(statement, &search)) {
+        return false;
+    }
+    VectorIndex *index =
+        vector_index_find(database->vectors, search.table, search.column, search.kind);
+    double *numbers = NULL;
+    int64_t dims = 0;
+    if (index == NULL || !vector_search_query(&search, parameters, &numbers, &dims)) {
+        return false;
+    }
+    // A transaction's own writes are not in the stream until it commits.
+    if (mongo->in_transaction && mongo_writes != mongo->writes_at_begin) {
+        return false;
+    }
+    char *error = mongo_vector_sync(database, index);
+    if (error != NULL) {
+        if (sql_log()) {
+            fprintf(stderr, "sql %s: the vector index of %s.%s is not used: %s\n",
+                    database->name, index->table, index->column, error);
+        }
+        free(error);
+        return false;
+    }
+    char *condition = text_format("destrier_nearest(%s\"id\")", search.qualifier);
+    char *narrowed = vector_search_narrowed(statement, &search, condition);
+    free(condition);
+    MongoVectorRun run = {connection, parameters, expected};
+    bool served = vector_search_run(database, index, &search, numbers, dims, NULL, 0, narrowed,
+                                    mongo_vector_run, &run, cells, columns, changed, failure);
+    free(narrowed);
+    return served;
 }

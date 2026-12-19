@@ -415,6 +415,41 @@ pub enum Label {
 
 /// Infers effects and builds the dependency graph of every function and of
 /// the top-level statements. The program must have type checked.
+/// A graph built for a program and kept for code generation, which needs
+/// the same one: by the addresses of the program and its checked
+/// information, which stay put while both are borrowed.
+static KEPT: std::sync::Mutex<Option<(usize, usize, ProgramGraph)>> = std::sync::Mutex::new(None);
+
+fn identity(program: &Program, checked: &Checked) -> (usize, usize) {
+    (
+        program as *const Program as usize,
+        checked as *const Checked as usize,
+    )
+}
+
+/// Keeps `graph`, built for `program`, for [`build_or_kept`] (the atomic
+/// blocks' check builds it before code generation does).
+pub fn keep(program: &Program, checked: &Checked, graph: ProgramGraph) {
+    let (program, checked) = identity(program, checked);
+    if let Ok(mut kept) = KEPT.lock() {
+        *kept = Some((program, checked, graph));
+    }
+}
+
+/// The graph kept for this very program, or a new one.
+pub fn build_or_kept(program: &Program, checked: &Checked) -> ProgramGraph {
+    let wanted = identity(program, checked);
+    // Another program (a page built beside the server) leaves it there.
+    let kept = KEPT.lock().ok().and_then(|mut kept| match kept.as_ref() {
+        Some((program_at, checked_at, _)) if (*program_at, *checked_at) == wanted => kept.take(),
+        _ => None,
+    });
+    match kept {
+        Some((_, _, graph)) => graph,
+        None => build(program, checked),
+    }
+}
+
 pub fn build(program: &Program, checked: &Checked) -> ProgramGraph {
     let mut analyzer = Analyzer::new(program, checked);
     settle(&mut analyzer);
@@ -825,6 +860,12 @@ struct Analyzer<'a> {
     /// [`ProgramGraph::pure_calls`].
     calls: HashSet<Span>,
     acting_calls: HashSet<Span>,
+    /// The classes found for a method and a receiver's type, by the
+    /// method's name and the type's text: each search checks every class
+    /// against the type, and a program asks the same ones many times.
+    fitting: RefCell<HashMap<(String, String), Vec<ClassId>>>,
+    /// The instances of each generic class (`Box<Int>` of `Box`).
+    instances: Vec<Vec<ClassId>>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -846,6 +887,19 @@ impl<'a> Analyzer<'a> {
             statements: Vec::new(),
             calls: HashSet::new(),
             acting_calls: HashSet::new(),
+            fitting: RefCell::new(HashMap::new()),
+            instances: {
+                let classes = &checked.types.classes;
+                let mut instances = vec![Vec::new(); classes.len()];
+                for (other, class) in classes.iter().enumerate() {
+                    if let Some((template, _)) = &class.instance_of
+                        && *template < instances.len()
+                    {
+                        instances[*template].push(other);
+                    }
+                }
+                instances
+            },
         };
         for item in &program.items {
             match item {
@@ -963,17 +1017,8 @@ impl<'a> Analyzer<'a> {
         // A function returning `Unit` discards its last statement's value,
         // so a `for` there is a statement that runs at once, not a lazy
         // generator.
-        let returns_value = !matches!(
-            &function.return_type,
-            None | Some(TypeExpression {
-                kind: TypeKind::Unit,
-                ..
-            })
-        ) && !matches!(
-            &function.return_type,
-            Some(TypeExpression { kind: TypeKind::Named { name, arguments }, .. })
-                if name.name == "Unit" && arguments.is_empty()
-        );
+        // So does one returning `Unit ! E`.
+        let returns_value = !function.return_type.as_ref().is_none_or(is_unit_type);
         let (mut graph, value) = self.block_statements(&statements, returns_value);
         graph.span = function.body.span;
         self.scopes.clear();
@@ -1869,11 +1914,23 @@ impl<'a> Analyzer<'a> {
                 "code_of"
                 | "character_of"
                 | "json_quoted"
+                | "json_quoted_onto"
                 | "json_tokens"
+                | "json_build"
+                | "json_decode"
                 | "json_token_position"
                 | "arguments"
                 | "environment"
                 | "server_fields"
+                // The request being answered: never changed while its
+                // handler runs. Its reply is kept apart for the runtime.
+                | "server_request_text"
+                | "server_request_connection"
+                | "server_request_body"
+                | "server_request_headers"
+                | "server_request_query"
+                | "server_request_attributes"
+                | "server_reply"
                 | "regex_run"
                 | "regex_error"
                 | "regex_names"
@@ -2006,6 +2063,23 @@ impl<'a> Analyzer<'a> {
                     // randomness; reads may overlap.
                     let path = FilePath::Literal("/dev/urandom".to_string());
                     value.effects.insert(Target::File(path, FileUse::Read));
+                    return value;
+                }
+                "graphics_run" | "graphics_next" | "graphics_images" | "graphics_requests"
+                | "graphics_pick" => {
+                    // The app's window and its next handler: in order.
+                    value.effects.insert(Target::Web(
+                        FilePath::Literal("#app".to_string()),
+                        FileUse::Write,
+                    ));
+                    return value;
+                }
+                "sound_run" | "sound_wait" => {
+                    // The speakers: sounds start and are waited for in order.
+                    value.effects.insert(Target::Web(
+                        FilePath::Literal("#sound".to_string()),
+                        FileUse::Write,
+                    ));
                     return value;
                 }
                 "browser_next" => {
@@ -2607,18 +2681,29 @@ impl<'a> Analyzer<'a> {
     fn class_may_fit(&self, class: ClassId, ty: &Type) -> bool {
         let types = &self.checked.types;
         types.fits(&Type::Class(class), ty)
-            || (0..types.classes.len()).any(|other| {
-                types.classes[other]
-                    .instance_of
-                    .as_ref()
-                    .is_some_and(|(template, _)| *template == class)
-                    && types.fits(&Type::Class(other), ty)
+            || self.instances.get(class).is_some_and(|instances| {
+                instances
+                    .iter()
+                    .any(|&other| types.fits(&Type::Class(other), ty))
             })
     }
 
     /// Program classes with an instance method `method` that fit the type,
     /// or that a fitting class reaches through its exposed fields.
     fn fitting_classes(&self, method: &str, receiver_type: Option<&Type>) -> Vec<ClassId> {
+        let key = (
+            method.to_string(),
+            receiver_type.map_or_else(String::new, |ty| format!("{ty:?}")),
+        );
+        if let Some(found) = self.fitting.borrow().get(&key) {
+            return found.clone();
+        }
+        let found = self.search_fitting_classes(method, receiver_type);
+        self.fitting.borrow_mut().insert(key, found.clone());
+        found
+    }
+
+    fn search_fitting_classes(&self, method: &str, receiver_type: Option<&Type>) -> Vec<ClassId> {
         let mut found = Vec::new();
         for class in 0..self.classes.len() {
             if receiver_type.is_some_and(|ty| !self.class_may_fit(class, ty)) {
@@ -3059,6 +3144,17 @@ fn forget_locals(targets: &Targets) -> Targets {
 }
 
 /// A value seen from outside a block: the bindings made inside it are gone.
+/// `()`, `Unit` or `Unit ! E`: a type whose function throws its last value
+/// away.
+fn is_unit_type(ty: &TypeExpression) -> bool {
+    match &ty.kind {
+        TypeKind::Unit => true,
+        TypeKind::Named { name, arguments } => name.name == "Unit" && arguments.is_empty(),
+        TypeKind::Fallible { success, .. } => is_unit_type(success),
+        _ => false,
+    }
+}
+
 fn forget_scope(value: Value, scope: &HashMap<String, Local>) -> Value {
     let forget = |targets: &Targets| -> Targets {
         targets

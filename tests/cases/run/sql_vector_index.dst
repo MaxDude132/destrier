@@ -1,0 +1,113 @@
+// A vector index kept by the program (SQLite, MongoDB, Redis): searches by
+// an indexed column give the rows an exact search gives, after inserts,
+// updates and deletes, with conditions that leave few rows, with an offset,
+// and inside an atomic block, which sees its own changes.
+from sql import sqlite, SqlError
+
+database Library on sqlite(":memory:") {
+    table Plain {
+        title: String
+        kind: Int
+        embedding: Vector(8)
+    }
+    table Indexed {
+        title: String
+        kind: Int
+        embedding: Vector(8) (index)
+    }
+}
+
+fun vector(seed: Int) -> List<Float> {
+    fun part(i: Int) -> Float {
+        x = (seed * 2654435761 + i * 40503 + 12345) % 4294967291
+        y = (x * (x % 65521 + 1)) % 1000003
+        y.to_float() / 1000003.0 - 0.5
+    }
+    (0..8).map(part).to_list()
+}
+
+fun plain_title(doc: Plain) -> String {
+    doc.title
+}
+
+fun indexed_title(doc: Indexed) -> String {
+    doc.title
+}
+
+fun add(index: Int) -> Int ! SqlError {
+    Plain.create("doc {index}", index % 3, vector(index))!
+    Indexed.create("doc {index}", index % 3, vector(index))!.id
+}
+
+// Whether both tables give the same titles for a search, and how many.
+fun same(name: String, plain: List<Plain>, indexed: List<Indexed>) -> Unit {
+    a = plain.map(plain_title)
+    b = indexed.map(indexed_title)
+    print("{name}: {b.length()} {if a == b { "same" } else { "differ: {a.join(",")} / {b.join(",")}" }}")
+}
+
+fun searches(name: String, query: List<Float>) -> Unit ! SqlError {
+    same(
+        name,
+        Plain.order_by(Plain.embedding.distance(query)).limit(10).all()!,
+        Indexed.order_by(Indexed.embedding.distance(query)).limit(10).all()!,
+    )
+    same(
+        "{name}, kind 1",
+        Plain.filter(Plain.kind == 1).order_by(Plain.embedding.distance(query)).limit(5).all()!,
+        Indexed.filter(Indexed.kind == 1).order_by(Indexed.embedding.distance(query)).limit(5).all()!,
+    )
+    same(
+        "{name}, one title",
+        Plain.filter(Plain.title == "doc 7").order_by(Plain.embedding.distance(query)).limit(3).all()!,
+        Indexed.filter(Indexed.title == "doc 7").order_by(Indexed.embedding.distance(query)).limit(3).all()!,
+    )
+    same(
+        "{name}, skipped",
+        Plain.order_by(Plain.embedding.l2_distance(query)).skip(5).limit(5).all()!,
+        Indexed.order_by(Indexed.embedding.l2_distance(query)).skip(5).limit(5).all()!,
+    )
+    same(
+        "{name}, inner product",
+        Plain.order_by(Plain.embedding.inner_product(query)).limit(4).all()!,
+        Indexed.order_by(Indexed.embedding.inner_product(query)).limit(4).all()!,
+    )
+}
+
+fun run() -> Unit ! SqlError {
+    atomic {
+        (0..300).to_list().map(add).all_or_failure()!
+    }
+    query = vector(1000)
+    searches("filled", query)!
+
+    // Changed, then gone.
+    moved = Indexed.filter(Indexed.title == "doc 42").get()!
+    moved.with(embedding = query).save()!
+    Plain.filter(Plain.title == "doc 42").get()!.with(embedding = query).save()!
+    print(Indexed.order_by(Indexed.embedding.distance(query)).limit(1).all()!.map(indexed_title).join(""))
+    searches("changed", query)!
+    Indexed.filter(Indexed.title == "doc 42").delete()!
+    Plain.filter(Plain.title == "doc 42").delete()!
+    searches("deleted", query)!
+
+    // An atomic block sees its own rows.
+    fun nudged(value: Float) -> Float {
+        value + 0.001
+    }
+    near = query.map(nudged)
+    atomic {
+        Indexed.create("inside", 1, near)!
+        print(Indexed.order_by(Indexed.embedding.distance(query)).limit(1).all()!.map(indexed_title).join(""))
+        Plain.create("inside", 1, near)!
+        searches("inside", query)!
+    }
+    searches("after", query)!
+
+    // Many deleted: the graph is built again.
+    Indexed.filter(Indexed.kind == 0).delete()!
+    Plain.filter(Plain.kind == 0).delete()!
+    searches("thinned", query)!
+}
+
+run()!

@@ -1,0 +1,30 @@
+// `create` gives back the row it added, also when a trigger adds rows to
+// another table as it runs (SQLite reads the row back by its id rather
+// than through `RETURNING`).
+from sql import sqlite, SqlError
+
+database Shop on sqlite(":memory:") {
+    table Order {
+        total: Float
+        note: String = "none"
+    }
+    table Audit {
+        note: String unique
+    }
+    trigger audit after insert on Order {
+        "INSERT INTO audit (note) VALUES ('order ' || new.id); INSERT INTO audit (note) VALUES ('again ' || new.id)"
+    }
+}
+
+fun run() -> Unit ! SqlError {
+    Audit.create("first")!
+    first = Order.create(10.5)!
+    second = Order.create(20.0, note = "gift")!
+    print("{first.id} {first.total} {first.note}")
+    print("{second.id} {second.total} {second.note}")
+    print(Audit.create("last")!.id)
+    taken = Audit.create("last")
+    print(taken ! "added twice" : "refused")
+}
+
+run()!

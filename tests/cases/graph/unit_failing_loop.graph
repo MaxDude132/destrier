@@ -1,0 +1,19 @@
+fun remind
+  effects: console
+  5: first = names.get(0) ?? fail "no names"
+     may leave early
+  6: for name in names { …
+     effects: console
+     after: 5 (first, guard)
+     body:
+       7: print("{first}: {name}")
+          effects: console
+
+top level
+  effects: console
+  11: print("Reminders:")
+      effects: console
+  12: remind(["ana", "ben"])!
+      effects: console
+      after: 11 (console)
+      may leave early

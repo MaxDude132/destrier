@@ -31,9 +31,11 @@
 mod borrow;
 mod calls;
 mod dynamic;
+mod fold;
 mod foreign;
 pub(crate) mod inline;
 mod integers;
+mod json_plan;
 mod library;
 mod lower;
 mod parallel;
@@ -140,7 +142,7 @@ pub fn generate_for<'ctx, 'program>(
     source: Option<&'program crate::source::SourceMap>,
     threads: bool,
 ) -> Result<Module<'ctx>> {
-    let graph = crate::graph::build(program, checked);
+    let graph = crate::graph::build_or_kept(program, checked);
     let mode = crate::probes::mode().filter(|_| source.is_some() && threads);
     let lines = match (mode, source) {
         (Some(_), Some(source)) => Some(crate::probes::Lines::of(program, source)),
@@ -357,11 +359,16 @@ pub struct Generator<'ctx, 'program> {
     inferring: Vec<FunctionKey>,
 
     type_infos: HashMap<CType, GlobalValue<'ctx>>,
+    /// Plans for `json_decode` by type (json_plan.rs); `None` for a type
+    /// the runtime does not build directly.
+    json_plans: HashMap<CType, Option<GlobalValue<'ctx>>>,
     adapters: HashMap<Rc<FunctionType>, FunctionValue<'ctx>>,
     /// `bool equal(ptr, ptr)` helpers for list methods, per item type.
     equality_helpers: HashMap<CType, FunctionValue<'ctx>>,
     /// `compare` helpers for classes used as keys or sorted, by class.
     compare_helpers: HashMap<CType, FunctionValue<'ctx>>,
+    /// Lookups for maps with class keys, by key type and whether tracked.
+    class_find_helpers: HashMap<(CType, bool), FunctionValue<'ctx>>,
     /// `to_string` of one item, for printing lists, maps and sets.
     text_helpers: HashMap<CType, FunctionValue<'ctx>>,
     static_closures: HashMap<FunctionKey, GlobalValue<'ctx>>,
@@ -413,6 +420,10 @@ pub struct Generator<'ctx, 'program> {
     /// Functions turning the table of one shape into the table of another,
     /// filled in once every class that can reach them is known.
     dynamic_conversions: HashMap<(usize, usize), FunctionValue<'ctx>>,
+    /// The id a shape's table holds for an instance: the first instance of
+    /// its class with the same field layout (see `Generator::instance_key`).
+    layout_keys: HashMap<usize, usize>,
+    first_of_layout: HashMap<(usize, Vec<String>), usize>,
     /// The probes put before each line of the program's own files, for
     /// `dst coverage` and `dst debug` (see `crate::probes`).
     probes: Option<probes::Probes<'ctx>>,
@@ -532,9 +543,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             result_hint: None,
             inferring: Vec::new(),
             type_infos: HashMap::new(),
+            json_plans: HashMap::new(),
             adapters: HashMap::new(),
             equality_helpers: HashMap::new(),
             compare_helpers: HashMap::new(),
+            class_find_helpers: HashMap::new(),
             text_helpers: HashMap::new(),
             static_closures: HashMap::new(),
             bound_methods: HashMap::new(),
@@ -558,6 +571,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             dynamic_enums: HashMap::new(),
             vtables: HashMap::new(),
             dynamic_conversions: HashMap::new(),
+            layout_keys: HashMap::new(),
+            first_of_layout: HashMap::new(),
             probes: None,
         }
     }
@@ -1393,6 +1408,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_allocate" => pointer_return.fn_type(&[i64_type, pointer], false),
             "destrier_retain"
             | "destrier_release"
+            | "destrier_retain_slot"
+            | "destrier_release_slot"
+            | "destrier_retain_int_slot"
+            | "destrier_release_int_slot"
             | "destrier_print"
             | "destrier_eprint"
             | "destrier_panic"
@@ -1415,7 +1434,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "destrier_bytes_from_base64"
             | "destrier_bytes_from_list" => pointer_return.fn_type(&[pointer], false),
             "destrier_string_concat" => pointer_return.fn_type(&[pointer, pointer], false),
-            "destrier_string_concat_all" => pointer_return.fn_type(&[pointer, i64_type], false),
+            "destrier_string_concat_all" | "destrier_string_append_all" => {
+                pointer_return.fn_type(&[pointer, i64_type], false)
+            }
             "destrier_string_equal" => bool_type.fn_type(&[pointer, pointer], false),
             "destrier_string_compare" => {
                 self.context.i64_type().fn_type(&[pointer, pointer], false)
@@ -1493,6 +1514,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_local_zone" => pointer_return.fn_type(&[], false),
             "destrier_string_code" => self.context.i64_type().fn_type(&[pointer], false),
             "destrier_json_quoted" => pointer_return.fn_type(&[pointer], false),
+            "destrier_json_quoted_onto" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_json_tokens" | "destrier_regex_names" => {
                 pointer_return.fn_type(&[pointer, pointer], false)
             }
@@ -1501,6 +1523,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_regex_run" => {
                 pointer_return.fn_type(&[pointer, pointer, i64_type, i64_type, pointer], false)
             }
+            "destrier_json_build" => pointer_return.fn_type(&[pointer; 7], false),
+            "destrier_json_decode" => pointer_return.fn_type(&[pointer; 3], false),
             "destrier_json_token_position" => {
                 self.context.i64_type().fn_type(&[pointer, i64_type], false)
             }
@@ -1538,11 +1562,68 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_server_run" => pointer_return.fn_type(
                 &[
                     pointer, i64_type, pointer, pointer, pointer, pointer, i64_type, pointer,
-                    pointer,
+                    pointer, pointer, pointer,
                 ],
                 false,
             ),
-            "destrier_server_publish" | "destrier_browser_next" => {
+            "destrier_server_request_text" => pointer_return.fn_type(&[i64_type, i64_type], false),
+            "destrier_server_request_connection" => {
+                self.context.i64_type().fn_type(&[i64_type], false)
+            }
+            "destrier_server_request_body" => pointer_return.fn_type(&[i64_type], false),
+            "destrier_server_request_headers" => {
+                pointer_return.fn_type(&[i64_type, pointer], false)
+            }
+            "destrier_server_request_attributes" => {
+                pointer_return.fn_type(&[i64_type, pointer, pointer], false)
+            }
+            "destrier_server_request_query" => {
+                pointer_return.fn_type(&[i64_type, pointer, pointer], false)
+            }
+            "destrier_server_reply" => {
+                pointer_return.fn_type(&[i64_type, i64_type, pointer, pointer, pointer], false)
+            }
+            "destrier_graphics_run" => void.fn_type(&[pointer, pointer, pointer], false),
+            "destrier_graphics_images" => void.fn_type(&[pointer], false),
+            "destrier_graphics_requests" => void.fn_type(&[pointer], false),
+            "destrier_sound_kind" => self.context.i64_type().fn_type(&[pointer], false),
+            "destrier_sound_run" => void.fn_type(&[pointer, pointer, pointer], false),
+            "destrier_sound_wait" => void.fn_type(&[pointer], false),
+            "destrier_graphics_frame" => {
+                let float = self.context.f64_type();
+                self.context
+                    .i64_type()
+                    .fn_type(&[pointer, pointer, float.into(), float.into()], false)
+            }
+            "destrier_graphics_measure" => {
+                let float = self.context.f64_type();
+                float.fn_type(
+                    &[
+                        pointer,
+                        pointer,
+                        float.into(),
+                        float.into(),
+                        float.into(),
+                        self.context.i64_type().into(),
+                    ],
+                    false,
+                )
+            }
+            "destrier_graphics_pick" => {
+                let float = self.context.f64_type();
+                self.context.i64_type().fn_type(
+                    &[
+                        pointer,
+                        pointer,
+                        float.into(),
+                        float.into(),
+                        float.into(),
+                        float.into(),
+                    ],
+                    false,
+                )
+            }
+            "destrier_server_publish" | "destrier_browser_next" | "destrier_graphics_next" => {
                 void.fn_type(&[pointer, pointer], false)
             }
             "destrier_server_fields" => pointer_return.fn_type(&[pointer, pointer], false),
@@ -1573,6 +1654,21 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_list_filter" | "destrier_generator_filter" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer, pointer], false)
             }
+            "destrier_list_map_bulk"
+            | "destrier_list_map_owned_bulk"
+            | "destrier_generator_map_bulk" => pointer_return.fn_type(
+                &[pointer, pointer, pointer, pointer, pointer, pointer],
+                false,
+            ),
+            "destrier_list_filter_bulk" | "destrier_list_filter_owned_bulk" => {
+                pointer_return.fn_type(&[pointer, pointer, pointer, pointer, pointer], false)
+            }
+            "destrier_fold_chunks" => self.context.i64_type().fn_type(&[i64_type, pointer], false),
+            "destrier_fold_run" => pointer_return.fn_type(
+                &[pointer, i64_type, pointer, pointer, i64_type, pointer],
+                false,
+            ),
+            "destrier_fold_free" => void.fn_type(&[pointer], false),
             "destrier_list_fold" | "destrier_generator_fold" => {
                 void.fn_type(&[pointer, pointer, pointer, pointer, pointer], false)
             }
@@ -1605,9 +1701,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "destrier_list_append_owned"
             | "destrier_list_append_all"
             | "destrier_list_join" => pointer_return.fn_type(&[pointer, pointer], false),
-            "destrier_string_trim" | "destrier_string_case" | "destrier_string_repeat" => {
-                pointer_return.fn_type(&[pointer, i64_type], false)
-            }
+            "destrier_string_trim"
+            | "destrier_string_case"
+            | "destrier_string_case_owned"
+            | "destrier_string_repeat" => pointer_return.fn_type(&[pointer, i64_type], false),
             "destrier_string_slice" | "destrier_list_slice" => {
                 pointer_return.fn_type(&[pointer, i64_type, i64_type], false)
             }
@@ -1649,15 +1746,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .context
                 .i64_type()
                 .fn_type(&[pointer, pointer, pointer, i64_type], false),
-            "destrier_list_sorted" => pointer_return.fn_type(&[pointer, pointer], false),
+            "destrier_list_sorted" => pointer_return.fn_type(&[pointer, pointer, i64_type], false),
             "destrier_list_sorted_by" => pointer_return.fn_type(
-                &[pointer, pointer, pointer, pointer, pointer, i64_type],
+                &[
+                    pointer, pointer, pointer, pointer, pointer, i64_type, i64_type,
+                ],
                 false,
             ),
             "destrier_string_pad" => {
                 pointer_return.fn_type(&[pointer, i64_type, pointer, i64_type], false)
             }
             "destrier_float_to_string_with" => pointer_return.fn_type(&[f64_type, i64_type], false),
+            "destrier_float_to_short" => pointer_return.fn_type(&[f64_type, i64_type], false),
             "destrier_list_builder_new" | "destrier_list_builder_finish" => {
                 pointer_return.fn_type(&[pointer], false)
             }
@@ -1679,6 +1779,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "destrier_map_without"
             | "destrier_map_without_owned"
             | "destrier_map_with_all" => pointer_return.fn_type(&[pointer, pointer], false),
+            "destrier_map_found" => {
+                pointer_return.fn_type(&[pointer, pointer, i64_type, bool_type.into()], false)
+            }
             "destrier_map_with" | "destrier_map_with_owned" | "destrier_map_from_list" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer], false)
             }
@@ -1781,6 +1884,27 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         pointer
     }
 
+    /// Bytes kept in the program as an immortal constant (`asset`).
+    fn bytes_literal(&mut self, bytes: &[u8]) -> PointerValue<'ctx> {
+        let i64_type = self.context.i64_type();
+        let data = self.context.const_string(bytes, true);
+        let value = self.context.const_struct(
+            &[
+                i64_type.const_int(-1i64 as u64, true).into(),
+                self.null().into(),
+                i64_type.const_int(bytes.len() as u64, false).into(),
+                data.into(),
+            ],
+            false,
+        );
+        let name = self.fresh("asset");
+        let global = self.module.add_global(value.get_type(), None, &name);
+        global.set_initializer(&value);
+        global.set_constant(true);
+        global.set_linkage(Linkage::Private);
+        global.as_pointer_value()
+    }
+
     /// Hands the runtime the string literals longer than 8 bytes, so that
     /// maps store these literals in place of equal keys (runtime.c,
     /// "Interned keys").
@@ -1863,7 +1987,39 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         }
         let llvm = self.llvm_type(ty);
         let size = llvm.size_of().expect("sized type");
-        let (retain, release) = if ty.is_counted() {
+        let one_object = matches!(
+            ty,
+            CType::String
+                | CType::Bytes
+                | CType::List(_)
+                | CType::Generator(_)
+                | CType::Map(_, _)
+                | CType::Set(_)
+                | CType::Class(_)
+                | CType::Function(_)
+        );
+        let (retain, release) = if one_object {
+            // The runtime's own, which it recognizes (`list_drop`).
+            (
+                self.runtime("destrier_retain_slot")
+                    .as_global_value()
+                    .as_pointer_value(),
+                self.runtime("destrier_release_slot")
+                    .as_global_value()
+                    .as_pointer_value(),
+            )
+        } else if *ty == CType::Int {
+            // Also the runtime's own: a list of Ints is dropped with a test
+            // of each word, no call.
+            (
+                self.runtime("destrier_retain_int_slot")
+                    .as_global_value()
+                    .as_pointer_value(),
+                self.runtime("destrier_release_int_slot")
+                    .as_global_value()
+                    .as_pointer_value(),
+            )
+        } else if ty.is_counted() {
             let retain = self.value_helper(ty, true)?;
             let release = self.value_helper(ty, false)?;
             (
@@ -2948,8 +3104,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         }
     }
 
-    /// Tells LLVM a conditional branch is rarely taken: threads are rarely
-    /// idle.
+    /// Tells LLVM a conditional branch is rarely taken (threads are rarely
+    /// idle, an `Int` rarely overflows a small word).
     pub(super) fn rarely(&self, branch: inkwell::values::InstructionValue<'ctx>) -> Result<()> {
         let i32_type = self.context.i32_type();
         let weights = self.context.metadata_node(&[
@@ -2961,6 +3117,50 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         branch
             .set_metadata(weights, prof)
             .map_err(|error| CodegenError::new(error.to_string(), Span::default()))
+    }
+
+    /// Tells LLVM a conditional branch nearly always takes its first
+    /// successor: an `Int` is nearly always small.
+    pub(super) fn usually(&self, branch: inkwell::values::InstructionValue<'ctx>) -> Result<()> {
+        let i32_type = self.context.i32_type();
+        let weights = self.context.metadata_node(&[
+            self.context.metadata_string("branch_weights").into(),
+            i32_type.const_int(2000, false).into(),
+            i32_type.const_int(1, false).into(),
+        ]);
+        let prof = self.context.get_kind_id("prof");
+        branch
+            .set_metadata(weights, prof)
+            .map_err(|error| CodegenError::new(error.to_string(), Span::default()))
+    }
+
+    /// Marks the call that made `value` cold (see `mark_cold`).
+    pub(super) fn cold_call(&self, value: BasicValueEnum<'ctx>) -> Result<BasicValueEnum<'ctx>> {
+        use inkwell::values::BasicValue;
+        if let Some(instruction) = value.as_instruction_value()
+            && let Ok(call) = inkwell::values::CallSiteValue::try_from(instruction)
+        {
+            self.mark_cold(call);
+        }
+        Ok(value)
+    }
+
+    /// Marks a call made on a rarely taken path (a big `Int`) cold, so
+    /// LLVM moves it out of the way of the common path, and free for the
+    /// inliner: a small function is judged by its common path alone and
+    /// can be inlined (an integer loop's step ran 3.7x faster inlined).
+    pub(super) fn mark_cold(&self, call: inkwell::values::CallSiteValue<'ctx>) {
+        use inkwell::attributes::{Attribute, AttributeLoc};
+        let cold = Attribute::get_named_enum_kind_id("cold");
+        call.add_attribute(
+            AttributeLoc::Function,
+            self.context.create_enum_attribute(cold, 0),
+        );
+        call.add_attribute(
+            AttributeLoc::Function,
+            self.context
+                .create_string_attribute("call-inline-cost", "0"),
+        );
     }
 
     /// Ends an adapter that got `arguments` owned (each with its type in

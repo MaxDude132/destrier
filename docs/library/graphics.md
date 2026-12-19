@@ -1,0 +1,554 @@
+# Graphics: apps that draw
+
+```destrier check
+from graphics import App, Scene, Step, Key, Color, Point, Vector, Camera, Light, Material, Area, scene, rectangle, cube
+from graphics import line, sprite, asset, image_size, scene_text, plane, mesh, sun, lamp
+```
+
+The `graphics` module writes apps that draw with the GPU: games, simulations, editors, visualizations. The same program opens a **window on the desktop** (`dst run`, `dst build`) or fills a **canvas in a page** (`dst build --target web`). Scenes mix **2D shapes and 3D solids** in one picture.
+
+An app is built the way [pages](browser.md) are:
+
+- a **state**, any value (usually a class);
+- a **draw** function, pure, from the state to a **scene**: what the window shows;
+- an **update** function, pure, from the state and a **message** to a `Step`: the next state and commands to run.
+
+Frames, keys, clicks and resizes become messages. The runtime calls `update`, then `draw`, and the GPU draws the scene. Nothing in the program draws directly, and nothing waits.
+
+> The module is built in stages. It has 2D shapes with outlines, lines, images and sprite sheets; boxes, spheres, floors, meshes and glTF models in 3D, with materials, textures, suns and lamps; text (labels, paragraphs, measuring, labels in 3D); keys, the pointer, clicks on 2D shapes, text and 3D solids, and the window's title; in a browser it draws with WebGPU, or WebGL2 where WebGPU is missing. A scene can also be drawn inside a page, as one of its elements. Sounds are commands of the [sound](sound.md) module. `dst bundle` makes an app ready to hand out (see [Shipping apps](#shipping-apps)).
+
+## A spinning cube
+
+```destrier check
+from graphics import App, Scene, Step, Key, Color, Point, Vector, Camera
+from graphics import scene, group, polygon, rectangle, circle, scene3d, cube, sphere, title, quit
+
+enum Msg {
+    Frame { seconds: Float }
+    Pressed { key: Key }
+    Toggle
+}
+
+class Spin {
+    angle: Float = 0.5
+    speed: Float = 1.0
+    turning: Bool = true
+}
+
+fun draw(spin: Spin) -> Scene<Msg> {
+    scene(background = Color.hex("#1f2130")) {
+        scene3d(camera = Camera(eye = Vector(2.5, 2.0, 3.5))) {
+            cube(rotate = Vector(0.0, spin.angle, 0.0), size = 1.5, color = Color.hex("#e6812f"))
+            sphere(at = Vector(0.0, 1.3, 0.0), radius = 0.3, color = Color.hex("#7fd18b"))
+        }
+        polygon([Point(40.0, 40.0), Point(200.0, 60.0), Point(90.0, 200.0)], fill = Color.hex("#33ccee"))
+        group(x = 680.0, y = 80.0, rotate = spin.angle) {
+            rectangle(x = -40.0, y = -40.0, width = 80.0, height = 80.0, fill = Color.hex("#3d6df2"), on_click = Msg.Toggle)
+        }
+        circle(x = 600.0, y = 480.0, radius = 30.0, fill = Color(1.0, 1.0, 1.0, 0.8))
+    }
+}
+
+fun update(spin: Spin, message: Msg) -> Step<Spin, Msg> {
+    match message {
+        Msg.Frame { seconds } => if spin.turning {
+            Step(spin.with(angle = spin.angle + spin.speed * seconds))
+        } else {
+            Step(spin)
+        }
+        Msg.Toggle => Step(spin.with(turning = !spin.turning))
+        Msg.Pressed { key } => match key {
+            Key.Space => Step(spin.with(speed = 0.0 - spin.speed), [title("Spinning cube (reversed)")])
+            Key.Escape => Step(spin, [quit()])
+            _ => Step(spin)
+        }
+    }
+}
+
+App(Spin(), draw, update, title = "Spinning cube", on_frame = Msg.Frame, on_key_down = Msg.Pressed).start()
+```
+
+This is `examples/spinning_cube.dst`. Run it in a window, or build it for the browser:
+
+```text
+$ dst run examples/spinning_cube.dst
+$ dst build --target web examples/spinning_cube.dst
+built spinning_cube-web
+```
+
+`spinning_cube-web/` holds `index.html`, the program's `.wasm` and `destrier.js`; serve the folder (`dst dev --target web examples/spinning_cube.dst` serves it and rebuilds on save; without `--target web`, `dst dev` opens the window and opens it again after each save). The canvas fills the page.
+
+## Apps
+
+`App(state, draw, update, ...)` takes the first state, the two functions, and:
+
+| Parameter | Meaning |
+|---|---|
+| `title` | The window's title (the page's in a browser). Default `"Destrier"`. |
+| `width`, `height` | The window's size in logical pixels; default 800 by 600. In a page the canvas fills the page. |
+| `on_frame` | `(Float) -> M`: a message each frame (about 60 a second), with the seconds since the last one. Without it, the app is drawn again only after an event, and an idle app uses no CPU. |
+| `on_key_down`, `on_key_up` | `(Key) -> M`: a key pressed or released (repeats are left out). |
+| `on_pointer_down`, `on_pointer_up`, `on_pointer_move` | `(Point) -> M`: the mouse or a finger, in logical pixels from the top left. |
+| `on_resize` | `(Size) -> M`: the window or page changed size. |
+| `on_show`, `on_hide` | `M`: the app was shown (once as it starts, then each time it comes back) or hidden: the window minimized or restored, the page's tab left or opened again, the phone locked. The window closing and the page going away are hidden too: the last moment to `save`. Sounds wait while the app is hidden, and the first frame after it comes back gives a frame's seconds, not the time away. |
+| `every` | `(S) -> List<Every<M>>`: the repeating timers the state wants, read after each update; `Every(1000, Msg.Tick)` sends `Msg.Tick` every second. A timer runs while the state asks for it, at a steady rate (each tick a period after the last was due), without `on_frame`, and with no burst of missed ticks after the app was hidden. Between ticks an app without `on_frame` uses no CPU. |
+| `run` | Commands done as the app starts, as if `update` had given them (`run = [load("save", Msg.Loaded)]`). |
+
+`.start()` opens the window and runs the app until the window is closed or `update` gives `quit()`.
+
+`update` gives a `Step(state, commands)`. The commands are:
+
+- `title(text)`: sets the window's title (the page's in a browser);
+- `quit()`: closes the window and ends the program (nothing in a page);
+- `send(message)`: runs `update` again right away with `message`;
+- `play(file)`, `stop(channel)` and `volume(level)` of the [sound](sound.md) module: sounds and music;
+- `save(key, value)`, `load(key, done)` and `remove(key)`: data kept between runs (see below);
+- `after(milliseconds, message)`: sends `message` once, later (the same as a page's `after`);
+- `clock(done)`: reads the wall clock and sends `done(time)`, an `Instant` of the [time](random-and-time.md) module. With `on_show`, it is how an idle game counts the time it was away: `Msg.Shown => Step(game, [clock(Msg.Now)])`.
+
+### Keeping data between runs
+
+`save(key, value)` keeps a string under a key, `load(key, done)` reads it back and sends `done(value)` (a `String?`: `none` when nothing is kept), and `remove(key)` forgets it. They are the same commands as a page's, so a game saves its state as JSON with `to_json` and reads it with `parse<T>`, and loads it at start with `run`:
+
+```destrier
+from graphics import App, Scene, Step, scene, save, load
+
+enum Msg {
+    Loaded { saved: String? }
+    Earn
+}
+
+fun draw(ink: Int) -> Scene<Msg> {
+    scene {}
+}
+
+fun update(ink: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Loaded { saved } => Step((saved ?? "0").to_int() ?? 0)
+        Msg.Earn => Step(ink + 1, [save("ink", "{ink + 1}")])
+    }
+}
+
+app = App(0, draw, update, run = [load("ink", Msg.Loaded)])
+print(app.test(storage = ["ink" -> "41"].to_map()).send(Msg.Earn).storage.get("ink") ?? "")
+```
+
+```text output
+42
+```
+
+In a page, the data is in the browser's local storage, as a page's `save` keeps it. On the desktop, each key is a file of the app's data folder: `~/Library/Application Support/<title>` on macOS, `$XDG_DATA_HOME/<title>` (or `~/.local/share/<title>`) on Linux, named after the app's `title`, or the folder `DESTRIER_APP_DATA` names. A save is written to a new file renamed over the old one, so a crash leaves the old value or the new one, never half of one. `load`'s answer comes as the next message, right after the update that asked for it.
+
+`Key` is an enum: `Left`, `Right`, `Up`, `Down`, `Space`, `Enter`, `Escape`, `Tab`, `Backspace`, `Shift`, `Control`, `Alt`, `Meta`, `Letter { letter }` (`"a"` to `"z"`, lowercase whatever the Shift key), `Digit { digit }`, and `Other { name }` for the rest (`"F1"`, `"Delete"`, ...). The same keys come in a window and in a page.
+
+## 2D scenes
+
+`scene(background = ...) { ... }` is what `draw` gives: a background color, then items drawn in order, each over the ones before. Coordinates are logical pixels, from the top left corner, y going down.
+
+| Function | Draws |
+|---|---|
+| `rectangle(x, y, width, height, corner_radius, fill)` | A rectangle from its top left corner, its corners rounded by `corner_radius` pixels. |
+| `circle(x, y, radius, fill)` | A circle around (`x`, `y`). |
+| `ellipse(x, y, radius_x, radius_y, fill)` | An ellipse around (`x`, `y`). |
+| `polygon(points, fill)` | A polygon through a list of `Point`s, convex or not (its sides should not cross). |
+| `line(points, width, color, closed)` | A line `width` pixels wide through the points, with round joins; back to the first point when `closed`. |
+| `sprite(image, x, y, width, height, part, tint)` | An image, from its top left corner (see [Images](#images)). |
+| `label(text, x, y, size, color)`, `paragraph(text, x, y, width, ...)` | Text (see [Text](#text)). |
+| `group(x, y, rotate, scale) { ... }` | Its items, scaled, turned by `rotate` radians (clockwise) and moved by (`x`, `y`), as one. Groups nest. |
+
+Rectangles, circles, ellipses and polygons take an outline too: `stroke = Color.hex("#ffffff")` and `stroke_width = 3.0` (pixels, centered on the shape's edge; no outline by default).
+
+`Color(red, green, blue, alpha)` takes parts from 0.0 to 1.0 (sRGB; `alpha` 1.0 is opaque), and `Color.hex("#e6812f")` reads CSS notation (`#rgb`, `#rrggbb`, `#rrggbbaa`); `color.to_hex()` writes it back. Shapes with an alpha below 1.0 blend over what is under them.
+
+### Images
+
+An image is the bytes of a PNG or JPEG file. `asset("images/hero.png")` reads one **when the program is built**, relative to the `.dst` file that names it, and keeps it in the program: the desktop program and the page need no files beside them, and a missing image is a build error. The path must be a string literal. An image from elsewhere (a file read at run time, a download) is `Bytes` too, and draws the same way.
+
+```destrier
+from graphics import Scene, Area, Color, scene, sprite, asset, image_size, scene_text
+
+enum Msg {
+    Tick
+}
+
+// A sheet of four frames, each 32 by 32 pixels.
+fun blobs() -> Bytes {
+    asset("images/blobs.png")
+}
+
+fun draw(frame: Int) -> Scene<Msg> {
+    scene {
+        // The whole sheet, at its own size.
+        sprite(blobs(), x = 10.0, y = 10.0)
+        // Frame `frame` of it, twice as big, reddened.
+        sprite(blobs(), x = 10.0, y = 50.0, part = Area(frame.to_float() * 32.0, 0.0, 32.0, 32.0), width = 64.0, height = 64.0, tint = Color.hex("#ff8080"))
+    }
+}
+
+size = image_size(blobs()) ?? panic("not an image")
+print("{size.width} by {size.height}")
+print(scene_text(draw(2)))
+```
+
+```text output
+128.0 by 32.0
+scene #000000
+  sprite image 128x32 at 10,10
+  sprite image 128x32 at 10,50 width 64 height 64 part 64,0 32x32 tint #ff8080
+
+```
+
+`sprite` draws an image at its own size in pixels, or at `width` and `height` when given; `part = Area(x, y, width, height)` draws only that rectangle of it (a frame of a sprite sheet); `tint` multiplies its colors. `image_size(bytes)` gives an image's size in pixels (`Size?`, none when the bytes are not a PNG or JPEG), read from its header.
+
+The runtime packs the images a frame draws into one texture (an atlas of 2048 by 2048 pixels) the first time they are drawn, so that a scene of many sprites is drawn in one go; images are told apart by their bytes, so the same image drawn many times is copied once.
+
+### Clicks
+
+Each 2D shape takes `on_click = message`, and so does each 3D solid and model. A click (pointer down) goes to the **topmost** item under the pointer that has an `on_click`, whatever its group's place, then to `on_pointer_down` if the app has one. 2D shapes without `on_click` let clicks through.
+
+In a 3D scene, the click goes to the solid drawn **nearest** at the pointer, as the GPU draws it: the runtime encodes the scene as for drawing and finds the triangle under the pointer, so a model's own shape counts, not a box around it. A solid without `on_click` in front hides the ones behind it; 2D items after the 3D scene are over it and come first. `app.test().click(x, y)` finds 3D solids the same way.
+
+### Text
+
+`label(text, x, y, size, color)` draws text from its top left corner, a line for each `"\n"`; `paragraph(text, x, y, width, size, color)` also wraps it to lines at most `width` pixels wide, broken between words (a word wider than a line is broken where it does not fit). Both take `font`, `align` (`Align.Left`, `Align.Center` or `Align.Right`: how the lines sit in the text's box) and `line_height` (how far apart lines are, times the size; 1.25 by default). `size` is pixels to the em, as in CSS (16 by default). `text_size(text, size, font, width, line_height)` measures text as they draw it: the width of its widest line and the height of its lines, so that `draw` can center a label or fit a box around it.
+
+```destrier
+from graphics import Scene, Color, Drawing, scene, group, rectangle, label, paragraph, text_size, scene_text
+
+enum Msg {
+    Start
+}
+
+// A button whose label is centered in it.
+fun button(text: String, x: Float, y: Float) -> Drawing<Msg> {
+    size = text_size(text, size = 20.0)
+    group(x = x, y = y) {
+        rectangle(width = 160.0, height = 48.0, corner_radius = 10.0, fill = Color.hex("#3d5a80"), on_click = Msg.Start)
+        label(text, x = 80.0 - size.width / 2.0, y = 24.0 - size.height / 2.0, size = 20.0)
+    }
+}
+
+fun draw(score: Int) -> Scene<Msg> {
+    scene {
+        label("Score: {score}", x = 16.0, y = 16.0, size = 24.0, color = Color.hex("#f2cc8f"))
+        paragraph("Click the button below to start a new game.", x = 16.0, y = 60.0, width = 200.0)
+        button("Start", 16.0, 120.0)
+    }
+}
+
+size = text_size("Start", size = 20.0)
+print("{size.width.round()} by {size.height}")
+print(scene_text(draw(3)))
+```
+
+```text output
+49.0 by 25.0
+scene #000000
+  text "Score: 3" at 16,16 size 24 color #f2cc8f
+  text "Click the button below to start a new game." at 16,60 width 200 size 16 color #ffffff
+  group at 16,120
+    rectangle 0,0 160x48 corners 10 fill #3d5a80 clickable
+    text "Start" at 55.571,11.5 size 20 color #ffffff
+
+```
+
+Text is drawn with **DejaVu Sans** unless `font` gives the bytes of a TrueType or OpenType file (`font = asset("fonts/title.ttf")`). The default font is in every app that draws text (62 KB) and has Latin, Greek and Cyrillic letters and common punctuation; a character a font lacks shows as its "missing" box. Text goes left to right with the font's kerning; ligatures, right-to-left scripts and emoji are not drawn yet. Each glyph is drawn once into the atlas as a distance field (distances to its edge), so text stays sharp at any size, turned or scaled, and is the same on the desktop and in a page. A `label` takes `on_click` (its box: as wide as `text_size` gives, from its top left corner), and so does a `paragraph` (its box: `width` wide and as tall as its lines).
+
+In 3D, `label3d(text, at, size, color)` draws text whose box is centered on `at`, always facing the eye, `size` metres to the em; solids in front of it hide it, and it takes `on_click` like a solid.
+
+## 3D scenes
+
+`scene3d(camera, light) { ... }` is an item of a 2D scene: its solids are drawn, with depth, over the items before it and under the items after it. Coordinates are metres, y going up.
+
+| Function | Draws |
+|---|---|
+| `box(at, rotate, scale, width, height, depth, color, material)` | A box around its center. |
+| `cube(at, rotate, size, color, material)` | A cube around its center. |
+| `sphere(at, rotate, radius, color, material)` | A sphere around its center, smoothly lit. |
+| `plane(at, rotate, width, depth, color, material)` | A flat rectangle in x and z, facing up: a floor. |
+| `model(file, at, rotate, scale, color)` | A glTF model (see [Models](#models)). |
+| `mesh(points, triangles, at, rotate, scale, color, material)` | Triangles through `points` (`Vector`s): `triangles` holds three indices into them for each, counterclockwise as seen from outside. Each triangle is lit flat. |
+| `sun(direction, color, intensity)` | Another light from far away, shining along `direction`. |
+| `lamp(at, color, intensity, range)` | A light at a point, shining every way and fading to nothing `range` metres away. |
+| `label3d(text, at, size, color)` | Text facing the eye, centered on `at` (see [Text](#text)). |
+| `group3d(at, rotate, scale) { ... }` | Its solids, scaled, turned and moved as one; lamps in it move with it. |
+
+`rotate` is a `Vector` of radians around x, then y, then z. `Camera(eye, target, up, field_of_view, near, far)` looks from `eye` at `target` (default: from (0, 1.5, 5) at the origin, a 50 degree field of view). `Light(direction, ambient, color, intensity)` is the scene's main sun, and `ambient` the share of light every side gets; up to 8 lights count in a scene, this sun among them.
+
+`Material(specular, shininess, emissive, texture)` is how a surface takes light: `specular` is how bright its highlights are (0.2 by default, 0.0 for none) and `shininess` how small (32 by default; higher is smaller and sharper); an `emissive` solid shows its color whatever the light (a lamp's bulb); `texture` is an image wrapped onto it (each side of a box, around a sphere, across a plane), its colors multiplied by the solid's `color`. Light is computed for each pixel on the GPU (Blinn-Phong).
+
+```destrier check
+from graphics import Scene, Vector, Color, Camera, Material, scene, scene3d, plane, box, sphere, lamp, asset
+
+enum Msg {
+    Tick
+}
+
+fun draw(angle: Float) -> Scene<Msg> {
+    scene {
+        scene3d(camera = Camera(eye = Vector(0.0, 2.0, 5.0))) {
+            plane(width = 8.0, depth = 8.0, color = Color.hex("#3a4a3f"))
+            box(at = Vector(-1.0, 0.5, 0.0), rotate = Vector(0.0, angle, 0.0), material = Material(texture = asset("images/checker.png")))
+            sphere(at = Vector(1.0, 0.6, 0.0), radius = 0.6, color = Color.hex("#d94f70"), material = Material(specular = 0.8, shininess = 64.0))
+            lamp(at = Vector(0.0, 2.0, 1.5), color = Color.hex("#9fc3ff"), range = 6.0)
+        }
+    }
+}
+```
+
+Solids take `on_click` too (see [Clicks](#clicks)).
+
+### Models
+
+`model(asset("models/ship.glb"))` draws a glTF 2.0 model: a binary `.glb` file, or a `.gltf` file whose buffers and images are inside it as `data:` URIs (a `.gltf` with files beside it cannot be read: export it as `.glb`). It draws the model's default scene, each node at its place, each mesh's triangles with its normals (lit flat where it has none), its material's base color and base color image, and how smooth and metallic it is, approached with specular and shininess; double-sided materials are drawn from both sides, and unlit ones (`KHR_materials_unlit`) as emissive. `color` multiplies its colors. Not drawn yet: animations, skins, morph targets, cameras and lights from the file, textures that repeat (their places beyond the image are held at its edge), and the other PBR maps (normal, occlusion, emissive). A file that cannot be read draws nothing and says why on standard error, once.
+
+```destrier
+from graphics import Scene, Vector, Camera, Color, scene, scene3d, plane, model, asset, scene_text
+
+enum Msg {
+    Picked
+}
+
+fun draw(angle: Float) -> Scene<Msg> {
+    scene {
+        scene3d(camera = Camera(eye = Vector(3.0, 2.0, 4.0))) {
+            plane(width = 6.0, depth = 6.0, color = Color.hex("#3a4a3f"))
+            model(asset("models/toys.glb"), rotate = Vector(0.0, angle, 0.0), on_click = Msg.Picked)
+        }
+    }
+}
+
+print(scene_text(draw(0.5)))
+```
+
+```text output
+scene #000000
+  scene3d eye 3,2,4 target 0,0,0 light -0.4,-1,-0.6 #ffffff 0.7 ambient 0.3
+    plane at 0,0,0 6x6 color #3a4a3f
+    model 2144 bytes at 0,0,0 rotate 0,0.5,0 clickable
+
+```
+
+A model is read once, the first time it is drawn, and kept; its images go into the atlas like other images.
+
+## Drawings in pages
+
+`canvas(scene, width, height)` shows a scene inside a page (see [browser](browser.md)): it is an `Html<M>` element like `div` or `button`, so a page can put a board, a chart or a 3D view among its text and forms. The scene's `on_click` messages go to the page's `update`, found in the scene's own pixels, 2D items and 3D solids alike. `width` and `height` are the drawing's size in CSS pixels (default 300 by 150); `classes`, `id` and `style` are added to the element.
+
+```destrier
+from browser import Page, Html, Step, div, p
+from graphics import Scene, Color, scene, rectangle, canvas
+
+enum Msg {
+    Pick { name: String }
+}
+
+fun palette() -> Scene<Msg> {
+    scene {
+        rectangle(x = 10.0, y = 10.0, width = 60.0, height = 60.0, fill = Color.hex("#c0392b"), on_click = Msg.Pick("red"))
+        rectangle(x = 80.0, y = 10.0, width = 60.0, height = 60.0, fill = Color.hex("#27ae60"), on_click = Msg.Pick("green"))
+    }
+}
+
+fun view(picked: String) -> Html<Msg> {
+    div {
+        canvas(palette(), width = 150.0, height = 80.0)
+        p { "Picked: {picked}" }
+    }
+}
+
+fun update(picked: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Pick { name } => Step(name)
+    }
+}
+
+page = Page("nothing", view, update)
+print(page.test().click_drawing(100.0, 40.0).html())
+```
+
+```text output
+<div><canvas data-width="150" data-height="80" style="display:block;width:150px;height:80px;touch-action:none"></canvas><p>Picked: green</p></div>
+```
+
+The page draws the scene again each time its view changes, with WebGPU or WebGL2 like an app; a page may hold several drawings. The scene is a plain value of the view, so it changes with the state, as the rest of the page does. A drawing has no `on_frame` or keys of its own: the page's commands (timers) and events are used for that. `click_drawing(x, y)` on a `PageTest` clicks the page's first drawing at a point of its scene. `examples/seat_picker.dst` picks seats in a drawing and lists them beside it.
+
+## Testing an app
+
+`app.test()` runs the app without a window. Send it messages, events and frames, and look at its state and scene:
+
+```destrier
+from graphics import App, Scene, Step, Key, Color, scene, rectangle
+
+enum Msg {
+    Clicked
+    Pressed { key: Key }
+    Frame { seconds: Float }
+}
+
+class Game {
+    clicks: Int = 0
+    x: Float = 0.0
+}
+
+fun draw(game: Game) -> Scene<Msg> {
+    scene {
+        rectangle(x = game.x, y = 0.0, width = 50.0, height = 50.0, on_click = Msg.Clicked)
+    }
+}
+
+fun update(game: Game, message: Msg) -> Step<Game, Msg> {
+    match message {
+        Msg.Clicked => Step(game.with(clicks = game.clicks + 1))
+        Msg.Pressed { key } => match key {
+            Key.Right => Step(game.with(x = game.x + 10.0))
+            _ => Step(game)
+        }
+        Msg.Frame { seconds } => Step(game)
+    }
+}
+
+app = App(Game(), draw, update, on_key_down = Msg.Pressed, on_frame = Msg.Frame)
+moved = app.test().key_down(Key.Right).key_down(Key.Right)
+print(moved.state.x)
+print(moved.click(10.0, 25.0).state.clicks)
+print(moved.click(45.0, 25.0).state.clicks)
+print(app.test().frames(60).send(Msg.Clicked).state.clicks)
+```
+
+```text output
+20.0
+0
+1
+1
+```
+
+`app.test(storage = ..., now = ...)` starts the test as the app starts, its `run` commands done and `on_show` sent, with `storage` (a `Map<String, String>`) as what `save` kept before and its clock at `now` (an `Instant`); the test keeps storage in memory, in its `storage` field. `clock(now)` sets the time `clock` gives, and `hide()` and `show()` send `on_hide` and `on_show`, so that a test checks time away without waiting. `wait(milliseconds)` moves the test's time on: the timers of `after` and `every` due by then send their messages in the order they come, and its clock moves on as much. `send(message)`, `frames(count, seconds = 1/60)`, `key_down(key)`, `key_up(key)`, `click(x, y)` and `pointer_move(x, y)` each give the test after it; `state` is the state, `scene()` the scene `draw` gives, `scene_text()` that scene as text, and `draw_list()` the numbers the GPU is sent (see below).
+
+`scene_text` (also a function: `scene_text(scene)`) writes one item a line, a group's items indented under it, colors in hex, numbers without trailing zeros and images by their size, so that a test can compare a whole scene at once:
+
+```destrier
+from graphics import Scene, Color, Point, scene, group, rectangle, circle, line, scene_text
+
+enum Msg {
+    Clicked
+}
+
+fun draw(score: Int) -> Scene<Msg> {
+    scene(background = Color.hex("#102030")) {
+        rectangle(x = 10.0, y = 10.0, width = score.to_float() * 2.0, height = 8.0, fill = Color.hex("#7fd18b"))
+        group(x = 100.0, y = 50.0, rotate = 0.5) {
+            circle(radius = 12.0, stroke = Color.hex("#ffffff"), stroke_width = 2.0, on_click = Msg.Clicked)
+        }
+        line([Point(0.0, 100.0), Point(200.0, 100.0)], width = 2.0)
+    }
+}
+
+print(scene_text(draw(30)))
+```
+
+```text output
+scene #102030
+  rectangle 10,10 60x8 fill #7fd18b
+  group at 100,50 rotate 0.5
+    circle 0,0 radius 12 fill #ffffff stroke #ffffff 2 clickable
+  line 0,100 200,100 width 2 color #ffffff
+
+```
+
+## Running apps
+
+On the desktop, apps need two libraries at run time, loaded when the app starts (so programs that do not draw need nothing):
+
+- **SDL3** (`libSDL3`), for the window, keys and pointer: `brew install sdl3` on macOS; on Linux, your distribution's `libsdl3` package where it has one, or SDL's release built from source.
+- **wgpu-native** (`libwgpu_native`), for the GPU: download the release for your platform from [its releases](https://github.com/gfx-rs/wgpu-native/releases) and put `libwgpu_native.so` (`.dylib` on macOS) next to your program, or in a folder named by `DESTRIER_GRAPHICS_LIBRARIES`.
+
+`DESTRIER_GRAPHICS_LIBRARIES` is a list of folders separated by `:` where the libraries are looked for first; then the program's own folder, then the system's. wgpu-native draws with Vulkan on Linux and Metal on macOS. A Linux machine without a GPU can draw with Mesa's software Vulkan (`apt install mesa-vulkan-drivers`).
+
+In a browser, apps draw with WebGPU, which current versions of Chrome, Edge, Safari and Firefox have (on some systems, not yet on Linux, or behind a setting). A browser without it draws the app with WebGL2 instead, which every current browser has: the same triangles, lights, images and clicks, so the picture is the same and the program does not change (it cannot tell which one draws). A browser with neither shows a message in the page.
+
+Two variables draw without a window, for tests and screenshots: `DESTRIER_GRAPHICS_CAPTURE=shot.png` draws off screen (no SDL3 needed) and writes the last frame to a PNG, after `DESTRIER_GRAPHICS_FRAMES` frames (default 1) of 1/60 second each.
+
+## Shipping apps
+
+`dst bundle app.dst` builds an app ready to hand to people, for the system it runs on. The app's images, models, fonts and sounds are in the program already (`asset`); the bundle adds the libraries it loads, SDL3 and wgpu-native (only those it uses: a program that only plays sounds takes SDL3 alone), taken from the folders of `DESTRIER_GRAPHICS_LIBRARIES`, then from where the system keeps them. A library not found is left out with a warning, and the app then needs it installed where it runs.
+
+```text
+dst bundle --name "Spinning Cube" --icon icon.png --id org.example.cube --version 1.2.0 spinning_cube.dst
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--name` | The app's name, as people see it. Default: the file's name in words (`spinning_cube.dst` gives `Spinning Cube`). |
+| `--icon` | A square PNG of 16, 32, 64, 128, 256, 512 or 1024 pixels (1024 is best: the system scales it down). |
+| `--id` | The bundle identifier on macOS (`org.example.cube`). Default: `org.destrier.` and the file's name. |
+| `--version` | The version macOS shows. Default `1.0.0`. |
+
+On **macOS** it writes `Spinning Cube.app`: the program in `Contents/MacOS`, the libraries in `Contents/Frameworks` (where the program looks for them), the icon as `.icns` in `Contents/Resources`, and an `Info.plist`. To hand it to people outside your own Mac, sign it with your Developer ID and have Apple notarize it (`codesign --deep --options runtime`, then `xcrun notarytool submit` and `xcrun stapler staple`); without that, macOS asks them to open it from the Finder's menu the first time.
+
+On **Linux** it writes the folder `spinning_cube-linux/`: the program with the libraries beside it, the icon, a `spinning_cube.desktop` menu entry, and `install.sh`, which copies the folder to `~/.local/share/spinning_cube` and puts the app in the person's menu. Archive the folder (`tar czf spinning_cube-linux.tar.gz spinning_cube-linux`) to hand it out. The machine needs Vulkan drivers (Mesa's are in every distribution).
+
+Windows is not a system Destrier builds for; a browser runs the same app from `dst build --target web`.
+
+### Building bundles on GitHub Actions
+
+A workflow that builds the app for macOS and Linux each time a version tag is pushed, and attaches the bundles to the release. It installs `dst` with the [install script](../getting-started/installing.md), and SDL3 and wgpu-native for the bundle to take:
+
+```yaml
+name: App release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  bundle:
+    strategy:
+      matrix:
+        include:
+          - runner: macos-latest
+            wgpu: wgpu-macos-aarch64-release.zip
+          - runner: ubuntu-latest
+            wgpu: wgpu-linux-x86_64-release.zip
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dst
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install SDL3 and wgpu-native
+        run: |
+          curl -fsSL -o wgpu.zip "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/${{ matrix.wgpu }}"
+          mkdir -p libs && unzip -j -o wgpu.zip 'lib/*' -d libs
+          if [ "$RUNNER_OS" = macOS ]; then
+            brew install sdl3 && cp "$(brew --prefix sdl3)"/lib/libSDL3.0.dylib libs/
+          else
+            sudo apt-get install -y cmake ninja-build libx11-dev libxext-dev libwayland-dev libxkbcommon-dev libpulse-dev
+            curl -fsSL https://github.com/libsdl-org/SDL/releases/download/release-3.4.8/SDL3-3.4.8.tar.gz | tar xz
+            cmake -S SDL3-3.4.8 -B sdl -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build sdl
+            cp sdl/libSDL3.so.0 libs/
+          fi
+      - name: Bundle
+        env:
+          DESTRIER_GRAPHICS_LIBRARIES: ${{ github.workspace }}/libs
+        run: |
+          dst bundle --icon icon.png --version "${GITHUB_REF_NAME#v}" game.dst
+          if [ "$RUNNER_OS" = macOS ]; then
+            ditto -c -k --keepParent Game.app game-macos.zip
+          else
+            tar czf game-linux.tar.gz game-linux
+          fi
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" game-* --clobber || gh release create "$GITHUB_REF_NAME" game-*
+```
+
+## How it works
+
+Each time the app changes, the module turns the scene into a **draw list**, a `List<Float>`: each item is a kind number followed by its values (a rectangle is `11`, its 2D transform, its fill color, its outline, then `x y width height corner_radius`; a 3D view starts with `2` and its camera and light, and ends with `3`), plus the images the items name. The runtime (`runtime/graphics.c`, the same C on the desktop and in WebAssembly) turns the list into triangles: 2D shapes in pixels to the GPU's coordinates (concave polygons cut into triangles, outlines and lines into strips), 3D solids through the camera with their normals and places in the world, models read with cgltf, images decoded (stb_image) into the atlas, text laid out and its glyphs drawn into the atlas as distance fields (stb_truetype). A click on a 3D scene encodes it the same way and tests the triangles under the pointer. The triangles are drawn with the WebGPU API: wgpu-native on the desktop, the browser's own `navigator.gpu` in a page, or WebGL2 when the page has no WebGPU (`destrier.js` reads the triangles, the lights and the atlas's changed rows straight from the program's memory). The same shader (in GLSL for WebGL2) lights 3D pixels and samples images everywhere. Pictures are smoothed with 4x multisampling.
+
+`examples/gallery.dst` draws one of everything.
+
+See [the design rationale](../rationale/graphics.md) for why apps are built this way.

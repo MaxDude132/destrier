@@ -351,6 +351,8 @@ impl Types {
                 taking("power", &[("exponent", Type::Int)], self.int_power_type()),
                 taking("minimum", &[("other", Type::Int)], Type::Int),
                 taking("maximum", &[("other", Type::Int)], Type::Int),
+                method("to_short", Type::String),
+                taking("to_short_with", &[("digits", Type::Int)], Type::String),
             ],
             Type::Float => vec![
                 method("to_string", Type::String),
@@ -361,8 +363,17 @@ impl Types {
                 method("floor", Type::Float),
                 method("ceiling", Type::Float),
                 method("round", Type::Float),
+                // Angles in radians.
+                method("sine", Type::Float),
+                method("cosine", Type::Float),
+                method("tangent", Type::Float),
+                method("arc_sine", Type::Float),
+                method("arc_cosine", Type::Float),
+                method("arc_tangent", Type::Float),
                 taking("power", &[("exponent", Type::Float)], Type::Float),
                 taking("to_string_with", &[("decimals", Type::Int)], Type::String),
+                method("to_short", Type::String),
+                taking("to_short_with", &[("digits", Type::Int)], Type::String),
                 taking("minimum", &[("other", Type::Float)], Type::Float),
                 taking("maximum", &[("other", Type::Float)], Type::Float),
             ],
@@ -773,8 +784,28 @@ impl Types {
         }
     }
 
+    /// Whether `actual` has the shape `expected`: what [`Self::missing_member`]
+    /// finds nothing for, without writing out why not, as `fits` asks this
+    /// very often.
     fn has_members(&self, actual: &Type, expected: &Type) -> bool {
-        self.missing_member(actual, expected).is_none()
+        if let Type::Enum(_) = expected {
+            return false;
+        }
+        let Some(required) = self.requirements(expected) else {
+            return true;
+        };
+        let Some(offered) = self.members(actual) else {
+            return false;
+        };
+        required.fields.iter().all(|(name, required_type)| {
+            offered
+                .field(name)
+                .is_some_and(|offered_type| self.fits(offered_type, required_type))
+        }) && required.methods.iter().all(|required_method| {
+            offered
+                .method(&required_method.name)
+                .is_some_and(|offered_method| self.signature_fits(offered_method, required_method))
+        })
     }
 
     /// Explains why `actual` does not have the shape `expected`, naming the

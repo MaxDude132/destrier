@@ -6,6 +6,10 @@
 //! ...)`) is run instead, and restarted after each rebuild; it serves its
 //! page itself. Either way the page built by `dst dev` listens for reloads
 //! on the next port (8001), as server-sent events.
+//!
+//! An app of the `graphics` module opens its window instead: it is built
+//! natively and run, then closed and run again after each rebuild (`--target
+//! web` serves its page, as for a page).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -17,9 +21,18 @@ use std::time::{Duration, SystemTime};
 pub fn run(arguments: &[String]) -> ExitCode {
     let mut port: u16 = 8000;
     let mut path = None;
+    let mut web = false;
     let mut index = 0;
     while index < arguments.len() {
         match arguments[index].as_str() {
+            "--target" => {
+                if arguments.get(index + 1).map(String::as_str) != Some("web") {
+                    eprintln!("error: `--target` takes `web`");
+                    return ExitCode::from(2);
+                }
+                web = true;
+                index += 1;
+            }
             "--port" => {
                 match arguments.get(index + 1).and_then(|text| text.parse().ok()) {
                     Some(number) => port = number,
@@ -32,16 +45,19 @@ pub fn run(arguments: &[String]) -> ExitCode {
             }
             other if path.is_none() => path = Some(other.to_string()),
             _ => {
-                eprintln!("usage: dst dev [--port 8000] <file.dst>");
+                eprintln!("usage: dst dev [--port 8000] [--target web] <file.dst>");
                 return ExitCode::from(2);
             }
         }
         index += 1;
     }
     let Some(path) = path else {
-        eprintln!("usage: dst dev [--port 8000] <file.dst>");
+        eprintln!("usage: dst dev [--port 8000] [--target web] <file.dst>");
         return ExitCode::from(2);
     };
+    if !web && is_app(&path) {
+        return run_app(&path);
+    }
     let reload_port = port.wrapping_add(1);
     let listeners = match reload_server(reload_port) {
         Ok(listeners) => listeners,
@@ -90,6 +106,97 @@ pub fn run(arguments: &[String]) -> ExitCode {
     }
 }
 
+/// Whether the program is an app of the `graphics` module with a window of
+/// its own (not a page drawing scenes).
+fn is_app(path: &str) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|text| {
+        let imports = |module: &str| {
+            text.lines().any(|line| {
+                line.trim_start()
+                    .starts_with(&format!("from {module} import"))
+            })
+        };
+        imports("graphics") && !imports("browser") && text.contains("App(")
+    })
+}
+
+/// An app: built, run in its window, and run again after each rebuild.
+fn run_app(path: &str) -> ExitCode {
+    // A path with no folder in it would be looked for on PATH.
+    let executable = std::path::absolute(Path::new(path).with_extension("dev"))
+        .unwrap_or_else(|_| Path::new(path).with_extension("dev"));
+    let mut child: Option<Child> = None;
+    let mut files = build_app(path, &executable, &mut child);
+    println!("running {path} (rebuilds and opens again when a file changes; Ctrl-C stops)");
+    let mut seen = stamps(&files);
+    loop {
+        std::thread::sleep(Duration::from_millis(300));
+        let now = stamps(&files);
+        if now == seen {
+            continue;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        println!("rebuilding {path}");
+        let built = build_app(path, &executable, &mut child);
+        if !built.is_empty() {
+            files = built;
+        }
+        seen = stamps(&files);
+    }
+}
+
+/// Builds the app and, when it built, closes the one running and runs the
+/// new one; the files to watch (none when the build failed: the app running
+/// stays open).
+fn build_app(path: &str, executable: &Path, child: &mut Option<Child>) -> Vec<PathBuf> {
+    let dst = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("dst"));
+    let status = Command::new(&dst)
+        .arg("build")
+        .arg(path)
+        .env("DESTRIER_DEV_OUTPUT", executable)
+        .env(
+            "DESTRIER_OPTIMIZE",
+            std::env::var("DESTRIER_OPTIMIZE").unwrap_or_else(|_| "light".to_string()),
+        )
+        .status();
+    if !status.is_ok_and(|status| status.success()) {
+        return Vec::new();
+    }
+    if let Some(mut running) = child.take() {
+        let _ = running.kill();
+        let _ = running.wait();
+    }
+    match Command::new(executable).spawn() {
+        Ok(started) => *child = Some(started),
+        Err(error) => eprintln!("error: cannot start the app: {error}"),
+    }
+    let mut files = watched_files(path);
+    files.extend(asset_files(path));
+    files
+}
+
+/// The files the program's `.dst` files read with `asset("...")` (images,
+/// models, fonts, sounds; the path is relative to the file naming it): an
+/// edit to one rebuilds the app too.
+fn asset_files(path: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for file in watched_files(path) {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let folder = file.parent().unwrap_or(Path::new("."));
+        for piece in text.split("asset(\"").skip(1) {
+            if let Some((named, _)) = piece.split_once('"') {
+                let asset = folder.join(named);
+                if asset.is_file() && !found.contains(&asset) {
+                    found.push(asset);
+                }
+            }
+        }
+    }
+    found
+}
+
 /// Whether the program serves (a server with a frontend) rather than being a
 /// page itself.
 fn is_server(path: &str) -> bool {
@@ -116,13 +223,19 @@ fn build(
         };
     }
     // A server: built natively with its frontend, then run.
-    let executable = folder.with_extension("dev");
+    let executable = std::path::absolute(folder.with_extension("dev"))
+        .unwrap_or_else(|_| folder.with_extension("dev"));
     let dst = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("dst"));
     let status = Command::new(&dst)
         .arg("build")
         .arg(path)
         .env("DESTRIER_DEV_RELOAD", reload_port.to_string())
         .env("DESTRIER_DEV_OUTPUT", &executable)
+        // Optimized less while developing, unless asked otherwise.
+        .env(
+            "DESTRIER_OPTIMIZE",
+            std::env::var("DESTRIER_OPTIMIZE").unwrap_or_else(|_| "light".to_string()),
+        )
         .status();
     if !status.is_ok_and(|status| status.success()) {
         return Vec::new();

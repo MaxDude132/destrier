@@ -18,9 +18,11 @@
 //!
 //! A ```` ```text output ```` block right after a program is what it must
 //! print: its standard output, or, with `fails` or `error`, its standard
-//! error. Each program runs in a new empty folder, as `example.dst`, so
-//! snippets that write files start from nothing and error messages name
-//! `example.dst`.
+//! error. Each program runs in a new folder, as `example.dst`, so snippets
+//! that write files start from nothing and error messages name
+//! `example.dst`; the folder holds only `images/`, `models/` and `sounds/`,
+//! copies of `examples/images`, `examples/models` and `examples/sounds`, for
+//! the snippets that draw or play them (graphics `asset`).
 //!
 //! Pass a filter to run only the files whose path contains it:
 //! `cargo test --test docs -- http`.
@@ -196,7 +198,17 @@ fn run(snippet: &Snippet) -> Result<(), String> {
         snippet.line
     ));
     let _ = std::fs::remove_dir_all(&folder);
-    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    for kind in ["images", "models", "sounds"] {
+        std::fs::create_dir_all(folder.join(kind)).map_err(|error| error.to_string())?;
+        let files = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join(kind);
+        for entry in std::fs::read_dir(&files).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            std::fs::copy(entry.path(), folder.join(kind).join(entry.file_name()))
+                .map_err(|error| error.to_string())?;
+        }
+    }
     for (name, text) in &snippet.files {
         let path = folder.join(name);
         if let Some(parent) = path.parent() {

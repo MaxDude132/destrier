@@ -29,6 +29,7 @@ To see where a benchmark spends its time, build it and run it under perf
 | `map_literal_keys` | lookups by literal long keys in a map built from computed text (interned keys, spec item 118) |
 | `map_class_keys` | a 20,000-key map whose keys are a class with `equals` and `compare`, updated 500,000 times, then read (spec item 163) |
 | `map_loop` | a `for` over a 300,000-entry map, ten times (the loop walks the tree, spec item 163) |
+| `map_prefix_keys` | 3 million lookups in a 200,000-key map whose keys share a long start (`/api/v2/customers/{n}/orders`), by equal text built apart (spec item 171) |
 
 `run.py` prints the median wall time, the median CPU time and the peak
 memory of each, and stops if a program's output changes between runs.
@@ -291,6 +292,26 @@ line and the job runner are the two places to look.
 same key, so they wait for each other. `references` reads 20 rows and the
 20 rows they reference in 2 queries.
 
+### Database rows, stores and JSON bodies (item 185)
+
+The app on cores 0-1 and the load on 2-3 (`taskset`), median of 5 runs of
+3 s; "cpu" is the app's CPU time per request in microseconds. Main 382b15c
+against this change, and the axum app of `versus_python/rust`:
+
+| Scenario | main per s | now per s | axum per s | main cpu | now cpu | axum cpu |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `json` | 151,408 | 164,949 | 218,686 | 12.6 | 11.9 | 8.5 |
+| `database` | 96,729 | 99,273 | 135,011 | 19.8 | 19.2 | 13.2 |
+| `store` | 127,999 | 130,236 | 209,874 | 14.7 | 14.8 | 8.8 |
+| `body_json` | 874 | 1,971 | 1,685 | 2,236 | 950 | 1,159 |
+
+`parse<T>` now builds the class straight from the text (no `Json` value in
+between), which was 70% of `body_json`. The small requests gained little:
+the kernel's share is the same as axum's, but the app's user CPU is about
+twice axum's on every request (the request crosses into Destrier as
+length-prefixed text, is read into maps, and the answer goes back as
+text), which is where the rest of the gap is.
+
 ## Pages rendered per request
 
 `pages/` is a small portfolio site like the one a Django site was ported to:
@@ -364,7 +385,7 @@ spec item 158); the JSON call they make did not change. Peak memory under
 
 - `database.dst`: the table functions (accounts with 5 purchases each), with no raw SQL so that the same program runs on every backend. Indexes are those derived from the queries (item 158).
 - `unindexed.dst`: the same lookup on a column read only by raw SQL, so it has no index, to show what an index saves (SQL backends).
-- `vectors.dst`: the 10 nearest of 10,000 `Vector(64)` rows by cosine distance, without and with `(index)`.
+- `vectors.dst`: the 10 nearest of 10,000 `Vector(64)` rows by cosine distance, without and with `(index)`; the first indexed search is timed on its own, since on SQLite, Redis and MongoDB it builds the program's index (item 179).
 - `keys.dst` (Redis): a store in memory against a store kept in Redis, and declared keys.
 
 Microseconds per call, median of 3 runs, 20,000 accounts (2,000 on Redis and MongoDB, see below), 2,000 lookups, on the 4-core cloud machine (2026-12-17, main 65bad59, Postgres 16 with pgvector 0.6, MariaDB 10.11 and 11.8, Redis 7, MongoDB 7 as a one-member replica set, all on the same machine):
@@ -396,8 +417,46 @@ What this shows, beyond the SQL numbers of item 161 below (this host is slower; 
 - **Redis bulk inserts slow down as an atomic block grows.** The block keeps one transaction that watches every key it read, and each `WATCH` costs more as the list grows: per account and its 5 purchases, 2.2 ms at 1,000 accounts, 3.6 ms at 2,000, 7.9 ms at 4,000; 20,000 had not finished after 3 minutes. Hence `--small-rows`.
 - **MongoDB aborts the 20,000-account fill** (`Transaction ... has been aborted`, error 251): 100,000 inserts in one transaction outlive the server's 60-second transaction limit. At 2,000 accounts it works.
 - **MongoDB has no derived indexes yet.** Only `_id` is indexed (checked with `getIndexes()`), so a filter on `email` scans the collection: 1,137 µs against 254 µs by id at 2,000 accounts, and 7,900 µs at 22,000. Derived indexes (item 158) cover the SQL backends and Redis.
-- **Vector search without a server index is slow.** SQLite, Redis and MongoDB measure every row: 158 ms per search over 10,000 vectors on SQLite, where Postgres takes 3.2 ms without its index and 0.67 ms with HNSW. On SQLite 55% of the time is `strtod` reading the vector text `[0.1,...]` back for each row of each search (perf); keeping vectors as binary would remove it. MariaDB 11.8's vector index cuts 4.2 ms to 0.88 ms.
+- **Vector search without a server index was slow.** SQLite, Redis and MongoDB measured every row: 158 ms per search over 10,000 vectors on SQLite, where Postgres takes 3.2 ms without its index and 0.67 ms with HNSW. MariaDB 11.8's vector index cuts 4.2 ms to 0.88 ms. Item 173 makes `(index)` work on SQLite, Redis and MongoDB with an HNSW graph the program keeps; see the table below.
+
 - **A store kept in Redis costs a round trip** (69 µs for `change`) against 0.5 µs in memory.
+
+### Vector indexes kept by the program (item 179)
+
+`vectors.dst`, µs per call, median of 3 runs, 4 threads, 10,000 `Vector(64)` rows (2026-12-18, Postgres 16 with pgvector 0.8, Redis 7, MongoDB 7 one-member replica set, same machine):
+
+| step | memory | sqlite | postgres | redis | mongo |
+| --- | --: | --: | --: | --: | --: |
+| insert 2 rows with a vector of 64 | 154.5 | 166.5 | 868.2 | 432.5 | 382.5 |
+| 10 nearest, no index | 17511 | 18651 | 2618 | 52299 | 153507 |
+| first search with `(index)` (builds the graph) | 1056521 | 979376 | 881 | 1025664 | 873062 |
+| 10 nearest, `(index)` | 502 | 450 | 549 | 663 | 3715 |
+
+The graph proposes the 40 nearest candidates (twice limit + skip when more), and the database measures those exactly, so results are the exact distances; recall@10 against exact search was 0.999 at 50,000 random vectors. The first search builds the graph, about a second per 10,000 vectors; changes made by other programs are followed (SQLite triggers into `dst_vector_changes`, a Redis stream, a MongoDB change stream). On MongoDB most of what is left is reading the 40 candidate vectors back as text.
+
+**Built at launch (item 180, 2026-12-19).** The graph is now built in the background when the program opens the database at start-up, rather than inside the first search; searches made before it is ready measure every row. The table above was measured before that change. A program restarted on 10,000 `Vector(64)` rows already there, searching for the 3 nearest at once, after 1.5 s, then again (ms, one run, same machine as above; the build itself takes about 0.77 s of one core):
+
+| | first search, at launch | second | after 1.5 s |
+| --- | --: | --: | --: |
+| SQLite, before | 770 | 0.5 | 0.9 |
+| SQLite, now | 18 | 13 | 0.9 |
+| Redis, before | 770 | 1.1 | 0.8 |
+| Redis, now | 49 | 45 | 1.1 |
+| MongoDB, before | 785 | 2.9 | 3.5 |
+| MongoDB, now | 136 | 130 | 3.9 |
+
+Rows loaded in bulk after launch (as `vectors.dst` does) are taken in by the graph in the background too, once a search finds more than 1,000 changes waiting: that search and those made meanwhile measure every row. With `vectors.dst`, the first search with `(index)` is now 0.8 ms on SQLite `:memory:` (its build waits for the insert block, then runs during the exact searches), 53 ms on Redis and 207 ms on MongoDB (exact), against 780 ms before on all three.
+
+**Redis references, MongoDB vector search (2026-12-19).** `database.dst` and `vectors.dst` on Redis and MongoDB, µs per call, median of 3, before (main 382b15c) and after:
+
+| step | Redis before | Redis after | MongoDB before | MongoDB after |
+| --- | --: | --: | --: | --: |
+| 500 rows + their references, batched | 14,842 | 5,847 | 4,595 | 4,583 |
+| 500 rows + a lookup per row (rewritten) | 16,542 | 7,593 | 6,299 | 6,612 |
+| insert 2 rows with a vector of 64 | 398 | 206 | 418 | 123 |
+| 10 nearest, `(index)`, graph ready | 683 | 498 | 3,607 | 1,259 |
+
+On Redis each of the 500 accounts was checked against `id IN (500 ids)` by walking the list (250,000 comparisons, each reading two numbers with `strtoll`): the list is now sorted once per statement and searched. The purchases' `limit(500)` read 1,016 rows (twice what it wanted, plus 16); it now reads 516 and doubles only when too few hold. On MongoDB the 40 rows the graph proposes were measured by an aggregation (`$map` and `$sum` per document, about 1.3 ms of the server's CPU a search); they are now read with `find` and measured by the program, as on SQLite and Redis. Both also gain from Floats written as text without printf (Ryu's shortest digits, about 20 times faster) and plain decimals read without `strtod`: a vector's 64 numbers go through text on the way in and out. The last row was measured after waiting for the graph built at launch (above).
 
 ### N+1 (item 161)
 

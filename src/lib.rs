@@ -10,6 +10,7 @@
 //! both, [`lift`] moves local functions to the top level.
 
 pub mod admin_page;
+pub mod assets;
 pub mod checker;
 pub mod codegen;
 pub mod coverage;
@@ -33,6 +34,7 @@ pub mod json;
 pub mod lexer;
 pub mod lift;
 pub mod modules;
+pub mod objects;
 pub mod packages;
 pub mod pages_fix;
 pub mod parser;

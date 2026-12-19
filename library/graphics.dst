@@ -1,0 +1,1870 @@
+// Graphics: apps that draw, in a window on the desktop or in a page's canvas.
+//
+//     from graphics import App, Scene, Step, Key, Color, scene, rectangle
+//
+//     fun draw(game: Game) -> Scene<Msg> {
+//         scene(background = Color.hex("#1d2030")) {
+//             rectangle(x = game.x, y = 100.0, width = 40.0, height = 40.0)
+//         }
+//     }
+//
+//     App(Game(), draw, update, on_frame = Msg.Frame).start()
+//
+// An app is built like a page: a state, a pure `draw` from the state to a
+// scene, and a pure `update` from the state and a message to the next
+// state. `dst build` makes a program that opens a window; `dst build
+// --target web` makes a page whose canvas shows the same app.
+//
+// Each frame, the scene is turned into a draw list (a `List<Float>`, see
+// "The draw list" below) that the runtime draws with the GPU.
+//
+// A page (the `browser` module) can show a scene too, as one of its
+// elements: `canvas(scene, width, height)`, its clicks sent to the page's
+// `update`.
+
+from browser import Html, Attribute, Handler
+from sound import SoundCommand, perform
+from time import Instant
+
+// ----- Colors and points ---------------------------------------------------------
+
+// A color in sRGB, each part from 0.0 to 1.0; `alpha` is how opaque it is.
+class Color {
+    red: Float
+    green: Float
+    blue: Float
+    alpha: Float = 1.0
+
+    // A color written as in CSS: "#rrggbb", "#rrggbbaa", "#rgb"; black when
+    // the text is not one.
+    fun hex(text: String) -> Color {
+        digits = if text.starts_with("#") { text.slice(1, text.length()) } else { text }
+        fun doubled(character: String) -> String {
+            character + character
+        }
+        full = if digits.length() == 3 { digits.characters().map(doubled).join("") } else { digits }
+        bytes = (Bytes.from_hex(full) ?? "".to_bytes()).to_list()
+        fun part(index: Int) -> Float {
+            (bytes.get(index) ?? 0).to_float() / 255.0
+        }
+        if bytes.length() == 4 {
+            Color(part(0), part(1), part(2), part(3))
+        } else {
+            Color(part(0), part(1), part(2))
+        }
+    }
+
+    // The same color, as opaque as `alpha`.
+    fun with_alpha(alpha: Float) -> Color {
+        self.with(alpha = alpha)
+    }
+
+    // The color as "#rrggbb", or "#rrggbbaa" when not opaque.
+    fun to_hex() -> String {
+        fun byte(part: Float) -> Int {
+            match (part.maximum(0.0).minimum(1.0) * 255.0).round().to_int() {
+                Failure(_) => 0
+                whole => whole
+            }
+        }
+        parts = [byte(self.red), byte(self.green), byte(self.blue)]
+        all = if self.alpha < 1.0 { parts + [byte(self.alpha)] } else { parts }
+        "#" + (Bytes.from_list(all) ?? "".to_bytes()).to_hex()
+    }
+}
+
+// A point in a 2D scene, in logical pixels from the top left corner.
+class Point {
+    x: Float
+    y: Float
+}
+
+// A point or a direction in a 3D scene, in metres; y goes up.
+class Vector {
+    x: Float
+    y: Float
+    z: Float
+}
+
+// ----- Scenes ----------------------------------------------------------------------
+
+// What `draw` gives: the background, and what is drawn over it, in order.
+class Scene<M> {
+    background: Color
+    items: List<Drawing<M>>
+}
+
+// Something drawn in a 2D scene. Each shape can send a message when
+// clicked (`on_click`): `clicked` holds it, or nothing. (A list, not an
+// `M?`, so that a piece built before its message type is known has the
+// same layout as the scene it joins.)
+enum Drawing<M> {
+    Group { place: Place, items: List<Drawing<M>> }
+    Polygon { points: List<Point>, fill: Color, stroke: Stroke, clicked: List<Click<M>> }
+    Rectangle {
+        x: Float
+        y: Float
+        width: Float
+        height: Float
+        corner_radius: Float
+        fill: Color
+        stroke: Stroke
+        clicked: List<Click<M>>
+    }
+    Ellipse {
+        x: Float
+        y: Float
+        radius_x: Float
+        radius_y: Float
+        fill: Color
+        stroke: Stroke
+        clicked: List<Click<M>>
+    }
+    Line { points: List<Point>, width: Float, color: Color, closed: Bool }
+    Sprite {
+        image: Bytes
+        x: Float
+        y: Float
+        width: Float?
+        height: Float?
+        part: Area?
+        tint: Color
+        clicked: List<Click<M>>
+    }
+    Text {
+        text: String
+        x: Float
+        y: Float
+        style: TextStyle
+        width: Float?
+        color: Color
+        clicked: List<Click<M>>
+    }
+    View { camera: Camera, light: Light, solids: List<Solid<M>> }
+}
+
+// How text is set: its size (pixels to the em in 2D, metres in 3D), its
+// font (a TrueType or OpenType file's bytes, usually from `asset`; the
+// default font, DejaVu Sans, when none), how its lines are aligned, and
+// how far apart they are (times the size).
+class TextStyle {
+    size: Float = 16.0
+    font: Bytes? = none
+    align: Align = Align.Left
+    line_height: Float = 1.25
+}
+
+// How the lines of a text are aligned in its box.
+enum Align {
+    Left
+    Center
+    Right
+}
+
+// The outline of a shape: drawn when its color is not fully transparent,
+// `width` pixels wide, centered on the shape's edge.
+class Stroke {
+    color: Color = Color(0.0, 0.0, 0.0, 0.0)
+    width: Float = 1.0
+}
+
+// A rectangle of pixels in an image, from its top left corner.
+class Area {
+    x: Float
+    y: Float
+    width: Float
+    height: Float
+}
+
+// How a group is placed: moved by `x` and `y`, turned by `rotate` radians
+// (clockwise, as y goes down) and scaled, in that order from its own space.
+class Place {
+    x: Float = 0.0
+    y: Float = 0.0
+    rotate: Float = 0.0
+    scale: Float = 1.0
+}
+
+// The scene `draw` gives, with its items as a block.
+fun scene<M>(background: Color = Color(0.0, 0.0, 0.0), items: List<Drawing<M>> = []) -> Scene<M> {
+    Scene(background, items)
+}
+
+// Items drawn together, moved, turned and scaled as one.
+fun group<M>(
+    x: Float = 0.0,
+    y: Float = 0.0,
+    rotate: Float = 0.0,
+    scale: Float = 1.0,
+    items: List<Drawing<M>> = [],
+) -> Drawing<M> {
+    Drawing.Group(Place(x, y, rotate, scale), items)
+}
+
+// A polygon through `points`, convex or not (its sides should not cross).
+fun polygon<M>(
+    points: List<Point>,
+    fill: Color = Color(1.0, 1.0, 1.0),
+    stroke: Color = Color(0.0, 0.0, 0.0, 0.0),
+    stroke_width: Float = 1.0,
+    on_click: M? = none,
+) -> Drawing<M> {
+    Drawing.Polygon(points, fill, Stroke(stroke, stroke_width), listed(on_click))
+}
+
+// A rectangle from its top left corner, its corners rounded by
+// `corner_radius` pixels.
+fun rectangle<M>(
+    x: Float = 0.0,
+    y: Float = 0.0,
+    width: Float = 0.0,
+    height: Float = 0.0,
+    corner_radius: Float = 0.0,
+    fill: Color = Color(1.0, 1.0, 1.0),
+    stroke: Color = Color(0.0, 0.0, 0.0, 0.0),
+    stroke_width: Float = 1.0,
+    on_click: M? = none,
+) -> Drawing<M> {
+    Drawing.Rectangle(x, y, width, height, corner_radius, fill, Stroke(stroke, stroke_width), listed(on_click))
+}
+
+// A circle around (`x`, `y`).
+fun circle<M>(
+    x: Float = 0.0,
+    y: Float = 0.0,
+    radius: Float = 1.0,
+    fill: Color = Color(1.0, 1.0, 1.0),
+    stroke: Color = Color(0.0, 0.0, 0.0, 0.0),
+    stroke_width: Float = 1.0,
+    on_click: M? = none,
+) -> Drawing<M> {
+    Drawing.Ellipse(x, y, radius, radius, fill, Stroke(stroke, stroke_width), listed(on_click))
+}
+
+fun ellipse<M>(
+    x: Float = 0.0,
+    y: Float = 0.0,
+    radius_x: Float = 1.0,
+    radius_y: Float = 1.0,
+    fill: Color = Color(1.0, 1.0, 1.0),
+    stroke: Color = Color(0.0, 0.0, 0.0, 0.0),
+    stroke_width: Float = 1.0,
+    on_click: M? = none,
+) -> Drawing<M> {
+    Drawing.Ellipse(x, y, radius_x, radius_y, fill, Stroke(stroke, stroke_width), listed(on_click))
+}
+
+// A line `width` pixels wide through `points`, back to the first when
+// `closed`, with round joins.
+fun line<M>(
+    points: List<Point>,
+    width: Float = 1.0,
+    color: Color = Color(1.0, 1.0, 1.0),
+    closed: Bool = false,
+) -> Drawing<M> {
+    Drawing.Line(points, width, color, closed)
+}
+
+// An image (a PNG or JPEG file's bytes, usually from `asset`) with its top
+// left corner at (`x`, `y`), at its own size in pixels unless `width` or
+// `height` is given; only the `part` of it when one is given (a sprite
+// sheet's frame); its colors multiplied by `tint`.
+fun sprite<M>(
+    image: Bytes,
+    x: Float = 0.0,
+    y: Float = 0.0,
+    width: Float? = none,
+    height: Float? = none,
+    part: Area? = none,
+    tint: Color = Color(1.0, 1.0, 1.0),
+    on_click: M? = none,
+) -> Drawing<M> {
+    Drawing.Sprite(image, x, y, width, height, part, tint, listed(on_click))
+}
+
+// Text with its top left corner at (`x`, `y`), a line for each "\n" (see
+// `TextStyle` for `size`, `font`, `align` and `line_height`). Its box is as
+// wide as its widest line, and `text_size` gives it.
+fun label<M>(
+    text: String,
+    x: Float = 0.0,
+    y: Float = 0.0,
+    size: Float = 16.0,
+    color: Color = Color(1.0, 1.0, 1.0),
+    font: Bytes? = none,
+    align: Align = Align.Left,
+    line_height: Float = 1.25,
+    on_click: M? = none,
+) -> Drawing<M> {
+    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height), none, color, listed(on_click))
+}
+
+// Text wrapped to lines at most `width` pixels wide, broken between words
+// (a word wider than a line is broken where it does not fit), its lines
+// aligned in that width. Its box for `on_click` is `width` wide and as tall
+// as its lines.
+fun paragraph<M>(
+    text: String,
+    x: Float = 0.0,
+    y: Float = 0.0,
+    width: Float = 300.0,
+    size: Float = 16.0,
+    color: Color = Color(1.0, 1.0, 1.0),
+    font: Bytes? = none,
+    align: Align = Align.Left,
+    line_height: Float = 1.25,
+    on_click: M? = none,
+) -> Drawing<M> {
+    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height), width, color, listed(on_click))
+}
+
+// The size of `text` as `label` (or, given a `width`, `paragraph`) draws
+// it: the width of its widest line and the height of its lines, in pixels
+// (or metres in 3D).
+fun text_size(
+    text: String,
+    size: Float = 16.0,
+    font: Bytes? = none,
+    width: Float? = none,
+    line_height: Float = 1.25,
+) -> Size {
+    style = TextStyle(size, font, Align.Left, line_height)
+    measured(text, style, width)
+}
+
+private fun measured(text: String, style: TextStyle, width: Float?) -> Size {
+    font = style.font ?? "".to_bytes()
+    wrap = width ?? -1.0
+    Size(
+        graphics_measure(text, font, style.size, wrap, style.line_height, 0),
+        graphics_measure(text, font, style.size, wrap, style.line_height, 1),
+    )
+}
+
+// A message sent when something is clicked.
+class Click<M> {
+    message: M
+}
+
+// The message of `on_click`, as a list of none or one.
+private fun listed<M>(message: M?) -> List<Click<M>> {
+    message? { [Click(message)] } else { [] }
+}
+
+// The size of a PNG or JPEG image in pixels, read from its header; none
+// when `bytes` is neither.
+fun image_size(bytes: Bytes) -> Size? {
+    fun byte(index: Int) -> Int {
+        bytes.get(index) ?? 0
+    }
+    fun pair(index: Int) -> Int {
+        byte(index) * 256 + byte(index + 1)
+    }
+    fun four(index: Int) -> Int {
+        pair(index) * 65536 + pair(index + 2)
+    }
+    // A JPEG's segments, from `at`, up to the frame header (SOF0 to SOF15
+    // but DHT, JPG and DAC), which holds the size.
+    fun jpeg_from(at: Int) -> Size? {
+        if at + 9 > bytes.length() || byte(at) != 255 {
+            return none
+        }
+        marker = byte(at + 1)
+        if marker >= 192 && marker <= 207 && marker != 196 && marker != 200 && marker != 204 {
+            Size(pair(at + 7).to_float(), pair(at + 5).to_float())
+        } else {
+            jpeg_from(at + 2 + pair(at + 2))
+        }
+    }
+    if bytes.length() >= 24 && byte(0) == 137 && byte(1) == 80 && byte(2) == 78 && byte(3) == 71 {
+        Size(four(16).to_float(), four(20).to_float())
+    } else {
+        if bytes.length() >= 4 && byte(0) == 255 && byte(1) == 216 { jpeg_from(2) } else { none }
+    }
+}
+
+// ----- 3D --------------------------------------------------------------------------
+
+// Where a 3D scene is seen from: from `eye`, looking at `target`, with
+// `up` up, a vertical field of view in degrees, and what is nearer than
+// `near` or farther than `far` metres not drawn.
+class Camera {
+    eye: Vector = Vector(0.0, 1.5, 5.0)
+    target: Vector = Vector(0.0, 0.0, 0.0)
+    up: Vector = Vector(0.0, 1.0, 0.0)
+    field_of_view: Float = 50.0
+    near: Float = 0.1
+    far: Float = 100.0
+}
+
+// The main light of a 3D scene: a sun shining along `direction` with
+// `color` and `intensity`, and `ambient`, the share of light every side gets
+// (0.0 to 1.0). More lights go among the solids (`sun`, `lamp`).
+class Light {
+    direction: Vector = Vector(-0.4, -1.0, -0.6)
+    ambient: Float = 0.3
+    color: Color = Color(1.0, 1.0, 1.0)
+    intensity: Float = 0.7
+}
+
+// How a solid's surface takes light: `specular` is how bright its
+// highlights are (0.0 for none) and `shininess` how small; an `emissive`
+// solid shows its color whatever the light; `texture` is an image (PNG or
+// JPEG bytes) wrapped onto it, its colors multiplied by the solid's.
+class Material {
+    specular: Float = 0.2
+    shininess: Float = 32.0
+    emissive: Bool = false
+    texture: Bytes? = none
+}
+
+// Something in a 3D scene: a solid, a group of them, or a light.
+enum Solid<M> {
+    Group3 { pose: Pose, solids: List<Solid<M>> }
+    Box {
+        pose: Pose
+        width: Float
+        height: Float
+        depth: Float
+        color: Color
+        material: Material
+        clicked: List<Click<M>>
+    }
+    Sphere { pose: Pose, radius: Float, color: Color, material: Material, clicked: List<Click<M>> }
+    Plane {
+        pose: Pose
+        width: Float
+        depth: Float
+        color: Color
+        material: Material
+        clicked: List<Click<M>>
+    }
+    Mesh {
+        pose: Pose
+        points: List<Vector>
+        triangles: List<Int>
+        color: Color
+        material: Material
+        clicked: List<Click<M>>
+    }
+    Model { pose: Pose, file: Bytes, color: Color, clicked: List<Click<M>> }
+    Label { at: Vector, text: String, style: TextStyle, color: Color, clicked: List<Click<M>> }
+    Sun { direction: Vector, color: Color, intensity: Float }
+    Lamp { at: Vector, color: Color, intensity: Float, range: Float }
+}
+
+// How a solid is placed: at `at`, turned by `rotate` (radians around x,
+// then y, then z) and scaled.
+class Pose {
+    at: Vector = Vector(0.0, 0.0, 0.0)
+    rotate: Vector = Vector(0.0, 0.0, 0.0)
+    scale: Float = 1.0
+}
+
+// A 3D scene, drawn where it is among the 2D items (over what comes before,
+// under what comes after), with its solids and lights as a block. Up to 8
+// lights count, `light` among them.
+fun scene3d<M>(camera: Camera = Camera(), light: Light = Light(), solids: List<Solid<M>> = []) -> Drawing<M> {
+    Drawing.View(camera, light, solids)
+}
+
+fun group3d<M>(
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    scale: Float = 1.0,
+    solids: List<Solid<M>> = [],
+) -> Solid<M> {
+    Solid.Group3(Pose(at, rotate, scale), solids)
+}
+
+// A box `width` by `height` by `depth` metres around its center.
+fun box<M>(
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    scale: Float = 1.0,
+    width: Float = 1.0,
+    height: Float = 1.0,
+    depth: Float = 1.0,
+    color: Color = Color(1.0, 1.0, 1.0),
+    material: Material = Material(),
+    on_click: M? = none,
+) -> Solid<M> {
+    Solid.Box(Pose(at, rotate, scale), width, height, depth, color, material, listed(on_click))
+}
+
+fun cube<M>(
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    size: Float = 1.0,
+    color: Color = Color(1.0, 1.0, 1.0),
+    material: Material = Material(),
+    on_click: M? = none,
+) -> Solid<M> {
+    Solid.Box(Pose(at, rotate, 1.0), size, size, size, color, material, listed(on_click))
+}
+
+fun sphere<M>(
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    radius: Float = 0.5,
+    color: Color = Color(1.0, 1.0, 1.0),
+    material: Material = Material(),
+    on_click: M? = none,
+) -> Solid<M> {
+    Solid.Sphere(Pose(at, rotate, 1.0), radius, color, material, listed(on_click))
+}
+
+// A flat rectangle `width` by `depth` metres around its center, lying in x
+// and z and facing up (seen from below, it is not drawn): a floor.
+fun plane<M>(
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    width: Float = 1.0,
+    depth: Float = 1.0,
+    color: Color = Color(1.0, 1.0, 1.0),
+    material: Material = Material(),
+    on_click: M? = none,
+) -> Solid<M> {
+    Solid.Plane(Pose(at, rotate, 1.0), width, depth, color, material, listed(on_click))
+}
+
+// A solid of triangles: `points`, and `triangles`, three indices into them
+// for each triangle, counterclockwise as seen from outside (the side away
+// is not drawn). Each triangle is lit flat.
+fun mesh<M>(
+    points: List<Vector>,
+    triangles: List<Int>,
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    scale: Float = 1.0,
+    color: Color = Color(1.0, 1.0, 1.0),
+    material: Material = Material(),
+    on_click: M? = none,
+) -> Solid<M> {
+    Solid.Mesh(Pose(at, rotate, scale), points, triangles, color, material, listed(on_click))
+}
+
+// A model from a glTF file (`asset("ship.glb")`: binary glTF, or a .gltf
+// file whose buffers and images are inside it as data: URIs), with its
+// meshes, their nodes' places, materials (base color, its image, how rough
+// and metallic) and normals; its colors multiplied by `color`. A file that
+// cannot be read draws nothing (and says why on standard error).
+fun model<M>(
+    file: Bytes,
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    scale: Float = 1.0,
+    color: Color = Color(1.0, 1.0, 1.0),
+    on_click: M? = none,
+) -> Solid<M> {
+    Solid.Model(Pose(at, rotate, scale), file, color, listed(on_click))
+}
+
+// Text in a 3D scene: its box centered on `at`, always facing the eye,
+// `size` metres to the em; hidden by the solids in front of it.
+fun label3d<M>(
+    text: String,
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    size: Float = 0.3,
+    color: Color = Color(1.0, 1.0, 1.0),
+    font: Bytes? = none,
+    align: Align = Align.Center,
+    line_height: Float = 1.25,
+    on_click: M? = none,
+) -> Solid<M> {
+    Solid.Label(at, text, TextStyle(size, font, align, line_height), color, listed(on_click))
+}
+
+// A light from far away, shining along `direction` everywhere alike.
+fun sun<M>(
+    direction: Vector = Vector(0.0, -1.0, 0.0),
+    color: Color = Color(1.0, 1.0, 1.0),
+    intensity: Float = 1.0,
+) -> Solid<M> {
+    Solid.Sun(direction, color, intensity)
+}
+
+// A light at `at` shining every way, fading to nothing `range` metres away
+// (never, with a range of 0.0).
+fun lamp<M>(
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    color: Color = Color(1.0, 1.0, 1.0),
+    intensity: Float = 1.0,
+    range: Float = 10.0,
+) -> Solid<M> {
+    Solid.Lamp(at, color, intensity, range)
+}
+
+// ----- Events ----------------------------------------------------------------------
+
+// A key, as `on_key_down` and `on_key_up` give it.
+enum Key {
+    Left
+    Right
+    Up
+    Down
+    Space
+    Enter
+    Escape
+    Tab
+    Backspace
+    Shift
+    Control
+    Alt
+    Meta
+    // "a" to "z".
+    Letter { letter: String }
+    Digit { digit: Int }
+    Other { name: String }
+
+    fun named(name: String) -> Key {
+        match name {
+            "Left" => Key.Left
+            "Right" => Key.Right
+            "Up" => Key.Up
+            "Down" => Key.Down
+            "Space" => Key.Space
+            "Enter" => Key.Enter
+            "Escape" => Key.Escape
+            "Tab" => Key.Tab
+            "Backspace" => Key.Backspace
+            "Shift" => Key.Shift
+            "Control" => Key.Control
+            "Alt" => Key.Alt
+            "Meta" => Key.Meta
+            _ => if name.length() == 1 && name >= "a" && name <= "z" {
+                Key.Letter(name)
+            } else {
+                match name.to_int() {
+                    none => Key.Other(name)
+                    digit => if name.length() == 1 { Key.Digit(digit) } else { Key.Other(name) }
+                }
+            }
+        }
+    }
+}
+
+// The size of the window or canvas, in logical pixels.
+class Size {
+    width: Float
+    height: Float
+}
+
+// ----- Apps --------------------------------------------------------------------------
+
+// What `update` can ask for besides the next state.
+enum Command<M> {
+    // Closes the window and ends the program (nothing in a page).
+    Quit
+    // Sets the window's title (the page's, in a browser).
+    Title { text: String }
+    // Sends `message` right after this update.
+    Send { message: M }
+    // Plays or stops sounds (`play`, `stop` and `volume` of `sound`).
+    Sound { sound: SoundCommand }
+    // Keeps `value` under `key` between runs (see `save`).
+    Save { key: String, value: String }
+    // Reads what is kept under `key` and sends `done` of it (see `load`).
+    Load { key: String, done: (String?) -> M }
+    // Forgets what is kept under `key`.
+    Remove { key: String }
+    // Reads the clock and sends `done` of the time (see `clock`).
+    Clock { done: (Instant) -> M }
+    // Sends `message` once, `milliseconds` later (see `after`).
+    After { milliseconds: Int, message: M }
+
+    // A sound command, as one of the app's: `[play(asset("ding.ogg"))]`.
+    fun from(sound: SoundCommand) -> Command<M> {
+        Command.Sound(sound)
+    }
+}
+
+fun quit<M>() -> Command<M> {
+    Command.Quit
+}
+
+fun title<M>(text: String) -> Command<M> {
+    Command.Title(text)
+}
+
+fun send<M>(message: M) -> Command<M> {
+    Command.Send(message)
+}
+
+// Keeps `value` under `key` between runs: in a page, in the browser's
+// local storage, as `browser`'s `save` does; on the desktop, in a file of
+// the app's data folder, written whole or not at all.
+fun save<M>(key: String, value: String) -> Command<M> {
+    Command.Save(key, value)
+}
+
+// Reads what `save` kept under `key` and sends `done` of it (`none` when
+// nothing is kept there).
+fun load<M>(key: String, done: (String?) -> M) -> Command<M> {
+    Command.Load(key, done)
+}
+
+// Forgets what `save` kept under `key`.
+fun remove<M>(key: String) -> Command<M> {
+    Command.Remove(key)
+}
+
+// Sends `message` once, `milliseconds` from now, the same as a page's
+// `after`. For a steady tick, see `App.every`.
+fun after<M>(milliseconds: Int, message: M) -> Command<M> {
+    Command.After(milliseconds, message)
+}
+
+// A repeating timer of `App.every`: `message` every `milliseconds`.
+class Every<M> {
+    milliseconds: Int
+    message: M
+}
+
+// Reads the wall clock (as `time`'s `now()` does) and sends `done` of the
+// time: `update` stays pure, and a test sets the time.
+fun clock<M>(done: (Instant) -> M) -> Command<M> {
+    Command.Clock(done)
+}
+
+// What `update` gives: the next state, and commands to run.
+class Step<S, M> {
+    state: S
+    run: List<Command<M>> = []
+}
+
+// An app: its first state, its `draw` and its `update`, its window, and
+// the events it wants as messages.
+class App<S, M> {
+    state: S
+    draw: (S) -> Scene<M>
+    update: (S, M) -> Step<S, M>
+    title: String = "Destrier"
+    // The window's size in logical pixels (in a page, the canvas fills its
+    // page and this is only its first size).
+    width: Int = 800
+    height: Int = 600
+    // Each frame, with the seconds since the last one. Without it, the app
+    // is drawn again only after an event.
+    on_frame: ((Float) -> M)? = none
+    on_key_down: ((Key) -> M)? = none
+    on_key_up: ((Key) -> M)? = none
+    on_pointer_down: ((Point) -> M)? = none
+    on_pointer_up: ((Point) -> M)? = none
+    on_pointer_move: ((Point) -> M)? = none
+    on_resize: ((Size) -> M)? = none
+    // The app was shown (once as it starts, then each time it comes back)
+    // or hidden: the window minimized or restored, the page's tab left or
+    // opened again, the phone locked or unlocked. The window closing and
+    // the page going away are hidden too, the last moment to `save`.
+    on_show: M? = none
+    on_hide: M? = none
+    // The repeating timers the state wants, read after each update (so a
+    // timer stops when the state no longer asks for it): each sends its
+    // message every so many milliseconds, at a steady rate, without
+    // `on_frame` and without a burst of missed ticks after the app was
+    // hidden.
+    every: ((S) -> List<Every<M>>)? = none
+    run: List<Command<M>> = []
+
+    // Opens the window (or, in a page, fills the canvas) and runs the app
+    // until it is closed or quits.
+    fun start() -> () {
+        frames = match self.on_frame {
+            none => "0"
+            _ => "1"
+        }
+        settings = "{self.title}\n{self.width}\n{self.height}\n{frames}"
+        size = Size(self.width.to_float(), self.height.to_float())
+        graphics_run(settings, app_handler(Running(self, self.state, size, self.run)))
+    }
+
+    // The app without a window, for tests: send it messages and events,
+    // and look at its state and scene. It starts as the app does (its `run`
+    // commands done, then `on_show`), with `storage` as what `save` kept
+    // before and its clock at `now`.
+    fun test(storage: Map<String, String> = Map(), now: Instant = Instant(0)) -> AppTest<S, M> {
+        size = Size(self.width.to_float(), self.height.to_float())
+        first = match self.on_show {
+            none => self.run
+            shown => self.run.append(Command.Send(shown))
+        }
+        started = settle(self, Step(self.state, first))
+        served(AppTest(self, started.state, size, started.run, storage, now))
+    }
+}
+
+// An app in a test: `send` messages, `frame` it, and look at `state`,
+// `scene()` and `draw_list()`.
+class AppTest<S, M> {
+    app: App<S, M>
+    state: S
+    size: Size
+    // The commands the last update gave (but those `storage` answers).
+    run: List<Command<M>>
+    // What `save` kept, by key.
+    storage: Map<String, String> = Map()
+    // The time `clock` gives.
+    now: Instant = Instant(0)
+    // The milliseconds `wait` went through, and the timers of `after`
+    // waiting then.
+    waited: Int = 0
+    timers: List<Timer<M>> = []
+
+    // The app after `milliseconds` more: the timers of `after` and `every`
+    // due by then send their messages, in the order they come, and the
+    // clock moves on as much.
+    fun wait(milliseconds: Int) -> AppTest<S, M> {
+        waited_until(self, self.waited + milliseconds)
+    }
+
+    // The test with its clock set to `now`.
+    fun clock(now: Instant) -> AppTest<S, M> {
+        self.with(now = now)
+    }
+
+    // The app after it was hidden (`on_hide`).
+    fun hide() -> AppTest<S, M> {
+        match self.app.on_hide {
+            none => self
+            hidden => self.send(hidden)
+        }
+    }
+
+    // The app after it was shown again (`on_show`).
+    fun show() -> AppTest<S, M> {
+        match self.app.on_show {
+            none => self
+            shown => self.send(shown)
+        }
+    }
+
+    fun send(message: M) -> AppTest<S, M> {
+        step = settle(self.app, Step(self.state, [Command.Send(message)]))
+        served(self.with(state = step.state, run = step.run))
+    }
+
+    // The app after `count` frames of `seconds` each (none without
+    // `on_frame`).
+    fun frames(count: Int, seconds: Float = 1.0 / 60.0) -> AppTest<S, M> {
+        match self.app.on_frame {
+            none => self
+            make => if count <= 0 { self } else { self.send(make(seconds)).frames(count - 1, seconds) }
+        }
+    }
+
+    fun key_down(key: Key) -> AppTest<S, M> {
+        match self.app.on_key_down {
+            none => self
+            make => self.send(make(key))
+        }
+    }
+
+    fun key_up(key: Key) -> AppTest<S, M> {
+        match self.app.on_key_up {
+            none => self
+            make => self.send(make(key))
+        }
+    }
+
+    fun scene() -> Scene<M> {
+        self.app.draw(self.state)
+    }
+
+    // The app after a click at (`x`, `y`): the topmost drawing there with
+    // `on_click` gets it, then `on_pointer_down`.
+    fun click(x: Float, y: Float) -> AppTest<S, M> {
+        running = react_to(Running(self.app, self.state, self.size, []), "pointer_down\n{x}\n{y}\n1")
+        served(self.with(state = running.state, run = running.run))
+    }
+
+    fun pointer_move(x: Float, y: Float) -> AppTest<S, M> {
+        running = react_to(Running(self.app, self.state, self.size, []), "pointer_move\n{x}\n{y}")
+        served(self.with(state = running.state, run = running.run))
+    }
+
+    // The draw list the runtime would get for this state.
+    fun draw_list() -> List<Float> {
+        encode(self.scene(), self.size).numbers
+    }
+
+    // The scene as text, one item a line (see `scene_text`).
+    fun scene_text() -> String {
+        scene_text(self.scene())
+    }
+}
+
+// A test's app after its storage commands: what `save` and `remove` do to
+// its storage, and the messages `load` sends.
+private fun served<S, M>(test: AppTest<S, M>) -> AppTest<S, M> {
+    fun serve(sofar: AppTest<S, M>, command: Command<M>) -> AppTest<S, M> {
+        match command {
+            Command.Save { key, value } => sofar.with(storage = sofar.storage.with(key, value))
+            Command.Remove { key } => sofar.with(storage = sofar.storage.without(key))
+            Command.Load { key, done } => {
+                step = settle(sofar.app, Step(sofar.state, [Command.Send(done(sofar.storage.get(key)))]))
+                served(sofar.with(state = step.state, run = sofar.run + step.run))
+            }
+            Command.Clock { done } => {
+                step = settle(sofar.app, Step(sofar.state, [Command.Send(done(sofar.now))]))
+                served(sofar.with(state = step.state, run = sofar.run + step.run))
+            }
+            Command.After { milliseconds, message } => {
+                sofar.with(timers = sofar.timers.append(Timer(sofar.waited + milliseconds, message)))
+            }
+            _ => sofar.with(run = sofar.run.append(command))
+        }
+    }
+    none_yet: List<Command<M>> = []
+    test.run.fold(test.with(run = none_yet), serve)
+}
+
+// A timer of `after` in a test: when it is due (in the test's
+// milliseconds) and its message.
+private class Timer<M> {
+    due: Int
+    message: M
+}
+
+// The milliseconds of the repeating timers `state` wants, each once, in
+// order.
+private fun periods<S, M>(app: App<S, M>, state: S) -> List<Int> {
+    fun milliseconds(each: Every<M>) -> Int {
+        each.milliseconds
+    }
+    fun positive(each: Int) -> Bool {
+        each > 0
+    }
+    match app.every {
+        none => []
+        timers => timers(state).map(milliseconds).filter(positive).to_set().to_list()
+    }
+}
+
+// The messages of the repeating timers of `milliseconds` that `state` wants.
+private fun ticks<S, M>(app: App<S, M>, state: S, milliseconds: Int) -> List<Command<M>> {
+    fun due(each: Every<M>) -> Bool {
+        each.milliseconds == milliseconds
+    }
+    fun sent(each: Every<M>) -> Command<M> {
+        Command.Send(each.message)
+    }
+    match app.every {
+        none => []
+        timers => timers(state).filter(due).map(sent)
+    }
+}
+
+// A test after its time went on to `target`: the next timer due first,
+// then the rest.
+private fun waited_until<S, M>(test: AppTest<S, M>, target: Int) -> AppTest<S, M> {
+    // A repeating timer ticks at each multiple of its milliseconds.
+    fun next_tick(period: Int) -> Int {
+        (whole_times(test.waited, period) + 1) * period
+    }
+    fun due_of(timer: Timer<M>) -> Int {
+        timer.due
+    }
+    ticks_due = periods(test.app, test.state).map(next_tick)
+    afters_due = test.timers.map(due_of)
+    soonest = (ticks_due + afters_due).minimum() ?? target + 1
+    if soonest > target {
+        return moved(test, target)
+    }
+    at = moved(test, soonest)
+    fun is_due(timer: Timer<M>) -> Bool {
+        timer.due == soonest
+    }
+    fun is_later(timer: Timer<M>) -> Bool {
+        timer.due != soonest
+    }
+    fun timer_sent(timer: Timer<M>) -> Command<M> {
+        Command.Send(timer.message)
+    }
+    fun ticked(period: Int) -> List<Command<M>> {
+        if whole_times(soonest, period) * period == soonest { ticks(at.app, at.state, period) } else { [] }
+    }
+    fun gather(done: List<Command<M>>, period: Int) -> List<Command<M>> {
+        done + ticked(period)
+    }
+    none_yet: List<Command<M>> = []
+    sent = at.timers.filter(is_due).map(timer_sent) + periods(at.app, at.state).fold(none_yet, gather)
+    step = settle(at.app, Step(at.state, sent))
+    waited_until(served(at.with(state = step.state, run = at.run + step.run, timers = at.timers.filter(is_later))), target)
+}
+
+// How many whole times `part` (above 0) goes into `whole`.
+private fun whole_times(whole: Int, part: Int) -> Int {
+    match whole / part {
+        Failure(_) => 0
+        times => times
+    }
+}
+
+// A test at `milliseconds`, its clock moved on as much.
+private fun moved<S, M>(test: AppTest<S, M>, milliseconds: Int) -> AppTest<S, M> {
+    gone = milliseconds - test.waited
+    test.with(waited = milliseconds, now = Instant(test.now.nanoseconds + gone * 1000000))
+}
+
+// A running app: the app, its state, the size it is drawn at, the
+// commands of the last update (sent with the next frame), and the commands
+// waiting for an answer, by number.
+private class Running<S, M> {
+    app: App<S, M>
+    state: S
+    size: Size
+    run: List<Command<M>>
+    waiting: Map<Int, Command<M>> = Map()
+    next_id: Int = 0
+    // The milliseconds of the repeating timers the runtime runs.
+    periods: List<Int> = []
+}
+
+// The requests of the commands the runtime does for the app (`save`,
+// `load`, `remove`), as text: for each, a line "kind number key_bytes
+// value_bytes", then the key and the value. The commands that answer wait,
+// by number, in the running app it gives.
+private class Requests<S, M> {
+    running: Running<S, M>
+    text: String
+}
+
+private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
+    fun request(kind: String, number: Int, key: String, value: String) -> String {
+        "{kind} {number} {key.to_bytes().length()} {value.to_bytes().length()}\n{key}{value}"
+    }
+    fun add(sofar: Requests<S, M>, command: Command<M>) -> Requests<S, M> {
+        at = sofar.running.next_id
+        match command {
+            Command.Save { key, value } => sofar.with(text = sofar.text + request("save", 0, key, value))
+            Command.Remove { key } => sofar.with(text = sofar.text + request("remove", 0, key, ""))
+            Command.Load { key, .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("load", at, key, ""))
+            }
+            Command.Clock { .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("clock", at, "", ""))
+            }
+            Command.After { milliseconds, .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("after", at, "{milliseconds}", ""))
+            }
+            _ => sofar
+        }
+    }
+    asked = running.run.fold(Requests(running, ""), add)
+    // The repeating timers, when the state wants others: "every" with
+    // their milliseconds, joined by ",".
+    wanted = periods(running.app, running.state)
+    if wanted == running.periods {
+        asked
+    } else {
+        fun shown_period(each: Int) -> String {
+            "{each}"
+        }
+        text = asked.text + request("every", 0, wanted.map(shown_period).join(","), "")
+        Requests(asked.running.with(periods = wanted), text)
+    }
+}
+
+// The state after `step`, its `Send` commands handled; the other commands.
+private fun settle<S, M>(app: App<S, M>, step: Step<S, M>) -> Step<S, M> {
+    fun gather(done: Step<S, M>, command: Command<M>) -> Step<S, M> {
+        match command {
+            Command.Send { message } => {
+                next = settle(app, app.update(done.state, message))
+                Step(next.state, done.run + next.run)
+            }
+            _ => Step(done.state, done.run.append(command))
+        }
+    }
+    none_yet: List<Command<M>> = []
+    first: Step<S, M> = Step(step.state, none_yet)
+    step.run.fold(first, gather)
+}
+
+private fun app_handler<S, M>(running: Running<S, M>) -> (String) -> List<Float> {
+    fun react(event: String) -> List<Float> {
+        next = react_to(running, event)
+        asked = requests(next)
+        graphics_next(app_handler(asked.running.with(run = [])))
+        encoded = encode(running.app.draw(next.state), next.size)
+        graphics_images(encoded.images)
+        graphics_requests(asked.text)
+        perform(sounds_in(next.run))
+        encoded.numbers + commands_list(next.run)
+    }
+    react
+}
+
+private fun number(lines: List<String>, index: Int) -> Float {
+    (lines.get(index) ?? "").to_float() ?? 0.0
+}
+
+private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, M> {
+    lines = event.split("\n")
+    kind = lines.get(0) ?? ""
+    app = running.app
+    point = Point(number(lines, 1), number(lines, 2))
+    resized = Size(number(lines, 1), number(lines, 2))
+    message: M? = match kind {
+        "frame" => match app.on_frame {
+            none => none
+            make => make(number(lines, 1))
+        }
+        "key_down" => match app.on_key_down {
+            none => none
+            make => make(Key.named(lines.get(1) ?? ""))
+        }
+        "key_up" => match app.on_key_up {
+            none => none
+            make => make(Key.named(lines.get(1) ?? ""))
+        }
+        "pointer_down" => match app.on_pointer_down {
+            none => none
+            make => make(point)
+        }
+        "pointer_up" => match app.on_pointer_up {
+            none => none
+            make => make(point)
+        }
+        "pointer_move" => match app.on_pointer_move {
+            none => none
+            make => make(point)
+        }
+        "resize" => match app.on_resize {
+            none => none
+            make => make(resized)
+        }
+        "start" => app.on_show
+        "shown" => app.on_show
+        "hidden" => app.on_hide
+        // "timer number": an `after` is due.
+        "timer" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.After { milliseconds, message } => message
+            _ => none
+        }
+        // "clock number nanoseconds": what `clock` asked for.
+        "clock" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.Clock { done } => done(Instant((lines.get(2) ?? "").to_int() ?? 0))
+            _ => none
+        }
+        // "loaded number found value": what `load` asked for.
+        "loaded" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.Load { key, done } => {
+                found = lines.get(2) ?? "" == "1"
+                value: String? = if found { lines.skip(3).join("\n") } else { none }
+                done(value)
+            }
+            _ => none
+        }
+        _ => none
+    }
+    size = if kind == "start" || kind == "resize" { resized } else { running.size }
+    // A click goes first to the topmost drawing under the pointer that
+    // has `on_click`, then to `on_pointer_down`.
+    clicks = if kind == "pointer_down" {
+        clicked_at(app.draw(running.state).items, identity_affine(), point, running.size).map(click_command)
+    } else {
+        []
+    }
+    // "tick milliseconds": the repeating timers of so many milliseconds.
+    ticked = if kind == "tick" { ticks(app, running.state, (lines.get(1) ?? "").to_int() ?? 0) } else { [] }
+    sent = match message {
+        none => Step(running.state, running.run + clicks + ticked)
+        given => Step(running.state, running.run + clicks + [Command.Send(given)] + ticked)
+    }
+    step = settle(app, sent)
+    waiting = if kind == "loaded" || kind == "clock" || kind == "timer" { running.waiting.without((lines.get(1) ?? "").to_int() ?? -1) } else { running.waiting }
+    Running(app, step.state, size, step.run, waiting, running.next_id, running.periods)
+}
+
+// ----- The draw list -----------------------------------------------------------------
+//
+// A frame as numbers, item after item, each starting with its kind (see
+// runtime/graphics.c), and the images it draws, which items name by their
+// index in that list:
+//
+//     1  clear: r g b a
+//     2  begin 3D: eye(3) target(3) up(3) field_of_view near far ambient(3)
+//     3  end 3D
+//     10 polygon: transform(6) fill(4) stroke(5) count points(2 * count)
+//     11 rectangle: transform(6) fill(4) stroke(5) x y width height corner_radius
+//     12 ellipse: transform(6) fill(4) stroke(5) x y radius_x radius_y
+//     13 sprite: transform(6) tint(4) image x y width height part(4)
+//     14 line: transform(6) color(4) width closed count points(2 * count)
+//     15 text: transform(6) color(4) font size width align line_height x y count bytes(count)
+//     20 box: model(16, by columns) material(9) width height depth
+//     21 sphere: model(16) material(9) radius
+//     22 plane: model(16) material(9) width depth
+//     23 mesh: model(16) material(9) count points(3 * count) triangles indices(3 * triangles)
+//     24 model: model(16) tint(4) file pick
+//     25 label: model(16) color(4) font size align line_height pick count bytes(count)
+//     30 sun: direction(3) color(3) intensity
+//     31 lamp: model(16) color(3) intensity range
+//     100 quit
+//     101 title: count bytes(count)
+//
+// A 2D transform (a b c d e f) takes (x, y) to (a x + c y + e, b x + d y + f).
+// A stroke is a color and a width (0 for none); a material is a color,
+// specular, shininess, emissive (1 or 0), an image (-1 for none) and a pick;
+// a missing width or height is -1; a font is a file's index, or -1 for the
+// default font; an alignment is 0 (left), 1 (center) or 2 (right). A pick numbers the 3D scene's solids
+// that take clicks, in order from 0 (-1 for one that takes none): a click
+// asks the runtime which is drawn at the pointer (`graphics_pick`).
+
+// What a scene becomes: its numbers, the images (and models) they name,
+// and how many solids take clicks.
+private class Encoded {
+    numbers: List<Float>
+    images: List<Bytes>
+    picks: Int = 0
+
+    fun then(more: Encoded) -> Encoded {
+        Encoded(self.numbers + more.numbers, self.images + more.images, self.picks + more.picks)
+    }
+}
+
+private fun plain(numbers: List<Float>) -> Encoded {
+    none_yet: List<Bytes> = []
+    Encoded(numbers, none_yet)
+}
+
+// A 2D transform.
+private class Affine {
+    a: Float
+    b: Float
+    c: Float
+    d: Float
+    e: Float
+    f: Float
+
+    // This transform after `inner`: what `inner` places, this places again.
+    fun times(inner: Affine) -> Affine {
+        Affine(
+            self.a * inner.a + self.c * inner.b,
+            self.b * inner.a + self.d * inner.b,
+            self.a * inner.c + self.c * inner.d,
+            self.b * inner.c + self.d * inner.d,
+            self.a * inner.e + self.c * inner.f + self.e,
+            self.b * inner.e + self.d * inner.f + self.f,
+        )
+    }
+
+    fun numbers() -> List<Float> {
+        [self.a, self.b, self.c, self.d, self.e, self.f]
+    }
+}
+
+private fun identity_affine() -> Affine {
+    Affine(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+}
+
+private fun placed(place: Place) -> Affine {
+    cosine = place.rotate.cosine() * place.scale
+    sine = place.rotate.sine() * place.scale
+    Affine(cosine, sine, 0.0 - sine, cosine, place.x, place.y)
+}
+
+private fun color_numbers(color: Color) -> List<Float> {
+    [color.red, color.green, color.blue, color.alpha]
+}
+
+private fun stroke_numbers(stroke: Stroke) -> List<Float> {
+    width = if stroke.color.alpha > 0.0 { stroke.width } else { 0.0 }
+    color_numbers(stroke.color) + [width]
+}
+
+private fun point_numbers(points: List<Point>) -> List<Float> {
+    fun add(done: List<Float>, point: Point) -> List<Float> {
+        done + [point.x, point.y]
+    }
+    none_yet: List<Float> = []
+    points.fold(none_yet, add)
+}
+
+private fun encode<M>(scene: Scene<M>, size: Size) -> Encoded {
+    fun add(done: Encoded, item: Drawing<M>) -> Encoded {
+        done.then(drawing_list(item, identity_affine(), done.images.length()))
+    }
+    scene.items.fold(plain([1.0] + color_numbers(scene.background)), add)
+}
+
+// An item's numbers and images, the first of its images being the frame's
+// image number `first`.
+private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Encoded {
+    head = around.numbers()
+    match item {
+        Drawing.Group { place, items } => {
+            inner = around.times(placed(place))
+            fun add(done: Encoded, each: Drawing<M>) -> Encoded {
+                done.then(drawing_list(each, inner, first + done.images.length()))
+            }
+            none_yet: List<Float> = []
+            items.fold(plain(none_yet), add)
+        }
+        Drawing.Polygon { points, fill, stroke, clicked } =>
+            plain([10.0] + head + color_numbers(fill) + stroke_numbers(stroke) + [points.length().to_float()] + point_numbers(points))
+        Drawing.Rectangle { x, y, width, height, corner_radius, fill, stroke, clicked } =>
+            plain([11.0] + head + color_numbers(fill) + stroke_numbers(stroke) + [x, y, width, height, corner_radius])
+        Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } =>
+            plain([12.0] + head + color_numbers(fill) + stroke_numbers(stroke) + [x, y, radius_x, radius_y])
+        Drawing.Line { points, width, color, closed } => {
+            closing = if closed { 1.0 } else { 0.0 }
+            plain([14.0] + head + color_numbers(color) + [width, closing, points.length().to_float()] + point_numbers(points))
+        }
+        Drawing.Sprite { image, x, y, width, height, part, tint, clicked } => {
+            area = part ?? Area(0.0, 0.0, -1.0, -1.0)
+            placing = [first.to_float(), x, y, width ?? -1.0, height ?? -1.0, area.x, area.y, area.width, area.height]
+            numbers = [13.0] + head + color_numbers(tint) + placing
+            Encoded(numbers, [image])
+        }
+        Drawing.Text { text, x, y, style, width, color, clicked } => {
+            fonts = style_fonts(style)
+            font_number = if fonts.is_empty() { -1.0 } else { first.to_float() }
+            numbers = [15.0] + head + color_numbers(color) + [font_number, style.size, width ?? -1.0]
+            Encoded(numbers + style_numbers(style) + [x, y] + text_numbers(text), fonts)
+        }
+        Drawing.View { camera, light, solids } => {
+            ambient = light.ambient
+            start = [
+                2.0,
+                camera.eye.x, camera.eye.y, camera.eye.z,
+                camera.target.x, camera.target.y, camera.target.z,
+                camera.up.x, camera.up.y, camera.up.z,
+                camera.field_of_view, camera.near, camera.far,
+                ambient * light.color.red, ambient * light.color.green, ambient * light.color.blue,
+            ]
+            sun_numbers = [
+                30.0,
+                light.direction.x, light.direction.y, light.direction.z,
+                light.color.red, light.color.green, light.color.blue, light.intensity,
+            ]
+            fun add(done: Encoded, solid: Solid<M>) -> Encoded {
+                done.then(solid_list(solid, identity(), first + done.images.length(), done.picks))
+            }
+            solids.fold(plain(start + sun_numbers), add).then(plain([3.0]))
+        }
+    }
+}
+
+// 4 by 4 matrices, by columns.
+private fun identity() -> List<Float> {
+    [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+private fun multiplied(a: List<Float>, b: List<Float>) -> List<Float> {
+    fun cell(index: Int) -> Float {
+        column = index / 4
+        row = index % 4
+        terms = for k in 0..4 { (a.get(k * 4 + row) ?? 0.0) * (b.get(column * 4 + k) ?? 0.0) }
+        terms.to_list().sum()
+    }
+    cells = for index in 0..16 { cell(index) }
+    cells.to_list()
+}
+
+// The matrix of a pose: scaled, turned around x, y, then z, then moved.
+private fun posed(pose: Pose) -> List<Float> {
+    s = pose.scale
+    cx = pose.rotate.x.cosine()
+    sx = pose.rotate.x.sine()
+    cy = pose.rotate.y.cosine()
+    sy = pose.rotate.y.sine()
+    cz = pose.rotate.z.cosine()
+    sz = pose.rotate.z.sine()
+    around_x = [1.0, 0.0, 0.0, 0.0, 0.0, cx, sx, 0.0, 0.0, 0.0 - sx, cx, 0.0, 0.0, 0.0, 0.0, 1.0]
+    around_y = [cy, 0.0, 0.0 - sy, 0.0, 0.0, 1.0, 0.0, 0.0, sy, 0.0, cy, 0.0, 0.0, 0.0, 0.0, 1.0]
+    around_z = [cz, sz, 0.0, 0.0, 0.0 - sz, cz, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    moved = [s, 0.0, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, 0.0, s, 0.0, pose.at.x, pose.at.y, pose.at.z, 1.0]
+    multiplied(moved, multiplied(around_z, multiplied(around_y, around_x)))
+}
+
+// A material's numbers; its texture, if any, is the frame's image `first`;
+// the solid is pick number `pick` when it takes clicks.
+private fun material_list<M>(color: Color, material: Material, first: Int, pick: Int, clicked: List<Click<M>>) -> Encoded {
+    emissive = if material.emissive { 1.0 } else { 0.0 }
+    base = color_numbers(color) + [material.specular, material.shininess, emissive]
+    picked = picked_list(pick, clicked)
+    match material.texture {
+        none => Encoded(base + [-1.0] + picked.numbers, [], picked.picks)
+        texture => Encoded(base + [first.to_float()] + picked.numbers, [texture], picked.picks)
+    }
+}
+
+// A solid's pick: `pick`, counted, when it takes clicks; -1 otherwise.
+private fun picked_list<M>(pick: Int, clicked: List<Click<M>>) -> Encoded {
+    if clicked.is_empty() { plain([-1.0]) } else { Encoded([pick.to_float()], [], 1) }
+}
+
+// A solid's numbers and images; its first image is the frame's image
+// `first`, and its first solid taking clicks is pick number `pick`.
+private fun solid_list<M>(solid: Solid<M>, around: List<Float>, first: Int, pick: Int) -> Encoded {
+    match solid {
+        Solid.Group3 { pose, solids } => {
+            inner = multiplied(around, posed(pose))
+            fun add(done: Encoded, each: Solid<M>) -> Encoded {
+                done.then(solid_list(each, inner, first + done.images.length(), pick + done.picks))
+            }
+            none_yet: List<Float> = []
+            solids.fold(plain(none_yet), add)
+        }
+        Solid.Box { pose, width, height, depth, color, material, clicked } => {
+            body = material_list(color, material, first, pick, clicked)
+            plain([20.0] + multiplied(around, posed(pose))).then(body).then(plain([width, height, depth]))
+        }
+        Solid.Sphere { pose, radius, color, material, clicked } => {
+            body = material_list(color, material, first, pick, clicked)
+            plain([21.0] + multiplied(around, posed(pose))).then(body).then(plain([radius]))
+        }
+        Solid.Plane { pose, width, depth, color, material, clicked } => {
+            body = material_list(color, material, first, pick, clicked)
+            plain([22.0] + multiplied(around, posed(pose))).then(body).then(plain([width, depth]))
+        }
+        Solid.Mesh { pose, points, triangles, color, material, clicked } => {
+            body = material_list(color, material, first, pick, clicked)
+            fun add_point(done: List<Float>, point: Vector) -> List<Float> {
+                done + [point.x, point.y, point.z]
+            }
+            fun add_index(done: List<Float>, index: Int) -> List<Float> {
+                done + [index.to_float()]
+            }
+            corners = points.fold([points.length().to_float()], add_point)
+            count = triangles.length() / 3
+            indices = triangles.slice(0, count * 3).fold([count.to_float()], add_index)
+            plain([23.0] + multiplied(around, posed(pose))).then(body).then(plain(corners + indices))
+        }
+        Solid.Model { pose, file, color, clicked } => {
+            head = [24.0] + multiplied(around, posed(pose)) + color_numbers(color) + [first.to_float()]
+            Encoded(head, [file]).then(picked_list(pick, clicked))
+        }
+        Solid.Label { at, text, style, color, clicked } => {
+            fonts = style_fonts(style)
+            font_number = if fonts.is_empty() { -1.0 } else { first.to_float() }
+            placed_at = multiplied(around, posed(Pose(at = at)))
+            numbers = [25.0] + placed_at + color_numbers(color) + [font_number, style.size] + style_numbers(style)
+            Encoded(numbers, fonts).then(picked_list(pick, clicked)).then(plain(text_numbers(text)))
+        }
+        Solid.Sun { direction, color, intensity } =>
+            plain([30.0, direction.x, direction.y, direction.z, color.red, color.green, color.blue, intensity])
+        Solid.Lamp { at, color, intensity, range } => {
+            placed_at = multiplied(around, posed(Pose(at = at)))
+            plain([31.0] + placed_at + [color.red, color.green, color.blue, intensity, range])
+        }
+    }
+}
+
+// A style's font, as the files of a draw list: none for the default font.
+private fun style_fonts(style: TextStyle) -> List<Bytes> {
+    match style.font {
+        none => []
+        font => [font]
+    }
+}
+
+// A style's alignment and line height.
+private fun style_numbers(style: TextStyle) -> List<Float> {
+    align = match style.align {
+        Align.Left => 0.0
+        Align.Center => 1.0
+        Align.Right => 2.0
+    }
+    [align, style.line_height]
+}
+
+// Text as its count of bytes, then its bytes (UTF-8).
+private fun text_numbers(text: String) -> List<Float> {
+    fun byte(value: Int) -> Float {
+        value.to_float()
+    }
+    bytes = text.to_bytes().to_list()
+    [bytes.length().to_float()] + bytes.map(byte)
+}
+
+private fun sounds_in<M>(commands: List<Command<M>>) -> List<SoundCommand> {
+    fun sound_of(command: Command<M>) -> SoundCommand? {
+        match command {
+            Command.Sound { sound } => sound
+            _ => none
+        }
+    }
+    commands.map(sound_of).present()
+}
+
+private fun commands_list<M>(commands: List<Command<M>>) -> List<Float> {
+    fun add(done: List<Float>, command: Command<M>) -> List<Float> {
+        match command {
+            Command.Quit => done + [100.0]
+            Command.Title { text } => {
+                fun byte(value: Int) -> Float {
+                    value.to_float()
+                }
+                bytes = text.to_bytes().to_list()
+                done + [101.0, bytes.length().to_float()] + bytes.map(byte)
+            }
+            Command.Send { message } => done
+            Command.Sound { sound } => done
+            _ => done
+        }
+    }
+    none_yet: List<Float> = []
+    commands.fold(none_yet, add)
+}
+
+// ----- Drawings in pages -------------------------------------------------------
+
+// A scene drawn in a page, as an element `width` by `height` pixels (the
+// scene's own size: CSS may show it bigger or smaller, scaled). Clicks on
+// its items send their `on_click` messages to the page's `update`, as in an
+// app. It is drawn again each time the page's view changes; a scene that
+// moves by itself needs messages that change the state (`after`).
+fun canvas<M>(
+    scene: Scene<M>,
+    width: Float = 300.0,
+    height: Float = 150.0,
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+) -> Html<M> {
+    size = Size(width, height)
+    fun paint() -> Int {
+        encoded = encode(scene, size)
+        graphics_frame(encoded.numbers, encoded.images, width, height)
+    }
+    fun clicked(given: String) -> M? {
+        lines = given.split("\n")
+        point = Point(number(lines, 0), number(lines, 1))
+        found = clicked_at(scene.items, identity_affine(), point, size)
+        match found.first() {
+            none => none
+            first => first.message
+        }
+    }
+    sizing = "display:block;width:{shown(width)}px;height:{shown(height)}px;touch-action:none"
+    own: List<Attribute<M>> = [
+        Attribute.Property("data-width", shown(width)),
+        Attribute.Property("data-height", shown(height)),
+        Attribute.Property("style", if style == "" { sizing } else { sizing + ";" + style }),
+        if classes != "" { Attribute.Property("class", classes) },
+        if id != "" { Attribute.Property("id", id) },
+        Attribute.Event("draw", Handler.Draw(paint)),
+        Attribute.Event("pointerdown", Handler.Maybe(clicked)),
+    ]
+    Html.Element("canvas", own, [])
+}
+
+// ----- Scenes as text ------------------------------------------------------------
+
+// A scene as text, one item a line, a group's items indented under it:
+// what tests compare (`app.test().scene_text()`). Colors are shown as hex,
+// numbers without trailing zeros, images by their size.
+fun scene_text<M>(scene: Scene<M>) -> String {
+    fun add(done: String, item: Drawing<M>) -> String {
+        done + drawing_text(item, "  ")
+    }
+    scene.items.fold("scene {scene.background.to_hex()}\n", add)
+}
+
+private fun shown(value: Float) -> String {
+    rounded = (value * 1000.0).round() / 1000.0
+    whole = if rounded.floor() == rounded && rounded.absolute() < 1000000000000.0 {
+        match rounded.to_int() {
+            Failure(_) => none
+            number => number
+        }
+    } else {
+        none
+    }
+    match whole {
+        none => {
+            text = rounded.to_string_with(3)
+            fun trimmed(rest: String) -> String {
+                if rest.ends_with("0") { trimmed(rest.slice(0, rest.length() - 1)) } else { rest }
+            }
+            trimmed(text)
+        }
+        number => number.to_string()
+    }
+}
+
+private fun shown_point(point: Point) -> String {
+    "{shown(point.x)},{shown(point.y)}"
+}
+
+private fun shown_vector(vector: Vector) -> String {
+    "{shown(vector.x)},{shown(vector.y)},{shown(vector.z)}"
+}
+
+private fun shown_points(points: List<Point>) -> String {
+    points.map(shown_point).join(" ")
+}
+
+private fun shown_stroke(stroke: Stroke) -> String {
+    if stroke.color.alpha > 0.0 { " stroke {stroke.color.to_hex()} {shown(stroke.width)}" } else { "" }
+}
+
+private fun shown_click<M>(clicked: List<Click<M>>) -> String {
+    if clicked.is_empty() { "" } else { " clickable" }
+}
+
+private fun shown_pose(pose: Pose) -> String {
+    turned = pose.rotate.x != 0.0 || pose.rotate.y != 0.0 || pose.rotate.z != 0.0
+    rotate = if turned { " rotate {shown_vector(pose.rotate)}" } else { "" }
+    scale = if pose.scale != 1.0 { " scale {shown(pose.scale)}" } else { "" }
+    "at {shown_vector(pose.at)}{rotate}{scale}"
+}
+
+private fun shown_material(color: Color, material: Material) -> String {
+    texture = match material.texture {
+        none => ""
+        image => match image_size(image) {
+            none => " texture"
+            size => " texture {shown(size.width)}x{shown(size.height)}"
+        }
+    }
+    emissive = if material.emissive { " emissive" } else { "" }
+    " color {color.to_hex()}{emissive}{texture}"
+}
+
+// Text in quotes, its line breaks as "\n".
+private fun shown_text(text: String) -> String {
+    "\"" + text.replace("\n", "\\n") + "\""
+}
+
+// A text style: its size, its font's length when it has one, its alignment
+// and line height when they are not the default's.
+private fun shown_style(style: TextStyle) -> String {
+    font = match style.font {
+        none => ""
+        given => " font {given.length()} bytes"
+    }
+    align = match style.align {
+        Align.Left => ""
+        Align.Center => " center"
+        Align.Right => " right"
+    }
+    spacing = if style.line_height != 1.25 { " line height {shown(style.line_height)}" } else { "" }
+    " size {shown(style.size)}{font}{align}{spacing}"
+}
+
+private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {
+    match item {
+        Drawing.Group { place, items } => {
+            rotate = if place.rotate != 0.0 { " rotate {shown(place.rotate)}" } else { "" }
+            scale = if place.scale != 1.0 { " scale {shown(place.scale)}" } else { "" }
+            fun add(done: String, each: Drawing<M>) -> String {
+                done + drawing_text(each, indent + "  ")
+            }
+            items.fold("{indent}group at {shown(place.x)},{shown(place.y)}{rotate}{scale}\n", add)
+        }
+        Drawing.Polygon { points, fill, stroke, clicked } =>
+            "{indent}polygon {shown_points(points)} fill {fill.to_hex()}{shown_stroke(stroke)}{shown_click(clicked)}\n"
+        Drawing.Rectangle { x, y, width, height, corner_radius, fill, stroke, clicked } => {
+            corners = if corner_radius > 0.0 { " corners {shown(corner_radius)}" } else { "" }
+            "{indent}rectangle {shown(x)},{shown(y)} {shown(width)}x{shown(height)}{corners} fill {fill.to_hex()}{shown_stroke(stroke)}{shown_click(clicked)}\n"
+        }
+        Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } => {
+            size = if radius_x == radius_y { "circle {shown(x)},{shown(y)} radius {shown(radius_x)}" } else { "ellipse {shown(x)},{shown(y)} radii {shown(radius_x)},{shown(radius_y)}" }
+            "{indent}{size} fill {fill.to_hex()}{shown_stroke(stroke)}{shown_click(clicked)}\n"
+        }
+        Drawing.Line { points, width, color, closed } => {
+            shape = if closed { " closed" } else { "" }
+            "{indent}line {shown_points(points)} width {shown(width)} color {color.to_hex()}{shape}\n"
+        }
+        Drawing.Sprite { image, x, y, width, height, part, tint, clicked } => {
+            size = match image_size(image) {
+                none => "image"
+                found => "image {shown(found.width)}x{shown(found.height)}"
+            }
+            shown_width = match width {
+                none => ""
+                given => " width {shown(given)}"
+            }
+            shown_height = match height {
+                none => ""
+                given => " height {shown(given)}"
+            }
+            shown_part = match part {
+                none => ""
+                area => " part {shown(area.x)},{shown(area.y)} {shown(area.width)}x{shown(area.height)}"
+            }
+            white = tint.red == 1.0 && tint.green == 1.0 && tint.blue == 1.0 && tint.alpha == 1.0
+            shown_tint = if white { "" } else { " tint {tint.to_hex()}" }
+            "{indent}sprite {size} at {shown(x)},{shown(y)}{shown_width}{shown_height}{shown_part}{shown_tint}{shown_click(clicked)}\n"
+        }
+        Drawing.Text { text, x, y, style, width, color, clicked } => {
+            wrapped = match width {
+                none => ""
+                given => " width {shown(given)}"
+            }
+            "{indent}text {shown_text(text)} at {shown(x)},{shown(y)}{wrapped}{shown_style(style)} color {color.to_hex()}{shown_click(clicked)}\n"
+        }
+        Drawing.View { camera, light, solids } => {
+            head = "{indent}scene3d eye {shown_vector(camera.eye)} target {shown_vector(camera.target)} light {shown_vector(light.direction)} {light.color.to_hex()} {shown(light.intensity)} ambient {shown(light.ambient)}\n"
+            fun add(done: String, each: Solid<M>) -> String {
+                done + solid_text(each, indent + "  ")
+            }
+            solids.fold(head, add)
+        }
+    }
+}
+
+private fun solid_text<M>(solid: Solid<M>, indent: String) -> String {
+    match solid {
+        Solid.Group3 { pose, solids } => {
+            fun add(done: String, each: Solid<M>) -> String {
+                done + solid_text(each, indent + "  ")
+            }
+            solids.fold("{indent}group3d {shown_pose(pose)}\n", add)
+        }
+        Solid.Box { pose, width, height, depth, color, material, clicked } =>
+            "{indent}box {shown_pose(pose)} {shown(width)}x{shown(height)}x{shown(depth)}{shown_material(color, material)}{shown_click(clicked)}\n"
+        Solid.Sphere { pose, radius, color, material, clicked } =>
+            "{indent}sphere {shown_pose(pose)} radius {shown(radius)}{shown_material(color, material)}{shown_click(clicked)}\n"
+        Solid.Plane { pose, width, depth, color, material, clicked } =>
+            "{indent}plane {shown_pose(pose)} {shown(width)}x{shown(depth)}{shown_material(color, material)}{shown_click(clicked)}\n"
+        Solid.Mesh { pose, points, triangles, color, material, clicked } =>
+            "{indent}mesh {shown_pose(pose)} {points.length()} points {triangles.length() / 3} triangles{shown_material(color, material)}{shown_click(clicked)}\n"
+        Solid.Model { pose, file, color, clicked } => {
+            white = color.red == 1.0 && color.green == 1.0 && color.blue == 1.0 && color.alpha == 1.0
+            tint = if white { "" } else { " color {color.to_hex()}" }
+            "{indent}model {file.length()} bytes {shown_pose(pose)}{tint}{shown_click(clicked)}\n"
+        }
+        Solid.Label { at, text, style, color, clicked } =>
+            "{indent}label3d {shown_text(text)} at {shown_vector(at)}{shown_style(style)} color {color.to_hex()}{shown_click(clicked)}\n"
+        Solid.Sun { direction, color, intensity } =>
+            "{indent}sun {shown_vector(direction)} {color.to_hex()} {shown(intensity)}\n"
+        Solid.Lamp { at, color, intensity, range } =>
+            "{indent}lamp at {shown_vector(at)} {color.to_hex()} {shown(intensity)} range {shown(range)}\n"
+    }
+}
+
+// ----- Clicks ------------------------------------------------------------------------
+
+private fun click_command<M>(click: Click<M>) -> Command<M> {
+    Command.Send(click.message)
+}
+
+// The clicks of the topmost drawing of `items` (placed by `around`) under
+// `point` that has `on_click`; none when there is none.
+private fun clicked_at<M>(items: List<Drawing<M>>, around: Affine, point: Point, size: Size) -> List<Click<M>> {
+    fun look(found: List<Click<M>>, item: Drawing<M>) -> List<Click<M>> {
+        if found.length() > 0 { found } else { item_clicked_at(item, around, point, size) }
+    }
+    none_yet: List<Click<M>> = []
+    items.reversed().fold(none_yet, look)
+}
+
+private fun item_clicked_at<M>(item: Drawing<M>, around: Affine, point: Point, size: Size) -> List<Click<M>> {
+    none_yet: List<Click<M>> = []
+    match item {
+        Drawing.Group { place, items } => clicked_at(items, around.times(placed(place)), point, size)
+        Drawing.Polygon { points, fill, stroke, clicked } =>
+            if clicked.length() > 0 && inside_polygon(points, local(around, point)) { clicked } else { none_yet }
+        Drawing.Rectangle { x, y, width, height, corner_radius, fill, stroke, clicked } => {
+            at = local(around, point)
+            inside = at.x >= x && at.x <= x + width && at.y >= y && at.y <= y + height
+            if clicked.length() > 0 && inside { clicked } else { none_yet }
+        }
+        Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } => {
+            at = local(around, point)
+            dx = (at.x - x) / radius_x
+            dy = (at.y - y) / radius_y
+            if clicked.length() > 0 && dx * dx + dy * dy <= 1.0 { clicked } else { none_yet }
+        }
+        Drawing.Sprite { image, x, y, width, height, part, tint, clicked } => {
+            if clicked.length() == 0 {
+                return none_yet
+            }
+            natural = match part {
+                none => image_size(image) ?? Size(0.0, 0.0)
+                given => Size(given.width, given.height)
+            }
+            right = x + (width ?? natural.width)
+            bottom = y + (height ?? natural.height)
+            at = local(around, point)
+            if at.x >= x && at.x <= right && at.y >= y && at.y <= bottom { clicked } else { none_yet }
+        }
+        Drawing.Line { points, width, color, closed } => none_yet
+        Drawing.Text { text, x, y, style, width, color, clicked } => {
+            if clicked.length() == 0 {
+                return none_yet
+            }
+            box = measured(text, style, width)
+            right = x + (width ?? box.width)
+            at = local(around, point)
+            if at.x >= x && at.x <= right && at.y >= y && at.y <= y + box.height { clicked } else { none_yet }
+        }
+        // The runtime finds the solid drawn nearest at the pointer, as it
+        // draws the scene: over the whole surface, whatever group it is in.
+        Drawing.View { camera, light, solids } => {
+            clickable = solid_clicks(solids)
+            if clickable.is_empty() {
+                return none_yet
+            }
+            encoded = drawing_list(item, identity_affine(), 0)
+            found = graphics_pick(encoded.numbers, encoded.images, size.width, size.height, point.x, point.y)
+            clickable.get(found) ?? none_yet
+        }
+    }
+}
+
+// The clicks of the solids that take them, in the order their picks are
+// numbered (see `solid_list`).
+private fun solid_clicks<M>(solids: List<Solid<M>>) -> List<List<Click<M>>> {
+    fun add(done: List<List<Click<M>>>, solid: Solid<M>) -> List<List<Click<M>>> {
+        match solid {
+            Solid.Group3 { pose, solids: inner } => done + solid_clicks(inner)
+            _ => {
+                clicked = solid_clicked(solid)
+                if clicked.is_empty() { done } else { done.append(clicked) }
+            }
+        }
+    }
+    none_yet: List<List<Click<M>>> = []
+    solids.fold(none_yet, add)
+}
+
+// What a solid sends when clicked (none for groups and lights).
+private fun solid_clicked<M>(solid: Solid<M>) -> List<Click<M>> {
+    none_yet: List<Click<M>> = []
+    match solid {
+        Solid.Box { pose, width, height, depth, color, material, clicked } => clicked
+        Solid.Sphere { pose, radius, color, material, clicked } => clicked
+        Solid.Plane { pose, width, depth, color, material, clicked } => clicked
+        Solid.Mesh { pose, points, triangles, color, material, clicked } => clicked
+        Solid.Model { pose, file, color, clicked } => clicked
+        Solid.Label { at, text, style, color, clicked } => clicked
+        _ => none_yet
+    }
+}
+
+// `point` in the space that `around` places (its inverse).
+private fun local(around: Affine, point: Point) -> Point {
+    determinant = around.a * around.d - around.b * around.c
+    if determinant == 0.0 {
+        Point(0.0 - 1.0e30, 0.0 - 1.0e30)
+    } else {
+        x = point.x - around.e
+        y = point.y - around.f
+        Point((around.d * x - around.c * y) / determinant, (around.a * y - around.b * x) / determinant)
+    }
+}
+
+// Whether `point` is inside the polygon (even-odd rule).
+private fun inside_polygon(points: List<Point>, point: Point) -> Bool {
+    count = points.length()
+    fun crossing(index: Int) -> Bool {
+        a = points.get(index) ?? Point(0.0, 0.0)
+        b = points.get(if index + 1 == count { 0 } else { index + 1 }) ?? Point(0.0, 0.0)
+        spans = (a.y > point.y) != (b.y > point.y)
+        spans && point.x < (b.x - a.x) * (point.y - a.y) / (b.y - a.y) + a.x
+    }
+    fun crossed(yes: Bool) -> Bool {
+        yes
+    }
+    crossings = for index in 0..count { crossing(index) }
+    crossings.to_list().filter(crossed).length() % 2 == 1
+}

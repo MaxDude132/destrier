@@ -1,0 +1,27 @@
+scene #102030
+  rectangle 10,20 100x50 corners 8 fill #ffffff stroke #ff0000 2
+  circle 50,50 radius 20 fill #0080ff80 clickable
+  ellipse 1.5,2.25 radii 3,0.333 fill #ffffff
+  polygon 0,0 10,0 5,5 fill #00ff00
+  line 0,0 5,5 width 3 color #abcdef closed
+  group at 300,10 rotate 0.5 scale 2
+    sprite image 128x32 at 0,0 part 32,0 32x32 clickable
+  sprite image 128x32 at 500,500 width 64 height 16 tint #ff8080 clickable
+  scene3d eye 1,2,3 target 0,0,0 light -0.4,-1,-0.6 #ffffff 0.7 ambient 0.5
+    plane at 0,0,0 4x2 color #333333
+    group3d at 0,1,0 rotate 0,0.5,0 scale 2
+      box at 0,0,0 1x2x3 color #ffffff texture 128x32
+      box at 1,0,0 0.5x0.5x0.5 color #ff8800
+    sphere at 0,0,0 radius 0.25 color #ffffff emissive
+    mesh at 0,0,0 3 points 1 triangles color #ffffff
+    sun 0,-1,0 #ffffff 0.5
+    lamp at 0,3,0 #ffeeaa 1 range 5
+
+128.0 x 32.0, 310 bytes
+600.0 x 300.0
+true
+blob | blob | sheet
+#12abef
+#ff000080
+#ff0080
+[1.0, 0.06274509803921569, 0.12549019607843137, 0.18823529411764706, 1.0]

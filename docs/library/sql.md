@@ -193,7 +193,7 @@ Each database keeps a pool of connections, shared by the statements that run at 
 The declaration is the database's schema: the compiler knows every table, reference, view and trigger, and so every table a statement can reach. When a program first uses a database:
 
 - if it holds none of the declared tables, they are all created (with their views and triggers), all or nothing;
-- otherwise it must match the declaration exactly: the same tables, columns, types, keys, unique columns, references and triggers, and no other trigger (or rule) on those tables. If not, the first statement fails with a `SqlError` naming the difference. Other tables may be there, and other indexes.
+- otherwise it must match the declaration exactly: the same tables, columns, types, keys, unique columns, references and triggers, and no other trigger (or rule) on those tables but the runtime's own (`dst_vector_...`, which record a [vector index](#vector-columns)'s changes on SQLite). If not, the first statement fails with a `SqlError` naming the difference. Other tables may be there, and other indexes.
 
 Then the [indexes](#indexes) the program's queries need are made, those the database does not have yet.
 
@@ -210,13 +210,13 @@ Every connection is set up so that the compiler's SQL means the same as on the o
 
 ### MongoDB
 
-Tables are collections, with the same functions as on the other databases: the compiler writes each statement once, and the runtime turns it into MongoDB's commands (an aggregation for a query, with `$lookup` for references and subqueries) the first time it runs. What differs:
+Tables are collections, with the same functions as on the other databases: the compiler writes each statement once, and the runtime turns it into MongoDB's commands the first time it runs: a `find` for a query of one table whose condition is only `==` and lists (`ids.contains(User.id)`) on its own columns, joined with `&&`, ordered by its own columns (a `get` by id, a filter on a column, a page of a table), else an aggregation, with `$lookup` for references and subqueries. What differs:
 
 - Rows are documents whose `_id` is the row's `id`, an `Int` counted per collection (in `destrier_counters`), as SQL databases count theirs.
 - The schema is enforced: each collection has a `$jsonSchema` validator (the column types, which columns may be `none`), and unique indexes for unique columns. Defaults, and what deleting a referenced row does, are kept by the runtime, which also checks that references exist. A database is checked against its validators and indexes when first used, as SQL databases are against their catalog; migrations change the documents (`updateMany`) and then the validators.
 - `atomic` blocks are MongoDB transactions, which need a replica set: a single server (even one alone) is started as a replica set of one (`mongod --replSet rs0`, then `rs.initiate()`). Connecting to a server that is not fails, saying so. A block whose transaction meets another's runs again, as on Postgres. An `atomic` block inside another that fails after writing undoes the whole outer block, since MongoDB cannot undo part of a transaction.
 - MongoDB ends a transaction that runs longer than 60 seconds (its `transactionLifetimeLimitSeconds`), and the block fails, saying so. Inside a block, inserts into a table with no unique column are sent to MongoDB together (up to 1,000 at once) rather than one by one, and ids are counted in blocks, so a block inserting 100,000 rows takes seconds; ids unused at the end are given back, so they are the same as one at a time would give unless another program inserted meanwhile.
-- The derived [indexes](#indexes) are MongoDB indexes (`createIndexes`), named as on the other databases, each ending with `_id` so that rows come in order with no sort.
+- The derived [indexes](#indexes) are MongoDB indexes (`createIndexes`), named as on the other databases, each ending with `_id` so that rows come in order with no sort. Rows that tie in an `order_by` come in the order they were made, or newest first when its first column goes down (`order_by(score.descending())`), so that the index read backwards serves it, as on SQL databases.
 - A change of the schema (a migration's) commits what came before it, as on MySQL: when a migration fails after one, `dst migrate` lists what was applied.
 - There is no raw SQL, no views and no triggers: a database fixed to `mongo(...)` that has them does not compile. Instead, `Shop.command(json)` sends a MongoDB command written as JSON (`"\{\"count\": \"user\"}"`) and gives the reply as JSON; it exists only on a database fixed to `mongo(...)`. In a migration's `data` block, the SQL that `dst migrations make` writes runs on MongoDB too.
 - Text compares exactly, as on the other databases; `contains`, `starts_with` and `icontains` are regular expressions.
@@ -652,9 +652,20 @@ run()!
 
 - Postgres: an HNSW index for that distance (`doc_embedding_cosine`), at most 2000 numbers;
 - MariaDB: its `VECTOR INDEX`, for cosine or `l2`, one a table (the first column asking for one), on a column that is not optional;
-- MySQL and SQLite have none: the search stays exact.
+- SQLite, MongoDB and Redis: the running program keeps the index itself (below);
+- MySQL has none: the search stays exact.
 
-A search uses the index when it orders by the distance the index is for and has a `limit`. An indexed column cannot be optional. `dst migrations make` writes `Vector(n)` and `(index)` in its steps, and a migration makes and drops the indexes the schema gains and loses.
+A search uses the index when it orders by the distance the index is for and has a `limit`. An indexed column cannot be optional.
+
+**The index the program keeps (SQLite, MongoDB, Redis).** These databases have no vector index that every server offers, so the program keeps one in memory: an HNSW graph of the column (16 links a node, built with a search width of 64), built when the program starts (in the background) and kept up to date from the changes the database records, the program's own and those of other programs:
+
+- SQLite: triggers on the table add each changed row's id to a table `dst_vector_changes` (made at start-up like derived indexes, the last 100,000 changes kept);
+- Redis: every transaction writing the table adds its rows' ids to the stream `t:<table>:vchanges` (about the last 100,000 kept);
+- MongoDB: the collection's change stream (a replica set is already required), read on a connection of the index's own.
+
+Each search first takes in the changes made since the last one (one cheap read when there are none), then asks the graph for the 40 nearest rows (twice the `limit` plus the rows skipped when that is more; `DESTRIER_VECTOR_EF` changes the 40), and the database runs the query on those rows only, measuring each one exactly: a row changed or deleted since is never given with an old distance (on MongoDB, when the query's conditions are equalities on columns, those documents are read with `find` and measured by the program, as SQLite and Redis rows are: faster than an aggregation measuring them). When the query's conditions leave fewer rows than its `limit`, the graph is asked for 8 then 64 times more, and past that every row is measured: a filtered search never gives fewer rows than an exact one would (Postgres's HNSW may). Inside an atomic block, its own rows are added to those the graph proposes on SQLite and Redis; on MongoDB, a block that wrote measures every document (its writes are not in the change stream until it commits). Searches made while the graph is built measure every row, and so do those made while it takes in more than 1,000 changes at once (rows loaded in bulk), which it does in the background too. A program that missed more changes than are kept builds its graph again; one whose graph holds many deleted rows builds a new one while the old one keeps serving (on MongoDB, searches measure every row meanwhile).
+
+What it costs: the program holds every indexed vector (4 bytes a number, plus about 200 bytes of links a row), each program running against the database its own copy, and a thread building the graph when the program starts (about 0.8 s of one core for 10,000 vectors of 64 numbers): a program whose database has an indexed vector column opens it when it starts, after its migrations, without waiting for it. As with pgvector, a row whose distance is `none` (no vector, or zeros for cosine) is not in the index, so an indexed search does not give it. Measured with `benchmarks/database/vectors.dst` (10,000 vectors of 64 numbers, one thread): see `benchmarks/README.md`. `dst migrations make` writes `Vector(n)` and `(index)` in its steps, and a migration makes and drops the indexes the schema gains and loses.
 
 Raw SQL reads a vector column as the database gives it: text on SQLite and Postgres, bytes on MySQL and MariaDB (write `VECTOR_TO_STRING(embedding)` or `VEC_ToText(embedding)` there).
 

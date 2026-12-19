@@ -1967,3 +1967,574 @@ app.serve(port = 0)!
     let _ = child.kill();
     let _ = child.wait();
 }
+
+/// A program with many functions is written as parts on several threads
+/// (src/objects.rs), and an edit writes again only the parts it changed:
+/// the others come from the cache.
+#[test]
+fn a_big_program_is_written_in_parts_and_an_edit_rewrites_few() {
+    let work = work("parts");
+    let program = |base: usize| {
+        let mut text = String::new();
+        let mut total = String::from("0");
+        for index in 0..300 {
+            let value = if index == 7 { base } else { index };
+            text.push_str(&format!(
+                "fun f{index}(n: Int) -> Int {{\n    if n <= 0 {{\n        return {value}\n    }}\n    f{index}(n - 1) + 1\n}}\n\n"
+            ));
+            total.push_str(&format!(" + f{index}(3)"));
+        }
+        text.push_str(&format!("print({total})\n"));
+        text
+    };
+    std::fs::write(work.join("many.dst"), program(7)).unwrap();
+    let cache = work.join("cache");
+    build_cached(&work, "many.dst", &cache);
+    let parts = cached(&cache, "part-");
+    assert_eq!(parts, 17, "16 parts of functions and one of data");
+    let run = || {
+        let output = Command::new(work.join("many"))
+            .output()
+            .expect("the program runs");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    // 0 + 1 + ... + 299, and 3 for each function.
+    assert_eq!(run(), (299 * 300 / 2 + 3 * 300).to_string());
+    std::fs::write(work.join("many.dst"), program(1007)).unwrap();
+    build_cached(&work, "many.dst", &cache);
+    let written = cached(&cache, "part-") - parts;
+    assert!(
+        (1..=4).contains(&written),
+        "{written} parts written again for one function changed"
+    );
+    assert_eq!(run(), (299 * 300 / 2 + 3 * 300 + 1000).to_string());
+}
+
+/// Builds the app `file` (in `folder`) for the web and runs the steps with
+/// tests/browser/app.mjs (a fake canvas and WebGPU); what it drew after the
+/// start and after each step.
+fn app(folder: &Path, file: &str, steps: &str) -> Vec<String> {
+    app_drawn_with(folder, file, steps, "webgpu")
+}
+
+/// `app`, drawn with `drawer`: "webgpu", or "webgl2" for a browser without
+/// WebGPU.
+fn app_drawn_with(folder: &Path, file: &str, steps: &str, drawer: &str) -> Vec<String> {
+    app_stored(folder, file, steps, drawer, "{}")
+}
+
+/// `app_drawn_with`, its local storage holding `storage` (a JSON object) at
+/// the start; the last line shows what it holds at the end.
+fn app_stored(folder: &Path, file: &str, steps: &str, drawer: &str, storage: &str) -> Vec<String> {
+    let built = dst(folder, &["build", "--target", "web", file]);
+    assert!(
+        built.status.success(),
+        "{file} does not build:\n{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let path = folder.join(file);
+    let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+    let output = path.with_file_name(format!("{stem}-web"));
+    let ran = Command::new("node")
+        .arg(root().join("tests/browser/app.mjs"))
+        .arg(&output)
+        .arg(&stem)
+        .arg(steps)
+        .arg(drawer)
+        .env("APP_STORAGE", storage)
+        .output()
+        .expect("node runs");
+    assert!(
+        ran.status.success(),
+        "the app failed:\n{}{}",
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    String::from_utf8_lossy(&ran.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn a_graphics_app_draws_in_a_canvas() {
+    if !tools() {
+        return;
+    }
+    let work = work("cube");
+    copy(
+        &root().join("examples/spinning_cube.dst"),
+        &work.join("spinning_cube.dst"),
+    );
+    let shown = app(
+        &work,
+        "spinning_cube.dst",
+        r#"[{"frames":2},{"click":[680,80]},{"frames":2},{"key":" "},{"resize":[400,300]}]"#,
+    );
+    let sum = |line: &str| line.rsplit("sum ").next().unwrap().to_string();
+    // A clear, the cube and sphere in 3D, then the 2D shapes over them.
+    assert!(
+        shown[0].starts_with("title Spinning cube | ") && shown[0].contains("passes | draws 3d 0+"),
+        "{}",
+        shown[0]
+    );
+    assert!(shown[0].contains(", 2d "), "{}", shown[0]);
+    // Frames turn the cube and the square.
+    assert_ne!(sum(&shown[0]), sum(&shown[1]), "{shown:?}");
+    // A click on the square stops them: the frames after it draw the same.
+    assert_eq!(sum(&shown[2]), sum(&shown[3]), "{shown:?}");
+    // Space renames the page.
+    assert!(
+        shown[4].starts_with("title Spinning cube (reversed) | "),
+        "{}",
+        shown[4]
+    );
+    // A smaller canvas draws the same items elsewhere.
+    assert_ne!(sum(&shown[4]), sum(&shown[5]), "{shown:?}");
+}
+
+#[test]
+fn a_graphics_app_copies_its_images_to_the_gpu_once() {
+    if !tools() {
+        return;
+    }
+    let work = work("gallery");
+    copy(
+        &root().join("examples/gallery.dst"),
+        &work.join("gallery.dst"),
+    );
+    for (folder, file) in [
+        ("images", "checker.png"),
+        ("images", "blobs.png"),
+        ("models", "toys.glb"),
+    ] {
+        std::fs::create_dir_all(work.join(folder)).unwrap();
+        copy(
+            &root().join("examples").join(folder).join(file),
+            &work.join(folder).join(file),
+        );
+    }
+    let shown = app(
+        &work,
+        "gallery.dst",
+        r#"[{"frames":3},{"click":[290,300]},{"frames":2}]"#,
+    );
+    let atlas = |line: &str| {
+        line.split(" | ")
+            .find_map(|part| part.strip_prefix("atlas "))
+            .unwrap()
+            .to_string()
+    };
+    let sum = |line: &str| line.rsplit("sum ").next().unwrap().to_string();
+    // The 3D scene is lit with its own lights (view 1), the 2D items over
+    // it with none (view 0).
+    assert!(
+        shown[0].starts_with("title Gallery | ") && shown[0].contains("draws 3d 0+"),
+        "{}",
+        shown[0]
+    );
+    assert!(
+        shown[0].contains(" view 1, 2d ") && shown[0].contains(" view 0"),
+        "{}",
+        shown[0]
+    );
+    // Both images are copied to the atlas with the first frame, and not
+    // again while they are drawn.
+    assert_ne!(atlas(&shown[0]), "0 rows", "{}", shown[0]);
+    assert_eq!(atlas(&shown[0]), atlas(&shown[3]), "{shown:?}");
+    // Frames turn the box; a click on it (a 3D solid, found by the runtime
+    // in the page) stops it.
+    assert_ne!(sum(&shown[0]), sum(&shown[1]), "{shown:?}");
+    assert_eq!(sum(&shown[2]), sum(&shown[3]), "{shown:?}");
+}
+
+#[test]
+fn a_graphics_app_draws_with_webgl2_without_webgpu() {
+    if !tools() {
+        return;
+    }
+    let work = work("gallery_webgl2");
+    copy(
+        &root().join("examples/gallery.dst"),
+        &work.join("gallery.dst"),
+    );
+    for (folder, file) in [
+        ("images", "checker.png"),
+        ("images", "blobs.png"),
+        ("models", "toys.glb"),
+    ] {
+        std::fs::create_dir_all(work.join(folder)).unwrap();
+        copy(
+            &root().join("examples").join(folder).join(file),
+            &work.join(folder).join(file),
+        );
+    }
+    let steps = r#"[{"frames":3},{"click":[290,300]},{"frames":2},{"resize":[400,300]}]"#;
+    // WebGPU starts a pass for each segment, WebGL2 only draws: the rest is
+    // the same, draw for draw (the same triangles, views, 2D or 3D, atlas
+    // rows and vertices).
+    let without_passes = |lines: Vec<String>| -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| {
+                line.split(" | ")
+                    .filter(|part| !part.ends_with(" passes"))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            })
+            .collect()
+    };
+    let webgpu = without_passes(app_drawn_with(&work, "gallery.dst", steps, "webgpu"));
+    let webgl2 = without_passes(app_drawn_with(&work, "gallery.dst", steps, "webgl2"));
+    assert!(
+        webgl2[0].starts_with("title Gallery | ") && webgl2[0].contains("draws 3d 0+"),
+        "{}",
+        webgl2[0]
+    );
+    assert!(webgl2[0].contains(" view 1, 2d "), "{}", webgl2[0]);
+    assert_eq!(webgpu, webgl2);
+}
+
+#[test]
+fn a_graphics_app_draws_text_the_same_with_webgpu_and_webgl2() {
+    if !tools() {
+        return;
+    }
+    let work = work("quiz");
+    copy(&root().join("examples/quiz.dst"), &work.join("quiz.dst"));
+    std::fs::create_dir_all(work.join("sounds")).unwrap();
+    for file in ["ding.wav", "tune.ogg"] {
+        copy(
+            &root().join("examples/sounds").join(file),
+            &work.join("sounds").join(file),
+        );
+    }
+    // A click on the second answer moves to the next question.
+    let steps = r#"[{"frames":1},{"click":[600,334]},{"frames":1}]"#;
+    let webgpu = app_drawn_with(&work, "quiz.dst", steps, "webgpu");
+    let webgl2 = app_drawn_with(&work, "quiz.dst", steps, "webgl2");
+    let atlas = |line: &str| {
+        line.split(" | ")
+            .find_map(|part| part.strip_prefix("atlas "))
+            .unwrap()
+            .to_string()
+    };
+    let sum = |line: &str| line.rsplit("sum ").next().unwrap().to_string();
+    // The glyphs are copied to the atlas with the first frame.
+    assert_ne!(atlas(&webgpu[0]), "0 rows", "{}", webgpu[0]);
+    assert_ne!(sum(&webgpu[1]), sum(&webgpu[2]), "{webgpu:?}");
+    for (gpu, gl) in webgpu.iter().zip(&webgl2) {
+        assert_eq!(sum(gpu), sum(gl));
+        assert_eq!(atlas(gpu), atlas(gl));
+    }
+}
+
+#[test]
+fn a_page_shows_a_drawing_and_sends_its_clicks() {
+    if !tools() {
+        return;
+    }
+    let work = work("seats");
+    copy(
+        &root().join("examples/seat_picker.dst"),
+        &work.join("seat_picker.dst"),
+    );
+    // Seat A1, seat C3, nothing (above the seats), A1 again (put back), then
+    // the page's own button.
+    let shown = page(
+        &work,
+        "seat_picker.dst",
+        r#"[{"point":[45,145]},{"point":[125,225]},{"point":[10,10]},{"point":[45,145]},{"click":"Clear"}]"#,
+    );
+    assert!(
+        shown[0].contains(r#"<canvas data-width="400" data-height="320" style="display:block;width:400px;height:320px;touch-action:none"></canvas>"#),
+        "{}",
+        shown[0]
+    );
+    assert!(shown[0].contains("No seat picked yet."), "{}", shown[0]);
+    assert!(shown[1].contains("<li>A1</li>"), "{}", shown[1]);
+    assert!(
+        shown[2].contains("<ul><li>A1</li><li>C3</li></ul>"),
+        "{}",
+        shown[2]
+    );
+    assert_eq!(shown[3], shown[2]);
+    assert!(shown[4].contains("<ul><li>C3</li></ul>"), "{}", shown[4]);
+    assert!(shown[5].contains("No seat picked yet."), "{}", shown[5]);
+}
+
+#[test]
+fn a_page_plays_sounds_after_a_click() {
+    if !tools() {
+        return;
+    }
+    let work = work("ding");
+    std::fs::create_dir_all(work.join("sounds")).unwrap();
+    copy(
+        &root().join("examples/sounds/ding.wav"),
+        &work.join("sounds/ding.wav"),
+    );
+    std::fs::write(
+        work.join("ding.dst"),
+        r#"from browser import Page, Html, Step, div, button, p
+from graphics import asset
+from sound import play
+
+enum Msg {
+    Ding
+}
+
+fun view(count: Int) -> Html<Msg> {
+    div {
+        button(on_click = Msg.Ding) { "Ding" }
+        p { "Dings: {count}" }
+    }
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Ding => Step(count + 1, [play(asset("sounds/ding.wav"))])
+    }
+}
+
+Page(0, view, update).start()
+"#,
+    )
+    .unwrap();
+    // The click lets the page make sound (Web Audio), and plays the ding:
+    // the script queues the mixer's samples.
+    let shown = page_with(
+        &work,
+        "ding.dst",
+        r#"[{"click":"Ding","wait":300}]"#,
+        None,
+        "/",
+    );
+    assert!(shown[1].contains("Dings: 1"), "{}", shown[1]);
+    let heard = shown
+        .iter()
+        .find_map(|line| line.strip_prefix("sound: "))
+        .and_then(|rest| rest.strip_suffix(" at most"))
+        .and_then(|peak| peak.parse::<f32>().ok())
+        .expect("sound was queued");
+    assert!(heard > 0.5 && heard <= 1.0, "{heard}");
+}
+
+#[test]
+fn a_click_keeps_the_timer_whose_id_is_its_handlers_number() {
+    if !tools() {
+        return;
+    }
+    let work = work("ticks");
+    std::fs::write(
+        work.join("ticks.dst"),
+        r#"from browser import Html, Page, Step, after, button, div, p
+
+enum Msg {
+    Tick
+    Nothing
+}
+
+fun update(ticks: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Tick => Step(ticks + 1, [after(300, Msg.Tick)])
+        Msg.Nothing => Step(ticks)
+    }
+}
+
+fun view(ticks: Int) -> Html<Msg> {
+    div {
+        p { "Ticks: {ticks}" }
+        for number in 0..3 { button(on_click = Msg.Nothing) { "{number}" } }
+    }
+}
+
+Page(0, view, update, run = [after(300, Msg.Tick)]).start()
+"#,
+    )
+    .unwrap();
+    // The first timer is command 0, and the first button is handler 0
+    // (issue #205): the click must not drop the timer.
+    let shown = page(&work, "ticks.dst", r#"[{"click": "0", "wait": 450}]"#);
+    assert!(shown[0].contains("Ticks: 0"), "{shown:?}");
+    assert!(shown[1].contains("Ticks: 1"), "{shown:?}");
+}
+
+#[test]
+fn an_app_in_a_page_keeps_what_it_saves_in_local_storage() {
+    if !tools() {
+        return;
+    }
+    let work = work("stored-app");
+    std::fs::write(
+        work.join("count.dst"),
+        r#"from graphics import App, Scene, Step, Point, scene, save, load, remove, title
+
+enum Msg {
+    Loaded { saved: String? }
+    Count { at: Point }
+    Forget
+}
+
+fun draw(count: Int) -> Scene<Msg> {
+    scene {}
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Loaded { saved } => {
+            loaded = (saved ?? "0").to_int() ?? 0
+            Step(loaded, [title("count {loaded}")])
+        }
+        Msg.Count { at } => Step(count + 1, [save("count", "{count + 1}"), title("count {count + 1}")])
+        Msg.Forget => Step(count, [remove("count"), load("count", Msg.Loaded)])
+    }
+}
+
+App(0, draw, update, on_pointer_down = Msg.Count, run = [load("count", Msg.Loaded)]).start()
+"#,
+    )
+    .unwrap();
+    // What an earlier visit saved is loaded at the start; a save writes
+    // local storage.
+    let shown = app_stored(
+        &work,
+        "count.dst",
+        r#"[{"click": [5, 5]}, {"click": [5, 5]}]"#,
+        "webgpu",
+        r#"{"count": "4"}"#,
+    );
+    assert!(shown[0].starts_with("title count 4 |"), "{shown:?}");
+    assert!(shown[2].starts_with("title count 6 |"), "{shown:?}");
+    assert_eq!(shown.last().unwrap(), r#"storage {"count":"6"}"#);
+}
+
+#[test]
+fn an_app_in_a_page_hears_when_it_is_hidden_and_reads_the_clock() {
+    if !tools() {
+        return;
+    }
+    let work = work("hidden-app");
+    std::fs::write(
+        work.join("seen.dst"),
+        r#"from graphics import App, Scene, Step, scene, clock, save, title
+from time import Instant
+
+class Seen {
+    shown: Int = 0
+    hidden: Int = 0
+    now: Bool = false
+}
+
+enum Msg {
+    Shown
+    Hidden
+    Now { at: Instant }
+}
+
+fun draw(seen: Seen) -> Scene<Msg> {
+    scene {}
+}
+
+fun named(seen: Seen) -> String {
+    "shown {seen.shown} hidden {seen.hidden} clock {seen.now}"
+}
+
+fun update(seen: Seen, message: Msg) -> Step<Seen, Msg> {
+    next = match message {
+        Msg.Shown => seen.with(shown = seen.shown + 1)
+        Msg.Hidden => seen.with(hidden = seen.hidden + 1)
+        Msg.Now { at } => seen.with(now = at.unix_seconds() > 1577836800)
+    }
+    run = match message {
+        Msg.Shown => [clock(Msg.Now), title(named(next))]
+        Msg.Hidden => [save("hidden", "{next.hidden}"), title(named(next))]
+        Msg.Now { at } => [title(named(next))]
+    }
+    Step(next, run)
+}
+
+App(Seen(), draw, update, on_show = Msg.Shown, on_hide = Msg.Hidden).start()
+"#,
+    )
+    .unwrap();
+    // Shown as it starts; the tab left and opened again; the page left:
+    // hidden, and what it saves then is kept.
+    let shown = app_stored(
+        &work,
+        "seen.dst",
+        r#"[{"hide": true}, {"show": true}, {"leave": true}]"#,
+        "webgpu",
+        "{}",
+    );
+    assert!(
+        shown[0].starts_with("title shown 1 hidden 0 clock true |"),
+        "{shown:?}"
+    );
+    assert!(
+        shown[1].starts_with("title shown 1 hidden 1 clock true |"),
+        "{shown:?}"
+    );
+    assert!(
+        shown[2].starts_with("title shown 2 hidden 1 clock true |"),
+        "{shown:?}"
+    );
+    assert!(
+        shown[3].starts_with("title shown 2 hidden 2 clock true |"),
+        "{shown:?}"
+    );
+    assert_eq!(shown.last().unwrap(), r#"storage {"hidden":"2"}"#);
+}
+
+#[test]
+fn an_app_in_a_page_ticks_and_waits() {
+    if !tools() {
+        return;
+    }
+    let work = work("ticking-app");
+    std::fs::write(
+        work.join("tick.dst"),
+        r#"from graphics import App, Scene, Step, Every, scene, after, title
+
+class Ticks {
+    count: Int = 0
+    done: Bool = false
+}
+
+enum Msg {
+    Tick
+    Done
+}
+
+fun draw(ticks: Ticks) -> Scene<Msg> {
+    scene {}
+}
+
+fun timers(ticks: Ticks) -> List<Every<Msg>> {
+    if ticks.count < 3 { [Every(40, Msg.Tick)] } else { [] }
+}
+
+fun update(ticks: Ticks, message: Msg) -> Step<Ticks, Msg> {
+    next = match message {
+        Msg.Tick => ticks.with(count = ticks.count + 1)
+        Msg.Done => ticks.with(done = true)
+    }
+    Step(next, [title("ticks {next.count} done {next.done}")])
+}
+
+App(Ticks(), draw, update, every = timers, run = [after(300, Msg.Done)]).start()
+"#,
+    )
+    .unwrap();
+    // Three ticks of 40 ms, then none (the state stops asking); the
+    // `after` comes at 300 ms.
+    let shown = app(&work, "tick.dst", r#"[{"sleep": 200}, {"sleep": 300}]"#);
+    assert!(
+        shown[1].starts_with("title ticks 3 done false |"),
+        "{shown:?}"
+    );
+    assert!(
+        shown[2].starts_with("title ticks 3 done true |"),
+        "{shown:?}"
+    );
+}

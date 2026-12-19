@@ -23,7 +23,11 @@ const RUNTIME: &str = concat!(
     include_str!("../runtime/runtime.c"),
     "\n",
     // Regular expressions (spec item 147), in every program and page.
-    include_str!("../runtime/regex.c")
+    include_str!("../runtime/regex.c"),
+    "\n",
+    // The fewest digits of a Float, for `to_string` and every Float written
+    // as text (adapted from Ryu, Boost Software License).
+    include_str!("../runtime/ryu.c")
 );
 
 /// The runtime's stand-ins for threads and signals in a browser.
@@ -37,6 +41,7 @@ const MYSQL_RUNTIME: &str = include_str!("../runtime/mysql.c");
 
 /// Its MongoDB driver, included by `sql.c`.
 const MONGO_RUNTIME: &str = include_str!("../runtime/mongo.c");
+const VECTORS_RUNTIME: &str = include_str!("../runtime/vectors.c");
 
 /// The runtime's part for web servers, added to programs that serve.
 const SERVER_RUNTIME: &str = include_str!("../runtime/server.c");
@@ -49,6 +54,58 @@ const MAIL_RUNTIME: &str = include_str!("../runtime/mail.c");
 /// The Redis client, for programs that declare Redis keys or keep a store
 /// in Redis.
 const REDIS_RUNTIME: &str = include_str!("../runtime/redis.c");
+const GRAPHICS_RUNTIME: &str = include_str!("../runtime/graphics.c");
+/// The `webgpu.h` API that wgpu-native implements, for the graphics part.
+const WEBGPU_HEADER: &str = include_str!("../runtime/webgpu/webgpu.h");
+const WGPU_HEADER: &str = include_str!("../runtime/webgpu/wgpu.h");
+/// stb_image, which decodes the PNG and JPEG images apps draw, and cgltf,
+/// which reads their glTF models.
+const STB_IMAGE_HEADER: &str = include_str!("../runtime/stb/stb_image.h");
+const CGLTF_HEADER: &str = include_str!("../runtime/stb/cgltf.h");
+const STB_TRUETYPE_HEADER: &str = include_str!("../runtime/stb/stb_truetype.h");
+/// The sound module's mixer, and stb_vorbis, which decodes its Ogg files.
+const SOUND_RUNTIME: &str = include_str!("../runtime/sound.c");
+const STB_VORBIS_HEADER: &str = include_str!("../runtime/stb/stb_vorbis.h");
+/// The graphics module's default font (runtime/fonts/README.md).
+const DEFAULT_FONT: &[u8] = include_bytes!("../runtime/fonts/DejaVuSans-subset.ttf");
+
+/// The default font as a C array, for graphics.c.
+fn default_font_header() -> &'static str {
+    static HEADER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HEADER.get_or_init(|| {
+        use std::fmt::Write;
+        let mut text = String::with_capacity(DEFAULT_FONT.len() * 5 + 128);
+        text.push_str("static const unsigned char graphics_default_font[] = {\n");
+        for line in DEFAULT_FONT.chunks(24) {
+            for byte in line {
+                let _ = write!(text, "{byte},");
+            }
+            text.push('\n');
+        }
+        text.push_str("};\n");
+        text
+    })
+}
+
+/// Writes the graphics part of the runtime, with its headers, into `folder`.
+fn write_graphics(folder: &Path) -> std::io::Result<()> {
+    std::fs::write(folder.join("graphics.c"), GRAPHICS_RUNTIME)?;
+    std::fs::create_dir_all(folder.join("webgpu"))?;
+    std::fs::write(folder.join("webgpu").join("webgpu.h"), WEBGPU_HEADER)?;
+    std::fs::write(folder.join("webgpu").join("wgpu.h"), WGPU_HEADER)?;
+    std::fs::create_dir_all(folder.join("stb"))?;
+    std::fs::write(folder.join("stb").join("cgltf.h"), CGLTF_HEADER)?;
+    std::fs::write(
+        folder.join("stb").join("stb_truetype.h"),
+        STB_TRUETYPE_HEADER,
+    )?;
+    std::fs::create_dir_all(folder.join("fonts"))?;
+    std::fs::write(
+        folder.join("fonts").join("default_font.h"),
+        default_font_header(),
+    )?;
+    std::fs::write(folder.join("stb").join("stb_image.h"), STB_IMAGE_HEADER)
+}
 const REDIS_TABLES_RUNTIME: &str = include_str!("../runtime/redis_tables.c");
 
 /// SQLite (and the other bundled C libraries), compiled when `dst` was built.
@@ -114,7 +171,11 @@ fn target_machine() -> Result<TargetMachine, BuildError> {
             TargetMachine::get_host_cpu_features()
                 .to_str()
                 .unwrap_or(""),
-            OptimizationLevel::Default,
+            if light_optimization() {
+                OptimizationLevel::Less
+            } else {
+                OptimizationLevel::Default
+            },
             RelocMode::PIC,
             CodeModel::Default,
         )
@@ -182,7 +243,15 @@ fn optimized_module<'ctx>(
         }
     }
     module
-        .run_passes("default<O2>", machine, PassBuilderOptions::create())
+        .run_passes(
+            if light_optimization() {
+                "default<O1>"
+            } else {
+                "default<O2>"
+            },
+            machine,
+            PassBuilderOptions::create(),
+        )
         .map_err(|error| BuildError::Tool(format!("LLVM optimization failed: {error}")))?;
     // Objects that cannot outlive their function go on the stack (escape.rs),
     // unless DESTRIER_NO_STACK_OBJECTS is set (to compare).
@@ -226,6 +295,14 @@ pub fn llvm_ir(program: &Program, checked: &Checked) -> Result<String, BuildErro
     let context = Context::create();
     let module = codegen::generate(&context, program, checked).map_err(program_error)?;
     Ok(module.print_to_string().to_string())
+}
+
+/// Whether programs are optimized less, to build sooner: when
+/// `DESTRIER_OPTIMIZE` is `light`, which `dst dev` sets for its builds
+/// (LLVM's `-O1` passes and less work choosing machine code, instead of
+/// `-O2`). The runtime stays compiled with `-O2`: it is in the cache.
+pub fn light_optimization() -> bool {
+    std::env::var("DESTRIER_OPTIMIZE").is_ok_and(|level| level == "light")
 }
 
 /// Whether programs keep frame pointers: yes, unless `DESTRIER_FRAME_POINTERS`
@@ -356,7 +433,7 @@ pub fn build_with(
     output: &Path,
     embedded: &[(String, Vec<u8>)],
 ) -> Result<(), BuildError> {
-    let compiled = compile_program(program, checked, source, None)?;
+    let compiled = compile_program(program, checked, source, None, !embedded.is_empty())?;
     link_program(&compiled, output, embedded)
 }
 
@@ -369,6 +446,23 @@ struct Uses {
     security: bool,
     mail: bool,
     redis: bool,
+    graphics: bool,
+    /// Sound commands passed along (an app's or a page's).
+    sound: bool,
+    /// Sounds played: the mixer itself.
+    sound_player: bool,
+}
+
+/// Whether `module` passes sound commands along, and whether it plays
+/// sounds (`play` and `wait` are the only ways to make one heard).
+fn sound_uses(module: &Module) -> (bool, bool) {
+    let player = ["destrier_sound_kind", "destrier_sound_wait"]
+        .iter()
+        .any(|name| module.get_function(name).is_some());
+    (
+        player || module.get_function("destrier_sound_run").is_some(),
+        player,
+    )
 }
 
 impl Uses {
@@ -380,6 +474,7 @@ impl Uses {
                 "destrier_server_publish",
                 "destrier_server_stream",
                 "destrier_server_fields",
+                "destrier_server_reply",
                 "destrier_server_state",
             ]
             .iter()
@@ -395,6 +490,17 @@ impl Uses {
             ]
             .iter()
             .any(|name| module.get_function(name).is_some()),
+            graphics: [
+                "destrier_graphics_run",
+                "destrier_graphics_pick",
+                "destrier_graphics_measure",
+                "destrier_graphics_frame",
+            ]
+            .iter()
+            .any(|name| module.get_function(name).is_some())
+                || module.get_function("destrier_graphics_next").is_some(),
+            sound: sound_uses(module).0,
+            sound_player: sound_uses(module).1,
         }
     }
 
@@ -406,6 +512,9 @@ impl Uses {
             (self.security, 'c'),
             (self.mail, 'm'),
             (self.redis, 'r'),
+            (self.graphics, 'g'),
+            (self.sound, 'a'),
+            (self.sound_player, 'p'),
         ]
         .iter()
         .filter(|(used, _)| *used)
@@ -420,6 +529,9 @@ impl Uses {
             security: text.contains('c'),
             mail: text.contains('m'),
             redis: text.contains('r'),
+            graphics: text.contains('g'),
+            sound: text.contains('a'),
+            sound_player: text.contains('p'),
         }
     }
 }
@@ -435,9 +547,11 @@ pub fn program_cached(key: u64) -> bool {
 /// A program compiled to an object file, not linked yet.
 pub struct ProgramObject {
     work: WorkDirectory,
-    object: PathBuf,
+    objects: Vec<PathBuf>,
     uses: Uses,
     foreign: Foreign,
+    /// The runtime, compiling meanwhile.
+    runtime: std::sync::Mutex<Option<StartedRuntime>>,
 }
 
 /// The C side of a program's `foreign` blocks: the functions written for
@@ -462,35 +576,55 @@ impl Foreign {
 /// changed for the command), an object built before from the same is taken
 /// from the cache folder, and a new one kept there: a server whose own files
 /// did not change is not compiled again when only its page did.
+///
+/// The runtime starts compiling as soon as what the program uses is known,
+/// for a server serving files built in when `frontend` (a guess: linking
+/// compiles it again if it was wrong).
 pub fn compile_program(
     program: &Program,
     checked: &Checked,
     source: Option<&SourceMap>,
     key: Option<u64>,
+    frontend: bool,
 ) -> Result<ProgramObject, BuildError> {
     let started = std::time::Instant::now();
     let work = WorkDirectory::new()?;
-    let object = work.path.join("program.o");
     // Looking at the IR wants it made.
     let key = key.filter(|_| std::env::var_os("DESTRIER_DUMP_IR").is_none());
+    // The program's objects are parts kept in the cache on their own
+    // (objects.rs): the program's entry lists them.
     let names = key.map(|key| {
         (
-            format!("program-{key:016x}.o"),
+            format!("program-{key:016x}.parts"),
             format!("program-{key:016x}.uses"),
         )
     });
-    if let Some((object_name, uses_name)) = &names
+    if let Some((parts_name, uses_name)) = &names
         && let Some(uses) =
             cached_file(uses_name).and_then(|file| std::fs::read_to_string(file).ok())
-        && let Some(found) = cached_file(object_name)
-        && std::fs::copy(&found, &object).is_ok()
+        && let Some(parts) =
+            cached_file(parts_name).and_then(|file| std::fs::read_to_string(file).ok())
+        && let Some(objects) = parts
+            .lines()
+            .enumerate()
+            .map(|(index, name)| {
+                let object = work.path.join(format!("cached{index}.o"));
+                let found = cached_file(name)?;
+                std::fs::copy(&found, &object).ok()?;
+                Some(object)
+            })
+            .collect::<Option<Vec<_>>>()
+        && !objects.is_empty()
     {
         timed("program: object from the cache", started);
+        let uses = Uses::read(&uses);
+        let runtime = StartedRuntime::start(uses, frontend, &work);
         return Ok(ProgramObject {
             work,
-            object,
-            uses: Uses::read(&uses),
+            objects,
+            uses,
             foreign: Foreign::of(program),
+            runtime: std::sync::Mutex::new(runtime),
         });
     }
     let machine = target_machine()?;
@@ -501,27 +635,196 @@ pub fn compile_program(
         keep_frames(&context, &module);
     }
     name_every_function(&module);
-    machine
-        .write_to_file(&module, FileType::Object, &object)
-        .map_err(|error| {
-            BuildError::Tool(format!("LLVM could not write the object file: {error}"))
-        })?;
-    timed("program: object file", started);
     let uses = Uses::of(&module);
-    if let Some((object_name, uses_name)) = &names {
-        // The parts first: an object is used only with them.
+    let runtime = StartedRuntime::start(uses, frontend, &work);
+    let description = crate::objects::Machine {
+        triple: machine.get_triple().as_str().to_string_lossy().into_owned(),
+        cpu: machine.get_cpu().to_string_lossy().into_owned(),
+        features: machine.get_feature_string().to_string_lossy().into_owned(),
+    };
+    let cached = |name: &str| cached_file(name);
+    let keep = |file: &Path, name: &str| keep_in_cache(file, name);
+    let written =
+        crate::objects::write(&module, &machine, &description, &work.path, &cached, &keep)
+            .map_err(BuildError::Tool)?;
+    timed("program: object file", started);
+    if let Some((parts_name, uses_name)) = &names {
+        // A program written in one piece keeps it as its only part.
+        let mut listed = Vec::new();
+        for (index, part) in written.iter().enumerate() {
+            match &part.cached {
+                Some(name) => listed.push(name.clone()),
+                None => {
+                    let name = format!("part-{key:016x}-{index}.o", key = key.unwrap_or(0));
+                    keep_in_cache(&part.object, &name);
+                    listed.push(name);
+                }
+            }
+        }
+        // The parts first: an entry is used only with them.
         let parts = work.path.join("program.uses");
-        if std::fs::write(&parts, uses.text()).is_ok() {
+        let list = work.path.join("program.parts");
+        if std::fs::write(&parts, uses.text()).is_ok()
+            && std::fs::write(&list, listed.join("\n")).is_ok()
+        {
             keep_in_cache(&parts, uses_name);
-            keep_in_cache(&object, object_name);
+            keep_in_cache(&list, parts_name);
         }
     }
     Ok(ProgramObject {
         work,
-        object,
+        objects: written.into_iter().map(|part| part.object).collect(),
         uses,
         foreign: Foreign::of(program),
+        runtime: std::sync::Mutex::new(runtime),
     })
+}
+
+/// The C compiler that compiles the runtime and links programs: `CC`, or
+/// `cc`.
+fn c_compiler() -> String {
+    std::env::var("CC").unwrap_or_else(|_| "cc".to_string())
+}
+
+/// The runtime a program is linked with: its source, the parts that source
+/// includes, and the C compiler's flags. It depends on what the program
+/// uses, and on whether a server serves files built in (`frontend`).
+struct RuntimeSource {
+    compiler: String,
+    flags: Vec<std::ffi::OsString>,
+    /// `runtime.c`, with the parts it includes named at its end.
+    source: String,
+    /// The parts' files, written beside `runtime.c`.
+    parts: Vec<(&'static str, &'static str)>,
+    graphics: bool,
+}
+
+impl RuntimeSource {
+    fn new(uses: Uses, frontend: bool) -> Self {
+        // A program that runs SQL gets the runtime's SQL part, one that
+        // serves the server part. Objects come from mimalloc
+        // (runtime/mimalloc), linked with the program.
+        let mut flags: Vec<std::ffi::OsString> =
+            vec!["-O2".into(), "-std=c11".into(), "-pthread".into()];
+        flags.push("-DDESTRIER_MIMALLOC".into());
+        let mut source = RUNTIME.to_string();
+        let mut parts = Vec::new();
+        if uses.sql {
+            source.push_str("\n#include \"sql.c\"\n");
+            parts.extend([
+                ("sql.c", SQL_RUNTIME),
+                ("mysql.c", MYSQL_RUNTIME),
+                ("mongo.c", MONGO_RUNTIME),
+                ("vectors.c", VECTORS_RUNTIME),
+            ]);
+            flags.push("-DDESTRIER_SQL".into());
+        }
+        if frontend {
+            source.push_str("\n#include \"frontend.c\"\n");
+            parts.push(("frontend.c", EMBEDDED_DECLARATIONS));
+            flags.push("-DDESTRIER_FRONTEND".into());
+        }
+        if uses.server {
+            source.push_str("\n#include \"server.c\"\n");
+            parts.push(("server.c", SERVER_RUNTIME));
+            flags.push("-DDESTRIER_SERVER".into());
+        }
+        if uses.security {
+            source.push_str("\n#include \"security.c\"\n");
+            parts.push(("security.c", SECURITY_RUNTIME));
+            flags.push("-DDESTRIER_SECURITY".into());
+        }
+        if uses.mail {
+            source.push_str("\n#include \"mail.c\"\n");
+            parts.push(("mail.c", MAIL_RUNTIME));
+            flags.push("-DDESTRIER_MAIL".into());
+        }
+        // Tables may be kept in Redis: a program using SQL gets the Redis
+        // part too, with its tables (redis_tables.c).
+        if uses.redis || uses.sql {
+            source.push_str("\n#include \"redis.c\"\n");
+            parts.extend([
+                ("redis.c", REDIS_RUNTIME),
+                ("redis_tables.c", REDIS_TABLES_RUNTIME),
+            ]);
+            flags.push("-DDESTRIER_REDIS".into());
+        }
+        if uses.graphics {
+            source.push_str("\n#include \"graphics.c\"\n");
+            flags.push("-DDESTRIER_GRAPHICS".into());
+        }
+        // Last: it ends with stb_vorbis, whose macros nothing after sees.
+        if uses.sound {
+            source.push_str("\n#include \"sound.c\"\n");
+            parts.push(("sound.c", SOUND_RUNTIME));
+            flags.push("-DDESTRIER_SOUND".into());
+        }
+        if uses.sound_player {
+            parts.push(("stb_vorbis.h", STB_VORBIS_HEADER));
+            flags.push("-DDESTRIER_SOUND_PLAYER".into());
+        }
+        // Part of the cache's key, so a build without frame pointers has its own.
+        if keep_frame_pointers() {
+            flags.extend(C_FRAME_POINTER_FLAGS.iter().map(|flag| flag.into()));
+        }
+        RuntimeSource {
+            compiler: c_compiler(),
+            flags,
+            source,
+            parts,
+            graphics: uses.graphics,
+        }
+    }
+}
+
+/// Writes the runtime into `folder` and compiles it there (or takes it from
+/// the cache): [`compiled_runtime`].
+fn compile_runtime(runtime: &RuntimeSource, folder: &Path) -> Result<PathBuf, BuildError> {
+    let write_error =
+        |error: std::io::Error| BuildError::Tool(format!("cannot write the runtime: {error}"));
+    std::fs::create_dir_all(folder).map_err(write_error)?;
+    for (name, text) in &runtime.parts {
+        std::fs::write(folder.join(name), text).map_err(write_error)?;
+    }
+    if runtime.graphics {
+        write_graphics(folder).map_err(write_error)?;
+    }
+    std::fs::write(folder.join("runtime.c"), &runtime.source).map_err(write_error)?;
+    compiled_runtime(
+        &runtime.compiler,
+        &runtime.flags,
+        &runtime.source,
+        folder,
+        true,
+    )
+}
+
+/// The runtime being compiled on a thread of its own while the program's
+/// object is written: compiling it is most of a build from an empty cache.
+/// Whether files will be served is not known yet then: `frontend` is the
+/// guess it was started with.
+struct StartedRuntime {
+    frontend: bool,
+    handle: std::thread::JoinHandle<Result<PathBuf, String>>,
+}
+
+impl StartedRuntime {
+    fn start(uses: Uses, frontend: bool, work: &WorkDirectory) -> Option<StartedRuntime> {
+        let frontend = uses.server && frontend;
+        let folder = work.path.join("runtime");
+        let handle = std::thread::Builder::new()
+            .name("runtime".to_string())
+            .spawn(move || {
+                compile_runtime(&RuntimeSource::new(uses, frontend), &folder).map_err(|error| {
+                    match error {
+                        BuildError::Tool(message) => message,
+                        BuildError::Program(diagnostic) => diagnostic.message,
+                    }
+                })
+            })
+            .ok()?;
+        Some(StartedRuntime { frontend, handle })
+    }
 }
 
 /// Links a compiled program with the runtime into the executable `output`,
@@ -534,56 +837,16 @@ pub fn link_program(
     let started = std::time::Instant::now();
     let work = &compiled.work;
     let uses = compiled.uses;
-    let runtime = work.path.join("runtime.c");
     let write_error =
         |error: std::io::Error| BuildError::Tool(format!("cannot write the runtime: {error}"));
-    // A program that runs SQL gets the runtime's SQL part, one that serves
-    // the server part, and both the bundled libraries (SQLite, Mbed TLS).
-    // Objects come from mimalloc (runtime/mimalloc), linked below.
-    let mut extra: Vec<std::ffi::OsString> = vec!["-DDESTRIER_MIMALLOC".into()];
-    let mut source = RUNTIME.to_string();
-    if uses.sql {
-        source.push_str("\n#include \"sql.c\"\n");
-        std::fs::write(work.path.join("sql.c"), SQL_RUNTIME).map_err(write_error)?;
-        std::fs::write(work.path.join("mysql.c"), MYSQL_RUNTIME).map_err(write_error)?;
-        std::fs::write(work.path.join("mongo.c"), MONGO_RUNTIME).map_err(write_error)?;
-        extra.push("-DDESTRIER_SQL".into());
-    }
-    let mut objects = vec![compiled.object.clone()];
-    if uses.server && !embedded.is_empty() {
-        source.push_str("\n#include \"frontend.c\"\n");
-        std::fs::write(work.path.join("frontend.c"), EMBEDDED_DECLARATIONS).map_err(write_error)?;
-        extra.push("-DDESTRIER_FRONTEND".into());
+    let frontend = uses.server && !embedded.is_empty();
+    let mut objects = compiled.objects.clone();
+    if frontend {
         let files = work.path.join("embedded.o");
         embedded_object(&target_machine()?, embedded, &files)?;
         objects.push(files);
     }
-    if uses.server {
-        source.push_str("\n#include \"server.c\"\n");
-        std::fs::write(work.path.join("server.c"), SERVER_RUNTIME).map_err(write_error)?;
-        extra.push("-DDESTRIER_SERVER".into());
-    }
-    if uses.security {
-        source.push_str("\n#include \"security.c\"\n");
-        std::fs::write(work.path.join("security.c"), SECURITY_RUNTIME).map_err(write_error)?;
-        extra.push("-DDESTRIER_SECURITY".into());
-    }
-    if uses.mail {
-        source.push_str("\n#include \"mail.c\"\n");
-        std::fs::write(work.path.join("mail.c"), MAIL_RUNTIME).map_err(write_error)?;
-        extra.push("-DDESTRIER_MAIL".into());
-    }
-    // Tables may be kept in Redis: a program using SQL gets the Redis part
-    // too, with its tables (redis_tables.c).
-    if uses.redis || uses.sql {
-        source.push_str("\n#include \"redis.c\"\n");
-        std::fs::write(work.path.join("redis.c"), REDIS_RUNTIME).map_err(write_error)?;
-        std::fs::write(work.path.join("redis_tables.c"), REDIS_TABLES_RUNTIME)
-            .map_err(write_error)?;
-        extra.push("-DDESTRIER_REDIS".into());
-    }
-    std::fs::write(&runtime, &source).map_err(write_error)?;
-    let defines: Vec<std::ffi::OsString> = std::mem::take(&mut extra);
+    let mut extra: Vec<std::ffi::OsString> = Vec::new();
     if uses.sql || uses.server || uses.security || uses.mail || uses.redis {
         let library = work.path.join("libdestrier_bundled.a");
         std::fs::write(&library, SQL_LIBRARY).map_err(write_error)?;
@@ -593,17 +856,22 @@ pub fn link_program(
     std::fs::write(&allocator, ALLOCATOR_LIBRARY).map_err(write_error)?;
     extra.push(allocator.into_os_string());
 
-    // The C compiler compiles the runtime (or takes it from the cache) and
-    // links everything.
-    let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
-    let mut flags: Vec<std::ffi::OsString> =
-        vec!["-O2".into(), "-std=c11".into(), "-pthread".into()];
-    flags.extend(defines);
-    // Part of the cache's key, so a build without frame pointers has its own.
-    if keep_frame_pointers() {
-        flags.extend(C_FRAME_POINTER_FLAGS.iter().map(|flag| flag.into()));
-    }
-    let runtime_object = compiled_runtime(&compiler, &flags, &source, work)?;
+    // The runtime, compiled while the program's object was written when
+    // the guess made then (whether files are served) was right.
+    let started_runtime = compiled
+        .runtime
+        .lock()
+        .ok()
+        .and_then(|mut started| started.take());
+    let runtime_object = match started_runtime {
+        Some(started) if started.frontend == frontend => started
+            .handle
+            .join()
+            .unwrap_or_else(|_| Err("compiling the runtime stopped unexpectedly".to_string()))
+            .map_err(BuildError::Tool)?,
+        _ => compile_runtime(&RuntimeSource::new(uses, frontend), &work.path)?,
+    };
+    let compiler = c_compiler();
     timed("program: runtime", started);
     // The functions calling C libraries, compiled with the program (they
     // are small, and change with its declarations), then the libraries.
@@ -720,27 +988,48 @@ fn foreign_libraries(
     Ok(arguments)
 }
 
-/// The runtime compiled to an object file: `runtime.c` in `work` (`source`,
-/// with the parts it includes beside it), compiled by `compiler` with `flags`. Compiling it
-/// takes most of a build's time (about 1.5 seconds, against 0.1 for the
+/// The runtime compiled to an object file: `runtime.c` in `folder`
+/// (`source`, with the parts it includes beside it), compiled by `compiler`
+/// with `flags`. Compiling it takes most of a build's time from an empty
+/// cache (about 10 seconds for a server using SQL, against 2.5 for the
 /// program itself), and it is the same for most programs, so the object is
 /// kept in the cache folder ([`cache_folder`]) under a name made from
 /// everything that goes into it: the source, the flags, and the compiler's
 /// path and version. When the cache folder cannot be used, the runtime is
-/// compiled in `work`.
+/// compiled in `folder`.
+///
+/// With `in_parts` and GCC, the runtime is compiled on every core:
+/// [`compile_in_parts`].
 fn compiled_runtime(
     compiler: &str,
     flags: &[std::ffi::OsString],
     source: &str,
-    work: &WorkDirectory,
+    folder: &Path,
+    in_parts: bool,
 ) -> Result<PathBuf, BuildError> {
+    // The compiler's version: an update of it, or another compiler under
+    // the same name, makes another object.
+    let version = Command::new(compiler)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|version| version.status.success());
+    let in_parts = in_parts
+        && std::env::var_os("DESTRIER_RUNTIME_WHOLE").is_none()
+        && version
+            .as_ref()
+            .is_some_and(|version| is_gcc(&version.stdout));
+    let input = folder.join("runtime.c");
     let compile = |object: &Path| -> Result<(), BuildError> {
+        if in_parts && compile_in_parts(compiler, flags, &input, object) {
+            return Ok(());
+        }
         let result = Command::new(compiler)
             .args(flags)
             .arg("-c")
             .arg("-o")
             .arg(object)
-            .arg(work.path.join("runtime.c"))
+            .arg(&input)
             .output()
             .map_err(|error| {
                 BuildError::Tool(format!(
@@ -755,14 +1044,12 @@ fn compiled_runtime(
         }
         Ok(())
     };
-    let in_work = work.path.join("runtime.o");
-    let Some(folder) = cache_folder() else {
+    let in_work = folder.join("runtime.o");
+    let Some(cache) = cache_folder() else {
         compile(&in_work)?;
         return Ok(in_work);
     };
-    // The compiler's version: an update of it, or another compiler under
-    // the same name, makes another object.
-    let Ok(version) = Command::new(compiler).arg("--version").output() else {
+    let Some(version) = version else {
         compile(&in_work)?;
         return Ok(in_work);
     };
@@ -773,6 +1060,7 @@ fn compiled_runtime(
     for flag in flags {
         key.add(flag.as_encoded_bytes());
     }
+    key.add(if in_parts { b"in parts" } else { b"whole" });
     // `source` is runtime.c with the parts it includes named at its end.
     for part in [
         source,
@@ -780,16 +1068,22 @@ fn compiled_runtime(
         SQL_RUNTIME,
         MYSQL_RUNTIME,
         MONGO_RUNTIME,
+        VECTORS_RUNTIME,
         SERVER_RUNTIME,
         SECURITY_RUNTIME,
         MAIL_RUNTIME,
         REDIS_RUNTIME,
         REDIS_TABLES_RUNTIME,
         EMBEDDED_DECLARATIONS,
+        GRAPHICS_RUNTIME,
+        STB_TRUETYPE_HEADER,
+        SOUND_RUNTIME,
+        STB_VORBIS_HEADER,
     ] {
         key.add(part.as_bytes());
     }
-    let cached_object = folder.join(format!("runtime-{:016x}.o", key.finish()));
+    key.add(DEFAULT_FONT);
+    let cached_object = cache.join(format!("runtime-{:016x}.o", key.finish()));
     if cached_object.is_file() {
         // Used now: pruning (below) keeps it.
         if let Ok(file) = std::fs::File::options().append(true).open(&cached_object) {
@@ -800,20 +1094,65 @@ fn compiled_runtime(
     compile(&in_work)?;
     // Copied under a temporary name, then renamed: builds running at the
     // same time never see half an object.
-    let partial = folder.join(format!(
+    let partial = cache.join(format!(
         "runtime-{:016x}.{}.partial",
         key.finish(),
         std::process::id()
     ));
-    if std::fs::create_dir_all(&folder).is_ok()
+    if std::fs::create_dir_all(&cache).is_ok()
         && std::fs::copy(&in_work, &partial).is_ok()
         && std::fs::rename(&partial, &cached_object).is_ok()
     {
-        prune_cache(&folder);
+        prune_cache(&cache);
     } else {
         let _ = std::fs::remove_file(&partial);
     }
     Ok(in_work)
+}
+
+/// Whether the C compiler that printed `version` (its `--version`) is GCC.
+/// Clang says so; Apple's `gcc` is Clang.
+fn is_gcc(version: &[u8]) -> bool {
+    let version = String::from_utf8_lossy(version);
+    version.contains("Free Software Foundation") && !version.contains("clang")
+}
+
+/// Compiles the runtime (`input`) to `object` with GCC on every core: its
+/// link-time optimization reads the runtime once (`-flto`), then optimizes
+/// and compiles it in parts at the same time, into one relocatable object
+/// (`-r`) holding machine code only. A single `-O2` compile of the runtime
+/// keeps one core busy for its whole time instead. Whether it worked: when
+/// it did not (a GCC without link-time optimization), the runtime is
+/// compiled whole.
+fn compile_in_parts(
+    compiler: &str,
+    flags: &[std::ffi::OsString],
+    input: &Path,
+    object: &Path,
+) -> bool {
+    let jobs = std::thread::available_parallelism().map_or(1, |jobs| jobs.get());
+    if jobs < 2 {
+        return false;
+    }
+    let read = object.with_extension("lto.o");
+    let succeeds =
+        |command: &mut Command| command.output().is_ok_and(|output| output.status.success());
+    let made = succeeds(
+        Command::new(compiler)
+            .args(flags)
+            .args(["-flto", "-c", "-o"])
+            .arg(&read)
+            .arg(input),
+    ) && succeeds(
+        Command::new(compiler)
+            .args(flags)
+            .arg(format!("-flto={jobs}"))
+            .args(["-flinker-output=nolto-rel", "-r", "-nostdlib", "-o"])
+            .arg(object)
+            .arg(&read),
+    );
+    let _ = std::fs::remove_file(&read);
+    made
 }
 
 /// A key for what a build made from `parts`, for [`cached_file`] and
@@ -839,6 +1178,7 @@ pub fn cache_key(parts: &[&[u8]]) -> u64 {
         "DESTRIER_FRAME_POINTERS",
         "DESTRIER_NO_STACK_OBJECTS",
         "DESTRIER_SPLIT",
+        "DESTRIER_OPTIMIZE",
     ] {
         key.add(std::env::var(variable).unwrap_or_default().as_bytes());
     }
@@ -886,7 +1226,7 @@ fn prune_cache(folder: &Path) {
         return;
     };
     let month = std::time::Duration::from_secs(30 * 24 * 60 * 60);
-    const KINDS: [&str; 4] = ["runtime-", "admin-", "page-", "program-"];
+    const KINDS: [&str; 5] = ["runtime-", "admin-", "page-", "program-", "part-"];
     // Per kind, the files left with when they were last used.
     let mut kept: Vec<Vec<(std::time::SystemTime, PathBuf)>> = vec![Vec::new(); KINDS.len()];
     for entry in entries.flatten() {
@@ -906,10 +1246,17 @@ fn prune_cache(folder: &Path) {
     }
     // Every edit of a page or a server makes new files: past
     // [`CACHE_FILES`] of a kind, the least recently used go.
-    for mut files in kept {
-        if files.len() > CACHE_FILES {
+    for (kind, mut files) in kept.into_iter().enumerate() {
+        // A program's objects are many parts (objects.rs): a few edits'
+        // worth of them.
+        let most = if KINDS[kind] == "part-" {
+            PART_FILES
+        } else {
+            CACHE_FILES
+        };
+        if files.len() > most {
             files.sort_by_key(|file| std::cmp::Reverse(file.0));
-            for (_, path) in &files[CACHE_FILES..] {
+            for (_, path) in &files[most..] {
                 let _ = std::fs::remove_file(path);
             }
         }
@@ -920,6 +1267,11 @@ fn prune_cache(folder: &Path) {
 /// server with an admin compiles to a megabyte or more, and `dst dev` makes
 /// one per save.
 const CACHE_FILES: usize = 60;
+
+/// The most parts of programs' objects the cache keeps (each program has
+/// up to [`crate::objects::PARTS`] + 1): enough for the edits of a few
+/// programs, each edit changing a few parts.
+const PART_FILES: usize = 8 * (crate::objects::PARTS + 1);
 
 /// Where `dst` keeps what it reuses between builds: `DESTRIER_CACHE`, or
 /// else `$XDG_CACHE_HOME/destrier`, `~/Library/Caches/destrier` on macOS, or
@@ -1160,7 +1512,32 @@ pub fn build_web(
     let write_error =
         |error: std::io::Error| BuildError::Tool(format!("cannot write the runtime: {error}"));
     let runtime = work.path.join("runtime.c");
-    std::fs::write(&runtime, RUNTIME).map_err(write_error)?;
+    // An app's page, or a page drawing scenes (graphics `canvas`, text
+    // measured), gets the graphics part (its encoder and exports).
+    let graphics = [
+        "destrier_graphics_run",
+        "destrier_graphics_pick",
+        "destrier_graphics_measure",
+        "destrier_graphics_frame",
+    ]
+    .iter()
+    .any(|name| module.get_function(name).is_some());
+    let mut source = RUNTIME.to_string();
+    // A page passing sound commands along, or playing sounds: the mixer
+    // (`destrier.js` asks it for samples).
+    let (sound, sound_player) = sound_uses(&module);
+    if graphics {
+        source.push_str("\n#include \"graphics.c\"\n");
+        write_graphics(&work.path).map_err(write_error)?;
+    }
+    if sound {
+        source.push_str("\n#include \"sound.c\"\n");
+        std::fs::write(work.path.join("sound.c"), SOUND_RUNTIME).map_err(write_error)?;
+    }
+    if sound_player {
+        std::fs::write(work.path.join("stb_vorbis.h"), STB_VORBIS_HEADER).map_err(write_error)?;
+    }
+    std::fs::write(&runtime, &source).map_err(write_error)?;
     std::fs::write(work.path.join("web.h"), WEB_HEADER).map_err(write_error)?;
     std::fs::create_dir_all(folder).map_err(|error| {
         BuildError::Tool(format!("cannot create `{}`: {error}", folder.display()))
@@ -1176,7 +1553,16 @@ pub fn build_web(
     if let Ok(sysroot) = std::env::var("DESTRIER_WASI_SYSROOT") {
         flags.push(format!("--sysroot={sysroot}").into());
     }
-    let runtime_object = compiled_runtime(&compiler, &flags, RUNTIME, &work)?;
+    if graphics {
+        flags.push("-DDESTRIER_GRAPHICS".into());
+    }
+    if sound {
+        flags.push("-DDESTRIER_SOUND".into());
+    }
+    if sound_player {
+        flags.push("-DDESTRIER_SOUND_PLAYER".into());
+    }
+    let runtime_object = compiled_runtime(&compiler, &flags, &source, &work.path, false)?;
     let mut command = Command::new(&compiler);
     command
         .arg("--target=wasm32-wasi")

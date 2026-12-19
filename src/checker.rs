@@ -98,6 +98,11 @@ pub struct Checked {
     /// For each match arm, by the span of its pattern: whether the arms
     /// above it covered absence and failure, so its bindings are narrowed.
     pub match_covers: HashMap<Span, (bool, bool)>,
+    /// Every `asset("path")` call, by its span, with the path written.
+    pub asset_paths: Vec<(Span, String)>,
+    /// The bytes of each asset, by the span of its call, read by
+    /// [`crate::assets::read`] once the files' names are known.
+    pub assets: HashMap<Span, Vec<u8>>,
 }
 
 /// One call leaving out arguments that have default values.
@@ -189,6 +194,8 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         fetches: std::mem::take(&mut checker.fetches),
         batch_values: std::mem::take(&mut checker.batch_values),
         match_covers: std::mem::take(&mut checker.match_covers),
+        asset_paths: std::mem::take(&mut checker.asset_paths),
+        assets: HashMap::new(),
     };
     (checked, checker.diagnostics)
 }
@@ -507,6 +514,7 @@ struct Checker {
     failure_requests: Vec<FailureRequest>,
     narrowed_fields: HashMap<Span, (bool, bool)>,
     match_covers: HashMap<Span, (bool, bool)>,
+    asset_paths: Vec<(Span, String)>,
     /// Generators already consumed on the path being checked: the root local
     /// and where it was first used. A generator runs once.
     consumed: HashMap<usize, Span>,
@@ -5830,11 +5838,51 @@ impl Checker {
             }
             return Some(Type::String);
         }
+        if short == "asset" {
+            // Read when the program is built: the path must be written out.
+            let literal = match arguments {
+                [Argument { name: None, value }] => match &value.kind {
+                    ExpressionKind::String(parts) => match parts.as_slice() {
+                        [StringPart::Text(text)] => Some(text.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            };
+            match literal {
+                Some(path) => self.asset_paths.push((span, path)),
+                None => self.error(
+                    Diagnostic::error(
+                        "`asset` takes its file's path as a string literal: the file is read when the program is built",
+                        span,
+                    )
+                    .with_label("not a string literal"),
+                ),
+            }
+        }
         if crate::stores::FUNCTIONS.contains(&short) {
             return Some(self.store_call(name, short, arguments, span));
         }
         if crate::sql::BATCH_FUNCTIONS.contains(&short) {
             return Some(self.sql_batch_call(name, short, arguments, span));
+        }
+        if short == "json_decode" {
+            // `json_decode(text, like)`: a list of the type `like` is,
+            // holding the text's value when the runtime reads it directly.
+            let matched = self.match_arguments(
+                &[
+                    ("text".to_string(), Type::String),
+                    ("like".to_string(), Type::Error),
+                ],
+                arguments,
+                span,
+                "`json_decode`",
+            );
+            return Some(match matched.get(1) {
+                Some(Some((ty @ Type::List(_), _))) => ty.clone(),
+                _ => Type::Error,
+            });
         }
         if short == crate::expect::COMPARED {
             // `expect(a == b)` with both sides printable, as rewritten by
@@ -5896,10 +5944,54 @@ impl Checker {
             "code_of" => (vec![("character".to_string(), Type::String)], Type::Int),
             "character_of" => (vec![("code".to_string(), Type::Int)], Type::String),
             "json_quoted" => (vec![("text".to_string(), Type::String)], Type::String),
+            "json_quoted_onto" => (
+                vec![
+                    ("out".to_string(), Type::String),
+                    ("text".to_string(), Type::String),
+                ],
+                Type::String,
+            ),
             "json_tokens" => (
                 vec![("text".to_string(), Type::String)],
                 Type::List(Box::new(Type::String)),
             ),
+            "json_build" => {
+                let json = match self.declarations.get("json.Json") {
+                    Some(Declaration::Enum(id)) => Type::Enum(*id),
+                    _ => Type::Error,
+                };
+                let pair = self.pair_type(Type::String, json.clone());
+                let list = |ty: &Type| Type::List(Box::new(ty.clone()));
+                let make = Type::Function(Rc::new(Signature {
+                    defaults: None,
+                    name: "call".to_string(),
+                    parameters: vec![
+                        ("kind".to_string(), Type::Int),
+                        ("number".to_string(), Type::Float),
+                        ("text".to_string(), Type::String),
+                        ("items".to_string(), list(&json)),
+                        ("fields".to_string(), list(&pair)),
+                    ],
+                    return_type: json.clone(),
+                }));
+                let field = Type::Function(Rc::new(Signature {
+                    defaults: None,
+                    name: "call".to_string(),
+                    parameters: vec![
+                        ("key".to_string(), Type::String),
+                        ("value".to_string(), json.clone()),
+                    ],
+                    return_type: pair,
+                }));
+                (
+                    vec![
+                        ("text".to_string(), Type::String),
+                        ("make".to_string(), make),
+                        ("field".to_string(), field),
+                    ],
+                    list(&json),
+                )
+            }
             "json_token_position" => (
                 vec![
                     ("text".to_string(), Type::String),
@@ -5917,6 +6009,14 @@ impl Checker {
                     parameters: vec![text("request")],
                     return_type: Type::String,
                 }));
+                // HTTP requests: given the runtime's request (see
+                // `server_request_*`), gives `server_reply`'s "".
+                let request = Type::Function(Rc::new(Signature {
+                    defaults: None,
+                    name: "call".to_string(),
+                    parameters: vec![("request".to_string(), Type::Int)],
+                    return_type: Type::String,
+                }));
                 (
                     vec![
                         text("host"),
@@ -5927,6 +6027,7 @@ impl Checker {
                         text("sockets"),
                         ("body_limit".to_string(), Type::Int),
                         ("answer".to_string(), answer),
+                        ("request".to_string(), request),
                     ],
                     Type::String,
                 )
@@ -5934,9 +6035,96 @@ impl Checker {
             "process_run" => (vec![("request".to_string(), Type::String)], Type::String),
             // The server's own fields hold any bytes (a request's body).
             "bytes_text" => (vec![("bytes".to_string(), Type::Bytes)], Type::String),
+            "asset" => (vec![("path".to_string(), Type::String)], Type::Bytes),
+            "graphics_pick" => (
+                vec![
+                    ("list".to_string(), Type::List(Box::new(Type::Float))),
+                    ("files".to_string(), Type::List(Box::new(Type::Bytes))),
+                    ("width".to_string(), Type::Float),
+                    ("height".to_string(), Type::Float),
+                    ("x".to_string(), Type::Float),
+                    ("y".to_string(), Type::Float),
+                ],
+                Type::Int,
+            ),
+            "graphics_frame" => (
+                vec![
+                    ("list".to_string(), Type::List(Box::new(Type::Float))),
+                    ("files".to_string(), Type::List(Box::new(Type::Bytes))),
+                    ("width".to_string(), Type::Float),
+                    ("height".to_string(), Type::Float),
+                ],
+                Type::Int,
+            ),
+            "graphics_measure" => (
+                vec![
+                    ("text".to_string(), Type::String),
+                    ("font".to_string(), Type::Bytes),
+                    ("size".to_string(), Type::Float),
+                    ("width".to_string(), Type::Float),
+                    ("line_height".to_string(), Type::Float),
+                    ("part".to_string(), Type::Int),
+                ],
+                Type::Float,
+            ),
+            "sound_kind" => (vec![("file".to_string(), Type::Bytes)], Type::Int),
+            "sound_run" => (
+                vec![
+                    ("numbers".to_string(), Type::List(Box::new(Type::Float))),
+                    ("files".to_string(), Type::List(Box::new(Type::Bytes))),
+                    ("names".to_string(), Type::List(Box::new(Type::String))),
+                ],
+                Type::Unit,
+            ),
+            "sound_wait" => (vec![("channel".to_string(), Type::String)], Type::Unit),
+            "graphics_requests" => (vec![("text".to_string(), Type::String)], Type::Unit),
+            "graphics_images" => (
+                vec![("images".to_string(), Type::List(Box::new(Type::Bytes)))],
+                Type::Unit,
+            ),
             "server_fields" => (
                 vec![("text".to_string(), Type::String)],
                 Type::List(Box::new(Type::String)),
+            ),
+            "server_request_text" => (
+                vec![
+                    ("request".to_string(), Type::Int),
+                    ("part".to_string(), Type::Int),
+                ],
+                Type::String,
+            ),
+            "server_request_connection" => (vec![("request".to_string(), Type::Int)], Type::Int),
+            "server_request_body" => (vec![("request".to_string(), Type::Int)], Type::Bytes),
+            "server_request_headers" => (
+                vec![("request".to_string(), Type::Int)],
+                Type::Map(Box::new(Type::String), Box::new(Type::String)),
+            ),
+            "server_request_attributes" => (
+                vec![
+                    ("request".to_string(), Type::Int),
+                    ("languages".to_string(), Type::String),
+                ],
+                Type::Map(Box::new(Type::String), Box::new(Type::String)),
+            ),
+            "server_request_query" => (
+                vec![("request".to_string(), Type::Int)],
+                Type::Map(
+                    Box::new(Type::String),
+                    Box::new(Type::List(Box::new(Type::String))),
+                ),
+            ),
+            "server_reply" => (
+                vec![
+                    ("request".to_string(), Type::Int),
+                    ("status".to_string(), Type::Int),
+                    ("reason".to_string(), Type::String),
+                    (
+                        "headers".to_string(),
+                        Type::Map(Box::new(Type::String), Box::new(Type::String)),
+                    ),
+                    ("body".to_string(), Type::Bytes),
+                ],
+                Type::String,
             ),
             "regex_run" => (
                 vec![
@@ -6004,6 +6192,19 @@ impl Checker {
                 ],
                 Type::String,
             ),
+            "graphics_run" | "graphics_next" => {
+                let handler = Type::Function(Rc::new(Signature {
+                    defaults: None,
+                    name: "call".to_string(),
+                    parameters: vec![("event".to_string(), Type::String)],
+                    return_type: Type::List(Box::new(Type::Float)),
+                }));
+                let mut parameters = vec![("handler".to_string(), handler)];
+                if short == "graphics_run" {
+                    parameters.insert(0, ("settings".to_string(), Type::String));
+                }
+                (parameters, Type::Unit)
+            }
             "browser_next" => {
                 let handler = Type::Function(Rc::new(Signature {
                     defaults: None,

@@ -333,6 +333,7 @@ An icon copied from an icon set is its `<path d="...">` lines written as `path(d
 | `title(text)` | Sets the page's title |
 | `set_meta(name, content)` | Sets the head's `<meta>` tag named `name` (`description`, or `og:image` and the other Open Graph properties), adding it if there is none |
 | `language(code)` | Sets the `lang` of the page's `<html>` (`"fr"`, `"pt-BR"`), for a site whose URLs name the language; the HTML rendered ahead (below) gets it too. Without it the page keeps its `Head`'s `language` |
+| `play(file)`, `stop(channel)`, `volume(level)` | Sounds, from the [sound](sound.md) module: played once the person has clicked or pressed a key |
 | `status(code)` | The HTTP status of the page's HTML when a server or the build renders it ahead (`status(404)` for a post that does not exist); nothing in the browser. See [Status and redirects](#status-and-redirects) |
 
 `Fetched` has `ok()` (a 2xx status) and `json()` (the body as a `Json` value); to read the body into your own classes use `parse<T>(reply.body)` from the [json](json.md) module. A request that got no answer at all (no network) has status 0 and the reason in `problem`.
@@ -627,7 +628,7 @@ Map("name" -> "destrier")
 
 ## Testing a page
 
-`page.test()` gives a `PageTest` that runs without a browser: `send(message)` gives the page after `update`, `submit(fields)` the page after its form read into a class was sent, `open(url)` the page after it went to a URL, `state` is its state, `location` where it is, `run` the commands the last update gave, and `html()` its view as HTML text. Commands are not run; send the message they would send instead, as above.
+`page.test()` gives a `PageTest` that runs without a browser: `send(message)` gives the page after `update`, `submit(fields)` the page after its form read into a class was sent, `open(url)` the page after it went to a URL, `state` is its state, `location` where it is, `run` the commands the last update gave, `html()` its view as HTML text, and `click_drawing(x, y)` the page after a click on its first drawing (`canvas` of [graphics](graphics.md)) at a point of its scene. Commands are not run; send the message they would send instead, as above.
 
 ## With a Destrier server
 
