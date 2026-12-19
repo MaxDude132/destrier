@@ -5706,12 +5706,137 @@ static bool zone_footer(ZoneData *zone, const char *footer, int64_t from) {
     return true;
 }
 
+// The zone as the list `Zone` keeps (see `time.dst`), freeing `zone`.
+static List *zone_list(ZoneData *zone, const TypeInfo *info) {
+    size_t count = zone->count;
+    List *list = destrier_list_new(info, (int64_t)(2 * count + 2));
+    int64_t *words = (int64_t *)list->data;
+    words[0] = (int64_t)count * 2 + 1;
+    for (size_t index = 0; index < count; index++) {
+        words[1 + index] = zone->moments[index] * 2 + 1;
+    }
+    for (size_t index = 0; index <= count; index++) {
+        words[1 + count + index] = zone->offsets[index] * 2 + 1;
+    }
+    free(zone->moments);
+    free(zone->offsets);
+    return list;
+}
+
+#ifdef DESTRIER_WINDOWS
+// Windows has no zone database in files, but Windows 10 (1903) and later
+// carry ICU, with the same zones under the same names: `icu.dll`. Its
+// functions are found when first needed.
+typedef void *(*IcuOpen)(const uint16_t *, int32_t, const char *, int, int *);
+typedef void (*IcuSetMillis)(void *, double, int *);
+typedef int32_t (*IcuGet)(const void *, int, int *);
+typedef int8_t (*IcuTransition)(const void *, int, double *, int *);
+typedef int32_t (*IcuCanonical)(const uint16_t *, int32_t, uint16_t *, int32_t, int8_t *,
+                                int *);
+typedef int32_t (*IcuDefault)(uint16_t *, int32_t, int *);
+typedef void (*IcuClose)(void *);
+
+static struct {
+    bool loaded;
+    IcuOpen open;
+    IcuSetMillis set_millis;
+    IcuGet get;
+    IcuTransition transition;
+    IcuCanonical canonical;
+    IcuDefault default_zone;
+    IcuClose close;
+} icu;
+
+static bool icu_load(void) {
+    if (!icu.loaded) {
+        icu.loaded = true;
+        HMODULE library = LoadLibraryA("icu.dll");
+        if (library != NULL) {
+            icu.open = (IcuOpen)(void *)GetProcAddress(library, "ucal_open");
+            icu.set_millis = (IcuSetMillis)(void *)GetProcAddress(library, "ucal_setMillis");
+            icu.get = (IcuGet)(void *)GetProcAddress(library, "ucal_get");
+            icu.transition = (IcuTransition)(void *)GetProcAddress(
+                library, "ucal_getTimeZoneTransitionDate");
+            icu.canonical =
+                (IcuCanonical)(void *)GetProcAddress(library, "ucal_getCanonicalTimeZoneID");
+            icu.default_zone =
+                (IcuDefault)(void *)GetProcAddress(library, "ucal_getDefaultTimeZone");
+            icu.close = (IcuClose)(void *)GetProcAddress(library, "ucal_close");
+        }
+    }
+    return icu.open != NULL && icu.set_millis != NULL && icu.get != NULL &&
+           icu.transition != NULL && icu.canonical != NULL && icu.default_zone != NULL &&
+           icu.close != NULL;
+}
+
+// The offset from UTC, in seconds, where `calendar` stands.
+static int64_t icu_offset(void *calendar, int *status) {
+    // UCAL_ZONE_OFFSET and UCAL_DST_OFFSET, in milliseconds.
+    return ((int64_t)icu.get(calendar, 15, status) + icu.get(calendar, 16, status)) / 1000;
+}
+
+// The zone `name` from ICU into `zone`; false when ICU is missing or does
+// not know the zone.
+static bool icu_zone(const char *name, ZoneData *zone) {
+    uint16_t wide[128];
+    int32_t length = 0;
+    for (; name[length] != '\0'; length++) {
+        if (length == 127 || (unsigned char)name[length] >= 128) {
+            return false;
+        }
+        wide[length] = (uint16_t)name[length];
+    }
+    if (!icu_load()) {
+        return false;
+    }
+    int status = 0;
+    uint16_t canonical[128];
+    int8_t system = 0;
+    icu.canonical(wide, length, canonical, 128, &system, &status);
+    if (status > 0 || !system) {
+        return false;
+    }
+    void *calendar = icu.open(wide, length, "en_US", 1, &status);
+    if (status > 0 || calendar == NULL) {
+        return false;
+    }
+    // From 1800 to 2200, as the files and their rules give.
+    double moment = -5364662400000.0;
+    icu.set_millis(calendar, moment, &status);
+    zone->offsets[0] = icu_offset(calendar, &status);
+    for (int steps = 0; steps < 10000 && status <= 0; steps++) {
+        double next = 0;
+        if (!icu.transition(calendar, 0, &next, &status) || status > 0 ||
+            next > 7258118400000.0) {
+            break;
+        }
+        icu.set_millis(calendar, next, &status);
+        zone_add(zone, (int64_t)(next / 1000), icu_offset(calendar, &status));
+    }
+    icu.close(calendar);
+    return status <= 0;
+}
+#endif
+
 // The zone in the TZif file at `path`, as described above, or NULL with
 // `*error` set.
 List *destrier_zone_data(String *path, const TypeInfo *info, String **error) {
     FILE *file = fopen(path->bytes, "rb");
     if (file == NULL) {
-        *error = string_from_c(strerror(errno));
+        int problem = errno;
+#ifdef DESTRIER_WINDOWS
+        const char *database = "/usr/share/zoneinfo/";
+        if (strncmp(path->bytes, database, strlen(database)) == 0) {
+            ZoneData zone = {0};
+            zone.offsets = allocate_bytes(sizeof(int64_t));
+            if (icu_zone(path->bytes + strlen(database), &zone)) {
+                return zone_list(&zone, info);
+            }
+            free(zone.moments);
+            free(zone.offsets);
+        }
+#endif
+        *error = string_from_c(strerror(problem));
         return NULL;
     }
     size_t capacity = 4096, length = 0, read;
@@ -5807,19 +5932,7 @@ List *destrier_zone_data(String *path, const TypeInfo *info, String **error) {
         *error = string_from_c(problem);
         return NULL;
     }
-    size_t count = zone.count;
-    List *list = destrier_list_new(info, (int64_t)(2 * count + 2));
-    int64_t *words = (int64_t *)list->data;
-    words[0] = (int64_t)count * 2 + 1;
-    for (size_t index = 0; index < count; index++) {
-        words[1 + index] = zone.moments[index] * 2 + 1;
-    }
-    for (size_t index = 0; index <= count; index++) {
-        words[1 + count + index] = zone.offsets[index] * 2 + 1;
-    }
-    free(zone.moments);
-    free(zone.offsets);
-    return list;
+    return zone_list(&zone, info);
 }
 
 // Nanoseconds since 1970-01-01T00:00:00Z, as an Int.
@@ -5853,6 +5966,24 @@ String *destrier_local_zone(void) {
     if (variable != NULL && variable[0] != '\0') {
         return string_from_c(variable[0] == ':' ? variable + 1 : variable);
     }
+#ifdef DESTRIER_WINDOWS
+    // The zone Windows is set to, by its name in the zone database.
+    if (icu_load()) {
+        uint16_t wide[128];
+        int status = 0;
+        int32_t count = icu.default_zone(wide, 127, &status);
+        if (status <= 0 && count > 0 && count < 128) {
+            char name[128];
+            for (int32_t index = 0; index < count; index++) {
+                name[index] = wide[index] < 128 ? (char)wide[index] : '?';
+            }
+            name[count] = '\0';
+            if (strcmp(name, "Etc/Unknown") != 0) {
+                return string_from_c(name);
+            }
+        }
+    }
+#endif
     char target[4096];
     ssize_t length = readlink("/etc/localtime", target, sizeof target - 1);
     if (length > 0) {
