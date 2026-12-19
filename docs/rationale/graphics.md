@@ -36,6 +36,14 @@ SDL3 opens the window and gives keys, the pointer and resizes on Linux (X11 and 
 
 `draw` gives a scene, which the module turns into a draw list, a `List<Float>`, kept in the program's memory as plain numbers. The runtime and `destrier.js` read it there, with no JSON or text in between: pages send JSON because the DOM is text, but a frame of a game is drawn 60 times a second.
 
+## Images read when the program is built
+
+`asset("images/hero.png")` reads its file when the program is built and keeps the bytes in the program, on the desktop and in the page alike. The design first had the web build copy images beside the page and load them before the first frame; one rule for both was simpler, a missing image became a build error instead of a blank sprite, and a page had nothing to wait for. Large games may want images loaded later; `Bytes` read at run time already draw the same way.
+
+## One atlas, lit on the GPU
+
+Every image a frame draws goes into one texture, so 2D sprites and textured solids are drawn with the same pipeline and the same bind group, in as few draws as a scene with no images. Light moved from the CPU (one color a side in stage 1) to the fragment shader (Blinn-Phong for each pixel): highlights and lamps need it, and the shader is the same WGSL text on both sides.
+
 ## What comes next
 
-Text, images and models, the WebGL2 fallback, drawings inside pages, sound, shipping apps as bundles, then widgets. The plan, with the reasons for each choice, is in the design document of 2026-12-18; each stage is its own change.
+Text, models (glTF) and clicks on 3D solids, the WebGL2 fallback, drawings inside pages, sound, shipping apps as bundles, then widgets. The plan, with the reasons for each choice, is in the design document of 2026-12-18; each stage is its own change.

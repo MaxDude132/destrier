@@ -64,10 +64,11 @@ print(keys.state.lines.join(" | "))
 print(app.test().frames(30).state.time > 0.49)
 print(app.test().frames(4, seconds = 0.5).state.time)
 
-// The draw list: a clear, the 2D items, then the 3D view and its cube.
+// The draw list: a clear, the 2D items (a rectangle: transform, fill,
+// stroke, place and corner radius), then the 3D view and its cube.
 list = app.test().draw_list()
 print(list.slice(0, 5))
-print(list.slice(5, 21))
+print(list.slice(5, 26))
 print(list.length())
 
 // Colors.

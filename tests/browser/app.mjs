@@ -5,7 +5,7 @@
 // `{"frames": n}` (n animation frames, 1/60 s apart), `{"resize": [w, h]}`.
 // Prints what the last draw drew after the start and after each step:
 //
-//     title <title> | <vertices> vertices | <passes> passes | draws <2d|3d> <first>+<count>, ... | sum <the vertices' x + y + z, weighted by place>
+//     title <title> | <vertices> vertices | <passes> passes | draws <2d|3d> <first>+<count> view <view>, ... | atlas <rows copied so far> rows | sum <the vertices' x + y + z, weighted by place>
 //
 //     node tests/browser/app.mjs <folder> <name> '<steps>'
 
@@ -39,6 +39,7 @@ let width = 800;
 let height = 600;
 let last = null;
 let vertexData = null;
+let atlasRows = 0;
 const passes = [];
 
 class Canvas {
@@ -92,7 +93,8 @@ globalThis.window = { addEventListener: listen("window"), devicePixelRatio: 1 };
 globalThis.location = { href: "http://localhost/", hash: "", pathname: "/", search: "" };
 globalThis.requestAnimationFrame = (callback) => frameQueue.push(callback);
 globalThis.GPUTextureUsage = { RENDER_ATTACHMENT: 16, COPY_SRC: 1 };
-globalThis.GPUBufferUsage = { VERTEX: 32, COPY_DST: 8 };
+globalThis.GPUBufferUsage = { VERTEX: 32, UNIFORM: 64, COPY_DST: 8 };
+globalThis.GPUShaderStage = { VERTEX: 1, FRAGMENT: 2 };
 globalThis.Response = undefined;
 globalThis.fetch = async (url) => {
   const bytes = await readFile(path.join(folder, String(url)));
@@ -103,8 +105,12 @@ globalThis.fetch = async (url) => {
 const device = {
   createShaderModule: () => ({}),
   createRenderPipeline: (description) => ({ deep: description.depthStencil.depthWriteEnabled }),
+  createBindGroupLayout: () => ({}),
+  createPipelineLayout: () => ({}),
+  createBindGroup: () => ({}),
+  createSampler: () => ({}),
   createTexture: () => ({ createView: () => ({}), destroy() {} }),
-  createBuffer: ({ size }) => ({ size, data: null, destroy() {} }),
+  createBuffer: ({ size, usage }) => ({ size, usage, data: null, destroy() {} }),
   createCommandEncoder: () => {
     const recorded = [];
     return {
@@ -115,8 +121,11 @@ const device = {
           setPipeline: (pipeline) => {
             pass.deep = pipeline.deep;
           },
+          setBindGroup: (index, group, offsets) => {
+            pass.view = offsets[0] / 512;
+          },
           setVertexBuffer: () => {},
-          draw: (count, instances, first) => pass.draws.push(`${first}+${count}`),
+          draw: (count, instances, first) => pass.draws.push(`${first}+${count} view ${pass.view}`),
           end: () => {},
         };
       },
@@ -126,7 +135,10 @@ const device = {
   queue: {
     writeBuffer: (buffer, offset, data) => {
       buffer.data = Float32Array.from(data);
-      vertexData = buffer.data;
+      if (buffer.usage & GPUBufferUsage.VERTEX) vertexData = buffer.data;
+    },
+    writeTexture: (destination, data, layout, [, rows]) => {
+      atlasRows += rows;
     },
     submit: ([recorded]) => {
       passes.length = 0;
@@ -153,17 +165,17 @@ const shown = () => {
   if (!last) return `title ${document.title} | nothing drawn`;
   const vertices = last.passes.reduce(
     (most, pass) =>
-      Math.max(most, ...pass.draws.map((draw) => draw.split("+").map(Number).reduce((a, b) => a + b))),
+      Math.max(most, ...pass.draws.map((draw) => draw.split(" ")[0].split("+").map(Number).reduce((a, b) => a + b))),
     0,
   );
   const draws = last.passes.flatMap((pass) => pass.draws.map((draw) => `${pass.deep ? "3d" : "2d"} ${draw}`));
   // A sum of the drawn vertices' x, y and z (in clip space), each weighted by
   // its place, to see them move.
   let sum = 0;
-  for (let index = 0; index < vertices * 8; index += 8) {
-    sum += (vertexData[index] + vertexData[index + 1] + vertexData[index + 2]) * (index / 8 + 1);
+  for (let index = 0; index < vertices * 20; index += 20) {
+    sum += (vertexData[index] + vertexData[index + 1] + vertexData[index + 2]) * (index / 20 + 1);
   }
-  return `title ${document.title} | ${vertices} vertices | ${last.passes.length} passes | draws ${draws.join(", ")} | sum ${sum.toFixed(2)}`;
+  return `title ${document.title} | ${vertices} vertices | ${last.passes.length} passes | draws ${draws.join(", ")} | atlas ${atlasRows} rows | sum ${sum.toFixed(2)}`;
 };
 console.log(shown());
 for (const step of JSON.parse(stepsText)) {
