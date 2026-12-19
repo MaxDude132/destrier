@@ -2037,3 +2037,125 @@ fn redis_vector_index_follows_other_programs() {
     );
     vector_index_follows_other_programs("redis", &location, Some(&reset));
 }
+
+/// A vector index the program keeps (SQLite, MongoDB, Redis) is built when
+/// the program starts, in the background: a search made once it is built
+/// uses it, though no search came before.
+fn vector_index_built_at_launch(kind: &str, location: &str, reset: Option<&str>) {
+    let work = work(&format!("{kind}-vector-launch"));
+    let import = if kind == "redis" {
+        "from redis import redis\nfrom sql import SqlError".to_string()
+    } else {
+        format!("from sql import {kind}, SqlError")
+    };
+    let declaration = format!(
+        "{import}\nfrom time import Duration, sleep\n\n\
+         database Library on {location} {{\n    table Doc {{\n        title: String\n        \
+         embedding: Vector(3) (index)\n    }}\n}}\n\n\
+         fun title(doc: Doc) -> String {{\n    doc.title\n}}\n\n"
+    );
+    let filler = build(
+        &work,
+        "filler",
+        &format!(
+            "{declaration}fun one(index: Int) -> Int ! SqlError {{\n    \
+             x = index.to_float()\n    Doc.create(\"doc {{index}}\", [x, 1.0, 0.5])!.id\n}}\n\n\
+             fun run() -> Unit ! SqlError {{\n    \
+             print((0..200).to_list().map(one).all_or_failure()!.length())\n}}\n\nrun()!\n"
+        ),
+    );
+    let searcher = build(
+        &work,
+        "searcher",
+        &format!(
+            "{declaration}fun run() -> Unit ! SqlError {{\n    \
+             sleep(Duration.of_milliseconds(1500))\n    \
+             print(Doc.order_by(Doc.embedding.distance([7.0, 1.0, 0.5])).limit(1).all()!.map(title).join(\",\"))\n}}\n\nrun()!\n"
+        ),
+    );
+    if let Some(reset) = reset {
+        let reset = build(&work, "reset", reset);
+        let output = run(&work, &reset, 1);
+        assert!(
+            output.status.success(),
+            "cannot empty the database:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let filled = run(&work, &filler, 1);
+    assert_eq!(
+        String::from_utf8_lossy(&filled.stdout),
+        "200\n",
+        "the filler on {kind}:\n{}",
+        String::from_utf8_lossy(&filled.stderr)
+    );
+    let output = Command::new(&searcher)
+        .current_dir(&work)
+        .env("DESTRIER_SQL_LOG", "1")
+        .output()
+        .expect("the searcher runs");
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "doc 7\n",
+        "on {kind}:\n{log}"
+    );
+    let built = log
+        .find("built the vector index of doc.embedding (200 rows)")
+        .unwrap_or_else(|| panic!("on {kind}, the index is not built at launch:\n{log}"));
+    let used = log
+        .find("the vector index of doc.embedding proposes")
+        .unwrap_or_else(|| panic!("on {kind}, the search does not use the index:\n{log}"));
+    assert!(built < used, "on {kind}, built after the search:\n{log}");
+    assert!(
+        !log.contains("is not used"),
+        "on {kind}, the search reads every row:\n{log}"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn sqlite_vector_index_is_built_at_launch() {
+    vector_index_built_at_launch("sqlite", "sqlite(\"library.db\")", None);
+}
+
+#[test]
+fn mongo_vector_index_is_built_at_launch() {
+    let Ok(url) = std::env::var("DESTRIER_MONGO_URL") else {
+        eprintln!("skipped: set DESTRIER_MONGO_URL to test MongoDB");
+        return;
+    };
+    // A database of its own, as above.
+    let (address, options) = url.split_once('?').unwrap_or((&url, ""));
+    let host_end = address.find("://").map_or(0, |at| at + 3);
+    let host = match address[host_end..].find('/') {
+        Some(slash) => &address[..host_end + slash],
+        None => address,
+    };
+    let url = if options.is_empty() {
+        format!("{host}/dt_vector_launch")
+    } else {
+        format!("{host}/dt_vector_launch?{options}")
+    };
+    let location = format!("mongo({url:?})");
+    let reset = format!(
+        "from sql import mongo, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
+         fun run() -> Unit ! SqlError {{\n    Reset.command(\"\\{{\\\"dropDatabase\\\": 1}}\")!\n}}\n\nrun()!\n"
+    );
+    vector_index_built_at_launch("mongo", &location, Some(&reset));
+}
+
+#[test]
+fn redis_vector_index_is_built_at_launch() {
+    let Ok(url) = std::env::var("DESTRIER_REDIS_URL") else {
+        eprintln!("skipped: set DESTRIER_REDIS_URL to test tables on Redis");
+        return;
+    };
+    let _turn = redis_lock();
+    let location = format!("redis({url:?})");
+    let reset = format!(
+        "from redis import redis, RedisError\n\ndatabase Reset on {location} {{\n}}\n\n\
+         fun run() -> Unit ! RedisError {{\n    Reset.run([\"FLUSHDB\"])!\n}}\n\nrun()!\n"
+    );
+    vector_index_built_at_launch("redis", &location, Some(&reset));
+}

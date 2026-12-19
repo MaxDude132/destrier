@@ -2,8 +2,10 @@
 // 64 numbers, by cosine distance. `Doc` has no index, so every database
 // measures every row; `IndexedDoc` asks for one (`(index)`): HNSW on
 // Postgres (pgvector), VECTOR INDEX on MariaDB 11.7+, an HNSW graph the
-// program keeps on SQLite, MongoDB and Redis (built by the first search,
-// timed on its own), exact on MySQL.
+// program keeps on SQLite, MongoDB and Redis (built when the program
+// starts; the rows inserted here are taken in in the background while the
+// exact searches run; the first indexed search is timed on its own), exact
+// on MySQL.
 from sql import connect, SqlError
 from system import environment
 from time import now, Instant
