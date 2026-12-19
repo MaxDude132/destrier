@@ -1207,6 +1207,16 @@ async function runApp(instance, memory, root, settings) {
           send(`clock\n${number}\n${Date.now()}000000`);
           requestAnimationFrame(show);
         });
+      } else if (kind === "copy") {
+        navigator.clipboard?.writeText(key).catch(() => {});
+      } else if (kind === "paste") {
+        const answer = (text) => {
+          send(`pasted\n${number}\n${text}`);
+          requestAnimationFrame(show);
+        };
+        const reading = navigator.clipboard?.readText?.();
+        if (reading) reading.then(answer, () => answer(""));
+        else queueMicrotask(() => answer(""));
       } else if (kind === "load") {
         const found = localStorage.getItem(key);
         queueMicrotask(() => {
@@ -1226,7 +1236,17 @@ async function runApp(instance, memory, root, settings) {
   send(`start\n${size.width}\n${size.height}`);
   show();
   window.addEventListener("keydown", (happened) => {
-    if (happened.repeat) return;
+    // Every press, repeats too, with the keys held; then the text it types.
+    const held = (happened.shiftKey ? "s" : "") + (happened.ctrlKey ? "c" : "") +
+      (happened.altKey ? "a" : "") + (happened.metaKey ? "m" : "");
+    send(`key_press\n${graphicsKey(happened)}\n${held}\n${happened.repeat ? 1 : 0}`);
+    if (happened.key.length === 1 && !happened.ctrlKey && !happened.metaKey) {
+      send(`text\n${happened.key}`);
+    }
+    if (happened.repeat) {
+      requestAnimationFrame(show);
+      return;
+    }
     send(`key_down\n${graphicsKey(happened)}`);
     if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", " ", "Tab", "Backspace"].includes(happened.key)) {
       happened.preventDefault();

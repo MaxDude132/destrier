@@ -2593,6 +2593,91 @@ App(Count(), view, update).start()
 }
 
 #[test]
+fn widget_inputs_send_what_is_typed_ticked_chosen_and_slid() {
+    if !tools() {
+        return;
+    }
+    let work = work("widget-inputs");
+    std::fs::write(
+        work.join("form.dst"),
+        r#"from ui import App, Ui, Step, column, text_field, checkbox, choice, slider, text
+
+enum Msg {
+    Name { text: String }
+    Agreed { on: Bool }
+    Size { option: String }
+    Volume { level: Float }
+}
+
+class Form {
+    name: String = ""
+    agreed: Bool = false
+    size: String = "s"
+    volume: Float = 0.0
+}
+
+fun view(form: Form) -> Ui<Msg> {
+    column {
+        text_field(form.name, on_change = Msg.Name, label = "Name")
+        checkbox(form.agreed, on_change = Msg.Agreed, label = "I agree")
+        choice(form.size, ["s", "l"], on_change = Msg.Size, label = "Size")
+        slider(form.volume, on_change = Msg.Volume, label = "Volume")
+        text("{form.name}/{form.agreed}/{form.size}/{form.volume}", id = "shown")
+    }
+}
+
+fun update(form: Form, message: Msg) -> Step<Form, Msg> {
+    match message {
+        Msg.Name { text } => Step(form.with(name = text))
+        Msg.Agreed { on } => Step(form.with(agreed = on))
+        Msg.Size { option } => Step(form.with(size = option))
+        Msg.Volume { level } => Step(form.with(volume = level))
+    }
+}
+
+App(Form(), view, update).start()
+"#,
+    )
+    .unwrap();
+    let shown = page(
+        &work,
+        "form.dst",
+        r#"[{"type":[0,"Ada"]},{"check":1},{"check":3},{"type":[4,"40"]}]"#,
+    );
+    assert_eq!(shown.len(), 5, "{shown:?}");
+    assert!(
+        shown[0].contains(r#"id="shown">/false/s/0.0</span>"#),
+        "{}",
+        shown[0]
+    );
+    assert!(
+        shown[1].contains(r#"id="shown">Ada/false/s/0.0</span>"#),
+        "{}",
+        shown[1]
+    );
+    assert!(
+        shown[2].contains(r#"id="shown">Ada/true/s/0.0</span>"#),
+        "{}",
+        shown[2]
+    );
+    assert!(
+        shown[3].contains(r#"id="shown">Ada/true/l/0.0</span>"#),
+        "{}",
+        shown[3]
+    );
+    assert!(
+        shown[4].contains(r#"id="shown">Ada/true/l/40.0</span>"#),
+        "{}",
+        shown[4]
+    );
+    assert!(
+        shown[4].contains(r#"<input type="checkbox""#),
+        "{}",
+        shown[4]
+    );
+}
+
+#[test]
 fn widget_routes_are_rendered_ahead() {
     if !tools() {
         return;

@@ -3,7 +3,7 @@
 // JSON: `{"click": "button text"}`, `{"type": ["input index", "text"]}`,
 // `{"fill": ["field name", "text"]}` (an input or textarea; for a select,
 // the value or list of values to choose), `{"tick": "field name"}` (a
-// checkbox), `{"point": [x, y]}` (a click at that point of the first
+// checkbox), `{"check": input index}` (a checkbox or radio button by index), `{"point": [x, y]}` (a click at that point of the first
 // canvas, in its own pixels), `{"submit": form index}`, `{"wait": milliseconds}`, `{"head": 1}` (prints
 // the title and the tags added to the head instead), `{"link": "link text"}`
 // (a click on an `a`), `{"back": true}`, `{"forward": true}`. Prints the
@@ -429,6 +429,12 @@ for (const step of JSON.parse(stepsText)) {
     for (const listener of canvas.listeners.pointerdown ?? []) {
       listener({ target: canvas, clientX: x, clientY: y, button: 0, preventDefault() {} });
     }
+  } else if (step.check !== undefined) {
+    // A click on the input at that index: a checkbox flips, a radio button
+    // is chosen.
+    const input = all(root, "input")[step.check];
+    input.checked = input.getAttribute("type") === "radio" ? true : !input.checked;
+    input.dispatch("change");
   } else if (step.tick !== undefined) {
     const found = named(root, step.tick);
     found.checked = !found.checked;

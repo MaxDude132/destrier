@@ -48,7 +48,7 @@ from graphics import Color,
     TextStyle,
     text_size,
     scene_text
-from graphics import App as Window, Step as Moved, Command as Order, Align as Lined, Key, Every
+from graphics import App as Window, Step as Moved, Command as Order, Align as Lined, Key, Every, KeyPress
 from browser import Html, Attribute, Handler, Page, PageRoute, PageTest, Location, Head, HeadTag
 from browser import Step, Command, Fetched, FormProblem, url_for, html_text
 from browser import fetch, upload, after, save, load, remove, title, language, go, replace, back
@@ -76,6 +76,44 @@ enum Ui<M> {
     Rule { look: Look<M> }
     // Empty room taking a share of what is left.
     Space { grow: Int, look: Look<M> }
+    // A box to type text in: one line, or `lines` lines; with a label
+    // above it and an error under it when they are not empty.
+    Field {
+        value: String
+        kind: FieldKind
+        placeholder: String
+        lines: Int
+        label: String
+        error: String
+        enabled: Bool
+        changed: List<Edit<M>>
+        submitted: List<Tap<M>>
+        look: Look<M>
+    }
+    // A box to tick, with its label beside it.
+    Check { checked: Bool, label: String, enabled: Bool, toggled: List<Toggle<M>>, look: Look<M> }
+    // One of several options (their values and the text shown for each),
+    // `selected` the value chosen.
+    Choice {
+        selected: String
+        options: List<Pair<String, String>>
+        label: String
+        enabled: Bool
+        changed: List<Edit<M>>
+        look: Look<M>
+    }
+    // A number between `minimum` and `maximum`, in steps of `step`, set
+    // by dragging.
+    Slider {
+        value: Float
+        minimum: Float
+        maximum: Float
+        step: Float
+        label: String
+        enabled: Bool
+        moved: List<Slide<M>>
+        look: Look<M>
+    }
 
     // Text as a widget: a string written where a widget goes, such as a
     // line of a block (`column { "Hello" }`), is this.
@@ -129,6 +167,33 @@ class Look<M> {
 // A message a click sends.
 class Tap<M> {
     message: M
+}
+
+// The message a change of text sends, made from the new text.
+class Edit<M> {
+    make: (String) -> M
+}
+
+// The message a box ticked or unticked sends.
+class Toggle<M> {
+    make: (Bool) -> M
+}
+
+// The message a slider moved sends.
+class Slide<M> {
+    make: (Float) -> M
+}
+
+// What a text field holds, for the keyboard a phone shows and how the text
+// is shown (a password's as dots).
+enum FieldKind {
+    Text
+    Password
+    Email
+    Number
+    Search
+    Url
+    Phone
 }
 
 // ----- Styles -------------------------------------------------------------------
@@ -732,6 +797,139 @@ fun link<M>(
     Ui.Link(to, content, Look(style, id, tooltip, hidden, label))
 }
 
+// ----- Inputs -------------------------------------------------------------------
+//
+// Inputs are controlled, as everything else is: `value` comes from the
+// state, and `on_change` sends the text, ticked state, option or number the
+// person gave, for `update` to keep. Without `on_change`, an input shows
+// its value and cannot be changed.
+
+// A box to type a line of text in. `on_submit` is sent when Enter is
+// pressed in it; `error` shows under it, in the theme's error color.
+fun text_field<M>(
+    value: String,
+    on_change: ((String) -> M)? = none,
+    label: String = "",
+    placeholder: String = "",
+    kind: FieldKind = FieldKind.Text,
+    on_submit: M? = none,
+    enabled: Bool = true,
+    error: String = "",
+    style: Style = Style(),
+    width: Int? = none,
+    fill_width: Bool? = none,
+    grow: Int? = none,
+    id: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+) -> Ui<M> {
+    given = Style(width = width, fill_width = fill_width, grow = grow)
+    changed = if enabled { edits(on_change) } else { [] }
+    submitted = if enabled { listed(on_submit) } else { [] }
+    Ui.Field(value, kind, placeholder, 1, label, error, enabled, changed, submitted, Look(style.merge(given), id, tooltip, hidden))
+}
+
+// A box to type several lines of text in, `lines` lines tall.
+fun text_area<M>(
+    value: String,
+    on_change: ((String) -> M)? = none,
+    label: String = "",
+    placeholder: String = "",
+    lines: Int = 4,
+    enabled: Bool = true,
+    error: String = "",
+    style: Style = Style(),
+    width: Int? = none,
+    fill_width: Bool? = none,
+    grow: Int? = none,
+    id: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+) -> Ui<M> {
+    given = Style(width = width, fill_width = fill_width, grow = grow)
+    changed = if enabled { edits(on_change) } else { [] }
+    none_sent: List<Tap<M>> = []
+    Ui.Field(value, FieldKind.Text, placeholder, lines.maximum(2), label, error, enabled, changed, none_sent, Look(style.merge(given), id, tooltip, hidden))
+}
+
+// A box to tick, with `label` beside it; `on_change` gets the new state.
+fun checkbox<M>(
+    checked: Bool,
+    on_change: ((Bool) -> M)? = none,
+    label: String = "",
+    enabled: Bool = true,
+    style: Style = Style(),
+    id: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+) -> Ui<M> {
+    toggled: List<Toggle<M>> = if enabled {
+        on_change? { [Toggle(on_change)] } else { [] }
+    } else {
+        []
+    }
+    Ui.Check(checked, label, enabled, toggled, Look(style, id, tooltip, hidden))
+}
+
+// One of `options`, `selected` the one chosen, shown as a group of round
+// buttons; `names` gives the text shown for an option (the option itself
+// when it has none). `on_change` gets the option chosen.
+fun choice<M>(
+    selected: String,
+    options: List<String>,
+    on_change: ((String) -> M)? = none,
+    label: String = "",
+    names: Map<String, String> = Map(),
+    enabled: Bool = true,
+    style: Style = Style(),
+    id: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+) -> Ui<M> {
+    fun named(option: String) -> Pair<String, String> {
+        option -> (names.get(option) ?? option)
+    }
+    changed = if enabled { edits(on_change) } else { [] }
+    Ui.Choice(selected, options.map(named), label, enabled, changed, Look(style, id, tooltip, hidden))
+}
+
+// A number from `minimum` to `maximum`, in steps of `step`, set by
+// dragging (or with the arrow keys).
+fun slider<M>(
+    value: Float,
+    on_change: ((Float) -> M)? = none,
+    minimum: Float = 0.0,
+    maximum: Float = 100.0,
+    step: Float = 1.0,
+    label: String = "",
+    enabled: Bool = true,
+    style: Style = Style(),
+    width: Int? = none,
+    fill_width: Bool? = none,
+    id: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+) -> Ui<M> {
+    moved: List<Slide<M>> = if enabled {
+        on_change? { [Slide(on_change)] } else { [] }
+    } else {
+        []
+    }
+    given = Style(width = width, fill_width = fill_width)
+    Ui.Slider(value, minimum, maximum, step, label, enabled, moved, Look(style.merge(given), id, tooltip, hidden))
+}
+
+private fun sent_on_enter<M>(ui: Ui<M>) -> List<Tap<M>> {
+    match ui {
+        Ui.Field { submitted, .. } => submitted
+        _ => []
+    }
+}
+
+private fun edits<M>(make: ((String) -> M)?) -> List<Edit<M>> {
+    make? { [Edit(make)] } else { [] }
+}
+
 private fun listed<M>(message: M?) -> List<Tap<M>> {
     message? { [Tap(message)] } else { [] }
 }
@@ -834,6 +1032,67 @@ class AppTest<S, M> {
         found? { self.send(found) } else { self }
     }
 
+    // The app after `text` was typed into the text field or area whose
+    // `id` or label is `target`, its text replaced: its `on_change` gets
+    // `text`. Unchanged when there is none, or it is turned off.
+    fun type_into(target: String, text: String) -> AppTest<S, M> {
+        match input_by(self.view(), target) {
+            none => self
+            Ui.Field { changed, .. } => self.sent(changed.first(), text)
+            _ => self
+        }
+    }
+
+    // The app after Enter was pressed in the text field `target`.
+    fun submit(target: String) -> AppTest<S, M> {
+        match input_by(self.view(), target) {
+            none => self
+            Ui.Field { submitted, .. } => match submitted.first() {
+                none => self
+                tap => self.send(tap.message)
+            }
+            _ => self
+        }
+    }
+
+    // The app after a click on the checkbox `target` (by `id` or label).
+    fun check(target: String) -> AppTest<S, M> {
+        match input_by(self.view(), target) {
+            none => self
+            Ui.Check { checked, toggled, .. } => match toggled.first() {
+                none => self
+                toggle => self.send(toggle.make(!checked))
+            }
+            _ => self
+        }
+    }
+
+    // The app after `option` was chosen in the choice `target`.
+    fun choose(target: String, option: String) -> AppTest<S, M> {
+        match input_by(self.view(), target) {
+            none => self
+            Ui.Choice { changed, .. } => self.sent(changed.first(), option)
+            _ => self
+        }
+    }
+
+    // The app after the slider `target` was moved to `value`.
+    fun slide(target: String, value: Float) -> AppTest<S, M> {
+        match input_by(self.view(), target) {
+            none => self
+            Ui.Slider { moved, .. } => match moved.first() {
+                none => self
+                slide => self.send(slide.make(value))
+            }
+            _ => self
+        }
+    }
+
+    // The app after `edit` (when there is one) made a message of `text`.
+    fun sent(edit: Edit<M>?, text: String) -> AppTest<S, M> {
+        edit? { self.send(edit.make(text)) } else { self }
+    }
+
     // The app after it went to `url`, as after a click on a link.
     fun open(url: String) -> AppTest<S, M> {
         tested(self.app, self.page.open(url))
@@ -866,6 +1125,12 @@ class AppTest<S, M> {
         )
     }
 
+    // The app in a window `width` by `height` pixels, for tests of what the
+    // desktop does: clicks, keys, typed text, the wheel.
+    fun window(width: Float = 960.0, height: Float = 720.0) -> WindowTest<S, M> {
+        WindowTest(self.app, desk_of(self, width, height))
+    }
+
     // The app after a click at (`x`, `y`) in its window, `width` by
     // `height` pixels: the topmost widget there that takes clicks sends its
     // message, or its link is followed. Unchanged when there is none.
@@ -879,6 +1144,70 @@ class AppTest<S, M> {
         } else {
             self
         }
+    }
+}
+
+// An app in a window, for tests: `tap`, `press` keys, `type_text`, turn
+// the `wheel`, and look at `state` and `text()` (the window's scene as
+// text). The renderer's own state (the focus, the caret, scroll offsets)
+// is kept as in a real window; what `copy` puts on the clipboard is in
+// `clipboard`.
+class WindowTest<S, M> {
+    app: App<S, M>
+    desk: Desk<S>
+    clipboard: String = ""
+
+    // The app's state.
+    fun state() -> S {
+        self.desk.state
+    }
+
+    // The window after a click at (`x`, `y`): the pointer down, then up.
+    fun tap(x: Float, y: Float) -> WindowTest<S, M> {
+        at = Point(x, y)
+        self.felt(of_app(self.app, Felt.Down(at))).felt(of_app(self.app, Felt.Up(at)))
+    }
+
+    // The window after the pointer went down at (`x`, `y`), moved to
+    // (`to_x`, `to_y`) and went up there.
+    fun drag(x: Float, y: Float, to_x: Float, to_y: Float) -> WindowTest<S, M> {
+        to = Point(to_x, to_y)
+        self.felt(of_app(self.app, Felt.Down(Point(x, y)))).felt(of_app(self.app, Felt.Moved(to))).felt(of_app(self.app, Felt.Up(to)))
+    }
+
+    // The window after a key press: `press(Key.Tab)`, `press(Key.Left,
+    // shift = true)`, `press(Key.Letter("v"), shortcut = true)`.
+    fun press(key: Key, shift: Bool = false, shortcut: Bool = false) -> WindowTest<S, M> {
+        self.felt(of_app(self.app, Felt.Pressed(KeyPress(key, shift, shortcut))))
+    }
+
+    // The window after `text` was typed.
+    fun type_text(text: String) -> WindowTest<S, M> {
+        self.felt(of_app(self.app, Felt.Typed(text)))
+    }
+
+    // The window after the wheel turned by `dy` pixels at (`x`, `y`).
+    fun wheel(x: Float, y: Float, dy: Float) -> WindowTest<S, M> {
+        self.felt(of_app(self.app, Felt.Wheeled(Point(x, y), Point(0.0, dy))))
+    }
+
+    // What the window shows, as `graphics`'s `scene_text` writes a scene.
+    fun text() -> String {
+        scene_text(Scene(self.app.theme.surface, laid_out(self.app, self.desk).drawings))
+    }
+
+    // The window after `felt`, and what it led to.
+    fun felt(felt: Felt<M>) -> WindowTest<S, M> {
+        step = felt_step(self.app, self.desk, felt)
+        fun follow(sofar: WindowTest<S, M>, order: Order<Felt<M>>) -> WindowTest<S, M> {
+            match order {
+                Order.Send { message } => sofar.felt(message)
+                Order.Copy { text } => sofar.with(clipboard = text)
+                Order.Paste { done } => sofar.felt(done(sofar.clipboard))
+                _ => sofar
+            }
+        }
+        step.run.fold(self.with(desk = step.state), follow)
     }
 }
 
@@ -898,6 +1227,27 @@ private fun desk_of<S, M>(test: AppTest<S, M>, width: Float, height: Float) -> D
 
 private fun tested<S, M>(app: App<S, M>, page: PageTest<S, M>) -> AppTest<S, M> {
     AppTest(app, page.state, page.run, page.location, page)
+}
+
+// The first input, depth first, whose `id` or label is `target`.
+private fun input_by<M>(ui: Ui<M>, target: String) -> Ui<M>? {
+    look = look_of(ui)
+    named = look.id == target || words_of(ui) == target
+    is_input = match ui {
+        Ui.Field { .. } => true
+        Ui.Check { .. } => true
+        Ui.Choice { .. } => true
+        Ui.Slider { .. } => true
+        _ => false
+    }
+    if is_input && named {
+        return ui
+    }
+    fun inner(found: Ui<M>?, each: Ui<M>) -> Ui<M>? {
+        found ?? input_by(each, target)
+    }
+    none_yet: Ui<M>? = none
+    children_of(ui).fold(none_yet, inner)
 }
 
 // The message of the first clickable widget named `target` by its id or
@@ -927,6 +1277,10 @@ private fun look_of<M>(ui: Ui<M>) -> Look<M> {
         Ui.Link { to, items, look } => look
         Ui.Rule { look } => look
         Ui.Space { grow, look } => look
+        Ui.Field { look, .. } => look
+        Ui.Check { look, .. } => look
+        Ui.Choice { look, .. } => look
+        Ui.Slider { look, .. } => look
     }
 }
 
@@ -944,6 +1298,10 @@ private fun words_of<M>(ui: Ui<M>) -> String {
     match ui {
         Ui.Words { text, role, look } => text
         Ui.Picture { source, description, look } => description
+        Ui.Field { label, .. } => label
+        Ui.Check { label, .. } => label
+        Ui.Choice { label, .. } => label
+        Ui.Slider { label, .. } => label
         _ => children_of(ui).map(words_of).join(" ")
     }
 }
@@ -985,6 +1343,40 @@ private fun outline<M>(ui: Ui<M>, indent: String) -> List<String> {
         Ui.Link { to, items, look } => items.fold(["{indent}link {to}{look_text(look)}"], inner)
         Ui.Rule { look } => ["{indent}divider"]
         Ui.Space { grow, look } => ["{indent}spacer"]
+        Ui.Field { value, kind, lines, label, error, enabled, look, .. } => {
+            name = if lines > 1 { "text_area" } else { "text_field" }
+            shown_kind = match kind {
+                FieldKind.Text => ""
+                FieldKind.Password => " password"
+                FieldKind.Email => " email"
+                FieldKind.Number => " number"
+                FieldKind.Search => " search"
+                FieldKind.Url => " url"
+                FieldKind.Phone => " phone"
+            }
+            titled = if label != "" { " \"{label}\"" } else { "" }
+            off = if enabled { "" } else { " (off)" }
+            wrong = if error != "" { " error \"{error}\"" } else { "" }
+            ["{indent}{name}{shown_kind}{titled} = \"{value}\"{off}{wrong}{look_text(look)}"]
+        }
+        Ui.Check { checked, label, enabled, look, .. } => {
+            mark = if checked { "[x]" } else { "[ ]" }
+            off = if enabled { "" } else { " (off)" }
+            ["{indent}checkbox {mark} \"{label}\"{off}{look_text(look)}"]
+        }
+        Ui.Choice { selected, options, label, enabled, look, .. } => {
+            fun shown(option: Pair<String, String>) -> String {
+                if option.first == selected { "({option.second})" } else { option.second }
+            }
+            titled = if label != "" { " \"{label}\"" } else { "" }
+            off = if enabled { "" } else { " (off)" }
+            ["{indent}choice{titled} {options.map(shown).join(" | ")}{off}{look_text(look)}"]
+        }
+        Ui.Slider { value, minimum, maximum, label, enabled, look, .. } => {
+            titled = if label != "" { " \"{label}\"" } else { "" }
+            off = if enabled { "" } else { " (off)" }
+            ["{indent}slider{titled} {value} of {minimum}..{maximum}{off}{look_text(look)}"]
+        }
     }
 }
 
@@ -1126,7 +1518,136 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
             }
             element("div", "spacer", spread, [Attribute.Property("aria-hidden", "true")], [])
         }
+        Ui.Field { value, kind, placeholder, lines, label, error, enabled, changed, .. } => {
+            submitted = sent_on_enter(ui)
+            look = look_of(ui)
+            fun typed(edit: Edit<M>) -> Attribute<M> {
+                Attribute.Event("input", Handler.Value(edit.make))
+            }
+            fun entered(tap: Tap<M>) -> Attribute<M> {
+                fun on_enter(key: String) -> M? {
+                    if key == "Enter" { tap.message } else { none }
+                }
+                Attribute.Event("keydown", Handler.Maybe(on_enter))
+            }
+            kind_name = match kind {
+                FieldKind.Text => "text"
+                FieldKind.Password => "password"
+                FieldKind.Email => "email"
+                FieldKind.Number => "number"
+                FieldKind.Search => "search"
+                FieldKind.Url => "url"
+                FieldKind.Phone => "tel"
+            }
+            shared: List<Attribute<M>> = [
+                Attribute.Property("class", "ui-input"),
+                Attribute.Property("value", value),
+                if placeholder != "" { Attribute.Property("placeholder", placeholder) },
+                Attribute.Flag("disabled", !enabled),
+                Attribute.Flag("readonly", enabled && changed.is_empty()),
+                if error != "" { Attribute.Property("aria-invalid", "true") },
+            ] + changed.map(typed)
+            box: Html<M> = if lines > 1 {
+                text: Html<M> = Html.Text(value)
+                Html.Element("textarea", shared + [Attribute.Property("rows", "{lines}")], [text])
+            } else {
+                Html.Element("input", [Attribute.Property("type", kind_name)] + shared + submitted.map(entered), [])
+            }
+            element("label", "field", look, [], field_parts(label, box, error))
+        }
+        Ui.Check { checked, label, enabled, toggled, look } => {
+            fun ticked(toggle: Toggle<M>) -> Attribute<M> {
+                Attribute.Event("change", Handler.Checked(toggle.make))
+            }
+            box: Html<M> = Html.Element(
+                "input",
+                [
+                    Attribute.Property("type", "checkbox"),
+                    Attribute.Property("class", "ui-box"),
+                    Attribute.Flag("checked", checked),
+                    Attribute.Flag("disabled", !enabled || toggled.is_empty()),
+                ] + toggled.map(ticked),
+                [],
+            )
+            words: Html<M> = Html.Text(label)
+            text: Html<M> = Html.Element("span", [], [words])
+            element("label", "check", look, [], [Lowered(box, []), Lowered(text, [])])
+        }
+        Ui.Choice { selected, options, label, enabled, changed, look } => {
+            group = if look.id != "" { look.id } else { "c" + digest(options.map(first_of).join("\n")) }
+            fun picked(edit: Edit<M>) -> Attribute<M> {
+                Attribute.Event("change", Handler.Value(edit.make))
+            }
+            fun option(each: Pair<String, String>) -> Lowered<M> {
+                button: Html<M> = Html.Element(
+                    "input",
+                    [
+                        Attribute.Property("type", "radio"),
+                        Attribute.Property("class", "ui-radio"),
+                        Attribute.Property("name", group),
+                        Attribute.Property("value", each.first),
+                        Attribute.Flag("checked", each.first == selected),
+                        Attribute.Flag("disabled", !enabled || changed.is_empty()),
+                    ] + changed.map(picked),
+                    [],
+                )
+                words: Html<M> = Html.Text(each.second)
+                text: Html<M> = Html.Element("span", [], [words])
+                Lowered(Html.Element("label", [Attribute.Property("class", "ui-option")], [button, text]), [])
+            }
+            legend_words: Html<M> = Html.Text(label)
+            legend: List<Lowered<M>> = if label != "" {
+                [Lowered(Html.Element("legend", [Attribute.Property("class", "ui-field-label")], [legend_words]), [])]
+            } else {
+                []
+            }
+            element("fieldset", "choice", look, [], legend + options.map(option))
+        }
+        Ui.Slider { value, minimum, maximum, step, label, enabled, moved, look } => {
+            fun slid(slide: Slide<M>) -> Attribute<M> {
+                fun read(text: String) -> M {
+                    slide.make(text.to_float() ?? value)
+                }
+                Attribute.Event("input", Handler.Value(read))
+            }
+            box: Html<M> = Html.Element(
+                "input",
+                [
+                    Attribute.Property("type", "range"),
+                    Attribute.Property("class", "ui-slider"),
+                    Attribute.Property("min", "{minimum}"),
+                    Attribute.Property("max", "{maximum}"),
+                    Attribute.Property("step", "{step}"),
+                    Attribute.Property("value", "{value}"),
+                    Attribute.Flag("disabled", !enabled || moved.is_empty()),
+                ] + moved.map(slid),
+                [],
+            )
+            element("label", "field", look, [], field_parts(label, box, ""))
+        }
     }
+}
+
+private fun first_of(pair: Pair<String, String>) -> String {
+    pair.first
+}
+
+// A field's parts: its label (when it has one), its box, and its error
+// (when it has one).
+private fun field_parts<M>(label: String, box: Html<M>, error: String) -> List<Lowered<M>> {
+    label_words: Html<M> = Html.Text(label)
+    error_words: Html<M> = Html.Text(error)
+    titled: List<Lowered<M>> = if label != "" {
+        [Lowered(Html.Element("span", [Attribute.Property("class", "ui-field-label")], [label_words]), [])]
+    } else {
+        []
+    }
+    wrong: List<Lowered<M>> = if error != "" {
+        [Lowered(Html.Element("span", [Attribute.Property("class", "ui-field-error"), Attribute.Property("role", "alert")], [error_words]), [])]
+    } else {
+        []
+    }
+    titled + [Lowered(box, [])] + wrong
 }
 
 // The HTML element of a role, or `plain` for none.
@@ -1360,7 +1881,18 @@ private fun base_css(theme: Theme, dark: Theme?) -> String {
         ".ui-link\{color:var(--ui-primary)}" +
         ".ui-divider\{border:none;border-top:1px solid var(--ui-outline);margin:0;align-self:stretch}" +
         ".ui-image\{max-width:100%;display:block}" +
-        ".ui-spacer\{flex-shrink:0}"
+        ".ui-spacer\{flex-shrink:0}" +
+        ".ui-field\{display:flex;flex-direction:column;gap:4px;width:240px;max-width:100%}" +
+        ".ui-field-label\{font-size:.875em;color:var(--ui-muted);padding:0}" +
+        ".ui-field-error\{font-size:.875em;color:var(--ui-error)}" +
+        ".ui-input\{font:inherit;color:inherit;background:var(--ui-surface);border:1px solid var(--ui-outline);border-radius:var(--ui-corner);padding:.5em .75em;width:100%;resize:vertical}" +
+        ".ui-input:focus\{outline:none;border-color:var(--ui-primary);box-shadow:0 0 0 1px var(--ui-primary)}" +
+        ".ui-input[aria-invalid]\{border-color:var(--ui-error)}" +
+        ".ui-input:disabled,.ui-check:has(:disabled),.ui-choice:disabled,.ui-slider:disabled\{opacity:.5}" +
+        ".ui-check,.ui-option\{display:inline-flex;align-items:center;gap:8px;cursor:pointer}" +
+        ".ui-box,.ui-radio,.ui-slider\{accent-color:var(--ui-primary);margin:0}.ui-box,.ui-radio\{width:18px;height:18px}" +
+        ".ui-choice\{display:flex;flex-direction:column;align-items:flex-start;gap:4px;border:none;margin:0;padding:0;min-width:0}" +
+        ".ui-slider\{width:100%}"
 }
 
 private fun theme_variables(theme: Theme) -> String {
@@ -1403,6 +1935,14 @@ private class Desk<S> {
     down: String
     // Scroll offsets by path ("" is the window).
     offsets: Map<String, Float>
+    // The widget with the keyboard's focus, by its path; empty for none.
+    focus: String = ""
+    // In a focused text field: the caret and the other end of the
+    // selection, in characters.
+    caret: Int = 0
+    anchor: Int = 0
+    // The focus came from the keyboard (Tab): it is ringed.
+    ringed: Bool = false
 }
 
 // What reaches the window's `update`: the app's messages, and the events
@@ -1415,6 +1955,8 @@ private enum Felt<M> {
     Moved { at: Point }
     Resized { size: Size }
     Wheeled { at: Point, by: Point }
+    Pressed { press: KeyPress }
+    Typed { text: String }
 }
 
 // Runs the app in a window until it is closed.
@@ -1456,6 +1998,12 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
         // (Through `app`, so that the compiler knows its `M`.)
         of_app(app, Felt.Wheeled(at, by))
     }
+    fun keyed(press: KeyPress) -> Felt<M> {
+        of_app(app, Felt.Pressed(press))
+    }
+    fun typed(text: String) -> Felt<M> {
+        of_app(app, Felt.Typed(text))
+    }
     title = if app.head.title == "" { "Destrier" } else { app.head.title }
     started: Felt<M> = Felt.Started
     no_frames: ((Float) -> Felt<M>)? = none
@@ -1473,6 +2021,8 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
         no_frames,
         no_keys,
         no_keys,
+        keyed,
+        typed,
         down,
         up,
         moved,
@@ -1526,8 +2076,20 @@ private fun felt_step<S, M>(
         }
         Felt.Down { at } => {
             found = pressable_at(laid_out(app, desk).hits, at)
-            path = found? { found.path } else { "" }
-            stay(app, desk.with(pointer = at, down = path))
+            pointed = desk.with(pointer = at)
+            found? {
+                held = pointed.with(down = found.path, focus = found.path, ringed = false)
+                match found.ui {
+                    Ui.Field { value, lines, kind, .. } => {
+                        caret = caret_at(found, shown_value(value, kind), lines, at)
+                        stay(app, held.with(caret = caret, anchor = caret))
+                    }
+                    Ui.Slider { .. } => slid_to(app, held, found, at.x)
+                    _ => stay(app, held)
+                }
+            } else {
+                stay(app, pointed.with(down = "", focus = ""))
+            }
         }
         Felt.Up { at } => {
             found = pressable_at(laid_out(app, desk).hits, at)
@@ -1542,7 +2104,22 @@ private fun felt_step<S, M>(
                 stay(app, released)
             }
         }
-        Felt.Moved { at } => stay(app, desk.with(pointer = at))
+        Felt.Moved { at } => {
+            moved = desk.with(pointer = at)
+            // Dragging a slider.
+            if desk.down == "" {
+                return stay(app, moved)
+            }
+            found = hit_by(laid_out(app, desk).hits, desk.down)
+            found? {
+                match found.ui {
+                    Ui.Slider { .. } => slid_to(app, moved, found, at.x)
+                    _ => stay(app, moved)
+                }
+            } else {
+                stay(app, moved)
+            }
+        }
         Felt.Resized { size } => stay(app, desk.with(size = size))
         Felt.Wheeled { at, by } => {
             found = scroller_at(laid_out(app, desk).hits, at)
@@ -1555,17 +2132,345 @@ private fun felt_step<S, M>(
                 stay(app, desk)
             }
         }
+        Felt.Pressed { press } => keyed(app, desk, press)
+        Felt.Typed { text } => {
+            found = if desk.focus == "" { none } else { hit_by(laid_out(app, desk).hits, desk.focus) }
+            found? {
+                match found.ui {
+                    Ui.Field { value, lines, .. } => {
+                        // One line takes no line breaks.
+                        given = if lines > 1 { text } else { text.replace("\n", " ") }
+                        edited(app, desk, found, typed_in(value, desk, given))
+                    }
+                    _ => stay(app, desk)
+                }
+            } else {
+                stay(app, desk)
+            }
+        }
     }
 }
 
-// A click on `hit`: its message, or its link followed.
+// A click (or Enter or Space) on `hit`: its message, its link followed,
+// its box ticked, its option chosen.
 private fun pressed<S, M>(app: App<S, M>, desk: Desk<S>, hit: Hit<M>) -> Moved<Desk<S>, Felt<M>> {
-    match hit.clicked.first() {
-        none => obeyed(app, desk, [Command.Go(hit.link)])
-        tap => {
-            sent: Felt<M> = Felt.Message(tap.message)
-            Moved(desk, [Order.Send(sent)])
+    match hit.ui {
+        Ui.Check { checked, toggled, .. } => match toggled.first() {
+            none => stay(app, desk)
+            toggle => sending(app, desk, toggle.make(!checked))
         }
+        Ui.Choice { options, changed, .. } => {
+            option = options.get(hit.option)
+            match changed.first() {
+                none => stay(app, desk)
+                edit => option? {
+                    sending(app, desk, edit.make(option.first))
+                } else {
+                    stay(app, desk)
+                }
+            }
+        }
+        Ui.Field { .. } => stay(app, desk)
+        Ui.Slider { .. } => stay(app, desk)
+        _ => match hit.clicked.first() {
+            none => if hit.link != "" { obeyed(app, desk, [Command.Go(hit.link)]) } else { stay(app, desk) }
+            tap => sending(app, desk, tap.message)
+        }
+    }
+}
+
+private fun sending<S, M>(app: App<S, M>, desk: Desk<S>, message: M) -> Moved<Desk<S>, Felt<M>> {
+    sent: Felt<M> = Felt.Message(message)
+    Moved(desk, [Order.Send(sent)])
+}
+
+// A slider moved to where `x` is along it.
+private fun slid_to<S, M>(app: App<S, M>, desk: Desk<S>, hit: Hit<M>, x: Float) -> Moved<Desk<S>, Felt<M>> {
+    match hit.ui {
+        Ui.Slider { minimum, maximum, step, moved, .. } => match moved.first() {
+            none => stay(app, desk)
+            slide => {
+                share = ((x - hit.text_x) / (hit.width - 2.0 * (hit.text_x - hit.x)).maximum(1.0)).maximum(0.0).minimum(1.0)
+                sending(app, desk, slide.make(stepped(minimum + share * (maximum - minimum), minimum, maximum, step)))
+            }
+        }
+        _ => stay(app, desk)
+    }
+}
+
+// `value` on a step from `minimum`, between the ends.
+private fun stepped(value: Float, minimum: Float, maximum: Float, step: Float) -> Float {
+    on_step = if step > 0.0 { minimum + ((value - minimum) / step).round() * step } else { value }
+    on_step.maximum(minimum).minimum(maximum)
+}
+
+// The text a field shows for `value`: a password's as dots.
+private fun shown_value(value: String, kind: FieldKind) -> String {
+    match kind {
+        FieldKind.Password => "•".repeat(value.length())
+        _ => value
+    }
+}
+
+// The caret's place in `text` nearest to `point`, in a field drawn as `hit`
+// says.
+private fun caret_at<M>(hit: Hit<M>, text: String, lines: Int, point: Point) -> Int {
+    rows = text.split("\n")
+    tall = hit.size * hit.line_height
+    row = if lines > 1 { ((point.y - hit.text_y) / tall).floor().maximum(0.0) } else { 0.0 }
+    index = whole(row, 0).minimum(rows.length() - 1).maximum(0)
+    line = rows.get(index) ?? ""
+    fun before(found: Int, each: String) -> Int {
+        found + each.length() + 1
+    }
+    start = rows.slice(0, index).fold(0, before)
+    fun nearest(found: Pair<Int, Float>, column: Int) -> Pair<Int, Float> {
+        x = hit.text_x + text_size(line.slice(0, column), size = hit.size).width
+        away = (x - point.x).absolute()
+        if away < found.second { column -> away } else { found }
+    }
+    best = (0..line.length() + 1).fold(0 -> 1000000000.0, nearest)
+    start + best.first
+}
+
+// A text field changed to `edit`'s text, its caret moved: the field's
+// `on_change` gets the text.
+private fun edited<S, M>(app: App<S, M>, desk: Desk<S>, hit: Hit<M>, edit: Pair<String, Int>) -> Moved<Desk<S>, Felt<M>> {
+    moved = desk.with(caret = edit.second, anchor = edit.second)
+    match hit.ui {
+        Ui.Field { value, changed, .. } => {
+            if edit.first == value {
+                return stay(app, moved)
+            }
+            match changed.first() {
+                none => stay(app, desk)
+                change => sending(app, moved, change.make(edit.first))
+            }
+        }
+        _ => stay(app, desk)
+    }
+}
+
+// The selection's two ends in `value`, in order.
+private fun selection<S>(value: String, desk: Desk<S>) -> Pair<Int, Int> {
+    length = value.length()
+    caret = desk.caret.minimum(length).maximum(0)
+    anchor = desk.anchor.minimum(length).maximum(0)
+    caret.minimum(anchor) -> caret.maximum(anchor)
+}
+
+// `value` with `text` typed over the selection, and the caret after it.
+private fun typed_in<S>(value: String, desk: Desk<S>, text: String) -> Pair<String, Int> {
+    ends = selection(value, desk)
+    (value.slice(0, ends.first) + text + value.slice(ends.second, value.length())) -> (ends.first + text.length())
+}
+
+// The window after a key press: Tab moves the focus, Escape drops it, and
+// the focused widget gets the rest.
+private fun keyed<S, M>(app: App<S, M>, desk: Desk<S>, press: KeyPress) -> Moved<Desk<S>, Felt<M>> {
+    hits = laid_out(app, desk).hits
+    fun takes(hit: Hit<M>) -> Bool {
+        hit.takes()
+    }
+    taking = hits.filter(takes)
+    match press.key {
+        Key.Tab => {
+            fun here(found: Int, index: Int) -> Int {
+                match taking.get(index) {
+                    none => found
+                    hit => if hit.path == desk.focus { index } else { found }
+                }
+            }
+            at = (0..taking.length()).fold(-1, here)
+            count = taking.length()
+            next = if count == 0 {
+                -1
+            } else if press.shift {
+                if at <= 0 { count - 1 } else { at - 1 }
+            } else {
+                if at + 1 >= count { 0 } else { at + 1 }
+            }
+            match taking.get(next) {
+                none => stay(app, desk)
+                hit => {
+                    end = match hit.ui {
+                        Ui.Field { value, .. } => value.length()
+                        _ => 0
+                    }
+                    stay(app, desk.with(focus = hit.path, ringed = true, caret = end, anchor = 0))
+                }
+            }
+        }
+        Key.Escape => stay(app, desk.with(focus = "", ringed = false))
+        _ => {
+            found = if desk.focus == "" { none } else { hit_by(hits, desk.focus) }
+            found? { key_on(app, desk, found, press) } else { stay(app, desk) }
+        }
+    }
+}
+
+// A key press on the focused widget.
+private fun key_on<S, M>(app: App<S, M>, desk: Desk<S>, hit: Hit<M>, press: KeyPress) -> Moved<Desk<S>, Felt<M>> {
+    activates = match press.key {
+        Key.Enter => true
+        Key.Space => true
+        _ => false
+    }
+    match hit.ui {
+        Ui.Field { value, lines, submitted, .. } => field_key(app, desk, hit, value, lines, submitted, press)
+        Ui.Slider { value, minimum, maximum, step, moved, .. } => {
+            amount = if step > 0.0 { step } else { (maximum - minimum) / 100.0 }
+            target: Float? = match press.key {
+                Key.Left => value - amount
+                Key.Down => value - amount
+                Key.Right => value + amount
+                Key.Up => value + amount
+                Key.Other { name } => if name == "Home" { minimum } else if name == "End" { maximum } else { none }
+                _ => none
+            }
+            match moved.first() {
+                none => stay(app, desk)
+                slide => target? {
+                    sending(app, desk, slide.make(stepped(target, minimum, maximum, step)))
+                } else {
+                    stay(app, desk)
+                }
+            }
+        }
+        Ui.Choice { options, changed, .. } => {
+            way = match press.key {
+                Key.Left => -1
+                Key.Up => -1
+                Key.Right => 1
+                Key.Down => 1
+                _ => 0
+            }
+            if way == 0 {
+                if activates { pressed(app, desk, hit) } else { stay(app, desk) }
+            } else {
+                count = options.length()
+                turned = hit.option + way
+                index = if turned < 0 { count - 1 } else if turned >= count { 0 } else { turned }
+                option = options.get(index)
+                path = hit.path.split("#").first() ?? hit.path
+                moved = desk.with(focus = "{path}#{index}")
+                match changed.first() {
+                    none => stay(app, moved)
+                    edit => option? {
+                        sending(app, moved, edit.make(option.first))
+                    } else {
+                        stay(app, moved)
+                    }
+                }
+            }
+        }
+        _ => if activates { pressed(app, desk, hit) } else { stay(app, desk) }
+    }
+}
+
+// A key press in a text field: the caret moved, the selection grown, text
+// deleted, cut, copied or pasted, Enter sent.
+private fun field_key<S, M>(
+    app: App<S, M>,
+    desk: Desk<S>,
+    hit: Hit<M>,
+    value: String,
+    lines: Int,
+    submitted: List<Tap<M>>,
+    press: KeyPress,
+) -> Moved<Desk<S>, Felt<M>> {
+    length = value.length()
+    ends = selection(value, desk)
+    caret = desk.caret.minimum(length).maximum(0)
+    chosen = ends.second > ends.first
+    fun go_to(place: Int) -> Moved<Desk<S>, Felt<M>> {
+        kept = place.maximum(0).minimum(length)
+        anchor = if press.shift { desk.anchor } else { kept }
+        stay(app, desk.with(caret = kept, anchor = anchor))
+    }
+    cut_out = (value.slice(0, ends.first) + value.slice(ends.second, length)) -> ends.first
+    // The start of the caret's line and its column.
+    line_start = caret - (value.slice(0, caret).split("\n").last() ?? "").length()
+    line_end = (value.slice(caret, length).index_of("\n") ?? (length - caret)) + caret
+    column = caret - line_start
+    match press.key {
+        Key.Left => if chosen && !press.shift { go_to(ends.first) } else { go_to(caret - 1) }
+        Key.Right => if chosen && !press.shift { go_to(ends.second) } else { go_to(caret + 1) }
+        Key.Up => {
+            if line_start == 0 {
+                go_to(0)
+            } else {
+                above = line_start - 1 - (value.slice(0, line_start - 1).split("\n").last() ?? "").length()
+                go_to(above + column.minimum(line_start - 1 - above))
+            }
+        }
+        Key.Down => {
+            if line_end >= length {
+                go_to(length)
+            } else {
+                below_end = (value.slice(line_end + 1, length).index_of("\n") ?? (length - line_end - 1)) + line_end + 1
+                go_to(line_end + 1 + column.minimum(below_end - line_end - 1))
+            }
+        }
+        Key.Backspace => {
+            if chosen {
+                edited(app, desk, hit, cut_out)
+            } else if caret > 0 {
+                edited(app, desk, hit, (value.slice(0, caret - 1) + value.slice(caret, length)) -> (caret - 1))
+            } else {
+                stay(app, desk)
+            }
+        }
+        Key.Enter => {
+            if lines > 1 {
+                edited(app, desk, hit, typed_in(value, desk, "\n"))
+            } else {
+                match submitted.first() {
+                    none => stay(app, desk)
+                    tap => sending(app, desk, tap.message)
+                }
+            }
+        }
+        Key.Letter { letter } => {
+            if !press.shortcut() {
+                stay(app, desk)
+            } else if letter == "a" {
+                stay(app, desk.with(caret = length, anchor = 0))
+            } else if letter == "c" {
+                copied: Order<Felt<M>> = Order.Copy(value.slice(ends.first, ends.second))
+                Moved(desk, [copied])
+            } else if letter == "x" {
+                copied: Order<Felt<M>> = Order.Copy(value.slice(ends.first, ends.second))
+                cut = edited(app, desk, hit, cut_out)
+                cut.with(run = [copied] + cut.run)
+            } else if letter == "v" {
+                fun pasted(text: String) -> Felt<M> {
+                    of_app(app, Felt.Typed(text))
+                }
+                pasting: Order<Felt<M>> = Order.Paste(pasted)
+                Moved(desk, [pasting])
+            } else {
+                stay(app, desk)
+            }
+        }
+        Key.Other { name } => {
+            if name == "Delete" {
+                if chosen {
+                    edited(app, desk, hit, cut_out)
+                } else if caret < length {
+                    edited(app, desk, hit, (value.slice(0, caret) + value.slice(caret + 1, length)) -> caret)
+                } else {
+                    stay(app, desk)
+                }
+            } else if name == "Home" {
+                go_to(line_start)
+            } else if name == "End" {
+                go_to(line_end)
+            } else {
+                stay(app, desk)
+            }
+        }
+        _ => stay(app, desk)
     }
 }
 
@@ -1650,6 +2555,26 @@ private class Hit<M> {
     clicked: List<Tap<M>>
     link: String
     scroll: Float
+    // The widget.
+    ui: Ui<M>
+    // For inputs: where their text starts, and how big it is; for a
+    // choice, which option this is.
+    text_x: Float = 0.0
+    text_y: Float = 0.0
+    size: Float = 16.0
+    line_height: Float = 1.5
+    option: Int = -1
+
+    // Whether it takes clicks and the keyboard's focus.
+    fun takes() -> Bool {
+        match self.ui {
+            Ui.Field { enabled, .. } => enabled
+            Ui.Check { enabled, .. } => enabled
+            Ui.Choice { enabled, .. } => enabled && self.option >= 0
+            Ui.Slider { enabled, .. } => enabled
+            _ => self.scroll <= 0.0 && (self.clicked.length() > 0 || self.link != "")
+        }
+    }
 
     fun holds(point: Point) -> Bool {
         point.x >= self.x &&
@@ -1662,9 +2587,17 @@ private class Hit<M> {
 // The topmost widget under `point` that takes clicks.
 private fun pressable_at<M>(hits: List<Hit<M>>, point: Point) -> Hit<M>? {
     fun fits(hit: Hit<M>) -> Bool {
-        hit.holds(point) && (hit.clicked.length() > 0 || hit.link != "")
+        hit.holds(point) && hit.takes()
     }
     hits.filter(fits).last()
+}
+
+// The widget at `path`.
+private fun hit_by<M>(hits: List<Hit<M>>, path: String) -> Hit<M>? {
+    fun fits(hit: Hit<M>) -> Bool {
+        hit.path == path && hit.takes()
+    }
+    hits.filter(fits).first()
 }
 
 // The innermost scrolling widget under `point`.
@@ -1701,6 +2634,10 @@ private class Scope {
     pointer: Point
     down: String
     offsets: Map<String, Float>
+    focus: String
+    caret: Int
+    anchor: Int
+    ringed: Bool
 }
 
 // What a widget passes on to the widgets inside it: its text's look, and
@@ -1721,7 +2658,7 @@ private class Pen {
 private fun laid_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
     ui = view_at(app, desk.state, desk.location)
     theme = app.theme
-    scope = Scope(theme, desk.size, desk.pointer, desk.down, desk.offsets)
+    scope = Scope(theme, desk.size, desk.pointer, desk.down, desk.offsets, desk.focus, desk.caret, desk.anchor, desk.ringed)
     pen = Pen(
         theme.size.to_float(),
         theme.on_surface,
@@ -1747,7 +2684,7 @@ private fun laid_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
     }
     room = (height - window.height).maximum(0.0)
     offset = (desk.offsets.get("") ?? 0.0).minimum(room)
-    window_hit = Hit("", 0.0, 0.0, window.width, window.height, [], "", room)
+    window_hit = Hit("", 0.0, 0.0, window.width, window.height, [], "", room, ui)
     laid = place(ui, pen, scope, "", 0.0, 0.0 - offset, width, height)
     Laid(laid.drawings, [window_hit] + laid.hits)
 }
@@ -1979,6 +2916,29 @@ private fun content_size<M>(
         Ui.Picture { description, .. } => Size(0.0, 0.0)
         Ui.Rule => Size(0.0, 1.0)
         Ui.Space { grow, look } => Size(0.0, 0.0)
+        Ui.Field { lines, label, error, .. } => {
+            parts = field_heights(label, error, lines, pen, room)
+            Size(240.0.minimum(room), parts.top + parts.box + parts.under)
+        }
+        Ui.Check { label, .. } => {
+            words = words_size(label, pen, (room - 26.0).maximum(0.0))
+            Size(26.0 + words.width, words.height.maximum(18.0))
+        }
+        Ui.Choice { options, label, .. } => {
+            small = pen.with(size = pen.size * 0.875)
+            legend = if label != "" { words_size(label, small, room).height + 4.0 } else { 0.0 }
+            fun widest(found: Float, option: Pair<String, String>) -> Float {
+                found.maximum(26.0 + words_size(option.second, pen, room).width)
+            }
+            row = (pen.size * pen.line_height).maximum(18.0)
+            count = options.length().to_float()
+            Size(options.fold(0.0, widest), legend + count * row + (count - 1.0).maximum(0.0) * 4.0)
+        }
+        Ui.Slider { label, .. } => {
+            small = pen.with(size = pen.size * 0.875)
+            top = if label != "" { words_size(label, small, room).height + 4.0 } else { 0.0 }
+            Size(240.0.minimum(room), top + 20.0)
+        }
         _ => {
             entries = shown_items(ui, path)
             gap = gap_of(ui, style, pen)
@@ -2145,11 +3105,17 @@ private fun place<M>(
         _ => ""
     }
     hits: List<Hit<M>> = if clickable && enabled {
-        [Hit(path, left, top, across, down, look.clicked, link, 0.0)]
+        [Hit(path, left, top, across, down, look.clicked, link, 0.0, ui)]
     } else {
         []
     }
-    own = Laid(shadow + boxed, hits)
+    // The keyboard's focus, when it came by Tab, as a ring.
+    ring = if scope.ringed && scope.focus == path && path != "" {
+        [focus_ring(left, top, across, down, corner, theme)]
+    } else {
+        []
+    }
+    own = Laid(shadow + boxed + ring, hits)
     edges = edges_of(ui, base, inner_pen)
     inner_x = left + edges.left
     inner_y = top + edges.top
@@ -2207,6 +3173,10 @@ private fun place<M>(
             )
         }
         Ui.Space => nothing_laid(shown_items(ui, path))
+        Ui.Field { .. } => field_laid(ui, inner_pen, scope, path, inner_x, inner_y, inner_width)
+        Ui.Check { .. } => check_laid(ui, inner_pen, scope, path, inner_x, inner_y, inner_width, inner_height)
+        Ui.Choice { .. } => choice_laid(ui, inner_pen, scope, path, inner_x, inner_y)
+        Ui.Slider { .. } => slider_laid(ui, inner_pen, scope, path, inner_x, inner_y, inner_width)
         _ => laid_items(
             ui,
             style,
@@ -2384,7 +3354,7 @@ private fun laid_items<M>(
                 justify,
                 marker,
             )
-            scroller = Hit(path, x, y, width, height, [], "", room)
+            scroller = Hit(path, x, y, width, height, [], "", room, ui)
             Laid([Drawing.Clip(Area(x, y, width, height), laid.drawings)], [scroller] + laid.hits)
         }
         _ => column_items(entries, pen, scope, x, y, width, height, gap, align, justify, marker)
@@ -2641,4 +3611,236 @@ private fun row_lines<M>(
     }
     start = nothing_laid(entries)
     lines.fold(y -> start, line_laid).second
+}
+
+// ----- Inputs on the desktop -----------------------------------------------------
+
+private class FieldHeights {
+    top: Float
+    box: Float
+    under: Float
+}
+
+// The heights of a field's label (with the room under it), its box, and
+// its error (with the room above it).
+private fun field_heights(label: String, error: String, lines: Int, pen: Pen, room: Float) -> FieldHeights {
+    small = pen.with(size = pen.size * 0.875)
+    top = if label != "" { words_size(label, small, room).height + 4.0 } else { 0.0 }
+    under = if error != "" { 4.0 + words_size(error, small, room).height } else { 0.0 }
+    box = lines.to_float() * pen.size * pen.line_height + pen.size + 2.0
+    FieldHeights(top, box, under)
+}
+
+private fun focus_ring<M>(x: Float, y: Float, width: Float, height: Float, corner: Float, theme: Theme) -> Drawing<Felt<M>> {
+    no_clicks: List<Click<Felt<M>>> = []
+    Drawing.Rectangle(
+        x - 3.0,
+        y - 3.0,
+        width + 6.0,
+        height + 6.0,
+        corner + 3.0,
+        Color(0.0, 0.0, 0.0, 0.0),
+        Stroke(painted(theme.primary, theme, 1.0), 2.0),
+        no_clicks,
+    )
+}
+
+private fun plain_rectangle<M>(x: Float, y: Float, width: Float, height: Float, corner: Float, fill: Color) -> Drawing<Felt<M>> {
+    no_clicks: List<Click<Felt<M>>> = []
+    Drawing.Rectangle(x, y, width, height, corner, fill, Stroke(Color(0.0, 0.0, 0.0, 0.0), 0.0), no_clicks)
+}
+
+// Text on lines as written (no wrapping), its top left at (`x`, `y`).
+private fun raw_text<M>(text: String, pen: Pen, color: Color, x: Float, y: Float) -> Drawing<Felt<M>> {
+    no_clicks: List<Click<Felt<M>>> = []
+    Drawing.Text(text, x, y, TextStyle(pen.size, none, Lined.Left, pen.line_height), none, color, no_clicks)
+}
+
+// A text field or area: its label, its box with the text (or the
+// placeholder), the selection and the caret when it has the focus, and its
+// error.
+private fun field_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, x: Float, y: Float, width: Float) -> Laid<M> {
+    match ui {
+        Ui.Field { value, kind, placeholder, lines, label, error, enabled, .. } => {
+            theme = scope.theme
+            opacity = if enabled { pen.opacity } else { pen.opacity * 0.5 }
+            small = pen.with(size = pen.size * 0.875, color = theme.muted, opacity = opacity)
+            parts = field_heights(label, error, lines, pen, width)
+            titled = if label != "" { words_drawings(label, small, theme, x, y, width) } else { [] }
+            box_y = y + parts.top
+            focused = scope.focus == path
+            wrong = error != ""
+            edge = if wrong { theme.error } else if focused { theme.primary } else { theme.outline }
+            no_clicks: List<Click<Felt<M>>> = []
+            box = Drawing.Rectangle(
+                x,
+                box_y,
+                width,
+                parts.box,
+                theme.corner.to_float(),
+                painted(theme.surface, theme, opacity),
+                Stroke(painted(edge, theme, opacity), if focused { 2.0 } else { 1.0 }),
+                no_clicks,
+            )
+            pad_x = pen.size * 0.75 + 1.0
+            pad_y = pen.size * 0.5 + 1.0
+            inner = (width - 2.0 * pad_x).maximum(0.0)
+            shown = shown_value(value, kind)
+            length = shown.length()
+            caret = scope.caret.minimum(length).maximum(0)
+            anchor = scope.anchor.minimum(length).maximum(0)
+            rows = shown.split("\n")
+            tall = pen.size * pen.line_height
+            // Where a place in the text is: its row and its x from the text's start.
+            fun place_of(index: Int) -> Point {
+                before = shown.slice(0, index)
+                row = before.split("\n")
+                last = row.last() ?? ""
+                Point(text_size(last, size = pen.size).width, (row.length() - 1).to_float() * tall)
+            }
+            caret_at_place = place_of(caret)
+            shift = if focused && lines == 1 { (caret_at_place.x - inner + 2.0).maximum(0.0) } else { 0.0 }
+            text_x = x + pad_x - shift
+            text_y = box_y + pad_y
+            color = painted(pen.color, theme, opacity)
+            words: List<Drawing<Felt<M>>> = if value == "" {
+                if placeholder != "" { [raw_text(placeholder, pen, painted(theme.muted, theme, opacity), text_x, text_y)] } else { [] }
+            } else {
+                [raw_text(shown, pen, color, text_x, text_y)]
+            }
+            // The selection, a box on each row it covers.
+            low = caret.minimum(anchor)
+            high = caret.maximum(anchor)
+            fun covered(found: Pair<Int, List<Drawing<Felt<M>>>>, row: String) -> Pair<Int, List<Drawing<Felt<M>>>> {
+                start = found.first
+                end = start + row.length()
+                from = low.maximum(start)
+                to = high.minimum(end)
+                index = found.second.length()
+                boxes = if focused && to > from {
+                    left = text_size(row.slice(0, from - start), size = pen.size).width
+                    right = text_size(row.slice(0, to - start), size = pen.size).width
+                    found.second.append(plain_rectangle(text_x + left, text_y + row_of(shown, start) * tall, right - left, tall, 0.0, painted(theme.primary, theme, 0.25)))
+                } else {
+                    found.second
+                }
+                (end + 1) -> boxes
+            }
+            none_chosen: List<Drawing<Felt<M>>> = []
+            chosen = if high > low { rows.fold(0 -> none_chosen, covered).second } else { none_chosen }
+            caret_mark: List<Drawing<Felt<M>>> = if focused && high == low {
+                [plain_rectangle(text_x + caret_at_place.x, text_y + caret_at_place.y, (pen.size / 12.0).maximum(1.5), tall, 0.0, painted(theme.primary, theme, 1.0))]
+            } else {
+                []
+            }
+            cut = Drawing.Clip(Area(x + 1.0, box_y + 1.0, (width - 2.0).maximum(0.0), (parts.box - 2.0).maximum(0.0)), chosen + words + caret_mark)
+            mistake = if wrong {
+                words_drawings(error, small.with(color = theme.error), theme, x, box_y + parts.box + 4.0, width)
+            } else {
+                []
+            }
+            no_taps: List<Tap<M>> = []
+            hit = Hit(path, x, box_y, width, parts.box, no_taps, "", 0.0, ui, text_x, text_y, pen.size, pen.line_height)
+            Laid(titled + [box, cut] + mistake, [hit])
+        }
+        _ => nothing_laid(shown_items(ui, path))
+    }
+}
+
+// The row (from 0) of the place `index` in `text`, as a Float.
+private fun row_of(text: String, index: Int) -> Float {
+    (text.slice(0, index).split("\n").length() - 1).to_float()
+}
+
+// A checkbox: its box (ticked or not) and its label.
+private fun check_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, x: Float, y: Float, width: Float, height: Float) -> Laid<M> {
+    match ui {
+        Ui.Check { checked, label, enabled, .. } => {
+            theme = scope.theme
+            opacity = if enabled { pen.opacity } else { pen.opacity * 0.5 }
+            top = y + (height - 18.0) / 2.0
+            no_clicks: List<Click<Felt<M>>> = []
+            fill = if checked { painted(theme.primary, theme, opacity) } else { painted(theme.surface, theme, opacity) }
+            edge = if checked { painted(theme.primary, theme, opacity) } else { painted(theme.muted, theme, opacity) }
+            box = Drawing.Rectangle(x, top, 18.0, 18.0, 4.0, fill, Stroke(edge, 1.5), no_clicks)
+            tick: List<Drawing<Felt<M>>> = if checked {
+                [Drawing.Line([Point(x + 4.0, top + 9.5), Point(x + 7.5, top + 13.0), Point(x + 14.0, top + 5.5)], 2.0, painted(theme.on_primary, theme, opacity), false)]
+            } else {
+                []
+            }
+            words_height = words_size(label, pen, (width - 26.0).maximum(0.0)).height
+            text = words_drawings(label, pen.with(opacity = opacity), theme, x + 26.0, y + (height - words_height) / 2.0, (width - 26.0).maximum(0.0))
+            ring = if scope.ringed && scope.focus == path { [focus_ring(x, top, 18.0, 18.0, 4.0, theme)] } else { [] }
+            no_taps: List<Tap<M>> = []
+            Laid([box] + tick + ring + text, [Hit(path, x, y, width, height, no_taps, "", 0.0, ui)])
+        }
+        _ => nothing_laid(shown_items(ui, path))
+    }
+}
+
+// A choice: its label, and a round button and a label for each option.
+private fun choice_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, x: Float, y: Float) -> Laid<M> {
+    match ui {
+        Ui.Choice { selected, options, label, enabled, .. } => {
+            theme = scope.theme
+            opacity = if enabled { pen.opacity } else { pen.opacity * 0.5 }
+            small = pen.with(size = pen.size * 0.875, color = theme.muted, opacity = opacity)
+            legend_size = words_size(label, small, 100000.0)
+            legend_height = if label != "" { legend_size.height + 4.0 } else { 0.0 }
+            legend = if label != "" { words_drawings(label, small, theme, x, y, legend_size.width) } else { [] }
+            row = (pen.size * pen.line_height).maximum(18.0)
+            no_clicks: List<Click<Felt<M>>> = []
+            fun one(index: Int) -> Laid<M> {
+                option = options.get(index) ?? ("" -> "")
+                top = y + legend_height + index.to_float() * (row + 4.0)
+                middle = top + row / 2.0
+                on = option.first == selected
+                edge = if on { painted(theme.primary, theme, opacity) } else { painted(theme.muted, theme, opacity) }
+                circle = Drawing.Ellipse(x + 9.0, middle, 9.0, 9.0, painted(theme.surface, theme, opacity), Stroke(edge, 1.5), no_clicks)
+                dot: List<Drawing<Felt<M>>> = if on {
+                    [Drawing.Ellipse(x + 9.0, middle, 4.5, 4.5, edge, Stroke(Color(0.0, 0.0, 0.0, 0.0), 0.0), no_clicks)]
+                } else {
+                    []
+                }
+                words = words_size(option.second, pen, 100000.0)
+                text = words_drawings(option.second, pen.with(opacity = opacity), theme, x + 26.0, middle - words.height / 2.0, words.width)
+                at = "{path}#{index}"
+                ring = if scope.ringed && scope.focus == at { [focus_ring(x, middle - 9.0, 18.0, 18.0, 9.0, theme)] } else { [] }
+                no_taps: List<Tap<M>> = []
+                hit = Hit(at, x, top, 26.0 + words.width, row, no_taps, "", 0.0, ui, option = index)
+                Laid([circle] + dot + ring + text, [hit])
+            }
+            fun add(found: Laid<M>, index: Int) -> Laid<M> {
+                found.then(one(index))
+            }
+            (0..options.length()).fold(Laid(legend, []), add)
+        }
+        _ => nothing_laid(shown_items(ui, path))
+    }
+}
+
+// A slider: its label, its track (filled up to the value) and its thumb.
+private fun slider_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, x: Float, y: Float, width: Float) -> Laid<M> {
+    match ui {
+        Ui.Slider { value, minimum, maximum, label, enabled, .. } => {
+            theme = scope.theme
+            opacity = if enabled { pen.opacity } else { pen.opacity * 0.5 }
+            small = pen.with(size = pen.size * 0.875, color = theme.muted, opacity = opacity)
+            top = if label != "" { words_size(label, small, width).height + 4.0 } else { 0.0 }
+            legend = if label != "" { words_drawings(label, small, theme, x, y, width) } else { [] }
+            middle = y + top + 10.0
+            length = (width - 16.0).maximum(0.0)
+            share = if maximum > minimum { ((value - minimum) / (maximum - minimum)).maximum(0.0).minimum(1.0) } else { 0.0 }
+            thumb = x + 8.0 + share * length
+            no_clicks: List<Click<Felt<M>>> = []
+            track = plain_rectangle(x + 8.0, middle - 2.0, length, 4.0, 2.0, painted(theme.outline, theme, opacity))
+            filled = plain_rectangle(x + 8.0, middle - 2.0, thumb - x - 8.0, 4.0, 2.0, painted(theme.primary, theme, opacity))
+            knob = Drawing.Ellipse(thumb, middle, 8.0, 8.0, painted(theme.primary, theme, opacity), Stroke(painted(theme.surface, theme, opacity), 2.0), no_clicks)
+            ring = if scope.ringed && scope.focus == path { [focus_ring(thumb - 8.0, middle - 8.0, 16.0, 16.0, 8.0, theme)] } else { [] }
+            no_taps: List<Tap<M>> = []
+            hit = Hit(path, x, y + top, width, 20.0, no_taps, "", 0.0, ui, x + 8.0)
+            Laid(legend + [track, filled, knob] + ring, [hit])
+        }
+        _ => nothing_laid(shown_items(ui, path))
+    }
 }

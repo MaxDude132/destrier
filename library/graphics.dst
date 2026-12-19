@@ -654,6 +654,23 @@ enum Key {
     }
 }
 
+// A key pressed, with the keys held with it, for `on_key`; `repeat` when
+// it is held down and the system repeats it.
+class KeyPress {
+    key: Key
+    shift: Bool = false
+    control: Bool = false
+    alt: Bool = false
+    meta: Bool = false
+    repeat: Bool = false
+
+    // Held with the key that makes shortcuts: Control, or Command (Meta)
+    // on a Mac.
+    fun shortcut() -> Bool {
+        self.control || self.meta
+    }
+}
+
 // The size of the window or canvas, in logical pixels.
 class Size {
     width: Float
@@ -678,6 +695,11 @@ enum Command<M> {
     Load { key: String, done: (String?) -> M }
     // Forgets what is kept under `key`.
     Remove { key: String }
+    // Puts `text` on the system's clipboard.
+    Copy { text: String }
+    // Reads the clipboard's text and sends `done` of it ("" when it holds
+    // none).
+    Paste { done: (String) -> M }
     // Reads the clock and sends `done` of the time (see `clock`).
     Clock { done: (Instant) -> M }
     // Sends `message` once, `milliseconds` later (see `after`).
@@ -717,6 +739,18 @@ fun load<M>(key: String, done: (String?) -> M) -> Command<M> {
 // Forgets what `save` kept under `key`.
 fun remove<M>(key: String) -> Command<M> {
     Command.Remove(key)
+}
+
+// Puts `text` on the system's clipboard (in a page, the browser's, when it
+// allows it).
+fun copy<M>(text: String) -> Command<M> {
+    Command.Copy(text)
+}
+
+// Reads the clipboard and sends `done` of its text ("" when it holds none,
+// or when a page is not allowed to read it).
+fun paste<M>(done: (String) -> M) -> Command<M> {
+    Command.Paste(done)
 }
 
 // Sends `message` once, `milliseconds` from now, the same as a page's
@@ -759,6 +793,11 @@ class App<S, M> {
     on_frame: ((Float) -> M)? = none
     on_key_down: ((Key) -> M)? = none
     on_key_up: ((Key) -> M)? = none
+    // Every key press, repeats too, with Shift, Control, Alt and Meta.
+    on_key: ((KeyPress) -> M)? = none
+    // Text typed, as the system's keyboard layout and input methods give
+    // it (a letter, an accented letter, a word from an input method).
+    on_text: ((String) -> M)? = none
     on_pointer_down: ((Point) -> M)? = none
     on_pointer_up: ((Point) -> M)? = none
     on_pointer_move: ((Point) -> M)? = none
@@ -826,6 +865,8 @@ class AppTest<S, M> {
     // waiting then.
     waited: Int = 0
     timers: List<Timer<M>> = []
+    // What `copy` put on the clipboard, and what `paste` reads.
+    clipboard: String = ""
 
     // The app after `milliseconds` more: the timers of `after` and `every`
     // due by then send their messages, in the order they come, and the
@@ -898,6 +939,29 @@ class AppTest<S, M> {
         evented(self, "pointer_move\n{x}\n{y}")
     }
 
+    // The app after a key press (`on_key`): `press(KeyPress(Key.Left,
+    // shift = true))`.
+    fun press(press: KeyPress) -> AppTest<S, M> {
+        match self.app.on_key {
+            none => self
+            make => self.send(make(press))
+        }
+    }
+
+    // The app after `text` was typed (`on_text`), as one piece.
+    fun type_text(text: String) -> AppTest<S, M> {
+        match self.app.on_text {
+            none => self
+            make => self.send(make(text))
+        }
+    }
+
+    // The app after a click at (`x`, `y`) that is let go there: the
+    // pointer down (as `click`), then up.
+    fun tap(x: Float, y: Float) -> AppTest<S, M> {
+        self.click(x, y).pointer_up(x, y)
+    }
+
     // The app after the pointer was let go at (`x`, `y`).
     fun pointer_up(x: Float, y: Float) -> AppTest<S, M> {
         evented(self, "pointer_up\n{x}\n{y}\n1")
@@ -945,6 +1009,11 @@ private fun served<S, M>(test: AppTest<S, M>) -> AppTest<S, M> {
             }
             Command.Clock { done } => {
                 step = settle(sofar.app, Step(sofar.state, [Command.Send(done(sofar.now))]))
+                served(sofar.with(state = step.state, run = sofar.run + step.run))
+            }
+            Command.Copy { text } => sofar.with(clipboard = text)
+            Command.Paste { done } => {
+                step = settle(sofar.app, Step(sofar.state, [Command.Send(done(sofar.clipboard))]))
                 served(sofar.with(state = step.state, run = sofar.run + step.run))
             }
             Command.After { milliseconds, message } => {
@@ -1077,6 +1146,11 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
         match command {
             Command.Save { key, value } => sofar.with(text = sofar.text + request("save", 0, key, value))
             Command.Remove { key } => sofar.with(text = sofar.text + request("remove", 0, key, ""))
+            Command.Copy { text } => sofar.with(text = sofar.text + request("copy", 0, text, ""))
+            Command.Paste { .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("paste", at, "", ""))
+            }
             Command.Load { key, .. } => {
                 waiting = sofar.running.waiting.with(at, command)
                 Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("load", at, key, ""))
@@ -1159,6 +1233,23 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
         "key_up" => match app.on_key_up {
             none => none
             make => make(Key.named(lines.get(1) ?? ""))
+        }
+        // "key_press name held repeat", `held` letters of "scam".
+        "key_press" => match app.on_key {
+            none => none
+            make => {
+                held = lines.get(2) ?? ""
+                make(KeyPress(Key.named(lines.get(1) ?? ""), held.contains("s"), held.contains("c"), held.contains("a"), held.contains("m"), lines.get(3) ?? "" == "1"))
+            }
+        }
+        "text" => match app.on_text {
+            none => none
+            make => make(lines.skip(1).join("\n"))
+        }
+        // "pasted number text".
+        "pasted" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.Paste { done } => done(lines.skip(2).join("\n"))
+            _ => none
         }
         "pointer_down" => match app.on_pointer_down {
             none => none

@@ -1,0 +1,62 @@
+column
+  text_field "Name" = "" [#name]
+  text_field password "Password" = ""
+  text_area "Notes" = ""
+  checkbox [ ] "I agree"
+  choice "Size" Small | (Medium) | Large
+  slider "Volume" 50.0 of 0.0..100.0
+  button (off)
+    text "Save"
+column
+  text_field "Name" = "Ada" [#name]
+  text_field password "Password" = ""
+  text_area "Notes" = "one
+two"
+  checkbox [x] "I agree"
+  choice "Size" Small | Medium | (Large)
+  slider "Volume" 80.0 of 0.0..100.0
+  button [clickable]
+    text "Save"
+1
+<div class="ui-column sc2c7b7b9529b"><label class="ui-field" id="name"><span class="ui-field-label">Name</span><input type="text" class="ui-input" value="Ada" placeholder="Your name"></label><label class="ui-field"><span class="ui-field-label">Password</span><input type="password" class="ui-input" value=""></label><label class="ui-field"><span class="ui-field-label">Notes</span><textarea class="ui-input" rows="3">one
+two</textarea></label><label class="ui-check"><input type="checkbox" class="ui-box" checked><span>I agree</span></label><fieldset class="ui-choice"><legend class="ui-field-label">Size</legend><label class="ui-option"><input type="radio" class="ui-radio" name="c235d180723c0" value="s"><span>Small</span></label><label class="ui-option"><input type="radio" class="ui-radio" name="c235d180723c0" value="m"><span>Medium</span></label><label class="ui-option"><input type="radio" class="ui-radio" name="c235d180723c0" value="l" checked><span>Large</span></label></fieldset><label class="ui-field"><span class="ui-field-label">Volume</span><input type="range" class="ui-slider" min="0.0" max="100.0" step="10.0" value="80.0"></label><button class="ui-button" type="button"><span class="ui-text">Save</span></button></div></div>
+GrAce
+GrAce
+GrAceGrAce
+1
+hush
+true
+a
+b
+true
+l
+100.0
+l
+scene #ffffff
+  text "Name" at 20,20 width 240 size 14 line height 1.5 color #5c6370
+  rectangle 20,45 240x42 corners 6 fill #ffffff stroke #d0d4dc 1
+  clip 21,46 238x40
+    text "Your name" at 33,54 size 16 line height 1.5 color #5c6370
+  text "Password" at 20,99 width 240 size 14 line height 1.5 color #5c6370
+  rectangle 20,124 240x42 corners 6 fill #ffffff stroke #d0d4dc 1
+  clip 21,125 238x40
+  text "Notes" at 20,178 width 240 size 14 line height 1.5 color #5c6370
+  rectangle 20,203 240x90 corners 6 fill #ffffff stroke #d0d4dc 1
+  clip 21,204 238x88
+  rectangle 20,308 18x18 corners 4 fill #ffffff stroke #5c6370 1.5
+  text "I agree" at 46,305 width 55.68 size 16 line height 1.5 color #1d2030
+  text "Size" at 20,341 width 28.738 size 14 line height 1.5 color #5c6370
+  circle 29,378 radius 9 fill #ffffff stroke #5c6370 1.5
+  text "Small" at 46,366 width 44.438 size 16 line height 1.5 color #1d2030
+  circle 29,406 radius 9 fill #ffffff stroke #3b5bdb 1.5
+  circle 29,406 radius 4.5 fill #3b5bdb
+  text "Medium" at 46,394 width 63.977 size 16 line height 1.5 color #1d2030
+  circle 29,434 radius 9 fill #ffffff stroke #5c6370 1.5
+  text "Large" at 46,422 width 45.016 size 16 line height 1.5 color #1d2030
+  text "Volume" at 20,458 width 240 size 14 line height 1.5 color #5c6370
+  rectangle 28,491 224x4 corners 2 fill #d0d4dc
+  rectangle 28,491 112x4 corners 2 fill #3b5bdb
+  circle 140,493 radius 8 fill #3b5bdb stroke #ffffff 2
+  rectangle 20,515 71.273x40 corners 6 fill #3b5bdb80
+  text "Save" at 36,523 width 39.273 size 16 line height 1.5 color #ffffff80
+
