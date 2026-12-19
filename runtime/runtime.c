@@ -35,6 +35,9 @@
 #include <sys/types.h>
 #include <inttypes.h>
 #include <math.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -1921,6 +1924,9 @@ static pthread_mutex_t stores_alone_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t stores_alone_changed = PTHREAD_COND_INITIALIZER;
 // Outermost groups that wrote to a store and have not ended.
 static int64_t stores_writers = 0;
+// Groups waiting in `store_group_begin`: a group leaving wakes them only
+// when there are some (most leave with nobody waiting).
+static int64_t stores_waiting = 0;
 // Whether a group runs alone (or waits for the writers to end, to).
 static bool stores_alone = false;
 // Set when the thread's outermost group runs again because of the stores:
@@ -1942,6 +1948,7 @@ static void store_group_begin(Group *group) {
     }
     store_must_run_alone = false;
     pthread_mutex_lock(&stores_alone_lock);
+    stores_waiting++;
     while (stores_alone) {
         pthread_cond_wait(&stores_alone_changed, &stores_alone_lock);
     }
@@ -1949,6 +1956,7 @@ static void store_group_begin(Group *group) {
     while (stores_writers > 0) {
         pthread_cond_wait(&stores_alone_changed, &stores_alone_lock);
     }
+    stores_waiting--;
     pthread_mutex_unlock(&stores_alone_lock);
     group->store_alone = true;
 }
@@ -1982,7 +1990,9 @@ static void store_group_leave(Group *group) {
     if (group->store_alone) {
         stores_alone = false;
     }
-    pthread_cond_broadcast(&stores_alone_changed);
+    if (stores_waiting > 0) {
+        pthread_cond_broadcast(&stores_alone_changed);
+    }
     pthread_mutex_unlock(&stores_alone_lock);
     group->store_writer = false;
     group->store_alone = false;
@@ -2255,15 +2265,15 @@ static void store_group_add_change(Group *group, Store *store, const String *key
 void *destrier_store_get(String *name, int64_t limit, String *key) {
     Group *group = current_group;
     if (group != NULL) {
+        // One turn of the lock: the group's own changes are its thread's.
         pthread_mutex_lock(&stores_lock);
         Store *store = store_named(name, limit);
-        pthread_mutex_unlock(&stores_lock);
         StoreChange *change = store_group_change(group, store, key);
         if (change != NULL) {
+            pthread_mutex_unlock(&stores_lock);
             destrier_retain(change->value);
             return change->value;
         }
-        pthread_mutex_lock(&stores_lock);
         StoreEntry *entry =
             store_find(store, key->bytes, (size_t)key->length, store_clock());
         void *value = entry == NULL ? NULL : entry->value;
@@ -5773,6 +5783,23 @@ static int64_t json_code(const String *text, int64_t start, int64_t end) {
 static inline int64_t json_plain_words(const char *bytes, int64_t at, int64_t length) {
     const uint64_t ones = 0x0101010101010101ULL, highs = 0x8080808080808080ULL;
     int64_t start = at;
+#if defined(__SSE2__)
+    // Sixteen at a time where the machine has the instructions for it
+    // (long texts in request bodies): a signed comparison with 32 also
+    // finds the bytes at or above 0x80.
+    const __m128i quotes = _mm_set1_epi8('"'), backslashes = _mm_set1_epi8('\\'),
+                  space = _mm_set1_epi8(32);
+    while (at + 16 <= length) {
+        __m128i block = _mm_loadu_si128((const __m128i *)(const void *)(bytes + at));
+        __m128i special = _mm_or_si128(
+            _mm_or_si128(_mm_cmpeq_epi8(block, quotes), _mm_cmpeq_epi8(block, backslashes)),
+            _mm_cmplt_epi8(block, space));
+        if (_mm_movemask_epi8(special) != 0) {
+            break;
+        }
+        at += 16;
+    }
+#endif
     while (at + 8 <= length) {
         uint64_t word;
         memcpy(&word, bytes + at, 8);
@@ -6858,57 +6885,72 @@ List *destrier_json_build(String *text, Closure *make, void *make_adapter, Closu
     return result;
 }
 
-// ----- `parse<T>` straight into T ----------------------------------------------
+// ----- Values read from JSON directly --------------------------------------
 //
-// For plain types (whole numbers, numbers, booleans, text, lists, optional
-// values and classes of those) the compiler describes T (src/codegen/
-// typed_json.rs) and `parse<T>` reads the text here first, filling each
-// value where it goes: no `Json` value is made. Whatever this cannot read
-// (not JSON, a missing field, `null` where a value is needed, a number that
-// is not whole for an `Int`) gives false, with everything made so far freed,
-// and the generated code reads the text the old way, which gives the same
-// value or the same failure.
+// `parse<T>(text)` first tries to build the program's own value here, in
+// one pass over the text, from a plan the compiler writes for `T`
+// (src/codegen/json_plan.rs): no `Json` value is made, read and dropped.
+// It takes only what the generated reader would read without a problem,
+// with the same values (the same string, number and grammar rules as
+// `json_build` above): anything else (a value of another kind, a field
+// missing, a key given twice, text that is not plain JSON) gives up, and
+// the generated reader reads the text again and words the message.
 
-enum { JSON_INT = 1, JSON_FLOAT, JSON_BOOL, JSON_TEXT, JSON_LIST, JSON_OPTIONAL, JSON_CLASS };
+enum {
+    PLAN_INT = 1,
+    PLAN_FLOAT = 2,
+    PLAN_BOOL = 3,
+    PLAN_STRING = 4,
+    PLAN_LIST = 5,
+    PLAN_OPTIONAL = 6,
+    PLAN_CLASS = 7,
+};
 
-typedef struct JsonType {
+typedef struct JsonPlan JsonPlan;
+
+typedef struct JsonPlanField {
+    const char *name;  // not ended by a zero byte
+    int64_t length;
+    int64_t offset;    // in the object
+    const JsonPlan *plan;
+    int64_t missing;   // 1: left out of the text, the field is `none`
+} JsonPlanField;
+
+struct JsonPlan {
     int64_t kind;
-    const TypeInfo *info;            // the value's size and release
-    const struct JsonType *inner;    // a list's element, an optional's value
-    int64_t extra;                   // an optional's value offset; a class's slots size
-    int64_t field_count;             // a class's
-    String *const *names;            // its field names
-    const struct JsonType *const *fields;
-    const int64_t *offsets;          // each field's offset in the slots
-    int64_t defaults;                // fields with defaults: none may be missing
-    void (*make)(char *slots, void *out);  // the object from its fields (moved in)
-} JsonType;
+    int64_t size;            // of the value; of the object for a class
+    const TypeInfo *info;    // of the value
+    const JsonPlan *inner;   // a list's items, an optional's value
+    int64_t offset;          // of an optional's value
+    void (*drop)(Object *);  // a class's
+    int64_t count;           // a class's fields
+    const JsonPlanField *fields;
+    int64_t spare;
+};
 
-static bool json_typed_value(JsonBuild *build, const JsonType *type, char *out);
+#define JSON_SLOT 64
 
-static inline void json_typed_release(const JsonType *type, void *slot) {
-    if (type->info->release != NULL) {
-        type->info->release(slot);
+// Releases the gathered items from `start` on: Floats and Bools own
+// nothing and have no `release`.
+static void json_decode_drop(JsonBuild *build, int64_t start, const TypeInfo *info) {
+    if (info->release == NULL) {
+        build->stack_length = start;
+        return;
     }
+    json_build_drop(build, start, info);
 }
 
-// Whether the text at `at` is `word`, then past it.
-static inline bool json_typed_word(JsonBuild *build, const char *word, int64_t length) {
-    if (build->at + length > build->length ||
-        memcmp(build->bytes + build->at, word, (size_t)length) != 0) {
-        return false;
-    }
-    build->at += length;
-    return true;
-}
+static bool json_decode_value(JsonBuild *build, const JsonPlan *plan, void *out);
 
-// Steps over one value of any kind (a field the type does not have).
-static bool json_typed_skip(JsonBuild *build) {
+// Checks and passes over one value of any kind (an object's key the class
+// does not have).
+static bool json_skip_value(JsonBuild *build) {
     json_build_space(build);
     if (build->at >= build->length) {
         return false;
     }
-    char first = build->bytes[build->at];
+    const char *bytes = build->bytes;
+    char first = bytes[build->at];
     switch (first) {
     case '"': {
         String *text = json_build_string(build);
@@ -6918,49 +6960,59 @@ static bool json_typed_skip(JsonBuild *build) {
         destrier_release(text);
         return true;
     }
-    case 't': return json_typed_word(build, "true", 4);
-    case 'f': return json_typed_word(build, "false", 5);
-    case 'n': return json_typed_word(build, "null", 4);
+    case 't':
+    case 'f':
+    case 'n': {
+        const char *word = first == 't' ? "true" : first == 'f' ? "false" : "null";
+        int64_t length = (int64_t)strlen(word);
+        if (build->at + length > build->length || memcmp(bytes + build->at, word, (size_t)length) != 0) {
+            return false;
+        }
+        build->at += length;
+        return true;
+    }
     case '[':
     case '{': {
+        bool object = first == '{';
+        char close = object ? '}' : ']';
         if (++build->depth > JSON_BUILD_DEPTH) {
             return false;
         }
-        char close = first == '[' ? ']' : '}';
         build->at++;
         json_build_space(build);
-        if (build->at < build->length && build->bytes[build->at] == close) {
+        if (build->at < build->length && bytes[build->at] == close) {
             build->at++;
             build->depth--;
             return true;
         }
         for (;;) {
-            if (first == '{') {
+            if (object) {
                 json_build_space(build);
-                if (build->at >= build->length || build->bytes[build->at] != '"' ||
-                    !json_typed_skip(build)) {
+                if (build->at >= build->length || bytes[build->at] != '"' ||
+                    !json_skip_value(build)) {
                     return false;
                 }
                 json_build_space(build);
-                if (build->at >= build->length || build->bytes[build->at] != ':') {
+                if (build->at >= build->length || bytes[build->at] != ':') {
                     return false;
                 }
                 build->at++;
             }
-            if (!json_typed_skip(build)) {
+            if (!json_skip_value(build)) {
                 return false;
             }
             json_build_space(build);
-            char next = build->at < build->length ? build->bytes[build->at] : 0;
+            char next = build->at < build->length ? bytes[build->at] : 0;
             build->at++;
             if (next == close) {
-                build->depth--;
-                return true;
+                break;
             }
             if (next != ',') {
                 return false;
             }
         }
+        build->depth--;
+        return true;
     }
     default: {
         double number;
@@ -6969,199 +7021,198 @@ static bool json_typed_skip(JsonBuild *build) {
     }
 }
 
-static bool json_typed_list(JsonBuild *build, const JsonType *type, char *out) {
-    const JsonType *element = type->inner;
-    int64_t size = element->info->size;
-    if (build->at >= build->length || build->bytes[build->at] != '[' ||
-        ++build->depth > JSON_BUILD_DEPTH) {
+// An object's key, from its opening quote: the bytes between the quotes
+// when the key is plain ASCII without escapes (`*text` NULL), or the
+// String `json_build_string` reads (`*text` set, to release). False when
+// it is not a string.
+static bool json_decode_key(JsonBuild *build, const char **key, int64_t *length, String **text) {
+    const char *bytes = build->bytes;
+    int64_t start = build->at + 1;
+    int64_t at = start;
+    while (at < build->length) {
+        unsigned char byte = (unsigned char)bytes[at];
+        if (byte == '"') {
+            *key = bytes + start;
+            *length = at - start;
+            *text = NULL;
+            build->at = at + 1;
+            return true;
+        }
+        if (byte < 32 || byte >= 0x80 || byte == '\\') {
+            break;
+        }
+        at++;
+    }
+    String *read = json_build_string(build);
+    if (read == NULL) {
         return false;
     }
-    build->at++;
-    int64_t capacity = 4;
-    List *list = destrier_list_new(element->info, capacity);
-    list->length = 0;
-    json_build_space(build);
-    if (build->at < build->length && build->bytes[build->at] == ']') {
-        build->at++;
-    } else {
-        for (;;) {
-            if (list->length == capacity) {
-                capacity *= 2;
-                list = object_resize(list, sizeof(List) + (size_t)(capacity * size));
-            }
-            if (!json_typed_value(build, element, list->data + list->length * size)) {
-                destrier_release(list);
-                return false;
-            }
-            list->length++;
-            json_build_space(build);
-            char next = build->at < build->length ? build->bytes[build->at] : 0;
-            build->at++;
-            if (next == ']') {
-                break;
-            }
-            if (next != ',') {
-                destrier_release(list);
-                return false;
-            }
-        }
-    }
-    build->depth--;
-    memcpy(out, &list, sizeof list);
+    *key = read->bytes;
+    *length = read->length;
+    *text = read;
     return true;
 }
 
-static bool json_typed_class(JsonBuild *build, const JsonType *type, char *out) {
-    if (build->at >= build->length || build->bytes[build->at] != '{' ||
-        ++build->depth > JSON_BUILD_DEPTH) {
+// Releases the fields of a class value being gathered (`filled` marks
+// them), at `start` on the stack.
+static void json_decode_drop_fields(JsonBuild *build, const JsonPlan *plan, int64_t start,
+                                    uint64_t filled) {
+    for (int64_t index = 0; index < plan->count; index++) {
+        if (filled & ((uint64_t)1 << index)) {
+            const JsonPlanField *field = &plan->fields[index];
+            if (field->plan->info->release != NULL) {
+                field->plan->info->release(build->stack + start + field->offset);
+            }
+        }
+    }
+    build->stack_length = start;
+}
+
+static bool json_decode_object(JsonBuild *build, const JsonPlan *plan, void *out) {
+    const char *bytes = build->bytes;
+    if (build->at >= build->length || bytes[build->at] != '{' || ++build->depth > JSON_BUILD_DEPTH) {
         return false;
     }
     build->at++;
-    int64_t count = type->field_count;
-    _Alignas(16) char small[256];
-    char *slots = type->extra <= (int64_t)sizeof small ? small : allocate_bytes((size_t)type->extra);
+    // The fields are gathered in place, in an object's layout on the
+    // stack, and moved into the object once all are read.
+    int64_t start = build->stack_length;
+    memset(json_build_push(build, plan->size), 0, (size_t)plan->size);
     uint64_t filled = 0;
-    int64_t expected = 0;  // fields mostly come in the order the class has them
-    bool read = true;
+    int64_t next_field = 0;
     json_build_space(build);
-    if (build->at < build->length && build->bytes[build->at] == '}') {
+    if (build->at < build->length && bytes[build->at] == '}') {
         build->at++;
     } else {
         for (;;) {
             json_build_space(build);
-            if (build->at >= build->length || build->bytes[build->at] != '"') {
-                read = false;
-                break;
+            const char *key;
+            int64_t length;
+            String *text;
+            if (build->at >= build->length || bytes[build->at] != '"' ||
+                !json_decode_key(build, &key, &length, &text)) {
+                json_decode_drop_fields(build, plan, start, filled);
+                return false;
             }
-            String *key = json_build_string(build);
-            if (key == NULL) {
-                read = false;
-                break;
-            }
-            int64_t field = -1;
-            for (int64_t step = 0; step < count; step++) {
-                int64_t index = (expected + step) % count;
-                const String *name = type->names[index];
-                if (name->length == key->length &&
-                    memcmp(name->bytes, key->bytes, (size_t)key->length) == 0) {
-                    field = index;
+            // Keys usually come in the class's order: look from the one
+            // after the last first.
+            int64_t found = -1;
+            for (int64_t step = 0; step < plan->count; step++) {
+                int64_t index = (next_field + step) % plan->count;
+                const JsonPlanField *field = &plan->fields[index];
+                if (field->length == length && memcmp(field->name, key, (size_t)length) == 0) {
+                    found = index;
                     break;
                 }
             }
-            destrier_release(key);
+            if (text != NULL) {
+                destrier_release(text);
+            }
             json_build_space(build);
-            if (build->at >= build->length || build->bytes[build->at] != ':') {
-                read = false;
-                break;
+            if (build->at >= build->length || bytes[build->at] != ':') {
+                json_decode_drop_fields(build, plan, start, filled);
+                return false;
             }
             build->at++;
-            if (field < 0) {
-                // A key the class does not have: read past its value.
-                if (!json_typed_skip(build)) {
-                    read = false;
-                    break;
-                }
-            } else if (filled & ((uint64_t)1 << field)) {
-                // A key given twice: the old reader takes the first.
-                if (!json_typed_skip(build)) {
-                    read = false;
-                    break;
-                }
+            bool read;
+            if (found < 0) {
+                read = json_skip_value(build);
+            } else if (filled & ((uint64_t)1 << found)) {
+                read = false;  // given twice: the reader takes the first
             } else {
-                if (!json_typed_value(build, type->fields[field], slots + type->offsets[field])) {
-                    read = false;
-                    break;
+                const JsonPlanField *field = &plan->fields[found];
+                _Alignas(16) char value[JSON_SLOT];
+                read = json_decode_value(build, field->plan, value);
+                if (read) {
+                    memcpy(build->stack + start + field->offset, value,
+                           (size_t)field->plan->info->size);
+                    filled |= (uint64_t)1 << found;
+                    next_field = found + 1;
                 }
-                filled |= (uint64_t)1 << field;
-                expected = field + 1 < count ? field + 1 : 0;
+            }
+            if (!read) {
+                json_decode_drop_fields(build, plan, start, filled);
+                return false;
             }
             json_build_space(build);
-            char next = build->at < build->length ? build->bytes[build->at] : 0;
+            char next = build->at < build->length ? bytes[build->at] : 0;
             build->at++;
             if (next == '}') {
                 break;
             }
             if (next != ',') {
-                read = false;
-                break;
+                json_decode_drop_fields(build, plan, start, filled);
+                return false;
             }
         }
     }
-    if (read) {
-        // A field left out is `none` when optional (as the old reader reads
-        // a missing key as `null`), unless the class has defaults.
-        for (int64_t index = 0; index < count; index++) {
-            if (filled & ((uint64_t)1 << index)) {
-                continue;
-            }
-            const JsonType *field = type->fields[index];
-            if (field->kind != JSON_OPTIONAL || type->defaults) {
-                read = false;
-                break;
-            }
-            memset(slots + type->offsets[index], 0, (size_t)field->info->size);
-            filled |= (uint64_t)1 << index;
+    for (int64_t index = 0; index < plan->count; index++) {
+        if (!(filled & ((uint64_t)1 << index)) && !plan->fields[index].missing) {
+            json_decode_drop_fields(build, plan, start, filled);
+            return false;
         }
     }
-    if (!read) {
-        for (int64_t index = 0; index < count; index++) {
-            if (filled & ((uint64_t)1 << index)) {
-                json_typed_release(type->fields[index], slots + type->offsets[index]);
+    build->depth--;
+    char *object = destrier_allocate(plan->size, plan->drop);
+    if (plan->count > 0) {
+        // Everything from the first field on, after the object's count and
+        // drop function (the first field may sit inside the padding
+        // `sizeof(Object)` counts, where pointers are 4 bytes).
+        int64_t first = plan->size;
+        for (int64_t index = 0; index < plan->count; index++) {
+            if (plan->fields[index].offset < first) {
+                first = plan->fields[index].offset;
             }
         }
-    } else {
-        build->depth--;
-        type->make(slots, out);
+        memcpy(object + first, build->stack + start + first, (size_t)(plan->size - first));
     }
-    if (slots != small) {
-        free(slots);
-    }
-    return read;
+    build->stack_length = start;
+    *(void **)out = object;
+    return true;
 }
 
-// Reads one value of `type` into `out`; false (with nothing left in `out`)
-// when it cannot.
-static bool json_typed_value(JsonBuild *build, const JsonType *type, char *out) {
+static bool json_decode_value(JsonBuild *build, const JsonPlan *plan, void *out) {
     json_build_space(build);
     if (build->at >= build->length) {
         return false;
     }
-    char first = build->bytes[build->at];
-    switch (type->kind) {
-    case JSON_INT: {
+    const char *bytes = build->bytes;
+    char first = bytes[build->at];
+    switch (plan->kind) {
+    case PLAN_INT:
+    case PLAN_FLOAT: {
+        if (first != '-' && (first < '0' || first > '9')) {
+            return false;
+        }
         double number;
-        if (first == '"' || first == '[' || first == '{' || first == 't' || first == 'f' ||
-            first == 'n' || !json_build_number(build, &number)) {
+        if (!json_build_number(build, &number)) {
             return false;
         }
-        // As `whole` reads a number: no fraction, and below 2^53.
-        if (floor(number) != number || fabs(number) >= 9007199254740992.0) {
-            return false;
-        }
-        int64_t word = small_word((int64_t)number);
-        memcpy(out, &word, sizeof word);
-        return true;
-    }
-    case JSON_FLOAT: {
-        double number;
-        if (first == '"' || first == '[' || first == '{' || first == 't' || first == 'f' ||
-            first == 'n' || !json_build_number(build, &number)) {
-            return false;
-        }
-        memcpy(out, &number, sizeof number);
-        return true;
-    }
-    case JSON_BOOL:
-        if (first == 't' && json_typed_word(build, "true", 4)) {
-            *out = 1;
+        if (plan->kind == PLAN_FLOAT) {
+            *(double *)out = number;
             return true;
         }
-        if (first == 'f' && json_typed_word(build, "false", 5)) {
-            *out = 0;
+        // As `whole` in json.dst: no fraction, and exact in a Float.
+        if (floor(number) != number || !(fabs(number) < 9007199254740992.0)) {
+            return false;
+        }
+        *(int64_t *)out = destrier_int_from_i64((int64_t)number);
+        return true;
+    }
+    case PLAN_BOOL: {
+        if (build->at + 4 <= build->length && memcmp(bytes + build->at, "true", 4) == 0) {
+            build->at += 4;
+            *(bool *)out = true;
+            return true;
+        }
+        if (build->at + 5 <= build->length && memcmp(bytes + build->at, "false", 5) == 0) {
+            build->at += 5;
+            *(bool *)out = false;
             return true;
         }
         return false;
-    case JSON_TEXT: {
+    }
+    case PLAN_STRING: {
         if (first != '"') {
             return false;
         }
@@ -7169,50 +7220,99 @@ static bool json_typed_value(JsonBuild *build, const JsonType *type, char *out) 
         if (text == NULL) {
             return false;
         }
-        memcpy(out, &text, sizeof text);
+        *(String **)out = text;
         return true;
     }
-    case JSON_LIST:
-        return json_typed_list(build, type, out);
-    case JSON_OPTIONAL:
-        memset(out, 0, (size_t)type->info->size);
+    case PLAN_OPTIONAL: {
+        memset(out, 0, (size_t)plan->size);
         if (first == 'n') {
-            return json_typed_word(build, "null", 4);
+            if (build->at + 4 > build->length || memcmp(bytes + build->at, "null", 4) != 0) {
+                return false;
+            }
+            build->at += 4;
+            return true;
         }
-        if (!json_typed_value(build, type->inner, out + type->extra)) {
+        if (!json_decode_value(build, plan->inner, (char *)out + plan->offset)) {
             return false;
         }
-        *out = 1;
+        *(bool *)out = true;
         return true;
-    case JSON_CLASS:
-        return json_typed_class(build, type, out);
+    }
+    case PLAN_LIST: {
+        if (first != '[' || ++build->depth > JSON_BUILD_DEPTH) {
+            return false;
+        }
+        build->at++;
+        const TypeInfo *item = plan->inner->info;
+        int64_t start = build->stack_length;
+        json_build_space(build);
+        if (build->at < build->length && bytes[build->at] == ']') {
+            build->at++;
+        } else {
+            for (;;) {
+                _Alignas(16) char value[JSON_SLOT];
+                if (!json_decode_value(build, plan->inner, value)) {
+                    json_decode_drop(build, start, item);
+                    return false;
+                }
+                memcpy(json_build_push(build, item->size), value, (size_t)item->size);
+                json_build_space(build);
+                char next = build->at < build->length ? bytes[build->at] : 0;
+                build->at++;
+                if (next == ']') {
+                    break;
+                }
+                if (next != ',') {
+                    json_decode_drop(build, start, item);
+                    return false;
+                }
+            }
+        }
+        build->depth--;
+        *(List **)out = json_build_list(build, start, item);
+        return true;
+    }
+    case PLAN_CLASS:
+        return json_decode_object(build, plan, out);
     default:
         return false;
     }
 }
 
-// `text` read as `type` into `out` (of the type's size); 0, with `out`
-// zeroed, when it cannot be read that way.
-int64_t destrier_json_read_typed(String *text, const JsonType *type, void *out) {
-    JsonBuild build = {.bytes = text->bytes, .length = text->length};
-    bool read = json_typed_value(&build, type, out);
+// The value of a JSON text read with `plan` as a list of one value (of
+// type `info`); an empty list when there is no plan or the reading gives
+// up (json.dst then reads the text the usual way).
+List *destrier_json_decode(String *text, const JsonPlan *plan, const TypeInfo *info) {
+    if (plan == NULL || info->size > JSON_SLOT) {
+        return destrier_list_new(info, 0);
+    }
+    JsonBuild build = {
+        .bytes = text->bytes,
+        .length = text->length,
+    };
+    _Alignas(16) char value[JSON_SLOT];
+    bool read = json_decode_value(&build, plan, value);
     if (read) {
         json_build_space(&build);
         if (build.at < build.length) {
-            json_typed_release(type, out);
+            if (info->release != NULL) {
+                info->release(value);
+            }
             read = false;
         }
     }
-    if (!read) {
-        memset(out, 0, (size_t)type->info->size);
-    }
     free(build.buffer);
+    free(build.stack);
     for (int index = 0; index < JSON_SEEN; index++) {
         if (build.seen[index] != NULL) {
             destrier_release(build.seen[index]);
         }
     }
-    return read ? 1 : 0;
+    List *result = destrier_list_new(info, read ? 1 : 0);
+    if (read) {
+        memcpy(result->data, value, (size_t)info->size);
+    }
+    return result;
 }
 
 // ----- Library: HTTP ---------------------------------------------------------

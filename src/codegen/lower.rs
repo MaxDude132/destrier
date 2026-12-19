@@ -1104,7 +1104,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let inside = self.builder.build_and(small, below, "")?;
         let good = self.append_block("index.inside");
         let bad = self.append_block("index.outside");
-        self.builder.build_conditional_branch(inside, good, bad)?;
+        // An index out of range ends in a failure: rare.
+        let branch = self.builder.build_conditional_branch(inside, good, bad)?;
+        self.usually(branch)?;
         self.builder.position_at_end(good);
         let item = self.load_element(list, element, position)?;
         self.retain(item, element)?;

@@ -413,6 +413,9 @@ class Route {
     method: String
     path: String
     handle: (Context) -> Response ! Failed
+    // The path split at `/` when it has a `{name}` part, made once by the
+    // compiler; empty for a path compared whole.
+    parts: List<String> = []
 }
 
 class Socket {
@@ -601,20 +604,35 @@ class App {
             }
         }
         parts = path.split("/")
-        // A route with no `{name}` part fits only its own path: compared
-        // whole, without splitting it.
-        fun fits(route: Route) -> Bool {
-            if !route.path.contains("\{") {
-                return route.path == path
+        no_values: Map<String, String> = Map()
+        // The values of the path's `{name}` parts when the route fits the
+        // path. A route with no `{name}` part fits only its own path:
+        // compared whole, without splitting it.
+        fun values_of(route: Route) -> Map<String, String>? {
+            if route.parts.is_empty() {
+                if route.path == path { no_values } else { none }
+            } else {
+                path_values(route.parts, parts)
             }
-            path_values(route.path.split("/"), parts) ? true : false
         }
-        fun fits_method(route: Route) -> Bool {
-            (route.method == method || method == "HEAD" && route.method == "GET") && fits(route)
+        fun fits(route: Route) -> Bool {
+            values_of(route) ? true : false
         }
-        found = self.routes.find(fits_method)
-        found? {
-            values = path_values(found.path.split("/"), parts) ?? Map()
+        // The first route for the method that fits, with the path's values.
+        fun search(index: Int) -> Pair<Route, Map<String, String>>? {
+            route = self.routes.get(index) ?? return none
+            if route.method == method || method == "HEAD" && route.method == "GET" {
+                values = values_of(route)
+                values? {
+                    return Pair(route, values)
+                }
+            }
+            search(index + 1)
+        }
+        chosen = search(0)
+        chosen? {
+            found = chosen.first
+            values = chosen.second
             answer = found.handle(context.with(parameters = values))
             match answer {
                 Failure(failed) => failed.response
@@ -2220,25 +2238,29 @@ private fun path_values(route: List<String>, path: List<String>) -> Map<String, 
     if route.length() != path.length() {
         return none
     }
-    fun step(found: Map<String, String>?, pair: Pair<Int, String>) -> Map<String, String>? {
-        so_far = found ?? return none
-        given = path.get(pair.first) ?? ""
-        part = pair.second
-        if part.starts_with("\{") && part.ends_with("}") {
-            if given.is_empty() {
-                none
-            } else {
-                so_far.with(part.slice(1, part.length() - 1), given)
-            }
-        } else if part == given {
-            so_far
-        } else {
-            none
-        }
-    }
     empty: Map<String, String> = Map()
-    start: Map<String, String>? = empty
-    route.with_index().fold(start, step)
+    values_from(route, path, 0, empty)
+}
+
+// The values of the `{name}` parts from `index` on, added to `found`.
+private fun values_from(
+    route: List<String>,
+    path: List<String>,
+    index: Int,
+    found: Map<String, String>,
+) -> Map<String, String>? {
+    part = route.get(index) ?? return found
+    given = path.get(index) ?? ""
+    if part.starts_with("\{") && part.ends_with("}") {
+        if given.is_empty() {
+            return none
+        }
+        values_from(route, path, index + 1, found.with(part.slice(1, part.length() - 1), given))
+    } else if part == given {
+        values_from(route, path, index + 1, found)
+    } else {
+        none
+    }
 }
 
 private fun query_of(text: String) -> Map<String, List<String>> {

@@ -185,23 +185,50 @@ impl Generator<'_> {
         let parse = self.helper("parse");
         let read = self.reader(ty);
         let at = self.helper("at");
-        // First straight into the type, where the runtime can (see
-        // codegen/typed_json.rs); `none` when it cannot, and the text is
-        // then read the old way, which gives the same value or the same
-        // failure. Not for an optional type, whose `none` would be a value.
-        let typed = if matches!(ty, Type::Optional(_)) {
-            String::new()
-        } else {
-            let read_typed = self.helper("json_read_typed");
+        // The runtime reads the value directly when it can (`json_decode`,
+        // spec item 185); otherwise, and for any problem, the text is read
+        // into a `Json` value first, which words the message.
+        let fast = if !matches!(ty, Type::Optional(_)) && self.decodes(ty, &mut Vec::new()) {
+            let decode = self.helper("json_decode");
             format!(
-                "    nothing: {text}? = none\n    fast = {read_typed}(text, nothing)\n    fast? {{\n        return fast\n    }}\n"
+                "    like: List<{text}> = []\n    decoded = {decode}(text, like).get(0)\n    decoded? {{\n        return decoded\n    }}\n"
             )
+        } else {
+            String::new()
         };
         let _ = writeln!(
             self.source,
-            "fun {entry}(text: String) -> {text} ! {error} {{\n{typed}    value = {parse}(text)!\n    {at}({read}(value), \"$\")\n}}\n"
+            "fun {entry}(text: String) -> {text} ! {error} {{\n{fast}    value = {parse}(text)!\n    {at}({read}(value), \"$\")\n}}\n"
         );
         entry
+    }
+
+    /// Whether the runtime reads a type directly (codegen/json_plan.rs):
+    /// numbers, `Bool`, `String`, optionals, lists and plain classes of
+    /// those. `seen` holds the classes being looked at, for classes that
+    /// hold themselves.
+    fn decodes(&self, ty: &Type, seen: &mut Vec<crate::types::ClassId>) -> bool {
+        match ty {
+            Type::Int | Type::Float | Type::Bool | Type::String => true,
+            Type::Optional(inner) => {
+                !matches!(**inner, Type::Optional(_)) && self.decodes(inner, seen)
+            }
+            Type::List(item) => self.decodes(item, seen),
+            Type::Class(id) if seen.contains(id) => true,
+            Type::Class(id) => {
+                if self.translated(*id).is_some() || is_time_text(&self.types.classes[*id].name) {
+                    return false;
+                }
+                let fields = self.types.classes[*id].fields.clone();
+                seen.push(*id);
+                let decodes = fields
+                    .iter()
+                    .all(|(field, ty)| !field.contains('#') && self.decodes(ty, seen));
+                seen.pop();
+                decodes
+            }
+            _ => false,
+        }
     }
 
     fn write_entry(&mut self, ty: &Type) -> String {

@@ -5838,23 +5838,6 @@ impl Checker {
             }
             return Some(Type::String);
         }
-        if short == "json_read_typed" {
-            // `json_read_typed(text, nothing)`: a `T?` like `nothing`
-            // (typed_json.rs in the code generator).
-            let matched = self.match_arguments(
-                &[
-                    ("text".to_string(), Type::String),
-                    ("like".to_string(), Type::Error),
-                ],
-                arguments,
-                span,
-                "`json_read_typed`",
-            );
-            return Some(match matched.get(1) {
-                Some(Some((ty, _))) => ty.clone(),
-                _ => Type::Error,
-            });
-        }
         if short == "asset" {
             // Read when the program is built: the path must be written out.
             let literal = match arguments {
@@ -5883,6 +5866,23 @@ impl Checker {
         }
         if crate::sql::BATCH_FUNCTIONS.contains(&short) {
             return Some(self.sql_batch_call(name, short, arguments, span));
+        }
+        if short == "json_decode" {
+            // `json_decode(text, like)`: a list of the type `like` is,
+            // holding the text's value when the runtime reads it directly.
+            let matched = self.match_arguments(
+                &[
+                    ("text".to_string(), Type::String),
+                    ("like".to_string(), Type::Error),
+                ],
+                arguments,
+                span,
+                "`json_decode`",
+            );
+            return Some(match matched.get(1) {
+                Some(Some((ty @ Type::List(_), _))) => ty.clone(),
+                _ => Type::Error,
+            });
         }
         if short == crate::expect::COMPARED {
             // `expect(a == b)` with both sides printable, as rewritten by

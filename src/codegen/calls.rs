@@ -1377,9 +1377,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "character_of" => vec!["code".into()],
             "json_quoted" | "json_tokens" => vec!["text".into()],
             "json_quoted_onto" => vec!["out".into(), "text".into()],
-            "json_read_typed" => vec!["text".into(), "like".into()],
             "json_token_position" => vec!["text".into(), "index".into()],
             "json_build" => vec!["text".into(), "make".into(), "field".into()],
+            "json_decode" => vec!["text".into(), "like".into()],
             _ => return Ok(None),
         };
         if name == "asset" {
@@ -1560,11 +1560,6 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::String,
                 }
             }
-            "json_read_typed" => {
-                return Ok(Some(
-                    self.json_read_typed(values[0].clone(), values[1].clone())?,
-                ));
-            }
             "json_tokens" => {
                 let text = values[0].clone();
                 let info = self.type_info(&CType::String)?;
@@ -1610,6 +1605,30 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Value {
                     value: built,
                     ty: CType::List(Rc::new(json)),
+                }
+            }
+            // The value of a JSON text built directly by the runtime from
+            // the plan of the type `like` gives (json_plan.rs): a list of
+            // one value, or empty when the runtime gives up.
+            "json_decode" => {
+                let [text, like] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let CType::List(item) = like.ty.clone() else {
+                    return Err(CodegenError::new(
+                        "internal error: `json_decode` reads into a list",
+                        span,
+                    ));
+                };
+                let plan = self.json_plan(&item)?;
+                let info = self.type_info(&item)?;
+                let decoded = self.call_runtime_value(
+                    "destrier_json_decode",
+                    &[text.value, plan.into(), info.into()],
+                )?;
+                self.release(text.value, &CType::String)?;
+                self.release(like.value, &like.ty)?;
+                Value {
+                    value: decoded,
+                    ty: like.ty,
                 }
             }
             "regex_run" => {
@@ -3034,8 +3053,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let small_block = self.append_block("fold.small");
                 let big_block = self.append_block("fold.big");
                 let joined = self.append_block("fold.joined");
-                self.builder
-                    .build_conditional_branch(small, small_block, big_block)?;
+                let branch =
+                    self.builder
+                        .build_conditional_branch(small, small_block, big_block)?;
+                self.usually(branch)?;
                 self.builder.position_at_end(small_block);
                 let first = self.builder.build_right_shift(start, one_bit, true, "")?;
                 let last = self.builder.build_right_shift(end, one_bit, true, "")?;

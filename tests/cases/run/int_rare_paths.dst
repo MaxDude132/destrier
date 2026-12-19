@@ -1,0 +1,34 @@
+// `Int` operators keep big numbers on rare paths that are marked cold, so
+// small functions get inlined. Numbers that grow past a small word in
+// the middle of an inlined loop, and big numbers going back to small
+// ones, give the same results as before.
+fun grow(total: Int, n: Int) -> Int {
+    total * 3 + n % 7
+}
+
+fun step(total: Int, n: Int) -> Int {
+    total + (n * n + 3 * n) % 1000
+}
+
+fun shrink(total: Int, n: Int) -> Int {
+    total / 2 - n
+}
+
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+fun compare(n: Int, limit: Int) -> Bool {
+    n * n > limit && n - limit < 0 && n == n + 0
+}
+
+big = 4611686018427387903 + 1
+print((0..100).fold(1, grow))
+print((0..100).fold(1, grow) % 1000003)
+print((0..1000).fold(0, step))
+print((0..1000).fold(big, step) - big)
+print((0..70).fold(big * big, shrink))
+print(fibonacci(20))
+print(compare(3, 8))
+print(compare(big, big * 2))
+print(compare(big * 4, big))
