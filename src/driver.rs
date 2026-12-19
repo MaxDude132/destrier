@@ -62,6 +62,27 @@ const WGPU_HEADER: &str = include_str!("../runtime/webgpu/wgpu.h");
 /// which reads their glTF models.
 const STB_IMAGE_HEADER: &str = include_str!("../runtime/stb/stb_image.h");
 const CGLTF_HEADER: &str = include_str!("../runtime/stb/cgltf.h");
+const STB_TRUETYPE_HEADER: &str = include_str!("../runtime/stb/stb_truetype.h");
+/// The graphics module's default font (runtime/fonts/README.md).
+const DEFAULT_FONT: &[u8] = include_bytes!("../runtime/fonts/DejaVuSans-subset.ttf");
+
+/// The default font as a C array, for graphics.c.
+fn default_font_header() -> &'static str {
+    static HEADER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HEADER.get_or_init(|| {
+        use std::fmt::Write;
+        let mut text = String::with_capacity(DEFAULT_FONT.len() * 5 + 128);
+        text.push_str("static const unsigned char graphics_default_font[] = {\n");
+        for line in DEFAULT_FONT.chunks(24) {
+            for byte in line {
+                let _ = write!(text, "{byte},");
+            }
+            text.push('\n');
+        }
+        text.push_str("};\n");
+        text
+    })
+}
 
 /// Writes the graphics part of the runtime, with its headers, into `folder`.
 fn write_graphics(folder: &Path) -> std::io::Result<()> {
@@ -71,6 +92,15 @@ fn write_graphics(folder: &Path) -> std::io::Result<()> {
     std::fs::write(folder.join("webgpu").join("wgpu.h"), WGPU_HEADER)?;
     std::fs::create_dir_all(folder.join("stb"))?;
     std::fs::write(folder.join("stb").join("cgltf.h"), CGLTF_HEADER)?;
+    std::fs::write(
+        folder.join("stb").join("stb_truetype.h"),
+        STB_TRUETYPE_HEADER,
+    )?;
+    std::fs::create_dir_all(folder.join("fonts"))?;
+    std::fs::write(
+        folder.join("fonts").join("default_font.h"),
+        default_font_header(),
+    )?;
     std::fs::write(folder.join("stb").join("stb_image.h"), STB_IMAGE_HEADER)
 }
 const REDIS_TABLES_RUNTIME: &str = include_str!("../runtime/redis_tables.c");
@@ -441,9 +471,13 @@ impl Uses {
             ]
             .iter()
             .any(|name| module.get_function(name).is_some()),
-            graphics: ["destrier_graphics_run", "destrier_graphics_pick"]
-                .iter()
-                .any(|name| module.get_function(name).is_some())
+            graphics: [
+                "destrier_graphics_run",
+                "destrier_graphics_pick",
+                "destrier_graphics_measure",
+            ]
+            .iter()
+            .any(|name| module.get_function(name).is_some())
                 || module.get_function("destrier_graphics_next").is_some(),
         }
     }
@@ -1006,9 +1040,11 @@ fn compiled_runtime(
         REDIS_TABLES_RUNTIME,
         EMBEDDED_DECLARATIONS,
         GRAPHICS_RUNTIME,
+        STB_TRUETYPE_HEADER,
     ] {
         key.add(part.as_bytes());
     }
+    key.add(DEFAULT_FONT);
     let cached_object = cache.join(format!("runtime-{:016x}.o", key.finish()));
     if cached_object.is_file() {
         // Used now: pruning (below) keeps it.

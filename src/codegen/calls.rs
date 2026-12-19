@@ -1311,6 +1311,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "bytes_text" => vec!["bytes".into()],
             "asset" => vec!["path".into()],
             "graphics_images" => vec!["images".into()],
+            "graphics_measure" => vec![
+                "text".into(),
+                "font".into(),
+                "size".into(),
+                "width".into(),
+                "line_height".into(),
+                "part".into(),
+            ],
             "graphics_pick" => vec![
                 "list".into(),
                 "files".into(),
@@ -1800,6 +1808,28 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Value {
                     value: self.int_from_count(found)?.into(),
                     ty: CType::Int,
+                }
+            }
+            "graphics_measure" => {
+                let [text, font, size, width, line_height, part] =
+                    <[Value<'ctx>; 6]>::try_from(values).expect("six arguments");
+                let measured = self.call_runtime_value(
+                    "destrier_graphics_measure",
+                    &[
+                        text.value,
+                        font.value,
+                        size.value,
+                        width.value,
+                        line_height.value,
+                        part.value,
+                    ],
+                )?;
+                self.release(part.value, &CType::Int)?;
+                self.release(text.value, &text.ty)?;
+                self.release(font.value, &font.ty)?;
+                Value {
+                    value: measured,
+                    ty: CType::Float,
                 }
             }
             "graphics_images" => {

@@ -15,7 +15,7 @@ An app is built the way [pages](browser.md) are:
 
 Frames, keys, clicks and resizes become messages. The runtime calls `update`, then `draw`, and the GPU draws the scene. Nothing in the program draws directly, and nothing waits.
 
-> The module is built in stages. It has 2D shapes with outlines, lines, images and sprite sheets; boxes, spheres, floors, meshes and glTF models in 3D, with materials, textures, suns and lamps; keys, the pointer, clicks on 2D shapes and 3D solids, and the window's title; in a browser it draws with WebGPU, or WebGL2 where WebGPU is missing. Text and sound come in the next stages.
+> The module is built in stages. It has 2D shapes with outlines, lines, images and sprite sheets; boxes, spheres, floors, meshes and glTF models in 3D, with materials, textures, suns and lamps; text (labels, paragraphs, measuring, labels in 3D); keys, the pointer, clicks on 2D shapes, text and 3D solids, and the window's title; in a browser it draws with WebGPU, or WebGL2 where WebGPU is missing. Drawings inside pages and sound come in the next stages.
 
 ## A spinning cube
 
@@ -113,6 +113,7 @@ built spinning_cube-web
 | `polygon(points, fill)` | A polygon through a list of `Point`s, convex or not (its sides should not cross). |
 | `line(points, width, color, closed)` | A line `width` pixels wide through the points, with round joins; back to the first point when `closed`. |
 | `sprite(image, x, y, width, height, part, tint)` | An image, from its top left corner (see [Images](#images)). |
+| `label(text, x, y, size, color)`, `paragraph(text, x, y, width, ...)` | Text (see [Text](#text)). |
 | `group(x, y, rotate, scale) { ... }` | Its items, scaled, turned by `rotate` radians (clockwise) and moved by (`x`, `y`), as one. Groups nest. |
 
 Rectangles, circles, ellipses and polygons take an outline too: `stroke = Color.hex("#ffffff")` and `stroke_width = 3.0` (pixels, centered on the shape's edge; no outline by default).
@@ -167,6 +168,54 @@ Each 2D shape takes `on_click = message`, and so does each 3D solid and model. A
 
 In a 3D scene, the click goes to the solid drawn **nearest** at the pointer, as the GPU draws it: the runtime encodes the scene as for drawing and finds the triangle under the pointer, so a model's own shape counts, not a box around it. A solid without `on_click` in front hides the ones behind it; 2D items after the 3D scene are over it and come first. `app.test().click(x, y)` finds 3D solids the same way.
 
+### Text
+
+`label(text, x, y, size, color)` draws text from its top left corner, a line for each `"\n"`; `paragraph(text, x, y, width, size, color)` also wraps it to lines at most `width` pixels wide, broken between words (a word wider than a line is broken where it does not fit). Both take `font`, `align` (`Align.Left`, `Align.Center` or `Align.Right`: how the lines sit in the text's box) and `line_height` (how far apart lines are, times the size; 1.25 by default). `size` is pixels to the em, as in CSS (16 by default). `text_size(text, size, font, width, line_height)` measures text as they draw it: the width of its widest line and the height of its lines, so that `draw` can center a label or fit a box around it.
+
+```destrier
+from graphics import Scene, Color, Drawing, scene, group, rectangle, label, paragraph, text_size, scene_text
+
+enum Msg {
+    Start
+}
+
+// A button whose label is centered in it.
+fun button(text: String, x: Float, y: Float) -> Drawing<Msg> {
+    size = text_size(text, size = 20.0)
+    group(x = x, y = y) {
+        rectangle(width = 160.0, height = 48.0, corner_radius = 10.0, fill = Color.hex("#3d5a80"), on_click = Msg.Start)
+        label(text, x = 80.0 - size.width / 2.0, y = 24.0 - size.height / 2.0, size = 20.0)
+    }
+}
+
+fun draw(score: Int) -> Scene<Msg> {
+    scene {
+        label("Score: {score}", x = 16.0, y = 16.0, size = 24.0, color = Color.hex("#f2cc8f"))
+        paragraph("Click the button below to start a new game.", x = 16.0, y = 60.0, width = 200.0)
+        button("Start", 16.0, 120.0)
+    }
+}
+
+size = text_size("Start", size = 20.0)
+print("{size.width.round()} by {size.height}")
+print(scene_text(draw(3)))
+```
+
+```text output
+49.0 by 25.0
+scene #000000
+  text "Score: 3" at 16,16 size 24 color #f2cc8f
+  text "Click the button below to start a new game." at 16,60 width 200 size 16 color #ffffff
+  group at 16,120
+    rectangle 0,0 160x48 corners 10 fill #3d5a80 clickable
+    text "Start" at 55.571,11.5 size 20 color #ffffff
+
+```
+
+Text is drawn with **DejaVu Sans** unless `font` gives the bytes of a TrueType or OpenType file (`font = asset("fonts/title.ttf")`). The default font is in every app that draws text (62 KB) and has Latin, Greek and Cyrillic letters and common punctuation; a character a font lacks shows as its "missing" box. Text goes left to right with the font's kerning; ligatures, right-to-left scripts and emoji are not drawn yet. Each glyph is drawn once into the atlas as a distance field (distances to its edge), so text stays sharp at any size, turned or scaled, and is the same on the desktop and in a page. A `label` takes `on_click` (its box: as wide as `text_size` gives, from its top left corner).
+
+In 3D, `label3d(text, at, size, color)` draws text whose box is centered on `at`, always facing the eye, `size` metres to the em; solids in front of it hide it, and it takes `on_click` like a solid.
+
 ## 3D scenes
 
 `scene3d(camera, light) { ... }` is an item of a 2D scene: its solids are drawn, with depth, over the items before it and under the items after it. Coordinates are metres, y going up.
@@ -181,6 +230,7 @@ In a 3D scene, the click goes to the solid drawn **nearest** at the pointer, as 
 | `mesh(points, triangles, at, rotate, scale, color, material)` | Triangles through `points` (`Vector`s): `triangles` holds three indices into them for each, counterclockwise as seen from outside. Each triangle is lit flat. |
 | `sun(direction, color, intensity)` | Another light from far away, shining along `direction`. |
 | `lamp(at, color, intensity, range)` | A light at a point, shining every way and fading to nothing `range` metres away. |
+| `label3d(text, at, size, color)` | Text facing the eye, centered on `at` (see [Text](#text)). |
 | `group3d(at, rotate, scale) { ... }` | Its solids, scaled, turned and moved as one; lamps in it move with it. |
 
 `rotate` is a `Vector` of radians around x, then y, then z. `Camera(eye, target, up, field_of_view, near, far)` looks from `eye` at `target` (default: from (0, 1.5, 5) at the origin, a 50 degree field of view). `Light(direction, ambient, color, intensity)` is the scene's main sun, and `ambient` the share of light every side gets; up to 8 lights count in a scene, this sun among them.
@@ -339,7 +389,7 @@ Two variables draw without a window, for tests and screenshots: `DESTRIER_GRAPHI
 
 ## How it works
 
-Each time the app changes, the module turns the scene into a **draw list**, a `List<Float>`: each item is a kind number followed by its values (a rectangle is `11`, its 2D transform, its fill color, its outline, then `x y width height corner_radius`; a 3D view starts with `2` and its camera and light, and ends with `3`), plus the images the items name. The runtime (`runtime/graphics.c`, the same C on the desktop and in WebAssembly) turns the list into triangles: 2D shapes in pixels to the GPU's coordinates (concave polygons cut into triangles, outlines and lines into strips), 3D solids through the camera with their normals and places in the world, models read with cgltf, images decoded (stb_image) into the atlas. A click on a 3D scene encodes it the same way and tests the triangles under the pointer. The triangles are drawn with the WebGPU API: wgpu-native on the desktop, the browser's own `navigator.gpu` in a page, or WebGL2 when the page has no WebGPU (`destrier.js` reads the triangles, the lights and the atlas's changed rows straight from the program's memory). The same shader (in GLSL for WebGL2) lights 3D pixels and samples images everywhere. Pictures are smoothed with 4x multisampling.
+Each time the app changes, the module turns the scene into a **draw list**, a `List<Float>`: each item is a kind number followed by its values (a rectangle is `11`, its 2D transform, its fill color, its outline, then `x y width height corner_radius`; a 3D view starts with `2` and its camera and light, and ends with `3`), plus the images the items name. The runtime (`runtime/graphics.c`, the same C on the desktop and in WebAssembly) turns the list into triangles: 2D shapes in pixels to the GPU's coordinates (concave polygons cut into triangles, outlines and lines into strips), 3D solids through the camera with their normals and places in the world, models read with cgltf, images decoded (stb_image) into the atlas, text laid out and its glyphs drawn into the atlas as distance fields (stb_truetype). A click on a 3D scene encodes it the same way and tests the triangles under the pointer. The triangles are drawn with the WebGPU API: wgpu-native on the desktop, the browser's own `navigator.gpu` in a page, or WebGL2 when the page has no WebGPU (`destrier.js` reads the triangles, the lights and the atlas's changed rows straight from the program's memory). The same shader (in GLSL for WebGL2) lights 3D pixels and samples images everywhere. Pictures are smoothed with 4x multisampling.
 
 `examples/gallery.dst` draws one of everything.
 

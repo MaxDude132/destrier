@@ -123,7 +123,34 @@ enum Drawing<M> {
         tint: Color
         clicked: List<Click<M>>
     }
+    Text {
+        text: String
+        x: Float
+        y: Float
+        style: TextStyle
+        width: Float?
+        color: Color
+        clicked: List<Click<M>>
+    }
     View { camera: Camera, light: Light, solids: List<Solid<M>> }
+}
+
+// How text is set: its size (pixels to the em in 2D, metres in 3D), its
+// font (a TrueType or OpenType file's bytes, usually from `asset`; the
+// default font, DejaVu Sans, when none), how its lines are aligned, and
+// how far apart they are (times the size).
+class TextStyle {
+    size: Float = 16.0
+    font: Bytes? = none
+    align: Align = Align.Left
+    line_height: Float = 1.25
+}
+
+// How the lines of a text are aligned in its box.
+enum Align {
+    Left
+    Center
+    Right
 }
 
 // The outline of a shape: drawn when its color is not fully transparent,
@@ -247,6 +274,63 @@ fun sprite<M>(
     Drawing.Sprite(image, x, y, width, height, part, tint, listed(on_click))
 }
 
+// Text with its top left corner at (`x`, `y`), a line for each "\n" (see
+// `TextStyle` for `size`, `font`, `align` and `line_height`). Its box is as
+// wide as its widest line, and `text_size` gives it.
+fun label<M>(
+    text: String,
+    x: Float = 0.0,
+    y: Float = 0.0,
+    size: Float = 16.0,
+    color: Color = Color(1.0, 1.0, 1.0),
+    font: Bytes? = none,
+    align: Align = Align.Left,
+    line_height: Float = 1.25,
+    on_click: M? = none,
+) -> Drawing<M> {
+    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height), none, color, listed(on_click))
+}
+
+// Text wrapped to lines at most `width` pixels wide, broken between words
+// (a word wider than a line is broken where it does not fit), its lines
+// aligned in that width.
+fun paragraph<M>(
+    text: String,
+    x: Float = 0.0,
+    y: Float = 0.0,
+    width: Float = 300.0,
+    size: Float = 16.0,
+    color: Color = Color(1.0, 1.0, 1.0),
+    font: Bytes? = none,
+    align: Align = Align.Left,
+    line_height: Float = 1.25,
+) -> Drawing<M> {
+    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height), width, color, [])
+}
+
+// The size of `text` as `label` (or, given a `width`, `paragraph`) draws
+// it: the width of its widest line and the height of its lines, in pixels
+// (or metres in 3D).
+fun text_size(
+    text: String,
+    size: Float = 16.0,
+    font: Bytes? = none,
+    width: Float? = none,
+    line_height: Float = 1.25,
+) -> Size {
+    style = TextStyle(size, font, Align.Left, line_height)
+    measured(text, style, width)
+}
+
+private fun measured(text: String, style: TextStyle, width: Float?) -> Size {
+    font = style.font ?? "".to_bytes()
+    wrap = width ?? -1.0
+    Size(
+        graphics_measure(text, font, style.size, wrap, style.line_height, 0),
+        graphics_measure(text, font, style.size, wrap, style.line_height, 1),
+    )
+}
+
 // A message sent when something is clicked.
 class Click<M> {
     message: M
@@ -354,6 +438,7 @@ enum Solid<M> {
         clicked: List<Click<M>>
     }
     Model { pose: Pose, file: Bytes, color: Color, clicked: List<Click<M>> }
+    Label { at: Vector, text: String, style: TextStyle, color: Color, clicked: List<Click<M>> }
     Sun { direction: Vector, color: Color, intensity: Float }
     Lamp { at: Vector, color: Color, intensity: Float, range: Float }
 }
@@ -463,6 +548,21 @@ fun model<M>(
     on_click: M? = none,
 ) -> Solid<M> {
     Solid.Model(Pose(at, rotate, scale), file, color, listed(on_click))
+}
+
+// Text in a 3D scene: its box centered on `at`, always facing the eye,
+// `size` metres to the em; hidden by the solids in front of it.
+fun label3d<M>(
+    text: String,
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    size: Float = 0.3,
+    color: Color = Color(1.0, 1.0, 1.0),
+    font: Bytes? = none,
+    align: Align = Align.Center,
+    line_height: Float = 1.25,
+    on_click: M? = none,
+) -> Solid<M> {
+    Solid.Label(at, text, TextStyle(size, font, align, line_height), color, listed(on_click))
 }
 
 // A light from far away, shining along `direction` everywhere alike.
@@ -782,11 +882,13 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
 //     12 ellipse: transform(6) fill(4) stroke(5) x y radius_x radius_y
 //     13 sprite: transform(6) tint(4) image x y width height part(4)
 //     14 line: transform(6) color(4) width closed count points(2 * count)
+//     15 text: transform(6) color(4) font size width align line_height x y count bytes(count)
 //     20 box: model(16, by columns) material(9) width height depth
 //     21 sphere: model(16) material(9) radius
 //     22 plane: model(16) material(9) width depth
 //     23 mesh: model(16) material(9) count points(3 * count) triangles indices(3 * triangles)
 //     24 model: model(16) tint(4) file pick
+//     25 label: model(16) color(4) font size align line_height pick count bytes(count)
 //     30 sun: direction(3) color(3) intensity
 //     31 lamp: model(16) color(3) intensity range
 //     100 quit
@@ -795,7 +897,8 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
 // A 2D transform (a b c d e f) takes (x, y) to (a x + c y + e, b x + d y + f).
 // A stroke is a color and a width (0 for none); a material is a color,
 // specular, shininess, emissive (1 or 0), an image (-1 for none) and a pick;
-// a missing width or height is -1. A pick numbers the 3D scene's solids
+// a missing width or height is -1; a font is a file's index, or -1 for the
+// default font; an alignment is 0 (left), 1 (center) or 2 (right). A pick numbers the 3D scene's solids
 // that take clicks, in order from 0 (-1 for one that takes none): a click
 // asks the runtime which is drawn at the pointer (`graphics_pick`).
 
@@ -904,6 +1007,12 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             placing = [first.to_float(), x, y, width ?? -1.0, height ?? -1.0, area.x, area.y, area.width, area.height]
             numbers = [13.0] + head + color_numbers(tint) + placing
             Encoded(numbers, [image])
+        }
+        Drawing.Text { text, x, y, style, width, color, clicked } => {
+            fonts = style_fonts(style)
+            font_number = if fonts.is_empty() { -1.0 } else { first.to_float() }
+            numbers = [15.0] + head + color_numbers(color) + [font_number, style.size, width ?? -1.0]
+            Encoded(numbers + style_numbers(style) + [x, y] + text_numbers(text), fonts)
         }
         Drawing.View { camera, light, solids } => {
             ambient = light.ambient
@@ -1018,6 +1127,13 @@ private fun solid_list<M>(solid: Solid<M>, around: List<Float>, first: Int, pick
             head = [24.0] + multiplied(around, posed(pose)) + color_numbers(color) + [first.to_float()]
             Encoded(head, [file]).then(picked_list(pick, clicked))
         }
+        Solid.Label { at, text, style, color, clicked } => {
+            fonts = style_fonts(style)
+            font_number = if fonts.is_empty() { -1.0 } else { first.to_float() }
+            placed_at = multiplied(around, posed(Pose(at = at)))
+            numbers = [25.0] + placed_at + color_numbers(color) + [font_number, style.size] + style_numbers(style)
+            Encoded(numbers, fonts).then(picked_list(pick, clicked)).then(plain(text_numbers(text)))
+        }
         Solid.Sun { direction, color, intensity } =>
             plain([30.0, direction.x, direction.y, direction.z, color.red, color.green, color.blue, intensity])
         Solid.Lamp { at, color, intensity, range } => {
@@ -1025,6 +1141,33 @@ private fun solid_list<M>(solid: Solid<M>, around: List<Float>, first: Int, pick
             plain([31.0] + placed_at + [color.red, color.green, color.blue, intensity, range])
         }
     }
+}
+
+// A style's font, as the files of a draw list: none for the default font.
+private fun style_fonts(style: TextStyle) -> List<Bytes> {
+    match style.font {
+        none => []
+        font => [font]
+    }
+}
+
+// A style's alignment and line height.
+private fun style_numbers(style: TextStyle) -> List<Float> {
+    align = match style.align {
+        Align.Left => 0.0
+        Align.Center => 1.0
+        Align.Right => 2.0
+    }
+    [align, style.line_height]
+}
+
+// Text as its count of bytes, then its bytes (UTF-8).
+private fun text_numbers(text: String) -> List<Float> {
+    fun byte(value: Int) -> Float {
+        value.to_float()
+    }
+    bytes = text.to_bytes().to_list()
+    [bytes.length().to_float()] + bytes.map(byte)
 }
 
 private fun commands_list<M>(commands: List<Command<M>>) -> List<Float> {
@@ -1118,6 +1261,27 @@ private fun shown_material(color: Color, material: Material) -> String {
     " color {color.to_hex()}{emissive}{texture}"
 }
 
+// Text in quotes, its line breaks as "\n".
+private fun shown_text(text: String) -> String {
+    "\"" + text.replace("\n", "\\n") + "\""
+}
+
+// A text style: its size, its font's length when it has one, its alignment
+// and line height when they are not the default's.
+private fun shown_style(style: TextStyle) -> String {
+    font = match style.font {
+        none => ""
+        given => " font {given.length()} bytes"
+    }
+    align = match style.align {
+        Align.Left => ""
+        Align.Center => " center"
+        Align.Right => " right"
+    }
+    spacing = if style.line_height != 1.25 { " line height {shown(style.line_height)}" } else { "" }
+    " size {shown(style.size)}{font}{align}{spacing}"
+}
+
 private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {
     match item {
         Drawing.Group { place, items } => {
@@ -1163,6 +1327,13 @@ private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {
             shown_tint = if white { "" } else { " tint {tint.to_hex()}" }
             "{indent}sprite {size} at {shown(x)},{shown(y)}{shown_width}{shown_height}{shown_part}{shown_tint}{shown_click(clicked)}\n"
         }
+        Drawing.Text { text, x, y, style, width, color, clicked } => {
+            wrapped = match width {
+                none => ""
+                given => " width {shown(given)}"
+            }
+            "{indent}text {shown_text(text)} at {shown(x)},{shown(y)}{wrapped}{shown_style(style)} color {color.to_hex()}{shown_click(clicked)}\n"
+        }
         Drawing.View { camera, light, solids } => {
             head = "{indent}scene3d eye {shown_vector(camera.eye)} target {shown_vector(camera.target)} light {shown_vector(light.direction)} {light.color.to_hex()} {shown(light.intensity)} ambient {shown(light.ambient)}\n"
             fun add(done: String, each: Solid<M>) -> String {
@@ -1194,6 +1365,8 @@ private fun solid_text<M>(solid: Solid<M>, indent: String) -> String {
             tint = if white { "" } else { " color {color.to_hex()}" }
             "{indent}model {file.length()} bytes {shown_pose(pose)}{tint}{shown_click(clicked)}\n"
         }
+        Solid.Label { at, text, style, color, clicked } =>
+            "{indent}label3d {shown_text(text)} at {shown_vector(at)}{shown_style(style)} color {color.to_hex()}{shown_click(clicked)}\n"
         Solid.Sun { direction, color, intensity } =>
             "{indent}sun {shown_vector(direction)} {color.to_hex()} {shown(intensity)}\n"
         Solid.Lamp { at, color, intensity, range } =>
@@ -1248,6 +1421,15 @@ private fun item_clicked_at<M>(item: Drawing<M>, around: Affine, point: Point, s
             if at.x >= x && at.x <= right && at.y >= y && at.y <= bottom { clicked } else { none_yet }
         }
         Drawing.Line { points, width, color, closed } => none_yet
+        Drawing.Text { text, x, y, style, width, color, clicked } => {
+            if clicked.length() == 0 {
+                return none_yet
+            }
+            box = measured(text, style, width)
+            right = x + (width ?? box.width)
+            at = local(around, point)
+            if at.x >= x && at.x <= right && at.y >= y && at.y <= y + box.height { clicked } else { none_yet }
+        }
         // The runtime finds the solid drawn nearest at the pointer, as it
         // draws the scene: over the whole surface, whatever group it is in.
         Drawing.View { camera, light, solids } => {
@@ -1287,6 +1469,7 @@ private fun solid_clicked<M>(solid: Solid<M>) -> List<Click<M>> {
         Solid.Plane { pose, width, depth, color, material, clicked } => clicked
         Solid.Mesh { pose, points, triangles, color, material, clicked } => clicked
         Solid.Model { pose, file, color, clicked } => clicked
+        Solid.Label { at, text, style, color, clicked } => clicked
         _ => none_yet
     }
 }

@@ -1,0 +1,59 @@
+// Text in scenes: labels, paragraphs wrapped between words, text measured
+// with the default font or a font file, clicks on 2D text by its box and
+// on 3D labels where they are drawn (hidden by solids in front of them).
+from graphics import App, Scene, Step, Color, Vector, Camera, Size, Align, asset
+from graphics import scene, scene3d, box, label, label3d, paragraph, text_size
+
+enum Msg {
+    Hit { name: String }
+}
+
+fun draw(hits: List<String>) -> Scene<Msg> {
+    scene(background = Color.hex("#202030")) {
+        label("Score: {hits.length()}", x = 20.0, y = 20.0, size = 24.0, on_click = Msg.Hit("score"))
+        label("Two\nlines", x = 600.0, y = 20.0, align = Align.Right, color = Color.hex("#ffcc00"))
+        paragraph("A paragraph is wrapped between its words to the width it is given.", x = 20.0, y = 500.0, width = 200.0, font = asset("fonts/sans.ttf"))
+        scene3d(camera = Camera(eye = Vector(0.0, 0.0, 5.0))) {
+            label3d("Front", at = Vector(-1.0, 0.0, 0.0), size = 0.5, on_click = Msg.Hit("front"))
+            box(at = Vector(1.0, 0.0, 1.0), width = 1.0, height = 1.0, depth = 0.1)
+            label3d("Hidden", at = Vector(1.0, 0.0, 0.0), size = 0.5, on_click = Msg.Hit("hidden"))
+        }
+    }
+}
+
+fun update(hits: List<String>, message: Msg) -> Step<List<String>, Msg> {
+    match message {
+        Msg.Hit { name } => Step(hits.append(name))
+    }
+}
+
+fun shown(size: Size) -> String {
+    "{size.width.round()}x{size.height}"
+}
+
+// One line: as wide as its glyphs' advances; as tall as the size times the
+// line height (1.25 unless given).
+print(shown(text_size("Hello", size = 32.0)))
+print(shown(text_size("Hello", size = 16.0)))
+print(shown(text_size("Hello", size = 16.0, line_height = 2.0)))
+// Nothing is one empty line; "\n" starts another.
+print(shown(text_size("")))
+print(shown(text_size("Two\nlines")))
+// Wrapped: the widest line, and the height of the lines.
+sentence = "A paragraph is wrapped between its words to the width it is given."
+print(shown(text_size(sentence)))
+print(shown(text_size(sentence, width = 200.0)))
+// A word wider than the line is broken where it does not fit.
+print(shown(text_size("Unbreakableword", size = 20.0, width = 60.0)))
+// The default font read from a file measures the same.
+print(shown(text_size(sentence, width = 200.0)) == shown(text_size(sentence, width = 200.0, font = asset("fonts/sans.ttf"))))
+
+empty: List<String> = []
+app = App(empty, draw, update)
+print(app.test().scene_text())
+
+// The score's box, past its end (nothing), the 3D label in front, the box
+// in front of the other label (nothing), the part of that label it leaves
+// to be seen.
+clicks = app.test().click(30.0, 30.0).click(200.0, 30.0).click(250.0, 300.0).click(500.0, 300.0)
+print(clicks.click(430.0, 300.0).state.join(" | "))

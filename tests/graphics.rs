@@ -265,3 +265,61 @@ fn the_gallery_draws_outlines_lines_sprites_textures_lights_and_models() {
         "the lamp's light: {near_lamp:?} near, {far:?} far"
     );
 }
+
+/// Whether some pixel of the box from (`left`, `top`) to (`right`,
+/// `bottom`) is within `slack` of `expected`.
+fn any_near(image: &Image, box_: [usize; 4], expected: [u8; 3], slack: u8) -> bool {
+    let [left, top, right, bottom] = box_;
+    (top..bottom).any(|y| (left..right).any(|x| near(image.at(x, y), expected, slack)))
+}
+
+#[test]
+fn the_quiz_draws_text_in_2d_and_3d() {
+    let work = work("quiz");
+    std::fs::copy(root().join("examples/quiz.dst"), work.join("quiz.dst")).unwrap();
+    let Some(image) = capture(&work, "quiz.dst", 1) else {
+        return;
+    };
+    // The background, and a button's fill beside its label.
+    assert!(
+        near(image.at(5, 595), [0x1b, 0x1e, 0x2b], 2),
+        "{:?}",
+        image.at(5, 595)
+    );
+    assert!(
+        near(image.at(480, 240), [0x3d, 0x5a, 0x80], 2),
+        "{:?}",
+        image.at(480, 240)
+    );
+    // The labels' glyphs, white on the button, and the score; the 3D
+    // label, yellow over the cube; nothing drawn between the lines of the
+    // question.
+    assert!(any_near(
+        &image,
+        [570, 245, 650, 272],
+        [0xff, 0xff, 0xff],
+        8
+    ));
+    assert!(any_near(&image, [640, 20, 760, 42], [0x98, 0xc1, 0xd9], 8));
+    assert!(any_near(
+        &image,
+        [110, 150, 270, 215],
+        [0xf2, 0xcc, 0x8f],
+        8
+    ));
+    assert!(!any_near(
+        &image,
+        [470, 70, 760, 86],
+        [0xff, 0xff, 0xff],
+        60
+    ));
+    // Smoothed edges: some pixels of a label are between white and the
+    // button's blue.
+    let between = (245..272).any(|y| {
+        (570..650).any(|x| {
+            let pixel = image.at(x, y);
+            pixel[0] > 0x50 && pixel[0] < 0xe0 && pixel[2] > pixel[0]
+        })
+    });
+    assert!(between, "the glyphs' edges are smoothed");
+}
