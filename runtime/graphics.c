@@ -43,14 +43,17 @@ typedef WGPUBool (*WGPUProcDevicePoll)(WGPUDevice device, WGPUBool wait,
 #define STBI_ASSERT(x) ((void)0)
 #include "stb/stb_image.h"
 
+#define CGLTF_IMPLEMENTATION
+#include "stb/cgltf.h"
+
 // ----- The encoder -------------------------------------------------------------
 
 // What each item of a draw list starts with. A 2D transform is 6 numbers
 // (a b c d e f: x' = a x + c y + e, y' = b x + d y + f, in logical pixels); a
 // stroke is a color (4) and a width, drawn when the width is above 0; a
-// material is a color (4), specular, shininess, emissive (0 or 1) and an
-// image's index (-1 for none); a model is 16 numbers, a 4 by 4 matrix by
-// columns.
+// material is a color (4), specular, shininess, emissive (0 or 1), an
+// image's index (-1 for none) and the solid's number for clicks (-1 when it
+// takes none); a model is 16 numbers, a 4 by 4 matrix by columns.
 enum {
     GRAPHICS_CLEAR = 1,       // r g b a
     GRAPHICS_BEGIN_3D = 2,    // eye(3) target(3) up(3) fov near far ambient(3)
@@ -60,10 +63,11 @@ enum {
     GRAPHICS_ELLIPSE = 12,    // transform fill(4) stroke(5) x y radius_x radius_y
     GRAPHICS_SPRITE = 13,     // transform tint(4) image x y width height part(4)
     GRAPHICS_LINE = 14,       // transform color(4) width closed count points(2 * count)
-    GRAPHICS_BOX = 20,        // model material(8) width height depth
-    GRAPHICS_SPHERE = 21,     // model material(8) radius
-    GRAPHICS_PLANE = 22,      // model material(8) width depth
-    GRAPHICS_MESH = 23,       // model material(8) count points(3 * count) triangles indices(3 * triangles)
+    GRAPHICS_BOX = 20,        // model material(9) width height depth
+    GRAPHICS_SPHERE = 21,     // model material(9) radius
+    GRAPHICS_PLANE = 22,      // model material(9) width depth
+    GRAPHICS_MESH = 23,       // model material(9) count points(3 * count) triangles indices(3 * triangles)
+    GRAPHICS_MODEL = 24,      // model tint(4) file pick
     GRAPHICS_SUN = 30,        // direction(3) color(3) intensity
     GRAPHICS_LAMP = 31,       // model color(3) intensity range
     GRAPHICS_QUIT = 100,
@@ -109,6 +113,11 @@ typedef struct GraphicsFrame {
     float *views;  // GRAPHICS_VIEW_FLOATS per scene, the first for 2D
     size_t view_count;
     size_t view_capacity;
+    int32_t *picks;       // when picking: each vertex's solid (see `pick`)
+    size_t pick_capacity;
+    int32_t picking;      // record `picks` (a frame made for a click)
+    int32_t pick;         // the solid being encoded: its number, -1 for one
+                          // without clicks, -2 outside solids
     const char *problem;  // a malformed draw list, or NULL
     int32_t quit;         // the app asked to stop
     int32_t titled;       // the app gave a new title
@@ -120,7 +129,8 @@ typedef struct GraphicsCamera {
 } GraphicsCamera;
 
 // An image packed into the atlas, known by its bytes (the same object, of
-// the same length, with the same sampled bytes).
+// the same length, with the same sampled bytes). A model's textures are
+// Strings of their own, made when the model is read.
 typedef struct GraphicsImage {
     const String *bytes;
     int64_t length;
@@ -140,6 +150,8 @@ static struct {
 
 // The images of the frame being encoded (a `List<Bytes>`), or NULL.
 static List *graphics_images_list = NULL;
+// Set while a frame is encoded for a click: images are not decoded.
+static int graphics_no_images = 0;
 
 static void graphics_frame_reset(GraphicsFrame *frame) {
     frame->clear[0] = frame->clear[1] = frame->clear[2] = 0.0f;
@@ -148,6 +160,7 @@ static void graphics_frame_reset(GraphicsFrame *frame) {
     frame->segment_count = 0;
     frame->view_count = 0;
     frame->problem = NULL;
+    frame->pick = -2;
     frame->quit = 0;
     frame->titled = 0;
 }
@@ -218,6 +231,13 @@ static void graphics_vertex(GraphicsFrame *frame, const GraphicsVertex *vertex) 
     out[17] = (float)vertex->world[1];
     out[18] = (float)vertex->world[2];
     out[19] = (float)vertex->shininess;
+    if (frame->picking) {
+        if (frame->vertex_count >= frame->pick_capacity) {
+            frame->pick_capacity = frame->vertex_capacity;
+            frame->picks = realloc(frame->picks, frame->pick_capacity * sizeof *frame->picks);
+        }
+        frame->picks[frame->vertex_count] = frame->pick;
+    }
     frame->vertex_count++;
     frame->segments[frame->segment_count - 1].count++;
 }
@@ -348,7 +368,7 @@ static const GraphicsImage *graphics_atlas_image(const String *bytes) {
 
 // The frame's image at `index` (a number of the draw list), or NULL.
 static const GraphicsImage *graphics_frame_image(double index) {
-    if (graphics_images_list == NULL || index < 0 ||
+    if (graphics_no_images || graphics_images_list == NULL || index < 0 ||
         index >= (double)graphics_images_list->length) {
         return NULL;
     }
@@ -644,7 +664,8 @@ typedef struct GraphicsMaterial {
     const GraphicsImage *image;  // NULL for none
 } GraphicsMaterial;
 
-static GraphicsMaterial graphics_material(const double *values) {
+static GraphicsMaterial graphics_material(GraphicsFrame *frame, const double *values) {
+    frame->pick = (int32_t)values[8];
     GraphicsMaterial material = {
         .color = {values[0], values[1], values[2], values[3]},
         .specular = values[4],
@@ -831,6 +852,335 @@ static void graphics_mesh(GraphicsFrame *frame, const GraphicsCamera *camera,
     }
 }
 
+// ----- Models (glTF) ---------------------------------------------------------------
+
+// A part of a model: triangles with one material, in the model's own space
+// (its nodes' transforms applied), 8 floats a corner: position, normal, u v.
+typedef struct GraphicsModelPart {
+    float *corners;
+    size_t count;  // corners, three a triangle
+    double color[4];
+    double specular, shininess, emissive;
+    String *texture;  // the base color image's bytes, or NULL
+} GraphicsModelPart;
+
+// A model read from a glTF file (binary .glb, or .gltf with its buffers in
+// data: URIs), known by its bytes like an image; read once, kept.
+typedef struct GraphicsModel {
+    const String *bytes;
+    int64_t length;
+    uint64_t sample;
+    GraphicsModelPart *parts;
+    size_t part_count;
+} GraphicsModel;
+
+static struct {
+    GraphicsModel *models;
+    size_t count;
+    size_t capacity;
+} graphics_models;
+
+// The bytes of a glTF image: its buffer view, or a base64 data: URI. NULL
+// when it is elsewhere (a file beside the model: not supported).
+static String *graphics_model_image(const cgltf_image *image) {
+    if (image == NULL) {
+        return NULL;
+    }
+    if (image->buffer_view != NULL && image->buffer_view->buffer->data != NULL) {
+        const cgltf_buffer_view *view = image->buffer_view;
+        return destrier_string_new((const char *)view->buffer->data + view->offset,
+                                   (int64_t)view->size);
+    }
+    if (image->uri != NULL && strncmp(image->uri, "data:", 5) == 0) {
+        const char *comma = strstr(image->uri, ";base64,");
+        if (comma == NULL) {
+            return NULL;
+        }
+        const char *text = comma + 8;
+        size_t length = strlen(text);
+        size_t size = length / 4 * 3;
+        if (length >= 1 && text[length - 1] == '=') size--;
+        if (length >= 2 && text[length - 2] == '=') size--;
+        cgltf_options options = {0};
+        void *data = NULL;
+        if (cgltf_load_buffer_base64(&options, size, text, &data) != cgltf_result_success) {
+            return NULL;
+        }
+        String *bytes = destrier_string_new((const char *)data, (int64_t)size);
+        free(data);
+        return bytes;
+    }
+    return NULL;
+}
+
+// A node's triangles, through its matrix in the model, added to `model`'s
+// parts; then its children's.
+static void graphics_model_node(GraphicsModel *model, const cgltf_node *node) {
+    if (node->mesh != NULL) {
+        cgltf_float matrix[16];
+        cgltf_node_transform_world(node, matrix);
+        // Normals go through the cofactors of the matrix (its inverse,
+        // transposed, times its determinant); a mirroring matrix turns the
+        // triangles over, so their corners are taken the other way round.
+        const float *m = matrix;
+        double cofactor[9];
+        for (int row = 0; row < 3; row++) {
+            for (int column = 0; column < 3; column++) {
+                // m by columns: row r, column c is m[4 c + r].
+#define GRAPHICS_AT(r, c) ((double)m[4 * ((c) % 3) + (r) % 3])
+                cofactor[3 * row + column] =
+                    GRAPHICS_AT(row + 1, column + 1) * GRAPHICS_AT(row + 2, column + 2) -
+                    GRAPHICS_AT(row + 1, column + 2) * GRAPHICS_AT(row + 2, column + 1);
+            }
+        }
+        double determinant = GRAPHICS_AT(0, 0) * cofactor[0] + GRAPHICS_AT(0, 1) * cofactor[1] +
+                             GRAPHICS_AT(0, 2) * cofactor[2];
+#undef GRAPHICS_AT
+        bool mirrored = determinant < 0;
+        for (cgltf_size index = 0; index < node->mesh->primitives_count; index++) {
+            const cgltf_primitive *primitive = &node->mesh->primitives[index];
+            if (primitive->type != cgltf_primitive_type_triangles) {
+                continue;
+            }
+            const cgltf_accessor *positions = NULL, *normals = NULL, *surfaces = NULL;
+            for (cgltf_size at = 0; at < primitive->attributes_count; at++) {
+                const cgltf_attribute *attribute = &primitive->attributes[at];
+                if (attribute->type == cgltf_attribute_type_position) {
+                    positions = attribute->data;
+                } else if (attribute->type == cgltf_attribute_type_normal) {
+                    normals = attribute->data;
+                } else if (attribute->type == cgltf_attribute_type_texcoord &&
+                           attribute->index == 0) {
+                    surfaces = attribute->data;
+                }
+            }
+            if (positions == NULL) {
+                continue;
+            }
+            cgltf_size count = primitive->indices != NULL ? primitive->indices->count
+                                                          : positions->count;
+            count -= count % 3;
+            GraphicsModelPart part = {
+                .corners = malloc((count > 0 ? count : 1) * 8 * sizeof(float)),
+                .count = 0,
+                .color = {1, 1, 1, 1},
+                .specular = 0.2,
+                .shininess = 32.0,
+            };
+            const cgltf_material *material = primitive->material;
+            if (material != NULL) {
+                const cgltf_pbr_metallic_roughness *pbr = &material->pbr_metallic_roughness;
+                if (material->has_pbr_metallic_roughness) {
+                    for (int at = 0; at < 4; at++) {
+                        part.color[at] = pbr->base_color_factor[at];
+                    }
+                    // Smoother surfaces shine more, in smaller highlights.
+                    double smooth = 1.0 - pbr->roughness_factor;
+                    part.specular = 0.04 + 0.6 * smooth * smooth;
+                    part.shininess = 2.0 + 126.0 * smooth * smooth;
+                    if (pbr->base_color_texture.texture != NULL) {
+                        part.texture = graphics_model_image(pbr->base_color_texture.texture->image);
+                    }
+                }
+                if (material->unlit) {
+                    part.emissive = 1.0;
+                }
+            }
+            for (cgltf_size corner = 0; corner < count; corner++) {
+                // Mirrored: corners 1 and 2 of each triangle swap places.
+                cgltf_size within = corner % 3;
+                cgltf_size taken = mirrored && within > 0 ? corner - within + (3 - within) : corner;
+                cgltf_size vertex = primitive->indices != NULL
+                                        ? cgltf_accessor_read_index(primitive->indices, taken)
+                                        : taken;
+                float *out = part.corners + part.count * 8;
+                cgltf_float position[3] = {0, 0, 0}, normal[3] = {0, 0, 0}, uv[2] = {0, 0};
+                cgltf_accessor_read_float(positions, vertex, position, 3);
+                for (int row = 0; row < 3; row++) {
+                    out[row] = m[row] * position[0] + m[4 + row] * position[1] +
+                               m[8 + row] * position[2] + m[12 + row];
+                }
+                if (normals != NULL) {
+                    cgltf_accessor_read_float(normals, vertex, normal, 3);
+                    double turned[3];
+                    for (int row = 0; row < 3; row++) {
+                        turned[row] = cofactor[3 * row] * normal[0] +
+                                      cofactor[3 * row + 1] * normal[1] +
+                                      cofactor[3 * row + 2] * normal[2];
+                    }
+                    graphics_normalize(turned);
+                    for (int row = 0; row < 3; row++) {
+                        out[3 + row] = (float)turned[row];
+                    }
+                } else {
+                    out[3] = out[4] = out[5] = 0.0f;  // filled in below
+                }
+                if (surfaces != NULL) {
+                    cgltf_accessor_read_float(surfaces, vertex, uv, 2);
+                }
+                // The atlas cannot repeat an image: places outside it are
+                // held at its edge.
+                out[6] = uv[0] < 0 ? 0.0f : uv[0] > 1 ? 1.0f : uv[0];
+                out[7] = uv[1] < 0 ? 0.0f : uv[1] > 1 ? 1.0f : uv[1];
+                part.count++;
+            }
+            if (normals == NULL) {
+                // Flat: each triangle's own normal.
+                for (size_t first = 0; first + 2 < part.count; first += 3) {
+                    float *a = part.corners + first * 8, *b = a + 8, *c = b + 8;
+                    double one[3], two[3], normal_of[3];
+                    for (int axis = 0; axis < 3; axis++) {
+                        one[axis] = b[axis] - a[axis];
+                        two[axis] = c[axis] - a[axis];
+                    }
+                    graphics_cross(one, two, normal_of);
+                    graphics_normalize(normal_of);
+                    for (int corner = 0; corner < 3; corner++) {
+                        for (int axis = 0; axis < 3; axis++) {
+                            a[corner * 8 + 3 + axis] = (float)normal_of[axis];
+                        }
+                    }
+                }
+            }
+            if (material != NULL && material->double_sided && part.count > 0) {
+                // Seen from both sides: each triangle again, turned over.
+                part.corners = realloc(part.corners, part.count * 2 * 8 * sizeof(float));
+                for (size_t first = 0; first + 2 < part.count; first += 3) {
+                    for (int corner = 0; corner < 3; corner++) {
+                        const float *from = part.corners + (first + (3 - corner) % 3) * 8;
+                        float *to = part.corners + (part.count + first + corner) * 8;
+                        memcpy(to, from, 8 * sizeof(float));
+                        for (int axis = 3; axis < 6; axis++) {
+                            to[axis] = -to[axis];
+                        }
+                    }
+                }
+                part.count *= 2;
+            }
+            model->parts = realloc(model->parts, (model->part_count + 1) * sizeof *model->parts);
+            model->parts[model->part_count++] = part;
+        }
+    }
+    for (cgltf_size index = 0; index < node->children_count; index++) {
+        graphics_model_node(model, node->children[index]);
+    }
+}
+
+// Reads a glTF file into `model`'s parts; false (with why on standard
+// error) when it cannot.
+static bool graphics_model_read(GraphicsModel *model, const String *bytes) {
+    cgltf_options options = {0};
+    cgltf_data *data = NULL;
+    const char *problem = NULL;
+    if (cgltf_parse(&options, bytes->bytes, (cgltf_size)bytes->length, &data) !=
+        cgltf_result_success) {
+        problem = "not a glTF file it can read";
+    }
+    for (cgltf_size index = 0; problem == NULL && index < data->buffers_count; index++) {
+        const char *uri = data->buffers[index].uri;
+        if (uri != NULL && strncmp(uri, "data:", 5) != 0) {
+            problem = "its buffers are in files beside it (use a .glb file)";
+        }
+    }
+    if (problem == NULL && cgltf_load_buffers(&options, data, NULL) != cgltf_result_success) {
+        problem = "its buffers cannot be read";
+    }
+    if (problem == NULL && cgltf_validate(data) != cgltf_result_success) {
+        problem = "it is not valid glTF";
+    }
+    if (problem == NULL) {
+        const cgltf_scene *scene =
+            data->scene != NULL ? data->scene : data->scenes_count > 0 ? &data->scenes[0] : NULL;
+        if (scene != NULL) {
+            for (cgltf_size index = 0; index < scene->nodes_count; index++) {
+                graphics_model_node(model, scene->nodes[index]);
+            }
+        } else {
+            for (cgltf_size index = 0; index < data->nodes_count; index++) {
+                if (data->nodes[index].parent == NULL) {
+                    graphics_model_node(model, &data->nodes[index]);
+                }
+            }
+        }
+    }
+    if (data != NULL) {
+        cgltf_free(data);
+    }
+    if (problem != NULL) {
+        fprintf(stderr, "graphics: a model is %s\n", problem);
+        return false;
+    }
+    return true;
+}
+
+// The frame's file at `index` (a number of the draw list) as a model, read
+// the first time; NULL when it cannot be read.
+static const GraphicsModel *graphics_frame_model(double index) {
+    if (graphics_images_list == NULL || index < 0 ||
+        index >= (double)graphics_images_list->length) {
+        return NULL;
+    }
+    const String *bytes = ((String **)graphics_images_list->data)[(int64_t)index];
+    uint64_t sample = graphics_sample(bytes);
+    for (size_t at = 0; at < graphics_models.count; at++) {
+        GraphicsModel *model = &graphics_models.models[at];
+        if (model->length == bytes->length && model->sample == sample &&
+            (model->bytes == bytes ||
+             memcmp(model->bytes->bytes, bytes->bytes, (size_t)bytes->length) == 0)) {
+            return model->parts != NULL ? model : NULL;
+        }
+    }
+    if (graphics_models.count == graphics_models.capacity) {
+        graphics_models.capacity = graphics_models.capacity == 0 ? 8 : graphics_models.capacity * 2;
+        graphics_models.models = realloc(graphics_models.models,
+                                         graphics_models.capacity * sizeof *graphics_models.models);
+    }
+    destrier_retain((void *)bytes);
+    GraphicsModel *model = &graphics_models.models[graphics_models.count++];
+    *model = (GraphicsModel){.bytes = bytes, .length = bytes->length, .sample = sample};
+    if (!graphics_model_read(model, bytes) || model->part_count == 0) {
+        free(model->parts);
+        model->parts = NULL;
+        return NULL;
+    }
+    return model;
+}
+
+// A model's triangles, through `matrix` and the camera, their colors
+// multiplied by `tint`.
+static void graphics_model(GraphicsFrame *frame, const GraphicsCamera *camera,
+                           const double matrix[16], const double tint[4],
+                           const GraphicsModel *model) {
+    for (size_t index = 0; index < model->part_count; index++) {
+        const GraphicsModelPart *part = &model->parts[index];
+        GraphicsMaterial material = {
+            .specular = part->specular,
+            .shininess = part->shininess,
+            .emissive = part->emissive,
+        };
+        for (int at = 0; at < 4; at++) {
+            material.color[at] = part->color[at] * tint[at];
+        }
+        if (part->texture != NULL && !graphics_no_images) {
+            const GraphicsImage *image = graphics_atlas_image(part->texture);
+            material.image = image->width > 0 ? image : NULL;
+        }
+        for (size_t first = 0; first + 2 < part->count; first += 3) {
+            GraphicsCorner corners[3];
+            for (int corner = 0; corner < 3; corner++) {
+                const float *from = part->corners + (first + corner) * 8;
+                for (int axis = 0; axis < 3; axis++) {
+                    corners[corner].position[axis] = from[axis];
+                    corners[corner].normal[axis] = from[3 + axis];
+                }
+                corners[corner].u = from[6];
+                corners[corner].v = from[7];
+            }
+            graphics_triangle_3d(frame, camera, matrix, corners, &material);
+        }
+    }
+}
+
 // Adds a light to the scene's uniforms: `position` (w 1 for a lamp) and
 // `color` (w the range).
 static void graphics_light(GraphicsFrame *frame, int32_t view, const double position[4],
@@ -964,45 +1314,56 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             break;
         }
         case GRAPHICS_BOX:
-            GRAPHICS_NEED(27);
+            GRAPHICS_NEED(28);
             if (scene >= 0) {
-                GraphicsMaterial material = graphics_material(list + at + 16);
-                graphics_box(frame, &camera, list + at, &material, list[at + 24], list[at + 25],
-                             list[at + 26]);
+                GraphicsMaterial material = graphics_material(frame, list + at + 16);
+                graphics_box(frame, &camera, list + at, &material, list[at + 25], list[at + 26],
+                             list[at + 27]);
             }
-            at += 27;
+            at += 28;
             break;
         case GRAPHICS_SPHERE:
-            GRAPHICS_NEED(25);
-            if (scene >= 0) {
-                GraphicsMaterial material = graphics_material(list + at + 16);
-                graphics_sphere(frame, &camera, list + at, &material, list[at + 24]);
-            }
-            at += 25;
-            break;
-        case GRAPHICS_PLANE:
             GRAPHICS_NEED(26);
             if (scene >= 0) {
-                GraphicsMaterial material = graphics_material(list + at + 16);
-                graphics_plane(frame, &camera, list + at, &material, list[at + 24],
-                               list[at + 25]);
+                GraphicsMaterial material = graphics_material(frame, list + at + 16);
+                graphics_sphere(frame, &camera, list + at, &material, list[at + 25]);
             }
             at += 26;
             break;
-        case GRAPHICS_MESH: {
-            GRAPHICS_NEED(25);
-            int64_t count = (int64_t)list[at + 24];
-            GRAPHICS_NEED(26 + 3 * count);
-            int64_t triangles = (int64_t)list[at + 25 + 3 * count];
-            GRAPHICS_NEED(26 + 3 * count + 3 * triangles);
+        case GRAPHICS_PLANE:
+            GRAPHICS_NEED(27);
             if (scene >= 0) {
-                GraphicsMaterial material = graphics_material(list + at + 16);
-                graphics_mesh(frame, &camera, list + at, &material, list + at + 25, count,
-                              list + at + 26 + 3 * count, triangles);
+                GraphicsMaterial material = graphics_material(frame, list + at + 16);
+                graphics_plane(frame, &camera, list + at, &material, list[at + 25],
+                               list[at + 26]);
             }
-            at += 26 + 3 * count + 3 * triangles;
+            at += 27;
+            break;
+        case GRAPHICS_MESH: {
+            GRAPHICS_NEED(26);
+            int64_t count = (int64_t)list[at + 25];
+            GRAPHICS_NEED(27 + 3 * count);
+            int64_t triangles = (int64_t)list[at + 26 + 3 * count];
+            GRAPHICS_NEED(27 + 3 * count + 3 * triangles);
+            if (scene >= 0) {
+                GraphicsMaterial material = graphics_material(frame, list + at + 16);
+                graphics_mesh(frame, &camera, list + at, &material, list + at + 26, count,
+                              list + at + 27 + 3 * count, triangles);
+            }
+            at += 27 + 3 * count + 3 * triangles;
             break;
         }
+        case GRAPHICS_MODEL:
+            GRAPHICS_NEED(22);
+            if (scene >= 0) {
+                frame->pick = (int32_t)list[at + 21];
+                const GraphicsModel *model = graphics_frame_model(list[at + 20]);
+                if (model != NULL) {
+                    graphics_model(frame, &camera, list + at, list + at + 16, model);
+                }
+            }
+            at += 22;
+            break;
         case GRAPHICS_SUN:
             GRAPHICS_NEED(7);
             if (scene >= 0) {
@@ -1071,6 +1432,70 @@ void destrier_graphics_images(List *images) {
         destrier_release(graphics_images_pending);
     }
     graphics_images_pending = images;
+}
+
+// What is clicked at (`x`, `y`) of a surface of `width` by `height` logical
+// pixels drawing `list` with `files` (`graphics_pick` in Destrier): the
+// number of the nearest 3D solid there, as the draw list numbers the solids
+// that take clicks, or -1 when none (or when the nearest takes none). The
+// list is encoded as for drawing, then each 3D triangle facing the eye is
+// tested where the GPU would draw it.
+int64_t destrier_graphics_pick(List *list, List *files, double width, double height, double x,
+                               double y) {
+    static GraphicsFrame frame;
+    List *kept = graphics_images_list;
+    graphics_images_list = files;
+    graphics_no_images = 1;
+    frame.picking = 1;
+    graphics_encode(&frame, (const double *)list->data, list->length,
+                    width > 0 ? width : 1.0, height > 0 ? height : 1.0);
+    graphics_no_images = 0;
+    graphics_images_list = kept;
+    int32_t found = -1;
+    double nearest = 2.0;
+    for (size_t index = 0; index < frame.segment_count; index++) {
+        const GraphicsSegment *segment = &frame.segments[index];
+        if (!segment->depth) {
+            continue;
+        }
+        for (uint32_t first = segment->first; first + 2 < segment->first + segment->count;
+             first += 3) {
+            double corners[3][3];
+            bool behind = false;
+            for (int corner = 0; corner < 3; corner++) {
+                const float *clip = frame.vertices + (size_t)(first + corner) * GRAPHICS_VERTEX_FLOATS;
+                if (clip[3] <= 0.0f) {
+                    behind = true;
+                    break;
+                }
+                // To pixels, y down, and depth from 0 (near) to 1 (far).
+                corners[corner][0] = (clip[0] / clip[3] + 1.0) / 2.0 * width;
+                corners[corner][1] = (1.0 - clip[1] / clip[3]) / 2.0 * height;
+                corners[corner][2] = clip[2] / clip[3];
+            }
+            if (behind) {
+                continue;
+            }
+            const double *a = corners[0], *b = corners[1], *c = corners[2];
+            // Facing the eye: counterclockwise with y up, so clockwise here.
+            double area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            if (area >= 0) {
+                continue;
+            }
+            double one = ((b[0] - x) * (c[1] - y) - (b[1] - y) * (c[0] - x)) / area;
+            double two = ((c[0] - x) * (a[1] - y) - (c[1] - y) * (a[0] - x)) / area;
+            double three = 1.0 - one - two;
+            if (one < 0 || two < 0 || three < 0) {
+                continue;
+            }
+            double depth = one * a[2] + two * b[2] + three * c[2];
+            if (depth >= 0 && depth < nearest) {
+                nearest = depth;
+                found = frame.picks[first];
+            }
+        }
+    }
+    return found >= 0 ? found : -1;
 }
 
 // Sets the handler of the next event (`graphics_next` in Destrier).

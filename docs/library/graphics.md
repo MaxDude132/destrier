@@ -15,7 +15,7 @@ An app is built the way [pages](browser.md) are:
 
 Frames, keys, clicks and resizes become messages. The runtime calls `update`, then `draw`, and the GPU draws the scene. Nothing in the program draws directly, and nothing waits.
 
-> The module is built in stages. It has 2D shapes with outlines, lines, images and sprite sheets; boxes, spheres, floors and meshes in 3D, with materials, textures, suns and lamps; keys, the pointer, clicks on 2D shapes, and the window's title. Text, models (glTF), clicks on 3D solids, the WebGL2 fallback and sound come in the next stages.
+> The module is built in stages. It has 2D shapes with outlines, lines, images and sprite sheets; boxes, spheres, floors, meshes and glTF models in 3D, with materials, textures, suns and lamps; keys, the pointer, clicks on 2D shapes and 3D solids, and the window's title. Text, the WebGL2 fallback and sound come in the next stages.
 
 ## A spinning cube
 
@@ -163,7 +163,9 @@ The runtime packs the images a frame draws into one texture (an atlas of 2048 by
 
 ### Clicks
 
-Each 2D shape takes `on_click = message`. A click (pointer down) goes to the **topmost** shape under the pointer that has an `on_click`, whatever its group's place, then to `on_pointer_down` if the app has one. Shapes without `on_click` let clicks through.
+Each 2D shape takes `on_click = message`, and so does each 3D solid and model. A click (pointer down) goes to the **topmost** item under the pointer that has an `on_click`, whatever its group's place, then to `on_pointer_down` if the app has one. 2D shapes without `on_click` let clicks through.
+
+In a 3D scene, the click goes to the solid drawn **nearest** at the pointer, as the GPU draws it: the runtime encodes the scene as for drawing and finds the triangle under the pointer, so a model's own shape counts, not a box around it. A solid without `on_click` in front hides the ones behind it; 2D items after the 3D scene are over it and come first. `app.test().click(x, y)` finds 3D solids the same way.
 
 ## 3D scenes
 
@@ -175,6 +177,7 @@ Each 2D shape takes `on_click = message`. A click (pointer down) goes to the **t
 | `cube(at, rotate, size, color, material)` | A cube around its center. |
 | `sphere(at, rotate, radius, color, material)` | A sphere around its center, smoothly lit. |
 | `plane(at, rotate, width, depth, color, material)` | A flat rectangle in x and z, facing up: a floor. |
+| `model(file, at, rotate, scale, color)` | A glTF model (see [Models](#models)). |
 | `mesh(points, triangles, at, rotate, scale, color, material)` | Triangles through `points` (`Vector`s): `triangles` holds three indices into them for each, counterclockwise as seen from outside. Each triangle is lit flat. |
 | `sun(direction, color, intensity)` | Another light from far away, shining along `direction`. |
 | `lamp(at, color, intensity, range)` | A light at a point, shining every way and fading to nothing `range` metres away. |
@@ -203,7 +206,40 @@ fun draw(angle: Float) -> Scene<Msg> {
 }
 ```
 
-Solids take `on_click` too; it is kept for the stage that brings clicks on 3D solids, and does nothing yet.
+Solids take `on_click` too (see [Clicks](#clicks)).
+
+### Models
+
+`model(asset("models/ship.glb"))` draws a glTF 2.0 model: a binary `.glb` file, or a `.gltf` file whose buffers and images are inside it as `data:` URIs (a `.gltf` with files beside it cannot be read: export it as `.glb`). It draws the model's default scene, each node at its place, each mesh's triangles with its normals (lit flat where it has none), its material's base color and base color image, and how smooth and metallic it is, approached with specular and shininess; double-sided materials are drawn from both sides, and unlit ones (`KHR_materials_unlit`) as emissive. `color` multiplies its colors. Not drawn yet: animations, skins, morph targets, cameras and lights from the file, textures that repeat (their places beyond the image are held at its edge), and the other PBR maps (normal, occlusion, emissive). A file that cannot be read draws nothing and says why on standard error, once.
+
+```destrier
+from graphics import Scene, Vector, Camera, Color, scene, scene3d, plane, model, asset, scene_text
+
+enum Msg {
+    Picked
+}
+
+fun draw(angle: Float) -> Scene<Msg> {
+    scene {
+        scene3d(camera = Camera(eye = Vector(3.0, 2.0, 4.0))) {
+            plane(width = 6.0, depth = 6.0, color = Color.hex("#3a4a3f"))
+            model(asset("models/toys.glb"), rotate = Vector(0.0, angle, 0.0), on_click = Msg.Picked)
+        }
+    }
+}
+
+print(scene_text(draw(0.5)))
+```
+
+```text output
+scene #000000
+  scene3d eye 3,2,4 target 0,0,0 light -0.4,-1,-0.6 #ffffff 0.7 ambient 0.3
+    plane at 0,0,0 6x6 color #3a4a3f
+    model 2144 bytes at 0,0,0 rotate 0,0.5,0 clickable
+
+```
+
+A model is read once, the first time it is drawn, and kept; its images go into the atlas like other images.
 
 ## Testing an app
 
@@ -303,7 +339,7 @@ Two variables draw without a window, for tests and screenshots: `DESTRIER_GRAPHI
 
 ## How it works
 
-Each time the app changes, the module turns the scene into a **draw list**, a `List<Float>`: each item is a kind number followed by its values (a rectangle is `11`, its 2D transform, its fill color, its outline, then `x y width height corner_radius`; a 3D view starts with `2` and its camera and light, and ends with `3`), plus the images the items name. The runtime (`runtime/graphics.c`, the same C on the desktop and in WebAssembly) turns the list into triangles: 2D shapes in pixels to the GPU's coordinates (concave polygons cut into triangles, outlines and lines into strips), 3D solids through the camera with their normals and places in the world, images decoded (stb_image) into the atlas. The triangles are drawn with the WebGPU API: wgpu-native on the desktop, the browser's own `navigator.gpu` in a page (`destrier.js` reads the triangles, the lights and the atlas's changed rows straight from the program's memory). The same shader lights 3D pixels and samples images on both sides. Pictures are smoothed with 4x multisampling.
+Each time the app changes, the module turns the scene into a **draw list**, a `List<Float>`: each item is a kind number followed by its values (a rectangle is `11`, its 2D transform, its fill color, its outline, then `x y width height corner_radius`; a 3D view starts with `2` and its camera and light, and ends with `3`), plus the images the items name. The runtime (`runtime/graphics.c`, the same C on the desktop and in WebAssembly) turns the list into triangles: 2D shapes in pixels to the GPU's coordinates (concave polygons cut into triangles, outlines and lines into strips), 3D solids through the camera with their normals and places in the world, models read with cgltf, images decoded (stb_image) into the atlas. A click on a 3D scene encodes it the same way and tests the triangles under the pointer. The triangles are drawn with the WebGPU API: wgpu-native on the desktop, the browser's own `navigator.gpu` in a page (`destrier.js` reads the triangles, the lights and the atlas's changed rows straight from the program's memory). The same shader lights 3D pixels and samples images on both sides. Pictures are smoothed with 4x multisampling.
 
 `examples/gallery.dst` draws one of everything.
 

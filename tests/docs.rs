@@ -20,8 +20,9 @@
 //! print: its standard output, or, with `fails` or `error`, its standard
 //! error. Each program runs in a new folder, as `example.dst`, so snippets
 //! that write files start from nothing and error messages name
-//! `example.dst`; the folder holds only `images/`, the images of
-//! `examples/images`, for the snippets that draw them (graphics `asset`).
+//! `example.dst`; the folder holds only `images/` and `models/`, copies of
+//! `examples/images` and `examples/models`, for the snippets that draw
+//! them (graphics `asset`).
 //!
 //! Pass a filter to run only the files whose path contains it:
 //! `cargo test --test docs -- http`.
@@ -197,12 +198,16 @@ fn run(snippet: &Snippet) -> Result<(), String> {
         snippet.line
     ));
     let _ = std::fs::remove_dir_all(&folder);
-    std::fs::create_dir_all(folder.join("images")).map_err(|error| error.to_string())?;
-    let images = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/images");
-    for entry in std::fs::read_dir(&images).map_err(|error| error.to_string())? {
-        let entry = entry.map_err(|error| error.to_string())?;
-        std::fs::copy(entry.path(), folder.join("images").join(entry.file_name()))
-            .map_err(|error| error.to_string())?;
+    for kind in ["images", "models"] {
+        std::fs::create_dir_all(folder.join(kind)).map_err(|error| error.to_string())?;
+        let files = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join(kind);
+        for entry in std::fs::read_dir(&files).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            std::fs::copy(entry.path(), folder.join(kind).join(entry.file_name()))
+                .map_err(|error| error.to_string())?;
+        }
     }
     for (name, text) in &snippet.files {
         let path = folder.join(name);

@@ -44,6 +44,14 @@ SDL3 opens the window and gives keys, the pointer and resizes on Linux (X11 and 
 
 Every image a frame draws goes into one texture, so 2D sprites and textured solids are drawn with the same pipeline and the same bind group, in as few draws as a scene with no images. Light moved from the CPU (one color a side in stage 1) to the fragment shader (Blinn-Phong for each pixel): highlights and lamps need it, and the shader is the same WGSL text on both sides.
 
+## Clicks where the GPU draws
+
+A click on a 3D scene is tested against the triangles the runtime made to draw it, not against boxes or spheres worked out again in Destrier: what the player sees under the pointer is what is clicked, a model's own shape included, and the same C finds it in a window, in a page and in `app.test()`. The scene is encoded again for the click (images left out), which is cheap next to a frame; a solid without `on_click` still hides what is behind it.
+
+## Models as bytes
+
+The design document named a `Model` handle. A model is plain `Bytes` instead, like an image: `asset("ship.glb")` gives it, and the runtime reads it once, the first time it is drawn, and keeps it, known by its bytes. That keeps scenes plain values (a test compares them, `scene_text` shows them) and needs no handle type in the module.
+
 ## What comes next
 
-Text, models (glTF) and clicks on 3D solids, the WebGL2 fallback, drawings inside pages, sound, shipping apps as bundles, then widgets. The plan, with the reasons for each choice, is in the design document of 2026-12-18; each stage is its own change.
+Text, the WebGL2 fallback, drawings inside pages, sound, shipping apps as bundles, then widgets. The plan, with the reasons for each choice, is in the design document of 2026-12-18; each stage is its own change.

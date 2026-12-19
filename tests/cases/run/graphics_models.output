@@ -1,0 +1,11 @@
+scene #1b1e2b
+  scene3d eye 3,2,4 target 0,0.5,0 light -0.4,-1,-0.6 #ffffff 0.7 ambient 0.3
+    plane at 0,0,0 6x6 color #3a4a3f clickable
+    model 2144 bytes at 0,0,0 clickable
+    group3d at 0,0.5,1.5
+      sphere at 0,0,0 radius 0.4 color #7fd18b clickable
+    model 3248 bytes at 0,0,-2 scale 0.5 color #8080ff
+  rectangle 240,340 20x20 fill #ffffff clickable
+
+floor | ball | toys | toys | button
+ball | floor
