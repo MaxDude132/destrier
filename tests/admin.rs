@@ -151,6 +151,17 @@ fn dst(folder: &Path, arguments: &[&str]) -> std::process::Output {
         .expect("dst runs")
 }
 
+/// Like [`dst`], for a program driving the admin's page itself, which is
+/// HTML: the web layer under widgets, which programs do not import.
+fn dst_web_layer(folder: &Path, arguments: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_dst"))
+        .args(arguments)
+        .current_dir(folder)
+        .env("DESTRIER_WEB_LAYER", "1")
+        .output()
+        .expect("dst runs")
+}
+
 fn blog(database: &str, rest: &str) -> String {
     BLOG.replace("{database}", database).replace("{rest}", rest)
 }
@@ -614,7 +625,7 @@ ticked = admin_update(listed.state, Message.Toggle(7, true))
 print(commands(admin_update(ticked.state, Message.Act("publish")).run))
 "#;
     std::fs::write(work.join("page.dst"), program).unwrap();
-    let ran = dst(&work, &["run", "page.dst"]);
+    let ran = dst_web_layer(&work, &["run", "page.dst"]);
     let output = text(&ran);
     assert!(ran.status.success(), "{output}");
     let expected = "\
@@ -1053,7 +1064,7 @@ renamed = admin_update(own.state, Message.Edit("name", "Thé noir"))
 print("kept {renamed.state.panel ? renamed.state.panel.values.get("slug") ?? "" : ""}")
 "#;
     std::fs::write(work.join("page.dst"), program).unwrap();
-    let ran = dst(&work, &["run", "page.dst"]);
+    let ran = dst_web_layer(&work, &["run", "page.dst"]);
     let output = text(&ran);
     assert!(ran.status.success(), "{output}");
     let expected = "\
@@ -1116,7 +1127,7 @@ again = admin_update(own.state, Message.Edit("name:en", "Automne"))
 print("kept {shown(again.state)}")
 "#;
     std::fs::write(work.join("page.dst"), program).unwrap();
-    let ran = dst(&work, &["run", "page.dst"]);
+    let ran = dst_web_layer(&work, &["run", "page.dst"]);
     let output = text(&ran);
     assert!(ran.status.success(), "{output}");
     let expected = "\

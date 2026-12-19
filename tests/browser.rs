@@ -65,9 +65,12 @@ fn check_tools() -> bool {
     true
 }
 
+/// (The browser module's own programs here use the web layer under
+/// widgets, which programs do not import: spec item 203.)
 fn dst(folder: &Path, arguments: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_dst"))
         .args(arguments)
+        .env("DESTRIER_WEB_LAYER", "1")
         .current_dir(folder)
         .output()
         .expect("dst runs")

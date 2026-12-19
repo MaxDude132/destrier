@@ -132,7 +132,8 @@ fn build(
     std::fs::write(&entry, &text)
         .map_err(|error| format!("error: cannot write the admin's page: {error}\n"))?;
     let path = entry.to_string_lossy().into_owned();
-    let loaded = modules::load(&path, text.clone())
+    // The admin's page is HTML: the web layer under widgets.
+    let loaded = modules::with_web_layer(|| modules::load(&path, text.clone()))
         .map_err(|(diagnostics, sources)| render_all(&diagnostics, &sources))?;
     let mut program = loaded.program;
     let mut sources = loaded.sources;

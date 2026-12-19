@@ -101,6 +101,47 @@ fn widgets() -> &'static Widgets {
     })
 }
 
+/// Whether `name` of the library module `module` belongs to the web layer
+/// under widgets, which programs no longer import (spec item 203): `Page`,
+/// `Html` and the functions giving elements or attributes. Library modules
+/// still use them; the browser module's own tests set `DESTRIER_WEB_LAYER`.
+pub fn is_web_layer(module: &str, name: &str) -> bool {
+    static LAYER: OnceLock<HashSet<(String, String)>> = OnceLock::new();
+    LAYER
+        .get_or_init(|| {
+            let mut found = HashSet::new();
+            for module in ["browser", "graphics"] {
+                let source = crate::modules::library_module(module).unwrap_or_default();
+                let (program, _) = parser::parse_as_written(source);
+                for item in &program.items {
+                    let Item::Function(function) = item else {
+                        continue;
+                    };
+                    let gives = function
+                        .return_type
+                        .as_ref()
+                        .map(crate::tree::type_text)
+                        .unwrap_or_default();
+                    if gives.starts_with("Html") || gives.starts_with("Attribute") {
+                        found.insert((module.to_string(), function.name.name.clone()));
+                    }
+                }
+            }
+            for name in [
+                "Page",
+                "PageTest",
+                "PageRoute",
+                "Html",
+                "Attribute",
+                "Handler",
+            ] {
+                found.insert(("browser".to_string(), name.to_string()));
+            }
+            found
+        })
+        .contains(&(module.to_string(), name.to_string()))
+}
+
 /// The functions of the browser module that make HTML elements.
 fn elements() -> HashSet<String> {
     crate::pages_fix::element_names()

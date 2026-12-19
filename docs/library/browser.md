@@ -14,7 +14,7 @@ An app is built the way Elm builds pages:
 
 Events on the page (a click, typing) send messages; the page calls `update`, then `view`, and changes only the parts of the page that differ. Nothing in the program changes the page directly, and nothing waits: work like fetching data is a **command** that `update` gives back, and its result comes back later as another message.
 
-> Pages used to be written with the browser module's HTML elements (`div`, `h1`, `button`...) and `Page`. Widgets replace them, on every target: `dst fix` rewrites such a page (see [From HTML elements to widgets](#from-html-elements-to-widgets)).
+> Pages used to be written with the browser module's HTML elements (`div`, `h1`, `button`...) and `Page`. Widgets replace them, on every target, and the elements are no longer imported: `dst fix` rewrites such a page (see [From HTML elements to widgets](#from-html-elements-to-widgets)).
 
 ## A counter
 
@@ -116,7 +116,7 @@ column
 
 ## From HTML elements to widgets
 
-The browser module's HTML elements (`div`, `h1`, `p`, `button`, `a`, `input`...) and `Page` are the layer the `ui` module writes on the web; a program uses widgets instead, which also run in a window. `dst fix` rewrites a page written with elements, as far as each element has a widget:
+The browser module's HTML elements (`div`, `h1`, `p`, `button`, `a`, `input`...), their attributes, `Html` and `Page` are the layer the `ui` module writes on the web. A program uses widgets instead, which also run in a window: importing the elements is an error. `dst fix` rewrites a page written with them, as far as each element has a widget:
 
 | Element | Widget |
 | --- | --- |
