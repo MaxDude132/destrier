@@ -2526,6 +2526,12 @@ typedef union SDLEvent {
     struct {
         uint32_t type, reserved;
         uint64_t timestamp;
+        uint32_t window;
+        const char *text;
+    } text;
+    struct {
+        uint32_t type, reserved;
+        uint64_t timestamp;
         uint32_t window, which;
         float x, y;
         uint32_t direction;
@@ -2552,6 +2558,7 @@ enum {
     SDL_EVENT_WINDOW_CLOSE_REQUESTED_TYPE = 0x210,
     SDL_EVENT_KEY_DOWN_TYPE = 0x300,
     SDL_EVENT_KEY_UP_TYPE = 0x301,
+    SDL_EVENT_TEXT_INPUT_TYPE = 0x303,
     SDL_EVENT_MOUSE_MOTION_TYPE = 0x400,
     SDL_EVENT_MOUSE_BUTTON_DOWN_TYPE = 0x401,
     SDL_EVENT_MOUSE_BUTTON_UP_TYPE = 0x402,
@@ -2577,6 +2584,10 @@ static struct {
     const char *(*GetKeyName)(uint32_t key);
     bool (*SetWindowTitle)(SDLWindow *window, const char *title);
     uint64_t (*GetTicksNS)(void);
+    bool (*StartTextInput)(SDLWindow *window);
+    bool (*SetClipboardText)(const char *text);
+    char *(*GetClipboardText)(void);
+    void (*free)(void *memory);
     void *(*Metal_CreateView)(SDLWindow *window);
     void *(*Metal_GetLayer)(void *view);
 } sdl;
@@ -2704,6 +2715,10 @@ static void graphics_load_sdl(void) {
     GRAPHICS_SDL(GetKeyName, "GetKeyName")
     GRAPHICS_SDL(SetWindowTitle, "SetWindowTitle")
     GRAPHICS_SDL(GetTicksNS, "GetTicksNS")
+    GRAPHICS_SDL(StartTextInput, "StartTextInput")
+    GRAPHICS_SDL(SetClipboardText, "SetClipboardText")
+    GRAPHICS_SDL(GetClipboardText, "GetClipboardText")
+    GRAPHICS_SDL(free, "free")
 #undef GRAPHICS_SDL
     // Only on macOS.
     *(void **)&sdl.Metal_CreateView = dlsym(library, "SDL_Metal_CreateView");
@@ -3592,6 +3607,37 @@ static int32_t graphics_timer_wait(void) {
     return left <= 0 ? 0 : (int32_t)(left + 1);
 }
 
+// The clipboard: the system's when a window is open, else one kept here
+// (off screen, in tests).
+static char *graphics_clipboard;
+static bool graphics_window_open;
+
+static void graphics_copy(const char *text, size_t length) {
+    char *copied = malloc(length + 1);
+    memcpy(copied, text, length);
+    copied[length] = '\0';
+    if (sdl.SetClipboardText != NULL && sdl.problem == NULL && graphics_window_open) {
+        sdl.SetClipboardText(copied);
+        free(copied);
+    } else {
+        free(graphics_clipboard);
+        graphics_clipboard = copied;
+    }
+}
+
+// What the clipboard holds, as text to free.
+static char *graphics_pasted(void) {
+    if (sdl.GetClipboardText != NULL && sdl.problem == NULL && graphics_window_open) {
+        char *held = sdl.GetClipboardText();
+        char *copied = strdup(held != NULL ? held : "");
+        if (held != NULL) {
+            sdl.free(held);
+        }
+        return copied;
+    }
+    return strdup(graphics_clipboard != NULL ? graphics_clipboard : "");
+}
+
 // Does the requests gathered so far, and sends the answers of `load`;
 // those may make more requests, done in turn.
 static void graphics_serve(void) {
@@ -3634,6 +3680,15 @@ static void graphics_serve(void) {
                 snprintf(event, sizeof event, "clock\n%lld\n%lld", number,
                          (long long)now.tv_sec * 1000000000LL + (long long)now.tv_nsec);
                 graphics_send(event);
+            } else if (strcmp(kind, "copy") == 0) {
+                graphics_copy(key, (size_t)key_length);
+            } else if (strcmp(kind, "paste") == 0) {
+                char *pasted = graphics_pasted();
+                char *event = malloc(strlen(pasted) + 64);
+                sprintf(event, "pasted\n%lld\n%s", number, pasted);
+                free(pasted);
+                graphics_send(event);
+                free(event);
             } else if (strcmp(kind, "load") == 0) {
                 FILE *file = fopen(path, "rb");
                 char *event = NULL;
@@ -3718,6 +3773,9 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
         fprintf(stderr, "graphics: cannot open a window: %s\n", sdl.GetError());
         exit(1);
     }
+    // Typed text as text events (`on_text`), with the system's input methods.
+    sdl.StartTextInput(window);
+    graphics_window_open = true;
     // The window's surface, by the system's kind of window.
     const char *driver = sdl.GetCurrentVideoDriver();
     SDLPropertiesID properties = sdl.GetWindowProperties(window);
@@ -3828,12 +3886,33 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
                 break;
             case SDL_EVENT_KEY_DOWN_TYPE:
             case SDL_EVENT_KEY_UP_TYPE:
+                graphics_key_name(happened.key.key, key, sizeof key);
+                if (happened.type == SDL_EVENT_KEY_DOWN_TYPE) {
+                    // Every press, repeats too, with the keys held: "s" Shift,
+                    // "c" Control, "a" Alt, "m" Meta (Command, Windows).
+                    uint16_t held = happened.key.modifiers;
+                    char press[160];
+                    snprintf(press, sizeof press, "key_press\n%s\n%s%s%s%s\n%d", key,
+                             held & 0x0003 ? "s" : "", held & 0x00C0 ? "c" : "",
+                             held & 0x0300 ? "a" : "", held & 0x0C00 ? "m" : "",
+                             happened.key.repeat ? 1 : 0);
+                    graphics_send(press);
+                    changed = true;
+                }
                 if (happened.key.repeat) {
                     break;
                 }
-                graphics_key_name(happened.key.key, key, sizeof key);
                 snprintf(event, sizeof event, "%s\n%s",
                          happened.type == SDL_EVENT_KEY_DOWN_TYPE ? "key_down" : "key_up", key);
+                break;
+            case SDL_EVENT_TEXT_INPUT_TYPE:
+                if (happened.text.text != NULL) {
+                    char *typed = malloc(strlen(happened.text.text) + 8);
+                    sprintf(typed, "text\n%s", happened.text.text);
+                    graphics_send(typed);
+                    free(typed);
+                    changed = true;
+                }
                 break;
             case SDL_EVENT_MOUSE_MOTION_TYPE:
                 snprintf(event, sizeof event, "pointer_move\n%.9g\n%.9g", happened.motion.x,

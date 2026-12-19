@@ -85,6 +85,62 @@ Every widget takes its content as a block, and a string written where a widget g
 
 Every widget also takes `id` (a stable name, for tests and lists), `tooltip`, `hidden`, and most take `label` (what a screen reader says when the content does not tell) and `on_click`.
 
+## Inputs
+
+Inputs are kept in the state, as everything else is: `value` comes from the state, and `on_change` sends what the person typed, ticked, chose or slid, for `update` to keep. Without `on_change` an input shows its value and cannot be changed; `enabled = false` greys it out.
+
+| Widget | What it is | On the web |
+| --- | --- | --- |
+| `text_field(value, on_change, label, placeholder, kind, on_submit, error)` | A line of text. `kind` is `FieldKind.Text`, `Password` (shown as dots), `Email`, `Number`, `Search`, `Url` or `Phone`; `on_submit` is sent on Enter; `error` shows under it in the theme's error color | `label` around `input` |
+| `text_area(value, on_change, label, placeholder, lines = 4, error)` | Several lines of text; Enter starts a line | `label` around `textarea` |
+| `checkbox(checked, on_change, label)` | A box to tick; `on_change` gets the new `Bool` | `label` around `input type="checkbox"` |
+| `choice(selected, options, on_change, label, names)` | One of `options`, as round buttons; `names` maps an option to the text shown for it | `fieldset` of `input type="radio"` |
+| `slider(value, on_change, minimum = 0, maximum = 100, step = 1, label)` | A number set by dragging or with the arrow keys; `on_change` gets the `Float` | `input type="range"` |
+
+```destrier check
+from ui import App, Ui, Step, FieldKind, column, text_field, checkbox, choice, slider, button
+
+enum Msg {
+    Email { text: String }
+    Agreed { on: Bool }
+    Plan { option: String }
+    Seats { count: Float }
+    Sent
+}
+
+class Signup {
+    email: String = ""
+    agreed: Bool = false
+    plan: String = "free"
+    seats: Float = 1.0
+}
+
+fun view(form: Signup) -> Ui<Msg> {
+    error = if form.email != "" && !form.email.contains("@") { "Not an email address" } else { "" }
+    column(gap = 12, padding = 24) {
+        text_field(form.email, on_change = Msg.Email, label = "Email", kind = FieldKind.Email, on_submit = Msg.Sent, error = error)
+        choice(form.plan, ["free", "team"], on_change = Msg.Plan, label = "Plan", names = Map("free" -> "Free", "team" -> "Team"))
+        slider(form.seats, on_change = Msg.Seats, minimum = 1.0, maximum = 50.0, label = "Seats", enabled = form.plan == "team")
+        checkbox(form.agreed, on_change = Msg.Agreed, label = "I agree to the terms")
+        button("Sign up", on_click = Msg.Sent, enabled = form.agreed && error == "")
+    }
+}
+
+fun update(form: Signup, message: Msg) -> Step<Signup, Msg> {
+    match message {
+        Msg.Email { text } => Step(form.with(email = text))
+        Msg.Agreed { on } => Step(form.with(agreed = on))
+        Msg.Plan { option } => Step(form.with(plan = option))
+        Msg.Seats { count } => Step(form.with(seats = count))
+        Msg.Sent => Step(form)
+    }
+}
+
+App(Signup(), view, update)
+```
+
+On the desktop the inputs are drawn by Destrier and work as text boxes do elsewhere: a click puts the caret, Tab and Shift+Tab move the focus from input to input (and to buttons and links, which Enter and Space then press), Escape lets go of it. In a text field the arrows, Home and End move the caret (with Shift they select), Backspace and Delete erase, letters come as the keyboard layout makes them (accents and capitals included), and Ctrl+A, Ctrl+C, Ctrl+X and Ctrl+V (Command on a Mac) select all, copy, cut and paste with the system clipboard. The arrows also move a focused slider or choice.
+
 ## Styles
 
 A `Style` sets how a widget looks and takes room. Every field is optional: a style sets only what it names. Sizes are whole logical pixels.
@@ -159,11 +215,11 @@ An app has routes, a head and commands exactly as a [page](browser.md) does: `@a
 
 Natively, `app.start()` opens a window (960 by 720 logical pixels, titled with `head`'s title) and draws the widgets with the graphics engine. The tree is laid out as the web build's CSS lays it out: columns put their widgets one under the other and rows side by side, `grow` shares the room left, a row's widgets shrink when they do not fit, wrapping rows go on to more lines, `fill_width` takes the whole width, text wraps between words, and `scroll` areas cut off what does not fit and scroll with the mouse wheel or touchpad. The whole window scrolls when the widgets are taller than it. Buttons light up under the pointer and darken pressed; a style's `hover` and `pressed` parts are drawn too, but on the desktop they change how a widget is painted, not its size or place. `narrow` and `wide` follow the window's width.
 
-Links to paths of the app (`/about`) change the app's URL as in a page: routes, `opened`, `go`, `replace` and `back` work the same. Not on the desktop yet: links to other sites, `fetch`, images from URLs (an outlined box with the description stands in), italic text, and keyboard focus; `status`, `set_meta` and `language` have no meaning there.
+Links to paths of the app (`/about`) change the app's URL as in a page: routes, `opened`, `go`, `replace` and `back` work the same. Not on the desktop yet: links to other sites, `fetch`, images from URLs (an outlined box with the description stands in), italic text, and input methods for languages typed in several keystrokes (Chinese, Japanese, Korean); `status`, `set_meta` and `language` have no meaning there.
 
 ## Tests
 
-`app.test()` gives the app without a screen. `click(target)` clicks the first widget sending a message whose `id` or text is `target` (a button turned off sends nothing), `send(message)` sends a message, `open(url)` goes to a URL; `state`, `run` (the commands the last update gave), `view()`, `ui_text()` (the tree as an outline) and `html()` (the web build's HTML) show the result.
+`app.test()` gives the app without a screen. `click(target)` clicks the first widget sending a message whose `id` or text is `target` (a button turned off sends nothing), `send(message)` sends a message, `open(url)` goes to a URL; `type_into(target, text)`, `submit(target)`, `check(target)`, `choose(target, option)` and `slide(target, value)` fill in the input whose `id` or label is `target`. `state`, `run` (the commands the last update gave), `view()`, `ui_text()` (the tree as an outline) and `html()` (the web build's HTML) show the result.
 
 For the desktop, `window_text(width, height)` gives what the window shows at that size (960 by 720 by default), each drawing a line as graphics' `scene_text` writes them, and `click_at(x, y, width, height)` clicks where a widget is drawn:
 
@@ -194,4 +250,36 @@ print(test.window_text(300.0, 200.0))
 scene #ffffff
   rectangle 20,20 78.242x40 corners 6 fill #3b5bdb
   text "Add 0" at 36,28 width 46.242 size 16 line height 1.5 color #ffffff
+```
+
+`window(width, height)` goes further: it keeps what only the window knows (the focus, the caret, the selection, the scroll and the clipboard) from one step to the next. `tap(x, y)`, `drag(x, y, to_x, to_y)`, `press(key, shift, shortcut)`, `type_text(text)` and `wheel(x, y, dy)` each give the window after them; `state()`, `text()` and `clipboard` show the result:
+
+```destrier
+from ui import App, Ui, Step, Key, column, text_field
+
+enum Msg {
+    Name { text: String }
+}
+
+fun view(name: String) -> Ui<Msg> {
+    column(padding = 20) {
+        text_field(name, on_change = Msg.Name)
+    }
+}
+
+fun update(name: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Name { text } => Step(text)
+    }
+}
+
+window = App("", view, update).test().window(400.0, 300.0)
+typed = window.tap(40.0, 40.0).type_text("Grace").press(Key.Left, shift = true).press(Key.Backspace)
+print(typed.state())
+print(typed.press(Key.Letter("a"), shortcut = true).press(Key.Letter("c"), shortcut = true).clipboard)
+```
+
+```text output
+Grac
+Grac
 ```
