@@ -333,7 +333,11 @@ An app has routes, a head and commands exactly as a [page](browser.md) does: `@a
 
 Natively, `app.start()` opens a window (960 by 720 logical pixels, titled with `head`'s title) and draws the widgets with the graphics engine. The tree is laid out as the web build's CSS lays it out: columns put their widgets one under the other and rows side by side, `grow` shares the room left, a row's widgets shrink when they do not fit, wrapping rows go on to more lines, `fill_width` takes the whole width, text wraps between words, and `scroll` areas cut off what does not fit and scroll with the mouse wheel or touchpad. The whole window scrolls when the widgets are taller than it. Buttons light up under the pointer and darken pressed; a style's `hover` and `pressed` parts are drawn too, but on the desktop they change how a widget is painted, not its size or place. `narrow` and `wide` follow the window's width.
 
-Links to paths of the app (`/about`) change the app's URL as in a page: routes, `opened`, `go`, `replace` and `back` work the same. Not on the desktop yet: links to other sites, `fetch`, images from URLs (an outlined box with the description stands in), italic text, and input methods for languages typed in several keystrokes (Chinese, Japanese, Korean); `status`, `set_meta` and `language` have no meaning there.
+Links to paths of the app (`/about`) change the app's URL as in a page: routes, `opened`, `go`, `replace` and `back` work the same. Not on the desktop yet: links to other sites, images from URLs (an outlined box with the description stands in), italic text, and input methods for languages typed in several keystrokes (Chinese, Japanese, Korean); `status`, `set_meta` and `language` have no meaning there.
+
+### Fetching in a window
+
+`fetch` works in a window too: the request runs beside the app, which keeps drawing and taking clicks, and `done` gets the answer as in a page. A page's paths (`/api/items`) reach the server that serves it; a window has none, so `App(..., server = "https://example.com")` says where they go (`https://example.com/api/items`). Whole URLs go where they say. Without `server`, a path answers status 0 and says why. `upload` needs a file input of a page, so in a window it answers status 0 too.
 
 ## Tests
 
@@ -370,7 +374,7 @@ scene #ffffff
   text "Add 0" at 36,28 width 46.242 size 16 line height 1.5 color #ffffff
 ```
 
-`window(width, height)` goes further: it keeps what only the window knows (the focus, the caret, the selection, the scroll, open lists and menus, and the clipboard) from one step to the next. `tap(x, y)` (a drawing's `on_click` there first, as the window sends it), `drag(x, y, to_x, to_y)`, `press(key, shift, shortcut)`, `type_text(text)` and `wheel(x, y, dy)` each give the window after them; `state()`, `text()`, `url()` and `clipboard` show the result:
+`window(width, height)` goes further: it keeps what only the window knows (the focus, the caret, the selection, the scroll, open lists and menus, and the clipboard) from one step to the next. `tap(x, y)` (a drawing's `on_click` there first, as the window sends it), `drag(x, y, to_x, to_y)`, `press(key, shift, shortcut)`, `type_text(text)` and `wheel(x, y, dy)` each give the window after them; `state()`, `text()`, `url()` and `clipboard` show the result. `fetched()` lists the fetches waiting for an answer (`"GET https://example.com/api/items"`), and `answer(status, body)` answers the oldest:
 
 ```destrier
 from ui import App, Ui, Step, Key, column, text_field

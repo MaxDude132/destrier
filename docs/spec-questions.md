@@ -1682,3 +1682,10 @@ Build step 5 (the thread pool) needed these.
     - **Library modules still use them:** `ui` lowers widgets to them, and the admin is HTML inside the library (its `view_...` methods give widgets, item 203). The admin's page, which the compiler writes, loads with them allowed.
     - **Features with no widget stay in the browser module, unexported:** SVG elements, forms read into a class, `element(tag)`, raw HTML with attributes. A later widget may use them. Their tests run with `DESTRIER_WEB_LAYER` set, an environment variable for the browser module's own tests (`tests/cases` cases named `browser_` and `page_`, `tests/browser.rs`, the admin's page tests), not a documented way around the rule.
     - **Tests:** `tests/cases/check/web_layer_refused.dst`.
+
+
+205. **`fetch` in a window.** The first of the gaps between a website and a native app that Maxime asked to close on 2026-12-19 ("Implement all of these one by one"). Built on 2026-12-19:
+    - **graphics gains `Command.Fetch` and `fetch(url, done, method, body, headers)`**, the browser's `Fetched` as the answer. The runtime runs each request (libcurl, as `http` does) on a thread of its own while the window keeps drawing, and sends its answer as an event; off screen (captures) it runs at once, before the next frame. In a page of a graphics app, the browser's `fetch` sends it.
+    - **`ui`'s `App` gains `server`:** in a window, a path (`/api/items`) goes to `server` + path. A page has the server it came from; a window has none, and guessing one (the build's URL, an environment variable) would ship a test server inside an app. Without `server`, a path answers status 0 with a sentence saying so. `upload` answers status 0 in a window (no file input there).
+    - **Tests see the waiting fetches:** graphics' `AppTest` and `ui`'s window test gain `fetched()` (the URLs, oldest first) and `answer(status, body)`.
+    - **Tests:** `tests/cases/run/ui_window_fetch.dst`, `tests/graphics.rs` (a window POSTs to a local server and keeps its answer).

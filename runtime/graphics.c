@@ -3586,8 +3586,137 @@ static bool graphics_fire_timers(void) {
     }
 }
 
+// The fetches running beside the app (`fetch`), each on a thread of its
+// own: how many run, and their answers as events ("fetched number status
+// text"), waiting for the loop to send them.
+static bool graphics_window_open;
+static pthread_mutex_t graphics_fetch_lock = PTHREAD_MUTEX_INITIALIZER;
+static char **graphics_answers = NULL;
+static size_t graphics_answer_count = 0;
+static int graphics_fetching = 0;
+
+typedef struct {
+    long long number;
+    // "METHOD URL", then a header a line.
+    char *asked;
+    char *body;
+    size_t body_length;
+} GraphicsFetch;
+
+// The event of a fetch's answer: its status and body, or status 0 and why
+// there is none.
+static char *graphics_fetch_answer(GraphicsFetch *fetch) {
+    char *line_end = strchr(fetch->asked, '\n');
+    size_t line_length = line_end != NULL ? (size_t)(line_end - fetch->asked) : strlen(fetch->asked);
+    char *space = memchr(fetch->asked, ' ', line_length);
+    if (space == NULL) {
+        space = fetch->asked + line_length;
+    }
+    String *method = destrier_string_new(fetch->asked, (int64_t)(space - fetch->asked));
+    const char *url_start = space < fetch->asked + line_length ? space + 1 : space;
+    String *url = destrier_string_new(url_start, (int64_t)(fetch->asked + line_length - url_start));
+    String *headers = string_from_c(line_end != NULL ? line_end + 1 : "");
+    String *body = destrier_string_new(fetch->body, (int64_t)fetch->body_length);
+    String *problem = NULL;
+    // Thirty seconds (a Destrier Int: shifted, low bit clear).
+    String *answer = destrier_http(method, url, headers, body, 30000 << 1, &problem);
+    destrier_release(method);
+    destrier_release(url);
+    destrier_release(headers);
+    destrier_release(body);
+    char *event;
+    if (answer == NULL) {
+        const char *why = problem != NULL ? problem->bytes : "no answer";
+        event = malloc(strlen(why) + 64);
+        sprintf(event, "fetched\n%lld\n0\n%s", fetch->number, why);
+    } else {
+        // "status line\nheaders\n\nbody": the status, then the body.
+        const char *split = strstr(answer->bytes, "\n\n");
+        const char *text = split != NULL ? split + 2 : answer->bytes + answer->length;
+        size_t length = (size_t)(answer->bytes + answer->length - text);
+        int status = atoi(answer->bytes);
+        event = malloc(length + 64);
+        int head = sprintf(event, "fetched\n%lld\n%d\n", fetch->number, status);
+        memcpy(event + head, text, length);
+        event[head + (int)length] = '\0';
+        destrier_release(answer);
+    }
+    if (problem != NULL) {
+        destrier_release(problem);
+    }
+    free(fetch->asked);
+    free(fetch->body);
+    free(fetch);
+    return event;
+}
+
+static void *graphics_fetch_thread(void *argument) {
+    char *event = graphics_fetch_answer(argument);
+    pthread_mutex_lock(&graphics_fetch_lock);
+    graphics_answers = realloc(graphics_answers, sizeof(char *) * (graphics_answer_count + 1));
+    graphics_answers[graphics_answer_count++] = event;
+    graphics_fetching--;
+    pthread_mutex_unlock(&graphics_fetch_lock);
+    return NULL;
+}
+
+// Starts a fetch: on a thread of its own when a window is open; at once
+// off screen (captures, tests), where its answer comes before the next
+// frame.
+static void graphics_fetch(long long number, const char *asked, size_t asked_length,
+                           const char *body, size_t body_length) {
+    GraphicsFetch *fetch = malloc(sizeof(GraphicsFetch));
+    fetch->number = number;
+    fetch->asked = strndup(asked, asked_length);
+    fetch->body = malloc(body_length + 1);
+    memcpy(fetch->body, body, body_length);
+    fetch->body[body_length] = '\0';
+    fetch->body_length = body_length;
+    if (graphics_window_open) {
+        pthread_mutex_lock(&graphics_fetch_lock);
+        graphics_fetching++;
+        pthread_mutex_unlock(&graphics_fetch_lock);
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, graphics_fetch_thread, fetch) == 0) {
+            pthread_detach(thread);
+            return;
+        }
+        pthread_mutex_lock(&graphics_fetch_lock);
+        graphics_fetching--;
+        pthread_mutex_unlock(&graphics_fetch_lock);
+    }
+    char *event = graphics_fetch_answer(fetch);
+    graphics_send(event);
+    free(event);
+}
+
+// Sends the answers of the fetches that came back; whether there were
+// any.
+static bool graphics_send_answers(void) {
+    pthread_mutex_lock(&graphics_fetch_lock);
+    char **answers = graphics_answers;
+    size_t count = graphics_answer_count;
+    graphics_answers = NULL;
+    graphics_answer_count = 0;
+    pthread_mutex_unlock(&graphics_fetch_lock);
+    for (size_t index = 0; index < count; index++) {
+        graphics_send(answers[index]);
+        free(answers[index]);
+    }
+    free(answers);
+    return count > 0;
+}
+
+// Whether fetches run beside the app.
+static bool graphics_fetches_running(void) {
+    pthread_mutex_lock(&graphics_fetch_lock);
+    bool running = graphics_fetching > 0 || graphics_answer_count > 0;
+    pthread_mutex_unlock(&graphics_fetch_lock);
+    return running;
+}
+
 // Milliseconds until the next timer is due (0 if one is), or -1 if none
-// waits.
+// waits; while fetches run, a few milliseconds, to look for their answers.
 static int32_t graphics_timer_wait(void) {
     double soonest = -1;
     for (size_t index = 0; index < graphics_after_count; index++) {
@@ -3600,17 +3729,18 @@ static int32_t graphics_timer_wait(void) {
             soonest = graphics_periods[index].due;
         }
     }
+    int32_t fetching = graphics_fetches_running() ? 10 : -1;
     if (soonest < 0) {
-        return -1;
+        return fetching;
     }
     double left = soonest - graphics_now();
-    return left <= 0 ? 0 : (int32_t)(left + 1);
+    int32_t due = left <= 0 ? 0 : (int32_t)(left + 1);
+    return fetching >= 0 && fetching < due ? fetching : due;
 }
 
 // The clipboard: the system's when a window is open, else one kept here
 // (off screen, in tests).
 static char *graphics_clipboard;
-static bool graphics_window_open;
 
 static void graphics_copy(const char *text, size_t length) {
     char *copied = malloc(length + 1);
@@ -3680,6 +3810,8 @@ static void graphics_serve(void) {
                 snprintf(event, sizeof event, "clock\n%lld\n%lld", number,
                          (long long)now.tv_sec * 1000000000LL + (long long)now.tv_nsec);
                 graphics_send(event);
+            } else if (strcmp(kind, "fetch") == 0) {
+                graphics_fetch(number, key, (size_t)key_length, value, (size_t)value_length);
             } else if (strcmp(kind, "copy") == 0) {
                 graphics_copy(key, (size_t)key_length);
             } else if (strcmp(kind, "paste") == 0) {
@@ -3946,6 +4078,9 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
             break;
         }
         if (graphics_fire_timers()) {
+            changed = true;
+        }
+        if (graphics_send_answers()) {
             changed = true;
         }
         uint64_t now = sdl.GetTicksNS();
