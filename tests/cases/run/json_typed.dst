@@ -1,0 +1,82 @@
+// parse<T> read straight into classes by the runtime: the same values and
+// the same errors as the general reader.
+from json import parse, to_json
+
+class Inner {
+    label: String
+    weight: Float
+}
+
+class Thing {
+    id: Int
+    name: String
+    tags: List<String>
+    score: Float
+    active: Bool
+    note: String?
+    inner: Inner?
+    items: List<Inner>
+    nested: List<List<Int>>
+}
+
+class WithDefault {
+    a: Int
+    b: Int = 7
+}
+
+class Node {
+    value: Int
+    children: List<Node>
+}
+
+inputs = [
+    "\{\"id\": 1, \"name\": \"a\", \"tags\": [\"x\",\"y\"], \"score\": 1.5, \"active\": true, \"note\": null, \"inner\": \{\"label\": \"l\", \"weight\": 2}, \"items\": [], \"nested\": [[1,2],[3]]}",
+    "\{\"name\": \"a\", \"id\": 2, \"tags\": [], \"score\": 3, \"active\": false, \"items\": [\{\"weight\": 1.25, \"label\": \"q\"}], \"nested\": [], \"extra\": \{\"deep\": [1, \{\"x\": null}]}}",
+    "\{\"id\": 1.5, \"name\": \"a\", \"tags\": [], \"score\": 1, \"active\": true, \"items\": [], \"nested\": []}",
+    "\{\"id\": 9007199254740993, \"name\": \"a\", \"tags\": [], \"score\": 1, \"active\": true, \"items\": [], \"nested\": []}",
+    "\{\"id\": -4611686018427387904, \"name\": \"a\", \"tags\": [], \"score\": 1, \"active\": true, \"items\": [], \"nested\": []}",
+    "\{\"id\": 1, \"name\": \"a\\u00e9\\n\\ud83d\\ude00\", \"tags\": [\"\"], \"score\": -0.0, \"active\": true, \"items\": [], \"nested\": []}",
+    "\{\"id\": 1, \"name\": \"a\", \"tags\": [1], \"score\": 1, \"active\": true, \"items\": [], \"nested\": []}",
+    "\{\"id\": 1, \"name\": \"a\", \"score\": 1, \"active\": true, \"items\": [], \"nested\": []}",
+    "\{\"id\": 1, \"id\": 2, \"name\": \"a\", \"tags\": [], \"score\": 1, \"active\": true, \"items\": [], \"nested\": []}",
+    "\{\"id\": 1, \"name\": null, \"tags\": [], \"score\": 1, \"active\": true, \"items\": [], \"nested\": []}",
+    "\{\"id\": 1, \"name\": \"a\", \"tags\": [], \"score\": 1, \"active\": true, \"items\": [], \"nested\": []} x",
+    "[1]",
+    "\{\"id\": 1, \"name\": \"a\", \"tags\": [], \"score\": 1e400, \"active\": true, \"items\": [], \"nested\": []}",
+    "\{\"id\": 1, \"name\": \"a\", \"tags\": [], \"score\": 1, \"active\": 1, \"items\": [], \"nested\": []}",
+    "   \{ \"id\" : 1 , \"name\" : \"a\" , \"tags\" : [ ] , \"score\" : 1 , \"active\" : true , \"items\" : [ ] , \"nested\" : [ [ ] ] }   ",
+    "\{\"id\": 1, \"name\": \"a\", \"tags\": [], \"score\": 1, \"active\": true, \"items\": [], \"nested\": [], \"inner\": \{\"label\": \"l\"}}",
+    "\{\"id\": 1, \"name\": \"a\", \"tags\": [,], \"score\": 1, \"active\": true, \"items\": [], \"nested\": []}",
+    "\{\"id\": 1e3, \"name\": \"a\", \"tags\": [], \"score\": 1, \"active\": true, \"items\": [], \"nested\": []}",
+    "\{\"id\": 100, \"name\": \"a\", \"tags\": [\"\\x\"], \"score\": 1, \"active\": true, \"items\": [], \"nested\": []}",
+]
+for text in inputs {
+    print(match parse<Thing>(text) {
+        Failure(e) => "error: {e.to_string()}"
+        t => to_json(t)
+    })
+}
+for text in ["\{\"a\": 1}", "\{\"a\": 1, \"b\": 2}", "\{\"b\": 2}"] {
+    print(match parse<WithDefault>(text) {
+        Failure(e) => "error: {e.to_string()}"
+        t => to_json(t)
+    })
+}
+print(match parse<Node>("\{\"value\": 1, \"children\": [\{\"value\": 2, \"children\": []}, \{\"value\": 3, \"children\": [\{\"value\": 4, \"children\": []}]}]}") {
+    Failure(e) => "error: {e.to_string()}"
+    t => to_json(t)
+})
+for text in ["[1, 2, 3]", "[1, 2.5]", "[]", "[1,]", "[9007199254740992]"] {
+    print(match parse<List<Int>>(text) {
+        Failure(e) => "error: {e.to_string()}"
+        t => to_json(t)
+    })
+}
+print(match parse<List<Float>>("[1, 2.5, -3e2]") { Failure(e) => "error: {e.to_string()}"
+ ok => to_json(ok) })
+print(match parse<String>("\"hi\"") { Failure(e) => "error: {e.to_string()}"
+ ok => ok })
+print(match parse<Int?>("null") { Failure(e) => "error: {e.to_string()}"
+ ok => to_json(ok) })
+print(match parse<List<String?>>("[null, \"x\"]") { Failure(e) => "error: {e.to_string()}"
+ ok => to_json(ok) })

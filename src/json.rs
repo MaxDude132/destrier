@@ -234,10 +234,35 @@ impl Generator<'_> {
     fn write_entry(&mut self, ty: &Type) -> String {
         let entry = self.function("to_json");
         let text = self.type_text(ty);
+        // A list of objects (or lists) is written an item at a time, each
+        // into a text of its own, joined at the end: `map` writes the items
+        // on the pool when there are enough. Everything inside an item, and
+        // any other value, is written into one growing text.
+        if let Type::List(item) | Type::Set(item) = ty
+            && !matches!(**item, Type::Int | Type::Float | Type::Bool | Type::String)
+        {
+            let write = self.writer(item);
+            let item_text = self.type_text(item);
+            let one = self.function("item");
+            let list = if matches!(ty, Type::Set(_)) {
+                ".to_list()"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                self.source,
+                "fun {one}(item: {item_text}) -> String {{\n    {write}(\"\", item)\n}}\n"
+            );
+            let _ = writeln!(
+                self.source,
+                "fun {entry}(value: {text}) -> String {{\n    joined = value{list}.map({one}).join(\",\")\n    \"[{{joined}}]\"\n}}\n"
+            );
+            return entry;
+        }
         let write = self.writer(ty);
         let _ = writeln!(
             self.source,
-            "fun {entry}(value: {text}) -> String {{\n    {write}(value)\n}}\n"
+            "fun {entry}(value: {text}) -> String {{\n    {write}(\"\", value)\n}}\n"
         );
         entry
     }
@@ -461,9 +486,13 @@ impl Generator<'_> {
         name
     }
 
-    /// A function `(value: T) -> String` giving the value's compact JSON
-    /// text: the text `Json.to_string` gives for the `Json` value the type
-    /// stands for, written directly, without making that value first.
+    /// A function `(out: String, value: T) -> String` giving `out` followed
+    /// by the value's compact JSON text: the text `Json.to_string` gives for
+    /// the `Json` value the type stands for, written directly, without
+    /// making that value first. Each step hands the text written so far to
+    /// the next as the first part of a string (`"{out},"`) or as `out`, so
+    /// that it grows in place (lower.rs, `lower_string_onto`) instead of
+    /// each value making a string of its own that its container copies.
     fn writer(&mut self, ty: &Type) -> String {
         let primitive = match ty {
             Type::Int => Some("write_int"),
@@ -483,35 +512,42 @@ impl Generator<'_> {
         let name = self.function("write");
         self.writers.insert(key, name.clone());
         let text = self.type_text(ty);
-        let header = format!("fun {name}(value: {text}) -> String {{");
+        let header = format!("fun {name}(out: String, value: {text}) -> String {{");
         let body = match ty {
             Type::Optional(inner) => {
                 let write = self.writer(inner);
                 format!(
-                    "    match value {{\n        none => \"null\"\n        present => {write}(present)\n    }}"
+                    "    match value {{\n        none => \"{{out}}null\"\n        present => {write}(\"{{out}}\", present)\n    }}"
                 )
             }
             Type::List(item) | Type::Set(item) => {
                 let write = self.writer(item);
+                let item_text = self.type_text(item);
+                let each = self.function("items");
+                let _ = writeln!(
+                    self.source,
+                    "fun {each}(out: String, items: List<{item_text}>, index: Int) -> String {{\n    match items.get(index) {{\n        none => \"{{out}}]\"\n        item => {each}({write}(\"{{out}},\", item), items, index + 1)\n    }}\n}}\n"
+                );
                 let list = if matches!(ty, Type::Set(_)) {
-                    ".to_list()"
+                    "value.to_list()"
                 } else {
-                    ""
+                    "value"
                 };
-                // One string made of the three parts, sized once.
-                format!("    joined = value{list}.map({write}).join(\",\")\n    \"[{{joined}}]\"")
+                format!(
+                    "    items = {list}\n    match items.get(0) {{\n        none => \"{{out}}[]\"\n        first => {each}({write}(\"{{out}}[\", first), items, 1)\n    }}"
+                )
             }
             Type::Map(_, item) => {
                 let write = self.writer(item);
                 let quoted = self.helper("quoted");
-                let each = self.function("entry");
+                let each = self.function("entries");
                 let item_text = self.type_text(item);
                 let _ = writeln!(
                     self.source,
-                    "fun {each}(entry: Pair<String, {item_text}>) -> String {{\n    \"{{{quoted}(entry.first)}}:{{{write}(entry.second)}}\"\n}}\n"
+                    "fun {each}(out: String, entries: List<Pair<String, {item_text}>>, index: Int) -> String {{\n    match entries.get(index) {{\n        none => \"{{out}}}}\"\n        entry => {each}({write}(\"{{out}},{{{quoted}(entry.first)}}:\", entry.second), entries, index + 1)\n    }}\n}}\n"
                 );
                 format!(
-                    "    joined = value.entries().map({each}).join(\",\")\n    \"\\{{{{joined}}}}\""
+                    "    entries = value.entries()\n    match entries.get(0) {{\n        none => \"{{out}}\\{{}}\"\n        first => {each}({write}(\"{{out}}\\{{{{{quoted}(first.first)}}:\", first.second), entries, 1)\n    }}"
                 )
             }
             Type::Enum(id) => {
@@ -530,30 +566,33 @@ impl Generator<'_> {
                     let fields = self.types.classes[variant].fields.clone();
                     if fields.is_empty() && names_only {
                         arms.push(format!(
-                            "        {enum_text}.{short} => {}",
-                            literal(&quoted(&short))
+                            "        {enum_text}.{short} => \"{{out}}{}\"",
+                            literal_part(&quoted(&short))
                         ));
                         continue;
                     }
-                    let mut entries = vec![(String::from("type"), literal_part(&quoted(&short)))];
+                    let mut entries = vec![(String::from("type"), Entry::Text(quoted(&short)))];
                     let mut bound = Vec::new();
                     for (index, (field, field_type)) in fields.iter().enumerate() {
                         let write = self.writer(field_type);
                         bound.push(format!("{field}: field{index}"));
-                        entries.push((field.clone(), format!("{{{write}(field{index})}}")));
+                        entries.push((field.clone(), Entry::Write(write, format!("field{index}"))));
                     }
                     let pattern = if fields.is_empty() {
                         format!("{enum_text}.{short}")
                     } else {
                         format!("{enum_text}.{short} {{ {} }}", bound.join(", "))
                     };
-                    arms.push(format!("        {pattern} => {}", object_text(&entries)));
+                    arms.push(format!(
+                        "        {pattern} => {{\n{}\n        }}",
+                        object_onto(&entries, "            ")
+                    ));
                 }
                 format!("    match value {{\n{}\n    }}", arms.join("\n"))
             }
             Type::Class(id) if is_time_text(&self.types.classes[*id].name) => {
                 let quoted = self.helper("quoted");
-                format!("    {quoted}(value.to_string())")
+                format!("    \"{{out}}{{{quoted}(value.to_string())}}\"")
             }
             // A translated value: the language a query read, or every
             // language by its code.
@@ -561,14 +600,14 @@ impl Generator<'_> {
                 let write = self.writer(&inner);
                 let values = self.writer(&Type::Map(Box::new(Type::String), Box::new(inner)));
                 format!(
-                    "    match value.language {{\n        none => {values}(value.values)\n        language => {write}(value.in(language))\n    }}"
+                    "    match value.language {{\n        none => {values}(\"{{out}}\", value.values)\n        language => {write}(\"{{out}}\", value.in(language))\n    }}"
                 )
             }
             // A single variant is written as its enum is.
             Type::Class(id) if self.types.classes[*id].enumeration.is_some() => {
                 let enumeration = self.types.classes[*id].enumeration.expect("checked");
                 let write = self.writer(&Type::Enum(enumeration));
-                format!("    {write}(value)")
+                format!("    {write}(\"{{out}}\", value)")
             }
             Type::Class(id) => {
                 let class_fields = self.types.classes[*id].fields.clone();
@@ -579,23 +618,61 @@ impl Generator<'_> {
                     class_fields.iter().filter(|(name, _)| !name.contains('#'))
                 {
                     let write = self.writer(field_type);
-                    entries.push((field.clone(), format!("{{{write}(value.{field})}}")));
+                    entries.push((field.clone(), Entry::Write(write, format!("value.{field}"))));
                 }
-                format!("    {}", object_text(&entries))
+                object_onto(&entries, "    ")
             }
             Type::Shape(shape) => {
                 let mut entries = Vec::new();
                 for (field, field_type) in &shape.fields {
                     let write = self.writer(field_type);
-                    entries.push((field.clone(), format!("{{{write}(value.{field})}}")));
+                    entries.push((field.clone(), Entry::Write(write, format!("value.{field}"))));
                 }
-                format!("    {}", object_text(&entries))
+                object_onto(&entries, "    ")
             }
             other => unreachable!("the checker refuses JSON for {other:?}"),
         };
         let _ = writeln!(self.source, "{header}\n{body}\n}}\n");
         name
     }
+}
+
+/// The value of an object's entry, as a writer writes it.
+enum Entry {
+    /// JSON text known in advance.
+    Text(String),
+    /// A writer and the expression it writes.
+    Write(String, String),
+}
+
+/// Statements adding an object's JSON text to `out`, each indented by
+/// `indent`: one writer call per entry, given the text so far with the
+/// entry's key (and any text known in advance) added to its end.
+fn object_onto(entries: &[(String, Entry)], indent: &str) -> String {
+    let mut lines = Vec::new();
+    let mut written = String::from("out");
+    let mut pending = String::from("\\{");
+    for (index, (key, value)) in entries.iter().enumerate() {
+        if index > 0 {
+            pending.push(',');
+        }
+        pending.push_str(&literal_part(&quoted(key)));
+        pending.push(':');
+        match value {
+            Entry::Text(text) => pending.push_str(&literal_part(text)),
+            Entry::Write(write, expression) => {
+                let next = format!("out{}", lines.len() + 1);
+                lines.push(format!(
+                    "{indent}{next} = {write}(\"{{{written}}}{pending}\", {expression})"
+                ));
+                written = next;
+                pending.clear();
+            }
+        }
+    }
+    pending.push('}');
+    lines.push(format!("{indent}\"{{{written}}}{pending}\""));
+    lines.join("\n")
 }
 
 /// `text` in JSON quotes. Only for names (fields, variants), which have no
@@ -609,21 +686,6 @@ fn literal_part(text: &str) -> String {
     text.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('{', "\\{")
-}
-
-/// A Destrier string literal for `text`.
-fn literal(text: &str) -> String {
-    format!("\"{}\"", literal_part(text))
-}
-
-/// A Destrier string giving an object's JSON text: each entry is a key and
-/// the part of the literal giving its value (an interpolation).
-fn object_text(entries: &[(String, String)]) -> String {
-    let fields: Vec<String> = entries
-        .iter()
-        .map(|(key, value)| format!("{}:{value}", literal_part(&quoted(key))))
-        .collect();
-    format!("\"\\{{{}}}\"", fields.join(","))
 }
 
 impl Generator<'_> {

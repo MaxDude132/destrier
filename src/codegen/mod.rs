@@ -1434,7 +1434,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "destrier_bytes_from_base64"
             | "destrier_bytes_from_list" => pointer_return.fn_type(&[pointer], false),
             "destrier_string_concat" => pointer_return.fn_type(&[pointer, pointer], false),
-            "destrier_string_concat_all" => pointer_return.fn_type(&[pointer, i64_type], false),
+            "destrier_string_concat_all" | "destrier_string_append_all" => {
+                pointer_return.fn_type(&[pointer, i64_type], false)
+            }
             "destrier_string_equal" => bool_type.fn_type(&[pointer, pointer], false),
             "destrier_string_compare" => {
                 self.context.i64_type().fn_type(&[pointer, pointer], false)
@@ -1512,6 +1514,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_local_zone" => pointer_return.fn_type(&[], false),
             "destrier_string_code" => self.context.i64_type().fn_type(&[pointer], false),
             "destrier_json_quoted" => pointer_return.fn_type(&[pointer], false),
+            "destrier_json_quoted_onto" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_json_tokens" | "destrier_regex_names" => {
                 pointer_return.fn_type(&[pointer, pointer], false)
             }
@@ -1595,6 +1598,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ),
             "destrier_list_filter" | "destrier_generator_filter" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer, pointer], false)
+            }
+            "destrier_list_map_bulk"
+            | "destrier_list_map_owned_bulk"
+            | "destrier_generator_map_bulk" => pointer_return.fn_type(
+                &[pointer, pointer, pointer, pointer, pointer, pointer],
+                false,
+            ),
+            "destrier_list_filter_bulk" | "destrier_list_filter_owned_bulk" => {
+                pointer_return.fn_type(&[pointer, pointer, pointer, pointer, pointer], false)
             }
             "destrier_fold_chunks" => self.context.i64_type().fn_type(&[i64_type, pointer], false),
             "destrier_fold_run" => pointer_return.fn_type(

@@ -1376,6 +1376,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "code_of" => vec!["character".into()],
             "character_of" => vec!["code".into()],
             "json_quoted" | "json_tokens" => vec!["text".into()],
+            "json_quoted_onto" => vec!["out".into(), "text".into()],
             "json_token_position" => vec!["text".into(), "index".into()],
             "json_build" => vec!["text".into(), "make".into(), "field".into()],
             "json_decode" => vec!["text".into(), "like".into()],
@@ -1541,6 +1542,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "json_quoted" => {
                 let text = values[0].clone();
                 let quoted = self.call_runtime_value("destrier_json_quoted", &[text.value])?;
+                self.release(text.value, &CType::String)?;
+                Value {
+                    value: quoted,
+                    ty: CType::String,
+                }
+            }
+            // `out` (owned) followed by the text in quotes, in place when
+            // nothing else holds `out` (see `destrier_string_append_all`).
+            "json_quoted_onto" => {
+                let (out, text) = (values[0].clone(), values[1].clone());
+                let quoted =
+                    self.call_runtime_value("destrier_json_quoted_onto", &[out.value, text.value])?;
                 self.release(text.value, &CType::String)?;
                 Value {
                     value: quoted,
@@ -2626,6 +2639,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             return self.fold(source, element, arguments, span);
         }
 
+        // A list given up (a temporary, or a binding read for the last
+        // time) can hold the results itself. Taken before the arguments,
+        // whose own calls set it again.
+        let consumed = if lazy {
+            None
+        } else {
+            self.consumable_receiver.take()
+        };
         let names = vec![if name == "map" { "transform" } else { "keep" }.to_string()];
         let ordered = order_arguments(&names, arguments, span)?;
         let function_expression = ordered[0].1;
@@ -2675,16 +2696,29 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 )?
             } else {
                 let profile = self.purity_profile(function_expression);
-                self.call_runtime_value(
-                    runtime,
-                    &[
-                        sequence,
-                        function.value,
-                        adapter.into(),
-                        info.into(),
-                        profile,
-                    ],
-                )?
+                let mut arguments = vec![
+                    sequence,
+                    function.value,
+                    adapter.into(),
+                    info.into(),
+                    profile,
+                ];
+                let runtime = match self.bulk_function(&function, &function_type, element)? {
+                    Some(bulk) => {
+                        arguments.push(bulk.as_global_value().as_pointer_value().into());
+                        if consumed.is_some() {
+                            format!("{runtime}_owned_bulk")
+                        } else {
+                            format!("{runtime}_bulk")
+                        }
+                    }
+                    None => runtime.to_string(),
+                };
+                let value = self.call_runtime_value(&runtime, &arguments)?;
+                if runtime.ends_with("_owned_bulk") {
+                    self.receiver_taken(consumed);
+                }
+                value
             };
             Value {
                 value,
@@ -2701,10 +2735,27 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "destrier_list_filter"
             };
             let profile = self.purity_profile(function_expression);
-            let value = self.call_runtime_value(
-                runtime,
-                &[sequence, function.value, adapter.into(), profile],
-            )?;
+            let mut arguments = vec![sequence, function.value, adapter.into(), profile];
+            let bulk = if lazy {
+                None
+            } else {
+                self.bulk_function(&function, &function_type, element)?
+            };
+            let runtime = match bulk {
+                Some(bulk) => {
+                    arguments.push(bulk.as_global_value().as_pointer_value().into());
+                    if consumed.is_some() {
+                        format!("{runtime}_owned_bulk")
+                    } else {
+                        format!("{runtime}_bulk")
+                    }
+                }
+                None => runtime.to_string(),
+            };
+            let value = self.call_runtime_value(&runtime, &arguments)?;
+            if runtime.ends_with("_owned_bulk") {
+                self.receiver_taken(consumed);
+            }
             Value {
                 value,
                 ty: if lazy {
@@ -2716,6 +2767,115 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         };
         self.release(function.value, &function.ty)?;
         Ok(Some(value))
+    }
+
+    /// For a `map` or `filter` over a named function (a constant closure),
+    /// the runtime's `Bulk`: a loop making the calls the adapter would make
+    /// one by one, in which LLVM sees the function and can inline it.
+    fn bulk_function(
+        &mut self,
+        function: &Value<'ctx>,
+        function_type: &Rc<super::types::FunctionType>,
+        element: &CType,
+    ) -> Result<Option<inkwell::values::FunctionValue<'ctx>>> {
+        if !is_constant(function.value) || function_type.parameters.len() != 1 {
+            return Ok(None);
+        }
+        let closure = function.value.into_pointer_value();
+        let pointer = self.pointer_type();
+        let i64_type = self.context.i64_type();
+        let signature = self.context.void_type().fn_type(
+            &[
+                pointer.into(),
+                pointer.into(),
+                i64_type.into(),
+                pointer.into(),
+                i64_type.into(),
+                i64_type.into(),
+                i64_type.into(),
+                pointer.into(),
+                i64_type.into(),
+            ],
+            false,
+        );
+        let name = self.fresh_inside("bulk");
+        let bulk =
+            self.module
+                .add_function(&name, signature, Some(inkwell::module::Linkage::Private));
+        let element = element.clone();
+        let result_type = function_type.return_type.clone();
+        let function_type = function_type.clone();
+        let (result, _) = self.with_function(bulk, Returns::Known(CType::Unit), |this| {
+            let parameter = |index: u32| bulk.get_nth_param(index).expect("parameter");
+            let arguments = parameter(1).into_pointer_value();
+            let argument_size = parameter(2).into_int_value();
+            let results = parameter(3).into_pointer_value();
+            let result_size = parameter(4).into_int_value();
+            let from = parameter(5).into_int_value();
+            let to = parameter(6).into_int_value();
+            let next = parameter(7).into_pointer_value();
+            let retain = parameter(8).into_int_value();
+            let byte = this.context.i8_type();
+            let before = this.current_block();
+            let header = this.append_block("bulk.header");
+            let body = this.append_block("bulk.body");
+            let retained = this.append_block("bulk.retain");
+            let call = this.append_block("bulk.call");
+            let exit = this.append_block("bulk.exit");
+            this.builder.build_unconditional_branch(header)?;
+            this.builder.position_at_end(header);
+            let index = this.builder.build_phi(i64_type, "index")?;
+            index.add_incoming(&[(&from, before)]);
+            let index_value = index.as_basic_value().into_int_value();
+            let more = this
+                .builder
+                .build_int_compare(IntPredicate::SLT, index_value, to, "")?;
+            this.builder.build_conditional_branch(more, body, exit)?;
+            this.builder.position_at_end(body);
+            this.builder
+                .build_store(next, index_value)?
+                .set_volatile(true)
+                .map_err(|error| CodegenError::new(error.to_string(), Span::default()))?;
+            let offset = this.builder.build_int_mul(index_value, argument_size, "")?;
+            let slot = unsafe {
+                this.builder
+                    .build_in_bounds_gep(byte, arguments, &[offset], "")?
+            };
+            let argument = this
+                .builder
+                .build_load(this.llvm_type(&element), slot, "")?;
+            let wanted = this.builder.build_int_compare(
+                IntPredicate::NE,
+                retain,
+                i64_type.const_zero(),
+                "",
+            )?;
+            this.builder
+                .build_conditional_branch(wanted, retained, call)?;
+            this.builder.position_at_end(retained);
+            this.retain(argument, &element)?;
+            this.builder.build_unconditional_branch(call)?;
+            this.builder.position_at_end(call);
+            let value = this.call_closure(closure, &function_type, &[argument])?;
+            let offset = this.builder.build_int_mul(index_value, result_size, "")?;
+            let out = unsafe {
+                this.builder
+                    .build_in_bounds_gep(byte, results, &[offset], "")?
+            };
+            let _ = &result_type;
+            this.builder.build_store(out, value)?;
+            let following =
+                this.builder
+                    .build_int_add(index_value, i64_type.const_int(1, false), "")?;
+            let end = this.current_block();
+            index.add_incoming(&[(&following, end)]);
+            this.builder.build_unconditional_branch(header)?;
+            this.builder.position_at_end(exit);
+            this.builder.build_return(None)?;
+            Ok(())
+        })?;
+        let _: () = result;
+        Ok(Some(bulk))
     }
 
     /// `(start..end).fold(...)` or `(start..=end).fold(...)`. Folds the
