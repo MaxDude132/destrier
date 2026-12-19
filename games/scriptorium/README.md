@@ -1,6 +1,6 @@
 # Scriptorium
 
-A cozy medieval idle game written in Destrier with the `graphics` module. Tap the page to write lines; every ten lines make a page, sold at once as a manuscript for silver. Hire monks to write for you, buy better quills and vellum, and come back later to see what they wrote while you were away.
+A cozy medieval idle game written in Destrier with the `graphics` module. Tap the page to write lines; every ten lines make a page, sold at once as a manuscript for silver. Hire monks to write for you, buy better quills and vellum, build up the abbey, and come back later to see what they wrote while you were away.
 
 Built against **Destrier 1.1.0**.
 
@@ -17,16 +17,20 @@ dst test games/scriptorium                                 # the rules, saving a
 
 | Part | Where |
 | --- | --- |
-| Tapping, pages, selling, monks, upgrades, time away, save migration | `scriptorium/economy.dst` (pure rules) |
+| Tapping, pages, selling, monks, upgrades, buildings, time away, save migration | `scriptorium/economy.dst` (pure rules) |
 | Messages, loading, autosave every 10 s and on hide, the clock | `scriptorium/world.dst` |
-| The room, the page, the window's sky, lists, the "while you were away" card | `scriptorium/view.dst` |
+| The room, the page, the window's sky, herb pots and bookshelf, lists, the "while you were away" card | `scriptorium/view.dst` |
 | Tests | `scriptorium/tests.dst` |
 
 - **Tap**: 1 line (Goose Quill x2, Swan Quill x2 again). 10 lines = 1 page, sold for 4 x vellum x gold silver.
 - **Monks**: Novice / Scribe / Illuminator / Master Copyist cost 15 / 120 / 1,200 / 15,000 silver (x1.15 per one owned) and write 0.5 / 4 / 30 / 250 lines a second.
 - **Upgrades**: Goose Quill, Swan Quill, Fine Vellum (x1.5), Uterine Vellum (x2), Gold Leaf (x2, after the first Illuminator), Strong Tea (Novices x2, after the first Novice).
-- **Time away**: counted from the save's time with `clock`, up to 8 hours, and shown in a card.
-- **Save**: the ledger as JSON under `scriptorium-ledger`, with a `version`; `migrate` brings older versions up. An unreadable save is kept under `scriptorium-ledger-unreadable` instead of being written over.
+- **Buildings** (Buildings tab, bought with silver; every number is in one block at the top of the buildings part of `economy.dst`, placeholders until the balancing pass):
+  - **Herb Garden**: 500 silver (x1.5 per level), writes 1 line a second per level on its own. Pots of herbs appear on the window sill.
+  - **Bell Tower**: 3,000 silver, built once. Ring it from its row: all writing (monks, garden and taps) x2 for 1 minute, then it rests 10 minutes (counted from the ring). The info bar turns gold and the room warms while it rings.
+  - **Library**: 6,000 silver (x2 per level), +10% to all writing per level, for good. Books fill a shelf.
+- **Time away**: counted from the save's time with `clock`, up to 8 hours, and shown in a card. A bell still ringing when the game closed boosts the start of it; the bell's rest counts down for the whole time away, past the cap too.
+- **Save**: the ledger as JSON under `scriptorium-ledger`, with a `version` (now 2); `migrate` brings older versions up one step at a time (version 1 saves get no buildings and a rested bell). An unreadable save is kept under `scriptorium-ledger-unreadable` instead of being written over.
 - **Day and night**: the window's sky, the sun or moon, and the room's light follow the local hour.
 
 ## What Destrier 1.1.0 is missing for it

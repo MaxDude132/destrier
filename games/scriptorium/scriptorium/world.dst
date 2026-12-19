@@ -7,12 +7,16 @@ from time import Instant, Zone
 from .economy import Ledger,
     Monk,
     Upgrade,
+    Building,
     Away,
     Written,
     tap,
     work,
     buy_monk,
     buy_upgrade,
+    buy_building,
+    ring_bell,
+    bell_boost,
     catch_up,
     migrate,
     save_version
@@ -35,6 +39,7 @@ fun autosave_milliseconds() -> Int {
 enum Tab {
     Monks
     Upgrades
+    Buildings
 }
 
 enum Msg {
@@ -43,6 +48,8 @@ enum Msg {
     TapPage
     BuyMonk { monk: Monk }
     BuyUpgrade { upgrade: Upgrade }
+    BuyBuilding { building: Building }
+    RingBell
     ShowTab { tab: Tab }
     DismissAway
     Loaded { saved: String? }
@@ -169,6 +176,21 @@ fun update(world: World, message: Msg) -> Step<World, Msg> {
         }
         Msg.BuyMonk { monk } => Step(world.with(ledger = buy_monk(world.ledger, monk)))
         Msg.BuyUpgrade { upgrade } => Step(world.with(ledger = buy_upgrade(world.ledger, upgrade)))
+        Msg.BuyBuilding { building } => {
+            Step(world.with(ledger = buy_building(world.ledger, building)))
+        }
+        Msg.RingBell => {
+            if !world.ledger.can_ring_bell() {
+                return Step(world)
+            }
+            rung = Floater("The bells ring: x{bell_boost().to_short()}", 0.5, color = "#9a6b12")
+            Step(
+                world.with(
+                    ledger = ring_bell(world.ledger),
+                    floaters = (world.floaters + [rung]).take(24),
+                ),
+            )
+        }
         Msg.ShowTab { tab } => Step(world.with(tab = tab))
         Msg.DismissAway => Step(world.with(away = none))
         Msg.Loaded { saved } => {

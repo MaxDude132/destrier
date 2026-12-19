@@ -6,12 +6,19 @@ from time import Instant, Duration
 from .economy import Ledger,
     Monk,
     Upgrade,
+    Building,
     tap,
     work,
     buy_monk,
     buy_upgrade,
+    buy_building,
+    ring_bell,
     catch_up,
-    offline_cap_seconds
+    migrate,
+    offline_cap_seconds,
+    save_version,
+    bell_seconds,
+    bell_rest_seconds
 from .world import World, Msg, Tab, update, timers, starting_commands, save_key
 from .view import draw
 
@@ -126,4 +133,112 @@ fun a_broken_save_is_kept_aside() {
 @test
 fun tabs_switch() {
     expect(app().test(now = noon()).send(Msg.ShowTab(Tab.Upgrades)).state.tab == Tab.Upgrades)
+}
+
+@test
+fun the_herb_garden_writes_ink() {
+    rich = Ledger(silver = 100000.0)
+    expect(rich.building_cost(Building.HerbGarden) == 500.0)
+    one = buy_building(rich, Building.HerbGarden)
+    expect(one.herb_garden == 1)
+    expect(one.silver == 99500.0)
+    // 500 * 1.5 = 750.
+    expect(one.building_cost(Building.HerbGarden) == 750.0)
+    // One line a second with no monks at all.
+    expect(work(one, 10.0).ledger.pages_sold == 1.0)
+    expect(buy_building(Ledger(silver = 10.0), Building.HerbGarden).herb_garden == 0)
+}
+
+@test
+fun the_library_multiplies_all_writing() {
+    ledger = Ledger(scribes = 1, library = 2)
+    expect(ledger.library_multiplier() == 1.2)
+    expect(ledger.lines_per_second() == 4.0 * 1.2)
+    expect(ledger.tap_lines() == 1.2)
+    bought = buy_building(Ledger(silver = 100000.0), Building.Library)
+    expect(bought.library == 1)
+    expect(bought.building_cost(Building.Library) == 12000.0)
+}
+
+@test
+fun the_bell_tower_is_built_once() {
+    built = buy_building(Ledger(silver = 100000.0), Building.BellTower)
+    expect(built.bell_tower == 1)
+    expect(built.maxed(Building.BellTower))
+    expect(buy_building(built, Building.BellTower).silver == built.silver)
+}
+
+@test
+fun the_bell_boosts_writing_then_rests() {
+    // No tower, no ringing.
+    expect(!ring_bell(Ledger(scribes = 1)).bell_ringing())
+    rung = ring_bell(Ledger(scribes = 1, bell_tower = 1))
+    expect(rung.bell_ringing())
+    expect(rung.lines_per_second() == 8.0)
+    expect(rung.tap_lines() == 2.0)
+    // Ringing again while it rests does nothing.
+    expect(ring_bell(rung.with(bell_left = 0.0)).bell_left == 0.0)
+    // A step that runs past the end of the ringing boosts only its start:
+    // 60 s at 8 lines/s and 40 s at 4.
+    after = work(rung, bell_seconds() + 40.0).ledger
+    expect(after.lines_written == 60.0 * 8.0 + 40.0 * 4.0)
+    expect(!after.bell_ringing())
+    expect(after.bell_rest == bell_rest_seconds() - bell_seconds() - 40.0)
+    rested = work(after, bell_rest_seconds()).ledger
+    expect(rested.can_ring_bell())
+}
+
+@test
+fun time_away_counts_the_bell() {
+    rung = ring_bell(Ledger(scribes = 1, bell_tower = 1, herb_garden = 1))
+    // A day away: 8 hours counted, the first minute of it rung.
+    away = catch_up(rung, 1000.0, 1000.0 + 24.0 * 3600.0)
+    rate = 5.0
+    expect(away.second.lines == rate * (bell_seconds() * 2.0 + offline_cap_seconds() - bell_seconds()))
+    // The bell rested the whole day, not just the counted hours.
+    expect(away.first.bell_rest == 0.0)
+    expect(away.first.can_ring_bell())
+}
+
+@test
+fun a_version_one_save_is_brought_up() {
+    // Written by the MVP: no building fields at all.
+    saved = "\{\"version\":1,\"silver\":75,\"ink\":3,\"lines_written\":123,\"pages_sold\":12,\"silver_earned\":48,\"novices\":2,\"scribes\":0,\"illuminators\":0,\"masters\":0,\"quill_one\":true,\"quill_two\":false,\"vellum_one\":false,\"vellum_two\":false,\"gold_leaf\":false,\"strong_tea\":false,\"saved_at\":{noon().unix_seconds()}}"
+    world = app().test(storage = [save_key() -> saved].to_map(), now = noon()).state
+    expect(world.loaded)
+    expect(world.ledger.version == save_version())
+    expect(world.ledger.silver == 75.0)
+    expect(world.ledger.novices == 2)
+    expect(world.ledger.quill_one)
+    expect(world.ledger.herb_garden == 0)
+    expect(world.ledger.library == 0)
+    expect(!world.ledger.bell_ringing())
+    expect(migrate(Ledger(version = 1)).version == save_version())
+}
+
+@test
+fun buildings_survive_a_save() {
+    rich = to_json(Ledger(silver = 100000.0, saved_at = noon().unix_seconds().to_float()))
+    played = app()
+        .test(storage = [save_key() -> rich].to_map(), now = noon())
+        .send(Msg.BuyBuilding(Building.HerbGarden))
+        .send(Msg.BuyBuilding(Building.Library))
+        .send(Msg.BuyBuilding(Building.BellTower))
+        .send(Msg.RingBell)
+        .hide()
+    expect(played.state.ledger.bell_ringing())
+    stored = played.storage.get(save_key()) ?? ""
+    again = app().test(storage = [save_key() -> stored].to_map(), now = noon()).state.ledger
+    expect(again.herb_garden == 1)
+    expect(again.library == 1)
+    expect(again.bell_tower == 1)
+    expect(again.bell_ringing())
+    expect(again.bell_rest > 0.0)
+}
+
+@test
+fun the_buildings_tab_shows() {
+    expect(
+        app().test(now = noon()).send(Msg.ShowTab(Tab.Buildings)).state.tab == Tab.Buildings,
+    )
 }
