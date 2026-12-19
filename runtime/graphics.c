@@ -3601,6 +3601,8 @@ typedef struct {
     char *asked;
     char *body;
     size_t body_length;
+    // A download: the body in base64, in a "downloaded" event.
+    bool download;
 } GraphicsFetch;
 
 // The event of a fetch's answer: its status and body, or status 0 and why
@@ -3628,17 +3630,30 @@ static char *graphics_fetch_answer(GraphicsFetch *fetch) {
     if (answer == NULL) {
         const char *why = problem != NULL ? problem->bytes : "no answer";
         event = malloc(strlen(why) + 64);
-        sprintf(event, "fetched\n%lld\n0\n%s", fetch->number, why);
+        sprintf(event, "%s\n%lld\n0\n%s", fetch->download ? "downloaded" : "fetched",
+                fetch->number, why);
     } else {
         // "status line\nheaders\n\nbody": the status, then the body.
         const char *split = strstr(answer->bytes, "\n\n");
         const char *text = split != NULL ? split + 2 : answer->bytes + answer->length;
         size_t length = (size_t)(answer->bytes + answer->length - text);
         int status = atoi(answer->bytes);
+        String *encoded = NULL;
+        if (fetch->download) {
+            String *bytes = destrier_string_new(text, (int64_t)length);
+            encoded = destrier_bytes_to_base64(bytes, 0);
+            destrier_release(bytes);
+            text = encoded->bytes;
+            length = (size_t)encoded->length;
+        }
         event = malloc(length + 64);
-        int head = sprintf(event, "fetched\n%lld\n%d\n", fetch->number, status);
+        int head = sprintf(event, "%s\n%lld\n%d\n", fetch->download ? "downloaded" : "fetched",
+                           fetch->number, status);
         memcpy(event + head, text, length);
         event[head + (int)length] = '\0';
+        if (encoded != NULL) {
+            destrier_release(encoded);
+        }
         destrier_release(answer);
     }
     if (problem != NULL) {
@@ -3664,9 +3679,10 @@ static void *graphics_fetch_thread(void *argument) {
 // off screen (captures, tests), where its answer comes before the next
 // frame.
 static void graphics_fetch(long long number, const char *asked, size_t asked_length,
-                           const char *body, size_t body_length) {
+                           const char *body, size_t body_length, bool download) {
     GraphicsFetch *fetch = malloc(sizeof(GraphicsFetch));
     fetch->number = number;
+    fetch->download = download;
     fetch->asked = strndup(asked, asked_length);
     fetch->body = malloc(body_length + 1);
     memcpy(fetch->body, body, body_length);
@@ -3811,7 +3827,10 @@ static void graphics_serve(void) {
                          (long long)now.tv_sec * 1000000000LL + (long long)now.tv_nsec);
                 graphics_send(event);
             } else if (strcmp(kind, "fetch") == 0) {
-                graphics_fetch(number, key, (size_t)key_length, value, (size_t)value_length);
+                graphics_fetch(number, key, (size_t)key_length, value, (size_t)value_length,
+                               false);
+            } else if (strcmp(kind, "download") == 0) {
+                graphics_fetch(number, key, (size_t)key_length, value, (size_t)value_length, true);
             } else if (strcmp(kind, "copy") == 0) {
                 graphics_copy(key, (size_t)key_length);
             } else if (strcmp(kind, "paste") == 0) {

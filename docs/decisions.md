@@ -165,5 +165,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Graphics stage 9f: `dst fix` rewrites pages written with HTML elements into widgets, whole files only, CSS classes as empty style functions; examples, benchmark and docs moved to `ui` | 2026-12-19 | [item 203](spec-questions.md#item-203) |
 | Graphics stage 9g: programs no longer import the browser module's elements, attributes, `Page` or `Html` (an error naming `dst fix`); features with no widget kept in the browser module, unexported; admin views give widgets | 2026-12-19 | [item 204](spec-questions.md#item-204) |
 | `fetch` in a window: graphics `fetch` on a thread beside the app, `App(server = ...)` for paths, `fetched()`/`answer()` in tests | 2026-12-19 | [item 205](spec-questions.md#item-205) |
+| Images from URLs in a window: graphics `download`, images read once by source, sized as a browser's `img` | 2026-12-19 | [item 206](spec-questions.md#item-206) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

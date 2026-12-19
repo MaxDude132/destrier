@@ -1,0 +1,21 @@
+["GET https://cdn.example.com/dog.png"]
+scene #ffffff
+  rectangle 0,0 0x0 fill #00000000 stroke #d0d4dc 1
+  text "A cat" at 4,4 width 0 size 16 line height 1.5 color #5c6370
+  rectangle 0,0 80x0 fill #00000000 stroke #d0d4dc 1
+  text "A dog" at 4,4 width 72 size 16 line height 1.5 color #5c6370
+  sprite image 8x8 at 0,0 width 8 height 8
+
+["GET https://example.com/cat.png", "GET https://cdn.example.com/dog.png"]
+scene #ffffff
+  sprite image 40x20 at 0,0 width 40 height 20
+  rectangle 0,20 80x0 fill #00000000 stroke #d0d4dc 1
+  text "A dog" at 4,24 width 72 size 16 line height 1.5 color #5c6370
+  sprite image 8x8 at 0,20 width 8 height 8
+
+scene #ffffff
+  rectangle 0,0 0x0 fill #00000000 stroke #d0d4dc 1
+  text "A cat" at 4,4 width 0 size 16 line height 1.5 color #5c6370
+  sprite image 40x20 at 0,0 width 80 height 40
+  sprite image 8x8 at 0,40 width 8 height 8
+

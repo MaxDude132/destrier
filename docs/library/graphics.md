@@ -109,6 +109,7 @@ built spinning_cube-web
 - `after(milliseconds, message)`: sends `message` once, later (the same as a page's `after`);
 - `copy(text)` and `paste(done)`: put text on the system's clipboard, and read it (`done` gets `""` when it holds none, or when a page is not allowed to read it);
 - `fetch(url, done, method, body, headers)`: an HTTP request, as a page's `fetch`: `done` gets a `Fetched` (its `status` and `body`, or status 0 and the `problem`). It runs beside the app, which keeps drawing meanwhile. In a page the browser sends it; in a window the URL needs its server (`https://...`). A test lists the waiting fetches with `fetched()` and answers the oldest with `answer(status, body)`;
+- `download(url, done)`: reads a file from the web as `Bytes` (an image for `sprite`, say), beside the app; `done` gets `none` when there is no answer or it is not a success;
 - `clock(done)`: reads the wall clock and sends `done(time)`, an `Instant` of the [time](random-and-time.md) module. With `on_show`, it is how an idle game counts the time it was away: `Msg.Shown => Step(game, [clock(Msg.Now)])`.
 
 ### Keeping data between runs

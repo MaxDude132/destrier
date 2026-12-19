@@ -788,6 +788,8 @@ enum Command<M> {
         headers: Map<String, String>
         done: (Fetched) -> M
     }
+    // Reads the file at `url`, as bytes (see `download`).
+    Download { url: String, done: (Bytes?) -> M }
 
     // A sound command, as one of the app's: `[play(asset("ding.ogg"))]`.
     fun from(sound: SoundCommand) -> Command<M> {
@@ -857,6 +859,13 @@ fun fetch<M>(
     headers: Map<String, String> = Map(),
 ) -> Command<M> {
     Command.Fetch(method, url, body, headers, done)
+}
+
+// Reads the file at `url` (an image to draw with `sprite`, a sound) and
+// sends `done` of its bytes, or of `none` when there is no answer or it is
+// not a success. It runs beside the app, as `fetch` does.
+fun download<M>(url: String, done: (Bytes?) -> M) -> Command<M> {
+    Command.Download(url, done)
 }
 
 // A repeating timer of `App.every`: `message` every `milliseconds`.
@@ -970,11 +979,13 @@ class AppTest<S, M> {
     // The fetches waiting for an answer (see `answer`), oldest first.
     fetches: List<Command<M>> = []
 
-    // The URLs the waiting fetches ask, oldest first: "GET https://...".
+    // The URLs the waiting fetches and downloads ask, oldest first: "GET
+    // https://...".
     fun fetched() -> List<String> {
         fun asked(command: Command<M>) -> String {
             match command {
                 Command.Fetch { method, url, .. } => "{method} {url}"
+                Command.Download { url, .. } => "GET {url}"
                 _ => ""
             }
         }
@@ -982,14 +993,18 @@ class AppTest<S, M> {
     }
 
     // The app after the oldest waiting fetch got an answer of `status` and
-    // `body` (status 0: no answer, `body` saying why); unchanged when none
-    // waits.
+    // `body` (status 0: no answer, `body` saying why); a download gets
+    // `body`'s bytes for a 2xx status. Unchanged when none waits.
     fun answer(status: Int, body: String) -> AppTest<S, M> {
+        rest = self.fetches.skip(1)
         match self.fetches.first() {
             Command.Fetch { done, .. } => {
                 fetched = if status == 0 { Fetched(0, "", problem = body) } else { Fetched(status, body) }
-                rest = self.fetches.skip(1)
                 self.with(fetches = rest).send(done(fetched))
+            }
+            Command.Download { done, .. } => {
+                bytes: Bytes? = if status >= 200 && status < 300 { body.to_bytes() } else { none }
+                self.with(fetches = rest).send(done(bytes))
             }
             _ => self
         }
@@ -1147,6 +1162,7 @@ private fun served<S, M>(test: AppTest<S, M>) -> AppTest<S, M> {
                 sofar.with(timers = sofar.timers.append(Timer(sofar.waited + milliseconds, message)))
             }
             Command.Fetch { .. } => sofar.with(fetches = sofar.fetches.append(command))
+            Command.Download { .. } => sofar.with(fetches = sofar.fetches.append(command))
             _ => sofar.with(run = sofar.run.append(command))
         }
     }
@@ -1297,6 +1313,12 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
                 waiting = sofar.running.waiting.with(at, command)
                 asked = "{method} {url}\n{fetch_headers(body, headers)}"
                 Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("fetch", at, asked, body))
+            }
+            // "download number": "GET URL" as the key; the answer's body
+            // comes back in base64.
+            Command.Download { url, .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("download", at, "GET {url}\n", ""))
             }
             _ => sofar
         }
@@ -1452,6 +1474,15 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
                 status = (lines.get(2) ?? "").to_int() ?? 0
                 text = lines.skip(3).join("\n")
                 done(if status == 0 { Fetched(0, "", problem = text) } else { Fetched(status, text) })
+            }
+            _ => none
+        }
+        // "downloaded number status base64": what `download` asked for.
+        "downloaded" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.Download { done, .. } => {
+                status = (lines.get(2) ?? "").to_int() ?? 0
+                bytes: Bytes? = if status >= 200 && status < 300 { Bytes.from_base64(lines.get(3) ?? "") } else { none }
+                done(bytes)
             }
             _ => none
         }

@@ -50,7 +50,8 @@ from graphics import Color,
     scene_text,
     Place,
     map_drawings,
-    clicks_at
+    clicks_at,
+    image_size
 from graphics import canvas as web_canvas
 from graphics import App as Window, Step as Moved, Command as Order, Align as Lined, Key, Every, KeyPress
 from browser import Html, Attribute, Handler, Page, PageRoute, PageTest, Location, Head, HeadTag
@@ -1728,7 +1729,9 @@ class AppTest<S, M> {
     // The app in a window `width` by `height` pixels, for tests of what the
     // desktop does: clicks, keys, typed text, the wheel.
     fun window(width: Float = 960.0, height: Float = 720.0) -> WindowTest<S, M> {
-        WindowTest(self.app, desk_of(self, width, height))
+        shown = WindowTest(self.app, desk_of(self, width, height))
+        // The images from URLs it shows are asked for as it opens.
+        shown.followed(pictures_asked(self.app, stay(self.app, shown.desk)))
     }
 
     // The app after a click at (`x`, `y`) in its window, `width` by
@@ -1759,11 +1762,13 @@ class WindowTest<S, M> {
     // The fetches waiting for an answer (see `answer`), oldest first.
     fetches: List<Order<Felt<M>>> = []
 
-    // The URLs the waiting fetches ask, oldest first: "GET https://...".
+    // The URLs the waiting fetches (and image reads) ask, oldest first:
+    // "GET https://...".
     fun fetched() -> List<String> {
         fun asked(order: Order<Felt<M>>) -> String {
             match order {
                 Order.Fetch { method, url, .. } => "{method} {url}"
+                Order.Download { url, .. } => "GET {url}"
                 _ => ""
             }
         }
@@ -1771,14 +1776,29 @@ class WindowTest<S, M> {
     }
 
     // The window after the oldest waiting fetch got an answer of `status`
-    // and `body` (status 0: no answer, `body` saying why); unchanged when
-    // none waits.
+    // and `body` (status 0: no answer, `body` saying why); an image read
+    // gets `body`'s bytes for a 2xx status. Unchanged when none waits.
     fun answer(status: Int, body: String) -> WindowTest<S, M> {
+        rest = self.fetches.skip(1)
         match self.fetches.first() {
             Order.Fetch { done, .. } => {
                 fetched = if status == 0 { Fetched(0, "", problem = body) } else { Fetched(status, body) }
-                self.with(fetches = self.fetches.skip(1)).felt(done(fetched))
+                self.with(fetches = rest).felt(done(fetched))
             }
+            Order.Download { done, .. } => {
+                bytes: Bytes? = if status >= 200 && status < 300 { body.to_bytes() } else { none }
+                self.with(fetches = rest).felt(done(bytes))
+            }
+            _ => self
+        }
+    }
+
+    // The window after the oldest waiting image read got `bytes` (an
+    // image's file).
+    fun answer_bytes(bytes: Bytes) -> WindowTest<S, M> {
+        rest = self.fetches.skip(1)
+        match self.fetches.first() {
+            Order.Download { done, .. } => self.with(fetches = rest).felt(done(bytes))
             _ => self
         }
     }
@@ -1834,13 +1854,18 @@ class WindowTest<S, M> {
 
     // The window after `felt`, and what it led to.
     fun felt(felt: Felt<M>) -> WindowTest<S, M> {
-        step = felt_step(self.app, self.desk, felt)
+        self.followed(felt_step(self.app, self.desk, felt))
+    }
+
+    // The window at `step`'s state, its orders followed.
+    fun followed(step: Moved<Desk<S>, Felt<M>>) -> WindowTest<S, M> {
         fun follow(sofar: WindowTest<S, M>, order: Order<Felt<M>>) -> WindowTest<S, M> {
             match order {
                 Order.Send { message } => sofar.felt(message)
                 Order.Copy { text } => sofar.with(clipboard = text)
                 Order.Paste { done } => sofar.felt(done(sofar.clipboard))
                 Order.Fetch { .. } => sofar.with(fetches = sofar.fetches.append(order))
+                Order.Download { .. } => sofar.with(fetches = sofar.fetches.append(order))
                 _ => sofar
             }
         }
@@ -2862,6 +2887,10 @@ private class Desk<S> {
     ringed: Bool = false
     // The open drop-down list or menu, by its path; empty for none.
     opened: String = ""
+    // The images read from their URLs, by source, and the sources asked
+    // for (read, being read, or not found).
+    pictures: Map<String, Bytes> = Map()
+    asked: List<String> = []
 }
 
 // What reaches the window's `update`: the app's messages, and the events
@@ -2876,6 +2905,8 @@ private enum Felt<M> {
     Wheeled { at: Point, by: Point }
     Pressed { press: KeyPress }
     Typed { text: String }
+    // An image read from its URL (`none`: not found).
+    Pictured { source: String, bytes: Bytes? }
 }
 
 // Runs the app in a window until it is closed.
@@ -2981,7 +3012,76 @@ private fun felt_step<S, M>(
     desk: Desk<S>,
     felt: Felt<M>,
 ) -> Moved<Desk<S>, Felt<M>> {
+    pictures_asked(app, felt_moved(app, desk, felt))
+}
+
+// The window after `moved`, reading the images from URLs that it shows and
+// has not asked for yet.
+private fun pictures_asked<S, M>(
+    app: App<S, M>,
+    moved: Moved<Desk<S>, Felt<M>>,
+) -> Moved<Desk<S>, Felt<M>> {
+    desk = moved.state
+    fun new(source: String) -> Bool {
+        source != "" && !desk.asked.contains(source)
+    }
+    wanted = picture_sources(view_at(app, desk.state, desk.location)).to_set().to_list().filter(new)
+    if wanted.length() == 0 {
+        return moved
+    }
+    fun ask(sofar: Moved<Desk<S>, Felt<M>>, source: String) -> Moved<Desk<S>, Felt<M>> {
+        asked = sofar.state.with(asked = sofar.state.asked.append(source))
+        // An image inside the URL (`data:image/png;base64,...`) is read at
+        // once.
+        if source.starts_with("data:") {
+            comma = source.index_of(",") ?? source.length()
+            found = Bytes.from_base64(source.slice(comma + 1, source.length()))
+            return found? {
+                Moved(asked.with(pictures = asked.pictures.with(source, found)), sofar.run)
+            } else {
+                Moved(asked, sofar.run)
+            }
+        }
+        // A path of the site needs the app's server.
+        if !source.starts_with("http://") && !source.starts_with("https://") && app.server.is_empty() {
+            return Moved(asked, sofar.run)
+        }
+        full = if source.starts_with("/") { server_url(app.server, source) } else { source }
+        reading: Order<Felt<M>> = Order.Download(full, picture_read(app, source))
+        Moved(asked, sofar.run.append(reading))
+    }
+    wanted.fold(moved, ask)
+}
+
+// What a read of the image at `source` sends.
+private fun picture_read<S, M>(app: App<S, M>, source: String) -> (Bytes?) -> Felt<M> {
+    fun read(bytes: Bytes?) -> Felt<M> {
+        of_app(app, Felt.Pictured(source, bytes))
+    }
+    read
+}
+
+// The sources of the images in `ui`, in order.
+private fun picture_sources<M>(ui: Ui<M>) -> List<String> {
+    own: List<String> = match ui {
+        Ui.Picture { source, .. } => [source]
+        _ => []
+    }
+    fun add(sofar: List<String>, each: Ui<M>) -> List<String> {
+        sofar + picture_sources(each)
+    }
+    children_of(ui).fold(own, add)
+}
+
+private fun felt_moved<S, M>(
+    app: App<S, M>,
+    desk: Desk<S>,
+    felt: Felt<M>,
+) -> Moved<Desk<S>, Felt<M>> {
     match felt {
+        Felt.Pictured { source, bytes } => {
+            bytes? { stay(app, desk.with(pictures = desk.pictures.with(source, bytes))) } else { stay(app, desk) }
+        }
         Felt.Started => {
             opening: List<Command<M>> = match app.opened {
                 none => []
@@ -3674,6 +3774,8 @@ private class Scope {
     anchor: Int
     ringed: Bool
     opened: String = ""
+    // The images read from their URLs, by source.
+    pictures: Map<String, Bytes> = Map()
 }
 
 // What a widget passes on to the widgets inside it: its text's look, and
@@ -3705,6 +3807,7 @@ private fun laid_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
         desk.anchor,
         desk.ringed,
         desk.opened,
+        desk.pictures,
     )
     // (Through an optional, so that the pen's alignment can be any.)
     unset: TextAlign? = none
@@ -4078,7 +4181,29 @@ private fun content_size<M>(
         Ui.Rich { spans, .. } => rich_flow(ui, spans, pen, scope, path, 0.0, 0.0, room).size
         Ui.Drawn { width, height, .. } => Size(width, height)
         Ui.Media { video, .. } => if video { Size(480.0.minimum(room), 270.0) } else { Size(300.0.minimum(room), 40.0) }
-        Ui.Picture { description, .. } => Size(0.0, 0.0)
+        Ui.Picture { source, .. } => {
+            // At its own size, made smaller to fit, unless the style sets
+            // a width or a height; the other follows the image's shape.
+            natural = match scope.pictures.get(source) {
+                none => none
+                bytes => image_size(bytes)
+            }
+            natural? {
+                ratio = if natural.width > 0.0 { natural.height / natural.width } else { 1.0 }
+                match floated(style.width) {
+                    none => match floated(style.height) {
+                        none => {
+                            wide = natural.width.minimum(room)
+                            Size(wide, wide * ratio)
+                        }
+                        tall => Size(if ratio > 0.0 { tall / ratio } else { 0.0 }, tall)
+                    }
+                    wide => Size(wide, floated(style.height) ?? wide * ratio)
+                }
+            } else {
+                Size(0.0, 0.0)
+            }
+        }
         Ui.Rule => Size(0.0, 1.0)
         Ui.Space { grow, look } => Size(0.0, 0.0)
         Ui.Field { lines, label, error, .. } => {
@@ -4366,9 +4491,17 @@ private fun place<M>(
                 ),
             )
         }
-        Ui.Picture { description, .. } => {
-            // Images from URLs are not read on the desktop yet: their box,
-            // outlined, with the description.
+        Ui.Picture { source, description, .. } => {
+            match scope.pictures.get(source) {
+                none => {}
+                read => {
+                    white = Color(1.0, 1.0, 1.0)
+                    image = Drawing.Sprite(read, inner_x, inner_y, inner_width, inner_height, none, white, no_clicks)
+                    return Laid([image], [])
+                }
+            }
+            // An image not read (yet): its box, outlined, with the
+            // description.
             outline = Stroke(painted(theme.outline, theme, opacity), 1.0)
             frame = Drawing.Rectangle(
                 inner_x,

@@ -1689,3 +1689,10 @@ Build step 5 (the thread pool) needed these.
     - **`ui`'s `App` gains `server`:** in a window, a path (`/api/items`) goes to `server` + path. A page has the server it came from; a window has none, and guessing one (the build's URL, an environment variable) would ship a test server inside an app. Without `server`, a path answers status 0 with a sentence saying so. `upload` answers status 0 in a window (no file input there).
     - **Tests see the waiting fetches:** graphics' `AppTest` and `ui`'s window test gain `fetched()` (the URLs, oldest first) and `answer(status, body)`.
     - **Tests:** `tests/cases/run/ui_window_fetch.dst`, `tests/graphics.rs` (a window POSTs to a local server and keeps its answer).
+
+
+206. **Images from URLs in a window.** The second gap of [item 205](#item-205). Built on 2026-12-19:
+    - **graphics gains `download(url, done)`**, giving `Bytes?`: the request of `fetch`, its body passed back in base64 (events are text). `none` for no answer or a status that is not 2xx.
+    - **A window reads the images it shows** once each, by source, as it opens and after each step: whole URLs as they are, paths through `App(server = ...)`, `data:` URLs at once. Without `server` a path stays the outlined box. The bytes are kept for the window's life (no disk cache yet).
+    - **Size as a browser's `img`:** its own size, made smaller to fit the room; a style's `width` or `height` alone keeps its shape; both stretch it.
+    - **Tests:** a window test asks for the images as it opens; `fetched()` lists them and `answer_bytes(bytes)` answers. `tests/cases/run/ui_window_images.dst`, `tests/graphics.rs` (a window draws a PNG served by a local server).

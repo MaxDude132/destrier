@@ -1250,6 +1250,22 @@ async function runApp(instance, memory, root, settings) {
           (response) => response.text().then((body) => answer(`${response.status}\n${body}`)),
           (problem) => answer(`0\n${problem}`),
         );
+      } else if (kind === "download") {
+        const answer = (text) => {
+          send(`downloaded\n${number}\n${text}`);
+          requestAnimationFrame(show);
+        };
+        fetch(key.slice(4).trim()).then(
+          (response) => response.arrayBuffer().then((buffer) => {
+            let binary = "";
+            const bytes = new Uint8Array(buffer);
+            for (let at = 0; at < bytes.length; at += 0x8000) {
+              binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+            }
+            answer(`${response.status}\n${btoa(binary)}`);
+          }),
+          () => answer("0\n"),
+        );
       } else if (kind === "copy") {
         navigator.clipboard?.writeText(key).catch(() => {});
       } else if (kind === "paste") {

@@ -564,6 +564,16 @@ fn serve_text(
     listener: std::net::TcpListener,
     body: &'static str,
 ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    serve_bytes(listener, "application/json", body.as_bytes())
+}
+
+/// Answers each HTTP request on `listener` with `body` of `kind`, until the
+/// test ends; the requests it got go to the list it gives.
+fn serve_bytes(
+    listener: std::net::TcpListener,
+    kind: &'static str,
+    body: &'static [u8],
+) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
     use std::io::{Read, Write};
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let kept = asked.clone();
@@ -597,11 +607,11 @@ fn serve_text(
             }
             let text = String::from_utf8_lossy(&request).to_string();
             kept.lock().unwrap().push(text);
-            let answer = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                 body.len()
             );
-            let _ = stream.write_all(answer.as_bytes());
+            let _ = stream.write_all(&[head.as_bytes(), body].concat());
         }
     });
     asked
@@ -662,4 +672,67 @@ App("", view, update, server = "http://127.0.0.1:{port}", run = [asked]).start()
             .contains("content-type: application/json")
     );
     assert!(requests[0].ends_with("{\"q\": 1}"), "{}", requests[0]);
+}
+
+/// A PNG of 40 by 20 red pixels.
+const RED_PNG: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 40, 0, 0, 0, 20, 8, 6,
+    0, 0, 0, 255, 70, 127, 187, 0, 0, 0, 47, 73, 68, 65, 84, 120, 156, 237, 206, 49, 13, 0, 0, 8,
+    192, 176, 249, 55, 13, 42, 200, 56, 118, 244, 47, 3, 243, 25, 118, 160, 96, 65, 59, 80, 176,
+    160, 29, 40, 88, 208, 14, 20, 44, 104, 7, 10, 94, 91, 137, 123, 58, 27, 68, 221, 189, 73, 0, 0,
+    0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+#[test]
+fn a_window_shows_images_from_its_server() {
+    let work = work("images");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = serve_bytes(listener, "image/png", RED_PNG);
+    std::fs::write(
+        work.join("gallery.dst"),
+        format!(
+            r##"from ui import App, Ui, Step, column, image
+
+enum Msg {{
+    Nothing
+}}
+
+fun view(state: Int) -> Ui<Msg> {{
+    column {{
+        image("/red.png", "Red", width = 80)
+    }}
+}}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {{
+    Step(state)
+}}
+
+App(0, view, update, server = "http://127.0.0.1:{port}").start()
+"##
+        ),
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "gallery.dst", 1) else {
+        return;
+    };
+    // 80 by 40 at the top left corner (stretched from 40 by 20), white
+    // under it.
+    assert!(
+        near(shot.at(70, 30), [0xff, 0, 0], 8),
+        "{:?}",
+        shot.at(70, 30)
+    );
+    assert!(
+        near(shot.at(70, 50), [0xff, 0xff, 0xff], 8),
+        "{:?}",
+        shot.at(70, 50)
+    );
+    let requests = asked.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].starts_with("GET /red.png HTTP/1.1\r\n"),
+        "{}",
+        requests[0]
+    );
 }
