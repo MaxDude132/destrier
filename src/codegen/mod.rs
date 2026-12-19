@@ -44,6 +44,7 @@ mod probes;
 mod recursion;
 mod reuse;
 pub(crate) mod split;
+mod typed_json;
 pub mod types;
 
 use crate::checker::Checked;
@@ -368,6 +369,9 @@ pub struct Generator<'ctx, 'program> {
     /// `to_string` of one item, for printing lists, maps and sets.
     text_helpers: HashMap<CType, FunctionValue<'ctx>>,
     static_closures: HashMap<FunctionKey, GlobalValue<'ctx>>,
+    /// `JsonType` constants for `json_read_typed` (typed_json.rs); `None`
+    /// for a type it does not read.
+    json_types: HashMap<CType, Option<PointerValue<'ctx>>>,
     bound_methods: HashMap<FunctionKey, FunctionValue<'ctx>>,
     strings: HashMap<String, PointerValue<'ctx>>,
 
@@ -545,6 +549,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             class_find_helpers: HashMap::new(),
             text_helpers: HashMap::new(),
             static_closures: HashMap::new(),
+            json_types: HashMap::new(),
             bound_methods: HashMap::new(),
             strings: HashMap::new(),
             states: Vec::new(),
@@ -1510,6 +1515,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_string_code" => self.context.i64_type().fn_type(&[pointer], false),
             "destrier_json_quoted" => pointer_return.fn_type(&[pointer], false),
             "destrier_json_quoted_onto" => pointer_return.fn_type(&[pointer, pointer], false),
+            "destrier_json_read_typed" => self
+                .context
+                .i64_type()
+                .fn_type(&[pointer, pointer, pointer], false),
             "destrier_json_tokens" | "destrier_regex_names" => {
                 pointer_return.fn_type(&[pointer, pointer], false)
             }
@@ -1592,11 +1601,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_list_filter" | "destrier_generator_filter" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer, pointer], false)
             }
-            "destrier_list_map_bulk" | "destrier_generator_map_bulk" => pointer_return.fn_type(
+            "destrier_list_map_bulk"
+            | "destrier_list_map_owned_bulk"
+            | "destrier_generator_map_bulk" => pointer_return.fn_type(
                 &[pointer, pointer, pointer, pointer, pointer, pointer],
                 false,
             ),
-            "destrier_list_filter_bulk" => {
+            "destrier_list_filter_bulk" | "destrier_list_filter_owned_bulk" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer, pointer, pointer], false)
             }
             "destrier_fold_chunks" => self.context.i64_type().fn_type(&[i64_type, pointer], false),

@@ -1358,6 +1358,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "character_of" => vec!["code".into()],
             "json_quoted" | "json_tokens" => vec!["text".into()],
             "json_quoted_onto" => vec!["out".into(), "text".into()],
+            "json_read_typed" => vec!["text".into(), "like".into()],
             "json_token_position" => vec!["text".into(), "index".into()],
             "json_build" => vec!["text".into(), "make".into(), "field".into()],
             _ => return Ok(None),
@@ -1536,6 +1537,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     value: quoted,
                     ty: CType::String,
                 }
+            }
+            "json_read_typed" => {
+                return Ok(Some(
+                    self.json_read_typed(values[0].clone(), values[1].clone())?,
+                ));
             }
             "json_tokens" => {
                 let text = values[0].clone();
@@ -2586,6 +2592,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             return self.fold(source, element, arguments, span);
         }
 
+        // A list given up (a temporary, or a binding read for the last
+        // time) can hold the results itself. Taken before the arguments,
+        // whose own calls set it again.
+        let consumed = if lazy {
+            None
+        } else {
+            self.consumable_receiver.take()
+        };
         let names = vec![if name == "map" { "transform" } else { "keep" }.to_string()];
         let ordered = order_arguments(&names, arguments, span)?;
         let function_expression = ordered[0].1;
@@ -2645,11 +2659,19 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let runtime = match self.bulk_function(&function, &function_type, element)? {
                     Some(bulk) => {
                         arguments.push(bulk.as_global_value().as_pointer_value().into());
-                        format!("{runtime}_bulk")
+                        if consumed.is_some() {
+                            format!("{runtime}_owned_bulk")
+                        } else {
+                            format!("{runtime}_bulk")
+                        }
                     }
                     None => runtime.to_string(),
                 };
-                self.call_runtime_value(&runtime, &arguments)?
+                let value = self.call_runtime_value(&runtime, &arguments)?;
+                if runtime.ends_with("_owned_bulk") {
+                    self.receiver_taken(consumed);
+                }
+                value
             };
             Value {
                 value,
@@ -2675,11 +2697,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             let runtime = match bulk {
                 Some(bulk) => {
                     arguments.push(bulk.as_global_value().as_pointer_value().into());
-                    format!("{runtime}_bulk")
+                    if consumed.is_some() {
+                        format!("{runtime}_owned_bulk")
+                    } else {
+                        format!("{runtime}_bulk")
+                    }
                 }
                 None => runtime.to_string(),
             };
             let value = self.call_runtime_value(&runtime, &arguments)?;
+            if runtime.ends_with("_owned_bulk") {
+                self.receiver_taken(consumed);
+            }
             Value {
                 value,
                 ty: if lazy {

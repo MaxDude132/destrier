@@ -5830,6 +5830,23 @@ impl Checker {
             }
             return Some(Type::String);
         }
+        if short == "json_read_typed" {
+            // `json_read_typed(text, nothing)`: a `T?` like `nothing`
+            // (typed_json.rs in the code generator).
+            let matched = self.match_arguments(
+                &[
+                    ("text".to_string(), Type::String),
+                    ("like".to_string(), Type::Error),
+                ],
+                arguments,
+                span,
+                "`json_read_typed`",
+            );
+            return Some(match matched.get(1) {
+                Some(Some((ty, _))) => ty.clone(),
+                _ => Type::Error,
+            });
+        }
         if crate::stores::FUNCTIONS.contains(&short) {
             return Some(self.store_call(name, short, arguments, span));
         }

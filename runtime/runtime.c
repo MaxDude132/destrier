@@ -3931,6 +3931,21 @@ static inline void slot_retain(const TypeInfo *info, void *slot) {
     }
 }
 
+// Releases the value in `slot`, without a call for the types the runtime
+// knows.
+static inline void slot_release(const TypeInfo *info, void *slot) {
+    if (info->release == destrier_release_slot) {
+        release_object(*(Object **)slot);
+    } else if (info->release == destrier_release_int_slot) {
+        int64_t word = *(int64_t *)slot;
+        if (!is_small(word) && word != 0) {
+            release_object((Object *)big_of(word));
+        }
+    } else if (info->release != NULL) {
+        info->release(slot);
+    }
+}
+
 static void list_drop(Object *object) {
     List *list = (List *)object;
     if (list->element->release == NULL) {
@@ -4002,12 +4017,16 @@ static List *list_kept(List *list, const bool *keep) {
         const uint64_t *from = (const uint64_t *)list->data;
         uint64_t *to = (uint64_t *)kept->data;
         int64_t length = 0;
+        uint64_t all = 1;
         for (int64_t index = 0; index < list->length; index++) {
             to[length] = from[index];
+            all &= from[index];
             length += keep[index];
         }
         kept->length = length;
-        if (element->retain != NULL) {
+        // Small Ints (low bit set) hold nothing to retain.
+        bool plain = element->retain == destrier_retain_int_slot && (all & 1);
+        if (element->retain != NULL && !plain) {
             for (int64_t index = 0; index < length; index++) {
                 slot_retain(element, &to[index]);
             }
@@ -6644,6 +6663,363 @@ List *destrier_json_build(String *text, Closure *make, void *make_adapter, Closu
     return result;
 }
 
+// ----- `parse<T>` straight into T ----------------------------------------------
+//
+// For plain types (whole numbers, numbers, booleans, text, lists, optional
+// values and classes of those) the compiler describes T (src/codegen/
+// typed_json.rs) and `parse<T>` reads the text here first, filling each
+// value where it goes: no `Json` value is made. Whatever this cannot read
+// (not JSON, a missing field, `null` where a value is needed, a number that
+// is not whole for an `Int`) gives false, with everything made so far freed,
+// and the generated code reads the text the old way, which gives the same
+// value or the same failure.
+
+enum { JSON_INT = 1, JSON_FLOAT, JSON_BOOL, JSON_TEXT, JSON_LIST, JSON_OPTIONAL, JSON_CLASS };
+
+typedef struct JsonType {
+    int64_t kind;
+    const TypeInfo *info;            // the value's size and release
+    const struct JsonType *inner;    // a list's element, an optional's value
+    int64_t extra;                   // an optional's value offset; a class's slots size
+    int64_t field_count;             // a class's
+    String *const *names;            // its field names
+    const struct JsonType *const *fields;
+    const int64_t *offsets;          // each field's offset in the slots
+    int64_t defaults;                // fields with defaults: none may be missing
+    void (*make)(char *slots, void *out);  // the object from its fields (moved in)
+} JsonType;
+
+static bool json_typed_value(JsonBuild *build, const JsonType *type, char *out);
+
+static inline void json_typed_release(const JsonType *type, void *slot) {
+    if (type->info->release != NULL) {
+        type->info->release(slot);
+    }
+}
+
+// Whether the text at `at` is `word`, then past it.
+static inline bool json_typed_word(JsonBuild *build, const char *word, int64_t length) {
+    if (build->at + length > build->length ||
+        memcmp(build->bytes + build->at, word, (size_t)length) != 0) {
+        return false;
+    }
+    build->at += length;
+    return true;
+}
+
+// Steps over one value of any kind (a field the type does not have).
+static bool json_typed_skip(JsonBuild *build) {
+    json_build_space(build);
+    if (build->at >= build->length) {
+        return false;
+    }
+    char first = build->bytes[build->at];
+    switch (first) {
+    case '"': {
+        String *text = json_build_string(build);
+        if (text == NULL) {
+            return false;
+        }
+        destrier_release(text);
+        return true;
+    }
+    case 't': return json_typed_word(build, "true", 4);
+    case 'f': return json_typed_word(build, "false", 5);
+    case 'n': return json_typed_word(build, "null", 4);
+    case '[':
+    case '{': {
+        if (++build->depth > JSON_BUILD_DEPTH) {
+            return false;
+        }
+        char close = first == '[' ? ']' : '}';
+        build->at++;
+        json_build_space(build);
+        if (build->at < build->length && build->bytes[build->at] == close) {
+            build->at++;
+            build->depth--;
+            return true;
+        }
+        for (;;) {
+            if (first == '{') {
+                json_build_space(build);
+                if (build->at >= build->length || build->bytes[build->at] != '"' ||
+                    !json_typed_skip(build)) {
+                    return false;
+                }
+                json_build_space(build);
+                if (build->at >= build->length || build->bytes[build->at] != ':') {
+                    return false;
+                }
+                build->at++;
+            }
+            if (!json_typed_skip(build)) {
+                return false;
+            }
+            json_build_space(build);
+            char next = build->at < build->length ? build->bytes[build->at] : 0;
+            build->at++;
+            if (next == close) {
+                build->depth--;
+                return true;
+            }
+            if (next != ',') {
+                return false;
+            }
+        }
+    }
+    default: {
+        double number;
+        return json_build_number(build, &number);
+    }
+    }
+}
+
+static bool json_typed_list(JsonBuild *build, const JsonType *type, char *out) {
+    const JsonType *element = type->inner;
+    int64_t size = element->info->size;
+    if (build->at >= build->length || build->bytes[build->at] != '[' ||
+        ++build->depth > JSON_BUILD_DEPTH) {
+        return false;
+    }
+    build->at++;
+    int64_t capacity = 4;
+    List *list = destrier_list_new(element->info, capacity);
+    list->length = 0;
+    json_build_space(build);
+    if (build->at < build->length && build->bytes[build->at] == ']') {
+        build->at++;
+    } else {
+        for (;;) {
+            if (list->length == capacity) {
+                capacity *= 2;
+                list = object_resize(list, sizeof(List) + (size_t)(capacity * size));
+            }
+            if (!json_typed_value(build, element, list->data + list->length * size)) {
+                destrier_release(list);
+                return false;
+            }
+            list->length++;
+            json_build_space(build);
+            char next = build->at < build->length ? build->bytes[build->at] : 0;
+            build->at++;
+            if (next == ']') {
+                break;
+            }
+            if (next != ',') {
+                destrier_release(list);
+                return false;
+            }
+        }
+    }
+    build->depth--;
+    memcpy(out, &list, sizeof list);
+    return true;
+}
+
+static bool json_typed_class(JsonBuild *build, const JsonType *type, char *out) {
+    if (build->at >= build->length || build->bytes[build->at] != '{' ||
+        ++build->depth > JSON_BUILD_DEPTH) {
+        return false;
+    }
+    build->at++;
+    int64_t count = type->field_count;
+    _Alignas(16) char small[256];
+    char *slots = type->extra <= (int64_t)sizeof small ? small : allocate_bytes((size_t)type->extra);
+    uint64_t filled = 0;
+    int64_t expected = 0;  // fields mostly come in the order the class has them
+    bool read = true;
+    json_build_space(build);
+    if (build->at < build->length && build->bytes[build->at] == '}') {
+        build->at++;
+    } else {
+        for (;;) {
+            json_build_space(build);
+            if (build->at >= build->length || build->bytes[build->at] != '"') {
+                read = false;
+                break;
+            }
+            String *key = json_build_string(build);
+            if (key == NULL) {
+                read = false;
+                break;
+            }
+            int64_t field = -1;
+            for (int64_t step = 0; step < count; step++) {
+                int64_t index = (expected + step) % count;
+                const String *name = type->names[index];
+                if (name->length == key->length &&
+                    memcmp(name->bytes, key->bytes, (size_t)key->length) == 0) {
+                    field = index;
+                    break;
+                }
+            }
+            destrier_release(key);
+            json_build_space(build);
+            if (build->at >= build->length || build->bytes[build->at] != ':') {
+                read = false;
+                break;
+            }
+            build->at++;
+            if (field < 0) {
+                // A key the class does not have: read past its value.
+                if (!json_typed_skip(build)) {
+                    read = false;
+                    break;
+                }
+            } else if (filled & ((uint64_t)1 << field)) {
+                // A key given twice: the old reader takes the first.
+                if (!json_typed_skip(build)) {
+                    read = false;
+                    break;
+                }
+            } else {
+                if (!json_typed_value(build, type->fields[field], slots + type->offsets[field])) {
+                    read = false;
+                    break;
+                }
+                filled |= (uint64_t)1 << field;
+                expected = field + 1 < count ? field + 1 : 0;
+            }
+            json_build_space(build);
+            char next = build->at < build->length ? build->bytes[build->at] : 0;
+            build->at++;
+            if (next == '}') {
+                break;
+            }
+            if (next != ',') {
+                read = false;
+                break;
+            }
+        }
+    }
+    if (read) {
+        // A field left out is `none` when optional (as the old reader reads
+        // a missing key as `null`), unless the class has defaults.
+        for (int64_t index = 0; index < count; index++) {
+            if (filled & ((uint64_t)1 << index)) {
+                continue;
+            }
+            const JsonType *field = type->fields[index];
+            if (field->kind != JSON_OPTIONAL || type->defaults) {
+                read = false;
+                break;
+            }
+            memset(slots + type->offsets[index], 0, (size_t)field->info->size);
+            filled |= (uint64_t)1 << index;
+        }
+    }
+    if (!read) {
+        for (int64_t index = 0; index < count; index++) {
+            if (filled & ((uint64_t)1 << index)) {
+                json_typed_release(type->fields[index], slots + type->offsets[index]);
+            }
+        }
+    } else {
+        build->depth--;
+        type->make(slots, out);
+    }
+    if (slots != small) {
+        free(slots);
+    }
+    return read;
+}
+
+// Reads one value of `type` into `out`; false (with nothing left in `out`)
+// when it cannot.
+static bool json_typed_value(JsonBuild *build, const JsonType *type, char *out) {
+    json_build_space(build);
+    if (build->at >= build->length) {
+        return false;
+    }
+    char first = build->bytes[build->at];
+    switch (type->kind) {
+    case JSON_INT: {
+        double number;
+        if (first == '"' || first == '[' || first == '{' || first == 't' || first == 'f' ||
+            first == 'n' || !json_build_number(build, &number)) {
+            return false;
+        }
+        // As `whole` reads a number: no fraction, and below 2^53.
+        if (floor(number) != number || fabs(number) >= 9007199254740992.0) {
+            return false;
+        }
+        int64_t word = small_word((int64_t)number);
+        memcpy(out, &word, sizeof word);
+        return true;
+    }
+    case JSON_FLOAT: {
+        double number;
+        if (first == '"' || first == '[' || first == '{' || first == 't' || first == 'f' ||
+            first == 'n' || !json_build_number(build, &number)) {
+            return false;
+        }
+        memcpy(out, &number, sizeof number);
+        return true;
+    }
+    case JSON_BOOL:
+        if (first == 't' && json_typed_word(build, "true", 4)) {
+            *out = 1;
+            return true;
+        }
+        if (first == 'f' && json_typed_word(build, "false", 5)) {
+            *out = 0;
+            return true;
+        }
+        return false;
+    case JSON_TEXT: {
+        if (first != '"') {
+            return false;
+        }
+        String *text = json_build_string(build);
+        if (text == NULL) {
+            return false;
+        }
+        memcpy(out, &text, sizeof text);
+        return true;
+    }
+    case JSON_LIST:
+        return json_typed_list(build, type, out);
+    case JSON_OPTIONAL:
+        memset(out, 0, (size_t)type->info->size);
+        if (first == 'n') {
+            return json_typed_word(build, "null", 4);
+        }
+        if (!json_typed_value(build, type->inner, out + type->extra)) {
+            return false;
+        }
+        *out = 1;
+        return true;
+    case JSON_CLASS:
+        return json_typed_class(build, type, out);
+    default:
+        return false;
+    }
+}
+
+// `text` read as `type` into `out` (of the type's size); 0, with `out`
+// zeroed, when it cannot be read that way.
+int64_t destrier_json_read_typed(String *text, const JsonType *type, void *out) {
+    JsonBuild build = {.bytes = text->bytes, .length = text->length};
+    bool read = json_typed_value(&build, type, out);
+    if (read) {
+        json_build_space(&build);
+        if (build.at < build.length) {
+            json_typed_release(type, out);
+            read = false;
+        }
+    }
+    if (!read) {
+        memset(out, 0, (size_t)type->info->size);
+    }
+    free(build.buffer);
+    for (int index = 0; index < JSON_SEEN; index++) {
+        if (build.seen[index] != NULL) {
+            destrier_release(build.seen[index]);
+        }
+    }
+    return read ? 1 : 0;
+}
+
 // ----- Library: HTTP ---------------------------------------------------------
 
 // Requests go through libcurl, loaded when the first request is made, so
@@ -7090,10 +7466,14 @@ List *destrier_list_reversed(List *list) {
     if (size == 8) {
         const uint64_t *from = (const uint64_t *)list->data;
         uint64_t *to = (uint64_t *)reversed->data;
+        uint64_t all = 1;
         for (int64_t index = 0; index < list->length; index++) {
             to[list->length - 1 - index] = from[index];
+            all &= from[index];
         }
-        if (list->element->retain != NULL) {
+        // Small Ints (low bit set) hold nothing to retain.
+        bool plain = list->element->retain == destrier_retain_int_slot && (all & 1);
+        if (list->element->retain != NULL && !plain) {
             for (int64_t index = 0; index < list->length; index++) {
                 slot_retain(list->element, &to[index]);
             }
@@ -7589,20 +7969,46 @@ int64_t destrier_list_extreme(List *list, CompareFunction compare, int64_t want_
     if (compare == destrier_compare_int) {
         // Small Int words are in the order of their numbers: one pass finds
         // the best word and whether all were small.
+        // Four running values, without positions, keep the loop free of
+        // one long chain; a second pass finds the first position holding
+        // the best.
         const int64_t *words = (const int64_t *)list->data;
-        int64_t value = words[0];
-        int64_t small = words[0];
-        for (int64_t index = 1; index < list->length; index++) {
-            int64_t word = words[index];
-            bool better = want_larger ? word > value : word < value;
-            best = better ? index : best;
-            value = better ? word : value;
-            small &= word;
+        int64_t length = list->length;
+        int64_t lanes[4] = {words[0], words[0], words[0], words[0]};
+        int64_t small[4] = {words[0], words[0], words[0], words[0]};
+        int64_t index = 0;
+        if (want_larger) {
+            for (; index + 4 <= length; index += 4) {
+                for (int lane = 0; lane < 4; lane++) {
+                    int64_t word = words[index + lane];
+                    lanes[lane] = word > lanes[lane] ? word : lanes[lane];
+                    small[lane] &= word;
+                }
+            }
+        } else {
+            for (; index + 4 <= length; index += 4) {
+                for (int lane = 0; lane < 4; lane++) {
+                    int64_t word = words[index + lane];
+                    lanes[lane] = word < lanes[lane] ? word : lanes[lane];
+                    small[lane] &= word;
+                }
+            }
         }
-        if (is_small(small)) {
+        for (; index < length; index++) {
+            int64_t word = words[index];
+            lanes[0] = (want_larger ? word > lanes[0] : word < lanes[0]) ? word : lanes[0];
+            small[0] &= word;
+        }
+        int64_t value = lanes[0];
+        for (int lane = 1; lane < 4; lane++) {
+            value = (want_larger ? lanes[lane] > value : lanes[lane] < value) ? lanes[lane] : value;
+        }
+        if (is_small(small[0] & small[1] & small[2] & small[3])) {
+            while (words[best] != value) {
+                best++;
+            }
             return best;
         }
-        best = 0;
     }
     for (int64_t index = 1; index < list->length; index++) {
         int64_t order = compare(element_at(list, index), element_at(list, best));
@@ -11123,6 +11529,98 @@ static List *list_filter(List *list, Closure *function, Adapter1 adapter, BlockP
     List *kept = list_kept(list, keep);
     free(keep);
     return kept;
+}
+
+// `map` over a named function on a list the caller gives up (a temporary,
+// or a binding read for the last time). When nothing else holds the list
+// and the results take as much room as the elements, each result goes in
+// the slot of its element, which the call takes: no second list.
+List *destrier_list_map_owned_bulk(List *list, Closure *function, Adapter1 adapter,
+                                   const TypeInfo *result, BlockProfile *profile, Bulk bulk) {
+    if (!list_alone(list, 1) || list->element->size != result->size) {
+        List *mapped = list_map(list, function, adapter, result, profile, bulk);
+        destrier_release(list);
+        return mapped;
+    }
+    // From here the slots hold the results, as each call is made.
+    list->element = result;
+    int64_t size = result->size;
+    if (profile == NULL || list->length < 2 || runs_alone() ||
+        !batch_wanted(profile, list->length)) {
+        LoopTiming timing;
+        bool timed = profile != NULL && list->length >= 2 && !runs_alone() && loop_timed(&timing);
+        volatile int64_t next = 0;
+        bulk(function, list->data, size, list->data, size, 0, list->length, &next, 0);
+        if (timed) {
+            loop_record(&timing, profile, list->length);
+        }
+        return list;
+    }
+    Batch batch = {function, (void *)adapter, list->data, size, list->data, size, list->length,
+                   0,        NULL,            NULL,       bulk};
+    run_batch(&batch, profile);
+    raise_first_panic(&batch);
+    return list;
+}
+
+// `filter` over a named function on a list the caller gives up: when
+// nothing else holds it, the kept elements move to its front.
+List *destrier_list_filter_owned_bulk(List *list, Closure *function, Adapter1 adapter,
+                                      BlockProfile *profile, Bulk bulk) {
+    if (!list_alone(list, 1) || list->length < 2) {
+        List *kept = list_filter(list, function, adapter, profile, bulk);
+        destrier_release(list);
+        return kept;
+    }
+    const TypeInfo *element = list->element;
+    int64_t size = element->size;
+    bool *keep = allocate_bytes((size_t)list->length + 1);
+    if (profile == NULL || runs_alone() || !batch_wanted(profile, list->length)) {
+        LoopTiming timing;
+        bool timed = profile != NULL && !runs_alone() && loop_timed(&timing);
+        volatile int64_t next = 0;
+        bulk(function, list->data, size, (char *)keep, sizeof(bool), 0, list->length, &next, 1);
+        if (timed) {
+            loop_record(&timing, profile, list->length);
+        }
+    } else {
+        memset(keep, 0, (size_t)list->length);
+        Batch batch = {function,     (void *)adapter, list->data,   size,
+                       (char *)keep, sizeof(bool),    list->length, 0,
+                       NULL,         element,         bulk};
+        run_batch(&batch, profile);
+        raise_first_panic(&batch);
+    }
+    int64_t length = 0;
+    if (size == 8) {
+        uint64_t *words = (uint64_t *)list->data;
+        if (element->release != NULL) {
+            for (int64_t index = 0; index < list->length; index++) {
+                if (!keep[index]) {
+                    slot_release(element, &words[index]);
+                }
+            }
+        }
+        for (int64_t index = 0; index < list->length; index++) {
+            words[length] = words[index];
+            length += keep[index];
+        }
+    } else {
+        for (int64_t index = 0; index < list->length; index++) {
+            char *slot = list->data + index * size;
+            if (!keep[index]) {
+                slot_release(element, slot);
+                continue;
+            }
+            if (length != index) {
+                memcpy(list->data + length * size, slot, (size_t)size);
+            }
+            length++;
+        }
+    }
+    free(keep);
+    list->length = length;
+    return list;
 }
 
 List *destrier_list_filter(List *list, Closure *function, Adapter1 adapter, BlockProfile *profile) {
