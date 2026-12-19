@@ -1,0 +1,343 @@
+// The rules of Scriptorium: what monks and upgrades cost, how fast lines
+// are written, and what a finished page sells for. Everything here is pure,
+// so the tests check it without a window.
+
+// Lines that fill one page. A full page is sold at once as a manuscript.
+fun lines_per_page() -> Float {
+    10.0
+}
+
+// Silver for one manuscript before upgrades.
+fun base_page_price() -> Float {
+    4.0
+}
+
+// How much more each monk of a kind costs than the one before.
+fun cost_growth() -> Float {
+    1.15
+}
+
+// Time away is counted up to eight hours.
+fun offline_cap_seconds() -> Float {
+    8.0 * 60.0 * 60.0
+}
+
+// The version of the save written today. `migrate` brings older saves up
+// to it.
+fun save_version() -> Int {
+    1
+}
+
+enum Monk {
+    Novice
+    Scribe
+    Illuminator
+    Master
+
+    fun name() -> String {
+        match self {
+            Monk.Novice => "Novice"
+            Monk.Scribe => "Scribe"
+            Monk.Illuminator => "Illuminator"
+            Monk.Master => "Master Copyist"
+        }
+    }
+
+    fun blurb() -> String {
+        match self {
+            Monk.Novice => "Slow, eager, mostly careful."
+            Monk.Scribe => "A steady hand for plain text."
+            Monk.Illuminator => "Letters of red and blue."
+            Monk.Master => "Whole gospels before vespers."
+        }
+    }
+
+    fun base_cost() -> Float {
+        match self {
+            Monk.Novice => 15.0
+            Monk.Scribe => 120.0
+            Monk.Illuminator => 1200.0
+            Monk.Master => 15000.0
+        }
+    }
+
+    // Lines a second, before upgrades.
+    fun base_rate() -> Float {
+        match self {
+            Monk.Novice => 0.5
+            Monk.Scribe => 4.0
+            Monk.Illuminator => 30.0
+            Monk.Master => 250.0
+        }
+    }
+
+    // The colour of the monk's habit.
+    fun habit() -> String {
+        match self {
+            Monk.Novice => "#8a7a64"
+            Monk.Scribe => "#5b4636"
+            Monk.Illuminator => "#3f4f6e"
+            Monk.Master => "#6e2f2f"
+        }
+    }
+}
+
+fun monks() -> List<Monk> {
+    [Monk.Novice, Monk.Scribe, Monk.Illuminator, Monk.Master]
+}
+
+enum Upgrade {
+    QuillOne
+    QuillTwo
+    VellumOne
+    VellumTwo
+    GoldLeaf
+    StrongTea
+
+    fun name() -> String {
+        match self {
+            Upgrade.QuillOne => "Goose Quill"
+            Upgrade.QuillTwo => "Swan Quill"
+            Upgrade.VellumOne => "Fine Vellum"
+            Upgrade.VellumTwo => "Uterine Vellum"
+            Upgrade.GoldLeaf => "Gold Leaf"
+            Upgrade.StrongTea => "Strong Tea"
+        }
+    }
+
+    fun blurb() -> String {
+        match self {
+            Upgrade.QuillOne => "Your taps write 2x lines."
+            Upgrade.QuillTwo => "Your taps write 2x lines again."
+            Upgrade.VellumOne => "Manuscripts sell for 1.5x."
+            Upgrade.VellumTwo => "Manuscripts sell for 2x more."
+            Upgrade.GoldLeaf => "Gilded pages sell for 2x."
+            Upgrade.StrongTea => "Novices write 2x as fast."
+        }
+    }
+
+    fun cost() -> Float {
+        match self {
+            Upgrade.QuillOne => 25.0
+            Upgrade.QuillTwo => 400.0
+            Upgrade.VellumOne => 150.0
+            Upgrade.VellumTwo => 2500.0
+            Upgrade.GoldLeaf => 8000.0
+            Upgrade.StrongTea => 100.0
+        }
+    }
+}
+
+fun upgrades() -> List<Upgrade> {
+    [
+        Upgrade.QuillOne,
+        Upgrade.StrongTea,
+        Upgrade.VellumOne,
+        Upgrade.QuillTwo,
+        Upgrade.VellumTwo,
+        Upgrade.GoldLeaf,
+    ]
+}
+
+// Everything the game keeps between runs. Fields have defaults so that a
+// save of an older version, missing newer fields, still reads.
+class Ledger {
+    version: Int = 1
+    silver: Float = 0.0
+    // Lines on the page being written now, from 0 up to a page.
+    ink: Float = 0.0
+    lines_written: Float = 0.0
+    pages_sold: Float = 0.0
+    silver_earned: Float = 0.0
+    novices: Int = 0
+    scribes: Int = 0
+    illuminators: Int = 0
+    masters: Int = 0
+    quill_one: Bool = false
+    quill_two: Bool = false
+    vellum_one: Bool = false
+    vellum_two: Bool = false
+    gold_leaf: Bool = false
+    strong_tea: Bool = false
+    // Unix seconds when the ledger was last saved; 0 before the first save.
+    saved_at: Float = 0.0
+
+    fun owned(monk: Monk) -> Int {
+        match monk {
+            Monk.Novice => self.novices
+            Monk.Scribe => self.scribes
+            Monk.Illuminator => self.illuminators
+            Monk.Master => self.masters
+        }
+    }
+
+    fun has(upgrade: Upgrade) -> Bool {
+        match upgrade {
+            Upgrade.QuillOne => self.quill_one
+            Upgrade.QuillTwo => self.quill_two
+            Upgrade.VellumOne => self.vellum_one
+            Upgrade.VellumTwo => self.vellum_two
+            Upgrade.GoldLeaf => self.gold_leaf
+            Upgrade.StrongTea => self.strong_tea
+        }
+    }
+
+    // What the next monk of a kind costs, in whole silver.
+    fun monk_cost(monk: Monk) -> Float {
+        (monk.base_cost() * cost_growth().power(self.owned(monk).to_float())).ceiling()
+    }
+
+    // Upgrades show once what they build on is there.
+    fun unlocked(upgrade: Upgrade) -> Bool {
+        match upgrade {
+            Upgrade.QuillTwo => self.quill_one
+            Upgrade.VellumTwo => self.vellum_one
+            Upgrade.GoldLeaf => self.illuminators > 0 || self.gold_leaf
+            Upgrade.StrongTea => self.novices > 0 || self.strong_tea
+            _ => true
+        }
+    }
+
+    fun can_buy_monk(monk: Monk) -> Bool {
+        self.silver >= self.monk_cost(monk)
+    }
+
+    fun can_buy_upgrade(upgrade: Upgrade) -> Bool {
+        !self.has(upgrade) && self.unlocked(upgrade) && self.silver >= upgrade.cost()
+    }
+
+    // Lines one tap writes.
+    fun tap_lines() -> Float {
+        one = if self.quill_one { 2.0 } else { 1.0 }
+        two = if self.quill_two { 2.0 } else { 1.0 }
+        one * two
+    }
+
+    fun vellum_multiplier() -> Float {
+        one = if self.vellum_one { 1.5 } else { 1.0 }
+        two = if self.vellum_two { 2.0 } else { 1.0 }
+        one * two
+    }
+
+    fun gold_multiplier() -> Float {
+        if self.gold_leaf { 2.0 } else { 1.0 }
+    }
+
+    // Silver one manuscript sells for.
+    fun page_price() -> Float {
+        base_page_price() * self.vellum_multiplier() * self.gold_multiplier()
+    }
+
+    // Lines a second that the monks of one kind write together.
+    fun monk_rate(monk: Monk) -> Float {
+        boost = if monk == Monk.Novice && self.strong_tea { 2.0 } else { 1.0 }
+        self.owned(monk).to_float() * monk.base_rate() * boost
+    }
+
+    // Lines a second that every monk writes together.
+    fun lines_per_second() -> Float {
+        monks().map(self.monk_rate).sum()
+    }
+
+    fun with_monks(monk: Monk, count: Int) -> Ledger {
+        match monk {
+            Monk.Novice => self.with(novices = count)
+            Monk.Scribe => self.with(scribes = count)
+            Monk.Illuminator => self.with(illuminators = count)
+            Monk.Master => self.with(masters = count)
+        }
+    }
+
+    fun with_upgrade(upgrade: Upgrade) -> Ledger {
+        match upgrade {
+            Upgrade.QuillOne => self.with(quill_one = true)
+            Upgrade.QuillTwo => self.with(quill_two = true)
+            Upgrade.VellumOne => self.with(vellum_one = true)
+            Upgrade.VellumTwo => self.with(vellum_two = true)
+            Upgrade.GoldLeaf => self.with(gold_leaf = true)
+            Upgrade.StrongTea => self.with(strong_tea = true)
+        }
+    }
+}
+
+// What writing some lines did: the ledger after, and what was sold.
+class Written {
+    ledger: Ledger
+    pages: Float
+    silver: Float
+}
+
+// Writes `lines` onto the current page; each full page is sold at once.
+fun write_lines(ledger: Ledger, lines: Float) -> Written {
+    if lines <= 0.0 {
+        return Written(ledger, 0.0, 0.0)
+    }
+    ink = ledger.ink + lines
+    pages = (ink / lines_per_page()).floor()
+    silver = pages * ledger.page_price()
+    Written(
+        ledger.with(
+            ink = ink - pages * lines_per_page(),
+            lines_written = ledger.lines_written + lines,
+            pages_sold = ledger.pages_sold + pages,
+            silver = ledger.silver + silver,
+            silver_earned = ledger.silver_earned + silver,
+        ),
+        pages,
+        silver,
+    )
+}
+
+// One tap on the page.
+fun tap(ledger: Ledger) -> Written {
+    write_lines(ledger, ledger.tap_lines())
+}
+
+// The monks writing for `seconds`.
+fun work(ledger: Ledger, seconds: Float) -> Written {
+    write_lines(ledger, ledger.lines_per_second() * seconds)
+}
+
+fun buy_monk(ledger: Ledger, monk: Monk) -> Ledger {
+    if !ledger.can_buy_monk(monk) {
+        return ledger
+    }
+    ledger
+        .with_monks(monk, ledger.owned(monk) + 1)
+        .with(silver = ledger.silver - ledger.monk_cost(monk))
+}
+
+fun buy_upgrade(ledger: Ledger, upgrade: Upgrade) -> Ledger {
+    if !ledger.can_buy_upgrade(upgrade) {
+        return ledger
+    }
+    ledger.with_upgrade(upgrade).with(silver = ledger.silver - upgrade.cost())
+}
+
+// What the monks did while the game was closed.
+class Away {
+    seconds: Float
+    lines: Float
+    pages: Float
+    silver: Float
+}
+
+// The monks' work for the time between `since` and `until` (unix seconds),
+// counted up to the offline cap. Nothing when no time passed or the clock
+// went back.
+fun catch_up(ledger: Ledger, since: Float, until: Float) -> Pair<Ledger, Away> {
+    seconds = (until - since).minimum(offline_cap_seconds()).maximum(0.0)
+    if since <= 0.0 || seconds <= 0.0 {
+        return Pair(ledger, Away(0.0, 0.0, 0.0, 0.0))
+    }
+    lines = ledger.lines_per_second() * seconds
+    written = write_lines(ledger, lines)
+    Pair(written.ledger, Away(seconds, lines, written.pages, written.silver))
+}
+
+// Brings a save of any earlier version up to today's.
+fun migrate(ledger: Ledger) -> Ledger {
+    // Version 1 is the first: nothing to change yet. A later version adds
+    // a case here for each older one.
+    ledger.with(version = save_version())
+}
