@@ -1846,10 +1846,23 @@ class WindowTest<S, M> {
         self.felt(of_app(self.app, Felt.Down(Point(x, y)))).felt(of_app(self.app, Felt.Moved(to))).felt(of_app(self.app, Felt.Up(to)))
     }
 
+    // The window after the pointer moved to (`x`, `y`) and rested there:
+    // the tooltip of the widget under it shows.
+    fun hover(x: Float, y: Float) -> WindowTest<S, M> {
+        moved = self.felt(of_app(self.app, Felt.Moved(Point(x, y))))
+        moved.felt(of_app(self.app, Felt.Hovered(moved.desk.hover)))
+    }
+
     // The window after a key press: `press(Key.Tab)`, `press(Key.Left,
     // shift = true)`, `press(Key.Letter("v"), shortcut = true)`.
     fun press(key: Key, shift: Bool = false, shortcut: Bool = false) -> WindowTest<S, M> {
         self.felt(of_app(self.app, Felt.Pressed(KeyPress(key, shift, shortcut))))
+    }
+
+    // The window while an input method composes `text` (not typed yet; ""
+    // when it ends).
+    fun compose(text: String) -> WindowTest<S, M> {
+        self.felt(of_app(self.app, Felt.Composing(text)))
     }
 
     // The window after `text` was typed.
@@ -2913,6 +2926,17 @@ private class Desk<S> {
     asked: List<String> = []
     // How the video and sound players are doing, by source.
     media: Map<String, MediaState> = Map()
+    // The menu open inside the open one (`opened`), by its path; empty for
+    // none.
+    submenu: String = ""
+    // What an input method composes in the focused field, not typed yet,
+    // and where the window last told input methods the text is.
+    composing: String = ""
+    area: String = ""
+    // The widget with a tooltip under the pointer, by its path, and
+    // whether its tooltip shows (after the pointer rested on it).
+    hover: String = ""
+    tip: Bool = false
 }
 
 // What reaches the window's `update`: the app's messages, and the events
@@ -2931,6 +2955,10 @@ private enum Felt<M> {
     Pictured { source: String, bytes: Bytes? }
     // How a video or sound player is doing.
     Played { state: MediaState }
+    // The pointer rested on the widget at `path`: its tooltip shows.
+    Hovered { path: String }
+    // An input method's text, not typed yet ("" when it ends).
+    Composing { text: String }
 }
 
 // Runs the app in a window until it is closed.
@@ -2981,6 +3009,9 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
     fun played(state: MediaState) -> Felt<M> {
         of_app(app, Felt.Played(state))
     }
+    fun composing(text: String) -> Felt<M> {
+        of_app(app, Felt.Composing(text))
+    }
     title = if app.head.title == "" { "Destrier" } else { app.head.title }
     started: Felt<M> = Felt.Started
     no_frames: ((Float) -> Felt<M>)? = none
@@ -3011,6 +3042,7 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
         no_timers,
         [Order.Send(started)],
         on_media = played,
+        on_composing = composing,
     )
     window.start()
 }
@@ -3040,7 +3072,43 @@ private fun felt_step<S, M>(
     desk: Desk<S>,
     felt: Felt<M>,
 ) -> Moved<Desk<S>, Felt<M>> {
-    pictures_asked(app, felt_moved(app, desk, felt))
+    // Typed text, or a click, ends what an input method composed.
+    ended = match felt {
+        Felt.Typed => desk.with(composing = "")
+        Felt.Down => desk.with(composing = "")
+        _ => desk
+    }
+    area_told(app, pictures_asked(app, felt_moved(app, ended, felt)))
+}
+
+// The window after `moved`, telling the input methods where the focused
+// text field is (its box, and the caret's x in it) when that changed.
+private fun area_told<S, M>(app: App<S, M>, moved: Moved<Desk<S>, Felt<M>>) -> Moved<Desk<S>, Felt<M>> {
+    desk = moved.state
+    found = if desk.focus == "" { none } else { hit_by(laid_out(app, desk).hits, desk.focus) }
+    area = found? {
+        match found.ui {
+            Ui.Field { value, kind, .. } => {
+                shown = shown_value(value, kind)
+                before = shown.slice(0, desk.caret.minimum(shown.length()).maximum(0))
+                row = before.split("\n").last() ?? ""
+                cursor = found.text_x - found.x + text_size(row, size = found.size).width
+                "{found.x} {found.y} {found.width} {found.height} {cursor}"
+            }
+            _ => ""
+        }
+    } else {
+        ""
+    }
+    if area == desk.area || area == "" {
+        return moved.with(state = desk.with(area = area))
+    }
+    parts = area.split(" ")
+    fun at(index: Int) -> Float {
+        (parts.get(index) ?? "0").to_float() ?? 0.0
+    }
+    telling: Order<Felt<M>> = Order.TextArea(at(0), at(1), at(2), at(3), at(4))
+    Moved(desk.with(area = area), moved.run.append(telling))
 }
 
 // The window after `moved`, reading the images from URLs that it shows and
@@ -3124,12 +3192,12 @@ private fun felt_moved<S, M>(
         }
         Felt.Down { at } => {
             found = pressable_at(laid_out(app, desk).hits, at)
-            pointed = desk.with(pointer = at)
+            pointed = desk.with(pointer = at, tip = false)
             // A click outside an open list or menu only closes it.
             if desk.opened != "" {
                 inside = found? { found.path.starts_with(desk.opened) } else { false }
                 if !inside {
-                    return stay(app, pointed.with(opened = "", down = ""))
+                    return stay(app, pointed.with(opened = "", submenu = "", down = ""))
                 }
             }
             found? {
@@ -3159,22 +3227,9 @@ private fun felt_moved<S, M>(
                 stay(app, released)
             }
         }
-        Felt.Moved { at } => {
-            moved = desk.with(pointer = at)
-            // Dragging a slider.
-            if desk.down == "" {
-                return stay(app, moved)
-            }
-            found = hit_by(laid_out(app, desk).hits, desk.down)
-            found? {
-                match found.ui {
-                    Ui.Slider { .. } => slid_to(app, moved, found, at.x)
-                    _ => stay(app, moved)
-                }
-            } else {
-                stay(app, moved)
-            }
-        }
+        Felt.Moved { at } => hovering(app, desk, at, pointer_moved(app, desk, at))
+        Felt.Hovered { path } => stay(app, if desk.hover == path && path != "" { desk.with(tip = true) } else { desk })
+        Felt.Composing { text } => stay(app, desk.with(composing = if desk.focus == "" { "" } else { text }))
         Felt.Resized { size } => stay(app, desk.with(size = size))
         Felt.Wheeled { at, by } => {
             found = scroller_at(laid_out(app, desk).hits, at)
@@ -3206,6 +3261,44 @@ private fun felt_moved<S, M>(
     }
 }
 
+// The window after the pointer moved to `at`, and the tooltip under it:
+// it shows when the pointer rests on its widget for 600 milliseconds, and
+// goes when the pointer leaves it.
+private fun hovering<S, M>(app: App<S, M>, before: Desk<S>, at: Point, moved: Moved<Desk<S>, Felt<M>>) -> Moved<Desk<S>, Felt<M>> {
+    found = tipped_at(laid_out(app, moved.state).hits, at)
+    path = found? { found.path } else { "" }
+    if path == before.hover {
+        return moved
+    }
+    waiting: List<Order<Felt<M>>> = if path != "" { [Order.After(600, of_app(app, Felt.Hovered(path)))] } else { [] }
+    Moved(moved.state.with(hover = path, tip = false), moved.run + waiting)
+}
+
+// The topmost widget with a tooltip under `point`.
+private fun tipped_at<M>(hits: List<Hit<M>>, point: Point) -> Hit<M>? {
+    fun fits(hit: Hit<M>) -> Bool {
+        hit.holds(point) && hit.path != "" && look_of(hit.ui).tooltip != ""
+    }
+    hits.filter(fits).last()
+}
+
+private fun pointer_moved<S, M>(app: App<S, M>, desk: Desk<S>, at: Point) -> Moved<Desk<S>, Felt<M>> {
+    moved = desk.with(pointer = at)
+    // Dragging a slider.
+    if desk.down == "" {
+        return stay(app, moved)
+    }
+    found = hit_by(laid_out(app, desk).hits, desk.down)
+    found? {
+        match found.ui {
+            Ui.Slider { .. } => slid_to(app, moved, found, at.x)
+            _ => stay(app, moved)
+        }
+    } else {
+        stay(app, moved)
+    }
+}
+
 // A click (or Enter or Space) on `hit`: its message, its link followed,
 // its box ticked, its option chosen.
 private fun pressed<S, M>(app: App<S, M>, desk: Desk<S>, hit: Hit<M>) -> Moved<Desk<S>, Felt<M>> {
@@ -3219,10 +3312,17 @@ private fun pressed<S, M>(app: App<S, M>, desk: Desk<S>, hit: Hit<M>) -> Moved<D
         }
         _ => false
     }
-    if toggles {
-        return stay(app, desk.with(opened = if desk.opened == hit.path { "" } else { hit.path }))
+    // A menu among the items of the open one opens beside it, the open one
+    // staying open.
+    nested = desk.opened != "" && hit.path != desk.opened && hit.path.starts_with(desk.opened + "/")
+    if toggles && nested {
+        shown = desk.submenu == hit.path || desk.submenu.starts_with(hit.path + "/")
+        return stay(app, desk.with(submenu = if shown { "" } else { hit.path }))
     }
-    closed = desk.with(opened = "")
+    if toggles {
+        return stay(app, desk.with(opened = if desk.opened == hit.path { "" } else { hit.path }, submenu = ""))
+    }
+    closed = desk.with(opened = "", submenu = "")
     match hit.ui {
         Ui.Layer { closed: sent, .. } => match hit.clicked.first() {
             none => stay(app, closed)
@@ -3524,7 +3624,7 @@ private fun keyed<S, M>(app: App<S, M>, desk: Desk<S>, press: KeyPress) -> Moved
         }
         Key.Escape => {
             if desk.opened != "" {
-                return stay(app, desk.with(opened = ""))
+                return stay(app, desk.with(opened = "", submenu = ""))
             }
             // The last dialog that can be closed is.
             fun closing(hit: Hit<M>) -> Bool {
@@ -3956,6 +4056,10 @@ private class Scope {
     pictures: Map<String, Bytes> = Map()
     // How the video and sound players are doing, by source.
     media: Map<String, MediaState> = Map()
+    // The menu open inside the open one.
+    submenu: String = ""
+    // What an input method composes in the focused field.
+    composing: String = ""
 }
 
 // What a widget passes on to the widgets inside it: its text's look, and
@@ -3969,6 +4073,8 @@ private class Pen {
     line_height: Float
     align: TextAlign
     opacity: Float
+    // Drawn leaning (the window's font has no italic face).
+    italic: Bool = false
 }
 
 // The window's widgets laid out and drawn. The window scrolls when they do
@@ -3989,6 +4095,8 @@ private fun laid_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
         desk.opened,
         desk.pictures,
         desk.media,
+        desk.submenu,
+        desk.composing,
     )
     // (Through an optional, so that the pen's alignment can be any.)
     unset: TextAlign? = none
@@ -4025,7 +4133,33 @@ private fun laid_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
     }
     floating = layers_in(ui, "").fold(laid, float)
     under: List<Hit<M>> = if floating.modal { [] } else { [window_hit] + floating.hits }
-    Laid(floating.drawings + floating.over, under + floating.over_hits)
+    all_hits = under + floating.over_hits
+    Laid(floating.drawings + floating.over + tip_drawings(all_hits, desk, pen, theme), all_hits)
+}
+
+// The tooltip showing, if one does: a small dark box under the pointer
+// with the text, kept inside the window.
+private fun tip_drawings<S, M>(hits: List<Hit<M>>, desk: Desk<S>, pen: Pen, theme: Theme) -> List<Drawing<Felt<M>>> {
+    if !desk.tip || desk.hover == "" {
+        return []
+    }
+    fun named(hit: Hit<M>) -> Bool {
+        hit.path == desk.hover
+    }
+    found = hits.filter(named).last()
+    text = found? { look_of(found.ui).tooltip } else { "" }
+    if text == "" {
+        return []
+    }
+    small = pen.with(size = pen.size * 0.875, line_height = 1.3, color = theme.surface, bold = false, italic = false)
+    room = 320.0.minimum(desk.size.width - 16.0).maximum(40.0)
+    words = words_size(text, small, room)
+    width = words.width + 16.0
+    height = words.height + 10.0
+    x = (desk.pointer.x + 12.0).minimum(desk.size.width - width - 4.0).maximum(4.0)
+    below = desk.pointer.y + 22.0
+    y = if below + height > desk.size.height { (desk.pointer.y - height - 8.0).maximum(4.0) } else { below }
+    [plain_rectangle(x, y, width, height, 4.0, brightened(theme.on_surface, 0.05))] + words_drawings(text, small, theme, x + 8.0, y + 5.0, words.width + 1.0)
 }
 
 // `value` rounded to a whole number, or `otherwise` when it is not one.
@@ -4182,6 +4316,7 @@ private fun pen_of<M>(ui: Ui<M>, style: Style, pen: Pen) -> Pen {
         style.line_height ?? pen.line_height,
         style.text_align ?? pen.align,
         pen.opacity * (style.opacity ?? 1.0),
+        style.italic ?? pen.italic,
     )
 }
 
@@ -4591,8 +4726,22 @@ private fun place<M>(
         Ui.Link { to, .. } => to
         _ => ""
     }
+    // A widget that is not clicked but has a tooltip is found under the
+    // pointer all the same (it takes no clicks).
+    plain = match ui {
+        Ui.Field => false
+        Ui.Check => false
+        Ui.Choice => false
+        Ui.Slider => false
+        Ui.Media => false
+        Ui.Layer => false
+        _ => true
+    }
+    no_taps: List<Tap<M>> = []
     hits: List<Hit<M>> = if clickable && enabled {
         [Hit(path, left, top, across, down, look.clicked, link, 0.0, ui)]
+    } else if look.tooltip != "" && plain && path != "" {
+        [Hit(path, left, top, across, down, no_taps, "", 0.0, ui)]
     } else {
         []
     }
@@ -4752,7 +4901,7 @@ private fun words_drawings<M>(
         TextAlign.End => Lined.Right
         _ => Lined.Left
     }
-    style = TextStyle(pen.size, none, align, pen.line_height)
+    style = TextStyle(pen.size, none, align, pen.line_height, slant = if pen.italic { 0.2 } else { 0.0 })
     natural = text_size(text, size = pen.size, line_height = pen.line_height)
     one_line = natural.width <= width
     written = Drawing.Text(text, x, y, style, width, color, no_clicks)
@@ -5359,12 +5508,23 @@ private fun menu_laid<M>(
     width: Float,
     height: Float,
 ) -> Laid<M> {
-    button = place(menu_button(ui), pen, scope, path, x, y, width, height)
+    // Inside an open menu, a menu shows as one of its items, with an arrow.
+    among = scope.opened != "" && path.starts_with(scope.opened + "/")
+    label = match ui {
+        Ui.Layer { kind: Layer.Menu { label }, .. } => label
+        _ => ""
+    }
+    shown: Ui<M> = if among { menu_item("{label}  ›") } else { menu_button(ui) }
+    button = place(shown, pen, scope, path, x, y, width, height)
     no_taps: List<Tap<M>> = []
     own = Laid(button.drawings, [Hit(path, x, y, width, height, no_taps, "", 0.0, ui)])
-    if scope.opened != path {
+    // A menu inside the open one is open when it, or one inside it, is the
+    // open submenu; its list goes beside its button.
+    inner_open = scope.submenu == path || scope.submenu.starts_with(path + "/")
+    if scope.opened != path && !inner_open {
         return own
     }
+    beside = scope.opened != path
     theme = scope.theme
     entries = shown_items(ui, path)
     across = width.maximum(200.0)
@@ -5375,11 +5535,12 @@ private fun menu_laid<M>(
         found + value
     }
     inner = entries.map(each).fold(0.0, sum)
-    top = y + height + 4.0
+    top = if beside { y - 4.0 } else { y + height + 4.0 }
+    left = if beside { x + width + 4.0 } else { x }
     stretch: Align = Align.Stretch
     start: Justify = Justify.Start
-    laid = column_items(entries, pen, scope, x, top + 4.0, across, inner, 0.0, stretch, start, 0)
-    panel = panel_drawings(x, top, across, inner + 8.0, theme, pen.opacity)
+    laid = column_items(entries, pen, scope, left, top + 4.0, across, inner, 0.0, stretch, start, 0)
+    panel = panel_drawings(left, top, across, inner + 8.0, theme, pen.opacity)
     own.then(Laid([], [], panel + laid.drawings + laid.over, laid.hits + laid.over_hits))
 }
 
@@ -5454,9 +5615,8 @@ private class Flow<M> {
 }
 
 // `spans` written from (`left`, `top`), wrapped between words at `width`:
-// bold, struck, code on a light box, links in the theme's color,
-// underlined and clickable. (Italic is drawn upright: the window's font has
-// no italic yet.)
+// bold, italic (leaning), struck, code on a light box, links in the
+// theme's color, underlined and clickable.
 private fun rich_flow<M>(
     ui: Ui<M>,
     spans: List<Span>,
@@ -5510,6 +5670,7 @@ private fun rich_flow<M>(
         linked = span.link != ""
         written = pen.with(
             bold = pen.bold || span.bold,
+            italic = pen.italic || span.italic,
             strike = pen.strike || span.strike,
             underline = pen.underline || linked,
             color = if linked { theme.primary } else { pen.color },
@@ -5644,12 +5805,27 @@ private fun field_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, x: Fl
             }
             none_chosen: List<Drawing<Felt<M>>> = []
             chosen = if high > low { rows.fold(0 -> none_chosen, covered).second } else { none_chosen }
-            caret_mark: List<Drawing<Felt<M>>> = if focused && high == low {
-                [plain_rectangle(text_x + caret_at_place.x, text_y + caret_at_place.y, (pen.size / 12.0).maximum(1.5), tall, 0.0, painted(theme.primary, theme, 1.0))]
+            // What an input method composes, not typed yet: at the caret,
+            // underlined, over the text after it.
+            composing = if focused { scope.composing } else { "" }
+            composed_width = if composing != "" { text_size(composing, size = pen.size).width } else { 0.0 }
+            composed: List<Drawing<Felt<M>>> = if composing != "" {
+                left = text_x + caret_at_place.x
+                top = text_y + caret_at_place.y
+                [
+                    plain_rectangle(left, top, composed_width + 2.0, tall, 0.0, painted(theme.surface, theme, 1.0)),
+                    raw_text(composing, pen, color, left, top),
+                    plain_rectangle(left, top + tall - 2.0, composed_width, 1.5, 0.0, color),
+                ]
             } else {
                 []
             }
-            cut = Drawing.Clip(Area(x + 1.0, box_y + 1.0, (width - 2.0).maximum(0.0), (parts.box - 2.0).maximum(0.0)), chosen + words + caret_mark)
+            caret_mark: List<Drawing<Felt<M>>> = if focused && high == low {
+                [plain_rectangle(text_x + caret_at_place.x + composed_width, text_y + caret_at_place.y, (pen.size / 12.0).maximum(1.5), tall, 0.0, painted(theme.primary, theme, 1.0))]
+            } else {
+                []
+            }
+            cut = Drawing.Clip(Area(x + 1.0, box_y + 1.0, (width - 2.0).maximum(0.0), (parts.box - 2.0).maximum(0.0)), chosen + words + composed + caret_mark)
             mistake = if wrong {
                 words_drawings(error, small.with(color = theme.error), theme, x, box_y + parts.box + 4.0, width)
             } else {

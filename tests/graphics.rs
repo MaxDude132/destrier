@@ -853,3 +853,46 @@ App("", draw, update, width = 64, height = 64, on_media = Msg.News, run = [asked
     let news = std::fs::read_to_string(data.join("news")).unwrap();
     assert!(news.starts_with("red true 2."), "{news}");
 }
+
+#[test]
+fn slanted_text_leans_to_the_right() {
+    let work = work("slant");
+    std::fs::write(
+        work.join("lean.dst"),
+        r##"from graphics import App, Scene, Step, Color, scene, label
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    scene(background = Color.hex("#000000")) {
+        label("I", x = 20.0, y = 4.0, size = 48.0, color = Color.hex("#ffffff"), slant = 0.5)
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 64, height = 64).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "lean.dst", 1) else {
+        return;
+    };
+    // The leftmost lit pixel of a row.
+    let left = |y: usize| (0..64).find(|&x| shot.at(x, y)[0] > 128);
+    let rows: Vec<usize> = (0..64).filter(|&y| left(y).is_some()).collect();
+    let (top, bottom) = (rows[2], rows[rows.len() - 3]);
+    let lean = left(top).unwrap() as i64 - left(bottom).unwrap() as i64;
+    // Half the height between the rows, give or take.
+    let expected = (bottom - top) as i64 / 2;
+    assert!(
+        (lean - expected).abs() <= 3,
+        "top {top} at {:?}, bottom {bottom} at {:?}",
+        left(top),
+        left(bottom)
+    );
+}

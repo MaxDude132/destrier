@@ -80,7 +80,7 @@ enum {
     GRAPHICS_ELLIPSE = 12,    // transform fill(4) stroke(5) x y radius_x radius_y
     GRAPHICS_SPRITE = 13,     // transform tint(4) image x y width height part(4)
     GRAPHICS_LINE = 14,       // transform color(4) width closed count points(2 * count)
-    GRAPHICS_TEXT = 15,       // transform color(4) font size width align line_height x y count bytes(count)
+    GRAPHICS_TEXT = 15,       // transform color(4) font size width align line_height slant x y count bytes(count)
     GRAPHICS_CLIP = 16,       // transform x y width height: 2D items until UNCLIP drawn only inside
     GRAPHICS_UNCLIP = 17,
     GRAPHICS_BOX = 20,        // model material(9) width height depth
@@ -1662,8 +1662,9 @@ typedef struct GraphicsText {
 
 // Calls `glyph_at` for each glyph of `text`, with its box (left, top,
 // width, height) in the text's own space (from its top left corner, y
-// down, in the units of its size); gives the text's width and height.
-typedef void (*GraphicsGlyphAt)(void *context, const GraphicsGlyph *glyph, const double box[4]);
+// down, in the units of its size), then its line's baseline (y); gives the
+// text's width and height.
+typedef void (*GraphicsGlyphAt)(void *context, const GraphicsGlyph *glyph, const double box[5]);
 
 static void graphics_text_walk(const GraphicsText *text, GraphicsGlyphAt glyph_at, void *context,
                                double *width, double *height) {
@@ -1706,9 +1707,9 @@ static void graphics_text_walk(const GraphicsText *text, GraphicsGlyphAt glyph_a
                 const GraphicsGlyph *placed =
                     graphics_no_images ? NULL : graphics_glyph(font, text->font_number, glyph);
                 if (placed != NULL) {
-                    double box_at[4] = {pen + placed->left * glyph_unit,
+                    double box_at[5] = {pen + placed->left * glyph_unit,
                                         y + placed->top * glyph_unit, placed->width * glyph_unit,
-                                        placed->height * glyph_unit};
+                                        placed->height * glyph_unit, y};
                     glyph_at(context, placed, box_at);
                 }
                 pen += advance * unit;
@@ -1756,16 +1757,20 @@ typedef struct GraphicsText2D {
     const double *transform;
     const double *color;
     double x, y, width, height;
+    // Leaning to the right: x moves by this much of the height above the
+    // baseline.
+    double slant;
 } GraphicsText2D;
 
-static void graphics_glyph_2d(void *context, const GraphicsGlyph *glyph, const double box[4]) {
+static void graphics_glyph_2d(void *context, const GraphicsGlyph *glyph, const double box[5]) {
     GraphicsText2D *at = context;
     double corners[4][4];
     graphics_glyph_corners(glyph, box, corners);
     static const int order[6] = {0, 1, 2, 0, 2, 3};
     for (int index = 0; index < 6; index++) {
         const double *corner = corners[order[index]];
-        graphics_point_2d(at->frame, at->transform, at->x + corner[0], at->y + corner[1],
+        double leaned = at->slant * (box[4] - corner[1]);
+        graphics_point_2d(at->frame, at->transform, at->x + corner[0] + leaned, at->y + corner[1],
                           at->color, at->width, at->height, corner[2], corner[3], 2.0);
     }
 }
@@ -1780,7 +1785,7 @@ typedef struct GraphicsText3D {
 
 // A glyph of a 3D label: facing the eye, the label's box centered on its
 // point.
-static void graphics_glyph_3d(void *context, const GraphicsGlyph *glyph, const double box[4]) {
+static void graphics_glyph_3d(void *context, const GraphicsGlyph *glyph, const double box[5]) {
     GraphicsText3D *at = context;
     double corners[4][4];
     graphics_glyph_corners(glyph, box, corners);
@@ -1981,19 +1986,20 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             }
             break;
         case GRAPHICS_TEXT: {
-            GRAPHICS_NEED(18);
-            int64_t count = (int64_t)list[at + 17];
-            GRAPHICS_NEED(18 + count);
+            GRAPHICS_NEED(19);
+            int64_t count = (int64_t)list[at + 18];
+            GRAPHICS_NEED(19 + count);
             if (scene < 0 && !graphics_no_images) {
                 char *kept = NULL;
-                GraphicsText text = graphics_text_read(list + at + 10, count, list + at + 18, &kept);
-                GraphicsText2D drawn = {frame, list + at, list + at + 6, list[at + 15],
-                                        list[at + 16], width, height};
+                GraphicsText text = graphics_text_read(list + at + 10, count, list + at + 19, &kept);
+                GraphicsText2D drawn = {frame,         list + at, list + at + 6,
+                                        list[at + 16], list[at + 17], width,
+                                        height,        list[at + 15]};
                 double text_width = 0, text_height = 0;
                 graphics_text_walk(&text, graphics_glyph_2d, &drawn, &text_width, &text_height);
                 free(kept);
             }
-            at += 18 + count;
+            at += 19 + count;
             break;
         }
         case GRAPHICS_BOX:
@@ -2067,7 +2073,7 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
                 if (frame->picking) {
                     // A click anywhere on the label's box finds it.
                     static const GraphicsGlyph whole = {.width = 1, .height = 1};
-                    double box[4] = {0, 0, drawn.box_width, drawn.box_height};
+                    double box[5] = {0, 0, drawn.box_width, drawn.box_height, 0};
                     graphics_glyph_3d(&drawn, &whole, box);
                 } else {
                     double ignored_width = 0, ignored_height = 0;
@@ -2549,6 +2555,13 @@ typedef union SDLEvent {
     struct {
         uint32_t type, reserved;
         uint64_t timestamp;
+        uint32_t window;
+        const char *text;
+        int32_t start, length;
+    } editing;
+    struct {
+        uint32_t type, reserved;
+        uint64_t timestamp;
         uint32_t window, which;
         float x, y;
         uint32_t direction;
@@ -2575,6 +2588,7 @@ enum {
     SDL_EVENT_WINDOW_CLOSE_REQUESTED_TYPE = 0x210,
     SDL_EVENT_KEY_DOWN_TYPE = 0x300,
     SDL_EVENT_KEY_UP_TYPE = 0x301,
+    SDL_EVENT_TEXT_EDITING_TYPE = 0x302,
     SDL_EVENT_TEXT_INPUT_TYPE = 0x303,
     SDL_EVENT_MOUSE_MOTION_TYPE = 0x400,
     SDL_EVENT_MOUSE_BUTTON_DOWN_TYPE = 0x401,
@@ -2607,7 +2621,11 @@ static struct {
     void (*free)(void *memory);
     void *(*Metal_CreateView)(SDLWindow *window);
     void *(*Metal_GetLayer)(void *view);
+    bool (*SetTextInputArea)(SDLWindow *window, const int *rect, int cursor);
 } sdl;
+
+// The window, once open (for the input methods' area).
+static SDLWindow *graphics_window = NULL;
 
 #define GRAPHICS_WGPU_FUNCTIONS(X)            \
     X(CreateInstance)                         \
@@ -2740,6 +2758,7 @@ static void graphics_load_sdl(void) {
     // Only on macOS.
     *(void **)&sdl.Metal_CreateView = dlsym(library, "SDL_Metal_CreateView");
     *(void **)&sdl.Metal_GetLayer = dlsym(library, "SDL_Metal_GetLayer");
+    *(void **)&sdl.SetTextInputArea = dlsym(library, "SDL_SetTextInputArea");
 }
 
 static void graphics_load_wgpu(void) {
@@ -4458,6 +4477,16 @@ static void graphics_serve(void) {
                 char seconds[64] = "";
                 snprintf(seconds, sizeof seconds, "%.*s", (int)value_length, value);
                 graphics_media_command(kind, key, (size_t)key_length, strtod(seconds, NULL));
+            } else if (strcmp(kind, "text_area") == 0) {
+                // "x y width height cursor": where the input methods'
+                // windows go (by the text being typed).
+                double area[5] = {0};
+                if (sscanf(key, "%lf %lf %lf %lf %lf", &area[0], &area[1], &area[2], &area[3],
+                           &area[4]) == 5 &&
+                    graphics_window != NULL && sdl.SetTextInputArea != NULL) {
+                    int rect[4] = {(int)area[0], (int)area[1], (int)area[2], (int)area[3]};
+                    sdl.SetTextInputArea(graphics_window, rect, (int)area[4]);
+                }
             } else if (strcmp(kind, "open") == 0) {
                 graphics_open_url(key, (size_t)key_length);
             } else if (strcmp(kind, "copy") == 0) {
@@ -4556,6 +4585,7 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
     }
     // Typed text as text events (`on_text`), with the system's input methods.
     sdl.StartTextInput(window);
+    graphics_window = window;
     graphics_window_open = true;
     // The window's surface, by the system's kind of window.
     const char *driver = sdl.GetCurrentVideoDriver();
@@ -4686,6 +4716,16 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
                 snprintf(event, sizeof event, "%s\n%s",
                          happened.type == SDL_EVENT_KEY_DOWN_TYPE ? "key_down" : "key_up", key);
                 break;
+            case SDL_EVENT_TEXT_EDITING_TYPE: {
+                // What an input method is composing ("" when it ends).
+                const char *composing = happened.editing.text != NULL ? happened.editing.text : "";
+                char *edited = malloc(strlen(composing) + 16);
+                sprintf(edited, "composing\n%s", composing);
+                graphics_send(edited);
+                free(edited);
+                changed = true;
+                break;
+            }
             case SDL_EVENT_TEXT_INPUT_TYPE:
                 if (happened.text.text != NULL) {
                     char *typed = malloc(strlen(happened.text.text) + 8);

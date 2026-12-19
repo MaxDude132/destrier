@@ -156,6 +156,9 @@ class TextStyle {
     font: Bytes? = none
     align: Align = Align.Left
     line_height: Float = 1.25
+    // Leans the letters to the right by this much of their height (0.2
+    // for italic), for fonts with no italic face. Drawn in 2D only.
+    slant: Float = 0.0
 }
 
 // How the lines of a text are aligned in its box.
@@ -305,8 +308,9 @@ fun label<M>(
     align: Align = Align.Left,
     line_height: Float = 1.25,
     on_click: M? = none,
+    slant: Float = 0.0,
 ) -> Drawing<M> {
-    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height), none, color, listed(on_click))
+    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant), none, color, listed(on_click))
 }
 
 // Text wrapped to lines at most `width` pixels wide, broken between words
@@ -324,8 +328,9 @@ fun paragraph<M>(
     align: Align = Align.Left,
     line_height: Float = 1.25,
     on_click: M? = none,
+    slant: Float = 0.0,
 ) -> Drawing<M> {
-    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height), width, color, listed(on_click))
+    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant), width, color, listed(on_click))
 }
 
 // The size of `text` as `label` (or, given a `width`, `paragraph`) draws
@@ -792,6 +797,8 @@ enum Command<M> {
     Download { url: String, done: (Bytes?) -> M }
     // Opens `url` in the system's browser (see `open_url`).
     Open { url: String }
+    // Where the text being typed is (see `text_area`).
+    TextArea { x: Float, y: Float, width: Float, height: Float, cursor: Float }
     // Plays, pauses, moves or stops a video or sound player (see
     // `play_media`).
     Media { action: String, id: String, url: String, video: Bool, seconds: Float }
@@ -878,6 +885,14 @@ fun download<M>(url: String, done: (Bytes?) -> M) -> Command<M> {
 // URLs (files, other apps' schemes) are not opened. In a page, a new tab.
 fun open_url<M>(url: String) -> Command<M> {
     Command.Open(url)
+}
+
+// Tells the system's input methods (for languages typed in several
+// keystrokes, such as Chinese or Japanese) where the text being typed is,
+// so that their windows of candidates show by it: the box of the field and
+// the caret's x in it. Nothing in a page.
+fun text_area<M>(x: Float, y: Float, width: Float, height: Float, cursor: Float = 0.0) -> Command<M> {
+    Command.TextArea(x, y, width, height, cursor)
 }
 
 // Whether `open_url` opens `url`: web pages, mail and phone numbers.
@@ -994,6 +1009,10 @@ class App<S, M> {
     // hidden.
     every: ((S) -> List<Every<M>>)? = none
     run: List<Command<M>> = []
+    // The text an input method composes (for languages typed in several
+    // keystrokes) before it is typed: shown where it will go; "" when it
+    // is typed (`on_text`) or given up.
+    on_composing: ((String) -> M)? = none
     // How the video and sound players are doing (see `play_media`): sent
     // when one starts, pauses or ends, and a few times a second as it plays.
     on_media: ((MediaState) -> M)? = none
@@ -1362,6 +1381,7 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
                 flag = if video { "1" } else { "0" }
                 sofar.with(text = sofar.text + request(action, 0, "{id}\n{url}\n{flag}", "{seconds}"))
             }
+            Command.TextArea { x, y, width, height, cursor } => sofar.with(text = sofar.text + request("text_area", 0, "{x} {y} {width} {height} {cursor}", ""))
             Command.Open { url } => if opens(url) && !url.contains("\n") {
                 sofar.with(text = sofar.text + request("open", 0, url, ""))
             } else {
@@ -1495,6 +1515,11 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
             }
         }
         "text" => match app.on_text {
+            none => none
+            make => make(lines.skip(1).join("\n"))
+        }
+        // "composing text": an input method's text not typed yet.
+        "composing" => match app.on_composing {
             none => none
             make => make(lines.skip(1).join("\n"))
         }
@@ -1752,7 +1777,7 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             fonts = style_fonts(style)
             font_number = if fonts.is_empty() { -1.0 } else { first.to_float() }
             numbers = [15.0] + head + color_numbers(color) + [font_number, style.size, width ?? -1.0]
-            Encoded(numbers + style_numbers(style) + [x, y] + text_numbers(text), fonts)
+            Encoded(numbers + style_numbers(style) + [style.slant, x, y] + text_numbers(text), fonts)
         }
         Drawing.View { camera, light, solids } => {
             ambient = light.ambient
@@ -2073,7 +2098,8 @@ private fun shown_style(style: TextStyle) -> String {
         Align.Right => " right"
     }
     spacing = if style.line_height != 1.25 { " line height {shown(style.line_height)}" } else { "" }
-    " size {shown(style.size)}{font}{align}{spacing}"
+    slant = if style.slant != 0.0 { " slant {shown(style.slant)}" } else { "" }
+    " size {shown(style.size)}{font}{align}{spacing}{slant}"
 }
 
 private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {

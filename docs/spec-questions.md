@@ -1712,3 +1712,12 @@ Build step 5 (the thread pool) needed these.
     - **`dst bundle`** ships `ffmpeg` and `ffprobe` from `DESTRIER_FFMPEG` beside the program when the app plays media, and says the app needs them otherwise.
     - **Not done:** volume, full screen, subtitles, a picture before it plays (a poster); players in pages of graphics apps (`ui` pages use the browser's elements).
     - **Tests:** `tests/cases/run/ui_window_media.dst`; `tests/graphics.rs` (a video served by a local server drawn in a captured frame); `tests/bundle.rs`.
+
+
+209. **Italic, tooltips, nested menus and input methods in a window.** The fifth gap of [item 205](#item-205), but for screen readers ([item 210](#item-210)). Built on 2026-12-19:
+    - **Italic leans:** graphics' `TextStyle` gains `slant` (x moves by that much of the height above the baseline; `label` and `paragraph` take it); ui draws italic at 0.2. The default font has no italic face, and a second font file would double its size for one look.
+    - **Tooltips** show in a small dark box under the pointer after it rests 600 ms on the widget (an `after` of the window), and go when it leaves or clicks. Widgets that take no clicks but have a tooltip are found under the pointer without taking clicks.
+    - **A menu among a menu's items** shows as an item with an arrow and opens beside it (`submenu` of the window, the outer menu staying `opened`); choosing an item closes both.
+    - **Input methods:** graphics gains `App.on_composing` (SDL's text editing events) and `text_area(x, y, width, height, cursor)` (SDL_SetTextInputArea). A ui window shows what is composed at the caret, underlined, over the text after it, and tells the system where the focused field is after each step when it moved. The default font covers Latin, Greek and Cyrillic only.
+    - **Window tests:** `hover(x, y)` and `compose(text)`.
+    - **Tests:** `tests/cases/run/ui_window_tips.dst`, `ui_window_menus.dst`, `ui_window_compose.dst`, `ui_rich.dst` (italic spans); `tests/graphics.rs` (slanted text leans).
