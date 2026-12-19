@@ -209,6 +209,11 @@ fn every_run_case_prints_the_same_with_probes() {
                             } else {
                                 command.args(["run", &name]).env("DESTRIER_PROBES", "debug");
                             }
+                            // The browser module's own cases use the web layer
+                            // under widgets, as in tests/cases.rs (spec item 203).
+                            if web_layer_case(&case) {
+                                command.env("DESTRIER_WEB_LAYER", "1");
+                            }
                             let output = command
                                 .current_dir(&root)
                                 .env("DESTRIER_CHECK_LEAKS", "1")
@@ -233,6 +238,16 @@ fn every_run_case_prints_the_same_with_probes() {
             .collect()
     });
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Whether a case is one of the browser module's own, which import the web
+/// layer under widgets that programs no longer may (spec item 203).
+fn web_layer_case(case: &Path) -> bool {
+    let name = case
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    name.starts_with("browser_") || name.starts_with("page_")
 }
 
 /// An editor's side of a debugging session.
