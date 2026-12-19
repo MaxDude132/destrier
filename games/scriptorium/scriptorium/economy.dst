@@ -25,7 +25,25 @@ fun offline_cap_seconds() -> Float {
 // The version of the save written today. `migrate` brings older saves up
 // to it.
 fun save_version() -> Int {
-    2
+    3
+}
+
+// Ink: every line written uses one ink. The Herb Garden makes it, and so
+// do the monks themselves, but a monk can only either make ink or write at
+// one time. So when the pot runs dry the monks share the work out: some
+// grind ink while the others write, and writing goes at half speed. Ink
+// from the garden frees them all to write, up to twice as fast. Taps work
+// the same way: a tap writes while there is ink, and grinds ink when there
+// is not. Every number about ink is in this block.
+
+// Ink a new game starts with (and an older save is given): two pages.
+fun starting_ink() -> Float {
+    20.0
+}
+
+// The most ink the pot holds; what is made beyond it is lost.
+fun ink_capacity() -> Float {
+    1000.0
 }
 
 enum Monk {
@@ -143,14 +161,16 @@ fun upgrades() -> List<Upgrade> {
 // in this block, to tune in one place. They are placeholders until the
 // balancing pass.
 //
-// Herb Garden: grows oak galls and herbs for ink; each level writes lines
-//   on its own, like a monk who never sleeps.
-// Bell Tower: built once, then rung: for a while every line written counts
-//   for more, and the bell rests before it can be rung again.
-// Library: each level makes all writing count for a little more, for good.
+// Herb Garden: grows oak galls and herbs for ink; each level makes ink on
+//   its own, which frees monks from grinding it.
+// Bell Tower: built once, then rung: for a while all work goes faster (the
+//   monks and the garden alike), and the bell rests before it rings again.
+// Library: each level makes the monks and the garden work a little faster,
+//   for good.
 
-fun herb_garden_lines_per_level() -> Float {
-    1.0
+// Ink a second from each level of the Herb Garden.
+fun herb_garden_ink_per_level() -> Float {
+    2.0
 }
 
 fun bell_boost() -> Float {
@@ -227,8 +247,12 @@ fun buildings() -> List<Building> {
 class Ledger {
     version: Int = 1
     silver: Float = 0.0
-    // Lines on the page being written now, from 0 up to a page.
-    ink: Float = 0.0
+    // Ink in the pot, from 0 up to `ink_capacity()` (since version 3;
+    // before that this field held the lines on the page).
+    ink: Float = starting_ink()
+    // Lines on the page being written now, from 0 up to a page (since
+    // version 3).
+    page_lines: Float = 0.0
     lines_written: Float = 0.0
     pages_sold: Float = 0.0
     silver_earned: Float = 0.0
@@ -312,9 +336,10 @@ class Ledger {
         self.bell_tower > 0 && self.bell_rest <= 0.0
     }
 
-    // Lines a second that the Herb Garden writes, before the multipliers.
-    fun garden_rate() -> Float {
-        self.herb_garden.to_float() * herb_garden_lines_per_level()
+    // Ink a second that the Herb Garden makes, with the Library but not
+    // the bell.
+    fun garden_ink_per_second() -> Float {
+        self.herb_garden.to_float() * herb_garden_ink_per_level() * self.library_multiplier()
     }
 
     // The Library's lasting multiplier on all writing.
@@ -327,10 +352,17 @@ class Ledger {
         if self.bell_ringing() { bell_boost() } else { 1.0 }
     }
 
-    // Lines a second from monks and buildings, with the Library but not
-    // the bell.
+    // Lines a second the monks write when they have all the ink they
+    // need, with the Library but not the bell. Grinding, they make ink at
+    // the same pace.
     fun steady_lines_per_second() -> Float {
-        (monks().map(self.monk_rate).sum() + self.garden_rate()) * self.library_multiplier()
+        monks().map(self.monk_rate).sum() * self.library_multiplier()
+    }
+
+    // True when the pot is dry and the garden cannot keep up, so the monks
+    // grind part of their ink themselves.
+    fun grinding() -> Bool {
+        self.ink < 0.001 && self.steady_lines_per_second() > self.garden_ink_per_second()
     }
 
     // What the next monk of a kind costs, in whole silver.
@@ -385,10 +417,22 @@ class Ledger {
         self.owned(monk).to_float() * monk.base_rate() * boost
     }
 
-    // Lines a second written now: monks and buildings, with the Library
-    // and the bell if it is ringing.
+    // Lines a second written now, with the Library and the bell if it is
+    // ringing: all of the monks' speed while there is ink, and half of it
+    // plus half the garden's ink when they have to grind their own.
     fun lines_per_second() -> Float {
-        self.steady_lines_per_second() * self.bell_multiplier()
+        writing = self.steady_lines_per_second()
+        rate = if self.grinding() {
+            (writing + self.garden_ink_per_second()) / 2.0
+        } else {
+            writing
+        }
+        rate * self.bell_multiplier()
+    }
+
+    // Ink a second the garden makes now, with the bell if it rings.
+    fun ink_per_second() -> Float {
+        self.garden_ink_per_second() * self.bell_multiplier()
     }
 
     fun with_monks(monk: Monk, count: Int) -> Ledger {
@@ -412,24 +456,28 @@ class Ledger {
     }
 }
 
-// What writing some lines did: the ledger after, and what was sold.
+// What writing some lines did: the ledger after, what was sold, the
+// lines written and the ink ground by hand along the way.
 class Written {
     ledger: Ledger
     pages: Float
     silver: Float
+    lines: Float = 0.0
+    ground: Float = 0.0
 }
 
 // Writes `lines` onto the current page; each full page is sold at once.
+// The ink for them is taken by the caller.
 fun write_lines(ledger: Ledger, lines: Float) -> Written {
     if lines <= 0.0 {
         return Written(ledger, 0.0, 0.0)
     }
-    ink = ledger.ink + lines
-    pages = (ink / lines_per_page()).floor()
+    on_page = ledger.page_lines + lines
+    pages = (on_page / lines_per_page()).floor()
     silver = pages * ledger.page_price()
     Written(
         ledger.with(
-            ink = ink - pages * lines_per_page(),
+            page_lines = on_page - pages * lines_per_page(),
             lines_written = ledger.lines_written + lines,
             pages_sold = ledger.pages_sold + pages,
             silver = ledger.silver + silver,
@@ -437,19 +485,65 @@ fun write_lines(ledger: Ledger, lines: Float) -> Written {
         ),
         pages,
         silver,
+        lines,
     )
 }
 
-// One tap on the page.
+// One tap on the page: it writes if the pot has the ink for it, and
+// otherwise grinds that much ink instead.
 fun tap(ledger: Ledger) -> Written {
-    write_lines(ledger, ledger.tap_lines())
+    lines = ledger.tap_lines()
+    if ledger.ink >= lines {
+        return write_lines(ledger.with(ink = ledger.ink - lines), lines)
+    }
+    made = (ledger.ink + lines).minimum(ink_capacity()) - ledger.ink
+    Written(ledger.with(ink = ledger.ink + made), 0.0, 0.0, 0.0, made)
 }
 
-// Lines written over `seconds` from now: the part while the bell still
-// rings counts for more.
-fun lines_over(ledger: Ledger, seconds: Float) -> Float {
+// Lines written, the ink left in the pot, and the ink the monks ground
+// themselves, over some time.
+class Flow {
+    lines: Float
+    ink: Float
+    ground: Float
+}
+
+// The monks writing `writing` lines a second, with `supply` ink a second
+// from the garden and `stock` in the pot, for `seconds`. While the pot has
+// ink they all write; once it is dry, they split their time so that the
+// ink they grind and the garden's together keep up with the writing.
+fun flow(writing: Float, supply: Float, stock: Float, seconds: Float) -> Flow {
+    if seconds <= 0.0 {
+        return Flow(0.0, stock, 0.0)
+    }
+    if writing <= supply {
+        return Flow(writing * seconds, (stock + (supply - writing) * seconds).minimum(ink_capacity()), 0.0)
+    }
+    drain = writing - supply
+    full = (stock / drain).minimum(seconds)
+    dry = seconds - full
+    Flow(
+        writing * full + (writing + supply) / 2.0 * dry,
+        (stock - drain * full).maximum(0.0),
+        drain / 2.0 * dry,
+    )
+}
+
+// The writing over `seconds` from now: the part while the bell still rings
+// counts for more, for the monks and the garden alike.
+fun lines_over(ledger: Ledger, seconds: Float) -> Flow {
     rung = ledger.bell_left.minimum(seconds).maximum(0.0)
-    ledger.steady_lines_per_second() * (rung * bell_boost() + (seconds - rung))
+    writing = ledger.steady_lines_per_second()
+    supply = ledger.garden_ink_per_second()
+    ringing = flow(writing * bell_boost(), supply * bell_boost(), ledger.ink, rung)
+    after = flow(writing, supply, ringing.ink, seconds - rung)
+    Flow(ringing.lines + after.lines, after.ink, ringing.ground + after.ground)
+}
+
+// Writes what a flow wrote, and leaves its ink in the pot.
+fun written_by(ledger: Ledger, flowed: Flow) -> Written {
+    written = write_lines(ledger.with(ink = flowed.ink), flowed.lines)
+    Written(written.ledger, written.pages, written.silver, flowed.lines, flowed.ground)
 }
 
 // The bell's time left and rest, `seconds` later.
@@ -465,8 +559,14 @@ fun work(ledger: Ledger, seconds: Float) -> Written {
     if seconds <= 0.0 {
         return Written(ledger, 0.0, 0.0)
     }
-    written = write_lines(ledger, lines_over(ledger, seconds))
-    Written(bell_after(written.ledger, seconds), written.pages, written.silver)
+    written = written_by(ledger, lines_over(ledger, seconds))
+    Written(
+        bell_after(written.ledger, seconds),
+        written.pages,
+        written.silver,
+        written.lines,
+        written.ground,
+    )
 }
 
 fun buy_monk(ledger: Ledger, monk: Monk) -> Ledger {
@@ -508,11 +608,14 @@ class Away {
     lines: Float
     pages: Float
     silver: Float
+    // Ink they had to grind themselves when the pot ran dry.
+    ground: Float = 0.0
 }
 
 // The monks' work for the time between `since` and `until` (unix seconds),
-// counted up to the offline cap. A bell still ringing at `since` boosts the
-// start of it. The bell rests for the whole time, cap or not. Nothing when
+// counted up to the offline cap, with only the ink there was: what was in
+// the pot, what the garden made, and what the monks ground. A bell still
+// ringing at `since` boosts the start of it. The bell rests for the whole time, cap or not. Nothing when
 // no time passed or the clock went back.
 fun catch_up(ledger: Ledger, since: Float, until: Float) -> Pair<Ledger, Away> {
     elapsed = (until - since).maximum(0.0)
@@ -520,9 +623,11 @@ fun catch_up(ledger: Ledger, since: Float, until: Float) -> Pair<Ledger, Away> {
     if since <= 0.0 || seconds <= 0.0 {
         return Pair(ledger, Away(0.0, 0.0, 0.0, 0.0))
     }
-    lines = lines_over(ledger, seconds)
-    written = write_lines(ledger, lines)
-    Pair(bell_after(written.ledger, elapsed), Away(seconds, lines, written.pages, written.silver))
+    written = written_by(ledger, lines_over(ledger, seconds))
+    Pair(
+        bell_after(written.ledger, elapsed),
+        Away(seconds, written.lines, written.pages, written.silver, written.ground),
+    )
 }
 
 // Brings a save of any earlier version up to today's, one version at a
@@ -548,6 +653,10 @@ fun upgrade_save(ledger: Ledger) -> Ledger {
             bell_left = 0.0,
             bell_rest = 0.0,
         )
+        // Version 3 made ink something the monks write with. Before, `ink`
+        // held the lines on the page; they move to `page_lines`, and the
+        // pot starts with the same ink a new game does.
+        2 => ledger.with(version = 3, page_lines = ledger.ink, ink = starting_ink())
         _ => ledger.with(version = save_version())
     }
 }

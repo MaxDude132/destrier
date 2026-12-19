@@ -18,7 +18,9 @@ from .economy import Ledger,
     offline_cap_seconds,
     save_version,
     bell_seconds,
-    bell_rest_seconds
+    bell_rest_seconds,
+    starting_ink,
+    ink_capacity
 from .world import World, Msg, Tab, update, timers, starting_commands, save_key
 from .view import draw
 
@@ -47,7 +49,55 @@ fun ten_taps_sell_a_page() {
     ledger = (0..10).to_list().fold(Ledger(), tapped)
     expect(ledger.pages_sold == 1.0)
     expect(ledger.silver == 4.0)
-    expect(ledger.ink == 0.0)
+    expect(ledger.page_lines == 0.0)
+    // Each line used one ink from the starting pot.
+    expect(ledger.ink == starting_ink() - 10.0)
+}
+
+@test
+fun a_dry_tap_grinds_ink() {
+    dry = Ledger(ink = 0.0)
+    ground = tap(dry)
+    expect(ground.lines == 0.0)
+    expect(ground.ground == 1.0)
+    expect(ground.ledger.ink == 1.0)
+    expect(ground.ledger.lines_written == 0.0)
+    // The next tap has the ink to write.
+    wrote = tap(ground.ledger)
+    expect(wrote.lines == 1.0)
+    expect(wrote.ledger.ink == 0.0)
+}
+
+@test
+fun dry_monks_write_at_half_speed() {
+    dry = Ledger(scribes = 1, ink = 0.0)
+    expect(dry.grinding())
+    expect(dry.lines_per_second() == 2.0)
+    done = work(dry, 10.0)
+    expect(done.lines == 20.0)
+    expect(done.ground == 20.0)
+    expect(done.ledger.ink == 0.0)
+    // With ink in the pot they write at full speed until it runs out:
+    // 5 s at 4 lines/s use the 20 ink, then 5 s at 2.
+    full = work(Ledger(scribes = 1), 10.0)
+    expect(full.lines == 4.0 * 5.0 + 2.0 * 5.0)
+    expect(full.ground == 10.0)
+}
+
+@test
+fun garden_ink_frees_the_monks() {
+    // The garden's 2 ink/s and the scribe's grinding meet halfway: 3 lines/s.
+    some = Ledger(scribes = 1, herb_garden = 1, ink = 0.0)
+    expect(some.lines_per_second() == 3.0)
+    expect(work(some, 10.0).lines == 30.0)
+    // Two levels make all the ink a scribe needs: twice as fast as dry.
+    enough = Ledger(scribes = 1, herb_garden = 2, ink = 0.0)
+    expect(!enough.grinding())
+    expect(enough.lines_per_second() == 4.0)
+    // More than enough fills the pot, up to its brim.
+    spare = work(Ledger(scribes = 1, herb_garden = 3, ink = 0.0), 10.0).ledger
+    expect(spare.ink == 20.0)
+    expect(work(Ledger(herb_garden = 1), 100000.0).ledger.ink == ink_capacity())
 }
 
 @test
@@ -82,16 +132,18 @@ fun upgrades_multiply() {
 
 @test
 fun monks_write_over_time() {
-    ledger = Ledger(scribes = 1)
+    ledger = Ledger(scribes = 1, ink = 1000.0)
     expect(work(ledger, 10.0).ledger.pages_sold == 4.0)
+    expect(work(ledger, 10.0).ledger.ink == 960.0)
 }
 
 @test
 fun time_away_is_capped_at_eight_hours() {
-    ledger = Ledger(scribes = 1)
+    ledger = Ledger(scribes = 1, herb_garden = 2)
     away = catch_up(ledger, 1000.0, 1000.0 + 24.0 * 3600.0).second
     expect(away.seconds == offline_cap_seconds())
     expect(away.lines == 4.0 * offline_cap_seconds())
+    expect(away.ground == 0.0)
     expect(catch_up(ledger, 0.0, 5000.0).second.lines == 0.0)
 }
 
@@ -104,7 +156,12 @@ fun a_save_is_read_and_time_away_counted() {
     started = app().test(storage = [save_key() -> saved].to_map(), now = noon())
     world = started.state
     expect(world.loaded)
-    expect(world.ledger.lines_written == 4.0 * 7200.0)
+    // The starting 20 ink last 5 s at full speed; after that the scribe
+    // grinds half the time.
+    expect(world.ledger.lines_written == 20.0 + 2.0 * (7200.0 - 5.0))
+    expect(world.ledger.ink == 0.0)
+    ground = world.away? { world.away.ground } else { 0.0 }
+    expect(ground == 2.0 * (7200.0 - 5.0))
     expect(!(world.away is none))
     expect(started.click(200.0, 400.0).state.away is none)
 }
@@ -136,7 +193,7 @@ fun tabs_switch() {
 }
 
 @test
-fun the_herb_garden_writes_ink() {
+fun the_herb_garden_makes_ink() {
     rich = Ledger(silver = 100000.0)
     expect(rich.building_cost(Building.HerbGarden) == 500.0)
     one = buy_building(rich, Building.HerbGarden)
@@ -144,8 +201,10 @@ fun the_herb_garden_writes_ink() {
     expect(one.silver == 99500.0)
     // 500 * 1.5 = 750.
     expect(one.building_cost(Building.HerbGarden) == 750.0)
-    // One line a second with no monks at all.
-    expect(work(one, 10.0).ledger.pages_sold == 1.0)
+    // Ink with no monks at all, and nothing written.
+    grown = work(one, 10.0).ledger
+    expect(grown.ink == starting_ink() + 20.0)
+    expect(grown.lines_written == 0.0)
     expect(buy_building(Ledger(silver = 10.0), Building.HerbGarden).herb_garden == 0)
 }
 
@@ -172,7 +231,7 @@ fun the_bell_tower_is_built_once() {
 fun the_bell_boosts_writing_then_rests() {
     // No tower, no ringing.
     expect(!ring_bell(Ledger(scribes = 1)).bell_ringing())
-    rung = ring_bell(Ledger(scribes = 1, bell_tower = 1))
+    rung = ring_bell(Ledger(scribes = 1, bell_tower = 1, ink = 1000.0))
     expect(rung.bell_ringing())
     expect(rung.lines_per_second() == 8.0)
     expect(rung.tap_lines() == 2.0)
@@ -190,11 +249,15 @@ fun the_bell_boosts_writing_then_rests() {
 
 @test
 fun time_away_counts_the_bell() {
-    rung = ring_bell(Ledger(scribes = 1, bell_tower = 1, herb_garden = 1))
-    // A day away: 8 hours counted, the first minute of it rung.
+    rung = ring_bell(Ledger(scribes = 1, bell_tower = 1, herb_garden = 2))
+    // A day away: 8 hours counted, the first minute of it rung. The garden
+    // keeps up with the scribe, rung or not.
     away = catch_up(rung, 1000.0, 1000.0 + 24.0 * 3600.0)
-    rate = 5.0
+    rate = 4.0
     expect(away.second.lines == rate * (bell_seconds() * 2.0 + offline_cap_seconds() - bell_seconds()))
+    // Dry, the bell speeds the grinding too: 60 s at (8 + 0) / 2.
+    dry = ring_bell(Ledger(scribes = 1, bell_tower = 1, ink = 0.0))
+    expect(work(dry, bell_seconds()).lines == 4.0 * bell_seconds())
     // The bell rested the whole day, not just the counted hours.
     expect(away.first.bell_rest == 0.0)
     expect(away.first.can_ring_bell())
@@ -210,6 +273,9 @@ fun a_version_one_save_is_brought_up() {
     expect(world.ledger.silver == 75.0)
     expect(world.ledger.novices == 2)
     expect(world.ledger.quill_one)
+    // The MVP's `ink` was the lines on the page.
+    expect(world.ledger.page_lines == 3.0)
+    expect(world.ledger.ink == starting_ink())
     expect(world.ledger.herb_garden == 0)
     expect(world.ledger.library == 0)
     expect(!world.ledger.bell_ringing())
@@ -241,4 +307,26 @@ fun the_buildings_tab_shows() {
     expect(
         app().test(now = noon()).send(Msg.ShowTab(Tab.Buildings)).state.tab == Tab.Buildings,
     )
+}
+
+@test
+fun a_version_two_save_gets_an_ink_pot() {
+    // Written with buildings, before ink was used up: `ink` was the page.
+    saved = "\{\"version\":2,\"silver\":900,\"ink\":7,\"lines_written\":5000,\"pages_sold\":499,\"silver_earned\":1996,\"novices\":3,\"scribes\":1,\"herb_garden\":2,\"bell_tower\":0,\"library\":0,\"bell_left\":0,\"bell_rest\":0,\"saved_at\":{noon().unix_seconds()}}"
+    ledger = app().test(storage = [save_key() -> saved].to_map(), now = noon()).state.ledger
+    expect(ledger.version == save_version())
+    expect(ledger.page_lines == 7.0)
+    expect(ledger.ink == starting_ink())
+    expect(ledger.herb_garden == 2)
+    expect(ledger.silver == 900.0)
+}
+
+@test
+fun ink_survives_a_save() {
+    start = to_json(Ledger(version = save_version(), ink = 123.0, page_lines = 4.0, saved_at = noon().unix_seconds().to_float()))
+    hidden = app().test(storage = [save_key() -> start].to_map(), now = noon()).send(Msg.TapPage).hide()
+    stored = hidden.storage.get(save_key()) ?? ""
+    again = app().test(storage = [save_key() -> stored].to_map(), now = noon()).state.ledger
+    expect(again.ink == 122.0)
+    expect(again.page_lines == 5.0)
 }

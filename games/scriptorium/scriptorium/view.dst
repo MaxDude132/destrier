@@ -25,7 +25,8 @@ from .economy import Ledger,
     upgrades,
     buildings,
     lines_per_page,
-    herb_garden_lines_per_level,
+    herb_garden_ink_per_level,
+    ink_capacity,
     library_bonus_per_level,
     bell_boost,
     bell_seconds,
@@ -357,8 +358,8 @@ fun page(world: World, at: Layout) -> Drawing<Msg> {
     usable = at.page_width - margin * 2.0
     top = at.page_y + at.page_height * 0.14
     step = at.page_height * 0.72 / lines_per_page()
-    full = ledger.ink.floor()
-    rest = ledger.ink - full
+    full = ledger.page_lines.floor()
+    rest = ledger.page_lines - full
     illuminated = ledger.illuminators > 0
     per_page = lines_per_page().to_int()
     count = per_page ! per_page : 10
@@ -501,6 +502,45 @@ fun bookshelf(world: World, x: Float, y: Float, width: Float) -> Drawing<Msg> {
     }
 }
 
+// The ink pot on the desk and how full it is, beside the page. The bar
+// turns pale and the pot shows a dry rim when the monks have to grind.
+fun ink_meter(world: World, at: Layout, desk_y: Float) -> Drawing<Msg> {
+    ledger = world.ledger
+    x = at.page_x + 18.0
+    y = desk_y + 19.0
+    width = at.page_width - 18.0
+    share = (ledger.ink / ink_capacity()).minimum(1.0).maximum(0.0)
+    dry = ledger.grinding()
+    amount = "{ledger.ink.floor().to_short()} ink"
+    size = text_size(amount, size = 11.0)
+    group {
+        // The pot.
+        ellipse(x = at.page_x + 6.0, y = y + 3.0, radius_x = 7.0, radius_y = 6.0, fill = hex("#1c2233"))
+        rectangle(x = at.page_x + 2.0, y = y - 5.0, width = 8.0, height = 4.0, fill = hex("#1c2233"))
+        if dry {
+            ellipse(x = at.page_x + 6.0, y = y - 4.0, radius_x = 4.0, radius_y = 1.5, fill = hex("#8a7a64"))
+        }
+        rectangle(x = x, y = y, width = width, height = 7.0, corner_radius = 3.5, fill = hex("#00000055"))
+        if share > 0.0 {
+            rectangle(
+                x = x,
+                y = y,
+                width = (width * share).maximum(7.0),
+                height = 7.0,
+                corner_radius = 3.5,
+                fill = hex("#2c3e66"),
+            )
+        }
+        label(
+            amount,
+            x = x + width + 6.0,
+            y = y + 3.5 - size.height / 2.0,
+            size = 11.0,
+            color = if dry { gold() } else { parchment() },
+        )
+    }
+}
+
 fun room(world: World, at: Layout) -> Drawing<Msg> {
     wall = mix(hex("#4a4038"), hex("#2a2530"), darkness(world.hour) * 0.6)
     desk_y = at.room_bottom() - 34.0
@@ -533,6 +573,7 @@ fun room(world: World, at: Layout) -> Drawing<Msg> {
         monk_figure(world, Monk.Illuminator, right + (at.width - right) * 0.25, desk_y)
         monk_figure(world, Monk.Master, right + (at.width - right) * 0.7, desk_y)
         page(world, at)
+        ink_meter(world, at, desk_y)
         for item in world.floaters {
             floater(item, at)
         }
@@ -559,7 +600,9 @@ fun info(world: World, at: Layout) -> Drawing<Msg> {
     ledger = world.ledger
     rate = ledger.lines_per_second()
     ringing = ledger.bell_ringing()
-    text = if ringing {
+    text = if ledger.grinding() && !ringing {
+        "Out of ink: the monks grind their own  ·  {rate.to_short()} lines/s"
+    } else if ringing {
         "The bells ring: x{bell_boost().to_short()} for {clock_text(ledger.bell_left)}  ·  {rate.to_short()} lines/s"
     } else {
         "{rate.to_short()} lines/s  ·  page sells for {ledger.page_price().to_short()} silver  ·  {ledger.pages_sold.to_short()} sold"
@@ -727,9 +770,9 @@ fun building_about(ledger: Ledger, building: Building) -> String {
     match building {
         Building.HerbGarden => {
             if level > 0 {
-                "Level {level} · {(ledger.garden_rate() * ledger.library_multiplier()).to_short()} lines/s of fresh ink"
+                "Level {level} · {ledger.garden_ink_per_second().to_short()} ink/s for the monks"
             } else {
-                "Herbs for ink: +{herb_garden_lines_per_level().to_short()} line/s each level."
+                "Oak galls for ink: +{herb_garden_ink_per_level().to_short()} ink/s each level."
             }
         }
         Building.BellTower => {
@@ -803,7 +846,12 @@ fun away_panel(away: Away, at: Layout) -> Drawing<Msg> {
     width = (at.width - 48.0).minimum(340.0)
     x = (at.width - width) / 2.0
     y = at.height * 0.28
-    text = "Your monks wrote {away.lines.to_short()} lines in {duration_text(away.seconds)} and sold {away.pages.to_short()} manuscripts for {away.silver.to_short()} silver."
+    wrote = "Your monks wrote {away.lines.to_short()} lines in {duration_text(away.seconds)} and sold {away.pages.to_short()} manuscripts for {away.silver.to_short()} silver."
+    text = if away.ground >= 1.0 {
+        "{wrote} The pot ran dry, so they ground {away.ground.to_short()} ink themselves."
+    } else {
+        wrote
+    }
     group {
         rectangle(
             width = at.width,

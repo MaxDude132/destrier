@@ -106,12 +106,18 @@ fun local_hour(instant: Instant, zone: Zone) -> Float {
     time.hour.to_float() + time.minute.to_float() / 60.0
 }
 
-// Adds floaters for writing and selling.
-fun floating(world: World, written: Written, lines: Float, tapped: Bool) -> List<Floater> {
-    count = world.ledger.lines_written
+// Adds floaters for writing, grinding ink and selling.
+fun floating(world: World, written: Written, tapped: Bool) -> List<Floater> {
+    count = world.ledger.lines_written + world.ledger.ink
     // A spread that does not repeat often, without a random generator.
     across = 0.2 + 0.6 * (count * 0.618 - (count * 0.618).floor())
-    wrote = if tapped { [Floater("+{lines.to_short()}", across)] } else { [] }
+    wrote = if !tapped {
+        []
+    } else if written.lines > 0.0 {
+        [Floater("+{written.lines.to_short()}", across)]
+    } else {
+        [Floater("+{written.ground.to_short()} ink", across, color = "#2c3e66")]
+    }
     // One "sold" floater at a time, so that fast monks do not stack them.
     fun selling(floater: Floater) -> Bool {
         floater.text.ends_with("silver") && floater.age < 0.4
@@ -153,7 +159,7 @@ fun update(world: World, message: Msg) -> Step<World, Msg> {
             Step(
                 world.with(
                     ledger = written.ledger,
-                    floaters = floating(world, written, 0.0, false).map(older).filter(living),
+                    floaters = floating(world, written, false).map(older).filter(living),
                     now = if world.now > 0.0 { world.now + seconds } else { 0.0 },
                     hour = if hour >= 24.0 { hour - 24.0 } else { hour },
                     alive = world.alive + seconds,
@@ -170,7 +176,7 @@ fun update(world: World, message: Msg) -> Step<World, Msg> {
             Step(
                 world.with(
                     ledger = written.ledger,
-                    floaters = floating(world, written, world.ledger.tap_lines(), true),
+                    floaters = floating(world, written, true),
                 ),
             )
         }
