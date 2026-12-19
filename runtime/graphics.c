@@ -26,8 +26,10 @@
 // Tests use it, with a software GPU (Mesa's lavapipe) when there is none.
 
 #ifdef DESTRIER_SOUND_PLAYER
-// A captured app's sound, moved on with its frames (sound.c, after this file).
+// A captured app's sound, moved on with its frames, and paused while the
+// app is hidden (sound.c, after this file).
 static void sound_advance(double seconds);
+static void sound_pause(bool paused);
 #endif
 
 #ifndef DESTRIER_WEB
@@ -2406,6 +2408,8 @@ enum {
     SDL_EVENT_QUIT_TYPE = 0x100,
     SDL_EVENT_WINDOW_RESIZED_TYPE = 0x206,
     SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED_TYPE = 0x207,
+    SDL_EVENT_WINDOW_MINIMIZED_TYPE = 0x209,
+    SDL_EVENT_WINDOW_RESTORED_TYPE = 0x20B,
     SDL_EVENT_WINDOW_CLOSE_REQUESTED_TYPE = 0x210,
     SDL_EVENT_KEY_DOWN_TYPE = 0x300,
     SDL_EVENT_KEY_UP_TYPE = 0x301,
@@ -3353,6 +3357,13 @@ static void graphics_serve(void) {
                 graphics_store(key, key_length, value, value_length);
             } else if (strcmp(kind, "remove") == 0) {
                 unlink(path);
+            } else if (strcmp(kind, "clock") == 0) {
+                struct timespec now;
+                clock_gettime(CLOCK_REALTIME, &now);
+                char event[96];
+                snprintf(event, sizeof event, "clock\n%lld\n%lld", number,
+                         (long long)now.tv_sec * 1000000000LL + (long long)now.tv_nsec);
+                graphics_send(event);
             } else if (strcmp(kind, "load") == 0) {
                 FILE *file = fopen(path, "rb");
                 char *event = NULL;
@@ -3479,6 +3490,7 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
     snprintf(event, sizeof event, "start\n%d\n%d", width, height);
     graphics_send(event);
     uint64_t last = sdl.GetTicksNS();
+    bool hidden = false;
     bool running = true;
     bool changed = true;
     while (running) {
@@ -3492,7 +3504,32 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
             switch (happened.type) {
             case SDL_EVENT_QUIT_TYPE:
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED_TYPE:
+                // The last moment to save: the app is hidden for good.
+                if (!hidden) {
+                    graphics_send("hidden");
+                }
                 running = false;
+                break;
+            case SDL_EVENT_WINDOW_MINIMIZED_TYPE:
+                if (!hidden) {
+                    hidden = true;
+                    snprintf(event, sizeof event, "hidden");
+#ifdef DESTRIER_SOUND_PLAYER
+                    sound_pause(true);
+#endif
+                }
+                break;
+            case SDL_EVENT_WINDOW_RESTORED_TYPE:
+                if (hidden) {
+                    hidden = false;
+                    snprintf(event, sizeof event, "shown");
+                    // The next frame's seconds start now, not when it was
+                    // hidden.
+                    last = sdl.GetTicksNS();
+#ifdef DESTRIER_SOUND_PLAYER
+                    sound_pause(false);
+#endif
+                }
                 break;
             case SDL_EVENT_WINDOW_RESIZED_TYPE:
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED_TYPE:

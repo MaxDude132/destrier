@@ -445,6 +445,16 @@ static void sound_capture(int64_t frames) {
     }
 }
 
+// Whether an app is hidden (graphics.c): sounds wait, silent, until it is
+// shown again.
+static bool sound_paused = false;
+
+static void sound_pause(bool paused) {
+    pthread_mutex_lock(&sound_lock);
+    sound_paused = paused;
+    pthread_mutex_unlock(&sound_lock);
+}
+
 // An app's frame of `seconds`, captured (graphics.c).
 static void sound_advance(double seconds) {
     pthread_mutex_lock(&sound_lock);
@@ -478,7 +488,11 @@ static void sound_feed(void *data, void *stream, int wanted, int total) {
     int frames = wanted / 8;
     while (frames > 0) {
         int piece = frames < SOUND_MIX ? frames : SOUND_MIX;
-        sound_mix_into(mixed, piece);
+        if (sound_paused) {
+            memset(mixed, 0, sizeof(float) * 2 * (size_t)piece);
+        } else {
+            sound_mix_into(mixed, piece);
+        }
         sound_sdl.PutAudioStreamData(stream, mixed, piece * 8);
         frames -= piece;
     }

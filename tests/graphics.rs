@@ -425,3 +425,38 @@ App(0, draw, update, width = 64, height = 64, on_frame = Msg.Tick, run = [load("
         .collect();
     assert_eq!(files, ["count"]);
 }
+
+#[test]
+fn an_app_reads_the_clock_as_it_is_shown() {
+    let work = work("clock");
+    std::fs::write(
+        work.join("clock.dst"),
+        r##"from graphics import App, Scene, Step, Color, scene, clock
+from time import Instant
+
+enum Msg {
+    Shown
+    Now { at: Instant }
+}
+
+fun draw(seconds: Int) -> Scene<Msg> {
+    // Green once the clock was read (after 2020), red before.
+    scene(background = if seconds > 1577836800 { Color.hex("#00ff00") } else { Color.hex("#ff0000") }) {}
+}
+
+fun update(seconds: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Shown => Step(seconds, [clock(Msg.Now)])
+        Msg.Now { at } => Step(at.unix_seconds())
+    }
+}
+
+App(0, draw, update, width = 64, height = 64, on_show = Msg.Shown).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "clock.dst", 0) else {
+        return;
+    };
+    assert!(near(shot.at(32, 32), [0, 0xff, 0], 2));
+}

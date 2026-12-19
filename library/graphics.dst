@@ -24,6 +24,7 @@
 
 from browser import Html, Attribute, Handler
 from sound import SoundCommand, perform
+from time import Instant
 
 // ----- Colors and points ---------------------------------------------------------
 
@@ -667,6 +668,8 @@ enum Command<M> {
     Load { key: String, done: (String?) -> M }
     // Forgets what is kept under `key`.
     Remove { key: String }
+    // Reads the clock and sends `done` of the time (see `clock`).
+    Clock { done: (Instant) -> M }
 
     // A sound command, as one of the app's: `[play(asset("ding.ogg"))]`.
     fun from(sound: SoundCommand) -> Command<M> {
@@ -704,6 +707,12 @@ fun remove<M>(key: String) -> Command<M> {
     Command.Remove(key)
 }
 
+// Reads the wall clock (as `time`'s `now()` does) and sends `done` of the
+// time: `update` stays pure, and a test sets the time.
+fun clock<M>(done: (Instant) -> M) -> Command<M> {
+    Command.Clock(done)
+}
+
 // What `update` gives: the next state, and commands to run.
 class Step<S, M> {
     state: S
@@ -730,6 +739,12 @@ class App<S, M> {
     on_pointer_up: ((Point) -> M)? = none
     on_pointer_move: ((Point) -> M)? = none
     on_resize: ((Size) -> M)? = none
+    // The app was shown (once as it starts, then each time it comes back)
+    // or hidden: the window minimized or restored, the page's tab left or
+    // opened again, the phone locked or unlocked. The window closing and
+    // the page going away are hidden too, the last moment to `save`.
+    on_show: M? = none
+    on_hide: M? = none
     run: List<Command<M>> = []
 
     // Opens the window (or, in a page, fills the canvas) and runs the app
@@ -746,11 +761,16 @@ class App<S, M> {
 
     // The app without a window, for tests: send it messages and events,
     // and look at its state and scene. It starts as the app does (its `run`
-    // commands done), with `storage` as what `save` kept before.
-    fun test(storage: Map<String, String> = Map()) -> AppTest<S, M> {
+    // commands done, then `on_show`), with `storage` as what `save` kept
+    // before and its clock at `now`.
+    fun test(storage: Map<String, String> = Map(), now: Instant = Instant(0)) -> AppTest<S, M> {
         size = Size(self.width.to_float(), self.height.to_float())
-        started = settle(self, Step(self.state, self.run))
-        served(AppTest(self, started.state, size, started.run, storage))
+        first = match self.on_show {
+            none => self.run
+            shown => self.run.append(Command.Send(shown))
+        }
+        started = settle(self, Step(self.state, first))
+        served(AppTest(self, started.state, size, started.run, storage, now))
     }
 }
 
@@ -764,6 +784,29 @@ class AppTest<S, M> {
     run: List<Command<M>>
     // What `save` kept, by key.
     storage: Map<String, String> = Map()
+    // The time `clock` gives.
+    now: Instant = Instant(0)
+
+    // The test with its clock set to `now`.
+    fun clock(now: Instant) -> AppTest<S, M> {
+        self.with(now = now)
+    }
+
+    // The app after it was hidden (`on_hide`).
+    fun hide() -> AppTest<S, M> {
+        match self.app.on_hide {
+            none => self
+            hidden => self.send(hidden)
+        }
+    }
+
+    // The app after it was shown again (`on_show`).
+    fun show() -> AppTest<S, M> {
+        match self.app.on_show {
+            none => self
+            shown => self.send(shown)
+        }
+    }
 
     fun send(message: M) -> AppTest<S, M> {
         step = settle(self.app, Step(self.state, [Command.Send(message)]))
@@ -831,6 +874,10 @@ private fun served<S, M>(test: AppTest<S, M>) -> AppTest<S, M> {
                 step = settle(sofar.app, Step(sofar.state, [Command.Send(done(sofar.storage.get(key)))]))
                 served(sofar.with(state = step.state, run = sofar.run + step.run))
             }
+            Command.Clock { done } => {
+                step = settle(sofar.app, Step(sofar.state, [Command.Send(done(sofar.now))]))
+                served(sofar.with(state = step.state, run = sofar.run + step.run))
+            }
             _ => sofar.with(run = sofar.run.append(command))
         }
     }
@@ -871,6 +918,10 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
             Command.Load { key, .. } => {
                 waiting = sofar.running.waiting.with(at, command)
                 Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("load", at, key, ""))
+            }
+            Command.Clock { .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("clock", at, "", ""))
             }
             _ => sofar
         }
@@ -947,6 +998,14 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
             none => none
             make => make(resized)
         }
+        "start" => app.on_show
+        "shown" => app.on_show
+        "hidden" => app.on_hide
+        // "clock number nanoseconds": what `clock` asked for.
+        "clock" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.Clock { done } => done(Instant((lines.get(2) ?? "").to_int() ?? 0))
+            _ => none
+        }
         // "loaded number found value": what `load` asked for.
         "loaded" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
             Command.Load { key, done } => {
@@ -971,7 +1030,7 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
         given => Step(running.state, running.run + clicks + [Command.Send(given)])
     }
     step = settle(app, sent)
-    waiting = if kind == "loaded" { running.waiting.without((lines.get(1) ?? "").to_int() ?? -1) } else { running.waiting }
+    waiting = if kind == "loaded" || kind == "clock" { running.waiting.without((lines.get(1) ?? "").to_int() ?? -1) } else { running.waiting }
     Running(app, step.state, size, step.run, waiting, running.next_id)
 }
 

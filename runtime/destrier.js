@@ -1169,6 +1169,11 @@ async function runApp(instance, memory, root, settings) {
         localStorage.setItem(key, value);
       } else if (kind === "remove") {
         localStorage.removeItem(key);
+      } else if (kind === "clock") {
+        queueMicrotask(() => {
+          send(`clock\n${number}\n${Date.now()}000000`);
+          requestAnimationFrame(show);
+        });
       } else if (kind === "load") {
         const found = localStorage.getItem(key);
         queueMicrotask(() => {
@@ -1215,8 +1220,22 @@ async function runApp(instance, memory, root, settings) {
       requestAnimationFrame(show);
     }
   });
+  // Hidden: the tab left or the phone locked; shown again. Leaving the page
+  // is hidden too (pagehide: the last moment to save on a phone).
+  let hidden = false;
+  let last = performance.now();
+  const visibility = (shown) => {
+    if (shown === !hidden) return;
+    hidden = !shown;
+    // The next frame's seconds start now, not when the page was hidden.
+    if (shown) last = performance.now();
+    send(shown ? "shown" : "hidden");
+    requestAnimationFrame(show);
+  };
+  page.addEventListener("visibilitychange", () => visibility(page.visibilityState !== "hidden"));
+  window.addEventListener("pagehide", () => visibility(false));
+  window.addEventListener("pageshow", () => visibility(true));
   if (frames === "1") {
-    let last = performance.now();
     const tick = (now) => {
       if (stopped) return;
       send(`frame\n${Math.max(0, (now - last) / 1000)}\n${size.width}\n${size.height}`);
@@ -1275,9 +1294,15 @@ function startSound(exports, memory, page) {
       exports.destrier_sound_rate(context.sampleRate);
       setInterval(pump, 25);
     }
-    if (context.state === "suspended") context.resume().then(pump, () => {});
+    if (context.state === "suspended" && page?.visibilityState !== "hidden") context.resume().then(pump, () => {});
     pump();
   };
+  // Sounds wait while the page is hidden.
+  page?.addEventListener?.("visibilitychange", () => {
+    if (!context) return;
+    if (page.visibilityState === "hidden") context.suspend();
+    else context.resume().then(pump, () => {});
+  });
   const target = (page && page.defaultView) || globalThis;
   for (const name of ["pointerdown", "keydown", "touchstart"]) {
     target.addEventListener(name, begin, { capture: true });

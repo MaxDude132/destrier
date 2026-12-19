@@ -90,7 +90,8 @@ globalThis.document = {
   body: { style: {} },
   createElement: (tag) => (tag === "canvas" ? new Canvas() : new Root()),
   createTextNode: (text) => ({ textContent: text }),
-  addEventListener() {},
+  addEventListener: listen("document"),
+  visibilityState: "visible",
 };
 globalThis.window = { addEventListener: listen("window"), devicePixelRatio: 1 };
 globalThis.location = { href: "http://localhost/", hash: "", pathname: "/", search: "" };
@@ -242,6 +243,13 @@ for (const step of JSON.parse(stepsText)) {
     flushFrames();
   } else if (step.frames !== undefined) {
     for (let index = 0; index < step.frames; index++) flushFrames();
+  } else if (step.hide !== undefined || step.show !== undefined) {
+    document.visibilityState = step.hide !== undefined ? "hidden" : "visible";
+    fire("document", "visibilitychange", {});
+    flushFrames();
+  } else if (step.leave !== undefined) {
+    fire("window", "pagehide", {});
+    flushFrames();
   } else if (step.resize !== undefined) {
     [width, height] = step.resize;
     fire("window", "resize", {});

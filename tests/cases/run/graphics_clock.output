@@ -1,0 +1,4 @@
+shown, clock 1000
+3600 0
+28800
+shown, clock 1000, hidden, shown, clock 4600, hidden, shown, clock 865000

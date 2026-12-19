@@ -90,6 +90,7 @@ built spinning_cube-web
 | `on_key_down`, `on_key_up` | `(Key) -> M`: a key pressed or released (repeats are left out). |
 | `on_pointer_down`, `on_pointer_up`, `on_pointer_move` | `(Point) -> M`: the mouse or a finger, in logical pixels from the top left. |
 | `on_resize` | `(Size) -> M`: the window or page changed size. |
+| `on_show`, `on_hide` | `M`: the app was shown (once as it starts, then each time it comes back) or hidden: the window minimized or restored, the page's tab left or opened again, the phone locked. The window closing and the page going away are hidden too: the last moment to `save`. Sounds wait while the app is hidden, and the first frame after it comes back gives a frame's seconds, not the time away. |
 | `run` | Commands done as the app starts, as if `update` had given them (`run = [load("save", Msg.Loaded)]`). |
 
 `.start()` opens the window and runs the app until the window is closed or `update` gives `quit()`.
@@ -100,7 +101,8 @@ built spinning_cube-web
 - `quit()`: closes the window and ends the program (nothing in a page);
 - `send(message)`: runs `update` again right away with `message`;
 - `play(file)`, `stop(channel)` and `volume(level)` of the [sound](sound.md) module: sounds and music;
-- `save(key, value)`, `load(key, done)` and `remove(key)`: data kept between runs (see below).
+- `save(key, value)`, `load(key, done)` and `remove(key)`: data kept between runs (see below);
+- `clock(done)`: reads the wall clock and sends `done(time)`, an `Instant` of the [time](random-and-time.md) module. With `on_show`, it is how an idle game counts the time it was away: `Msg.Shown => Step(game, [clock(Msg.Now)])`.
 
 ### Keeping data between runs
 
@@ -419,7 +421,7 @@ print(app.test().frames(60).send(Msg.Clicked).state.clicks)
 1
 ```
 
-`app.test(storage = ...)` starts the test as the app starts, its `run` commands done, with `storage` (a `Map<String, String>`) as what `save` kept before; the test keeps storage in memory, in its `storage` field. `send(message)`, `frames(count, seconds = 1/60)`, `key_down(key)`, `key_up(key)`, `click(x, y)` and `pointer_move(x, y)` each give the test after it; `state` is the state, `scene()` the scene `draw` gives, `scene_text()` that scene as text, and `draw_list()` the numbers the GPU is sent (see below).
+`app.test(storage = ..., now = ...)` starts the test as the app starts, its `run` commands done and `on_show` sent, with `storage` (a `Map<String, String>`) as what `save` kept before and its clock at `now` (an `Instant`); the test keeps storage in memory, in its `storage` field. `clock(now)` sets the time `clock` gives, and `hide()` and `show()` send `on_hide` and `on_show`, so that a test checks time away without waiting. `send(message)`, `frames(count, seconds = 1/60)`, `key_down(key)`, `key_up(key)`, `click(x, y)` and `pointer_move(x, y)` each give the test after it; `state` is the state, `scene()` the scene `draw` gives, `scene_text()` that scene as text, and `draw_list()` the numbers the GPU is sent (see below).
 
 `scene_text` (also a function: `scene_text(scene)`) writes one item a line, a group's items indented under it, colors in hex, numbers without trailing zeros and images by their size, so that a test can compare a whole scene at once:
 

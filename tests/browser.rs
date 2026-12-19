@@ -2408,3 +2408,80 @@ App(0, draw, update, on_pointer_down = Msg.Count, run = [load("count", Msg.Loade
     assert!(shown[2].starts_with("title count 6 |"), "{shown:?}");
     assert_eq!(shown.last().unwrap(), r#"storage {"count":"6"}"#);
 }
+
+#[test]
+fn an_app_in_a_page_hears_when_it_is_hidden_and_reads_the_clock() {
+    if !tools() {
+        return;
+    }
+    let work = work("hidden-app");
+    std::fs::write(
+        work.join("seen.dst"),
+        r#"from graphics import App, Scene, Step, scene, clock, save, title
+from time import Instant
+
+class Seen {
+    shown: Int = 0
+    hidden: Int = 0
+    now: Bool = false
+}
+
+enum Msg {
+    Shown
+    Hidden
+    Now { at: Instant }
+}
+
+fun draw(seen: Seen) -> Scene<Msg> {
+    scene {}
+}
+
+fun named(seen: Seen) -> String {
+    "shown {seen.shown} hidden {seen.hidden} clock {seen.now}"
+}
+
+fun update(seen: Seen, message: Msg) -> Step<Seen, Msg> {
+    next = match message {
+        Msg.Shown => seen.with(shown = seen.shown + 1)
+        Msg.Hidden => seen.with(hidden = seen.hidden + 1)
+        Msg.Now { at } => seen.with(now = at.unix_seconds() > 1577836800)
+    }
+    run = match message {
+        Msg.Shown => [clock(Msg.Now), title(named(next))]
+        Msg.Hidden => [save("hidden", "{next.hidden}"), title(named(next))]
+        Msg.Now { at } => [title(named(next))]
+    }
+    Step(next, run)
+}
+
+App(Seen(), draw, update, on_show = Msg.Shown, on_hide = Msg.Hidden).start()
+"#,
+    )
+    .unwrap();
+    // Shown as it starts; the tab left and opened again; the page left:
+    // hidden, and what it saves then is kept.
+    let shown = app_stored(
+        &work,
+        "seen.dst",
+        r#"[{"hide": true}, {"show": true}, {"leave": true}]"#,
+        "webgpu",
+        "{}",
+    );
+    assert!(
+        shown[0].starts_with("title shown 1 hidden 0 clock true |"),
+        "{shown:?}"
+    );
+    assert!(
+        shown[1].starts_with("title shown 1 hidden 1 clock true |"),
+        "{shown:?}"
+    );
+    assert!(
+        shown[2].starts_with("title shown 2 hidden 1 clock true |"),
+        "{shown:?}"
+    );
+    assert!(
+        shown[3].starts_with("title shown 2 hidden 2 clock true |"),
+        "{shown:?}"
+    );
+    assert_eq!(shown.last().unwrap(), r#"storage {"hidden":"2"}"#);
+}
