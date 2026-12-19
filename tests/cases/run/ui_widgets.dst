@@ -1,0 +1,112 @@
+// Widgets tried without a screen: `app.test()` clicks them and sends
+// messages, `ui_text` shows the tree, and `html()` the web build's HTML.
+from ui import App, Ui, Step, Style, Border, Align, Theme, Color, theme
+from ui import column, row, stack, scroll, spacer, divider, list, text, heading, paragraph
+from ui import image,
+    button,
+    link,
+    page_header,
+    navigation,
+    main_area,
+    section,
+    article,
+    page_footer
+from ui import ui_text, after
+
+enum Msg {
+    Add
+    Clear
+    Tick
+}
+
+class Todos {
+    items: List<String> = []
+}
+
+fun card() -> Style {
+    Style(
+        padding = 12,
+        background = theme().surface,
+        border = Border(1, theme().outline),
+        corner = 8,
+        shadow = 1,
+    )
+}
+
+fun view(todos: Todos) -> Ui<Msg> {
+    column(gap = 12, padding = 24, max_width = 480) {
+        page_header {
+            heading("Todos")
+            navigation(gap = 8) {
+                link("Home", to = "/")
+                link("Help", to = "/help")
+            }
+        }
+        main_area(gap = 8) {
+            row(gap = 8, align = Align.Center) {
+                text("{todos.items.length()} items", bold = true, grow = 1)
+                button("Add", on_click = Msg.Add, id = "add")
+                button("Clear", on_click = Msg.Clear, enabled = !todos.items.is_empty())
+            }
+            list(gap = 4) {
+                for item in todos.items {
+                    row(style = card()) { item }
+                }
+            }
+            divider()
+            paragraph("Done items go away.", color = theme().muted)
+        }
+        page_footer {
+            image("/logo.png", description = "Logo", width = 32)
+        }
+    }
+}
+
+fun update(todos: Todos, message: Msg) -> Step<Todos, Msg> {
+    match message {
+        Msg.Add => Step(
+            todos.with(items = todos.items.append("Item {todos.items.length() + 1}")),
+            [after(10, Msg.Tick)],
+        )
+        Msg.Clear => Step(Todos())
+        Msg.Tick => Step(todos)
+    }
+}
+
+app = App(Todos(), view, update)
+start = app.test()
+print(start.ui_text())
+added = start.click("add").click("Add")
+print(added.state.items)
+print(added.run.length())
+print(added.click("Clear").state.items)
+// A button turned off sends nothing.
+print(start.click("Clear").state.items)
+print(added.html())
+
+// Styles merge, the right side winning; states and widths get rules.
+wide = Style(
+    padding = 8,
+    hover = Style(background = Color.hex("#eeeeee")),
+    narrow = Style(padding = 4),
+)
+stacked: Ui<Msg> = stack { text("over") }
+print(ui_text(stacked))
+merged = card().merge(wide)
+print(merged.padding ?? 0)
+print(merged.corner ?? 0)
+print(card().merge(Style(padding = 2)).merge(Style(corner = 0)).corner ?? -1)
+plain = App(
+    Todos(),
+    view,
+    update,
+    theme = Theme(primary = Color.hex("#7048e8")),
+    dark_theme = Theme.dark(),
+)
+print(plain.test().html().contains("--ui-primary:#7048e8"))
+print(plain.test().html().contains("prefers-color-scheme: dark"))
+spaced: Ui<Msg> = scroll(height = 100) {
+    spacer()
+    spacer(size = 8)
+}
+print(ui_text(spaced))

@@ -2538,3 +2538,123 @@ App(Ticks(), draw, update, every = timers, run = [after(300, Msg.Done)]).start()
         "{shown:?}"
     );
 }
+
+#[test]
+fn widgets_become_html_with_a_generated_stylesheet() {
+    if !tools() {
+        return;
+    }
+    let work = work("widgets");
+    std::fs::write(
+        work.join("count.dst"),
+        r#"from ui import App, Ui, Step, Style, theme, column, row, heading, text, button
+
+enum Msg {
+    Add
+}
+
+class Count {
+    count: Int = 0
+}
+
+fun view(state: Count) -> Ui<Msg> {
+    column(gap = 12, padding = 24) {
+        heading("Count")
+        row(gap = 8, style = Style(hover = Style(background = theme().outline))) {
+            text("{state.count}", size = 24, id = "count")
+            button("Add", on_click = Msg.Add)
+        }
+    }
+}
+
+fun update(state: Count, message: Msg) -> Step<Count, Msg> {
+    Step(state.with(count = state.count + 1))
+}
+
+App(Count(), view, update).start()
+"#,
+    )
+    .unwrap();
+    let shown = page(&work, "count.dst", r#"[{"click":"Add"},{"click":"Add"}]"#);
+    assert_eq!(shown.len(), 3, "{shown:?}");
+    for (index, html) in shown.iter().enumerate() {
+        assert!(
+            html.contains(&format!(r#"id="count">{index}</span>"#)),
+            "{html}"
+        );
+        assert!(html.contains("<style>"), "{html}");
+        assert!(
+            html.contains(":hover{background:var(--ui-outline);}"),
+            "{html}"
+        );
+        assert!(html.contains(r#"<h1 class="ui-h1">Count</h1>"#), "{html}");
+        assert!(!html.contains("<div>"), "{html}");
+    }
+}
+
+#[test]
+fn widget_routes_are_rendered_ahead() {
+    if !tools() {
+        return;
+    }
+    let work = work("widget-routes");
+    std::fs::write(
+        work.join("site.dst"),
+        r#"from ui import App, Ui, Step, Head, column, heading, link, navigation, url_for
+
+enum Msg {
+    Nothing
+}
+
+class Site {
+    name: String = "Demo"
+}
+
+fun view(site: Site) -> Ui<Msg> {
+    heading("Not found")
+}
+
+@app.route("/")
+fun home(site: Site) -> Ui<Msg> {
+    column {
+        navigation { link("About", to = url_for(about)) }
+        heading("Welcome to {site.name}")
+    }
+}
+
+@app.route("/about")
+fun about(site: Site) -> Ui<Msg> {
+    heading("About {site.name}")
+}
+
+fun update(site: Site, message: Msg) -> Step<Site, Msg> {
+    Step(site)
+}
+
+app = App(Site(), view, update, head = Head(title = "Demo"))
+app.start()
+"#,
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "--target", "web", "site.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let home = std::fs::read_to_string(work.join("site-web/index.html")).unwrap();
+    assert!(home.contains("<title>Demo</title>"), "{home}");
+    assert!(
+        home.contains(r#"<nav class="ui-column"><a class="ui-link" href="/about">"#),
+        "{home}"
+    );
+    assert!(home.contains("Welcome to Demo</h1>"), "{home}");
+    let about = std::fs::read_to_string(work.join("site-web/about/index.html")).unwrap();
+    assert!(about.contains("About Demo</h1>"), "{about}");
+    let shown = page(&work, "site.dst", r#"[{"link":"About"}]"#);
+    assert!(shown.iter().any(|line| line == "at /about"), "{shown:?}");
+    assert!(
+        shown.last().unwrap().contains("About Demo</h1>"),
+        "{shown:?}"
+    );
+}

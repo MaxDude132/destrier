@@ -36,6 +36,7 @@
 - [Web servers](library/server.md)
 - [Stores: shared state in memory](library/stores.md)
 - [Redis](library/redis.md)
+- [Widgets: one interface for every target](library/ui.md)
 - [Pages in the browser](library/browser.md)
 - [Graphics: apps that draw](library/graphics.md)
 - [Sound](library/sound.md)

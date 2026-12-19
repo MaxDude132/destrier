@@ -157,5 +157,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Apps read the clock with `clock(done)` and hear `on_show`/`on_hide` (minimized, tab left, page left, window closing); sounds wait while hidden; tests set the clock | 2026-12-19 | [item 195](spec-questions.md#item-195) |
 | Apps have timers: `after(milliseconds, message)` and `App(every = (state) -> [Every(milliseconds, message)])`, steady and without bursts; tests step time with `wait` | 2026-12-19 | [item 196](spec-questions.md#item-196) |
 | `Int` and `Float` gain `to_short()`/`to_short_with(digits)` (`1.23M`, `4.71Qa`, `1e36`); no big-number type yet | 2026-12-19 | [item 197](spec-questions.md#item-197) |
+| Graphics stage 9a: the `ui` module, one widget set for every target (`App(state, view, update)` with `view -> Ui<M>`); on the web widgets become semantic HTML with one generated CSS class per `Style`; `Style` values and a `Theme` (with `dark_theme`) instead of CSS classes; raw HTML only behind a per-target fallback; `dst fix` then removal of `browser` elements at stage 9f; library modules pass on what they import | 2026-12-19 | [item 198](spec-questions.md#item-198) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

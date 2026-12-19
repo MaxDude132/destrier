@@ -1,0 +1,160 @@
+# Widgets: one interface for every target
+
+```destrier check
+from ui import App, Ui, Step, Style, Border, Align, Justify, Theme, Color, theme
+from ui import column, row, stack, scroll, spacer, divider, list, text, heading, paragraph
+from ui import image, button, link, page_header, page_footer, navigation, main_area, section, article
+from ui import ui_text, fetch, after, go, Head, meta
+```
+
+The `ui` module builds screens from **widgets**: `column`, `row`, `text`, `button` and the rest. A program never names an HTML tag. It gives a tree of widgets, styled with `Style` values and a `Theme`, and the build target decides how the tree is shown. Built with `dst build --target web`, widgets become HTML elements with a generated stylesheet, rendered ahead for search engines like any [page](browser.md).
+
+> The module is built in stages. Today it has layout (`column`, `row`, `stack`, `scroll`, `spacer`, `divider`, `list`), text, images, buttons and links, the structure widgets, styles, themes with dark mode, routes and tests, on the web. Desktop windows, input fields and forms, lists that load as they scroll, dialogs and Markdown come next; the [design](../spec-questions.md#item-198) lists them.
+
+An app is Elm style, as pages are: a **state**, a pure **view** from the state to widgets, and a pure **update** from the state and a **message** to a `Step` (the next state, and commands such as `fetch`, `after`, `save` or `go`).
+
+```destrier
+from ui import App, Ui, Step, Style, theme, column, row, heading, text, button, ui_text
+
+enum Msg {
+    Add
+    Clear
+}
+
+class Counter {
+    count: Int = 0
+}
+
+fun view(counter: Counter) -> Ui<Msg> {
+    column(gap = 12, padding = 24) {
+        heading("Counter")
+        row(gap = 8) {
+            text("{counter.count}", size = 24, id = "count")
+            button("Add", on_click = Msg.Add)
+            button("Clear", on_click = Msg.Clear, enabled = counter.count > 0)
+        }
+    }
+}
+
+fun update(counter: Counter, message: Msg) -> Step<Counter, Msg> {
+    match message {
+        Msg.Add => Step(counter.with(count = counter.count + 1))
+        Msg.Clear => Step(Counter())
+    }
+}
+
+app = App(Counter(), view, update)
+tried = app.test().click("Add").click("Add")
+print(tried.state.count)
+print(tried.ui_text())
+```
+
+```text output
+2
+column
+  heading 1 "Counter"
+  row
+    text "2" [#count]
+    button [clickable]
+      text "Add"
+    button [clickable]
+      text "Clear"
+```
+
+`app.start()` shows it: in a page with `dst build --target web counter.dst` (or `dst dev counter.dst`), or inside a server with `Server(frontend = "web/app.dst")`.
+
+## Widgets
+
+Every widget takes its content as a block, and a string written where a widget goes is `text`.
+
+| Widget | What it is | On the web |
+| --- | --- | --- |
+| `column`, `row` | Widgets one under the other, or side by side | `div` with flexbox |
+| `stack` | Widgets over each other, the last on top | `div` with a grid |
+| `scroll` | A column that scrolls when its content does not fit | `div` with `overflow: auto` |
+| `spacer(grow = 1)`, `spacer(size = 8)` | Room taking a share of what is left, or a fixed size | empty `div` |
+| `divider()` | A thin line | `hr` |
+| `list(ordered = false)` | Its widgets as the items of a list | `ul` or `ol`, `li` |
+| `text(value)` | Text; `"\n"` starts a line | `span` |
+| `heading(value, level = 1)` | A heading, levels 1 to 6 | `h1` to `h6` |
+| `paragraph(value)` | A paragraph | `p` |
+| `image(source, description)` | An image from a URL or path; the description is read by screen readers | `img` |
+| `button(value, on_click, enabled)` | A button; turned off, it is shown so and sends nothing | `button` |
+| `link(value, to)` | A link to a page of the app (`url_for(post, slug = "x")`) or elsewhere | `a` |
+| `page_header`, `page_footer`, `navigation`, `main_area`, `section`, `article` | Columns that say which part of the page they are | `header`, `footer`, `nav`, `main`, `section`, `article` |
+
+Every widget also takes `id` (a stable name, for tests and lists), `tooltip`, `hidden`, and most take `label` (what a screen reader says when the content does not tell) and `on_click`.
+
+## Styles
+
+A `Style` sets how a widget looks and takes room. Every field is optional: a style sets only what it names. Sizes are whole logical pixels.
+
+| Fields | What they do |
+| --- | --- |
+| `padding`, `padding_x`, `padding_y`, `margin`, `gap` | Room inside, outside, and between a layout's widgets |
+| `width`, `height`, `min_width`, `max_width`, `min_height`, `max_height` | Sizes |
+| `fill_width`, `fill_height`, `grow` | Take all the room, or a share of what is left (`grow = 1` on two widgets splits it evenly) |
+| `align`, `justify`, `wrap` | Where a layout puts its widgets across it (`Align.Center`), how it spreads them along it (`Justify.SpaceBetween`), and whether a row goes on to a next line |
+| `background`, `color`, `border`, `corner`, `shadow`, `opacity` | Colors, a `Border(width, color)`, round corners, a shadow from 0 to 3 |
+| `size`, `bold`, `italic`, `underline`, `strike`, `font`, `line_height`, `text_align` | Text |
+| `hover`, `pressed`, `focused`, `disabled` | Styles laid over this one in those states |
+| `narrow`, `wide` | Styles laid over this one on screens narrower than the theme's `narrow` width (600) or at least its `wide` width (1,024) |
+
+The fields used most are also arguments of the widgets themselves (`column(gap = 12, padding = 24)`), laid over `style`. A look used in many places is a function, and `merge` or `with` change it:
+
+```destrier
+from ui import Style, Border, Color, theme
+
+fun card() -> Style {
+    Style(padding = 16, background = theme().surface, border = Border(1, theme().outline), corner = 8, shadow = 1)
+}
+
+hovered = card().merge(Style(hover = Style(shadow = 2), narrow = Style(padding = 8)))
+print(hovered.padding ?? 0)
+print(card().with(padding = 4).padding ?? 0)
+```
+
+```text output
+16
+4
+```
+
+Fields apply in one fixed order (margin, border, background, padding, content), so the order they are written in never changes the result. On the web each distinct style is one generated CSS class, written once in the page's stylesheet; `narrow` and `wide` are media queries, so a page rendered ahead is already right for the screen before its script runs.
+
+## Themes
+
+A `Theme` holds the colors, font and shapes every widget starts from: `primary` and `on_primary` (buttons, links), `surface` and `on_surface` (the page and its text), `muted`, `outline`, `error`, `font`, `size`, `corner`, and the `narrow` and `wide` widths. Give one to the app, and another for dark mode:
+
+```destrier check
+from ui import App, Ui, Step, Theme, Color, theme, column, text
+
+enum Msg {
+    Nothing
+}
+
+class State {
+    name: String = "Ada"
+}
+
+fun view(state: State) -> Ui<Msg> {
+    column(padding = 16, background = theme().surface) {
+        text("Hello {state.name}", color = theme().primary)
+    }
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    Step(state)
+}
+
+App(State(), view, update, theme = Theme(primary = Color.hex("#7048e8")), dark_theme = Theme.dark())
+```
+
+`theme()` gives the colors of the theme in use, whichever it is: `theme().primary` is the light theme's primary color in light mode and the dark theme's in dark mode, without a new view. A color written out (`Color.hex("#7048e8")`) stays that color.
+
+## Routes, head and commands
+
+An app has routes, a head and commands exactly as a [page](browser.md) does: `@app.route("/blog/{slug}")` on a view giving `Ui<Msg>`, `url_for`, `App(..., head = Head(title = "Blog", tags = [meta("description", "...")]))`, `opened`, `paths` and `paths_from`. The `ui` module passes on the browser's commands and head functions (`fetch`, `after`, `save`, `load`, `go`, `title`, `status`, `Head`, `meta`, `stylesheet`...), so a program imports everything from `ui`.
+
+## Tests
+
+`app.test()` gives the app without a screen. `click(target)` clicks the first widget sending a message whose `id` or text is `target` (a button turned off sends nothing), `send(message)` sends a message, `open(url)` goes to a URL; `state`, `run` (the commands the last update gave), `view()`, `ui_text()` (the tree as an outline) and `html()` (the web build's HTML) show the result.

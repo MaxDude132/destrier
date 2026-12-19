@@ -41,7 +41,7 @@ pub const BUILT_IN_NAMES: [&str; 4] = ["Pair", "Pointer", "ForeignError", "TextE
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 23] = [
+const LIBRARY: [(&str, &str); 24] = [
     ("admin", include_str!("../library/admin.dst")),
     ("browser", include_str!("../library/browser.dst")),
     ("files", include_str!("../library/files.dst")),
@@ -64,6 +64,7 @@ const LIBRARY: [(&str, &str); 23] = [
     ("storage", include_str!("../library/storage.dst")),
     ("system", include_str!("../library/system.dst")),
     ("time", include_str!("../library/time.dst")),
+    ("ui", include_str!("../library/ui.dst")),
     ("uuid", include_str!("../library/uuid.dst")),
 ];
 
@@ -477,7 +478,7 @@ fn make_apps(program: &mut Program) {
             let kind = match (module, name.name.as_str()) {
                 ("server", "Server") => AppKind::Server,
                 ("server", "Router") => AppKind::Router,
-                ("browser", "Page") => AppKind::Page,
+                ("browser", "Page") | ("ui", "App") => AppKind::Page,
                 ("admin", "Admin") => AppKind::Admin,
                 _ => continue,
             };
@@ -533,6 +534,37 @@ pub struct Loaded {
 }
 
 /// One file of the program.
+/// What a library module imports from another library module and so
+/// passes on to its users: the module that declares `name`, and where.
+fn passed_on<'a>(
+    module: &'a Module,
+    name: &str,
+    modules: &'a [Module],
+    index_of: &HashMap<String, usize>,
+    packages: &crate::packages::Packages,
+) -> Option<(&'a Module, Span)> {
+    library_module(&module.name)?;
+    module.program.items.iter().find_map(|item| {
+        let Item::Import(import) = item else {
+            return None;
+        };
+        if !import
+            .names
+            .iter()
+            .any(|each| each.name == name && each.alias.is_none())
+        {
+            return None;
+        }
+        let target = module_name(&module.name, import, packages).ok()?;
+        library_module(&target)?;
+        let from = modules.get(*index_of.get(&target)?)?;
+        if from.private.contains(name) {
+            return None;
+        }
+        Some((from, *from.declared.get(name)?))
+    })
+}
+
 struct Module {
     /// `geometry.shapes`; empty for the entry script.
     name: String,
@@ -938,7 +970,17 @@ fn load_options(
                 continue; // not found, already reported
             };
             for name in &import.names {
-                let Some(&declared) = target.declared.get(&name.name) else {
+                // A library module passes on what it imports itself
+                // (`ui` gives `browser`'s `Step` and `fetch`): its own users
+                // need not know which module declares them.
+                let (target, declared) = match target.declared.get(&name.name) {
+                    Some(&declared) => (target, Some(declared)),
+                    None => match passed_on(target, &name.name, &modules, &index_of, &packages) {
+                        Some((from, declared)) => (from, Some(declared)),
+                        None => (target, None),
+                    },
+                };
+                let Some(declared) = declared else {
                     let mut diagnostic = Diagnostic::error(
                         format!("`{}` has no `{}`", target.name, name.name),
                         name.span,
