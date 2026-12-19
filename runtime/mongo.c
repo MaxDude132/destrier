@@ -6843,51 +6843,52 @@ static char *mongo_vector_build(Database *database, VectorIndex *index) {
     return NULL;
 }
 
-// Brings the graph up to date with the collection's change stream.
+// Brings the graph up to date with the collection's change stream. A graph
+// not built, or whose stream is lost, is built in the background
+// (`vector_index_build_later`, sql.c), searches reading every document
+// meanwhile.
 static char *mongo_vector_sync(Database *database, VectorIndex *index) {
-    // While the graph is first built, other searches read every document.
-    if (!index->built) {
-        if (!vector_index_claim(index)) {
-            return copy_text("the index is being built");
-        }
-    } else {
-        pthread_mutex_lock(&index->syncing);
+    if (!index->built || index->stream == NULL || vector_index_worn(index) ||
+        atomic_load_explicit(&index->building, memory_order_acquire)) {
+        vector_index_build_later(database, index);
+        return copy_text("the index is being built");
     }
-    char *failure = NULL;
-    if (!index->built || index->stream == NULL || vector_index_worn(index)) {
-        failure = mongo_vector_build(database, index);
+    pthread_mutex_lock(&index->syncing);
+    // A build may have closed the stream while this waited.
+    if (!index->built || index->stream == NULL) {
         pthread_mutex_unlock(&index->syncing);
-        return failure;
+        vector_index_build_later(database, index);
+        return copy_text("the index is being built");
     }
-    for (int batches = 0; failure == NULL; batches++) {
-        int64_t *ids = NULL;
-        size_t count = 0;
-        bool more = false;
-        failure = mongo_vector_poll(index, &ids, &count, &more);
-        if (failure != NULL || (more && batches >= 4)) {
-            // Its history gone, the connection lost, or too many changes:
-            // built again.
-            free(ids);
-            free(failure);
-            failure = mongo_vector_build(database, index);
-            break;
-        }
-        if (count > 0) {
-            Mongo *mongo = ((Connection *)index->stream)->handle;
-            MongoVectors rows = {0};
-            failure = mongo_vector_read(mongo, index->table, index->column, ids, count, &rows);
-            pthread_rwlock_wrlock(&index->lock);
-            mongo_vectors_apply(&rows, failure == NULL ? &index->graph : NULL);
-            pthread_rwlock_unlock(&index->lock);
-            if (failure != NULL) {
-                mongo_vector_close(index);
-            }
-        }
+    int64_t *ids = NULL;
+    size_t count = 0;
+    bool more = false;
+    char *failure = mongo_vector_poll(index, &ids, &count, &more);
+    if (failure != NULL || more || count > VECTOR_SYNC_INLINE) {
+        // Its history gone, the connection lost, or many changes (documents
+        // loaded in bulk): built again, in the background (the changes read
+        // are in the documents it reads).
         free(ids);
-        if (!more) {
-            break;
+        free(failure);
+        pthread_rwlock_wrlock(&index->lock);
+        index->built = false;
+        pthread_rwlock_unlock(&index->lock);
+        pthread_mutex_unlock(&index->syncing);
+        vector_index_build_later(database, index);
+        return copy_text("the index is being built");
+    }
+    if (count > 0) {
+        Mongo *mongo = ((Connection *)index->stream)->handle;
+        MongoVectors rows = {0};
+        failure = mongo_vector_read(mongo, index->table, index->column, ids, count, &rows);
+        pthread_rwlock_wrlock(&index->lock);
+        mongo_vectors_apply(&rows, failure == NULL ? &index->graph : NULL);
+        pthread_rwlock_unlock(&index->lock);
+        if (failure != NULL) {
+            mongo_vector_close(index);
         }
     }
+    free(ids);
     pthread_mutex_unlock(&index->syncing);
     return failure;
 }

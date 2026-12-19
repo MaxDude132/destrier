@@ -607,6 +607,9 @@ static char *redis_tables_create(Connection *connection, const char *schema, con
 static char *schema_ready(Database *database, Connection *connection, const char *schema);
 static void indexes_made(Database *database, Connection *connection, const char *schema);
 static void vectors_made(Database *database, Connection *connection, const char *schema);
+static void database_open_later(Database *database, const char *schema);
+struct VectorIndex;
+static void vector_index_build_later(Database *database, struct VectorIndex *index);
 
 static char *driver_execute(Connection *connection, const char *statement, List *parameters,
                             Expected *expected, Cells *cells, int64_t *columns,
@@ -1390,6 +1393,14 @@ List *destrier_sql_run(String *name, String *driver, String *address, String *sc
     if (strcmp(tables->bytes, "#migrate") == 0) {
         return migration_command(database, schema->bytes, statement->bytes, parameters, info,
                                  error);
+    }
+    // Opening the database when the program starts (`open#`, a database
+    // with an indexed vector column): in the background, giving no rows at
+    // once. A failure is the first statement's to give.
+    if (strcmp(tables->bytes, "#open") == 0) {
+        database_open_later(database, schema->bytes);
+        Cells none = {0};
+        return cells_list(&none, 0, 0, info);
     }
     // The statements of a migration's `data` block run in its transaction.
     if (schema->bytes[0] == '\x1d') {
@@ -2374,19 +2385,24 @@ static char *sqlite_vector_build(sqlite3 *db, Database *gate, VectorIndex *index
     return NULL;
 }
 
-// Brings the graph up to date with the changes the database recorded.
-static char *sqlite_vector_sync(sqlite3 *db, Database *gate, VectorIndex *index) {
+// Brings the graph up to date with the changes the database recorded. A
+// graph not built yet, or no longer up to date, is built in the background
+// (`vector_index_build_later`) and the search reads every row meanwhile, as
+// when there are more than `VECTOR_SYNC_INLINE` changes to take in; a graph
+// with many deleted nodes keeps serving while its successor is built.
+static char *sqlite_vector_sync(sqlite3 *db, Database *database, Database *gate,
+                                VectorIndex *index, bool background) {
     pthread_rwlock_rdlock(&index->lock);
-    bool built = index->built && !vector_index_worn(index);
+    bool built = index->built;
+    bool worn = vector_index_worn(index);
     int64_t seen = index->seen;
     pthread_rwlock_unlock(&index->lock);
     if (!built) {
-        if (!vector_index_claim(index)) {
-            return copy_text("the index is being built");
-        }
-        char *failure = sqlite_vector_build(db, gate, index);
-        pthread_mutex_unlock(&index->syncing);
-        return failure;
+        vector_index_build_later(database, index);
+        return copy_text("the index is being built");
+    }
+    if (worn) {
+        vector_index_build_later(database, index);
     }
     SqliteChanges bounds = {0};
     char *error = sqlite_vector_query(
@@ -2395,14 +2411,20 @@ static char *sqlite_vector_sync(sqlite3 *db, Database *gate, VectorIndex *index)
     if (error != NULL || !bounds.any || bounds.high <= seen) {
         return error;
     }
+    if (!background && bounds.high - seen > VECTOR_SYNC_INLINE) {
+        // Many changes (rows loaded in bulk): taken in in the background.
+        vector_index_build_later(database, index);
+        return copy_text("the index is taking in many changes");
+    }
     if (bounds.low > seen + 1) {
         // Changes were let go of before this program read them.
-        if (!vector_index_claim(index)) {
-            return copy_text("the index is being built");
+        pthread_rwlock_wrlock(&index->lock);
+        if (index->seen == seen) {
+            index->built = false;
         }
-        char *failure = sqlite_vector_build(db, gate, index);
-        pthread_mutex_unlock(&index->syncing);
-        return failure;
+        pthread_rwlock_unlock(&index->lock);
+        vector_index_build_later(database, index);
+        return copy_text("the index is being built");
     }
     SqliteChanges changes = {0};
     char *text = text_format(
@@ -2482,8 +2504,12 @@ static bool sqlite_vector_search(Connection *connection, const char *statement,
     // rows changed since it last did are added to those it proposes.
     SqliteChanges extra = {0};
     if (sqlite3_get_autocommit(db)) {
-        char *error = sqlite_vector_sync(db, gate, index);
+        char *error = sqlite_vector_sync(db, connection->database, gate, index, false);
         if (error != NULL) {
+            if (sql_log()) {
+                fprintf(stderr, "sql %s: the vector index of %s.%s is not used: %s\n",
+                        connection->database->name, index->table, index->column, error);
+            }
             free(error);
             return false;
         }
@@ -2493,6 +2519,7 @@ static bool sqlite_vector_search(Connection *connection, const char *statement,
         int64_t seen = index->seen;
         pthread_rwlock_unlock(&index->lock);
         if (!built) {
+            vector_index_build_later(connection->database, index);
             return false;
         }
         char *error = sqlite_vector_query(
@@ -4425,6 +4452,155 @@ static void vectors_made(Database *database, Connection *connection, const char 
         free(statements);
     }
     database->vectors = indexes;
+    // Each graph is built now, in the background, rather than at the first
+    // search: searches made meanwhile read every row.
+    for (size_t at = 0; at < indexes->count; at++) {
+        vector_index_build_later(database, &indexes->items[at]);
+    }
+}
+
+// MongoDB and Redis build their graphs in mongo.c and redis_tables.c.
+static char *mongo_vector_build(Database *database, VectorIndex *index);
+static char *redis_tables_vector_build(Connection *connection, VectorIndex *index);
+static char *redis_tables_vector_sync(Connection *connection, VectorIndex *index);
+
+typedef struct VectorBuild {
+    Database *database;
+    VectorIndex *index;
+} VectorBuild;
+
+static double vector_build_clock(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)now.tv_sec * 1000.0 + (double)now.tv_nsec / 1e6;
+}
+
+// A thread of its own building one graph, on a connection of its own (the
+// pool's; MongoDB's index keeps its own), holding `syncing` meanwhile.
+static void *vector_build_main(void *argument) {
+    VectorBuild *build = argument;
+    Database *database = build->database;
+    VectorIndex *index = build->index;
+    free(build);
+    double started = vector_build_clock();
+    pthread_mutex_lock(&index->syncing);
+    char *failure = NULL;
+    if (database->driver == DRIVER_MONGO) {
+        // The schema is made (or checked) first, under the database's lock.
+        pthread_mutex_lock(&database->lock);
+        pthread_mutex_unlock(&database->lock);
+        failure = mongo_vector_build(database, index);
+    } else {
+        // No schema: the database's first user made it, holding the lock
+        // this waits for.
+        // A graph already built only takes in the changes made since (many
+        // of them, or a search would have); one not built, worn or out of
+        // date is built from every row.
+        Connection *connection = NULL;
+        failure = connection_take(database, NULL, &connection);
+        if (failure == NULL) {
+            pthread_rwlock_rdlock(&index->lock);
+            bool current = index->built && !vector_index_worn(index);
+            pthread_rwlock_unlock(&index->lock);
+            bool sqlite = database->driver == DRIVER_SQLITE;
+            sqlite3 *db = sqlite ? ((Sqlite *)connection->handle)->db : NULL;
+            if (current) {
+                failure = sqlite ? sqlite_vector_sync(db, database, database, index, true)
+                                 : redis_tables_vector_sync(connection, index);
+                free(failure);
+                failure = NULL;
+                pthread_rwlock_rdlock(&index->lock);
+                current = index->built;
+                pthread_rwlock_unlock(&index->lock);
+            }
+            if (!current) {
+                failure = sqlite ? sqlite_vector_build(db, database, index)
+                                 : redis_tables_vector_build(connection, index);
+            }
+            connection_give_back(database, connection, connection->broken);
+        }
+    }
+    pthread_mutex_unlock(&index->syncing);
+    if (sql_log()) {
+        if (failure != NULL) {
+            fprintf(stderr, "sql %s: cannot build the vector index of %s.%s: %s\n",
+                    database->name, index->table, index->column, failure);
+        } else {
+            pthread_rwlock_rdlock(&index->lock);
+            size_t rows = index->graph.count - index->graph.deleted;
+            pthread_rwlock_unlock(&index->lock);
+            fprintf(stderr, "sql %s: built the vector index of %s.%s (%zu rows) in %.1f ms\n",
+                    database->name, index->table, index->column, rows,
+                    vector_build_clock() - started);
+        }
+    }
+    free(failure);
+    atomic_store_explicit(&index->building, false, memory_order_release);
+    return NULL;
+}
+
+// Builds an index's graph in the background, unless a build is under way
+// (or the index could not be set up).
+static void vector_index_build_later(Database *database, VectorIndex *index) {
+    if (database == NULL || index->table[0] == '\0' ||
+        atomic_exchange_explicit(&index->building, true, memory_order_acq_rel)) {
+        return;
+    }
+    VectorBuild *build = allocate_bytes(sizeof(VectorBuild));
+    build->database = database;
+    build->index = index;
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    pthread_t thread;
+    if (pthread_create(&thread, &attributes, vector_build_main, build) != 0) {
+        free(build);
+        atomic_store_explicit(&index->building, false, memory_order_release);
+    }
+    pthread_attr_destroy(&attributes);
+}
+
+typedef struct DatabaseOpen {
+    Database *database;
+    char *schema;
+} DatabaseOpen;
+
+static void *database_open_main(void *argument) {
+    DatabaseOpen *open = argument;
+    Connection *connection = NULL;
+    char *failure = connection_take(open->database, open->schema, &connection);
+    if (failure == NULL) {
+        connection_give_back(open->database, connection, false);
+    } else {
+        if (sql_log()) {
+            fprintf(stderr, "sql %s: cannot open the database at start: %s\n",
+                    open->database->name, failure);
+        }
+        free(failure);
+    }
+    free(open->schema);
+    free(open);
+    return NULL;
+}
+
+// Opens a database in the background (made or checked, its derived indexes
+// added and its vector indexes started), when the program starts.
+static void database_open_later(Database *database, const char *schema) {
+    if (database->ready) {
+        return;
+    }
+    DatabaseOpen *open = allocate_bytes(sizeof(DatabaseOpen));
+    open->database = database;
+    open->schema = copy_text(schema);
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    pthread_t thread;
+    if (pthread_create(&thread, &attributes, database_open_main, open) != 0) {
+        free(open->schema);
+        free(open);
+    }
+    pthread_attr_destroy(&attributes);
 }
 
 // Says which derived indexes the database has that this program does not
