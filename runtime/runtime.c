@@ -5695,7 +5695,34 @@ static bool zone_footer(ZoneData *zone, const char *footer, int64_t from) {
 
 // The zone in the TZif file at `path`, as described above, or NULL with
 // `*error` set.
+String *destrier_local_zone(void);
+
 List *destrier_zone_data(String *path, const TypeInfo *info, String **error) {
+#ifdef DESTRIER_WEB
+    // In a page there are no zone files: the browser works out the zone's
+    // changes (from 1970 to 2100) from its own database.
+    const char *base = "/usr/share/zoneinfo/";
+    if (strncmp(path->bytes, base, strlen(base)) == 0 || strcmp(path->bytes, "/etc/localtime") == 0) {
+        String *named = strcmp(path->bytes, "/etc/localtime") == 0
+                            ? destrier_local_zone()
+                            : string_from_c(path->bytes + strlen(base));
+        int32_t numbers = destrier_web_zone_changes(named->bytes, (int32_t)named->length);
+        destrier_release(named);
+        if (numbers < 2) {
+            *error = string_from_c("the browser does not know this time zone");
+            return NULL;
+        }
+        double *values = allocate_bytes((size_t)numbers * sizeof *values);
+        destrier_web_zone_copy(values);
+        List *list = destrier_list_new(info, numbers);
+        int64_t *words = (int64_t *)list->data;
+        for (int32_t index = 0; index < numbers; index++) {
+            words[index] = (int64_t)values[index] * 2 + 1;
+        }
+        free(values);
+        return list;
+    }
+#endif
     FILE *file = fopen(path->bytes, "rb");
     if (file == NULL) {
         *error = string_from_c(strerror(errno));
@@ -5836,6 +5863,16 @@ void destrier_pause(int64_t word) {
 // The name of the system's zone: TZ when set, else where /etc/localtime
 // points inside the zone database, else "local" (meaning /etc/localtime).
 String *destrier_local_zone(void) {
+#ifdef DESTRIER_WEB
+    // In a page: the browser's zone, by its name in the database.
+    char name[256];
+    int32_t written = destrier_web_local_zone(name, (int32_t)sizeof name - 1);
+    if (written <= 0 || written >= (int32_t)sizeof name) {
+        return string_from_c("UTC");
+    }
+    name[written] = '\0';
+    return string_from_c(name);
+#else
     const char *variable = getenv("TZ");
     if (variable != NULL && variable[0] != '\0') {
         return string_from_c(variable[0] == ':' ? variable + 1 : variable);
@@ -5850,6 +5887,7 @@ String *destrier_local_zone(void) {
         }
     }
     return string_from_c("local");
+#endif
 }
 
 // The code point of the first character of a string; -1 for "".
