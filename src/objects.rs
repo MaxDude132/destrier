@@ -172,7 +172,11 @@ fn target_machine(description: &Machine) -> Result<TargetMachine, String> {
             &triple,
             &description.cpu,
             &description.features,
-            OptimizationLevel::Default,
+            if crate::driver::light_optimization() {
+                OptimizationLevel::Less
+            } else {
+                OptimizationLevel::Default
+            },
             RelocMode::PIC,
             CodeModel::Default,
         )

@@ -9,7 +9,7 @@
 | `dst run file.dst [arguments]` | Compiles the program to a temporary native executable and runs it. Arguments after the file go to the program (`arguments()` in the [`system`](../library/system.md) module) |
 | `dst build file.dst` | Writes the native executable next to the file, named after it (`./file`) |
 | `dst build --target web page.dst` | Compiles a [page](../library/browser.md) to WebAssembly: writes the folder `page-web/` next to the file, with `index.html`, `page.wasm` and `destrier.js`, ready to serve as static files. Needs clang with the WebAssembly target and wasi-libc (see [Building for the browser](../library/browser.md#building-for-the-browser)) |
-| `dst dev [--port 8000] page.dst` | Builds a page, serves it at `http://127.0.0.1:8000/`, and rebuilds it and reloads the browser each time one of its files is saved. Given a server with `Server(frontend = ...)`, builds and runs the server instead, restarting it on each save; the server serves the page. Reloads are sent from the next port (8001) |
+| `dst dev [--port 8000] page.dst` | Builds a page, serves it at `http://127.0.0.1:8000/`, and rebuilds it and reloads the browser each time one of its files is saved. Given a server with `Server(frontend = ...)`, builds and runs the server instead, restarting it on each save; the server serves the page. Reloads are sent from the next port (8001). A server is optimized less than by `dst build` (`DESTRIER_OPTIMIZE=light`), to restart sooner |
 | `dst coverage [--lcov file] [--html folder] file.dst [arguments]` | Runs the program like `dst run`, counting how many times each line of code runs, then prints which lines ran, per file, on standard error; `--lcov` also writes them in the LCOV format, `--html` as a report to open in a browser (see [Debugging and coverage](debugging.md#coverage)) |
 | `dst debug` | The debugger, for editors: speaks the Debug Adapter Protocol on standard input and output, and builds and runs the file an editor's `launch` names (see [Debugging and coverage](debugging.md)) |
 | `dst --version` | The version; nightly builds add their commit and date |
@@ -89,6 +89,8 @@ For programs built by `dst`:
 | `DESTRIER_FRAME_POINTERS=0` | Set when running `dst build` or `dst run`: builds the program without frame pointers, a few percent faster on code that is mostly calls to tiny functions, but no longer readable by profilers' call graphs (see [profiling](profiling.md)) |
 | `DESTRIER_COVERAGE_FILE=path` | Set by `dst coverage`: where a program built with coverage counters writes them when it ends |
 | `DESTRIER_DEBUG=path` | Set by `dst debug`: the socket where a program built for the debugger finds it |
+| `DESTRIER_OPTIMIZE=light` | Set when running `dst build` or `dst run`: optimizes the program less (LLVM's `-O1` instead of `-O2`), so it builds sooner and may run a little slower. `dst dev` sets it for the servers it builds; `DESTRIER_OPTIMIZE=full dst dev ...` builds them as `dst build` does |
+| `DESTRIER_RUNTIME_WHOLE=1` | Set when running `dst build` or `dst run`: compiles the runtime in one piece, on one core, even with GCC, for comparing timings (it is only compiled when not in the cache) |
 | `DESTRIER_OBJECT_PARTS=1` | Set when running `dst build` or `dst run`: writes the program's object in one piece, on one thread, rather than in parts on every core, for comparing timings |
 | `DESTRIER_SPLIT=0` | Set when running `dst build` or `dst run`: never runs the calls of one statement apart (see [effects](../language/effects.md#calls-inside-one-statement)), for comparing timings |
 | `DESTRIER_WEB_CC=path` | The clang `dst build --target web` uses (default: the first `clang`, `clang-20` ... `clang-17` that targets WebAssembly) |
@@ -98,7 +100,7 @@ For `dst` itself:
 
 | Variable | Effect |
 | --- | --- |
-| `CC` | The C compiler used to link programs |
+| `CC` | The C compiler that compiles the runtime and links programs. With GCC, the runtime is compiled on every core (its link-time optimization, in parts) |
 | `DESTRIER_CACHE=path` | Where `dst` keeps what it reuses between builds (default: `$XDG_CACHE_HOME/destrier`, `~/Library/Caches/destrier` on macOS, `~/.cache/destrier`): the compiled runtime, the program's own object, in parts (rebuilt only when one of its files changes, so a server is not compiled again when only its page did; after an edit, only the parts whose code changed are written again), and a server's admin page and frontend (its WebAssembly and its renderer), rebuilt only when their files, the admin's tables and `@admin.table` classes, or `dst` itself change. Unused for 30 days, they are deleted, and past 60 files of a kind (136 parts of programs) the least recently used go. `off` builds everything every time |
 | `DESTRIER_PROBES=debug` | Set by `dst debug` when it runs `dst build`: builds the program for the debugger (see [Debugging and coverage](debugging.md)), with `DESTRIER_PROBES_LINES=path` naming where to write its table of lines of code |
 | `DESTRIER_BUILD_TIMES=1` | `dst build` and `dst run` print how long each part of the build took (the program's checks, its LLVM code and object, the runtime, the link, each page), to see where a slow build's time goes |
