@@ -170,5 +170,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Video and sound in a window, decoded by the `ffmpeg` program; graphics players (`play_media`...), ui controls; `dst bundle` ships ffmpeg from `DESTRIER_FFMPEG` | 2026-12-19 | [item 208](spec-questions.md#item-208) |
 | Italic (slanted), tooltips, nested menus and input methods in a window | 2026-12-19 | [item 209](spec-questions.md#item-209) |
 | Screen readers in a window, through AccessKit in a library loaded at run time | 2026-12-19 | [item 210](spec-questions.md#item-210) |
+| `dst fix` rewrites tables, selects, labels and other input kinds into widgets | 2026-12-19 | [item 211](spec-questions.md#item-211) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

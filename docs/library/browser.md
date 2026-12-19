@@ -127,13 +127,18 @@ The browser module's HTML elements (`div`, `h1`, `p`, `button`, `a`, `input`...)
 | `span`, `small`, `label`, `strong`, `em` | `text(...)` (`bold = true` for `strong`), or a `row` when it holds several pieces |
 | `button`, `a(href)`, `link_to(url)` | `button(text, on_click = ...)`, `link(text, to = url)` |
 | `img(src, alt)`, `hr` | `image(source, description)`, `divider()` |
-| `input`, `textarea` | `text_field`, `text_area` (`on_input` becomes `on_change`) |
+| `input`, `textarea` | `text_field`, `text_area` (`on_input` becomes `on_change`); `kind = "password"`, `"email"`, `"number"`, `"search"`, `"url"`, `"tel"` give the field's `FieldKind` |
+| `input(kind = "checkbox", checked, on_check)` | `checkbox(checked, on_change = ...)` |
+| `input(kind = "submit", value)` | `button(value)` (sending the form's message) |
+| `label(label_for = id) { "Name" }` and the field with that `id`, or `label { field "Name" }` | the field with `label = "Name"` |
+| `select(value, on_change) { option(value) { text } ... }` | `select(value, [values...], names = Map(value -> text), on_change = ...)`; options made by a `for` stay a `for` |
+| `table { caption thead tbody tfoot tr th td }` | `table(headers = [...], rows = [[cells], for ... { [cells] }], label = caption)`: the first row of `th` texts gives the headers, each other `tr` a list of its cells (a cell's text as `text(...)`, several pieces as a `row`) |
 | `form(on_submit = M)` | a `column` whose text fields send `M` on Enter and whose buttons sending nothing send `M` |
 | `canvas(scene, ...)` of graphics | `drawing(scene, ...)` |
 | `unsafe_html(markup)` | `on_target(web = web_html(markup), other = text(""))` |
 | `Page`, `Html`, `PageTest`, `PageRoute` | `App`, `Ui`, `AppTest`, `Route` |
 
-`id`, `tooltip` (`title`), `hidden` and `on_click` carry over. Each CSS class becomes a function giving a `Style`, written empty at the end of the file for the look to be filled in (`classes = "card"` becomes `style = card_style()`): classes mean nothing in a window. A file is rewritten whole or not at all: when an element or an attribute has no widget (a `table` of elements, `aria`, a `style` text, `select` with `option`s, a form read into a class), `dst fix` leaves the file as it was and names each one, to be written with widgets by hand ([table](ui.md#collections-and-overlays), [select](ui.md#inputs), [web_html](ui.md#rich-content)...). A file whose own function has a widget's name (`fun drawing(...)`) must rename it first.
+`id`, `tooltip` (`title`), `hidden` and `on_click` carry over, `disabled` becomes `enabled = !...`, and `name` and `autocomplete` (only a submitted HTML form reads them) are dropped. Each CSS class becomes a function giving a `Style`, written empty at the end of the file for the look to be filled in (`classes = "card"` becomes `style = card_style()`): classes mean nothing in a window. A file is rewritten whole or not at all: when an element or an attribute has no widget (a cell spanning columns, `aria`, a `style` text, an `input` of kind `range`, `radio` or `file`, a form read into a class with `on_submit_form`), `dst fix` leaves the file as it was and names each one, to be written with widgets by hand ([table](ui.md#collections-and-overlays), [select](ui.md#inputs), [web_html](ui.md#rich-content)...). A file whose own function has a widget's name (`fun drawing(...)`) must rename it first.
 
 ## Commands
 
