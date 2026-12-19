@@ -1549,6 +1549,10 @@ class App<S, M> {
     paths: List<String>? = none
     paths_from: List<String> = []
     theme: Theme = Theme()
+    // Where fetches of paths (`fetch("/api/items")`) go in a window:
+    // `server = "https://example.com"` asks `https://example.com/api/items`.
+    // In a page, paths reach the server of the page, and this is not used.
+    server: String = ""
     // The theme used when the system is set to dark mode; none keeps
     // `theme` always.
     dark_theme: Theme? = none
@@ -1752,6 +1756,32 @@ class WindowTest<S, M> {
     app: App<S, M>
     desk: Desk<S>
     clipboard: String = ""
+    // The fetches waiting for an answer (see `answer`), oldest first.
+    fetches: List<Order<Felt<M>>> = []
+
+    // The URLs the waiting fetches ask, oldest first: "GET https://...".
+    fun fetched() -> List<String> {
+        fun asked(order: Order<Felt<M>>) -> String {
+            match order {
+                Order.Fetch { method, url, .. } => "{method} {url}"
+                _ => ""
+            }
+        }
+        self.fetches.map(asked)
+    }
+
+    // The window after the oldest waiting fetch got an answer of `status`
+    // and `body` (status 0: no answer, `body` saying why); unchanged when
+    // none waits.
+    fun answer(status: Int, body: String) -> WindowTest<S, M> {
+        match self.fetches.first() {
+            Order.Fetch { done, .. } => {
+                fetched = if status == 0 { Fetched(0, "", problem = body) } else { Fetched(status, body) }
+                self.with(fetches = self.fetches.skip(1)).felt(done(fetched))
+            }
+            _ => self
+        }
+    }
 
     // The URL the window shows (links and `go` change it).
     fun url() -> String {
@@ -1810,6 +1840,7 @@ class WindowTest<S, M> {
                 Order.Send { message } => sofar.felt(message)
                 Order.Copy { text } => sofar.with(clipboard = text)
                 Order.Paste { done } => sofar.felt(done(sofar.clipboard))
+                Order.Fetch { .. } => sofar.with(fetches = sofar.fetches.append(order))
                 _ => sofar
             }
         }
@@ -3464,8 +3495,19 @@ private fun obeyed<S, M>(
         }
         match command {
             Command.Fetch { method, url, body, headers, done } => {
-                failed = Fetched(0, "", "fetch is not yet available on the desktop")
-                with(Order.Send(Felt.Message(done(failed))))
+                fun answered(fetched: Fetched) -> Felt<M> {
+                    Felt.Message(done(fetched))
+                }
+                fun failed(problem: String) -> Moved<Desk<S>, Felt<M>> {
+                    with(Order.Send(answered(Fetched(0, "", problem = problem))))
+                }
+                if headers.contains_key("x-destrier-upload") {
+                    failed("`upload` sends a file chosen in a page: a window has no file input")
+                } else if url.starts_with("/") && app.server.is_empty() {
+                    failed("`{url}` is a path: in a window, `App(server = ...)` says where paths go")
+                } else {
+                    with(Order.Fetch(method, server_url(app.server, url), body, headers, answered))
+                }
             }
             Command.After { milliseconds, message } => with(
                 Order.After(milliseconds, Felt.Message(message)),
@@ -3488,6 +3530,14 @@ private fun obeyed<S, M>(
         }
     }
     commands.fold(stay(app, desk), obey)
+}
+
+// `url`, put after `server` when it is a path (`/api/items`).
+private fun server_url(server: String, url: String) -> String {
+    if !url.starts_with("/") || server.is_empty() {
+        return url
+    }
+    if server.ends_with("/") { server.slice(0, server.length() - 1) + url } else { server + url }
 }
 
 // (Given the app, so that the compiler knows `M`.)

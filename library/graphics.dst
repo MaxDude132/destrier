@@ -22,7 +22,7 @@
 // elements: `canvas(scene, width, height)`, its clicks sent to the page's
 // `update`.
 
-from browser import Html, Attribute, Handler
+from browser import Html, Attribute, Handler, Fetched
 from sound import SoundCommand, perform
 from time import Instant
 
@@ -780,6 +780,14 @@ enum Command<M> {
     Clock { done: (Instant) -> M }
     // Sends `message` once, `milliseconds` later (see `after`).
     After { milliseconds: Int, message: M }
+    // An HTTP request; `done` gets its answer (see `fetch`).
+    Fetch {
+        method: String
+        url: String
+        body: String
+        headers: Map<String, String>
+        done: (Fetched) -> M
+    }
 
     // A sound command, as one of the app's: `[play(asset("ding.ogg"))]`.
     fun from(sound: SoundCommand) -> Command<M> {
@@ -833,6 +841,22 @@ fun paste<M>(done: (String) -> M) -> Command<M> {
 // `after`. For a steady tick, see `App.every`.
 fun after<M>(milliseconds: Int, message: M) -> Command<M> {
     Command.After(milliseconds, message)
+}
+
+// An HTTP request, as `browser`'s `fetch`: `done` gets the answer's status
+// and body, or status 0 and why there is none (no network, refused). It
+// runs beside the app, which keeps drawing and taking events meanwhile. A
+// body is sent as JSON unless a `content-type` header says otherwise. In a
+// page, the browser sends it, so a path (`/api/items`) reaches the server
+// of the page; in a window, a URL needs its server (`https://...`).
+fun fetch<M>(
+    url: String,
+    done: (Fetched) -> M,
+    method: String = "GET",
+    body: String = "",
+    headers: Map<String, String> = Map(),
+) -> Command<M> {
+    Command.Fetch(method, url, body, headers, done)
 }
 
 // A repeating timer of `App.every`: `message` every `milliseconds`.
@@ -943,6 +967,33 @@ class AppTest<S, M> {
     timers: List<Timer<M>> = []
     // What `copy` put on the clipboard, and what `paste` reads.
     clipboard: String = ""
+    // The fetches waiting for an answer (see `answer`), oldest first.
+    fetches: List<Command<M>> = []
+
+    // The URLs the waiting fetches ask, oldest first: "GET https://...".
+    fun fetched() -> List<String> {
+        fun asked(command: Command<M>) -> String {
+            match command {
+                Command.Fetch { method, url, .. } => "{method} {url}"
+                _ => ""
+            }
+        }
+        self.fetches.map(asked)
+    }
+
+    // The app after the oldest waiting fetch got an answer of `status` and
+    // `body` (status 0: no answer, `body` saying why); unchanged when none
+    // waits.
+    fun answer(status: Int, body: String) -> AppTest<S, M> {
+        match self.fetches.first() {
+            Command.Fetch { done, .. } => {
+                fetched = if status == 0 { Fetched(0, "", problem = body) } else { Fetched(status, body) }
+                rest = self.fetches.skip(1)
+                self.with(fetches = rest).send(done(fetched))
+            }
+            _ => self
+        }
+    }
 
     // The app after `milliseconds` more: the timers of `after` and `every`
     // due by then send their messages, in the order they come, and the
@@ -1095,6 +1146,7 @@ private fun served<S, M>(test: AppTest<S, M>) -> AppTest<S, M> {
             Command.After { milliseconds, message } => {
                 sofar.with(timers = sofar.timers.append(Timer(sofar.waited + milliseconds, message)))
             }
+            Command.Fetch { .. } => sofar.with(fetches = sofar.fetches.append(command))
             _ => sofar.with(run = sofar.run.append(command))
         }
     }
@@ -1239,6 +1291,13 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
                 waiting = sofar.running.waiting.with(at, command)
                 Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("after", at, "{milliseconds}", ""))
             }
+            // "fetch number": "METHOD URL", then a line per header, as the
+            // key; the body as the value.
+            Command.Fetch { method, url, body, headers, .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                asked = "{method} {url}\n{fetch_headers(body, headers)}"
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("fetch", at, asked, body))
+            }
             _ => sofar
         }
     }
@@ -1255,6 +1314,25 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
         text = asked.text + request("every", 0, wanted.map(shown_period).join(","), "")
         Requests(asked.running.with(periods = wanted), text)
     }
+}
+
+// The headers of a fetch, a line each, with `content-type` JSON when it
+// sends a body without saying its type.
+private fun fetch_headers(body: String, headers: Map<String, String>) -> String {
+    fun typed(found: Bool, each: Pair<String, String>) -> Bool {
+        found || each.first.lowercase() == "content-type"
+    }
+    given = if body.is_empty() || headers.entries().fold(false, typed) {
+        headers
+    } else {
+        headers.with("content-type", "application/json")
+    }
+    fun line(each: Pair<String, String>) -> String {
+        name = each.first.replace("\n", " ")
+        value = each.second.replace("\n", " ")
+        "{name}: {value}"
+    }
+    given.entries().map(line).join("\n")
 }
 
 // The state after `step`, its `Send` commands handled; the other commands.
@@ -1365,6 +1443,16 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
         // "clock number nanoseconds": what `clock` asked for.
         "clock" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
             Command.Clock { done } => done(Instant((lines.get(2) ?? "").to_int() ?? 0))
+            _ => none
+        }
+        // "fetched number status text": what `fetch` asked for; status 0
+        // and why when there was no answer.
+        "fetched" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.Fetch { done, .. } => {
+                status = (lines.get(2) ?? "").to_int() ?? 0
+                text = lines.skip(3).join("\n")
+                done(if status == 0 { Fetched(0, "", problem = text) } else { Fetched(status, text) })
+            }
             _ => none
         }
         // "loaded number found value": what `load` asked for.

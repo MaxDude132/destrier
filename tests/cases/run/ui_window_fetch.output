@@ -1,0 +1,5 @@
+0 `/api/items` is a path: in a window, `App(server = ...)` says where paths go
+loading
+["GET https://example.com/api/items"]
+200 [1, 2]
+0 refused

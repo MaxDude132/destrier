@@ -557,3 +557,109 @@ App(0, view, update).start()
         image.at(50, below_button + 80)
     );
 }
+
+/// Answers each HTTP request on `listener` with `body`, until the test
+/// ends; the request lines it got go to `asked`.
+fn serve_text(
+    listener: std::net::TcpListener,
+    body: &'static str,
+) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    use std::io::{Read, Write};
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = asked.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            // The head, then as much body as `content-length` says.
+            while let Ok(read) = stream.read(&mut chunk) {
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&request).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|line| {
+                            let lower = line.to_lowercase();
+                            lower
+                                .strip_prefix("content-length:")
+                                .map(|value| value.trim().to_string())
+                        })
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&request).to_string();
+            kept.lock().unwrap().push(text);
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(answer.as_bytes());
+        }
+    });
+    asked
+}
+
+#[test]
+fn a_window_fetches_paths_from_its_server() {
+    let work = work("fetch");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = serve_text(listener, "[\"tea\", \"jam\"]");
+    std::fs::write(
+        work.join("shop.dst"),
+        format!(
+            r##"from ui import App, Ui, Step, Fetched, column, text, fetch, save
+
+enum Msg {{
+    Got {{ answer: Fetched }}
+}}
+
+fun view(shown: String) -> Ui<Msg> {{
+    column {{
+        text(shown)
+    }}
+}}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {{
+    match message {{
+        Msg.Got {{ answer }} => Step(answer.body, [save("answer", "{{answer.status}} {{answer.body}}")])
+    }}
+}}
+
+asked = fetch("/api/items", Msg.Got, method = "POST", body = "\{{\"q\": 1}}")
+App("", view, update, server = "http://127.0.0.1:{port}", run = [asked]).start()
+"##
+        ),
+    )
+    .unwrap();
+    let data = work.join("data");
+    let variables = [("DESTRIER_APP_DATA", data.as_path())];
+    if capture_with(&work, "shop.dst", 1, &variables).is_none() {
+        return;
+    }
+    assert_eq!(
+        std::fs::read_to_string(data.join("answer")).unwrap(),
+        "200 [\"tea\", \"jam\"]"
+    );
+    let requests = asked.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].starts_with("POST /api/items HTTP/1.1\r\n"),
+        "{}",
+        requests[0]
+    );
+    assert!(
+        requests[0]
+            .to_lowercase()
+            .contains("content-type: application/json")
+    );
+    assert!(requests[0].ends_with("{\"q\": 1}"), "{}", requests[0]);
+}

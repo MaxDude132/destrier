@@ -1228,6 +1228,28 @@ async function runApp(instance, memory, root, settings) {
           send(`clock\n${number}\n${Date.now()}000000`);
           requestAnimationFrame(show);
         });
+      } else if (kind === "fetch") {
+        // "METHOD URL", then a header a line; the body.
+        const [asked, ...lines] = key.split("\n");
+        const space = asked.indexOf(" ");
+        const headers = {};
+        for (const line of lines) {
+          const colon = line.indexOf(":");
+          if (colon > 0) headers[line.slice(0, colon).trim()] = line.slice(colon + 1).trim();
+        }
+        const method = asked.slice(0, space);
+        const answer = (text) => {
+          send(`fetched\n${number}\n${text}`);
+          requestAnimationFrame(show);
+        };
+        fetch(asked.slice(space + 1), {
+          method,
+          headers,
+          body: method === "GET" || method === "HEAD" ? undefined : value,
+        }).then(
+          (response) => response.text().then((body) => answer(`${response.status}\n${body}`)),
+          (problem) => answer(`0\n${problem}`),
+        );
       } else if (kind === "copy") {
         navigator.clipboard?.writeText(key).catch(() => {});
       } else if (kind === "paste") {

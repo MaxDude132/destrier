@@ -1,0 +1,31 @@
+// Fetches in a window: paths go to `App(server = ...)`, and wait for an
+// answer that the test gives.
+from ui import App, Ui, Step, Fetched, column, button, text, fetch
+
+enum Msg {
+    Load
+    Got { answer: Fetched }
+}
+
+fun view(shown: String) -> Ui<Msg> {
+    column(padding = 0) {
+        button("Load", on_click = Msg.Load)
+        text(shown)
+    }
+}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Load => Step("loading", [fetch("/api/items", Msg.Got)])
+        Msg.Got { answer } => Step("{answer.status} {answer.body}{answer.problem}")
+    }
+}
+
+plain = App("", view, update)
+lone = plain.test().window().tap(20.0, 15.0)
+print(lone.state())
+served = App("", view, update, server = "https://example.com/").test().window().tap(20.0, 15.0)
+print(served.state())
+print(served.fetched())
+print(served.answer(200, "[1, 2]").state())
+print(served.answer(0, "refused").state())
