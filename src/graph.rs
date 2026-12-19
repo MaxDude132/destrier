@@ -1925,6 +1925,7 @@ impl<'a> Analyzer<'a> {
                 | "json_quoted"
                 | "json_tokens"
                 | "json_build"
+                | "json_decode"
                 | "json_token_position"
                 | "arguments"
                 | "environment"

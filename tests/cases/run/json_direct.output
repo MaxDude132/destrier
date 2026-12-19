@@ -1,0 +1,115 @@
+{"name":"a","tags":["x","y"],"weight":3,"on":true,"points":[{"x":1,"y":2.5}],"children":[{"name":"b","tags":[],"weight":null,"on":false,"points":[],"children":[]}]}
+ints: $: expected an array, found an object
+default: $.a: expected a whole number, found null or nothing
+floats: $: expected an array, found an object
+text: $: expected text, found an object
+{"name":"a","tags":["x"],"weight":null,"on":true,"points":[],"children":[]}
+ints: $: expected an array, found an object
+default: $.a: expected a whole number, found null or nothing
+floats: $: expected an array, found an object
+text: $: expected text, found an object
+node: $.weight: expected a whole number, found the number 1.5
+ints: $: expected an array, found an object
+default: $.a: expected a whole number, found null or nothing
+floats: $: expected an array, found an object
+text: $: expected text, found an object
+{"name":"a","tags":["x"],"weight":1000,"on":true,"points":[],"children":[]}
+ints: $: expected an array, found an object
+default: $.a: expected a whole number, found null or nothing
+floats: $: expected an array, found an object
+text: $: expected text, found an object
+{"name":"aé\n","tags":["x"],"weight":null,"on":true,"points":[],"children":[]}
+ints: $: expected an array, found an object
+default: $.a: expected a whole number, found null or nothing
+floats: $: expected an array, found an object
+text: $: expected text, found an object
+node: $.tags[1]: expected text, found the number 3
+ints: $: expected an array, found an object
+default: $.a: expected a whole number, found null or nothing
+floats: $: expected an array, found an object
+text: $: expected text, found an object
+node: $: unexpected `x` after the value, at character 63
+ints: $: unexpected `x` after the value, at character 63
+default: $: unexpected `x` after the value, at character 63
+floats: $: unexpected `x` after the value, at character 63
+text: $: unexpected `x` after the value, at character 63
+node: $: expected an object, found an array
+[1, 2, -3, 9007199254740991]
+default: $: expected an object, found an array
+[1.0, 2.0, -3.0, 9007199254740991.0]
+text: $: expected text, found an array
+node: $: expected an object, found an array
+ints: $[0]: expected a whole number, found the number 1.5
+default: $: expected an object, found an array
+[1.5, 2.0]
+text: $: expected text, found an array
+node: $.name: expected text, found null or nothing
+ints: $: expected an array, found an object
+1 5
+floats: $: expected an array, found an object
+text: $: expected text, found an object
+node: $.name: expected text, found null or nothing
+ints: $: expected an array, found an object
+1 2
+floats: $: expected an array, found an object
+text: $: expected text, found an object
+node: $: expected an object, found text
+ints: $: expected an array, found text
+default: $: expected an object, found text
+floats: $: expected an array, found text
+hiA
+node: $.name: expected text, found null or nothing
+ints: $: expected an array, found an object
+default: $.b: expected a whole number, found the number 2.5
+floats: $: expected an array, found an object
+text: $: expected text, found an object
+node: $: expected a value, found `}` at character 27
+ints: $: expected a value, found `}` at character 27
+default: $: expected a value, found `}` at character 27
+floats: $: expected a value, found `}` at character 27
+text: $: expected a value, found `}` at character 27
+{"name":"deep","tags":[],"weight":null,"on":false,"points":[],"children":[{"name":"x","tags":["été","😀"],"weight":null,"on":true,"points":[{"x":-0.5,"y":1}],"children":[]}]}
+ints: $: expected an array, found an object
+default: $.a: expected a whole number, found null or nothing
+floats: $: expected an array, found an object
+text: $: expected text, found an object
+node: $.on: expected true or false, found text
+ints: $: expected an array, found an object
+default: $.a: expected a whole number, found null or nothing
+floats: $: expected an array, found an object
+text: $: expected text, found an object
+node: $.tags: expected an array, found null or nothing
+ints: $: expected an array, found an object
+default: $.a: expected a whole number, found null or nothing
+floats: $: expected an array, found an object
+text: $: expected text, found an object
+node: $.points[0].y: expected a number, found null or nothing
+ints: $: expected an array, found an object
+default: $.a: expected a whole number, found null or nothing
+floats: $: expected an array, found an object
+text: $: expected text, found an object
+node: $: expected an object, found an array
+ints: $[3]: expected a whole number, found the number 1.2345678901234567e+19
+default: $: expected an object, found an array
+[1.0, 2.0, 100.0, 1.2345678901234567e+19]
+text: $: expected text, found an array
+node: $: expected an object, found an array
+[]
+default: $: expected an object, found an array
+[]
+text: $: expected text, found an array
+node: $.name: expected text, found null or nothing
+ints: $: expected an array, found an object
+default: $.a: expected a whole number, found the number 9007199254740992.0
+floats: $: expected an array, found an object
+text: $: expected text, found an object
+node: $.name: expected text, found null or nothing
+ints: $: expected an array, found an object
+-1 5
+floats: $: expected an array, found an object
+text: $: expected text, found an object
+node: $.name: expected text, found null or nothing
+ints: $: expected an array, found an object
+1 5
+floats: $: expected an array, found an object
+text: $: expected text, found an object

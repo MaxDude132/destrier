@@ -1,0 +1,70 @@
+// parse<T> reading values straight from the text (spec item 185): the
+// same values, and the same problems, as reading through a Json value.
+
+from json import parse, to_json
+
+class Point {
+    x: Float
+    y: Float
+}
+
+class Node {
+    name: String
+    tags: List<String>
+    weight: Int?
+    on: Bool
+    points: List<Point>
+    children: List<Node>
+}
+
+class WithDefault {
+    a: Int
+    b: Int = 5
+}
+
+fun show(text: String) {
+    match parse<Node>(text) {
+        Failure(problem) => print("node: {problem.path}: {problem.message}")
+        node => print(to_json(node))
+    }
+    match parse<List<Int>>(text) {
+        Failure(problem) => print("ints: {problem.path}: {problem.message}")
+        got => print(got)
+    }
+    match parse<WithDefault>(text) {
+        Failure(problem) => print("default: {problem.path}: {problem.message}")
+        got => print("{got.a} {got.b}")
+    }
+    match parse<List<Float>>(text) {
+        Failure(problem) => print("floats: {problem.path}: {problem.message}")
+        got => print(got)
+    }
+    match parse<String>(text) {
+        Failure(problem) => print("text: {problem.path}: {problem.message}")
+        got => print(got)
+    }
+}
+
+show("\{\"name\":\"a\",\"tags\":[\"x\",\"y\"],\"weight\":3,\"on\":true,\"points\":[\{\"x\":1,\"y\":2.5}],\"children\":[\{\"name\":\"b\",\"tags\":[],\"weight\":null,\"on\":false,\"points\":[],\"children\":[], \"extra\": \{\"q\":[1,2,\{}]}}]}")
+show("\{\"name\":\"a\",\"tags\":[\"x\"],\"on\":true,\"points\":[],\"children\":[]}")
+show("\{\"name\":\"a\",\"tags\":[\"x\"],\"weight\":1.5,\"on\":true,\"points\":[],\"children\":[]}")
+show("\{\"name\":\"a\",\"tags\":[\"x\"],\"weight\":1e3,\"on\":true,\"points\":[],\"children\":[]}")
+show("\{\"name\":\"a\\u00e9\\n\",\"name\":\"dup\",\"tags\":[\"x\"],\"on\":true,\"points\":[],\"children\":[]}")
+show("\{\"name\":\"a\",\"tags\":[\"x\", 3],\"on\":true,\"points\":[],\"children\":[]}")
+show("\{\"name\":\"a\",\"tags\":[\"x\"],\"on\":true,\"points\":[],\"children\":[]} x")
+show("[1, 2, -3, 9007199254740991]")
+show("[1.5, 2]")
+show("\{\"a\": 1}")
+show("\{\"a\": 1, \"b\": 2}")
+show("\"hi\\u0041\"")
+show("\{\"a\": 1, \"b\": 2.5}")
+show("\{\"a\": 1, \"b\": 2, \"c\": [1, }")
+show("\{\"name\":\"deep\",\"tags\":[],\"on\":false,\"points\":[],\"children\":[\{\"name\":\"x\",\"tags\":[\"\\u00e9t\\u00e9\",\"\\ud83d\\ude00\"],\"on\":true,\"points\":[\{\"y\":1,\"x\":-0.5}],\"children\":[]}]}")
+show("\{\"name\":\"a\",\"tags\":[\"x\"],\"on\":\"yes\",\"points\":[],\"children\":[]}")
+show("\{\"name\":\"a\",\"tags\":null,\"on\":true,\"points\":[],\"children\":[]}")
+show("\{\"name\":\"a\",\"tags\":[],\"on\":true,\"points\":[\{\"x\":1}],\"children\":[]}")
+show("[1, 2.0, 1e2, 12345678901234567890]")
+show("  [ ]  ")
+show("\{\"a\": 9007199254740993}")
+show("\{\"a\": -1, \"unknown\": [true, false, null, \"s\", \{\"k\": [1.5e-3]}]}")
+show("\{\"a\": 1, \"a\": 2}")

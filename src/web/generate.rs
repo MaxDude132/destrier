@@ -1755,8 +1755,20 @@ impl Generator {
         let mut routes = Vec::new();
         for placed in &gathered.routes {
             let handler = self.route(placed);
+            // A path with `{name}` parts is split here, once, rather than
+            // with every request.
+            let parts = if placed.path.contains('{') {
+                let parts: Vec<String> = placed
+                    .path
+                    .split('/')
+                    .map(|part| format!("\"{}\"", escape(part)))
+                    .collect();
+                format!(", parts = [{}]", parts.join(", "))
+            } else {
+                String::new()
+            };
             routes.push(format!(
-                "{route_class}(\"{}\", \"{}\", {handler})",
+                "{route_class}(\"{}\", \"{}\", {handler}{parts})",
                 placed.route.method,
                 escape(&placed.path)
             ));
