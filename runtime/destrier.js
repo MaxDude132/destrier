@@ -1250,6 +1250,8 @@ async function runApp(instance, memory, root, settings) {
           (response) => response.text().then((body) => answer(`${response.status}\n${body}`)),
           (problem) => answer(`0\n${problem}`),
         );
+      } else if (kind === "open") {
+        window.open(key, "_blank", "noopener");
       } else if (kind === "download") {
         const answer = (text) => {
           send(`downloaded\n${number}\n${text}`);

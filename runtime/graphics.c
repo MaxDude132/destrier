@@ -34,6 +34,8 @@ static void sound_pause(bool paused);
 
 #ifndef DESTRIER_WEB
 #include <dlfcn.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include "webgpu/wgpu.h"
 // wgpu-native's own functions have no proc types in its header.
 typedef WGPUBool (*WGPUProcDevicePoll)(WGPUDevice device, WGPUBool wait,
@@ -3665,6 +3667,13 @@ static char *graphics_fetch_answer(GraphicsFetch *fetch) {
     return event;
 }
 
+static void *graphics_reap(void *argument) {
+    pid_t child = *(pid_t *)argument;
+    free(argument);
+    waitpid(child, NULL, 0);
+    return NULL;
+}
+
 static void *graphics_fetch_thread(void *argument) {
     char *event = graphics_fetch_answer(argument);
     pthread_mutex_lock(&graphics_fetch_lock);
@@ -3704,6 +3713,44 @@ static void graphics_fetch(long long number, const char *asked, size_t asked_len
     char *event = graphics_fetch_answer(fetch);
     graphics_send(event);
     free(event);
+}
+
+// Opens `url` (a web page, `mailto:` or `tel:`, checked by `opens` in
+// graphics.dst) with the system's opener, as its own argument, never
+// through a shell. DESTRIER_OPEN_CAPTURE names a file that gets the URL, a
+// line each, instead (tests).
+static void graphics_open_url(const char *url, size_t length) {
+    char *copied = strndup(url, length);
+    const char *capture = getenv("DESTRIER_OPEN_CAPTURE");
+    if (capture != NULL && capture[0] != '\0') {
+        FILE *file = fopen(capture, "a");
+        if (file != NULL) {
+            fprintf(file, "%s\n", copied);
+            fclose(file);
+        }
+    } else if (graphics_window_open) {
+#ifdef __APPLE__
+        char *arguments[] = {"open", copied, NULL};
+#else
+        char *arguments[] = {"xdg-open", copied, NULL};
+#endif
+        extern char **environ;
+        pid_t child;
+        if (posix_spawnp(&child, arguments[0], NULL, NULL, arguments, environ) == 0) {
+            // Reaped on a thread of its own, so that no zombie is left.
+            pthread_t reaper;
+            pid_t *kept = malloc(sizeof(pid_t));
+            *kept = child;
+            if (pthread_create(&reaper, NULL, graphics_reap, kept) == 0) {
+                pthread_detach(reaper);
+            } else {
+                free(kept);
+            }
+        } else {
+            fprintf(stderr, "graphics: cannot open %s: no `%s` here\n", copied, arguments[0]);
+        }
+    }
+    free(copied);
 }
 
 // Sends the answers of the fetches that came back; whether there were
@@ -3831,6 +3878,8 @@ static void graphics_serve(void) {
                                false);
             } else if (strcmp(kind, "download") == 0) {
                 graphics_fetch(number, key, (size_t)key_length, value, (size_t)value_length, true);
+            } else if (strcmp(kind, "open") == 0) {
+                graphics_open_url(key, (size_t)key_length);
             } else if (strcmp(kind, "copy") == 0) {
                 graphics_copy(key, (size_t)key_length);
             } else if (strcmp(kind, "paste") == 0) {

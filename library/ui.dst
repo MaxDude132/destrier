@@ -51,7 +51,8 @@ from graphics import Color,
     Place,
     map_drawings,
     clicks_at,
-    image_size
+    image_size,
+    opens
 from graphics import canvas as web_canvas
 from graphics import App as Window, Step as Moved, Command as Order, Align as Lined, Key, Every, KeyPress
 from browser import Html, Attribute, Handler, Page, PageRoute, PageTest, Location, Head, HeadTag
@@ -1761,6 +1762,9 @@ class WindowTest<S, M> {
     clipboard: String = ""
     // The fetches waiting for an answer (see `answer`), oldest first.
     fetches: List<Order<Felt<M>>> = []
+    // The URLs opened in the system's browser (links to other sites), in
+    // order.
+    opened: List<String> = []
 
     // The URLs the waiting fetches (and image reads) ask, oldest first:
     // "GET https://...".
@@ -1866,6 +1870,7 @@ class WindowTest<S, M> {
                 Order.Paste { done } => sofar.felt(done(sofar.clipboard))
                 Order.Fetch { .. } => sofar.with(fetches = sofar.fetches.append(order))
                 Order.Download { .. } => sofar.with(fetches = sofar.fetches.append(order))
+                Order.Open { url } => sofar.with(opened = sofar.opened.append(url))
                 _ => sofar
             }
         }
@@ -3577,9 +3582,15 @@ private fun obeyed<S, M>(
         url: String,
         history: List<String>,
     ) -> Moved<Desk<S>, Felt<M>> {
-        // Another site: not opened from the window yet.
+        // Another site (or `mailto:`, `tel:`): in the system's browser
+        // (or its app), the window staying where it is.
+        // Other URLs (files, other apps' schemes) are not followed.
         if !url.starts_with("/") {
-            return sofar
+            if !opens(url) {
+                return sofar
+            }
+            opening: Order<Felt<M>> = Order.Open(url)
+            return sofar.with(run = sofar.run.append(opening))
         }
         at = desk_locate(app, url)
         moved = sofar.state.with(url = url, location = at, history = history, offsets = Map())

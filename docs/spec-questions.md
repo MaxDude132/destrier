@@ -1696,3 +1696,10 @@ Build step 5 (the thread pool) needed these.
     - **A window reads the images it shows** once each, by source, as it opens and after each step: whole URLs as they are, paths through `App(server = ...)`, `data:` URLs at once. Without `server` a path stays the outlined box. The bytes are kept for the window's life (no disk cache yet).
     - **Size as a browser's `img`:** its own size, made smaller to fit the room; a style's `width` or `height` alone keeps its shape; both stretch it.
     - **Tests:** a window test asks for the images as it opens; `fetched()` lists them and `answer_bytes(bytes)` answers. `tests/cases/run/ui_window_images.dst`, `tests/graphics.rs` (a window draws a PNG served by a local server).
+
+
+207. **Links to other sites in a window.** The third gap of [item 205](#item-205). Built on 2026-12-19:
+    - **graphics gains `open_url(url)`** (`Command.Open`): `xdg-open` on Linux, `open` on macOS, started with the URL as its own argument (no shell), reaped on a thread; in a page, `window.open` in a new tab.
+    - **Only `https:`, `http:`, `mailto:` and `tel:` URLs are opened** (`opens(url)`), so that a link from data an app shows cannot start a file or another app's scheme.
+    - **ui links, `go` and `replace` to such URLs open them**, and the window stays where it is (no history entry). A window test lists them in `opened`.
+    - **Tests:** `tests/cases/run/ui_window_links.dst`; `tests/graphics.rs` with `DESTRIER_OPEN_CAPTURE` (a file the runtime writes the opened URLs to instead).

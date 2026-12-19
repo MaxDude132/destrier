@@ -790,6 +790,8 @@ enum Command<M> {
     }
     // Reads the file at `url`, as bytes (see `download`).
     Download { url: String, done: (Bytes?) -> M }
+    // Opens `url` in the system's browser (see `open_url`).
+    Open { url: String }
 
     // A sound command, as one of the app's: `[play(asset("ding.ogg"))]`.
     fun from(sound: SoundCommand) -> Command<M> {
@@ -866,6 +868,19 @@ fun fetch<M>(
 // not a success. It runs beside the app, as `fetch` does.
 fun download<M>(url: String, done: (Bytes?) -> M) -> Command<M> {
     Command.Download(url, done)
+}
+
+// Opens `url` with the system's own app for it: a web page (`https://...`)
+// in the browser, `mailto:` in the mail app, `tel:` to call. Other kinds of
+// URLs (files, other apps' schemes) are not opened. In a page, a new tab.
+fun open_url<M>(url: String) -> Command<M> {
+    Command.Open(url)
+}
+
+// Whether `open_url` opens `url`: web pages, mail and phone numbers.
+fun opens(url: String) -> Bool {
+    lower = url.lowercase()
+    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:") || lower.starts_with("tel:")
 }
 
 // A repeating timer of `App.every`: `message` every `milliseconds`.
@@ -1291,6 +1306,11 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
             Command.Save { key, value } => sofar.with(text = sofar.text + request("save", 0, key, value))
             Command.Remove { key } => sofar.with(text = sofar.text + request("remove", 0, key, ""))
             Command.Copy { text } => sofar.with(text = sofar.text + request("copy", 0, text, ""))
+            Command.Open { url } => if opens(url) && !url.contains("\n") {
+                sofar.with(text = sofar.text + request("open", 0, url, ""))
+            } else {
+                sofar
+            }
             Command.Paste { .. } => {
                 waiting = sofar.running.waiting.with(at, command)
                 Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("paste", at, "", ""))

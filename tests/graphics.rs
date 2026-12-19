@@ -736,3 +736,40 @@ App(0, view, update, server = "http://127.0.0.1:{port}").start()
         requests[0]
     );
 }
+
+#[test]
+fn a_window_opens_other_sites_in_the_browser() {
+    let work = work("open");
+    std::fs::write(
+        work.join("links.dst"),
+        r##"from ui import App, Ui, Step, column, text, go
+
+enum Msg {
+    Nothing
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    column {
+        text("Links")
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+asked = [go("https://example.com/a b"), go("file:///etc/passwd"), go("mailto:team@example.com")]
+App(0, view, update, run = asked).start()
+"##,
+    )
+    .unwrap();
+    let opened = work.join("opened.txt");
+    let variables = [("DESTRIER_OPEN_CAPTURE", opened.as_path())];
+    if capture_with(&work, "links.dst", 1, &variables).is_none() {
+        return;
+    }
+    assert_eq!(
+        std::fs::read_to_string(&opened).unwrap(),
+        "https://example.com/a b\nmailto:team@example.com\n"
+    );
+}
