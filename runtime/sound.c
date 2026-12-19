@@ -495,19 +495,7 @@ static void *sound_open_sdl(void) {
     if (listed != NULL) {
         snprintf(folders, sizeof folders, "%s", listed);
     }
-#ifdef __linux__
-    char own[4096];
-    ssize_t length = readlink("/proc/self/exe", own, sizeof own - 1);
-    if (length > 0) {
-        own[length] = '\0';
-        char *slash = strrchr(own, '/');
-        if (slash != NULL) {
-            *slash = '\0';
-            size_t used = strlen(folders);
-            snprintf(folders + used, sizeof folders - used, "%s%s", used > 0 ? ":" : "", own);
-        }
-    }
-#endif
+    program_library_folders(folders, sizeof folders);
     char path[4096];
     for (const char *const *name = names; *name != NULL; name++) {
         const char *folder = folders;

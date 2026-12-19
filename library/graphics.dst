@@ -300,7 +300,8 @@ fun label<M>(
 
 // Text wrapped to lines at most `width` pixels wide, broken between words
 // (a word wider than a line is broken where it does not fit), its lines
-// aligned in that width.
+// aligned in that width. Its box for `on_click` is `width` wide and as tall
+// as its lines.
 fun paragraph<M>(
     text: String,
     x: Float = 0.0,
@@ -311,8 +312,9 @@ fun paragraph<M>(
     font: Bytes? = none,
     align: Align = Align.Left,
     line_height: Float = 1.25,
+    on_click: M? = none,
 ) -> Drawing<M> {
-    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height), width, color, [])
+    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height), width, color, listed(on_click))
 }
 
 // The size of `text` as `label` (or, given a `width`, `paragraph`) draws

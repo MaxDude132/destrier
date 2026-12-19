@@ -1,0 +1,235 @@
+//! `dst bundle`: apps made ready to hand out, as folders laid out for Linux
+//! and for macOS (DESTRIER_BUNDLE_LAYOUT picks the layout whatever the
+//! system), with stand-ins for the libraries they load.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn work(name: &str) -> PathBuf {
+    let work = std::env::temp_dir().join(format!("destrier-bundle-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(work.join("libraries")).expect("a temporary directory");
+    // Stand-ins for SDL3 and wgpu-native, where DESTRIER_GRAPHICS_LIBRARIES
+    // points: the bundle copies them, nothing loads them.
+    for name in [
+        "libSDL3.so.0",
+        "libwgpu_native.so",
+        "libSDL3.0.dylib",
+        "libwgpu_native.dylib",
+    ] {
+        std::fs::write(
+            work.join("libraries").join(name),
+            format!("not really {name}"),
+        )
+        .unwrap();
+    }
+    std::fs::copy(
+        root().join("examples/spinning_cube.dst"),
+        work.join("spinning_cube.dst"),
+    )
+    .unwrap();
+    work
+}
+
+/// The start of a square PNG of `size` pixels: all `dst bundle` reads.
+fn icon(size: u32) -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    bytes.extend_from_slice(&size.to_be_bytes());
+    bytes.extend_from_slice(&size.to_be_bytes());
+    bytes.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    bytes
+}
+
+fn bundle(work: &Path, layout: &str, arguments: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_dst"))
+        .arg("bundle")
+        .args(arguments)
+        .current_dir(work)
+        .env("DESTRIER_BUNDLE_LAYOUT", layout)
+        .env("DESTRIER_GRAPHICS_LIBRARIES", work.join("libraries"))
+        .output()
+        .expect("dst runs")
+}
+
+fn text(path: PathBuf) -> String {
+    std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("{} was written", path.display()))
+}
+
+#[test]
+fn a_linux_bundle_holds_the_app_its_libraries_and_a_menu_entry() {
+    let work = work("linux");
+    std::fs::write(work.join("cube.png"), icon(256)).unwrap();
+    let made = bundle(&work, "linux", &["--icon", "cube.png", "spinning_cube.dst"]);
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let folder = work.join("spinning_cube-linux");
+    for file in [
+        "spinning_cube",
+        "libSDL3.so.0",
+        "libwgpu_native.so",
+        "spinning_cube.png",
+        "install.sh",
+    ] {
+        assert!(folder.join(file).is_file(), "{file} is in the bundle");
+    }
+    assert_eq!(text(folder.join("libSDL3.so.0")), "not really libSDL3.so.0");
+    let entry = text(folder.join("spinning_cube.desktop"));
+    assert!(entry.contains("Name=Spinning Cube\n"), "{entry}");
+    assert!(entry.contains("Exec=spinning_cube\n"), "{entry}");
+    assert!(entry.contains("Icon=spinning_cube\n"), "{entry}");
+    // install.sh copies the folder and writes the entry with its paths.
+    let data = work.join("data");
+    let installed = Command::new("sh")
+        .arg(folder.join("install.sh"))
+        .env("XDG_DATA_HOME", &data)
+        .output()
+        .expect("sh runs");
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    let entry = text(data.join("applications/spinning_cube.desktop"));
+    let program = data.join("spinning_cube/spinning_cube");
+    assert!(program.is_file());
+    assert!(
+        entry.contains(&format!("Exec={}\n", program.display())),
+        "{entry}"
+    );
+    assert!(
+        entry.contains(&format!("Icon={}.png\n", program.display())),
+        "{entry}"
+    );
+    // The program itself runs from the bundle: it is the app, built.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(folder.join("spinning_cube"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o111, 0, "the program can be run");
+    }
+}
+
+#[test]
+fn a_macos_bundle_has_an_info_plist_frameworks_and_an_icns_icon() {
+    let work = work("macos");
+    std::fs::write(work.join("cube.png"), icon(1024)).unwrap();
+    let made = bundle(
+        &work,
+        "macos",
+        &[
+            "--name",
+            "Cube & Co",
+            "--id",
+            "org.example.cube",
+            "--version",
+            "2.1.0",
+            "--icon",
+            "cube.png",
+            "spinning_cube.dst",
+        ],
+    );
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let contents = work.join("Cube & Co.app/Contents");
+    assert!(contents.join("MacOS/spinning_cube").is_file());
+    assert!(contents.join("Frameworks/libSDL3.0.dylib").is_file());
+    assert!(contents.join("Frameworks/libwgpu_native.dylib").is_file());
+    let plist = text(contents.join("Info.plist"));
+    for expected in [
+        "<key>CFBundleName</key>\n    <string>Cube &amp; Co</string>",
+        "<key>CFBundleIdentifier</key>\n    <string>org.example.cube</string>",
+        "<key>CFBundleExecutable</key>\n    <string>spinning_cube</string>",
+        "<key>CFBundleShortVersionString</key>\n    <string>2.1.0</string>",
+        "<key>CFBundleIconFile</key>\n    <string>spinning_cube</string>",
+        "<key>CFBundlePackageType</key>\n    <string>APPL</string>",
+    ] {
+        assert!(plist.contains(expected), "{expected} in\n{plist}");
+    }
+    let icns = std::fs::read(contents.join("Resources/spinning_cube.icns")).unwrap();
+    assert_eq!(&icns[..4], b"icns");
+    assert_eq!(
+        u32::from_be_bytes(icns[4..8].try_into().unwrap()) as usize,
+        icns.len()
+    );
+    assert_eq!(&icns[8..12], b"ic10", "a 1024 pixel icon");
+    assert_eq!(&icns[16..], icon(1024).as_slice());
+}
+
+#[test]
+fn a_bundle_holds_only_the_libraries_its_program_loads() {
+    let work = work("sound");
+    // Sound without a window: SDL3 alone. A plain program: nothing.
+    std::fs::write(
+        work.join("chime.dst"),
+        "from sound import play, perform, wait\nperform([play(\"not a sound\".to_bytes())])\nwait()\n",
+    )
+    .unwrap();
+    std::fs::write(work.join("hello.dst"), "print(\"hello\")\n").unwrap();
+    for (file, expected) in [("chime.dst", vec!["libSDL3.so.0"]), ("hello.dst", vec![])] {
+        let made = bundle(&work, "linux", &[file]);
+        assert!(
+            made.status.success(),
+            "{}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        let stem = file.trim_end_matches(".dst");
+        let mut libraries: Vec<String> = std::fs::read_dir(work.join(format!("{stem}-linux")))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("lib"))
+            .collect();
+        libraries.sort();
+        assert_eq!(libraries, expected, "{file}");
+    }
+}
+
+#[test]
+fn a_bundle_says_when_its_icon_or_libraries_are_missing() {
+    let work = work("problems");
+    std::fs::write(work.join("wide.png"), {
+        let mut wide = icon(64);
+        wide[16..20].copy_from_slice(&128u32.to_be_bytes());
+        wide
+    })
+    .unwrap();
+    let made = bundle(&work, "linux", &["--icon", "wide.png", "spinning_cube.dst"]);
+    assert!(!made.status.success());
+    let errors = String::from_utf8_lossy(&made.stderr);
+    assert!(errors.contains("must be a square PNG"), "{errors}");
+    // Libraries not found: the bundle is made, with a warning each.
+    let made = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .args(["bundle", "spinning_cube.dst"])
+        .current_dir(&work)
+        .env("DESTRIER_BUNDLE_LAYOUT", "macos")
+        .env("DESTRIER_GRAPHICS_LIBRARIES", work.join("nowhere"))
+        .output()
+        .expect("dst runs");
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let errors = String::from_utf8_lossy(&made.stderr);
+    assert!(
+        errors.contains("warning: wgpu-native (libwgpu_native.dylib) was not found"),
+        "{errors}"
+    );
+    assert!(
+        work.join("Spinning Cube.app/Contents/MacOS/spinning_cube")
+            .is_file()
+    );
+}

@@ -10,10 +10,12 @@ true
 scene #202030
   text "Score: 0" at 20,20 size 24 color #ffffff clickable
   text "Two\nlines" at 600,20 size 16 right color #ffcc00
-  text "A paragraph is wrapped between its words to the width it is given." at 20,500 width 200 size 16 font 62172 bytes color #ffffff
+  text "A paragraph is wrapped between its words to the width it is given." at 20,500 width 200 size 16 font 62172 bytes color #ffffff clickable
   scene3d eye 0,0,5 target 0,0,0 light -0.4,-1,-0.6 #ffffff 0.7 ambient 0.3
     label3d "Front" at -1,0,0 size 0.5 center color #ffffff clickable
     box at 1,0,1 1x1x0.1 color #ffffff
     label3d "Hidden" at 1,0,0 size 0.5 center color #ffffff clickable
 
 score | front | hidden
+paragraph
+true

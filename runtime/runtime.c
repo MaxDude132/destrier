@@ -361,6 +361,41 @@ static void sound_clear(void);
 // How many `expect` checks failed: the program then ends with code 1.
 static atomic_int_fast64_t expect_failures;
 
+#ifndef DESTRIER_WEB
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+// The folders beside the program where the libraries it loads may be (the
+// graphics and sound parts), separated by `:`, appended to `folders`: its
+// own folder, and on macOS also the `Frameworks` folder of its app bundle.
+__attribute__((unused)) static void program_library_folders(char *folders, size_t size) {
+    char own[4096] = "";
+#if defined(__linux__)
+    ssize_t length = readlink("/proc/self/exe", own, sizeof own - 1);
+    own[length > 0 ? length : 0] = '\0';
+#elif defined(__APPLE__)
+    uint32_t length = sizeof own;
+    char found[4096];
+    if (_NSGetExecutablePath(own, &length) != 0 || realpath(own, found) == NULL) {
+        own[0] = '\0';
+    } else {
+        snprintf(own, sizeof own, "%s", found);
+    }
+#endif
+    char *slash = strrchr(own, '/');
+    if (slash == NULL) {
+        return;
+    }
+    *slash = '\0';
+    size_t used = strlen(folders);
+    snprintf(folders + used, size - used, "%s%s", used > 0 ? ":" : "", own);
+#ifdef __APPLE__
+    used = strlen(folders);
+    snprintf(folders + used, size - used, ":%s/../Frameworks", own);
+#endif
+}
+#endif
+
 int32_t destrier_finish(void) {
     fflush(stdout);
     print_statistics();
