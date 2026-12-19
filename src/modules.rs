@@ -1830,7 +1830,9 @@ fn replay_migrations(
                 Diagnostic::error(
                     format!(
                         "`{}` is in the migrations of `{}` but holds no migration",
-                        crate::source::shown_path(&found.folder.join(format!("{name}.{EXTENSION}"))),
+                        crate::source::shown_path(
+                            &found.folder.join(format!("{name}.{EXTENSION}"))
+                        ),
                         found.database
                     ),
                     declared.name.span,
