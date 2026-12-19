@@ -827,6 +827,24 @@ impl StartedRuntime {
     }
 }
 
+/// Lets a program `dst` starts find the libraries shipped beside `dst`
+/// (the screen readers' `libdestrier_access`): `dst`'s folder goes at the
+/// end of DESTRIER_GRAPHICS_LIBRARIES, which graphics.c searches first.
+pub fn libraries_beside_dst(command: &mut std::process::Command) {
+    let Some(folder) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    else {
+        return;
+    };
+    let mut folders = std::env::var("DESTRIER_GRAPHICS_LIBRARIES").unwrap_or_default();
+    if !folders.is_empty() {
+        folders.push(':');
+    }
+    folders.push_str(&folder.to_string_lossy());
+    command.env("DESTRIER_GRAPHICS_LIBRARIES", folders);
+}
+
 /// Links a compiled program with the runtime into the executable `output`,
 /// with the files a server serves from memory (`embedded`).
 pub fn link_program(

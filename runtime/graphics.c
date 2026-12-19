@@ -2585,6 +2585,8 @@ enum {
     SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED_TYPE = 0x207,
     SDL_EVENT_WINDOW_MINIMIZED_TYPE = 0x209,
     SDL_EVENT_WINDOW_RESTORED_TYPE = 0x20B,
+    SDL_EVENT_WINDOW_FOCUS_GAINED_TYPE = 0x20E,
+    SDL_EVENT_WINDOW_FOCUS_LOST_TYPE = 0x20F,
     SDL_EVENT_WINDOW_CLOSE_REQUESTED_TYPE = 0x210,
     SDL_EVENT_KEY_DOWN_TYPE = 0x300,
     SDL_EVENT_KEY_UP_TYPE = 0x301,
@@ -2622,6 +2624,9 @@ static struct {
     void *(*Metal_CreateView)(SDLWindow *window);
     void *(*Metal_GetLayer)(void *view);
     bool (*SetTextInputArea)(SDLWindow *window, const int *rect, int cursor);
+    void *(*CreateSurfaceFrom)(int width, int height, uint32_t format, void *pixels, int pitch);
+    void (*DestroySurface)(void *surface);
+    bool (*SetWindowIcon)(SDLWindow *window, void *surface);
 } sdl;
 
 // The window, once open (for the input methods' area).
@@ -2759,6 +2764,9 @@ static void graphics_load_sdl(void) {
     *(void **)&sdl.Metal_CreateView = dlsym(library, "SDL_Metal_CreateView");
     *(void **)&sdl.Metal_GetLayer = dlsym(library, "SDL_Metal_GetLayer");
     *(void **)&sdl.SetTextInputArea = dlsym(library, "SDL_SetTextInputArea");
+    *(void **)&sdl.CreateSurfaceFrom = dlsym(library, "SDL_CreateSurfaceFrom");
+    *(void **)&sdl.DestroySurface = dlsym(library, "SDL_DestroySurface");
+    *(void **)&sdl.SetWindowIcon = dlsym(library, "SDL_SetWindowIcon");
 }
 
 static void graphics_load_wgpu(void) {
@@ -4371,6 +4379,129 @@ static bool graphics_fetches_running(void) {
     return running;
 }
 
+// Sets the window's icon from an image's file, given as base64 (`icon`
+// requests). DESTRIER_ICON_CAPTURE names a file that gets the image's
+// size instead ("width height"), for tests.
+static void graphics_window_icon(const char *text, size_t length) {
+    String *encoded = destrier_string_new(text, (int64_t)length);
+    String *bytes = destrier_bytes_from_base64(encoded);
+    destrier_release(encoded);
+    if (bytes == NULL) {
+        return;
+    }
+    int width = 0, height = 0, channels = 0;
+    unsigned char *pixels = NULL;
+    if (bytes->length > 0 && bytes->length < INT32_MAX) {
+        pixels = stbi_load_from_memory((const unsigned char *)bytes->bytes, (int)bytes->length,
+                                       &width, &height, &channels, 4);
+    }
+    destrier_release(bytes);
+    if (pixels == NULL) {
+        return;
+    }
+    const char *capture = getenv("DESTRIER_ICON_CAPTURE");
+    if (capture != NULL && capture[0] != '\0') {
+        FILE *file = fopen(capture, "w");
+        if (file != NULL) {
+            fprintf(file, "%d %d\n", width, height);
+            fclose(file);
+        }
+    } else if (graphics_window != NULL && sdl.CreateSurfaceFrom != NULL &&
+               sdl.SetWindowIcon != NULL && sdl.DestroySurface != NULL) {
+        // SDL_PIXELFORMAT_ABGR8888: the bytes R, G, B, A in order.
+        void *surface = sdl.CreateSurfaceFrom(width, height, 0x16762004u, pixels, width * 4);
+        if (surface != NULL) {
+            sdl.SetWindowIcon(graphics_window, surface);
+            sdl.DestroySurface(surface);
+        }
+    }
+    stbi_image_free(pixels);
+}
+
+// Screen readers: the runtime's accessibility library (`destrier_access`,
+// AccessKit behind four C functions) loaded as the window opens. `ui`
+// tells it the window's tree ("access" requests) and gets back what a
+// screen reader asks for ("access" events). DESTRIER_ACCESS_CAPTURE names
+// a file that gets each tree instead, a screen reader listening from the
+// start, then asking DESTRIER_ACCESS_ASK's lines (split by `;`), one at
+// each turn of the loop (tests).
+static struct {
+    bool running;
+    int (*start)(void *window);
+    int (*update)(const char *text, size_t length);
+    void (*focus)(int focused);
+    size_t (*take)(char *buffer, size_t size);
+    char *asked;
+} graphics_reader;
+
+static void graphics_access_start(void *native_window) {
+    static const char *const names[] = {"libdestrier_access.so", "libdestrier_access.dylib",
+                                        NULL};
+    void *library = graphics_open(names);
+    if (library == NULL) {
+        return;
+    }
+    *(void **)&graphics_reader.start = dlsym(library, "destrier_access_start");
+    *(void **)&graphics_reader.update = dlsym(library, "destrier_access_update");
+    *(void **)&graphics_reader.focus = dlsym(library, "destrier_access_focus");
+    *(void **)&graphics_reader.take = dlsym(library, "destrier_access_take");
+    if (graphics_reader.start == NULL || graphics_reader.update == NULL || graphics_reader.focus == NULL ||
+        graphics_reader.take == NULL) {
+        return;
+    }
+    graphics_reader.running = graphics_reader.start(native_window) != 0;
+}
+
+static void graphics_access_tell(const char *tree, size_t length) {
+    const char *capture = getenv("DESTRIER_ACCESS_CAPTURE");
+    if (capture != NULL && capture[0] != '\0') {
+        FILE *file = fopen(capture, "w");
+        if (file != NULL) {
+            fwrite(tree, 1, length, file);
+            fclose(file);
+        }
+    } else if (graphics_reader.running) {
+        graphics_reader.update(tree, length);
+    }
+}
+
+// Sends what screen readers asked for; whether anything was.
+static bool graphics_access_answer(void) {
+    bool any = false;
+    const char *capture = getenv("DESTRIER_ACCESS_CAPTURE");
+    if (capture != NULL && capture[0] != '\0' && graphics_reader.asked == NULL) {
+        // A screen reader listens from the start, then asks.
+        const char *ask = getenv("DESTRIER_ACCESS_ASK");
+        size_t size = (ask != NULL ? strlen(ask) : 0) + 8;
+        graphics_reader.asked = malloc(size);
+        snprintf(graphics_reader.asked, size, "0 on%s%s", ask != NULL && ask[0] != '\0' ? ";" : "",
+                 ask != NULL ? ask : "");
+    }
+    char line[4096];
+    char event[4200];
+    if (graphics_reader.asked != NULL && graphics_reader.asked[0] != '\0') {
+        // One asked line (tests) at a time: the next waits for the tree
+        // that this one changes.
+        char *end = strchr(graphics_reader.asked, ';');
+        size_t length = end != NULL ? (size_t)(end - graphics_reader.asked) : strlen(graphics_reader.asked);
+        snprintf(event, sizeof event, "access\n%.*s", (int)length, graphics_reader.asked);
+        memmove(graphics_reader.asked, graphics_reader.asked + length + (end != NULL ? 1 : 0),
+                strlen(graphics_reader.asked + length + (end != NULL ? 1 : 0)) + 1);
+        graphics_send(event);
+        any = true;
+    }
+    while (graphics_reader.running) {
+        size_t length = graphics_reader.take(line, sizeof line - 1);
+        if (length == 0) {
+            break;
+        }
+        snprintf(event, sizeof event, "access\n%.*s", (int)length, line);
+        graphics_send(event);
+        any = true;
+    }
+    return any;
+}
+
 // Milliseconds until the next timer is due (0 if one is), or -1 if none
 // waits; while fetches run, a few milliseconds, to look for their answers.
 static int32_t graphics_timer_wait(void) {
@@ -4385,7 +4516,11 @@ static int32_t graphics_timer_wait(void) {
             soonest = graphics_periods[index].due;
         }
     }
-    int32_t fetching = graphics_fetches_running() || graphics_media_playing() ? 10 : -1;
+    // While a screen reader listens, its requests come from another
+    // thread: they are looked for every 50 milliseconds.
+    int32_t fetching = graphics_fetches_running() || graphics_media_playing() ? 10
+                       : graphics_reader.running                                       ? 50
+                                                                              : -1;
     if (soonest < 0) {
         return fetching;
     }
@@ -4489,6 +4624,10 @@ static void graphics_serve(void) {
                 }
             } else if (strcmp(kind, "open") == 0) {
                 graphics_open_url(key, (size_t)key_length);
+            } else if (strcmp(kind, "access") == 0) {
+                graphics_access_tell(key, (size_t)key_length);
+            } else if (strcmp(kind, "icon") == 0) {
+                graphics_window_icon(key, (size_t)key_length);
             } else if (strcmp(kind, "copy") == 0) {
                 graphics_copy(key, (size_t)key_length);
             } else if (strcmp(kind, "paste") == 0) {
@@ -4551,6 +4690,7 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
             graphics_captured_time = (index + 1) * 1000.0 / 60.0;
             graphics_fire_timers();
             graphics_media_tell();
+            graphics_access_answer();
             if (!settings.frames) {
                 continue;
             }
@@ -4611,6 +4751,8 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
                 driver != NULL ? driver : "this system");
         exit(1);
     }
+    // Screen readers: on macOS, through the window's own view.
+    graphics_access_start(sdl.GetPointerProperty(properties, "SDL.window.cocoa.window", NULL));
     gpu.surface = wgpu.InstanceCreateSurface(gpu.instance, &surface);
     graphics_start_gpu();
     WGPUSurfaceCapabilities capabilities = {0};
@@ -4680,6 +4822,12 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
 #ifdef DESTRIER_SOUND_PLAYER
                     sound_pause(false);
 #endif
+                }
+                break;
+            case SDL_EVENT_WINDOW_FOCUS_GAINED_TYPE:
+            case SDL_EVENT_WINDOW_FOCUS_LOST_TYPE:
+                if (graphics_reader.running) {
+                    graphics_reader.focus(happened.type == SDL_EVENT_WINDOW_FOCUS_GAINED_TYPE);
                 }
                 break;
             case SDL_EVENT_WINDOW_RESIZED_TYPE:
@@ -4770,6 +4918,9 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
             changed = true;
         }
         if (graphics_send_answers()) {
+            changed = true;
+        }
+        if (graphics_access_answer()) {
             changed = true;
         }
         if (graphics_media_tell()) {

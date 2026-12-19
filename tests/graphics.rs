@@ -738,6 +738,51 @@ App(0, view, update, server = "http://127.0.0.1:{port}").start()
 }
 
 #[test]
+fn a_window_takes_its_icon_from_the_head() {
+    let work = work("icon");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = serve_bytes(listener, "image/png", RED_PNG);
+    std::fs::write(
+        work.join("iconed.dst"),
+        format!(
+            r##"from ui import App, Ui, Step, Head, column, text, icon
+
+enum Msg {{
+    Nothing
+}}
+
+fun view(state: Int) -> Ui<Msg> {{
+    column {{
+        text("Hello")
+    }}
+}}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {{
+    Step(state)
+}}
+
+head = Head(title = "Iconed", tags = [icon("/favicon.png")])
+App(0, view, update, head = head, server = "http://127.0.0.1:{port}").start()
+"##
+        ),
+    )
+    .unwrap();
+    let size = work.join("icon.txt");
+    let variables = [("DESTRIER_ICON_CAPTURE", size.as_path())];
+    if capture_with(&work, "iconed.dst", 2, &variables).is_none() {
+        return;
+    }
+    assert_eq!(std::fs::read_to_string(&size).unwrap(), "40 20\n");
+    let requests = asked.lock().unwrap();
+    assert!(
+        requests[0].starts_with("GET /favicon.png HTTP/1.1\r\n"),
+        "{}",
+        requests[0]
+    );
+}
+
+#[test]
 fn a_window_opens_other_sites_in_the_browser() {
     let work = work("open");
     std::fs::write(
@@ -771,6 +816,56 @@ App(0, view, update, run = asked).start()
     assert_eq!(
         std::fs::read_to_string(&opened).unwrap(),
         "https://example.com/a b\nmailto:team@example.com\n"
+    );
+}
+
+#[test]
+fn a_screen_reader_reads_and_presses_a_window() {
+    let work = work("access");
+    std::fs::write(
+        work.join("counter.dst"),
+        r##"from ui import App, Ui, Step, column, heading, button
+
+enum Msg {
+    Add
+}
+
+fun view(count: Int) -> Ui<Msg> {
+    column {
+        heading("Count: {count}")
+        button("Add one", on_click = Msg.Add)
+    }
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    Step(count + 1)
+}
+
+App(0, view, update).start()
+"##,
+    )
+    .unwrap();
+    // A screen reader listens, then presses "Add one" (node 3) twice.
+    let told = work.join("tree.txt");
+    let variables = [
+        ("DESTRIER_ACCESS_CAPTURE", told.as_path()),
+        ("DESTRIER_ACCESS_ASK", Path::new("3 press;3 press")),
+    ];
+    if capture_with(&work, "counter.dst", 5, &variables).is_none() {
+        return;
+    }
+    let tree = std::fs::read_to_string(&told).unwrap();
+    assert!(
+        tree.starts_with("focus 3\nlanguage en\n1\t-\twindow\t"),
+        "{tree}"
+    );
+    assert!(
+        tree.contains("\theading\t") && tree.contains("\tCount: 2\t"),
+        "{tree}"
+    );
+    assert!(
+        tree.contains("\tbutton\t") && tree.contains("\tfc\tAdd one\t"),
+        "{tree}"
     );
 }
 

@@ -802,6 +802,10 @@ enum Command<M> {
     // Plays, pauses, moves or stops a video or sound player (see
     // `play_media`).
     Media { action: String, id: String, url: String, video: Bool, seconds: Float }
+    // What the window shows, for screen readers (see `access_tree`).
+    Access { tree: String }
+    // The window's icon (see `window_icon`).
+    Icon { image: Bytes }
 
     // A sound command, as one of the app's: `[play(asset("ding.ogg"))]`.
     fun from(sound: SoundCommand) -> Command<M> {
@@ -893,6 +897,37 @@ fun open_url<M>(url: String) -> Command<M> {
 // the caret's x in it. Nothing in a page.
 fun text_area<M>(x: Float, y: Float, width: Float, height: Float, cursor: Float = 0.0) -> Command<M> {
     Command.TextArea(x, y, width, height, cursor)
+}
+
+// Tells screen readers what the window shows, as a tree of nodes: the
+// whole tree each time, as text. The first line is `focus <id>`, then one
+// line per node, its fields separated by tabs: its id (a number), its
+// parent's id (`-` for the root, which comes first; a parent comes before
+// its children), its role (`window`, `button`, `link`, `heading`,
+// `paragraph`, `label`, `text_input`, `text_area`, `check_box`, `switch`,
+// `radio`, `slider`, `combo_box`, `list`, `list_item`, `menu`, `menu_item`,
+// `dialog`, `image`, `video`, `audio`, `table`, `row`, `cell`, `navigation`,
+// `header`, `footer`, `main`, `section`, `article`, `radio_group`, `option`,
+// `status`; anything else is a plain group), its box (`x y width height`), its
+// heading level (0 for none), its states (letters: `f` takes the focus,
+// `c` can be pressed, `t`/`o` toggled on/off, `d` turned off, `e`/`x`
+// expanded/collapsed, `s` selected, `+` steps up and down), its label, its
+// value and its tooltip. What a screen reader asks for comes back through
+// `App.on_access`. The `ui` module does all of this for its widgets.
+//
+// It needs the runtime's accessibility library (`libdestrier_access`,
+// shipped beside `dst` and by `dst bundle`); without it, or in a page,
+// nothing happens.
+fun access_tree<M>(tree: String) -> Command<M> {
+    Command.Access(tree)
+}
+
+// Sets the window's icon, shown in its title bar and the task bar: an
+// image's file (PNG, JPEG...), `asset("icon.png")` or downloaded. Nothing
+// in a page (its head's `icon` is the tab's) nor on macOS, where an app's
+// icon is its bundle's (`dst bundle --icon`).
+fun window_icon<M>(image: Bytes) -> Command<M> {
+    Command.Icon(image)
 }
 
 // Whether `open_url` opens `url`: web pages, mail and phone numbers.
@@ -1016,6 +1051,11 @@ class App<S, M> {
     // How the video and sound players are doing (see `play_media`): sent
     // when one starts, pauses or ends, and a few times a second as it plays.
     on_media: ((MediaState) -> M)? = none
+    // What a screen reader asks for, about a node of the tree told with
+    // `access_tree`: "<id> press", "<id> focus", "<id> up", "<id> down",
+    // "<id> set <text>" (a field's new text); and "0 on" when a screen
+    // reader starts listening (the tree is wanted from then on).
+    on_access: ((String) -> M)? = none
 
     // Opens the window (or, in a page, fills the canvas) and runs the app
     // until it is closed or quits.
@@ -1382,6 +1422,8 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
                 sofar.with(text = sofar.text + request(action, 0, "{id}\n{url}\n{flag}", "{seconds}"))
             }
             Command.TextArea { x, y, width, height, cursor } => sofar.with(text = sofar.text + request("text_area", 0, "{x} {y} {width} {height} {cursor}", ""))
+            Command.Access { tree } => sofar.with(text = sofar.text + request("access", 0, tree, ""))
+            Command.Icon { image } => sofar.with(text = sofar.text + request("icon", 0, image.to_base64(), ""))
             Command.Open { url } => if opens(url) && !url.contains("\n") {
                 sofar.with(text = sofar.text + request("open", 0, url, ""))
             } else {
@@ -1520,6 +1562,11 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
         }
         // "composing text": an input method's text not typed yet.
         "composing" => match app.on_composing {
+            none => none
+            make => make(lines.skip(1).join("\n"))
+        }
+        // "access line": what a screen reader asks for.
+        "access" => match app.on_access {
             none => none
             make => make(lines.skip(1).join("\n"))
         }

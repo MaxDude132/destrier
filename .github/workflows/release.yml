@@ -136,6 +136,12 @@ jobs:
           fi
           cargo build --release --locked
 
+      - name: Build the screen readers' library
+        shell: bash
+        # AccessKit behind a few C functions, which windows load (dlopen)
+        # from dst's folder; shipped beside dst.
+        run: cargo build --release --locked --manifest-path access/Cargo.toml
+
       - name: Check the build
         shell: bash
         run: |
@@ -149,6 +155,8 @@ jobs:
           folder=dst-$NAME-${{ matrix.platform }}
           mkdir -p "dist/$folder"
           cp target/release/dst README.md "dist/$folder/"
+          cp access/target/release/libdestrier_access.* "dist/$folder/" 2>/dev/null || true
+          rm -f "dist/$folder"/libdestrier_access.d "dist/$folder"/libdestrier_access.rlib
           tar -czf "dist/$folder.tar.gz" -C dist "$folder"
       - uses: actions/upload-artifact@v4
         with:
