@@ -1460,17 +1460,28 @@ impl Formatter<'_> {
                 else_block,
                 ..
             } => {
-                let broken = else_block.is_some() && self.is_multiline(expression.span);
-                let mut parts = vec![
-                    self.expression_at(subject, level::POSTFIX),
-                    text(format!("{} ", test.symbol())),
-                    self.block_in(then_block, broken),
-                ];
-                if let Some(block) = else_block {
-                    parts.push(text(" else "));
-                    parts.push(self.block_in(block, broken));
+                // As with `if`: with an `else`, both blocks are broken
+                // together, and one written on one line stays there only
+                // if all of it fits.
+                let shaped = |broken: bool| {
+                    let mut parts = vec![
+                        self.expression_at(subject, level::POSTFIX),
+                        text(format!("{} ", test.symbol())),
+                        self.block_in(then_block, broken),
+                    ];
+                    if let Some(block) = else_block {
+                        parts.push(text(" else "));
+                        parts.push(self.block_in(block, broken));
+                    }
+                    concat(parts)
+                };
+                if else_block.is_none() {
+                    shaped(false)
+                } else if self.is_multiline(expression.span) || self.has_comments(expression.span) {
+                    shaped(true)
+                } else {
+                    Doc::Choice(Box::new(shaped(false)), Box::new(shaped(true)))
                 }
-                concat(parts)
             }
             ExpressionKind::Choose {
                 subject,
