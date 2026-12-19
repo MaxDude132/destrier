@@ -72,6 +72,27 @@ pub fn expand(
             _ => None,
         })
         .collect();
+    // An app of the `ui` module has routes showing widgets; a `browser`
+    // page, routes showing HTML.
+    let route_classes: HashMap<String, &'static str> = program
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::App(app) if app.kind == AppKind::Page => {
+                let widgets =
+                    matches!(&app.callee.kind, ExpressionKind::Name(name) if name == "ui.App");
+                Some((
+                    app.name.name.clone(),
+                    if widgets {
+                        "ui.Route"
+                    } else {
+                        "browser.PageRoute"
+                    },
+                ))
+            }
+            _ => None,
+        })
+        .collect();
     let mut generator = Generator {
         source: String::new(),
         names: HashMap::new(),
@@ -187,7 +208,11 @@ pub fn expand(
             }
             // Not the span of the app's call: calls are told apart by span.
             let span = app.name.span;
-            match generator.routes_function(&routes) {
+            let class = route_classes
+                .get(&app.name.name)
+                .copied()
+                .unwrap_or("browser.PageRoute");
+            match generator.routes_function(&routes, class) {
                 Some(function) => arguments.push(Argument {
                     name: Some(Identifier {
                         name: "routes".to_string(),
@@ -289,12 +314,12 @@ impl Generator {
     /// Writes a route's two functions: gives its path, the reading
     /// function's full name and what `url_for` needs.
     /// Writes the function giving a page's routes; gives its full name.
-    fn routes_function(&mut self, routes: &[Written]) -> Option<String> {
+    fn routes_function(&mut self, routes: &[Written], class: &str) -> Option<String> {
         let first = routes.first()?;
         self.count += 1;
         let full = format!("page#routes{}", self.count);
         let placeholder = self.name(&full);
-        let route_class = self.name("browser.PageRoute");
+        let route_class = self.name(class);
         let mut items = String::new();
         for route in routes {
             let function = self.name(&route.function);

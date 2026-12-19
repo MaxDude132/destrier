@@ -1,0 +1,1328 @@
+// Widgets: one set of building blocks for every target. A program gives
+// its screen as a tree of widgets (`column`, `row`, `text`, `button`...),
+// styled with `Style` values and a `Theme`, and never names an HTML tag;
+// the build picks how the tree is shown. Built with `dst build --target
+// web`, widgets become HTML elements with a generated stylesheet, rendered
+// ahead for search engines as pages are.
+//
+//     from ui import App, Ui, Step, Style, column, row, heading, text, button
+//
+//     enum Msg {
+//         Add
+//     }
+//
+//     class Counter {
+//         count: Int = 0
+//     }
+//
+//     fun view(counter: Counter) -> Ui<Msg> {
+//         column(gap = 12, padding = 24) {
+//             heading("Counter")
+//             row(gap = 8) {
+//                 text("{counter.count}", size = 24)
+//                 button("Add", on_click = Msg.Add)
+//             }
+//         }
+//     }
+//
+//     fun update(counter: Counter, message: Msg) -> Step<Counter, Msg> {
+//         Step(counter.with(count = counter.count + 1))
+//     }
+//
+//     App(Counter(), view, update).start()
+//
+// The app is Elm style, as pages are: a state, a pure `view`, a pure
+// `update` giving the next state and commands (`fetch`, `after`, `save`,
+// `go`...). Everything the program decides on lives in its state; what no
+// program wants to handle (hover, the caret, scroll offsets) is kept by the
+// renderer.
+
+from graphics import Color
+from browser import Html, Attribute, Handler, Page, PageRoute, PageTest, Location, Head, HeadTag
+from browser import Step, Command, Fetched, FormProblem, url_for, html_text
+from browser import fetch, upload, after, save, load, remove, title, language, go, replace, back
+from browser import set_meta, status, meta, meta_property, stylesheet, icon, script
+from browser import inline_script, inline_style, head_tag
+
+// ----- Widgets ------------------------------------------------------------------
+
+// A piece of the screen. `M` is the type of the messages its events send.
+enum Ui<M> {
+    // Widgets laid out together: `kind` is how (a column, a row, layers
+    // over each other, a scrolling area), `role` what they are (a page's
+    // header, a list, a section...), for search engines and screen readers.
+    Layout { kind: Kind, role: Role, look: Look<M>, items: List<Ui<M>> }
+    // Text: plain, a heading of a level, a paragraph.
+    Words { text: String, role: Role, look: Look<M> }
+    // An image from a URL or a path of the site.
+    Picture { source: String, description: String, look: Look<M> }
+    // A button: its content, the message a press sends (none when it is
+    // turned off), and whether it is turned on.
+    Press { items: List<Ui<M>>, enabled: Bool, look: Look<M> }
+    // A link to another page, of the app or elsewhere.
+    Link { to: String, items: List<Ui<M>>, look: Look<M> }
+    // A line between widgets.
+    Rule { look: Look<M> }
+    // Empty room taking a share of what is left.
+    Space { grow: Int, look: Look<M> }
+
+    // Text as a widget: a string written where a widget goes, such as a
+    // line of a block (`column { "Hello" }`), is this.
+    fun from(text: String) -> Ui<M> {
+        Ui.Words(text, Role.Plain, Look())
+    }
+}
+
+// How a layout places its widgets.
+enum Kind {
+    // One under the other.
+    Column
+    // Side by side.
+    Row
+    // Over each other, the last on top.
+    Stack
+    // One under the other, scrolling when they do not fit.
+    Scroll
+}
+
+// What a widget is, beyond how it looks: the web build writes the matching
+// HTML element (`heading(level = 2)` is an `h2`, `navigation` a `nav`).
+enum Role {
+    Plain
+    Paragraph
+    Heading { level: Int }
+    Header
+    Footer
+    Navigation
+    Main
+    Section
+    Article
+    List { ordered: Bool }
+    Item
+}
+
+// What every widget has: its style, a stable `id` (for lists and tests),
+// a `tooltip`, whether it is `hidden`, a `label` for screen readers when
+// its content does not say what it is, and the message a click sends.
+// (Clicks are a list, not an `M?`, so that a widget built before its
+// message type is known has the same layout as the tree it joins.)
+class Look<M> {
+    style: Style = Style()
+    id: String = ""
+    tooltip: String = ""
+    hidden: Bool = false
+    label: String = ""
+    clicked: List<Tap<M>> = []
+}
+
+// A message a click sends.
+class Tap<M> {
+    message: M
+}
+
+// ----- Styles -------------------------------------------------------------------
+
+// How a widget looks and takes room. Every field is optional: a style
+// sets only what it names, and `merge` lays one style over another. Sizes
+// are whole logical pixels. Fields apply in one fixed order (margin,
+// border, background, padding, content), so the order they are written in
+// never matters.
+//
+// A reusable look is a function giving a style:
+//
+//     fun card() -> Style {
+//         Style(padding = 16, background = theme().surface, corner = 8, shadow = 1)
+//     }
+//
+//     column(style = card()) { ... }
+//     column(style = card().with(padding = 8)) { ... }
+class Style {
+    // Room inside the widget, around its content: on every side, or only
+    // left and right (`padding_x`) or top and bottom (`padding_y`).
+    padding: Int? = none
+    padding_x: Int? = none
+    padding_y: Int? = none
+    // Room outside the widget, around its border.
+    margin: Int? = none
+    // Room between the widgets of a layout.
+    gap: Int? = none
+    width: Int? = none
+    height: Int? = none
+    min_width: Int? = none
+    max_width: Int? = none
+    min_height: Int? = none
+    max_height: Int? = none
+    // Takes all the width (or height) its layout gives it.
+    fill_width: Bool? = none
+    fill_height: Bool? = none
+    // Takes a share of the room left in its row or column: `grow = 1` on
+    // two widgets splits it evenly.
+    grow: Int? = none
+    // Where a layout puts its widgets across it (left to right in a
+    // column), and how it spreads them along it.
+    align: Align? = none
+    justify: Justify? = none
+    // A row whose widgets go on to a next line when they do not fit.
+    wrap: Bool? = none
+    background: Color? = none
+    // The color of its text.
+    color: Color? = none
+    border: Border? = none
+    // How round its corners are.
+    corner: Int? = none
+    // How far it seems to float: 0 (flat) to 3.
+    shadow: Int? = none
+    opacity: Float? = none
+    // Text.
+    size: Int? = none
+    bold: Bool? = none
+    italic: Bool? = none
+    underline: Bool? = none
+    strike: Bool? = none
+    font: String? = none
+    line_height: Float? = none
+    text_align: TextAlign? = none
+    // Styles laid over this one while the pointer is over the widget, while
+    // it is pressed, while it has the keyboard's focus, and while it is
+    // turned off.
+    hover: Style? = none
+    pressed: Style? = none
+    focused: Style? = none
+    disabled: Style? = none
+    // Styles laid over this one on narrow screens (under the theme's
+    // `narrow` width) and wide ones (from its `wide` width).
+    narrow: Style? = none
+    wide: Style? = none
+
+    // This style with `other` laid over it: what `other` sets wins.
+    fun merge(other: Style) -> Style {
+        Style(
+            other.padding ?? self.padding,
+            other.padding_x ?? self.padding_x,
+            other.padding_y ?? self.padding_y,
+            other.margin ?? self.margin,
+            other.gap ?? self.gap,
+            other.width ?? self.width,
+            other.height ?? self.height,
+            other.min_width ?? self.min_width,
+            other.max_width ?? self.max_width,
+            other.min_height ?? self.min_height,
+            other.max_height ?? self.max_height,
+            other.fill_width ?? self.fill_width,
+            other.fill_height ?? self.fill_height,
+            other.grow ?? self.grow,
+            other.align ?? self.align,
+            other.justify ?? self.justify,
+            other.wrap ?? self.wrap,
+            other.background ?? self.background,
+            other.color ?? self.color,
+            other.border ?? self.border,
+            other.corner ?? self.corner,
+            other.shadow ?? self.shadow,
+            other.opacity ?? self.opacity,
+            other.size ?? self.size,
+            other.bold ?? self.bold,
+            other.italic ?? self.italic,
+            other.underline ?? self.underline,
+            other.strike ?? self.strike,
+            other.font ?? self.font,
+            other.line_height ?? self.line_height,
+            other.text_align ?? self.text_align,
+            merged(self.hover, other.hover),
+            merged(self.pressed, other.pressed),
+            merged(self.focused, other.focused),
+            merged(self.disabled, other.disabled),
+            merged(self.narrow, other.narrow),
+            merged(self.wide, other.wide),
+        )
+    }
+}
+
+private fun merged(under: Style?, over: Style?) -> Style? {
+    under? {
+        over? { under.merge(over) } else { under }
+    } else {
+        over
+    }
+}
+
+// A line around a widget.
+class Border {
+    width: Int = 1
+    color: Color = theme().outline
+}
+
+// Where a layout puts its widgets across it.
+enum Align {
+    Start
+    Center
+    End
+    Stretch
+}
+
+// How a layout spreads its widgets along it.
+enum Justify {
+    Start
+    Center
+    End
+    SpaceBetween
+    SpaceAround
+    SpaceEvenly
+}
+
+enum TextAlign {
+    Start
+    Center
+    End
+    Justify
+}
+
+// ----- Themes -------------------------------------------------------------------
+
+// The colors, text and shapes every widget starts from. Give one to the
+// app (`App(..., theme = Theme(primary = Color.hex("#7048e8")))`), and a
+// second for dark mode (`dark_theme = Theme.dark()`), used when the system
+// asks for it.
+class Theme {
+    // Buttons, links, what is chosen; and text over it.
+    primary: Color = Color(0.231, 0.357, 0.859)
+    on_primary: Color = Color(1.0, 1.0, 1.0)
+    // The page; and text over it.
+    surface: Color = Color(1.0, 1.0, 1.0)
+    on_surface: Color = Color(0.114, 0.125, 0.188)
+    // Text that matters less: captions, hints.
+    muted: Color = Color(0.361, 0.388, 0.439)
+    // Lines and borders.
+    outline: Color = Color(0.816, 0.831, 0.863)
+    error: Color = Color(0.788, 0.165, 0.165)
+    // Font families, best first, and the text's size in pixels.
+    font: String = "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif"
+    size: Int = 16
+    // How round buttons and fields are.
+    corner: Int = 6
+    // Screens narrower than `narrow` take a style's `narrow` part; screens
+    // at least `wide` wide its `wide` part.
+    narrow: Int = 600
+    wide: Int = 1024
+
+    fun light() -> Theme {
+        Theme()
+    }
+
+    fun dark() -> Theme {
+        Theme(
+            primary = Color(0.455, 0.561, 0.988),
+            on_primary = Color(0.059, 0.067, 0.102),
+            surface = Color(0.090, 0.098, 0.133),
+            on_surface = Color(0.910, 0.918, 0.937),
+            muted = Color(0.616, 0.643, 0.690),
+            outline = Color(0.239, 0.255, 0.310),
+            error = Color(1.0, 0.420, 0.420),
+        )
+    }
+}
+
+// The app's theme, as colors that follow it: `theme().primary` is the
+// primary color of the theme in use (dark or light), wherever it is drawn.
+fun theme() -> Theme {
+    Theme(
+        primary = token(0),
+        on_primary = token(1),
+        surface = token(2),
+        on_surface = token(3),
+        muted = token(4),
+        outline = token(5),
+        error = token(6),
+    )
+}
+
+// A color standing for the theme's color number `index`.
+private fun token(index: Int) -> Color {
+    Color(index.to_float(), 0.0, 0.0, -1.0)
+}
+
+private fun token_names() -> List<String> {
+    ["primary", "on-primary", "surface", "on-surface", "muted", "outline", "error"]
+}
+
+// ----- Layout widgets -------------------------------------------------------------
+//
+// Every widget takes `style`, and the style fields used most also by name
+// (`padding`, `gap`, `width`...), laid over `style`. Then `id`, `tooltip`,
+// `hidden` and `label` (see `Look`), and its content as a block.
+
+// Widgets one under the other.
+fun column<M>(
+    style: Style = Style(),
+    gap: Int? = none,
+    padding: Int? = none,
+    align: Align? = none,
+    justify: Justify? = none,
+    width: Int? = none,
+    max_width: Int? = none,
+    fill_width: Bool? = none,
+    grow: Int? = none,
+    background: Color? = none,
+    id: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    label: String = "",
+    on_click: M? = none,
+    items: List<Ui<M>> = [],
+) -> Ui<M> {
+    given = Style(
+        padding = padding,
+        gap = gap,
+        width = width,
+        max_width = max_width,
+        fill_width = fill_width,
+        grow = grow,
+        align = align,
+        justify = justify,
+        background = background,
+    )
+    Ui.Layout(
+        Kind.Column,
+        Role.Plain,
+        Look(style.merge(given), id, tooltip, hidden, label, listed(on_click)),
+        items,
+    )
+}
+
+// Widgets side by side.
+fun row<M>(
+    style: Style = Style(),
+    gap: Int? = none,
+    padding: Int? = none,
+    align: Align? = none,
+    justify: Justify? = none,
+    wrap: Bool? = none,
+    width: Int? = none,
+    max_width: Int? = none,
+    fill_width: Bool? = none,
+    grow: Int? = none,
+    background: Color? = none,
+    id: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    label: String = "",
+    on_click: M? = none,
+    items: List<Ui<M>> = [],
+) -> Ui<M> {
+    given = Style(
+        padding = padding,
+        gap = gap,
+        width = width,
+        max_width = max_width,
+        fill_width = fill_width,
+        grow = grow,
+        align = align,
+        justify = justify,
+        wrap = wrap,
+        background = background,
+    )
+    Ui.Layout(
+        Kind.Row,
+        Role.Plain,
+        Look(style.merge(given), id, tooltip, hidden, label, listed(on_click)),
+        items,
+    )
+}
+
+// Widgets over each other, the last on top, each placed by `align` and
+// `justify`.
+fun stack<M>(
+    style: Style = Style(),
+    padding: Int? = none,
+    align: Align? = none,
+    justify: Justify? = none,
+    width: Int? = none,
+    height: Int? = none,
+    fill_width: Bool? = none,
+    grow: Int? = none,
+    background: Color? = none,
+    id: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    label: String = "",
+    on_click: M? = none,
+    items: List<Ui<M>> = [],
+) -> Ui<M> {
+    given = Style(
+        padding = padding,
+        width = width,
+        height = height,
+        fill_width = fill_width,
+        grow = grow,
+        align = align,
+        justify = justify,
+        background = background,
+    )
+    Ui.Layout(
+        Kind.Stack,
+        Role.Plain,
+        Look(style.merge(given), id, tooltip, hidden, label, listed(on_click)),
+        items,
+    )
+}
+
+// Widgets one under the other in an area that scrolls when they do not
+// fit its `height` (or the room its layout gives it).
+fun scroll<M>(
+    style: Style = Style(),
+    gap: Int? = none,
+    padding: Int? = none,
+    height: Int? = none,
+    max_height: Int? = none,
+    grow: Int? = none,
+    id: String = "",
+    label: String = "",
+    items: List<Ui<M>> = [],
+) -> Ui<M> {
+    given = Style(
+        padding = padding,
+        gap = gap,
+        height = height,
+        max_height = max_height,
+        grow = grow,
+    )
+    Ui.Layout(Kind.Scroll, Role.Plain, Look(style.merge(given), id, "", false, label, []), items)
+}
+
+// Empty room: `grow` shares of what is left in its row or column (a
+// spacer between two widgets pushes them to the ends), or `size` pixels.
+fun spacer<M>(grow: Int = 1, size: Int? = none) -> Ui<M> {
+    size? {
+        Ui.Space(0, Look(Style(width = size, height = size)))
+    } else {
+        Ui.Space(grow, Look())
+    }
+}
+
+// A thin line between widgets.
+fun divider<M>(style: Style = Style(), id: String = "") -> Ui<M> {
+    Ui.Rule(Look(style, id))
+}
+
+// A list of widgets, each an item of it, numbered when `ordered`.
+fun list<M>(
+    style: Style = Style(),
+    ordered: Bool = false,
+    gap: Int? = none,
+    id: String = "",
+    label: String = "",
+    items: List<Ui<M>> = [],
+) -> Ui<M> {
+    fun item(each: Ui<M>) -> Ui<M> {
+        Ui.Layout(Kind.Column, Role.Item, Look(), [each])
+    }
+    Ui.Layout(
+        Kind.Column,
+        Role.List(ordered),
+        Look(style.merge(Style(gap = gap)), id, "", false, label, []),
+        items.map(item),
+    )
+}
+
+// ----- Structure ------------------------------------------------------------------
+//
+// Columns that also say what part of the page they are: the web build
+// writes `header`, `footer`, `nav`, `main`, `section` and `article`, which
+// search engines and screen readers read. Elsewhere they are columns.
+
+fun page_header<M>(
+    style: Style = Style(),
+    gap: Int? = none,
+    padding: Int? = none,
+    id: String = "",
+    items: List<Ui<M>> = [],
+) -> Ui<M> {
+    part(Role.Header, style, gap, padding, id, items)
+}
+
+fun page_footer<M>(
+    style: Style = Style(),
+    gap: Int? = none,
+    padding: Int? = none,
+    id: String = "",
+    items: List<Ui<M>> = [],
+) -> Ui<M> {
+    part(Role.Footer, style, gap, padding, id, items)
+}
+
+fun navigation<M>(
+    style: Style = Style(),
+    gap: Int? = none,
+    padding: Int? = none,
+    id: String = "",
+    items: List<Ui<M>> = [],
+) -> Ui<M> {
+    part(Role.Navigation, style, gap, padding, id, items)
+}
+
+fun main_area<M>(
+    style: Style = Style(),
+    gap: Int? = none,
+    padding: Int? = none,
+    id: String = "",
+    items: List<Ui<M>> = [],
+) -> Ui<M> {
+    part(Role.Main, style, gap, padding, id, items)
+}
+
+fun section<M>(
+    style: Style = Style(),
+    gap: Int? = none,
+    padding: Int? = none,
+    id: String = "",
+    items: List<Ui<M>> = [],
+) -> Ui<M> {
+    part(Role.Section, style, gap, padding, id, items)
+}
+
+fun article<M>(
+    style: Style = Style(),
+    gap: Int? = none,
+    padding: Int? = none,
+    id: String = "",
+    items: List<Ui<M>> = [],
+) -> Ui<M> {
+    part(Role.Article, style, gap, padding, id, items)
+}
+
+private fun part<M>(
+    role: Role,
+    style: Style,
+    gap: Int?,
+    padding: Int?,
+    id: String,
+    items: List<Ui<M>>,
+) -> Ui<M> {
+    Ui.Layout(Kind.Column, role, Look(style.merge(Style(gap = gap, padding = padding)), id), items)
+}
+
+// ----- Text -------------------------------------------------------------------------
+
+// Text on one line, or as many as it has "\n" (and as its room wraps it).
+fun text<M>(
+    value: String,
+    style: Style = Style(),
+    size: Int? = none,
+    bold: Bool? = none,
+    color: Color? = none,
+    strike: Bool? = none,
+    grow: Int? = none,
+    id: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    on_click: M? = none,
+) -> Ui<M> {
+    given = Style(size = size, bold = bold, color = color, strike = strike, grow = grow)
+    Ui.Words(value, Role.Plain, Look(style.merge(given), id, tooltip, hidden, "", listed(on_click)))
+}
+
+// A heading: level 1 for the page's title, 2 for its sections, down to 6.
+fun heading<M>(
+    value: String,
+    level: Int = 1,
+    style: Style = Style(),
+    size: Int? = none,
+    color: Color? = none,
+    id: String = "",
+    hidden: Bool = false,
+) -> Ui<M> {
+    kept = level.maximum(1).minimum(6)
+    Ui.Words(
+        value,
+        Role.Heading(kept),
+        Look(style.merge(Style(size = size, color = color)), id, "", hidden),
+    )
+}
+
+// A paragraph of text, wrapped to its room, with room after it.
+fun paragraph<M>(
+    value: String,
+    style: Style = Style(),
+    size: Int? = none,
+    color: Color? = none,
+    id: String = "",
+    hidden: Bool = false,
+) -> Ui<M> {
+    Ui.Words(
+        value,
+        Role.Paragraph,
+        Look(style.merge(Style(size = size, color = color)), id, "", hidden),
+    )
+}
+
+// ----- Media and actions -----------------------------------------------------------
+
+// An image from `source` (a URL, or a path of the site), described for
+// screen readers and search engines by `description` (empty for an image
+// that is only decoration).
+fun image<M>(
+    source: String,
+    description: String = "",
+    style: Style = Style(),
+    width: Int? = none,
+    height: Int? = none,
+    corner: Int? = none,
+    id: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    on_click: M? = none,
+) -> Ui<M> {
+    given = Style(width = width, height = height, corner = corner)
+    Ui.Picture(
+        source,
+        description,
+        Look(style.merge(given), id, tooltip, hidden, "", listed(on_click)),
+    )
+}
+
+// A button showing `value`, sending `on_click` when pressed; turned off
+// (shown so, and pressing it does nothing) unless `enabled`. With a block,
+// the block is its content instead (an icon and a word).
+fun button<M>(
+    value: String = "",
+    on_click: M? = none,
+    enabled: Bool = true,
+    style: Style = Style(),
+    width: Int? = none,
+    fill_width: Bool? = none,
+    id: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    label: String = "",
+    items: List<Ui<M>> = [],
+) -> Ui<M> {
+    plain: Ui<M> = Ui.Words(value, Role.Plain, Look())
+    content = if items.is_empty() { [plain] } else { items }
+    clicked = if enabled { listed(on_click) } else { [] }
+    given = Style(width = width, fill_width = fill_width)
+    Ui.Press(content, enabled, Look(style.merge(given), id, tooltip, hidden, label, clicked))
+}
+
+// A link showing `value` (or its block) to `to`: a page of the app
+// (`url_for(post, slug = "x")`, `/about`), which opens without loading
+// again, or an address elsewhere.
+fun link<M>(
+    value: String = "",
+    to: String = "/",
+    style: Style = Style(),
+    id: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    label: String = "",
+    items: List<Ui<M>> = [],
+) -> Ui<M> {
+    plain: Ui<M> = Ui.Words(value, Role.Plain, Look())
+    content = if items.is_empty() { [plain] } else { items }
+    Ui.Link(to, content, Look(style, id, tooltip, hidden, label))
+}
+
+private fun listed<M>(message: M?) -> List<Tap<M>> {
+    message? { [Tap(message)] } else { [] }
+}
+
+// ----- Apps --------------------------------------------------------------------------
+
+// A route of an app: a path like `/blog/{slug}` and its view, given the
+// state and the URL (none when the URL's values don't fit the view's
+// parameters). Written by the compiler from `@app.route(path)` views.
+class Route<S, M> {
+    path: String
+    show: (S, Location) -> Ui<M>?
+}
+
+// A program with widgets: its first state, its view and its update, and
+// commands to run as it starts. The same app runs on every target; built
+// with `--target web` it is a page.
+class App<S, M> {
+    state: S
+    view: (S) -> Ui<M>
+    update: (S, M) -> Step<S, M>
+    run: List<Command<M>> = []
+    // The message `update` gets when the app opens at a URL, and each time
+    // the URL changes: `opened = Msg.Opened` with `Opened { at: Location }`.
+    opened: ((Location) -> M)? = none
+    // The app's routes: written by the compiler from the functions
+    // annotated `@app.route(path)`. With routes, `view` shows the URLs that
+    // none of them matches.
+    routes: List<Route<S, M>> = []
+    // The page's title, language and head tags, on the web (see `Head`).
+    head: Head = Head()
+    // The paths built ahead as ready-made HTML (see `Page.paths`), and URLs
+    // listing more of them.
+    paths: List<String>? = none
+    paths_from: List<String> = []
+    theme: Theme = Theme()
+    // The theme used when the system is set to dark mode; none keeps
+    // `theme` always.
+    dark_theme: Theme? = none
+
+    // Shows the app and runs it until it is closed.
+    fun start() -> () {
+        self.page().start()
+    }
+
+    // The app without a screen, for tests: send it messages, click its
+    // widgets, and look at its state and what it shows. It starts at `/`.
+    fun test() -> AppTest<S, M> {
+        tested(self, self.page().test())
+    }
+
+    // The app as a page of the browser: its widgets as HTML.
+    fun page() -> Page<S, M> {
+        app = self
+        fun shown(state: S) -> Html<M> {
+            web_root(app.view(state), app.theme, app.dark_theme)
+        }
+        fun routed(route: Route<S, M>) -> PageRoute<S, M> {
+            fun show(state: S, location: Location) -> Html<M>? {
+                found = route.show(state, location)
+                found? { web_root(found, app.theme, app.dark_theme) } else { none }
+            }
+            PageRoute(route.path, show)
+        }
+        // (`with`, not arguments: the build reads the head from the
+        // program's own `App(...)`.)
+        Page(self.state, shown, self.update).with(
+            run = self.run,
+            opened = self.opened,
+            routes = self.routes.map(routed),
+            head = self.head,
+            paths = self.paths,
+            paths_from = self.paths_from,
+        )
+    }
+}
+
+// An app in a test: `send` messages, `click` widgets, `open` URLs, and
+// look at `state`, `run` (the commands the last update gave), `view()` and
+// `ui_text()`.
+class AppTest<S, M> {
+    app: App<S, M>
+    state: S
+    run: List<Command<M>>
+    location: Location
+    page: PageTest<S, M>
+
+    // The app after `update` handled `message`.
+    fun send(message: M) -> AppTest<S, M> {
+        tested(self.app, self.page.send(message))
+    }
+
+    // The app after a click on the first widget, depth first, that sends a
+    // message when clicked and whose `id` or text is `target`; unchanged
+    // when there is none.
+    fun click(target: String) -> AppTest<S, M> {
+        found = clicked_by(self.view(), target)
+        found? { self.send(found) } else { self }
+    }
+
+    // The app after it went to `url`, as after a click on a link.
+    fun open(url: String) -> AppTest<S, M> {
+        tested(self.app, self.page.open(url))
+    }
+
+    // What the app shows now: its route's view, or its own.
+    fun view() -> Ui<M> {
+        location = self.location
+        fun matching(route: Route<S, M>) -> Bool {
+            route.path == location.route
+        }
+        match self.app.routes.filter(matching).first() {
+            none => self.app.view(self.state)
+            route => route.show(self.state, location) ?? self.app.view(self.state)
+        }
+    }
+
+    // What the app shows, as `ui_text` writes it.
+    fun ui_text() -> String {
+        ui_text(self.view())
+    }
+
+    // What the app shows as HTML, as the web build writes it.
+    fun html() -> String {
+        self.page.html()
+    }
+}
+
+private fun tested<S, M>(app: App<S, M>, page: PageTest<S, M>) -> AppTest<S, M> {
+    AppTest(app, page.state, page.run, page.location, page)
+}
+
+// The message of the first clickable widget named `target` by its id or
+// its text.
+private fun clicked_by<M>(ui: Ui<M>, target: String) -> M? {
+    look = look_of(ui)
+    own = look.clicked.first()
+    named = look.id == target || words_of(ui) == target
+    fun inner(found: M?, each: Ui<M>) -> M? {
+        found ?? clicked_by(each, target)
+    }
+    none_yet: M? = none
+    deeper = children_of(ui).fold(none_yet, inner)
+    own? {
+        if named { own.message } else { deeper }
+    } else {
+        deeper
+    }
+}
+
+private fun look_of<M>(ui: Ui<M>) -> Look<M> {
+    match ui {
+        Ui.Layout { kind, role, look, items } => look
+        Ui.Words { text, role, look } => look
+        Ui.Picture { source, description, look } => look
+        Ui.Press { items, enabled, look } => look
+        Ui.Link { to, items, look } => look
+        Ui.Rule { look } => look
+        Ui.Space { grow, look } => look
+    }
+}
+
+private fun children_of<M>(ui: Ui<M>) -> List<Ui<M>> {
+    match ui {
+        Ui.Layout { kind, role, look, items } => items
+        Ui.Press { items, enabled, look } => items
+        Ui.Link { to, items, look } => items
+        _ => []
+    }
+}
+
+// The text a widget shows, all its words joined.
+private fun words_of<M>(ui: Ui<M>) -> String {
+    match ui {
+        Ui.Words { text, role, look } => text
+        Ui.Picture { source, description, look } => description
+        _ => children_of(ui).map(words_of).join(" ")
+    }
+}
+
+// The widget tree as an indented outline, one widget a line, for tests.
+fun ui_text<M>(ui: Ui<M>) -> String {
+    outline(ui, "").join("\n")
+}
+
+private fun outline<M>(ui: Ui<M>, indent: String) -> List<String> {
+    fun inner(found: List<String>, each: Ui<M>) -> List<String> {
+        found + outline(each, indent + "  ")
+    }
+    match ui {
+        Ui.Layout { kind, role, look, items } => {
+            name = match role {
+                Role.Plain => match kind {
+                    Kind.Column => "column"
+                    Kind.Row => "row"
+                    Kind.Stack => "stack"
+                    Kind.Scroll => "scroll"
+                }
+                _ => role_name(role)
+            }
+            items.fold(["{indent}{name}{look_text(look)}"], inner)
+        }
+        Ui.Words { text, role, look } => {
+            name = match role {
+                Role.Plain => "text"
+                _ => role_name(role)
+            }
+            ["{indent}{name} \"{text}\"{look_text(look)}"]
+        }
+        Ui.Picture { source, description, look } => ["{indent}image {source}{look_text(look)}"]
+        Ui.Press { items, enabled, look } => {
+            state = if enabled { "" } else { " (off)" }
+            items.fold(["{indent}button{state}{look_text(look)}"], inner)
+        }
+        Ui.Link { to, items, look } => items.fold(["{indent}link {to}{look_text(look)}"], inner)
+        Ui.Rule { look } => ["{indent}divider"]
+        Ui.Space { grow, look } => ["{indent}spacer"]
+    }
+}
+
+private fun role_name(role: Role) -> String {
+    match role {
+        Role.Plain => "plain"
+        Role.Paragraph => "paragraph"
+        Role.Heading { level } => "heading {level}"
+        Role.Header => "page_header"
+        Role.Footer => "page_footer"
+        Role.Navigation => "navigation"
+        Role.Main => "main_area"
+        Role.Section => "section"
+        Role.Article => "article"
+        Role.List { ordered } => if ordered { "list (ordered)" } else { "list" }
+        Role.Item => "item"
+    }
+}
+
+private fun look_text<M>(look: Look<M>) -> String {
+    parts = [
+        if look.id != "" { "#{look.id}" },
+        if look.hidden { "hidden" },
+        if !look.clicked.is_empty() { "clickable" },
+    ]
+    if parts.is_empty() { "" } else { " [{parts.join(", ")}]" }
+}
+
+// ----- On the web ----------------------------------------------------------------------
+//
+// Widgets become HTML elements, each with the class of its kind
+// (`ui-column`, `ui-button`) from a fixed stylesheet, and one generated
+// class for its style: `s` and the first digits of the SHA-256 of its CSS,
+// so that one look is one rule however many widgets share it. The view's
+// rules go in a `style` element at its top.
+
+// What lowering a widget gives: its HTML, and the CSS rules it needs.
+private class Lowered<M> {
+    html: Html<M>
+    rules: List<String>
+}
+
+// The view's HTML: its widgets in a root holding the stylesheet.
+fun web_root<M>(ui: Ui<M>, theme: Theme, dark: Theme?) -> Html<M> {
+    lowered = lower(ui, theme)
+    // Each rule once, in the order first given (a class's rules for
+    // narrow screens must come after its own).
+    fun kept(
+        found: Pair<Set<String>, List<String>>,
+        rule: String,
+    ) -> Pair<Set<String>, List<String>> {
+        if found.first.contains(rule) {
+            found
+        } else {
+            Pair(found.first.with(rule), found.second.append(rule))
+        }
+    }
+    empty: Set<String> = Set()
+    none_yet: List<String> = []
+    rules = lowered.rules.fold(Pair(empty, none_yet), kept).second
+    css = base_css(theme, dark) + rules.join("")
+    sheet: Html<M> = Html.UnsafeHtml("style", [], css)
+    Html.Element("div", [Attribute.Property("class", "ui-root")], [sheet, lowered.html])
+}
+
+private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
+    fun all(items: List<Ui<M>>) -> List<Lowered<M>> {
+        fun one(each: Ui<M>) -> Lowered<M> {
+            lower(each, theme)
+        }
+        items.map(one)
+    }
+    fun element(
+        tag: String,
+        kind: String,
+        look: Look<M>,
+        own: List<Attribute<M>>,
+        inner: List<Lowered<M>>,
+    ) -> Lowered<M> {
+        css = style_css(look.style, theme)
+        name = if css.is_empty() { "" } else { "s" + digest(css.join("")) }
+        classes = if name == "" { "ui-{kind}" } else { "ui-{kind} {name}" }
+        attributes = [Attribute.Property("class", classes)] + look_attributes(look) + own
+        fun html_of(each: Lowered<M>) -> Html<M> {
+            each.html
+        }
+        fun rules_of(found: List<String>, each: Lowered<M>) -> List<String> {
+            found + each.rules
+        }
+        here = css.map(scoped(name))
+        Lowered(Html.Element(tag, attributes, inner.map(html_of)), inner.fold(here, rules_of))
+    }
+    match ui {
+        Ui.Layout { kind, role, look, items } => {
+            kind_name = match kind {
+                Kind.Column => "column"
+                Kind.Row => "row"
+                Kind.Stack => "stack"
+                Kind.Scroll => "scroll"
+            }
+            element(role_tag(role, "div"), kind_name, look, [], all(items))
+        }
+        Ui.Words { text, role, look } => {
+            kind_name = match role {
+                Role.Heading { level } => "h{level}"
+                Role.Paragraph => "paragraph"
+                _ => "text"
+            }
+            words: Html<M> = Html.Text(text)
+            element(role_tag(role, "span"), kind_name, look, [], [Lowered(words, [])])
+        }
+        Ui.Picture { source, description, look } => element(
+            "img",
+            "image",
+            look,
+            [Attribute.Property("src", source), Attribute.Property("alt", description)],
+            [],
+        )
+        Ui.Press { items, enabled, look } => element(
+            "button",
+            "button",
+            look,
+            [Attribute.Property("type", "button"), Attribute.Flag("disabled", !enabled)],
+            all(items),
+        )
+        Ui.Link { to, items, look } => element(
+            "a",
+            "link",
+            look,
+            [Attribute.Property("href", to)],
+            all(items),
+        )
+        Ui.Rule { look } => element("hr", "divider", look, [], [])
+        Ui.Space { grow, look } => {
+            spread = if grow > 0 {
+                look.with(style = look.style.merge(Style(grow = grow)))
+            } else {
+                look
+            }
+            element("div", "spacer", spread, [Attribute.Property("aria-hidden", "true")], [])
+        }
+    }
+}
+
+// The HTML element of a role, or `plain` for none.
+private fun role_tag(role: Role, plain: String) -> String {
+    match role {
+        Role.Plain => plain
+        Role.Paragraph => "p"
+        Role.Heading { level } => "h{level}"
+        Role.Header => "header"
+        Role.Footer => "footer"
+        Role.Navigation => "nav"
+        Role.Main => "main"
+        Role.Section => "section"
+        Role.Article => "article"
+        Role.List { ordered } => if ordered { "ol" } else { "ul" }
+        Role.Item => "li"
+    }
+}
+
+private fun look_attributes<M>(look: Look<M>) -> List<Attribute<M>> {
+    fun click(tap: Tap<M>) -> Attribute<M> {
+        Attribute.Event("click", Handler.Message(tap.message))
+    }
+    [
+        if look.id != "" { Attribute.Property("id", look.id) },
+        if look.tooltip != "" { Attribute.Property("title", look.tooltip) },
+        if look.hidden { Attribute.Flag("hidden", true) },
+        if look.label != "" { Attribute.Property("aria-label", look.label) },
+    ] +
+        look.clicked.map(click)
+}
+
+// A style's CSS: its own declarations, then a rule for each state and
+// screen width it sets, each as `{selector}{rule}` waiting for the class
+// name (`&` stands for it).
+private fun style_css(style: Style, theme: Theme) -> List<String> {
+    fun nested(part: Style?, opening: String, closing: String) -> String? {
+        part? {
+            text = declarations(part)
+            if text == "" { none } else { "{opening}\{{text}}{closing}" }
+        } else {
+            none
+        }
+    }
+    own = declarations(style)
+    first: String? = if own != "" { "&\{{own}}" } else { none }
+    parts: List<String?> = [
+        first,
+        nested(style.hover, "&:hover", ""),
+        nested(style.focused, "&:focus-visible", ""),
+        nested(style.pressed, "&:active", ""),
+        nested(style.disabled, "&:disabled", ""),
+        nested(style.narrow, "@media (max-width: {theme.narrow - 1}px)\{&", "}"),
+        nested(style.wide, "@media (min-width: {theme.wide}px)\{&", "}"),
+    ]
+    parts.present()
+}
+
+// A short name for a style's CSS: two 32-bit polynomial hashes of its
+// bytes, in hexadecimal. (Computed here, as `hashing` is not in the
+// browser.)
+private fun digest(text: String) -> String {
+    bytes = text.to_bytes().to_list()
+    fun first(found: Int, byte: Int) -> Int {
+        (found * 31 + byte) % 4294967291
+    }
+    fun second(found: Int, byte: Int) -> Int {
+        (found * 131 + byte + 7) % 4294967279
+    }
+    fun hex(value: Int) -> String {
+        parts = [value / 16777216 % 256, value / 65536 % 256, value / 256 % 256, value % 256]
+        (Bytes.from_list(parts) ?? "".to_bytes()).to_hex()
+    }
+    hex(bytes.fold(17, first)) + hex(bytes.fold(5381, second)).slice(0, 4)
+}
+
+// A rule with its class name in place of `&`.
+private fun scoped(name: String) -> (String) -> String {
+    fun put(rule: String) -> String {
+        rule.replace("&", ".{name}")
+    }
+    put
+}
+
+// The CSS declarations of a style, without its states and widths.
+private fun declarations(style: Style) -> String {
+    fun pixels(property: String, value: Int?) -> String {
+        value? { "{property}:{value}px;" } else { "" }
+    }
+    fun painted(property: String, value: Color?) -> String {
+        value? { "{property}:{color_css(value)};" } else { "" }
+    }
+    fun flag(on: Bool?, yes: String, no: String) -> String {
+        on? { if on { yes } else { no } } else { "" }
+    }
+    lines = [flag(style.strike, "line-through", ""), flag(style.underline, "underline", "")].filter(
+        not_empty,
+    )
+    decoration = if lines.is_empty() {
+        flag(style.strike ?? style.underline, "", "text-decoration:none;")
+    } else {
+        "text-decoration:{lines.join(" ")};"
+    }
+    pixels("margin", style.margin) +
+        pixels("padding", style.padding) +
+        (style.padding_x? {
+            "padding-left:{style.padding_x}px;padding-right:{style.padding_x}px;"
+        } else { "" }) +
+        (style.padding_y? {
+            "padding-top:{style.padding_y}px;padding-bottom:{style.padding_y}px;"
+        } else { "" }) +
+        pixels("gap", style.gap) +
+        pixels("width", style.width) +
+        pixels("height", style.height) +
+        pixels("min-width", style.min_width) +
+        pixels("max-width", style.max_width) +
+        pixels("min-height", style.min_height) +
+        pixels("max-height", style.max_height) +
+        flag(style.fill_width, "width:100%;align-self:stretch;", "") +
+        flag(style.fill_height, "height:100%;", "") +
+        (style.grow? { "flex-grow:{style.grow};flex-basis:0;min-width:0;" } else { "" }) +
+        (style.align? { "align-items:{align_css(style.align)};" } else { "" }) +
+        (style.justify? { "justify-content:{justify_css(style.justify)};" } else { "" }) +
+        flag(style.wrap, "flex-wrap:wrap;", "flex-wrap:nowrap;") +
+        painted("background", style.background) +
+        painted("color", style.color) +
+        (style.border? {
+            "border:{style.border.width}px solid {color_css(style.border.color)};"
+        } else { "" }) +
+        pixels("border-radius", style.corner) +
+        (style.shadow? { "box-shadow:{shadow_css(style.shadow)};" } else { "" }) +
+        (style.opacity? { "opacity:{style.opacity};" } else { "" }) +
+        pixels("font-size", style.size) +
+        flag(style.bold, "font-weight:700;", "font-weight:400;") +
+        flag(style.italic, "font-style:italic;", "font-style:normal;") +
+        decoration +
+        (style.font? { "font-family:{style.font};" } else { "" }) +
+        (style.line_height? { "line-height:{style.line_height};" } else { "" }) +
+        (style.text_align? { "text-align:{text_align_css(style.text_align)};" } else { "" })
+}
+
+private fun not_empty(text: String) -> Bool {
+    text != ""
+}
+
+private fun align_css(align: Align) -> String {
+    match align {
+        Align.Start => "flex-start"
+        Align.Center => "center"
+        Align.End => "flex-end"
+        Align.Stretch => "stretch"
+    }
+}
+
+private fun justify_css(justify: Justify) -> String {
+    match justify {
+        Justify.Start => "flex-start"
+        Justify.Center => "center"
+        Justify.End => "flex-end"
+        Justify.SpaceBetween => "space-between"
+        Justify.SpaceAround => "space-around"
+        Justify.SpaceEvenly => "space-evenly"
+    }
+}
+
+private fun text_align_css(align: TextAlign) -> String {
+    match align {
+        TextAlign.Start => "start"
+        TextAlign.Center => "center"
+        TextAlign.End => "end"
+        TextAlign.Justify => "justify"
+    }
+}
+
+private fun shadow_css(level: Int) -> String {
+    if level <= 0 {
+        "none"
+    } else if level == 1 {
+        "0 1px 3px rgba(0,0,0,.12),0 1px 2px rgba(0,0,0,.08)"
+    } else if level == 2 {
+        "0 4px 10px rgba(0,0,0,.12),0 2px 4px rgba(0,0,0,.08)"
+    } else {
+        "0 12px 28px rgba(0,0,0,.16),0 4px 10px rgba(0,0,0,.10)"
+    }
+}
+
+// A color in CSS: a theme's color as its variable.
+private fun color_css(color: Color) -> String {
+    if color.alpha < 0.0 {
+        index = match color.red.round().to_int() {
+            Failure(_) => 0
+            whole => whole
+        }
+        name = token_names().get(index) ?? "on-surface"
+        "var(--ui-{name})"
+    } else {
+        color.to_hex()
+    }
+}
+
+// The theme's variables, and the look every widget starts from.
+private fun base_css(theme: Theme, dark: Theme?) -> String {
+    dark_part = dark? {
+        "@media (prefers-color-scheme: dark)\{:root\{{theme_variables(dark)}}}"
+    } else { "" }
+    "body\{margin:0}:root\{{theme_variables(theme)}}" +
+        dark_part +
+        ".ui-root\{font-family:var(--ui-font);font-size:var(--ui-size);line-height:1.5;color:var(--ui-on-surface);background:var(--ui-surface);min-height:100vh}" +
+        ".ui-root *,.ui-root *::before,.ui-root *::after\{box-sizing:border-box}" +
+        ".ui-column,.ui-scroll\{display:flex;flex-direction:column;align-items:flex-start;min-width:0;margin:0;padding:0}" +
+        ".ui-row\{display:flex;flex-direction:row;align-items:center;min-width:0;margin:0;padding:0}" +
+        ".ui-stack\{display:grid;margin:0}.ui-stack>*\{grid-area:1/1}" +
+        ".ui-scroll\{overflow:auto}" +
+        "ul.ui-column,ol.ui-column\{padding-left:1.5em}li.ui-column\{display:list-item}" +
+        ".ui-text\{white-space:pre-wrap}" +
+        ".ui-paragraph\{margin:0;white-space:pre-wrap}" +
+        ".ui-h1,.ui-h2,.ui-h3,.ui-h4,.ui-h5,.ui-h6\{margin:0;line-height:1.2;font-weight:700}" +
+        ".ui-h1\{font-size:2em}.ui-h2\{font-size:1.5em}.ui-h3\{font-size:1.25em}.ui-h4\{font-size:1.1em}.ui-h5,.ui-h6\{font-size:1em}" +
+        ".ui-button\{font:inherit;display:inline-flex;align-items:center;justify-content:center;gap:.5em;border:none;border-radius:var(--ui-corner);padding:.5em 1em;background:var(--ui-primary);color:var(--ui-on-primary);cursor:pointer}" +
+        ".ui-button:hover\{filter:brightness(1.08)}.ui-button:active\{filter:brightness(.95)}" +
+        ".ui-button:focus-visible,.ui-link:focus-visible\{outline:2px solid var(--ui-primary);outline-offset:2px}" +
+        ".ui-button:disabled\{opacity:.5;cursor:default;filter:none}" +
+        ".ui-link\{color:var(--ui-primary)}" +
+        ".ui-divider\{border:none;border-top:1px solid var(--ui-outline);margin:0;align-self:stretch}" +
+        ".ui-image\{max-width:100%;display:block}" +
+        ".ui-spacer\{flex-shrink:0}"
+}
+
+private fun theme_variables(theme: Theme) -> String {
+    colors = [
+        theme.primary,
+        theme.on_primary,
+        theme.surface,
+        theme.on_surface,
+        theme.muted,
+        theme.outline,
+        theme.error,
+    ]
+    fun variable(found: String, index: Int) -> String {
+        name = token_names().get(index) ?? ""
+        color = colors.get(index) ?? Color(0.0, 0.0, 0.0)
+        found + "--ui-{name}:{color.to_hex()};"
+    }
+    (0..colors.length()).fold("", variable) +
+        "--ui-font:{theme.font};--ui-size:{theme.size}px;--ui-corner:{theme.corner}px;"
+}
