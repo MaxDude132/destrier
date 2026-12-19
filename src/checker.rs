@@ -6088,6 +6088,7 @@ impl Checker {
                     ("size".to_string(), Type::Float),
                     ("width".to_string(), Type::Float),
                     ("line_height".to_string(), Type::Float),
+                    ("spacing".to_string(), Type::Float),
                     ("part".to_string(), Type::Int),
                 ],
                 Type::Float,

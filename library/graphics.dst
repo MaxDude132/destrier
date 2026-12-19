@@ -143,8 +143,20 @@ enum Drawing<M> {
     View { camera: Camera, light: Light, solids: List<Solid<M>> }
     // Items drawn only inside `area` (in the space they are drawn in, as
     // the box around it once moved, turned and scaled) and clicked only
-    // there.
-    Clip { area: Area, items: List<Drawing<M>> }
+    // there. With round corners (`corner_radius`) they are also cut to its
+    // outline, turned and scaled as drawn.
+    Clip { area: Area, items: List<Drawing<M>>, corner_radius: Float = 0.0 }
+    // A rectangle filled with colors blending into each other (see
+    // `gradient`).
+    Gradient {
+        x: Float
+        y: Float
+        width: Float
+        height: Float
+        corner_radius: Float
+        angle: Float
+        colors: List<Color>
+    }
 }
 
 // How text is set: its size (pixels to the em in 2D, metres in 3D), its
@@ -159,6 +171,9 @@ class TextStyle {
     // Leans the letters to the right by this much of their height (0.2
     // for italic), for fonts with no italic face. Drawn in 2D only.
     slant: Float = 0.0
+    // Room added after each letter, in pixels (or metres in 3D). Drawn
+    // in 2D only.
+    spacing: Float = 0.0
 }
 
 // How the lines of a text are aligned in its box.
@@ -193,12 +208,36 @@ class Place {
 }
 
 // Items drawn only inside the rectangle at (`x`, `y`), `width` by
-// `height`: what goes past it is cut off, as in a scrolling list.
-fun clip<M>(x: Float, y: Float, width: Float, height: Float, items: List<Drawing<M>> = []) -> Drawing<M> {
-    Drawing.Clip(Area(x, y, width, height), items)
+// `height`: what goes past it is cut off, as in a scrolling list. With
+// `corner_radius`, its corners are round and cut too.
+fun clip<M>(
+    x: Float,
+    y: Float,
+    width: Float,
+    height: Float,
+    corner_radius: Float = 0.0,
+    items: List<Drawing<M>> = [],
+) -> Drawing<M> {
+    Drawing.Clip(Area(x, y, width, height), items, corner_radius)
 }
 
 // The scene `draw` gives, with its items as a block.
+// A rectangle at (`x`, `y`), `width` by `height`, filled with `colors`
+// blending into each other, spread evenly from one side to the other along
+// `angle` (radians: 0 from left to right, the default, and pi / 2 from top
+// to bottom), as far as the box's corners. One color fills it plainly.
+fun gradient<M>(
+    x: Float = 0.0,
+    y: Float = 0.0,
+    width: Float = 100.0,
+    height: Float = 100.0,
+    colors: List<Color> = [],
+    angle: Float = 0.0,
+    corner_radius: Float = 0.0,
+) -> Drawing<M> {
+    Drawing.Gradient(x, y, width, height, corner_radius, angle, colors)
+}
+
 fun scene<M>(background: Color = Color(0.0, 0.0, 0.0), items: List<Drawing<M>> = []) -> Scene<M> {
     Scene(background, items)
 }
@@ -309,8 +348,9 @@ fun label<M>(
     line_height: Float = 1.25,
     on_click: M? = none,
     slant: Float = 0.0,
+    spacing: Float = 0.0,
 ) -> Drawing<M> {
-    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant), none, color, listed(on_click))
+    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant, spacing), none, color, listed(on_click))
 }
 
 // Text wrapped to lines at most `width` pixels wide, broken between words
@@ -329,8 +369,9 @@ fun paragraph<M>(
     line_height: Float = 1.25,
     on_click: M? = none,
     slant: Float = 0.0,
+    spacing: Float = 0.0,
 ) -> Drawing<M> {
-    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant), width, color, listed(on_click))
+    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant, spacing), width, color, listed(on_click))
 }
 
 // The size of `text` as `label` (or, given a `width`, `paragraph`) draws
@@ -342,8 +383,9 @@ fun text_size(
     font: Bytes? = none,
     width: Float? = none,
     line_height: Float = 1.25,
+    spacing: Float = 0.0,
 ) -> Size {
-    style = TextStyle(size, font, Align.Left, line_height)
+    style = TextStyle(size, font, Align.Left, line_height, spacing = spacing)
     measured(text, style, width)
 }
 
@@ -351,8 +393,8 @@ private fun measured(text: String, style: TextStyle, width: Float?) -> Size {
     font = style.font ?? "".to_bytes()
     wrap = width ?? -1.0
     Size(
-        graphics_measure(text, font, style.size, wrap, style.line_height, 0),
-        graphics_measure(text, font, style.size, wrap, style.line_height, 1),
+        graphics_measure(text, font, style.size, wrap, style.line_height, style.spacing, 0),
+        graphics_measure(text, font, style.size, wrap, style.line_height, style.spacing, 1),
     )
 }
 
@@ -409,7 +451,9 @@ private fun mapped_drawing<M, N>(item: Drawing<M>, change: (M) -> N) -> Drawing<
             }
             Drawing.View(camera, light, solids.map(solid))
         }
-        Drawing.Clip { area, items } => Drawing.Clip(area, map_drawings(items, change))
+        Drawing.Clip { area, items, corner_radius } => Drawing.Clip(area, map_drawings(items, change), corner_radius)
+        Drawing.Gradient { x, y, width, height, corner_radius, angle, colors } =>
+            Drawing.Gradient(x, y, width, height, corner_radius, angle, colors)
     }
 }
 
@@ -1655,7 +1699,10 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
 //     12 ellipse: transform(6) fill(4) stroke(5) x y radius_x radius_y
 //     13 sprite: transform(6) tint(4) image x y width height part(4)
 //     14 line: transform(6) color(4) width closed count points(2 * count)
-//     15 text: transform(6) color(4) font size width align line_height x y count bytes(count)
+//     15 text: transform(6) color(4) font size width align line_height slant spacing x y count bytes(count)
+//     16 clip: transform(6) x y width height corner_radius (until 17)
+//     17 end of a clip
+//     18 gradient: transform(6) x y width height corner_radius angle count colors(4 * count)
 //     20 box: model(16, by columns) material(9) width height depth
 //     21 sphere: model(16) material(9) radius
 //     22 plane: model(16) material(9) width depth
@@ -1771,11 +1818,11 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             plain([11.0] + head + color_numbers(fill) + stroke_numbers(stroke) + [x, y, width, height, corner_radius])
         Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } =>
             plain([12.0] + head + color_numbers(fill) + stroke_numbers(stroke) + [x, y, radius_x, radius_y])
-        Drawing.Clip { area, items } => {
+        Drawing.Clip { area, items, corner_radius } => {
             fun add(done: Encoded, each: Drawing<M>) -> Encoded {
                 done.then(drawing_list(each, around, first + done.images.length()))
             }
-            opened = plain([16.0] + head + [area.x, area.y, area.width, area.height])
+            opened = plain([16.0] + head + [area.x, area.y, area.width, area.height, corner_radius])
             items.fold(opened, add).then(plain([17.0]))
         }
         Drawing.Line { points, width, color, closed } => {
@@ -1792,7 +1839,14 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             fonts = style_fonts(style)
             font_number = if fonts.is_empty() { -1.0 } else { first.to_float() }
             numbers = [15.0] + head + color_numbers(color) + [font_number, style.size, width ?? -1.0]
-            Encoded(numbers + style_numbers(style) + [style.slant, x, y] + text_numbers(text), fonts)
+            Encoded(numbers + style_numbers(style) + [style.slant, style.spacing, x, y] + text_numbers(text), fonts)
+        }
+        Drawing.Gradient { x, y, width, height, corner_radius, angle, colors } => {
+            fun add(done: List<Float>, color: Color) -> List<Float> {
+                done + color_numbers(color)
+            }
+            start = [18.0] + head + [x, y, width, height, corner_radius, angle, colors.length().to_float()]
+            plain(colors.fold(start, add))
         }
         Drawing.View { camera, light, solids } => {
             ambient = light.ambient
@@ -2114,7 +2168,8 @@ private fun shown_style(style: TextStyle) -> String {
     }
     spacing = if style.line_height != 1.25 { " line height {shown(style.line_height)}" } else { "" }
     slant = if style.slant != 0.0 { " slant {shown(style.slant)}" } else { "" }
-    " size {shown(style.size)}{font}{align}{spacing}{slant}"
+    letters = if style.spacing != 0.0 { " letter spacing {shown(style.spacing)}" } else { "" }
+    " size {shown(style.size)}{font}{align}{spacing}{slant}{letters}"
 }
 
 private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {
@@ -2137,15 +2192,23 @@ private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {
             size = if radius_x == radius_y { "circle {shown(x)},{shown(y)} radius {shown(radius_x)}" } else { "ellipse {shown(x)},{shown(y)} radii {shown(radius_x)},{shown(radius_y)}" }
             "{indent}{size} fill {fill.to_hex()}{shown_stroke(stroke)}{shown_click(clicked)}\n"
         }
-        Drawing.Clip { area, items } => {
+        Drawing.Clip { area, items, corner_radius } => {
             fun add(done: String, each: Drawing<M>) -> String {
                 done + drawing_text(each, indent + "  ")
             }
-            items.fold("{indent}clip {shown(area.x)},{shown(area.y)} {shown(area.width)}x{shown(area.height)}\n", add)
+            corners = if corner_radius > 0.0 { " corners {shown(corner_radius)}" } else { "" }
+            items.fold("{indent}clip {shown(area.x)},{shown(area.y)} {shown(area.width)}x{shown(area.height)}{corners}\n", add)
         }
         Drawing.Line { points, width, color, closed } => {
             shape = if closed { " closed" } else { "" }
             "{indent}line {shown_points(points)} width {shown(width)} color {color.to_hex()}{shape}\n"
+        }
+        Drawing.Gradient { x, y, width, height, corner_radius, angle, colors } => {
+            corners = if corner_radius > 0.0 { " corners {shown(corner_radius)}" } else { "" }
+            fun hex(color: Color) -> String {
+                color.to_hex()
+            }
+            "{indent}gradient {shown(x)},{shown(y)} {shown(width)}x{shown(height)}{corners} angle {shown(angle)} colors {colors.map(hex).join(" ")}\n"
         }
         Drawing.Sprite { image, x, y, width, height, part, tint, clicked } => {
             size = match image_size(image) {
@@ -2262,7 +2325,8 @@ private fun item_clicked_at<M>(item: Drawing<M>, around: Affine, point: Point, s
             if at.x >= x && at.x <= right && at.y >= y && at.y <= bottom { clicked } else { none_yet }
         }
         Drawing.Line { points, width, color, closed } => none_yet
-        Drawing.Clip { area, items } => {
+        Drawing.Gradient { .. } => none_yet
+        Drawing.Clip { area, items, .. } => {
             at = local(around, point)
             inside = at.x >= area.x && at.x <= area.x + area.width && at.y >= area.y && at.y <= area.y + area.height
             if inside { clicked_at(items, around, point, size) } else { none_yet }

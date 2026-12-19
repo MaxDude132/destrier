@@ -218,7 +218,9 @@ The runtime packs the images a frame draws into one texture (an atlas of 2048 by
 
 ### Clips
 
-`clip(x, y, width, height) { ... }` draws its items only inside that rectangle: what goes past it is cut off, as in a list that scrolls, and clicks outside it do not reach them. A clip in a group is moved, turned and scaled with it (as the box around it, when turned). Clips inside clips cut to both.
+`gradient(x, y, width, height, colors, angle, corner_radius)` fills a rectangle with `colors` blending into each other, spread evenly along `angle` (radians: 0, the default, from left to right; pi / 2 from top to bottom) as far as its corners, as CSS's `linear-gradient` does: a sky behind hills, light falling on a wall. It takes no clicks.
+
+`clip(x, y, width, height) { ... }` draws its items only inside that rectangle: what goes past it is cut off, as in a list that scrolls, and clicks outside it do not reach them. A clip in a group is moved, turned and scaled with it (as the box around it, when turned). Clips inside clips cut to both. `corner_radius` rounds its corners: what it holds is also cut to that outline (turned and scaled as drawn), as a card with round corners cuts the picture in it.
 
 ### Clicks
 
@@ -228,7 +230,7 @@ In a 3D scene, the click goes to the solid drawn **nearest** at the pointer, as 
 
 ### Text
 
-`label(text, x, y, size, color)` draws text from its top left corner, a line for each `"\n"`; `paragraph(text, x, y, width, size, color)` also wraps it to lines at most `width` pixels wide, broken between words (a word wider than a line is broken where it does not fit). Both take `font`, `align` (`Align.Left`, `Align.Center` or `Align.Right`: how the lines sit in the text's box) `line_height` (how far apart lines are, times the size; 1.25 by default) and `slant` (letters leaning right by that much of their height, 0.2 for italic, as the default font has no italic face). `size` is pixels to the em, as in CSS (16 by default). `text_size(text, size, font, width, line_height)` measures text as they draw it: the width of its widest line and the height of its lines, so that `draw` can center a label or fit a box around it.
+`label(text, x, y, size, color)` draws text from its top left corner, a line for each `"\n"`; `paragraph(text, x, y, width, size, color)` also wraps it to lines at most `width` pixels wide, broken between words (a word wider than a line is broken where it does not fit). Both take `font`, `align` (`Align.Left`, `Align.Center` or `Align.Right`: how the lines sit in the text's box) `line_height` (how far apart lines are, times the size; 1.25 by default) `slant` (letters leaning right by that much of their height, 0.2 for italic, as the default font has no italic face) and `spacing` (pixels added after each letter). `size` is pixels to the em, as in CSS (16 by default). `text_size(text, size, font, width, line_height, spacing)` measures text as they draw it: the width of its widest line and the height of its lines, so that `draw` can center a label or fit a box around it.
 
 ```destrier
 from graphics import Scene, Color, Drawing, scene, group, rectangle, label, paragraph, text_size, scene_text

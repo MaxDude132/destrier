@@ -97,6 +97,8 @@ enum Ui<M> {
         changed: List<Edit<M>>
         submitted: List<Tap<M>>
         look: Look<M>
+        // The most characters that can be typed in it (0: no limit).
+        limit: Int = 0
     }
     // A box to tick, with its label beside it; drawn as a switch when
     // `switch` is true.
@@ -347,6 +349,21 @@ class Style {
     wide: Style? = none
     // How many columns a grid has.
     columns: Int? = none
+    // Colors blending into each other behind the content, over
+    // `background`.
+    gradient: Gradient? = none
+    // An image behind the content, over the gradient: a texture, tiled.
+    texture: Texture? = none
+    // Shadows outside the box or inside it (`inset`), the first on top.
+    // Given, they take the place of `shadow`'s.
+    shadows: List<Shadow>? = none
+    // A line around the widget that takes no room, outside its border or,
+    // with a negative `offset`, inside it.
+    outline: Outline? = none
+    // Room added after each letter, in pixels.
+    letter_spacing: Float? = none
+    // Letters shown in capitals, small letters, or each word capitalized.
+    text_case: TextCase? = none
 
     // This style with `other` laid over it: what `other` sets wins.
     fun merge(other: Style) -> Style {
@@ -389,6 +406,12 @@ class Style {
             merged(self.narrow, other.narrow),
             merged(self.wide, other.wide),
             other.columns ?? self.columns,
+            other.gradient ?? self.gradient,
+            other.texture ?? self.texture,
+            other.shadows ?? self.shadows,
+            other.outline ?? self.outline,
+            other.letter_spacing ?? self.letter_spacing,
+            other.text_case ?? self.text_case,
         )
     }
 }
@@ -405,6 +428,56 @@ private fun merged(under: Style?, over: Style?) -> Style? {
 class Border {
     width: Int = 1
     color: Color = theme().outline
+}
+
+// Colors blending into each other, spread evenly across the widget from
+// one side to the other: `angle` in degrees as in CSS, 180 (the default)
+// from top to bottom, 90 from left to right, 0 from bottom to top.
+//
+//     Style(gradient = Gradient([Color.hex("#4a3220"), Color.hex("#332115")]))
+class Gradient {
+    colors: List<Color>
+    angle: Int = 180
+}
+
+// An image behind a widget: its URL (a path of the site, `https://...` or
+// a `data:` URL), tiled `size` pixels wide (the image's own width when
+// none), or stretched over the whole widget once when `tile` is false. In
+// a window it is a PNG or JPEG file; other images (SVG) show on the web
+// only.
+class Texture {
+    source: String
+    size: Int? = none
+    tile: Bool = true
+}
+
+// A shadow: moved `x` and `y` pixels, blurred over `blur` pixels, grown by
+// `spread`, under the widget or, `inset`, inside its border.
+class Shadow {
+    color: Color = Color(0.0, 0.0, 0.0, 0.25)
+    x: Int = 0
+    y: Int = 2
+    blur: Int = 4
+    spread: Int = 0
+    inset: Bool = false
+}
+
+// A line around a widget outside its border, taking no room: `offset`
+// pixels away from it, or inside it when below 0.
+class Outline {
+    width: Int = 1
+    color: Color = theme().outline
+    offset: Int = 0
+}
+
+// How the letters of a text are shown.
+enum TextCase {
+    // As written (to undo a case set further out).
+    AsWritten
+    Upper
+    Lower
+    // Each word starting with a capital.
+    Capitalize
 }
 
 // Where a layout puts its widgets across it.
@@ -894,6 +967,8 @@ fun text_field<M>(
     on_submit: M? = none,
     enabled: Bool = true,
     error: String = "",
+    // The most characters that can be typed in it.
+    max_length: Int? = none,
     style: Style = Style(),
     width: Int? = none,
     fill_width: Bool? = none,
@@ -905,7 +980,7 @@ fun text_field<M>(
     given = Style(width = width, fill_width = fill_width, grow = grow)
     changed = if enabled { edits(on_change) } else { [] }
     submitted = if enabled { listed(on_submit) } else { [] }
-    Ui.Field(value, kind, placeholder, 1, label, error, enabled, changed, submitted, Look(style.merge(given), id, tooltip, hidden))
+    Ui.Field(value, kind, placeholder, 1, label, error, enabled, changed, submitted, Look(style.merge(given), id, tooltip, hidden), max_length ?? 0)
 }
 
 // A box to type several lines of text in, `lines` lines tall.
@@ -917,6 +992,7 @@ fun text_area<M>(
     lines: Int = 4,
     enabled: Bool = true,
     error: String = "",
+    max_length: Int? = none,
     style: Style = Style(),
     width: Int? = none,
     fill_width: Bool? = none,
@@ -928,7 +1004,7 @@ fun text_area<M>(
     given = Style(width = width, fill_width = fill_width, grow = grow)
     changed = if enabled { edits(on_change) } else { [] }
     none_sent: List<Tap<M>> = []
-    Ui.Field(value, FieldKind.Text, placeholder, lines.maximum(2), label, error, enabled, changed, none_sent, Look(style.merge(given), id, tooltip, hidden))
+    Ui.Field(value, FieldKind.Text, placeholder, lines.maximum(2), label, error, enabled, changed, none_sent, Look(style.merge(given), id, tooltip, hidden), max_length ?? 0)
 }
 
 // A box to tick, with `label` beside it; `on_change` gets the new state.
@@ -2301,7 +2377,7 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
             }
             element("div", "spacer", spread, [Attribute.Property("aria-hidden", "true")], [])
         }
-        Ui.Field { value, kind, placeholder, lines, label, error, enabled, changed, .. } => {
+        Ui.Field { value, kind, placeholder, lines, label, error, enabled, changed, limit, .. } => {
             submitted = sent_on_enter(ui)
             look = look_of(ui)
             fun typed(edit: Edit<M>) -> Attribute<M> {
@@ -2326,6 +2402,7 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                 Attribute.Property("class", "ui-input"),
                 Attribute.Property("value", value),
                 if placeholder != "" { Attribute.Property("placeholder", placeholder) },
+                if limit > 0 { Attribute.Property("maxlength", "{limit}") },
                 Attribute.Flag("disabled", !enabled),
                 Attribute.Flag("readonly", enabled && changed.is_empty()),
                 if error != "" { Attribute.Property("aria-invalid", "true") },
@@ -2731,7 +2808,79 @@ private fun declarations(style: Style) -> String {
             "grid-template-columns:repeat({style.columns},minmax(0,1fr));"
         } else {
             ""
-        })
+        }) +
+        backdrop_css(style.gradient, style.texture) +
+        (style.shadows? { "box-shadow:{shadows_css(style.shadows)};" } else { "" }) +
+        (style.outline? {
+            "outline:{style.outline.width}px solid {color_css(style.outline.color)};outline-offset:{style.outline.offset}px;"
+        } else {
+            ""
+        }) +
+        (style.letter_spacing? { "letter-spacing:{style.letter_spacing}px;" } else { "" }) +
+        (style.text_case? { "text-transform:{text_case_css(style.text_case)};" } else { "" })
+}
+
+// The images behind a widget: its texture over its gradient.
+private fun backdrop_css(gradient: Gradient?, texture: Texture?) -> String {
+    fun color_of(color: Color) -> String {
+        color_css(color)
+    }
+    shade: String? = gradient? {
+        colors = if gradient.colors.length() == 1 { gradient.colors + gradient.colors } else { gradient.colors }
+        if colors.is_empty() { none } else { "linear-gradient({gradient.angle}deg,{colors.map(color_of).join(",")})" }
+    } else {
+        none
+    }
+    image: String? = texture? { "url(\"{css_string(texture.source)}\")" } else { none }
+    layers = [image, shade].present()
+    if layers.is_empty() {
+        return ""
+    }
+    sizes = texture? {
+        size = if !texture.tile {
+            "100% 100%"
+        } else {
+            texture.size? { "{texture.size}px auto" } else { "auto" }
+        }
+        repeat = if texture.tile { "repeat" } else { "no-repeat" }
+        shade? {
+            "background-size:{size},auto;background-repeat:{repeat},no-repeat;"
+        } else {
+            "background-size:{size};background-repeat:{repeat};"
+        }
+    } else {
+        ""
+    }
+    "background-image:{layers.join(",")};" + sizes
+}
+
+// Text inside a CSS string ("..."): quotes, backslashes and new lines
+// escaped, and `<` and `&` written as their code points so that the
+// style sheet stays in its element and the class name goes only where it
+// belongs.
+private fun css_string(text: String) -> String {
+    text.replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("\n", "\\a ")
+        .replace("<", "\\3c ")
+        .replace("&", "\\26 ")
+}
+
+private fun shadows_css(shadows: List<Shadow>) -> String {
+    fun one(shadow: Shadow) -> String {
+        inset = if shadow.inset { "inset " } else { "" }
+        "{inset}{shadow.x}px {shadow.y}px {shadow.blur}px {shadow.spread}px {color_css(shadow.color)}"
+    }
+    if shadows.is_empty() { "none" } else { shadows.map(one).join(",") }
+}
+
+private fun text_case_css(case: TextCase) -> String {
+    match case {
+        TextCase.AsWritten => "none"
+        TextCase.Upper => "uppercase"
+        TextCase.Lower => "lowercase"
+        TextCase.Capitalize => "capitalize"
+    }
 }
 
 private fun not_empty(text: String) -> Bool {
@@ -2793,8 +2942,15 @@ private fun color_css(color: Color) -> String {
     }
 }
 
-// The theme's variables, and the look every widget starts from.
+// The theme's variables, and the look every widget starts from, in a
+// cascade layer of its own (`ui`): rules outside any layer win over it
+// whatever their selectors, so a page's own style sheet (`Head`) and the
+// widgets' styles always override it.
 private fun base_css(theme: Theme, dark: Theme?) -> String {
+    "@layer ui\{" + base_rules(theme, dark) + "}"
+}
+
+private fun base_rules(theme: Theme, dark: Theme?) -> String {
     dark_part = dark? {
         "@media (prefers-color-scheme: dark)\{:root\{{theme_variables(dark)}}}"
     } else {
@@ -3157,12 +3313,17 @@ private fun picture_read<S, M>(app: App<S, M>, source: String) -> (Bytes?) -> Fe
     read
 }
 
-// The sources of the images in `ui`, in order.
+// The sources of the images in `ui` (pictures and textures), in order.
 private fun picture_sources<M>(ui: Ui<M>) -> List<String> {
-    own: List<String> = match ui {
+    picture: List<String> = match ui {
         Ui.Picture { source, .. } => [source]
         _ => []
     }
+    style = look_of(ui).style
+    fun textures(each: Style?) -> List<String> {
+        each? { each.texture? { [each.texture.source] } else { [] } } else { [] }
+    }
+    own = picture + textures(style) + textures(style.hover) + textures(style.pressed)
     fun add(sofar: List<String>, each: Ui<M>) -> List<String> {
         sofar + picture_sources(each)
     }
@@ -3559,9 +3720,13 @@ private fun caret_at<M>(hit: Hit<M>, text: String, lines: Int, point: Point) -> 
 private fun edited<S, M>(app: App<S, M>, desk: Desk<S>, hit: Hit<M>, edit: Pair<String, Int>) -> Moved<Desk<S>, Felt<M>> {
     moved = desk.with(caret = edit.second, anchor = edit.second)
     match hit.ui {
-        Ui.Field { value, changed, .. } => {
+        Ui.Field { value, changed, limit, .. } => {
             if edit.first == value {
                 return stay(app, moved)
+            }
+            // Past its most characters, as a browser does: no more typed.
+            if limit > 0 && edit.first.length() > limit && edit.first.length() > value.length() {
+                return stay(app, desk)
             }
             match changed.first() {
                 none => stay(app, desk)
@@ -4075,6 +4240,24 @@ private class Pen {
     opacity: Float
     // Drawn leaning (the window's font has no italic face).
     italic: Bool = false
+    // Room after each letter, in pixels.
+    spacing: Float = 0.0
+    case: TextCase = TextCase.AsWritten
+}
+
+// Text as a pen shows it: in capitals, small letters or capitalized.
+private fun cased(text: String, pen: Pen) -> String {
+    match pen.case {
+        TextCase.AsWritten => text
+        TextCase.Upper => text.uppercase()
+        TextCase.Lower => text.lowercase()
+        TextCase.Capitalize => {
+            fun word(each: String) -> String {
+                each.slice(0, 1).uppercase() + each.slice(1, each.length())
+            }
+            text.split(" ").map(word).join(" ")
+        }
+    }
 }
 
 // The window's widgets laid out and drawn. The window scrolls when they do
@@ -4317,6 +4500,8 @@ private fun pen_of<M>(ui: Ui<M>, style: Style, pen: Pen) -> Pen {
         style.text_align ?? pen.align,
         pen.opacity * (style.opacity ?? 1.0),
         style.italic ?? pen.italic,
+        style.letter_spacing ?? pen.spacing,
+        style.text_case ?? pen.case,
     )
 }
 
@@ -4631,12 +4816,13 @@ private fun wrapped(sizes: List<Size>, room: Float, gap: Float) -> List<List<Siz
 
 // The size of text at most `room` wide: on one line when it fits, else
 // wrapped.
-private fun words_size(text: String, pen: Pen, room: Float) -> Size {
-    natural = text_size(text, size = pen.size, line_height = pen.line_height)
+private fun words_size(written: String, pen: Pen, room: Float) -> Size {
+    text = cased(written, pen)
+    natural = text_size(text, size = pen.size, line_height = pen.line_height, spacing = pen.spacing)
     if natural.width <= room {
         natural
     } else {
-        wrapped = text_size(text, size = pen.size, width = room, line_height = pen.line_height)
+        wrapped = text_size(text, size = pen.size, width = room, line_height = pen.line_height, spacing = pen.spacing)
         Size(room, wrapped.height)
     }
 }
@@ -4707,7 +4893,11 @@ private fun place<M>(
         _ => 0.0
     }
     corner = pixels(style.corner, 0.0)
-    shadow = shadow_drawings(style.shadow ?? 0, left, top, across, down, corner, opacity)
+    shadow = style.shadows? {
+        outer_shadows(style.shadows, theme, left, top, across, down, corner, opacity)
+    } else {
+        shadow_drawings(style.shadow ?? 0, left, top, across, down, corner, opacity)
+    }
     border = style.border? {
         Stroke(painted(style.border.color, theme, opacity), style.border.width.to_float())
     } else {
@@ -4717,8 +4907,47 @@ private fun place<M>(
     fill = style.background? { brightened(painted(style.background, theme, opacity), lit) } else {
         Color(0.0, 0.0, 0.0, 0.0)
     }
-    boxed: List<Drawing<Felt<M>>> = if fill.alpha > 0.0 || border.width > 0.0 {
-        [Drawing.Rectangle(left, top, across, down, corner, fill, border, no_clicks)]
+    backdrop = backdrop_drawings(style, theme, scope, left, top, across, down, corner, opacity)
+    clear = Color(0.0, 0.0, 0.0, 0.0)
+    boxed: List<Drawing<Felt<M>>> = if backdrop.length() > 0 {
+        // The gradient, texture and inset shadows between the background
+        // and the border.
+        filled: List<Drawing<Felt<M>>> = if fill.alpha > 0.0 {
+            [plain_rectangle(left, top, across, down, corner, fill)]
+        } else {
+            []
+        }
+        bordered: List<Drawing<Felt<M>>> = if border.width > 0.0 {
+            [Drawing.Rectangle(left, top, across, down, corner, clear, border, no_clicks)]
+        } else {
+            []
+        }
+        filled + backdrop + bordered
+    } else if fill.alpha > 0.0 || border.width > 0.0 {
+        whole: List<Drawing<Felt<M>>> = [Drawing.Rectangle(left, top, across, down, corner, fill, border, no_clicks)]
+        whole
+    } else {
+        []
+    }
+    outlined: List<Drawing<Felt<M>>> = style.outline? {
+        line = style.outline.width.to_float()
+        out = style.outline.offset.to_float() + line / 2.0
+        if line > 0.0 {
+            [
+                Drawing.Rectangle(
+                    left - out,
+                    top - out,
+                    across + 2.0 * out,
+                    down + 2.0 * out,
+                    (corner + out).maximum(0.0),
+                    clear,
+                    Stroke(painted(style.outline.color, theme, opacity), line),
+                    no_clicks,
+                ),
+            ]
+        } else {
+            []
+        }
     } else {
         []
     }
@@ -4751,7 +4980,7 @@ private fun place<M>(
     } else {
         []
     }
-    own = Laid(shadow + boxed + ring, hits)
+    own = Laid(shadow + boxed + outlined + ring, hits)
     edges = edges_of(ui, base, inner_pen)
     inner_x = left + edges.left
     inner_y = top + edges.top
@@ -4855,6 +5084,196 @@ private fun place<M>(
     own.then(inside)
 }
 
+// Shadows of a style's own under a box (its inset ones are drawn with its
+// background), the first on top: each a few layers growing over its blur.
+private fun outer_shadows<M>(
+    shadows: List<Shadow>,
+    theme: Theme,
+    x: Float,
+    y: Float,
+    width: Float,
+    height: Float,
+    corner: Float,
+    opacity: Float,
+) -> List<Drawing<Felt<M>>> {
+    no_clicks: List<Click<Felt<M>>> = []
+    clear = Stroke(Color(0.0, 0.0, 0.0, 0.0), 0.0)
+    fun one(shadow: Shadow) -> List<Drawing<Felt<M>>> {
+        if shadow.inset {
+            return []
+        }
+        blur = shadow.blur.to_float()
+        steps = if blur > 0.0 { 4 } else { 1 }
+        color = painted(shadow.color, theme, opacity)
+        shade = color.with(alpha = color.alpha / steps.to_float())
+        fun layer(step: Int) -> Drawing<Felt<M>> {
+            grow = shadow.spread.to_float() + blur * (step.to_float() + 0.5) / steps.to_float() - blur / 2.0
+            Drawing.Rectangle(
+                x + shadow.x.to_float() - grow,
+                y + shadow.y.to_float() - grow,
+                (width + 2.0 * grow).maximum(0.0),
+                (height + 2.0 * grow).maximum(0.0),
+                (corner + grow).maximum(0.0),
+                shade,
+                clear,
+                no_clicks,
+            )
+        }
+        (0..steps).to_list().reversed().map(layer)
+    }
+    fun add(sofar: List<Drawing<Felt<M>>>, shadow: Shadow) -> List<Drawing<Felt<M>>> {
+        one(shadow) + sofar
+    }
+    none_yet: List<Drawing<Felt<M>>> = []
+    shadows.fold(none_yet, add)
+}
+
+// What a style draws over its background color, inside its border: its
+// gradient, its texture (once its image is read) and its inset shadows.
+private fun backdrop_drawings<M>(
+    style: Style,
+    theme: Theme,
+    scope: Scope,
+    x: Float,
+    y: Float,
+    width: Float,
+    height: Float,
+    corner: Float,
+    opacity: Float,
+) -> List<Drawing<Felt<M>>> {
+    fun paint(color: Color) -> Color {
+        painted(color, theme, opacity)
+    }
+    shaded: List<Drawing<Felt<M>>> = style.gradient? {
+        // CSS turns clockwise from "to top"; graphics from "to the right".
+        angle = (style.gradient.angle.to_float() - 90.0) * Float.pi() / 180.0
+        colors = style.gradient.colors.map(paint)
+        if colors.is_empty() { [] } else { [Drawing.Gradient(x, y, width, height, corner, angle, colors)] }
+    } else {
+        []
+    }
+    textured: List<Drawing<Felt<M>>> = style.texture? {
+        texture_drawings(style.texture, scope, x, y, width, height, corner)
+    } else {
+        []
+    }
+    inset: List<Drawing<Felt<M>>> = style.shadows? {
+        inset_shadows(style.shadows, theme, x, y, width, height, corner, opacity)
+    } else {
+        []
+    }
+    shaded + textured + inset
+}
+
+// A texture's image tiled over a box (at most 400 tiles), or stretched
+// over it, cut to its round corners.
+private fun texture_drawings<M>(
+    texture: Texture,
+    scope: Scope,
+    x: Float,
+    y: Float,
+    width: Float,
+    height: Float,
+    corner: Float,
+) -> List<Drawing<Felt<M>>> {
+    no_clicks: List<Click<Felt<M>>> = []
+    white = Color(1.0, 1.0, 1.0)
+    image = match scope.pictures.get(texture.source) {
+        none => return []
+        read => read
+    }
+    natural = image_size(image) ?? Size(0.0, 0.0)
+    if natural.width <= 0.0 || natural.height <= 0.0 || width <= 0.0 || height <= 0.0 {
+        return []
+    }
+    if !texture.tile {
+        stretched: Drawing<Felt<M>> = Drawing.Sprite(image, x, y, width, height, none, white, no_clicks)
+        return [Drawing.Clip(Area(x, y, width, height), [stretched], corner)]
+    }
+    tile_width = floated(texture.size) ?? natural.width
+    tile_height = tile_width * natural.height / natural.width
+    fun count(length: Float) -> Int {
+        match length.ceiling().to_int() {
+            Failure(_) => 1000
+            whole => whole
+        }
+    }
+    across = count(width / tile_width)
+    down = count(height / tile_height)
+    if across * down > 400 {
+        return []
+    }
+    fun row(line: Int) -> List<Drawing<Felt<M>>> {
+        fun tile(column: Int) -> Drawing<Felt<M>> {
+            Drawing.Sprite(
+                image,
+                x + column.to_float() * tile_width,
+                y + line.to_float() * tile_height,
+                tile_width,
+                tile_height,
+                none,
+                white,
+                no_clicks,
+            )
+        }
+        (0..across).to_list().map(tile)
+    }
+    fun add(sofar: List<Drawing<Felt<M>>>, line: Int) -> List<Drawing<Felt<M>>> {
+        sofar + row(line)
+    }
+    none_yet: List<Drawing<Felt<M>>> = []
+    [Drawing.Clip(Area(x, y, width, height), (0..down).to_list().fold(none_yet, add), corner)]
+}
+
+// Inset shadows inside a box: for each, the box shifted and shrunk, and
+// a wide line around it (cut to the box and its round corners) shading all
+// outside it, in a few layers over its blur.
+private fun inset_shadows<M>(
+    shadows: List<Shadow>,
+    theme: Theme,
+    x: Float,
+    y: Float,
+    width: Float,
+    height: Float,
+    corner: Float,
+    opacity: Float,
+) -> List<Drawing<Felt<M>>> {
+    no_clicks: List<Click<Felt<M>>> = []
+    clear = Color(0.0, 0.0, 0.0, 0.0)
+    wide = width + height + 4.0
+    fun one(shadow: Shadow) -> List<Drawing<Felt<M>>> {
+        if !shadow.inset {
+            return []
+        }
+        blur = shadow.blur.to_float()
+        steps = if blur > 0.0 { 4 } else { 1 }
+        color = painted(shadow.color, theme, opacity)
+        shade = color.with(alpha = color.alpha / steps.to_float())
+        fun layer(step: Int) -> Drawing<Felt<M>> {
+            inward = shadow.spread.to_float() + blur * (step.to_float() + 0.5) / steps.to_float()
+            left = x + shadow.x.to_float() + inward - wide / 2.0
+            top = y + shadow.y.to_float() + inward - wide / 2.0
+            Drawing.Rectangle(
+                left,
+                top,
+                (width - 2.0 * inward).maximum(0.0) + wide,
+                (height - 2.0 * inward).maximum(0.0) + wide,
+                (corner - inward).maximum(0.0) + wide / 2.0,
+                clear,
+                Stroke(shade, wide),
+                no_clicks,
+            )
+        }
+        (0..steps).to_list().map(layer)
+    }
+    fun add(sofar: List<Drawing<Felt<M>>>, shadow: Shadow) -> List<Drawing<Felt<M>>> {
+        one(shadow) + sofar
+    }
+    none_yet: List<Drawing<Felt<M>>> = []
+    layers = shadows.fold(none_yet, add)
+    if layers.is_empty() { [] } else { [Drawing.Clip(Area(x, y, width, height), layers, corner)] }
+}
+
 // A shadow under a box: a few soft layers, more the higher it floats.
 private fun shadow_drawings<M>(
     level: Int,
@@ -4887,13 +5306,14 @@ private fun shadow_drawings<M>(
 
 // Text drawn at (`x`, `y`) in a box `width` wide, aligned in it.
 private fun words_drawings<M>(
-    text: String,
+    as_written: String,
     pen: Pen,
     theme: Theme,
     x: Float,
     y: Float,
     width: Float,
 ) -> List<Drawing<Felt<M>>> {
+    text = cased(as_written, pen)
     no_clicks: List<Click<Felt<M>>> = []
     color = painted(pen.color, theme, pen.opacity)
     align = match pen.align {
@@ -4901,8 +5321,8 @@ private fun words_drawings<M>(
         TextAlign.End => Lined.Right
         _ => Lined.Left
     }
-    style = TextStyle(pen.size, none, align, pen.line_height, slant = if pen.italic { 0.2 } else { 0.0 })
-    natural = text_size(text, size = pen.size, line_height = pen.line_height)
+    style = TextStyle(pen.size, none, align, pen.line_height, slant = if pen.italic { 0.2 } else { 0.0 }, spacing = pen.spacing)
+    natural = text_size(text, size = pen.size, line_height = pen.line_height, spacing = pen.spacing)
     one_line = natural.width <= width
     written = Drawing.Text(text, x, y, style, width, color, no_clicks)
     // Bold: the same text again, a little to the right (the window's font

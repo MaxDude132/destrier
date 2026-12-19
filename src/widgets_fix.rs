@@ -532,6 +532,11 @@ impl Rewriter {
                     given.push(("style".to_string(), style));
                     continue;
                 }
+                // `disabled = x` is `enabled = !x`.
+                (_, "disabled") if accepts.contains("enabled") => {
+                    given.push(("enabled".to_string(), negated(value)));
+                    continue;
+                }
                 (_, "children") => "items",
                 (_, "style") => return Err("a `style` text".to_string()),
                 ("link", "href") => "to",
@@ -848,6 +853,43 @@ fn submitted(block: &mut Block, message: &Expression) {
             }
             ExpressionKind::Block(inner) => submitted(inner, message),
             _ => {}
+        }
+    }
+}
+
+/// `!value`, or the other literal for `true` and `false`.
+fn negated(value: Expression) -> Expression {
+    match value.kind {
+        ExpressionKind::Bool(literal) => boolean(!literal, value.span),
+        ExpressionKind::Unary {
+            operator: UnaryOperator::Not,
+            operand,
+        } => *operand,
+        ExpressionKind::Binary {
+            operator: operator @ (BinaryOperator::Equal | BinaryOperator::NotEqual),
+            left,
+            right,
+        } => Expression {
+            kind: ExpressionKind::Binary {
+                operator: if operator == BinaryOperator::Equal {
+                    BinaryOperator::NotEqual
+                } else {
+                    BinaryOperator::Equal
+                },
+                left,
+                right,
+            },
+            span: value.span,
+        },
+        _ => {
+            let span = value.span;
+            Expression {
+                kind: ExpressionKind::Unary {
+                    operator: UnaryOperator::Not,
+                    operand: Box::new(value),
+                },
+                span,
+            }
         }
     }
 }

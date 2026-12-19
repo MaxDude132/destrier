@@ -91,7 +91,7 @@ Inputs are kept in the state, as everything else is: `value` comes from the stat
 
 | Widget | What it is | On the web |
 | --- | --- | --- |
-| `text_field(value, on_change, label, placeholder, kind, on_submit, error)` | A line of text. `kind` is `FieldKind.Text`, `Password` (shown as dots), `Email`, `Number`, `Search`, `Url` or `Phone`; `on_submit` is sent on Enter; `error` shows under it in the theme's error color | `label` around `input` |
+| `text_field(value, on_change, label, placeholder, kind, on_submit, error, max_length)` | A line of text. `kind` is `FieldKind.Text`, `Password` (shown as dots), `Email`, `Number`, `Search`, `Url` or `Phone`; `on_submit` is sent on Enter; `error` shows under it in the theme's error color; no more than `max_length` characters can be typed | `label` around `input` |
 | `text_area(value, on_change, label, placeholder, lines = 4, error)` | Several lines of text; Enter starts a line | `label` around `textarea` |
 | `checkbox(checked, on_change, label)` | A box to tick; `on_change` gets the new `Bool` | `label` around `input type="checkbox"` |
 | `choice(selected, options, on_change, label, names)` | One of `options`, as round buttons; `names` maps an option to the text shown for it | `fieldset` of `input type="radio"` |
@@ -269,7 +269,8 @@ A `Style` sets how a widget looks and takes room. Every field is optional: a sty
 | `fill_width`, `fill_height`, `grow` | Take all the room, or a share of what is left (`grow = 1` on two widgets splits it evenly) |
 | `align`, `justify`, `wrap` | Where a layout puts its widgets across it (`Align.Center`), how it spreads them along it (`Justify.SpaceBetween`), and whether a row goes on to a next line |
 | `background`, `color`, `border`, `corner`, `shadow`, `opacity` | Colors, a `Border(width, color)`, round corners, a shadow from 0 to 3 |
-| `size`, `bold`, `italic`, `underline`, `strike`, `font`, `line_height`, `text_align` | Text |
+| `gradient`, `texture`, `shadows`, `outline` | Colors blending into each other (`Gradient(colors, angle)`), an image tiled behind the content (`Texture(source, size, tile)`), several shadows, inset ones too (`Shadow(color, x, y, blur, spread, inset)`, in the place of `shadow`), and a line around the widget that takes no room (`Outline(width, color, offset)`) |
+| `size`, `bold`, `italic`, `underline`, `strike`, `font`, `line_height`, `text_align`, `letter_spacing`, `text_case` | Text; `letter_spacing` adds pixels after each letter, `text_case` shows it `TextCase.Upper`, `Lower`, `Capitalize` or `AsWritten` |
 | `hover`, `pressed`, `focused`, `disabled` | Styles laid over this one in those states |
 | `columns` | A grid's number of columns |
 | `narrow`, `wide` | Styles laid over this one on screens narrower than the theme's `narrow` width (600) or at least its `wide` width (1,024) |
@@ -294,6 +295,40 @@ print(card().with(padding = 4).padding ?? 0)
 ```
 
 Fields apply in one fixed order (margin, border, background, padding, content), so the order they are written in never changes the result. On the web each distinct style is one generated CSS class, written once in the page's stylesheet; `narrow` and `wide` are media queries, so a page rendered ahead is already right for the screen before its script runs.
+
+A themed look, such as a board of dark wood with a stone texture, is written with the richer fields:
+
+```destrier
+from ui import Style, Gradient, Texture, Shadow, Outline, TextCase, Color
+
+fun board() -> Style {
+    Style(
+        padding = 16,
+        corner = 8,
+        gradient = Gradient([Color.hex("#4a3220"), Color.hex("#332115")]),
+        texture = Texture("/wood.png", size = 128),
+        shadows = [
+            Shadow(Color(1.0, 0.93, 0.8, 0.12), y = 1, blur = 0, inset = true),
+            Shadow(Color(0.0, 0.0, 0.0, 0.55), y = 10, blur = 26),
+        ],
+        outline = Outline(1, Color(0.0, 0.0, 0.0, 0.45), offset = -6),
+    )
+}
+
+fun label() -> Style {
+    Style(letter_spacing = 0.8, text_case = TextCase.Upper)
+}
+
+print(board().merge(label()).text_case == TextCase.Upper)
+```
+
+```text output
+true
+```
+
+`Gradient`'s `angle` is in degrees as in CSS: 180 (the default) from top to bottom, 90 from left to right. In a window the texture must be a PNG or JPEG file (an SVG texture shows on the web only), and blurred shadows are drawn as a few soft layers.
+
+A page keeps no style sheet of its own for its widgets: they carry no class names to select. The widgets' base rules sit in a cascade layer (`@layer ui`), so element rules a page adds in its `Head` (`h1`, `input`) still win over them.
 
 ## Themes
 

@@ -1609,6 +1609,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                         float.into(),
                         float.into(),
                         float.into(),
+                        float.into(),
                         self.context.i64_type().into(),
                     ],
                     false,

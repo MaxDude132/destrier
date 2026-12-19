@@ -82,7 +82,7 @@ fn dst(folder: &Path, arguments: &[&str]) -> std::process::Output {
 fn bare(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
-    while let Some(start) = rest.find("<style>body{margin:0}:root{--ui-") {
+    while let Some(start) = rest.find("<style>@layer ui{body{margin:0}:root{--ui-") {
         out.push_str(&rest[..start]);
         rest = rest[start..]
             .find("</style>")
