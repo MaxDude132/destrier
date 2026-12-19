@@ -2078,3 +2078,53 @@ fn a_graphics_app_draws_in_a_canvas() {
     // A smaller canvas draws the same items elsewhere.
     assert_ne!(sum(&shown[4]), sum(&shown[5]), "{shown:?}");
 }
+
+#[test]
+fn a_graphics_app_copies_its_images_to_the_gpu_once() {
+    if !tools() {
+        return;
+    }
+    let work = work("gallery");
+    copy(
+        &root().join("examples/gallery.dst"),
+        &work.join("gallery.dst"),
+    );
+    std::fs::create_dir_all(work.join("images")).unwrap();
+    for image in ["checker.png", "blobs.png"] {
+        copy(
+            &root().join("examples/images").join(image),
+            &work.join("images").join(image),
+        );
+    }
+    let shown = app(
+        &work,
+        "gallery.dst",
+        r#"[{"frames":3},{"click":[100,65]},{"frames":2}]"#,
+    );
+    let atlas = |line: &str| {
+        line.split(" | ")
+            .find_map(|part| part.strip_prefix("atlas "))
+            .unwrap()
+            .to_string()
+    };
+    let sum = |line: &str| line.rsplit("sum ").next().unwrap().to_string();
+    // The 3D scene is lit with its own lights (view 1), the 2D items over
+    // it with none (view 0).
+    assert!(
+        shown[0].starts_with("title Gallery | ") && shown[0].contains("draws 3d 0+"),
+        "{}",
+        shown[0]
+    );
+    assert!(
+        shown[0].contains(" view 1, 2d ") && shown[0].contains(" view 0"),
+        "{}",
+        shown[0]
+    );
+    // Both images are copied to the atlas with the first frame, and not
+    // again while they are drawn.
+    assert_ne!(atlas(&shown[0]), "0 rows", "{}", shown[0]);
+    assert_eq!(atlas(&shown[0]), atlas(&shown[3]), "{shown:?}");
+    // Frames turn the box; a click on the blue rectangle stops it.
+    assert_ne!(sum(&shown[0]), sum(&shown[1]), "{shown:?}");
+    assert_eq!(sum(&shown[2]), sum(&shown[3]), "{shown:?}");
+}

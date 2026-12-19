@@ -98,6 +98,11 @@ pub struct Checked {
     /// For each match arm, by the span of its pattern: whether the arms
     /// above it covered absence and failure, so its bindings are narrowed.
     pub match_covers: HashMap<Span, (bool, bool)>,
+    /// Every `asset("path")` call, by its span, with the path written.
+    pub asset_paths: Vec<(Span, String)>,
+    /// The bytes of each asset, by the span of its call, read by
+    /// [`crate::assets::read`] once the files' names are known.
+    pub assets: HashMap<Span, Vec<u8>>,
 }
 
 /// One call leaving out arguments that have default values.
@@ -189,6 +194,8 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         fetches: std::mem::take(&mut checker.fetches),
         batch_values: std::mem::take(&mut checker.batch_values),
         match_covers: std::mem::take(&mut checker.match_covers),
+        asset_paths: std::mem::take(&mut checker.asset_paths),
+        assets: HashMap::new(),
     };
     (checked, checker.diagnostics)
 }
@@ -507,6 +514,7 @@ struct Checker {
     failure_requests: Vec<FailureRequest>,
     narrowed_fields: HashMap<Span, (bool, bool)>,
     match_covers: HashMap<Span, (bool, bool)>,
+    asset_paths: Vec<(Span, String)>,
     /// Generators already consumed on the path being checked: the root local
     /// and where it was first used. A generator runs once.
     consumed: HashMap<usize, Span>,
@@ -5847,6 +5855,29 @@ impl Checker {
                 _ => Type::Error,
             });
         }
+        if short == "asset" {
+            // Read when the program is built: the path must be written out.
+            let literal = match arguments {
+                [Argument { name: None, value }] => match &value.kind {
+                    ExpressionKind::String(parts) => match parts.as_slice() {
+                        [StringPart::Text(text)] => Some(text.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            };
+            match literal {
+                Some(path) => self.asset_paths.push((span, path)),
+                None => self.error(
+                    Diagnostic::error(
+                        "`asset` takes its file's path as a string literal: the file is read when the program is built",
+                        span,
+                    )
+                    .with_label("not a string literal"),
+                ),
+            }
+        }
         if crate::stores::FUNCTIONS.contains(&short) {
             return Some(self.store_call(name, short, arguments, span));
         }
@@ -5995,6 +6026,11 @@ impl Checker {
             "process_run" => (vec![("request".to_string(), Type::String)], Type::String),
             // The server's own fields hold any bytes (a request's body).
             "bytes_text" => (vec![("bytes".to_string(), Type::Bytes)], Type::String),
+            "asset" => (vec![("path".to_string(), Type::String)], Type::Bytes),
+            "graphics_images" => (
+                vec![("images".to_string(), Type::List(Box::new(Type::Bytes)))],
+                Type::Unit,
+            ),
             "server_fields" => (
                 vec![("text".to_string(), Type::String)],
                 Type::List(Box::new(Type::String)),

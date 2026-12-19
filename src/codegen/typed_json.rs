@@ -1,4 +1,4 @@
-//! `parse<T>` reading straight into `T` (spec-questions item 182).
+//! `parse<T>` reading straight into `T` (spec-questions item 184).
 //!
 //! The readers json.rs generates take a `Json` value, which the runtime's
 //! parser builds first (`destrier_json_build`): every number, text, array

@@ -50,6 +50,19 @@ class Color {
     fun with_alpha(alpha: Float) -> Color {
         self.with(alpha = alpha)
     }
+
+    // The color as "#rrggbb", or "#rrggbbaa" when not opaque.
+    fun to_hex() -> String {
+        fun byte(part: Float) -> Int {
+            match (part.maximum(0.0).minimum(1.0) * 255.0).round().to_int() {
+                Failure(_) => 0
+                whole => whole
+            }
+        }
+        parts = [byte(self.red), byte(self.green), byte(self.blue)]
+        all = if self.alpha < 1.0 { parts + [byte(self.alpha)] } else { parts }
+        "#" + (Bytes.from_list(all) ?? "".to_bytes()).to_hex()
+    }
 }
 
 // A point in a 2D scene, in logical pixels from the top left corner.
@@ -73,16 +86,59 @@ class Scene<M> {
     items: List<Drawing<M>>
 }
 
-// Something drawn in a 2D scene. Each can send a message when clicked
-// (`on_click`, coming with picking): `clicked` holds it, or nothing. (A
-// list, not an `M?`, so that a piece built before its message type is
-// known has the same layout as the scene it joins.)
+// Something drawn in a 2D scene. Each shape can send a message when
+// clicked (`on_click`): `clicked` holds it, or nothing. (A list, not an
+// `M?`, so that a piece built before its message type is known has the
+// same layout as the scene it joins.)
 enum Drawing<M> {
     Group { place: Place, items: List<Drawing<M>> }
-    Polygon { points: List<Point>, fill: Color, clicked: List<Click<M>> }
-    Rectangle { x: Float, y: Float, width: Float, height: Float, fill: Color, clicked: List<Click<M>> }
-    Ellipse { x: Float, y: Float, radius_x: Float, radius_y: Float, fill: Color, clicked: List<Click<M>> }
+    Polygon { points: List<Point>, fill: Color, stroke: Stroke, clicked: List<Click<M>> }
+    Rectangle {
+        x: Float
+        y: Float
+        width: Float
+        height: Float
+        corner_radius: Float
+        fill: Color
+        stroke: Stroke
+        clicked: List<Click<M>>
+    }
+    Ellipse {
+        x: Float
+        y: Float
+        radius_x: Float
+        radius_y: Float
+        fill: Color
+        stroke: Stroke
+        clicked: List<Click<M>>
+    }
+    Line { points: List<Point>, width: Float, color: Color, closed: Bool }
+    Sprite {
+        image: Bytes
+        x: Float
+        y: Float
+        width: Float?
+        height: Float?
+        part: Area?
+        tint: Color
+        clicked: List<Click<M>>
+    }
     View { camera: Camera, light: Light, solids: List<Solid<M>> }
+}
+
+// The outline of a shape: drawn when its color is not fully transparent,
+// `width` pixels wide, centered on the shape's edge.
+class Stroke {
+    color: Color = Color(0.0, 0.0, 0.0, 0.0)
+    width: Float = 1.0
+}
+
+// A rectangle of pixels in an image, from its top left corner.
+class Area {
+    x: Float
+    y: Float
+    width: Float
+    height: Float
 }
 
 // How a group is placed: moved by `x` and `y`, turned by `rotate` radians
@@ -110,20 +166,31 @@ fun group<M>(
     Drawing.Group(Place(x, y, rotate, scale), items)
 }
 
-// A convex polygon through `points`.
-fun polygon<M>(points: List<Point>, fill: Color = Color(1.0, 1.0, 1.0), on_click: M? = none) -> Drawing<M> {
-    Drawing.Polygon(points, fill, listed(on_click))
+// A polygon through `points`, convex or not (its sides should not cross).
+fun polygon<M>(
+    points: List<Point>,
+    fill: Color = Color(1.0, 1.0, 1.0),
+    stroke: Color = Color(0.0, 0.0, 0.0, 0.0),
+    stroke_width: Float = 1.0,
+    on_click: M? = none,
+) -> Drawing<M> {
+    Drawing.Polygon(points, fill, Stroke(stroke, stroke_width), listed(on_click))
 }
 
+// A rectangle from its top left corner, its corners rounded by
+// `corner_radius` pixels.
 fun rectangle<M>(
     x: Float = 0.0,
     y: Float = 0.0,
     width: Float = 0.0,
     height: Float = 0.0,
+    corner_radius: Float = 0.0,
     fill: Color = Color(1.0, 1.0, 1.0),
+    stroke: Color = Color(0.0, 0.0, 0.0, 0.0),
+    stroke_width: Float = 1.0,
     on_click: M? = none,
 ) -> Drawing<M> {
-    Drawing.Rectangle(x, y, width, height, fill, listed(on_click))
+    Drawing.Rectangle(x, y, width, height, corner_radius, fill, Stroke(stroke, stroke_width), listed(on_click))
 }
 
 // A circle around (`x`, `y`).
@@ -132,9 +199,11 @@ fun circle<M>(
     y: Float = 0.0,
     radius: Float = 1.0,
     fill: Color = Color(1.0, 1.0, 1.0),
+    stroke: Color = Color(0.0, 0.0, 0.0, 0.0),
+    stroke_width: Float = 1.0,
     on_click: M? = none,
 ) -> Drawing<M> {
-    Drawing.Ellipse(x, y, radius, radius, fill, listed(on_click))
+    Drawing.Ellipse(x, y, radius, radius, fill, Stroke(stroke, stroke_width), listed(on_click))
 }
 
 fun ellipse<M>(
@@ -143,9 +212,39 @@ fun ellipse<M>(
     radius_x: Float = 1.0,
     radius_y: Float = 1.0,
     fill: Color = Color(1.0, 1.0, 1.0),
+    stroke: Color = Color(0.0, 0.0, 0.0, 0.0),
+    stroke_width: Float = 1.0,
     on_click: M? = none,
 ) -> Drawing<M> {
-    Drawing.Ellipse(x, y, radius_x, radius_y, fill, listed(on_click))
+    Drawing.Ellipse(x, y, radius_x, radius_y, fill, Stroke(stroke, stroke_width), listed(on_click))
+}
+
+// A line `width` pixels wide through `points`, back to the first when
+// `closed`, with round joins.
+fun line<M>(
+    points: List<Point>,
+    width: Float = 1.0,
+    color: Color = Color(1.0, 1.0, 1.0),
+    closed: Bool = false,
+) -> Drawing<M> {
+    Drawing.Line(points, width, color, closed)
+}
+
+// An image (a PNG or JPEG file's bytes, usually from `asset`) with its top
+// left corner at (`x`, `y`), at its own size in pixels unless `width` or
+// `height` is given; only the `part` of it when one is given (a sprite
+// sheet's frame); its colors multiplied by `tint`.
+fun sprite<M>(
+    image: Bytes,
+    x: Float = 0.0,
+    y: Float = 0.0,
+    width: Float? = none,
+    height: Float? = none,
+    part: Area? = none,
+    tint: Color = Color(1.0, 1.0, 1.0),
+    on_click: M? = none,
+) -> Drawing<M> {
+    Drawing.Sprite(image, x, y, width, height, part, tint, listed(on_click))
 }
 
 // A message sent when something is clicked.
@@ -156,6 +255,38 @@ class Click<M> {
 // The message of `on_click`, as a list of none or one.
 private fun listed<M>(message: M?) -> List<Click<M>> {
     message? { [Click(message)] } else { [] }
+}
+
+// The size of a PNG or JPEG image in pixels, read from its header; none
+// when `bytes` is neither.
+fun image_size(bytes: Bytes) -> Size? {
+    fun byte(index: Int) -> Int {
+        bytes.get(index) ?? 0
+    }
+    fun pair(index: Int) -> Int {
+        byte(index) * 256 + byte(index + 1)
+    }
+    fun four(index: Int) -> Int {
+        pair(index) * 65536 + pair(index + 2)
+    }
+    // A JPEG's segments, from `at`, up to the frame header (SOF0 to SOF15
+    // but DHT, JPG and DAC), which holds the size.
+    fun jpeg_from(at: Int) -> Size? {
+        if at + 9 > bytes.length() || byte(at) != 255 {
+            return none
+        }
+        marker = byte(at + 1)
+        if marker >= 192 && marker <= 207 && marker != 196 && marker != 200 && marker != 204 {
+            Size(pair(at + 7).to_float(), pair(at + 5).to_float())
+        } else {
+            jpeg_from(at + 2 + pair(at + 2))
+        }
+    }
+    if bytes.length() >= 24 && byte(0) == 137 && byte(1) == 80 && byte(2) == 78 && byte(3) == 71 {
+        Size(four(16).to_float(), four(20).to_float())
+    } else {
+        if bytes.length() >= 4 && byte(0) == 255 && byte(1) == 216 { jpeg_from(2) } else { none }
+    }
 }
 
 // ----- 3D --------------------------------------------------------------------------
@@ -172,18 +303,58 @@ class Camera {
     far: Float = 100.0
 }
 
-// The light of a 3D scene: a sun shining along `direction`, and `ambient`,
-// the share of light every side gets (0.0 to 1.0).
+// The main light of a 3D scene: a sun shining along `direction` with
+// `color` and `intensity`, and `ambient`, the share of light every side gets
+// (0.0 to 1.0). More lights go among the solids (`sun`, `lamp`).
 class Light {
     direction: Vector = Vector(-0.4, -1.0, -0.6)
     ambient: Float = 0.3
+    color: Color = Color(1.0, 1.0, 1.0)
+    intensity: Float = 0.7
 }
 
-// Something in a 3D scene.
+// How a solid's surface takes light: `specular` is how bright its
+// highlights are (0.0 for none) and `shininess` how small; an `emissive`
+// solid shows its color whatever the light; `texture` is an image (PNG or
+// JPEG bytes) wrapped onto it, its colors multiplied by the solid's.
+class Material {
+    specular: Float = 0.2
+    shininess: Float = 32.0
+    emissive: Bool = false
+    texture: Bytes? = none
+}
+
+// Something in a 3D scene: a solid, a group of them, or a light.
 enum Solid<M> {
     Group3 { pose: Pose, solids: List<Solid<M>> }
-    Box { pose: Pose, width: Float, height: Float, depth: Float, color: Color, clicked: List<Click<M>> }
-    Sphere { pose: Pose, radius: Float, color: Color, clicked: List<Click<M>> }
+    Box {
+        pose: Pose
+        width: Float
+        height: Float
+        depth: Float
+        color: Color
+        material: Material
+        clicked: List<Click<M>>
+    }
+    Sphere { pose: Pose, radius: Float, color: Color, material: Material, clicked: List<Click<M>> }
+    Plane {
+        pose: Pose
+        width: Float
+        depth: Float
+        color: Color
+        material: Material
+        clicked: List<Click<M>>
+    }
+    Mesh {
+        pose: Pose
+        points: List<Vector>
+        triangles: List<Int>
+        color: Color
+        material: Material
+        clicked: List<Click<M>>
+    }
+    Sun { direction: Vector, color: Color, intensity: Float }
+    Lamp { at: Vector, color: Color, intensity: Float, range: Float }
 }
 
 // How a solid is placed: at `at`, turned by `rotate` (radians around x,
@@ -195,7 +366,8 @@ class Pose {
 }
 
 // A 3D scene, drawn where it is among the 2D items (over what comes before,
-// under what comes after), with its solids as a block.
+// under what comes after), with its solids and lights as a block. Up to 8
+// lights count, `light` among them.
 fun scene3d<M>(camera: Camera = Camera(), light: Light = Light(), solids: List<Solid<M>> = []) -> Drawing<M> {
     Drawing.View(camera, light, solids)
 }
@@ -218,9 +390,10 @@ fun box<M>(
     height: Float = 1.0,
     depth: Float = 1.0,
     color: Color = Color(1.0, 1.0, 1.0),
+    material: Material = Material(),
     on_click: M? = none,
 ) -> Solid<M> {
-    Solid.Box(Pose(at, rotate, scale), width, height, depth, color, listed(on_click))
+    Solid.Box(Pose(at, rotate, scale), width, height, depth, color, material, listed(on_click))
 }
 
 fun cube<M>(
@@ -228,9 +401,10 @@ fun cube<M>(
     rotate: Vector = Vector(0.0, 0.0, 0.0),
     size: Float = 1.0,
     color: Color = Color(1.0, 1.0, 1.0),
+    material: Material = Material(),
     on_click: M? = none,
 ) -> Solid<M> {
-    Solid.Box(Pose(at, rotate, 1.0), size, size, size, color, listed(on_click))
+    Solid.Box(Pose(at, rotate, 1.0), size, size, size, color, material, listed(on_click))
 }
 
 fun sphere<M>(
@@ -238,9 +412,60 @@ fun sphere<M>(
     rotate: Vector = Vector(0.0, 0.0, 0.0),
     radius: Float = 0.5,
     color: Color = Color(1.0, 1.0, 1.0),
+    material: Material = Material(),
     on_click: M? = none,
 ) -> Solid<M> {
-    Solid.Sphere(Pose(at, rotate, 1.0), radius, color, listed(on_click))
+    Solid.Sphere(Pose(at, rotate, 1.0), radius, color, material, listed(on_click))
+}
+
+// A flat rectangle `width` by `depth` metres around its center, lying in x
+// and z and facing up (seen from below, it is not drawn): a floor.
+fun plane<M>(
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    width: Float = 1.0,
+    depth: Float = 1.0,
+    color: Color = Color(1.0, 1.0, 1.0),
+    material: Material = Material(),
+    on_click: M? = none,
+) -> Solid<M> {
+    Solid.Plane(Pose(at, rotate, 1.0), width, depth, color, material, listed(on_click))
+}
+
+// A solid of triangles: `points`, and `triangles`, three indices into them
+// for each triangle, counterclockwise as seen from outside (the side away
+// is not drawn). Each triangle is lit flat.
+fun mesh<M>(
+    points: List<Vector>,
+    triangles: List<Int>,
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    scale: Float = 1.0,
+    color: Color = Color(1.0, 1.0, 1.0),
+    material: Material = Material(),
+    on_click: M? = none,
+) -> Solid<M> {
+    Solid.Mesh(Pose(at, rotate, scale), points, triangles, color, material, listed(on_click))
+}
+
+// A light from far away, shining along `direction` everywhere alike.
+fun sun<M>(
+    direction: Vector = Vector(0.0, -1.0, 0.0),
+    color: Color = Color(1.0, 1.0, 1.0),
+    intensity: Float = 1.0,
+) -> Solid<M> {
+    Solid.Sun(direction, color, intensity)
+}
+
+// A light at `at` shining every way, fading to nothing `range` metres away
+// (never, with a range of 0.0).
+fun lamp<M>(
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    color: Color = Color(1.0, 1.0, 1.0),
+    intensity: Float = 1.0,
+    range: Float = 10.0,
+) -> Solid<M> {
+    Solid.Lamp(at, color, intensity, range)
 }
 
 // ----- Events ----------------------------------------------------------------------
@@ -424,7 +649,12 @@ class AppTest<S, M> {
 
     // The draw list the runtime would get for this state.
     fun draw_list() -> List<Float> {
-        encode(self.scene(), self.size)
+        encode(self.scene(), self.size).numbers
+    }
+
+    // The scene as text, one item a line (see `scene_text`).
+    fun scene_text() -> String {
+        scene_text(self.scene())
     }
 }
 
@@ -457,7 +687,9 @@ private fun app_handler<S, M>(running: Running<S, M>) -> (String) -> List<Float>
     fun react(event: String) -> List<Float> {
         next = react_to(running, event)
         graphics_next(app_handler(next.with(run = [])))
-        encode(running.app.draw(next.state), next.size) + commands_list(next.run)
+        encoded = encode(running.app.draw(next.state), next.size)
+        graphics_images(encoded.images)
+        encoded.numbers + commands_list(next.run)
     }
     react
 }
@@ -522,20 +754,45 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
 // ----- The draw list -----------------------------------------------------------------
 //
 // A frame as numbers, item after item, each starting with its kind (see
-// runtime/graphics.c):
+// runtime/graphics.c), and the images it draws, which items name by their
+// index in that list:
 //
 //     1  clear: r g b a
-//     2  begin 3D: eye(3) target(3) up(3) field_of_view near far light(3) ambient
+//     2  begin 3D: eye(3) target(3) up(3) field_of_view near far ambient(3)
 //     3  end 3D
-//     10 polygon: transform(6) color(4) count points(2 * count)
-//     11 rectangle: transform(6) color(4) x y width height
-//     12 ellipse: transform(6) color(4) x y radius_x radius_y
-//     20 box: model(16, by columns) color(4) width height depth
-//     21 sphere: model(16) color(4) radius
+//     10 polygon: transform(6) fill(4) stroke(5) count points(2 * count)
+//     11 rectangle: transform(6) fill(4) stroke(5) x y width height corner_radius
+//     12 ellipse: transform(6) fill(4) stroke(5) x y radius_x radius_y
+//     13 sprite: transform(6) tint(4) image x y width height part(4)
+//     14 line: transform(6) color(4) width closed count points(2 * count)
+//     20 box: model(16, by columns) material(8) width height depth
+//     21 sphere: model(16) material(8) radius
+//     22 plane: model(16) material(8) width depth
+//     23 mesh: model(16) material(8) count points(3 * count) triangles indices(3 * triangles)
+//     30 sun: direction(3) color(3) intensity
+//     31 lamp: model(16) color(3) intensity range
 //     100 quit
 //     101 title: count bytes(count)
 //
 // A 2D transform (a b c d e f) takes (x, y) to (a x + c y + e, b x + d y + f).
+// A stroke is a color and a width (0 for none); a material is a color,
+// specular, shininess, emissive (1 or 0) and an image (-1 for none); a
+// missing width or height is -1.
+
+// What a scene becomes: its numbers, and the images they name.
+private class Encoded {
+    numbers: List<Float>
+    images: List<Bytes>
+
+    fun then(more: Encoded) -> Encoded {
+        Encoded(self.numbers + more.numbers, self.images + more.images)
+    }
+}
+
+private fun plain(numbers: List<Float>) -> Encoded {
+    none_yet: List<Bytes> = []
+    Encoded(numbers, none_yet)
+}
 
 // A 2D transform.
 private class Affine {
@@ -577,49 +834,74 @@ private fun color_numbers(color: Color) -> List<Float> {
     [color.red, color.green, color.blue, color.alpha]
 }
 
-private fun encode<M>(scene: Scene<M>, size: Size) -> List<Float> {
-    start = [1.0] + color_numbers(scene.background)
-    fun add(done: List<Float>, item: Drawing<M>) -> List<Float> {
-        done + drawing_list(item, identity_affine())
-    }
-    scene.items.fold(start, add)
+private fun stroke_numbers(stroke: Stroke) -> List<Float> {
+    width = if stroke.color.alpha > 0.0 { stroke.width } else { 0.0 }
+    color_numbers(stroke.color) + [width]
 }
 
-private fun drawing_list<M>(item: Drawing<M>, around: Affine) -> List<Float> {
+private fun point_numbers(points: List<Point>) -> List<Float> {
+    fun add(done: List<Float>, point: Point) -> List<Float> {
+        done + [point.x, point.y]
+    }
+    none_yet: List<Float> = []
+    points.fold(none_yet, add)
+}
+
+private fun encode<M>(scene: Scene<M>, size: Size) -> Encoded {
+    fun add(done: Encoded, item: Drawing<M>) -> Encoded {
+        done.then(drawing_list(item, identity_affine(), done.images.length()))
+    }
+    scene.items.fold(plain([1.0] + color_numbers(scene.background)), add)
+}
+
+// An item's numbers and images, the first of its images being the frame's
+// image number `first`.
+private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Encoded {
+    head = around.numbers()
     match item {
         Drawing.Group { place, items } => {
             inner = around.times(placed(place))
-            fun add(done: List<Float>, each: Drawing<M>) -> List<Float> {
-                done + drawing_list(each, inner)
+            fun add(done: Encoded, each: Drawing<M>) -> Encoded {
+                done.then(drawing_list(each, inner, first + done.images.length()))
             }
             none_yet: List<Float> = []
-            items.fold(none_yet, add)
+            items.fold(plain(none_yet), add)
         }
-        Drawing.Polygon { points, fill, clicked } => {
-            fun add(done: List<Float>, point: Point) -> List<Float> {
-                done + [point.x, point.y]
-            }
-            head = [10.0] + around.numbers() + color_numbers(fill) + [points.length().to_float()]
-            points.fold(head, add)
+        Drawing.Polygon { points, fill, stroke, clicked } =>
+            plain([10.0] + head + color_numbers(fill) + stroke_numbers(stroke) + [points.length().to_float()] + point_numbers(points))
+        Drawing.Rectangle { x, y, width, height, corner_radius, fill, stroke, clicked } =>
+            plain([11.0] + head + color_numbers(fill) + stroke_numbers(stroke) + [x, y, width, height, corner_radius])
+        Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } =>
+            plain([12.0] + head + color_numbers(fill) + stroke_numbers(stroke) + [x, y, radius_x, radius_y])
+        Drawing.Line { points, width, color, closed } => {
+            closing = if closed { 1.0 } else { 0.0 }
+            plain([14.0] + head + color_numbers(color) + [width, closing, points.length().to_float()] + point_numbers(points))
         }
-        Drawing.Rectangle { x, y, width, height, fill, clicked } =>
-            [11.0] + around.numbers() + color_numbers(fill) + [x, y, width, height]
-        Drawing.Ellipse { x, y, radius_x, radius_y, fill, clicked } =>
-            [12.0] + around.numbers() + color_numbers(fill) + [x, y, radius_x, radius_y]
+        Drawing.Sprite { image, x, y, width, height, part, tint, clicked } => {
+            area = part ?? Area(0.0, 0.0, -1.0, -1.0)
+            placing = [first.to_float(), x, y, width ?? -1.0, height ?? -1.0, area.x, area.y, area.width, area.height]
+            numbers = [13.0] + head + color_numbers(tint) + placing
+            Encoded(numbers, [image])
+        }
         Drawing.View { camera, light, solids } => {
-            head = [
+            ambient = light.ambient
+            start = [
                 2.0,
                 camera.eye.x, camera.eye.y, camera.eye.z,
                 camera.target.x, camera.target.y, camera.target.z,
                 camera.up.x, camera.up.y, camera.up.z,
                 camera.field_of_view, camera.near, camera.far,
-                0.0 - light.direction.x, 0.0 - light.direction.y, 0.0 - light.direction.z,
-                light.ambient,
+                ambient * light.color.red, ambient * light.color.green, ambient * light.color.blue,
             ]
-            fun add(done: List<Float>, solid: Solid<M>) -> List<Float> {
-                done + solid_list(solid, identity())
+            sun_numbers = [
+                30.0,
+                light.direction.x, light.direction.y, light.direction.z,
+                light.color.red, light.color.green, light.color.blue, light.intensity,
+            ]
+            fun add(done: Encoded, solid: Solid<M>) -> Encoded {
+                done.then(solid_list(solid, identity(), first + done.images.length()))
             }
-            solids.fold(head, add) + [3.0]
+            solids.fold(plain(start + sun_numbers), add).then(plain([3.0]))
         }
     }
 }
@@ -656,20 +938,57 @@ private fun posed(pose: Pose) -> List<Float> {
     multiplied(moved, multiplied(around_z, multiplied(around_y, around_x)))
 }
 
-private fun solid_list<M>(solid: Solid<M>, around: List<Float>) -> List<Float> {
+// A material's numbers; its texture, if any, is the frame's image `first`.
+private fun material_list(color: Color, material: Material, first: Int) -> Encoded {
+    emissive = if material.emissive { 1.0 } else { 0.0 }
+    base = color_numbers(color) + [material.specular, material.shininess, emissive]
+    match material.texture {
+        none => plain(base + [-1.0])
+        texture => Encoded(base + [first.to_float()], [texture])
+    }
+}
+
+private fun solid_list<M>(solid: Solid<M>, around: List<Float>, first: Int) -> Encoded {
     match solid {
         Solid.Group3 { pose, solids } => {
             inner = multiplied(around, posed(pose))
-            fun add(done: List<Float>, each: Solid<M>) -> List<Float> {
-                done + solid_list(each, inner)
+            fun add(done: Encoded, each: Solid<M>) -> Encoded {
+                done.then(solid_list(each, inner, first + done.images.length()))
             }
             none_yet: List<Float> = []
-            solids.fold(none_yet, add)
+            solids.fold(plain(none_yet), add)
         }
-        Solid.Box { pose, width, height, depth, color, clicked } =>
-            [20.0] + multiplied(around, posed(pose)) + color_numbers(color) + [width, height, depth]
-        Solid.Sphere { pose, radius, color, clicked } =>
-            [21.0] + multiplied(around, posed(pose)) + color_numbers(color) + [radius]
+        Solid.Box { pose, width, height, depth, color, material, clicked } => {
+            body = material_list(color, material, first)
+            plain([20.0] + multiplied(around, posed(pose))).then(body).then(plain([width, height, depth]))
+        }
+        Solid.Sphere { pose, radius, color, material, clicked } => {
+            body = material_list(color, material, first)
+            plain([21.0] + multiplied(around, posed(pose))).then(body).then(plain([radius]))
+        }
+        Solid.Plane { pose, width, depth, color, material, clicked } => {
+            body = material_list(color, material, first)
+            plain([22.0] + multiplied(around, posed(pose))).then(body).then(plain([width, depth]))
+        }
+        Solid.Mesh { pose, points, triangles, color, material, clicked } => {
+            body = material_list(color, material, first)
+            fun add_point(done: List<Float>, point: Vector) -> List<Float> {
+                done + [point.x, point.y, point.z]
+            }
+            fun add_index(done: List<Float>, index: Int) -> List<Float> {
+                done + [index.to_float()]
+            }
+            corners = points.fold([points.length().to_float()], add_point)
+            count = triangles.length() / 3
+            indices = triangles.slice(0, count * 3).fold([count.to_float()], add_index)
+            plain([23.0] + multiplied(around, posed(pose))).then(body).then(plain(corners + indices))
+        }
+        Solid.Sun { direction, color, intensity } =>
+            plain([30.0, direction.x, direction.y, direction.z, color.red, color.green, color.blue, intensity])
+        Solid.Lamp { at, color, intensity, range } => {
+            placed_at = multiplied(around, posed(Pose(at = at)))
+            plain([31.0] + placed_at + [color.red, color.green, color.blue, intensity, range])
+        }
     }
 }
 
@@ -689,6 +1008,157 @@ private fun commands_list<M>(commands: List<Command<M>>) -> List<Float> {
     }
     none_yet: List<Float> = []
     commands.fold(none_yet, add)
+}
+
+// ----- Scenes as text ------------------------------------------------------------
+
+// A scene as text, one item a line, a group's items indented under it:
+// what tests compare (`app.test().scene_text()`). Colors are shown as hex,
+// numbers without trailing zeros, images by their size.
+fun scene_text<M>(scene: Scene<M>) -> String {
+    fun add(done: String, item: Drawing<M>) -> String {
+        done + drawing_text(item, "  ")
+    }
+    scene.items.fold("scene {scene.background.to_hex()}\n", add)
+}
+
+private fun shown(value: Float) -> String {
+    rounded = (value * 1000.0).round() / 1000.0
+    whole = if rounded.floor() == rounded && rounded.absolute() < 1000000000000.0 {
+        match rounded.to_int() {
+            Failure(_) => none
+            number => number
+        }
+    } else {
+        none
+    }
+    match whole {
+        none => {
+            text = rounded.to_string_with(3)
+            fun trimmed(rest: String) -> String {
+                if rest.ends_with("0") { trimmed(rest.slice(0, rest.length() - 1)) } else { rest }
+            }
+            trimmed(text)
+        }
+        number => number.to_string()
+    }
+}
+
+private fun shown_point(point: Point) -> String {
+    "{shown(point.x)},{shown(point.y)}"
+}
+
+private fun shown_vector(vector: Vector) -> String {
+    "{shown(vector.x)},{shown(vector.y)},{shown(vector.z)}"
+}
+
+private fun shown_points(points: List<Point>) -> String {
+    points.map(shown_point).join(" ")
+}
+
+private fun shown_stroke(stroke: Stroke) -> String {
+    if stroke.color.alpha > 0.0 { " stroke {stroke.color.to_hex()} {shown(stroke.width)}" } else { "" }
+}
+
+private fun shown_click<M>(clicked: List<Click<M>>) -> String {
+    if clicked.is_empty() { "" } else { " clickable" }
+}
+
+private fun shown_pose(pose: Pose) -> String {
+    turned = pose.rotate.x != 0.0 || pose.rotate.y != 0.0 || pose.rotate.z != 0.0
+    rotate = if turned { " rotate {shown_vector(pose.rotate)}" } else { "" }
+    scale = if pose.scale != 1.0 { " scale {shown(pose.scale)}" } else { "" }
+    "at {shown_vector(pose.at)}{rotate}{scale}"
+}
+
+private fun shown_material(color: Color, material: Material) -> String {
+    texture = match material.texture {
+        none => ""
+        image => match image_size(image) {
+            none => " texture"
+            size => " texture {shown(size.width)}x{shown(size.height)}"
+        }
+    }
+    emissive = if material.emissive { " emissive" } else { "" }
+    " color {color.to_hex()}{emissive}{texture}"
+}
+
+private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {
+    match item {
+        Drawing.Group { place, items } => {
+            rotate = if place.rotate != 0.0 { " rotate {shown(place.rotate)}" } else { "" }
+            scale = if place.scale != 1.0 { " scale {shown(place.scale)}" } else { "" }
+            fun add(done: String, each: Drawing<M>) -> String {
+                done + drawing_text(each, indent + "  ")
+            }
+            items.fold("{indent}group at {shown(place.x)},{shown(place.y)}{rotate}{scale}\n", add)
+        }
+        Drawing.Polygon { points, fill, stroke, clicked } =>
+            "{indent}polygon {shown_points(points)} fill {fill.to_hex()}{shown_stroke(stroke)}{shown_click(clicked)}\n"
+        Drawing.Rectangle { x, y, width, height, corner_radius, fill, stroke, clicked } => {
+            corners = if corner_radius > 0.0 { " corners {shown(corner_radius)}" } else { "" }
+            "{indent}rectangle {shown(x)},{shown(y)} {shown(width)}x{shown(height)}{corners} fill {fill.to_hex()}{shown_stroke(stroke)}{shown_click(clicked)}\n"
+        }
+        Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } => {
+            size = if radius_x == radius_y { "circle {shown(x)},{shown(y)} radius {shown(radius_x)}" } else { "ellipse {shown(x)},{shown(y)} radii {shown(radius_x)},{shown(radius_y)}" }
+            "{indent}{size} fill {fill.to_hex()}{shown_stroke(stroke)}{shown_click(clicked)}\n"
+        }
+        Drawing.Line { points, width, color, closed } => {
+            shape = if closed { " closed" } else { "" }
+            "{indent}line {shown_points(points)} width {shown(width)} color {color.to_hex()}{shape}\n"
+        }
+        Drawing.Sprite { image, x, y, width, height, part, tint, clicked } => {
+            size = match image_size(image) {
+                none => "image"
+                found => "image {shown(found.width)}x{shown(found.height)}"
+            }
+            shown_width = match width {
+                none => ""
+                given => " width {shown(given)}"
+            }
+            shown_height = match height {
+                none => ""
+                given => " height {shown(given)}"
+            }
+            shown_part = match part {
+                none => ""
+                area => " part {shown(area.x)},{shown(area.y)} {shown(area.width)}x{shown(area.height)}"
+            }
+            white = tint.red == 1.0 && tint.green == 1.0 && tint.blue == 1.0 && tint.alpha == 1.0
+            shown_tint = if white { "" } else { " tint {tint.to_hex()}" }
+            "{indent}sprite {size} at {shown(x)},{shown(y)}{shown_width}{shown_height}{shown_part}{shown_tint}{shown_click(clicked)}\n"
+        }
+        Drawing.View { camera, light, solids } => {
+            head = "{indent}scene3d eye {shown_vector(camera.eye)} target {shown_vector(camera.target)} light {shown_vector(light.direction)} {light.color.to_hex()} {shown(light.intensity)} ambient {shown(light.ambient)}\n"
+            fun add(done: String, each: Solid<M>) -> String {
+                done + solid_text(each, indent + "  ")
+            }
+            solids.fold(head, add)
+        }
+    }
+}
+
+private fun solid_text<M>(solid: Solid<M>, indent: String) -> String {
+    match solid {
+        Solid.Group3 { pose, solids } => {
+            fun add(done: String, each: Solid<M>) -> String {
+                done + solid_text(each, indent + "  ")
+            }
+            solids.fold("{indent}group3d {shown_pose(pose)}\n", add)
+        }
+        Solid.Box { pose, width, height, depth, color, material, clicked } =>
+            "{indent}box {shown_pose(pose)} {shown(width)}x{shown(height)}x{shown(depth)}{shown_material(color, material)}{shown_click(clicked)}\n"
+        Solid.Sphere { pose, radius, color, material, clicked } =>
+            "{indent}sphere {shown_pose(pose)} radius {shown(radius)}{shown_material(color, material)}{shown_click(clicked)}\n"
+        Solid.Plane { pose, width, depth, color, material, clicked } =>
+            "{indent}plane {shown_pose(pose)} {shown(width)}x{shown(depth)}{shown_material(color, material)}{shown_click(clicked)}\n"
+        Solid.Mesh { pose, points, triangles, color, material, clicked } =>
+            "{indent}mesh {shown_pose(pose)} {points.length()} points {triangles.length() / 3} triangles{shown_material(color, material)}{shown_click(clicked)}\n"
+        Solid.Sun { direction, color, intensity } =>
+            "{indent}sun {shown_vector(direction)} {color.to_hex()} {shown(intensity)}\n"
+        Solid.Lamp { at, color, intensity, range } =>
+            "{indent}lamp at {shown_vector(at)} {color.to_hex()} {shown(intensity)} range {shown(range)}\n"
+    }
 }
 
 // ----- Clicks ------------------------------------------------------------------------
@@ -711,19 +1181,33 @@ private fun item_clicked_at<M>(item: Drawing<M>, around: Affine, point: Point) -
     none_yet: List<Click<M>> = []
     match item {
         Drawing.Group { place, items } => clicked_at(items, around.times(placed(place)), point)
-        Drawing.Polygon { points, fill, clicked } =>
+        Drawing.Polygon { points, fill, stroke, clicked } =>
             if clicked.length() > 0 && inside_polygon(points, local(around, point)) { clicked } else { none_yet }
-        Drawing.Rectangle { x, y, width, height, fill, clicked } => {
+        Drawing.Rectangle { x, y, width, height, corner_radius, fill, stroke, clicked } => {
             at = local(around, point)
             inside = at.x >= x && at.x <= x + width && at.y >= y && at.y <= y + height
             if clicked.length() > 0 && inside { clicked } else { none_yet }
         }
-        Drawing.Ellipse { x, y, radius_x, radius_y, fill, clicked } => {
+        Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } => {
             at = local(around, point)
             dx = (at.x - x) / radius_x
             dy = (at.y - y) / radius_y
             if clicked.length() > 0 && dx * dx + dy * dy <= 1.0 { clicked } else { none_yet }
         }
+        Drawing.Sprite { image, x, y, width, height, part, tint, clicked } => {
+            if clicked.length() == 0 {
+                return none_yet
+            }
+            natural = match part {
+                none => image_size(image) ?? Size(0.0, 0.0)
+                given => Size(given.width, given.height)
+            }
+            right = x + (width ?? natural.width)
+            bottom = y + (height ?? natural.height)
+            at = local(around, point)
+            if at.x >= x && at.x <= right && at.y >= y && at.y <= bottom { clicked } else { none_yet }
+        }
+        Drawing.Line { points, width, color, closed } => none_yet
         Drawing.View { camera, light, solids } => none_yet
     }
 }
