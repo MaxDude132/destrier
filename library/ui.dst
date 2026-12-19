@@ -90,16 +90,26 @@ enum Ui<M> {
         submitted: List<Tap<M>>
         look: Look<M>
     }
-    // A box to tick, with its label beside it.
-    Check { checked: Bool, label: String, enabled: Bool, toggled: List<Toggle<M>>, look: Look<M> }
+    // A box to tick, with its label beside it; drawn as a switch when
+    // `switch` is true.
+    Check {
+        checked: Bool
+        label: String
+        enabled: Bool
+        toggled: List<Toggle<M>>
+        switch: Bool
+        look: Look<M>
+    }
     // One of several options (their values and the text shown for each),
-    // `selected` the value chosen.
+    // `selected` the value chosen: round buttons, or a drop-down list when
+    // `popup` is true.
     Choice {
         selected: String
         options: List<Pair<String, String>>
         label: String
         enabled: Bool
         changed: List<Edit<M>>
+        popup: Bool
         look: Look<M>
     }
     // A number between `minimum` and `maximum`, in steps of `step`, set
@@ -114,6 +124,12 @@ enum Ui<M> {
         moved: List<Slide<M>>
         look: Look<M>
     }
+    // A long list of rows `row_height` pixels tall: only the rows in sight
+    // are built and drawn. `build` makes the row of an index.
+    Lazy { count: Int, row_height: Int, build: (Int) -> Ui<M>, look: Look<M> }
+    // Widgets over the page: a dialog, a toast, a menu's items. `closed` is
+    // sent when the person dismisses it.
+    Layer { kind: Layer, items: List<Ui<M>>, closed: List<Tap<M>>, look: Look<M> }
 
     // Text as a widget: a string written where a widget goes, such as a
     // line of a block (`column { "Hello" }`), is this.
@@ -132,6 +148,19 @@ enum Kind {
     Stack
     // One under the other, scrolling when they do not fit.
     Scroll
+    // In equal columns (the style's `columns`), row after row.
+    Grid
+}
+
+// What a `Ui.Layer` is.
+enum Layer {
+    // In the middle of the window, over a dimmed page that it keeps from
+    // being used until it is closed.
+    Dialog
+    // At the bottom of the window; the page under it still works.
+    Toast
+    // A button showing `label` that opens a list of items under it.
+    Menu { label: String }
 }
 
 // What a widget is, beyond how it looks: the web build writes the matching
@@ -148,6 +177,10 @@ enum Role {
     Article
     List { ordered: Bool }
     Item
+    // A table (its cells in a grid), a header cell, a cell.
+    Table
+    HeaderCell
+    Cell
 }
 
 // What every widget has: its style, a stable `id` (for lists and tests),
@@ -269,6 +302,8 @@ class Style {
     // `narrow` width) and wide ones (from its `wide` width).
     narrow: Style? = none
     wide: Style? = none
+    // How many columns a grid has.
+    columns: Int? = none
 
     // This style with `other` laid over it: what `other` sets wins.
     fun merge(other: Style) -> Style {
@@ -310,6 +345,7 @@ class Style {
             merged(self.disabled, other.disabled),
             merged(self.narrow, other.narrow),
             merged(self.wide, other.wide),
+            other.columns ?? self.columns,
         )
     }
 }
@@ -868,7 +904,7 @@ fun checkbox<M>(
     } else {
         []
     }
-    Ui.Check(checked, label, enabled, toggled, Look(style, id, tooltip, hidden))
+    Ui.Check(checked, label, enabled, toggled, false, Look(style, id, tooltip, hidden))
 }
 
 // One of `options`, `selected` the one chosen, shown as a group of round
@@ -890,7 +926,7 @@ fun choice<M>(
         option -> (names.get(option) ?? option)
     }
     changed = if enabled { edits(on_change) } else { [] }
-    Ui.Choice(selected, options.map(named), label, enabled, changed, Look(style, id, tooltip, hidden))
+    Ui.Choice(selected, options.map(named), label, enabled, changed, false, Look(style, id, tooltip, hidden))
 }
 
 // A number from `minimum` to `maximum`, in steps of `step`, set by
@@ -919,6 +955,51 @@ fun slider<M>(
     Ui.Slider(value, minimum, maximum, step, label, enabled, moved, Look(style.merge(given), id, tooltip, hidden))
 }
 
+// A switch, on or off, with `label` beside it: a checkbox that reads as a
+// setting taking effect at once. `on_change` gets the new state.
+fun switch<M>(
+    on: Bool,
+    on_change: ((Bool) -> M)? = none,
+    label: String = "",
+    enabled: Bool = true,
+    style: Style = Style(),
+    id: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+) -> Ui<M> {
+    toggled: List<Toggle<M>> = if enabled {
+        on_change? { [Toggle(on_change)] } else { [] }
+    } else {
+        []
+    }
+    Ui.Check(on, label, enabled, toggled, true, Look(style, id, tooltip, hidden))
+}
+
+// One of `options` in a drop-down list, `selected` the one chosen; `names`
+// gives the text shown for an option (the option itself when it has none).
+// `on_change` gets the option chosen.
+fun select<M>(
+    selected: String,
+    options: List<String>,
+    on_change: ((String) -> M)? = none,
+    label: String = "",
+    names: Map<String, String> = Map(),
+    enabled: Bool = true,
+    style: Style = Style(),
+    width: Int? = none,
+    fill_width: Bool? = none,
+    id: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+) -> Ui<M> {
+    fun named(option: String) -> Pair<String, String> {
+        option -> (names.get(option) ?? option)
+    }
+    changed = if enabled { edits(on_change) } else { [] }
+    given = Style(width = width, fill_width = fill_width)
+    Ui.Choice(selected, options.map(named), label, enabled, changed, true, Look(style.merge(given), id, tooltip, hidden))
+}
+
 private fun sent_on_enter<M>(ui: Ui<M>) -> List<Tap<M>> {
     match ui {
         Ui.Field { submitted, .. } => submitted
@@ -932,6 +1013,144 @@ private fun edits<M>(make: ((String) -> M)?) -> List<Edit<M>> {
 
 private fun listed<M>(message: M?) -> List<Tap<M>> {
     message? { [Tap(message)] } else { [] }
+}
+
+// ----- Collections and overlays ------------------------------------------------
+
+// Widgets in `columns` equal columns, row after row.
+fun grid<M>(
+    columns: Int = 2,
+    style: Style = Style(),
+    gap: Int? = none,
+    padding: Int? = none,
+    align: Align? = none,
+    fill_width: Bool? = none,
+    id: String = "",
+    hidden: Bool = false,
+    label: String = "",
+    items: List<Ui<M>> = [],
+) -> Ui<M> {
+    given = Style(gap = gap, padding = padding, align = align, fill_width = fill_width, columns = columns.maximum(1))
+    Ui.Layout(Kind.Grid, Role.Plain, Look(style.merge(given), id, "", hidden, label, []), items)
+}
+
+// A table: a header cell for each of `headers`, then `rows`, each a list
+// of one widget a column.
+fun table<M>(
+    headers: List<String>,
+    rows: List<List<Ui<M>>>,
+    style: Style = Style(),
+    fill_width: Bool? = none,
+    id: String = "",
+    label: String = "",
+) -> Ui<M> {
+    columns = headers.length().maximum(1)
+    fun head(text: String) -> Ui<M> {
+        header_cell(text, rows)
+    }
+    fun cell(each: Ui<M>) -> Ui<M> {
+        Ui.Layout(Kind.Column, Role.Cell, Look(), [each])
+    }
+    fun add(found: List<Ui<M>>, row: List<Ui<M>>) -> List<Ui<M>> {
+        missing = (columns - row.length()).maximum(0)
+        fun blank(index: Int) -> Ui<M> {
+            Ui.Space(0, Look())
+        }
+        found + row.take(columns).map(cell) + (0..missing).map(blank).to_list().map(cell)
+    }
+    given = Style(fill_width = fill_width, columns = columns)
+    Ui.Layout(Kind.Grid, Role.Table, Look(style.merge(given), id, "", false, label, []), rows.fold(headers.map(head), add))
+}
+
+private fun header_cell<M>(text: String, rows: List<List<Ui<M>>>) -> Ui<M> {
+    Ui.Words(text, Role.HeaderCell, Look())
+}
+
+// A long list that scrolls, `view` making the row of each of `items`, every
+// row `row_height` pixels tall. Only the rows in sight are built and drawn
+// in a window, and a page skips drawing the others, so thousands of rows
+// stay quick. Give it a `height` (or `fill_height`) to scroll inside.
+fun lazy_list<T, M>(
+    items: List<T>,
+    view: (T) -> Ui<M>,
+    row_height: Int = 40,
+    style: Style = Style(),
+    height: Int? = none,
+    fill_width: Bool? = none,
+    fill_height: Bool? = none,
+    id: String = "",
+    label: String = "",
+) -> Ui<M> {
+    fun build(index: Int) -> Ui<M> {
+        match items.get(index) {
+            none => Ui.Space(0, Look())
+            item => view(item)
+        }
+    }
+    given = Style(height = height, fill_width = fill_width, fill_height = fill_height)
+    Ui.Lazy(items.length(), row_height.maximum(1), build, Look(style.merge(given), id, "", false, label, []))
+}
+
+// A dialog over the page, which waits until it is closed: shown while the
+// view gives it, so the state says when it is open. `on_close` is sent on
+// Escape or a click beside it.
+fun dialog<M>(
+    on_close: M? = none,
+    title: String = "",
+    style: Style = Style(),
+    width: Int? = none,
+    gap: Int? = none,
+    id: String = "",
+    label: String = "",
+    items: List<Ui<M>> = [],
+) -> Ui<M> {
+    heading_of: List<Ui<M>> = if title != "" { [Ui.Words(title, Role.Heading(2), Look())] } else { [] }
+    given = Style(width = width, gap = gap)
+    named = if label != "" { label } else { title }
+    Ui.Layer(Layer.Dialog, heading_of + items, listed(on_close), Look(style.merge(given), id, "", false, named, []))
+}
+
+// A short note at the bottom of the window (`toast { "Saved" }`), shown
+// while the view gives it; `on_close` is sent when it is clicked. Hide it
+// after a while with `after`.
+fun toast<M>(
+    on_close: M? = none,
+    style: Style = Style(),
+    id: String = "",
+    items: List<Ui<M>> = [],
+) -> Ui<M> {
+    Ui.Layer(Layer.Toast, items, listed(on_close), Look(style, id))
+}
+
+// A button showing `label` that opens its items (`menu_item`s) under it;
+// choosing one, a click elsewhere or Escape closes it.
+fun menu<M>(
+    label: String,
+    style: Style = Style(),
+    id: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    items: List<Ui<M>> = [],
+) -> Ui<M> {
+    none_sent: List<Tap<M>> = []
+    Ui.Layer(Layer.Menu(label), items, none_sent, Look(style, id, tooltip, hidden))
+}
+
+// An item of a `menu`: a line of text sending `on_click`.
+fun menu_item<M>(value: String, on_click: M? = none, enabled: Bool = true, id: String = "") -> Ui<M> {
+    plain: Ui<M> = Ui.Words(value, Role.Plain, Look())
+    clicked = if enabled { listed(on_click) } else { [] }
+    look = Style(
+        background = theme().surface,
+        color = theme().on_surface,
+        fill_width = true,
+        justify = Justify.Start,
+        corner = 0,
+        padding_x = 12,
+        padding_y = 8,
+        hover = Style(background = theme().outline),
+    )
+    Ui.Press([plain], enabled, Look(look, id, "", false, "", clicked))
 }
 
 // ----- Apps --------------------------------------------------------------------------
@@ -1281,6 +1500,8 @@ private fun look_of<M>(ui: Ui<M>) -> Look<M> {
         Ui.Check { look, .. } => look
         Ui.Choice { look, .. } => look
         Ui.Slider { look, .. } => look
+        Ui.Lazy { look, .. } => look
+        Ui.Layer { look, .. } => look
     }
 }
 
@@ -1289,6 +1510,8 @@ private fun children_of<M>(ui: Ui<M>) -> List<Ui<M>> {
         Ui.Layout { kind, role, look, items } => items
         Ui.Press { items, enabled, look } => items
         Ui.Link { to, items, look } => items
+        Ui.Lazy { count, build, .. } => (0..count).map(build).to_list()
+        Ui.Layer { items, .. } => items
         _ => []
     }
 }
@@ -1302,6 +1525,10 @@ private fun words_of<M>(ui: Ui<M>) -> String {
         Ui.Check { label, .. } => label
         Ui.Choice { label, .. } => label
         Ui.Slider { label, .. } => label
+        Ui.Layer { kind, items, .. } => match kind {
+            Layer.Menu { label } => label
+            _ => items.map(words_of).join(" ")
+        }
         _ => children_of(ui).map(words_of).join(" ")
     }
 }
@@ -1323,6 +1550,7 @@ private fun outline<M>(ui: Ui<M>, indent: String) -> List<String> {
                     Kind.Row => "row"
                     Kind.Stack => "stack"
                     Kind.Scroll => "scroll"
+                    Kind.Grid => "grid"
                 }
                 _ => role_name(role)
             }
@@ -1359,23 +1587,38 @@ private fun outline<M>(ui: Ui<M>, indent: String) -> List<String> {
             wrong = if error != "" { " error \"{error}\"" } else { "" }
             ["{indent}{name}{shown_kind}{titled} = \"{value}\"{off}{wrong}{look_text(look)}"]
         }
-        Ui.Check { checked, label, enabled, look, .. } => {
+        Ui.Check { checked, label, enabled, switch, look, .. } => {
             mark = if checked { "[x]" } else { "[ ]" }
             off = if enabled { "" } else { " (off)" }
-            ["{indent}checkbox {mark} \"{label}\"{off}{look_text(look)}"]
+            name = if switch { "switch" } else { "checkbox" }
+            ["{indent}{name} {mark} \"{label}\"{off}{look_text(look)}"]
         }
-        Ui.Choice { selected, options, label, enabled, look, .. } => {
+        Ui.Choice { selected, options, label, enabled, popup, look, .. } => {
             fun shown(option: Pair<String, String>) -> String {
                 if option.first == selected { "({option.second})" } else { option.second }
             }
             titled = if label != "" { " \"{label}\"" } else { "" }
             off = if enabled { "" } else { " (off)" }
-            ["{indent}choice{titled} {options.map(shown).join(" | ")}{off}{look_text(look)}"]
+            name = if popup { "select" } else { "choice" }
+            ["{indent}{name}{titled} {options.map(shown).join(" | ")}{off}{look_text(look)}"]
         }
         Ui.Slider { value, minimum, maximum, label, enabled, look, .. } => {
             titled = if label != "" { " \"{label}\"" } else { "" }
             off = if enabled { "" } else { " (off)" }
             ["{indent}slider{titled} {value} of {minimum}..{maximum}{off}{look_text(look)}"]
+        }
+        Ui.Lazy { count, row_height, look, .. } => children_of(ui).fold(
+            ["{indent}lazy_list {count} rows of {row_height}px{look_text(look)}"],
+            inner,
+        )
+        Ui.Layer { kind, items, closed, look } => {
+            name = match kind {
+                Layer.Dialog => "dialog"
+                Layer.Toast => "toast"
+                Layer.Menu { label } => "menu \"{label}\""
+            }
+            closing = if closed.is_empty() { "" } else { " [closable]" }
+            items.fold(["{indent}{name}{closing}{look_text(look)}"], inner)
         }
     }
 }
@@ -1393,6 +1636,9 @@ private fun role_name(role: Role) -> String {
         Role.Article => "article"
         Role.List { ordered } => if ordered { "list (ordered)" } else { "list" }
         Role.Item => "item"
+        Role.Table => "table"
+        Role.HeaderCell => "header_cell"
+        Role.Cell => "cell"
     }
 }
 
@@ -1476,8 +1722,12 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                 Kind.Row => "row"
                 Kind.Stack => "stack"
                 Kind.Scroll => "scroll"
+                Kind.Grid => "grid"
             }
-            element(role_tag(role, "div"), kind_name, look, [], all(items))
+            match role {
+                Role.Table => element("table", "table", look, [], table_rows(all(items), look.style.columns ?? 1))
+                _ => element(role_tag(role, "div"), kind_name, look, [], all(items))
+            }
         }
         Ui.Words { text, role, look } => {
             kind_name = match role {
@@ -1555,28 +1805,52 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
             }
             element("label", "field", look, [], field_parts(label, box, error))
         }
-        Ui.Check { checked, label, enabled, toggled, look } => {
+        Ui.Check { checked, label, enabled, toggled, switch, look } => {
             fun ticked(toggle: Toggle<M>) -> Attribute<M> {
                 Attribute.Event("change", Handler.Checked(toggle.make))
             }
+            shape: List<Attribute<M>> = if switch {
+                [Attribute.Property("class", "ui-switch"), Attribute.Property("role", "switch")]
+            } else {
+                [Attribute.Property("class", "ui-box")]
+            }
             box: Html<M> = Html.Element(
                 "input",
-                [
-                    Attribute.Property("type", "checkbox"),
-                    Attribute.Property("class", "ui-box"),
+                [Attribute.Property("type", "checkbox")] + shape + [
                     Attribute.Flag("checked", checked),
                     Attribute.Flag("disabled", !enabled || toggled.is_empty()),
-                ] + toggled.map(ticked),
+                ] +
+                    toggled.map(ticked),
                 [],
             )
             words: Html<M> = Html.Text(label)
             text: Html<M> = Html.Element("span", [], [words])
             element("label", "check", look, [], [Lowered(box, []), Lowered(text, [])])
         }
-        Ui.Choice { selected, options, label, enabled, changed, look } => {
+        Ui.Choice { selected, options, label, enabled, changed, popup, look } => {
             group = if look.id != "" { look.id } else { "c" + digest(options.map(first_of).join("\n")) }
             fun picked(edit: Edit<M>) -> Attribute<M> {
                 Attribute.Event("change", Handler.Value(edit.make))
+            }
+            if popup {
+                fun listed_option(each: Pair<String, String>) -> Html<M> {
+                    words: Html<M> = Html.Text(each.second)
+                    Html.Element(
+                        "option",
+                        [Attribute.Property("value", each.first), Attribute.Flag("selected", each.first == selected)],
+                        [words],
+                    )
+                }
+                box: Html<M> = Html.Element(
+                    "select",
+                    [
+                        Attribute.Property("class", "ui-input"),
+                        Attribute.Flag("disabled", !enabled || changed.is_empty()),
+                    ] +
+                        changed.map(picked),
+                    options.map(listed_option),
+                )
+                return element("label", "field", look, [], field_parts(label, box, ""))
             }
             fun option(each: Pair<String, String>) -> Lowered<M> {
                 button: Html<M> = Html.Element(
@@ -1625,6 +1899,83 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
             )
             element("label", "field", look, [], field_parts(label, box, ""))
         }
+        Ui.Lazy { count, row_height, build, look } => {
+            fun row(index: Int) -> Lowered<M> {
+                element("div", "lazy-row", Look(Style(height = row_height)), [], [lower(build(index), theme)])
+            }
+            element("div", "lazy", look, [], (0..count).map(row).to_list())
+        }
+        Ui.Layer { kind, items, closed, look } => match kind {
+            Layer.Dialog => {
+                fun clicked(tap: Tap<M>) -> Attribute<M> {
+                    Attribute.Event("click", Handler.Message(tap.message))
+                }
+                fun escaped(tap: Tap<M>) -> Attribute<M> {
+                    fun on_escape(key: String) -> M? {
+                        if key == "Escape" { tap.message } else { none }
+                    }
+                    Attribute.Event("keydown", Handler.Maybe(on_escape))
+                }
+                panel = element(
+                    "div",
+                    "dialog",
+                    look,
+                    [
+                        Attribute.Property("role", "dialog"),
+                        Attribute.Property("aria-modal", "true"),
+                        Attribute.Property("tabindex", "-1"),
+                    ],
+                    all(items),
+                )
+                backdrop: Html<M> = Html.Element(
+                    "div",
+                    [Attribute.Property("class", "ui-backdrop")] + closed.map(clicked) + closed.map(escaped),
+                    [panel.html],
+                )
+                Lowered(backdrop, panel.rules)
+            }
+            Layer.Toast => element(
+                "div",
+                "toast",
+                look.with(clicked = look.clicked + closed),
+                [Attribute.Property("role", "status"), Attribute.Property("aria-live", "polite")],
+                all(items),
+            )
+            Layer.Menu { label } => {
+                words: Html<M> = Html.Text(label)
+                summary: Html<M> = Html.Element("summary", [Attribute.Property("class", "ui-button")], [words])
+                list = element("div", "menu-items", Look(), [Attribute.Property("role", "menu")], all(items))
+                element("details", "menu", look, [], [Lowered(summary, []), list])
+            }
+        }
+    }
+}
+
+// A table's cells in rows of `columns`: the first row its head.
+private fun table_rows<M>(cells: List<Lowered<M>>, columns: Int) -> List<Lowered<M>> {
+    fun html_of(each: Lowered<M>) -> Html<M> {
+        each.html
+    }
+    fun rules_of(found: List<String>, each: Lowered<M>) -> List<String> {
+        found + each.rules
+    }
+    none_yet: List<String> = []
+    fun line(row: List<Lowered<M>>) -> Lowered<M> {
+        Lowered(Html.Element("tr", [], row.map(html_of)), row.fold(none_yet, rules_of))
+    }
+    rows = chunked(cells, columns).map(line)
+    fun part(tag: String, lines: List<Lowered<M>>) -> Lowered<M> {
+        Lowered(Html.Element(tag, [], lines.map(html_of)), lines.fold(none_yet, rules_of))
+    }
+    [part("thead", rows.take(1)), part("tbody", rows.skip(1))]
+}
+
+// `items` cut into lists of `size`.
+private fun chunked<T>(items: List<T>, size: Int) -> List<List<T>> {
+    if items.is_empty() {
+        []
+    } else {
+        [items.take(size)] + chunked(items.skip(size), size)
     }
 }
 
@@ -1664,6 +2015,9 @@ private fun role_tag(role: Role, plain: String) -> String {
         Role.Article => "article"
         Role.List { ordered } => if ordered { "ol" } else { "ul" }
         Role.Item => "li"
+        Role.Table => "table"
+        Role.HeaderCell => "th"
+        Role.Cell => "td"
     }
 }
 
@@ -1792,7 +2146,12 @@ private fun declarations(style: Style) -> String {
         decoration +
         (style.font? { "font-family:{style.font};" } else { "" }) +
         (style.line_height? { "line-height:{style.line_height};" } else { "" }) +
-        (style.text_align? { "text-align:{text_align_css(style.text_align)};" } else { "" })
+        (style.text_align? { "text-align:{text_align_css(style.text_align)};" } else { "" }) +
+        (style.columns? {
+            "grid-template-columns:repeat({style.columns},minmax(0,1fr));"
+        } else {
+            ""
+        })
 }
 
 private fun not_empty(text: String) -> Bool {
@@ -1892,7 +2251,36 @@ private fun base_css(theme: Theme, dark: Theme?) -> String {
         ".ui-check,.ui-option\{display:inline-flex;align-items:center;gap:8px;cursor:pointer}" +
         ".ui-box,.ui-radio,.ui-slider\{accent-color:var(--ui-primary);margin:0}.ui-box,.ui-radio\{width:18px;height:18px}" +
         ".ui-choice\{display:flex;flex-direction:column;align-items:flex-start;gap:4px;border:none;margin:0;padding:0;min-width:0}" +
-        ".ui-slider\{width:100%}"
+        ".ui-slider\{width:100%}" +
+        "select.ui-input\{appearance:auto}" +
+        ".ui-switch\{appearance:none;width:36px;height:20px;border-radius:10px;background:var(--ui-outline);" +
+        "position:relative;margin:0;cursor:pointer;flex-shrink:0}" +
+        ".ui-switch::before\{content:'';position:absolute;top:2px;left:2px;width:16px;height:16px;" +
+        "border-radius:50%;background:var(--ui-surface);transition:transform .15s}" +
+        ".ui-switch:checked\{background:var(--ui-primary)}.ui-switch:checked::before\{transform:translateX(16px)}" +
+        ".ui-switch:disabled\{opacity:.5}" +
+        ".ui-grid\{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;" +
+        "min-width:0;margin:0;padding:0}" +
+        ".ui-table\{border-collapse:collapse;margin:0}td.ui-column\{display:table-cell}" +
+        ".ui-table th,.ui-table td\{padding:.5em .75em;text-align:left;vertical-align:top;" +
+        "border-bottom:1px solid var(--ui-outline)}" +
+        ".ui-table th\{font-size:.875em;font-weight:700;color:var(--ui-muted)}" +
+        ".ui-lazy\{display:flex;flex-direction:column;overflow:auto;min-width:0}" +
+        ".ui-lazy-row\{display:flex;align-items:center;flex-shrink:0;content-visibility:auto}" +
+        ".ui-backdrop\{position:fixed;inset:0;background:rgba(0,0,0,.4);display:flex;align-items:center;" +
+        "justify-content:center;padding:16px;z-index:100}" +
+        ".ui-dialog\{display:flex;flex-direction:column;align-items:flex-start;gap:12px;" +
+        "background:var(--ui-surface);color:var(--ui-on-surface);border-radius:var(--ui-corner);padding:24px;" +
+        "width:480px;max-width:100%;max-height:100%;overflow:auto;box-shadow:{shadow_css(3)}}" +
+        ".ui-toast\{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);display:flex;" +
+        "align-items:center;gap:8px;background:var(--ui-on-surface);color:var(--ui-surface);" +
+        "border-radius:var(--ui-corner);padding:12px 16px;max-width:calc(100% - 32px);z-index:110;" +
+        "box-shadow:{shadow_css(2)}}" +
+        ".ui-menu\{position:relative;display:inline-block}.ui-menu>summary\{list-style:none}" +
+        ".ui-menu>summary::-webkit-details-marker\{display:none}" +
+        ".ui-menu-items\{position:absolute;top:calc(100% + 4px);left:0;min-width:200px;display:flex;" +
+        "flex-direction:column;background:var(--ui-surface);border:1px solid var(--ui-outline);" +
+        "border-radius:var(--ui-corner);padding:4px 0;z-index:50;box-shadow:{shadow_css(2)}}"
 }
 
 private fun theme_variables(theme: Theme) -> String {
@@ -1943,6 +2331,8 @@ private class Desk<S> {
     anchor: Int = 0
     // The focus came from the keyboard (Tab): it is ringed.
     ringed: Bool = false
+    // The open drop-down list or menu, by its path; empty for none.
+    opened: String = ""
 }
 
 // What reaches the window's `update`: the app's messages, and the events
@@ -2077,6 +2467,13 @@ private fun felt_step<S, M>(
         Felt.Down { at } => {
             found = pressable_at(laid_out(app, desk).hits, at)
             pointed = desk.with(pointer = at)
+            // A click outside an open list or menu only closes it.
+            if desk.opened != "" {
+                inside = found? { found.path.starts_with(desk.opened) } else { false }
+                if !inside {
+                    return stay(app, pointed.with(opened = "", down = ""))
+                }
+            }
             found? {
                 held = pointed.with(down = found.path, focus = found.path, ringed = false)
                 match found.ui {
@@ -2154,6 +2551,30 @@ private fun felt_step<S, M>(
 // A click (or Enter or Space) on `hit`: its message, its link followed,
 // its box ticked, its option chosen.
 private fun pressed<S, M>(app: App<S, M>, desk: Desk<S>, hit: Hit<M>) -> Moved<Desk<S>, Felt<M>> {
+    // A drop-down list's box and a menu's button open and close their
+    // list; anything else chosen closes it.
+    toggles = match hit.ui {
+        Ui.Choice { popup, .. } => popup && hit.option < 0
+        Ui.Layer { kind, .. } => match kind {
+            Layer.Menu => true
+            _ => false
+        }
+        _ => false
+    }
+    if toggles {
+        return stay(app, desk.with(opened = if desk.opened == hit.path { "" } else { hit.path }))
+    }
+    closed = desk.with(opened = "")
+    match hit.ui {
+        Ui.Layer { closed: sent, .. } => match hit.clicked.first() {
+            none => stay(app, closed)
+            tap => sending(app, closed, tap.message)
+        }
+        _ => pressed_on(app, closed, hit)
+    }
+}
+
+private fun pressed_on<S, M>(app: App<S, M>, desk: Desk<S>, hit: Hit<M>) -> Moved<Desk<S>, Felt<M>> {
     match hit.ui {
         Ui.Check { checked, toggled, .. } => match toggled.first() {
             none => stay(app, desk)
@@ -2270,7 +2691,7 @@ private fun typed_in<S>(value: String, desk: Desk<S>, text: String) -> Pair<Stri
 private fun keyed<S, M>(app: App<S, M>, desk: Desk<S>, press: KeyPress) -> Moved<Desk<S>, Felt<M>> {
     hits = laid_out(app, desk).hits
     fun takes(hit: Hit<M>) -> Bool {
-        hit.takes()
+        hit.focusable()
     }
     taking = hits.filter(takes)
     match press.key {
@@ -2301,7 +2722,22 @@ private fun keyed<S, M>(app: App<S, M>, desk: Desk<S>, press: KeyPress) -> Moved
                 }
             }
         }
-        Key.Escape => stay(app, desk.with(focus = "", ringed = false))
+        Key.Escape => {
+            if desk.opened != "" {
+                return stay(app, desk.with(opened = ""))
+            }
+            // The last dialog that can be closed is.
+            fun closing(hit: Hit<M>) -> Bool {
+                match hit.ui {
+                    Ui.Layer { kind: Layer.Dialog, closed, .. } => !closed.is_empty() && hit.clicked.length() > 0
+                    _ => false
+                }
+            }
+            match hits.filter(closing).last() {
+                none => stay(app, desk.with(focus = "", ringed = false))
+                hit => pressed(app, desk, hit)
+            }
+        }
         _ => {
             found = if desk.focus == "" { none } else { hit_by(hits, desk.focus) }
             found? { key_on(app, desk, found, press) } else { stay(app, desk) }
@@ -2334,6 +2770,31 @@ private fun key_on<S, M>(app: App<S, M>, desk: Desk<S>, hit: Hit<M>, press: KeyP
                     sending(app, desk, slide.make(stepped(target, minimum, maximum, step)))
                 } else {
                     stay(app, desk)
+                }
+            }
+        }
+        Ui.Choice { selected, options, changed, popup: true, .. } => {
+            way = match press.key {
+                Key.Up => -1
+                Key.Down => 1
+                _ => 0
+            }
+            if way == 0 {
+                return if activates { pressed(app, desk, hit) } else { stay(app, desk) }
+            }
+            fun here(found: Int, index: Int) -> Int {
+                match options.get(index) {
+                    none => found
+                    option => if option.first == selected { index } else { found }
+                }
+            }
+            at = (0..options.length()).fold(-1, here)
+            index = (at + way).maximum(0).minimum(options.length() - 1)
+            match changed.first() {
+                none => stay(app, desk)
+                edit => match options.get(index) {
+                    none => stay(app, desk)
+                    option => sending(app, desk, edit.make(option.first))
                 }
             }
         }
@@ -2570,9 +3031,23 @@ private class Hit<M> {
         match self.ui {
             Ui.Field { enabled, .. } => enabled
             Ui.Check { enabled, .. } => enabled
-            Ui.Choice { enabled, .. } => enabled && self.option >= 0
+            Ui.Choice { enabled, popup, .. } => enabled && (popup || self.option >= 0)
             Ui.Slider { enabled, .. } => enabled
+            // A dialog's panel and backdrop stop clicks reaching what is
+            // under them; a menu's button opens it.
+            Ui.Layer => true
             _ => self.scroll <= 0.0 && (self.clicked.length() > 0 || self.link != "")
+        }
+    }
+
+    // Whether Tab stops on it.
+    fun focusable() -> Bool {
+        match self.ui {
+            Ui.Layer { kind, .. } => match kind {
+                Layer.Menu => true
+                _ => false
+            }
+            _ => self.takes()
         }
     }
 
@@ -2614,9 +3089,21 @@ private fun scroller_at<M>(hits: List<Hit<M>>, point: Point) -> Hit<M>? {
 private class Laid<M> {
     drawings: List<Drawing<Felt<M>>>
     hits: List<Hit<M>>
+    // What is drawn over everything else (open lists and menus, dialogs,
+    // toasts) and its boxes, found first; `modal` when a dialog keeps the
+    // rest from being used.
+    over: List<Drawing<Felt<M>>> = []
+    over_hits: List<Hit<M>> = []
+    modal: Bool = false
 
     fun then(more: Laid<M>) -> Laid<M> {
-        Laid(self.drawings + more.drawings, self.hits + more.hits)
+        Laid(
+            self.drawings + more.drawings,
+            self.hits + more.hits,
+            self.over + more.over,
+            self.over_hits + more.over_hits,
+            self.modal || more.modal,
+        )
     }
 }
 
@@ -2638,6 +3125,7 @@ private class Scope {
     caret: Int
     anchor: Int
     ringed: Bool
+    opened: String = ""
 }
 
 // What a widget passes on to the widgets inside it: its text's look, and
@@ -2658,7 +3146,21 @@ private class Pen {
 private fun laid_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
     ui = view_at(app, desk.state, desk.location)
     theme = app.theme
-    scope = Scope(theme, desk.size, desk.pointer, desk.down, desk.offsets, desk.focus, desk.caret, desk.anchor, desk.ringed)
+    scope = Scope(
+        theme,
+        desk.size,
+        desk.pointer,
+        desk.down,
+        desk.offsets,
+        desk.focus,
+        desk.caret,
+        desk.anchor,
+        desk.ringed,
+        desk.opened,
+    )
+    // (Through an optional, so that the pen's alignment can be any.)
+    unset: TextAlign? = none
+    start = unset ?? TextAlign.Start
     pen = Pen(
         theme.size.to_float(),
         theme.on_surface,
@@ -2666,7 +3168,7 @@ private fun laid_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
         false,
         false,
         1.5,
-        TextAlign.Start,
+        start,
         1.0,
     )
     window = desk.size
@@ -2686,7 +3188,12 @@ private fun laid_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
     offset = (desk.offsets.get("") ?? 0.0).minimum(room)
     window_hit = Hit("", 0.0, 0.0, window.width, window.height, [], "", room, ui)
     laid = place(ui, pen, scope, "", 0.0, 0.0 - offset, width, height)
-    Laid(laid.drawings, [window_hit] + laid.hits)
+    fun float(found: Laid<M>, entry: Pair<String, Ui<M>>) -> Laid<M> {
+        found.then(layer_laid(entry.second, pen, scope, entry.first))
+    }
+    floating = layers_in(ui, "").fold(laid, float)
+    under: List<Hit<M>> = if floating.modal { [] } else { [window_hit] + floating.hits }
+    Laid(floating.drawings + floating.over, under + floating.over_hits)
 }
 
 // `value` rounded to a whole number, or `otherwise` when it is not one.
@@ -2745,6 +3252,11 @@ private fun styled<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Style {
     own = look_of(ui).style
     theme = scope.theme
     start = match ui {
+        Ui.Layout { kind, role: Role.Cell, .. } => Style(
+            align = Align.Start,
+            padding_x = whole(pen.size * 0.75, 12),
+            padding_y = whole(pen.size * 0.5, 8),
+        )
         Ui.Layout { kind, role, .. } => match kind {
             Kind.Row => Style(align = Align.Center)
             _ => Style(align = Align.Start)
@@ -2771,6 +3283,13 @@ private fun styled<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Style {
         Ui.Link { to, .. } => Style(color = theme.primary, underline = true, align = Align.Center)
         Ui.Words { text, role, .. } => match role {
             Role.Heading { level } => Style(bold = true, line_height = 1.2)
+            Role.HeaderCell => Style(
+                bold = true,
+                size = whole(pen.size * 0.875, 14),
+                color = theme.muted,
+                padding_x = whole(pen.size * 0.75, 12),
+                padding_y = whole(pen.size * 0.5, 8),
+            )
             _ => Style()
         }
         _ => Style()
@@ -2852,12 +3371,72 @@ private fun shown_items<M>(ui: Ui<M>, path: String) -> List<Pair<String, Ui<M>>>
             item => {
                 look = look_of(item)
                 name = if look.id != "" { look.id } else { "{index}" }
-                if look.hidden { found } else { found.append("{path}/{name}" -> item) }
+                if look.hidden || floats(item) { found } else { found.append("{path}/{name}" -> item) }
             }
         }
     }
     none_yet: List<Pair<String, Ui<M>>> = []
     (0..items.length()).fold(none_yet, add)
+}
+
+// Whether a widget is drawn over the window rather than in its place: a
+// dialog or a toast.
+private fun floats<M>(ui: Ui<M>) -> Bool {
+    match ui {
+        Ui.Layer { kind, .. } => match kind {
+            Layer.Menu => false
+            _ => true
+        }
+        _ => false
+    }
+}
+
+// The dialogs and toasts in a tree (not hidden), with their paths.
+private fun layers_in<M>(ui: Ui<M>, path: String) -> List<Pair<String, Ui<M>>> {
+    items = children_of(ui)
+    fun add(found: List<Pair<String, Ui<M>>>, index: Int) -> List<Pair<String, Ui<M>>> {
+        match items.get(index) {
+            none => found
+            item => {
+                look = look_of(item)
+                name = if look.id != "" { look.id } else { "{index}" }
+                at = "{path}/{name}"
+                if look.hidden {
+                    found
+                } else if floats(item) {
+                    found.append(at -> item)
+                } else {
+                    found + layers_in(item, at)
+                }
+            }
+        }
+    }
+    none_yet: List<Pair<String, Ui<M>>> = []
+    match ui {
+        Ui.Lazy => none_yet
+        _ => (0..items.length()).fold(none_yet, add)
+    }
+}
+
+// A menu's button: its label as a button's text.
+private fun menu_button<M>(ui: Ui<M>) -> Ui<M> {
+    match ui {
+        Ui.Layer { kind, items, closed, look } => match kind {
+            Layer.Menu { label } => Ui.Press([Ui.Words(label, Role.Plain, Look())], true, look.with(clicked = closed))
+            _ => ui
+        }
+        _ => ui
+    }
+}
+
+private fun is_menu<M>(ui: Ui<M>) -> Bool {
+    match ui {
+        Ui.Layer { kind, .. } => match kind {
+            Layer.Menu => true
+            _ => false
+        }
+        _ => false
+    }
 }
 
 // How a widget lays out what it holds.
@@ -2876,6 +3455,9 @@ private fun clamped(value: Float, low: Float?, high: Float?) -> Float {
 // The size a widget takes, its margin included, when it may be at most
 // `room` wide.
 private fun measure<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, room: Float) -> Size {
+    if is_menu(ui) {
+        return measure(menu_button(ui), pen, scope, path, room)
+    }
     style = styled(ui, pen, scope)
     inner_pen = pen_of(ui, style, pen)
     edges = edges_of(ui, style, inner_pen)
@@ -2920,10 +3502,17 @@ private fun content_size<M>(
             parts = field_heights(label, error, lines, pen, room)
             Size(240.0.minimum(room), parts.top + parts.box + parts.under)
         }
-        Ui.Check { label, .. } => {
-            words = words_size(label, pen, (room - 26.0).maximum(0.0))
-            Size(26.0 + words.width, words.height.maximum(18.0))
+        Ui.Check { label, switch, .. } => {
+            box = if switch { 44.0 } else { 26.0 }
+            words = words_size(label, pen, (room - box).maximum(0.0))
+            Size(box + words.width, words.height.maximum(20.0))
         }
+        Ui.Choice { options, label, popup: true, .. } => {
+            parts = field_heights(label, "", 1, pen, room)
+            Size(240.0.minimum(room), parts.top + parts.box)
+        }
+        Ui.Lazy { count, row_height, .. } => Size(room, (count * row_height).to_float())
+        Ui.Layer => Size(0.0, 0.0)
         Ui.Choice { options, label, .. } => {
             small = pen.with(size = pen.size * 0.875)
             legend = if label != "" { words_size(label, small, room).height + 4.0 } else { 0.0 }
@@ -2955,6 +3544,9 @@ private fun content_size<M>(
             }
             fun downward(found: Float, size: Size) -> Float {
                 found + size.height
+            }
+            if kind_of(ui) == Kind.Grid {
+                return grid_size(entries, style, pen, scope, room, gap)
             }
             match kind_of(ui) {
                 Kind.Stack => Size(sizes.fold(0.0, widest), sizes.fold(0.0, tallest))
@@ -3051,6 +3643,9 @@ private fun place<M>(
     width: Float,
     height: Float,
 ) -> Laid<M> {
+    if is_menu(ui) {
+        return menu_laid(ui, pen, scope, path, x, y, width, height)
+    }
     base = styled(ui, pen, scope)
     margin = pixels(base.margin, 0.0)
     left = x + margin
@@ -3175,7 +3770,12 @@ private fun place<M>(
         Ui.Space => nothing_laid(shown_items(ui, path))
         Ui.Field { .. } => field_laid(ui, inner_pen, scope, path, inner_x, inner_y, inner_width)
         Ui.Check { .. } => check_laid(ui, inner_pen, scope, path, inner_x, inner_y, inner_width, inner_height)
-        Ui.Choice { .. } => choice_laid(ui, inner_pen, scope, path, inner_x, inner_y)
+        Ui.Choice { popup, .. } => if popup {
+            select_laid(ui, inner_pen, scope, path, inner_x, inner_y, inner_width)
+        } else {
+            choice_laid(ui, inner_pen, scope, path, inner_x, inner_y)
+        }
+        Ui.Lazy { .. } => lazy_laid(ui, style, inner_pen, scope, path, inner_x, inner_y, inner_width, inner_height)
         Ui.Slider { .. } => slider_laid(ui, inner_pen, scope, path, inner_x, inner_y, inner_width)
         _ => laid_items(
             ui,
@@ -3355,8 +3955,15 @@ private fun laid_items<M>(
                 marker,
             )
             scroller = Hit(path, x, y, width, height, [], "", room, ui)
-            Laid([Drawing.Clip(Area(x, y, width, height), laid.drawings)], [scroller] + laid.hits)
+            Laid(
+                [Drawing.Clip(Area(x, y, width, height), laid.drawings)],
+                [scroller] + laid.hits,
+                laid.over,
+                laid.over_hits,
+                laid.modal,
+            )
         }
+        Kind.Grid => grid_items(ui, entries, style, pen, scope, x, y, width, gap)
         _ => column_items(entries, pen, scope, x, y, width, height, gap, align, justify, marker)
     }
 }
@@ -3613,6 +4220,314 @@ private fun row_lines<M>(
     lines.fold(y -> start, line_laid).second
 }
 
+// ----- Collections and overlays on the desktop ----------------------------------
+
+// A grid's size: as many equal columns as its style says, each as wide as
+// the widest widget (CSS's `1fr` columns), rows as tall as their tallest.
+private fun grid_size<M>(
+    entries: List<Pair<String, Ui<M>>>,
+    style: Style,
+    pen: Pen,
+    scope: Scope,
+    room: Float,
+    gap: Float,
+) -> Size {
+    columns = (style.columns ?? 2).maximum(1)
+    count = columns.to_float()
+    cell = ((room - gap * (count - 1.0)) / count).maximum(0.0)
+    fun each(entry: Pair<String, Ui<M>>) -> Size {
+        measure(entry.second, pen, scope, entry.first, cell)
+    }
+    sizes = entries.map(each)
+    fun widest(found: Float, size: Size) -> Float {
+        found.maximum(size.width)
+    }
+    fun tallest(found: Float, size: Size) -> Float {
+        found.maximum(size.height)
+    }
+    rows = chunked(sizes, columns)
+    fun downward(found: Float, row: List<Size>) -> Float {
+        found + row.fold(0.0, tallest)
+    }
+    gaps = gap * (rows.length() - 1).maximum(0).to_float()
+    width = (sizes.fold(0.0, widest) * count + gap * (count - 1.0)).minimum(room)
+    Size(width, rows.fold(0.0, downward) + gaps)
+}
+
+// A grid's widgets, row after row; a table's cells take their row's height
+// and a line under each row.
+private fun grid_items<M>(
+    ui: Ui<M>,
+    entries: List<Pair<String, Ui<M>>>,
+    style: Style,
+    pen: Pen,
+    scope: Scope,
+    x: Float,
+    y: Float,
+    width: Float,
+    gap: Float,
+) -> Laid<M> {
+    columns = (style.columns ?? 2).maximum(1)
+    count = columns.to_float()
+    cell = ((width - gap * (count - 1.0)) / count).maximum(0.0)
+    table = match ui {
+        Ui.Layout { role: Role.Table, .. } => true
+        _ => false
+    }
+    theme = scope.theme
+    fun tallest(found: Float, entry: Pair<String, Ui<M>>) -> Float {
+        found.maximum(measure(entry.second, pen, scope, entry.first, cell).height)
+    }
+    fun line(found: Pair<Float, Laid<M>>, row: List<Pair<String, Ui<M>>>) -> Pair<Float, Laid<M>> {
+        top = found.first
+        height = row.fold(0.0, tallest)
+        fun one(laid: Laid<M>, index: Int) -> Laid<M> {
+            match row.get(index) {
+                none => laid
+                entry => {
+                    own = if table { height } else { measure(entry.second, pen, scope, entry.first, cell).height }
+                    laid.then(place(entry.second, pen, scope, entry.first, x + index.to_float() * (cell + gap), top, cell, own))
+                }
+            }
+        }
+        rule: List<Drawing<Felt<M>>> = if table {
+            [plain_rectangle(x, top + height - 1.0, width, 1.0, 0.0, painted(theme.outline, theme, pen.opacity))]
+        } else {
+            []
+        }
+        placed = (0..row.length()).fold(found.second, one).then(Laid(rule, []))
+        (top + height + gap) -> placed
+    }
+    start = nothing_laid(entries)
+    chunked(entries, columns).fold(y -> start, line).second
+}
+
+// A lazy list: only the rows in sight, scrolled.
+private fun lazy_laid<M>(
+    ui: Ui<M>,
+    style: Style,
+    pen: Pen,
+    scope: Scope,
+    path: String,
+    x: Float,
+    y: Float,
+    width: Float,
+    height: Float,
+) -> Laid<M> {
+    match ui {
+        Ui.Lazy { count, row_height, build, .. } => {
+            tall = row_height.to_float()
+            total = count.to_float() * tall
+            room = (total - height).maximum(0.0)
+            offset = (scope.offsets.get(path) ?? 0.0).minimum(room)
+            first = whole((offset / tall).floor(), 0).maximum(0)
+            last = whole(((offset + height) / tall - 0.001).floor(), 0).minimum(count - 1)
+            fun one(found: Laid<M>, index: Int) -> Laid<M> {
+                found.then(place(build(index), pen, scope, "{path}/{index}", x, y - offset + index.to_float() * tall, width, tall))
+            }
+            laid = (first..last + 1).fold(nothing_laid(shown_items(ui, path)), one)
+            scroller = Hit(path, x, y, width, height, [], "", room, ui)
+            Laid(
+                [Drawing.Clip(Area(x, y, width, height), laid.drawings)],
+                [scroller] + laid.hits,
+                laid.over,
+                laid.over_hits,
+                laid.modal,
+            )
+        }
+        _ => nothing_laid(shown_items(ui, path))
+    }
+}
+
+// A small arrow pointing down, its top center at (`x`, `y`).
+private fun chevron<M>(x: Float, y: Float, color: Color) -> Drawing<Felt<M>> {
+    no_clicks: List<Click<Felt<M>>> = []
+    Drawing.Polygon(
+        [Point(x - 5.0, y), Point(x + 5.0, y), Point(x, y + 6.0)],
+        color,
+        Stroke(Color(0.0, 0.0, 0.0, 0.0), 0.0),
+        no_clicks,
+    )
+}
+
+// A box over the page: a shadow, its background and a thin border.
+private fun panel_drawings<M>(x: Float, y: Float, width: Float, height: Float, theme: Theme, opacity: Float) -> List<Drawing<Felt<M>>> {
+    no_clicks: List<Click<Felt<M>>> = []
+    corner = theme.corner.to_float()
+    shadow_drawings(2, x, y, width, height, corner, opacity) + [
+        Drawing.Rectangle(
+            x,
+            y,
+            width,
+            height,
+            corner,
+            painted(theme.surface, theme, opacity),
+            Stroke(painted(theme.outline, theme, opacity), 1.0),
+            no_clicks,
+        ),
+    ]
+}
+
+// A drop-down list: its label, its box with the option chosen and an
+// arrow, and, open, its options in a list over the page.
+private fun select_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, x: Float, y: Float, width: Float) -> Laid<M> {
+    match ui {
+        Ui.Choice { selected, options, label, enabled, .. } => {
+            theme = scope.theme
+            opacity = if enabled { pen.opacity } else { pen.opacity * 0.5 }
+            small = pen.with(size = pen.size * 0.875, color = theme.muted, opacity = opacity)
+            parts = field_heights(label, "", 1, pen, width)
+            titled = if label != "" { words_drawings(label, small, theme, x, y, width) } else { [] }
+            box_y = y + parts.top
+            open = scope.opened == path
+            focused = scope.focus == path || open
+            edge = if focused { theme.primary } else { theme.outline }
+            no_clicks: List<Click<Felt<M>>> = []
+            box = Drawing.Rectangle(
+                x,
+                box_y,
+                width,
+                parts.box,
+                theme.corner.to_float(),
+                painted(theme.surface, theme, opacity),
+                Stroke(painted(edge, theme, opacity), if focused { 2.0 } else { 1.0 }),
+                no_clicks,
+            )
+            fun name_of(found: String, option: Pair<String, String>) -> String {
+                if option.first == selected { option.second } else { found }
+            }
+            pad_x = pen.size * 0.75 + 1.0
+            shown = options.fold("", name_of)
+            text = raw_text(shown, pen, painted(pen.color, theme, opacity), x + pad_x, box_y + pen.size * 0.5 + 1.0)
+            arrow = chevron(x + width - pad_x - 5.0, box_y + parts.box / 2.0 - 3.0, painted(theme.muted, theme, opacity))
+            no_taps: List<Tap<M>> = []
+            own = Laid(titled + [box, text, arrow], [Hit(path, x, box_y, width, parts.box, no_taps, "", 0.0, ui)])
+            if !open {
+                return own
+            }
+            row = pen.size * pen.line_height + pen.size * 0.5
+            top = box_y + parts.box + 4.0
+            list_height = row * options.length().to_float() + 8.0
+            pointer = scope.pointer
+            fun one(index: Int) -> Laid<M> {
+                option = options.get(index) ?? ("" -> "")
+                row_y = top + 4.0 + index.to_float() * row
+                lit = pointer.x >= x && pointer.x < x + width && pointer.y >= row_y && pointer.y < row_y + row
+                chosen = option.first == selected
+                back: List<Drawing<Felt<M>>> = if lit {
+                    [plain_rectangle(x + 1.0, row_y, width - 2.0, row, 0.0, painted(theme.outline, theme, opacity))]
+                } else {
+                    []
+                }
+                color = if chosen { theme.primary } else { pen.color }
+                words = raw_text(option.second, pen, painted(color, theme, opacity), x + pad_x, row_y + pen.size * 0.25)
+                hit = Hit("{path}#{index}", x, row_y, width, row, no_taps, "", 0.0, ui, option = index)
+                Laid([], [], back + [words], [hit])
+            }
+            fun add(found: Laid<M>, index: Int) -> Laid<M> {
+                found.then(one(index))
+            }
+            listed = Laid([], [], panel_drawings(x, top, width, list_height, theme, opacity), [])
+            own.then((0..options.length()).fold(listed, add))
+        }
+        _ => nothing_laid(shown_items(ui, path))
+    }
+}
+
+// A menu: its button, and, open, its items in a list under it.
+private fun menu_laid<M>(
+    ui: Ui<M>,
+    pen: Pen,
+    scope: Scope,
+    path: String,
+    x: Float,
+    y: Float,
+    width: Float,
+    height: Float,
+) -> Laid<M> {
+    button = place(menu_button(ui), pen, scope, path, x, y, width, height)
+    no_taps: List<Tap<M>> = []
+    own = Laid(button.drawings, [Hit(path, x, y, width, height, no_taps, "", 0.0, ui)])
+    if scope.opened != path {
+        return own
+    }
+    theme = scope.theme
+    entries = shown_items(ui, path)
+    across = width.maximum(200.0)
+    fun each(entry: Pair<String, Ui<M>>) -> Float {
+        measure(entry.second, pen, scope, entry.first, across).height
+    }
+    fun sum(found: Float, value: Float) -> Float {
+        found + value
+    }
+    inner = entries.map(each).fold(0.0, sum)
+    top = y + height + 4.0
+    stretch: Align = Align.Stretch
+    start: Justify = Justify.Start
+    laid = column_items(entries, pen, scope, x, top + 4.0, across, inner, 0.0, stretch, start, 0)
+    panel = panel_drawings(x, top, across, inner + 8.0, theme, pen.opacity)
+    own.then(Laid([], [], panel + laid.drawings + laid.over, laid.hits + laid.over_hits))
+}
+
+// A dialog or a toast, over the window.
+private fun layer_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String) -> Laid<M> {
+    match ui {
+        Ui.Layer { kind, items, closed, look } => {
+            theme = scope.theme
+            window = scope.window
+            no_taps: List<Tap<M>> = []
+            match kind {
+                Layer.Dialog => {
+                    plain = Style(
+                        padding = 24,
+                        gap = 12,
+                        background = theme.surface,
+                        corner = theme.corner,
+                        shadow = 3,
+                    )
+                    style = plain.merge(look.style)
+                    across = (floated(style.width) ?? 480.0).minimum(window.width - 32.0).maximum(0.0)
+                    panel: Ui<M> = Ui.Layout(Kind.Column, Role.Plain, Look(style.with(width = none, margin = none)), items)
+                    size = measure(panel, pen, scope, path, across)
+                    down = size.height.minimum(window.height - 32.0)
+                    left = (window.width - across) / 2.0
+                    top = ((window.height - down) / 2.0).maximum(16.0)
+                    laid = place(panel, pen, scope, path, left, top, across, down)
+                    dim = plain_rectangle(0.0, 0.0, window.width, window.height, 0.0, Color(0.0, 0.0, 0.0, 0.4))
+                    backdrop = Hit(path, 0.0, 0.0, window.width, window.height, closed, "", 0.0, ui)
+                    blocker = Hit("{path}/panel", left, top, across, down, no_taps, "", 0.0, ui)
+                    Laid(
+                        [],
+                        [],
+                        [dim] + laid.drawings + laid.over,
+                        [backdrop, blocker] + laid.hits + laid.over_hits,
+                        true,
+                    )
+                }
+                _ => {
+                    plain = Style(
+                        padding_x = 16,
+                        padding_y = 12,
+                        gap = 8,
+                        background = theme.on_surface,
+                        color = theme.surface,
+                        corner = theme.corner,
+                        shadow = 2,
+                    )
+                    panel: Ui<M> = Ui.Layout(Kind.Row, Role.Plain, Look(plain.merge(look.style)), items)
+                    size = measure(panel, pen, scope, path, (window.width - 32.0).minimum(560.0))
+                    left = (window.width - size.width) / 2.0
+                    top = window.height - 24.0 - size.height
+                    laid = place(panel, pen, scope, path, left, top, size.width, size.height)
+                    hit = Hit(path, left, top, size.width, size.height, closed, "", 0.0, ui)
+                    Laid([], [], laid.drawings + laid.over, [hit] + laid.hits + laid.over_hits)
+                }
+            }
+        }
+        _ => nothing_laid(shown_items(ui, path))
+    }
+}
+
 // ----- Inputs on the desktop -----------------------------------------------------
 
 private class FieldHeights {
@@ -3755,6 +4670,23 @@ private fun row_of(text: String, index: Int) -> Float {
 // A checkbox: its box (ticked or not) and its label.
 private fun check_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, x: Float, y: Float, width: Float, height: Float) -> Laid<M> {
     match ui {
+        Ui.Check { checked, label, enabled, switch: true, .. } => {
+            theme = scope.theme
+            opacity = if enabled { pen.opacity } else { pen.opacity * 0.5 }
+            top = y + (height - 20.0) / 2.0
+            track = if checked { painted(theme.primary, theme, opacity) } else { painted(theme.outline, theme, opacity) }
+            knob_x = if checked { x + 26.0 } else { x + 10.0 }
+            no_clicks: List<Click<Felt<M>>> = []
+            drawings = [
+                plain_rectangle(x, top, 36.0, 20.0, 10.0, track),
+                Drawing.Ellipse(knob_x, top + 10.0, 8.0, 8.0, painted(theme.surface, theme, opacity), Stroke(Color(0.0, 0.0, 0.0, 0.0), 0.0), no_clicks),
+            ]
+            words_height = words_size(label, pen, (width - 44.0).maximum(0.0)).height
+            text = words_drawings(label, pen.with(opacity = opacity), theme, x + 44.0, y + (height - words_height) / 2.0, (width - 44.0).maximum(0.0))
+            ring = if scope.ringed && scope.focus == path { [focus_ring(x, top, 36.0, 20.0, 10.0, theme)] } else { [] }
+            no_taps: List<Tap<M>> = []
+            Laid(drawings + ring + text, [Hit(path, x, y, width, height, no_taps, "", 0.0, ui)])
+        }
         Ui.Check { checked, label, enabled, .. } => {
             theme = scope.theme
             opacity = if enabled { pen.opacity } else { pen.opacity * 0.5 }

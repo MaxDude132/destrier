@@ -141,6 +141,76 @@ App(Signup(), view, update)
 
 On the desktop the inputs are drawn by Destrier and work as text boxes do elsewhere: a click puts the caret, Tab and Shift+Tab move the focus from input to input (and to buttons and links, which Enter and Space then press), Escape lets go of it. In a text field the arrows, Home and End move the caret (with Shift they select), Backspace and Delete erase, letters come as the keyboard layout makes them (accents and capitals included), and Ctrl+A, Ctrl+C, Ctrl+X and Ctrl+V (Command on a Mac) select all, copy, cut and paste with the system clipboard. The arrows also move a focused slider or choice.
 
+## Collections and overlays
+
+| Widget | What it is | On the web |
+| --- | --- | --- |
+| `grid(columns = 2, gap)` | Its widgets in equal columns, row after row | `div` with a CSS grid |
+| `table(headers, rows)` | A table: a header cell for each header, then each row, a list of one widget a column | `table`, `thead`, `tbody`, `th`, `td` |
+| `lazy_list(items, view, row_height = 40, height)` | A long list that scrolls, `view` making each item's row; every row is `row_height` pixels tall, so only the rows in sight are built and drawn in a window, and a page skips drawing the others | `div` of rows with `content-visibility: auto` |
+| `switch(on, on_change, label)` | A switch for a setting that takes effect at once | `input type="checkbox" role="switch"` |
+| `select(selected, options, on_change, label, names)` | One of `options` in a drop-down list | `select` |
+| `menu(label) { menu_item(text, on_click) ... }` | A button opening a list of items under it; choosing one, a click elsewhere or Escape closes it | `details` and `summary` |
+| `dialog(on_close, title) { ... }` | A dialog in the middle of the window, over a dimmed page that does nothing until it closes; `on_close` is sent on Escape or a click beside it | a fixed `div role="dialog"` over a backdrop |
+| `toast(on_close) { ... }` | A short note at the bottom of the window; the page under it still works, and a click sends `on_close` | a fixed `div role="status"` |
+
+A dialog and a toast are shown while the view gives them, so the state says when they are open, as everything else: `if state.asking { dialog(on_close = Msg.Cancel, title = "Delete?") { ... } }`. To hide a toast after a while, send a message later with `after(3000, Msg.Hide)`. Menus and drop-down lists open and close by themselves: their being open is kept by the renderer, as the caret is.
+
+```destrier check
+from ui import App, Ui, Step, column, row, table, lazy_list, select, menu, menu_item, dialog, button, text
+
+enum Msg {
+    Sort { by: String }
+    Ask
+    Cancel
+    Delete
+}
+
+class Files {
+    names: List<String> = ["notes.txt", "photo.png"]
+    sort: String = "name"
+    asking: Bool = false
+}
+
+fun view(files: Files) -> Ui<Msg> {
+    column(gap = 12, padding = 24) {
+        row(gap = 12) {
+            select(files.sort, ["name", "size"], on_change = Msg.Sort, label = "Sort by")
+            menu("File") {
+                menu_item("Delete all", on_click = Msg.Ask)
+            }
+        }
+        table(["Name", "Kind"], files.names.map(line))
+        lazy_list((1..10001).to_list(), number, row_height = 24, height = 240)
+        if files.asking {
+            dialog(on_close = Msg.Cancel, title = "Delete all files?") {
+                text("This cannot be undone.")
+                button("Delete", on_click = Msg.Delete)
+            }
+        }
+    }
+}
+
+fun line(name: String) -> List<Ui<Msg>> {
+    [text(name), text(name.split(".").last() ?? "")]
+}
+
+fun number(value: Int) -> Ui<Msg> {
+    text("Line {value}")
+}
+
+fun update(files: Files, message: Msg) -> Step<Files, Msg> {
+    match message {
+        Msg.Sort { by } => Step(files.with(sort = by))
+        Msg.Ask => Step(files.with(asking = true))
+        Msg.Cancel => Step(files.with(asking = false))
+        Msg.Delete => Step(files.with(names = [], asking = false))
+    }
+}
+
+App(Files(), view, update)
+```
+
 ## Styles
 
 A `Style` sets how a widget looks and takes room. Every field is optional: a style sets only what it names. Sizes are whole logical pixels.
@@ -154,6 +224,7 @@ A `Style` sets how a widget looks and takes room. Every field is optional: a sty
 | `background`, `color`, `border`, `corner`, `shadow`, `opacity` | Colors, a `Border(width, color)`, round corners, a shadow from 0 to 3 |
 | `size`, `bold`, `italic`, `underline`, `strike`, `font`, `line_height`, `text_align` | Text |
 | `hover`, `pressed`, `focused`, `disabled` | Styles laid over this one in those states |
+| `columns` | A grid's number of columns |
 | `narrow`, `wide` | Styles laid over this one on screens narrower than the theme's `narrow` width (600) or at least its `wide` width (1,024) |
 
 The fields used most are also arguments of the widgets themselves (`column(gap = 12, padding = 24)`), laid over `style`. A look used in many places is a function, and `merge` or `with` change it:

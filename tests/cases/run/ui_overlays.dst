@@ -1,0 +1,117 @@
+// Collections and overlays: a grid, a table, a long lazy list, a switch, a
+// drop-down list, a menu, a dialog and a toast; tested by name, as HTML and
+// in a window (only the rows in sight are drawn, lists and menus open over
+// the page, a dialog keeps the page from being used).
+from ui import App, Ui, Step, Key, column, row, grid, table, lazy_list, switch, select, menu, menu_item, dialog, toast, button, text
+
+enum Msg {
+    Dark { on: Bool }
+    Sort { by: String }
+    Ask
+    Close
+    Delete
+    Rename
+}
+
+class Screen {
+    dark: Bool = false
+    sort: String = "name"
+    asking: Bool = false
+    deleted: Int = 0
+    renamed: Int = 0
+    note: String = ""
+}
+
+fun view(screen: Screen) -> Ui<Msg> {
+    column(gap = 12, padding = 20) {
+        row(gap = 12) {
+            switch(screen.dark, on_change = Msg.Dark, label = "Dark")
+            select(screen.sort, ["name", "date"], on_change = Msg.Sort, label = "Sort", names = Map("name" -> "Name", "date" -> "Date"))
+            menu("File") {
+                menu_item("Rename", on_click = Msg.Rename)
+                menu_item("Delete", on_click = Msg.Ask)
+            }
+        }
+        grid(columns = 3, gap = 8) {
+            "a"
+            "b"
+            "c"
+            "d"
+        }
+        table(["Name", "Size"], [[text("one.txt"), text("1 KB")], [text("two.txt"), text("2 KB")]])
+        lazy_list((1..1001).to_list(), line, row_height = 20, height = 60)
+        if screen.asking {
+            dialog(on_close = Msg.Close, title = "Delete?") {
+                text("This cannot be undone.")
+                button("Yes, delete", on_click = Msg.Delete)
+            }
+        }
+        if screen.note != "" {
+            toast(on_close = Msg.Close) {
+                text(screen.note)
+            }
+        }
+    }
+}
+
+fun line(number: Int) -> Ui<Msg> {
+    text("Row {number}")
+}
+
+fun update(screen: Screen, message: Msg) -> Step<Screen, Msg> {
+    match message {
+        Msg.Dark { on } => Step(screen.with(dark = on))
+        Msg.Sort { by } => Step(screen.with(sort = by))
+        Msg.Ask => Step(screen.with(asking = true))
+        Msg.Close => Step(screen.with(asking = false, note = ""))
+        Msg.Delete => Step(screen.with(asking = false, deleted = screen.deleted + 1, note = "Deleted"))
+        Msg.Rename => Step(screen.with(renamed = screen.renamed + 1))
+    }
+}
+
+app = App(Screen(), view, update)
+test = app.test()
+print(test.ui_text().split("\n").take(22).join("\n"))
+changed = test.check("Dark").choose("Sort", "date").click("Rename").click("Delete")
+print("{changed.state.dark} {changed.state.sort} {changed.state.renamed} {changed.state.asking}")
+asked = changed.click("Yes, delete")
+print("{asked.state.deleted} {asked.state.note}")
+html = asked.html().split("</style>").get(1) ?? ""
+print(html.contains("<table class=\"ui-table"))
+print(html.contains("<th class=\"ui-text\">Name</th>"))
+print(html.contains("role=\"switch\""))
+print(html.contains("<select class=\"ui-input\""))
+print(html.contains("<details class=\"ui-menu\"><summary class=\"ui-button\">File</summary>"))
+print(html.contains("class=\"ui-toast\" role=\"status\""))
+print(changed.html().contains("<div class=\"ui-backdrop\"><div class=\"ui-dialog"))
+print(html.contains("ui-lazy-row"))
+
+window = test.window(600.0, 500.0)
+shown = window.text()
+print(shown.contains("\"Row 1\""))
+print(shown.contains("\"Row 4\""))
+print(shown.contains("\"Row 10\""))
+print(window.wheel(100.0, 320.0, 100.0).text().contains("\"Row 6\""))
+// The drop-down list opens over the page; a click on an option chooses it.
+opened = window.tap(150.0, 60.0)
+print(opened.text().contains("\"Date\""))
+print(opened.tap(150.0, 140.0).state().sort)
+print(opened.tap(500.0, 400.0).text().contains("\"Date\""))
+print(window.press(Key.Tab).press(Key.Tab).press(Key.Down).state().sort)
+// The menu opens under its button.
+filed = window.tap(390.0, 50.0)
+print(filed.text().contains("\"Rename\""))
+print(filed.tap(390.0, 100.0).state().renamed)
+print(filed.press(Key.Escape).text().contains("\"Rename\""))
+// A dialog: the page under it does nothing; Escape or a click beside it
+// closes it.
+asking = app.test().send(Msg.Ask).window(600.0, 500.0)
+print(asking.tap(30.0, 50.0).state().dark)
+print(asking.tap(5.0, 5.0).state().asking)
+print(asking.press(Key.Escape).state().asking)
+print(asking.tap(300.0, 250.0).state().asking)
+print(asking.text())
+// A toast at the bottom; a click closes it.
+noted = app.test().send(Msg.Ask).send(Msg.Delete).window(600.0, 500.0)
+print(noted.text().contains("\"Deleted\""))
+print(noted.tap(300.0, 455.0).state().note == "")

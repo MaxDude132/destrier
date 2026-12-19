@@ -1,0 +1,90 @@
+column
+  row
+    switch [ ] "Dark"
+    select "Sort" (Name) | Date
+    menu "File"
+      button [clickable]
+        text "Rename"
+      button [clickable]
+        text "Delete"
+  grid
+    text "a"
+    text "b"
+    text "c"
+    text "d"
+  table
+    header_cell "Name"
+    header_cell "Size"
+    cell
+      text "one.txt"
+    cell
+      text "1 KB"
+    cell
+true date 1 true
+1 Deleted
+true
+true
+true
+true
+true
+true
+true
+true
+true
+false
+false
+true
+true
+date
+false
+date
+true
+1
+false
+false
+false
+false
+true
+scene #ffffff
+  rectangle 20,43.5 36x20 corners 10 fill #d0d4dc
+  circle 30,53.5 radius 8 fill #ffffff
+  text "Dark" at 64,41.5 width 37.969 size 16 line height 1.5 color #1d2030
+  text "Sort" at 113.969,20 width 240 size 14 line height 1.5 color #5c6370
+  rectangle 113.969,45 240x42 corners 6 fill #ffffff stroke #d0d4dc 1
+  text "Name" at 126.969,54 size 16 line height 1.5 color #1d2030
+  polygon 330.969,63 340.969,63 335.969,69 fill #5c6370
+  rectangle 365.969,33.5 58.773x40 corners 6 fill #3b5bdb
+  text "File" at 381.969,41.5 width 26.773 size 16 line height 1.5 color #ffffff
+  text "a" at 20,99 width 10.156 size 16 line height 1.5 color #1d2030
+  text "b" at 38.156,99 width 10.156 size 16 line height 1.5 color #1d2030
+  text "c" at 56.313,99 width 10.156 size 16 line height 1.5 color #1d2030
+  text "d" at 20,131 width 10.156 size 16 line height 1.5 color #1d2030
+  text "Name" at 32,175 width 56.875 size 14 line height 1.5 color #5c6370
+  text "Name" at 32.583,175 width 56.875 size 14 line height 1.5 color #5c6370
+  text "Size" at 112.875,175 width 56.875 size 14 line height 1.5 color #5c6370
+  text "Size" at 113.458,175 width 56.875 size 14 line height 1.5 color #5c6370
+  rectangle 20,203 161.75x1 fill #d0d4dc
+  text "one.txt" at 32,212 width 56.875 size 16 line height 1.5 color #1d2030
+  text "1 KB" at 112.875,212 width 36.734 size 16 line height 1.5 color #1d2030
+  rectangle 20,243 161.75x1 fill #d0d4dc
+  text "two.txt" at 32,252 width 55.969 size 16 line height 1.5 color #1d2030
+  text "2 KB" at 112.875,252 width 36.734 size 16 line height 1.5 color #1d2030
+  rectangle 20,283 161.75x1 fill #d0d4dc
+  clip 20,296 560x60
+    text "Row 1" at 20,296 width 560 size 16 line height 1.5 color #1d2030
+    text "Row 2" at 20,316 width 560 size 16 line height 1.5 color #1d2030
+    text "Row 3" at 20,336 width 560 size 16 line height 1.5 color #1d2030
+  rectangle 0,0 600x500 fill #00000066
+  rectangle 56,181.6 488x172.8 corners 10 fill #0000000d
+  rectangle 57,178.1 486x170.8 corners 9 fill #0000000d
+  rectangle 58,174.6 484x168.8 corners 8 fill #0000000d
+  rectangle 59,171.1 482x166.8 corners 7 fill #0000000d
+  rectangle 60,167.6 480x164.8 corners 6 fill #ffffff
+  text "Delete?" at 84,191.6 width 91.594 size 24 line height 1.2 color #1d2030
+  text "Delete?" at 85,191.6 width 91.594 size 24 line height 1.2 color #1d2030
+  text "This cannot be undone." at 84,232.4 width 188.195 size 16 line height 1.5 color #1d2030
+  rectangle 84,268.4 118.406x40 corners 6 fill #3b5bdb
+  text "Yes, delete" at 100,276.4 width 86.406 size 16 line height 1.5 color #ffffff
+
+true
+true
