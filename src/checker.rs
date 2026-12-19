@@ -5896,6 +5896,13 @@ impl Checker {
             "code_of" => (vec![("character".to_string(), Type::String)], Type::Int),
             "character_of" => (vec![("code".to_string(), Type::Int)], Type::String),
             "json_quoted" => (vec![("text".to_string(), Type::String)], Type::String),
+            "json_quoted_onto" => (
+                vec![
+                    ("out".to_string(), Type::String),
+                    ("text".to_string(), Type::String),
+                ],
+                Type::String,
+            ),
             "json_tokens" => (
                 vec![("text".to_string(), Type::String)],
                 Type::List(Box::new(Type::String)),

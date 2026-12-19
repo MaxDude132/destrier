@@ -828,6 +828,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     // ----- Strings -----------------------------------------------------------
 
     fn lower_string(&mut self, parts: &[StringPart]) -> Result<Value<'ctx>> {
+        if let Some(first) = self.consumable_text(parts) {
+            return self.lower_string_onto(first, &parts[1..]);
+        }
         if parts.len() > 2 {
             return self.lower_string_at_once(parts);
         }
@@ -865,22 +868,84 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         })
     }
 
+    /// The string a string's first part reads for the last time, when the
+    /// function owns its reference (`"{out},"`, see reuse.rs): the string
+    /// can then take the other parts at its end in place.
+    fn consumable_text(&self, parts: &[StringPart]) -> Option<(String, Value<'ctx>)> {
+        let Some(StringPart::Interpolation(first)) = parts.first() else {
+            return None;
+        };
+        let ExpressionKind::Name(name) = &first.kind else {
+            return None;
+        };
+        if !self.last_uses.contains(&first.span) {
+            return None;
+        }
+        let local = self.lookup(name)?;
+        (local.owned && local.ty == CType::String).then(|| {
+            (
+                name.clone(),
+                Value {
+                    value: local.value,
+                    ty: CType::String,
+                },
+            )
+        })
+    }
+
+    /// `"{text}..."` taking `text`'s reference: the rest is added to it in
+    /// place when nothing else holds it (`destrier_string_append_all`).
+    fn lower_string_onto(
+        &mut self,
+        (name, first): (String, Value<'ctx>),
+        rest: &[StringPart],
+    ) -> Result<Value<'ctx>> {
+        self.consume_local(&name);
+        if rest.is_empty() {
+            return Ok(first);
+        }
+        let mut pieces = vec![first.value.into_pointer_value()];
+        if let Some(value) = self.lower_pieces(rest, &mut pieces)? {
+            return Ok(value);
+        }
+        self.join_pieces(&pieces, "destrier_string_append_all")
+    }
+
     /// A string of three parts or more: the pieces are joined by one call,
     /// which sizes the result once, instead of two by two.
     fn lower_string_at_once(&mut self, parts: &[StringPart]) -> Result<Value<'ctx>> {
         let mut pieces = Vec::with_capacity(parts.len());
+        if let Some(value) = self.lower_pieces(parts, &mut pieces)? {
+            return Ok(value);
+        }
+        self.join_pieces(&pieces, "destrier_string_concat_all")
+    }
+
+    /// The text of each part, owned, added to `pieces`; a value of type
+    /// `Never` when a part leaves.
+    fn lower_pieces(
+        &mut self,
+        parts: &[StringPart],
+        pieces: &mut Vec<PointerValue<'ctx>>,
+    ) -> Result<Option<Value<'ctx>>> {
         for part in parts {
             pieces.push(match part {
                 StringPart::Text(text) => self.string_literal(text),
                 StringPart::Interpolation(inner) => {
                     let value = self.lower(inner)?;
                     if value.ty == CType::Never {
-                        return Ok(value);
+                        return Ok(Some(value));
                     }
                     self.text_of(value, inner.span)?.value.into_pointer_value()
                 }
             });
         }
+        Ok(None)
+    }
+
+    /// One call joining `pieces` (owned) with the runtime's `runtime`, which takes an
+    /// array of them and its length.
+    fn join_pieces(&mut self, pieces: &[PointerValue<'ctx>], runtime: &str) -> Result<Value<'ctx>> {
         let array_type = self.pointer_type().array_type(pieces.len() as u32);
         let function = self.current_function();
         let entry = function.get_first_basic_block().expect("entry block");
@@ -907,8 +972,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             self.builder.build_store(slot, *piece)?;
         }
         let count = i64_type.const_int(pieces.len() as u64, false);
-        let joined =
-            self.call_runtime_value("destrier_string_concat_all", &[array.into(), count.into()])?;
+        let joined = self.call_runtime_value(runtime, &[array.into(), count.into()])?;
         Ok(Value {
             value: joined,
             ty: CType::String,

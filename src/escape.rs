@@ -71,6 +71,8 @@ const BORROWING: &[(&str, u32)] = &[
     // run (on the pool for a pure function), and return once all is done.
     ("destrier_list_map", 1),
     ("destrier_list_filter", 1),
+    ("destrier_list_map_bulk", 1),
+    ("destrier_list_filter_bulk", 1),
     ("destrier_list_map_keyed", 1),
     ("destrier_list_search", 1),
     ("destrier_list_sorted_by", 1),

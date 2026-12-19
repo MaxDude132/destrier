@@ -21,9 +21,9 @@
 //! Parameters are borrowed unless one of these makes them owned:
 //!
 //! - The function gives the parameter's reference to the runtime to reuse
-//!   the value in place (`items.append(item)` reading `items` for the last
-//!   time, see reuse.rs). That needs the only reference, which a lender
-//!   still holds.
+//!   the value in place (`items.append(item)` or `"{text},"` reading
+//!   `items` or `text` for the last time, see reuse.rs). That needs the
+//!   only reference, which a lender still holds.
 //! - A call in tail position passes something other than a borrowed
 //!   parameter of its own, or a constant, for the parameter. The caller
 //!   would have to release that value after the call, so the call could not
@@ -85,6 +85,16 @@ pub fn infer(
                 && REUSING_METHODS.contains(&field.name.as_str())
                 && last.contains(&object.span)
                 && let Some(name) = name_of(object)
+                && let Some(index) = names.iter().position(|other| other == name)
+            {
+                borrowing.get_mut(callable).expect("callable")[index] = false;
+            }
+            // `"{out},"` reading `out` for the last time adds to it in
+            // place (lower.rs, `lower_string_onto`).
+            if let ExpressionKind::String(parts) = &expression.kind
+                && let Some(StringPart::Interpolation(first)) = parts.first()
+                && last.contains(&first.span)
+                && let Some(name) = name_of(first)
                 && let Some(index) = names.iter().position(|other| other == name)
             {
                 borrowing.get_mut(callable).expect("callable")[index] = false;

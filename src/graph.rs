@@ -1923,6 +1923,7 @@ impl<'a> Analyzer<'a> {
                 "code_of"
                 | "character_of"
                 | "json_quoted"
+                | "json_quoted_onto"
                 | "json_tokens"
                 | "json_build"
                 | "json_token_position"
