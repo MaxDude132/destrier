@@ -8236,6 +8236,15 @@ static _Thread_local struct {
 // Asks the memory for the nodes two steps below `node`: a lookup waits for
 // one node at each step, and the children of `node` were asked for one step
 // before, so their own children can be asked for now and the waits overlap.
+// It reads both children, though, the one the lookup leaves too: in a small
+// map, whose nodes stay in the cache, nothing is waited for and those reads
+// are only extra work (a third of the time of six literal keys read again
+// and again in a map of 2,000, a sixth for Int keys in one of 2,000). So
+// lookups ask ahead only in maps of `FETCH_BELOW_FROM` keys or more; the two
+// kinds of loop are separate functions or inlined copies, as one loop
+// testing a flag at each step compiled to slower code for both.
+#define FETCH_BELOW_FROM 4096
+
 static inline __attribute__((always_inline)) void fetch_below(const MapNode *node) {
     const MapNode *left = node->left;
     const MapNode *right = node->right;
@@ -8262,14 +8271,17 @@ static inline __attribute__((always_inline)) void note_holders(const MapNode *no
 // `destrier_map_find` for string keys: `compare_to_node` with its steps
 // kept in locals, as lookups are most of what maps do. With `owned`, it
 // also notes whether each node on the way has one holder (`note_holders`).
+// `fetch`, a constant at each use, asks ahead (`fetch_below`).
 static inline __attribute__((always_inline)) const MapNode *
-find_string_in(const MapNode *node, const String *text, bool *owned) {
+find_string_in(const MapNode *node, const String *text, bool *owned, bool fetch) {
     uint64_t word = string_word(text, 0);
     int64_t length = text->length;
     if (length <= 8) {
         while (node != NULL) {
             note_holders(node, owned);
-            fetch_below(node);
+            if (fetch) {
+                fetch_below(node);
+            }
             int64_t order;
             if (__builtin_expect(node->key_skip != 0, 0)) {
                 order = string_order(text, *(String *const *)node->entry);
@@ -8291,7 +8303,9 @@ find_string_in(const MapNode *node, const String *text, bool *owned) {
     int64_t word_skip = 0;
     while (node != NULL) {
         note_holders(node, owned);
-        fetch_below(node);
+        if (fetch) {
+            fetch_below(node);
+        }
         int64_t known = low < high ? low : high;
         int64_t skip = (int64_t)node->key_skip;
         int64_t other = (int64_t)node->key_length;
@@ -8332,14 +8346,16 @@ find_string_in(const MapNode *node, const String *text, bool *owned) {
     return NULL;
 }
 
-// `destrier_map_find` for keys that are not strings (`owned` as in
-// `find_string_in`).
+// `destrier_map_find` for keys that are not strings (`owned` and `fetch` as
+// in `find_string_in`).
 static inline __attribute__((always_inline)) const MapNode *
-find_other_in(const Map *map, const MapNode *node, const void *key, bool *owned) {
+find_other_in(const Map *map, const MapNode *node, const void *key, bool *owned, bool fetch) {
     KeyProbe probe = key_probe(map, key);
     while (node != NULL) {
         note_holders(node, owned);
-        fetch_below(node);
+        if (fetch) {
+            fetch_below(node);
+        }
         int64_t order = compare_to_node(map, &probe, node);
         if (order == 0) {
             return node;
@@ -8349,20 +8365,38 @@ find_other_in(const Map *map, const MapNode *node, const void *key, bool *owned)
     return NULL;
 }
 
-// `find_string_in` for a plain lookup, in a function of its own: inlined in
-// `destrier_map_find`, its loop compiled to slower code.
-static __attribute__((noinline)) const MapNode *find_string(const MapNode *node,
-                                                            const String *text) {
-    return find_string_in(node, text, NULL);
+// `find_string_in` for a plain lookup, in functions of their own (inlined in
+// `destrier_map_find`, its loop compiled to slower code): without asking
+// ahead for small maps, with it for big ones (`FETCH_BELOW_FROM`).
+static __attribute__((noinline)) const MapNode *find_string_near(const MapNode *node,
+                                                                 const String *text) {
+    return find_string_in(node, text, NULL, false);
+}
+
+static __attribute__((noinline)) const MapNode *find_string_far(const MapNode *node,
+                                                                const String *text) {
+    return find_string_in(node, text, NULL, true);
+}
+
+// `find_other_in` for a plain lookup, the same way.
+static __attribute__((noinline)) const MapNode *find_other_near(const Map *map, const void *key) {
+    return find_other_in(map, map->root, key, NULL, false);
+}
+
+static __attribute__((noinline)) const MapNode *find_other_far(const Map *map, const void *key) {
+    return find_other_in(map, map->root, key, NULL, true);
 }
 
 // The value slot for `key` (borrowed) inside the map, or NULL.
 void *destrier_map_find(Map *map, void *key) {
     if (string_keys(map)) {
-        const MapNode *found = find_string(map->root, *(String *const *)key);
+        const String *text = *(String *const *)key;
+        const MapNode *found = map->length >= FETCH_BELOW_FROM ? find_string_far(map->root, text)
+                                                               : find_string_near(map->root, text);
         return found == NULL ? NULL : (void *)(found->entry + value_offset(map->key_type));
     }
-    const MapNode *found = find_other_in(map, map->root, key, NULL);
+    const MapNode *found = map->length >= FETCH_BELOW_FROM ? find_other_far(map, key)
+                                                           : find_other_near(map, key);
     return found == NULL ? NULL : (void *)(found->entry + value_offset(map->key_type));
 }
 
@@ -8379,9 +8413,13 @@ void *destrier_map_find_tracked(Map *map, void *key) {
     bool owned = true;
     const MapNode *found;
     if (string_keys(map)) {
-        found = find_string_in(map->root, *(String *const *)key, &owned);
+        const String *text = *(String *const *)key;
+        found = map->length >= FETCH_BELOW_FROM ? find_string_in(map->root, text, &owned, true)
+                                                : find_string_in(map->root, text, &owned, false);
     } else {
-        found = find_other_in(map, map->root, key, &owned);
+        found = map->length >= FETCH_BELOW_FROM
+                    ? find_other_in(map, map->root, key, &owned, true)
+                    : find_other_in(map, map->root, key, &owned, false);
     }
     if (found == NULL) {
         last_found.map = NULL;
