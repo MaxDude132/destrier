@@ -5,10 +5,13 @@
 // program keeps on SQLite, MongoDB and Redis (built when the program
 // starts; the rows inserted here are taken in in the background while the
 // exact searches run; the first indexed search is timed on its own), exact
-// on MySQL.
+// on MySQL. Before the indexed searches are timed, the program waits
+// BENCH_SETTLE_MS (3000 by default) so the graph has taken in every row:
+// the timed searches measure the index, not the exact search used while it
+// is being built.
 from sql import connect, SqlError
 from system import environment
-from time import now, Instant
+from time import now, sleep, Duration, Instant
 
 database Bench on connect(environment("BENCH_DATABASE") ?? "sqlite::memory:") {
     table Doc {
@@ -27,6 +30,16 @@ fun size() -> Int {
 
 fun searches() -> Int {
     (environment("BENCH_SEARCHES") ?? "200").to_int() ?? 200
+}
+
+fun settle_ms() -> Int {
+    (environment("BENCH_SETTLE_MS") ?? "3000").to_int() ?? 3000
+}
+
+// Waits once `after` is known, so the wait comes after the first search.
+fun settle(after: Int) -> Int {
+    sleep(Duration.of_milliseconds(settle_ms()))
+    after
 }
 
 fun vector(seed: Int) -> List<Float> {
@@ -73,6 +86,11 @@ fun indexed(count: Int) -> Int ! SqlError {
     (0..count).to_list().map(one).all_or_failure()!.length()
 }
 
+// The same searches, started once `started` is taken.
+fun indexed_from(count: Int, started: Instant) -> Int ! SqlError {
+    indexed(count)!
+}
+
 fun run() -> Unit ! SqlError {
     rows = size()
     count = searches()
@@ -86,9 +104,11 @@ fun run() -> Unit ! SqlError {
     first = indexed(1)!
     t3 = stamp(first)
     report("first search with (index)", 1, t2, t3)
-    b = indexed(count)!
+    settled = settle(first)
+    t3b = stamp(settled)
+    b = indexed_from(count, t3b)!
     t4 = stamp(b)
-    report("10 nearest, (index)", count, t3, t4)
+    report("10 nearest, (index)", count, t3b, t4)
 }
 
 run()!
