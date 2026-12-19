@@ -2868,8 +2868,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let small_block = self.append_block("fold.small");
                 let big_block = self.append_block("fold.big");
                 let joined = self.append_block("fold.joined");
-                self.builder
-                    .build_conditional_branch(small, small_block, big_block)?;
+                let branch =
+                    self.builder
+                        .build_conditional_branch(small, small_block, big_block)?;
+                self.usually(branch)?;
                 self.builder.position_at_end(small_block);
                 let first = self.builder.build_right_shift(start, one_bit, true, "")?;
                 let last = self.builder.build_right_shift(end, one_bit, true, "")?;
