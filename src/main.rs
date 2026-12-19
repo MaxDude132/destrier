@@ -785,7 +785,16 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
             }
             match status {
                 Ok(status) => match status.code() {
-                    Some(code) => ExitCode::from(code.clamp(0, 255) as u8),
+                    // On Windows a crash ends a program with the exception's
+                    // code, such as 0xC0000005 for a bad memory access.
+                    Some(code) if !(0..=255).contains(&code) => {
+                        eprintln!(
+                            "error: the program crashed (exception {:#010x})",
+                            code as u32
+                        );
+                        ExitCode::FAILURE
+                    }
+                    Some(code) => ExitCode::from(code as u8),
                     None => {
                         eprintln!("error: the program was stopped by a signal");
                         ExitCode::FAILURE

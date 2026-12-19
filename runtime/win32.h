@@ -195,6 +195,7 @@ static inline long destrier_win_sysconf(int name) {
 // POSIX systems the first to reach `_exit` wins, but on Windows a second
 // `exit` can end the process with its own code while the first runs the
 // `atexit` work. Later ones here wait for the process to end instead.
+#include <process.h>
 static inline _Noreturn void destrier_win_exit(int code) {
     static volatile LONG leaving = 0;
     if (InterlockedCompareExchange(&leaving, 1, 0) != 0) {
@@ -202,8 +203,13 @@ static inline _Noreturn void destrier_win_exit(int code) {
             Sleep(INFINITE);
         }
     }
-    fflush(NULL);
-    exit(code);
+    // The `atexit` work and flushing, then the end with this code: through
+    // `ExitProcess`, threads still running could end it with another.
+    _cexit();
+    TerminateProcess(GetCurrentProcess(), (UINT)code);
+    for (;;) {
+        Sleep(INFINITE);
+    }
 }
 #define exit destrier_win_exit
 
