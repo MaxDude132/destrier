@@ -1,0 +1,55 @@
+// Screen readers in a window: the window's tree (headings, buttons,
+// fields, boxes to tick, options, sliders), kept numbers as it changes,
+// and what a screen reader asks for (press, focus, set a field's text,
+// step a slider).
+from ui import App, Ui, Step, column, row, button, heading, text, text_field, checkbox, choice
+from ui import slider, Style
+
+class Form {
+    name: String
+    tea: Bool
+    size: String
+    volume: Float
+    saved: Int
+}
+
+enum Msg {
+    Named { name: String }
+    Tea { on: Bool }
+    Sized { size: String }
+    Loud { volume: Float }
+    Save
+}
+
+fun view(form: Form) -> Ui<Msg> {
+    column(padding = 8, gap = 8) {
+        heading("Order", level = 2)
+        text("Saved {form.saved} times")
+        text_field(form.name, on_change = Msg.Named, label = "Name")
+        checkbox(form.tea, on_change = Msg.Tea, label = "Tea")
+        choice(form.size, ["small", "big"], on_change = Msg.Sized, label = "Size")
+        slider(form.volume, on_change = Msg.Loud, label = "Volume", step = 10.0)
+        row {
+            button("Save", on_click = Msg.Save)
+        }
+    }
+}
+
+fun update(form: Form, message: Msg) -> Step<Form, Msg> {
+    match message {
+        Msg.Named { name } => Step(form.with(name = name))
+        Msg.Tea { on } => Step(form.with(tea = on))
+        Msg.Sized { size } => Step(form.with(size = size))
+        Msg.Loud { volume } => Step(form.with(volume = volume))
+        Msg.Save => Step(form.with(saved = form.saved + 1))
+    }
+}
+
+window = App(Form("", false, "small", 50.0, 0), view, update).test().window(400.0, 400.0)
+print(window.access_text())
+// Press "Save" (node 10), tick "Tea" (5), type a name (4), pick "big" (8),
+// turn the volume up (9).
+done = window.access("10 press").access("5 press").access("4 set Ada").access("8 press").access("9 up")
+print(done.access_text())
+state = done.state()
+print("{state.name} {state.tea} {state.size} {state.volume} {state.saved}")

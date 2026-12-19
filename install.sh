@@ -119,6 +119,13 @@ mkdir -p "$directory"
 cp "$work/dst-$version-$platform/dst" "$directory/dst.new"
 chmod +x "$directory/dst.new"
 mv "$directory/dst.new" "$directory/dst"
+# The screen readers' library, which windows load from dst's folder.
+for library in "$work/dst-$version-$platform"/libdestrier_access.*; do
+    [ -f "$library" ] || continue
+    name=$(basename "$library")
+    cp "$library" "$directory/$name.new"
+    mv "$directory/$name.new" "$directory/$name"
+done
 echo "Installed $("$directory/dst" --version) in $directory"
 
 case ":$PATH:" in

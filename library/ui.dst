@@ -1865,6 +1865,21 @@ class WindowTest<S, M> {
         self.felt(of_app(self.app, Felt.Composing(text)))
     }
 
+    // What a screen reader is told the window shows (see `graphics`'s
+    // `access_tree`): a screen reader listens from then on.
+    fun access_text() -> String {
+        listening = if self.desk.reader { self } else { self.felt(of_app(self.app, Felt.Access("0 on"))) }
+        listening.desk.told
+    }
+
+    // The window after a screen reader asked for `line`: "3 press",
+    // "4 focus", "5 set some text", "6 up", "6 down" (the number is the
+    // node's, in `access_text`).
+    fun access(line: String) -> WindowTest<S, M> {
+        listening = if self.desk.reader { self } else { self.felt(of_app(self.app, Felt.Access("0 on"))) }
+        listening.felt(of_app(self.app, Felt.Access(line)))
+    }
+
     // The window after `text` was typed.
     fun type_text(text: String) -> WindowTest<S, M> {
         self.felt(of_app(self.app, Felt.Typed(text)))
@@ -2937,6 +2952,13 @@ private class Desk<S> {
     // whether its tooltip shows (after the pointer rested on it).
     hover: String = ""
     tip: Bool = false
+    // A screen reader listens: the window's tree is told to it (see
+    // `access_text`) each time it changes. `told` is the last tree told,
+    // `ids` the numbers its nodes have, by path (kept, so that a screen
+    // reader keeps its place as the window changes).
+    reader: Bool = false
+    told: String = ""
+    ids: Map<String, Int> = Map()
 }
 
 // What reaches the window's `update`: the app's messages, and the events
@@ -2959,6 +2981,8 @@ private enum Felt<M> {
     Hovered { path: String }
     // An input method's text, not typed yet ("" when it ends).
     Composing { text: String }
+    // What a screen reader asks for (see `graphics`'s `App.on_access`).
+    Access { line: String }
 }
 
 // Runs the app in a window until it is closed.
@@ -3012,6 +3036,9 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
     fun composing(text: String) -> Felt<M> {
         of_app(app, Felt.Composing(text))
     }
+    fun accessed(line: String) -> Felt<M> {
+        of_app(app, Felt.Access(line))
+    }
     title = if app.head.title == "" { "Destrier" } else { app.head.title }
     started: Felt<M> = Felt.Started
     no_frames: ((Float) -> Felt<M>)? = none
@@ -3043,6 +3070,7 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
         [Order.Send(started)],
         on_media = played,
         on_composing = composing,
+        on_access = accessed,
     )
     window.start()
 }
@@ -3078,7 +3106,240 @@ private fun felt_step<S, M>(
         Felt.Down => desk.with(composing = "")
         _ => desk
     }
-    area_told(app, pictures_asked(app, felt_moved(app, ended, felt)))
+    access_told(app, area_told(app, pictures_asked(app, felt_moved(app, ended, felt))))
+}
+
+// The window after `moved`, telling a listening screen reader what it
+// shows when that changed.
+private fun access_told<S, M>(app: App<S, M>, moved: Moved<Desk<S>, Felt<M>>) -> Moved<Desk<S>, Felt<M>> {
+    desk = moved.state
+    if !desk.reader {
+        return moved
+    }
+    told = access_text(app, desk, laid_out(app, desk))
+    kept = desk.with(ids = told.ids, told = told.text)
+    if told.text == desk.told {
+        return moved.with(state = kept)
+    }
+    telling: Order<Felt<M>> = Order.Access(told.text)
+    Moved(kept, moved.run.append(telling))
+}
+
+// The window after a screen reader asked for `line` (see `graphics`'s
+// `App.on_access`): to listen ("0 on"), or to press, focus, step or set
+// the text of the widget of a node.
+private fun accessed<S, M>(app: App<S, M>, desk: Desk<S>, line: String) -> Moved<Desk<S>, Felt<M>> {
+    words = line.split(" ")
+    id = (words.get(0) ?? "").to_int() ?? -1
+    asked = words.get(1) ?? ""
+    if asked == "on" {
+        return stay(app, desk.with(reader = true, told = ""))
+    }
+    fun numbered(entry: Pair<String, Int>) -> Bool {
+        entry.second == id
+    }
+    path = match desk.ids.entries().filter(numbered).first() {
+        none => return stay(app, desk)
+        entry => entry.first
+    }
+    found = hit_by(laid_out(app, desk).hits, path)
+    hit = found? { found } else {
+        return stay(app, desk)
+    }
+    focused = desk.with(focus = path, ringed = true)
+    match asked {
+        "focus" => stay(app, focused)
+        "press" => pressed(app, focused, hit)
+        "up" => key_on(app, focused, hit, KeyPress(Key.Right))
+        "down" => key_on(app, focused, hit, KeyPress(Key.Left))
+        "set" => {
+            text = line.slice((words.get(0) ?? "").length() + 5, line.length())
+            edited(app, focused, hit, text -> text.length())
+        }
+        _ => stay(app, desk)
+    }
+}
+
+// The tree screen readers get (see `graphics`'s `access_tree`), and the
+// numbers of its nodes by path.
+private class Told {
+    text: String
+    ids: Map<String, Int>
+}
+
+// How far `access_text` went through the boxes.
+private class Walk {
+    lines: List<String>
+    ids: Map<String, Int>
+    // The paths of the nodes holding the current one, outermost first.
+    holders: List<String>
+    // The paths already told (a widget and what stands for it share one).
+    done: Map<String, Int>
+    // A button or a link, whose inside is its label rather than nodes.
+    whole: String
+}
+
+// What the window shows as a tree for screen readers: the window, then
+// its widgets that mean something (text, inputs, images, lists, dialogs;
+// not the rows and columns placing them), each under the nearest one
+// holding it, with its box, states, label and value.
+private fun access_text<S, M>(app: App<S, M>, desk: Desk<S>, laid: Laid<M>) -> Told {
+    title = if app.head.title == "" { "Destrier" } else { app.head.title }
+    fun holds(holder: String, path: String) -> Bool {
+        holder == "" || path.starts_with(holder + "/") || path.starts_with(holder + "#")
+    }
+    fun add(walk: Walk, hit: Hit<M>) -> Walk {
+        path = hit.path
+        inside_whole = walk.whole != "" && holds(walk.whole, path)
+        if walk.done.contains_key(path) || inside_whole {
+            return walk
+        }
+        node = access_node(hit, desk, title)
+        if node.length() == 0 {
+            return walk
+        }
+        fun still(holder: String) -> Bool {
+            holds(holder, path)
+        }
+        holders = walk.holders.filter(still)
+        parent = match holders.last() {
+            none => "-"
+            holder => "{walk.ids.get(holder) ?? 1}"
+        }
+        known = walk.ids.get(path)
+        id = known ?? walk.ids.length() + 1
+        ids = if walk.ids.contains_key(path) { walk.ids } else { walk.ids.with(path, id) }
+        line = (["{id}", parent, node.get(0) ?? "", "{hit.x} {hit.y} {hit.width} {hit.height}"] + node.skip(1)).join("\t")
+        whole = match hit.ui {
+            Ui.Press => if path == "" { walk.whole } else { path }
+            Ui.Link => if path == "" { walk.whole } else { path }
+            _ => walk.whole
+        }
+        Walk(walk.lines.append(line), ids, holders.append(path), walk.done.with(path, id), whole)
+    }
+    // The window is always node 1.
+    first = Walk([], desk.ids.with("", 1), [], Map(), "")
+    walked = laid.boxes.fold(first, add)
+    focus = walked.done.get(desk.focus) ?? 1
+    Told((["focus {focus}"] + walked.lines).join("\n") + "\n", walked.ids)
+}
+
+// Text on one line of the tree: no tabs or line breaks.
+private fun access_clean(text: String) -> String {
+    text.replace("\t", " ").replace("\n", " ")
+}
+
+// A widget as a node of the tree: its role, heading level, states, label,
+// value and tooltip; empty when it is not one (a row or a column that only
+// places what it holds).
+private fun access_node<S, M>(hit: Hit<M>, desk: Desk<S>, title: String) -> List<String> {
+    ui = hit.ui
+    look = look_of(ui)
+    named = if look.label != "" { look.label } else { words_of(ui) }
+    fun node(role: String, level: Int, states: String, label: String, value: String) -> List<String> {
+        [role, "{level}", states, access_clean(label), access_clean(value), access_clean(look.tooltip)]
+    }
+    fun on(enabled: Bool, states: String) -> String {
+        if enabled { states } else { states + "d" }
+    }
+    fun ticked(checked: Bool) -> String {
+        if checked { "t" } else { "o" }
+    }
+    if hit.path == "" {
+        return node("window", 0, "", title, "")
+    }
+    none_yet: List<String> = []
+    match ui {
+        Ui.Layout { role, .. } => {
+            kind = access_role(role)
+            if kind == "" && look.label == "" && look.tooltip == "" {
+                none_yet
+            } else {
+                node(if kind == "" { "group" } else { kind }, 0, "", look.label, "")
+            }
+        }
+        Ui.Words { text, role, .. } => access_words(role, named, look.tooltip)
+        Ui.Rich { role, .. } => access_words(role, named, look.tooltip)
+        Ui.Picture { description, .. } => node("image", 0, "", named, "")
+        Ui.Press { enabled, .. } => {
+            among = desk.opened != "" && hit.path.starts_with(desk.opened + "/")
+            node(if among { "menu_item" } else { "button" }, 0, on(enabled, "fc"), named, "")
+        }
+        Ui.Link { .. } => node("link", 0, "fc", named, "")
+        Ui.Field { value, kind, placeholder, lines, label, error, enabled, .. } => {
+            name = if label != "" { label } else if look.label != "" { look.label } else { placeholder }
+            role = if lines > 1 { "text_area" } else { "text_input" }
+            shown = node(role, 0, on(enabled, "f"), name, shown_value(value, kind))
+            if error == "" { shown } else { shown.take(5).append(access_clean(error)) }
+        }
+        Ui.Check { checked, enabled, switch, .. } => node(if switch { "switch" } else { "check_box" }, 0, on(enabled, "fc" + ticked(checked)), named, "")
+        Ui.Choice { selected, options, enabled, popup, .. } => {
+            if hit.option >= 0 {
+                option = options.get(hit.option) ?? ("" -> "")
+                role = if popup { "option" } else { "radio" }
+                states = if popup {
+                    if option.first == selected { "cs" } else { "c" }
+                } else {
+                    "fc" + ticked(option.first == selected)
+                }
+                return node(role, 0, on(enabled, states), option.second, "")
+            }
+            if !popup {
+                return node("radio_group", 0, "", named, "")
+            }
+            fun name_of(found: String, option: Pair<String, String>) -> String {
+                if option.first == selected { option.second } else { found }
+            }
+            open = if desk.opened == hit.path { "e" } else { "x" }
+            node("combo_box", 0, on(enabled, "fc" + open), named, options.fold("", name_of))
+        }
+        Ui.Slider { value, minimum, maximum, enabled, .. } => {
+            share = if maximum > minimum { (value - minimum) / (maximum - minimum) } else { 0.0 }
+            node("slider", 0, on(enabled, "f+"), named, "{share}")
+        }
+        Ui.Lazy => node("list", 0, "", look.label, "")
+        Ui.Layer { kind, .. } => match kind {
+            Layer.Dialog => node("dialog", 0, "", look.label, "")
+            Layer.Toast => node("status", 0, "", named, "")
+            Layer.Menu => {
+                open = if desk.opened == hit.path || desk.submenu == hit.path { "e" } else { "x" }
+                among = desk.opened != "" && hit.path != desk.opened && hit.path.starts_with(desk.opened + "/")
+                node(if among { "menu_item" } else { "button" }, 0, "fc" + open, named, "")
+            }
+        }
+        Ui.Media { video, description, .. } => node(if video { "video" } else { "audio" }, 0, "fc", named, "")
+        Ui.Drawn => if look.label == "" { none_yet } else { node("image", 0, "", look.label, "") }
+        _ => none_yet
+    }
+}
+
+// Text as a node: a heading of its level, a paragraph, or a label.
+private fun access_words(role: Role, text: String, tooltip: String) -> List<String> {
+    match role {
+        Role.Heading { level } => ["heading", "{level}", "", access_clean(text), "", access_clean(tooltip)]
+        Role.Paragraph => ["paragraph", "0", "", access_clean(text), "", access_clean(tooltip)]
+        _ => ["label", "0", "", access_clean(text), "", access_clean(tooltip)]
+    }
+}
+
+// The role a layout's role is for screen readers; "" for none.
+private fun access_role(role: Role) -> String {
+    match role {
+        Role.Header => "header"
+        Role.Footer => "footer"
+        Role.Navigation => "navigation"
+        Role.Main => "main"
+        Role.Section => "section"
+        Role.Article => "article"
+        Role.List => "list"
+        Role.Item => "list_item"
+        Role.Table => "table"
+        Role.HeaderCell => "cell"
+        Role.Cell => "cell"
+        Role.Heading => "heading"
+        Role.Paragraph => "paragraph"
+        _ => ""
+    }
 }
 
 // The window after `moved`, telling the input methods where the focused
@@ -3175,6 +3436,7 @@ private fun felt_moved<S, M>(
     felt: Felt<M>,
 ) -> Moved<Desk<S>, Felt<M>> {
     match felt {
+        Felt.Access { line } => accessed(app, desk, line)
         Felt.Played { state } => stay(app, desk.with(media = desk.media.with(state.id, state)))
         Felt.Pictured { source, bytes } => {
             bytes? { stay(app, desk.with(pictures = desk.pictures.with(source, bytes))) } else { stay(app, desk) }
@@ -4021,6 +4283,9 @@ private class Laid<M> {
     over: List<Drawing<Felt<M>>> = []
     over_hits: List<Hit<M>> = []
     modal: Bool = false
+    // Every widget's box, parents before what they hold, for screen
+    // readers (see `access_text`).
+    boxes: List<Hit<M>> = []
 
     fun then(more: Laid<M>) -> Laid<M> {
         Laid(
@@ -4029,6 +4294,7 @@ private class Laid<M> {
             self.over + more.over,
             self.over_hits + more.over_hits,
             self.modal || more.modal,
+            self.boxes + more.boxes,
         )
     }
 }
@@ -4134,7 +4400,11 @@ private fun laid_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
     floating = layers_in(ui, "").fold(laid, float)
     under: List<Hit<M>> = if floating.modal { [] } else { [window_hit] + floating.hits }
     all_hits = under + floating.over_hits
-    Laid(floating.drawings + floating.over + tip_drawings(all_hits, desk, pen, theme), all_hits)
+    Laid(
+        floating.drawings + floating.over + tip_drawings(all_hits, desk, pen, theme),
+        all_hits,
+        boxes = [window_hit] + floating.boxes,
+    )
 }
 
 // The tooltip showing, if one does: a small dark box under the pointer
@@ -4751,7 +5021,14 @@ private fun place<M>(
     } else {
         []
     }
-    own = Laid(shadow + boxed + ring, hits)
+    seen = match ui {
+        Ui.Space => false
+        Ui.Rule => false
+        _ => path != ""
+    }
+    no_boxes: List<Hit<M>> = []
+    boxes = if seen { [Hit(path, left, top, across, down, look.clicked, link, 0.0, ui)] } else { no_boxes }
+    own = Laid(shadow + boxed + ring, hits, boxes = boxes)
     edges = edges_of(ui, base, inner_pen)
     inner_x = left + edges.left
     inner_y = top + edges.top
@@ -5024,6 +5301,7 @@ private fun laid_items<M>(
                 laid.over,
                 laid.over_hits,
                 laid.modal,
+                laid.boxes,
             )
         }
         Kind.Grid => grid_items(ui, entries, style, pen, scope, x, y, width, gap)
@@ -5396,6 +5674,7 @@ private fun lazy_laid<M>(
                 laid.over,
                 laid.over_hits,
                 laid.modal,
+                laid.boxes,
             )
         }
         _ => nothing_laid(shown_items(ui, path))
@@ -5485,7 +5764,7 @@ private fun select_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, x: F
                 color = if chosen { theme.primary } else { pen.color }
                 words = raw_text(option.second, pen, painted(color, theme, opacity), x + pad_x, row_y + pen.size * 0.25)
                 hit = Hit("{path}#{index}", x, row_y, width, row, no_taps, "", 0.0, ui, option = index)
-                Laid([], [], back + [words], [hit])
+                Laid([], [], back + [words], [hit], boxes = [hit])
             }
             fun add(found: Laid<M>, index: Int) -> Laid<M> {
                 found.then(one(index))
@@ -5517,7 +5796,8 @@ private fun menu_laid<M>(
     shown: Ui<M> = if among { menu_item("{label}  ›") } else { menu_button(ui) }
     button = place(shown, pen, scope, path, x, y, width, height)
     no_taps: List<Tap<M>> = []
-    own = Laid(button.drawings, [Hit(path, x, y, width, height, no_taps, "", 0.0, ui)])
+    menu_hit = Hit(path, x, y, width, height, no_taps, "", 0.0, ui)
+    own = Laid(button.drawings, [menu_hit], boxes = [menu_hit])
     // A menu inside the open one is open when it, or one inside it, is the
     // open submenu; its list goes beside its button.
     inner_open = scope.submenu == path || scope.submenu.starts_with(path + "/")
@@ -5541,7 +5821,7 @@ private fun menu_laid<M>(
     start: Justify = Justify.Start
     laid = column_items(entries, pen, scope, left, top + 4.0, across, inner, 0.0, stretch, start, 0)
     panel = panel_drawings(left, top, across, inner + 8.0, theme, pen.opacity)
-    own.then(Laid([], [], panel + laid.drawings + laid.over, laid.hits + laid.over_hits))
+    own.then(Laid([], [], panel + laid.drawings + laid.over, laid.hits + laid.over_hits, boxes = laid.boxes))
 }
 
 // A dialog or a toast, over the window.
@@ -5577,6 +5857,7 @@ private fun layer_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String) -> La
                         [dim] + laid.drawings + laid.over,
                         [backdrop, blocker] + laid.hits + laid.over_hits,
                         true,
+                        [backdrop] + laid.boxes,
                     )
                 }
                 _ => {
@@ -5595,7 +5876,7 @@ private fun layer_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String) -> La
                     top = window.height - 24.0 - size.height
                     laid = place(panel, pen, scope, path, left, top, size.width, size.height)
                     hit = Hit(path, left, top, size.width, size.height, closed, "", 0.0, ui)
-                    Laid([], [], laid.drawings + laid.over, [hit] + laid.hits + laid.over_hits)
+                    Laid([], [], laid.drawings + laid.over, [hit] + laid.hits + laid.over_hits, boxes = [hit] + laid.boxes)
                 }
             }
         }
@@ -5917,7 +6198,7 @@ private fun choice_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, x: F
                 ring = if scope.ringed && scope.focus == at { [focus_ring(x, middle - 9.0, 18.0, 18.0, 9.0, theme)] } else { [] }
                 no_taps: List<Tap<M>> = []
                 hit = Hit(at, x, top, 26.0 + words.width, row, no_taps, "", 0.0, ui, option = index)
-                Laid([circle] + dot + ring + text, [hit])
+                Laid([circle] + dot + ring + text, [hit], boxes = [hit])
             }
             fun add(found: Laid<M>, index: Int) -> Laid<M> {
                 found.then(one(index))

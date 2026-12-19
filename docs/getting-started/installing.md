@@ -32,7 +32,7 @@ Download `dst-<version>-<platform>.tar.gz` and `SHA256SUMS` from the [releases p
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing     # shasum -a 256 -c SHA256SUMS on macOS
 tar -xzf dst-nightly-linux-x86_64.tar.gz
-mv dst-nightly-linux-x86_64/dst ~/.local/bin/
+mv dst-nightly-linux-x86_64/dst dst-nightly-linux-x86_64/libdestrier_access.* ~/.local/bin/
 ```
 
 On macOS, a file downloaded with a browser is quarantined: run `xattr -d com.apple.quarantine dst` once (the install script and `curl` do not need this).
@@ -59,6 +59,8 @@ cargo build --release
 export PATH="$PWD/target/release:$PATH"
 dst --help
 ```
+
+Windows reach screen readers through a small library built on its own: `cargo build --release --manifest-path access/Cargo.toml`, then copy `access/target/release/libdestrier_access.so` (`.dylib` on macOS) beside `dst` (here, into `target/release`). Without it, apps run the same but screen readers do not see them.
 
 A `dst` built this way uses your system's LLVM and the libraries it was built with, so it is meant for the machine it was built on. Release builds use an LLVM compiled without extra dependencies; [Releasing](../releasing.md) explains how.
 

@@ -1,8 +1,8 @@
 //! `dst bundle app.dst`: an app ready to hand to people, for the system
 //! `dst` runs on.
 //!
-//! - on macOS, `<Name>.app`: the program in `Contents/MacOS`, SDL3 and
-//!   wgpu-native in `Contents/Frameworks`, the icon as `.icns` in
+//! - on macOS, `<Name>.app`: the program in `Contents/MacOS`, SDL3,
+//!   wgpu-native and the screen readers' library in `Contents/Frameworks`, the icon as `.icns` in
 //!   `Contents/Resources`, and an `Info.plist`;
 //! - on Linux, a folder `<name>-linux` holding the program with the
 //!   libraries beside it, the icon, a `.desktop` entry and `install.sh`,
@@ -12,7 +12,7 @@
 //! (`asset`). The libraries are the ones the program loads (graphics.c and
 //! sound.c look beside the program, and in `../Frameworks` on macOS), found
 //! where it would find them: the folders of DESTRIER_GRAPHICS_LIBRARIES, then
-//! the system's. One that is not found is left out, with a warning: the
+//! `dst`'s own folder, then the system's. One that is not found is left out, with a warning: the
 //! app then needs it installed.
 
 use std::path::{Path, PathBuf};
@@ -139,6 +139,14 @@ fn bundle(settings: &Settings) -> Result<PathBuf, String> {
             Library::new("wgpu-native", &["libwgpu_native.so"])
         });
     }
+    // Screen readers' library (shipped beside `dst`).
+    if contains(b"libdestrier_access") {
+        libraries.push(if macos {
+            Library::new("screen readers", &["libdestrier_access.dylib"])
+        } else {
+            Library::new("screen readers", &["libdestrier_access.so"])
+        });
+    }
     // The players' programs (ffmpeg, ffprobe), when the app plays video or
     // sound and DESTRIER_FFMPEG names a folder holding builds of them that
     // run alone (static builds).
@@ -221,8 +229,8 @@ impl Library {
         Library { label, names }
     }
 
-    /// Where it is: the folders of DESTRIER_GRAPHICS_LIBRARIES, then the
-    /// system's usual ones.
+    /// Where it is: the folders of DESTRIER_GRAPHICS_LIBRARIES, then
+    /// `dst`'s own folder, then the system's usual ones.
     fn find(&self) -> Option<PathBuf> {
         let mut folders: Vec<PathBuf> = std::env::var("DESTRIER_GRAPHICS_LIBRARIES")
             .unwrap_or_default()
@@ -230,6 +238,12 @@ impl Library {
             .filter(|folder| !folder.is_empty())
             .map(PathBuf::from)
             .collect();
+        if let Some(own) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        {
+            folders.push(own);
+        }
         if for_macos() {
             folders.extend(["/opt/homebrew/lib", "/usr/local/lib"].map(PathBuf::from));
         } else {

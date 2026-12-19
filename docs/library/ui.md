@@ -337,6 +337,14 @@ Links to paths of the app (`/about`) change the app's URL as in a page: routes, 
 
 Italic text leans (the window's font has no italic face). A widget's `tooltip` shows in a small dark box under the pointer once it rests on the widget for 600 milliseconds, and goes when the pointer leaves. A `menu` among another menu's items shows as an item with an arrow and opens its list beside it, the outer one staying open; choosing an item closes both. Input methods for languages typed in several keystrokes (Chinese, Japanese, Korean) work in text fields: what one composes shows at the caret, underlined, until it is typed, and the window tells the system where the field is, so that the list of candidates shows by it. The window's own font covers Latin, Greek and Cyrillic: other scripts need their characters in a font of the app.
 
+### Screen readers
+
+A window tells screen readers what it shows (Orca on Linux, VoiceOver on macOS), as a browser does for a page: headings with their level, paragraphs and text, buttons, links, text fields with their label and text, boxes to tick and switches with their state, options, drop-down lists, sliders, images and players with their description, lists, tables, dialogs and menus, each with its place in the window, and the widget with the focus. A screen reader can press a widget, move the focus to it, type a field's text or move a slider, as the person would with the keyboard. Rows and columns that only place widgets are left out, unless their role (`navigation`, `list`, `section`...) or their `label` says what they are; a widget's `label` names it for screen readers rather than its text.
+
+The window builds this tree only while a screen reader listens, and tells it again when it changes. It goes through the system's accessibility service with a small library shipped beside `dst` (`libdestrier_access`, made with [AccessKit](https://accesskit.dev)) and copied into apps by `dst bundle`; without it, the app works the same but screen readers do not see it.
+
+A window test shows the tree a screen reader gets with `access_text()`, a line a node (its number, its parent's, its role, its box, its heading level, its states, its label, its value and its tooltip, separated by tabs; see graphics' [`access_tree`](graphics.md#screen-readers)), and `access(line)` gives the window after a screen reader asked for something: `"4 press"`, `"5 focus"`, `"6 set Ada"`, `"7 up"`, `"7 down"`, the number being the node's.
+
 ### Fetching in a window
 
 `fetch` works in a window too: the request runs beside the app, which keeps drawing and taking clicks, and `done` gets the answer as in a page. A page's paths (`/api/items`) reach the server that serves it; a window has none, so `App(..., server = "https://example.com")` says where they go (`https://example.com/api/items`). Whole URLs go where they say. Without `server`, a path answers status 0 and says why. `upload` needs a file input of a page, so in a window it answers status 0 too.
@@ -380,7 +388,7 @@ scene #ffffff
   text "Add 0" at 36,28 width 46.242 size 16 line height 1.5 color #ffffff
 ```
 
-`window(width, height)` goes further: it keeps what only the window knows (the focus, the caret, the selection, the scroll, open lists and menus, and the clipboard) from one step to the next. `tap(x, y)` (a drawing's `on_click` there first, as the window sends it), `drag(x, y, to_x, to_y)`, `press(key, shift, shortcut)`, `type_text(text)`, `compose(text)` (an input method's text, not typed yet), `hover(x, y)` (the pointer resting there, tooltips showing) and `wheel(x, y, dy)` each give the window after them; `state()`, `text()`, `url()` and `clipboard` show the result. `fetched()` lists the fetches waiting for an answer (`"GET https://example.com/api/items"`), and `answer(status, body)` answers the oldest:
+`window(width, height)` goes further: it keeps what only the window knows (the focus, the caret, the selection, the scroll, open lists and menus, and the clipboard) from one step to the next. `tap(x, y)` (a drawing's `on_click` there first, as the window sends it), `drag(x, y, to_x, to_y)`, `press(key, shift, shortcut)`, `type_text(text)`, `compose(text)` (an input method's text, not typed yet), `hover(x, y)` (the pointer resting there, tooltips showing), `access(line)` (a screen reader asking, see [Screen readers](#screen-readers)) and `wheel(x, y, dy)` each give the window after them; `state()`, `text()`, `access_text()`, `url()` and `clipboard` show the result. `fetched()` lists the fetches waiting for an answer (`"GET https://example.com/api/items"`), and `answer(status, body)` answers the oldest:
 
 ```destrier
 from ui import App, Ui, Step, Key, column, text_field

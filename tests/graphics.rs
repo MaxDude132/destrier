@@ -775,6 +775,53 @@ App(0, view, update, run = asked).start()
 }
 
 #[test]
+fn a_screen_reader_reads_and_presses_a_window() {
+    let work = work("access");
+    std::fs::write(
+        work.join("counter.dst"),
+        r##"from ui import App, Ui, Step, column, heading, button
+
+enum Msg {
+    Add
+}
+
+fun view(count: Int) -> Ui<Msg> {
+    column {
+        heading("Count: {count}")
+        button("Add one", on_click = Msg.Add)
+    }
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    Step(count + 1)
+}
+
+App(0, view, update).start()
+"##,
+    )
+    .unwrap();
+    // A screen reader listens, then presses "Add one" (node 3) twice.
+    let told = work.join("tree.txt");
+    let variables = [
+        ("DESTRIER_ACCESS_CAPTURE", told.as_path()),
+        ("DESTRIER_ACCESS_ASK", Path::new("3 press;3 press")),
+    ];
+    if capture_with(&work, "counter.dst", 5, &variables).is_none() {
+        return;
+    }
+    let tree = std::fs::read_to_string(&told).unwrap();
+    assert!(tree.starts_with("focus 3\n1\t-\twindow\t"), "{tree}");
+    assert!(
+        tree.contains("\theading\t") && tree.contains("\tCount: 2\t"),
+        "{tree}"
+    );
+    assert!(
+        tree.contains("\tbutton\t") && tree.contains("\tfc\tAdd one\t"),
+        "{tree}"
+    );
+}
+
+#[test]
 fn a_player_draws_a_video_from_a_server() {
     let work = work("video");
     // A red video of two seconds with a tone, made by ffmpeg, which the
