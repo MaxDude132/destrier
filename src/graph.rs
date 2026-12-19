@@ -2064,7 +2064,7 @@ impl<'a> Analyzer<'a> {
                     value.effects.insert(Target::File(path, FileUse::Read));
                     return value;
                 }
-                "graphics_run" | "graphics_next" => {
+                "graphics_run" | "graphics_next" | "graphics_images" => {
                     // The app's window and its next handler: in order.
                     value.effects.insert(Target::Web(
                         FilePath::Literal("#app".to_string()),

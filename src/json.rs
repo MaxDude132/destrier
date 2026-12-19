@@ -22,6 +22,14 @@ pub const GENERATED_FILE: &str = "<json>";
 /// Checks the program, generating the JSON code its `parse<T>` and
 /// `to_json` calls need first.
 pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Diagnostic>) {
+    let (mut checked, mut diagnostics) = check_json(program, sources);
+    if diagnostics.is_empty() {
+        diagnostics = crate::assets::read(&mut checked, sources);
+    }
+    (checked, diagnostics)
+}
+
+fn check_json(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Diagnostic>) {
     let (checked, diagnostics) = crate::defaults::check(program, sources);
     if !diagnostics.is_empty() || checked.json_requests.is_empty() {
         return (checked, diagnostics);
@@ -178,7 +186,7 @@ impl Generator<'_> {
         let read = self.reader(ty);
         let at = self.helper("at");
         // The runtime reads the value directly when it can (`json_decode`,
-        // spec item 180); otherwise, and for any problem, the text is read
+        // spec item 185); otherwise, and for any problem, the text is read
         // into a `Json` value first, which words the message.
         let fast = if !matches!(ty, Type::Optional(_)) && self.decodes(ty, &mut Vec::new()) {
             let decode = self.helper("json_decode");

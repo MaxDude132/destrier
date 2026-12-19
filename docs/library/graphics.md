@@ -1,7 +1,8 @@
 # Graphics: apps that draw
 
 ```destrier check
-from graphics import App, Scene, Step, Key, Color, Point, Vector, Camera, scene, rectangle, cube
+from graphics import App, Scene, Step, Key, Color, Point, Vector, Camera, Light, Material, Area, scene, rectangle, cube
+from graphics import line, sprite, asset, image_size, scene_text, plane, mesh, sun, lamp
 ```
 
 The `graphics` module writes apps that draw with the GPU: games, simulations, editors, visualizations. The same program opens a **window on the desktop** (`dst run`, `dst build`) or fills a **canvas in a page** (`dst build --target web`). Scenes mix **2D shapes and 3D solids** in one picture.
@@ -14,7 +15,7 @@ An app is built the way [pages](browser.md) are:
 
 Frames, keys, clicks and resizes become messages. The runtime calls `update`, then `draw`, and the GPU draws the scene. Nothing in the program draws directly, and nothing waits.
 
-> This is the first stage of the module: rectangles, circles, ellipses and convex polygons in 2D, boxes and spheres lit by one sun in 3D, keys, the pointer, clicks on 2D shapes, the window's title. Text, images, models, sound and clicks on 3D solids come in the next stages.
+> The module is built in stages. It has 2D shapes with outlines, lines, images and sprite sheets; boxes, spheres, floors and meshes in 3D, with materials, textures, suns and lamps; keys, the pointer, clicks on 2D shapes, and the window's title. Text, models (glTF), clicks on 3D solids, the WebGL2 fallback and sound come in the next stages.
 
 ## A spinning cube
 
@@ -106,13 +107,59 @@ built spinning_cube-web
 
 | Function | Draws |
 |---|---|
-| `rectangle(x, y, width, height, fill)` | A rectangle from its top left corner. |
+| `rectangle(x, y, width, height, corner_radius, fill)` | A rectangle from its top left corner, its corners rounded by `corner_radius` pixels. |
 | `circle(x, y, radius, fill)` | A circle around (`x`, `y`). |
 | `ellipse(x, y, radius_x, radius_y, fill)` | An ellipse around (`x`, `y`). |
-| `polygon(points, fill)` | A convex polygon through a list of `Point`s. |
+| `polygon(points, fill)` | A polygon through a list of `Point`s, convex or not (its sides should not cross). |
+| `line(points, width, color, closed)` | A line `width` pixels wide through the points, with round joins; back to the first point when `closed`. |
+| `sprite(image, x, y, width, height, part, tint)` | An image, from its top left corner (see [Images](#images)). |
 | `group(x, y, rotate, scale) { ... }` | Its items, scaled, turned by `rotate` radians (clockwise) and moved by (`x`, `y`), as one. Groups nest. |
 
-`Color(red, green, blue, alpha)` takes parts from 0.0 to 1.0 (sRGB; `alpha` 1.0 is opaque), and `Color.hex("#e6812f")` reads CSS notation (`#rgb`, `#rrggbb`, `#rrggbbaa`). Shapes with an alpha below 1.0 blend over what is under them.
+Rectangles, circles, ellipses and polygons take an outline too: `stroke = Color.hex("#ffffff")` and `stroke_width = 3.0` (pixels, centered on the shape's edge; no outline by default).
+
+`Color(red, green, blue, alpha)` takes parts from 0.0 to 1.0 (sRGB; `alpha` 1.0 is opaque), and `Color.hex("#e6812f")` reads CSS notation (`#rgb`, `#rrggbb`, `#rrggbbaa`); `color.to_hex()` writes it back. Shapes with an alpha below 1.0 blend over what is under them.
+
+### Images
+
+An image is the bytes of a PNG or JPEG file. `asset("images/hero.png")` reads one **when the program is built**, relative to the `.dst` file that names it, and keeps it in the program: the desktop program and the page need no files beside them, and a missing image is a build error. The path must be a string literal. An image from elsewhere (a file read at run time, a download) is `Bytes` too, and draws the same way.
+
+```destrier
+from graphics import Scene, Area, Color, scene, sprite, asset, image_size, scene_text
+
+enum Msg {
+    Tick
+}
+
+// A sheet of four frames, each 32 by 32 pixels.
+fun blobs() -> Bytes {
+    asset("images/blobs.png")
+}
+
+fun draw(frame: Int) -> Scene<Msg> {
+    scene {
+        // The whole sheet, at its own size.
+        sprite(blobs(), x = 10.0, y = 10.0)
+        // Frame `frame` of it, twice as big, reddened.
+        sprite(blobs(), x = 10.0, y = 50.0, part = Area(frame.to_float() * 32.0, 0.0, 32.0, 32.0), width = 64.0, height = 64.0, tint = Color.hex("#ff8080"))
+    }
+}
+
+size = image_size(blobs()) ?? panic("not an image")
+print("{size.width} by {size.height}")
+print(scene_text(draw(2)))
+```
+
+```text output
+128.0 by 32.0
+scene #000000
+  sprite image 128x32 at 10,10
+  sprite image 128x32 at 10,50 width 64 height 64 part 64,0 32x32 tint #ff8080
+
+```
+
+`sprite` draws an image at its own size in pixels, or at `width` and `height` when given; `part = Area(x, y, width, height)` draws only that rectangle of it (a frame of a sprite sheet); `tint` multiplies its colors. `image_size(bytes)` gives an image's size in pixels (`Size?`, none when the bytes are not a PNG or JPEG), read from its header.
+
+The runtime packs the images a frame draws into one texture (an atlas of 2048 by 2048 pixels) the first time they are drawn, so that a scene of many sprites is drawn in one go; images are told apart by their bytes, so the same image drawn many times is copied once.
 
 ### Clicks
 
@@ -124,12 +171,39 @@ Each 2D shape takes `on_click = message`. A click (pointer down) goes to the **t
 
 | Function | Draws |
 |---|---|
-| `box(at, rotate, scale, width, height, depth, color)` | A box around its center. |
-| `cube(at, rotate, size, color)` | A cube around its center. |
-| `sphere(at, rotate, radius, color)` | A sphere around its center. |
-| `group3d(at, rotate, scale) { ... }` | Its solids, scaled, turned and moved as one. |
+| `box(at, rotate, scale, width, height, depth, color, material)` | A box around its center. |
+| `cube(at, rotate, size, color, material)` | A cube around its center. |
+| `sphere(at, rotate, radius, color, material)` | A sphere around its center, smoothly lit. |
+| `plane(at, rotate, width, depth, color, material)` | A flat rectangle in x and z, facing up: a floor. |
+| `mesh(points, triangles, at, rotate, scale, color, material)` | Triangles through `points` (`Vector`s): `triangles` holds three indices into them for each, counterclockwise as seen from outside. Each triangle is lit flat. |
+| `sun(direction, color, intensity)` | Another light from far away, shining along `direction`. |
+| `lamp(at, color, intensity, range)` | A light at a point, shining every way and fading to nothing `range` metres away. |
+| `group3d(at, rotate, scale) { ... }` | Its solids, scaled, turned and moved as one; lamps in it move with it. |
 
-`rotate` is a `Vector` of radians around x, then y, then z. `Camera(eye, target, up, field_of_view, near, far)` looks from `eye` at `target` (default: from (0, 1.5, 5) at the origin, a 50 degree field of view). `Light(direction, ambient)` is a sun shining along `direction`, and `ambient` the share of light every side gets. Solids take `on_click` too; it is kept for the stage that brings clicks on 3D solids, and does nothing yet.
+`rotate` is a `Vector` of radians around x, then y, then z. `Camera(eye, target, up, field_of_view, near, far)` looks from `eye` at `target` (default: from (0, 1.5, 5) at the origin, a 50 degree field of view). `Light(direction, ambient, color, intensity)` is the scene's main sun, and `ambient` the share of light every side gets; up to 8 lights count in a scene, this sun among them.
+
+`Material(specular, shininess, emissive, texture)` is how a surface takes light: `specular` is how bright its highlights are (0.2 by default, 0.0 for none) and `shininess` how small (32 by default; higher is smaller and sharper); an `emissive` solid shows its color whatever the light (a lamp's bulb); `texture` is an image wrapped onto it (each side of a box, around a sphere, across a plane), its colors multiplied by the solid's `color`. Light is computed for each pixel on the GPU (Blinn-Phong).
+
+```destrier check
+from graphics import Scene, Vector, Color, Camera, Material, scene, scene3d, plane, box, sphere, lamp, asset
+
+enum Msg {
+    Tick
+}
+
+fun draw(angle: Float) -> Scene<Msg> {
+    scene {
+        scene3d(camera = Camera(eye = Vector(0.0, 2.0, 5.0))) {
+            plane(width = 8.0, depth = 8.0, color = Color.hex("#3a4a3f"))
+            box(at = Vector(-1.0, 0.5, 0.0), rotate = Vector(0.0, angle, 0.0), material = Material(texture = asset("images/checker.png")))
+            sphere(at = Vector(1.0, 0.6, 0.0), radius = 0.6, color = Color.hex("#d94f70"), material = Material(specular = 0.8, shininess = 64.0))
+            lamp(at = Vector(0.0, 2.0, 1.5), color = Color.hex("#9fc3ff"), range = 6.0)
+        }
+    }
+}
+```
+
+Solids take `on_click` too; it is kept for the stage that brings clicks on 3D solids, and does nothing yet.
 
 ## Testing an app
 
@@ -181,7 +255,38 @@ print(app.test().frames(60).send(Msg.Clicked).state.clicks)
 1
 ```
 
-`send(message)`, `frames(count, seconds = 1/60)`, `key_down(key)`, `key_up(key)`, `click(x, y)` and `pointer_move(x, y)` each give the test after it; `state` is the state, `scene()` the scene `draw` gives, and `draw_list()` the numbers the GPU is sent (see below).
+`send(message)`, `frames(count, seconds = 1/60)`, `key_down(key)`, `key_up(key)`, `click(x, y)` and `pointer_move(x, y)` each give the test after it; `state` is the state, `scene()` the scene `draw` gives, `scene_text()` that scene as text, and `draw_list()` the numbers the GPU is sent (see below).
+
+`scene_text` (also a function: `scene_text(scene)`) writes one item a line, a group's items indented under it, colors in hex, numbers without trailing zeros and images by their size, so that a test can compare a whole scene at once:
+
+```destrier
+from graphics import Scene, Color, Point, scene, group, rectangle, circle, line, scene_text
+
+enum Msg {
+    Clicked
+}
+
+fun draw(score: Int) -> Scene<Msg> {
+    scene(background = Color.hex("#102030")) {
+        rectangle(x = 10.0, y = 10.0, width = score.to_float() * 2.0, height = 8.0, fill = Color.hex("#7fd18b"))
+        group(x = 100.0, y = 50.0, rotate = 0.5) {
+            circle(radius = 12.0, stroke = Color.hex("#ffffff"), stroke_width = 2.0, on_click = Msg.Clicked)
+        }
+        line([Point(0.0, 100.0), Point(200.0, 100.0)], width = 2.0)
+    }
+}
+
+print(scene_text(draw(30)))
+```
+
+```text output
+scene #102030
+  rectangle 10,10 60x8 fill #7fd18b
+  group at 100,50 rotate 0.5
+    circle 0,0 radius 12 fill #ffffff stroke #ffffff 2 clickable
+  line 0,100 200,100 width 2 color #ffffff
+
+```
 
 ## Running apps
 
@@ -198,6 +303,8 @@ Two variables draw without a window, for tests and screenshots: `DESTRIER_GRAPHI
 
 ## How it works
 
-Each time the app changes, the module turns the scene into a **draw list**, a `List<Float>`: each item is a kind number followed by its values (a rectangle is `11`, its 2D transform, its color, then `x y width height`; a 3D view starts with `2` and its camera and light, and ends with `3`). The runtime (`runtime/graphics.c`, the same C on the desktop and in WebAssembly) turns the list into triangles: 2D shapes in pixels to the GPU's coordinates, 3D solids through the camera, lit by the sun, one color per side. The triangles are drawn with the WebGPU API: wgpu-native on the desktop, the browser's own `navigator.gpu` in a page (`destrier.js` reads the triangles straight from the program's memory). Pictures are smoothed with 4x multisampling.
+Each time the app changes, the module turns the scene into a **draw list**, a `List<Float>`: each item is a kind number followed by its values (a rectangle is `11`, its 2D transform, its fill color, its outline, then `x y width height corner_radius`; a 3D view starts with `2` and its camera and light, and ends with `3`), plus the images the items name. The runtime (`runtime/graphics.c`, the same C on the desktop and in WebAssembly) turns the list into triangles: 2D shapes in pixels to the GPU's coordinates (concave polygons cut into triangles, outlines and lines into strips), 3D solids through the camera with their normals and places in the world, images decoded (stb_image) into the atlas. The triangles are drawn with the WebGPU API: wgpu-native on the desktop, the browser's own `navigator.gpu` in a page (`destrier.js` reads the triangles, the lights and the atlas's changed rows straight from the program's memory). The same shader lights 3D pixels and samples images on both sides. Pictures are smoothed with 4x multisampling.
+
+`examples/gallery.dst` draws one of everything.
 
 See [the design rationale](../rationale/graphics.md) for why apps are built this way.

@@ -1,4 +1,4 @@
-// parse<T> reading values straight from the text (spec item 180): the
+// parse<T> reading values straight from the text (spec item 185): the
 // same values, and the same problems, as reading through a Json value.
 
 from json import parse, to_json

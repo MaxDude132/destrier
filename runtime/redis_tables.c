@@ -133,6 +133,16 @@ typedef struct RtCached {
     RtResult *result;
 } RtCached;
 
+// The values of an `IN (...)` list made of known values (parameters and
+// literals), worked out once per statement and sorted, so that each row
+// checked against it is a binary search instead of a walk of the list.
+typedef struct RtInList {
+    Node *node;
+    String **sorted;
+    size_t count;
+    bool has_null;
+} RtInList;
+
 typedef struct Rt {
     RtConn *conn;
     MongoMeta *meta;
@@ -144,6 +154,8 @@ typedef struct Rt {
     RtRow *excluded;
     RtCached *cached;
     size_t cached_count;
+    RtInList *in_lists;
+    size_t in_list_count;
     // The values of the row being inserted, released when it fails.
     String **inserting;
     size_t inserting_count;
@@ -387,10 +399,31 @@ static String *rt_real(double number) {
     return cell;
 }
 
+// The decimal digits of `number` written at `out` (room for 21 bytes, no
+// terminating 0); their count. Rows and keys write ids by the thousand,
+// so this replaces snprintf.
+static size_t rt_digits(char *out, int64_t number) {
+    char backward[24];
+    size_t count = 0;
+    uint64_t value = number < 0 ? (uint64_t)0 - (uint64_t)number : (uint64_t)number;
+    do {
+        backward[count++] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value != 0);
+    size_t length = 0;
+    if (number < 0) {
+        out[length++] = '-';
+    }
+    while (count > 0) {
+        out[length++] = backward[--count];
+    }
+    return length;
+}
+
 static String *rt_integer(int64_t number) {
-    char digits[32];
-    snprintf(digits, sizeof digits, "%" PRId64, number);
-    return tagged_c('i', digits);
+    char digits[24];
+    size_t length = rt_digits(digits, number);
+    return tagged('i', digits, length);
 }
 
 static String *rt_bool(bool value) {
@@ -422,13 +455,34 @@ static String *rt_as_kind(String *value, char kind) {
 
 // SQL's order of two values that are not null: numbers by value, before
 // text, which is ordered by its bytes.
+// The value of an Int cell ('i' and its decimal digits): the digits are
+// read here, strtoll only for what is not plain digits that fit.
+static inline int64_t rt_int_of(const String *cell) {
+    const char *at = cell->bytes + 1;
+    const char *end = cell->bytes + cell->length;
+    bool negative = at < end && *at == '-';
+    const char *digits = negative ? at + 1 : at;
+    if (digits == end || end - digits > 18) {
+        return strtoll(cell->bytes + 1, NULL, 10);
+    }
+    uint64_t value = 0;
+    for (const char *each = digits; each < end; each++) {
+        unsigned digit = (unsigned)(*each - '0');
+        if (digit > 9) {
+            return strtoll(cell->bytes + 1, NULL, 10);
+        }
+        value = value * 10 + digit;
+    }
+    return negative ? -(int64_t)value : (int64_t)value;
+}
+
 static int rt_order(const String *a, const String *b) {
     bool a_number = rt_numeric(a);
     bool b_number = rt_numeric(b);
     if (a_number && b_number) {
         if (a->bytes[0] == 'i' && b->bytes[0] == 'i') {
-            int64_t x = strtoll(a->bytes + 1, NULL, 10);
-            int64_t y = strtoll(b->bytes + 1, NULL, 10);
+            int64_t x = rt_int_of(a);
+            int64_t y = rt_int_of(b);
             return x < y ? -1 : x > y ? 1 : 0;
         }
         double x = rt_number(a);
@@ -667,7 +721,18 @@ static void rt_skip_watch(Rt *rt, bool queued) {
 }
 
 static char *rt_key(const char *table, int64_t key) {
-    return text_format("t:%s:%" PRId64, table, key);
+    size_t name = strlen(table);
+    char *out = malloc(name + 4 + 22);
+    if (out == NULL) {
+        out_of_memory();
+    }
+    out[0] = 't';
+    out[1] = ':';
+    memcpy(out + 2, table, name);
+    out[2 + name] = ':';
+    size_t length = 3 + name + rt_digits(out + 3 + name, key);
+    out[length] = '\0';
+    return out;
 }
 
 // `t:<table>:v:<column>:<value>`, the value's bytes as they are.
@@ -1219,6 +1284,92 @@ static String *rt_aggregate(Rt *rt, Node *node, RtScope *scope) {
     return rt_real(total / (double)count);
 }
 
+// Whether `node` is a value known before any row is read.
+static bool rt_known_value(Node *node) {
+    switch (node->kind) {
+    case N_PARAMETER:
+    case N_TEXT:
+    case N_INTEGER:
+    case N_REAL:
+    case N_TRUE:
+    case N_FALSE:
+    case N_NULL:
+        return true;
+    case N_NEGATE:
+        return rt_known_value(node->items[0]);
+    default:
+        return false;
+    }
+}
+
+static int rt_in_order(const void *a, const void *b) {
+    return rt_order(*(String *const *)a, *(String *const *)b);
+}
+
+// The sorted values of an `IN (...)` list of known values, worked out the
+// first time the statement checks it; NULL for short lists (walked as
+// they are) and lists that read a row's columns.
+static RtInList *rt_in_list(Rt *rt, Node *node, RtScope *scope) {
+    size_t count = node->count - 1;
+    if (count < 8) {
+        return NULL;
+    }
+    for (size_t index = 0; index < rt->in_list_count; index++) {
+        if (rt->in_lists[index].node == node) {
+            return &rt->in_lists[index];
+        }
+    }
+    for (size_t index = 1; index < node->count; index++) {
+        if (!rt_known_value(node->items[index])) {
+            return NULL;
+        }
+    }
+    String **sorted = calloc(count + 1, sizeof(String *));
+    if (sorted == NULL) {
+        out_of_memory();
+    }
+    size_t kept = 0;
+    bool has_null = false;
+    for (size_t index = 1; index < node->count; index++) {
+        String *item = rt_eval(rt, node->items[index], scope);
+        if (rt_is_null(item)) {
+            has_null = true;
+            destrier_release(item);
+        } else {
+            sorted[kept++] = item;
+        }
+    }
+    qsort(sorted, kept, sizeof(String *), rt_in_order);
+    rt->in_lists = realloc(rt->in_lists, (rt->in_list_count + 1) * sizeof(RtInList));
+    if (rt->in_lists == NULL) {
+        out_of_memory();
+    }
+    rt->in_lists[rt->in_list_count] = (RtInList){node, sorted, kept, has_null};
+    return &rt->in_lists[rt->in_list_count++];
+}
+
+// `value IN (list)` with SQL's three values, by binary search.
+static int rt_in_sorted(String *value, RtInList *list) {
+    if (rt_is_null(value)) {
+        return -1;
+    }
+    size_t low = 0;
+    size_t high = list->count;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        int order = rt_order(list->sorted[middle], value);
+        if (order == 0) {
+            return 1;
+        }
+        if (order < 0) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    return list->has_null ? -1 : 0;
+}
+
 static String *rt_eval(Rt *rt, Node *node, RtScope *scope) {
     switch (node->kind) {
     case N_PARAMETER: {
@@ -1326,6 +1477,12 @@ static String *rt_eval(Rt *rt, Node *node, RtScope *scope) {
     }
     case N_IN_LIST: {
         String *value = rt_eval(rt, node->items[0], scope);
+        RtInList *known = rt_in_list(rt, node, scope);
+        if (known != NULL) {
+            int truth = rt_in_sorted(value, known);
+            destrier_release(value);
+            return rt_truth_value(truth < 0 ? -1 : node->negated ? !truth : truth);
+        }
         size_t count = node->count - 1;
         String **items = calloc(count + 1, sizeof(String *));
         if (items == NULL) {
@@ -1803,6 +1960,7 @@ static void rt_join(Rt *rt, RtQuery *query, size_t level) {
     size_t count = 0;
     RtIds ids = {0};
     size_t next_id = 0;
+    size_t last_chunk = 0;
     if (source->select != NULL) {
         RtResult *result = rt_select(rt, source->select, query->scope.outer);
         count = rt_result_rows(rt, result, &rows);
@@ -1818,14 +1976,20 @@ static void rt_join(Rt *rt, RtQuery *query, size_t level) {
             // The rows are read in chunks when the query needs only its
             // first few (a `limit` and no order: the ids come in order), so
             // that `filter(...).limit(500)` of a large table reads about
-            // 500 rows rather than every candidate.
+            // 500 rows rather than every candidate. The first chunk is
+            // what is still wanted and a few more (the candidates usually
+            // all hold, as an index gave them); when too few held, each
+            // next chunk is at least twice the one before.
             if (next_id >= ids.count) {
                 break;
             }
             size_t chunk = ids.count - next_id;
             if (query->enough > 0) {
-                size_t wanted = (query->enough - query->tuple_count) * 2 + 16;
+                size_t missing = query->enough - query->tuple_count;
+                size_t wanted = last_chunk == 0 ? missing + 16 : missing * 2 + 16;
+                wanted = wanted > last_chunk * 2 ? wanted : last_chunk * 2;
                 chunk = chunk < wanted ? chunk : wanted;
+                last_chunk = chunk;
             }
             RtIds part = {ids.items + next_id, chunk, chunk};
             next_id += chunk;
@@ -2918,6 +3082,16 @@ static void rt_cached_free(Rt *rt) {
     free(rt->cached);
     rt->cached = NULL;
     rt->cached_count = 0;
+    for (size_t index = 0; index < rt->in_list_count; index++) {
+        RtInList *list = &rt->in_lists[index];
+        for (size_t each = 0; each < list->count; each++) {
+            destrier_release(list->sorted[each]);
+        }
+        free(list->sorted);
+    }
+    free(rt->in_lists);
+    rt->in_lists = NULL;
+    rt->in_list_count = 0;
 }
 
 // Runs one statement: reads are watched when `watch`; writes are held.
@@ -3769,18 +3943,7 @@ static void rt_vector_apply(RtVectorRows *rows, Hnsw *graph) {
 // Builds the graph from every row: the stream's last entry first (one is
 // added when it has none), so that no change made while the rows are read
 // is missed.
-static char *rt_vector_build_claimed(RtConn *conn, VectorIndex *index);
-
 static char *rt_vector_build(RtConn *conn, VectorIndex *index) {
-    if (!vector_index_claim(index)) {
-        return copy_text("the index is being built");
-    }
-    char *failure = rt_vector_build_claimed(conn, index);
-    pthread_mutex_unlock(&index->syncing);
-    return failure;
-}
-
-static char *rt_vector_build_claimed(RtConn *conn, VectorIndex *index) {
     char *stream = text_format("t:%s:vchanges", index->table);
     char *failure = NULL;
     RdReply *last = rt_vector_call(
@@ -3844,14 +4007,53 @@ static char *rt_vector_build_claimed(RtConn *conn, VectorIndex *index) {
     return NULL;
 }
 
-// Brings the graph up to date with the table's stream of changes.
-static char *rt_vector_sync(RtConn *conn, VectorIndex *index) {
+// Builds the graph on `connection`, a connection of the pool (the
+// background build, `vector_index_build_later` in sql.c).
+static char *redis_tables_vector_build(Connection *connection, VectorIndex *index) {
+    RtConn *conn = connection->handle;
+    char *failure = rt_vector_build(conn, index);
+    connection->broken = conn->broken;
+    return failure;
+}
+
+static char *rt_vector_sync(RtConn *conn, VectorIndex *index, bool background);
+
+// Takes in the changes made since the graph's last one, however many, on
+// `connection` (the background build).
+static char *redis_tables_vector_sync(Connection *connection, VectorIndex *index) {
+    RtConn *conn = connection->handle;
+    char *failure = rt_vector_sync(conn, index, true);
+    connection->broken = conn->broken;
+    return failure;
+}
+
+// Rebuilds the graph in the background, searches reading every row
+// meanwhile, unless a build after `seen` already replaced it.
+static char *rt_vector_rebuild(RtConn *conn, VectorIndex *index, const char *seen) {
+    pthread_rwlock_wrlock(&index->lock);
+    if (seen == NULL || (index->seen_text != NULL && strcmp(index->seen_text, seen) == 0)) {
+        index->built = false;
+    }
+    pthread_rwlock_unlock(&index->lock);
+    vector_index_build_later(conn->owner, index);
+    return copy_text("the index is being built");
+}
+
+// Brings the graph up to date with the table's stream of changes. A graph
+// not built, or whose changes were trimmed, is built in the background; one
+// with many deleted nodes keeps serving while its successor is built.
+static char *rt_vector_sync(RtConn *conn, VectorIndex *index, bool background) {
     pthread_rwlock_rdlock(&index->lock);
-    bool built = index->built && index->seen_text != NULL && !vector_index_worn(index);
+    bool built = index->built && index->seen_text != NULL;
+    bool worn = vector_index_worn(index);
     char *seen = built ? copy_text(index->seen_text) : NULL;
     pthread_rwlock_unlock(&index->lock);
     if (!built) {
-        return rt_vector_build(conn, index);
+        vector_index_build_later(conn->owner, index);
+        return copy_text("the index is being built");
+    }
+    if (worn) {
+        vector_index_build_later(conn->owner, index);
     }
     char *stream = text_format("t:%s:vchanges", index->table);
     char *after = text_format("(%s", seen);
@@ -3875,11 +4077,19 @@ static char *rt_vector_sync(RtConn *conn, VectorIndex *index) {
     rd_reply_free(kept);
     free(stream);
     bool more = entries->count >= (size_t)(10 * RT_VECTOR_BATCH);
-    if (failure != NULL || lost || more) {
+    if (!background && failure == NULL && !lost && entries->count > VECTOR_SYNC_INLINE) {
+        // Many changes (rows loaded in bulk): taken in in the background.
         rd_reply_free(entries);
         free(seen);
+        vector_index_build_later(conn->owner, index);
+        return copy_text("the index is taking in many changes");
+    }
+    if (failure != NULL || lost || more) {
+        rd_reply_free(entries);
         free(failure);
-        return rt_vector_build(conn, index);
+        failure = rt_vector_rebuild(conn, index, seen);
+        free(seen);
+        return failure;
     }
     int64_t *ids = calloc(entries->count + 1, sizeof(int64_t));
     if (ids == NULL) {
@@ -3947,7 +4157,7 @@ static bool rt_vector_search(Connection *connection, const char *statement, List
     if (index == NULL || !vector_search_query(&search, parameters, &numbers, &dims)) {
         return false;
     }
-    char *error = rt_vector_sync(conn, index);
+    char *error = rt_vector_sync(conn, index, false);
     if (error != NULL) {
         if (sql_log()) {
             fprintf(stderr, "sql %s: the vector index of %s.%s is not used: %s\n",

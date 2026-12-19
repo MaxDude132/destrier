@@ -607,6 +607,9 @@ static char *redis_tables_create(Connection *connection, const char *schema, con
 static char *schema_ready(Database *database, Connection *connection, const char *schema);
 static void indexes_made(Database *database, Connection *connection, const char *schema);
 static void vectors_made(Database *database, Connection *connection, const char *schema);
+static void database_open_later(Database *database, const char *schema);
+struct VectorIndex;
+static void vector_index_build_later(Database *database, struct VectorIndex *index);
 
 static char *driver_execute(Connection *connection, const char *statement, List *parameters,
                             Expected *expected, Cells *cells, int64_t *columns,
@@ -1391,6 +1394,14 @@ List *destrier_sql_run(String *name, String *driver, String *address, String *sc
         return migration_command(database, schema->bytes, statement->bytes, parameters, info,
                                  error);
     }
+    // Opening the database when the program starts (`open#`, a database
+    // with an indexed vector column): in the background, giving no rows at
+    // once. A failure is the first statement's to give.
+    if (strcmp(tables->bytes, "#open") == 0) {
+        database_open_later(database, schema->bytes);
+        Cells none = {0};
+        return cells_list(&none, 0, 0, info);
+    }
     // The statements of a migration's `data` block run in its transaction.
     if (schema->bytes[0] == '\x1d') {
         return migration_statement(database, tables->bytes, statement->bytes, parameters, info,
@@ -1557,205 +1568,8 @@ static void prepared_keep(Sqlite *sqlite, uint64_t hash, const char *statement,
 
 // ----- Vectors -----
 
-// Whether `text` starts with eight decimal digits, and their value (read
-// eight at a time, as fast_float does).
-static inline bool eight_digits(const char *text) {
-    uint64_t value;
-    memcpy(&value, text, 8);
-    return ((value & UINT64_C(0xF0F0F0F0F0F0F0F0)) |
-            (((value + UINT64_C(0x0606060606060606)) & UINT64_C(0xF0F0F0F0F0F0F0F0)) >> 4)) ==
-           UINT64_C(0x3333333333333333);
-}
-
-static inline uint64_t eight_digits_value(const char *text) {
-    uint64_t value;
-    memcpy(&value, text, 8);
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    value = __builtin_bswap64(value);
-#endif
-    value -= UINT64_C(0x3030303030303030);
-    value = value * 10 + (value >> 8);
-    value = (((value & UINT64_C(0x000000FF000000FF)) * UINT64_C(0x000F424000000064)) +
-             (((value >> 16) & UINT64_C(0x000000FF000000FF)) * UINT64_C(0x0000271000000001))) >>
-            32;
-    return value;
-}
-
-// Reads the digits at `*at` into `*mantissa` (at most 19 significant
-// digits in all, counted by `*digits`); their count, or -1 past 19.
-static inline int decimal_digits(const char *text, size_t length, size_t *at,
-                                 uint64_t *mantissa, int *digits) {
-    int count = 0;
-    while (*at + 8 <= length && *digits + 8 <= 19 && eight_digits(text + *at)) {
-        *mantissa = *mantissa * 100000000 + eight_digits_value(text + *at);
-        *digits += 8;
-        *at += 8;
-        count += 8;
-    }
-    while (*at < length && text[*at] >= '0' && text[*at] <= '9') {
-        if (*digits == 19) {
-            return -1;
-        }
-        *mantissa = *mantissa * 10 + (uint64_t)(text[*at] - '0');
-        (*digits)++;
-        (*at)++;
-        count++;
-    }
-    return count;
-}
-
-// A number at the start of a vector's text, read exactly as `strtod`
-// reads it, faster for the plain decimals the runtime writes
-// (`-0.22899999999999998`, `3`, `1.5e-7`):
-// `[-]digits[.digits][e[+-]digits]`, at most 19 significant digits,
-// written as a whole number below 2^64 or as one divided by 10^k,
-// k <= 19. The quotient is worked out with 128-bit integers and rounded
-// to nearest, ties to even, as `strtod` rounds. `*used`: the characters
-// read. False when the text is not of that shape: the caller reads it
-// with `strtod` then.
-static bool vector_decimal(const char *text, size_t length, size_t *used, double *out) {
-#ifdef __SIZEOF_INT128__
-    static const uint64_t powers[] = {1,
-                                      10,
-                                      100,
-                                      1000,
-                                      10000,
-                                      100000,
-                                      1000000,
-                                      10000000,
-                                      100000000,
-                                      1000000000,
-                                      10000000000,
-                                      100000000000,
-                                      1000000000000,
-                                      10000000000000,
-                                      100000000000000,
-                                      1000000000000000,
-                                      10000000000000000,
-                                      100000000000000000,
-                                      1000000000000000000,
-                                      10000000000000000000u};
-    size_t at = 0;
-    bool negative = false;
-    if (at < length && (text[at] == '-' || text[at] == '+')) {
-        negative = text[at] == '-';
-        at++;
-    }
-    uint64_t mantissa = 0;
-    int digits = 0;    // significant digits in `mantissa`
-    int exponent = 0;  // of ten
-    size_t start = at;
-    while (at < length && text[at] == '0') {
-        at++;
-    }
-    int whole = decimal_digits(text, length, &at, &mantissa, &digits);
-    if (whole < 0) {
-        return false;
-    }
-    bool any = at > start;
-    if (at < length && text[at] == '.') {
-        at++;
-        size_t fraction = at;
-        if (mantissa == 0) {
-            while (at < length && text[at] == '0') {
-                at++;
-                exponent--;
-            }
-        }
-        int count = decimal_digits(text, length, &at, &mantissa, &digits);
-        if (count < 0) {
-            return false;
-        }
-        exponent -= count;
-        any = any || at > fraction;
-    }
-    if (!any) {
-        return false;
-    }
-    if (at < length && (text[at] == 'e' || text[at] == 'E')) {
-        at++;
-        bool down = false;
-        if (at < length && (text[at] == '-' || text[at] == '+')) {
-            down = text[at] == '-';
-            at++;
-        }
-        if (at >= length || text[at] < '0' || text[at] > '9') {
-            return false;
-        }
-        int power = 0;
-        while (at < length && text[at] >= '0' && text[at] <= '9') {
-            if (power > 10000) {
-                return false;
-            }
-            power = power * 10 + (text[at] - '0');
-            at++;
-        }
-        exponent += down ? -power : power;
-    }
-    double value;
-    if (mantissa == 0) {
-        value = 0;
-    } else if (exponent >= 0) {
-        // A whole number: exact below 2^64, then rounded once by the
-        // conversion.
-        if (exponent > 19 || mantissa > UINT64_MAX / powers[exponent]) {
-            return false;
-        }
-        value = (double)(mantissa * powers[exponent]);
-    } else if (exponent >= -22 && mantissa <= (UINT64_C(1) << 53)) {
-        // Both exact as doubles: one division, rounded as IEEE 754 rounds.
-        static const double tens[] = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
-                                      1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
-                                      1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
-        value = (double)mantissa / tens[-exponent];
-    } else if (exponent >= -19) {
-        uint64_t divisor = powers[-exponent];
-        // The quotient (mantissa << shift) / divisor in [2^63, 2^64).
-        int shift = 63 + (64 - __builtin_clzll(divisor)) - (64 - __builtin_clzll(mantissa));
-        if (shift < 0) {
-            shift = 0;
-        }
-        unsigned __int128 numerator = (unsigned __int128)mantissa << shift;
-        unsigned __int128 quotient = numerator / divisor;
-        while (quotient < ((unsigned __int128)1 << 63)) {
-            shift++;
-            numerator <<= 1;
-            quotient = numerator / divisor;
-        }
-        while (quotient >= ((unsigned __int128)1 << 64)) {
-            shift--;
-            numerator >>= 1;
-            quotient = numerator / divisor;
-        }
-        bool sticky = numerator - quotient * divisor != 0;
-        uint64_t kept = (uint64_t)quotient >> 11;
-        uint64_t rest = (uint64_t)quotient & 0x7FF;
-        if (rest > 0x400 || (rest == 0x400 && (sticky || (kept & 1) != 0))) {
-            kept++;
-        }
-        // kept * 2^(11 - shift), a normal number (at least 10^-19).
-        int power = 11 - shift;
-        if (kept == (UINT64_C(1) << 53)) {
-            kept >>= 1;
-            power++;
-        }
-        uint64_t bits =
-            ((uint64_t)(1023 + 52 + power) << 52) | (kept & ((UINT64_C(1) << 52) - 1));
-        memcpy(&value, &bits, sizeof value);
-    } else {
-        return false;
-    }
-    *out = negative ? -value : value;
-    *used = at;
-    return true;
-#else
-    (void)text;
-    (void)length;
-    (void)used;
-    (void)out;
-    return false;
-#endif
-}
+// `vector_decimal`, reading a number of a vector's text, is in runtime.c
+// (`to_float` reads with it too).
 
 // The numbers of a vector's text, `[1,2.5,3]`, into `numbers` (of `*room`
 // numbers, grown as needed): their count, or -1 when the text is not a
@@ -2374,19 +2188,24 @@ static char *sqlite_vector_build(sqlite3 *db, Database *gate, VectorIndex *index
     return NULL;
 }
 
-// Brings the graph up to date with the changes the database recorded.
-static char *sqlite_vector_sync(sqlite3 *db, Database *gate, VectorIndex *index) {
+// Brings the graph up to date with the changes the database recorded. A
+// graph not built yet, or no longer up to date, is built in the background
+// (`vector_index_build_later`) and the search reads every row meanwhile, as
+// when there are more than `VECTOR_SYNC_INLINE` changes to take in; a graph
+// with many deleted nodes keeps serving while its successor is built.
+static char *sqlite_vector_sync(sqlite3 *db, Database *database, Database *gate,
+                                VectorIndex *index, bool background) {
     pthread_rwlock_rdlock(&index->lock);
-    bool built = index->built && !vector_index_worn(index);
+    bool built = index->built;
+    bool worn = vector_index_worn(index);
     int64_t seen = index->seen;
     pthread_rwlock_unlock(&index->lock);
     if (!built) {
-        if (!vector_index_claim(index)) {
-            return copy_text("the index is being built");
-        }
-        char *failure = sqlite_vector_build(db, gate, index);
-        pthread_mutex_unlock(&index->syncing);
-        return failure;
+        vector_index_build_later(database, index);
+        return copy_text("the index is being built");
+    }
+    if (worn) {
+        vector_index_build_later(database, index);
     }
     SqliteChanges bounds = {0};
     char *error = sqlite_vector_query(
@@ -2395,14 +2214,20 @@ static char *sqlite_vector_sync(sqlite3 *db, Database *gate, VectorIndex *index)
     if (error != NULL || !bounds.any || bounds.high <= seen) {
         return error;
     }
+    if (!background && bounds.high - seen > VECTOR_SYNC_INLINE) {
+        // Many changes (rows loaded in bulk): taken in in the background.
+        vector_index_build_later(database, index);
+        return copy_text("the index is taking in many changes");
+    }
     if (bounds.low > seen + 1) {
         // Changes were let go of before this program read them.
-        if (!vector_index_claim(index)) {
-            return copy_text("the index is being built");
+        pthread_rwlock_wrlock(&index->lock);
+        if (index->seen == seen) {
+            index->built = false;
         }
-        char *failure = sqlite_vector_build(db, gate, index);
-        pthread_mutex_unlock(&index->syncing);
-        return failure;
+        pthread_rwlock_unlock(&index->lock);
+        vector_index_build_later(database, index);
+        return copy_text("the index is being built");
     }
     SqliteChanges changes = {0};
     char *text = text_format(
@@ -2482,8 +2307,12 @@ static bool sqlite_vector_search(Connection *connection, const char *statement,
     // rows changed since it last did are added to those it proposes.
     SqliteChanges extra = {0};
     if (sqlite3_get_autocommit(db)) {
-        char *error = sqlite_vector_sync(db, gate, index);
+        char *error = sqlite_vector_sync(db, connection->database, gate, index, false);
         if (error != NULL) {
+            if (sql_log()) {
+                fprintf(stderr, "sql %s: the vector index of %s.%s is not used: %s\n",
+                        connection->database->name, index->table, index->column, error);
+            }
             free(error);
             return false;
         }
@@ -2493,6 +2322,7 @@ static bool sqlite_vector_search(Connection *connection, const char *statement,
         int64_t seen = index->seen;
         pthread_rwlock_unlock(&index->lock);
         if (!built) {
+            vector_index_build_later(connection->database, index);
             return false;
         }
         char *error = sqlite_vector_query(
@@ -4459,6 +4289,155 @@ static void vectors_made(Database *database, Connection *connection, const char 
         free(statements);
     }
     database->vectors = indexes;
+    // Each graph is built now, in the background, rather than at the first
+    // search: searches made meanwhile read every row.
+    for (size_t at = 0; at < indexes->count; at++) {
+        vector_index_build_later(database, &indexes->items[at]);
+    }
+}
+
+// MongoDB and Redis build their graphs in mongo.c and redis_tables.c.
+static char *mongo_vector_build(Database *database, VectorIndex *index);
+static char *redis_tables_vector_build(Connection *connection, VectorIndex *index);
+static char *redis_tables_vector_sync(Connection *connection, VectorIndex *index);
+
+typedef struct VectorBuild {
+    Database *database;
+    VectorIndex *index;
+} VectorBuild;
+
+static double vector_build_clock(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)now.tv_sec * 1000.0 + (double)now.tv_nsec / 1e6;
+}
+
+// A thread of its own building one graph, on a connection of its own (the
+// pool's; MongoDB's index keeps its own), holding `syncing` meanwhile.
+static void *vector_build_main(void *argument) {
+    VectorBuild *build = argument;
+    Database *database = build->database;
+    VectorIndex *index = build->index;
+    free(build);
+    double started = vector_build_clock();
+    pthread_mutex_lock(&index->syncing);
+    char *failure = NULL;
+    if (database->driver == DRIVER_MONGO) {
+        // The schema is made (or checked) first, under the database's lock.
+        pthread_mutex_lock(&database->lock);
+        pthread_mutex_unlock(&database->lock);
+        failure = mongo_vector_build(database, index);
+    } else {
+        // No schema: the database's first user made it, holding the lock
+        // this waits for.
+        // A graph already built only takes in the changes made since (many
+        // of them, or a search would have); one not built, worn or out of
+        // date is built from every row.
+        Connection *connection = NULL;
+        failure = connection_take(database, NULL, &connection);
+        if (failure == NULL) {
+            pthread_rwlock_rdlock(&index->lock);
+            bool current = index->built && !vector_index_worn(index);
+            pthread_rwlock_unlock(&index->lock);
+            bool sqlite = database->driver == DRIVER_SQLITE;
+            sqlite3 *db = sqlite ? ((Sqlite *)connection->handle)->db : NULL;
+            if (current) {
+                failure = sqlite ? sqlite_vector_sync(db, database, database, index, true)
+                                 : redis_tables_vector_sync(connection, index);
+                free(failure);
+                failure = NULL;
+                pthread_rwlock_rdlock(&index->lock);
+                current = index->built;
+                pthread_rwlock_unlock(&index->lock);
+            }
+            if (!current) {
+                failure = sqlite ? sqlite_vector_build(db, database, index)
+                                 : redis_tables_vector_build(connection, index);
+            }
+            connection_give_back(database, connection, connection->broken);
+        }
+    }
+    pthread_mutex_unlock(&index->syncing);
+    if (sql_log()) {
+        if (failure != NULL) {
+            fprintf(stderr, "sql %s: cannot build the vector index of %s.%s: %s\n",
+                    database->name, index->table, index->column, failure);
+        } else {
+            pthread_rwlock_rdlock(&index->lock);
+            size_t rows = index->graph.count - index->graph.deleted;
+            pthread_rwlock_unlock(&index->lock);
+            fprintf(stderr, "sql %s: built the vector index of %s.%s (%zu rows) in %.1f ms\n",
+                    database->name, index->table, index->column, rows,
+                    vector_build_clock() - started);
+        }
+    }
+    free(failure);
+    atomic_store_explicit(&index->building, false, memory_order_release);
+    return NULL;
+}
+
+// Builds an index's graph in the background, unless a build is under way
+// (or the index could not be set up).
+static void vector_index_build_later(Database *database, VectorIndex *index) {
+    if (database == NULL || index->table[0] == '\0' ||
+        atomic_exchange_explicit(&index->building, true, memory_order_acq_rel)) {
+        return;
+    }
+    VectorBuild *build = allocate_bytes(sizeof(VectorBuild));
+    build->database = database;
+    build->index = index;
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    pthread_t thread;
+    if (pthread_create(&thread, &attributes, vector_build_main, build) != 0) {
+        free(build);
+        atomic_store_explicit(&index->building, false, memory_order_release);
+    }
+    pthread_attr_destroy(&attributes);
+}
+
+typedef struct DatabaseOpen {
+    Database *database;
+    char *schema;
+} DatabaseOpen;
+
+static void *database_open_main(void *argument) {
+    DatabaseOpen *open = argument;
+    Connection *connection = NULL;
+    char *failure = connection_take(open->database, open->schema, &connection);
+    if (failure == NULL) {
+        connection_give_back(open->database, connection, false);
+    } else {
+        if (sql_log()) {
+            fprintf(stderr, "sql %s: cannot open the database at start: %s\n",
+                    open->database->name, failure);
+        }
+        free(failure);
+    }
+    free(open->schema);
+    free(open);
+    return NULL;
+}
+
+// Opens a database in the background (made or checked, its derived indexes
+// added and its vector indexes started), when the program starts.
+static void database_open_later(Database *database, const char *schema) {
+    if (database->ready) {
+        return;
+    }
+    DatabaseOpen *open = allocate_bytes(sizeof(DatabaseOpen));
+    open->database = database;
+    open->schema = copy_text(schema);
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    pthread_t thread;
+    if (pthread_create(&thread, &attributes, database_open_main, open) != 0) {
+        free(open->schema);
+        free(open);
+    }
+    pthread_attr_destroy(&attributes);
 }
 
 // Says which derived indexes the database has that this program does not

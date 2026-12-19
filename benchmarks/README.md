@@ -292,7 +292,7 @@ line and the job runner are the two places to look.
 same key, so they wait for each other. `references` reads 20 rows and the
 20 rows they reference in 2 queries.
 
-### Database rows, stores and JSON bodies (item 180)
+### Database rows, stores and JSON bodies (item 185)
 
 The app on cores 0-1 and the load on 2-3 (`taskset`), median of 5 runs of
 3 s; "cpu" is the app's CPU time per request in microseconds. Main 382b15c
@@ -433,6 +433,30 @@ What this shows, beyond the SQL numbers of item 161 below (this host is slower; 
 | 10 nearest, `(index)` | 502 | 450 | 549 | 663 | 3715 |
 
 The graph proposes the 40 nearest candidates (twice limit + skip when more), and the database measures those exactly, so results are the exact distances; recall@10 against exact search was 0.999 at 50,000 random vectors. The first search builds the graph, about a second per 10,000 vectors; changes made by other programs are followed (SQLite triggers into `dst_vector_changes`, a Redis stream, a MongoDB change stream). On MongoDB most of what is left is reading the 40 candidate vectors back as text.
+
+**Built at launch (item 180, 2026-12-19).** The graph is now built in the background when the program opens the database at start-up, rather than inside the first search; searches made before it is ready measure every row. The table above was measured before that change. A program restarted on 10,000 `Vector(64)` rows already there, searching for the 3 nearest at once, after 1.5 s, then again (ms, one run, same machine as above; the build itself takes about 0.77 s of one core):
+
+| | first search, at launch | second | after 1.5 s |
+| --- | --: | --: | --: |
+| SQLite, before | 770 | 0.5 | 0.9 |
+| SQLite, now | 18 | 13 | 0.9 |
+| Redis, before | 770 | 1.1 | 0.8 |
+| Redis, now | 49 | 45 | 1.1 |
+| MongoDB, before | 785 | 2.9 | 3.5 |
+| MongoDB, now | 136 | 130 | 3.9 |
+
+Rows loaded in bulk after launch (as `vectors.dst` does) are taken in by the graph in the background too, once a search finds more than 1,000 changes waiting: that search and those made meanwhile measure every row. With `vectors.dst`, the first search with `(index)` is now 0.8 ms on SQLite `:memory:` (its build waits for the insert block, then runs during the exact searches), 53 ms on Redis and 207 ms on MongoDB (exact), against 780 ms before on all three.
+
+**Redis references, MongoDB vector search (2026-12-19).** `database.dst` and `vectors.dst` on Redis and MongoDB, µs per call, median of 3, before (main 382b15c) and after:
+
+| step | Redis before | Redis after | MongoDB before | MongoDB after |
+| --- | --: | --: | --: | --: |
+| 500 rows + their references, batched | 14,842 | 5,847 | 4,595 | 4,583 |
+| 500 rows + a lookup per row (rewritten) | 16,542 | 7,593 | 6,299 | 6,612 |
+| insert 2 rows with a vector of 64 | 398 | 206 | 418 | 123 |
+| 10 nearest, `(index)`, graph ready | 683 | 498 | 3,607 | 1,259 |
+
+On Redis each of the 500 accounts was checked against `id IN (500 ids)` by walking the list (250,000 comparisons, each reading two numbers with `strtoll`): the list is now sorted once per statement and searched. The purchases' `limit(500)` read 1,016 rows (twice what it wanted, plus 16); it now reads 516 and doubles only when too few hold. On MongoDB the 40 rows the graph proposes were measured by an aggregation (`$map` and `$sum` per document, about 1.3 ms of the server's CPU a search); they are now read with `find` and measured by the program, as on SQLite and Redis. Both also gain from Floats written as text without printf (Ryu's shortest digits, about 20 times faster) and plain decimals read without `strtod`: a vector's 64 numbers go through text on the way in and out. The last row was measured after waiting for the graph built at launch (above).
 
 ### N+1 (item 161)
 
