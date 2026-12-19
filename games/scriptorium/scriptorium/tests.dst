@@ -1,0 +1,129 @@
+// Tests of the rules and of the app without a window: `dst test games/scriptorium`.
+
+from graphics import App
+from json import to_json
+from time import Instant, Duration
+from .economy import Ledger,
+    Monk,
+    Upgrade,
+    tap,
+    work,
+    buy_monk,
+    buy_upgrade,
+    catch_up,
+    offline_cap_seconds
+from .world import World, Msg, Tab, update, timers, starting_commands, save_key
+from .view import draw
+
+fun app() -> App<World, Msg> {
+    App(
+        World(),
+        draw,
+        update,
+        on_frame = Msg.Frame,
+        on_show = Msg.Shown,
+        on_hide = Msg.Hidden,
+        every = timers,
+        run = starting_commands(),
+    )
+}
+
+fun noon() -> Instant {
+    Instant.of_unix_seconds(1797681600)
+}
+
+@test
+fun ten_taps_sell_a_page() {
+    fun tapped(ledger: Ledger, index: Int) -> Ledger {
+        tap(ledger).ledger
+    }
+    ledger = (0..10).to_list().fold(Ledger(), tapped)
+    expect(ledger.pages_sold == 1.0)
+    expect(ledger.silver == 4.0)
+    expect(ledger.ink == 0.0)
+}
+
+@test
+fun monks_cost_more_each_time() {
+    rich = Ledger(silver = 1000.0)
+    expect(rich.monk_cost(Monk.Novice) == 15.0)
+    one = buy_monk(rich, Monk.Novice)
+    expect(one.novices == 1)
+    expect(one.silver == 985.0)
+    // 15 * 1.15 = 17.25, rounded up.
+    expect(one.monk_cost(Monk.Novice) == 18.0)
+    expect(buy_monk(Ledger(silver = 10.0), Monk.Novice).novices == 0)
+}
+
+@test
+fun upgrades_multiply() {
+    ledger = Ledger(silver = 100000.0, novices = 2, illuminators = 1)
+    upgraded = [
+        Upgrade.QuillOne,
+        Upgrade.QuillTwo,
+        Upgrade.VellumOne,
+        Upgrade.VellumTwo,
+        Upgrade.GoldLeaf,
+        Upgrade.StrongTea,
+    ].fold(ledger, buy_upgrade)
+    expect(upgraded.tap_lines() == 4.0)
+    expect(upgraded.page_price() == 4.0 * 1.5 * 2.0 * 2.0)
+    expect(upgraded.monk_rate(Monk.Novice) == 2.0)
+    // The second quill needs the first.
+    expect(buy_upgrade(Ledger(silver = 1000.0), Upgrade.QuillTwo).quill_two == false)
+}
+
+@test
+fun monks_write_over_time() {
+    ledger = Ledger(scribes = 1)
+    expect(work(ledger, 10.0).ledger.pages_sold == 4.0)
+}
+
+@test
+fun time_away_is_capped_at_eight_hours() {
+    ledger = Ledger(scribes = 1)
+    away = catch_up(ledger, 1000.0, 1000.0 + 24.0 * 3600.0).second
+    expect(away.seconds == offline_cap_seconds())
+    expect(away.lines == 4.0 * offline_cap_seconds())
+    expect(catch_up(ledger, 0.0, 5000.0).second.lines == 0.0)
+}
+
+@test
+fun a_save_is_read_and_time_away_counted() {
+    saved_at = noon().minus(Duration.of_hours(2))
+    saved = to_json(
+        Ledger(silver = 50.0, scribes = 1, saved_at = saved_at.unix_seconds().to_float()),
+    )
+    started = app().test(storage = [save_key() -> saved].to_map(), now = noon())
+    world = started.state
+    expect(world.loaded)
+    expect(world.ledger.lines_written == 4.0 * 7200.0)
+    expect(!(world.away is none))
+    expect(started.click(200.0, 400.0).state.away is none)
+}
+
+@test
+fun the_game_autosaves() {
+    started = app().test(now = noon()).send(Msg.TapPage).wait(10000)
+    stored = started.storage.get(save_key()) ?? ""
+    expect(stored.contains("\"lines_written\":1"))
+}
+
+@test
+fun hiding_saves() {
+    hidden = app().test(now = noon()).send(Msg.TapPage).send(Msg.TapPage).hide()
+    expect((hidden.storage.get(save_key()) ?? "").contains("\"lines_written\":2"))
+}
+
+@test
+fun a_broken_save_is_kept_aside() {
+    started = app().test(storage = [save_key() -> "not json"].to_map(), now = noon())
+    expect(started.state.loaded)
+    expect(started.state.ledger.silver == 0.0)
+    expect(started.storage.get("scriptorium-ledger-unreadable") == "not json")
+}
+
+@test
+fun tabs_switch() {
+    expect(app().test(now = noon()).send(Msg.ShowTab(Tab.Upgrades)).state.tab == Tab.Upgrades)
+}
