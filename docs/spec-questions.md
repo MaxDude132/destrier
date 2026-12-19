@@ -1689,3 +1689,35 @@ Build step 5 (the thread pool) needed these.
     - **`ui`'s `App` gains `server`:** in a window, a path (`/api/items`) goes to `server` + path. A page has the server it came from; a window has none, and guessing one (the build's URL, an environment variable) would ship a test server inside an app. Without `server`, a path answers status 0 with a sentence saying so. `upload` answers status 0 in a window (no file input there).
     - **Tests see the waiting fetches:** graphics' `AppTest` and `ui`'s window test gain `fetched()` (the URLs, oldest first) and `answer(status, body)`.
     - **Tests:** `tests/cases/run/ui_window_fetch.dst`, `tests/graphics.rs` (a window POSTs to a local server and keeps its answer).
+
+
+206. **Images from URLs in a window.** The second gap of [item 205](#item-205). Built on 2026-12-19:
+    - **graphics gains `download(url, done)`**, giving `Bytes?`: the request of `fetch`, its body passed back in base64 (events are text). `none` for no answer or a status that is not 2xx.
+    - **A window reads the images it shows** once each, by source, as it opens and after each step: whole URLs as they are, paths through `App(server = ...)`, `data:` URLs at once. Without `server` a path stays the outlined box. The bytes are kept for the window's life (no disk cache yet).
+    - **Size as a browser's `img`:** its own size, made smaller to fit the room; a style's `width` or `height` alone keeps its shape; both stretch it.
+    - **Tests:** a window test asks for the images as it opens; `fetched()` lists them and `answer_bytes(bytes)` answers. `tests/cases/run/ui_window_images.dst`, `tests/graphics.rs` (a window draws a PNG served by a local server).
+
+
+207. **Links to other sites in a window.** The third gap of [item 205](#item-205). Built on 2026-12-19:
+    - **graphics gains `open_url(url)`** (`Command.Open`): `xdg-open` on Linux, `open` on macOS, started with the URL as its own argument (no shell), reaped on a thread; in a page, `window.open` in a new tab.
+    - **Only `https:`, `http:`, `mailto:` and `tel:` URLs are opened** (`opens(url)`), so that a link from data an app shows cannot start a file or another app's scheme.
+    - **ui links, `go` and `replace` to such URLs open them**, and the window stays where it is (no history entry). A window test lists them in `opened`.
+    - **Tests:** `tests/cases/run/ui_window_links.dst`; `tests/graphics.rs` with `DESTRIER_OPEN_CAPTURE` (a file the runtime writes the opened URLs to instead).
+
+
+208. **Video and sound in a window.** The fourth gap of [item 205](#item-205). Built on 2026-12-19, on the option I recommended on Maxime's card (the `ffmpeg` program, not FFmpeg's libraries or built-in decoders only):
+    - **Decoding with the `ffmpeg` program:** one process writes the pictures (640 by 360, letterboxed, 30 a second, RGBA) to a pipe, another the sound (48 kHz stereo, 16-bit); `ffprobe` gives the length. It reads every format browsers play, across FFmpeg versions (its command line is stable; its library structures change at each major version). Found through `DESTRIER_FFMPEG`, then the program's folder, then the `PATH`.
+    - **graphics gains players:** `play_media`, `pause_media`, `seek_media`, `stop_media`, `media_picture(id)` (bytes standing for the current picture in a `sprite`, copied into the atlas when a new one comes) and `App.on_media` with `MediaState`. The sound goes to an SDL audio stream of its own (not the mixer of the sound module, which only a program calling `play` carries); what was heard is the clock the pictures follow, the wall clock without sound. Pausing stops reading the pipes, and ffmpeg waits; a seek starts the processes again from there.
+    - **ui `video` and `audio` in a window:** drawn with a bar of controls (play or pause, a track, the time, or the problem); a click plays or pauses, a click on the track seeks; the picture above the bar. A path source needs `App(server = ...)`. Window tests: `players` and `news(...)`.
+    - **`dst bundle`** ships `ffmpeg` and `ffprobe` from `DESTRIER_FFMPEG` beside the program when the app plays media, and says the app needs them otherwise.
+    - **Not done:** volume, full screen, subtitles, a picture before it plays (a poster); players in pages of graphics apps (`ui` pages use the browser's elements).
+    - **Tests:** `tests/cases/run/ui_window_media.dst`; `tests/graphics.rs` (a video served by a local server drawn in a captured frame); `tests/bundle.rs`.
+
+
+209. **Italic, tooltips, nested menus and input methods in a window.** The fifth gap of [item 205](#item-205), but for screen readers ([item 210](#item-210)). Built on 2026-12-19:
+    - **Italic leans:** graphics' `TextStyle` gains `slant` (x moves by that much of the height above the baseline; `label` and `paragraph` take it); ui draws italic at 0.2. The default font has no italic face, and a second font file would double its size for one look.
+    - **Tooltips** show in a small dark box under the pointer after it rests 600 ms on the widget (an `after` of the window), and go when it leaves or clicks. Widgets that take no clicks but have a tooltip are found under the pointer without taking clicks.
+    - **A menu among a menu's items** shows as an item with an arrow and opens beside it (`submenu` of the window, the outer menu staying `opened`); choosing an item closes both.
+    - **Input methods:** graphics gains `App.on_composing` (SDL's text editing events) and `text_area(x, y, width, height, cursor)` (SDL_SetTextInputArea). A ui window shows what is composed at the caret, underlined, over the text after it, and tells the system where the focused field is after each step when it moved. The default font covers Latin, Greek and Cyrillic only.
+    - **Window tests:** `hover(x, y)` and `compose(text)`.
+    - **Tests:** `tests/cases/run/ui_window_tips.dst`, `ui_window_menus.dst`, `ui_window_compose.dst`, `ui_rich.dst` (italic spans); `tests/graphics.rs` (slanted text leans).

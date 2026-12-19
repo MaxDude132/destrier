@@ -1,0 +1,38 @@
+scene #ffffff
+  rectangle 0,0 58.773x40 corners 6 fill #4062ed
+  text "File" at 16,8 width 26.773 size 16 line height 1.5 color #ffffff
+  text "Chose: " at 0,48 width 54.672 size 16 line height 1.5 color #1d2030
+  rectangle -3,47 206x94 corners 9 fill #0000000d
+  rectangle -2,46 204x92 corners 8 fill #0000000d
+  rectangle -1,45 202x90 corners 7 fill #0000000d
+  rectangle 0,44 200x88 corners 6 fill #ffffff stroke #d0d4dc 1
+  rectangle 0,48 200x40 fill #ffffff
+  text "New" at 12,56 width 34.898 size 16 line height 1.5 color #1d2030
+  rectangle 0,88 200x40 fill #ffffff
+  text "Export  ›" at 12,96 width 68.945 size 16 line height 1.5 color #1d2030
+
+scene #ffffff
+  rectangle 0,0 58.773x40 corners 6 fill #3b5bdb
+  text "File" at 16,8 width 26.773 size 16 line height 1.5 color #ffffff
+  text "Chose: " at 0,48 width 54.672 size 16 line height 1.5 color #1d2030
+  rectangle -3,47 206x94 corners 9 fill #0000000d
+  rectangle -2,46 204x92 corners 8 fill #0000000d
+  rectangle -1,45 202x90 corners 7 fill #0000000d
+  rectangle 0,44 200x88 corners 6 fill #ffffff stroke #d0d4dc 1
+  rectangle 0,48 200x40 fill #ffffff
+  text "New" at 12,56 width 34.898 size 16 line height 1.5 color #1d2030
+  rectangle 0,88 200x40 fill #e1e5ee
+  text "Export  ›" at 12,96 width 68.945 size 16 line height 1.5 color #1d2030
+  rectangle 201,87 206x54 corners 9 fill #0000000d
+  rectangle 202,86 204x52 corners 8 fill #0000000d
+  rectangle 203,85 202x50 corners 7 fill #0000000d
+  rectangle 204,84 200x48 corners 6 fill #ffffff stroke #d0d4dc 1
+  rectangle 204,88 200x40 fill #ffffff
+  text "PDF" at 216,96 width 31.172 size 16 line height 1.5 color #1d2030
+
+pdf
+scene #ffffff
+  rectangle 0,0 58.773x40 corners 6 fill #3b5bdb
+  text "File" at 16,8 width 26.773 size 16 line height 1.5 color #ffffff
+  text "Chose: pdf" at 0,48 width 85.703 size 16 line height 1.5 color #1d2030
+

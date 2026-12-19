@@ -139,6 +139,14 @@ fn bundle(settings: &Settings) -> Result<PathBuf, String> {
             Library::new("wgpu-native", &["libwgpu_native.so"])
         });
     }
+    // The players' programs (ffmpeg, ffprobe), when the app plays video or
+    // sound and DESTRIER_FFMPEG names a folder holding builds of them that
+    // run alone (static builds).
+    let source_text = std::fs::read_to_string(source).unwrap_or_default();
+    let plays = ["video(", "audio(", "play_media("]
+        .iter()
+        .any(|call| source_text.contains(call));
+    let tools = media_tools(plays && contains(b"ffprobe"));
     let made = if macos {
         let id = settings
             .id
@@ -157,6 +165,18 @@ fn bundle(settings: &Settings) -> Result<PathBuf, String> {
     } else {
         linux_bundle(folder, &name, &stem, &program, &libraries, icon)
     };
+    if let Ok(made) = &made {
+        let beside = if macos {
+            made.join("Contents").join("MacOS")
+        } else {
+            made.clone()
+        };
+        for tool in &tools {
+            let to = beside.join(tool.file_name().unwrap_or_default());
+            std::fs::copy(tool, &to)
+                .map_err(|error| format!("cannot copy {}: {error}", tool.display()))?;
+        }
+    }
     let _ = std::fs::remove_dir_all(&work);
     made
 }
@@ -231,6 +251,39 @@ impl Library {
                 .find(|path| path.is_file())
         })
     }
+}
+
+/// The ffmpeg and ffprobe programs to ship beside an app that `plays`
+/// video or sound: those of the folder DESTRIER_FFMPEG names; none (with a
+/// note) without it.
+fn media_tools(plays: bool) -> Vec<PathBuf> {
+    if !plays {
+        return Vec::new();
+    }
+    let Some(folder) = std::env::var_os("DESTRIER_FFMPEG").filter(|folder| !folder.is_empty())
+    else {
+        eprintln!(
+            "note: the app plays video or sound with ffmpeg: it needs ffmpeg and ffprobe \
+             installed, or set DESTRIER_FFMPEG to a folder of builds of them that run alone \
+             (static builds) to ship them inside the app"
+        );
+        return Vec::new();
+    };
+    let folder = PathBuf::from(folder);
+    ["ffmpeg", "ffprobe"]
+        .iter()
+        .map(|name| folder.join(name))
+        .filter(|path| {
+            let found = path.is_file();
+            if !found {
+                eprintln!(
+                    "warning: {} was not found: the app will need it installed",
+                    path.display()
+                );
+            }
+            found
+        })
+        .collect()
 }
 
 /// Copies the libraries into `into`, under the names the program tries

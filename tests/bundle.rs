@@ -233,3 +233,58 @@ fn a_bundle_says_when_its_icon_or_libraries_are_missing() {
             .is_file()
     );
 }
+
+#[test]
+fn a_bundle_ships_ffmpeg_for_an_app_that_plays_video() {
+    let work = work("media");
+    std::fs::write(
+        work.join("clip.dst"),
+        r##"from ui import App, Ui, Step, column, video
+
+enum Msg {
+    Nothing
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    column {
+        video("https://example.com/clip.mp4", "A clip")
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, view, update).start()
+"##,
+    )
+    .unwrap();
+    // Without DESTRIER_FFMPEG: a note, and none shipped.
+    let made = bundle(&work, "linux", &["clip.dst"]);
+    let errors = String::from_utf8_lossy(&made.stderr);
+    assert!(made.status.success(), "{errors}");
+    assert!(errors.contains("DESTRIER_FFMPEG"), "{errors}");
+    assert!(!work.join("clip-linux/ffmpeg").exists());
+    // With it: both, beside the program.
+    let tools = work.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    for name in ["ffmpeg", "ffprobe"] {
+        std::fs::write(tools.join(name), format!("not really {name}")).unwrap();
+    }
+    let made = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .args(["bundle", "clip.dst"])
+        .current_dir(&work)
+        .env("DESTRIER_BUNDLE_LAYOUT", "macos")
+        .env("DESTRIER_GRAPHICS_LIBRARIES", work.join("libraries"))
+        .env("DESTRIER_FFMPEG", &tools)
+        .output()
+        .expect("dst runs");
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let beside = work.join("Clip.app/Contents/MacOS");
+    assert_eq!(text(beside.join("ffmpeg")), "not really ffmpeg");
+    assert_eq!(text(beside.join("ffprobe")), "not really ffprobe");
+}

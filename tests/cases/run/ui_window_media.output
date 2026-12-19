@@ -1,0 +1,57 @@
+scene #ffffff
+  rectangle 0,0 480x270 corners 6 fill #000000
+  text "A red square" at 12,12 width 456 size 16 line height 1.5 color #cccccc
+  polygon 14,242 28,250 14,258 fill #ffffff
+  rectangle 44,248 312x4 corners 2 fill #ffffff4d
+  rectangle 44,248 0x4 corners 2 fill #3b5bdb
+  text "0:00" at 368,242 size 13 line height 1.2 color #ffffff
+  rectangle 0,278 300x40 corners 6 fill #f2f2f2
+  polygon 14,290 28,298 14,306 fill #1d2030
+  rectangle 44,296 132x4 corners 2 fill #1d20304d
+  rectangle 44,296 0x4 corners 2 fill #3b5bdb
+  text "0:00" at 188,290 size 13 line height 1.2 color #1d2030
+
+scene #ffffff
+  rectangle 0,0 480x270 corners 6 fill #000000
+  sprite image at 0,0 width 480 height 230
+  rectangle 14,242 5x16 fill #ffffff
+  rectangle 23,242 5x16 fill #ffffff
+  rectangle 44,248 312x4 corners 2 fill #ffffff4d
+  rectangle 44,248 0x4 corners 2 fill #3b5bdb
+  text "0:00" at 368,242 size 13 line height 1.2 color #ffffff
+  rectangle 0,278 300x40 corners 6 fill #f2f2f2
+  polygon 14,290 28,298 14,306 fill #1d2030
+  rectangle 44,296 132x4 corners 2 fill #1d20304d
+  rectangle 44,296 0x4 corners 2 fill #3b5bdb
+  text "0:00" at 188,290 size 13 line height 1.2 color #1d2030
+
+["play https://example.com/red.mp4"]
+scene #ffffff
+  rectangle 0,0 480x270 corners 6 fill #000000
+  sprite image at 0,0 width 480 height 230
+  rectangle 14,242 5x16 fill #ffffff
+  rectangle 23,242 5x16 fill #ffffff
+  rectangle 44,248 312x4 corners 2 fill #ffffff4d
+  rectangle 44,248 78x4 corners 2 fill #3b5bdb
+  text "0:30 / 2:00" at 368,242 size 13 line height 1.2 color #ffffff
+  rectangle 0,278 300x40 corners 6 fill #f2f2f2
+  polygon 14,290 28,298 14,306 fill #1d2030
+  rectangle 44,296 132x4 corners 2 fill #1d20304d
+  rectangle 44,296 0x4 corners 2 fill #3b5bdb
+  text "0:00" at 188,290 size 13 line height 1.2 color #1d2030
+
+["play https://example.com/red.mp4", "seek /red.mp4 60.0", "play https://example.com/song.mp3"]
+[]
+scene #ffffff
+  rectangle 0,0 480x270 corners 6 fill #000000
+  sprite image at 0,0 width 480 height 230
+  polygon 14,242 28,250 14,258 fill #ffffff
+  rectangle 44,248 312x4 corners 2 fill #ffffff4d
+  rectangle 44,248 0x4 corners 2 fill #3b5bdb
+  text "a path needs `App(server = ...)`" at 368,242 size 13 line height 1.2 color #ffffff
+  rectangle 0,278 300x40 corners 6 fill #f2f2f2
+  polygon 14,290 28,298 14,306 fill #1d2030
+  rectangle 44,296 132x4 corners 2 fill #1d20304d
+  rectangle 44,296 0x4 corners 2 fill #3b5bdb
+  text "0:00" at 188,290 size 13 line height 1.2 color #1d2030
+

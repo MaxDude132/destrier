@@ -564,6 +564,16 @@ fn serve_text(
     listener: std::net::TcpListener,
     body: &'static str,
 ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    serve_bytes(listener, "application/json", body.as_bytes())
+}
+
+/// Answers each HTTP request on `listener` with `body` of `kind`, until the
+/// test ends; the requests it got go to the list it gives.
+fn serve_bytes(
+    listener: std::net::TcpListener,
+    kind: &'static str,
+    body: &'static [u8],
+) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
     use std::io::{Read, Write};
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let kept = asked.clone();
@@ -597,11 +607,11 @@ fn serve_text(
             }
             let text = String::from_utf8_lossy(&request).to_string();
             kept.lock().unwrap().push(text);
-            let answer = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                 body.len()
             );
-            let _ = stream.write_all(answer.as_bytes());
+            let _ = stream.write_all(&[head.as_bytes(), body].concat());
         }
     });
     asked
@@ -662,4 +672,227 @@ App("", view, update, server = "http://127.0.0.1:{port}", run = [asked]).start()
             .contains("content-type: application/json")
     );
     assert!(requests[0].ends_with("{\"q\": 1}"), "{}", requests[0]);
+}
+
+/// A PNG of 40 by 20 red pixels.
+const RED_PNG: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 40, 0, 0, 0, 20, 8, 6,
+    0, 0, 0, 255, 70, 127, 187, 0, 0, 0, 47, 73, 68, 65, 84, 120, 156, 237, 206, 49, 13, 0, 0, 8,
+    192, 176, 249, 55, 13, 42, 200, 56, 118, 244, 47, 3, 243, 25, 118, 160, 96, 65, 59, 80, 176,
+    160, 29, 40, 88, 208, 14, 20, 44, 104, 7, 10, 94, 91, 137, 123, 58, 27, 68, 221, 189, 73, 0, 0,
+    0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+#[test]
+fn a_window_shows_images_from_its_server() {
+    let work = work("images");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = serve_bytes(listener, "image/png", RED_PNG);
+    std::fs::write(
+        work.join("gallery.dst"),
+        format!(
+            r##"from ui import App, Ui, Step, column, image
+
+enum Msg {{
+    Nothing
+}}
+
+fun view(state: Int) -> Ui<Msg> {{
+    column {{
+        image("/red.png", "Red", width = 80)
+    }}
+}}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {{
+    Step(state)
+}}
+
+App(0, view, update, server = "http://127.0.0.1:{port}").start()
+"##
+        ),
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "gallery.dst", 1) else {
+        return;
+    };
+    // 80 by 40 at the top left corner (stretched from 40 by 20), white
+    // under it.
+    assert!(
+        near(shot.at(70, 30), [0xff, 0, 0], 8),
+        "{:?}",
+        shot.at(70, 30)
+    );
+    assert!(
+        near(shot.at(70, 50), [0xff, 0xff, 0xff], 8),
+        "{:?}",
+        shot.at(70, 50)
+    );
+    let requests = asked.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].starts_with("GET /red.png HTTP/1.1\r\n"),
+        "{}",
+        requests[0]
+    );
+}
+
+#[test]
+fn a_window_opens_other_sites_in_the_browser() {
+    let work = work("open");
+    std::fs::write(
+        work.join("links.dst"),
+        r##"from ui import App, Ui, Step, column, text, go
+
+enum Msg {
+    Nothing
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    column {
+        text("Links")
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+asked = [go("https://example.com/a b"), go("file:///etc/passwd"), go("mailto:team@example.com")]
+App(0, view, update, run = asked).start()
+"##,
+    )
+    .unwrap();
+    let opened = work.join("opened.txt");
+    let variables = [("DESTRIER_OPEN_CAPTURE", opened.as_path())];
+    if capture_with(&work, "links.dst", 1, &variables).is_none() {
+        return;
+    }
+    assert_eq!(
+        std::fs::read_to_string(&opened).unwrap(),
+        "https://example.com/a b\nmailto:team@example.com\n"
+    );
+}
+
+#[test]
+fn a_player_draws_a_video_from_a_server() {
+    let work = work("video");
+    // A red video of two seconds with a tone, made by ffmpeg, which the
+    // players need.
+    let made = Command::new("ffmpeg")
+        .args([
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=320x180:d=2",
+        ])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=2",
+            "-shortest",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(work.join("red.mp4"))
+        .output();
+    if !made.is_ok_and(|made| made.status.success()) {
+        eprintln!("skipped: no ffmpeg here");
+        return;
+    }
+    let video: &'static [u8] = std::fs::read(work.join("red.mp4")).unwrap().leak();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    serve_bytes(listener, "video/mp4", video);
+    std::fs::write(
+        work.join("player.dst"),
+        format!(
+            r##"from graphics import App, Scene, Step, Color, MediaState, scene, sprite, play_media, media_picture, save
+
+enum Msg {{
+    News {{ state: MediaState }}
+}}
+
+fun draw(seen: String) -> Scene<Msg> {{
+    scene(background = Color.hex("#000000")) {{
+        sprite(media_picture("red"), width = 64.0, height = 36.0)
+    }}
+}}
+
+fun update(seen: String, message: Msg) -> Step<String, Msg> {{
+    match message {{
+        Msg.News {{ state }} => {{
+            told = "{{state.id}} {{state.playing}} {{state.duration}} {{state.problem}}"
+            Step(told, [save("news", told)])
+        }}
+    }}
+}}
+
+asked = play_media("http://127.0.0.1:{port}/red.mp4", id = "red")
+App("", draw, update, width = 64, height = 64, on_media = Msg.News, run = [asked]).start()
+"##
+        ),
+    )
+    .unwrap();
+    let data = work.join("data");
+    let variables = [("DESTRIER_APP_DATA", data.as_path())];
+    let Some(shot) = capture_with(&work, "player.dst", 3, &variables) else {
+        return;
+    };
+    // The picture (red) over the top 36 rows, black under it.
+    assert!(
+        near(shot.at(32, 18), [0xff, 0, 0], 12),
+        "{:?}",
+        shot.at(32, 18)
+    );
+    assert!(near(shot.at(32, 50), [0, 0, 0], 4), "{:?}", shot.at(32, 50));
+    let news = std::fs::read_to_string(data.join("news")).unwrap();
+    assert!(news.starts_with("red true 2."), "{news}");
+}
+
+#[test]
+fn slanted_text_leans_to_the_right() {
+    let work = work("slant");
+    std::fs::write(
+        work.join("lean.dst"),
+        r##"from graphics import App, Scene, Step, Color, scene, label
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    scene(background = Color.hex("#000000")) {
+        label("I", x = 20.0, y = 4.0, size = 48.0, color = Color.hex("#ffffff"), slant = 0.5)
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 64, height = 64).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "lean.dst", 1) else {
+        return;
+    };
+    // The leftmost lit pixel of a row.
+    let left = |y: usize| (0..64).find(|&x| shot.at(x, y)[0] > 128);
+    let rows: Vec<usize> = (0..64).filter(|&y| left(y).is_some()).collect();
+    let (top, bottom) = (rows[2], rows[rows.len() - 3]);
+    let lean = left(top).unwrap() as i64 - left(bottom).unwrap() as i64;
+    // Half the height between the rows, give or take.
+    let expected = (bottom - top) as i64 / 2;
+    assert!(
+        (lean - expected).abs() <= 3,
+        "top {top} at {:?}, bottom {bottom} at {:?}",
+        left(top),
+        left(bottom)
+    );
 }

@@ -34,6 +34,8 @@ static void sound_pause(bool paused);
 
 #ifndef DESTRIER_WEB
 #include <dlfcn.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include "webgpu/wgpu.h"
 // wgpu-native's own functions have no proc types in its header.
 typedef WGPUBool (*WGPUProcDevicePoll)(WGPUDevice device, WGPUBool wait,
@@ -78,7 +80,7 @@ enum {
     GRAPHICS_ELLIPSE = 12,    // transform fill(4) stroke(5) x y radius_x radius_y
     GRAPHICS_SPRITE = 13,     // transform tint(4) image x y width height part(4)
     GRAPHICS_LINE = 14,       // transform color(4) width closed count points(2 * count)
-    GRAPHICS_TEXT = 15,       // transform color(4) font size width align line_height x y count bytes(count)
+    GRAPHICS_TEXT = 15,       // transform color(4) font size width align line_height slant x y count bytes(count)
     GRAPHICS_CLIP = 16,       // transform x y width height: 2D items until UNCLIP drawn only inside
     GRAPHICS_UNCLIP = 17,
     GRAPHICS_BOX = 20,        // model material(9) width height depth
@@ -448,8 +450,23 @@ static void graphics_atlas_copy(const unsigned char *pixels, int32_t width, int3
     }
 }
 
-// The image `bytes` in the atlas, decoded and packed the first time.
+#ifndef DESTRIER_WEB
+static const GraphicsImage *graphics_media_image(const char *id, size_t length);
+#endif
+
+// The image `bytes` in the atlas, decoded and packed the first time. Bytes
+// of "\0media:" and a player's id stand for that player's picture.
 static const GraphicsImage *graphics_atlas_image(const String *bytes) {
+    static const GraphicsImage nothing = {0};
+    if (bytes->length >= 7 && memcmp(bytes->bytes, "\0media:", 7) == 0) {
+#ifndef DESTRIER_WEB
+        const GraphicsImage *picture =
+            graphics_media_image(bytes->bytes + 7, (size_t)(bytes->length - 7));
+        return picture != NULL ? picture : &nothing;
+#else
+        return &nothing;
+#endif
+    }
     uint64_t sample = graphics_sample(bytes);
     for (size_t index = 0; index < graphics_atlas.count; index++) {
         GraphicsImage *image = &graphics_atlas.images[index];
@@ -1645,8 +1662,9 @@ typedef struct GraphicsText {
 
 // Calls `glyph_at` for each glyph of `text`, with its box (left, top,
 // width, height) in the text's own space (from its top left corner, y
-// down, in the units of its size); gives the text's width and height.
-typedef void (*GraphicsGlyphAt)(void *context, const GraphicsGlyph *glyph, const double box[4]);
+// down, in the units of its size), then its line's baseline (y); gives the
+// text's width and height.
+typedef void (*GraphicsGlyphAt)(void *context, const GraphicsGlyph *glyph, const double box[5]);
 
 static void graphics_text_walk(const GraphicsText *text, GraphicsGlyphAt glyph_at, void *context,
                                double *width, double *height) {
@@ -1689,9 +1707,9 @@ static void graphics_text_walk(const GraphicsText *text, GraphicsGlyphAt glyph_a
                 const GraphicsGlyph *placed =
                     graphics_no_images ? NULL : graphics_glyph(font, text->font_number, glyph);
                 if (placed != NULL) {
-                    double box_at[4] = {pen + placed->left * glyph_unit,
+                    double box_at[5] = {pen + placed->left * glyph_unit,
                                         y + placed->top * glyph_unit, placed->width * glyph_unit,
-                                        placed->height * glyph_unit};
+                                        placed->height * glyph_unit, y};
                     glyph_at(context, placed, box_at);
                 }
                 pen += advance * unit;
@@ -1739,16 +1757,20 @@ typedef struct GraphicsText2D {
     const double *transform;
     const double *color;
     double x, y, width, height;
+    // Leaning to the right: x moves by this much of the height above the
+    // baseline.
+    double slant;
 } GraphicsText2D;
 
-static void graphics_glyph_2d(void *context, const GraphicsGlyph *glyph, const double box[4]) {
+static void graphics_glyph_2d(void *context, const GraphicsGlyph *glyph, const double box[5]) {
     GraphicsText2D *at = context;
     double corners[4][4];
     graphics_glyph_corners(glyph, box, corners);
     static const int order[6] = {0, 1, 2, 0, 2, 3};
     for (int index = 0; index < 6; index++) {
         const double *corner = corners[order[index]];
-        graphics_point_2d(at->frame, at->transform, at->x + corner[0], at->y + corner[1],
+        double leaned = at->slant * (box[4] - corner[1]);
+        graphics_point_2d(at->frame, at->transform, at->x + corner[0] + leaned, at->y + corner[1],
                           at->color, at->width, at->height, corner[2], corner[3], 2.0);
     }
 }
@@ -1763,7 +1785,7 @@ typedef struct GraphicsText3D {
 
 // A glyph of a 3D label: facing the eye, the label's box centered on its
 // point.
-static void graphics_glyph_3d(void *context, const GraphicsGlyph *glyph, const double box[4]) {
+static void graphics_glyph_3d(void *context, const GraphicsGlyph *glyph, const double box[5]) {
     GraphicsText3D *at = context;
     double corners[4][4];
     graphics_glyph_corners(glyph, box, corners);
@@ -1964,19 +1986,20 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             }
             break;
         case GRAPHICS_TEXT: {
-            GRAPHICS_NEED(18);
-            int64_t count = (int64_t)list[at + 17];
-            GRAPHICS_NEED(18 + count);
+            GRAPHICS_NEED(19);
+            int64_t count = (int64_t)list[at + 18];
+            GRAPHICS_NEED(19 + count);
             if (scene < 0 && !graphics_no_images) {
                 char *kept = NULL;
-                GraphicsText text = graphics_text_read(list + at + 10, count, list + at + 18, &kept);
-                GraphicsText2D drawn = {frame, list + at, list + at + 6, list[at + 15],
-                                        list[at + 16], width, height};
+                GraphicsText text = graphics_text_read(list + at + 10, count, list + at + 19, &kept);
+                GraphicsText2D drawn = {frame,         list + at, list + at + 6,
+                                        list[at + 16], list[at + 17], width,
+                                        height,        list[at + 15]};
                 double text_width = 0, text_height = 0;
                 graphics_text_walk(&text, graphics_glyph_2d, &drawn, &text_width, &text_height);
                 free(kept);
             }
-            at += 18 + count;
+            at += 19 + count;
             break;
         }
         case GRAPHICS_BOX:
@@ -2050,7 +2073,7 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
                 if (frame->picking) {
                     // A click anywhere on the label's box finds it.
                     static const GraphicsGlyph whole = {.width = 1, .height = 1};
-                    double box[4] = {0, 0, drawn.box_width, drawn.box_height};
+                    double box[5] = {0, 0, drawn.box_width, drawn.box_height, 0};
                     graphics_glyph_3d(&drawn, &whole, box);
                 } else {
                     double ignored_width = 0, ignored_height = 0;
@@ -2532,6 +2555,13 @@ typedef union SDLEvent {
     struct {
         uint32_t type, reserved;
         uint64_t timestamp;
+        uint32_t window;
+        const char *text;
+        int32_t start, length;
+    } editing;
+    struct {
+        uint32_t type, reserved;
+        uint64_t timestamp;
         uint32_t window, which;
         float x, y;
         uint32_t direction;
@@ -2558,6 +2588,7 @@ enum {
     SDL_EVENT_WINDOW_CLOSE_REQUESTED_TYPE = 0x210,
     SDL_EVENT_KEY_DOWN_TYPE = 0x300,
     SDL_EVENT_KEY_UP_TYPE = 0x301,
+    SDL_EVENT_TEXT_EDITING_TYPE = 0x302,
     SDL_EVENT_TEXT_INPUT_TYPE = 0x303,
     SDL_EVENT_MOUSE_MOTION_TYPE = 0x400,
     SDL_EVENT_MOUSE_BUTTON_DOWN_TYPE = 0x401,
@@ -2590,7 +2621,11 @@ static struct {
     void (*free)(void *memory);
     void *(*Metal_CreateView)(SDLWindow *window);
     void *(*Metal_GetLayer)(void *view);
+    bool (*SetTextInputArea)(SDLWindow *window, const int *rect, int cursor);
 } sdl;
+
+// The window, once open (for the input methods' area).
+static SDLWindow *graphics_window = NULL;
 
 #define GRAPHICS_WGPU_FUNCTIONS(X)            \
     X(CreateInstance)                         \
@@ -2723,6 +2758,7 @@ static void graphics_load_sdl(void) {
     // Only on macOS.
     *(void **)&sdl.Metal_CreateView = dlsym(library, "SDL_Metal_CreateView");
     *(void **)&sdl.Metal_GetLayer = dlsym(library, "SDL_Metal_GetLayer");
+    *(void **)&sdl.SetTextInputArea = dlsym(library, "SDL_SetTextInputArea");
 }
 
 static void graphics_load_wgpu(void) {
@@ -3601,6 +3637,8 @@ typedef struct {
     char *asked;
     char *body;
     size_t body_length;
+    // A download: the body in base64, in a "downloaded" event.
+    bool download;
 } GraphicsFetch;
 
 // The event of a fetch's answer: its status and body, or status 0 and why
@@ -3628,17 +3666,30 @@ static char *graphics_fetch_answer(GraphicsFetch *fetch) {
     if (answer == NULL) {
         const char *why = problem != NULL ? problem->bytes : "no answer";
         event = malloc(strlen(why) + 64);
-        sprintf(event, "fetched\n%lld\n0\n%s", fetch->number, why);
+        sprintf(event, "%s\n%lld\n0\n%s", fetch->download ? "downloaded" : "fetched",
+                fetch->number, why);
     } else {
         // "status line\nheaders\n\nbody": the status, then the body.
         const char *split = strstr(answer->bytes, "\n\n");
         const char *text = split != NULL ? split + 2 : answer->bytes + answer->length;
         size_t length = (size_t)(answer->bytes + answer->length - text);
         int status = atoi(answer->bytes);
+        String *encoded = NULL;
+        if (fetch->download) {
+            String *bytes = destrier_string_new(text, (int64_t)length);
+            encoded = destrier_bytes_to_base64(bytes, 0);
+            destrier_release(bytes);
+            text = encoded->bytes;
+            length = (size_t)encoded->length;
+        }
         event = malloc(length + 64);
-        int head = sprintf(event, "fetched\n%lld\n%d\n", fetch->number, status);
+        int head = sprintf(event, "%s\n%lld\n%d\n", fetch->download ? "downloaded" : "fetched",
+                           fetch->number, status);
         memcpy(event + head, text, length);
         event[head + (int)length] = '\0';
+        if (encoded != NULL) {
+            destrier_release(encoded);
+        }
         destrier_release(answer);
     }
     if (problem != NULL) {
@@ -3648,6 +3699,13 @@ static char *graphics_fetch_answer(GraphicsFetch *fetch) {
     free(fetch->body);
     free(fetch);
     return event;
+}
+
+static void *graphics_reap(void *argument) {
+    pid_t child = *(pid_t *)argument;
+    free(argument);
+    waitpid(child, NULL, 0);
+    return NULL;
 }
 
 static void *graphics_fetch_thread(void *argument) {
@@ -3664,9 +3722,10 @@ static void *graphics_fetch_thread(void *argument) {
 // off screen (captures, tests), where its answer comes before the next
 // frame.
 static void graphics_fetch(long long number, const char *asked, size_t asked_length,
-                           const char *body, size_t body_length) {
+                           const char *body, size_t body_length, bool download) {
     GraphicsFetch *fetch = malloc(sizeof(GraphicsFetch));
     fetch->number = number;
+    fetch->download = download;
     fetch->asked = strndup(asked, asked_length);
     fetch->body = malloc(body_length + 1);
     memcpy(fetch->body, body, body_length);
@@ -3688,6 +3747,603 @@ static void graphics_fetch(long long number, const char *asked, size_t asked_len
     char *event = graphics_fetch_answer(fetch);
     graphics_send(event);
     free(event);
+}
+
+// ----- Video and audio (`media_play` ...) --------------------------------------------
+//
+// Each player decodes its file with the `ffmpeg` program: one process
+// writes the pictures (640 by 360, letterboxed, 30 a second, RGBA) to a
+// pipe, another the sound (48 kHz stereo, 16-bit). A thread reads each:
+// the sound goes to an SDL audio stream of its own, and its clock (what was
+// heard) times the pictures; without sound, the wall clock does. Paused,
+// the threads stop reading, and ffmpeg waits on its full pipe. A seek
+// starts the processes again from there. `ffprobe` gives the length.
+// DESTRIER_FFMPEG names the folder holding them; else the program's own
+// folder (an app bundle's), else the PATH.
+
+#define MEDIA_WIDTH 640
+#define MEDIA_HEIGHT 360
+#define MEDIA_RATE 48000
+#define MEDIA_FRAME_BYTES ((size_t)MEDIA_WIDTH * MEDIA_HEIGHT * 4)
+
+typedef struct GraphicsMedia {
+    char *id;
+    char *url;
+    bool video;
+    pthread_mutex_t lock;
+    // Asked by the app.
+    bool playing;
+    // Seconds of the file where the processes started, and the processes.
+    double from;
+    pid_t video_child, audio_child;
+    int video_pipe, audio_pipe;
+    pthread_t video_thread, audio_thread;
+    bool threads_running;
+    bool stopping;
+    // The clock without sound: milliseconds played before the last start,
+    // and when it started (or -1 when paused).
+    double wall_played, wall_started;
+    // The sound: its stream, the bytes put in, whether any came, and
+    // whether it ended.
+    void *stream;
+    int64_t pushed;
+    bool sound;
+    bool sound_ended;
+    // The pictures: the last one shown and how many came; whether they
+    // ended.
+    unsigned char *front;
+    int64_t frames;
+    bool pictures_ended;
+    double duration;
+    char problem[256];
+    // Its place in the atlas, the atlas's generation then, and the picture
+    // copied there.
+    GraphicsImage image;
+    int32_t generation;
+    int64_t copied;
+    // What the app was last told.
+    double told_at;
+    int told_state;
+} GraphicsMedia;
+
+static GraphicsMedia **graphics_medias = NULL;
+static size_t graphics_media_count = 0;
+
+static struct {
+    bool loaded;
+    bool (*InitSubSystem)(uint32_t flags);
+    void *(*OpenAudioDeviceStream)(uint32_t device, const void *spec, void *callback,
+                                   void *data);
+    bool (*PutAudioStreamData)(void *stream, const void *data, int length);
+    int (*GetAudioStreamQueued)(void *stream);
+    bool (*ResumeAudioStreamDevice)(void *stream);
+    bool (*PauseAudioStreamDevice)(void *stream);
+    bool (*ClearAudioStream)(void *stream);
+    void (*DestroyAudioStream)(void *stream);
+} media_sdl;
+
+// The SDL audio functions, once; false when there are none (off screen,
+// no SDL).
+static bool graphics_media_sound_ready(void) {
+    if (media_sdl.loaded) {
+        return media_sdl.OpenAudioDeviceStream != NULL;
+    }
+    media_sdl.loaded = true;
+    if (!graphics_window_open) {
+        return false;
+    }
+    static const char *const names[] = {"libSDL3.so.0", "libSDL3.so", "libSDL3.0.dylib",
+                                        "libSDL3.dylib", NULL};
+    void *library = graphics_open(names);
+    if (library == NULL) {
+        return false;
+    }
+    *(void **)&media_sdl.InitSubSystem = dlsym(library, "SDL_InitSubSystem");
+    *(void **)&media_sdl.PutAudioStreamData = dlsym(library, "SDL_PutAudioStreamData");
+    *(void **)&media_sdl.GetAudioStreamQueued = dlsym(library, "SDL_GetAudioStreamQueued");
+    *(void **)&media_sdl.ResumeAudioStreamDevice = dlsym(library, "SDL_ResumeAudioStreamDevice");
+    *(void **)&media_sdl.PauseAudioStreamDevice = dlsym(library, "SDL_PauseAudioStreamDevice");
+    *(void **)&media_sdl.ClearAudioStream = dlsym(library, "SDL_ClearAudioStream");
+    *(void **)&media_sdl.DestroyAudioStream = dlsym(library, "SDL_DestroyAudioStream");
+    void *open = dlsym(library, "SDL_OpenAudioDeviceStream");
+    if (media_sdl.InitSubSystem == NULL || media_sdl.PutAudioStreamData == NULL ||
+        media_sdl.GetAudioStreamQueued == NULL || media_sdl.ResumeAudioStreamDevice == NULL ||
+        media_sdl.PauseAudioStreamDevice == NULL || media_sdl.ClearAudioStream == NULL ||
+        media_sdl.DestroyAudioStream == NULL || open == NULL ||
+        !media_sdl.InitSubSystem(0x10u /* SDL_INIT_AUDIO */)) {
+        return false;
+    }
+    *(void **)&media_sdl.OpenAudioDeviceStream = open;
+    return true;
+}
+
+// The path of the program `name` (ffmpeg, ffprobe) into `path`.
+static void graphics_media_tool(const char *name, char *path, size_t size) {
+    const char *given = getenv("DESTRIER_FFMPEG");
+    if (given != NULL && given[0] != '\0') {
+        snprintf(path, size, "%s/%s", given, name);
+        return;
+    }
+    char folders[8192] = "";
+    program_library_folders(folders, sizeof folders);
+    char *rest = folders;
+    for (char *folder = strsep(&rest, ":"); folder != NULL; folder = strsep(&rest, ":")) {
+        if (folder[0] == '\0') {
+            continue;
+        }
+        snprintf(path, size, "%s/%s", folder, name);
+        if (access(path, X_OK) == 0) {
+            return;
+        }
+    }
+    snprintf(path, size, "%s", name);
+}
+
+// Starts `arguments[0]` with its output on a pipe (its errors dropped):
+// the reading end, or -1.
+static int graphics_media_spawn(char *const arguments[], pid_t *child) {
+    int ends[2];
+    if (pipe(ends) != 0) {
+        return -1;
+    }
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, ends[1], 1);
+    posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addclose(&actions, ends[0]);
+    extern char **environ;
+    int failed = posix_spawnp(child, arguments[0], &actions, NULL, arguments, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(ends[1]);
+    if (failed != 0) {
+        close(ends[0]);
+        return -1;
+    }
+    return ends[0];
+}
+
+// Reads `length` bytes, all or none: false at the end.
+static bool graphics_media_read(int pipe_end, unsigned char *into, size_t length) {
+    size_t got = 0;
+    while (got < length) {
+        ssize_t read_now = read(pipe_end, into + got, length - got);
+        if (read_now < 0 && errno == EINTR) {
+            continue;
+        }
+        if (read_now <= 0) {
+            return false;
+        }
+        got += (size_t)read_now;
+    }
+    return true;
+}
+
+// Seconds played: by the sound heard when there is sound, else by the
+// wall clock. Under the player's lock.
+static double graphics_media_clock(GraphicsMedia *media) {
+    if (media->sound && media->stream != NULL) {
+        int queued = media_sdl.GetAudioStreamQueued(media->stream);
+        int64_t heard = media->pushed - (queued > 0 ? queued : 0);
+        return media->from + (double)heard / (MEDIA_RATE * 4.0);
+    }
+    double played = media->wall_played;
+    if (media->wall_started >= 0) {
+        played += graphics_now() - media->wall_started;
+    }
+    return media->from + played / 1000.0;
+}
+
+static void *graphics_media_pictures(void *argument) {
+    GraphicsMedia *media = argument;
+    unsigned char *back = malloc(MEDIA_FRAME_BYTES);
+    int64_t number = 0;
+    while (graphics_media_read(media->video_pipe, back, MEDIA_FRAME_BYTES)) {
+        // Shown when its time comes (the first at once).
+        for (;;) {
+            pthread_mutex_lock(&media->lock);
+            bool stopping = media->stopping;
+            bool due = number == 0 ||
+                       (media->playing && graphics_media_clock(media) >= media->from + number / 30.0);
+            if (due && !stopping) {
+                unsigned char *shown = media->front;
+                media->front = back;
+                back = shown != NULL ? shown : malloc(MEDIA_FRAME_BYTES);
+                media->frames++;
+            }
+            pthread_mutex_unlock(&media->lock);
+            if (stopping) {
+                free(back);
+                return NULL;
+            }
+            if (due) {
+                break;
+            }
+            usleep(4000);
+        }
+        number++;
+    }
+    pthread_mutex_lock(&media->lock);
+    media->pictures_ended = true;
+    pthread_mutex_unlock(&media->lock);
+    free(back);
+    return NULL;
+}
+
+static void *graphics_media_sounds(void *argument) {
+    GraphicsMedia *media = argument;
+    unsigned char piece[8192];
+    for (;;) {
+        // A quarter second ahead at most.
+        pthread_mutex_lock(&media->lock);
+        bool stopping = media->stopping;
+        bool full = media->stream != NULL &&
+                    media_sdl.GetAudioStreamQueued(media->stream) > MEDIA_RATE * 4 / 4;
+        bool waiting = !media->playing || full;
+        pthread_mutex_unlock(&media->lock);
+        if (stopping) {
+            return NULL;
+        }
+        if (waiting) {
+            usleep(10000);
+            continue;
+        }
+        ssize_t got = read(media->audio_pipe, piece, sizeof piece);
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        if (got <= 0) {
+            break;
+        }
+        // Whole frames: an odd byte waits for the next piece.
+        pthread_mutex_lock(&media->lock);
+        if (media->stream != NULL) {
+            media_sdl.PutAudioStreamData(media->stream, piece, (int)got);
+        }
+        media->pushed += got;
+        media->sound = true;
+        pthread_mutex_unlock(&media->lock);
+    }
+    pthread_mutex_lock(&media->lock);
+    media->sound_ended = true;
+    pthread_mutex_unlock(&media->lock);
+    return NULL;
+}
+
+// Stops the processes and threads of `media`.
+static void graphics_media_halt(GraphicsMedia *media) {
+    if (!media->threads_running) {
+        return;
+    }
+    pthread_mutex_lock(&media->lock);
+    media->stopping = true;
+    pthread_mutex_unlock(&media->lock);
+    if (media->video_child > 0) {
+        kill(media->video_child, SIGKILL);
+    }
+    if (media->audio_child > 0) {
+        kill(media->audio_child, SIGKILL);
+    }
+    if (media->video) {
+        pthread_join(media->video_thread, NULL);
+    }
+    pthread_join(media->audio_thread, NULL);
+    if (media->video_child > 0) {
+        waitpid(media->video_child, NULL, 0);
+        close(media->video_pipe);
+    }
+    if (media->audio_child > 0) {
+        waitpid(media->audio_child, NULL, 0);
+        close(media->audio_pipe);
+    }
+    media->video_child = media->audio_child = 0;
+    if (media->stream != NULL) {
+        media_sdl.ClearAudioStream(media->stream);
+    }
+    media->threads_running = false;
+    media->stopping = false;
+}
+
+static void *graphics_media_nothing(void *argument) {
+    return argument;
+}
+
+// Starts the processes and threads of `media` from `from` seconds.
+static void graphics_media_begin(GraphicsMedia *media, double from) {
+    graphics_media_halt(media);
+    char ffmpeg[4096];
+    graphics_media_tool("ffmpeg", ffmpeg, sizeof ffmpeg);
+    char start[64];
+    snprintf(start, sizeof start, "%.3f", from);
+    media->from = from;
+    media->pushed = 0;
+    media->sound = false;
+    media->sound_ended = false;
+    media->pictures_ended = !media->video;
+    media->wall_played = 0;
+    media->wall_started = media->playing ? graphics_now() : -1;
+    if (media->video) {
+        char *arguments[] = {ffmpeg,  "-nostdin", "-loglevel", "error", "-ss",
+                             start,   "-i",       media->url,  "-an",   "-vf",
+                             "scale=640:360:force_original_aspect_ratio=decrease,"
+                             "pad=640:360:(ow-iw)/2:(oh-ih)/2",
+                             "-r",    "30",       "-pix_fmt",  "rgba",  "-f",
+                             "rawvideo", "pipe:1", NULL};
+        media->video_pipe = graphics_media_spawn(arguments, &media->video_child);
+        if (media->video_pipe < 0) {
+            snprintf(media->problem, sizeof media->problem,
+                     "cannot start ffmpeg (%s): install it to play video and audio", ffmpeg);
+            media->video_child = 0;
+            return;
+        }
+    }
+    char *arguments[] = {ffmpeg, "-nostdin", "-loglevel", "error", "-ss", start,
+                         "-i",   media->url, "-vn",     "-ac",   "2",   "-ar",
+                         "48000", "-f",    "s16le",     "pipe:1", NULL};
+    media->audio_pipe = graphics_media_spawn(arguments, &media->audio_child);
+    if (media->audio_pipe < 0) {
+        snprintf(media->problem, sizeof media->problem,
+                 "cannot start ffmpeg (%s): install it to play video and audio", ffmpeg);
+        media->audio_child = 0;
+        media->sound_ended = true;
+    }
+    if (media->stream == NULL && graphics_media_sound_ready()) {
+        // SDL_AUDIO_S16LE, stereo.
+        int spec[3] = {0x8010, 2, MEDIA_RATE};
+        media->stream = media_sdl.OpenAudioDeviceStream(0xFFFFFFFFu, spec, NULL, NULL);
+    }
+    if (media->stream != NULL) {
+        if (media->playing) {
+            media_sdl.ResumeAudioStreamDevice(media->stream);
+        } else {
+            media_sdl.PauseAudioStreamDevice(media->stream);
+        }
+    }
+    if (media->video) {
+        pthread_create(&media->video_thread, NULL, graphics_media_pictures, media);
+    }
+    if (media->audio_child > 0) {
+        pthread_create(&media->audio_thread, NULL, graphics_media_sounds, media);
+    } else {
+        // (Joined as the others are.)
+        pthread_create(&media->audio_thread, NULL, graphics_media_nothing, NULL);
+    }
+    media->threads_running = true;
+    // Off screen (tests), the first picture before the next frame.
+    if (!graphics_window_open && media->video) {
+        for (int tries = 0; tries < 1000; tries++) {
+            pthread_mutex_lock(&media->lock);
+            bool shown = media->frames > 0 || media->pictures_ended;
+            pthread_mutex_unlock(&media->lock);
+            if (shown) {
+                break;
+            }
+            usleep(10000);
+        }
+    }
+}
+
+// The length of the file at `url` in seconds, by ffprobe; 0 when unknown.
+static double graphics_media_length(const char *url) {
+    char ffprobe[4096];
+    graphics_media_tool("ffprobe", ffprobe, sizeof ffprobe);
+    char *arguments[] = {ffprobe, "-v", "error", "-show_entries", "format=duration",
+                         "-of",   "csv=p=0", (char *)url, NULL};
+    pid_t child = 0;
+    int pipe_end = graphics_media_spawn(arguments, &child);
+    if (pipe_end < 0) {
+        return 0;
+    }
+    char text[128] = "";
+    size_t got = 0;
+    ssize_t read_now;
+    while (got < sizeof text - 1 && (read_now = read(pipe_end, text + got, sizeof text - 1 - got)) > 0) {
+        got += (size_t)read_now;
+    }
+    text[got] = '\0';
+    close(pipe_end);
+    waitpid(child, NULL, 0);
+    return strtod(text, NULL);
+}
+
+static GraphicsMedia *graphics_media_find(const char *id, size_t length) {
+    for (size_t index = 0; index < graphics_media_count; index++) {
+        if (strlen(graphics_medias[index]->id) == length &&
+            memcmp(graphics_medias[index]->id, id, length) == 0) {
+            return graphics_medias[index];
+        }
+    }
+    return NULL;
+}
+
+// A request of the app: "play", "pause", "seek" (to `seconds`) or "stop".
+// `asked` is "id\nurl\nvideo", `seconds` where to start.
+static void graphics_media_command(const char *what, const char *asked, size_t length,
+                                   double seconds) {
+    char *copy = strndup(asked, length);
+    char *rest = copy;
+    char *id = strsep(&rest, "\n");
+    char *url = rest != NULL ? strsep(&rest, "\n") : "";
+    bool video = rest != NULL && strcmp(rest, "1") == 0;
+    GraphicsMedia *media = graphics_media_find(id, strlen(id));
+    if (media == NULL) {
+        if (strcmp(what, "play") != 0 && strcmp(what, "seek") != 0) {
+            free(copy);
+            return;
+        }
+        media = calloc(1, sizeof(GraphicsMedia));
+        media->id = strdup(id);
+        media->url = strdup(url);
+        media->video = video;
+        media->wall_started = -1;
+        media->told_state = -1;
+        pthread_mutex_init(&media->lock, NULL);
+        media->duration = graphics_media_length(url);
+        graphics_medias = realloc(graphics_medias, sizeof(GraphicsMedia *) * (graphics_media_count + 1));
+        graphics_medias[graphics_media_count++] = media;
+    }
+    if (strcmp(what, "play") == 0) {
+        bool ended = media->threads_running && media->pictures_ended && media->sound_ended;
+        pthread_mutex_lock(&media->lock);
+        bool was = media->playing;
+        media->playing = true;
+        if (!was && media->wall_started < 0) {
+            media->wall_started = graphics_now();
+        }
+        pthread_mutex_unlock(&media->lock);
+        if (!media->threads_running || ended) {
+            graphics_media_begin(media, ended ? 0 : media->from);
+        } else if (media->stream != NULL) {
+            media_sdl.ResumeAudioStreamDevice(media->stream);
+        }
+    } else if (strcmp(what, "pause") == 0) {
+        pthread_mutex_lock(&media->lock);
+        if (media->playing && media->wall_started >= 0) {
+            media->wall_played += graphics_now() - media->wall_started;
+        }
+        media->wall_started = -1;
+        media->playing = false;
+        pthread_mutex_unlock(&media->lock);
+        if (media->stream != NULL) {
+            media_sdl.PauseAudioStreamDevice(media->stream);
+        }
+    } else if (strcmp(what, "seek") == 0) {
+        graphics_media_begin(media, seconds < 0 ? 0 : seconds);
+    } else if (strcmp(what, "stop") == 0) {
+        graphics_media_halt(media);
+        pthread_mutex_lock(&media->lock);
+        media->playing = false;
+        media->wall_started = -1;
+        media->from = 0;
+        pthread_mutex_unlock(&media->lock);
+    }
+    media->told_at = -1e9;
+    free(copy);
+}
+
+// The picture of the player `id` in the atlas, copied when a new one came;
+// NULL before the first.
+static const GraphicsImage *graphics_media_image(const char *id, size_t length) {
+    GraphicsMedia *media = graphics_media_find(id, length);
+    if (media == NULL) {
+        return NULL;
+    }
+    pthread_mutex_lock(&media->lock);
+    if (media->front == NULL) {
+        pthread_mutex_unlock(&media->lock);
+        return NULL;
+    }
+    if (media->image.width == 0 || media->generation != graphics_atlas.generation) {
+        if (graphics_atlas.pixels == NULL) {
+            graphics_atlas.pixels = calloc((size_t)GRAPHICS_ATLAS * GRAPHICS_ATLAS, 4);
+        }
+        int32_t x = 0, y = 0;
+        if (!graphics_atlas_place(MEDIA_WIDTH, MEDIA_HEIGHT, &x, &y)) {
+            graphics_atlas_clear();
+            graphics_atlas_place(MEDIA_WIDTH, MEDIA_HEIGHT, &x, &y);
+        }
+        media->image = (GraphicsImage){.x = x, .y = y, .width = MEDIA_WIDTH, .height = MEDIA_HEIGHT};
+        media->generation = graphics_atlas.generation;
+        media->copied = -1;
+    }
+    if (media->copied != media->frames) {
+        graphics_atlas_copy(media->front, MEDIA_WIDTH, MEDIA_HEIGHT, media->image.x,
+                            media->image.y);
+        media->copied = media->frames;
+    }
+    pthread_mutex_unlock(&media->lock);
+    return &media->image;
+}
+
+// Tells the app how each player is doing, when it changed or each quarter
+// second while it plays ("media id state position duration problem",
+// state 0 paused, 1 playing, 2 ended); whether a player shows a new
+// picture (to draw again).
+static bool graphics_media_tell(void) {
+    bool drawn = false;
+    for (size_t index = 0; index < graphics_media_count; index++) {
+        GraphicsMedia *media = graphics_medias[index];
+        pthread_mutex_lock(&media->lock);
+        bool ended = media->threads_running && media->pictures_ended && media->sound_ended &&
+                     (media->stream == NULL || !media->sound ||
+                      media_sdl.GetAudioStreamQueued(media->stream) <= 0);
+        if (ended && media->playing) {
+            media->playing = false;
+            if (media->wall_started >= 0) {
+                media->wall_played += graphics_now() - media->wall_started;
+            }
+            media->wall_started = -1;
+        }
+        int state = ended ? 2 : media->playing ? 1 : 0;
+        double position = graphics_media_clock(media);
+        if (media->duration > 0 && position > media->duration) {
+            position = media->duration;
+        }
+        drawn = drawn || (media->video && media->copied != media->frames && media->front != NULL);
+        double now = graphics_now();
+        bool tell = state != media->told_state || (state == 1 && now - media->told_at >= 250);
+        char event[512];
+        if (tell) {
+            snprintf(event, sizeof event, "media\n%s\n%d\n%.3f\n%.3f\n%s", media->id, state,
+                     position, media->duration, media->problem);
+            media->told_state = state;
+            media->told_at = now;
+        }
+        pthread_mutex_unlock(&media->lock);
+        if (tell) {
+            graphics_send(event);
+            drawn = true;
+        }
+    }
+    return drawn;
+}
+
+// Whether a player plays (the loop then wakes often).
+static bool graphics_media_playing(void) {
+    for (size_t index = 0; index < graphics_media_count; index++) {
+        if (graphics_medias[index]->playing) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Opens `url` (a web page, `mailto:` or `tel:`, checked by `opens` in
+// graphics.dst) with the system's opener, as its own argument, never
+// through a shell. DESTRIER_OPEN_CAPTURE names a file that gets the URL, a
+// line each, instead (tests).
+static void graphics_open_url(const char *url, size_t length) {
+    char *copied = strndup(url, length);
+    const char *capture = getenv("DESTRIER_OPEN_CAPTURE");
+    if (capture != NULL && capture[0] != '\0') {
+        FILE *file = fopen(capture, "a");
+        if (file != NULL) {
+            fprintf(file, "%s\n", copied);
+            fclose(file);
+        }
+    } else if (graphics_window_open) {
+#ifdef __APPLE__
+        char *arguments[] = {"open", copied, NULL};
+#else
+        char *arguments[] = {"xdg-open", copied, NULL};
+#endif
+        extern char **environ;
+        pid_t child;
+        if (posix_spawnp(&child, arguments[0], NULL, NULL, arguments, environ) == 0) {
+            // Reaped on a thread of its own, so that no zombie is left.
+            pthread_t reaper;
+            pid_t *kept = malloc(sizeof(pid_t));
+            *kept = child;
+            if (pthread_create(&reaper, NULL, graphics_reap, kept) == 0) {
+                pthread_detach(reaper);
+            } else {
+                free(kept);
+            }
+        } else {
+            fprintf(stderr, "graphics: cannot open %s: no `%s` here\n", copied, arguments[0]);
+        }
+    }
+    free(copied);
 }
 
 // Sends the answers of the fetches that came back; whether there were
@@ -3729,7 +4385,7 @@ static int32_t graphics_timer_wait(void) {
             soonest = graphics_periods[index].due;
         }
     }
-    int32_t fetching = graphics_fetches_running() ? 10 : -1;
+    int32_t fetching = graphics_fetches_running() || graphics_media_playing() ? 10 : -1;
     if (soonest < 0) {
         return fetching;
     }
@@ -3811,7 +4467,28 @@ static void graphics_serve(void) {
                          (long long)now.tv_sec * 1000000000LL + (long long)now.tv_nsec);
                 graphics_send(event);
             } else if (strcmp(kind, "fetch") == 0) {
-                graphics_fetch(number, key, (size_t)key_length, value, (size_t)value_length);
+                graphics_fetch(number, key, (size_t)key_length, value, (size_t)value_length,
+                               false);
+            } else if (strcmp(kind, "download") == 0) {
+                graphics_fetch(number, key, (size_t)key_length, value, (size_t)value_length, true);
+            } else if (strcmp(kind, "play") == 0 || strcmp(kind, "pause") == 0 ||
+                       strcmp(kind, "seek") == 0 || strcmp(kind, "stop") == 0) {
+                // The player as the key, the seconds as the value.
+                char seconds[64] = "";
+                snprintf(seconds, sizeof seconds, "%.*s", (int)value_length, value);
+                graphics_media_command(kind, key, (size_t)key_length, strtod(seconds, NULL));
+            } else if (strcmp(kind, "text_area") == 0) {
+                // "x y width height cursor": where the input methods'
+                // windows go (by the text being typed).
+                double area[5] = {0};
+                if (sscanf(key, "%lf %lf %lf %lf %lf", &area[0], &area[1], &area[2], &area[3],
+                           &area[4]) == 5 &&
+                    graphics_window != NULL && sdl.SetTextInputArea != NULL) {
+                    int rect[4] = {(int)area[0], (int)area[1], (int)area[2], (int)area[3]};
+                    sdl.SetTextInputArea(graphics_window, rect, (int)area[4]);
+                }
+            } else if (strcmp(kind, "open") == 0) {
+                graphics_open_url(key, (size_t)key_length);
             } else if (strcmp(kind, "copy") == 0) {
                 graphics_copy(key, (size_t)key_length);
             } else if (strcmp(kind, "paste") == 0) {
@@ -3873,6 +4550,7 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
             // Time moves on a frame at a time, and timers come when due.
             graphics_captured_time = (index + 1) * 1000.0 / 60.0;
             graphics_fire_timers();
+            graphics_media_tell();
             if (!settings.frames) {
                 continue;
             }
@@ -3907,6 +4585,7 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
     }
     // Typed text as text events (`on_text`), with the system's input methods.
     sdl.StartTextInput(window);
+    graphics_window = window;
     graphics_window_open = true;
     // The window's surface, by the system's kind of window.
     const char *driver = sdl.GetCurrentVideoDriver();
@@ -4037,6 +4716,16 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
                 snprintf(event, sizeof event, "%s\n%s",
                          happened.type == SDL_EVENT_KEY_DOWN_TYPE ? "key_down" : "key_up", key);
                 break;
+            case SDL_EVENT_TEXT_EDITING_TYPE: {
+                // What an input method is composing ("" when it ends).
+                const char *composing = happened.editing.text != NULL ? happened.editing.text : "";
+                char *edited = malloc(strlen(composing) + 16);
+                sprintf(edited, "composing\n%s", composing);
+                graphics_send(edited);
+                free(edited);
+                changed = true;
+                break;
+            }
             case SDL_EVENT_TEXT_INPUT_TYPE:
                 if (happened.text.text != NULL) {
                     char *typed = malloc(strlen(happened.text.text) + 8);
@@ -4081,6 +4770,9 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
             changed = true;
         }
         if (graphics_send_answers()) {
+            changed = true;
+        }
+        if (graphics_media_tell()) {
             changed = true;
         }
         uint64_t now = sdl.GetTicksNS();

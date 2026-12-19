@@ -156,6 +156,9 @@ class TextStyle {
     font: Bytes? = none
     align: Align = Align.Left
     line_height: Float = 1.25
+    // Leans the letters to the right by this much of their height (0.2
+    // for italic), for fonts with no italic face. Drawn in 2D only.
+    slant: Float = 0.0
 }
 
 // How the lines of a text are aligned in its box.
@@ -305,8 +308,9 @@ fun label<M>(
     align: Align = Align.Left,
     line_height: Float = 1.25,
     on_click: M? = none,
+    slant: Float = 0.0,
 ) -> Drawing<M> {
-    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height), none, color, listed(on_click))
+    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant), none, color, listed(on_click))
 }
 
 // Text wrapped to lines at most `width` pixels wide, broken between words
@@ -324,8 +328,9 @@ fun paragraph<M>(
     align: Align = Align.Left,
     line_height: Float = 1.25,
     on_click: M? = none,
+    slant: Float = 0.0,
 ) -> Drawing<M> {
-    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height), width, color, listed(on_click))
+    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant), width, color, listed(on_click))
 }
 
 // The size of `text` as `label` (or, given a `width`, `paragraph`) draws
@@ -788,6 +793,15 @@ enum Command<M> {
         headers: Map<String, String>
         done: (Fetched) -> M
     }
+    // Reads the file at `url`, as bytes (see `download`).
+    Download { url: String, done: (Bytes?) -> M }
+    // Opens `url` in the system's browser (see `open_url`).
+    Open { url: String }
+    // Where the text being typed is (see `text_area`).
+    TextArea { x: Float, y: Float, width: Float, height: Float, cursor: Float }
+    // Plays, pauses, moves or stops a video or sound player (see
+    // `play_media`).
+    Media { action: String, id: String, url: String, video: Bool, seconds: Float }
 
     // A sound command, as one of the app's: `[play(asset("ding.ogg"))]`.
     fun from(sound: SoundCommand) -> Command<M> {
@@ -859,6 +873,80 @@ fun fetch<M>(
     Command.Fetch(method, url, body, headers, done)
 }
 
+// Reads the file at `url` (an image to draw with `sprite`, a sound) and
+// sends `done` of its bytes, or of `none` when there is no answer or it is
+// not a success. It runs beside the app, as `fetch` does.
+fun download<M>(url: String, done: (Bytes?) -> M) -> Command<M> {
+    Command.Download(url, done)
+}
+
+// Opens `url` with the system's own app for it: a web page (`https://...`)
+// in the browser, `mailto:` in the mail app, `tel:` to call. Other kinds of
+// URLs (files, other apps' schemes) are not opened. In a page, a new tab.
+fun open_url<M>(url: String) -> Command<M> {
+    Command.Open(url)
+}
+
+// Tells the system's input methods (for languages typed in several
+// keystrokes, such as Chinese or Japanese) where the text being typed is,
+// so that their windows of candidates show by it: the box of the field and
+// the caret's x in it. Nothing in a page.
+fun text_area<M>(x: Float, y: Float, width: Float, height: Float, cursor: Float = 0.0) -> Command<M> {
+    Command.TextArea(x, y, width, height, cursor)
+}
+
+// Whether `open_url` opens `url`: web pages, mail and phone numbers.
+fun opens(url: String) -> Bool {
+    lower = url.lowercase()
+    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:") || lower.starts_with("tel:")
+}
+
+// Plays the video or sound file at `url` (a file of any kind `ffmpeg`
+// reads: MP4, WebM, MP3, Ogg...) in the player `id` (the URL when empty),
+// from where it was paused (the start the first time, and after it
+// ended). A video's picture is drawn with `sprite(media_picture(id), ...)`;
+// its sound, and a sound file's, go to the speakers. `on_media` tells how
+// it is doing. On the desktop only: it needs the `ffmpeg` program (see the
+// graphics docs); in a page, pages show `video` and `audio` elements.
+fun play_media<M>(url: String, video: Bool = true, id: String = "") -> Command<M> {
+    Command.Media("play", if id == "" { url } else { id }, url, video, 0.0)
+}
+
+// Pauses the player `id`.
+fun pause_media<M>(id: String) -> Command<M> {
+    Command.Media("pause", id, "", false, 0.0)
+}
+
+// Moves the player `id` to `seconds` from the start of `url`, playing on if
+// it played.
+fun seek_media<M>(url: String, seconds: Float, video: Bool = true, id: String = "") -> Command<M> {
+    Command.Media("seek", if id == "" { url } else { id }, url, video, seconds)
+}
+
+// Stops the player `id`: the next `play_media` starts again from the start.
+fun stop_media<M>(id: String) -> Command<M> {
+    Command.Media("stop", id, "", false, 0.0)
+}
+
+// Stands for the picture the player `id` shows now, in a `sprite` (640 by
+// 360 pixels, the video letterboxed in it); nothing is drawn before its
+// first picture.
+fun media_picture(id: String) -> Bytes {
+    (Bytes.from_list([0]) ?? "".to_bytes()) + "media:{id}".to_bytes()
+}
+
+// How a player of `play_media` is doing: where it is and how long its file
+// is, in seconds (0 when unknown), and why it cannot play (`ffmpeg`
+// missing), empty when it can.
+class MediaState {
+    id: String
+    playing: Bool
+    ended: Bool
+    position: Float
+    duration: Float
+    problem: String = ""
+}
+
 // A repeating timer of `App.every`: `message` every `milliseconds`.
 class Every<M> {
     milliseconds: Int
@@ -921,6 +1009,13 @@ class App<S, M> {
     // hidden.
     every: ((S) -> List<Every<M>>)? = none
     run: List<Command<M>> = []
+    // The text an input method composes (for languages typed in several
+    // keystrokes) before it is typed: shown where it will go; "" when it
+    // is typed (`on_text`) or given up.
+    on_composing: ((String) -> M)? = none
+    // How the video and sound players are doing (see `play_media`): sent
+    // when one starts, pauses or ends, and a few times a second as it plays.
+    on_media: ((MediaState) -> M)? = none
 
     // Opens the window (or, in a page, fills the canvas) and runs the app
     // until it is closed or quits.
@@ -970,11 +1065,13 @@ class AppTest<S, M> {
     // The fetches waiting for an answer (see `answer`), oldest first.
     fetches: List<Command<M>> = []
 
-    // The URLs the waiting fetches ask, oldest first: "GET https://...".
+    // The URLs the waiting fetches and downloads ask, oldest first: "GET
+    // https://...".
     fun fetched() -> List<String> {
         fun asked(command: Command<M>) -> String {
             match command {
                 Command.Fetch { method, url, .. } => "{method} {url}"
+                Command.Download { url, .. } => "GET {url}"
                 _ => ""
             }
         }
@@ -982,14 +1079,18 @@ class AppTest<S, M> {
     }
 
     // The app after the oldest waiting fetch got an answer of `status` and
-    // `body` (status 0: no answer, `body` saying why); unchanged when none
-    // waits.
+    // `body` (status 0: no answer, `body` saying why); a download gets
+    // `body`'s bytes for a 2xx status. Unchanged when none waits.
     fun answer(status: Int, body: String) -> AppTest<S, M> {
+        rest = self.fetches.skip(1)
         match self.fetches.first() {
             Command.Fetch { done, .. } => {
                 fetched = if status == 0 { Fetched(0, "", problem = body) } else { Fetched(status, body) }
-                rest = self.fetches.skip(1)
                 self.with(fetches = rest).send(done(fetched))
+            }
+            Command.Download { done, .. } => {
+                bytes: Bytes? = if status >= 200 && status < 300 { body.to_bytes() } else { none }
+                self.with(fetches = rest).send(done(bytes))
             }
             _ => self
         }
@@ -1147,6 +1248,7 @@ private fun served<S, M>(test: AppTest<S, M>) -> AppTest<S, M> {
                 sofar.with(timers = sofar.timers.append(Timer(sofar.waited + milliseconds, message)))
             }
             Command.Fetch { .. } => sofar.with(fetches = sofar.fetches.append(command))
+            Command.Download { .. } => sofar.with(fetches = sofar.fetches.append(command))
             _ => sofar.with(run = sofar.run.append(command))
         }
     }
@@ -1275,6 +1377,16 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
             Command.Save { key, value } => sofar.with(text = sofar.text + request("save", 0, key, value))
             Command.Remove { key } => sofar.with(text = sofar.text + request("remove", 0, key, ""))
             Command.Copy { text } => sofar.with(text = sofar.text + request("copy", 0, text, ""))
+            Command.Media { action, id, url, video, seconds } => {
+                flag = if video { "1" } else { "0" }
+                sofar.with(text = sofar.text + request(action, 0, "{id}\n{url}\n{flag}", "{seconds}"))
+            }
+            Command.TextArea { x, y, width, height, cursor } => sofar.with(text = sofar.text + request("text_area", 0, "{x} {y} {width} {height} {cursor}", ""))
+            Command.Open { url } => if opens(url) && !url.contains("\n") {
+                sofar.with(text = sofar.text + request("open", 0, url, ""))
+            } else {
+                sofar
+            }
             Command.Paste { .. } => {
                 waiting = sofar.running.waiting.with(at, command)
                 Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("paste", at, "", ""))
@@ -1297,6 +1409,12 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
                 waiting = sofar.running.waiting.with(at, command)
                 asked = "{method} {url}\n{fetch_headers(body, headers)}"
                 Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("fetch", at, asked, body))
+            }
+            // "download number": "GET URL" as the key; the answer's body
+            // comes back in base64.
+            Command.Download { url, .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("download", at, "GET {url}\n", ""))
             }
             _ => sofar
         }
@@ -1400,6 +1518,11 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
             none => none
             make => make(lines.skip(1).join("\n"))
         }
+        // "composing text": an input method's text not typed yet.
+        "composing" => match app.on_composing {
+            none => none
+            make => make(lines.skip(1).join("\n"))
+        }
         // "pasted number text".
         "pasted" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
             Command.Paste { done } => done(lines.skip(2).join("\n"))
@@ -1452,6 +1575,24 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
                 status = (lines.get(2) ?? "").to_int() ?? 0
                 text = lines.skip(3).join("\n")
                 done(if status == 0 { Fetched(0, "", problem = text) } else { Fetched(status, text) })
+            }
+            _ => none
+        }
+        // "media id state position duration problem": a player's news,
+        // state 0 paused, 1 playing, 2 ended.
+        "media" => match app.on_media {
+            none => none
+            make => {
+                state = lines.get(2) ?? "0"
+                make(MediaState(lines.get(1) ?? "", state == "1", state == "2", number(lines, 3), number(lines, 4), lines.skip(5).join("\n")))
+            }
+        }
+        // "downloaded number status base64": what `download` asked for.
+        "downloaded" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.Download { done, .. } => {
+                status = (lines.get(2) ?? "").to_int() ?? 0
+                bytes: Bytes? = if status >= 200 && status < 300 { Bytes.from_base64(lines.get(3) ?? "") } else { none }
+                done(bytes)
             }
             _ => none
         }
@@ -1636,7 +1777,7 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             fonts = style_fonts(style)
             font_number = if fonts.is_empty() { -1.0 } else { first.to_float() }
             numbers = [15.0] + head + color_numbers(color) + [font_number, style.size, width ?? -1.0]
-            Encoded(numbers + style_numbers(style) + [x, y] + text_numbers(text), fonts)
+            Encoded(numbers + style_numbers(style) + [style.slant, x, y] + text_numbers(text), fonts)
         }
         Drawing.View { camera, light, solids } => {
             ambient = light.ambient
@@ -1957,7 +2098,8 @@ private fun shown_style(style: TextStyle) -> String {
         Align.Right => " right"
     }
     spacing = if style.line_height != 1.25 { " line height {shown(style.line_height)}" } else { "" }
-    " size {shown(style.size)}{font}{align}{spacing}"
+    slant = if style.slant != 0.0 { " slant {shown(style.slant)}" } else { "" }
+    " size {shown(style.size)}{font}{align}{spacing}{slant}"
 }
 
 private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {

@@ -109,7 +109,16 @@ built spinning_cube-web
 - `after(milliseconds, message)`: sends `message` once, later (the same as a page's `after`);
 - `copy(text)` and `paste(done)`: put text on the system's clipboard, and read it (`done` gets `""` when it holds none, or when a page is not allowed to read it);
 - `fetch(url, done, method, body, headers)`: an HTTP request, as a page's `fetch`: `done` gets a `Fetched` (its `status` and `body`, or status 0 and the `problem`). It runs beside the app, which keeps drawing meanwhile. In a page the browser sends it; in a window the URL needs its server (`https://...`). A test lists the waiting fetches with `fetched()` and answers the oldest with `answer(status, body)`;
+- `download(url, done)`: reads a file from the web as `Bytes` (an image for `sprite`, say), beside the app; `done` gets `none` when there is no answer or it is not a success;
+- `open_url(url)`: opens a web page in the system's browser (a new tab in a page), `mailto:` and `tel:` in the system's app for them; other kinds of URLs are not opened (`opens(url)` says which are);
+- `text_area(x, y, width, height, cursor)`: tells the system's input methods (for Chinese, Japanese, Korean...) where the text being typed is, so that their candidates show by it; `App.on_composing` gets the text one composes before it is typed (`""` when it ends);
 - `clock(done)`: reads the wall clock and sends `done(time)`, an `Instant` of the [time](random-and-time.md) module. With `on_show`, it is how an idle game counts the time it was away: `Msg.Shown => Step(game, [clock(Msg.Now)])`.
+
+### Video and sound files
+
+`play_media(url, video = true, id = url)` plays a video or sound file of any kind the `ffmpeg` program reads (MP4, WebM, MP3, Ogg...), from a URL or a file, in the player `id`: `pause_media(id)` pauses it, `play_media` again plays on, `seek_media(url, seconds)` moves it, `stop_media(id)` stops it. A video's picture (640 by 360, letterboxed) is drawn with `sprite(media_picture(id), x, y, width, height)`; its sound goes to the speakers. `App(..., on_media = Msg.Media)` gets a `MediaState` when a player starts, pauses or ends, and a few times a second as it plays: `id`, `playing`, `ended`, `position` and `duration` (seconds), and `problem` (why it cannot play, empty when it can). The sound is the clock the pictures follow.
+
+Players run on the desktop: in a page, use the `ui` module's `video` and `audio`, which the browser plays. They need `ffmpeg` and `ffprobe`: the folder `DESTRIER_FFMPEG` names, else the program's own folder (where `dst bundle` puts them), else the `PATH`.
 
 ### Keeping data between runs
 
@@ -219,7 +228,7 @@ In a 3D scene, the click goes to the solid drawn **nearest** at the pointer, as 
 
 ### Text
 
-`label(text, x, y, size, color)` draws text from its top left corner, a line for each `"\n"`; `paragraph(text, x, y, width, size, color)` also wraps it to lines at most `width` pixels wide, broken between words (a word wider than a line is broken where it does not fit). Both take `font`, `align` (`Align.Left`, `Align.Center` or `Align.Right`: how the lines sit in the text's box) and `line_height` (how far apart lines are, times the size; 1.25 by default). `size` is pixels to the em, as in CSS (16 by default). `text_size(text, size, font, width, line_height)` measures text as they draw it: the width of its widest line and the height of its lines, so that `draw` can center a label or fit a box around it.
+`label(text, x, y, size, color)` draws text from its top left corner, a line for each `"\n"`; `paragraph(text, x, y, width, size, color)` also wraps it to lines at most `width` pixels wide, broken between words (a word wider than a line is broken where it does not fit). Both take `font`, `align` (`Align.Left`, `Align.Center` or `Align.Right`: how the lines sit in the text's box) `line_height` (how far apart lines are, times the size; 1.25 by default) and `slant` (letters leaning right by that much of their height, 0.2 for italic, as the default font has no italic face). `size` is pixels to the em, as in CSS (16 by default). `text_size(text, size, font, width, line_height)` measures text as they draw it: the width of its widest line and the height of its lines, so that `draw` can center a label or fit a box around it.
 
 ```destrier
 from graphics import Scene, Color, Drawing, scene, group, rectangle, label, paragraph, text_size, scene_text
@@ -512,6 +521,8 @@ dst bundle --name "Spinning Cube" --icon icon.png --id org.example.cube --versio
 On **macOS** it writes `Spinning Cube.app`: the program in `Contents/MacOS`, the libraries in `Contents/Frameworks` (where the program looks for them), the icon as `.icns` in `Contents/Resources`, and an `Info.plist`. To hand it to people outside your own Mac, sign it with your Developer ID and have Apple notarize it (`codesign --deep --options runtime`, then `xcrun notarytool submit` and `xcrun stapler staple`); without that, macOS asks them to open it from the Finder's menu the first time.
 
 On **Linux** it writes the folder `spinning_cube-linux/`: the program with the libraries beside it, the icon, a `spinning_cube.desktop` menu entry, and `install.sh`, which copies the folder to `~/.local/share/spinning_cube` and puts the app in the person's menu. Archive the folder (`tar czf spinning_cube-linux.tar.gz spinning_cube-linux`) to hand it out. The machine needs Vulkan drivers (Mesa's are in every distribution).
+
+An app that plays video or sound (`video`, `audio`, `play_media` in its file) needs `ffmpeg` and `ffprobe`. Set `DESTRIER_FFMPEG` to a folder of builds of them that run alone (static builds, from ffmpeg.org's download page) and the bundle ships them beside the program; without it, `dst bundle` says the app needs them installed.
 
 Windows is not a system Destrier builds for; a browser runs the same app from `dst build --target web`.
 

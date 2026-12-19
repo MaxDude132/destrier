@@ -9,7 +9,7 @@ from ui import ui_text, fetch, after, go, Head, meta
 
 The `ui` module builds screens from **widgets**: `column`, `row`, `text`, `button` and the rest. A program never names an HTML tag. It gives a tree of widgets, styled with `Style` values and a `Theme`, and the build target decides how the tree is shown. Built with `dst build --target web`, widgets become HTML elements with a generated stylesheet, rendered ahead for search engines like any [page](browser.md). Built natively (`dst run`, `dst build`, `dst dev`, `dst bundle`), the same program opens a window of the [graphics](graphics.md) engine and draws the same widgets there.
 
-> Widgets replace the [browser](browser.md) module's HTML elements and `Page`: `dst fix` rewrites a page written with elements (see [From HTML elements to widgets](browser.md#from-html-elements-to-widgets)). Input methods for languages typed in several keystrokes, screen readers on the desktop and animations come later; the [design](../spec-questions.md#item-198) lists them.
+> Widgets replace the [browser](browser.md) module's HTML elements and `Page`: `dst fix` rewrites a page written with elements (see [From HTML elements to widgets](browser.md#from-html-elements-to-widgets)). Screen readers on the desktop and animations come later; the [design](../spec-questions.md#item-198) lists them.
 
 An app is Elm style, as pages are: a **state**, a pure **view** from the state to widgets, and a pure **update** from the state and a **message** to a `Step` (the next state, and commands such as `fetch`, `after`, `save` or `go`).
 
@@ -218,7 +218,7 @@ App(Files(), view, update)
 | `rich_text { "Read " span("this", bold = true) ... }` | A paragraph in pieces that look different: `span(text, bold, italic, code, strike, link)`; a string is a plain piece | `p` with `strong`, `em`, `code`, `s`, `a` |
 | `markdown(text)` | Markdown shown with widgets: headings, paragraphs, bold, italic, code, links, lists, quotations, code blocks, rules and images on their own line. HTML in it is shown as text, so Markdown from anyone is safe to show | the matching elements |
 | `drawing(scene, width, height)` | A [graphics](graphics.md) scene: shapes, sprites, text, 3D, their `on_click` messages sent to the app | `canvas` |
-| `video(source, description)`, `audio(source)` | A video or a sound with the browser's controls (in a window, an outlined box with the description for now) | `video`, `audio` |
+| `video(source, description)`, `audio(source)` | A video or a sound with the browser's controls (in a window, Destrier's: play and pause, a track to click, the time; see below) | `video`, `audio` |
 | `on_target(web = ..., other = ...)` | Raw HTML on the web, a widget everywhere else | the HTML as written |
 
 Raw HTML and CSS exist only for the web, so they go through `on_target`, which also takes what to show on the other targets: a program always builds and shows something everywhere. `web_html(markup, tag = "div", css = "")` is HTML written as is (never put text from users in it: use `text` or `markdown` for that), and `web_style(css)` adds rules to the page's stylesheet. Neither is a widget, so neither can be used anywhere else.
@@ -333,11 +333,17 @@ An app has routes, a head and commands exactly as a [page](browser.md) does: `@a
 
 Natively, `app.start()` opens a window (960 by 720 logical pixels, titled with `head`'s title) and draws the widgets with the graphics engine. The tree is laid out as the web build's CSS lays it out: columns put their widgets one under the other and rows side by side, `grow` shares the room left, a row's widgets shrink when they do not fit, wrapping rows go on to more lines, `fill_width` takes the whole width, text wraps between words, and `scroll` areas cut off what does not fit and scroll with the mouse wheel or touchpad. The whole window scrolls when the widgets are taller than it. Buttons light up under the pointer and darken pressed; a style's `hover` and `pressed` parts are drawn too, but on the desktop they change how a widget is painted, not its size or place. `narrow` and `wide` follow the window's width.
 
-Links to paths of the app (`/about`) change the app's URL as in a page: routes, `opened`, `go`, `replace` and `back` work the same. Not on the desktop yet: links to other sites, images from URLs (an outlined box with the description stands in), italic text, and input methods for languages typed in several keystrokes (Chinese, Japanese, Korean); `status`, `set_meta` and `language` have no meaning there.
+Links to paths of the app (`/about`) change the app's URL as in a page: routes, `opened`, `go`, `replace` and `back` work the same. Links to other sites (and `go` to one) open in the system's browser, `mailto:` and `tel:` links in the system's app for them, and the window stays where it is; other kinds of URLs (files, other apps' schemes) are not followed. A window test lists what was opened in its `opened` field. `status`, `set_meta` and `language` have no meaning there.
+
+Italic text leans (the window's font has no italic face). A widget's `tooltip` shows in a small dark box under the pointer once it rests on the widget for 600 milliseconds, and goes when the pointer leaves. A `menu` among another menu's items shows as an item with an arrow and opens its list beside it, the outer one staying open; choosing an item closes both. Input methods for languages typed in several keystrokes (Chinese, Japanese, Korean) work in text fields: what one composes shows at the caret, underlined, until it is typed, and the window tells the system where the field is, so that the list of candidates shows by it. The window's own font covers Latin, Greek and Cyrillic: other scripts need their characters in a font of the app.
 
 ### Fetching in a window
 
 `fetch` works in a window too: the request runs beside the app, which keeps drawing and taking clicks, and `done` gets the answer as in a page. A page's paths (`/api/items`) reach the server that serves it; a window has none, so `App(..., server = "https://example.com")` says where they go (`https://example.com/api/items`). Whole URLs go where they say. Without `server`, a path answers status 0 and says why. `upload` needs a file input of a page, so in a window it answers status 0 too.
+
+Videos and sounds (`video`, `audio`) play in a window too, with a bar of controls drawn by Destrier: a click plays or pauses, a click on the track moves there, and the time shows where it is. Their sources are found as fetches' are (paths through `server`). The window decodes them with the `ffmpeg` program, which plays what browsers play (MP4, WebM, MP3, Ogg...): it needs `ffmpeg` and `ffprobe` installed, or shipped inside the app (see [Shipping apps](graphics.md#shipping-apps)); without them the bar says so. A window test lists what was asked of the players in `players` (`"play https://example.com/intro.mp4"`, `"pause /intro.mp4"`, `"seek /intro.mp4 12.5"`), and `news(source, playing, position, duration)` gives the window a player's news, as the runtime does.
+
+Images from URLs are read the same way: whole URLs as they are, paths of the site from `server`, and an image inside its URL (`data:image/png;base64,...`) at once. Until it comes (or when it is not found) an outlined box with the description stands in. It is drawn at its own size, made smaller to fit, or to the style's `width` or `height` with its shape kept, as a browser draws an `img`. A window test lists image reads among `fetched()`, and `answer_bytes(bytes)` gives the oldest its file.
 
 ## Tests
 
@@ -374,7 +380,7 @@ scene #ffffff
   text "Add 0" at 36,28 width 46.242 size 16 line height 1.5 color #ffffff
 ```
 
-`window(width, height)` goes further: it keeps what only the window knows (the focus, the caret, the selection, the scroll, open lists and menus, and the clipboard) from one step to the next. `tap(x, y)` (a drawing's `on_click` there first, as the window sends it), `drag(x, y, to_x, to_y)`, `press(key, shift, shortcut)`, `type_text(text)` and `wheel(x, y, dy)` each give the window after them; `state()`, `text()`, `url()` and `clipboard` show the result. `fetched()` lists the fetches waiting for an answer (`"GET https://example.com/api/items"`), and `answer(status, body)` answers the oldest:
+`window(width, height)` goes further: it keeps what only the window knows (the focus, the caret, the selection, the scroll, open lists and menus, and the clipboard) from one step to the next. `tap(x, y)` (a drawing's `on_click` there first, as the window sends it), `drag(x, y, to_x, to_y)`, `press(key, shift, shortcut)`, `type_text(text)`, `compose(text)` (an input method's text, not typed yet), `hover(x, y)` (the pointer resting there, tooltips showing) and `wheel(x, y, dy)` each give the window after them; `state()`, `text()`, `url()` and `clipboard` show the result. `fetched()` lists the fetches waiting for an answer (`"GET https://example.com/api/items"`), and `answer(status, body)` answers the oldest:
 
 ```destrier
 from ui import App, Ui, Step, Key, column, text_field

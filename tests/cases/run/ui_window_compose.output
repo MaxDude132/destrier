@@ -1,0 +1,18 @@
+scene #ffffff
+  text "Name" at 0,0 width 240 size 14 line height 1.5 color #5c6370
+  rectangle 0,25 240x42 corners 6 fill #ffffff stroke #3b5bdb 2
+  clip 1,26 238x40
+    text "ab" at 13,34 size 16 line height 1.5 color #1d2030
+    rectangle 32.961,34 21.203x24 fill #ffffff
+    text "にほ" at 32.961,34 size 16 line height 1.5 color #1d2030
+    rectangle 32.961,56 19.203x1.5 fill #1d2030
+    rectangle 52.164,34 1.5x24 fill #3b5bdb
+
+ab日本
+scene #ffffff
+  text "Name" at 0,0 width 240 size 14 line height 1.5 color #5c6370
+  rectangle 0,25 240x42 corners 6 fill #ffffff stroke #3b5bdb 2
+  clip 1,26 238x40
+    text "ab日本" at 13,34 size 16 line height 1.5 color #1d2030
+    rectangle 52.164,34 1.5x24 fill #3b5bdb
+

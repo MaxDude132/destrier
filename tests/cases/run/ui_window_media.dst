@@ -1,0 +1,32 @@
+// Video and sound players in a window: drawn with a bar of controls; a
+// click plays or pauses, a click on the track moves there; the runtime's
+// news moves the track and the time.
+from ui import App, Ui, Step, column, video, audio
+
+enum Msg {
+    Nothing
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    column(padding = 0, gap = 8) {
+        video("/red.mp4", "A red square")
+        audio("https://example.com/song.mp3")
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+window = App(0, view, update, server = "https://example.com").test().window(600.0, 400.0)
+print(window.text())
+played = window.tap(200.0, 100.0)
+print(played.text())
+print(played.players)
+going = played.news("/red.mp4", true, 30.0, 120.0)
+print(going.text())
+moved = going.tap(200.0, 250.0).tap(10.0, 300.0)
+print(moved.players)
+alone = App(0, view, update).test().window(600.0, 400.0).tap(200.0, 100.0)
+print(alone.players)
+print(alone.text())

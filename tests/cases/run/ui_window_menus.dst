@@ -1,0 +1,36 @@
+// A menu inside a menu in a window: it opens beside its button, the outer
+// one staying open; choosing an item closes both.
+from ui import App, Ui, Step, column, menu, menu_item, text
+
+enum Msg {
+    New
+    Pdf
+}
+
+fun view(chosen: String) -> Ui<Msg> {
+    column(padding = 0, gap = 8) {
+        menu("File") {
+            menu_item("New", on_click = Msg.New)
+            menu("Export") {
+                menu_item("PDF", on_click = Msg.Pdf)
+            }
+        }
+        text("Chose: {chosen}")
+    }
+}
+
+fun update(chosen: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.New => Step("new")
+        Msg.Pdf => Step("pdf")
+    }
+}
+
+window = App("", view, update).test().window(500.0, 300.0)
+opened = window.tap(20.0, 20.0)
+print(opened.text())
+nested = opened.tap(100.0, 100.0)
+print(nested.text())
+chosen = nested.tap(240.0, 110.0)
+print(chosen.state())
+print(chosen.text())

@@ -1,0 +1,29 @@
+// Links to other sites in a window open in the system's browser (or mail
+// app); the window stays where it is. Files and other apps' schemes are not
+// opened.
+from ui import App, Ui, Step, column, link, button, go
+
+enum Msg {
+    Mail
+    File
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    column(padding = 0, gap = 0) {
+        link("Docs", to = "https://example.com/docs")
+        button("Mail", on_click = Msg.Mail)
+        button("File", on_click = Msg.File)
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Mail => Step(state, [go("mailto:team@example.com")])
+        Msg.File => Step(state, [go("file:///etc/passwd")])
+    }
+}
+
+window = App(0, view, update).test().window(300.0, 200.0)
+clicked = window.tap(10.0, 10.0).tap(20.0, 40.0).tap(20.0, 80.0)
+print(clicked.opened)
+print(clicked.url())
