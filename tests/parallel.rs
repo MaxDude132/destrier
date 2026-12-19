@@ -42,7 +42,17 @@ impl Drop for Work {
 
 /// Compiles a program into `work`, returning the executable.
 fn build(source: &Path, work: &Work) -> PathBuf {
-    let output = Command::new(env!("CARGO_BIN_EXE_dst"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dst"));
+    // The browser module's own cases use the web layer under widgets,
+    // which programs no longer import, as in tests/cases.rs (spec item 203).
+    let name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if name.starts_with("browser_") || name.starts_with("page_") {
+        command.env("DESTRIER_WEB_LAYER", "1");
+    }
+    let output = command
         .arg("build")
         .arg(source)
         .current_dir(&work.0)
