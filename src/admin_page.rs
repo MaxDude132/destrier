@@ -34,6 +34,12 @@ const LIBRARY: [&str; 20] = [
     "random", "regex", "security", "server", "sql", "storage", "system", "time", "uuid",
 ];
 
+/// Whether [`embedded_files`] builds a page for `program`: it has an admin
+/// on a server.
+pub fn builds_page(program: &Program) -> bool {
+    matches!(crate::web::admin::describe(program), Ok(Some(spec)) if spec.server.is_some())
+}
+
 /// The files a server keeps to serve its admin, when the program has one:
 /// `/admin/index.html`, `/admin/destrier.js` and `/admin/admin.wasm`.
 pub fn embedded_files(
