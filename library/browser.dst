@@ -3111,7 +3111,10 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
         }
         _ => none
     }
-    waiting = running.waiting.without(number)
+    // Only an answer to a command ends its wait: an event's number names a
+    // handler, not a command (issue #205).
+    answered = kind == "fetched" || kind == "timer" || kind == "loaded"
+    waiting = if answered { running.waiting.without(number) } else { running.waiting }
     match message {
         none => Reacted(running.with(waiting = waiting), "")
         given => {

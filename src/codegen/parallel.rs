@@ -417,6 +417,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
         let mut functions = Vec::new();
         let mut binding_types: Vec<Option<CType>> = vec![None; count];
+        // Bindings whose value never comes (`pile = match zone { ... => fail
+        // ... }` in the copy where every arm fails): a statement reading one
+        // never runs, so it is not lowered.
+        let mut never_bound = vec![false; count];
         let mut exit_types: Vec<Option<CType>> = vec![None; count];
         let mut result_type: Option<CType> = None;
         let mut never = false;
@@ -451,6 +455,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     inputs.push((name.clone(), position as u32, captures[position].2.clone()));
                 }
             }
+            let dead = reads[index].iter().any(|name| {
+                bound_by
+                    .get(name)
+                    .is_some_and(|&earlier| earlier < index && never_bound[earlier])
+            });
             // Statements narrowing a name it reads must come first.
             let mut narrowed = Vec::new();
             for narrowing in &narrowings {
@@ -495,6 +504,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 this.narrow_names(&narrowed)?;
                 this.probe(statement_span(statement).start)?;
                 let made = match statement {
+                    _ if dead => None,
                     Statement::Binding { .. } => {
                         let value = this.lower_binding_value(statement)?;
                         if value.ty != CType::Never {
@@ -546,8 +556,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 });
             }
             exit_types[index] = exited;
+            if dead {
+                never_bound[index] = matches!(statement, Statement::Binding { .. });
+            }
             match (statement, made) {
-                (_, Some(CType::Never)) => never = true,
+                (_, Some(CType::Never)) => {
+                    never = true;
+                    never_bound[index] = matches!(statement, Statement::Binding { .. });
+                }
                 (Statement::Binding { .. }, Some(ty)) => binding_types[index] = Some(ty),
                 (Statement::Expression(_), Some(ty)) if is_result => result_type = Some(ty),
                 _ => {}

@@ -1017,17 +1017,8 @@ impl<'a> Analyzer<'a> {
         // A function returning `Unit` discards its last statement's value,
         // so a `for` there is a statement that runs at once, not a lazy
         // generator.
-        let returns_value = !matches!(
-            &function.return_type,
-            None | Some(TypeExpression {
-                kind: TypeKind::Unit,
-                ..
-            })
-        ) && !matches!(
-            &function.return_type,
-            Some(TypeExpression { kind: TypeKind::Named { name, arguments }, .. })
-                if name.name == "Unit" && arguments.is_empty()
-        );
+        // So does one returning `Unit ! E`.
+        let returns_value = !function.return_type.as_ref().is_none_or(is_unit_type);
         let (mut graph, value) = self.block_statements(&statements, returns_value);
         graph.span = function.body.span;
         self.scopes.clear();
@@ -3152,6 +3143,17 @@ fn forget_locals(targets: &Targets) -> Targets {
 }
 
 /// A value seen from outside a block: the bindings made inside it are gone.
+/// `()`, `Unit` or `Unit ! E`: a type whose function throws its last value
+/// away.
+fn is_unit_type(ty: &TypeExpression) -> bool {
+    match &ty.kind {
+        TypeKind::Unit => true,
+        TypeKind::Named { name, arguments } => name.name == "Unit" && arguments.is_empty(),
+        TypeKind::Fallible { success, .. } => is_unit_type(success),
+        _ => false,
+    }
+}
+
 fn forget_scope(value: Value, scope: &HashMap<String, Local>) -> Value {
     let forget = |targets: &Targets| -> Targets {
         targets

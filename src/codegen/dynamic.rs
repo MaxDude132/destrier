@@ -171,6 +171,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         {
             return Some(ty);
         }
+        // Two copies of one plain class whose fields hold different
+        // things (`J(Id.X, 1)` and `J(Id.Y, 2)`) make the class as declared.
+        if let (CType::Class(a), CType::Class(b)) = (first, second) {
+            let class = self.class_of(*a);
+            if class == self.class_of(*b)
+                && self.checked.types.classes[class].type_parameters.is_empty()
+                && let Some(default) = self.default_instance(class)
+            {
+                return Some(CType::Class(default));
+            }
+        }
         let Type::Shape(shape) = self.checked.types.common_shape(&first_type, &second_type) else {
             return None;
         };

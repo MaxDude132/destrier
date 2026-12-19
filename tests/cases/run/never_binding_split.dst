@@ -1,0 +1,34 @@
+// A binding from a match that always fails in one copy of a function, with
+// independent statements after it (issue #202): later statements reading it
+// are not built in that copy, and effects after it do not run.
+enum Zone {
+    Hand
+    Wall
+}
+
+fun double(number: Int) -> Int {
+    number * 2
+}
+
+fun pick(zone: Zone, hand: List<Int>) -> Int ! String {
+    pile = match zone {
+        Zone.Hand => hand
+        Zone.Wall => fail "not from the wall"
+    }
+    card = pile.get(0) ?? fail "there is no such card"
+    twice = double(card)
+    bonus = double(hand.length())
+    print("bonus {bonus}")
+    twice + bonus
+}
+
+fun shown(result: Int ! String) -> String {
+    match result {
+        Failure(reason) => reason
+        card => "{card}"
+    }
+}
+
+print(shown(pick(Zone.Wall, [7])))
+print(shown(pick(Zone.Hand, [7])))
+print(shown(pick(Zone.Hand, [])))
