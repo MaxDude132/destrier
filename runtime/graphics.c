@@ -1498,6 +1498,37 @@ int64_t destrier_graphics_pick(List *list, List *files, double width, double hei
     return found >= 0 ? found : -1;
 }
 
+#ifndef DESTRIER_WEB
+// Lets go of the images and models read, and of the last frame (at the
+// end of the program, so that they are not counted as leaks).
+static void graphics_clear(void) {
+    graphics_atlas_clear();
+    for (size_t index = 0; index < graphics_models.count; index++) {
+        GraphicsModel *model = &graphics_models.models[index];
+        for (size_t part = 0; part < model->part_count; part++) {
+            free(model->parts[part].corners);
+            if (model->parts[part].texture != NULL) {
+                destrier_release(model->parts[part].texture);
+            }
+        }
+        free(model->parts);
+        destrier_release((void *)model->bytes);
+    }
+    graphics_models.count = 0;
+    List **lists[] = {&graphics_list, &graphics_images_list, &graphics_images_pending};
+    for (size_t index = 0; index < sizeof lists / sizeof *lists; index++) {
+        if (*lists[index] != NULL) {
+            destrier_release(*lists[index]);
+            *lists[index] = NULL;
+        }
+    }
+    if (graphics_handler != NULL) {
+        destrier_release(graphics_handler);
+        graphics_handler = NULL;
+    }
+}
+#endif
+
 // Sets the handler of the next event (`graphics_next` in Destrier).
 void destrier_graphics_next(Closure *handler, Adapter1 adapter) {
     destrier_retain(handler);
