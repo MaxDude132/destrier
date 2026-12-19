@@ -1562,10 +1562,27 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_server_run" => pointer_return.fn_type(
                 &[
                     pointer, i64_type, pointer, pointer, pointer, pointer, i64_type, pointer,
-                    pointer,
+                    pointer, pointer, pointer,
                 ],
                 false,
             ),
+            "destrier_server_request_text" => pointer_return.fn_type(&[i64_type, i64_type], false),
+            "destrier_server_request_connection" => {
+                self.context.i64_type().fn_type(&[i64_type], false)
+            }
+            "destrier_server_request_body" => pointer_return.fn_type(&[i64_type], false),
+            "destrier_server_request_headers" => {
+                pointer_return.fn_type(&[i64_type, pointer], false)
+            }
+            "destrier_server_request_attributes" => {
+                pointer_return.fn_type(&[i64_type, pointer, pointer], false)
+            }
+            "destrier_server_request_query" => {
+                pointer_return.fn_type(&[i64_type, pointer, pointer], false)
+            }
+            "destrier_server_reply" => {
+                pointer_return.fn_type(&[i64_type, i64_type, pointer, pointer, pointer], false)
+            }
             "destrier_graphics_run" => void.fn_type(&[pointer, pointer, pointer], false),
             "destrier_graphics_images" => void.fn_type(&[pointer], false),
             "destrier_server_publish" | "destrier_browser_next" | "destrier_graphics_next" => {
