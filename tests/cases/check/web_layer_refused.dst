@@ -1,0 +1,4 @@
+// Spec item 203: a program writes widgets. The browser module's elements,
+// attributes and `Page` are the web layer under them, and are not imported.
+from browser import Page, Html, Step, div, classes
+from graphics import canvas

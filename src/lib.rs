@@ -51,3 +51,4 @@ pub mod tree;
 pub mod types;
 pub mod values;
 pub mod web;
+pub mod widgets_fix;

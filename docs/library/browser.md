@@ -1,23 +1,25 @@
 # Pages in the browser
 
 ```destrier check
-from browser import Page, Html, Step, div, button, h1, text, on_click
+from ui import App, Ui, Step, Fetched, Location, Head, fetch, go, title, status, url_for
 ```
 
-> Elements take their attributes by name and their children as a block (`div(classes = "card") { h2 { title } }`) instead of two lists (`div([classes("card")], [h2([], [text(title)])])`). `dst fix` rewrites old pages.
+A program written with the [ui](ui.md) module's widgets runs in the browser when it is built with `dst build --target web`: it is compiled to WebAssembly and runs in the page, its widgets written as HTML elements with a generated stylesheet. This chapter is about what is particular to the web: building, commands such as `fetch`, the page's head, URLs and routes, status codes and redirects, and the HTML rendered ahead for search engines. The `browser` module gives these; the `ui` module passes them on, so a program imports everything from `ui`.
 
-The `browser` module writes the page side of a web app in Destrier. The program is compiled to WebAssembly with `dst build --target web` and runs in the page. It is built the way Elm builds pages:
+An app is built the way Elm builds pages:
 
 - a **state**, any value (usually a class);
-- a **view**, a pure function from the state to the page's HTML;
+- a **view**, a pure function from the state to widgets;
 - an **update**, a pure function from the state and a **message** (something that happened) to the next state.
 
 Events on the page (a click, typing) send messages; the page calls `update`, then `view`, and changes only the parts of the page that differ. Nothing in the program changes the page directly, and nothing waits: work like fetching data is a **command** that `update` gives back, and its result comes back later as another message.
 
+> Pages used to be written with the browser module's HTML elements (`div`, `h1`, `button`...) and `Page`. Widgets replace them, on every target, and the elements are no longer imported: `dst fix` rewrites such a page (see [From HTML elements to widgets](#from-html-elements-to-widgets)).
+
 ## A counter
 
-```destrier fails
-from browser import Page, Html, Step, div, button, h1
+```destrier
+from ui import App, Ui, Step, column, row, heading, button
 
 enum Msg {
     Increment
@@ -29,12 +31,14 @@ class Counter {
     count: Int = 0
 }
 
-fun view(counter: Counter) -> Html<Msg> {
-    div(classes = "counter") {
-        h1 { "Count: {counter.count}" }
-        button(on_click = Msg.Decrement) { "-" }
-        button(on_click = Msg.Increment) { "+" }
-        button(on_click = Msg.Reset) { "Reset" }
+fun view(counter: Counter) -> Ui<Msg> {
+    column(gap = 12, padding = 24) {
+        heading("Count: {counter.count}")
+        row(gap = 8) {
+            button("-", on_click = Msg.Decrement)
+            button("+", on_click = Msg.Increment)
+            button("Reset", on_click = Msg.Reset)
+        }
     }
 }
 
@@ -46,14 +50,22 @@ fun update(counter: Counter, message: Msg) -> Step<Counter, Msg> {
     }
 }
 
-Page(Counter(), view, update).start()
+print(App(Counter(), view, update).test().click("+").ui_text())
 ```
 
 ```text output
-error: a page runs in a browser: build it with `dst build --target web`, or use `page.test()` to try it here
+column
+  heading 1 "Count: 1"
+  row
+    button [clickable]
+      text "-"
+    button [clickable]
+      text "+"
+    button [clickable]
+      text "Reset"
 ```
 
-`dst run` refuses to start a page, as above. Build it for the browser instead:
+Build it for the browser:
 
 ```text
 $ dst build --target web counter.dst
@@ -62,14 +74,14 @@ $ ls counter-web
 counter.wasm  index.html  destrier.js
 ```
 
-The folder is the whole app: serve it with any static file server, or put it on any static host. While writing it, `dst dev counter.dst` serves it at <http://127.0.0.1:8000/>, rebuilds it each time a file of the program is saved, and reloads the page (see [Commands](../tools/commands.md)).
+The folder is the whole app: serve it with any static file server, or put it on any static host. While writing it, `dst dev --target web counter.dst` serves it at <http://127.0.0.1:8000/>, rebuilds it each time a file of the program is saved, and reloads the page (see [Commands](../tools/commands.md)). The same program run with `dst run counter.dst` opens a window instead (see [ui](ui.md#on-the-desktop)).
 
 ## Messages
 
 Messages are usually an enum, so that `update` must handle every kind (a `match` that misses one does not compile). A message can carry values: `Typed { text: String }`. A variant with fields written without parentheses, `Msg.Typed`, is a function that makes one, which is what events that give a value take:
 
 ```destrier
-from browser import Page, Html, Step, div, input, text
+from ui import App, Ui, Step, column, text, text_field
 
 enum Msg {
     Typed { text: String }
@@ -79,10 +91,10 @@ class Form {
     name: String = ""
 }
 
-fun view(form: Form) -> Html<Msg> {
-    div {
-        input(value = form.name, on_input = Msg.Typed)
-        "Hello, {form.name}"
+fun view(form: Form) -> Ui<Msg> {
+    column {
+        text_field(form.name, on_change = Msg.Typed, label = "Name")
+        text("Hello, {form.name}")
     }
 }
 
@@ -92,237 +104,40 @@ fun update(form: Form, message: Msg) -> Step<Form, Msg> {
     }
 }
 
-page = Page(Form(), view, update).test()
-print(page.send(Msg.Typed("Ada")).html())
+page = App(Form(), view, update).test()
+print(page.type_into("Name", "Ada").ui_text())
 ```
 
 ```text output
-<div><input value="Ada">Hello, Ada</div>
+column
+  text_field "Name" = "Ada"
+  text "Hello, Ada"
 ```
 
-## HTML
+## From HTML elements to widgets
 
-`Html<M>` is a piece of the page whose events send messages of type `M`. An element function takes its attributes by name and its children as a block after the call, one per line; a string in the block is text, always escaped. `if`, `?` and `for` in the block add children only when they apply (see [Items written out](../tutorial.md#items-written-out-conditions-and-blocks)), and lines that bind a name are not children:
+The browser module's HTML elements (`div`, `h1`, `p`, `button`, `a`, `input`...), their attributes, `Html` and `Page` are the layer the `ui` module writes on the web. A program uses widgets instead, which also run in a window: importing the elements is an error. `dst fix` rewrites a page written with them, as far as each element has a widget:
 
-```destrier
-from browser import Html, div, h2, p, ul, li, a, link_to, html_text
-
-class Post {
-    title: String
-    tags: List<String>
-    draft: Bool = false
-}
-
-fun card(post: Post) -> Html<String> {
-    div(classes = "card", id = "post-1") {
-        count = post.tags.length()
-        h2 { post.title }
-        if post.draft { p(classes = "muted") { "Draft" } }
-        ul { for tag in post.tags { li { tag } } }
-        a(href = "/tags", tooltip = "{count} tags") { "All tags" }
-    }
-}
-
-print(html_text(card(Post("Hello", ["news", "life"], draft = true))))
-```
-
-```text output
-<div class="card" id="post-1"><h2>Hello</h2><p class="muted">Draft</p><ul><li>news</li><li>life</li></ul><a title="2 tags" href="/tags">All tags</a></div>
-```
-
-A function of your own that takes a `List<Html<M>>` last takes a block the same way, so components are plain functions: `fun panel<M>(title: String, children: List<Html<M>>) -> Html<M>` is called `panel("Settings") { ... }`. Children already in a list are given as `children = items`.
-
-| Function | Gives |
+| Element | Widget |
 | --- | --- |
-| `div`, `span`, `p`, `a`, `button`, `ul`, `ol`, `li` | That element |
-| `main`, `header`, `footer`, `nav`, `section`, `article`, `aside` | Page structure |
-| `h1` to `h6`, `strong`, `em`, `small`, `code`, `pre`, `blockquote`, `figure`, `figcaption`, `dl`, `dt`, `dd` | Text |
-| `picture`, `video`, `audio`, `iframe` | Media |
-| `form`, `label`, `fieldset`, `legend`, `textarea`, `select`, `option`, `optgroup` | Forms |
-| `table`, `caption`, `thead`, `tbody`, `tfoot`, `tr`, `th`, `td` | Tables |
-| `input`, `img`, `source`, `br`, `hr` | Elements without children (no block) |
-| `link_to(to)` | A link to one of the page's routes (see [routes](#pages-and-links-routes)) |
-| `element(tag)` | Any other element, with `attributes = [...]` |
-| `text(value)` | Text, where a value of type `Html` is needed outside a block |
-| `unsafe_html(markup, tag = "div")` | An element whose content is `markup`, HTML put in as it is (see below) |
+| `div`, `aside`, `figure`, `fieldset`, `li` | `column` |
+| `header`, `footer`, `nav`, `main`, `section`, `article` | `page_header`, `page_footer`, `navigation`, `main_area`, `section`, `article` |
+| `ul`, `ol` (of `li`) | `list` (`ordered = true`), each `li` holding one widget becoming that widget |
+| `h1` ... `h6`, `p` | `heading(text, level = n)`, `paragraph(text)` |
+| `span`, `small`, `label`, `strong`, `em` | `text(...)` (`bold = true` for `strong`), or a `row` when it holds several pieces |
+| `button`, `a(href)`, `link_to(url)` | `button(text, on_click = ...)`, `link(text, to = url)` |
+| `img(src, alt)`, `hr` | `image(source, description)`, `divider()` |
+| `input`, `textarea` | `text_field`, `text_area` (`on_input` becomes `on_change`) |
+| `form(on_submit = M)` | a `column` whose text fields send `M` on Enter and whose buttons sending nothing send `M` |
+| `canvas(scene, ...)` of graphics | `drawing(scene, ...)` |
+| `unsafe_html(markup)` | `on_target(web = web_html(markup), other = text(""))` |
+| `Page`, `Html`, `PageTest`, `PageRoute` | `App`, `Ui`, `AppTest`, `Route` |
 
-Every element takes these by name, each left out when not given:
-
-| Named attribute | |
-| --- | --- |
-| `classes = "card selected"` | The `class` attribute |
-| `id`, `style`, `role` | That attribute, from text |
-| `tooltip = text` | The `title` attribute (`title` is the command that sets the page's title) |
-| `hidden = true`, `tab_index = 0` | Those attributes |
-| `aria = Map("label" -> "Close")`, `data = Map("id" -> "7")` | `aria-label`, `data-id` |
-| `on_click = message` | Sends `message` on a click |
-| `attributes = [...]` | Any other, as attribute values (below) |
-
-And each element its own: `href`, `target`, `rel` and `download` on `a`; `src`, `alt`, `width`, `height`, `loading` and `srcset` on `img`; `kind` (the `type`, a keyword), `name`, `value`, `placeholder`, `checked`, `disabled`, `required`, `readonly`, `autofocus`, `min`, `max`, `step`, `max_length`, `pattern`, `accept`, `autocomplete`, `on_input`, `on_change`, `on_check` and `on_key` on `input`; `action`, `method`, `on_submit`, `on_submit_form` and `on_invalid` on `form`; `label_for` (`for`) on `label`; `rows`, `cols` and `value` on `textarea`; `value`, `multiple` and `on_change` on `select`; `colspan`, `rowspan` and `scope` on cells; `controls`, `autoplay`, `muted`, `loop` and `poster` on media; the paint attributes on SVG elements (below). `dst check` lists them, and the editor completes them.
-
-`value` keeps an input's or textarea's text, or the option a select shows, in step with the state. The attribute functions (`classes("card")`, `href(url)`, `attribute(name, value)`, `on(name, message)` for any other DOM event, such as `"dblclick"`) give values for `attributes = [...]`, for an attribute that has no name of its own or one chosen while the program runs.
-
-| Event | Sends |
-| --- | --- |
-| `on_click = message` | `message` |
-| `on_submit = message` | `message` when a form is sent (Enter in one of its inputs, or a button in it); the page does not reload |
-| `on_submit_form = make`, `on_invalid = ...` | `make(value)` when a form is sent, its fields read into a class (see below) |
-| `on_input = make` | `make(text)` on each change of an input's or textarea's text |
-| `on_change = make` | `make(text)` when a change is committed (a select, an input losing focus) |
-| `on_check = make` | `make(checked)` when a checkbox changes |
-
-`html_text(view)` gives a view as HTML text, without its events, which is handy in tests.
-
-### Forms
-
-A short form can keep each field in the state with `on_input`, as above. A longer one is easier read all at once when it is sent: `on_submit_form` reads the form's named fields into a class, the way a server's `Form<T>` reads a posted form. The message names the class: a variant holding one value of it, or a function taking one.
-
-```destrier
-from browser import Page, Html, Step, FormProblem, form, input, select, option, button
-
-class Signup {
-    email: String
-    age: Int
-    plan: String
-    news: Bool
-    bio: String? = none
-}
-
-enum Msg {
-    Sent { signup: Signup }
-    Invalid { problems: List<FormProblem> }
-}
-
-fun view(shown: String) -> Html<Msg> {
-    form(on_submit_form = Msg.Sent, on_invalid = Msg.Invalid) {
-        input(name = "email", kind = "email")
-        input(name = "age", kind = "number")
-        select(name = "plan", value = "pro") {
-            option(value = "free") { "Free" }
-            option(value = "pro") { "Pro" }
-        }
-        input(name = "news", kind = "checkbox")
-        input(name = "bio")
-        button { "Sign up" }
-    }
-}
-
-fun update(shown: String, message: Msg) -> Step<String, Msg> {
-    fun problem(each: FormProblem) -> String {
-        "{each.field}: {each.message}"
-    }
-    match message {
-        Msg.Sent { signup } => Step(
-            "{signup.email}, {signup.age}, {signup.plan}, {signup.news}, {signup.bio ?? "no bio"}",
-        )
-        Msg.Invalid { problems } => Step(problems.map(problem).join("; "))
-    }
-}
-
-page = Page("", view, update).test()
-print(
-    page.submit(
-        ["email" -> "ada@example.com", "age" -> "36", "plan" -> "pro", "news" -> "on", "bio" -> ""],
-    ).state,
-)
-print(page.submit(["email" -> "ada@example.com", "age" -> "old", "plan" -> "free"]).state)
-```
-
-```text output
-ada@example.com, 36, pro, true, no bio
-age: expected a whole number, found text
-```
-
-The class's fields may be texts, numbers, `Bool` (a checkbox: false when it is not ticked), dates, enums without fields (by variant name), and lists of them (a `multiple` select, checkboxes sharing a name). An empty field leaves an optional or defaulted field out. Fields the form sends that the class does not have are ignored. When a field the class needs is missing or does not fit its type, `invalid` gets the problems, each with its field's name; without `invalid`, the page stops and shows them, as for a panic. The browser's own checks (`required`, `pattern`, `min`, `max`) run first: a form that fails them is not sent.
-
-A message or class that does not fit is found when the program is built: a variant with more than one value, a field a form cannot give (a `Map`, another class), a function that does not take a class.
-
-`page.test().submit(fields)` sends the first such form of the view with `fields`, given as the page would send them, in tests.
-
-### HTML you trust
-
-`text` always escapes, so formatted content written as HTML, such as a blog post's body, would show its tags. `unsafe_html` puts markup in the page as it is:
-
-```destrier
-from browser import Html, div, h1, unsafe_html, html_text
-
-class Post {
-    title: String
-    // Written by the site's author, as HTML.
-    body: String
-}
-
-fun view(post: Post) -> Html<String> {
-    div {
-        h1 { post.title }
-        unsafe_html(post.body, tag = "article", classes = "prose")
-    }
-}
-
-print(html_text(view(Post("Hello <world>", "<p>My <em>first</em> post.</p>"))))
-```
-
-```text output
-<div><h1>Hello &lt;world&gt;</h1><article class="prose"><p>My <em>first</em> post.</p></article></div>
-```
-
-The element (`article` here) is made like any other, with its attributes and events; its content is the markup, set with the browser's `innerHTML`. When the markup changes, the content is replaced; when it does not, the page leaves it alone.
-
-> **Warning:** the markup is not escaped or checked. Give `unsafe_html` only HTML that you or your site's authors wrote, never text a visitor typed, a query parameter, or anything fetched from another site. Markup such as `<img src=x onerror="...">` runs script in your page, with your visitors' sessions (cross-site scripting). For everything else use `text`. `<script>` elements in the markup do not run, but that does not make other markup safe.
-
-Events inside the markup (a link's click, say) do not send messages: links and forms in it behave as plain HTML. `html_text` includes the markup unescaped, as the page shows it.
-
-## Drawings and icons (SVG)
-
-`svg` draws in the page: icons, charts, shapes. The page makes the `svg` element and everything inside it as SVG elements, so the browser draws them like an `<svg>` written in an HTML file. Inside a `foreignObject`, children are HTML again.
-
-```destrier
-from browser import Html, div, html_text, svg, path, circle
-
-fun check<M>() -> Html<M> {
-    svg(
-        view_box = "0 0 24 24",
-        width = "24",
-        height = "24",
-        fill = "none",
-        stroke = "currentColor",
-        stroke_width = "2",
-    ) {
-        circle()
-        path(d = "M5 12 l5 5 l9 -9")
-    }
-}
-
-print(html_text(div {
-    check()
-    "Saved"
-}))
-```
-
-```text output
-<div><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><circle></circle><path d="M5 12 l5 5 l9 -9"></path></svg>Saved</div>
-```
-
-| Function | Gives |
-| --- | --- |
-| `svg`, `g`, `defs` | A drawing, a group, definitions |
-| `path`, `circle`, `ellipse`, `rect`, `line`, `polyline`, `polygon` | That shape (no block) |
-| `svg_text` | SVG's `<text>`: words drawn in the picture |
-| `element(tag)` | Any other SVG element (`"linearGradient"`, `"use"`, `"foreignObject"`) |
-
-| Named attribute | |
-| --- | --- |
-| `view_box = "0 0 24 24"` | The drawing's own coordinates (`viewBox`) |
-| `width`, `height` | Its size on the page |
-| `d = shape` | A path's shape |
-| `fill`, `stroke`, `stroke_width` | Colors and outline; `"currentColor"` takes the text's color, so an icon follows the text around it |
-| `attributes = [attribute(name, value)]` | Any other (`attribute("cx", "12")`, `attribute("points", "0,0 4,4")`); names keep their case |
-
-An icon copied from an icon set is its `<path d="...">` lines written as `path(d = "...")`, in an `svg` with the same `viewBox`.
+`id`, `tooltip` (`title`), `hidden` and `on_click` carry over. Each CSS class becomes a function giving a `Style`, written empty at the end of the file for the look to be filled in (`classes = "card"` becomes `style = card_style()`): classes mean nothing in a window. A file is rewritten whole or not at all: when an element or an attribute has no widget (a `table` of elements, `aria`, a `style` text, `select` with `option`s, a form read into a class), `dst fix` leaves the file as it was and names each one, to be written with widgets by hand ([table](ui.md#collections-and-overlays), [select](ui.md#inputs), [web_html](ui.md#rich-content)...). A file whose own function has a widget's name (`fun drawing(...)`) must rename it first.
 
 ## Commands
 
-`update` gives a `Step`: the next state, and commands for the page to run (none by default). `Page(state, view, update, run = [...])` runs commands as the page starts, typically to load data.
+`update` gives a `Step`: the next state, and commands for the page to run (none by default). `App(state, view, update, run = [...])` runs commands as the page starts, typically to load data.
 
 | Command | What it does |
 | --- | --- |
@@ -339,7 +154,7 @@ An icon copied from an icon set is its `<path d="...">` lines written as `path(d
 `Fetched` has `ok()` (a 2xx status) and `json()` (the body as a `Json` value); to read the body into your own classes use `parse<T>(reply.body)` from the [json](json.md) module. A request that got no answer at all (no network) has status 0 and the reason in `problem`.
 
 ```destrier
-from browser import Page, Html, Step, Fetched, div, button, fetch
+from ui import Step, Fetched, Ui, App, fetch, button, column
 from json import parse
 
 class Quote {
@@ -355,10 +170,10 @@ class Quotes {
     shown: String = "..."
 }
 
-fun view(quotes: Quotes) -> Html<Msg> {
-    div {
+fun view(quotes: Quotes) -> Ui<Msg> {
+    column {
         quotes.shown
-        button(on_click = Msg.More) { "Another" }
+        button("Another", on_click = Msg.More)
     }
 }
 
@@ -372,35 +187,38 @@ fun update(quotes: Quotes, message: Msg) -> Step<Quotes, Msg> {
     }
 }
 
-page = Page(Quotes(), view, update).test()
+page = App(Quotes(), view, update).test()
 asked = page.send(Msg.More)
 print(asked.run.length())
-print(asked.send(Msg.Got(Fetched(200, "\{\"text\": \"Hello\"}"))).html())
+print(asked.send(Msg.Got(Fetched(200, "\{\"text\": \"Hello\"}"))).ui_text())
 ```
 
 ```text output
 1
-<div>Hello<button>Another</button></div>
+column
+  text "Hello"
+  button [clickable]
+    text "Another"
 ```
 
 ## The page's head
 
-By default the page's title is the program's name and its head holds nothing else. `Page(..., head = Head(...))` gives the page its own title, language and head tags: fonts, an icon, meta tags for search engines and link previews, style sheets and scripts such as the Tailwind CDN.
+By default the page's title is the program's name and its head holds nothing else. `App(..., head = Head(...))` gives the page its own title, language and head tags: fonts, an icon, meta tags for search engines and link previews, style sheets and scripts such as the Tailwind CDN.
 
 ```destrier
-from browser import Page,
-    Html,
-    Step,
+from ui import Step,
     Head,
-    div,
+    Ui,
+    App,
     meta,
     meta_property,
     icon,
-    link,
     stylesheet,
     script,
     inline_script,
-    head_tag
+    head_tag,
+    column
+from browser import link
 
 enum Msg {
     Nothing
@@ -424,15 +242,15 @@ head = Head(
     ],
 )
 
-fun view(count: Int) -> Html<Msg> {
-    div { "Hello" }
+fun view(count: Int) -> Ui<Msg> {
+    column { "Hello" }
 }
 
 fun update(count: Int, message: Msg) -> Step<Int, Msg> {
     Step(count)
 }
 
-print(Page(0, view, update, head = head).test().head_html())
+print(App(0, view, update, head = head).test().head_html())
 ```
 
 ```text output
@@ -445,7 +263,6 @@ print(Page(0, view, update, head = head).test().head_html())
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter&amp;display=swap">
 <script src="https://cdn.tailwindcss.com"></script>
 <script>tailwind.config = { darkMode: 'class' }</script>
-
 ```
 
 | Head function | Tag |
@@ -459,16 +276,16 @@ print(Page(0, view, update, head = head).test().head_html())
 | `inline_script(code)`, `inline_style(css)` | `<script>` or `<style>` written out in the head |
 | `head_tag(tag, attributes, text = "")` | any other tag; an attribute whose value is `""` is written bare (`crossorigin`) |
 
-The build writes the head into `index.html`, after the charset and viewport tags and before the page's script. So style sheets and scripts load before the first view (no flash of unstyled page), and crawlers and link previews, which do not run the program, still see the title and meta tags. For that, the head must be known when the page is built: write it with strings (interpolating only such values), `+`, lists, pairs and the head functions, directly in `Page(...)` or in a top-level name of the entry script. Anything else, such as a function's result, is a build error. To change the title or a meta tag as the page runs, give back the `title(text)`, `set_meta(name, content)` or `language(code)` command from `update`.
+The build writes the head into `index.html`, after the charset and viewport tags and before the page's script. So style sheets and scripts load before the first view (no flash of unstyled page), and crawlers and link previews, which do not run the program, still see the title and meta tags. For that, the head must be known when the page is built: write it with strings (interpolating only such values), `+`, lists, pairs and the head functions, directly in `App(...)` or in a top-level name of the entry script. Anything else, such as a function's result, is a build error. To change the title or a meta tag as the page runs, give back the `title(text)`, `set_meta(name, content)` or `language(code)` command from `update`.
 
-A `{` in a string starts an interpolation, so write `\{` for a literal brace in inline scripts and styles, as above. The text of an inline script or style cannot hold its own end tag (`</script`); load such code from a file with `script(src)` instead. `page.test().head_html()` gives the head as the build writes it, without the title when it is the program's name.
+A `{` in a string starts an interpolation, so write `\{` for a literal brace in inline scripts and styles, as above. The text of an inline script or style cannot hold its own end tag (`</script`); load such code from a file with `script(src)` instead. `app.test().head_html()` gives the head as the build writes it, without the title when it is the program's name.
 
 ## Pages and links (routes)
 
-A site with several pages gives each URL its own view, written like a server's routes: `app = Page(...)`, then a function annotated `@app.route(path)` for each URL. The view takes the state first; a `{name}` part of the path is the parameter of that name, and other parameters are read from the query (`?page=2`). Values may be `String`, `Int`, `Float` or `Bool`; query values may be optional (`String?`) or have a default.
+A site with several pages gives each URL its own view, written like a server's routes: `app = App(...)`, then a function annotated `@app.route(path)` for each URL. The view takes the state first; a `{name}` part of the path is the parameter of that name, and other parameters are read from the query (`?page=2`). Values may be `String`, `Int`, `Float` or `Bool`; query values may be optional (`String?`) or have a default.
 
 ```destrier fails
-from browser import Page, Html, Step, Location, Fetched, div, h1, p, a, link_to, url_for, fetch
+from ui import Step, Location, Fetched, App, Ui, url_for, fetch, heading, link, column, paragraph
 
 enum Msg {
     Opened { at: Location }
@@ -479,34 +296,34 @@ class Blog {
     post: String = ""
 }
 
-app = Page(Blog(), not_found, update, opened = Msg.Opened)
+app = App(Blog(), not_found, update, opened = Msg.Opened)
 
 @app.route("/")
-fun home(blog: Blog) -> Html<Msg> {
-    div {
-        h1 { "My blog" }
-        link_to(url_for(post, slug = "hello-world")) { "Hello, world" }
-        link_to(url_for(archive, year = 2026, page = 2)) { "2026, page 2" }
+fun home(blog: Blog) -> Ui<Msg> {
+    column {
+        heading("My blog")
+        link("Hello, world", to = url_for(post, slug = "hello-world"))
+        link("2026, page 2", to = url_for(archive, year = 2026, page = 2))
     }
 }
 
 @app.route("/blog/{slug}")
-fun post(blog: Blog, slug: String) -> Html<Msg> {
-    div {
-        h1 { slug }
-        p { blog.post }
-        a(href = "/") { "Home" }
+fun post(blog: Blog, slug: String) -> Ui<Msg> {
+    column {
+        heading(slug)
+        paragraph(blog.post)
+        link("Home", to = "/")
     }
 }
 
 @app.route("/archive/{year}")
-fun archive(blog: Blog, year: Int, page: Int = 1) -> Html<Msg> {
-    h1 { "{year}, page {page}" }
+fun archive(blog: Blog, year: Int, page: Int = 1) -> Ui<Msg> {
+    heading("{year}, page {page}")
 }
 
 // The view for URLs no route matches.
-fun not_found(blog: Blog) -> Html<Msg> {
-    h1 { "Not found" }
+fun not_found(blog: Blog) -> Ui<Msg> {
+    heading("Not found")
 }
 
 fun update(blog: Blog, message: Msg) -> Step<Blog, Msg> {
@@ -523,9 +340,9 @@ fun update(blog: Blog, message: Msg) -> Step<Blog, Msg> {
 app.start()
 ```
 
-- **The view of a URL** is its route's. When no route matches, or a value does not fit its type (`/archive/abc` for an `Int`), the page shows the `view` given to `Page` (here `not_found`). A page without routes shows its `view` at every URL, as before.
-- **Links** are plain `a` elements: a click on a link to one of the page's own URLs changes the page without loading it again, and so do the browser's Back and Forward buttons. Links to other URLs (the server's `/docs`, another site, `target="_blank"`, a click with Ctrl or ⌘) load as usual, and a link to a `#fragment` of the same page scrolls to it. After a change of page, the page scrolls to the top, or to the URL's fragment.
-- **`url_for(view, name = value)`** gives a route's URL from its values: `url_for(post, slug = "hello-world")` is `/blog/hello-world`, and values other than the path's go in the query. It is checked when the program is built: a function that is no route, a name the route does not have, or a `{name}` of the path left out is an error. Values are encoded for the URL (`a b` becomes `a%20b`). `link_to(url, children)` is a shorthand for `a([href(url)], children)`.
+- **The view of a URL** is its route's. When no route matches, or a value does not fit its type (`/archive/abc` for an `Int`), the page shows the `view` given to `App` (here `not_found`). A page without routes shows its `view` at every URL, as before.
+- **Links** are `link` widgets: a click on a link to one of the page's own URLs changes the page without loading it again, and so do the browser's Back and Forward buttons. Links to other URLs (the server's `/docs`, another site, `target="_blank"`, a click with Ctrl or ⌘) load as usual, and a link to a `#fragment` of the same page scrolls to it. After a change of page, the page scrolls to the top, or to the URL's fragment.
+- **`url_for(view, name = value)`** gives a route's URL from its values: `url_for(post, slug = "hello-world")` is `/blog/hello-world`, and values other than the path's go in the query. It is checked when the program is built: a function that is no route, a name the route does not have, or a `{name}` of the path left out is an error. Values are encoded for the URL (`a b` becomes `a%20b`).
 - **`opened = Msg.Opened`** (optional) is the message `update` gets when the page starts and each time its URL changes, with a `Location`: `path` and `query` (decoded), `fragment`, the matching `route` as written in its annotation (`"/blog/\{slug}"` in Destrier text, empty when none) and its `params`. This is where a page loads what a URL needs. A page with `opened` and no routes handles every URL of its site itself.
 - **Commands**: `go(url)` changes the page as a link does; `replace(url)` does too without a new entry in the history (for a URL that only records the state, like a search box's text); `back()` is the browser's Back.
 
@@ -538,7 +355,7 @@ A page with routes loads its files from the site's root (`/destrier.js`, `/app.w
 A route with values matches URLs whose content may not exist: `/blog/no-such-post` matches `/blog/{slug}`. Rendered by a server, it would answer 200 with a "Not found" view, which search engines take for a page to index (a "soft 404"). The page says what the status is with the `status(code)` command, typically once the fetch for the content says it is missing:
 
 ```destrier check
-from browser import Page, Html, Step, Fetched, Location, h1, fetch, title, status, replace
+from ui import Step, Fetched, Location, App, Ui, fetch, title, status, replace, heading
 
 enum Msg {
     Opened { at: Location }
@@ -551,15 +368,15 @@ class Blog {
 }
 
 // `paths_from`: see "Content while building".
-app = Page(Blog(), not_found, update, opened = Msg.Opened, paths_from = ["/api/paths"])
+app = App(Blog(), not_found, update, opened = Msg.Opened, paths_from = ["/api/paths"])
 
 @app.route("/blog/{slug}")
-fun post(blog: Blog, slug: String) -> Html<Msg> {
-    if blog.found { h1 { blog.post } } else { not_found(blog) }
+fun post(blog: Blog, slug: String) -> Ui<Msg> {
+    if blog.found { heading(blog.post) } else { not_found(blog) }
 }
 
-fun not_found(blog: Blog) -> Html<Msg> {
-    h1 { "Not found" }
+fun not_found(blog: Blog) -> Ui<Msg> {
+    heading("Not found")
 }
 
 fun update(blog: Blog, message: Msg) -> Step<Blog, Msg> {
@@ -590,24 +407,24 @@ fun update(blog: Blog, message: Msg) -> Step<Blog, Msg> {
 
   A redirect to a path the build does not hold (a post left out of `paths_from`) is reported as a warning.
 
-`page.test().open(url)` goes to a URL in a test, `opened` message included:
+`app.test().open(url)` goes to a URL in a test, `opened` message included:
 
 ```destrier
-from browser import Page, Html, Step, Location, h1
+from ui import Step, Location, App, Ui, heading
 
 enum Msg {
     Opened { at: Location }
 }
 
-app = Page(0, missing, update, opened = Msg.Opened)
+app = App(0, missing, update, opened = Msg.Opened)
 
 @app.route("/tags/{name}")
-fun tag(visits: Int, name: String, page: Int = 1) -> Html<Msg> {
-    h1 { "{name}, page {page} (visit {visits})" }
+fun tag(visits: Int, name: String, page: Int = 1) -> Ui<Msg> {
+    heading("{name}, page {page} (visit {visits})")
 }
 
-fun missing(visits: Int) -> Html<Msg> {
-    h1 { "Not found" }
+fun missing(visits: Int) -> Ui<Msg> {
+    heading("Not found")
 }
 
 fun update(visits: Int, message: Msg) -> Step<Int, Msg> {
@@ -615,20 +432,20 @@ fun update(visits: Int, message: Msg) -> Step<Int, Msg> {
 }
 
 page = app.test()
-print(page.html())
-print(page.open("/tags/destrier?page=2").html())
+print(page.ui_text())
+print(page.open("/tags/destrier?page=2").ui_text())
 print(page.open("/tags/destrier").location.params)
 ```
 
 ```text output
-<h1>Not found</h1>
-<h1>destrier, page 2 (visit 1)</h1>
+heading 1 "Not found"
+heading 1 "destrier, page 2 (visit 1)"
 Map("name" -> "destrier")
 ```
 
 ## Testing a page
 
-`page.test()` gives a `PageTest` that runs without a browser: `send(message)` gives the page after `update`, `submit(fields)` the page after its form read into a class was sent, `open(url)` the page after it went to a URL, `state` is its state, `location` where it is, `run` the commands the last update gave, `html()` its view as HTML text, and `click_drawing(x, y)` the page after a click on its first drawing (`canvas` of [graphics](graphics.md)) at a point of its scene. Commands are not run; send the message they would send instead, as above.
+`app.test()` gives an `AppTest` that runs without a browser (see [ui](ui.md#tests)): `send(message)`, `click(target)`, `type_into(target, text)` and the other inputs give the app after `update`, `open(url)` the app after it went to a URL, `state` is its state, `location` where it is, `run` the commands the last update gave, `ui_text()` its widgets as an outline, `html()` its view as the web build's HTML, `head_html()` the head the build writes, and `click_drawing(x, y)` the app after a click on its first [drawing](ui.md#rich-content) at a point of its scene. Commands are not run; send the message they would send instead, as above.
 
 ## With a Destrier server
 
@@ -654,7 +471,7 @@ A page's HTML is made by its program, in the browser. Search engines and link pr
 - **For each request, on a Destrier server.** A server built with `frontend = "web/app.dst"` renders the page for every request of `/` and of the page's `paths`: the program runs natively, makes its first fetches against the server itself (each fetch's message goes through `update`, whose own fetches run too, up to 20; as in the browser, a step's other commands, such as `title`, run before its fetches' messages come), and the HTML of the state they lead to is sent. Search engines see the blog post, not "Loading...". Those fetches carry the request's `Accept-Language` header and its `language` cookie (the default cookie of the `languages()` middleware), so a handler reading `lang: Language` answers in the visitor's language, and the page is sent with `vary: accept-language, cookie`; other cookies, such as a session's, are not passed on, so the render shows what a visitor who is not signed in sees. The page also holds what those fetches gave, so the program in the browser gets the same answers without asking again and starts in the same state; fetches after that go to the network.
 
 ```destrier check
-from browser import Page, Html, Step, Fetched, div, h1, p, title, fetch
+from ui import Step, Fetched, Ui, App, title, fetch, heading, paragraph, column
 
 enum Msg {
     Loaded { reply: Fetched }
@@ -664,10 +481,10 @@ class Post {
     heading: String = "Loading..."
 }
 
-fun view(post: Post) -> Html<Msg> {
-    div {
-        h1 { post.heading }
-        p { "Written in Destrier." }
+fun view(post: Post) -> Ui<Msg> {
+    column {
+        heading(post.heading)
+        paragraph("Written in Destrier.")
     }
 }
 
@@ -677,7 +494,7 @@ fun update(post: Post, message: Msg) -> Step<Post, Msg> {
     }
 }
 
-page = Page(
+page = App(
     Post(),
     view,
     update,
@@ -693,7 +510,7 @@ A site hosted as static files (GitHub Pages) has no server to render for each re
 - **`dst build --target web --api http://localhost:8000 blog.dst`**: the pages' fetches of a path (`/api/posts/hello`) go to that address (here your own server, running while you build); full URLs go where they say.
 - **`dst build --target web --data content blog.dst`**: the fetches are answered from the files of a folder, by path: `GET /api/posts/hello` reads `content/api/posts/hello` if that file exists, else `content/api/posts/hello.json`, else `content/api/posts/hello/index.json`. The query is not part of the file's name. Only `GET` is answered; `.json` files are sent as `application/json`.
 
-The paths of a route with values can come from the same source: `paths_from` lists URLs the build fetches, each answering a JSON array of paths. A blog keeps the list of its posts in `content/api/paths.json` (`["/blog/hello-world", "/blog/second-post"]`) and the posts beside it, and the page says `Page(Blog(), not_found, update, opened = Msg.Opened, paths_from = ["/api/paths"])` (as in the example under [Status and redirects](#status-and-redirects)).
+The paths of a route with values can come from the same source: `paths_from` lists URLs the build fetches, each answering a JSON array of paths. A blog keeps the list of its posts in `content/api/paths.json` (`["/blog/hello-world", "/blog/second-post"]`) and the posts beside it, and the page says `App(Blog(), not_found, update, opened = Msg.Opened, paths_from = ["/api/paths"])` (as in the example under [Status and redirects](#status-and-redirects)).
 
 Those paths are built along with `paths` and the routes without values. A server that builds the page in (`Server(frontend = ...)`) does not need them, since it renders every route per request; a static build with `paths_from` and no `--api` or `--data` is an error.
 

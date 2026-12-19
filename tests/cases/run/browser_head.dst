@@ -1,28 +1,28 @@
 // A page's head as the build writes it, without a browser.
-from browser import Page,
-    Html,
-    Step,
+from ui import Step,
     Head,
-    div,
+    Ui,
+    App,
     meta,
     meta_property,
     stylesheet,
     icon,
-    link,
     script,
     inline_script,
     inline_style,
-    head_tag
+    head_tag,
+    column
+from browser import link
 
-fun view(count: Int) -> Html<Int> {
-    div { "{count}" }
+fun view(count: Int) -> Ui<Int> {
+    column { "{count}" }
 }
 
 fun update(count: Int, message: Int) -> Step<Int, Int> {
     Step(count + message)
 }
 
-print(Page(0, view, update).test().head_html() == "")
+print(App(0, view, update).test().head_html() == "")
 head = Head(
     title = "Tom & Jerry",
     tags = [
@@ -40,4 +40,4 @@ head = Head(
         inline_style("body \{ margin: 0 }"),
     ],
 )
-print(Page(0, view, update, head = head).test().head_html())
+print(App(0, view, update, head = head).test().head_html())

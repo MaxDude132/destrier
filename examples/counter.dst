@@ -1,4 +1,4 @@
-from browser import Page, Html, Step, div, button, h1
+from ui import App, Ui, Step, column, row, heading, button
 
 enum Msg {
     Increment
@@ -10,12 +10,14 @@ class Counter {
     count: Int = 0
 }
 
-fun view(counter: Counter) -> Html<Msg> {
-    div(classes = "counter") {
-        h1 { "Count: {counter.count}" }
-        button(on_click = Msg.Decrement) { "-" }
-        button(on_click = Msg.Increment) { "+" }
-        button(on_click = Msg.Reset) { "Reset" }
+fun view(counter: Counter) -> Ui<Msg> {
+    column(gap = 12, padding = 24) {
+        heading("Count: {counter.count}")
+        row(gap = 8) {
+            button("-", on_click = Msg.Decrement)
+            button("+", on_click = Msg.Increment)
+            button("Reset", on_click = Msg.Reset)
+        }
     }
 }
 
@@ -27,6 +29,6 @@ fun update(counter: Counter, message: Msg) -> Step<Counter, Msg> {
     }
 }
 
-page = Page(Counter(), view, update)
+page = App(Counter(), view, update)
 
 page.start()

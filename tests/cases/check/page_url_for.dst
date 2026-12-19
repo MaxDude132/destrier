@@ -1,4 +1,4 @@
-from browser import Page, Html, Step, text, url_for
+from ui import Step, App, Ui, url_for, text
 
 enum Msg {
     Nothing
@@ -8,19 +8,19 @@ class Blog {
     count: Int = 0
 }
 
-app = Page(Blog(), missing, update)
+app = App(Blog(), missing, update)
 
 @app.route("/blog/{slug}")
-fun post(blog: Blog, slug: String) -> Html<Msg> {
+fun post(blog: Blog, slug: String) -> Ui<Msg> {
     text(url_for(post))
 }
 
 @app.route("/archive/{year}")
-fun archive(blog: Blog, year: Int, page: Int = 1) -> Html<Msg> {
+fun archive(blog: Blog, year: Int, page: Int = 1) -> Ui<Msg> {
     text(url_for(archive, year = 2024, pages = 2))
 }
 
-fun missing(blog: Blog) -> Html<Msg> {
+fun missing(blog: Blog) -> Ui<Msg> {
     text(url_for(missing))
 }
 

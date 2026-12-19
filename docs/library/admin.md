@@ -75,7 +75,7 @@ A class annotated with `@admin.table(Table)`, in any file of the program, change
 from sql import sqlite
 from server import Server, sessions, Invalid
 from admin import Admin, Administrator, Message
-from browser import Html, text
+from ui import Ui, text
 
 database Blog on sqlite("blog.db") {
     table Author {
@@ -115,7 +115,7 @@ class PostAdmin {
         !post.published
     }
 
-    fun view_title(post: Post) -> Html<Message> {
+    fun view_title(post: Post) -> Ui<Message> {
         text(post.title.uppercase())
     }
 
@@ -164,8 +164,8 @@ The methods, also optional, each taking the table's row class:
 | `can_delete(by: Administrator, row) -> Bool` | Whether it may be deleted |
 | `action_<name>(rows: List<Row>) -> String ! Invalid` | An action on the rows picked with the list's checkboxes; its text is shown when it is done, its `Invalid` when it fails |
 | `column_<name>(row) -> String` | A column of the list computed on the server, which may use the database (`-> String ! SqlError`); named in `columns` and `labels` like a column, not sorted |
-| `view_<column>(row) -> Html<Message>` | How a column is shown in the list |
-| `view_panel(row) -> Html<Message>` | Something more shown in the row's panel, above the form |
+| `view_<column>(row) -> Ui<Message>` | How a column is shown in the list, with [widgets](ui.md) |
+| `view_panel(row) -> Ui<Message>` | Something more shown in the row's panel, above the form |
 
 An `Administrator` has the account's `id` and `name`. The `can_...`, `action_...` and `column_...` methods run on the server and may use the database; the `view_...` methods run in the browser, so they may only use what a page can ([browser](browser.md)) and the row they are given:
 
@@ -173,7 +173,7 @@ An `Administrator` has the account's `id` and `name`. The `can_...`, `action_...
 from sql import sqlite
 from server import Server, sessions
 from admin import Admin, Message
-from browser import Html, text
+from ui import Ui, text
 
 database Blog on sqlite("blog.db") {
     table Author {
@@ -186,7 +186,7 @@ app = Server(admin = admin, middleware = [sessions("change this secret, 32 chara
 
 @admin.table(Author)
 class AuthorAdmin {
-    fun view_name(author: Author) -> Html<Message> {
+    fun view_name(author: Author) -> Ui<Message> {
         found = match Author.all() {
             Failure(_) => []
             succeeded => succeeded

@@ -9,7 +9,7 @@ from ui import ui_text, fetch, after, go, Head, meta
 
 The `ui` module builds screens from **widgets**: `column`, `row`, `text`, `button` and the rest. A program never names an HTML tag. It gives a tree of widgets, styled with `Style` values and a `Theme`, and the build target decides how the tree is shown. Built with `dst build --target web`, widgets become HTML elements with a generated stylesheet, rendered ahead for search engines like any [page](browser.md). Built natively (`dst run`, `dst build`, `dst dev`, `dst bundle`), the same program opens a window of the [graphics](graphics.md) engine and draws the same widgets there.
 
-> The module is built in stages. Today it has layout (`column`, `row`, `stack`, `scroll`, `spacer`, `divider`, `list`), text, images, buttons and links, the structure widgets, styles, themes with dark mode, routes and tests, on the web and in desktop windows. Input fields and forms, lists that load as they scroll, dialogs and Markdown come next; the [design](../spec-questions.md#item-198) lists them.
+> Widgets replace the [browser](browser.md) module's HTML elements and `Page`: `dst fix` rewrites a page written with elements (see [From HTML elements to widgets](browser.md#from-html-elements-to-widgets)). Input methods for languages typed in several keystrokes, screen readers on the desktop and animations come later; the [design](../spec-questions.md#item-198) lists them.
 
 An app is Elm style, as pages are: a **state**, a pure **view** from the state to widgets, and a pure **update** from the state and a **message** to a `Step` (the next state, and commands such as `fetch`, `after`, `save` or `go`).
 
@@ -141,6 +141,123 @@ App(Signup(), view, update)
 
 On the desktop the inputs are drawn by Destrier and work as text boxes do elsewhere: a click puts the caret, Tab and Shift+Tab move the focus from input to input (and to buttons and links, which Enter and Space then press), Escape lets go of it. In a text field the arrows, Home and End move the caret (with Shift they select), Backspace and Delete erase, letters come as the keyboard layout makes them (accents and capitals included), and Ctrl+A, Ctrl+C, Ctrl+X and Ctrl+V (Command on a Mac) select all, copy, cut and paste with the system clipboard. The arrows also move a focused slider or choice.
 
+## Collections and overlays
+
+| Widget | What it is | On the web |
+| --- | --- | --- |
+| `grid(columns = 2, gap)` | Its widgets in equal columns, row after row | `div` with a CSS grid |
+| `table(headers, rows)` | A table: a header cell for each header, then each row, a list of one widget a column | `table`, `thead`, `tbody`, `th`, `td` |
+| `lazy_list(items, view, row_height = 40, height)` | A long list that scrolls, `view` making each item's row; every row is `row_height` pixels tall, so only the rows in sight are built and drawn in a window, and a page skips drawing the others | `div` of rows with `content-visibility: auto` |
+| `switch(on, on_change, label)` | A switch for a setting that takes effect at once | `input type="checkbox" role="switch"` |
+| `select(selected, options, on_change, label, names)` | One of `options` in a drop-down list | `select` |
+| `menu(label) { menu_item(text, on_click) ... }` | A button opening a list of items under it; choosing one, a click elsewhere or Escape closes it | `details` and `summary` |
+| `dialog(on_close, title) { ... }` | A dialog in the middle of the window, over a dimmed page that does nothing until it closes; `on_close` is sent on Escape or a click beside it | a fixed `div role="dialog"` over a backdrop |
+| `toast(on_close) { ... }` | A short note at the bottom of the window; the page under it still works, and a click sends `on_close` | a fixed `div role="status"` |
+
+A dialog and a toast are shown while the view gives them, so the state says when they are open, as everything else: `if state.asking { dialog(on_close = Msg.Cancel, title = "Delete?") { ... } }`. To hide a toast after a while, send a message later with `after(3000, Msg.Hide)`. Menus and drop-down lists open and close by themselves: their being open is kept by the renderer, as the caret is.
+
+```destrier check
+from ui import App, Ui, Step, column, row, table, lazy_list, select, menu, menu_item, dialog, button, text
+
+enum Msg {
+    Sort { by: String }
+    Ask
+    Cancel
+    Delete
+}
+
+class Files {
+    names: List<String> = ["notes.txt", "photo.png"]
+    sort: String = "name"
+    asking: Bool = false
+}
+
+fun view(files: Files) -> Ui<Msg> {
+    column(gap = 12, padding = 24) {
+        row(gap = 12) {
+            select(files.sort, ["name", "size"], on_change = Msg.Sort, label = "Sort by")
+            menu("File") {
+                menu_item("Delete all", on_click = Msg.Ask)
+            }
+        }
+        table(["Name", "Kind"], files.names.map(line))
+        lazy_list((1..10001).to_list(), number, row_height = 24, height = 240)
+        if files.asking {
+            dialog(on_close = Msg.Cancel, title = "Delete all files?") {
+                text("This cannot be undone.")
+                button("Delete", on_click = Msg.Delete)
+            }
+        }
+    }
+}
+
+fun line(name: String) -> List<Ui<Msg>> {
+    [text(name), text(name.split(".").last() ?? "")]
+}
+
+fun number(value: Int) -> Ui<Msg> {
+    text("Line {value}")
+}
+
+fun update(files: Files, message: Msg) -> Step<Files, Msg> {
+    match message {
+        Msg.Sort { by } => Step(files.with(sort = by))
+        Msg.Ask => Step(files.with(asking = true))
+        Msg.Cancel => Step(files.with(asking = false))
+        Msg.Delete => Step(files.with(names = [], asking = false))
+    }
+}
+
+App(Files(), view, update)
+```
+
+## Rich content
+
+| Widget | What it is | On the web |
+| --- | --- | --- |
+| `rich_text { "Read " span("this", bold = true) ... }` | A paragraph in pieces that look different: `span(text, bold, italic, code, strike, link)`; a string is a plain piece | `p` with `strong`, `em`, `code`, `s`, `a` |
+| `markdown(text)` | Markdown shown with widgets: headings, paragraphs, bold, italic, code, links, lists, quotations, code blocks, rules and images on their own line. HTML in it is shown as text, so Markdown from anyone is safe to show | the matching elements |
+| `drawing(scene, width, height)` | A [graphics](graphics.md) scene: shapes, sprites, text, 3D, their `on_click` messages sent to the app | `canvas` |
+| `video(source, description)`, `audio(source)` | A video or a sound with the browser's controls (in a window, an outlined box with the description for now) | `video`, `audio` |
+| `on_target(web = ..., other = ...)` | Raw HTML on the web, a widget everywhere else | the HTML as written |
+
+Raw HTML and CSS exist only for the web, so they go through `on_target`, which also takes what to show on the other targets: a program always builds and shows something everywhere. `web_html(markup, tag = "div", css = "")` is HTML written as is (never put text from users in it: use `text` or `markdown` for that), and `web_style(css)` adds rules to the page's stylesheet. Neither is a widget, so neither can be used anywhere else.
+
+```destrier check
+from ui import App, Ui, Step, column, rich_text, span, markdown, drawing, on_target, web_html, link
+from graphics import scene, circle, Color
+
+enum Msg {
+    Clicked
+}
+
+fun view(clicks: Int) -> Ui<Msg> {
+    column(gap = 12, padding = 24) {
+        rich_text {
+            "Clicked "
+            span("{clicks}", bold = true)
+            " times. See "
+            span("the guide", link = "/guide")
+            "."
+        }
+        markdown("## Notes\n\n- **Fast**: builds in seconds\n- Runs `everywhere`")
+        drawing(scene(background = Color.hex("#f1f3f5")) {
+            circle(x = 50.0, y = 50.0, radius = 30.0, fill = Color.hex("#3b5bdb"), on_click = Msg.Clicked)
+        }, width = 100.0, height = 100.0)
+        on_target(
+            web = web_html("<iframe src=\"https://www.youtube.com/embed/xyz\" allowfullscreen></iframe>"),
+            other = link("Watch the video", to = "https://www.youtube.com/watch?v=xyz"),
+        )
+    }
+}
+
+fun update(clicks: Int, message: Msg) -> Step<Int, Msg> {
+    Step(clicks + 1)
+}
+
+App(0, view, update)
+```
+
 ## Styles
 
 A `Style` sets how a widget looks and takes room. Every field is optional: a style sets only what it names. Sizes are whole logical pixels.
@@ -154,6 +271,7 @@ A `Style` sets how a widget looks and takes room. Every field is optional: a sty
 | `background`, `color`, `border`, `corner`, `shadow`, `opacity` | Colors, a `Border(width, color)`, round corners, a shadow from 0 to 3 |
 | `size`, `bold`, `italic`, `underline`, `strike`, `font`, `line_height`, `text_align` | Text |
 | `hover`, `pressed`, `focused`, `disabled` | Styles laid over this one in those states |
+| `columns` | A grid's number of columns |
 | `narrow`, `wide` | Styles laid over this one on screens narrower than the theme's `narrow` width (600) or at least its `wide` width (1,024) |
 
 The fields used most are also arguments of the widgets themselves (`column(gap = 12, padding = 24)`), laid over `style`. A look used in many places is a function, and `merge` or `with` change it:
@@ -219,7 +337,7 @@ Links to paths of the app (`/about`) change the app's URL as in a page: routes, 
 
 ## Tests
 
-`app.test()` gives the app without a screen. `click(target)` clicks the first widget sending a message whose `id` or text is `target` (a button turned off sends nothing), `send(message)` sends a message, `open(url)` goes to a URL; `type_into(target, text)`, `submit(target)`, `check(target)`, `choose(target, option)` and `slide(target, value)` fill in the input whose `id` or label is `target`. `state`, `run` (the commands the last update gave), `view()`, `ui_text()` (the tree as an outline) and `html()` (the web build's HTML) show the result.
+`app.test()` gives the app without a screen. `click(target)` clicks the first widget sending a message whose `id` or text is `target` (a button turned off sends nothing), `send(message)` sends a message, `open(url)` goes to a URL; `type_into(target, text)`, `submit(target)`, `check(target)`, `choose(target, option)` and `slide(target, value)` fill in the input whose `id` or label is `target`. `state`, `run` (the commands the last update gave), `view()`, `ui_text()` (the tree as an outline), `html()` (the web build's HTML) and `head_html()` (the head it writes) show the result; `click_drawing(x, y)` clicks the first drawing at a point of its scene.
 
 For the desktop, `window_text(width, height)` gives what the window shows at that size (960 by 720 by default), each drawing a line as graphics' `scene_text` writes them, and `click_at(x, y, width, height)` clicks where a widget is drawn:
 
@@ -252,7 +370,7 @@ scene #ffffff
   text "Add 0" at 36,28 width 46.242 size 16 line height 1.5 color #ffffff
 ```
 
-`window(width, height)` goes further: it keeps what only the window knows (the focus, the caret, the selection, the scroll and the clipboard) from one step to the next. `tap(x, y)`, `drag(x, y, to_x, to_y)`, `press(key, shift, shortcut)`, `type_text(text)` and `wheel(x, y, dy)` each give the window after them; `state()`, `text()` and `clipboard` show the result:
+`window(width, height)` goes further: it keeps what only the window knows (the focus, the caret, the selection, the scroll, open lists and menus, and the clipboard) from one step to the next. `tap(x, y)` (a drawing's `on_click` there first, as the window sends it), `drag(x, y, to_x, to_y)`, `press(key, shift, shortcut)`, `type_text(text)` and `wheel(x, y, dy)` each give the window after them; `state()`, `text()`, `url()` and `clipboard` show the result:
 
 ```destrier
 from ui import App, Ui, Step, Key, column, text_field

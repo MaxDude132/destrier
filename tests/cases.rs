@@ -120,6 +120,12 @@ fn dst_with(root: &Path, command: &str, case: &str, threads: Option<&str>) -> Ou
     if let Some(threads) = threads {
         dst.env("DESTRIER_THREADS", threads);
     }
+    // The browser module's own cases use the web layer under widgets,
+    // which programs no longer import (spec item 203).
+    let name = case.rsplit('/').next().unwrap_or(case);
+    if name.starts_with("browser_") || name.starts_with("page_") {
+        dst.env("DESTRIER_WEB_LAYER", "1");
+    }
     let output = dst.output().expect("the dst binary runs");
     Outcome {
         success: output.status.success(),

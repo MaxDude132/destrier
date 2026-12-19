@@ -57,6 +57,11 @@ fn elements() -> &'static HashMap<String, Vec<String>> {
     })
 }
 
+/// The names of the browser module's element functions.
+pub fn element_names() -> HashSet<String> {
+    elements().keys().cloned().collect()
+}
+
 /// The text with every old-style element call rewritten, and how many were.
 /// `None` when the file has none (or does not parse).
 pub fn migrate(text: &str) -> Option<(String, usize)> {
@@ -229,6 +234,8 @@ impl Rewriter {
                 ),
                 ("element", [tag, attributes]) => (vec![tag.clone()], attributes.clone(), None),
                 ("unsafe_html", [_, attributes, _]) => (Vec::new(), attributes.clone(), None),
+                // `unsafe_html(markup)`, as written since spec item 159.
+                ("unsafe_html", [_]) => return,
                 (_, [attributes, children]) if accepts.contains("children") => {
                     (Vec::new(), attributes.clone(), Some(children.clone()))
                 }

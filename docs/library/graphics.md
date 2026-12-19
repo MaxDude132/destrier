@@ -339,13 +339,13 @@ scene #000000
 
 A model is read once, the first time it is drawn, and kept; its images go into the atlas like other images.
 
-## Drawings in pages
+## Drawings among widgets
 
-`canvas(scene, width, height)` shows a scene inside a page (see [browser](browser.md)): it is an `Html<M>` element like `div` or `button`, so a page can put a board, a chart or a 3D view among its text and forms. The scene's `on_click` messages go to the page's `update`, found in the scene's own pixels, 2D items and 3D solids alike. `width` and `height` are the drawing's size in CSS pixels (default 300 by 150); `classes`, `id` and `style` are added to the element.
+The [ui](ui.md) module's `drawing(scene, width, height)` shows a scene among an app's widgets: it is a widget like `column` or `button`, so an app can put a board, a chart or a 3D view among its text and inputs, in a page or in a window. The scene's `on_click` messages go to the app's `update`, found in the scene's own pixels, 2D items and 3D solids alike. `width` and `height` are the drawing's size in pixels (default 300 by 150).
 
 ```destrier
-from browser import Page, Html, Step, div, p
-from graphics import Scene, Color, scene, rectangle, canvas
+from ui import Step, Ui, App, drawing, paragraph, column
+from graphics import Scene, Color, scene, rectangle
 
 enum Msg {
     Pick { name: String }
@@ -353,15 +353,29 @@ enum Msg {
 
 fun palette() -> Scene<Msg> {
     scene {
-        rectangle(x = 10.0, y = 10.0, width = 60.0, height = 60.0, fill = Color.hex("#c0392b"), on_click = Msg.Pick("red"))
-        rectangle(x = 80.0, y = 10.0, width = 60.0, height = 60.0, fill = Color.hex("#27ae60"), on_click = Msg.Pick("green"))
+        rectangle(
+            x = 10.0,
+            y = 10.0,
+            width = 60.0,
+            height = 60.0,
+            fill = Color.hex("#c0392b"),
+            on_click = Msg.Pick("red"),
+        )
+        rectangle(
+            x = 80.0,
+            y = 10.0,
+            width = 60.0,
+            height = 60.0,
+            fill = Color.hex("#27ae60"),
+            on_click = Msg.Pick("green"),
+        )
     }
 }
 
-fun view(picked: String) -> Html<Msg> {
-    div {
-        canvas(palette(), width = 150.0, height = 80.0)
-        p { "Picked: {picked}" }
+fun view(picked: String) -> Ui<Msg> {
+    column {
+        drawing(palette(), width = 150.0, height = 80.0)
+        paragraph("Picked: {picked}")
     }
 }
 
@@ -371,15 +385,17 @@ fun update(picked: String, message: Msg) -> Step<String, Msg> {
     }
 }
 
-page = Page("nothing", view, update)
-print(page.test().click_drawing(100.0, 40.0).html())
+page = App("nothing", view, update)
+print(page.test().click_drawing(100.0, 40.0).ui_text())
 ```
 
 ```text output
-<div><canvas data-width="150" data-height="80" style="display:block;width:150px;height:80px;touch-action:none"></canvas><p>Picked: green</p></div>
+column
+  drawing 150.0x80.0
+  paragraph "Picked: green"
 ```
 
-The page draws the scene again each time its view changes, with WebGPU or WebGL2 like an app; a page may hold several drawings. The scene is a plain value of the view, so it changes with the state, as the rest of the page does. A drawing has no `on_frame` or keys of its own: the page's commands (timers) and events are used for that. `click_drawing(x, y)` on a `PageTest` clicks the page's first drawing at a point of its scene. `examples/seat_picker.dst` picks seats in a drawing and lists them beside it.
+In a page, the scene is drawn again each time the view changes, with WebGPU or WebGL2 like a graphics app; an app may hold several drawings. The scene is a plain value of the view, so it changes with the state, as the rest of the app does. A drawing has no `on_frame` or keys of its own: the app's commands (timers) and events are used for that. `click_drawing(x, y)` on an `AppTest` clicks the app's first drawing at a point of its scene. `examples/seat_picker.dst` picks seats in a drawing and lists them beside it.
 
 ## Testing an app
 
@@ -560,3 +576,5 @@ Each time the app changes, the module turns the scene into a **draw list**, a `L
 `examples/gallery.dst` draws one of everything.
 
 See [the design rationale](../rationale/graphics.md) for why apps are built this way.
+
+`map_drawings(items, change)` gives a scene's drawings with their `on_click` messages passed through `change`, for a part of a program that draws with its own messages; `clicks_at(items, point, size)` gives the messages a click at `point` would send.

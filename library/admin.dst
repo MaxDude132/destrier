@@ -20,7 +20,7 @@
 //         search: List<String> = ["title", "body"]
 //
 //         fun label(post: Post) -> String { post.title }
-//         fun view_title(post: Post) -> Html<Message> { strong { post.title } }
+//         fun view_title(post: Post) -> Ui<Message> { text(post.title, bold = true) }
 //         fun can_delete(by: Administrator, post: Post) -> Bool { !post.published }
 //         fun action_publish(posts: List<Post>) -> String ! Invalid { ... }
 //     }
@@ -57,6 +57,7 @@ from browser import value,
     after,
     replace,
     title
+from browser import unsafe_html
 from json import Json, parse
 from i18n import slugify
 
@@ -134,6 +135,8 @@ class Schema {
 class Views {
     cell: (String, String, Json) -> Html<Message>?
     panel: (String, Json) -> Html<Message>?
+    // The stylesheet of the widgets they give (`ui`'s `web_base_css()`).
+    style: String = ""
 }
 
 // A row as the API gives it.
@@ -1197,6 +1200,8 @@ fun admin_view(state: State) -> Html<Message> {
             prevent_keys(["Mod+k"]),
         ],
     ) {
+        // For the widgets of the `view_...` methods.
+        unsafe_html(state.views.style, tag = "style")
         sidebar(state)
         box(
             "main",

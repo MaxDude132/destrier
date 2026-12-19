@@ -1,6 +1,17 @@
 // The notes page: lists the server's notes, adds and removes them.
-from browser import Page, Html, Step, Fetched, div, h1, ul, li, span, form, input, button, text
-from browser import fetch
+from ui import Step,
+    Fetched,
+    Ui,
+    App,
+    fetch,
+    theme,
+    text,
+    button,
+    row,
+    column,
+    heading,
+    text_field,
+    list
 from json import parse, to_json
 from shared import Note, NewNote
 
@@ -19,21 +30,26 @@ class Notes {
     problem: String = ""
 }
 
-fun view(notes: Notes) -> Html<Msg> {
-    fun item(note: Note) -> Html<Msg> {
-        li {
-            span { note.text }
-            button(on_click = Msg.Remove(note.id)) { "x" }
+fun view(notes: Notes) -> Ui<Msg> {
+    fun item(note: Note) -> Ui<Msg> {
+        row(gap = 8) {
+            text(note.text)
+            button("x", on_click = Msg.Remove(note.id))
         }
     }
-    div(classes = "notes") {
-        h1 { "Notes ({notes.items.length()})" }
-        form(on_submit = Msg.Add) {
-            input(value = notes.draft, placeholder = "A new note", on_input = Msg.Typed)
-            button { "Add" }
+    column(gap = 12, padding = 24) {
+        heading("Notes ({notes.items.length()})")
+        row(gap = 8) {
+            text_field(
+                notes.draft,
+                placeholder = "A new note",
+                on_change = Msg.Typed,
+                on_submit = Msg.Add,
+            )
+            button("Add", on_click = Msg.Add)
         }
-        div(classes = "problem") { notes.problem }
-        ul(children = notes.items.map(item))
+        text(notes.problem, color = theme().error)
+        list(items = notes.items.map(item))
     }
 }
 
@@ -62,4 +78,4 @@ fun listed(notes: Notes, reply: Fetched) -> Notes {
     }
 }
 
-Page(Notes(), view, update, run = [fetch("/api/notes", Msg.Loaded)]).start()
+App(Notes(), view, update, run = [fetch("/api/notes", Msg.Loaded)]).start()

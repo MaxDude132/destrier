@@ -265,6 +265,8 @@ function setAttributes(element, old, attributes, send) {
             return;
           }
           const target = happened.target;
+          // A dialog's backdrop hears clicks beside the dialog, not in it.
+          if (event === "click" && element.classList?.contains("ui-backdrop") && target !== element) return;
           if (event === "keydown" || event === "keyup") {
             const key = keyName(happened);
             if (keysStopped(element, key)) happened.preventDefault();
@@ -417,6 +419,25 @@ function navigate(href, send, replacing) {
   }
   send(`url\n${programUrl(url)}`);
   if (!replacing) scrollFor(url);
+}
+
+// Widget menus (`details.ui-menu`): choosing an item or clicking anywhere
+// else closes them, as Escape does.
+function closeMenus(root) {
+  const close = (keep) => {
+    for (const menu of root.querySelectorAll?.("details.ui-menu[open]") ?? []) {
+      if (menu !== keep) menu.removeAttribute("open");
+    }
+  };
+  document.addEventListener("click", (happened) => {
+    const target = happened.target;
+    const menu = target && target.closest ? target.closest("details.ui-menu") : null;
+    const item = target && target.closest ? target.closest(".ui-menu-items button") : null;
+    close(item ? null : menu);
+  });
+  document.addEventListener("keydown", (happened) => {
+    if (happened.key === "Escape") close(null);
+  });
 }
 
 // Link clicks inside the page: those to the page's own URLs change the page
@@ -1494,6 +1515,7 @@ export async function run(url, root) {
     return send;
   }
   followLinks(root, send);
+  if (typeof document.addEventListener === "function") closeMenus(root);
   // Keys pressed when nothing has the focus go to the view's outermost
   // element, when it listens for them (`on_key`).
   if (typeof document.addEventListener === "function") document.addEventListener("keydown", (happened) => {

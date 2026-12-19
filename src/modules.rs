@@ -522,6 +522,21 @@ fn make_apps(program: &mut Program) {
     }
 }
 
+thread_local! {
+    /// Whether the program being loaded may import the web layer under
+    /// widgets: the admin's page, which the compiler writes.
+    static WEB_LAYER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `load` with the web layer under widgets importable (for a program
+/// the compiler writes itself, such as the admin's page).
+pub fn with_web_layer<T>(load: impl FnOnce() -> T) -> T {
+    WEB_LAYER.with(|allowed| allowed.set(true));
+    let result = load();
+    WEB_LAYER.with(|allowed| allowed.set(false));
+    result
+}
+
 /// The extension of Destrier files.
 pub const EXTENSION: &str = "dst";
 
@@ -1016,6 +1031,28 @@ fn load_options(
                         )
                         .with_label("cannot be imported")
                         .with_related(declared, "declared `private` here"),
+                    );
+                    continue;
+                }
+                // The web layer under widgets (spec item 203): a program
+                // writes widgets; library modules may still use it.
+                if library_module(&module.name).is_none()
+                    && crate::widgets_fix::is_web_layer(&target.name, &name.name)
+                    && !WEB_LAYER.with(std::cell::Cell::get)
+                    && std::env::var_os("DESTRIER_WEB_LAYER").is_none()
+                {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            format!(
+                                "`{}` of `{}` is the web layer under widgets",
+                                name.name, target.name
+                            ),
+                            name.span,
+                        )
+                        .with_label("cannot be imported")
+                        .with_help(
+                            "write the view with the `ui` module's widgets: `dst fix` rewrites a page written with HTML elements",
+                        ),
                     );
                     continue;
                 }
