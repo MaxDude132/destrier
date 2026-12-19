@@ -44,8 +44,8 @@ A sound command goes in a list of an app's or a page's commands as it is (`[play
 
 | Call | What it does |
 | --- | --- |
-| `play(file, volume = 1.0, loop = false, channel = "")` | Plays `file` at `volume` (0 to 1), over and over when `loop`. On a named `channel` it replaces what plays there (music, a voice); on `""`, sounds play over each other, up to 32 at once (the oldest gives way). |
-| `stop(channel = "")` | Stops what plays on `channel`; every sound when it is `""`. |
+| `play(file, volume = 1.0, loop = false, channel = "", pitch = 1.0, pan = 0.0, fade = 0.0)` | Plays `file` at `volume` (0 to 1), over and over when `loop` (with no gap). On a named `channel` it replaces what plays there (music, a voice); on `""`, sounds play over each other, up to 32 at once (the oldest gives way). `pitch` plays it faster and higher (2.0 is an octave up) or slower and lower; `pan` places it from the left (-1) to the right (1); `fade` brings it in over that many seconds, and on a channel fades out what played there over the same time (a crossfade). |
+| `stop(channel = "", fade = 0.0)` | Stops what plays on `channel`; every sound when it is `""`. With `fade`, fades it out over that many seconds. |
 | `volume(level, channel = "")` | Sets the volume of `channel` (0 to 1), for what plays on it now and later; of everything when it is `""`. |
 
 ```destrier
@@ -54,15 +54,38 @@ from sound import play, stop, volume
 
 print(play(asset("sounds/ding.wav")).to_string())
 print(play(asset("sounds/tune.ogg"), channel = "music", loop = true, volume = 0.5).to_string())
+print(play(asset("sounds/ding.wav"), volume = 0.6, pitch = 1.2, pan = -0.5).to_string())
 print(volume(0.0, channel = "music").to_string())
+print(stop("music", fade = 2.0).to_string())
 print(stop().to_string())
 ```
 
 ```text output
 play wav 17684 bytes volume 1.0
 play ogg 17599 bytes on music volume 0.5 looped
+play wav 17684 bytes volume 0.6 pitch 1.2 pan -0.5
 volume on music 0.0
+stop on music fade 2.0
 stop all
+```
+
+Music for a game: one track on a channel, looping, crossfading to the next one, and turned off from a settings screen:
+
+```destrier check
+from graphics import Step, asset
+from sound import play, stop, volume
+
+fun music_on(game: Int) -> Step<Int, Int> {
+    Step(game, [play(asset("sounds/tune.ogg"), channel = "music", loop = true, volume = 0.3, fade = 2.0)])
+}
+
+fun music_off(game: Int) -> Step<Int, Int> {
+    Step(game, [stop("music", fade = 1.0)])
+}
+
+fun mute(game: Int) -> Step<Int, Int> {
+    Step(game, [volume(0.0)])
+}
 ```
 
 ## Files

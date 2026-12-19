@@ -2296,7 +2296,13 @@ Page(0, view, update).start()
     .unwrap();
     // The click lets the page make sound (Web Audio), and plays the ding:
     // the script queues the mixer's samples.
-    let shown = page_with(&work, "ding.dst", r#"[{"click":"Ding","wait":300}]"#, None, "/");
+    let shown = page_with(
+        &work,
+        "ding.dst",
+        r#"[{"click":"Ding","wait":300}]"#,
+        None,
+        "/",
+    );
     assert!(shown[1].contains("Dings: 1"), "{}", shown[1]);
     let heard = shown
         .iter()

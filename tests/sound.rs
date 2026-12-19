@@ -25,7 +25,8 @@ fn work(name: &str) -> PathBuf {
     work
 }
 
-/// Builds and runs `source` in `folder`; the left channel of what it played.
+/// Builds and runs `source` in `folder`; the left channel of what it played
+/// (also kept in `heard.wav`).
 fn heard(folder: &Path, source: &str) -> Vec<f32> {
     std::fs::write(folder.join("program.dst"), source).unwrap();
     let built = Command::new(env!("CARGO_BIN_EXE_dst"))
@@ -63,7 +64,9 @@ fn heard(folder: &Path, source: &str) -> Vec<f32> {
 }
 
 fn peak(samples: &[f32]) -> f32 {
-    samples.iter().fold(0.0, |most, sample| most.max(sample.abs()))
+    samples
+        .iter()
+        .fold(0.0, |most, sample| most.max(sample.abs()))
 }
 
 fn crossings(samples: &[f32]) -> usize {
@@ -154,9 +157,81 @@ wait()
     at += 0.1 + step;
     assert!(piece(at, at + 0.1) > 0.1, "the tune, under a silent beep");
     at += 0.1 + step;
-    assert!((piece(at, at + 0.1) - 0.5).abs() < 0.01, "the beep replaced the tune");
+    assert!(
+        (piece(at, at + 0.1) - 0.5).abs() < 0.01,
+        "the beep replaced the tune"
+    );
     at += 0.1 + step;
     assert!((piece(at, at + 0.1) - 0.25).abs() < 0.01, "half the volume");
     at += 0.1 + step;
     assert!((piece(at, at + 0.1) - 0.1).abs() < 0.01, "a silent channel");
+}
+
+/// Both channels of what a program played.
+fn heard_stereo(folder: &Path, source: &str) -> (Vec<f32>, Vec<f32>) {
+    heard(folder, source);
+    let bytes = std::fs::read(folder.join("heard.wav")).unwrap();
+    let samples: Vec<f32> = bytes[44..]
+        .chunks_exact(4)
+        .map(|sample| f32::from_le_bytes(sample.try_into().unwrap()))
+        .collect();
+    (
+        samples.iter().step_by(2).copied().collect(),
+        samples.iter().skip(1).step_by(2).copied().collect(),
+    )
+}
+
+#[test]
+fn pitch_pan_and_fades_change_how_sounds_play() {
+    let work = work("shaped");
+    let (left, right) = heard_stereo(
+        &work,
+        r#"from graphics import asset
+from sound import play, stop, perform, wait
+
+beep = asset("sounds/beep.wav")
+// An octave up: half as long, twice the sign changes.
+perform([play(beep, pitch = 2.0)])
+wait()
+// Panned to the right: nothing on the left.
+perform([play(beep, pan = 1.0)])
+wait()
+// Faded in over the whole beep.
+perform([play(beep, fade = 0.1)])
+wait()
+// A loop faded out over 0.1 s: `wait` sees it end.
+perform([play(beep, channel = "music", loop = true), stop("music", fade = 0.1)])
+wait("music")
+"#,
+    );
+    let step = seconds(1.0 / 60.0);
+    // Each `wait` ends within a 60th of a second after its sound.
+    let octave = &left[..seconds(0.05)];
+    assert!((peak(octave) - 0.5).abs() < 0.01);
+    assert!(
+        (86..=90).contains(&crossings(octave)),
+        "{}",
+        crossings(octave)
+    );
+    let mut at = seconds(0.05);
+    assert!(
+        peak(&left[at..at + step]) < 0.01,
+        "an octave up ends sooner"
+    );
+    at += step;
+    assert!(peak(&left[at..at + seconds(0.1)]) < 0.001, "panned right");
+    assert!((peak(&right[at..at + seconds(0.1)]) - 0.5).abs() < 0.01);
+    at += seconds(0.1) + step;
+    let faded_in = &left[at..at + seconds(0.1)];
+    assert!(peak(&faded_in[..seconds(0.02)]) < 0.11, "quiet at first");
+    assert!(peak(&faded_in[seconds(0.08)..]) > 0.38, "louder at the end");
+    at += seconds(0.1) + step;
+    let faded_out = &left[at..];
+    assert!(peak(&faded_out[..seconds(0.02)]) > 0.38, "loud at first");
+    assert!(peak(&faded_out[seconds(0.08)..]) < 0.11, "quiet at the end");
+    assert!(
+        faded_out.len() <= seconds(0.1) + step,
+        "{}",
+        faded_out.len()
+    );
 }

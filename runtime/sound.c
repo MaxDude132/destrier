@@ -1,8 +1,8 @@
 // The `sound` module's runtime part: a mixer that plays WAV and Ogg Vorbis
 // files, the same C on the desktop and in a page.
 //
-// Commands cross from Destrier as numbers (`sound_run`, five a command:
-// what, file, channel, volume or level, loop), with the files and channel
+// Commands cross from Destrier as numbers (`sound_run`, eight a command:
+// what, file, channel, volume or level, loop, pitch, pan, fade), with the files and channel
 // names they point to. Each sound playing is a voice reading its file's
 // bytes as it goes: WAV samples straight from the file, Ogg Vorbis decoded a
 // piece at a time by stb_vorbis, so that music takes little memory. Voices
@@ -68,6 +68,13 @@ typedef struct SoundVoice {
     double rate;
     double position;
     double volume;
+    double pitch;
+    double pan;
+    // Fading: the gain now (0 to 1) and its change at each frame; a voice
+    // stopping ends when it reaches 0.
+    double fade_gain;
+    double fade_step;
+    int stopping;
     int loop;
     int channel;  // in sound_channels, or -1
     uint64_t order;
@@ -231,8 +238,25 @@ static void sound_mix_into(float *out, int frames) {
             continue;
         }
         double gain = voice->volume * sound_channel_volume(voice->channel) * sound_master;
-        double step = voice->rate / sound_rate;
+        double left_gain = gain * (voice->pan > 0 ? 1.0 - voice->pan : 1.0);
+        double right_gain = gain * (voice->pan < 0 ? 1.0 + voice->pan : 1.0);
+        double step = voice->rate / sound_rate * voice->pitch;
         for (int frame = 0; frame < frames; frame++) {
+            double fade = voice->fade_gain;
+            if (voice->fade_step != 0) {
+                voice->fade_gain += voice->fade_step;
+                if (voice->fade_gain >= 1.0) {
+                    voice->fade_gain = 1.0;
+                    voice->fade_step = 0;
+                } else if (voice->fade_gain <= 0.0) {
+                    voice->fade_gain = 0.0;
+                    voice->fade_step = 0;
+                    if (voice->stopping) {
+                        voice->finished = 1;
+                        break;
+                    }
+                }
+            }
             int64_t index = (int64_t)voice->position;
             double part = voice->position - (double)index;
             float left, right;
@@ -253,8 +277,8 @@ static void sound_mix_into(float *out, int frames) {
             if (part > 0) {
                 sound_frame(voice, index + 1, &next_left, &next_right);
             }
-            out[2 * frame] += (float)(gain * (left + (next_left - left) * part));
-            out[2 * frame + 1] += (float)(gain * (right + (next_right - right) * part));
+            out[2 * frame] += (float)(left_gain * fade * (left + (next_left - left) * part));
+            out[2 * frame + 1] += (float)(right_gain * fade * (right + (next_right - right) * part));
             voice->position += step;
         }
     }
@@ -297,16 +321,24 @@ static int sound_channel(String *name, int make) {
     return sound_channel_count++;
 }
 
-static void sound_stop_channel(int channel, int every) {
+// Stops the voices on `channel` (all of them with `every`), at once or
+// fading out over `fade` seconds.
+static void sound_stop_channel(int channel, int every, double fade) {
     for (int number = 0; number < SOUND_VOICES; number++) {
         SoundVoice *voice = &sound_voices[number];
-        if (voice->used && (every || voice->channel == channel)) {
-            voice->finished = 1;
+        if (voice->used && !voice->finished && (every || voice->channel == channel)) {
+            if (fade > 0 && voice->fade_gain > 0) {
+                voice->stopping = 1;
+                voice->fade_step = -1.0 / (fade * sound_rate);
+            } else {
+                voice->finished = 1;
+            }
         }
     }
 }
 
-static void sound_play(String *bytes, int channel, double volume, int loop) {
+static void sound_play(String *bytes, int channel, double volume, int loop, double pitch,
+                       double pan, double fade) {
     SoundVoice found = {0};
     found.kind = (int)destrier_sound_kind(bytes);
     if (found.kind == 1) {
@@ -328,7 +360,7 @@ static void sound_play(String *bytes, int channel, double volume, int loop) {
         return;
     }
     if (channel >= 0) {
-        sound_stop_channel(channel, 0);
+        sound_stop_channel(channel, 0, fade);
     }
     sound_collect();
     int free_voice = -1;
@@ -353,6 +385,10 @@ static void sound_play(String *bytes, int channel, double volume, int loop) {
     found.bytes = bytes;
     found.channel = channel;
     found.volume = volume < 0 ? 0 : volume;
+    found.pitch = pitch > 0.01 ? (pitch < 100 ? pitch : 100) : 0.01;
+    found.pan = pan < -1 ? -1 : pan > 1 ? 1 : pan;
+    found.fade_gain = fade > 0 ? 0.0 : 1.0;
+    found.fade_step = fade > 0 ? 1.0 / (fade * sound_rate) : 0.0;
     found.loop = loop;
     found.order = ++sound_order;
     sound_voices[free_voice] = found;
@@ -597,7 +633,7 @@ void destrier_sound_run(List *numbers, List *files, List *names) {
     String **name_items = (String **)names->data;
     pthread_mutex_lock(&sound_lock);
     sound_collect();
-    for (int64_t index = 0; index + 5 <= numbers->length; index += 5) {
+    for (int64_t index = 0; index + 8 <= numbers->length; index += 8) {
         int what = (int)at[index];
         int64_t file = (int64_t)at[index + 1];
         int64_t name = (int64_t)at[index + 2];
@@ -610,9 +646,12 @@ void destrier_sound_run(List *numbers, List *files, List *names) {
                 continue;
             }
             sound_play(file_items[file], sound_channel(channel_name, 1), at[index + 3],
-                       at[index + 4] != 0);
+                       at[index + 4] != 0, at[index + 5], at[index + 6], at[index + 7]);
         } else if (what == 2) {
-            sound_stop_channel(sound_channel(channel_name, 0), channel_name->length == 0);
+            int channel = sound_channel(channel_name, 0);
+            if (channel >= 0 || channel_name->length == 0) {
+                sound_stop_channel(channel, channel_name->length == 0, at[index + 7]);
+            }
             sound_collect();
         } else if (what == 3) {
             double level = at[index + 3] < 0 ? 0 : at[index + 3];

@@ -370,6 +370,8 @@ fn the_quiz_plays_its_tune_as_it_draws() {
         .map(|sample| f32::from_le_bytes(sample.try_into().unwrap()))
         .collect();
     assert_eq!(samples.len(), 2 * 24000);
-    let peak = samples.iter().fold(0.0f32, |most, sample| most.max(sample.abs()));
+    let peak = samples
+        .iter()
+        .fold(0.0f32, |most, sample| most.max(sample.abs()));
     assert!(peak > 0.1 && peak < 0.25, "{peak}");
 }

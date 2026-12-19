@@ -23,9 +23,19 @@
 enum SoundCommand {
     // Plays `file`. On a named channel it replaces what plays there; on
     // `""` sounds play over each other (up to 32 at once).
-    Play { file: Bytes, format: String, volume: Float, loop: Bool, channel: String }
-    // Stops what plays on `channel` (`""`: every sound).
-    Stop { channel: String }
+    Play {
+        file: Bytes
+        format: String
+        volume: Float
+        loop: Bool
+        channel: String
+        pitch: Float
+        pan: Float
+        fade: Float
+    }
+    // Stops what plays on `channel` (`""`: every sound), fading out over
+    // `fade` seconds.
+    Stop { channel: String, fade: Float }
     // Sets the volume of `channel` (`""`: of everything), 0 to 1.
     Volume { channel: String, level: Float }
 
@@ -33,16 +43,21 @@ enum SoundCommand {
         fun named(channel: String) -> String {
             if channel.is_empty() { "" } else { " on {channel}" }
         }
+        fun faded(seconds: Float) -> String {
+            if seconds > 0.0 { " fade {seconds}" } else { "" }
+        }
         match self {
-            SoundCommand.Play { file, format, volume, loop, channel } => {
+            SoundCommand.Play { file, format, volume, loop, channel, pitch, pan, fade } => {
                 shown = if format.is_empty() { "unknown" } else { format }
                 looped = if loop { " looped" } else { "" }
-                "play {shown} {file.length()} bytes{named(channel)} volume {volume}{looped}"
+                pitched = if pitch == 1.0 { "" } else { " pitch {pitch}" }
+                panned = if pan == 0.0 { "" } else { " pan {pan}" }
+                "play {shown} {file.length()} bytes{named(channel)} volume {volume}{pitched}{panned}{looped}{faded(fade)}"
             }
-            SoundCommand.Stop { channel } => if channel.is_empty() {
-                "stop all"
+            SoundCommand.Stop { channel, fade } => if channel.is_empty() {
+                "stop all{faded(fade)}"
             } else {
-                "stop{named(channel)}"
+                "stop{named(channel)}{faded(fade)}"
             }
             SoundCommand.Volume { channel, level } => if channel.is_empty() {
                 "volume {level}"
@@ -55,24 +70,31 @@ enum SoundCommand {
 
 // Plays `file` (WAV or Ogg Vorbis bytes) at `volume` (0 to 1), over and
 // over when `loop`, on `channel` (a named channel plays one sound at a
-// time: music, a voice).
+// time: music, a voice). `pitch` plays it faster and higher (2.0: an
+// octave up) or slower and lower; `pan` places it from the left (-1) to the
+// right (1); `fade` brings it in over that many seconds, and on a channel
+// fades out what played there over the same time.
 fun play(
     file: Bytes,
     volume: Float = 1.0,
     loop: Bool = false,
     channel: String = "",
+    pitch: Float = 1.0,
+    pan: Float = 0.0,
+    fade: Float = 0.0,
 ) -> SoundCommand {
     format = match sound_kind(file) {
         1 => "wav"
         2 => "ogg"
         _ => ""
     }
-    SoundCommand.Play(file, format, volume, loop, channel)
+    SoundCommand.Play(file, format, volume, loop, channel, pitch, pan, fade)
 }
 
-// Stops what plays on `channel`; every sound when it is `""`.
-fun stop(channel: String = "") -> SoundCommand {
-    SoundCommand.Stop(channel)
+// Stops what plays on `channel`; every sound when it is `""`. With `fade`,
+// it fades out over that many seconds.
+fun stop(channel: String = "", fade: Float = 0.0) -> SoundCommand {
+    SoundCommand.Stop(channel, fade)
 }
 
 // Sets the volume of `channel` (0 to 1); of everything when it is `""`.
@@ -88,7 +110,7 @@ fun perform(commands: List<SoundCommand>) -> () {
     names: List<String> = []
     fun add(done: Encoded, command: SoundCommand) -> Encoded {
         match command {
-            SoundCommand.Play { file, format, volume, loop, channel } => Encoded(
+            SoundCommand.Play { file, format, volume, loop, channel, pitch, pan, fade } => Encoded(
                 done.numbers +
                     [
                         1.0,
@@ -96,17 +118,20 @@ fun perform(commands: List<SoundCommand>) -> () {
                         done.names.length().to_float(),
                         volume,
                         if loop { 1.0 } else { 0.0 },
+                        pitch,
+                        pan,
+                        fade,
                     ],
                 done.files.append(file),
                 done.names.append(channel),
             )
-            SoundCommand.Stop { channel } => Encoded(
-                done.numbers + [2.0, 0.0, done.names.length().to_float(), 0.0, 0.0],
+            SoundCommand.Stop { channel, fade } => Encoded(
+                done.numbers + [2.0, 0.0, done.names.length().to_float(), 0.0, 0.0, 1.0, 0.0, fade],
                 done.files,
                 done.names.append(channel),
             )
             SoundCommand.Volume { channel, level } => Encoded(
-                done.numbers + [3.0, 0.0, done.names.length().to_float(), level, 0.0],
+                done.numbers + [3.0, 0.0, done.names.length().to_float(), level, 0.0, 1.0, 0.0, 0.0],
                 done.files,
                 done.names.append(channel),
             )
@@ -122,8 +147,9 @@ fun wait(channel: String = "") -> () {
     sound_wait(channel)
 }
 
-// Commands for the runtime: five numbers each (what, file, channel,
-// volume or level, loop), with the files and channel names they point to.
+// Commands for the runtime: eight numbers each (what, file, channel,
+// volume or level, loop, pitch, pan, fade), with the files and channel
+// names they point to.
 private class Encoded {
     numbers: List<Float>
     files: List<Bytes>

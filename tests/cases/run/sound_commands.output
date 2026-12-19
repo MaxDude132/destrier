@@ -2,10 +2,11 @@ play wav 17684 bytes volume 1.0
 play ogg 17599 bytes on music volume 0.5 looped
 play unknown 11 bytes volume 1.0
 stop all
-stop on music
+stop on music fade 1.5
+play wav 17684 bytes volume 1.0 pitch 0.5 pan 1.0 fade 0.25
 volume 0.25
 volume on music 0.0
-wav true false
+wav true false 1.0
 play ogg 17599 bytes on music volume 1.0 looped
 1: play wav 17684 bytes volume 1.0, title Hit
 stop all

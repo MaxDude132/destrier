@@ -10,11 +10,12 @@ print(play(ding).to_string())
 print(play(tune, volume = 0.5, loop = true, channel = "music").to_string())
 print(play("not a sound".to_bytes()).to_string())
 print(stop().to_string())
-print(stop("music").to_string())
+print(stop("music", fade = 1.5).to_string())
+print(play(ding, pitch = 0.5, pan = 1.0, fade = 0.25).to_string())
 print(volume(0.25).to_string())
 print(volume(0.0, channel = "music").to_string())
 match play(ding) {
-    SoundCommand.Play { file, format, volume, loop, channel } => print("{format} {file == ding} {loop}")
+    SoundCommand.Play { file, format, loop, pitch, .. } => print("{format} {file == ding} {loop} {pitch}")
     _ => print("not played")
 }
 
