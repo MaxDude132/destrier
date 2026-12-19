@@ -1725,3 +1725,9 @@ Build step 5 (the thread pool) needed these.
     - At start an app gets `on_resize` with the window's or page's real size, then `on_show`, both before the first frame. A page's canvas fills the page, so until now `draw` laid out for `App.width` x `App.height` until the first resize.
     - `app.test()` does the same with `App.width` and `App.height`, after the app's `run` commands.
     - **Tests:** `tests/cases/run/graphics_app.dst`.
+
+215. **`Float.pi()`, `arc_tangent2`, exponentials and logarithms (issue #214).** Asked by Maxime on 2026-12-19. `sine`, `cosine`, `tangent`, `arc_sine`, `arc_cosine` and `arc_tangent` were already there (graphics stage 1) but not in the docs. Built on 2026-12-19:
+    - **Methods:** `exponential()`, `log()` (natural) and `log10()` on `Float`, in `destrier_float_math` (libm, so the same natively and in a page through wasi-libc).
+    - **Static functions on `Float`**, like `Bytes.from_hex`: `Float.pi()`, `Float.tau()` and `Float.arc_tangent2(y, x)` (C's `atan2`, y first as there). Functions rather than constants, as the language has no constants on types (`Zone.utc()` is the same). Rejected: `atan2` and `exp` (the long names of the other methods), a two-argument `arc_tangent` (no overloading).
+    - **Docs:** the whole set in the `Float` table of `docs/library/text-lists-numbers.md`.
+    - **Tests:** `tests/cases/run/float_math.dst`.

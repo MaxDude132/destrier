@@ -5301,6 +5301,11 @@ int64_t destrier_int_power(int64_t base, int64_t exponent) {
     return result;
 }
 
+// The angle of the point (x, y) from the x axis, in radians (-pi to pi).
+double destrier_float_arc_tangent2(double y, double x) {
+    return atan2(y, x);
+}
+
 // The larger (`want_larger`) or smaller of two numbers, retained.
 int64_t destrier_int_pick(int64_t a, int64_t b, int64_t want_larger) {
     int64_t order = destrier_int_compare(a, b);
@@ -5311,9 +5316,16 @@ int64_t destrier_int_pick(int64_t a, int64_t b, int64_t want_larger) {
 
 // `operation`: 0 absolute, 1 square root, 2 floor, 3 ceiling, 4 round (half
 // away from zero), then 5 sine, 6 cosine, 7 tangent, 8 arc sine, 9 arc
-// cosine, 10 arc tangent (angles in radians).
+// cosine, 10 arc tangent (angles in radians), 11 e to the power, 12 natural
+// logarithm, 13 base 10 logarithm.
 double destrier_float_math(double value, int64_t operation) {
     switch (operation) {
+    case 11:
+        return exp(value);
+    case 12:
+        return log(value);
+    case 13:
+        return log10(value);
     case 5:
         return sin(value);
     case 6:

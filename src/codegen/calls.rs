@@ -163,6 +163,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             {
                 return self.bytes_static(&field.name, arguments, span);
             }
+            // `Float.pi()`, `Float.arc_tangent2(y, x)`
+            if let ExpressionKind::Name(name) = &object.kind
+                && name == "Float"
+                && self.lookup(name).is_none()
+                && !self.class_names.contains_key(name)
+            {
+                return self.float_static(&field.name, arguments, span);
+            }
             // `Class.static_method(...)`
             if let ExpressionKind::Name(name) = &object.kind
                 && self.lookup(name).is_none()

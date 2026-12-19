@@ -1731,7 +1731,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .context
                 .f64_type()
                 .fn_type(&[f64_type, i64_type], false),
-            "destrier_float_power" => self
+            "destrier_float_power" | "destrier_float_arc_tangent2" => self
                 .context
                 .f64_type()
                 .fn_type(&[f64_type, f64_type], false),
