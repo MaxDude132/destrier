@@ -79,6 +79,8 @@ enum {
     GRAPHICS_SPRITE = 13,     // transform tint(4) image x y width height part(4)
     GRAPHICS_LINE = 14,       // transform color(4) width closed count points(2 * count)
     GRAPHICS_TEXT = 15,       // transform color(4) font size width align line_height x y count bytes(count)
+    GRAPHICS_CLIP = 16,       // transform x y width height: 2D items until UNCLIP drawn only inside
+    GRAPHICS_UNCLIP = 17,
     GRAPHICS_BOX = 20,        // model material(9) width height depth
     GRAPHICS_SPHERE = 21,     // model material(9) radius
     GRAPHICS_PLANE = 22,      // model material(9) width depth
@@ -140,6 +142,14 @@ typedef struct GraphicsFrame {
     int32_t quit;         // the app asked to stop
     int32_t titled;       // the app gave a new title
     char title[256];
+    // The clips in force (left, bottom, right, top in clip space), each
+    // inside the one before; only the innermost cuts. Deeper than the
+    // array, the innermost kept stands for the rest.
+    double clips[32][4];
+    int32_t clip_depth;
+    // A 2D triangle's vertices waiting for the third, to be cut by the clip.
+    double pending[3][20];
+    int32_t pending_count;
 } GraphicsFrame;
 
 typedef struct GraphicsCamera {
@@ -182,6 +192,8 @@ static void graphics_frame_reset(GraphicsFrame *frame) {
     frame->pick = -2;
     frame->quit = 0;
     frame->titled = 0;
+    frame->clip_depth = 0;
+    frame->pending_count = 0;
 }
 
 // A new block of uniforms, cleared; gives its index.
@@ -227,7 +239,7 @@ typedef struct GraphicsVertex {
     double shininess;
 } GraphicsVertex;
 
-static void graphics_vertex(GraphicsFrame *frame, const GraphicsVertex *vertex) {
+static void graphics_vertex_out(GraphicsFrame *frame, const GraphicsVertex *vertex) {
     if (frame->vertex_count == frame->vertex_capacity) {
         frame->vertex_capacity = frame->vertex_capacity == 0 ? 1024 : frame->vertex_capacity * 2;
         frame->vertices = realloc(frame->vertices,
@@ -259,6 +271,113 @@ static void graphics_vertex(GraphicsFrame *frame, const GraphicsVertex *vertex) 
     }
     frame->vertex_count++;
     frame->segments[frame->segment_count - 1].count++;
+}
+
+_Static_assert(sizeof(GraphicsVertex) == 20 * sizeof(double), "a vertex is 20 doubles");
+
+// The part of the polygon `in` (`count` vertices) on the inner side of one
+// edge of the clip: `axis` 0 for x, 1 for y, keeping values at least `limit`
+// (`sign` 1) or at most it (`sign` -1). Every value of a vertex is
+// interpolated along a cut side: 2D vertices are flat (w is 1).
+static int graphics_clip_edge(const GraphicsVertex *in, int count, GraphicsVertex *out, int axis,
+                              double limit, double sign) {
+    int made = 0;
+    for (int index = 0; index < count; index++) {
+        const GraphicsVertex *from = &in[index];
+        const GraphicsVertex *to = &in[(index + 1) % count];
+        double a = sign * (from->clip[axis] - limit);
+        double b = sign * (to->clip[axis] - limit);
+        if (a >= 0) {
+            out[made++] = *from;
+        }
+        if ((a >= 0) != (b >= 0)) {
+            double share = a / (a - b);
+            const double *x = (const double *)from;
+            const double *y = (const double *)to;
+            double *z = (double *)&out[made++];
+            for (int value = 0; value < 20; value++) {
+                z[value] = x[value] + (y[value] - x[value]) * share;
+            }
+        }
+    }
+    return made;
+}
+
+// A vertex of the frame. In a clip, outside 3D scenes, triangles are cut to
+// the innermost clip: whole ones inside go as they are, those outside are
+// left out, the rest are cut and fanned into triangles again.
+static void graphics_vertex(GraphicsFrame *frame, const GraphicsVertex *vertex) {
+    bool flat = frame->segment_count == 0 || !frame->segments[frame->segment_count - 1].depth;
+    if (frame->clip_depth == 0 || !flat) {
+        graphics_vertex_out(frame, vertex);
+        return;
+    }
+    memcpy(frame->pending[frame->pending_count++], vertex, sizeof *vertex);
+    if (frame->pending_count < 3) {
+        return;
+    }
+    frame->pending_count = 0;
+    int depth = frame->clip_depth < 32 ? frame->clip_depth : 32;
+    const double *box = frame->clips[depth - 1];
+    GraphicsVertex first[3];
+    memcpy(first, frame->pending, sizeof first);
+    bool inside = true;
+    for (int axis = 0; axis < 2; axis++) {
+        int below = 0, above = 0;
+        for (int corner = 0; corner < 3; corner++) {
+            below += first[corner].clip[axis] < box[axis];
+            above += first[corner].clip[axis] > box[axis + 2];
+        }
+        if (below == 3 || above == 3) {
+            return;
+        }
+        inside = inside && below == 0 && above == 0;
+    }
+    if (inside) {
+        for (int corner = 0; corner < 3; corner++) {
+            graphics_vertex_out(frame, &first[corner]);
+        }
+        return;
+    }
+    // Each edge adds at most one corner: 3 + 4.
+    GraphicsVertex one[8], two[8];
+    int count = graphics_clip_edge(first, 3, one, 0, box[0], 1.0);
+    count = graphics_clip_edge(one, count, two, 0, box[2], -1.0);
+    count = graphics_clip_edge(two, count, one, 1, box[1], 1.0);
+    count = graphics_clip_edge(one, count, two, 1, box[3], -1.0);
+    for (int corner = 1; corner + 1 < count; corner++) {
+        graphics_vertex_out(frame, &two[0]);
+        graphics_vertex_out(frame, &two[corner]);
+        graphics_vertex_out(frame, &two[corner + 1]);
+    }
+}
+
+// Starts a clip: the rectangle `area` (x y width height) through
+// `transform`, as the box around its corners, inside the clip before it.
+static void graphics_clip_push(GraphicsFrame *frame, const double *transform, const double *area,
+                               double width, double height) {
+    double box[4] = {1e300, 1e300, -1e300, -1e300};
+    for (int corner = 0; corner < 4; corner++) {
+        double x = area[0] + (corner & 1 ? area[2] : 0.0);
+        double y = area[1] + (corner & 2 ? area[3] : 0.0);
+        double cx = (transform[0] * x + transform[2] * y + transform[4]) / width * 2.0 - 1.0;
+        double cy = 1.0 - (transform[1] * x + transform[3] * y + transform[5]) / height * 2.0;
+        box[0] = fmin(box[0], cx);
+        box[1] = fmin(box[1], cy);
+        box[2] = fmax(box[2], cx);
+        box[3] = fmax(box[3], cy);
+    }
+    if (frame->clip_depth > 0) {
+        const double *outer = frame->clips[(frame->clip_depth < 32 ? frame->clip_depth : 32) - 1];
+        box[0] = fmax(box[0], outer[0]);
+        box[1] = fmax(box[1], outer[1]);
+        box[2] = fmin(box[2], outer[2]);
+        box[3] = fmin(box[3], outer[3]);
+    }
+    if (frame->clip_depth < 32) {
+        memcpy(frame->clips[frame->clip_depth], box, sizeof box);
+    }
+    frame->clip_depth++;
 }
 
 // ----- Images and the atlas ----------------------------------------------------------
@@ -1832,6 +1951,18 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             at += 13 + 2 * count;
             break;
         }
+        case GRAPHICS_CLIP:
+            GRAPHICS_NEED(10);
+            if (scene < 0) {
+                graphics_clip_push(frame, list + at, list + at + 6, width, height);
+            }
+            at += 10;
+            break;
+        case GRAPHICS_UNCLIP:
+            if (scene < 0 && frame->clip_depth > 0) {
+                frame->clip_depth--;
+            }
+            break;
         case GRAPHICS_TEXT: {
             GRAPHICS_NEED(18);
             int64_t count = (int64_t)list[at + 17];
@@ -2395,6 +2526,14 @@ typedef union SDLEvent {
     struct {
         uint32_t type, reserved;
         uint64_t timestamp;
+        uint32_t window, which;
+        float x, y;
+        uint32_t direction;
+        float mouse_x, mouse_y;
+    } wheel;
+    struct {
+        uint32_t type, reserved;
+        uint64_t timestamp;
         uint32_t window;
         int32_t first, second;
     } window;
@@ -2416,6 +2555,7 @@ enum {
     SDL_EVENT_MOUSE_MOTION_TYPE = 0x400,
     SDL_EVENT_MOUSE_BUTTON_DOWN_TYPE = 0x401,
     SDL_EVENT_MOUSE_BUTTON_UP_TYPE = 0x402,
+    SDL_EVENT_MOUSE_WHEEL_TYPE = 0x403,
 };
 
 static struct {
@@ -3706,6 +3846,15 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
                                                                            : "pointer_up",
                          happened.button.x, happened.button.y, happened.button.button);
                 break;
+            case SDL_EVENT_MOUSE_WHEEL_TYPE: {
+                // In pixels, as a browser gives them: positive `y` scrolls
+                // down (the content moves up), a notch some 50 pixels.
+                double flipped = happened.wheel.direction == 1 ? -1.0 : 1.0;
+                snprintf(event, sizeof event, "wheel\n%.9g\n%.9g\n%.9g\n%.9g",
+                         flipped * happened.wheel.x * 50.0, -flipped * happened.wheel.y * 50.0,
+                         happened.wheel.mouse_x, happened.wheel.mouse_y);
+                break;
+            }
             default:
                 break;
             }

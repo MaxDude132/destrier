@@ -166,6 +166,7 @@ pub fn generate_for<'ctx, 'program>(
     };
     let mut generator = Generator::new(context, program, checked, graph);
     generator.source = source;
+    generator.web = !threads;
     if let Some(split) = &split {
         generator.split_gates = split.gates.clone();
     }
@@ -315,6 +316,8 @@ pub struct Generator<'ctx, 'program> {
     /// and that of the block of parts it guards, and the profile the gate
     /// made for that block.
     split_gates: HashMap<Span, Span>,
+    /// Compiling for the browser: `ui`'s desktop part is left out.
+    web: bool,
     split_profiles: HashMap<Span, PointerValue<'ctx>>,
     /// Set while compiling the copy of a function where split statements
     /// run as written: their condition is `false`.
@@ -536,6 +539,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             pending: Vec::new(),
             source: None,
             split_gates: HashMap::new(),
+            web: false,
             split_profiles: HashMap::new(),
             plain_statements: false,
             type_arguments: Vec::new(),
@@ -1587,6 +1591,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_graphics_images" => void.fn_type(&[pointer], false),
             "destrier_graphics_requests" => void.fn_type(&[pointer], false),
             "destrier_sound_kind" => self.context.i64_type().fn_type(&[pointer], false),
+            "destrier_ui_target" => self.context.i64_type().fn_type(&[], false),
             "destrier_sound_run" => void.fn_type(&[pointer, pointer, pointer], false),
             "destrier_sound_wait" => void.fn_type(&[pointer], false),
             "destrier_graphics_frame" => {

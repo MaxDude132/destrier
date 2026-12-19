@@ -1,0 +1,92 @@
+// Widgets on the desktop: the tree laid out as the web build's CSS lays
+// it out (columns, rows with growing room, wrapping rows, stacks, lists
+// with markers, scrolling areas clipped), drawn as a scene, and clicked
+// where each widget is.
+from ui import App,
+    Ui,
+    Step,
+    Style,
+    Align,
+    Justify,
+    Border,
+    column,
+    row,
+    stack,
+    scroll,
+    heading,
+    text
+from ui import paragraph, button, link, divider, spacer, list, theme
+
+enum Msg {
+    Add
+    Reset
+    Picked { name: String }
+}
+
+class Counter {
+    count: Int = 0
+    picked: String = ""
+}
+
+fun view(counter: Counter) -> Ui<Msg> {
+    column(gap = 12, padding = 24) {
+        heading("Counter", level = 2)
+        row(gap = 8, fill_width = true) {
+            text("{counter.count}", size = 24)
+            spacer()
+            button("Add", on_click = Msg.Add)
+            button("Reset", on_click = Msg.Reset, enabled = counter.count > 0)
+        }
+        divider()
+        paragraph(
+            "A paragraph long enough to wrap onto more than one line when the window is narrow.",
+        )
+        list(ordered = true) {
+            "One"
+            "Two"
+        }
+        scroll(height = 40) {
+            "a"
+            "b"
+            "c"
+        }
+        row(gap = 4, wrap = true, width = 90) {
+            text("red", on_click = Msg.Picked("red"))
+            text("green", on_click = Msg.Picked("green"))
+            text("blue", on_click = Msg.Picked("blue"))
+        }
+        stack(
+            width = 100,
+            height = 40,
+            align = Align.Center,
+            style = Style(background = theme().muted, corner = 4),
+        ) {
+            text("on top", color = theme().on_primary)
+        }
+        link("About", to = "/about")
+    }
+}
+
+fun update(counter: Counter, message: Msg) -> Step<Counter, Msg> {
+    match message {
+        Msg.Add => Step(counter.with(count = counter.count + 1))
+        Msg.Reset => Step(Counter())
+        Msg.Picked { name } => Step(counter.with(picked = name))
+    }
+}
+
+app = App(Counter(), view, update)
+test = app.test()
+print(test.window_text(400.0, 300.0))
+// The Add button, then Reset while it is turned off and once it is on.
+added = test.click_at(250.0, 80.0, 400.0, 300.0)
+print(added.state.count)
+print(test.click_at(330.0, 80.0, 400.0, 300.0).state.count)
+print(added.click_at(330.0, 80.0, 400.0, 300.0).state.count)
+// A word of the wrapping row, on its second line.
+print(test.click_at(30.0, 360.0, 400.0, 300.0).state.picked)
+print(test.click_at(60.0, 335.0, 400.0, 300.0).state.picked)
+// The link opens its URL.
+print(test.click_at(30.0, 445.0, 400.0, 300.0).location.path)
+// Nothing there.
+print(test.click_at(390.0, 290.0, 400.0, 300.0).state.count)

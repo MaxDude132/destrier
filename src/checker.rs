@@ -6068,6 +6068,7 @@ impl Checker {
                 Type::Float,
             ),
             "sound_kind" => (vec![("file".to_string(), Type::Bytes)], Type::Int),
+            "ui_target" => (Vec::new(), Type::Int),
             "sound_run" => (
                 vec![
                     ("numbers".to_string(), Type::List(Box::new(Type::Float))),

@@ -1247,6 +1247,16 @@ async function runApp(instance, memory, root, settings) {
   canvas.addEventListener("pointerdown", pointer("pointer_down"));
   canvas.addEventListener("pointerup", pointer("pointer_up"));
   canvas.addEventListener("pointermove", pointer("pointer_move"));
+  // In pixels (lines and pages turned into pixels); positive y scrolls down.
+  canvas.addEventListener("wheel", (happened) => {
+    happened.preventDefault();
+    const box = canvas.getBoundingClientRect();
+    const scale = happened.deltaMode === 1 ? 16 : happened.deltaMode === 2 ? size.height : 1;
+    const x = happened.clientX - box.left;
+    const y = happened.clientY - box.top;
+    send(`wheel\n${happened.deltaX * scale}\n${happened.deltaY * scale}\n${x}\n${y}`);
+    requestAnimationFrame(show);
+  }, { passive: false });
   window.addEventListener("resize", () => {
     if (resize()) {
       send(`resize\n${size.width}\n${size.height}`);

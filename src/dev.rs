@@ -106,8 +106,9 @@ pub fn run(arguments: &[String]) -> ExitCode {
     }
 }
 
-/// Whether the program is an app of the `graphics` module with a window of
-/// its own (not a page drawing scenes).
+/// Whether the program is an app with a window of its own: of the
+/// `graphics` module (not a page drawing scenes), or of `ui`, which opens a
+/// window natively.
 fn is_app(path: &str) -> bool {
     std::fs::read_to_string(path).is_ok_and(|text| {
         let imports = |module: &str| {
@@ -116,7 +117,7 @@ fn is_app(path: &str) -> bool {
                     .starts_with(&format!("from {module} import"))
             })
         };
-        imports("graphics") && !imports("browser") && text.contains("App(")
+        (imports("graphics") || imports("ui")) && !imports("browser") && text.contains("App(")
     })
 }
 

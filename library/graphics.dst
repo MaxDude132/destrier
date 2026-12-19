@@ -141,6 +141,10 @@ enum Drawing<M> {
         clicked: List<Click<M>>
     }
     View { camera: Camera, light: Light, solids: List<Solid<M>> }
+    // Items drawn only inside `area` (in the space they are drawn in, as
+    // the box around it once moved, turned and scaled) and clicked only
+    // there.
+    Clip { area: Area, items: List<Drawing<M>> }
 }
 
 // How text is set: its size (pixels to the em in 2D, metres in 3D), its
@@ -183,6 +187,12 @@ class Place {
     y: Float = 0.0
     rotate: Float = 0.0
     scale: Float = 1.0
+}
+
+// Items drawn only inside the rectangle at (`x`, `y`), `width` by
+// `height`: what goes past it is cut off, as in a scrolling list.
+fun clip<M>(x: Float, y: Float, width: Float, height: Float, items: List<Drawing<M>> = []) -> Drawing<M> {
+    Drawing.Clip(Area(x, y, width, height), items)
 }
 
 // The scene `draw` gives, with its items as a block.
@@ -753,6 +763,12 @@ class App<S, M> {
     on_pointer_up: ((Point) -> M)? = none
     on_pointer_move: ((Point) -> M)? = none
     on_resize: ((Size) -> M)? = none
+    // The mouse wheel or a touchpad turned, by so many pixels: a positive
+    // `y` asks to scroll down (as the content moves up), a positive `x` to
+    // the right.
+    on_wheel: ((Point) -> M)? = none
+    // The same, with where the pointer was first.
+    on_wheel_at: ((Point, Point) -> M)? = none
     // The app was shown (once as it starts, then each time it comes back)
     // or hidden: the window minimized or restored, the page's tab left or
     // opened again, the phone locked or unlocked. The window closing and
@@ -879,8 +895,24 @@ class AppTest<S, M> {
     }
 
     fun pointer_move(x: Float, y: Float) -> AppTest<S, M> {
-        running = react_to(Running(self.app, self.state, self.size, []), "pointer_move\n{x}\n{y}")
-        served(self.with(state = running.state, run = running.run))
+        evented(self, "pointer_move\n{x}\n{y}")
+    }
+
+    // The app after the pointer was let go at (`x`, `y`).
+    fun pointer_up(x: Float, y: Float) -> AppTest<S, M> {
+        evented(self, "pointer_up\n{x}\n{y}\n1")
+    }
+
+    // The app after the wheel turned by (`dx`, `dy`) pixels with the
+    // pointer at (`x`, `y`).
+    fun wheel(x: Float, y: Float, dx: Float, dy: Float) -> AppTest<S, M> {
+        evented(self, "wheel\n{dx}\n{dy}\n{x}\n{y}")
+    }
+
+    // The app after its window took a new size.
+    fun resize(width: Float, height: Float) -> AppTest<S, M> {
+        tested = evented(self, "resize\n{width}\n{height}")
+        tested.with(size = Size(width, height))
     }
 
     // The draw list the runtime would get for this state.
@@ -892,6 +924,12 @@ class AppTest<S, M> {
     fun scene_text() -> String {
         scene_text(self.scene())
     }
+}
+
+// A test's app after the runtime's `event`.
+private fun evented<S, M>(test: AppTest<S, M>, event: String) -> AppTest<S, M> {
+    running = react_to(Running(test.app, test.state, test.size, []), event)
+    served(test.with(state = running.state, run = running.run))
 }
 
 // A test's app after its storage commands: what `save` and `remove` do to
@@ -1138,6 +1176,17 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
             none => none
             make => make(resized)
         }
+        // "wheel dx dy x y".
+        "wheel" => {
+            turned = Point(number(lines, 1), number(lines, 2))
+            match app.on_wheel_at {
+                none => match app.on_wheel {
+                    none => none
+                    make => make(turned)
+                }
+                make => make(Point(number(lines, 3), number(lines, 4)), turned)
+            }
+        }
         "start" => app.on_show
         "shown" => app.on_show
         "hidden" => app.on_hide
@@ -1311,6 +1360,13 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             plain([11.0] + head + color_numbers(fill) + stroke_numbers(stroke) + [x, y, width, height, corner_radius])
         Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } =>
             plain([12.0] + head + color_numbers(fill) + stroke_numbers(stroke) + [x, y, radius_x, radius_y])
+        Drawing.Clip { area, items } => {
+            fun add(done: Encoded, each: Drawing<M>) -> Encoded {
+                done.then(drawing_list(each, around, first + done.images.length()))
+            }
+            opened = plain([16.0] + head + [area.x, area.y, area.width, area.height])
+            items.fold(opened, add).then(plain([17.0]))
+        }
         Drawing.Line { points, width, color, closed } => {
             closing = if closed { 1.0 } else { 0.0 }
             plain([14.0] + head + color_numbers(color) + [width, closing, points.length().to_float()] + point_numbers(points))
@@ -1669,6 +1725,12 @@ private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {
             size = if radius_x == radius_y { "circle {shown(x)},{shown(y)} radius {shown(radius_x)}" } else { "ellipse {shown(x)},{shown(y)} radii {shown(radius_x)},{shown(radius_y)}" }
             "{indent}{size} fill {fill.to_hex()}{shown_stroke(stroke)}{shown_click(clicked)}\n"
         }
+        Drawing.Clip { area, items } => {
+            fun add(done: String, each: Drawing<M>) -> String {
+                done + drawing_text(each, indent + "  ")
+            }
+            items.fold("{indent}clip {shown(area.x)},{shown(area.y)} {shown(area.width)}x{shown(area.height)}\n", add)
+        }
         Drawing.Line { points, width, color, closed } => {
             shape = if closed { " closed" } else { "" }
             "{indent}line {shown_points(points)} width {shown(width)} color {color.to_hex()}{shape}\n"
@@ -1788,6 +1850,11 @@ private fun item_clicked_at<M>(item: Drawing<M>, around: Affine, point: Point, s
             if at.x >= x && at.x <= right && at.y >= y && at.y <= bottom { clicked } else { none_yet }
         }
         Drawing.Line { points, width, color, closed } => none_yet
+        Drawing.Clip { area, items } => {
+            at = local(around, point)
+            inside = at.x >= area.x && at.x <= area.x + area.width && at.y >= area.y && at.y <= area.y + area.height
+            if inside { clicked_at(items, around, point, size) } else { none_yet }
+        }
         Drawing.Text { text, x, y, style, width, color, clicked } => {
             if clicked.length() == 0 {
                 return none_yet

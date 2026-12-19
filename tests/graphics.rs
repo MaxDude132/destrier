@@ -505,3 +505,55 @@ App(Ticks(), draw, update, width = 64, height = 64, every = timers, run = [after
     };
     assert!(near(shot.at(32, 32), [0, 0xff, 0], 2));
 }
+
+#[test]
+fn widgets_draw_in_a_window_with_scrolling_areas_cut_off() {
+    let work = work("widgets");
+    std::fs::write(
+        work.join("widgets.dst"),
+        r##"from ui import App, Ui, Step, Style, Color, column, scroll, button
+
+enum Msg {
+    Go
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    column(padding = 20, gap = 10) {
+        button("Go", on_click = Msg.Go)
+        scroll(height = 50) {
+            column(width = 100, style = Style(height = 300, background = Color(1.0, 0.0, 0.0))) {}
+        }
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state + 1)
+}
+
+App(0, view, update).start()
+"##,
+    )
+    .unwrap();
+    let Some(image) = capture(&work, "widgets.dst", 1) else {
+        return;
+    };
+    assert_eq!((image.width, image.height), (960, 720));
+    // The button (the theme's primary, #3b5bdb), its text above it.
+    assert!(
+        near(image.at(24, 24), [0x3b, 0x5b, 0xdb], 3),
+        "{:?}",
+        image.at(24, 24)
+    );
+    // The red column inside the scrolling area, and cut off below it.
+    let below_button = 20 + 40 + 10;
+    assert!(
+        near(image.at(50, below_button + 25), [0xff, 0, 0], 3),
+        "{:?}",
+        image.at(50, below_button + 25)
+    );
+    assert!(
+        near(image.at(50, below_button + 80), [0xff, 0xff, 0xff], 3),
+        "{:?}",
+        image.at(50, below_button + 80)
+    );
+}

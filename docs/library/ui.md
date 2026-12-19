@@ -7,9 +7,9 @@ from ui import image, button, link, page_header, page_footer, navigation, main_a
 from ui import ui_text, fetch, after, go, Head, meta
 ```
 
-The `ui` module builds screens from **widgets**: `column`, `row`, `text`, `button` and the rest. A program never names an HTML tag. It gives a tree of widgets, styled with `Style` values and a `Theme`, and the build target decides how the tree is shown. Built with `dst build --target web`, widgets become HTML elements with a generated stylesheet, rendered ahead for search engines like any [page](browser.md).
+The `ui` module builds screens from **widgets**: `column`, `row`, `text`, `button` and the rest. A program never names an HTML tag. It gives a tree of widgets, styled with `Style` values and a `Theme`, and the build target decides how the tree is shown. Built with `dst build --target web`, widgets become HTML elements with a generated stylesheet, rendered ahead for search engines like any [page](browser.md). Built natively (`dst run`, `dst build`, `dst dev`, `dst bundle`), the same program opens a window of the [graphics](graphics.md) engine and draws the same widgets there.
 
-> The module is built in stages. Today it has layout (`column`, `row`, `stack`, `scroll`, `spacer`, `divider`, `list`), text, images, buttons and links, the structure widgets, styles, themes with dark mode, routes and tests, on the web. Desktop windows, input fields and forms, lists that load as they scroll, dialogs and Markdown come next; the [design](../spec-questions.md#item-198) lists them.
+> The module is built in stages. Today it has layout (`column`, `row`, `stack`, `scroll`, `spacer`, `divider`, `list`), text, images, buttons and links, the structure widgets, styles, themes with dark mode, routes and tests, on the web and in desktop windows. Input fields and forms, lists that load as they scroll, dialogs and Markdown come next; the [design](../spec-questions.md#item-198) lists them.
 
 An app is Elm style, as pages are: a **state**, a pure **view** from the state to widgets, and a pure **update** from the state and a **message** to a `Step` (the next state, and commands such as `fetch`, `after`, `save` or `go`).
 
@@ -61,7 +61,7 @@ column
       text "Clear"
 ```
 
-`app.start()` shows it: in a page with `dst build --target web counter.dst` (or `dst dev counter.dst`), or inside a server with `Server(frontend = "web/app.dst")`.
+`app.start()` shows it: in a page with `dst build --target web counter.dst` (or `dst dev --target web counter.dst`), inside a server with `Server(frontend = "web/app.dst")`, or in a window with `dst run counter.dst` (`dst dev counter.dst` opens it again after each change).
 
 ## Widgets
 
@@ -155,6 +155,43 @@ App(State(), view, update, theme = Theme(primary = Color.hex("#7048e8")), dark_t
 
 An app has routes, a head and commands exactly as a [page](browser.md) does: `@app.route("/blog/{slug}")` on a view giving `Ui<Msg>`, `url_for`, `App(..., head = Head(title = "Blog", tags = [meta("description", "...")]))`, `opened`, `paths` and `paths_from`. The `ui` module passes on the browser's commands and head functions (`fetch`, `after`, `save`, `load`, `go`, `title`, `status`, `Head`, `meta`, `stylesheet`...), so a program imports everything from `ui`.
 
+## On the desktop
+
+Natively, `app.start()` opens a window (960 by 720 logical pixels, titled with `head`'s title) and draws the widgets with the graphics engine. The tree is laid out as the web build's CSS lays it out: columns put their widgets one under the other and rows side by side, `grow` shares the room left, a row's widgets shrink when they do not fit, wrapping rows go on to more lines, `fill_width` takes the whole width, text wraps between words, and `scroll` areas cut off what does not fit and scroll with the mouse wheel or touchpad. The whole window scrolls when the widgets are taller than it. Buttons light up under the pointer and darken pressed; a style's `hover` and `pressed` parts are drawn too, but on the desktop they change how a widget is painted, not its size or place. `narrow` and `wide` follow the window's width.
+
+Links to paths of the app (`/about`) change the app's URL as in a page: routes, `opened`, `go`, `replace` and `back` work the same. Not on the desktop yet: links to other sites, `fetch`, images from URLs (an outlined box with the description stands in), italic text, and keyboard focus; `status`, `set_meta` and `language` have no meaning there.
+
 ## Tests
 
 `app.test()` gives the app without a screen. `click(target)` clicks the first widget sending a message whose `id` or text is `target` (a button turned off sends nothing), `send(message)` sends a message, `open(url)` goes to a URL; `state`, `run` (the commands the last update gave), `view()`, `ui_text()` (the tree as an outline) and `html()` (the web build's HTML) show the result.
+
+For the desktop, `window_text(width, height)` gives what the window shows at that size (960 by 720 by default), each drawing a line as graphics' `scene_text` writes them, and `click_at(x, y, width, height)` clicks where a widget is drawn:
+
+```destrier
+from ui import App, Ui, Step, column, button
+
+enum Msg {
+    Add
+}
+
+fun view(count: Int) -> Ui<Msg> {
+    column(padding = 20) {
+        button("Add {count}", on_click = Msg.Add)
+    }
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    Step(count + 1)
+}
+
+test = App(0, view, update).test()
+print(test.click_at(30.0, 30.0).click_at(30.0, 30.0).state)
+print(test.window_text(300.0, 200.0))
+```
+
+```text output
+2
+scene #ffffff
+  rectangle 20,20 78.242x40 corners 6 fill #3b5bdb
+  text "Add 0" at 36,28 width 46.242 size 16 line height 1.5 color #ffffff
+```

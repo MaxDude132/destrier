@@ -1313,6 +1313,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "graphics_images" => vec!["images".into()],
             "graphics_requests" => vec!["text".into()],
             "sound_kind" => vec!["file".into()],
+            "ui_target" => Vec::new(),
             "sound_run" => vec!["numbers".into(), "files".into(), "names".into()],
             "sound_wait" => vec!["channel".into()],
             "graphics_frame" => vec![
@@ -1856,6 +1857,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Value {
                     value: measured,
                     ty: CType::Float,
+                }
+            }
+            "ui_target" => {
+                let target = self
+                    .call_runtime_value("destrier_ui_target", &[])?
+                    .into_int_value();
+                Value {
+                    value: self.int_from_count(target)?.into(),
+                    ty: CType::Int,
                 }
             }
             "sound_kind" => {

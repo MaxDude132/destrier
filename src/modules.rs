@@ -71,7 +71,7 @@ const LIBRARY: [(&str, &str); 24] = [
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Destrier
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 27] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 28] = [
     (crate::stores::MODULE, &crate::stores::FUNCTIONS, true),
     (crate::redis::MODULE, &crate::redis::FUNCTIONS, true),
     ("browser", &["browser_next", "browser_fetch"], true),
@@ -89,6 +89,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 27] = [
         true,
     ),
     ("graphics", &["asset"], false),
+    ("ui", &["ui_target"], true),
     ("sound", &["sound_kind", "sound_run", "sound_wait"], true),
     (
         "http",
