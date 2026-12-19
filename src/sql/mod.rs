@@ -59,6 +59,11 @@ const MIGRATING: &str = "\u{1d}";
 /// them a pause.
 pub const MIGRATE: &str = "#migrate";
 
+/// The tables of the statement opening a database when the program starts
+/// (`open#`): the runtime opens it in the background and gives no rows at
+/// once, so nothing waits for it.
+pub const OPEN: &str = "#open";
+
 /// The private `sql` functions keeping what the rows one query read share
 /// (`runtime/sql.c`, "Rows read together"): each row's batch.
 pub const BATCH_FUNCTIONS: [&str; 7] = [
@@ -1005,6 +1010,12 @@ impl Generator<'_> {
             creation = &owned;
         }
         let schema = &self.schemas[index];
+        let indexed = schema.tables.iter().any(|table| {
+            table
+                .columns
+                .iter()
+                .any(|column| column.vector_index.is_some())
+        });
         let class = self.name(&schema.name);
         let sql = self.sql();
         // A database on Redis: `run` sends any command (its keys' classes
@@ -1047,6 +1058,17 @@ impl Generator<'_> {
             let migrator = self.migrator(index);
             self.source.push_str(&migrator);
             self.top_level.push(format!("{class}.migrate#()!"));
+        }
+        // A database with an indexed vector column is opened when the
+        // program starts (after its migrations), so that the vector indexes
+        // the program keeps are built before the first search needs them.
+        if indexed && !self.historical[index] {
+            let open = self.run(index, OPEN, &literal(""), "[]");
+            let _ = writeln!(
+                self.source,
+                "    fun open#() -> Unit ! {sql}.SqlError {{\n        {open}!\n    }}\n"
+            );
+            self.top_level.push(format!("{class}.open#()!"));
         }
         let statements: Vec<usize> = (0..self.raw.len())
             .filter(|statement| self.raw[*statement].schema == index)

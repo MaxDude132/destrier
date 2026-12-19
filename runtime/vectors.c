@@ -6,8 +6,8 @@
 // Redis have none the runtime can count on, so the program keeps one: an
 // HNSW graph (Malkov and Yashunin, "Efficient and robust approximate nearest
 // neighbor search using Hierarchical Navigable Small World graphs") of each
-// indexed column, in memory, built at the first search and kept up to date
-// from the changes the database records (see each driver below).
+// indexed column, in memory, built in the background when the program opens
+// the database and kept up to date from the changes the database records (see each driver below).
 //
 // The graph only proposes rows: a search asks it for the `ef` nearest
 // (`VECTOR_EF`, more when the query wants more), then the database runs the
@@ -27,6 +27,10 @@
 #define HNSW_EF_CONSTRUCTION 64
 #define HNSW_MAX_LEVEL 16
 #define VECTOR_EF 40
+// A search takes in at most this many changes itself; past that, the
+// graph takes them in in the background and searches read every row
+// meanwhile (rows loaded in bulk).
+#define VECTOR_SYNC_INLINE 1000
 
 // SQLite: the rows the graph proposes, bound to `:dst_nearest` (see
 // `sqlite_bind`).
@@ -651,6 +655,9 @@ typedef struct VectorIndex {
     void *stream;
     int64_t cursor;
     pthread_mutex_t syncing;
+    // Whether a thread is building the graph (`vector_index_build_later`,
+    // sql.c), holding `syncing`.
+    _Atomic bool building;
 } VectorIndex;
 
 typedef struct VectorIndexes {
@@ -733,12 +740,6 @@ static void vector_index_take(Hnsw *graph, int64_t id, const char *text, size_t 
         return;
     }
     hnsw_add(graph, id, numbers, dims);
-}
-
-// Whether this search builds the graph (then holding `syncing`): false
-// when another is building it, and this search reads every row meanwhile.
-static bool vector_index_claim(VectorIndex *index) {
-    return pthread_mutex_trylock(&index->syncing) == 0;
 }
 
 // Whether the graph holds so many deleted nodes that it is better built
