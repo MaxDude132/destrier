@@ -461,6 +461,7 @@ fn launch(arguments: &Value, sender: &Sender) -> Result<Session, String> {
         })
         .unwrap_or_default();
     let mut command = Command::new(&executable);
+    crate::driver::libraries_beside_dst(&mut command);
     command
         .args(&program_arguments)
         .current_dir(&folder)

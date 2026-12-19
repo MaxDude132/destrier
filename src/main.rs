@@ -742,6 +742,7 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
             }
             let counts = work.path.join("coverage.txt");
             let mut child = std::process::Command::new(&executable);
+            destrier::driver::libraries_beside_dst(&mut child);
             child.args(if command == "run" {
                 &arguments[2..]
             } else {

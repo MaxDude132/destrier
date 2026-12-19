@@ -112,6 +112,8 @@ built spinning_cube-web
 - `download(url, done)`: reads a file from the web as `Bytes` (an image for `sprite`, say), beside the app; `done` gets `none` when there is no answer or it is not a success;
 - `open_url(url)`: opens a web page in the system's browser (a new tab in a page), `mailto:` and `tel:` in the system's app for them; other kinds of URLs are not opened (`opens(url)` says which are);
 - `text_area(x, y, width, height, cursor)`: tells the system's input methods (for Chinese, Japanese, Korean...) where the text being typed is, so that their candidates show by it; `App.on_composing` gets the text one composes before it is typed (`""` when it ends);
+- `window_icon(image)`: sets the window's icon (in its title bar and the task bar) from an image's `Bytes`, such as `asset("icon.png")`; nothing in a page, nor on macOS, where an app's icon is its bundle's;
+- `access_tree(tree)`: tells screen readers what the window shows (see below); `App.on_access` gets what they ask for;
 - `clock(done)`: reads the wall clock and sends `done(time)`, an `Instant` of the [time](random-and-time.md) module. With `on_show`, it is how an idle game counts the time it was away: `Msg.Shown => Step(game, [clock(Msg.Now)])`.
 
 ### Video and sound files
@@ -119,6 +121,26 @@ built spinning_cube-web
 `play_media(url, video = true, id = url)` plays a video or sound file of any kind the `ffmpeg` program reads (MP4, WebM, MP3, Ogg...), from a URL or a file, in the player `id`: `pause_media(id)` pauses it, `play_media` again plays on, `seek_media(url, seconds)` moves it, `stop_media(id)` stops it. A video's picture (640 by 360, letterboxed) is drawn with `sprite(media_picture(id), x, y, width, height)`; its sound goes to the speakers. `App(..., on_media = Msg.Media)` gets a `MediaState` when a player starts, pauses or ends, and a few times a second as it plays: `id`, `playing`, `ended`, `position` and `duration` (seconds), and `problem` (why it cannot play, empty when it can). The sound is the clock the pictures follow.
 
 Players run on the desktop: in a page, use the `ui` module's `video` and `audio`, which the browser plays. They need `ffmpeg` and `ffprobe`: the folder `DESTRIER_FFMPEG` names, else the program's own folder (where `dst bundle` puts them), else the `PATH`.
+
+### Screen readers
+
+The [`ui`](ui.md#screen-readers) module tells screen readers about its widgets by itself. An app drawing its own scenes can do it with `access_tree(tree)`, the whole tree as text each time it changes: a first line `focus <id>`, then a line per node, its fields separated by tabs:
+
+| Field | Meaning |
+|---|---|
+| id | A number, the same for the same node from one tree to the next. |
+| parent | The parent's id; `-` for the root, the first line. A parent comes before its children. |
+| role | `window`, `button`, `link`, `heading`, `paragraph`, `label`, `text_input`, `text_area`, `check_box`, `switch`, `radio`, `radio_group`, `option`, `slider`, `combo_box`, `list`, `list_item`, `menu`, `menu_item`, `dialog`, `status`, `image`, `video`, `audio`, `table`, `row`, `cell`, `navigation`, `header`, `footer`, `main`, `section`, `article`; anything else is a plain group. |
+| box | `x y width height`, in the window. |
+| level | A heading's level; 0 for none. |
+| states | Letters: `f` takes the focus, `c` can be pressed, `t`/`o` toggled on/off, `d` turned off, `e`/`x` expanded/collapsed, `s` selected, `+` steps up and down. |
+| label, value, tooltip | Text (a slider's value is between 0 and 1). |
+
+A line `language <code>` after the first one (`language fr`) says which language the window speaks.
+
+`App(..., on_access = Msg.Asked)` gets what a screen reader asks for: `"0 on"` when one starts listening (until then, there is no need to tell the tree), `"<id> press"`, `"<id> focus"`, `"<id> up"`, `"<id> down"` and `"<id> set <text>"` (a field's new text).
+
+The window reaches the system's accessibility service (AT-SPI on Linux, NSAccessibility on macOS) through `libdestrier_access`, a library built with [AccessKit](https://accesskit.dev) and shipped beside `dst`, which `dst run` and `dst bundle` find there (or in the folders of `DESTRIER_GRAPHICS_LIBRARIES`). Without it, or in a page, nothing happens.
 
 ### Keeping data between runs
 
@@ -507,7 +529,7 @@ Two variables draw without a window, for tests and screenshots: `DESTRIER_GRAPHI
 
 ## Shipping apps
 
-`dst bundle app.dst` builds an app ready to hand to people, for the system it runs on. The app's images, models, fonts and sounds are in the program already (`asset`); the bundle adds the libraries it loads, SDL3 and wgpu-native (only those it uses: a program that only plays sounds takes SDL3 alone), taken from the folders of `DESTRIER_GRAPHICS_LIBRARIES`, then from where the system keeps them. A library not found is left out with a warning, and the app then needs it installed where it runs.
+`dst bundle app.dst` builds an app ready to hand to people, for the system it runs on. The app's images, models, fonts and sounds are in the program already (`asset`); the bundle adds the libraries it loads, SDL3, wgpu-native and the screen readers' `libdestrier_access` (only those it uses: a program that only plays sounds takes SDL3 alone), taken from the folders of `DESTRIER_GRAPHICS_LIBRARIES`, then from `dst`'s own folder, then from where the system keeps them. A library not found is left out with a warning, and the app then needs it installed where it runs.
 
 ```text
 dst bundle --name "Spinning Cube" --icon icon.png --id org.example.cube --version 1.2.0 spinning_cube.dst

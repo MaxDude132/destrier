@@ -1,0 +1,27 @@
+focus 1
+language en
+1	-	window	0.0 0.0 400.0 400.0	0		Destrier		
+2	1	heading	8.0 8.0 68.203125 28.799999999999997	2		Order		
+3	1	label	8.0 44.8 114.265625 24.0	0		Saved 0 times		
+4	1	text_input	8.0 76.8 240.0 67.0	0	f	Name		
+5	1	check_box	8.0 151.8 52.703125 24.0	0	fco	Tea		
+6	1	radio_group	8.0 183.8 68.6171875 77.0	0		Size		
+7	6	radio	8.0 208.8 68.6171875 24.0	0	fct	small		
+8	6	radio	8.0 236.8 50.7578125 24.0	0	fco	big		
+9	1	slider	8.0 268.8 240.0 45.0	0	f+	Volume	0.5	
+10	1	button	8.0 321.8 71.2734375 40.0	0	fc	Save		
+
+focus 9
+language en
+1	-	window	0.0 0.0 400.0 400.0	0		Destrier		
+2	1	heading	8.0 8.0 68.203125 28.799999999999997	2		Order		
+3	1	label	8.0 44.8 114.265625 24.0	0		Saved 1 times		
+4	1	text_input	8.0 76.8 240.0 67.0	0	f	Name	Ada	
+5	1	check_box	8.0 151.8 52.703125 24.0	0	fct	Tea		
+6	1	radio_group	8.0 183.8 68.6171875 77.0	0		Size		
+7	6	radio	8.0 208.8 68.6171875 24.0	0	fco	small		
+8	6	radio	8.0 236.8 50.7578125 24.0	0	fct	big		
+9	1	slider	8.0 268.8 240.0 45.0	0	f+	Volume	0.6	
+10	1	button	8.0 321.8 71.2734375 40.0	0	fc	Save		
+
+Ada true big 60.0 1
