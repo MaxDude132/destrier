@@ -2187,3 +2187,30 @@ fn a_graphics_app_draws_with_webgl2_without_webgpu() {
     assert!(webgl2[0].contains(" view 1, 2d "), "{}", webgl2[0]);
     assert_eq!(webgpu, webgl2);
 }
+
+#[test]
+fn a_graphics_app_draws_text_the_same_with_webgpu_and_webgl2() {
+    if !tools() {
+        return;
+    }
+    let work = work("quiz");
+    copy(&root().join("examples/quiz.dst"), &work.join("quiz.dst"));
+    // A click on the second answer moves to the next question.
+    let steps = r#"[{"frames":1},{"click":[600,334]},{"frames":1}]"#;
+    let webgpu = app_drawn_with(&work, "quiz.dst", steps, "webgpu");
+    let webgl2 = app_drawn_with(&work, "quiz.dst", steps, "webgl2");
+    let atlas = |line: &str| {
+        line.split(" | ")
+            .find_map(|part| part.strip_prefix("atlas "))
+            .unwrap()
+            .to_string()
+    };
+    let sum = |line: &str| line.rsplit("sum ").next().unwrap().to_string();
+    // The glyphs are copied to the atlas with the first frame.
+    assert_ne!(atlas(&webgpu[0]), "0 rows", "{}", webgpu[0]);
+    assert_ne!(sum(&webgpu[1]), sum(&webgpu[2]), "{webgpu:?}");
+    for (gpu, gl) in webgpu.iter().zip(&webgl2) {
+        assert_eq!(sum(gpu), sum(gl));
+        assert_eq!(atlas(gpu), atlas(gl));
+    }
+}

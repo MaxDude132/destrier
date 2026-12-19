@@ -560,7 +560,16 @@ struct Out {
 }
 @fragment fn fragment_main(in: Out) -> @location(0) vec4f {
     let sampled = textureSample(atlas, atlas_sampler, in.surface.xy);
-    let base = in.color * mix(vec4f(1.0), sampled, in.surface.z);
+    // A glyph's alpha is its distance to the glyph's edge (0.5 on it).
+    let edge = max(fwidth(sampled.a), 0.0001) * 0.75;
+    var base = in.color * mix(vec4f(1.0), sampled, min(in.surface.z, 1.0));
+    if (in.surface.z > 1.5) {
+        let coverage = smoothstep(0.5 - edge, 0.5 + edge, sampled.a);
+        if (coverage < 0.004) {
+            discard;
+        }
+        base = vec4f(in.color.rgb, in.color.a * coverage);
+    }
     if (scene.eye.w < 0.5 || in.surface.w > 0.5) {
         return base;
     }
@@ -809,7 +818,15 @@ in vec4 v_world;
 out vec4 result;
 void main() {
     vec4 sampled = texture(atlas, v_surface.xy);
-    vec4 base = v_color * mix(vec4(1.0), sampled, v_surface.z);
+    float edge = max(fwidth(sampled.a), 0.0001) * 0.75;
+    vec4 base = v_color * mix(vec4(1.0), sampled, min(v_surface.z, 1.0));
+    if (v_surface.z > 1.5) {
+        float coverage = smoothstep(0.5 - edge, 0.5 + edge, sampled.a);
+        if (coverage < 0.004) {
+            discard;
+        }
+        base = vec4(v_color.rgb, v_color.a * coverage);
+    }
     if (scene.eye.w < 0.5 || v_surface.w > 0.5) {
         result = base;
         return;

@@ -46,6 +46,14 @@ typedef WGPUBool (*WGPUProcDevicePoll)(WGPUDevice device, WGPUBool wait,
 #define CGLTF_IMPLEMENTATION
 #include "stb/cgltf.h"
 
+#define STB_TRUETYPE_IMPLEMENTATION
+#define STBTT_STATIC
+#define STBTT_assert(x) ((void)0)
+#include "stb/stb_truetype.h"
+// graphics_default_font: DejaVu Sans, cut down (runtime/fonts), written as
+// a C array by the driver.
+#include "fonts/default_font.h"
+
 // ----- The encoder -------------------------------------------------------------
 
 // What each item of a draw list starts with. A 2D transform is 6 numbers
@@ -63,11 +71,13 @@ enum {
     GRAPHICS_ELLIPSE = 12,    // transform fill(4) stroke(5) x y radius_x radius_y
     GRAPHICS_SPRITE = 13,     // transform tint(4) image x y width height part(4)
     GRAPHICS_LINE = 14,       // transform color(4) width closed count points(2 * count)
+    GRAPHICS_TEXT = 15,       // transform color(4) font size width align line_height x y count bytes(count)
     GRAPHICS_BOX = 20,        // model material(9) width height depth
     GRAPHICS_SPHERE = 21,     // model material(9) radius
     GRAPHICS_PLANE = 22,      // model material(9) width depth
     GRAPHICS_MESH = 23,       // model material(9) count points(3 * count) triangles indices(3 * triangles)
     GRAPHICS_MODEL = 24,      // model tint(4) file pick
+    GRAPHICS_LABEL = 25,      // model color(4) font size align line_height pick count bytes(count)
     GRAPHICS_SUN = 30,        // direction(3) color(3) intensity
     GRAPHICS_LAMP = 31,       // model color(3) intensity range
     GRAPHICS_QUIT = 100,
@@ -75,7 +85,8 @@ enum {
 };
 
 // Floats per vertex: the position in clip space (x y z w), the color (r g b
-// a), the place in the atlas (u v), whether the atlas is used (0 or 1),
+// a), the place in the atlas (u v), whether the atlas is used (0 or 1, or 2
+// for a glyph: the atlas's alpha there is a distance to the glyph's edge),
 // whether the vertex ignores lights (emissive, and all of 2D), the normal
 // (x y z), specular, the place in the world (x y z), shininess.
 #define GRAPHICS_VERTEX_FLOATS 20
@@ -126,6 +137,7 @@ typedef struct GraphicsFrame {
 
 typedef struct GraphicsCamera {
     double view_projection[16];  // by columns
+    double side[3], upward[3];   // the eye's right and up, in the world
 } GraphicsCamera;
 
 // An image packed into the atlas, known by its bytes (the same object, of
@@ -655,6 +667,8 @@ static void graphics_camera(GraphicsCamera *camera, const double *values, double
         0.0, 0.0, near * far / (near - far), 0.0,
     };
     graphics_multiply(projection, view, camera->view_projection);
+    memcpy(camera->side, side, sizeof side);
+    memcpy(camera->upward, upward, sizeof upward);
 }
 
 // A solid's material as the draw list gives it, with its image placed.
@@ -1181,6 +1195,504 @@ static void graphics_model(GraphicsFrame *frame, const GraphicsCamera *camera,
     }
 }
 
+// ----- Text ------------------------------------------------------------------------
+
+// Glyphs are drawn from signed distance fields: each glyph is rasterized
+// once, at GRAPHICS_GLYPH_EM pixels to the em, as distances to its edge
+// (128 on the edge, falling by GRAPHICS_GLYPH_SPREAD per pixel outside),
+// into the atlas; the shader turns distances into a sharp, smoothed edge at
+// any size. Layout is left to right, by the font's advances and its `kern`
+// table, lines broken at "\n" and, given a width, between words.
+#define GRAPHICS_GLYPH_EM 48.0
+#define GRAPHICS_GLYPH_PADDING 6
+#define GRAPHICS_GLYPH_SPREAD (128.0 / GRAPHICS_GLYPH_PADDING)
+
+// A font read once and kept, known by its bytes (the default font has none).
+typedef struct GraphicsFont {
+    const String *bytes;  // NULL for the default font
+    int64_t length;
+    uint64_t sample;
+    bool ok;
+    stbtt_fontinfo info;
+    double units_per_em, ascent, descent;  // in font units
+} GraphicsFont;
+
+static struct {
+    GraphicsFont **fonts;  // fonts[0] is the default font
+    size_t count;
+    size_t capacity;
+} graphics_fonts;
+
+static GraphicsFont *graphics_font_add(const String *bytes, const unsigned char *data,
+                                       int64_t length) {
+    if (graphics_fonts.count == graphics_fonts.capacity) {
+        graphics_fonts.capacity = graphics_fonts.capacity == 0 ? 4 : graphics_fonts.capacity * 2;
+        graphics_fonts.fonts = realloc(graphics_fonts.fonts,
+                                       graphics_fonts.capacity * sizeof *graphics_fonts.fonts);
+    }
+    GraphicsFont *font = calloc(1, sizeof *font);
+    font->bytes = bytes;
+    font->length = length;
+    font->sample = bytes != NULL ? graphics_sample(bytes) : 0;
+    if (bytes != NULL) {
+        destrier_retain((void *)bytes);
+    }
+    int offset = length > 0 && length < INT32_MAX ? stbtt_GetFontOffsetForIndex(data, 0) : -1;
+    if (offset >= 0 && stbtt_InitFont(&font->info, data, offset)) {
+        int ascent = 0, descent = 0, gap = 0;
+        stbtt_GetFontVMetrics(&font->info, &ascent, &descent, &gap);
+        double scale = stbtt_ScaleForMappingEmToPixels(&font->info, 1.0f);
+        font->units_per_em = scale > 0 ? 1.0 / scale : 1000.0;
+        font->ascent = ascent;
+        font->descent = descent;
+        font->ok = true;
+    } else {
+        fprintf(stderr, "graphics: a font is not a TrueType or OpenType file it can read\n");
+    }
+    graphics_fonts.fonts[graphics_fonts.count++] = font;
+    return font;
+}
+
+// The font `bytes` (NULL or empty for the default font), read the first
+// time; its number in `*index`.
+static GraphicsFont *graphics_font(const String *bytes, int32_t *index) {
+    if (graphics_fonts.count == 0) {
+        graphics_font_add(NULL, graphics_default_font, (int64_t)sizeof graphics_default_font);
+    }
+    if (bytes == NULL || bytes->length == 0) {
+        *index = 0;
+        return graphics_fonts.fonts[0];
+    }
+    uint64_t sample = graphics_sample(bytes);
+    for (size_t at = 1; at < graphics_fonts.count; at++) {
+        GraphicsFont *font = graphics_fonts.fonts[at];
+        if (font->length == bytes->length && font->sample == sample &&
+            (font->bytes == bytes ||
+             memcmp(font->bytes->bytes, bytes->bytes, (size_t)bytes->length) == 0)) {
+            *index = (int32_t)at;
+            return font->ok ? font : graphics_fonts.fonts[0];
+        }
+    }
+    *index = (int32_t)graphics_fonts.count;
+    GraphicsFont *font =
+        graphics_font_add(bytes, (const unsigned char *)bytes->bytes, bytes->length);
+    return font->ok ? font : graphics_fonts.fonts[0];
+}
+
+// The frame's font at `index` (a number of the draw list; -1 for the
+// default font).
+static GraphicsFont *graphics_frame_font(double index, int32_t *number) {
+    if (graphics_images_list == NULL || index < 0 ||
+        index >= (double)graphics_images_list->length) {
+        return graphics_font(NULL, number);
+    }
+    return graphics_font(((String **)graphics_images_list->data)[(int64_t)index], number);
+}
+
+// A glyph in the atlas: where, and how its box sits on the pen (in pixels
+// at GRAPHICS_GLYPH_EM, y down from the baseline). Kept in a hash table by
+// font and glyph; placed again when the atlas started over.
+typedef struct GraphicsGlyph {
+    int32_t font, glyph;  // font -1: an empty slot
+    int32_t generation;
+    int32_t x, y, width, height;
+    double left, top;
+} GraphicsGlyph;
+
+static struct {
+    GraphicsGlyph *slots;
+    size_t capacity;  // a power of two
+    size_t count;
+} graphics_glyphs;
+
+static GraphicsGlyph *graphics_glyph_slot(int32_t font, int32_t glyph) {
+    if (graphics_glyphs.count * 2 >= graphics_glyphs.capacity) {
+        GraphicsGlyph *old = graphics_glyphs.slots;
+        size_t old_capacity = graphics_glyphs.capacity;
+        graphics_glyphs.capacity = old_capacity == 0 ? 512 : old_capacity * 2;
+        graphics_glyphs.slots = malloc(graphics_glyphs.capacity * sizeof *graphics_glyphs.slots);
+        for (size_t at = 0; at < graphics_glyphs.capacity; at++) {
+            graphics_glyphs.slots[at].font = -1;
+        }
+        graphics_glyphs.count = 0;
+        for (size_t at = 0; at < old_capacity; at++) {
+            if (old[at].font >= 0) {
+                *graphics_glyph_slot(old[at].font, old[at].glyph) = old[at];
+                graphics_glyphs.count++;
+            }
+        }
+        free(old);
+    }
+    size_t mask = graphics_glyphs.capacity - 1;
+    size_t at = ((uint32_t)font * 2654435761u ^ (uint32_t)glyph * 40503u) & mask;
+    while (graphics_glyphs.slots[at].font >= 0 &&
+           (graphics_glyphs.slots[at].font != font || graphics_glyphs.slots[at].glyph != glyph)) {
+        at = (at + 1) & mask;
+    }
+    return &graphics_glyphs.slots[at];
+}
+
+// The glyph `glyph` of the font numbered `number` in the atlas, its field
+// made the first time; NULL when it shows nothing (a space).
+static const GraphicsGlyph *graphics_glyph(GraphicsFont *font, int32_t number, int32_t glyph) {
+    GraphicsGlyph *slot = graphics_glyph_slot(number, glyph);
+    if (slot->font >= 0 && slot->generation == graphics_atlas.generation) {
+        return slot->width > 0 ? slot : NULL;
+    }
+    if (slot->font < 0) {
+        graphics_glyphs.count++;
+    }
+    *slot = (GraphicsGlyph){.font = number, .glyph = glyph, .generation = graphics_atlas.generation};
+    float scale = stbtt_ScaleForMappingEmToPixels(&font->info, (float)GRAPHICS_GLYPH_EM);
+    int width = 0, height = 0, left = 0, top = 0;
+    unsigned char *field =
+        stbtt_GetGlyphSDF(&font->info, scale, glyph, GRAPHICS_GLYPH_PADDING, 128,
+                          (float)GRAPHICS_GLYPH_SPREAD, &width, &height, &left, &top);
+    if (field == NULL || width <= 0 || height <= 0) {
+        stbtt_FreeSDF(field, NULL);
+        return NULL;
+    }
+    if (graphics_atlas.pixels == NULL) {
+        graphics_atlas.pixels = calloc((size_t)GRAPHICS_ATLAS * GRAPHICS_ATLAS, 4);
+    }
+    int32_t x = 0, y = 0;
+    if (!graphics_atlas_place(width, height, &x, &y)) {
+        graphics_atlas_clear();
+        slot->generation = graphics_atlas.generation;
+        if (!graphics_atlas_place(width, height, &x, &y)) {
+            stbtt_FreeSDF(field, NULL);
+            return NULL;
+        }
+    }
+    unsigned char *pixels = malloc((size_t)width * height * 4);
+    for (int at = 0; at < width * height; at++) {
+        pixels[at * 4] = pixels[at * 4 + 1] = pixels[at * 4 + 2] = 255;
+        pixels[at * 4 + 3] = field[at];
+    }
+    graphics_atlas_copy(pixels, width, height, x, y);
+    free(pixels);
+    stbtt_FreeSDF(field, NULL);
+    slot->x = x;
+    slot->y = y;
+    slot->width = width;
+    slot->height = height;
+    slot->left = left;
+    slot->top = top;
+    return slot;
+}
+
+// The next character of UTF-8 `text` at `*at` (moved past it); U+FFFD for
+// a malformed byte.
+static int32_t graphics_next_character(const char *text, int64_t length, int64_t *at) {
+    const unsigned char *bytes = (const unsigned char *)text;
+    unsigned char first = bytes[*at];
+    int extra = first < 0x80                ? 0
+                : (first & 0xE0) == 0xC0 ? 1
+                : (first & 0xF0) == 0xE0 ? 2
+                : (first & 0xF8) == 0xF0 ? 3
+                                         : -1;
+    if (extra <= 0 || *at + extra >= length) {
+        (*at)++;
+        return extra == 0 ? first : 0xFFFD;
+    }
+    int32_t value = first & (0x3F >> extra);
+    for (int index = 1; index <= extra; index++) {
+        unsigned char next = bytes[*at + index];
+        if ((next & 0xC0) != 0x80) {
+            (*at)++;
+            return 0xFFFD;
+        }
+        value = value << 6 | (next & 0x3F);
+    }
+    *at += 1 + extra;
+    return value;
+}
+
+// How far `glyph` moves the pen after the glyph `before` (0 for none), in
+// font units, kerning included.
+static double graphics_advance(GraphicsFont *font, int32_t before, int32_t glyph) {
+    int advance = 0, bearing = 0;
+    stbtt_GetGlyphHMetrics(&font->info, glyph, &advance, &bearing);
+    double kern = before > 0 ? stbtt_GetGlyphKernAdvance(&font->info, before, glyph) : 0;
+    return advance + kern;
+}
+
+// The width of text[start, end) in font units, trailing spaces left out.
+static double graphics_run_width(GraphicsFont *font, const char *text, int64_t start,
+                                 int64_t end) {
+    while (end > start && text[end - 1] == ' ') {
+        end--;
+    }
+    double width = 0;
+    int32_t before = 0;
+    for (int64_t at = start; at < end;) {
+        int32_t glyph = stbtt_FindGlyphIndex(&font->info, graphics_next_character(text, end, &at));
+        width += graphics_advance(font, before, glyph);
+        before = glyph;
+    }
+    return width;
+}
+
+// A line of laid out text: its bytes and width (font units).
+typedef struct GraphicsLine {
+    int64_t start, end;
+    double width;
+} GraphicsLine;
+
+// Cuts `text` into lines, at "\n" and, when `wrap` (font units) is above 0,
+// after the last space that keeps a line within it (or, for a word wider
+// than a line, before the character that does not fit). The lines go in
+// `*lines` (to free); gives their number.
+static size_t graphics_layout(GraphicsFont *font, const char *text, int64_t length, double wrap,
+                              GraphicsLine **lines) {
+    size_t count = 0, capacity = 4;
+    *lines = malloc(capacity * sizeof **lines);
+#define GRAPHICS_LINE_ADD(from, to)                                                    \
+    do {                                                                               \
+        if (count == capacity) {                                                       \
+            capacity *= 2;                                                             \
+            *lines = realloc(*lines, capacity * sizeof **lines);                       \
+        }                                                                              \
+        (*lines)[count++] = (GraphicsLine){(from), (to),                               \
+                                           graphics_run_width(font, text, (from), (to))}; \
+    } while (0)
+    int64_t start = 0;
+    while (true) {
+        int64_t end = start;
+        while (end < length && text[end] != '\n') {
+            end++;
+        }
+        // The paragraph text[start, end), wrapped.
+        int64_t line = start;
+        while (true) {
+            if (wrap <= 0) {
+                GRAPHICS_LINE_ADD(line, end);
+                break;
+            }
+            double width = 0;
+            int32_t before = 0;
+            int64_t at = line, space = -1, cut = end;
+            while (at < end) {
+                int64_t here = at;
+                int32_t character = graphics_next_character(text, end, &at);
+                int32_t glyph = stbtt_FindGlyphIndex(&font->info, character);
+                width += graphics_advance(font, before, glyph);
+                before = glyph;
+                if (character == ' ') {
+                    space = at;
+                } else if (width > wrap && here > line) {
+                    cut = space > line ? space : here;
+                    break;
+                }
+            }
+            GRAPHICS_LINE_ADD(line, cut);
+            if (cut >= end) {
+                break;
+            }
+            line = cut;
+            while (line < end && text[line] == ' ') {
+                line++;
+            }
+            if (line >= end) {
+                break;
+            }
+        }
+        if (end >= length) {
+            break;
+        }
+        start = end + 1;
+    }
+#undef GRAPHICS_LINE_ADD
+    return count;
+}
+
+// Text as the draw list gives it: its font, size (pixels or metres to the
+// em), width to wrap at (-1 for none), alignment (0 left, 1 center, 2
+// right) and line height (times the size).
+typedef struct GraphicsText {
+    GraphicsFont *font;
+    int32_t font_number;
+    double size, wrap, align, line_height;
+    const char *text;
+    int64_t length;
+} GraphicsText;
+
+// Calls `glyph_at` for each glyph of `text`, with its box (left, top,
+// width, height) in the text's own space (from its top left corner, y
+// down, in the units of its size); gives the text's width and height.
+typedef void (*GraphicsGlyphAt)(void *context, const GraphicsGlyph *glyph, const double box[4]);
+
+static void graphics_text_walk(const GraphicsText *text, GraphicsGlyphAt glyph_at, void *context,
+                               double *width, double *height) {
+    GraphicsFont *font = text->font;
+    double unit = text->size / font->units_per_em;
+    GraphicsLine *lines = NULL;
+    size_t count = graphics_layout(font, text->text, text->length,
+                                   text->wrap > 0 ? text->wrap / unit : 0, &lines);
+    double widest = 0;
+    for (size_t index = 0; index < count; index++) {
+        if (lines[index].width * unit > widest) {
+            widest = lines[index].width * unit;
+        }
+    }
+    double box = text->wrap > 0 ? text->wrap : widest;
+    double line_height = text->size * text->line_height;
+    *width = widest;
+    *height = line_height * (double)count;
+    if (glyph_at != NULL) {
+        double glyph_unit = text->size / GRAPHICS_GLYPH_EM;
+        // The baseline in a line's box: the font's ascent and descent
+        // centered in it.
+        double baseline = (line_height - (font->ascent - font->descent) * unit) / 2.0 +
+                          font->ascent * unit;
+        for (size_t index = 0; index < count; index++) {
+            const GraphicsLine *line = &lines[index];
+            double pen = text->align == 1 ? (box - line->width * unit) / 2.0
+                       : text->align == 2 ? box - line->width * unit
+                                          : 0.0;
+            double y = line_height * (double)index + baseline;
+            int32_t before = 0;
+            for (int64_t at = line->start; at < line->end;) {
+                int32_t glyph = stbtt_FindGlyphIndex(
+                    &font->info, graphics_next_character(text->text, line->end, &at));
+                int advance = 0, bearing = 0;
+                stbtt_GetGlyphHMetrics(&font->info, glyph, &advance, &bearing);
+                if (before > 0) {
+                    pen += stbtt_GetGlyphKernAdvance(&font->info, before, glyph) * unit;
+                }
+                const GraphicsGlyph *placed =
+                    graphics_no_images ? NULL : graphics_glyph(font, text->font_number, glyph);
+                if (placed != NULL) {
+                    double box_at[4] = {pen + placed->left * glyph_unit,
+                                        y + placed->top * glyph_unit, placed->width * glyph_unit,
+                                        placed->height * glyph_unit};
+                    glyph_at(context, placed, box_at);
+                }
+                pen += advance * unit;
+                before = glyph;
+            }
+        }
+    }
+    free(lines);
+}
+
+static GraphicsText graphics_text_read(const double *values, int64_t count,
+                                       const double *bytes, char **kept) {
+    GraphicsText text = {
+        .size = values[1] > 0 ? values[1] : 0.0,
+        .wrap = values[2],
+        .align = values[3],
+        .line_height = values[4],
+        .length = count,
+    };
+    text.font = graphics_frame_font(values[0], &text.font_number);
+    char *characters = malloc((size_t)count + 1);
+    for (int64_t index = 0; index < count; index++) {
+        characters[index] = (char)(int)bytes[index];
+    }
+    characters[count] = '\0';
+    text.text = characters;
+    *kept = characters;
+    return text;
+}
+
+// A glyph's corners: x y u v, clockwise from the top left (y down).
+static void graphics_glyph_corners(const GraphicsGlyph *glyph, const double box[4],
+                                   double corners[4][4]) {
+    double u0 = (double)glyph->x / GRAPHICS_ATLAS, v0 = (double)glyph->y / GRAPHICS_ATLAS;
+    double u1 = (double)(glyph->x + glyph->width) / GRAPHICS_ATLAS;
+    double v1 = (double)(glyph->y + glyph->height) / GRAPHICS_ATLAS;
+    double x = box[0], y = box[1], w = box[2], h = box[3];
+    double made[4][4] = {{x, y, u0, v0}, {x + w, y, u1, v0}, {x + w, y + h, u1, v1},
+                         {x, y + h, u0, v1}};
+    memcpy(corners, made, sizeof made);
+}
+
+typedef struct GraphicsText2D {
+    GraphicsFrame *frame;
+    const double *transform;
+    const double *color;
+    double x, y, width, height;
+} GraphicsText2D;
+
+static void graphics_glyph_2d(void *context, const GraphicsGlyph *glyph, const double box[4]) {
+    GraphicsText2D *at = context;
+    double corners[4][4];
+    graphics_glyph_corners(glyph, box, corners);
+    static const int order[6] = {0, 1, 2, 0, 2, 3};
+    for (int index = 0; index < 6; index++) {
+        const double *corner = corners[order[index]];
+        graphics_point_2d(at->frame, at->transform, at->x + corner[0], at->y + corner[1],
+                          at->color, at->width, at->height, corner[2], corner[3], 2.0);
+    }
+}
+
+typedef struct GraphicsText3D {
+    GraphicsFrame *frame;
+    const GraphicsCamera *camera;
+    double center[3];
+    const double *color;
+    double box_width, box_height;
+} GraphicsText3D;
+
+// A glyph of a 3D label: facing the eye, the label's box centered on its
+// point.
+static void graphics_glyph_3d(void *context, const GraphicsGlyph *glyph, const double box[4]) {
+    GraphicsText3D *at = context;
+    double corners[4][4];
+    graphics_glyph_corners(glyph, box, corners);
+    // Counterclockwise as the eye sees it (y up).
+    static const int order[6] = {0, 2, 1, 0, 3, 2};
+    for (int index = 0; index < 6; index++) {
+        const double *corner = corners[order[index]];
+        double across = corner[0] - at->box_width / 2.0;
+        double up = at->box_height / 2.0 - corner[1];
+        GraphicsVertex vertex = {
+            .color = {at->color[0], at->color[1], at->color[2], at->color[3]},
+            .u = corner[2],
+            .v = corner[3],
+            .textured = 2.0,
+            .emissive = 1.0,
+            .shininess = 1.0,
+        };
+        double world[4] = {0, 0, 0, 1};
+        for (int axis = 0; axis < 3; axis++) {
+            world[axis] = at->center[axis] + at->camera->side[axis] * across +
+                          at->camera->upward[axis] * up;
+            vertex.world[axis] = world[axis];
+        }
+        graphics_cross(at->camera->side, at->camera->upward, vertex.normal);
+        const double *matrix = at->camera->view_projection;
+        for (int row = 0; row < 4; row++) {
+            vertex.clip[row] = matrix[row] * world[0] + matrix[4 + row] * world[1] +
+                               matrix[8 + row] * world[2] + matrix[12 + row] * world[3];
+        }
+        graphics_vertex(at->frame, &vertex);
+    }
+}
+
+// The size of text (`graphics_measure` in Destrier): its width (`part` 0,
+// a small Int) or height (1), in the units of `size`, with `font` (empty for the
+// default font), wrapped at `width` when it is above 0.
+double destrier_graphics_measure(String *text, String *font_bytes, double size, double width,
+                                 double line_height, int64_t part_word) {
+    int64_t part = small_value(part_word);
+    int32_t number = 0;
+    GraphicsText text_of = {
+        .font = graphics_font(font_bytes, &number),
+        .font_number = number,
+        .size = size > 0 ? size : 0.0,
+        .wrap = width,
+        .align = 0,
+        .line_height = line_height,
+        .text = text->bytes,
+        .length = text->length,
+    };
+    double measured_width = 0, measured_height = 0;
+    graphics_text_walk(&text_of, NULL, NULL, &measured_width, &measured_height);
+    return part == 0 ? measured_width : measured_height;
+}
+
 // Adds a light to the scene's uniforms: `position` (w 1 for a lamp) and
 // `color` (w the range).
 static void graphics_light(GraphicsFrame *frame, int32_t view, const double position[4],
@@ -1313,6 +1825,22 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             at += 13 + 2 * count;
             break;
         }
+        case GRAPHICS_TEXT: {
+            GRAPHICS_NEED(18);
+            int64_t count = (int64_t)list[at + 17];
+            GRAPHICS_NEED(18 + count);
+            if (scene < 0 && !graphics_no_images) {
+                char *kept = NULL;
+                GraphicsText text = graphics_text_read(list + at + 10, count, list + at + 18, &kept);
+                GraphicsText2D drawn = {frame, list + at, list + at + 6, list[at + 15],
+                                        list[at + 16], width, height};
+                double text_width = 0, text_height = 0;
+                graphics_text_walk(&text, graphics_glyph_2d, &drawn, &text_width, &text_height);
+                free(kept);
+            }
+            at += 18 + count;
+            break;
+        }
         case GRAPHICS_BOX:
             GRAPHICS_NEED(28);
             if (scene >= 0) {
@@ -1364,6 +1892,38 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             }
             at += 22;
             break;
+        case GRAPHICS_LABEL: {
+            GRAPHICS_NEED(26);
+            int64_t count = (int64_t)list[at + 25];
+            GRAPHICS_NEED(26 + count);
+            if (scene >= 0) {
+                const double *model = list + at;
+                double values[5] = {list[at + 20], list[at + 21], -1.0, list[at + 22],
+                                    list[at + 23]};
+                char *kept = NULL;
+                GraphicsText text = graphics_text_read(values, count, list + at + 26, &kept);
+                frame->pick = (int32_t)list[at + 24];
+                GraphicsText3D drawn = {.frame = frame, .camera = &camera, .color = list + at + 16};
+                for (int axis = 0; axis < 3; axis++) {
+                    drawn.center[axis] = model[12 + axis];
+                }
+                // Measured first: glyphs are placed around the box's center.
+                graphics_text_walk(&text, NULL, NULL, &drawn.box_width, &drawn.box_height);
+                if (frame->picking) {
+                    // A click anywhere on the label's box finds it.
+                    static const GraphicsGlyph whole = {.width = 1, .height = 1};
+                    double box[4] = {0, 0, drawn.box_width, drawn.box_height};
+                    graphics_glyph_3d(&drawn, &whole, box);
+                } else {
+                    double ignored_width = 0, ignored_height = 0;
+                    graphics_text_walk(&text, graphics_glyph_3d, &drawn, &ignored_width,
+                                       &ignored_height);
+                }
+                free(kept);
+            }
+            at += 26 + count;
+            break;
+        }
         case GRAPHICS_SUN:
             GRAPHICS_NEED(7);
             if (scene >= 0) {
@@ -1515,6 +2075,16 @@ static void graphics_clear(void) {
         destrier_release((void *)model->bytes);
     }
     graphics_models.count = 0;
+    for (size_t index = 0; index < graphics_fonts.count; index++) {
+        if (graphics_fonts.fonts[index]->bytes != NULL) {
+            destrier_release((void *)graphics_fonts.fonts[index]->bytes);
+        }
+        free(graphics_fonts.fonts[index]);
+    }
+    graphics_fonts.count = 0;
+    free(graphics_glyphs.slots);
+    graphics_glyphs.slots = NULL;
+    graphics_glyphs.capacity = graphics_glyphs.count = 0;
     List **lists[] = {&graphics_list, &graphics_images_list, &graphics_images_pending};
     for (size_t index = 0; index < sizeof lists / sizeof *lists; index++) {
         if (*lists[index] != NULL) {
@@ -2031,7 +2601,15 @@ static const char graphics_shader[] =
     "}\n"
     "@fragment fn fragment_main(in: Out) -> @location(0) vec4f {\n"
     "    let sampled = textureSample(atlas, atlas_sampler, in.surface.xy);\n"
-    "    let base = in.color * mix(vec4f(1.0), sampled, in.surface.z);\n"
+    "    let edge = max(fwidth(sampled.a), 0.0001) * 0.75;\n"
+    "    var base = in.color * mix(vec4f(1.0), sampled, min(in.surface.z, 1.0));\n"
+    "    if (in.surface.z > 1.5) {\n"
+    "        let coverage = smoothstep(0.5 - edge, 0.5 + edge, sampled.a);\n"
+    "        if (coverage < 0.004) {\n"
+    "            discard;\n"
+    "        }\n"
+    "        base = vec4f(in.color.rgb, in.color.a * coverage);\n"
+    "    }\n"
     "    if (scene.eye.w < 0.5 || in.surface.w > 0.5) {\n"
     "        return base;\n"
     "    }\n"

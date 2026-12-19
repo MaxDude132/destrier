@@ -56,6 +56,12 @@ The design document named a `Model` handle. A model is plain `Bytes` instead, li
 
 WebGPU is not in every browser yet (Firefox on Linux, older Safari, some phones), while WebGL2 is in all of them. A page tries WebGPU first, then WebGL2. The fallback lives only in `destrier.js`: the runtime already hands the page plain triangles, a block of lights per view and the atlas's changed rows, so a second drawer is one vertex layout, one uniform block and the shader written again in GLSL, with WebGL's depth range (-1 to 1) mapped from WebGPU's (0 to 1). Nothing moves to the program: clicks are found in C from the same triangles, so they agree with the picture whichever API drew it. Drawing every app with WebGL2 was rejected because it would give up WebGPU's lower cost per draw on browsers that have it. Having the program choose was rejected too, because the choice depends on the browser and not on the app. The desktop keeps wgpu-native, which picks Vulkan or Metal itself.
 
+## Text drawn by the runtime
+
+Text is laid out and drawn by the runtime, the same C on the desktop and in a page, so a label takes the same pixels everywhere and `draw` can measure it (`text_size`) to center it or fit a box around it. The browser's own text drawing was set aside for that reason: it would look different from the desktop and could not be measured from `draw`. Glyphs go into the atlas as signed distance fields (stb_truetype), drawn once each at 48 pixels to the em: the shader turns a distance into an edge one pixel soft at whatever size, turn or scale the glyph is drawn, so text needs no new pipeline, draws in the same batch as shapes and sprites, and stays sharp in 3D. One font, DejaVu Sans cut down to Latin, Greek and Cyrillic (62 KB), is in the runtime so that a label needs no file; any other font is a file's bytes, like an image. Shaping (ligatures, right-to-left scripts, emoji) needs HarfBuzz or a lighter shaper and is left for later; until then text goes left to right with the font's kerning.
+
+A 3D label always faces the eye and is sized in metres: a name over a character or a price over a shelf reads from every side, and it is hidden by what stands in front of it, like the solids around it.
+
 ## What comes next
 
-Text, drawings inside pages, sound, shipping apps as bundles, then widgets. The plan, with the reasons for each choice, is in the design document of 2026-12-18; each stage is its own change.
+Drawings inside pages, sound, shipping apps as bundles, then widgets. The plan, with the reasons for each choice, is in the design document of 2026-12-18; each stage is its own change.

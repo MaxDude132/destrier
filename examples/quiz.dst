@@ -1,0 +1,74 @@
+// A small quiz drawn with text: a question in a paragraph, answers as
+// labels on buttons (centered with `text_size`), the score in the corner,
+// and a 3D label floating over a turning cube. Click an answer.
+//
+//     dst run examples/quiz.dst
+//     dst build --target web examples/quiz.dst
+
+from graphics import App, Scene, Step, Color, Vector, Camera, Align, Drawing
+from graphics import scene, group, rectangle, label, paragraph, text_size
+from graphics import scene3d, cube, label3d
+
+enum Msg {
+    Frame { seconds: Float }
+    Answer { index: Int }
+}
+
+class Question {
+    text: String
+    answers: List<String>
+    right: Int
+}
+
+class Quiz {
+    questions: List<Question> = [
+        Question("Which planet is the largest in the solar system, by far?", ["Mars", "Jupiter", "Venus"], 1),
+        Question("How many sides does a hexagon have?", ["Five", "Six", "Eight"], 1),
+        Question("Which of these is not a primary color of light?", ["Red", "Green", "Yellow"], 2),
+    ]
+    at: Int = 0
+    score: Int = 0
+    angle: Float = 0.0
+}
+
+fun button(text: String, index: Int, y: Float) -> Drawing<Msg> {
+    size = text_size(text, size = 22.0)
+    group(x = 470.0, y = y) {
+        rectangle(width = 280.0, height = 56.0, corner_radius = 12.0, fill = Color.hex("#3d5a80"), on_click = Msg.Answer(index))
+        label(text, x = 140.0 - size.width / 2.0, y = 28.0 - size.height / 2.0, size = 22.0)
+    }
+}
+
+fun draw(quiz: Quiz) -> Scene<Msg> {
+    scene(background = Color.hex("#1b1e2b")) {
+        scene3d(camera = Camera(eye = Vector(0.0, 1.0, 5.0), target = Vector(0.0, 0.3, 0.0))) {
+            cube(at = Vector(-1.6, 0.0, 0.0), rotate = Vector(0.3, quiz.angle, 0.0), color = Color.hex("#e07a5f"))
+            label3d("Quiz!", at = Vector(-1.6, 1.2, 0.0), size = 0.45, color = Color.hex("#f2cc8f"))
+        }
+        label("Score: {quiz.score} of {quiz.questions.length()}", x = 760.0 - text_size("Score: {quiz.score} of {quiz.questions.length()}", size = 18.0).width, y = 20.0, size = 18.0, color = Color.hex("#98c1d9"))
+        match quiz.questions.get(quiz.at) {
+            none => label("Done! Thanks for playing.", x = 470.0, y = 120.0, size = 28.0)
+            question => group() {
+                paragraph(question.text, x = 470.0, y = 90.0, width = 300.0, size = 24.0)
+                for index in 0..question.answers.length() {
+                    button(question.answers.get(index) ?? "", index, 230.0 + index.to_float() * 76.0)
+                }
+            }
+        }
+    }
+}
+
+fun update(quiz: Quiz, message: Msg) -> Step<Quiz, Msg> {
+    match message {
+        Msg.Frame { seconds } => Step(quiz.with(angle = quiz.angle + seconds))
+        Msg.Answer { index } => {
+            right = match quiz.questions.get(quiz.at) {
+                none => false
+                question => question.right == index
+            }
+            Step(quiz.with(at = quiz.at + 1, score = quiz.score + if right { 1 } else { 0 }))
+        }
+    }
+}
+
+App(Quiz(), draw, update, title = "Quiz", width = 800, height = 600, on_frame = Msg.Frame).start()

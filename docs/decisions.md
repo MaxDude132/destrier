@@ -149,5 +149,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Graphics stage 2: outlines, rounded corners, concave polygons, lines, sprites and sprite sheets from `asset("x.png")` (read at build time, embedded on desktop and web), an image atlas; planes, meshes, materials (specular, emissive, textures), suns and lamps lit per pixel on the GPU; `scene_text` for tests | 2026-12-19 | [item 183](spec-questions.md#item-183) |
 | Graphics stage 3: `model(asset("x.glb"))` draws glTF 2.0 models (cgltf; nodes, normals, base color and image, roughness, double-sided); `on_click` on 3D solids and models goes to the solid drawn nearest at the pointer, found by the runtime from the drawn triangles (also in `app.test()`) | 2026-12-19 | [item 188](spec-questions.md#item-188) |
 | Graphics stage 4: a page draws an app with WebGL2 when the browser has no WebGPU (same triangles, lights, images and clicks; nothing changes for the program) | 2026-12-19 | [item 189](spec-questions.md#item-189) |
+| Graphics stage 5: `label`, `paragraph`, `text_size` and `label3d` draw text laid out by the runtime (distance-field glyphs in the atlas, DejaVu Sans by default, fonts as bytes) | 2026-12-19 | [item 190](spec-questions.md#item-190) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

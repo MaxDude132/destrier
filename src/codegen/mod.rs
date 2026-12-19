@@ -1585,6 +1585,20 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             "destrier_graphics_run" => void.fn_type(&[pointer, pointer, pointer], false),
             "destrier_graphics_images" => void.fn_type(&[pointer], false),
+            "destrier_graphics_measure" => {
+                let float = self.context.f64_type();
+                float.fn_type(
+                    &[
+                        pointer,
+                        pointer,
+                        float.into(),
+                        float.into(),
+                        float.into(),
+                        self.context.i64_type().into(),
+                    ],
+                    false,
+                )
+            }
             "destrier_graphics_pick" => {
                 let float = self.context.f64_type();
                 self.context.i64_type().fn_type(

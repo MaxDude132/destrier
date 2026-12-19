@@ -6047,6 +6047,17 @@ impl Checker {
                 ],
                 Type::Int,
             ),
+            "graphics_measure" => (
+                vec![
+                    ("text".to_string(), Type::String),
+                    ("font".to_string(), Type::Bytes),
+                    ("size".to_string(), Type::Float),
+                    ("width".to_string(), Type::Float),
+                    ("line_height".to_string(), Type::Float),
+                    ("part".to_string(), Type::Int),
+                ],
+                Type::Float,
+            ),
             "graphics_images" => (
                 vec![("images".to_string(), Type::List(Box::new(Type::Bytes)))],
                 Type::Unit,
