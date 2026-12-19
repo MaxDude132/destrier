@@ -1051,6 +1051,70 @@ App(0, draw, update, width = 64, height = 64).start()
 }
 
 #[test]
+fn gradient_stops_make_hard_lines_and_radial_ones_spread_out() {
+    // Issue #231: on the left, red down to the middle and blue from it, a
+    // hard line between (two colors at 0.5); on the right, white in the
+    // middle fading to black half way out, in circles.
+    let work = work("gradient-stops");
+    std::fs::write(
+        work.join("stops.dst"),
+        r##"from graphics import App, Scene, Step, Color, scene, gradient
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    red = Color.hex("#ff0000")
+    blue = Color.hex("#0000ff")
+    scene(background = Color.hex("#000000")) {
+        gradient(width = 32.0, height = 64.0, colors = [red, red, blue, blue], stops = [0.0, 0.5, 0.5, 1.0], angle = Float.pi() / 2.0)
+        gradient(x = 32.0, width = 32.0, height = 64.0, colors = [Color.hex("#ffffff"), Color.hex("#000000")], stops = [0.0, 0.5], radial = true)
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 64, height = 64).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "stops.dst", 1) else {
+        return;
+    };
+    // Plain red then plain blue, with nothing blended between.
+    for (y, expected) in [
+        (2, [255, 0, 0]),
+        (30, [255, 0, 0]),
+        (33, [0, 0, 255]),
+        (61, [0, 0, 255]),
+    ] {
+        assert!(
+            near(shot.at(16, y), expected, 12),
+            "row {y}: {:?}",
+            shot.at(16, y)
+        );
+    }
+    // White in the middle, grey a quarter of the way out (the farthest
+    // corner is about 35.8 pixels away; black from 17.9), black beyond.
+    let middle = shot.at(48, 32);
+    assert!(middle[0] > 230, "middle {middle:?}");
+    let quarter = shot.at(48, 41);
+    assert!(
+        quarter[0] > 60 && quarter[0] < 190,
+        "quarter way {quarter:?}"
+    );
+    // 14 pixels to the side: 0.78 of the way to black.
+    let side = shot.at(34, 32);
+    assert!(side[0] > 36 && side[0] < 80, "side {side:?}");
+    for (x, y) in [(48, 54), (48, 10), (62, 62), (34, 2)] {
+        assert!(shot.at(x, y)[0] < 12, "({x}, {y}): {:?}", shot.at(x, y));
+    }
+}
+
+#[test]
 fn a_clip_with_round_corners_cuts_them() {
     let work = work("round-clip");
     std::fs::write(

@@ -269,10 +269,12 @@ A `Style` sets how a widget looks and takes room. Every field is optional: a sty
 | `fill_width`, `fill_height`, `grow` | Take all the room, or a share of what is left (`grow = 1` on two widgets splits it evenly) |
 | `align`, `justify`, `wrap` | Where a layout puts its widgets across it (`Align.Center`), how it spreads them along it (`Justify.SpaceBetween`), and whether a row goes on to a next line |
 | `background`, `color`, `border`, `corner`, `shadow`, `opacity` | Colors, a `Border(width, color)`, round corners, a shadow from 0 to 3 |
-| `gradient`, `texture`, `shadows`, `outline` | Colors blending into each other (`Gradient(colors, angle)`), an image tiled behind the content (`Texture(source, size, tile)`), several shadows, inset ones too (`Shadow(color, x, y, blur, spread, inset)`, in the place of `shadow`), and a line around the widget that takes no room (`Outline(width, color, offset)`) |
-| `size`, `bold`, `italic`, `underline`, `strike`, `font`, `line_height`, `text_align`, `letter_spacing`, `text_case` | Text; `letter_spacing` adds pixels after each letter, `text_case` shows it `TextCase.Upper`, `Lower`, `Capitalize` or `AsWritten` |
+| `gradient`, `texture`, `shadows`, `outline` | Colors blending into each other (`Gradient(colors, angle, stops, radial, center_x, center_y)`), an image tiled behind the content (`Texture(source, size, tile)`), several shadows, inset ones too (`Shadow(color, x, y, blur, spread, inset)`, in the place of `shadow`), and a line around the widget that takes no room (`Outline(width, color, offset)`) |
+| `size`, `bold`, `italic`, `underline`, `strike`, `font`, `line_height`, `text_align`, `letter_spacing`, `text_case`, `text_shadows` | Text; `letter_spacing` adds pixels after each letter, `text_case` shows it `TextCase.Upper`, `Lower`, `Capitalize` or `AsWritten`, `text_shadows` puts shadows or glows under its letters (`Shadow`s; their `spread` and `inset` are not used) and passes on to the widgets inside |
+| `sticky` | Kept in sight while the page (or the `scroll` holding it) scrolls, that many pixels under the top, as long as the widget holding it shows |
+| `saturation`, `accent` | How colorful the widget and all inside it are (1.0 as they are, 0.0 grey), and the color `theme().accent` stands for inside it |
 | `hover`, `pressed`, `focused`, `disabled` | Styles laid over this one in those states |
-| `columns` | A grid's number of columns |
+| `columns`, `min_column` | A grid's number of columns, or as many columns at least `min_column` pixels wide as fit |
 | `narrow`, `wide` | Styles laid over this one on screens narrower than the theme's `narrow` width (600) or at least its `wide` width (1,024) |
 
 The fields used most are also arguments of the widgets themselves (`column(gap = 12, padding = 24)`), laid over `style`. A look used in many places is a function, and `merge` or `with` change it:
@@ -326,7 +328,34 @@ print(board().merge(label()).text_case == TextCase.Upper)
 true
 ```
 
-`Gradient`'s `angle` is in degrees as in CSS: 180 (the default) from top to bottom, 90 from left to right. In a window the texture must be a PNG or JPEG file (an SVG texture shows on the web only), and blurred shadows are drawn as a few soft layers.
+`Gradient`'s `angle` is in degrees as in CSS: 180 (the default) from top to bottom, 90 from left to right. Its colors are spread evenly, or placed at `stops` (0.0 the start, 1.0 the end, one for each color; one with none goes halfway between its neighbours), and two colors at the same stop meet in a hard line. `radial = true` spreads them in circles from a center (`center_x` and `center_y`, parts of the width and height, 0.5 by default) out to the farthest corner:
+
+```destrier
+from ui import Style, Gradient, Shadow, Color
+
+dark = Color(0.0, 0.0, 0.0, 0.55)
+light = Color(1.0, 0.94, 0.84, 0.07)
+gold = Color.hex("#e6b14c")
+// A line carved into stone: dark above, light below, with no blur between.
+carved = Style(gradient = Gradient([dark, dark, light, light], stops = [0.0, 0.5, 0.5, 1.0]))
+// A rune's socket: gold in the middle, gone half way out.
+socket = Style(gradient = Gradient([gold, Color(0.0, 0.0, 0.0, 0.0)], stops = [0.0, 0.5], radial = true))
+// A glow around the letters.
+glowing = Style(text_shadows = [Shadow(gold.with_alpha(0.8), y = 0, blur = 10)])
+merged = carved.merge(socket).merge(glowing)
+print(match merged.gradient {
+    none => false
+    shown => shown.radial
+})
+```
+
+```text output
+true
+```
+
+In a window the texture must be a PNG or JPEG file (an SVG texture shows on the web only), blurred shadows are drawn as a few soft layers, and a blurred text shadow as faint copies of the text around it. In a window `saturation` changes the colors drawn, but pictures keep theirs.
+
+A bar kept in sight (`sticky = 8`), a grid of cards with as many columns as fit (`grid(min_column = 168)`), and cards greyed out when they cannot be bought (`saturation = 0.7` with `opacity`) need no style sheet either.
 
 A page keeps no style sheet of its own for its widgets: they carry no class names to select. The widgets' base rules sit in a cascade layer (`@layer ui`), so element rules a page adds in its `Head` (`h1`, `input`) still win over them.
 
@@ -359,6 +388,40 @@ App(State(), view, update, theme = Theme(primary = Color.hex("#7048e8")), dark_t
 ```
 
 `theme()` gives the colors of the theme in use, whichever it is: `theme().primary` is the light theme's primary color in light mode and the dark theme's in dark mode, without a new view. A color written out (`Color.hex("#7048e8")`) stays that color.
+
+`theme().accent` is the theme's `accent` (its primary color when it sets none), or the color a widget holding it sets with its style's `accent`. One color set on a card reaches every part of it that asks for `theme().accent`, as a CSS variable would, without being passed to each piece:
+
+```destrier check
+from ui import App, Ui, Step, Style, Border, Color, theme, column, row, text
+
+enum Msg {
+    Nothing
+}
+
+fun rune(letter: String) -> Ui<Msg> {
+    text(letter, style = Style(color = theme().accent, bold = true))
+}
+
+fun card(name: String, clan: Color) -> Ui<Msg> {
+    column(style = Style(padding = 12, accent = clan, border = Border(2, theme().accent))) {
+        text(name)
+        rune("ᚱ")
+    }
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    row(gap = 12) {
+        card("Ravens", Color.hex("#4c6ef5"))
+        card("Wolves", Color.hex("#e03131"))
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, view, update)
+```
 
 ## Routes, head and commands
 

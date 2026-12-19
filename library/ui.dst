@@ -54,7 +54,9 @@ from graphics import Color,
     image_size,
     opens,
     MediaState,
-    media_picture
+    media_picture,
+    gradient_stops,
+    GradientShape
 from graphics import canvas as web_canvas
 from graphics import App as Window, Step as Moved, Command as Order, Align as Lined, Key, Every, KeyPress
 from browser import Html, Attribute, Handler, Page, PageRoute, PageTest, Location, Head, HeadTag
@@ -364,6 +366,23 @@ class Style {
     letter_spacing: Float? = none
     // Letters shown in capitals, small letters, or each word capitalized.
     text_case: TextCase? = none
+    // Kept in sight while the page (or the `scroll` holding it) scrolls:
+    // this many pixels from the top of what shows, as long as the widget
+    // holding it is in sight.
+    sticky: Int? = none
+    // A grid with as many columns as fit, each at least this many pixels
+    // wide, sharing the room left (in place of `columns`).
+    min_column: Int? = none
+    // Shadows (or glows) under the text's letters, the first on top; their
+    // `spread` and `inset` are not used. Passed on to the widgets inside,
+    // as the text's color is.
+    text_shadows: List<Shadow>? = none
+    // How colorful the widget and all inside it are: 1.0 as they are, 0.0
+    // grey, 2.0 twice as colorful. In a window, pictures keep their colors.
+    saturation: Float? = none
+    // The color `theme().accent` stands for in this widget and all inside
+    // it, so that one color set on a card reaches every part of it.
+    accent: Color? = none
 
     // This style with `other` laid over it: what `other` sets wins.
     fun merge(other: Style) -> Style {
@@ -412,6 +431,11 @@ class Style {
             other.outline ?? self.outline,
             other.letter_spacing ?? self.letter_spacing,
             other.text_case ?? self.text_case,
+            other.sticky ?? self.sticky,
+            other.min_column ?? self.min_column,
+            other.text_shadows ?? self.text_shadows,
+            other.saturation ?? self.saturation,
+            other.accent ?? self.accent,
         )
     }
 }
@@ -430,14 +454,30 @@ class Border {
     color: Color = theme().outline
 }
 
-// Colors blending into each other, spread evenly across the widget from
-// one side to the other: `angle` in degrees as in CSS, 180 (the default)
-// from top to bottom, 90 from left to right, 0 from bottom to top.
+// Colors blending into each other across the widget from one side to the
+// other: `angle` in degrees as in CSS, 180 (the default) from top to
+// bottom, 90 from left to right, 0 from bottom to top.
 //
 //     Style(gradient = Gradient([Color.hex("#4a3220"), Color.hex("#332115")]))
+//
+// The colors are spread evenly, or placed at `stops`, from 0.0 (the
+// start) to 1.0 (the end), one for each color: a color with none goes
+// halfway between its neighbours, and two colors at the same place meet in
+// a hard line. `radial` spreads them in circles from a center instead
+// (`center_x` and `center_y`, as parts of the width and height: 0.5 is
+// the middle) out to the farthest corner.
+//
+//     // A carved line: dark above the middle, light below.
+//     Gradient([dark, dark, light, light], stops = [0.0, 0.5, 0.5, 1.0])
+//     // A socket glowing gold in the middle, gone by half way out.
+//     Gradient([gold, Color(0.0, 0.0, 0.0, 0.0)], stops = [0.0, 0.5], radial = true)
 class Gradient {
     colors: List<Color>
     angle: Int = 180
+    stops: List<Float> = []
+    radial: Bool = false
+    center_x: Float = 0.5
+    center_y: Float = 0.5
 }
 
 // An image behind a widget: its URL (a path of the site, `https://...` or
@@ -523,6 +563,9 @@ class Theme {
     // Lines and borders.
     outline: Color = Color(0.816, 0.831, 0.863)
     error: Color = Color(0.788, 0.165, 0.165)
+    // A color a widget can set for all inside it (a style's `accent`); the
+    // primary color unless set.
+    accent: Color = token(0)
     // Font families, best first, and the text's size in pixels.
     font: String = "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif"
     size: Int = 16
@@ -561,6 +604,7 @@ fun theme() -> Theme {
         muted = token(4),
         outline = token(5),
         error = token(6),
+        accent = token(7),
     )
 }
 
@@ -570,7 +614,7 @@ private fun token(index: Int) -> Color {
 }
 
 private fun token_names() -> List<String> {
-    ["primary", "on-primary", "surface", "on-surface", "muted", "outline", "error"]
+    ["primary", "on-primary", "surface", "on-surface", "muted", "outline", "error", "accent"]
 }
 
 // ----- Layout widgets -------------------------------------------------------------
@@ -1461,9 +1505,12 @@ private fun marked(text: String, look: Span) -> List<Span> {
 
 // ----- Collections and overlays ------------------------------------------------
 
-// Widgets in `columns` equal columns, row after row.
+// Widgets in `columns` equal columns, row after row; or, given
+// `min_column`, across the whole width in as many columns at least that
+// wide as fit.
 fun grid<M>(
     columns: Int = 2,
+    min_column: Int? = none,
     style: Style = Style(),
     gap: Int? = none,
     padding: Int? = none,
@@ -1474,7 +1521,14 @@ fun grid<M>(
     label: String = "",
     items: List<Ui<M>> = [],
 ) -> Ui<M> {
-    given = Style(gap = gap, padding = padding, align = align, fill_width = fill_width, columns = columns.maximum(1))
+    given = Style(
+        gap = gap,
+        padding = padding,
+        align = align,
+        fill_width = fill_width ?? (min_column? { true } else { none }),
+        columns = columns.maximum(1),
+        min_column = min_column,
+    )
     Ui.Layout(Kind.Grid, Role.Plain, Look(style.merge(given), id, "", hidden, label, []), items)
 }
 
@@ -2820,10 +2874,14 @@ private fun declarations(style: Style) -> String {
         (style.font? { "font-family:{style.font};" } else { "" }) +
         (style.line_height? { "line-height:{style.line_height};" } else { "" }) +
         (style.text_align? { "text-align:{text_align_css(style.text_align)};" } else { "" }) +
-        (style.columns? {
-            "grid-template-columns:repeat({style.columns},minmax(0,1fr));"
+        (style.min_column? {
+            "grid-template-columns:repeat(auto-fill,minmax(min({style.min_column}px,100%),1fr));"
         } else {
-            ""
+            style.columns? {
+                "grid-template-columns:repeat({style.columns},minmax(0,1fr));"
+            } else {
+                ""
+            }
         }) +
         backdrop_css(style.gradient, style.texture) +
         (style.shadows? { "box-shadow:{shadows_css(style.shadows)};" } else { "" }) +
@@ -2833,7 +2891,18 @@ private fun declarations(style: Style) -> String {
             ""
         }) +
         (style.letter_spacing? { "letter-spacing:{style.letter_spacing}px;" } else { "" }) +
-        (style.text_case? { "text-transform:{text_case_css(style.text_case)};" } else { "" })
+        (style.text_case? { "text-transform:{text_case_css(style.text_case)};" } else { "" }) +
+        (style.sticky? { "position:sticky;top:{style.sticky}px;z-index:1;" } else { "" }) +
+        (style.text_shadows? { "text-shadow:{text_shadows_css(style.text_shadows)};" } else { "" }) +
+        (style.saturation? { "filter:saturate({style.saturation});" } else { "" }) +
+        painted("--ui-accent", style.accent)
+}
+
+private fun text_shadows_css(shadows: List<Shadow>) -> String {
+    fun one(shadow: Shadow) -> String {
+        "{shadow.x}px {shadow.y}px {shadow.blur}px {color_css(shadow.color)}"
+    }
+    if shadows.is_empty() { "none" } else { shadows.map(one).join(",") }
 }
 
 // The images behind a widget: its texture over its gradient.
@@ -2843,7 +2912,21 @@ private fun backdrop_css(gradient: Gradient?, texture: Texture?) -> String {
     }
     shade: String? = gradient? {
         colors = if gradient.colors.length() == 1 { gradient.colors + gradient.colors } else { gradient.colors }
-        if colors.is_empty() { none } else { "linear-gradient({gradient.angle}deg,{colors.map(color_of).join(",")})" }
+        stops = if gradient.stops.is_empty() { [] } else { gradient_stops(gradient.stops, colors.length()) }
+        fun placed(index: Int) -> String {
+            color = color_of(colors.get(index) ?? Color(0.0, 0.0, 0.0, 0.0))
+            match stops.get(index) {
+                none => color
+                at => "{color} {percent(at)}%"
+            }
+        }
+        parts = (0..colors.length()).to_list().map(placed).join(",")
+        shape = if gradient.radial {
+            "radial-gradient(circle farthest-corner at {percent(gradient.center_x)}% {percent(gradient.center_y)}%,"
+        } else {
+            "linear-gradient({gradient.angle}deg,"
+        }
+        if colors.is_empty() { none } else { "{shape}{parts})" }
     } else {
         none
     }
@@ -2888,6 +2971,16 @@ private fun shadows_css(shadows: List<Shadow>) -> String {
         "{inset}{shadow.x}px {shadow.y}px {shadow.blur}px {shadow.spread}px {color_css(shadow.color)}"
     }
     if shadows.is_empty() { "none" } else { shadows.map(one).join(",") }
+}
+
+// A part (0.0 to 1.0) as a percentage, without a needless fraction.
+private fun percent(part: Float) -> String {
+    whole_part = (part * 100.0).round()
+    if (part * 100.0 - whole_part).absolute() < 0.005 {
+        "{whole(whole_part, 0)}"
+    } else {
+        "{(part * 10000.0).round() / 100.0}"
+    }
 }
 
 private fun text_case_css(case: TextCase) -> String {
@@ -3051,6 +3144,7 @@ private fun theme_variables(theme: Theme) -> String {
         theme.muted,
         theme.outline,
         theme.error,
+        accent_of(theme),
     ]
     fun variable(found: String, index: Int) -> String {
         name = token_names().get(index) ?? ""
@@ -4557,6 +4651,12 @@ private class Scope {
     submenu: String = ""
     // What an input method composes in the focused field.
     composing: String = ""
+    // What shows of the page, or of the `scroll` holding the widget, in
+    // the window: sticky widgets stay inside it.
+    view: Area = Area(0.0, 0.0, 0.0, 0.0)
+    // Where the content of the widget holding this one ends: a sticky
+    // widget goes no lower.
+    holder_bottom: Float = 1000000000.0
 }
 
 // What a widget passes on to the widgets inside it: its text's look, and
@@ -4575,6 +4675,8 @@ private class Pen {
     // Room after each letter, in pixels.
     spacing: Float = 0.0
     case: TextCase = TextCase.AsWritten
+    // Shadows under the letters.
+    glows: List<Shadow> = []
 }
 
 // Text as a pen shows it: in capitals, small letters or capitalized.
@@ -4612,6 +4714,7 @@ private fun laid_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
         desk.media,
         desk.submenu,
         desk.composing,
+        Area(0.0, 0.0, desk.size.width, desk.size.height),
     )
     // (Through an optional, so that the pen's alignment can be any.)
     unset: TextAlign? = none
@@ -4715,11 +4818,24 @@ private fun painted(color: Color, theme: Theme, opacity: Float) -> Color {
             theme.muted
         } else if index == 5.0 {
             theme.outline
-        } else {
+        } else if index == 6.0 {
             theme.error
+        } else {
+            accent_of(theme)
         }
     }
     base.with_alpha(base.alpha * opacity)
+}
+
+// A theme's accent color, as a color: its primary color when the accent
+// is one of its other colors' tokens.
+private fun accent_of(theme: Theme) -> Color {
+    accent = theme.accent
+    if accent.alpha >= 0.0 || accent.red == 7.0 {
+        if accent.alpha >= 0.0 { accent } else { theme.primary }
+    } else {
+        painted(accent, theme, 1.0)
+    }
 }
 
 // `color` moved toward white (`amount` above 0) or black (below), as the
@@ -4838,6 +4954,7 @@ private fun pen_of<M>(ui: Ui<M>, style: Style, pen: Pen) -> Pen {
         style.italic ?? pen.italic,
         style.letter_spacing ?? pen.spacing,
         style.text_case ?? pen.case,
+        style.text_shadows ?? pen.glows,
     )
 }
 
@@ -5196,6 +5313,11 @@ private fun place<M>(
         return place(fallback_of(ui), pen, scope, path, x, y, width, height)
     }
     base = styled(ui, pen, scope)
+    // A widget setting the accent color lays itself out again with it.
+    match accent_scope(base, scope) {
+        none => {}
+        accented => return place(ui, pen, accented, path, x, y, width, height)
+    }
     margin = pixels(base.margin, 0.0)
     left = x + margin
     top = y + margin
@@ -5329,6 +5451,7 @@ private fun place<M>(
     inner_y = top + edges.top
     inner_width = (across - edges.left - edges.right).maximum(0.0)
     inner_height = (down - edges.top - edges.bottom).maximum(0.0)
+    holding = scope.with(holder_bottom = inner_y + inner_height)
     inside = match ui {
         Ui.Words { text, role, .. } => Laid(
             words_drawings(text, inner_pen, theme, inner_x, inner_y, inner_width),
@@ -5410,13 +5533,13 @@ private fun place<M>(
         } else {
             choice_laid(ui, inner_pen, scope, path, inner_x, inner_y)
         }
-        Ui.Lazy { .. } => lazy_laid(ui, style, inner_pen, scope, path, inner_x, inner_y, inner_width, inner_height)
+        Ui.Lazy { .. } => lazy_laid(ui, style, inner_pen, holding, path, inner_x, inner_y, inner_width, inner_height)
         Ui.Slider { .. } => slider_laid(ui, inner_pen, scope, path, inner_x, inner_y, inner_width)
         _ => laid_items(
             ui,
             style,
             inner_pen,
-            scope,
+            holding,
             path,
             inner_x,
             inner_y,
@@ -5424,7 +5547,106 @@ private fun place<M>(
             inner_height,
         )
     }
-    own.then(inside)
+    drawn = match style.saturation {
+        none => own.then(inside)
+        amount => saturated(own.then(inside), amount)
+    }
+    match style.sticky {
+        none => drawn
+        offset => stuck(drawn, offset.to_float(), top, down, scope)
+    }
+}
+
+// The scope a widget setting its accent color lays itself out in: none
+// when it sets none, or the one in use.
+private fun accent_scope(style: Style, scope: Scope) -> Scope? {
+    theme = scope.theme
+    match style.accent {
+        none => none
+        accent => {
+            wanted = painted(accent, theme, 1.0)
+            now = accent_of(theme)
+            same = now.red == wanted.red &&
+                now.green == wanted.green &&
+                now.blue == wanted.blue &&
+                now.alpha == wanted.alpha
+            if same { none } else { scope.with(theme = theme.with(accent = wanted)) }
+        }
+    }
+}
+
+// A sticky widget (`top` to `top + height`) moved down to stay `offset`
+// pixels under the top of what shows, though no lower than its holder's
+// content, and drawn over what follows it, cut to what shows.
+private fun stuck<M>(laid: Laid<M>, offset: Float, top: Float, height: Float, scope: Scope) -> Laid<M> {
+    view = scope.view
+    wanted = view.y + offset - top
+    moved = wanted.minimum(scope.holder_bottom - top - height).maximum(0.0)
+    if moved <= 0.0 {
+        return laid
+    }
+    fun lowered(hit: Hit<M>) -> Hit<M> {
+        hit.with(y = hit.y + moved, text_y = hit.text_y + moved)
+    }
+    lifted = Drawing.Group(Place(0.0, moved), laid.drawings + laid.over)
+    none_drawn: List<Drawing<Felt<M>>> = []
+    no_hits: List<Hit<M>> = []
+    Laid(
+        none_drawn,
+        no_hits,
+        [Drawing.Clip(Area(view.x, view.y, view.width, view.height), [lifted])],
+        (laid.hits + laid.over_hits).map(lowered),
+        laid.modal,
+        laid.boxes.map(lowered),
+    )
+}
+
+// Drawings with their colors made more or less colorful (`amount`: 0.0
+// grey, 1.0 as they are), as CSS's `saturate` filter. Pictures keep
+// theirs.
+private fun saturated<M>(laid: Laid<M>, amount: Float) -> Laid<M> {
+    Laid(
+        saturated_drawings(laid.drawings, amount),
+        laid.hits,
+        saturated_drawings(laid.over, amount),
+        laid.over_hits,
+        laid.modal,
+        laid.boxes,
+    )
+}
+
+private fun saturated_drawings<M>(drawings: List<Drawing<M>>, amount: Float) -> List<Drawing<M>> {
+    fun color(each: Color) -> Color {
+        s = amount
+        red = (0.213 + 0.787 * s) * each.red + (0.715 - 0.715 * s) * each.green + (0.072 - 0.072 * s) * each.blue
+        green = (0.213 - 0.213 * s) * each.red + (0.715 + 0.285 * s) * each.green + (0.072 - 0.072 * s) * each.blue
+        blue = (0.213 - 0.213 * s) * each.red + (0.715 - 0.715 * s) * each.green + (0.072 + 0.928 * s) * each.blue
+        fun part(value: Float) -> Float {
+            value.maximum(0.0).minimum(1.0)
+        }
+        Color(part(red), part(green), part(blue), each.alpha)
+    }
+    fun stroke(each: Stroke) -> Stroke {
+        Stroke(color(each.color), each.width)
+    }
+    fun one(item: Drawing<M>) -> Drawing<M> {
+        match item {
+            Drawing.Group { place, items } => Drawing.Group(place, saturated_drawings(items, amount))
+            Drawing.Polygon { points, fill, stroke: line, clicked } => Drawing.Polygon(points, color(fill), stroke(line), clicked)
+            Drawing.Rectangle { x, y, width, height, corner_radius, fill, stroke: line, clicked } =>
+                Drawing.Rectangle(x, y, width, height, corner_radius, color(fill), stroke(line), clicked)
+            Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke: line, clicked } =>
+                Drawing.Ellipse(x, y, radius_x, radius_y, color(fill), stroke(line), clicked)
+            Drawing.Line { points, width, color: shade, closed } => Drawing.Line(points, width, color(shade), closed)
+            Drawing.Text { text, x, y, style, width, color: shade, clicked } =>
+                Drawing.Text(text, x, y, style, width, color(shade), clicked)
+            Drawing.Clip { area, items, corner_radius } => Drawing.Clip(area, saturated_drawings(items, amount), corner_radius)
+            Drawing.Gradient { x, y, width, height, corner_radius, angle, colors, shape } =>
+                Drawing.Gradient(x, y, width, height, corner_radius, angle, colors.map(color), shape)
+            _ => item
+        }
+    }
+    drawings.map(one)
 }
 
 // Shadows of a style's own under a box (its inset ones are drawn with its
@@ -5489,9 +5711,15 @@ private fun backdrop_drawings<M>(
     }
     shaded: List<Drawing<Felt<M>>> = style.gradient? {
         // CSS turns clockwise from "to top"; graphics from "to the right".
-        angle = (style.gradient.angle.to_float() - 90.0) * Float.pi() / 180.0
-        colors = style.gradient.colors.map(paint)
-        if colors.is_empty() { [] } else { [Drawing.Gradient(x, y, width, height, corner, angle, colors)] }
+        shading = style.gradient
+        angle = (shading.angle.to_float() - 90.0) * Float.pi() / 180.0
+        colors = shading.colors.map(paint)
+        if colors.is_empty() {
+            []
+        } else {
+            shape = GradientShape(shading.stops, shading.radial, shading.center_x, shading.center_y)
+            [Drawing.Gradient(x, y, width, height, corner, angle, colors, shape)]
+        }
     } else {
         []
     }
@@ -5697,7 +5925,30 @@ private fun words_drawings<M>(
     under = y + natural.height / 2.0 + pen.size * 0.45
     struck: List<Drawing<Felt<M>>> = if pen.strike && one_line { [rule(middle)] } else { [] }
     underlined: List<Drawing<Felt<M>>> = if pen.underline && one_line { [rule(under)] } else { [] }
-    [written] + bold + struck + underlined
+    // Each shadow under the text (the first on top): the text again,
+    // moved, and when blurred, a ring of faint copies around it.
+    fun glow(shadow: Shadow) -> List<Drawing<Felt<M>>> {
+        shade = painted(shadow.color, theme, pen.opacity)
+        at_x = x + shadow.x.to_float()
+        at_y = y + shadow.y.to_float()
+        blur = shadow.blur.to_float()
+        if blur <= 0.0 {
+            return [Drawing.Text(text, at_x, at_y, style, width, shade, no_clicks)]
+        }
+        faint = shade.with_alpha(shade.alpha / 3.0)
+        reach = blur / 2.0
+        fun copy(step: Int) -> Drawing<Felt<M>> {
+            turn = step.to_float() * Float.pi() / 4.0
+            Drawing.Text(text, at_x + reach * turn.cosine(), at_y + reach * turn.sine(), style, width, faint, no_clicks)
+        }
+        [Drawing.Text(text, at_x, at_y, style, width, faint, no_clicks)] + (0..8).to_list().map(copy)
+    }
+    fun add_glow(found: List<Drawing<Felt<M>>>, shadow: Shadow) -> List<Drawing<Felt<M>>> {
+        glow(shadow) + found
+    }
+    none_drawn: List<Drawing<Felt<M>>> = []
+    glows = pen.glows.fold(none_drawn, add_glow)
+    glows + [written] + bold + struck + underlined
 }
 
 // The widgets of a layout, a button or a link, in its content box.
@@ -5770,7 +6021,7 @@ private fun laid_items<M>(
             laid = column_items(
                 entries,
                 pen,
-                scope,
+                scope.with(view = Area(x, y, width, height)),
                 x,
                 y - offset,
                 width,
@@ -6049,6 +6300,15 @@ private fun row_lines<M>(
 
 // ----- Collections and overlays on the desktop ----------------------------------
 
+// How many columns a grid has in `room`: its style's `columns`, or as
+// many at least `min_column` wide as fit (CSS's `auto-fill`), at least one.
+private fun grid_columns(style: Style, room: Float, gap: Float) -> Int {
+    match style.min_column {
+        none => (style.columns ?? 2).maximum(1)
+        least => whole(((room + gap) / (least.to_float() + gap).maximum(1.0)).floor(), 1).maximum(1)
+    }
+}
+
 // A grid's size: as many equal columns as its style says, each as wide as
 // the widest widget (CSS's `1fr` columns), rows as tall as their tallest.
 private fun grid_size<M>(
@@ -6059,7 +6319,7 @@ private fun grid_size<M>(
     room: Float,
     gap: Float,
 ) -> Size {
-    columns = (style.columns ?? 2).maximum(1)
+    columns = grid_columns(style, room, gap)
     count = columns.to_float()
     cell = ((room - gap * (count - 1.0)) / count).maximum(0.0)
     fun each(entry: Pair<String, Ui<M>>) -> Size {
@@ -6077,7 +6337,10 @@ private fun grid_size<M>(
         found + row.fold(0.0, tallest)
     }
     gaps = gap * (rows.length() - 1).maximum(0).to_float()
-    width = (sizes.fold(0.0, widest) * count + gap * (count - 1.0)).minimum(room)
+    // As many columns as fit take all the room.
+    width = style.min_column? { room } else {
+        (sizes.fold(0.0, widest) * count + gap * (count - 1.0)).minimum(room)
+    }
     Size(width, rows.fold(0.0, downward) + gaps)
 }
 
@@ -6094,7 +6357,7 @@ private fun grid_items<M>(
     width: Float,
     gap: Float,
 ) -> Laid<M> {
-    columns = (style.columns ?? 2).maximum(1)
+    columns = grid_columns(style, width, gap)
     count = columns.to_float()
     cell = ((width - gap * (count - 1.0)) / count).maximum(0.0)
     table = match ui {
