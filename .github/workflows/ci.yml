@@ -74,6 +74,11 @@ jobs:
             tests: --test cases --test docs
           - group: tools
             tests: --test probes --test browser --test lsp --test fix --test format --test log --test profiling
+          # The programs of tests/cases cross-built for Windows (MinGW-w64)
+          # and run under Wine; the `windows` job runs them on Windows.
+          - group: wine
+            tests: --test cases
+            wine: true
           - group: runtime
             tests: --lib --bins --test parallel --test mail --test bundle --test packages --test server --test examples --test graphics --test stores --test storage --test uploads --test oauth --test server_auth --test sound --test http --test graph_properties
             graphics: true
@@ -138,7 +143,54 @@ jobs:
           echo "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  wgpu.zip" | sha256sum -c
           mkdir -p "$RUNNER_TEMP/wgpu" && unzip -q wgpu.zip -d "$RUNNER_TEMP/wgpu" && rm wgpu.zip
           echo "DESTRIER_GRAPHICS_LIBRARIES=$RUNNER_TEMP/wgpu/lib" >> "$GITHUB_ENV"
+      - name: Install MinGW-w64 and Wine
+        if: matrix.wine
+        run: |
+          sudo apt-get install -y gcc-mingw-w64-x86-64-posix wine64
+          mkdir -p "$RUNNER_TEMP/wine"
+          {
+            echo "WINEPREFIX=$RUNNER_TEMP/wine"
+            echo "DESTRIER_WINE=/usr/lib/wine/wine64"
+            echo "DESTRIER_CASES_WINE=1"
+          } >> "$GITHUB_ENV"
+          WINEPREFIX="$RUNNER_TEMP/wine" WINEDEBUG=-all /usr/lib/wine/wine64 wineboot -i || true
       - run: cargo test --no-fail-fast ${{ matrix.tests }}
       - name: Doc tests
         if: matrix.group == 'runtime'
         run: cargo test --doc
+
+  # dst built and tested on Windows: LLVM's own Windows build for the
+  # compiler, MinGW-w64's GCC (MSYS2) for the programs.
+  windows:
+    name: test (windows)
+    runs-on: windows-latest
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
+      CARGO_PROFILE_TEST_OPT_LEVEL: 1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install LLVM 18
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/llvm" && cd "$RUNNER_TEMP/llvm"
+          curl -sSfL -o llvm.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz
+          tar -xf llvm.tar.xz --strip-components=1 && rm llvm.tar.xz
+          echo "LLVM_SYS_181_PREFIX=$RUNNER_TEMP\llvm" >> "$GITHUB_ENV"
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: MinGW-w64's GCC first on PATH
+        shell: bash
+        run: echo "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Cases write in /tmp, which Windows programs read as the current
+      # drive's \tmp.
+      - name: Folders for /tmp
+        shell: bash
+        run: mkdir -p /c/tmp /d/tmp
+      - run: cargo test --no-fail-fast --test cases

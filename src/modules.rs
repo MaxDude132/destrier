@@ -284,7 +284,7 @@ fn named_type(name: &str, span: Span) -> TypeExpression {
 /// `"lib/libx.a"`) rather than a library name (`"m"`).
 pub fn is_library_path(library: &str) -> bool {
     library.contains('/')
-        || [".c", ".a", ".so", ".dylib", ".o"]
+        || [".c", ".a", ".so", ".dylib", ".o", ".dll", ".lib"]
             .iter()
             .any(|extension| library.ends_with(extension))
 }

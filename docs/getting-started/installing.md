@@ -1,6 +1,6 @@
 # Installing Destrier
 
-Destrier's compiler is a single program, `dst`. Prebuilt binaries are published for Linux (x86_64 and arm64) and macOS on Apple Silicon. Intel Macs are not supported by the prebuilt binaries; they can build `dst` from source (see the README).
+Destrier's compiler is a single program, `dst`. Prebuilt binaries are published for Linux (x86_64 and arm64), macOS on Apple Silicon and Windows (x86_64). Intel Macs are not supported by the prebuilt binaries; they can build `dst` from source (see the README).
 
 ## With the install script
 
@@ -25,6 +25,17 @@ Until the first version is tagged, only the nightly build exists, and the script
 
 Make sure the folder is on your `PATH` (`export PATH="$HOME/.local/bin:$PATH"` in your shell's profile).
 
+## On Windows
+
+In PowerShell, `install.ps1` does the same with the Windows build: it puts `dst.exe` and `destrier_access.dll` in `%LOCALAPPDATA%\destrier\bin` and adds that folder to your `PATH`.
+
+```text
+irm https://raw.githubusercontent.com/MaxDude132/destrier/main/install.ps1 | iex
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/MaxDude132/destrier/main/install.ps1))) -Nightly
+```
+
+`-Version 1.1.0` installs one release and `-Dir <folder>` puts it elsewhere. `dst` compiles programs with MinGW-w64's GCC, which the script looks for: install it with `winget install -e --id BrechtSanders.WinLibs.POSIX.UCRT`, or from [MSYS2](https://www.msys2.org) (`pacman -S mingw-w64-ucrt-x86_64-gcc`, then add `C:\msys64\ucrt64\bin` to your `PATH`). `CC` names another GCC.
+
 ## By hand
 
 Download `dst-<version>-<platform>.tar.gz` and `SHA256SUMS` from the [releases page](https://github.com/MaxDude132/destrier/releases), then:
@@ -43,7 +54,7 @@ On macOS, a file downloaded with a browser is quarantined: run `xattr -d com.app
 - **A C compiler.** `dst` uses one to compile its small runtime and link each program: on macOS, the Xcode Command Line Tools (`xcode-select --install`); on Linux, `gcc` or `clang` (`sudo apt install gcc`). `CC` names another one.
 - **For pages** (`dst build --target web`, see [Pages in the browser](../library/browser.md)), clang with the WebAssembly target, `wasm-ld` and wasi-libc: on Debian or Ubuntu `sudo apt install clang lld wasi-libc libclang-rt-18-dev-wasm32`; elsewhere the [wasi-sdk](https://github.com/WebAssembly/wasi-sdk), with `DESTRIER_WEB_CC` naming its `clang`.
 - **The programs `dst` builds** need only the C library too, including those that use SQLite, Postgres, MySQL or MariaDB. Programs using the `http` module load libcurl when they make their first request; most systems have it, and minimal containers can add it with `apt install libcurl4`.
-- **Windows** has no native build yet, because the runtime uses POSIX threads and files. Install the Linux build inside [WSL](https://learn.microsoft.com/windows/wsl/install).
+- **On Windows**, the programs `dst` builds are `.exe` files that need nothing else. They cannot use databases, servers, `security`, `mail` or Redis yet (`dst` says so when one does), and `dst debug` and `dst coverage` are for Linux and macOS for now. From Linux or macOS, `dst build --target windows` cross-builds a Windows program with MinGW-w64 (`sudo apt install gcc-mingw-w64-x86-64-posix`, `brew install mingw-w64`; `DESTRIER_WINDOWS_CC` names its GCC).
 
 ## Building from source
 
@@ -51,6 +62,7 @@ You need Rust 1.88 or newer ([rustup.rs](https://rustup.rs)), LLVM 18 with its d
 
 - Ubuntu or Debian: `sudo apt install llvm-18-dev libpolly-18-dev libzstd-dev`
 - macOS: `brew install llvm@18`, then `export LLVM_SYS_181_PREFIX=$(brew --prefix llvm@18)`
+- Windows: unpack `clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz` from [LLVM's releases](https://github.com/llvm/llvm-project/releases/tag/llvmorg-18.1.8) and set `LLVM_SYS_181_PREFIX` to its folder; Rust's MSVC toolchain builds `dst`, and MinGW-w64's GCC (above) its programs
 
 ```sh
 git clone https://github.com/MaxDude132/destrier.git
@@ -60,7 +72,7 @@ export PATH="$PWD/target/release:$PATH"
 dst --help
 ```
 
-Windows reach screen readers through a small library built on its own: `cargo build --release --manifest-path access/Cargo.toml`, then copy `access/target/release/libdestrier_access.so` (`.dylib` on macOS) beside `dst` (here, into `target/release`). Without it, apps run the same but screen readers do not see them.
+Windows reach screen readers through a small library built on its own: `cargo build --release --manifest-path access/Cargo.toml`, then copy `access/target/release/libdestrier_access.so` (`.dylib` on macOS, `destrier_access.dll` on Windows) beside `dst` (here, into `target/release`). Without it, apps run the same but screen readers do not see them.
 
 A `dst` built this way uses your system's LLVM and the libraries it was built with, so it is meant for the machine it was built on. Release builds use an LLVM compiled without extra dependencies; [Releasing](../releasing.md) explains how.
 

@@ -8,18 +8,23 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=runtime/mimalloc");
-    cc::Build::new()
-        .file("runtime/mimalloc/src/static.c")
-        .include("runtime/mimalloc/include")
-        .opt_level(3)
-        .debug(false)
-        .force_frame_pointer(true)
-        .warnings(false)
-        .cargo_metadata(false)
-        .define("MI_DEBUG", "0")
-        .define("MI_BUILD_RELEASE", None)
-        .define("NDEBUG", None)
-        .compile("destrier_alloc");
+    // On Windows, programs are compiled by MinGW's GCC with its own
+    // allocator, and cannot use the parts these libraries serve yet
+    // (databases, servers): `dst` carries empty archives instead.
+    let windows = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows");
+    if windows {
+        let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
+        for name in ["libdestrier_alloc.a", "libdestrier_bundled.a"] {
+            std::fs::write(out.join(name), b"").expect("OUT_DIR is writable");
+        }
+    } else {
+        program_libraries();
+    }
+    dst_libraries();
+}
+
+/// The libraries `dst` itself links: mimalloc and the regex engine.
+fn dst_libraries() {
     // mimalloc for `dst` itself: the compiler allocates a great deal (types,
     // names, LLVM's objects), and glibc's malloc took a fifth of a build.
     // On Linux it takes the place of malloc for the whole process, LLVM
@@ -46,12 +51,29 @@ fn main() {
         .warnings(false)
         .define("DESTRIER_REGEX_ENGINE_ONLY", None)
         .compile("destrier_regex");
+    // `dst --version` shows it (the release workflow sets it for nightlies).
+    println!("cargo:rerun-if-env-changed=DESTRIER_BUILD");
+}
+
+/// The archives `dst` carries for programs: mimalloc, and the bundled
+/// libraries.
+fn program_libraries() {
+    cc::Build::new()
+        .file("runtime/mimalloc/src/static.c")
+        .include("runtime/mimalloc/include")
+        .opt_level(3)
+        .debug(false)
+        .force_frame_pointer(true)
+        .warnings(false)
+        .cargo_metadata(false)
+        .define("MI_DEBUG", "0")
+        .define("MI_BUILD_RELEASE", None)
+        .define("NDEBUG", None)
+        .compile("destrier_alloc");
     println!("cargo:rerun-if-changed=runtime/sqlite");
     println!("cargo:rerun-if-changed=runtime/mbedtls");
     println!("cargo:rerun-if-changed=runtime/tls.c");
     println!("cargo:rerun-if-changed=runtime/argon2.c");
-    // `dst --version` shows it (the release workflow sets it for nightlies).
-    println!("cargo:rerun-if-env-changed=DESTRIER_BUILD");
     let mut build = cc::Build::new();
     build
         .file("runtime/sqlite/sqlite3.c")

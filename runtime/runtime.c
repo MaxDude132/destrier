@@ -22,6 +22,10 @@
 #ifdef DESTRIER_WEB
 // The browser build: one thread, no signals, no shared libraries (web.h).
 #include "web.h"
+#elif defined(DESTRIER_WINDOWS)
+// A Windows app cross-built with MinGW-w64 (win32.h).
+#include "win32.h"
+#include <setjmp.h>
 #else
 #include <pthread.h>
 #include <setjmp.h>
@@ -365,12 +369,27 @@ static atomic_int_fast64_t expect_failures;
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
+// What separates the folders of a list (DESTRIER_GRAPHICS_LIBRARIES): `;`
+// on Windows, where a path holds `:` after its drive letter.
+#ifdef DESTRIER_WINDOWS
+#define DESTRIER_LIST_SEPARATOR ";"
+#else
+#define DESTRIER_LIST_SEPARATOR ":"
+#endif
 // The folders beside the program where the libraries it loads may be (the
 // graphics and sound parts), separated by `:`, appended to `folders`: its
 // own folder, and on macOS also the `Frameworks` folder of its app bundle.
 __attribute__((unused)) static void program_library_folders(char *folders, size_t size) {
     char own[4096] = "";
-#if defined(__linux__)
+#if defined(DESTRIER_WINDOWS)
+    DWORD length = GetModuleFileNameA(NULL, own, sizeof own);
+    own[length < sizeof own ? length : 0] = '\0';
+    for (char *at = own; *at != '\0'; at++) {
+        if (*at == '\\') {
+            *at = '/';
+        }
+    }
+#elif defined(__linux__)
     ssize_t length = readlink("/proc/self/exe", own, sizeof own - 1);
     own[length > 0 ? length : 0] = '\0';
 #elif defined(__APPLE__)
@@ -388,7 +407,7 @@ __attribute__((unused)) static void program_library_folders(char *folders, size_
     }
     *slash = '\0';
     size_t used = strlen(folders);
-    snprintf(folders + used, size - used, "%s%s", used > 0 ? ":" : "", own);
+    snprintf(folders + used, size - used, "%s%s", used > 0 ? DESTRIER_LIST_SEPARATOR : "", own);
 #ifdef __APPLE__
     used = strlen(folders);
     snprintf(folders + used, size - used, ":%s/../Frameworks", own);
@@ -3989,6 +4008,12 @@ String *destrier_delete_folder(String *path) {
 // removed again (when empty) if the group fails.
 String *destrier_temporary_folder(String **error) {
     const char *base = getenv("TMPDIR");
+#ifdef DESTRIER_WINDOWS
+    // Windows names its temporary folder in TEMP.
+    if (base == NULL || base[0] == '\0') {
+        base = getenv("TEMP");
+    }
+#endif
     if (base == NULL || base[0] == '\0') {
         base = "/tmp";
     }
@@ -7482,7 +7507,8 @@ enum {
 
 static void load_curl(void) {
     const char *names[] = {"libcurl.so.4", "libcurl.so", "libcurl-gnutls.so.4",
-                           "libcurl.4.dylib", "libcurl.dylib", NULL};
+                           "libcurl.4.dylib", "libcurl.dylib", "libcurl-x64.dll",
+                           "libcurl.dll", NULL};
     void *library = NULL;
     for (int i = 0; names[i] != NULL && library == NULL; i++) {
         library = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
@@ -10827,6 +10853,13 @@ static inline int64_t stack_depth(void) {
 // lower frame address) skip asking, and run as written. A node run by the
 // pool starts with none.
 _Thread_local char *destrier_split_floor;
+#ifdef DESTRIER_WINDOWS
+// Generated code reaches the floor through this on Windows: MinGW's GCC
+// emulates thread-local variables, which LLVM's code cannot read directly.
+char **destrier_split_floor_place(void) {
+    return &destrier_split_floor;
+}
+#endif
 
 static void run_node(Block *block, int32_t node) {
     int8_t status;
@@ -12440,6 +12473,29 @@ static void (*script_function)(void);
 // In a browser, running out of stack traps, which the page reports.
 static void prepare_thread_stack(void) {}
 static void catch_stack_overflow(void) {}
+#elif defined(DESTRIER_WINDOWS)
+// Windows raises an exception when a thread's stack runs out, and keeps a
+// guard page's room for its handler.
+static LONG CALLBACK stack_overflow(EXCEPTION_POINTERS *exception) {
+    if (exception->ExceptionRecord->ExceptionCode != EXCEPTION_STACK_OVERFLOW) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    fflush(stdout);
+    static const char message[] = "panic: stack overflow\n";
+    int written = _write(2, message, sizeof message - 1);
+    (void)written;
+    _exit(101);
+}
+
+// Room kept at the end of each thread's stack for the handler.
+static void prepare_thread_stack(void) {
+    ULONG room = 64 * 1024;
+    SetThreadStackGuarantee(&room);
+}
+
+static void catch_stack_overflow(void) {
+    AddVectoredExceptionHandler(1, stack_overflow);
+}
 #else
 static void stack_overflow(int signal) {
     (void)signal;
@@ -12489,7 +12545,7 @@ static void *script_main(void *argument) {
 static Closure *page_handler;
 static Adapter1 page_adapter;
 
-#ifndef DESTRIER_WEB
+#if !defined(DESTRIER_WEB) && !defined(DESTRIER_WINDOWS)
 #ifdef __linux__
 #include <sys/syscall.h>
 #endif
@@ -12641,9 +12697,11 @@ void destrier_browser_next(Closure *handler, Adapter1 adapter) {
         }
         rendering = true;
         const char *base = getenv("DESTRIER_PAGE_BASE");
+#ifndef DESTRIER_WINDOWS
         if (strcmp(wanted, "?serve") == 0) {
             page_serve(handler, adapter, base);
         }
+#endif
         char *text;
         if (strcmp(wanted, "?paths") == 0) {
             // With the server `paths_from` URLs are fetched from.
@@ -12890,6 +12948,329 @@ static size_t process_fields(const char *bytes, size_t length, char ***fields) {
 String *destrier_process_run(String *request) {
     (void)request;
     return destrier_string_new("", 0);
+}
+#elif defined(DESTRIER_WINDOWS)
+// On Windows: each program is started with CreateProcess, its input fed
+// and its outputs read by threads of their own, so that no pipe fills up
+// while another is waited on. The request and answer are those of the
+// POSIX version below.
+typedef struct WinPipe {
+    HANDLE handle;
+    ProcessText text;
+    const char *feed;
+    size_t feed_length;
+    pthread_t thread;
+    bool started;
+} WinPipe;
+
+static int64_t process_now_ms(void) {
+    return (int64_t)GetTickCount64();
+}
+
+static void *process_win_read(void *argument) {
+    WinPipe *pipe_end = argument;
+    char buffer[16384];
+    DWORD got;
+    while (ReadFile(pipe_end->handle, buffer, sizeof buffer, &got, NULL) && got > 0) {
+        process_add(&pipe_end->text, buffer, got);
+    }
+    CloseHandle(pipe_end->handle);
+    return NULL;
+}
+
+static void *process_win_feed(void *argument) {
+    WinPipe *pipe_end = argument;
+    size_t fed = 0;
+    DWORD put;
+    while (fed < pipe_end->feed_length &&
+           WriteFile(pipe_end->handle, pipe_end->feed + fed,
+                     (DWORD)(pipe_end->feed_length - fed > 65536 ? 65536
+                                                                 : pipe_end->feed_length - fed),
+                     &put, NULL)) {
+        fed += put;
+    }
+    CloseHandle(pipe_end->handle);
+    return NULL;
+}
+
+// Adds `argument` to a command line, quoted as Windows programs read it.
+static void process_win_quote(ProcessText *line, const char *argument) {
+    if (line->length > 0) {
+        process_add(line, " ", 1);
+    }
+    if (argument[0] != '\0' && strpbrk(argument, " \t\n\v\"") == NULL) {
+        process_add(line, argument, strlen(argument));
+        return;
+    }
+    process_add(line, "\"", 1);
+    for (const char *at = argument;; at++) {
+        size_t slashes = 0;
+        while (*at == '\\') {
+            slashes++;
+            at++;
+        }
+        if (*at == '\0') {
+            for (size_t index = 0; index < slashes * 2; index++) {
+                process_add(line, "\\", 1);
+            }
+            break;
+        }
+        size_t doubled = *at == '"' ? slashes * 2 + 1 : slashes;
+        for (size_t index = 0; index < doubled; index++) {
+            process_add(line, "\\", 1);
+        }
+        process_add(line, at, 1);
+    }
+    process_add(line, "\"", 1);
+}
+
+// Where `program` is: itself when it names a folder, else searched in
+// `path` (with `.exe` when it has no extension); NULL when not found.
+static char *process_win_find(const char *program, const char *path) {
+    char found[MAX_PATH * 2];
+    const char *extension = strchr(program, '.') == NULL ? ".exe" : NULL;
+    if (strpbrk(program, "/\\") != NULL) {
+        snprintf(found, sizeof found, "%s%s", program, extension != NULL ? extension : "");
+        DWORD kind = GetFileAttributesA(found);
+        if (kind == INVALID_FILE_ATTRIBUTES || (kind & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            return NULL;
+        }
+        return copy_text(found);
+    }
+    if (SearchPathA(path, program, extension, sizeof found, found, NULL) == 0) {
+        return NULL;
+    }
+    return copy_text(found);
+}
+
+String *destrier_process_run(String *request) {
+    char **requests;
+    size_t job_count = process_fields(request->bytes, (size_t)request->length, &requests);
+    ProcessText answer = {0};
+    process_add(&answer, "", 0);
+    HANDLE *processes = allocate_bytes((job_count + 1) * sizeof(HANDLE));
+    WinPipe *pipes = allocate_bytes((job_count * 3 + 1) * sizeof(WinPipe));
+    memset(pipes, 0, (job_count * 3 + 1) * sizeof(WinPipe));
+    char ***job_fields = allocate_bytes((job_count + 1) * sizeof(char **));
+    size_t *field_counts = allocate_bytes((job_count + 1) * sizeof(size_t));
+    ProcessText *answers = allocate_bytes((job_count + 1) * sizeof(ProcessText));
+    memset(answers, 0, (job_count + 1) * sizeof(ProcessText));
+    int64_t *limits = allocate_bytes((job_count + 1) * sizeof(int64_t));
+    int64_t started_at = process_now_ms();
+    for (size_t index = 0; index < job_count; index++) {
+        processes[index] = NULL;
+        size_t count = process_fields(requests[index], strlen(requests[index]),
+                                      &job_fields[index]);
+        field_counts[index] = count;
+        char **fields = job_fields[index];
+        ProcessText *told = &answers[index];
+        process_add(told, "", 0);
+        size_t argument_count = count >= 5 ? (size_t)strtoull(fields[4], NULL, 10) : 0;
+        if (count < 5 || 5 + argument_count > count ||
+            (count - 5 - argument_count) % 2 != 0) {
+            process_field_c(told, "start");
+            process_field_c(told, "0");
+            process_field_c(told, "");
+            process_field_c(told, "");
+            process_field_c(told, "malformed request");
+            continue;
+        }
+        const char *program = fields[0];
+        const char *folder = fields[1];
+        limits[index] = fields[3][0] == '\0' ? -1 : strtoll(fields[3], NULL, 10);
+        // The environment: this program's, with the variables given set.
+        size_t given = (count - 5 - argument_count) / 2;
+        ProcessText environment = {0};
+        process_add(&environment, "", 0);
+        char *path = NULL;
+        char *inherited = GetEnvironmentStringsA();
+        for (char *entry = inherited; entry != NULL && *entry != '\0';
+             entry += strlen(entry) + 1) {
+            const char *equals = strchr(entry + 1, '=');
+            size_t name_length = equals == NULL ? strlen(entry) : (size_t)(equals - entry);
+            bool replaced = false;
+            for (size_t pair = 0; pair < given; pair++) {
+                const char *name = fields[5 + argument_count + pair];
+                if (strlen(name) == name_length && _strnicmp(name, entry, name_length) == 0) {
+                    replaced = true;
+                }
+            }
+            if (!replaced) {
+                process_add(&environment, entry, strlen(entry) + 1);
+                if (name_length == 4 && _strnicmp(entry, "PATH", 4) == 0 && equals != NULL) {
+                    free(path);
+                    path = copy_text(equals + 1);
+                }
+            }
+        }
+        if (inherited != NULL) {
+            FreeEnvironmentStringsA(inherited);
+        }
+        for (size_t pair = 0; pair < given; pair++) {
+            const char *name = fields[5 + argument_count + pair];
+            const char *value = fields[5 + argument_count + given + pair];
+            process_add(&environment, name, strlen(name));
+            process_add(&environment, "=", 1);
+            process_add(&environment, value, strlen(value) + 1);
+            if (_stricmp(name, "PATH") == 0) {
+                free(path);
+                path = copy_text(value);
+            }
+        }
+        process_add(&environment, "\0", 1);
+        char *found = process_win_find(program, path);
+        free(path);
+        char message[640] = "";
+        if (found == NULL) {
+            snprintf(message, sizeof message, "%.256s: program not found", program);
+        } else if (folder[0] != '\0' &&
+                   (GetFileAttributesA(folder) == INVALID_FILE_ATTRIBUTES ||
+                    (GetFileAttributesA(folder) & FILE_ATTRIBUTE_DIRECTORY) == 0)) {
+            snprintf(message, sizeof message, "cannot run %.256s in %.256s: %s", program, folder,
+                     strerror(ENOENT));
+        }
+        if (message[0] != '\0') {
+            free(found);
+            free(environment.bytes);
+            process_field_c(told, "start");
+            process_field_c(told, "0");
+            process_field_c(told, "");
+            process_field_c(told, "");
+            process_field_c(told, message);
+            continue;
+        }
+        ProcessText line = {0};
+        process_add(&line, "", 0);
+        line.length = 0;
+        process_win_quote(&line, program);
+        for (size_t argument = 0; argument < argument_count; argument++) {
+            process_win_quote(&line, fields[5 + argument]);
+        }
+        SECURITY_ATTRIBUTES inherit = {sizeof inherit, NULL, TRUE};
+        HANDLE ends[3][2];
+        for (int end = 0; end < 3; end++) {
+            CreatePipe(&ends[end][0], &ends[end][1], &inherit, 0);
+        }
+        // Only the child's ends are inherited.
+        SetHandleInformation(ends[0][1], HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(ends[1][0], HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(ends[2][0], HANDLE_FLAG_INHERIT, 0);
+        STARTUPINFOA start;
+        memset(&start, 0, sizeof start);
+        start.cb = sizeof start;
+        start.dwFlags = STARTF_USESTDHANDLES;
+        start.hStdInput = ends[0][0];
+        start.hStdOutput = ends[1][1];
+        start.hStdError = ends[2][1];
+        PROCESS_INFORMATION made;
+        fflush(stdout);
+        fflush(stderr);
+        BOOL ran = CreateProcessA(found, line.bytes, NULL, NULL, TRUE, CREATE_NO_WINDOW,
+                                  environment.bytes, folder[0] != '\0' ? folder : NULL, &start,
+                                  &made);
+        free(line.bytes);
+        free(environment.bytes);
+        free(found);
+        CloseHandle(ends[0][0]);
+        CloseHandle(ends[1][1]);
+        CloseHandle(ends[2][1]);
+        WinPipe *own = &pipes[index * 3];
+        own[0].handle = ends[0][1];
+        own[1].handle = ends[1][0];
+        own[2].handle = ends[2][0];
+        if (!ran) {
+            for (int end = 0; end < 3; end++) {
+                CloseHandle(own[end].handle);
+            }
+            snprintf(message, sizeof message, "cannot run %.256s: error %lu", program,
+                     (unsigned long)GetLastError());
+            process_field_c(told, "start");
+            process_field_c(told, "0");
+            process_field_c(told, "");
+            process_field_c(told, "");
+            process_field_c(told, message);
+            continue;
+        }
+        CloseHandle(made.hThread);
+        processes[index] = made.hProcess;
+        own[0].feed = fields[2];
+        own[0].feed_length = strlen(fields[2]);
+        own[0].started = pthread_create(&own[0].thread, NULL, process_win_feed, &own[0]) == 0;
+        own[1].started = pthread_create(&own[1].thread, NULL, process_win_read, &own[1]) == 0;
+        own[2].started = pthread_create(&own[2].thread, NULL, process_win_read, &own[2]) == 0;
+    }
+    for (size_t index = 0; index < job_count; index++) {
+        if (processes[index] == NULL) {
+            continue;
+        }
+        char **fields = job_fields[index];
+        const char *program = fields[0];
+        bool timed_out = false;
+        DWORD wait = INFINITE;
+        if (limits[index] >= 0) {
+            int64_t left = started_at + limits[index] - process_now_ms();
+            wait = left > 0 ? (DWORD)left : 0;
+        }
+        if (WaitForSingleObject(processes[index], wait) == WAIT_TIMEOUT) {
+            timed_out = true;
+            TerminateProcess(processes[index], 1);
+            WaitForSingleObject(processes[index], INFINITE);
+        }
+        WinPipe *own = &pipes[index * 3];
+        for (int end = 0; end < 3; end++) {
+            if (own[end].started) {
+                pthread_join(own[end].thread, NULL);
+            }
+        }
+        DWORD code = 0;
+        GetExitCodeProcess(processes[index], &code);
+        CloseHandle(processes[index]);
+        ProcessText *told = &answers[index];
+        char message[320] = "";
+        char number[32];
+        const char *status;
+        if (timed_out) {
+            snprintf(message, sizeof message, "%.256s took longer than %" PRId64 " ms", program,
+                     limits[index]);
+            status = "timeout";
+            code = 0;
+        } else {
+            status = code == 0 ? "ok" : "exited";
+            if (code != 0) {
+                snprintf(message, sizeof message, "%.256s exited with code %d", program,
+                         (int)code);
+            }
+        }
+        snprintf(number, sizeof number, "%d", (int)code);
+        process_field_c(told, status);
+        process_field_c(told, number);
+        process_field(told, own[1].text.bytes == NULL ? "" : own[1].text.bytes,
+                      own[1].text.length);
+        process_field(told, own[2].text.bytes == NULL ? "" : own[2].text.bytes,
+                      own[2].text.length);
+        process_field_c(told, message);
+        free(own[1].text.bytes);
+        free(own[2].text.bytes);
+    }
+    for (size_t index = 0; index < job_count; index++) {
+        process_field(&answer, answers[index].bytes, answers[index].length);
+        free(answers[index].bytes);
+        for (size_t field = 0; field < field_counts[index]; field++) {
+            free(job_fields[index][field]);
+        }
+        free(job_fields[index]);
+        free(requests[index]);
+    }
+    free(requests);
+    free(processes);
+    free(pipes);
+    free(job_fields);
+    free(field_counts);
+    free(answers);
+    free(limits);
+    String *string = destrier_string_new(answer.bytes, (int64_t)answer.length);
+    free(answer.bytes);
+    return string;
 }
 #else
 #include <poll.h>
@@ -13329,7 +13710,7 @@ void destrier_admin_command(void (*script)(void)) {
     admin_script = script;
 }
 
-#ifndef DESTRIER_WEB
+#if !defined(DESTRIER_WEB) && !defined(DESTRIER_WINDOWS)
 // One line of standard input, without its newline; not shown when it comes
 // from a terminal. NULL at the end of the input.
 static char *admin_read_password(const char *prompt, bool terminal) {
@@ -13420,7 +13801,7 @@ static int admin_command(int32_t argument_count, char **arguments) {
 // (src/codegen/probes.rs): weak references would do for ELF, where an
 // undefined weak symbol is null, but the macOS linker refuses them.
 
-#ifndef DESTRIER_WEB
+#if !defined(DESTRIER_WEB) && !defined(DESTRIER_WINDOWS)
 #include <sys/socket.h>
 #include <sys/un.h>
 
@@ -13761,7 +14142,15 @@ int32_t destrier_main(void (*script)(void), int32_t argument_count, char **argum
     program_argument_count = argument_count;
     program_arguments = arguments;
     script_function = script;
-#ifndef DESTRIER_WEB
+#ifdef DESTRIER_WINDOWS
+    // Lines end in `\n` as written, as on other systems, not `\r\n`; and
+    // text is UTF-8 on the console.
+    _setmode(_fileno(stdout), 0x8000 /* _O_BINARY */);
+    _setmode(_fileno(stderr), 0x8000);
+    _setmode(_fileno(stdin), 0x8000);
+    SetConsoleOutputCP(65001);
+#endif
+#if !defined(DESTRIER_WEB) && !defined(DESTRIER_WINDOWS)
     int adding = admin_command(argument_count, arguments);
     if (adding > 0) {
         return adding;
@@ -13772,7 +14161,7 @@ int32_t destrier_main(void (*script)(void), int32_t argument_count, char **argum
 #endif
     track_peak = getenv("DESTRIER_STATS") != NULL;
     atexit(remove_temporaries);
-#ifndef DESTRIER_WEB
+#if !defined(DESTRIER_WEB) && !defined(DESTRIER_WINDOWS)
     if (destrier_probe_mode == 1) {
         atexit(write_coverage);
     }

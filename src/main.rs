@@ -168,6 +168,12 @@ fn coverage_command(arguments: &[String]) -> ExitCode {
 
 /// Makes `dst` ignore Ctrl-C (SIGINT) while `child` runs, and the child
 /// take it as usual.
+#[cfg(not(unix))]
+fn ignore_interrupts(_child: &mut std::process::Command) {
+    // Windows sends Ctrl-C to the whole console: the program gets it too.
+}
+
+#[cfg(unix)]
 fn ignore_interrupts(child: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
     unsafe extern "C" {
@@ -387,8 +393,14 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
                 let forwarded = vec!["build".to_string(), path.to_string()];
                 return run_with(forwarded);
             }
-            (Some(other), _) if other != "web" && other != "native" => {
-                eprintln!("error: unknown target `{other}`: use `web` or `native`");
+            // A Windows program built on Linux or macOS, with MinGW-w64.
+            (Some("windows"), [path]) => {
+                driver::cross_build_for_windows();
+                let forwarded = vec!["build".to_string(), path.to_string()];
+                return run_with(forwarded);
+            }
+            (Some(other), _) if !["web", "native", "windows"].contains(&other) => {
+                eprintln!("error: unknown target `{other}`: use `web`, `native` or `windows`");
                 return ExitCode::from(2);
             }
             _ => {
@@ -688,7 +700,11 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
             let stem = std::path::Path::new(path)
                 .file_stem()
                 .map_or_else(|| "program".into(), |stem| stem.to_owned());
-            let output = std::env::var_os("DESTRIER_DEV_OUTPUT").unwrap_or(stem);
+            let mut output = std::env::var_os("DESTRIER_DEV_OUTPUT").unwrap_or(stem);
+            // Windows runs programs by their `.exe`.
+            if driver::for_windows() && std::path::Path::new(&output).extension().is_none() {
+                output.push(".exe");
+            }
             let (files, compiled) =
                 pages_beside_program(&embedded, &program, &checked, &source, key, serves_files);
             let files = match files {
@@ -715,7 +731,11 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
                 Ok(work) => work,
                 Err(error) => return report(error),
             };
-            let executable = work.path.join("program");
+            let executable = work.path.join(if cfg!(windows) {
+                "program.exe"
+            } else {
+                "program"
+            });
             let (files, compiled) = if command == "admin-account" {
                 (
                     Ok(Vec::new()),

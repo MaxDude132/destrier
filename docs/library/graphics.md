@@ -538,7 +538,8 @@ dst bundle --name "Spinning Cube" --icon icon.png --id org.example.cube --versio
 | `--name` | The app's name, as people see it. Default: the file's name in words (`spinning_cube.dst` gives `Spinning Cube`). |
 | `--icon` | A square PNG of 16, 32, 64, 128, 256, 512 or 1024 pixels (1024 is best: the system scales it down). |
 | `--id` | The bundle identifier on macOS (`org.example.cube`). Default: `org.destrier.` and the file's name. |
-| `--version` | The version macOS shows. Default `1.0.0`. |
+| `--version` | The version macOS and Windows show. Default `1.0.0`. |
+| `--target windows` | On Linux or macOS, a Windows app (with MinGW-w64 installed). |
 
 On **macOS** it writes `Spinning Cube.app`: the program in `Contents/MacOS`, the libraries in `Contents/Frameworks` (where the program looks for them), the icon as `.icns` in `Contents/Resources`, and an `Info.plist`. To hand it to people outside your own Mac, sign it with your Developer ID and have Apple notarize it (`codesign --deep --options runtime`, then `xcrun notarytool submit` and `xcrun stapler staple`); without that, macOS asks them to open it from the Finder's menu the first time.
 
@@ -546,7 +547,7 @@ On **Linux** it writes the folder `spinning_cube-linux/`: the program with the l
 
 An app that plays video or sound (`video`, `audio`, `play_media` in its file) needs `ffmpeg` and `ffprobe`. Set `DESTRIER_FFMPEG` to a folder of builds of them that run alone (static builds, from ffmpeg.org's download page) and the bundle ships them beside the program; without it, `dst bundle` says the app needs them installed.
 
-Windows is not a system Destrier builds for; a browser runs the same app from `dst build --target web`.
+On **Windows** (or on Linux and macOS with `--target windows`, which cross-builds with MinGW-w64) it writes the folder `spinning_cube-windows/`: `spinning_cube.exe`, with the icon, name and version inside it (Explorer and the taskbar show them) and no console window, and `SDL3.dll`, `wgpu_native.dll` and `destrier_access.dll` beside it, where Windows looks first. Built elsewhere, the DLLs are taken from the folders of `DESTRIER_WINDOWS_LIBRARIES` (`SDL3-<version>-win32-x64.zip` from SDL's releases, `wgpu-windows-x86_64-msvc-release.zip` from wgpu-native's). Zip the folder to hand it out; `ffmpeg.exe` and `ffprobe.exe` come from `DESTRIER_FFMPEG` as above. The window draws with Direct3D 12 or Vulkan, which every Windows 10 and 11 machine has.
 
 ### Building bundles on GitHub Actions
 
