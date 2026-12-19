@@ -3943,18 +3943,7 @@ static void rt_vector_apply(RtVectorRows *rows, Hnsw *graph) {
 // Builds the graph from every row: the stream's last entry first (one is
 // added when it has none), so that no change made while the rows are read
 // is missed.
-static char *rt_vector_build_claimed(RtConn *conn, VectorIndex *index);
-
 static char *rt_vector_build(RtConn *conn, VectorIndex *index) {
-    if (!vector_index_claim(index)) {
-        return copy_text("the index is being built");
-    }
-    char *failure = rt_vector_build_claimed(conn, index);
-    pthread_mutex_unlock(&index->syncing);
-    return failure;
-}
-
-static char *rt_vector_build_claimed(RtConn *conn, VectorIndex *index) {
     char *stream = text_format("t:%s:vchanges", index->table);
     char *failure = NULL;
     RdReply *last = rt_vector_call(
@@ -4018,14 +4007,53 @@ static char *rt_vector_build_claimed(RtConn *conn, VectorIndex *index) {
     return NULL;
 }
 
-// Brings the graph up to date with the table's stream of changes.
-static char *rt_vector_sync(RtConn *conn, VectorIndex *index) {
+// Builds the graph on `connection`, a connection of the pool (the
+// background build, `vector_index_build_later` in sql.c).
+static char *redis_tables_vector_build(Connection *connection, VectorIndex *index) {
+    RtConn *conn = connection->handle;
+    char *failure = rt_vector_build(conn, index);
+    connection->broken = conn->broken;
+    return failure;
+}
+
+static char *rt_vector_sync(RtConn *conn, VectorIndex *index, bool background);
+
+// Takes in the changes made since the graph's last one, however many, on
+// `connection` (the background build).
+static char *redis_tables_vector_sync(Connection *connection, VectorIndex *index) {
+    RtConn *conn = connection->handle;
+    char *failure = rt_vector_sync(conn, index, true);
+    connection->broken = conn->broken;
+    return failure;
+}
+
+// Rebuilds the graph in the background, searches reading every row
+// meanwhile, unless a build after `seen` already replaced it.
+static char *rt_vector_rebuild(RtConn *conn, VectorIndex *index, const char *seen) {
+    pthread_rwlock_wrlock(&index->lock);
+    if (seen == NULL || (index->seen_text != NULL && strcmp(index->seen_text, seen) == 0)) {
+        index->built = false;
+    }
+    pthread_rwlock_unlock(&index->lock);
+    vector_index_build_later(conn->owner, index);
+    return copy_text("the index is being built");
+}
+
+// Brings the graph up to date with the table's stream of changes. A graph
+// not built, or whose changes were trimmed, is built in the background; one
+// with many deleted nodes keeps serving while its successor is built.
+static char *rt_vector_sync(RtConn *conn, VectorIndex *index, bool background) {
     pthread_rwlock_rdlock(&index->lock);
-    bool built = index->built && index->seen_text != NULL && !vector_index_worn(index);
+    bool built = index->built && index->seen_text != NULL;
+    bool worn = vector_index_worn(index);
     char *seen = built ? copy_text(index->seen_text) : NULL;
     pthread_rwlock_unlock(&index->lock);
     if (!built) {
-        return rt_vector_build(conn, index);
+        vector_index_build_later(conn->owner, index);
+        return copy_text("the index is being built");
+    }
+    if (worn) {
+        vector_index_build_later(conn->owner, index);
     }
     char *stream = text_format("t:%s:vchanges", index->table);
     char *after = text_format("(%s", seen);
@@ -4049,11 +4077,19 @@ static char *rt_vector_sync(RtConn *conn, VectorIndex *index) {
     rd_reply_free(kept);
     free(stream);
     bool more = entries->count >= (size_t)(10 * RT_VECTOR_BATCH);
-    if (failure != NULL || lost || more) {
+    if (!background && failure == NULL && !lost && entries->count > VECTOR_SYNC_INLINE) {
+        // Many changes (rows loaded in bulk): taken in in the background.
         rd_reply_free(entries);
         free(seen);
+        vector_index_build_later(conn->owner, index);
+        return copy_text("the index is taking in many changes");
+    }
+    if (failure != NULL || lost || more) {
+        rd_reply_free(entries);
         free(failure);
-        return rt_vector_build(conn, index);
+        failure = rt_vector_rebuild(conn, index, seen);
+        free(seen);
+        return failure;
     }
     int64_t *ids = calloc(entries->count + 1, sizeof(int64_t));
     if (ids == NULL) {
@@ -4121,7 +4157,7 @@ static bool rt_vector_search(Connection *connection, const char *statement, List
     if (index == NULL || !vector_search_query(&search, parameters, &numbers, &dims)) {
         return false;
     }
-    char *error = rt_vector_sync(conn, index);
+    char *error = rt_vector_sync(conn, index, false);
     if (error != NULL) {
         if (sql_log()) {
             fprintf(stderr, "sql %s: the vector index of %s.%s is not used: %s\n",
