@@ -58,8 +58,10 @@ fn heard(folder: &Path, source: &str) -> Vec<f32> {
     let size = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
     assert_eq!(size, bytes.len() - 44, "the header counts the samples");
     bytes[44..]
-        .chunks_exact(8)
-        .map(|frame| f32::from_le_bytes(frame[..4].try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|frame| f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]))
         .collect()
 }
 
@@ -172,8 +174,10 @@ fn heard_stereo(folder: &Path, source: &str) -> (Vec<f32>, Vec<f32>) {
     heard(folder, source);
     let bytes = std::fs::read(folder.join("heard.wav")).unwrap();
     let samples: Vec<f32> = bytes[44..]
-        .chunks_exact(4)
-        .map(|sample| f32::from_le_bytes(sample.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|sample| f32::from_le_bytes(*sample))
         .collect();
     (
         samples.iter().step_by(2).copied().collect(),

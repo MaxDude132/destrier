@@ -366,8 +366,10 @@ fn the_quiz_plays_its_tune_as_it_draws() {
     // Half a second of the tune (30 frames of 1/60 s), at 0.4 of its volume.
     let bytes = std::fs::read(&heard).expect("the sound was captured");
     let samples: Vec<f32> = bytes[44..]
-        .chunks_exact(4)
-        .map(|sample| f32::from_le_bytes(sample.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|sample| f32::from_le_bytes(*sample))
         .collect();
     assert_eq!(samples.len(), 2 * 24000);
     let peak = samples
