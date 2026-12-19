@@ -41,8 +41,9 @@ pub const BUILT_IN_NAMES: [&str; 4] = ["Pair", "Pointer", "ForeignError", "TextE
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 24] = [
+const LIBRARY: [(&str, &str); 25] = [
     ("admin", include_str!("../library/admin.dst")),
+    ("bignum", include_str!("../library/bignum.dst")),
     ("browser", include_str!("../library/browser.dst")),
     ("files", include_str!("../library/files.dst")),
     ("graphics", include_str!("../library/graphics.dst")),

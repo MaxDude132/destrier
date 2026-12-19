@@ -1460,10 +1460,12 @@ impl Formatter<'_> {
                 else_block,
                 ..
             } => {
-                // As with `if`: with an `else`, both blocks are broken
-                // together, and one written on one line stays there only
-                // if all of it fits.
-                let shaped = |broken: bool| {
+                // As with `if`: when the whole of it spans several lines,
+                // so does each block, and one written on one line stays
+                // there only if all of it fits (else the first block could
+                // stay flat and the second break, and the next run break
+                // both).
+                let laid = |broken: bool| {
                     let mut parts = vec![
                         self.expression_at(subject, level::POSTFIX),
                         text(format!("{} ", test.symbol())),
@@ -1476,11 +1478,11 @@ impl Formatter<'_> {
                     concat(parts)
                 };
                 if else_block.is_none() {
-                    shaped(false)
+                    laid(false)
                 } else if self.is_multiline(expression.span) || self.has_comments(expression.span) {
-                    shaped(true)
+                    laid(true)
                 } else {
-                    Doc::Choice(Box::new(shaped(false)), Box::new(shaped(true)))
+                    Doc::Choice(Box::new(laid(false)), Box::new(laid(true)))
                 }
             }
             ExpressionKind::Choose {

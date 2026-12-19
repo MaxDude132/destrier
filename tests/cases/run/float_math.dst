@@ -1,0 +1,20 @@
+// Float's trigonometry, exponentials and logarithms, as C's libm gives them.
+print((Float.pi() / 2.0).sine() == 1.0)
+print(0.0.cosine() == 1.0)
+print(Float.arc_tangent2(1.0, 1.0) == Float.pi() / 4.0)
+print(Float.arc_tangent2(-1.0, -1.0) == -3.0 * Float.pi() / 4.0)
+print(Float.tau() == 2.0 * Float.pi())
+print(Float.pi())
+print(1.0.exponential() == 2.718281828459045)
+print(1.0.exponential().log())
+print(1000.0.log10())
+print((0.5.arc_sine() * 6.0 - Float.pi()).absolute() < 1e-15)
+print(0.0.log())
+
+// In a function, through a variable.
+fun orbit(seconds: Float) -> Float {
+    angle = seconds * Float.tau()
+    (angle.cosine() * 100.0).round()
+}
+print(orbit(0.25))
+print(orbit(0.5))

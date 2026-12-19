@@ -1,0 +1,87 @@
+// Richer styles: gradients, textures, several shadows (inset too),
+// outlines, letter spacing and text case, as CSS on the web and drawn in
+// a window.
+from ui import App, Ui, Step, Style, Gradient, Texture, Shadow, Outline, TextCase, Color
+from ui import column, text, button, text_field
+
+enum Msg {
+    Play
+}
+
+fun square() -> String {
+    "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAEklEQVR4nGP4z8DwHx9mGBkKAMLXf4EvceABAAAAAElFTkSuQmCC"
+}
+
+fun board() -> Style {
+    Style(
+        padding = 16,
+        corner = 8,
+        gradient = Gradient([Color.hex("#4a3220"), Color.hex("#332115")]),
+        texture = Texture("data:image/png;base64,{square()}", size = 120),
+        shadows = [
+            Shadow(Color(1.0, 0.92, 0.8, 0.12), x = 0, y = 1, blur = 0, inset = true),
+            Shadow(Color(0.0, 0.0, 0.0, 0.55), x = 0, y = 10, blur = 26),
+        ],
+        outline = Outline(1, Color(0.0, 0.0, 0.0, 0.45), offset = -6),
+    )
+}
+
+fun label() -> Style {
+    Style(letter_spacing = 0.8, text_case = TextCase.Upper, hover = Style(text_case = TextCase.AsWritten))
+}
+
+fun view(count: Int) -> Ui<Msg> {
+    column(style = board()) {
+        button(style = label(), on_click = Msg.Play) {
+            text("Played {count}")
+        }
+        text("one two", style = Style(text_case = TextCase.Capitalize))
+    }
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    Step(count + 1)
+}
+
+app = App(0, view, update)
+html = app.test().html()
+// The style sheet: the base rules in their layer, then the widgets'.
+start = html.index_of("</style>") ?? 0
+print(html.starts_with("<div class=\"ui-root\"><style>@layer ui\{body\{margin:0}"))
+own = html.slice((html.index_of("}}.s") ?? 0) + 2, start)
+print(own)
+print(html.slice(start + 8, html.length()))
+
+// A texture's URL cannot leave its string, nor its style sheet.
+fun odd_view(count: Int) -> Ui<Msg> {
+    column(style = Style(texture = Texture("data:image/svg+xml,<svg a=\"1&2\">\\</svg>", tile = false)))
+}
+odd = App(0, odd_view, update)
+odd_html = odd.test().html()
+print(odd_html.slice((odd_html.index_of("}}.s") ?? 0) + 2, odd_html.index_of("</style>") ?? 0))
+
+// In a window: the shadow's layers, the background's gradient and tiles,
+// the inset shadow cut to the box, the border, then the outline; the
+// letters spaced and in capitals.
+print(app.test().window(240.0, 120.0).text())
+
+// A field's most characters (`max_length`): the web's `maxlength`, and no
+// more typed in a window.
+fun same(text: String) -> String {
+    text
+}
+
+fun code_view(code: String) -> Ui<String> {
+    column(padding = 0) {
+        text_field(code, max_length = 4, on_change = same)
+    }
+}
+
+fun code_update(code: String, typed: String) -> Step<String, String> {
+    Step(typed)
+}
+
+codes = App("", code_view, code_update)
+code_html = codes.test().html()
+print(code_html.slice(code_html.index_of("<input") ?? 0, code_html.length()))
+print(codes.test().window(240.0, 80.0).tap(40.0, 20.0).type_text("ab").type_text("cd").type_text("e").state())

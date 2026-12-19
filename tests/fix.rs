@@ -308,6 +308,36 @@ fun wide_style() -> Style {
 }
 
 #[test]
+fn fixes_disabled_and_max_length_into_widgets() {
+    // Issue #224: `disabled = x` is `enabled = !x`, and `max_length` is a
+    // field's own.
+    let path = place("widgets-disabled");
+    let before = r#"from browser import Html, div, input, button
+
+fun view(name: String) -> Html<String> {
+    div {
+        input(value = name, max_length = 20, on_input = String.from, disabled = name == "")
+        button(disabled = true) { "Save" }
+        button(disabled = !name.is_empty()) { "Clear" }
+    }
+}
+"#;
+    let after = r#"from ui import Ui, text_field, button, column
+
+fun view(name: String) -> Ui<String> {
+    column {
+        text_field(name, max_length = 20, on_change = String.from, enabled = name != "")
+        button("Save", enabled = false)
+        button("Clear", enabled = name.is_empty())
+    }
+}
+"#;
+    let (fixed, count) = fix_destrier(&path, before);
+    assert_eq!(fixed, after);
+    assert_eq!(count, 4);
+}
+
+#[test]
 fn keeps_a_page_with_an_element_that_has_no_widget() {
     // Rewritten whole or not at all: a cell spanning two columns has no
     // widget, so the table stays as it is.

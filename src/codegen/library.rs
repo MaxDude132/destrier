@@ -93,7 +93,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             (
                 CType::Float,
                 "absolute" | "square_root" | "floor" | "ceiling" | "round" | "sine" | "cosine"
-                | "tangent" | "arc_sine" | "arc_cosine" | "arc_tangent",
+                | "tangent" | "arc_sine" | "arc_cosine" | "arc_tangent" | "exponential" | "log"
+                | "log10",
             ) => {
                 let operation = match name {
                     "absolute" => 0,
@@ -106,7 +107,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     "tangent" => 7,
                     "arc_sine" => 8,
                     "arc_cosine" => 9,
-                    _ => 10,
+                    "arc_tangent" => 10,
+                    "exponential" => 11,
+                    "log" => 12,
+                    _ => 13,
                 };
                 let operation = self.context.i64_type().const_int(operation, false);
                 Some(Value {
@@ -369,6 +373,35 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             _ => return Ok(None),
         };
         Ok(Some(value))
+    }
+
+    /// `Float.pi()`, `Float.tau()` and `Float.arc_tangent2(y, x)`.
+    pub(super) fn float_static(
+        &mut self,
+        name: &str,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let float = self.context.f64_type();
+        let value = match name {
+            "pi" => float.const_float(std::f64::consts::PI).into(),
+            "tau" => float.const_float(std::f64::consts::TAU).into(),
+            _ => {
+                let Some(values) =
+                    self.arguments_of(&["y", "x"], &[CType::Float, CType::Float], arguments, span)?
+                else {
+                    return Ok(self.never_value());
+                };
+                self.call_runtime_value(
+                    "destrier_float_arc_tangent2",
+                    &[values[0].value, values[1].value],
+                )?
+            }
+        };
+        Ok(Value {
+            value,
+            ty: CType::Float,
+        })
     }
 
     /// `Bytes.from_hex(text)`, `Bytes.from_base64(text)` and

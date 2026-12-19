@@ -177,12 +177,14 @@ A `Date` is a day of the calendar, a `Time` a time of day, and a `DateTime` both
 
 | Method | Gives | Notes |
 | --- | --- | --- |
-| `Zone.named(name)` | `Zone ! TimeError` | From the system's zone database, such as `Europe/Paris` (an effect: it reads a file) |
-| `Zone.local()` | `Zone ! TimeError` | This computer's zone: `TZ` when set, else the system's |
+| `Zone.named(name)` | `Zone ! TimeError` | From the system's zone database, such as `Europe/Paris` (an effect: it reads a file; in a page, the browser's database) |
+| `Zone.local()` | `Zone ! TimeError` | This computer's zone: `TZ` when set, else the system's; in a page, the browser's (the player's wall clock) |
 | `Zone.utc()` | `Zone` | |
 | `Zone.fixed(offset)` | `Zone` | A fixed offset from UTC, given as a `Duration` |
 | `offset_at(instant)` | `Duration` | |
 | `ZonedDateTime.to_instant()`, `date()`, `time()` | `Instant`, `Date`, `Time` | |
+
+A page has no zone files: there `Zone.local()` is the browser's zone, by its name in the database (`America/Toronto`), and both it and `Zone.named` take their changes from the browser's own database (`Intl`), from 1970 to 2100, so a program gives the same wall clock times natively and in a page.
 
 A `ZonedDateTime` prints with its offset: `2026-07-01T14:00:00+02:00`. A wall clock time skipped when summer time starts uses the offset from before the change, and a time that happens twice when it ends uses the first one.
 

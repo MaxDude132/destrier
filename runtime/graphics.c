@@ -82,9 +82,10 @@ enum {
     GRAPHICS_ELLIPSE = 12,    // transform fill(4) stroke(5) x y radius_x radius_y
     GRAPHICS_SPRITE = 13,     // transform tint(4) image x y width height part(4)
     GRAPHICS_LINE = 14,       // transform color(4) width closed count points(2 * count)
-    GRAPHICS_TEXT = 15,       // transform color(4) font size width align line_height slant x y count bytes(count)
-    GRAPHICS_CLIP = 16,       // transform x y width height: 2D items until UNCLIP drawn only inside
+    GRAPHICS_TEXT = 15,       // transform color(4) font size width align line_height slant spacing x y count bytes(count)
+    GRAPHICS_CLIP = 16,       // transform x y width height radius: 2D items until UNCLIP drawn only inside
     GRAPHICS_UNCLIP = 17,
+    GRAPHICS_GRADIENT = 18,   // transform x y width height radius angle count colors(4 * count)
     GRAPHICS_BOX = 20,        // model material(9) width height depth
     GRAPHICS_SPHERE = 21,     // model material(9) radius
     GRAPHICS_PLANE = 22,      // model material(9) width depth
@@ -126,6 +127,10 @@ typedef struct GraphicsSegment {
     int32_t view;         // its block of uniforms
 } GraphicsSegment;
 
+// The most corners a round clip's outline keeps (its 36, and room for
+// the outer clip's cuts).
+#define GRAPHICS_CLIP_POINTS 80
+
 typedef struct GraphicsFrame {
     float clear[4];
     float *vertices;
@@ -150,6 +155,10 @@ typedef struct GraphicsFrame {
     // inside the one before; only the innermost cuts. Deeper than the
     // array, the innermost kept stands for the rest.
     double clips[32][4];
+    // A clip with round corners also cuts to its outline: a convex polygon
+    // in clip space (`clip_counts` points; 0 for a plain rectangle).
+    double clip_shapes[32][2 * GRAPHICS_CLIP_POINTS];
+    int32_t clip_counts[32];
     int32_t clip_depth;
     // A 2D triangle's vertices waiting for the third, to be cut by the clip.
     double pending[3][20];
@@ -307,6 +316,54 @@ static int graphics_clip_edge(const GraphicsVertex *in, int count, GraphicsVerte
     return made;
 }
 
+// The line through side `side` of the convex polygon `shape` (counterclockwise
+// in clip space, y up) as a b c, positive inside it: a x + b y + c.
+static void graphics_side_level(const double *shape, int32_t count, int32_t side,
+                                double level[3]) {
+    const double *a = shape + 2 * side;
+    const double *b = shape + 2 * ((side + 1) % count);
+    level[0] = a[1] - b[1];
+    level[1] = b[0] - a[0];
+    level[2] = -(level[0] * a[0] + level[1] * a[1]);
+}
+
+static bool graphics_inside_shape(const double *shape, int32_t count, const double *point) {
+    for (int32_t side = 0; side < count; side++) {
+        double level[3];
+        graphics_side_level(shape, count, side, level);
+        if (level[0] * point[0] + level[1] * point[1] + level[2] < 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The part of the polygon `in` on the inner side of the line `level` (as
+// graphics_side_level gives it), its values interpolated along cut sides.
+static int graphics_clip_level(const GraphicsVertex *in, int count, GraphicsVertex *out,
+                               const double level[3]) {
+    int made = 0;
+    for (int index = 0; index < count; index++) {
+        const GraphicsVertex *from = &in[index];
+        const GraphicsVertex *to = &in[(index + 1) % count];
+        double a = level[0] * from->clip[0] + level[1] * from->clip[1] + level[2];
+        double b = level[0] * to->clip[0] + level[1] * to->clip[1] + level[2];
+        if (a >= 0) {
+            out[made++] = *from;
+        }
+        if ((a >= 0) != (b >= 0)) {
+            double share = a / (a - b);
+            const double *x = (const double *)from;
+            const double *y = (const double *)to;
+            double *z = (double *)&out[made++];
+            for (int value = 0; value < 20; value++) {
+                z[value] = x[value] + (y[value] - x[value]) * share;
+            }
+        }
+    }
+    return made;
+}
+
 // A vertex of the frame. In a clip, outside 3D scenes, triangles are cut to
 // the innermost clip: whole ones inside go as they are, those outside are
 // left out, the rest are cut and fanned into triangles again.
@@ -337,18 +394,32 @@ static void graphics_vertex(GraphicsFrame *frame, const GraphicsVertex *vertex) 
         }
         inside = inside && below == 0 && above == 0;
     }
+    int32_t sides = frame->clip_counts[depth - 1];
+    const double *shape = frame->clip_shapes[depth - 1];
+    if (inside && sides > 0) {
+        for (int corner = 0; corner < 3 && inside; corner++) {
+            inside = graphics_inside_shape(shape, sides, first[corner].clip);
+        }
+    }
     if (inside) {
         for (int corner = 0; corner < 3; corner++) {
             graphics_vertex_out(frame, &first[corner]);
         }
         return;
     }
-    // Each edge adds at most one corner: 3 + 4.
-    GraphicsVertex one[8], two[8];
+    // Each edge adds at most one corner: 3 + 4, then one for each side of
+    // a round clip's outline.
+    GraphicsVertex one[8 + GRAPHICS_CLIP_POINTS], two[8 + GRAPHICS_CLIP_POINTS];
     int count = graphics_clip_edge(first, 3, one, 0, box[0], 1.0);
     count = graphics_clip_edge(one, count, two, 0, box[2], -1.0);
     count = graphics_clip_edge(two, count, one, 1, box[1], 1.0);
     count = graphics_clip_edge(one, count, two, 1, box[3], -1.0);
+    for (int32_t side = 0; side < sides && count > 0; side++) {
+        double level[3];
+        graphics_side_level(shape, sides, side, level);
+        count = graphics_clip_level(two, count, one, level);
+        memcpy(two, one, (size_t)count * sizeof *one);
+    }
     for (int corner = 1; corner + 1 < count; corner++) {
         graphics_vertex_out(frame, &two[0]);
         graphics_vertex_out(frame, &two[corner]);
@@ -356,8 +427,13 @@ static void graphics_vertex(GraphicsFrame *frame, const GraphicsVertex *vertex) 
     }
 }
 
-// Starts a clip: the rectangle `area` (x y width height) through
-// `transform`, as the box around its corners, inside the clip before it.
+static double *graphics_rounded(const double *box, double radius, int64_t *count);
+
+// Starts a clip: the rectangle `area` (x y width height, then the radius
+// of its corners) through `transform`, as the box around it in clip space,
+// cut to the clip it is in. With round corners it also cuts to its outline
+// (turned and scaled as drawn), and to the outline of a round clip it is
+// in.
 static void graphics_clip_push(GraphicsFrame *frame, const double *transform, const double *area,
                                double width, double height) {
     double box[4] = {1e300, 1e300, -1e300, -1e300};
@@ -371,15 +447,90 @@ static void graphics_clip_push(GraphicsFrame *frame, const double *transform, co
         box[2] = fmax(box[2], cx);
         box[3] = fmax(box[3], cy);
     }
+    int32_t outer_count = 0;
+    const double *outer_shape = NULL;
     if (frame->clip_depth > 0) {
-        const double *outer = frame->clips[(frame->clip_depth < 32 ? frame->clip_depth : 32) - 1];
+        int outer_depth = (frame->clip_depth < 32 ? frame->clip_depth : 32) - 1;
+        const double *outer = frame->clips[outer_depth];
         box[0] = fmax(box[0], outer[0]);
         box[1] = fmax(box[1], outer[1]);
         box[2] = fmin(box[2], outer[2]);
         box[3] = fmin(box[3], outer[3]);
+        outer_count = frame->clip_counts[outer_depth];
+        outer_shape = frame->clip_shapes[outer_depth];
+    }
+    // The outline: this clip's own when its corners are round, else the
+    // outer one's (inside the box, so cutting to both is cutting to it).
+    double shape[2 * GRAPHICS_CLIP_POINTS];
+    int32_t count = 0;
+    if (area[4] > 0.0) {
+        int64_t total = 0;
+        double *points = graphics_rounded(area, area[4], &total);
+        // Clip space has y up: the outline, clockwise as drawn (y down),
+        // is read backwards.
+        for (int64_t index = total - 1; index >= 0 && count < GRAPHICS_CLIP_POINTS / 2; index--) {
+            double x = points[2 * index], y = points[2 * index + 1];
+            double px = transform[0] * x + transform[2] * y + transform[4];
+            double py = transform[1] * x + transform[3] * y + transform[5];
+            shape[2 * count] = px / width * 2.0 - 1.0;
+            shape[2 * count + 1] = 1.0 - py / height * 2.0;
+            count++;
+        }
+        free(points);
+        // A mirroring transform turns it back: keep it counterclockwise.
+        double area_sum = 0;
+        for (int32_t index = 0; index < count; index++) {
+            int32_t next = (index + 1) % count;
+            area_sum += shape[2 * index] * shape[2 * next + 1] - shape[2 * next] * shape[2 * index + 1];
+        }
+        if (area_sum < 0) {
+            for (int32_t low = 0, high = count - 1; low < high; low++, high--) {
+                double swap_x = shape[2 * low], swap_y = shape[2 * low + 1];
+                shape[2 * low] = shape[2 * high];
+                shape[2 * low + 1] = shape[2 * high + 1];
+                shape[2 * high] = swap_x;
+                shape[2 * high + 1] = swap_y;
+            }
+        }
+        // Cut to the outer outline: convex cut by convex.
+        double cut[2 * GRAPHICS_CLIP_POINTS];
+        for (int32_t side = 0; side < outer_count && count > 0; side++) {
+            double level[3];
+            graphics_side_level(outer_shape, outer_count, side, level);
+            int32_t made = 0;
+            for (int32_t index = 0; index < count && made + 2 <= GRAPHICS_CLIP_POINTS; index++) {
+                const double *a = shape + 2 * index;
+                const double *b = shape + 2 * ((index + 1) % count);
+                double at_a = level[0] * a[0] + level[1] * a[1] + level[2];
+                double at_b = level[0] * b[0] + level[1] * b[1] + level[2];
+                if (at_a >= 0) {
+                    cut[2 * made] = a[0];
+                    cut[2 * made + 1] = a[1];
+                    made++;
+                }
+                if ((at_a >= 0) != (at_b >= 0)) {
+                    double share = at_a / (at_a - at_b);
+                    cut[2 * made] = a[0] + (b[0] - a[0]) * share;
+                    cut[2 * made + 1] = a[1] + (b[1] - a[1]) * share;
+                    made++;
+                }
+            }
+            memcpy(shape, cut, (size_t)made * 2 * sizeof *cut);
+            count = made;
+        }
+        if (count < 3) {
+            // Nothing left: an empty box cuts everything.
+            box[2] = box[0] - 1.0;
+            count = 0;
+        }
+    } else if (outer_count > 0) {
+        memcpy(shape, outer_shape, (size_t)outer_count * 2 * sizeof *shape);
+        count = outer_count;
     }
     if (frame->clip_depth < 32) {
         memcpy(frame->clips[frame->clip_depth], box, sizeof box);
+        memcpy(frame->clip_shapes[frame->clip_depth], shape, (size_t)count * 2 * sizeof *shape);
+        frame->clip_counts[frame->clip_depth] = count;
     }
     frame->clip_depth++;
 }
@@ -720,6 +871,99 @@ static double *graphics_rounded(const double *box, double radius, int64_t *count
     }
     *count = at / 2;
     return points;
+}
+
+// Cuts the convex polygon `points` (`count` of them, room for twice as
+// many in `out`) to the side where `level` (x y -> a number, as a, b, c in
+// a x + b y + c) is not below 0. Gives the number of points left.
+static int64_t graphics_cut(const double *points, int64_t count, const double level[3],
+                            double *out) {
+    int64_t made = 0;
+    for (int64_t index = 0; index < count; index++) {
+        const double *a = points + 2 * index;
+        const double *b = points + 2 * ((index + 1) % count);
+        double at_a = level[0] * a[0] + level[1] * a[1] + level[2];
+        double at_b = level[0] * b[0] + level[1] * b[1] + level[2];
+        if (at_a >= 0) {
+            out[2 * made] = a[0];
+            out[2 * made + 1] = a[1];
+            made++;
+        }
+        if ((at_a >= 0) != (at_b >= 0)) {
+            double part = at_a / (at_a - at_b);
+            out[2 * made] = a[0] + (b[0] - a[0]) * part;
+            out[2 * made + 1] = a[1] + (b[1] - a[1]) * part;
+            made++;
+        }
+    }
+    return made;
+}
+
+// A rectangle (`box`: x y width height) with corners of `radius`, filled
+// with a linear gradient through `count` colors (r g b a each), spread
+// evenly along `angle` (radians: 0 left to right, pi/2 top to bottom) over
+// a line as long as CSS's, so that the box's corners get the first and
+// last colors. Each band between two colors is the box cut by two lines,
+// its points colored by where they are along the gradient.
+static void graphics_gradient(GraphicsFrame *frame, const double *transform, const double *box,
+                              double radius, double angle, const double *colors, int64_t count,
+                              double width, double height) {
+    if (count <= 0 || box[2] <= 0 || box[3] <= 0) {
+        return;
+    }
+    int64_t total = 0;
+    double *points = graphics_rounded(box, radius, &total);
+    double dx = cos(angle), dy = sin(angle);
+    double length = fabs(box[2] * dx) + fabs(box[3] * dy);
+    double cx = box[0] + box[2] / 2.0, cy = box[1] + box[3] / 2.0;
+    // Where (x, y) is along the gradient: 0 at its start, 1 at its end.
+    double along[3] = {dx / length, dy / length, 0.5 - (cx * dx + cy * dy) / length};
+    double *first = malloc((size_t)(4 * total + 8) * sizeof(double));
+    double *second = malloc((size_t)(8 * total + 16) * sizeof(double));
+    int64_t bands = count > 1 ? count - 1 : 1;
+    for (int64_t band = 0; band < bands; band++) {
+        double from = count > 1 ? (double)band / (double)bands : 0.0;
+        double to = count > 1 ? (double)(band + 1) / (double)bands : 1.0;
+        // The first band takes all before it, the last all after it.
+        int64_t kept = total;
+        const double *shape = points;
+        if (band > 0) {
+            double after[3] = {along[0], along[1], along[2] - from};
+            kept = graphics_cut(shape, kept, after, first);
+            shape = first;
+        }
+        if (band < bands - 1) {
+            double before[3] = {-along[0], -along[1], to - along[2]};
+            kept = graphics_cut(shape, kept, before, second);
+            shape = second;
+        }
+        if (kept < 3) {
+            continue;
+        }
+        const double *start = colors + 4 * band;
+        const double *end = count > 1 ? colors + 4 * (band + 1) : start;
+        double (*colored)[4] = malloc((size_t)kept * sizeof *colored);
+        for (int64_t index = 0; index < kept; index++) {
+            double where = along[0] * shape[2 * index] + along[1] * shape[2 * index + 1] + along[2];
+            double part = to > from ? (where - from) / (to - from) : 0.0;
+            part = part < 0 ? 0 : part > 1 ? 1 : part;
+            for (int channel = 0; channel < 4; channel++) {
+                colored[index][channel] = start[channel] + (end[channel] - start[channel]) * part;
+            }
+        }
+        for (int64_t index = 1; index + 1 < kept; index++) {
+            int64_t corners[3] = {0, index, index + 1};
+            for (int corner = 0; corner < 3; corner++) {
+                int64_t at = corners[corner];
+                graphics_point_2d(frame, transform, shape[2 * at], shape[2 * at + 1], colored[at],
+                                  width, height, 0, 0, 0);
+            }
+        }
+        free(colored);
+    }
+    free(first);
+    free(second);
+    free(points);
 }
 
 // An image (or the `part` of it: x y width height in its pixels, width
@@ -1564,7 +1808,7 @@ static double graphics_advance(GraphicsFont *font, int32_t before, int32_t glyph
 
 // The width of text[start, end) in font units, trailing spaces left out.
 static double graphics_run_width(GraphicsFont *font, const char *text, int64_t start,
-                                 int64_t end) {
+                                 int64_t end, double spacing) {
     while (end > start && text[end - 1] == ' ') {
         end--;
     }
@@ -1572,7 +1816,7 @@ static double graphics_run_width(GraphicsFont *font, const char *text, int64_t s
     int32_t before = 0;
     for (int64_t at = start; at < end;) {
         int32_t glyph = stbtt_FindGlyphIndex(&font->info, graphics_next_character(text, end, &at));
-        width += graphics_advance(font, before, glyph);
+        width += graphics_advance(font, before, glyph) + spacing;
         before = glyph;
     }
     return width;
@@ -1586,10 +1830,11 @@ typedef struct GraphicsLine {
 
 // Cuts `text` into lines, at "\n" and, when `wrap` (font units) is above 0,
 // after the last space that keeps a line within it (or, for a word wider
-// than a line, before the character that does not fit). The lines go in
-// `*lines` (to free); gives their number.
+// than a line, before the character that does not fit), with `spacing`
+// (font units) after each letter. The lines go in `*lines` (to free);
+// gives their number.
 static size_t graphics_layout(GraphicsFont *font, const char *text, int64_t length, double wrap,
-                              GraphicsLine **lines) {
+                              double spacing, GraphicsLine **lines) {
     size_t count = 0, capacity = 4;
     *lines = malloc(capacity * sizeof **lines);
 #define GRAPHICS_LINE_ADD(from, to)                                                    \
@@ -1599,7 +1844,7 @@ static size_t graphics_layout(GraphicsFont *font, const char *text, int64_t leng
             *lines = realloc(*lines, capacity * sizeof **lines);                       \
         }                                                                              \
         (*lines)[count++] = (GraphicsLine){(from), (to),                               \
-                                           graphics_run_width(font, text, (from), (to))}; \
+                                           graphics_run_width(font, text, (from), (to), spacing)}; \
     } while (0)
     int64_t start = 0;
     while (true) {
@@ -1621,7 +1866,7 @@ static size_t graphics_layout(GraphicsFont *font, const char *text, int64_t leng
                 int64_t here = at;
                 int32_t character = graphics_next_character(text, end, &at);
                 int32_t glyph = stbtt_FindGlyphIndex(&font->info, character);
-                width += graphics_advance(font, before, glyph);
+                width += graphics_advance(font, before, glyph) + spacing;
                 before = glyph;
                 if (character == ' ') {
                     space = at;
@@ -1653,11 +1898,12 @@ static size_t graphics_layout(GraphicsFont *font, const char *text, int64_t leng
 
 // Text as the draw list gives it: its font, size (pixels or metres to the
 // em), width to wrap at (-1 for none), alignment (0 left, 1 center, 2
-// right) and line height (times the size).
+// right), line height (times the size) and the room after each letter (in
+// the units of its size).
 typedef struct GraphicsText {
     GraphicsFont *font;
     int32_t font_number;
-    double size, wrap, align, line_height;
+    double size, wrap, align, line_height, spacing;
     const char *text;
     int64_t length;
 } GraphicsText;
@@ -1674,7 +1920,8 @@ static void graphics_text_walk(const GraphicsText *text, GraphicsGlyphAt glyph_a
     double unit = text->size / font->units_per_em;
     GraphicsLine *lines = NULL;
     size_t count = graphics_layout(font, text->text, text->length,
-                                   text->wrap > 0 ? text->wrap / unit : 0, &lines);
+                                   text->wrap > 0 ? text->wrap / unit : 0,
+                                   unit > 0 ? text->spacing / unit : 0, &lines);
     double widest = 0;
     for (size_t index = 0; index < count; index++) {
         if (lines[index].width * unit > widest) {
@@ -1714,7 +1961,7 @@ static void graphics_text_walk(const GraphicsText *text, GraphicsGlyphAt glyph_a
                                         placed->height * glyph_unit, y};
                     glyph_at(context, placed, box_at);
                 }
-                pen += advance * unit;
+                pen += advance * unit + text->spacing;
                 before = glyph;
             }
         }
@@ -1825,7 +2072,7 @@ static void graphics_glyph_3d(void *context, const GraphicsGlyph *glyph, const d
 // a small Int) or height (1), in the units of `size`, with `font` (empty for the
 // default font), wrapped at `width` when it is above 0.
 double destrier_graphics_measure(String *text, String *font_bytes, double size, double width,
-                                 double line_height, int64_t part_word) {
+                                 double line_height, double spacing, int64_t part_word) {
     int64_t part = small_value(part_word);
     int32_t number = 0;
     GraphicsText text_of = {
@@ -1835,6 +2082,7 @@ double destrier_graphics_measure(String *text, String *font_bytes, double size, 
         .wrap = width,
         .align = 0,
         .line_height = line_height,
+        .spacing = spacing,
         .text = text->bytes,
         .length = text->length,
     };
@@ -1976,11 +2224,11 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             break;
         }
         case GRAPHICS_CLIP:
-            GRAPHICS_NEED(10);
+            GRAPHICS_NEED(11);
             if (scene < 0) {
                 graphics_clip_push(frame, list + at, list + at + 6, width, height);
             }
-            at += 10;
+            at += 11;
             break;
         case GRAPHICS_UNCLIP:
             if (scene < 0 && frame->clip_depth > 0) {
@@ -1988,20 +2236,32 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             }
             break;
         case GRAPHICS_TEXT: {
-            GRAPHICS_NEED(19);
-            int64_t count = (int64_t)list[at + 18];
-            GRAPHICS_NEED(19 + count);
+            GRAPHICS_NEED(20);
+            int64_t count = (int64_t)list[at + 19];
+            GRAPHICS_NEED(20 + count);
             if (scene < 0 && !graphics_no_images) {
                 char *kept = NULL;
-                GraphicsText text = graphics_text_read(list + at + 10, count, list + at + 19, &kept);
+                GraphicsText text = graphics_text_read(list + at + 10, count, list + at + 20, &kept);
+                text.spacing = list[at + 16];
                 GraphicsText2D drawn = {frame,         list + at, list + at + 6,
-                                        list[at + 16], list[at + 17], width,
+                                        list[at + 17], list[at + 18], width,
                                         height,        list[at + 15]};
                 double text_width = 0, text_height = 0;
                 graphics_text_walk(&text, graphics_glyph_2d, &drawn, &text_width, &text_height);
                 free(kept);
             }
-            at += 19 + count;
+            at += 20 + count;
+            break;
+        }
+        case GRAPHICS_GRADIENT: {
+            GRAPHICS_NEED(13);
+            int64_t count = (int64_t)list[at + 12];
+            GRAPHICS_NEED(13 + 4 * count);
+            if (scene < 0) {
+                graphics_gradient(frame, list + at, list + at + 6, list[at + 10], list[at + 11],
+                                  list + at + 13, count, width, height);
+            }
+            at += 13 + 4 * count;
             break;
         }
         case GRAPHICS_BOX:
