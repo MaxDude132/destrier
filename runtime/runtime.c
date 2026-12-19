@@ -5377,6 +5377,14 @@ double destrier_float_math(double value, int64_t operation) {
 }
 
 double destrier_float_power(double base, double exponent) {
+    // A whole power of ten is the Float nearest to it, read as text: `pow`
+    // is not that close everywhere (MinGW's misses by a few units in the
+    // last place), and powers of ten are what `bignum` and rounding build on.
+    if (base == 10.0 && exponent == floor(exponent) && fabs(exponent) <= 400) {
+        char text[16];
+        snprintf(text, sizeof text, "1e%d", (int)exponent);
+        return strtod(text, NULL);
+    }
     return pow(base, exponent);
 }
 
