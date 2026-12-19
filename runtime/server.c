@@ -7,10 +7,13 @@
 // static files, streamed answers and websockets. An open connection that
 // waits costs no thread: only requests being answered do.
 //
-// Requests cross to Destrier as text made of fields, each written as its
-// length in bytes, `:`, then the text (see library/server.dst): the
-// generated `answer` function reads them and gives the response the same
-// way.
+// An HTTP request crosses to Destrier as values: the program's `request`
+// function reads its parts (`server_request_*`, see "Requests as Destrier
+// values") and gives its response with `server_reply`, which the server
+// writes out from the response's own map and bytes. Websocket events, jobs
+// and schedules cross as text made of fields, each written as its length
+// in bytes, `:`, then the text (see library/server.dst), and are answered
+// the same way.
 //
 // A handler's statements run in order on the server thread that took its
 // request: the thread pool is left to the script. Handlers are atomic, so their writes
@@ -204,13 +207,12 @@ static size_t web_utf8_sequence(const unsigned char *bytes, size_t left) {
     return length;
 }
 
-// Adds text as a field: its length in bytes, `:`, then the text, with each
-// byte that is not part of well-formed UTF-8 replaced by U+FFFD. Runs of
-// well-formed text are copied whole.
-static void web_field(WebText *text, const char *bytes, size_t length) {
+// How many bytes from the start are well-formed UTF-8: `length` for
+// well-formed text.
+static size_t web_utf8_prefix(const char *bytes, size_t length) {
     const unsigned char *at = (const unsigned char *)bytes;
     size_t index = 0;
-    // The usual case, well-formed text, is checked and copied at once.
+    // The usual case, well-formed text, is checked at once.
     while (index < length) {
         index += (size_t)ascii_run(at + index, (int64_t)(length - index));
         if (index == length) {
@@ -222,13 +224,14 @@ static void web_field(WebText *text, const char *bytes, size_t length) {
         }
         index += sequence;
     }
-    if (index == length) {
-        web_add_length(text, length);
-        web_add(text, bytes, length);
-        return;
-    }
-    WebText clean = {0};
-    web_add(&clean, bytes, index);
+    return index;
+}
+
+// The text with each byte that is not part of well-formed UTF-8 replaced
+// by U+FFFD, into `clean`; `index` bytes from the start are well-formed.
+static void web_clean(WebText *clean, const char *bytes, size_t length, size_t index) {
+    const unsigned char *at = (const unsigned char *)bytes;
+    web_add(clean, bytes, index);
     while (index < length) {
         size_t start = index;
         while (index < length) {
@@ -238,12 +241,40 @@ static void web_field(WebText *text, const char *bytes, size_t length) {
             }
             index += sequence;
         }
-        web_add(&clean, bytes + start, index - start);
+        web_add(clean, bytes + start, index - start);
         if (index < length) {
-            web_add(&clean, "\xEF\xBF\xBD", 3);
+            web_add(clean, "\xEF\xBF\xBD", 3);
             index++;
         }
     }
+}
+
+// A Destrier string of the text, cleaned as `web_field` cleans it.
+static String *web_string_clean(const char *bytes, size_t length) {
+    size_t index = web_utf8_prefix(bytes, length);
+    if (index == length) {
+        return length == 1 ? (String *)&ascii_strings[(unsigned char)bytes[0]]
+                           : destrier_string_new(bytes, (int64_t)length);
+    }
+    WebText clean = {0};
+    web_clean(&clean, bytes, length, index);
+    String *string = destrier_string_new(clean.bytes, (int64_t)clean.length);
+    free(clean.bytes);
+    return string;
+}
+
+// Adds text as a field: its length in bytes, `:`, then the text, with each
+// byte that is not part of well-formed UTF-8 replaced by U+FFFD. Runs of
+// well-formed text are copied whole.
+static void web_field(WebText *text, const char *bytes, size_t length) {
+    size_t index = web_utf8_prefix(bytes, length);
+    if (index == length) {
+        web_add_length(text, length);
+        web_add(text, bytes, length);
+        return;
+    }
+    WebText clean = {0};
+    web_clean(&clean, bytes, length, index);
     web_add_length(text, clean.length);
     if (clean.length > 0) {
         web_add(text, clean.bytes, clean.length);
@@ -351,6 +382,9 @@ static bool web_running = false;
 
 static Closure *web_answer;
 static Adapter1 web_adapter;
+// What answers HTTP requests, given each one's `WebCall`.
+static Closure *web_request_answer;
+static Adapter1 web_request_adapter;
 static DestrierTlsServer *web_tls;
 static int web_stop[2] = {-1, -1};
 static WebFields web_mounts;   // alternating: path, folder
@@ -1236,33 +1270,21 @@ static String *web_call(WebText *text) {
                                              (int64_t)text->length));
 }
 
-// The text with `insert` put in at byte `at`, as one string: a request's
-// body goes straight from the connection's buffer into it.
-static String *web_string_with(WebText *text, size_t at, const char *insert,
-                               size_t insert_length) {
-    int64_t length = (int64_t)(text->length + insert_length);
-    String *string = destrier_allocate((int64_t)sizeof(String) + length + 1, NULL);
-    string->length = length;
-    if (at > 0) {
-        memcpy(string->bytes, text->bytes, at);
-    }
-    if (insert_length > 0) {
-        memcpy(string->bytes + at, insert, insert_length);
-    }
-    if (text->length > at) {
-        memcpy(string->bytes + at + insert_length, text->bytes + at, text->length - at);
-    }
-    string->bytes[length] = '\0';
-    return string;
-}
+static String *web_call_closure(Closure *closure, Adapter1 adapter, void *argument);
 
 static String *web_call_string(String *argument) {
+    return web_call_closure(web_answer, web_adapter, &argument);
+}
+
+// Calls `closure` (through `adapter`) with the value at `argument`, which
+// it takes over; NULL when it panicked.
+static String *web_call_closure(Closure *closure, Adapter1 adapter, void *argument) {
     String *result = NULL;
     Boundary here;
     here.outer = boundary;
     if (sigsetjmp(here.jump, 0) == 0) {
         boundary = &here;
-        web_adapter(web_answer, &argument, &result);
+        adapter(closure, argument, &result);
         boundary = here.outer;
         return result;
     }
@@ -1413,7 +1435,94 @@ static void web_add_common_headers(WebText *text, bool keep_alive) {
     }
 }
 
-// Sends the response Destrier gave. Gives its status.
+// A response's head as it is written: on the stack when it fits.
+typedef struct WebHead {
+    char room[1024];
+    WebText text;
+    bool has_server;
+    int status;
+} WebHead;
+
+// Starts the head of a response with this status (500 when it is not one)
+// and reason.
+static void web_head_start(WebHead *head, int64_t status, const char *reason,
+                           size_t reason_length) {
+    if (status < 100 || status > 999) {
+        status = 500;
+    }
+    head->status = (int)status;
+    head->text = (WebText){head->room, 0, sizeof head->room, true};
+    head->has_server = false;
+    char status_line[] = "HTTP/1.1 000 ";
+    status_line[9] = (char)('0' + status / 100);
+    status_line[10] = (char)('0' + status / 10 % 10);
+    status_line[11] = (char)('0' + status % 10);
+    web_add(&head->text, status_line, sizeof status_line - 1);
+    web_add(&head->text, reason, reason_length);
+    web_add(&head->text, "\r\n", 2);
+}
+
+// Adds a header the app gave, but not those the server writes itself.
+// Several values of one header (cookies) come joined by newlines.
+static void web_head_header(WebHead *head, const char *name, size_t name_length,
+                            const char *value, size_t value_length) {
+    if ((name_length == 14 && strncasecmp(name, "content-length", 14) == 0) ||
+        (name_length == 17 && strncasecmp(name, "transfer-encoding", 17) == 0) ||
+        (name_length == 10 && strncasecmp(name, "connection", 10) == 0) ||
+        (name_length == 4 && strncasecmp(name, "date", 4) == 0)) {
+        return;
+    }
+    if (name_length == 6 && strncasecmp(name, "server", 6) == 0) {
+        head->has_server = true;
+    }
+    const char *piece = value;
+    const char *value_end = value + value_length;
+    for (;;) {
+        const char *newline = memchr(piece, '\n', (size_t)(value_end - piece));
+        const char *stop = newline == NULL ? value_end : newline;
+        if (stop > piece) {
+            web_add_header(&head->text, name, name_length, piece, (size_t)(stop - piece));
+        }
+        if (newline == NULL) {
+            break;
+        }
+        piece = newline + 1;
+    }
+}
+
+// Ends the head and sends it with the body. Gives the status.
+static int web_head_send(WebConnection *connection, WebHead *head, const char *body,
+                         size_t body_length, bool keep_alive) {
+    WebText *text = &head->text;
+    int status = head->status;
+    web_add_date(text);
+    if (!head->has_server) {
+        web_add_c(text, "server: destrier\r\n");
+    }
+    web_add_c(text, keep_alive ? "connection: keep-alive\r\n" : "connection: close\r\n");
+    bool bodiless = status < 200 || status == 204 || status == 304;
+    if (!bodiless) {
+        web_add(text, "content-length: ", 16);
+        web_add_number(text, body_length);
+        web_add(text, "\r\n", 2);
+    }
+    web_add(text, "\r\n", 2);
+    bool with_body = !bodiless && !connection->head_only;
+    if (with_body && body_length <= 8192) {
+        // A small body goes in the same buffer: one copy is less than a
+        // second piece to send.
+        web_add(text, body, body_length);
+        with_body = false;
+    }
+    web_send_two(connection, text->bytes, text->length, body, with_body ? body_length : 0);
+    if (!text->borrowed) {
+        free(text->bytes);
+    }
+    return status;
+}
+
+// Sends a response written as fields (a refused websocket's). Gives its
+// status.
 static int web_send_response(WebConnection *connection, String *response, bool keep_alive) {
     const char *at = response->bytes;
     const char *end = response->bytes + response->length;
@@ -1428,86 +1537,24 @@ static int web_send_response(WebConnection *connection, String *response, bool k
     }
     char status_digits[16] = {0};
     memcpy(status_digits, status_text, status_length < 15 ? status_length : 15);
-    int status = atoi(status_digits);
-    if (status < 100 || status > 999) {
-        status = 500;
-    }
-    // The head is written in a buffer on the stack when it fits.
-    char room[1024];
-    WebText text = {room, 0, sizeof room, true};
-    char status_line[] = "HTTP/1.1 000 ";
-    status_line[9] = (char)('0' + status / 100);
-    status_line[10] = (char)('0' + status / 10 % 10);
-    status_line[11] = (char)('0' + status % 10);
-    web_add(&text, status_line, sizeof status_line - 1);
-    web_add(&text, reason, reason_length);
-    web_add(&text, "\r\n", 2);
-    bool has_server = false;
+    WebHead head;
+    web_head_start(&head, atoi(status_digits), reason, reason_length);
     const char *header_at = headers;
     const char *headers_end = headers + headers_length;
     const char *name, *value;
     size_t name_length, value_length;
     while (web_read_field(&header_at, headers_end, &name, &name_length) &&
            web_read_field(&header_at, headers_end, &value, &value_length)) {
-        if ((name_length == 14 && strncasecmp(name, "content-length", 14) == 0) ||
-            (name_length == 17 && strncasecmp(name, "transfer-encoding", 17) == 0) ||
-            (name_length == 10 && strncasecmp(name, "connection", 10) == 0) ||
-            (name_length == 4 && strncasecmp(name, "date", 4) == 0)) {
-            continue;
-        }
-        if (name_length == 6 && strncasecmp(name, "server", 6) == 0) {
-            has_server = true;
-        }
-        // Several values of one header (cookies) come joined by newlines.
-        const char *piece = value;
-        const char *value_end = value + value_length;
-        for (;;) {
-            const char *newline = memchr(piece, '\n', (size_t)(value_end - piece));
-            const char *stop = newline == NULL ? value_end : newline;
-            if (stop > piece) {
-                web_add_header(&text, name, name_length, piece, (size_t)(stop - piece));
-            }
-            if (newline == NULL) {
-                break;
-            }
-            piece = newline + 1;
-        }
+        web_head_header(&head, name, name_length, value, value_length);
     }
-    web_add_date(&text);
-    if (!has_server) {
-        web_add_c(&text, "server: destrier\r\n");
-    }
-    web_add_c(&text, keep_alive ? "connection: keep-alive\r\n" : "connection: close\r\n");
-    bool bodiless = status < 200 || status == 204 || status == 304;
-    if (!bodiless) {
-        web_add(&text, "content-length: ", 16);
-        web_add_number(&text, body_length);
-        web_add(&text, "\r\n", 2);
-    }
-    web_add(&text, "\r\n", 2);
-    bool with_body = !bodiless && !connection->head_only;
-    if (with_body && body_length <= 8192) {
-        // A small body goes in the same buffer: one copy is less than a
-        // second piece to send.
-        web_add(&text, body, body_length);
-        with_body = false;
-    }
-    web_send_two(connection, text.bytes, text.length, body, with_body ? body_length : 0);
-    if (!text.borrowed) {
-        free(text.bytes);
-    }
-    return status;
+    return web_head_send(connection, &head, body, body_length, keep_alive);
 }
 
 static bool web_multipart(const char *type, const char *body, size_t length, WebText *parts,
                           char ***files, size_t *file_count);
 
-// The Destrier text of a request.
-// The request as fields, for the program. With `body_at`, the body's bytes
-// are left out (its length is written) and `*body_at` says where they go:
-// SIZE_MAX when the body is not a field (a parsed multipart form).
-static void web_request_text(WebConnection *connection, WebRequest *request, WebText *text,
-                             size_t *body_at) {
+// The request as fields, for a websocket's "open" event.
+static void web_request_text(WebConnection *connection, WebRequest *request, WebText *text) {
     web_field_c(text, "request");
     char number[32];
     snprintf(number, sizeof number, "%" PRId64, connection->id);
@@ -1557,12 +1604,6 @@ static void web_request_text(WebConnection *connection, WebRequest *request, Web
                                    &connection->uploads, &connection->upload_count);
     if (multipart) {
         web_field(text, "", 0);
-        if (body_at != NULL) {
-            *body_at = SIZE_MAX;
-        }
-    } else if (body_at != NULL) {
-        web_add_length(text, request->body_length);
-        *body_at = text->length;
     } else {
         web_field_bytes(text, request->body, request->body_length);
     }
@@ -3215,18 +3256,6 @@ static int web_page_route(WebConnection *connection, WebRequest *request, bool k
     return sent;
 }
 
-// The status of an answer the app gave.
-static int web_response_status(String *response) {
-    const char *at = response->bytes;
-    const char *status_text;
-    size_t status_length;
-    if (!web_read_field(&at, response->bytes + response->length, &status_text, &status_length)) {
-        return 0;
-    }
-    char digits[16] = {0};
-    memcpy(digits, status_text, status_length < 15 ? status_length : 15);
-    return atoi(digits);
-}
 #endif
 
 #ifdef DESTRIER_FRONTEND
@@ -3689,7 +3718,7 @@ static bool web_socket_open(WebConnection *connection, WebRequest *request, size
     destrier_base64(digest, sizeof digest, accept, sizeof accept);
     // `on_open` reads the request first, and may refuse it with an answer.
     WebText upgrade = {0};
-    web_request_text(connection, request, &upgrade, NULL);
+    web_request_text(connection, request, &upgrade);
     web_turn_begin();
     String *opened = web_socket_call(connection, index, "open", "", "", 0, "", &upgrade);
     web_turn_end();
@@ -3837,6 +3866,258 @@ static bool web_socket_serve(WebConnection *connection, unsigned wanted) {
     return open;
 }
 
+// ----- Requests as Destrier values ------------------------------------------------------
+//
+// An HTTP request is not written as fields: the program's `request`
+// function is given the request's `WebCall` (as an Int), reads each part
+// as a Destrier value (`server_request_*`) and gives its response back the
+// same way (`server_reply`), so neither side writes or parses text.
+
+typedef struct WebCall {
+    WebConnection *connection;
+    WebRequest *request;
+    // A parsed multipart form: its parts as fields (see `web_multipart`).
+    bool multipart;
+    WebText parts;
+    // The query's names and values, decoded (and cleaned like fields),
+    // alternating.
+    String **query;
+    size_t query_count;
+    // The response, once `server_reply` gave it.
+    bool replied;
+    int64_t status;
+    String *reason;
+    Map *headers;
+    String *body;
+} WebCall;
+
+static WebCall *web_call_of(int64_t word) {
+    return (WebCall *)(intptr_t)small_value(word);
+}
+
+static void web_call_query(WebCall *call) {
+    size_t room = 0;
+    const char *at = call->request->query;
+    while (*at != '\0') {
+        const char *end = strchr(at, '&');
+        if (end == NULL) {
+            end = at + strlen(at);
+        }
+        if (end > at) {
+            if (call->query_count + 2 > room) {
+                room = room == 0 ? 8 : room * 2;
+                call->query = realloc(call->query, room * sizeof(String *));
+                if (call->query == NULL) {
+                    out_of_memory();
+                }
+            }
+            const char *equal = memchr(at, '=', (size_t)(end - at));
+            const char *name_end = equal == NULL ? end : equal;
+            size_t length;
+            char *name = web_decode(at, (size_t)(name_end - at), true, &length);
+            call->query[call->query_count++] = web_string_clean(name, length);
+            free(name);
+            if (equal == NULL) {
+                call->query[call->query_count++] = web_string_clean("", 0);
+            } else {
+                char *value = web_decode(equal + 1, (size_t)(end - equal - 1), true, &length);
+                call->query[call->query_count++] = web_string_clean(value, length);
+                free(value);
+            }
+        }
+        at = *end == '\0' ? end : end + 1;
+    }
+}
+
+static void web_call_free(WebCall *call) {
+    free(call->parts.bytes);
+    for (size_t index = 0; index < call->query_count; index++) {
+        destrier_release(call->query[index]);
+    }
+    free(call->query);
+    if (call->replied) {
+        destrier_release(call->reason);
+        destrier_release(call->headers);
+        destrier_release(call->body);
+    }
+}
+
+// `server_request_text(request, part)`: the method (0), the path (1) or
+// the client's address (2).
+String *destrier_server_request_text(int64_t word, int64_t part_word) {
+    WebCall *call = web_call_of(word);
+    const char *text = "";
+    switch (small_value(part_word)) {
+    case 0: text = call->request->method; break;
+    case 1: text = call->request->path; break;
+    case 2: text = call->connection->address; break;
+    }
+    return web_string_clean(text, strlen(text));
+}
+
+// `server_request_connection(request)`: the connection it came on.
+int64_t destrier_server_request_connection(int64_t word) {
+    return small_word(web_call_of(word)->connection->id);
+}
+
+// `server_request_body(request)`: the body's bytes (none for a parsed
+// multipart form, whose parts are an attribute).
+String *destrier_server_request_body(int64_t word) {
+    WebCall *call = web_call_of(word);
+    if (call->multipart) {
+        return destrier_string_new("", 0);
+    }
+    return destrier_string_new(call->request->body == NULL ? "" : call->request->body,
+                               (int64_t)call->request->body_length);
+}
+
+// `server_request_headers(request)`: the headers by name (in small
+// letters), the values of a name sent more than once joined by ", ". The
+// compiler passes the empty map to fill.
+Map *destrier_server_request_headers(int64_t word, Map *map) {
+    WebRequest *request = web_call_of(word)->request;
+    for (size_t index = 0; index < request->header_count; index++) {
+        const char *name = request->names[index];
+        bool earlier = false;
+        for (size_t before = 0; before < index; before++) {
+            if (strcmp(request->names[before], name) == 0) {
+                earlier = true;
+                break;
+            }
+        }
+        if (earlier) {
+            continue;
+        }
+        String *value;
+        size_t later = index + 1;
+        while (later < request->header_count && strcmp(request->names[later], name) != 0) {
+            later++;
+        }
+        if (later == request->header_count) {
+            value = web_string_clean(request->values[index], strlen(request->values[index]));
+        } else {
+            WebText joined = {0};
+            for (size_t at = index; at < request->header_count; at++) {
+                if (strcmp(request->names[at], name) == 0) {
+                    if (at > index) {
+                        web_add(&joined, ", ", 2);
+                    }
+                    // Each value cleaned on its own, as when it was a field.
+                    String *one = web_string_clean(request->values[at], strlen(request->values[at]));
+                    web_add(&joined, one->bytes, (size_t)one->length);
+                    destrier_release(one);
+                }
+            }
+            value = destrier_string_new(joined.bytes, (int64_t)joined.length);
+            free(joined.bytes);
+        }
+        String *key = web_string_clean(name, strlen(name));
+        map = destrier_map_with_owned(map, &key, &value);
+    }
+    return map;
+}
+
+// `server_request_query(request)`: each query parameter's values, in
+// order. The compiler passes the empty map to fill and the lists' element
+// type.
+Map *destrier_server_request_query(int64_t word, Map *map, const TypeInfo *info) {
+    WebCall *call = web_call_of(word);
+    for (size_t index = 0; index < call->query_count; index += 2) {
+        String *name = call->query[index];
+        bool earlier = false;
+        for (size_t before = 0; before < index; before += 2) {
+            if (destrier_compare_string(&call->query[before], &name) == 0) {
+                earlier = true;
+                break;
+            }
+        }
+        if (earlier) {
+            continue;
+        }
+        Pieces values = {0};
+        for (size_t at = index; at < call->query_count; at += 2) {
+            if (at == index || destrier_compare_string(&call->query[at], &name) == 0) {
+                destrier_retain(call->query[at + 1]);
+                pieces_add_string(&values, info, call->query[at + 1]);
+            }
+        }
+        List *list = pieces_finish(&values, info);
+        destrier_retain(name);
+        map = destrier_map_with_owned(map, &name, &list);
+    }
+    return map;
+}
+
+static void web_map_add(Map **map, const char *name, String *value) {
+    String *key = destrier_string_new(name, (int64_t)strlen(name));
+    *map = destrier_map_with_owned(*map, &key, &value);
+}
+
+// `server_request_attributes(request, languages)`: what the server
+// attaches to the request: "scheme", "query" (the query's names and values
+// as fields, for `query_values`), "languages" (taken over) and, for a
+// parsed multipart form, "form" (its parts as fields). The compiler passes
+// the empty map to fill.
+Map *destrier_server_request_attributes(int64_t word, String *languages, Map *map) {
+    WebCall *call = web_call_of(word);
+    WebText query = {0};
+    for (size_t index = 0; index < call->query_count; index++) {
+        web_add_length(&query, (size_t)call->query[index]->length);
+        web_add(&query, call->query[index]->bytes, (size_t)call->query[index]->length);
+    }
+    web_map_add(&map, "scheme", destrier_string_new(web_tls != NULL ? "https" : "http",
+                                                    web_tls != NULL ? 5 : 4));
+    web_map_add(&map, "query", destrier_string_new(query.bytes == NULL ? "" : query.bytes,
+                                                   (int64_t)query.length));
+    free(query.bytes);
+    web_map_add(&map, "languages", languages);
+    if (call->multipart) {
+        web_map_add(&map, "form",
+                    destrier_string_new(call->parts.bytes == NULL ? "" : call->parts.bytes,
+                                        (int64_t)call->parts.length));
+    }
+    return map;
+}
+
+// `server_reply(request, status, reason, headers, body)`: the response,
+// kept for the server to send; gives "". Takes over its arguments.
+String *destrier_server_reply(int64_t word, int64_t status_word, String *reason, Map *headers,
+                              String *body) {
+    WebCall *call = web_call_of(word);
+    if (call->replied) {
+        destrier_release(call->reason);
+        destrier_release(call->headers);
+        destrier_release(call->body);
+    }
+    call->replied = true;
+    call->status = is_small(status_word) ? small_value(status_word) : 0;
+    call->reason = reason;
+    call->headers = headers;
+    call->body = body;
+    return destrier_string_new("", 0);
+}
+
+// The headers of a `Map<String, String>`, in key order, into the head.
+static void web_head_map(WebHead *head, const MapNode *node, int64_t offset) {
+    while (node != NULL) {
+        web_head_map(head, node->left, offset);
+        String *name = *(String *const *)node->entry;
+        String *value = *(String *const *)(node->entry + offset);
+        web_head_header(head, name->bytes, (size_t)name->length, value->bytes,
+                        (size_t)value->length);
+        node = node->right;
+    }
+}
+
+// Sends the response `server_reply` kept. Gives its status.
+static int web_send_reply(WebConnection *connection, WebCall *call, bool keep_alive) {
+    WebHead head;
+    web_head_start(&head, call->status, call->reason->bytes, (size_t)call->reason->length);
+    web_head_map(&head, call->headers->root, value_offset(call->headers->key_type));
+    return web_head_send(connection, &head, call->body->bytes, (size_t)call->body->length,
+                         keep_alive);
+}
+
 // ----- Logging ---------------------------------------------------------------------------
 
 // One line per request, through the server's logger (`Server(logger =
@@ -3892,14 +4173,21 @@ static int web_answer_request(WebConnection *connection, WebRequest *request, bo
         return status;
     }
     web_turn_begin();
-    WebText text = {0};
-    size_t body_at = 0;
-    web_request_text(connection, request, &text, &body_at);
-    String *response =
-        web_call_string(body_at == SIZE_MAX
-                            ? web_string_with(&text, text.length, "", 0)
-                            : web_string_with(&text, body_at, request->body, request->body_length));
-    free(text.bytes);
+    WebCall call = {connection, request};
+    // A multipart form is read here, where its files' bytes are still
+    // bytes: its fields go apart, its files to temporary files.
+    const char *type = web_header(request, "content-type");
+    call.multipart = type != NULL && strncasecmp(type, "multipart/form-data", 19) == 0 &&
+                     web_multipart(type, request->body, request->body_length, &call.parts,
+                                   &connection->uploads, &connection->upload_count);
+    web_call_query(&call);
+    int64_t word = small_word((int64_t)(intptr_t)&call);
+    String *response = web_call_closure(web_request_answer, web_request_adapter, &word);
+    if (response != NULL && !call.replied && !connection->stream_started) {
+        // `request` gives "" once it replied: anything else is a mistake.
+        destrier_release(response);
+        response = NULL;
+    }
     if (response == NULL) {
         status = 500;
         if (!connection->stream_started) {
@@ -3916,24 +4204,25 @@ static int web_answer_request(WebConnection *connection, WebRequest *request, bo
         }
         destrier_release(response);
     } else {
+        destrier_release(response);
 #ifdef DESTRIER_FRONTEND
         int page_status = 0;
-        if (web_response_status(response) == 404) {
+        if (call.status == 404) {
             page_status = web_frontend_file(connection, request, *keep_alive, true);
         }
-        if (page_status == 0 && web_response_status(response) == 404) {
+        if (page_status == 0 && call.status == 404) {
             page_status = web_page_route(connection, request, *keep_alive);
         }
         if (page_status != 0) {
             status = page_status;
         } else {
-            status = web_send_response(connection, response, *keep_alive);
+            status = web_send_reply(connection, &call, *keep_alive);
         }
 #else
-        status = web_send_response(connection, response, *keep_alive);
+        status = web_send_reply(connection, &call, *keep_alive);
 #endif
-        destrier_release(response);
     }
+    web_call_free(&call);
     web_turn_end();
     web_delete_uploads(connection);
     return status;
@@ -4975,7 +5264,8 @@ static bool web_jobs_stop(int seconds) {
 // already started. Gives "" or why the server could not start.
 String *destrier_server_run(String *host, int64_t port_word, String *certificate, String *key,
                           String *files, String *sockets, int64_t body_limit_word,
-                          Closure *answer, Adapter1 adapter) {
+                          Closure *answer, Adapter1 adapter, Closure *request,
+                          Adapter1 request_adapter) {
     if (!is_small(port_word) || small_value(port_word) < 0 || small_value(port_word) > 65535) {
         return web_problem("the port must be between 0 and 65535");
     }
@@ -5060,6 +5350,8 @@ String *destrier_server_run(String *host, int64_t port_word, String *certificate
     web_close_on_exec(web_stop[1]);
     web_answer = answer;
     web_adapter = adapter;
+    web_request_answer = request;
+    web_request_adapter = request_adapter;
     web_mounts = web_fields(files->bytes, (size_t)files->length);
     web_sockets = web_fields(sockets->bytes, (size_t)sockets->length);
 

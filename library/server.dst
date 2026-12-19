@@ -468,6 +468,9 @@ class App {
         fun answer(text: String) -> String {
             self.answer_raw(text)
         }
+        fun request(call: Int) -> String {
+            self.answer_request(call)
+        }
         certificate = tls ? tls.certificate : ""
         key = tls ? tls.key : ""
         // The media folder, when files are kept in one (a bucket's are
@@ -505,6 +508,7 @@ class App {
             socket_paths,
             self.settings.body_limit,
             answer,
+            request,
         )
         if problem.is_empty() {
             ()
@@ -549,30 +553,39 @@ class App {
     // The request through the middleware, then the route.
     fun handle(context: Context) -> Response {
         if context.request.body.length() > self.settings.body_limit {
-            return problem(
-                413,
-                "Content Too Large",
-                "the body is larger than {self.settings.body_limit} bytes",
-            )
+            return self.too_large()
         }
-        translations = self.settings.translations
-        // `languages()` with no list speaks the translations' languages.
-        spoken = translations? { translations.languages().join(",") } else { "" }
         given = context.request.with(
-            attributes = context.request.attributes.with("languages", spoken),
+            attributes = context.request.attributes.with("languages", self.spoken()),
         )
         settings = self.settings
-        response = self.through(
+        self.handle_given(
             context.with(
-                translations = translations,
+                translations = settings.translations,
                 upload_limit = settings.upload_limit,
                 image_pixels = settings.image_pixels,
                 media = media_folder(settings.media),
                 bucket = media_bucket(settings.media),
             ),
-            0,
             given,
         )
+    }
+
+    fun too_large() -> Response {
+        problem(413, "Content Too Large", "the body is larger than {self.settings.body_limit} bytes")
+    }
+
+    // The "languages" attribute: `languages()` with no list speaks the
+    // translations' languages.
+    fun spoken() -> String {
+        translations = self.settings.translations
+        translations? { translations.languages().join(",") } else { "" }
+    }
+
+    // `given` through the middleware and the route, in a context with the
+    // server's settings.
+    fun handle_given(context: Context, given: Request) -> Response {
+        response = self.through(context, 0, given)
         if response.headers.contains_key("x-destrier-sign-in") ||
             response.headers.contains_key("x-destrier-sign-out") {
             panic(
@@ -653,8 +666,43 @@ class App {
         }
     }
 
-    // What the runtime calls with each request or websocket event, written
-    // as length-prefixed fields.
+    // What the runtime calls with each HTTP request: the request is read
+    // from the runtime as values and the response given back the same way,
+    // with no text in between.
+    fun answer_request(call: Int) -> String {
+        settings = self.settings
+        path = server_request_text(call, 1)
+        request = Request(
+            server_request_text(call, 0),
+            path,
+            server_request_headers(call),
+            server_request_body(call),
+            Duration.of_seconds(30),
+            client = server_request_text(call, 2),
+            attributes = server_request_attributes(call, self.spoken()),
+        )
+        response = if request.body.length() > settings.body_limit {
+            self.too_large()
+        } else {
+            context = Context(
+                server_request_connection(call),
+                request,
+                path,
+                Map(),
+                server_request_query(call),
+                translations = settings.translations,
+                upload_limit = settings.upload_limit,
+                image_pixels = settings.image_pixels,
+                media = media_folder(settings.media),
+                bucket = media_bucket(settings.media),
+            )
+            self.handle_given(context, request)
+        }
+        server_reply(call, response.status, response.reason, response.headers, response.body)
+    }
+
+    // What the runtime calls with each websocket event, job or schedule
+    // step ("schedule"), written as length-prefixed fields.
     fun answer_raw(text: String) -> String {
         given = fields(text)
         kind = given.get(0) ?? ""
@@ -664,11 +712,7 @@ class App {
         if kind == "job" {
             return field("{self.step_job()}")
         }
-        if kind == "schedule" {
-            return self.step_schedules(given.get(1) ?? "")
-        }
-        response = self.handle(context_of(given))
-        encode_response(response)
+        self.step_schedules(given.get(1) ?? "")
     }
 
     // Runs every job that is due now, one after the other, until none is,

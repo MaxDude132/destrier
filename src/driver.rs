@@ -425,6 +425,7 @@ impl Uses {
                 "destrier_server_publish",
                 "destrier_server_stream",
                 "destrier_server_fields",
+                "destrier_server_reply",
                 "destrier_server_state",
             ]
             .iter()

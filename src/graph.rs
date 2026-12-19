@@ -1931,6 +1931,15 @@ impl<'a> Analyzer<'a> {
                 | "arguments"
                 | "environment"
                 | "server_fields"
+                // The request being answered: never changed while its
+                // handler runs. Its reply is kept apart for the runtime.
+                | "server_request_text"
+                | "server_request_connection"
+                | "server_request_body"
+                | "server_request_headers"
+                | "server_request_query"
+                | "server_request_attributes"
+                | "server_reply"
                 | "regex_run"
                 | "regex_error"
                 | "regex_names"
