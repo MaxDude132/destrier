@@ -989,6 +989,8 @@ class App<S, M> {
     on_pointer_down: ((Point) -> M)? = none
     on_pointer_up: ((Point) -> M)? = none
     on_pointer_move: ((Point) -> M)? = none
+    // The window or page's size: once as the app starts (before
+    // `on_show`), then each time it changes.
     on_resize: ((Size) -> M)? = none
     // The mouse wheel or a touchpad turned, by so many pixels: a positive
     // `y` asks to scroll down (as the content moves up), a positive `x` to
@@ -1035,10 +1037,7 @@ class App<S, M> {
     // before and its clock at `now`.
     fun test(storage: Map<String, String> = Map(), now: Instant = Instant(0)) -> AppTest<S, M> {
         size = Size(self.width.to_float(), self.height.to_float())
-        first = match self.on_show {
-            none => self.run
-            shown => self.run.append(Command.Send(shown))
-        }
+        first = self.run + start_messages(self, size)
         started = settle(self, Step(self.state, first))
         served(AppTest(self, started.state, size, started.run, storage, now))
     }
@@ -1487,6 +1486,20 @@ private fun number(lines: List<String>, index: Int) -> Float {
     (lines.get(index) ?? "").to_float() ?? 0.0
 }
 
+// What an app hears when it starts: its size (`on_resize`, so that it
+// lays out for the real window or page before its first frame), then
+// `on_show`.
+private fun start_messages<S, M>(app: App<S, M>, size: Size) -> List<Command<M>> {
+    resized: List<Command<M>> = match app.on_resize {
+        none => []
+        make => [Command.Send(make(size))]
+    }
+    match app.on_show {
+        none => resized
+        shown => resized.append(Command.Send(shown))
+    }
+}
+
 private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, M> {
     lines = event.split("\n")
     kind = lines.get(0) ?? ""
@@ -1555,7 +1568,8 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
                 make => make(Point(number(lines, 3), number(lines, 4)), turned)
             }
         }
-        "start" => app.on_show
+        // At start the app hears its size (`on_resize`) before `on_show`.
+        "start" => none
         "shown" => app.on_show
         "hidden" => app.on_hide
         // "timer number": an `after` is due.
@@ -1617,9 +1631,10 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
     }
     // "tick milliseconds": the repeating timers of so many milliseconds.
     ticked = if kind == "tick" { ticks(app, running.state, (lines.get(1) ?? "").to_int() ?? 0) } else { [] }
+    started = if kind == "start" { start_messages(app, resized) } else { [] }
     sent = match message {
-        none => Step(running.state, running.run + clicks + ticked)
-        given => Step(running.state, running.run + clicks + [Command.Send(given)] + ticked)
+        none => Step(running.state, running.run + started + clicks + ticked)
+        given => Step(running.state, running.run + started + clicks + [Command.Send(given)] + ticked)
     }
     step = settle(app, sent)
     waiting = if kind == "loaded" || kind == "clock" || kind == "timer" { running.waiting.without((lines.get(1) ?? "").to_int() ?? -1) } else { running.waiting }

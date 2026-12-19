@@ -1721,3 +1721,7 @@ Build step 5 (the thread pool) needed these.
     - **Input methods:** graphics gains `App.on_composing` (SDL's text editing events) and `text_area(x, y, width, height, cursor)` (SDL_SetTextInputArea). A ui window shows what is composed at the caret, underlined, over the text after it, and tells the system where the focused field is after each step when it moved. The default font covers Latin, Greek and Cyrillic only.
     - **Window tests:** `hover(x, y)` and `compose(text)`.
     - **Tests:** `tests/cases/run/ui_window_tips.dst`, `ui_window_menus.dst`, `ui_window_compose.dst`, `ui_rich.dst` (italic spans); `tests/graphics.rs` (slanted text leans).
+214. **An app hears its size as it starts (issue #212).** Asked by Maxime on 2026-12-19 ("All in that order"). Built on 2026-12-19:
+    - At start an app gets `on_resize` with the window's or page's real size, then `on_show`, both before the first frame. A page's canvas fills the page, so until now `draw` laid out for `App.width` x `App.height` until the first resize.
+    - `app.test()` does the same with `App.width` and `App.height`, after the app's `run` commands.
+    - **Tests:** `tests/cases/run/graphics_app.dst`.
