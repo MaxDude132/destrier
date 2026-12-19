@@ -83,7 +83,8 @@ enum {
     GRAPHICS_TEXT = 15,       // transform color(4) font size width align line_height slant spacing x y count bytes(count)
     GRAPHICS_CLIP = 16,       // transform x y width height radius: 2D items until UNCLIP drawn only inside
     GRAPHICS_UNCLIP = 17,
-    GRAPHICS_GRADIENT = 18,   // transform x y width height radius angle count colors(4 * count)
+    GRAPHICS_GRADIENT = 18,   // transform x y width height radius angle radial cx cy count
+                              // colors(4 * count) stops(count)
     GRAPHICS_BOX = 20,        // model material(9) width height depth
     GRAPHICS_SPHERE = 21,     // model material(9) radius
     GRAPHICS_PLANE = 22,      // model material(9) width depth
@@ -897,67 +898,190 @@ static int64_t graphics_cut(const double *points, int64_t count, const double le
     return made;
 }
 
+#define GRAPHICS_PI 3.14159265358979323846
+
+// The color `count` colors (r g b a each) at `stops` give at `where` (0
+// at the gradient's start, 1 at its end): the first before the first stop,
+// the last after the last, and blended between two stops.
+static void graphics_gradient_color(const double *colors, const double *stops, int64_t count,
+                                    double where, double out[4]) {
+    int64_t band = 0;
+    while (band + 1 < count && where > stops[band + 1]) {
+        band++;
+    }
+    const double *start = colors + 4 * band;
+    if (band + 1 >= count || where <= stops[band]) {
+        memcpy(out, where <= stops[band] ? start : colors + 4 * (count - 1), 4 * sizeof(double));
+        return;
+    }
+    const double *end = colors + 4 * (band + 1);
+    double span = stops[band + 1] - stops[band];
+    double part = span > 0 ? (where - stops[band]) / span : 1.0;
+    for (int channel = 0; channel < 4; channel++) {
+        out[channel] = start[channel] + (end[channel] - start[channel]) * part;
+    }
+}
+
+// The convex polygon `points` (`count` of them) filled, each point colored
+// by `level` (a b c, as a x + b y + c) or, with `center`, by its distance
+// from it over `reach`: where it is along the gradient, held a hair inside
+// `from` and `to` so that two colors at one stop meet in a hard line.
+static void graphics_gradient_fill(GraphicsFrame *frame, const double *transform,
+                                   const double *points, int64_t count, const double *colors,
+                                   const double *stops, int64_t colors_count, const double *level,
+                                   const double *center, double reach, double from, double to,
+                                   double width, double height) {
+    if (count < 3) {
+        return;
+    }
+    double (*colored)[4] = malloc((size_t)count * sizeof *colored);
+    for (int64_t index = 0; index < count; index++) {
+        double x = points[2 * index], y = points[2 * index + 1];
+        double where = center ? hypot(x - center[0], y - center[1]) / reach
+                              : level[0] * x + level[1] * y + level[2];
+        where = fmax(where, from + 1e-9);
+        where = fmin(where, to - 1e-9);
+        graphics_gradient_color(colors, stops, colors_count, where, colored[index]);
+    }
+    for (int64_t index = 1; index + 1 < count; index++) {
+        int64_t corners[3] = {0, index, index + 1};
+        for (int corner = 0; corner < 3; corner++) {
+            int64_t at = corners[corner];
+            graphics_point_2d(frame, transform, points[2 * at], points[2 * at + 1], colored[at],
+                              width, height, 0, 0, 0);
+        }
+    }
+    free(colored);
+}
+
 // A rectangle (`box`: x y width height) with corners of `radius`, filled
-// with a linear gradient through `count` colors (r g b a each), spread
-// evenly along `angle` (radians: 0 left to right, pi/2 top to bottom) over
-// a line as long as CSS's, so that the box's corners get the first and
-// last colors. Each band between two colors is the box cut by two lines,
-// its points colored by where they are along the gradient.
+// with a gradient through `count` colors (r g b a each) placed at `stops`
+// (0 to 1, never going back). Linear (`radial` 0): along `angle` (radians:
+// 0 left to right, pi/2 top to bottom) over a line as long as CSS's, so
+// that the box's corners get the first and last colors; each band between
+// two stops is the box cut by two lines, its points colored by where they
+// are along the gradient. Radial: in circles out from `center` (parts of
+// the width and height) to the farthest corner, as rings of small cells,
+// each cut to the box.
 static void graphics_gradient(GraphicsFrame *frame, const double *transform, const double *box,
-                              double radius, double angle, const double *colors, int64_t count,
+                              double radius, double angle, int radial, const double *center,
+                              const double *colors, const double *stops, int64_t count,
                               double width, double height) {
     if (count <= 0 || box[2] <= 0 || box[3] <= 0) {
         return;
     }
     int64_t total = 0;
     double *points = graphics_rounded(box, radius, &total);
-    double dx = cos(angle), dy = sin(angle);
-    double length = fabs(box[2] * dx) + fabs(box[3] * dy);
-    double cx = box[0] + box[2] / 2.0, cy = box[1] + box[3] / 2.0;
-    // Where (x, y) is along the gradient: 0 at its start, 1 at its end.
-    double along[3] = {dx / length, dy / length, 0.5 - (cx * dx + cy * dy) / length};
     double *first = malloc((size_t)(4 * total + 8) * sizeof(double));
-    double *second = malloc((size_t)(8 * total + 16) * sizeof(double));
-    int64_t bands = count > 1 ? count - 1 : 1;
-    for (int64_t band = 0; band < bands; band++) {
-        double from = count > 1 ? (double)band / (double)bands : 0.0;
-        double to = count > 1 ? (double)(band + 1) / (double)bands : 1.0;
-        // The first band takes all before it, the last all after it.
-        int64_t kept = total;
-        const double *shape = points;
-        if (band > 0) {
-            double after[3] = {along[0], along[1], along[2] - from};
-            kept = graphics_cut(shape, kept, after, first);
-            shape = first;
+    double *second = malloc((size_t)(4 * total + 8) * sizeof(double));
+    if (!radial) {
+        double dx = cos(angle), dy = sin(angle);
+        double length = fabs(box[2] * dx) + fabs(box[3] * dy);
+        double cx = box[0] + box[2] / 2.0, cy = box[1] + box[3] / 2.0;
+        // Where (x, y) is along the gradient: 0 at its start, 1 at its end.
+        double along[3] = {dx / length, dy / length, 0.5 - (cx * dx + cy * dy) / length};
+        // Bands: before the first stop, between each two, after the last.
+        for (int64_t band = 0; band <= count; band++) {
+            double from = band > 0 ? stops[band - 1] : -INFINITY;
+            double to = band < count ? stops[band] : INFINITY;
+            if (to <= from) {
+                continue;
+            }
+            int64_t kept = total;
+            const double *shape = points;
+            if (from > -INFINITY) {
+                double after[3] = {along[0], along[1], along[2] - from};
+                kept = graphics_cut(shape, kept, after, first);
+                shape = first;
+            }
+            if (to < INFINITY) {
+                double before[3] = {-along[0], -along[1], to - along[2]};
+                kept = graphics_cut(shape, kept, before, shape == first ? second : first);
+                shape = shape == first ? second : first;
+            }
+            graphics_gradient_fill(frame, transform, shape, kept, colors, stops, count, along,
+                                   NULL, 1.0, from, to, width, height);
         }
-        if (band < bands - 1) {
-            double before[3] = {-along[0], -along[1], to - along[2]};
-            kept = graphics_cut(shape, kept, before, second);
-            shape = second;
+    } else {
+        double middle[2] = {box[0] + box[2] * center[0], box[1] + box[3] * center[1]};
+        double reach = 0;
+        for (int corner = 0; corner < 4; corner++) {
+            double cx = box[0] + (corner & 1 ? box[2] : 0), cy = box[1] + (corner & 2 ? box[3] : 0);
+            double far = hypot(cx - middle[0], cy - middle[1]);
+            reach = far > reach ? far : reach;
         }
-        if (kept < 3) {
-            continue;
+        if (reach <= 0) {
+            reach = 1;
         }
-        const double *start = colors + 4 * band;
-        const double *end = count > 1 ? colors + 4 * (band + 1) : start;
-        double (*colored)[4] = malloc((size_t)kept * sizeof *colored);
-        for (int64_t index = 0; index < kept; index++) {
-            double where = along[0] * shape[2 * index] + along[1] * shape[2 * index + 1] + along[2];
-            double part = to > from ? (where - from) / (to - from) : 0.0;
-            part = part < 0 ? 0 : part > 1 ? 1 : part;
-            for (int channel = 0; channel < 4; channel++) {
-                colored[index][channel] = start[channel] + (end[channel] - start[channel]) * part;
+        // The box's edges as half planes (its outline turns one way).
+        double (*edges)[3] = malloc((size_t)total * sizeof *edges);
+        double inside_x = box[0] + box[2] / 2.0, inside_y = box[1] + box[3] / 2.0;
+        for (int64_t index = 0; index < total; index++) {
+            const double *a = points + 2 * index, *b = points + 2 * ((index + 1) % total);
+            double nx = a[1] - b[1], ny = b[0] - a[0];
+            double c = -(nx * a[0] + ny * a[1]);
+            double sign = nx * inside_x + ny * inside_y + c >= 0 ? 1.0 : -1.0;
+            edges[index][0] = nx * sign, edges[index][1] = ny * sign, edges[index][2] = c * sign;
+        }
+        // Ring edges: every stop, and steps in between small enough that
+        // blending along straight cells looks round.
+        enum { SIDES = 72, STEPS = 24 };
+        double rings[2 * STEPS + 64];
+        int64_t ring_count = 0;
+        rings[ring_count++] = 0.0;
+        for (int64_t step = 1; step <= STEPS; step++) {
+            double at = (double)step / STEPS;
+            for (int64_t stop = 0; stop < count && ring_count < STEPS + 60; stop++) {
+                double placed = stops[stop];
+                if (placed > rings[ring_count - 1] && placed < at) {
+                    rings[ring_count++] = placed;
+                }
+            }
+            rings[ring_count++] = at;
+        }
+        for (int64_t ring = 0; ring + 1 < ring_count; ring++) {
+            double inner = rings[ring] * reach, outer = rings[ring + 1] * reach;
+            // Colored at a hair inside the ring, so that two colors at the
+            // same stop meet in a hard line.
+            for (int64_t side = 0; side < SIDES; side++) {
+                double a0 = 2.0 * GRAPHICS_PI * side / SIDES, a1 = 2.0 * GRAPHICS_PI * (side + 1) / SIDES;
+                // Outer corners a little further out, so that the straight
+                // edge still reaches the circle.
+                double far = outer / cos(GRAPHICS_PI / SIDES);
+                double near = inner / cos(GRAPHICS_PI / SIDES);
+                double cell[8] = {
+                    middle[0] + near * cos(a0), middle[1] + near * sin(a0),
+                    middle[0] + far * cos(a0),  middle[1] + far * sin(a0),
+                    middle[0] + far * cos(a1),  middle[1] + far * sin(a1),
+                    middle[0] + near * cos(a1), middle[1] + near * sin(a1),
+                };
+                double low_x = INFINITY, high_x = -INFINITY, low_y = INFINITY, high_y = -INFINITY;
+                for (int corner = 0; corner < 4; corner++) {
+                    low_x = fmin(low_x, cell[2 * corner]), high_x = fmax(high_x, cell[2 * corner]);
+                    low_y = fmin(low_y, cell[2 * corner + 1]);
+                    high_y = fmax(high_y, cell[2 * corner + 1]);
+                }
+                if (high_x <= box[0] || low_x >= box[0] + box[2] || high_y <= box[1] ||
+                    low_y >= box[1] + box[3]) {
+                    continue;
+                }
+                int64_t kept = 4;
+                memcpy(first, cell, sizeof cell);
+                double *shape = first, *spare = second;
+                for (int64_t edge = 0; edge < total && kept >= 3; edge++) {
+                    kept = graphics_cut(shape, kept, edges[edge], spare);
+                    double *swap = shape;
+                    shape = spare, spare = swap;
+                }
+                if (kept < 3) {
+                    continue;
+                }
+                graphics_gradient_fill(frame, transform, shape, kept, colors, stops, count, NULL,
+                                       middle, reach, rings[ring], rings[ring + 1], width,
+                                       height);
             }
         }
-        for (int64_t index = 1; index + 1 < kept; index++) {
-            int64_t corners[3] = {0, index, index + 1};
-            for (int corner = 0; corner < 3; corner++) {
-                int64_t at = corners[corner];
-                graphics_point_2d(frame, transform, shape[2 * at], shape[2 * at + 1], colored[at],
-                                  width, height, 0, 0, 0);
-            }
-        }
-        free(colored);
+        free(edges);
     }
     free(first);
     free(second);
@@ -2252,14 +2376,15 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             break;
         }
         case GRAPHICS_GRADIENT: {
-            GRAPHICS_NEED(13);
-            int64_t count = (int64_t)list[at + 12];
-            GRAPHICS_NEED(13 + 4 * count);
+            GRAPHICS_NEED(16);
+            int64_t count = (int64_t)list[at + 15];
+            GRAPHICS_NEED(16 + 5 * count);
             if (scene < 0) {
                 graphics_gradient(frame, list + at, list + at + 6, list[at + 10], list[at + 11],
-                                  list + at + 13, count, width, height);
+                                  list[at + 12] != 0.0, list + at + 13, list + at + 16,
+                                  list + at + 16 + 4 * count, count, width, height);
             }
-            at += 13 + 4 * count;
+            at += 16 + 5 * count;
             break;
         }
         case GRAPHICS_BOX:

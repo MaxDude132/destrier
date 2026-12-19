@@ -156,7 +156,16 @@ enum Drawing<M> {
         corner_radius: Float
         angle: Float
         colors: List<Color>
+        shape: GradientShape = GradientShape()
     }
+}
+
+// Where a gradient's colors are and how they spread (see `gradient`).
+class GradientShape {
+    stops: List<Float> = []
+    radial: Bool = false
+    center_x: Float = 0.5
+    center_y: Float = 0.5
 }
 
 // How text is set: its size (pixels to the em in 2D, metres in 3D), its
@@ -226,6 +235,13 @@ fun clip<M>(
 // blending into each other, spread evenly from one side to the other along
 // `angle` (radians: 0 from left to right, the default, and pi / 2 from top
 // to bottom), as far as the box's corners. One color fills it plainly.
+//
+// `stops` says where each color is, from 0.0 (the start) to 1.0 (the
+// end), as CSS's color stops: a color with none goes halfway between its
+// neighbours' (the first at 0.0, the last at 1.0), and two colors at the
+// same place meet in a hard line. `radial` spreads them in circles out
+// from a center instead (`center_x` and `center_y`, as parts of the width
+// and height: 0.5 is the middle) to the farthest corner.
 fun gradient<M>(
     x: Float = 0.0,
     y: Float = 0.0,
@@ -234,8 +250,59 @@ fun gradient<M>(
     colors: List<Color> = [],
     angle: Float = 0.0,
     corner_radius: Float = 0.0,
+    stops: List<Float> = [],
+    radial: Bool = false,
+    center_x: Float = 0.5,
+    center_y: Float = 0.5,
 ) -> Drawing<M> {
-    Drawing.Gradient(x, y, width, height, corner_radius, angle, colors)
+    shape = GradientShape(stops, radial, center_x, center_y)
+    Drawing.Gradient(x, y, width, height, corner_radius, angle, colors, shape)
+}
+
+// Where each of `count` colors of a gradient is, from 0.0 to 1.0, given
+// the `stops` set (as `gradient` says): never before the one ahead of it.
+fun gradient_stops(stops: List<Float>, count: Int) -> List<Float> {
+    if count <= 0 {
+        return []
+    }
+    fun given(index: Int) -> Float? {
+        if index < stops.length() {
+            stops.get(index)
+        } else if index == 0 {
+            0.0
+        } else if index == count - 1 {
+            1.0
+        } else {
+            none
+        }
+    }
+    // The next set stop after `index`, and its index.
+    fun next_set(index: Int) -> Pair<Int, Float> {
+        fun found(sofar: Pair<Int, Float>?, each: Int) -> Pair<Int, Float>? {
+            sofar? { sofar } else {
+                match given(each) {
+                    none => none
+                    at => each -> at
+                }
+            }
+        }
+        unset: Pair<Int, Float>? = none
+        ((index + 1)..count).fold(unset, found) ?? ((count - 1) -> 1.0)
+    }
+    fun place(sofar: List<Float>, index: Int) -> List<Float> {
+        before = sofar.last() ?? 0.0
+        at = match given(index) {
+            none => {
+                after = next_set(index)
+                // The last one placed, and evenly on to the next set one.
+                before + (after.second - before) / (after.first - index + 1).to_float()
+            }
+            set => set
+        }
+        sofar + [at.maximum(before)]
+    }
+    none_placed: List<Float> = []
+    (0..count).fold(none_placed, place)
 }
 
 fun scene<M>(background: Color = Color(0.0, 0.0, 0.0), items: List<Drawing<M>> = []) -> Scene<M> {
@@ -452,8 +519,9 @@ private fun mapped_drawing<M, N>(item: Drawing<M>, change: (M) -> N) -> Drawing<
             Drawing.View(camera, light, solids.map(solid))
         }
         Drawing.Clip { area, items, corner_radius } => Drawing.Clip(area, map_drawings(items, change), corner_radius)
-        Drawing.Gradient { x, y, width, height, corner_radius, angle, colors } =>
-            Drawing.Gradient(x, y, width, height, corner_radius, angle, colors)
+        Drawing.Gradient { x, y, width, height, corner_radius, angle, colors, shape } => {
+            Drawing.Gradient(x, y, width, height, corner_radius, angle, colors, shape)
+        }
     }
 }
 
@@ -1749,7 +1817,8 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
 //     15 text: transform(6) color(4) font size width align line_height slant spacing x y count bytes(count)
 //     16 clip: transform(6) x y width height corner_radius (until 17)
 //     17 end of a clip
-//     18 gradient: transform(6) x y width height corner_radius angle count colors(4 * count)
+//     18 gradient: transform(6) x y width height corner_radius angle radial center_x center_y
+//        count colors(4 * count) stops(count)
 //     20 box: model(16, by columns) material(9) width height depth
 //     21 sphere: model(16) material(9) radius
 //     22 plane: model(16) material(9) width depth
@@ -1888,12 +1957,14 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             numbers = [15.0] + head + color_numbers(color) + [font_number, style.size, width ?? -1.0]
             Encoded(numbers + style_numbers(style) + [style.slant, style.spacing, x, y] + text_numbers(text), fonts)
         }
-        Drawing.Gradient { x, y, width, height, corner_radius, angle, colors } => {
+        Drawing.Gradient { x, y, width, height, corner_radius, angle, colors, shape } => {
             fun add(done: List<Float>, color: Color) -> List<Float> {
                 done + color_numbers(color)
             }
-            start = [18.0] + head + [x, y, width, height, corner_radius, angle, colors.length().to_float()]
-            plain(colors.fold(start, add))
+            spread = [if shape.radial { 1.0 } else { 0.0 }, shape.center_x, shape.center_y]
+            box = [x, y, width, height, corner_radius, angle]
+            start = [18.0] + head + box + spread + [colors.length().to_float()]
+            plain(colors.fold(start, add) + gradient_stops(shape.stops, colors.length()))
         }
         Drawing.View { camera, light, solids } => {
             ambient = light.ambient
@@ -2250,12 +2321,22 @@ private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {
             shape = if closed { " closed" } else { "" }
             "{indent}line {shown_points(points)} width {shown(width)} color {color.to_hex()}{shape}\n"
         }
-        Drawing.Gradient { x, y, width, height, corner_radius, angle, colors } => {
+        Drawing.Gradient { x, y, width, height, corner_radius, angle, colors, shape } => {
             corners = if corner_radius > 0.0 { " corners {shown(corner_radius)}" } else { "" }
             fun hex(color: Color) -> String {
                 color.to_hex()
             }
-            "{indent}gradient {shown(x)},{shown(y)} {shown(width)}x{shown(height)}{corners} angle {shown(angle)} colors {colors.map(hex).join(" ")}\n"
+            fun number(each: Float) -> String {
+                shown(each)
+            }
+            spread = if shape.radial {
+                " radial at {shown(shape.center_x)},{shown(shape.center_y)}"
+            } else {
+                " angle {shown(angle)}"
+            }
+            stops = gradient_stops(shape.stops, colors.length())
+            placed = if shape.stops.is_empty() { "" } else { " stops {stops.map(number).join(" ")}" }
+            "{indent}gradient {shown(x)},{shown(y)} {shown(width)}x{shown(height)}{corners}{spread} colors {colors.map(hex).join(" ")}{placed}\n"
         }
         Drawing.Sprite { image, x, y, width, height, part, tint, clicked } => {
             size = match image_size(image) {

@@ -1,0 +1,74 @@
+// Issue #231: sticky widgets, grids with as many columns as fit, text
+// shadows, gradient stops and radial gradients, saturation, and an accent
+// color passed down, as CSS on the web and drawn in a window.
+from ui import App, Ui, Step, Style, Gradient, Shadow, Color, theme
+from ui import column, grid, text, scroll
+
+enum Msg {
+    Nothing
+}
+
+fun gold() -> Color {
+    Color.hex("#e6b14c")
+}
+
+fun card(clan: Color, far: Bool) -> Ui<Msg> {
+    column(
+        style = Style(
+            padding = 4,
+            accent = clan,
+            saturation = if far { 0.0 } else { 1.0 },
+            gradient = Gradient([gold(), Color(0.0, 0.0, 0.0, 0.0)], stops = [0.0, 0.5], radial = true, center_y = 0.25),
+        ),
+    ) {
+        text("ᚱ", style = Style(color = theme().accent))
+    }
+}
+
+fun view(count: Int) -> Ui<Msg> {
+    column(gap = 0) {
+        text(
+            "Your turn",
+            style = Style(
+                sticky = 8,
+                background = theme().surface,
+                text_shadows = [Shadow(gold().with_alpha(0.8), x = 0, y = 0, blur = 10)],
+            ),
+        )
+        grid(min_column = 100, gap = 10) {
+            card(Color.hex("#ff0000"), false)
+            card(Color.hex("#00ff00"), true)
+            card(Color.hex("#0000ff"), false)
+        }
+        column(
+            style = Style(
+                height = 400,
+                fill_width = true,
+                gradient = Gradient(
+                    [Color(0.0, 0.0, 0.0, 0.55), Color(0.0, 0.0, 0.0, 0.55), Color(1.0, 0.94, 0.84, 0.07)],
+                    stops = [0.0, 0.5, 0.5],
+                ),
+            ),
+        )
+    }
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    Step(count)
+}
+
+app = App(0, view, update)
+html = app.test().html()
+start = html.index_of("</style>") ?? 0
+print(html.slice((html.index_of("}}.s") ?? 0) + 2, start))
+// The accent's variable among the theme's.
+print(html.contains("--ui-accent:#3b5bdb;"))
+
+// In a window 330 wide: three columns of 100 (as many as fit), the far
+// card grey, each rune in its card's color, the title's glow under it.
+window = app.test().window(330.0, 200.0)
+print(window.text())
+
+// Scrolled 150 down: the title held 8 pixels under the window's top, over
+// the cards (drawn last, cut to the window).
+print(window.wheel(20.0, 100.0, 150.0).text())
