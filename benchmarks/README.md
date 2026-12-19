@@ -427,6 +427,17 @@ The graph proposes the 40 nearest candidates (twice limit + skip when more), and
 
 Rows loaded in bulk after launch (as `vectors.dst` does) are taken in by the graph in the background too, once a search finds more than 1,000 changes waiting: that search and those made meanwhile measure every row. With `vectors.dst`, the first search with `(index)` is now 0.8 ms on SQLite `:memory:` (its build waits for the insert block, then runs during the exact searches), 53 ms on Redis and 207 ms on MongoDB (exact), against 780 ms before on all three.
 
+**Redis references, MongoDB vector search (2026-12-19).** `database.dst` and `vectors.dst` on Redis and MongoDB, µs per call, median of 3, before (main 382b15c) and after:
+
+| step | Redis before | Redis after | MongoDB before | MongoDB after |
+| --- | --: | --: | --: | --: |
+| 500 rows + their references, batched | 14,842 | 5,847 | 4,595 | 4,583 |
+| 500 rows + a lookup per row (rewritten) | 16,542 | 7,593 | 6,299 | 6,612 |
+| insert 2 rows with a vector of 64 | 398 | 206 | 418 | 123 |
+| 10 nearest, `(index)`, graph ready | 683 | 498 | 3,607 | 1,259 |
+
+On Redis each of the 500 accounts was checked against `id IN (500 ids)` by walking the list (250,000 comparisons, each reading two numbers with `strtoll`): the list is now sorted once per statement and searched. The purchases' `limit(500)` read 1,016 rows (twice what it wanted, plus 16); it now reads 516 and doubles only when too few hold. On MongoDB the 40 rows the graph proposes were measured by an aggregation (`$map` and `$sum` per document, about 1.3 ms of the server's CPU a search); they are now read with `find` and measured by the program, as on SQLite and Redis. Both also gain from Floats written as text without printf (Ryu's shortest digits, about 20 times faster) and plain decimals read without `strtod`: a vector's 64 numbers go through text on the way in and out. The last row was measured after waiting for the graph built at launch (above).
+
 ### N+1 (item 161)
 
 The last line, a helper calling `Account.get(Account.id == purchase.account_id)` for each of 500 rows, ran 501 queries before item 161: 2001, 2260, 39338 and 23913 µs. It now runs 2 (the rows, then every account they name with one `IN`): 9 times faster on Postgres, 6 on MariaDB. On SQLite, where a query costs about 4 µs, the bookkeeping per row (finding the row's part of the shared result) makes it 1.35 to 1.5 times slower than the 501 tiny queries were; a reference read (`purchase.account!`, the line above) costs no more than before. A first version wrote the `IN` as `COALESCE(id IN (...), FALSE)`, which no database serves with an index (4800 µs on SQLite); the rewritten query now writes a plain `IN`.
