@@ -123,6 +123,11 @@ fn build(
         .arg(path)
         .env("DESTRIER_DEV_RELOAD", reload_port.to_string())
         .env("DESTRIER_DEV_OUTPUT", &executable)
+        // Optimized less while developing, unless asked otherwise.
+        .env(
+            "DESTRIER_OPTIMIZE",
+            std::env::var("DESTRIER_OPTIMIZE").unwrap_or_else(|_| "light".to_string()),
+        )
         .status();
     if !status.is_ok_and(|status| status.success()) {
         return Vec::new();

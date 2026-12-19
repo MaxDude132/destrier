@@ -524,6 +524,9 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
     };
     // The admin's page, built from the program as loaded.
     let loaded_program = program.clone();
+    // Whether the server will serve files built in: the runtime starts
+    // compiling before they are built.
+    let serves_files = !pages.is_empty() || destrier::admin_page::builds_page(&loaded_program);
     let embedded =
         |loaded_sources: &destrier::source::SourceMap| -> Result<Vec<(String, Vec<u8>)>, ExitCode> {
             // `dst dev` runs servers with a page that reloads itself.
@@ -675,7 +678,7 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
                 .map_or_else(|| "program".into(), |stem| stem.to_owned());
             let output = std::env::var_os("DESTRIER_DEV_OUTPUT").unwrap_or(stem);
             let (files, compiled) =
-                pages_beside_program(&embedded, &program, &checked, &source, key);
+                pages_beside_program(&embedded, &program, &checked, &source, key, serves_files);
             let files = match files {
                 Ok(files) => files,
                 Err(code) => return code,
@@ -704,10 +707,10 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
             let (files, compiled) = if command == "admin-account" {
                 (
                     Ok(Vec::new()),
-                    driver::compile_program(&program, &checked, Some(&source), key),
+                    driver::compile_program(&program, &checked, Some(&source), key, false),
                 )
             } else {
-                pages_beside_program(&embedded, &program, &checked, &source, key)
+                pages_beside_program(&embedded, &program, &checked, &source, key, serves_files)
             };
             let files = match files {
                 Ok(files) => files,
@@ -777,6 +780,7 @@ fn pages_beside_program(
     checked: &destrier::checker::Checked,
     source: &SourceMap,
     key: Option<u64>,
+    serves_files: bool,
 ) -> (PageFiles, Result<driver::ProgramObject, BuildError>) {
     std::thread::scope(|scope| {
         let pages = scope.spawn(|| {
@@ -785,7 +789,7 @@ fn pages_beside_program(
             driver::timed("pages (frontend and admin)", started);
             files
         });
-        let compiled = driver::compile_program(program, checked, Some(source), key);
+        let compiled = driver::compile_program(program, checked, Some(source), key, serves_files);
         let files = pages.join().unwrap_or_else(|_| {
             eprintln!("error: building the pages stopped unexpectedly");
             Err(ExitCode::FAILURE)
