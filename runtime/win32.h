@@ -31,6 +31,10 @@
 #include <stdio.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+#include <signal.h>
+#include <dirent.h>
 
 // Shared libraries.
 #define RTLD_NOW 2
@@ -70,7 +74,8 @@ struct termios {
 #define readlink(path, into, room) (-1)
 
 // C library functions MinGW's C runtime lacks.
-static inline int rand_r(unsigned *seed) {
+#define rand_r destrier_win_rand_r
+static inline int destrier_win_rand_r(unsigned *seed) {
     *seed = *seed * 1103515245u + 12345u;
     return (int)((*seed / 65536u) % 32768u);
 }
@@ -82,7 +87,8 @@ static inline struct tm *destrier_win_localtime_r(const time_t *seconds, struct 
     return localtime_s(parts, seconds) == 0 ? parts : NULL;
 }
 #define localtime_r destrier_win_localtime_r
-static inline char *strndup(const char *text, size_t most) {
+#define strndup destrier_win_strndup
+static inline char *destrier_win_strndup(const char *text, size_t most) {
     size_t length = strnlen(text, most);
     char *copy = malloc(length + 1);
     if (copy != NULL) {
@@ -93,7 +99,8 @@ static inline char *strndup(const char *text, size_t most) {
 }
 // Never freed: the pool's queues live as long as the program.
 #define aligned_alloc(alignment, size) _aligned_malloc((size), (alignment))
-static inline char *mkdtemp(char *pattern) {
+#define mkdtemp destrier_win_mkdtemp
+static inline char *destrier_win_mkdtemp(char *pattern) {
     if (_mktemp_s(pattern, strlen(pattern) + 1) != 0 || _mkdir(pattern) != 0) {
         return NULL;
     }
@@ -101,7 +108,8 @@ static inline char *mkdtemp(char *pattern) {
 }
 
 // Text.
-static inline char *strsep(char **rest, const char *separators) {
+#define strsep destrier_win_strsep
+static inline char *destrier_win_strsep(char **rest, const char *separators) {
     char *start = *rest;
     if (start == NULL) {
         return NULL;
@@ -122,7 +130,8 @@ static inline char *strsep(char **rest, const char *separators) {
 
 // Programs started (ffmpeg): a pid_t holds the process's handle.
 #define SIGKILL 9
-static inline pid_t waitpid(pid_t child, int *status, int options) {
+#define waitpid destrier_win_waitpid
+static inline pid_t destrier_win_waitpid(pid_t child, int *status, int options) {
     (void)options;
     HANDLE process = (HANDLE)(intptr_t)child;
     WaitForSingleObject(process, INFINITE);
@@ -134,7 +143,8 @@ static inline pid_t waitpid(pid_t child, int *status, int options) {
     }
     return child;
 }
-static inline int kill(pid_t child, int signal) {
+#define kill destrier_win_kill
+static inline int destrier_win_kill(pid_t child, int signal) {
     (void)signal;
     return TerminateProcess((HANDLE)(intptr_t)child, 1) ? 0 : -1;
 }
