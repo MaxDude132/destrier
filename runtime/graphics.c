@@ -1999,6 +1999,24 @@ void destrier_graphics_images(List *images) {
     graphics_images_pending = images;
 }
 
+// The requests of the commands the runtime does for the app (`save`,
+// `load`, `remove`; `graphics_requests` in Destrier), gathered until they
+// are done: for each, a line "kind number key_bytes value_bytes", then the
+// key and the value.
+static char *graphics_requests_text = NULL;
+static size_t graphics_requests_length = 0;
+
+void destrier_graphics_requests(String *text) {
+    if (text->length == 0) {
+        return;
+    }
+    graphics_requests_text =
+        realloc(graphics_requests_text, graphics_requests_length + (size_t)text->length + 1);
+    memcpy(graphics_requests_text + graphics_requests_length, text->bytes, (size_t)text->length);
+    graphics_requests_length += (size_t)text->length;
+    graphics_requests_text[graphics_requests_length] = '\0';
+}
+
 // What is clicked at (`x`, `y`) of a surface of `width` by `height` logical
 // pixels drawing `list` with `files` (`graphics_pick` in Destrier): the
 // number of the nearest 3D solid there, as the draw list numbers the solids
@@ -2132,6 +2150,10 @@ void destrier_graphics_next(Closure *handler, Adapter1 adapter) {
 }
 
 // Sends `event` to the app; its answer becomes the frame to show.
+#ifndef DESTRIER_WEB
+static void graphics_serve(void);
+#endif
+
 static void graphics_send(const char *event) {
     if (graphics_handler == NULL) {
         return;
@@ -2155,6 +2177,9 @@ static void graphics_send(const char *event) {
         graphics_images_list = graphics_images_pending;
         graphics_images_pending = NULL;
     }
+#ifndef DESTRIER_WEB
+    graphics_serve();
+#endif
 }
 
 static void graphics_encode_last(double width, double height) {
@@ -2313,6 +2338,24 @@ destrier_graphics_atlas_changed(void) {
 // The title the last frame gave, or "" when it gave none.
 __attribute__((export_name("destrier_graphics_title"))) const char *destrier_graphics_title(void) {
     return graphics_frame.titled ? graphics_frame.title : "";
+}
+
+// The requests gathered since the last call (see `graphics_requests_text`),
+// and how many bytes they take; the page does them, then calls
+// `destrier_graphics_requests_done`.
+__attribute__((export_name("destrier_graphics_requests_text"))) const char *
+destrier_graphics_requests_text(void) {
+    return graphics_requests_text != NULL ? graphics_requests_text : "";
+}
+
+__attribute__((export_name("destrier_graphics_requests_length"))) int32_t
+destrier_graphics_requests_length(void) {
+    return (int32_t)graphics_requests_length;
+}
+
+__attribute__((export_name("destrier_graphics_requests_done"))) void
+destrier_graphics_requests_done(void) {
+    graphics_requests_length = 0;
 }
 
 #else
@@ -3194,8 +3237,149 @@ static void graphics_key_name(uint32_t key, char *out, size_t room) {
     snprintf(out, room, "%s", name);
 }
 
+// ----- Storage (`save`, `load`, `remove`) ---------------------------------------------
+
+// The app's data folder: DESTRIER_APP_DATA when set, else a folder named
+// after the app's title in the system's place for app data.
+static char graphics_data_folder[PATH_MAX];
+
+static void graphics_find_data_folder(const char *title) {
+    const char *given = getenv("DESTRIER_APP_DATA");
+    char name[256];
+    size_t length = 0;
+    for (const char *at = title; *at != '\0' && length < sizeof name - 1; at++) {
+        name[length++] = *at == '/' || *at == '\\' ? '-' : *at;
+    }
+    name[length] = '\0';
+    if (length == 0 || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        snprintf(name, sizeof name, "Destrier");
+    }
+    const char *home = getenv("HOME");
+    if (given != NULL && given[0] != '\0') {
+        snprintf(graphics_data_folder, sizeof graphics_data_folder, "%s", given);
+    } else {
+#ifdef __APPLE__
+        snprintf(graphics_data_folder, sizeof graphics_data_folder,
+                 "%s/Library/Application Support/%s", home != NULL ? home : ".", name);
+#else
+        const char *data = getenv("XDG_DATA_HOME");
+        if (data != NULL && data[0] == '/') {
+            snprintf(graphics_data_folder, sizeof graphics_data_folder, "%s/%s", data, name);
+        } else {
+            snprintf(graphics_data_folder, sizeof graphics_data_folder, "%s/.local/share/%s",
+                     home != NULL ? home : ".", name);
+        }
+#endif
+    }
+}
+
+// The file kept for `key`: its bytes other than letters, digits, "-" and
+// "_" written as "%xx", so that any key names one file of the folder.
+static void graphics_data_path(char *out, size_t room, const char *key, int64_t length) {
+    size_t at = (size_t)snprintf(out, room, "%s/", graphics_data_folder);
+    for (int64_t index = 0; index < length && at + 4 < room; index++) {
+        unsigned char byte = (unsigned char)key[index];
+        if ((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
+            (byte >= '0' && byte <= '9') || byte == '-' || byte == '_') {
+            out[at++] = (char)byte;
+        } else {
+            at += (size_t)snprintf(out + at, room - at, "%%%02x", byte);
+        }
+    }
+    out[at] = '\0';
+}
+
+static void graphics_make_folder(const char *folder) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s", folder);
+    for (char *at = path + 1; *at != '\0'; at++) {
+        if (*at == '/') {
+            *at = '\0';
+            mkdir(path, 0755);
+            *at = '/';
+        }
+    }
+    mkdir(path, 0755);
+}
+
+// Writes `value` for `key`: into a new file, then renamed over the old one,
+// so that a crash leaves the old value or the new one, never half of one.
+static void graphics_store(const char *key, int64_t key_length, const char *value,
+                           int64_t length) {
+    char path[PATH_MAX], temporary[PATH_MAX + 32];
+    graphics_make_folder(graphics_data_folder);
+    graphics_data_path(path, sizeof path, key, key_length);
+    snprintf(temporary, sizeof temporary, "%s.%d.new", path, (int)getpid());
+    FILE *file = fopen(temporary, "wb");
+    if (file == NULL) {
+        fprintf(stderr, "graphics: cannot save in %s: %s\n", graphics_data_folder, strerror(errno));
+        return;
+    }
+    bool written = fwrite(value, 1, (size_t)length, file) == (size_t)length;
+    written = fflush(file) == 0 && written;
+    written = fsync(fileno(file)) == 0 && written;
+    written = fclose(file) == 0 && written;
+    if (!written || rename(temporary, path) != 0) {
+        fprintf(stderr, "graphics: cannot save in %s: %s\n", graphics_data_folder, strerror(errno));
+        unlink(temporary);
+    }
+}
+
+// Does the requests gathered so far, and sends the answers of `load`;
+// those may make more requests, done in turn.
+static void graphics_serve(void) {
+    while (graphics_requests_length > 0) {
+        char *text = graphics_requests_text;
+        size_t length = graphics_requests_length;
+        graphics_requests_text = NULL;
+        graphics_requests_length = 0;
+        size_t at = 0;
+        while (at < length) {
+            char kind[16];
+            long long number = 0, key_length = 0, value_length = 0;
+            int used = 0;
+            if (sscanf(text + at, "%15s %lld %lld %lld\n%n", kind, &number, &key_length,
+                       &value_length, &used) != 4 ||
+                used <= 0 || key_length < 0 || value_length < 0 ||
+                at + (size_t)used + (size_t)key_length + (size_t)value_length > length) {
+                break;
+            }
+            const char *key = text + at + used;
+            const char *value = key + key_length;
+            at += (size_t)used + (size_t)key_length + (size_t)value_length;
+            char path[PATH_MAX];
+            graphics_data_path(path, sizeof path, key, key_length);
+            if (strcmp(kind, "save") == 0) {
+                graphics_store(key, key_length, value, value_length);
+            } else if (strcmp(kind, "remove") == 0) {
+                unlink(path);
+            } else if (strcmp(kind, "load") == 0) {
+                FILE *file = fopen(path, "rb");
+                char *event = NULL;
+                if (file == NULL) {
+                    event = malloc(64);
+                    snprintf(event, 64, "loaded\n%lld\n0", number);
+                } else {
+                    fseek(file, 0, SEEK_END);
+                    long size = ftell(file);
+                    fseek(file, 0, SEEK_SET);
+                    event = malloc((size_t)(size > 0 ? size : 0) + 64);
+                    int head = snprintf(event, 64, "loaded\n%lld\n1\n", number);
+                    size_t read = size > 0 ? fread(event + head, 1, (size_t)size, file) : 0;
+                    event[head + (int)read] = '\0';
+                    fclose(file);
+                }
+                graphics_send(event);
+                free(event);
+            }
+        }
+        free(text);
+    }
+}
+
 void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
     GraphicsSettings settings = graphics_settings_read(text);
+    graphics_find_data_folder(settings.title);
     destrier_graphics_next(handler, adapter);
     const char *capture = getenv("DESTRIER_GRAPHICS_CAPTURE");
     graphics_load_wgpu();

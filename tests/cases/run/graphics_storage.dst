@@ -1,0 +1,51 @@
+// Apps keep data between runs: `save`, `load` and `remove`, the same as
+// pages'. A test runs the app's first commands and keeps storage in memory,
+// filled in as given.
+from graphics import App, Scene, Step, Command, scene, save, load, remove
+
+class Game {
+    ink: Int = 0
+    note: String = "new game"
+}
+
+enum Msg {
+    Loaded { saved: String? }
+    Write
+    Forget
+}
+
+fun draw(game: Game) -> Scene<Msg> {
+    scene {}
+}
+
+fun update(game: Game, message: Msg) -> Step<Game, Msg> {
+    match message {
+        Msg.Loaded { saved } => match saved {
+            none => Step(game.with(note = "nothing saved"))
+            text => Step(game.with(ink = text.to_int() ?? 0, note = "loaded"))
+        }
+        Msg.Write => Step(game.with(ink = game.ink + 1), [save("ink", "{game.ink + 1}")])
+        Msg.Forget => Step(game, [remove("ink"), load("ink", Msg.Loaded)])
+    }
+}
+
+fun shown(game: Game) -> String {
+    "{game.ink} ({game.note})"
+}
+
+app = App(Game(), draw, update, run = [load("ink", Msg.Loaded)])
+
+// Nothing kept: `load` gives none.
+fresh = app.test()
+print(shown(fresh.state))
+// A save from an earlier run is loaded at start.
+old = app.test(storage = ["ink" -> "41"].to_map())
+print(shown(old.state))
+// `save` keeps the value: a later `load` reads it.
+written = old.send(Msg.Write).send(Msg.Write)
+print("{written.storage.get("ink") ?? "-"} {shown(written.state)}")
+// `remove` forgets it.
+forgot = written.send(Msg.Forget)
+print("{forgot.storage.get("ink") ?? "-"} {shown(forgot.state)}")
+// Storage commands are done, not left in `run`.
+print(forgot.run.length())

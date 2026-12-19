@@ -6077,6 +6077,7 @@ impl Checker {
                 Type::Unit,
             ),
             "sound_wait" => (vec![("channel".to_string(), Type::String)], Type::Unit),
+            "graphics_requests" => (vec![("text".to_string(), Type::String)], Type::Unit),
             "graphics_images" => (
                 vec![("images".to_string(), Type::List(Box::new(Type::Bytes)))],
                 Type::Unit,

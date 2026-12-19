@@ -1311,6 +1311,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "bytes_text" => vec!["bytes".into()],
             "asset" => vec!["path".into()],
             "graphics_images" => vec!["images".into()],
+            "graphics_requests" => vec!["text".into()],
             "sound_kind" => vec!["file".into()],
             "sound_run" => vec!["numbers".into(), "files".into(), "names".into()],
             "sound_wait" => vec!["channel".into()],
@@ -1890,6 +1891,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let [images] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
                 self.call_runtime("destrier_graphics_images", &[images.value])?;
                 self.release(images.value, &images.ty)?;
+                unit
+            }
+            "graphics_requests" => {
+                let [text] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
+                self.call_runtime("destrier_graphics_requests", &[text.value])?;
+                self.release(text.value, &text.ty)?;
                 unit
             }
             // The same object, as the server's protocol text.

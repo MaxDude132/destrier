@@ -661,6 +661,12 @@ enum Command<M> {
     Send { message: M }
     // Plays or stops sounds (`play`, `stop` and `volume` of `sound`).
     Sound { sound: SoundCommand }
+    // Keeps `value` under `key` between runs (see `save`).
+    Save { key: String, value: String }
+    // Reads what is kept under `key` and sends `done` of it (see `load`).
+    Load { key: String, done: (String?) -> M }
+    // Forgets what is kept under `key`.
+    Remove { key: String }
 
     // A sound command, as one of the app's: `[play(asset("ding.ogg"))]`.
     fun from(sound: SoundCommand) -> Command<M> {
@@ -678,6 +684,24 @@ fun title<M>(text: String) -> Command<M> {
 
 fun send<M>(message: M) -> Command<M> {
     Command.Send(message)
+}
+
+// Keeps `value` under `key` between runs: in a page, in the browser's
+// local storage, as `browser`'s `save` does; on the desktop, in a file of
+// the app's data folder, written whole or not at all.
+fun save<M>(key: String, value: String) -> Command<M> {
+    Command.Save(key, value)
+}
+
+// Reads what `save` kept under `key` and sends `done` of it (`none` when
+// nothing is kept there).
+fun load<M>(key: String, done: (String?) -> M) -> Command<M> {
+    Command.Load(key, done)
+}
+
+// Forgets what `save` kept under `key`.
+fun remove<M>(key: String) -> Command<M> {
+    Command.Remove(key)
 }
 
 // What `update` gives: the next state, and commands to run.
@@ -721,9 +745,12 @@ class App<S, M> {
     }
 
     // The app without a window, for tests: send it messages and events,
-    // and look at its state and scene.
-    fun test() -> AppTest<S, M> {
-        AppTest(self, self.state, Size(self.width.to_float(), self.height.to_float()), [])
+    // and look at its state and scene. It starts as the app does (its `run`
+    // commands done), with `storage` as what `save` kept before.
+    fun test(storage: Map<String, String> = Map()) -> AppTest<S, M> {
+        size = Size(self.width.to_float(), self.height.to_float())
+        started = settle(self, Step(self.state, self.run))
+        served(AppTest(self, started.state, size, started.run, storage))
     }
 }
 
@@ -733,12 +760,14 @@ class AppTest<S, M> {
     app: App<S, M>
     state: S
     size: Size
-    // The commands the last update gave.
+    // The commands the last update gave (but those `storage` answers).
     run: List<Command<M>>
+    // What `save` kept, by key.
+    storage: Map<String, String> = Map()
 
     fun send(message: M) -> AppTest<S, M> {
         step = settle(self.app, Step(self.state, [Command.Send(message)]))
-        AppTest(self.app, step.state, self.size, step.run)
+        served(self.with(state = step.state, run = step.run))
     }
 
     // The app after `count` frames of `seconds` each (none without
@@ -772,12 +801,12 @@ class AppTest<S, M> {
     // `on_click` gets it, then `on_pointer_down`.
     fun click(x: Float, y: Float) -> AppTest<S, M> {
         running = react_to(Running(self.app, self.state, self.size, []), "pointer_down\n{x}\n{y}\n1")
-        AppTest(self.app, running.state, self.size, running.run)
+        served(self.with(state = running.state, run = running.run))
     }
 
     fun pointer_move(x: Float, y: Float) -> AppTest<S, M> {
         running = react_to(Running(self.app, self.state, self.size, []), "pointer_move\n{x}\n{y}")
-        AppTest(self.app, running.state, self.size, running.run)
+        served(self.with(state = running.state, run = running.run))
     }
 
     // The draw list the runtime would get for this state.
@@ -791,13 +820,62 @@ class AppTest<S, M> {
     }
 }
 
-// A running app: the app, its state, the size it is drawn at, and the
-// commands of the last update (sent with the next frame).
+// A test's app after its storage commands: what `save` and `remove` do to
+// its storage, and the messages `load` sends.
+private fun served<S, M>(test: AppTest<S, M>) -> AppTest<S, M> {
+    fun serve(sofar: AppTest<S, M>, command: Command<M>) -> AppTest<S, M> {
+        match command {
+            Command.Save { key, value } => sofar.with(storage = sofar.storage.with(key, value))
+            Command.Remove { key } => sofar.with(storage = sofar.storage.without(key))
+            Command.Load { key, done } => {
+                step = settle(sofar.app, Step(sofar.state, [Command.Send(done(sofar.storage.get(key)))]))
+                served(sofar.with(state = step.state, run = sofar.run + step.run))
+            }
+            _ => sofar.with(run = sofar.run.append(command))
+        }
+    }
+    none_yet: List<Command<M>> = []
+    test.run.fold(test.with(run = none_yet), serve)
+}
+
+// A running app: the app, its state, the size it is drawn at, the
+// commands of the last update (sent with the next frame), and the commands
+// waiting for an answer, by number.
 private class Running<S, M> {
     app: App<S, M>
     state: S
     size: Size
     run: List<Command<M>>
+    waiting: Map<Int, Command<M>> = Map()
+    next_id: Int = 0
+}
+
+// The requests of the commands the runtime does for the app (`save`,
+// `load`, `remove`), as text: for each, a line "kind number key_bytes
+// value_bytes", then the key and the value. The commands that answer wait,
+// by number, in the running app it gives.
+private class Requests<S, M> {
+    running: Running<S, M>
+    text: String
+}
+
+private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
+    fun request(kind: String, number: Int, key: String, value: String) -> String {
+        "{kind} {number} {key.to_bytes().length()} {value.to_bytes().length()}\n{key}{value}"
+    }
+    fun add(sofar: Requests<S, M>, command: Command<M>) -> Requests<S, M> {
+        at = sofar.running.next_id
+        match command {
+            Command.Save { key, value } => sofar.with(text = sofar.text + request("save", 0, key, value))
+            Command.Remove { key } => sofar.with(text = sofar.text + request("remove", 0, key, ""))
+            Command.Load { key, .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("load", at, key, ""))
+            }
+            _ => sofar
+        }
+    }
+    running.run.fold(Requests(running, ""), add)
 }
 
 // The state after `step`, its `Send` commands handled; the other commands.
@@ -819,9 +897,11 @@ private fun settle<S, M>(app: App<S, M>, step: Step<S, M>) -> Step<S, M> {
 private fun app_handler<S, M>(running: Running<S, M>) -> (String) -> List<Float> {
     fun react(event: String) -> List<Float> {
         next = react_to(running, event)
-        graphics_next(app_handler(next.with(run = [])))
+        asked = requests(next)
+        graphics_next(app_handler(asked.running.with(run = [])))
         encoded = encode(running.app.draw(next.state), next.size)
         graphics_images(encoded.images)
+        graphics_requests(asked.text)
         perform(sounds_in(next.run))
         encoded.numbers + commands_list(next.run)
     }
@@ -867,6 +947,15 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
             none => none
             make => make(resized)
         }
+        // "loaded number found value": what `load` asked for.
+        "loaded" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.Load { key, done } => {
+                found = lines.get(2) ?? "" == "1"
+                value: String? = if found { lines.skip(3).join("\n") } else { none }
+                done(value)
+            }
+            _ => none
+        }
         _ => none
     }
     size = if kind == "start" || kind == "resize" { resized } else { running.size }
@@ -882,7 +971,8 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
         given => Step(running.state, running.run + clicks + [Command.Send(given)])
     }
     step = settle(app, sent)
-    Running(app, step.state, size, step.run)
+    waiting = if kind == "loaded" { running.waiting.without((lines.get(1) ?? "").to_int() ?? -1) } else { running.waiting }
+    Running(app, step.state, size, step.run, waiting, running.next_id)
 }
 
 // ----- The draw list -----------------------------------------------------------------
@@ -1210,6 +1300,7 @@ private fun commands_list<M>(commands: List<Command<M>>) -> List<Float> {
             }
             Command.Send { message } => done
             Command.Sound { sound } => done
+            _ => done
         }
     }
     none_yet: List<Float> = []

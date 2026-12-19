@@ -90,6 +90,7 @@ built spinning_cube-web
 | `on_key_down`, `on_key_up` | `(Key) -> M`: a key pressed or released (repeats are left out). |
 | `on_pointer_down`, `on_pointer_up`, `on_pointer_move` | `(Point) -> M`: the mouse or a finger, in logical pixels from the top left. |
 | `on_resize` | `(Size) -> M`: the window or page changed size. |
+| `run` | Commands done as the app starts, as if `update` had given them (`run = [load("save", Msg.Loaded)]`). |
 
 `.start()` opens the window and runs the app until the window is closed or `update` gives `quit()`.
 
@@ -98,7 +99,41 @@ built spinning_cube-web
 - `title(text)`: sets the window's title (the page's in a browser);
 - `quit()`: closes the window and ends the program (nothing in a page);
 - `send(message)`: runs `update` again right away with `message`;
-- `play(file)`, `stop(channel)` and `volume(level)` of the [sound](sound.md) module: sounds and music.
+- `play(file)`, `stop(channel)` and `volume(level)` of the [sound](sound.md) module: sounds and music;
+- `save(key, value)`, `load(key, done)` and `remove(key)`: data kept between runs (see below).
+
+### Keeping data between runs
+
+`save(key, value)` keeps a string under a key, `load(key, done)` reads it back and sends `done(value)` (a `String?`: `none` when nothing is kept), and `remove(key)` forgets it. They are the same commands as a page's, so a game saves its state as JSON with `to_json` and reads it with `parse<T>`, and loads it at start with `run`:
+
+```destrier
+from graphics import App, Scene, Step, scene, save, load
+
+enum Msg {
+    Loaded { saved: String? }
+    Earn
+}
+
+fun draw(ink: Int) -> Scene<Msg> {
+    scene {}
+}
+
+fun update(ink: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Loaded { saved } => Step((saved ?? "0").to_int() ?? 0)
+        Msg.Earn => Step(ink + 1, [save("ink", "{ink + 1}")])
+    }
+}
+
+app = App(0, draw, update, run = [load("ink", Msg.Loaded)])
+print(app.test(storage = ["ink" -> "41"].to_map()).send(Msg.Earn).storage.get("ink") ?? "")
+```
+
+```text output
+42
+```
+
+In a page, the data is in the browser's local storage, as a page's `save` keeps it. On the desktop, each key is a file of the app's data folder: `~/Library/Application Support/<title>` on macOS, `$XDG_DATA_HOME/<title>` (or `~/.local/share/<title>`) on Linux, named after the app's `title`, or the folder `DESTRIER_APP_DATA` names. A save is written to a new file renamed over the old one, so a crash leaves the old value or the new one, never half of one. `load`'s answer comes as the next message, right after the update that asked for it.
 
 `Key` is an enum: `Left`, `Right`, `Up`, `Down`, `Space`, `Enter`, `Escape`, `Tab`, `Backspace`, `Shift`, `Control`, `Alt`, `Meta`, `Letter { letter }` (`"a"` to `"z"`, lowercase whatever the Shift key), `Digit { digit }`, and `Other { name }` for the rest (`"F1"`, `"Delete"`, ...). The same keys come in a window and in a page.
 
@@ -384,7 +419,7 @@ print(app.test().frames(60).send(Msg.Clicked).state.clicks)
 1
 ```
 
-`send(message)`, `frames(count, seconds = 1/60)`, `key_down(key)`, `key_up(key)`, `click(x, y)` and `pointer_move(x, y)` each give the test after it; `state` is the state, `scene()` the scene `draw` gives, `scene_text()` that scene as text, and `draw_list()` the numbers the GPU is sent (see below).
+`app.test(storage = ...)` starts the test as the app starts, its `run` commands done, with `storage` (a `Map<String, String>`) as what `save` kept before; the test keeps storage in memory, in its `storage` field. `send(message)`, `frames(count, seconds = 1/60)`, `key_down(key)`, `key_up(key)`, `click(x, y)` and `pointer_move(x, y)` each give the test after it; `state` is the state, `scene()` the scene `draw` gives, `scene_text()` that scene as text, and `draw_list()` the numbers the GPU is sent (see below).
 
 `scene_text` (also a function: `scene_text(scene)`) writes one item a line, a group's items indented under it, colors in hex, numbers without trailing zeros and images by their size, so that a test can compare a whole scene at once:
 

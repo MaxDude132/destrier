@@ -377,3 +377,51 @@ fn the_quiz_plays_its_tune_as_it_draws() {
         .fold(0.0f32, |most, sample| most.max(sample.abs()));
     assert!(peak > 0.1 && peak < 0.25, "{peak}");
 }
+
+#[test]
+fn an_app_keeps_what_it_saves_between_runs() {
+    let work = work("saves");
+    std::fs::write(
+        work.join("count.dst"),
+        r##"from graphics import App, Scene, Step, Color, scene, save, load
+
+enum Msg {
+    Loaded { saved: String? }
+    Tick { seconds: Float }
+}
+
+fun draw(count: Int) -> Scene<Msg> {
+    scene(background = if count >= 1 { Color.hex("#00ff00") } else { Color.hex("#ff0000") }) {}
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Loaded { saved } => Step((saved ?? "0").to_int() ?? 0)
+        Msg.Tick { seconds } => Step(count, [save("count", "{count + 1}")])
+    }
+}
+
+App(0, draw, update, width = 64, height = 64, on_frame = Msg.Tick, run = [load("count", Msg.Loaded)]).start()
+"##,
+    )
+    .unwrap();
+    let data = work.join("data");
+    let variables = [("DESTRIER_APP_DATA", data.as_path())];
+    // The first run finds nothing (red) and saves 1; the second loads it
+    // (green) and saves 2.
+    let Some(first) = capture_with(&work, "count.dst", 1, &variables) else {
+        return;
+    };
+    assert!(near(first.at(32, 32), [0xff, 0, 0], 2));
+    assert_eq!(std::fs::read_to_string(data.join("count")).unwrap(), "1");
+    let second = capture_with(&work, "count.dst", 1, &variables).unwrap();
+    assert!(near(second.at(32, 32), [0, 0xff, 0], 2));
+    assert_eq!(std::fs::read_to_string(data.join("count")).unwrap(), "2");
+    // Saves are written to a new file renamed over the old one: none is
+    // left behind.
+    let files: Vec<_> = std::fs::read_dir(&data)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(files, ["count"]);
+}

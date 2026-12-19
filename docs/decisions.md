@@ -153,5 +153,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Graphics stage 6: `canvas(scene, width, height)` shows a scene in a page as an `Html<M>` element, its clicks sent to the page's `update` | 2026-12-19 | [item 191](spec-questions.md#item-191) |
 | Graphics stage 7: the `sound` module: `play`, `stop` and `volume` commands for apps and pages (`perform` and `wait` in other programs), WAV and Ogg Vorbis mixed by the runtime, named channels, SDL3 or Web Audio | 2026-12-19 | [item 192](spec-questions.md#item-192) |
 | Graphics stage 8: `dst bundle` (a macOS `.app` or a Linux folder with a menu entry, holding SDL3 and wgpu-native and the icon) and `dst dev` opening an app's window again after each save | 2026-12-19 | [item 193](spec-questions.md#item-193) |
+| Apps keep data between runs with `save`, `load` and `remove` (local storage in a page, one file per key in the app's data folder on the desktop); `app.test(storage = ...)` runs `run` and keeps storage in memory | 2026-12-19 | [item 194](spec-questions.md#item-194) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

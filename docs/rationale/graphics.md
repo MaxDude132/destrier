@@ -80,6 +80,10 @@ The icon is one square PNG. macOS reads PNG images inside `.icns` files and scal
 
 `dst dev` on an app opens its window and opens it again after each save, as it restarts a server: the app starts from its first state, since a program's state cannot outlive the program.
 
+## Data kept between runs
+
+Apps keep data with the commands pages already have, `save`, `load` and `remove`, so that a game's code moves between a page and an app unchanged, and so that `update` stays pure: `load`'s value comes back as a message. The runtime does them after the update, in local storage in a browser and in one file per key on the desktop; `load` is answered at once (local storage and small files are quick), as the next message. A key is a file of its own, written to a new file and renamed, so that a save never leaves half a file and several keys never compete for one. The data folder is named after the app's title, the one name every app has; `DESTRIER_APP_DATA` sets it for tests and for apps that want their own place. In tests, storage is a map in the test, filled in as the test starts, so that loading an old save is a test like any other.
+
 ## What comes next
 
 Widgets. The plan, with the reasons for each choice, is in the design document of 2026-12-18; each stage is its own change.

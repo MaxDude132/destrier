@@ -1585,6 +1585,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             "destrier_graphics_run" => void.fn_type(&[pointer, pointer, pointer], false),
             "destrier_graphics_images" => void.fn_type(&[pointer], false),
+            "destrier_graphics_requests" => void.fn_type(&[pointer], false),
             "destrier_sound_kind" => self.context.i64_type().fn_type(&[pointer], false),
             "destrier_sound_run" => void.fn_type(&[pointer, pointer, pointer], false),
             "destrier_sound_wait" => void.fn_type(&[pointer], false),

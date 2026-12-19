@@ -1142,10 +1142,41 @@ async function runApp(instance, memory, root, settings) {
       stopped = true;
       return;
     }
+    serve();
     if (segmentCount < 0) return;
     const titled = cText(memory, exports.destrier_graphics_title());
     if (titled) page.title = titled;
     pending = segmentCount;
+  };
+  // The requests of `save`, `load` and `remove` (see `graphics_requests_text`
+  // in runtime/graphics.c): kept in local storage, as a page's are; what
+  // `load` reads comes back as an event.
+  const serve = () => {
+    const length = exports.destrier_graphics_requests_length();
+    if (length === 0) return;
+    const bytes = new Uint8Array(memory().buffer, exports.destrier_graphics_requests_text(), length).slice();
+    exports.destrier_graphics_requests_done();
+    let at = 0;
+    while (at < bytes.length) {
+      const end = bytes.indexOf(10, at);
+      if (end < 0) break;
+      const [kind, number, keyLength, valueLength] = decoder.decode(bytes.subarray(at, end)).split(" ");
+      const keyEnd = end + 1 + Number(keyLength);
+      const key = decoder.decode(bytes.subarray(end + 1, keyEnd));
+      const value = decoder.decode(bytes.subarray(keyEnd, keyEnd + Number(valueLength)));
+      at = keyEnd + Number(valueLength);
+      if (kind === "save") {
+        localStorage.setItem(key, value);
+      } else if (kind === "remove") {
+        localStorage.removeItem(key);
+      } else if (kind === "load") {
+        const found = localStorage.getItem(key);
+        queueMicrotask(() => {
+          send(found === null ? `loaded\n${number}\n0` : `loaded\n${number}\n1\n${found}`);
+          requestAnimationFrame(show);
+        });
+      }
+    }
   };
   const show = () => {
     if (pending !== false && !stopped) {
