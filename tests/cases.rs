@@ -343,7 +343,10 @@ fn run_program_on(
     match read(&errors_path) {
         Some(expected_errors) => {
             if ran.success {
-                return Err("expected the program to fail, but it succeeded".to_string());
+                return Err(format!(
+                    "expected the program to fail, but it succeeded; it wrote to standard error:\n{}",
+                    ran.stderr
+                ));
             }
             compare("standard error", &expected_errors, &ran.stderr)?;
         }

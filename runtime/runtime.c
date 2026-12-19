@@ -5767,26 +5767,46 @@ static struct {
     IcuClose close;
 } icu;
 
+// Why the zones cannot come from ICU (NULL when they can, or before
+// `icu_load`).
+static const char *icu_missing;
+
 static bool icu_load(void) {
     if (!icu.loaded) {
         icu.loaded = true;
+        // `icu.dll` from Windows 10 1903; `icuin.dll` before it.
         HMODULE library = LoadLibraryA("icu.dll");
-        if (library != NULL) {
-            icu.open = (IcuOpen)(void *)GetProcAddress(library, "ucal_open");
-            icu.set_millis = (IcuSetMillis)(void *)GetProcAddress(library, "ucal_setMillis");
-            icu.get = (IcuGet)(void *)GetProcAddress(library, "ucal_get");
-            icu.transition = (IcuTransition)(void *)GetProcAddress(
-                library, "ucal_getTimeZoneTransitionDate");
-            icu.canonical =
-                (IcuCanonical)(void *)GetProcAddress(library, "ucal_getCanonicalTimeZoneID");
-            icu.default_zone =
-                (IcuDefault)(void *)GetProcAddress(library, "ucal_getDefaultTimeZone");
-            icu.close = (IcuClose)(void *)GetProcAddress(library, "ucal_close");
+        if (library == NULL) {
+            library = LoadLibraryA("icuin.dll");
         }
+        if (library == NULL) {
+            icu_missing = "Windows keeps no time zone files, and this one has no ICU (icu.dll)";
+            return false;
+        }
+        static const char *const names[] = {
+            "ucal_open", "ucal_setMillis", "ucal_get", "ucal_getTimeZoneTransitionDate",
+            "ucal_getCanonicalTimeZoneID", "ucal_getDefaultTimeZone", "ucal_close",
+        };
+        void *found[7];
+        for (int index = 0; index < 7; index++) {
+            found[index] = (void *)GetProcAddress(library, names[index]);
+            if (found[index] == NULL) {
+                static char message[128];
+                snprintf(message, sizeof message, "this Windows's ICU has no `%s`",
+                         names[index]);
+                icu_missing = message;
+                return false;
+            }
+        }
+        icu.open = (IcuOpen)found[0];
+        icu.set_millis = (IcuSetMillis)found[1];
+        icu.get = (IcuGet)found[2];
+        icu.transition = (IcuTransition)found[3];
+        icu.canonical = (IcuCanonical)found[4];
+        icu.default_zone = (IcuDefault)found[5];
+        icu.close = (IcuClose)found[6];
     }
-    return icu.open != NULL && icu.set_millis != NULL && icu.get != NULL &&
-           icu.transition != NULL && icu.canonical != NULL && icu.default_zone != NULL &&
-           icu.close != NULL;
+    return icu_missing == NULL;
 }
 
 // The offset from UTC, in seconds, where `calendar` stands.
@@ -5881,6 +5901,11 @@ List *destrier_zone_data(String *path, const TypeInfo *info, String **error) {
             }
             free(zone.moments);
             free(zone.offsets);
+            struct stat folder;
+            if (icu_missing != NULL && stat("/usr/share/zoneinfo", &folder) != 0) {
+                *error = string_from_c(icu_missing);
+                return NULL;
+            }
         }
 #endif
         *error = string_from_c(strerror(problem));
@@ -14368,5 +14393,10 @@ int32_t destrier_main(void (*script)(void), int32_t argument_count, char **argum
         script();
     }
     pthread_attr_destroy(&attributes);
+#ifdef DESTRIER_WINDOWS
+    // Through `exit`, so a thread already leaving keeps its code.
+    exit(destrier_finish());
+#else
     return destrier_finish();
+#endif
 }
