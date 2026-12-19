@@ -32,6 +32,7 @@
 //! filled in: classes have no meaning off the web.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::OnceLock;
 
 use crate::parser;
@@ -151,7 +152,7 @@ fn elements() -> HashSet<String> {
 
 /// The text with its browser elements rewritten as widgets. `None` when
 /// the file has none (or does not parse).
-pub fn migrate(text: &str) -> Option<Migrated> {
+pub fn migrate(text: &str, folder: &Path) -> Option<Migrated> {
     if !text.contains("browser") && !text.contains("canvas") {
         return None;
     }
@@ -233,8 +234,24 @@ pub fn migrate(text: &str) -> Option<Migrated> {
     if rewriter.count == 0 {
         return None;
     }
+    // The classes' looks, from the site's stylesheets.
+    let classes: Vec<String> = rewriter
+        .styles
+        .iter()
+        .map(|(class, _)| class.clone())
+        .collect();
+    let looks = if classes.is_empty() {
+        Default::default()
+    } else {
+        crate::css_styles::class_looks(&crate::css_styles::stylesheets(folder), &classes)
+    };
     if !rewriter.styles.is_empty() {
         rewriter.use_name("Style");
+    }
+    for look in looks.values() {
+        for name in look.style().1 {
+            rewriter.use_name(name);
+        }
     }
     let clashes = rewriter.imports(&mut program);
     if !clashes.is_empty() {
@@ -252,10 +269,7 @@ pub fn migrate(text: &str) -> Option<Migrated> {
     }
     let mut formatted = crate::format::format_program(&program, text);
     for (class, function) in &rewriter.styles {
-        formatted.push_str(&format!(
-            "\n// The look of the CSS class \"{class}\", written by `dst fix`: fill it in.\n\
-             fun {function}() -> Style {{\n    Style()\n}}\n"
-        ));
+        formatted.push_str(&style_function(class, function, looks.get(class)));
     }
     Some(Migrated::Done(formatted, rewriter.count))
 }
@@ -1562,4 +1576,69 @@ fn same(left: &Expression, right: &Expression) -> bool {
         }
         _ => false,
     }
+}
+
+/// The function giving the look of the CSS class `class`: filled from the
+/// stylesheets when they have it, empty (to fill in) otherwise.
+fn style_function(
+    class: &str,
+    function: &str,
+    look: Option<&crate::css_styles::ClassLook>,
+) -> String {
+    let Some(look) = look.filter(|look| !look.is_empty() || !look.left_out.is_empty()) else {
+        return format!(
+            "\n// The look of the CSS class \"{class}\", written by `dst fix`: fill it in.\n\
+             fun {function}() -> Style {{\n    Style()\n}}\n"
+        );
+    };
+    let mut text = format!(
+        "\n// The look of the CSS class \"{class}\" ({}), written by `dst fix`.\n",
+        look.files.join(", ")
+    );
+    if !look.left_out.is_empty() {
+        let mut line = "// Not carried over:".to_string();
+        for (index, part) in look.left_out.iter().enumerate() {
+            let piece = if index + 1 < look.left_out.len() {
+                format!(" {part};")
+            } else {
+                format!(" {part}")
+            };
+            if line.len() + piece.len() > 96 {
+                text.push_str(&line);
+                text.push('\n');
+                line = "//".to_string();
+            }
+            line.push_str(&piece);
+        }
+        text.push_str(&line);
+        text.push('\n');
+    }
+    let (style, _) = look.style();
+    let body = if style.len() + 4 <= 100 {
+        format!("    {style}")
+    } else {
+        // One value a line.
+        let inner = &style["Style(".len()..style.len() - 1];
+        let mut lines = vec!["    Style(".to_string()];
+        let mut depth = 0;
+        let mut current = String::new();
+        for character in inner.chars() {
+            match character {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            if character == ',' && depth == 0 {
+                lines.push(format!("        {},", current.trim()));
+                current.clear();
+            } else {
+                current.push(character);
+            }
+        }
+        lines.push(format!("        {},", current.trim()));
+        lines.push("    )".to_string());
+        lines.join("\n")
+    };
+    text.push_str(&format!("fun {function}() -> Style {{\n{body}\n}}\n"));
+    text
 }

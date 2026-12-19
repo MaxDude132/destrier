@@ -494,3 +494,54 @@ fun grid_style() -> Style {
     assert_eq!(count, 11);
     assert_eq!(fix_destrier(&path, &fixed), (after.to_string(), 0));
 }
+
+#[test]
+fn fills_class_looks_from_the_sites_stylesheets() {
+    // Spec item 211: a class's function gets the look its stylesheet gives
+    // it (states and narrow screens too), naming what has no widget value.
+    let path = place("looks");
+    let folder = path.parent().unwrap();
+    std::fs::create_dir_all(folder.join("static")).unwrap();
+    std::fs::write(
+        folder.join("static/site.css"),
+        ".card { padding: 16px; background: #fff; border-radius: 8px; display: flex; }\n\
+         .card:hover { box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2); }\n\
+         @media (max-width: 600px) { .card { padding: 8px; } }\n\
+         .title { font-weight: 700; color: #333; }\n",
+    )
+    .unwrap();
+    let before = r##"from browser import Html, div, h1
+
+fun view(name: String) -> Html<String> {
+    div(classes = "card") {
+        h1(classes = "title") { name }
+    }
+}
+"##;
+    let after = r##"from ui import Ui, Style, Color, heading, column
+
+fun view(name: String) -> Ui<String> {
+    column(style = card_style()) {
+        heading(name, style = title_style())
+    }
+}
+
+// The look of the CSS class "title" (static/site.css), written by `dst fix`.
+fun title_style() -> Style {
+    Style(bold = true, color = Color.hex("#333333"))
+}
+
+// The look of the CSS class "card" (static/site.css), written by `dst fix`.
+// Not carried over: display: flex
+fun card_style() -> Style {
+    Style(
+        padding = 16,
+        background = Color.hex("#ffffff"),
+        corner = 8,
+        hover = Style(shadow = 2),
+        narrow = Style(padding = 8),
+    )
+}
+"##;
+    assert_eq!(fix_destrier(&path, before), (after.to_string(), 2));
+}

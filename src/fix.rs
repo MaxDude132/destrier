@@ -29,7 +29,7 @@ pub fn fix_destrier(path: &Path, text: &str) -> (String, usize) {
         text = migrated;
         applied += count;
     }
-    match crate::widgets_fix::migrate(&text) {
+    match crate::widgets_fix::migrate(&text, &root) {
         Some(crate::widgets_fix::Migrated::Done(migrated, count)) => {
             text = migrated;
             applied += count;
