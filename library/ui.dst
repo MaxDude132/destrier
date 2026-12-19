@@ -37,12 +37,23 @@
 // program wants to handle (hover, the caret, scroll offsets) is kept by the
 // renderer.
 
-from graphics import Color
+from graphics import Color,
+    Point,
+    Size,
+    Area,
+    Scene,
+    Drawing,
+    Click,
+    Stroke,
+    TextStyle,
+    text_size,
+    scene_text
+from graphics import App as Window, Step as Moved, Command as Order, Align as Lined, Key, Every
 from browser import Html, Attribute, Handler, Page, PageRoute, PageTest, Location, Head, HeadTag
 from browser import Step, Command, Fetched, FormProblem, url_for, html_text
 from browser import fetch, upload, after, save, load, remove, title, language, go, replace, back
 from browser import set_meta, status, meta, meta_property, stylesheet, icon, script
-from browser import inline_script, inline_style, head_tag
+from browser import inline_script, inline_style, head_tag, locate
 
 // ----- Widgets ------------------------------------------------------------------
 
@@ -763,7 +774,9 @@ class App<S, M> {
 
     // Shows the app and runs it until it is closed.
     fun start() -> () {
-        self.page().start()
+        // In a window natively; in the page on the web, and when rendered
+        // ahead.
+        if ui_target() == 0 { desktop(self) } else { self.page().start() }
     }
 
     // The app without a screen, for tests: send it messages, click its
@@ -828,14 +841,7 @@ class AppTest<S, M> {
 
     // What the app shows now: its route's view, or its own.
     fun view() -> Ui<M> {
-        location = self.location
-        fun matching(route: Route<S, M>) -> Bool {
-            route.path == location.route
-        }
-        match self.app.routes.filter(matching).first() {
-            none => self.app.view(self.state)
-            route => route.show(self.state, location) ?? self.app.view(self.state)
-        }
+        view_at(self.app, self.state, self.location)
     }
 
     // What the app shows, as `ui_text` writes it.
@@ -847,6 +853,47 @@ class AppTest<S, M> {
     fun html() -> String {
         self.page.html()
     }
+
+    // What the app's window shows, `width` by `height` pixels, as
+    // `graphics`'s `scene_text` writes a scene: where each widget is drawn
+    // on the desktop.
+    fun window_text(width: Float = 960.0, height: Float = 720.0) -> String {
+        scene_text(
+            Scene(
+                self.app.theme.surface,
+                laid_out(self.app, desk_of(self, width, height)).drawings,
+            ),
+        )
+    }
+
+    // The app after a click at (`x`, `y`) in its window, `width` by
+    // `height` pixels: the topmost widget there that takes clicks sends its
+    // message, or its link is followed. Unchanged when there is none.
+    fun click_at(x: Float, y: Float, width: Float = 960.0, height: Float = 720.0) -> AppTest<S, M> {
+        found = pressable_at(laid_out(self.app, desk_of(self, width, height)).hits, Point(x, y))
+        found? {
+            match found.clicked.first() {
+                none => self.open(found.link)
+                tap => self.send(tap.message)
+            }
+        } else {
+            self
+        }
+    }
+}
+
+// The window of a test, as it is first shown.
+private fun desk_of<S, M>(test: AppTest<S, M>, width: Float, height: Float) -> Desk<S> {
+    Desk(
+        test.state,
+        Size(width, height),
+        test.location.path,
+        test.location,
+        [],
+        Point(-1.0, -1.0),
+        "",
+        Map(),
+    )
 }
 
 private fun tested<S, M>(app: App<S, M>, page: PageTest<S, M>) -> AppTest<S, M> {
@@ -1187,10 +1234,14 @@ private fun declarations(style: Style) -> String {
         pixels("padding", style.padding) +
         (style.padding_x? {
             "padding-left:{style.padding_x}px;padding-right:{style.padding_x}px;"
-        } else { "" }) +
+        } else {
+            ""
+        }) +
         (style.padding_y? {
             "padding-top:{style.padding_y}px;padding-bottom:{style.padding_y}px;"
-        } else { "" }) +
+        } else {
+            ""
+        }) +
         pixels("gap", style.gap) +
         pixels("width", style.width) +
         pixels("height", style.height) +
@@ -1208,7 +1259,9 @@ private fun declarations(style: Style) -> String {
         painted("color", style.color) +
         (style.border? {
             "border:{style.border.width}px solid {color_css(style.border.color)};"
-        } else { "" }) +
+        } else {
+            ""
+        }) +
         pixels("border-radius", style.corner) +
         (style.shadow? { "box-shadow:{shadow_css(style.shadow)};" } else { "" }) +
         (style.opacity? { "opacity:{style.opacity};" } else { "" }) +
@@ -1284,7 +1337,9 @@ private fun color_css(color: Color) -> String {
 private fun base_css(theme: Theme, dark: Theme?) -> String {
     dark_part = dark? {
         "@media (prefers-color-scheme: dark)\{:root\{{theme_variables(dark)}}}"
-    } else { "" }
+    } else {
+        ""
+    }
     "body\{margin:0}:root\{{theme_variables(theme)}}" +
         dark_part +
         ".ui-root\{font-family:var(--ui-font);font-size:var(--ui-size);line-height:1.5;color:var(--ui-on-surface);background:var(--ui-surface);min-height:100vh}" +
@@ -1325,4 +1380,1265 @@ private fun theme_variables(theme: Theme) -> String {
     }
     (0..colors.length()).fold("", variable) +
         "--ui-font:{theme.font};--ui-size:{theme.size}px;--ui-corner:{theme.corner}px;"
+}
+
+// ----- The desktop -----------------------------------------------------------------
+//
+// Natively, the app runs in a window of the `graphics` module: the widget
+// tree is laid out (rows and columns as flexible boxes, as the browser does
+// with the web build's CSS) and drawn as a scene each time the state, the
+// window or the pointer changes. Hover, the pressed widget and scroll
+// offsets are the renderer's own state, kept beside the app's.
+
+// The window's state: the app's, and what the renderer keeps.
+private class Desk<S> {
+    state: S
+    size: Size
+    url: String
+    location: Location
+    // The URLs gone through, for `back`.
+    history: List<String>
+    pointer: Point
+    // The path of the widget the pointer went down on; empty for none.
+    down: String
+    // Scroll offsets by path ("" is the window).
+    offsets: Map<String, Float>
+}
+
+// What reaches the window's `update`: the app's messages, and the events
+// the renderer handles itself.
+private enum Felt<M> {
+    Started
+    Message { message: M }
+    Down { at: Point }
+    Up { at: Point }
+    Moved { at: Point }
+    Resized { size: Size }
+    Wheeled { at: Point, by: Point }
+}
+
+// Runs the app in a window until it is closed.
+private fun desktop<S, M>(app: App<S, M>) -> () {
+    url = "/"
+    first = Desk(
+        app.state,
+        Size(960.0, 720.0),
+        url,
+        desk_locate(app, url),
+        [],
+        Point(-1.0, -1.0),
+        "",
+        Map(),
+    )
+    fun draw(desk: Desk<S>) -> Scene<Felt<M>> {
+        Scene(app.theme.surface, laid_out(app, desk).drawings)
+    }
+    fun update(desk: Desk<S>, felt: Felt<M>) -> Moved<Desk<S>, Felt<M>> {
+        felt_step(app, desk, felt)
+    }
+    fun down(at: Point) -> Felt<M> {
+        // (Through `app`, so that the compiler knows its `M`.)
+        of_app(app, Felt.Down(at))
+    }
+    fun up(at: Point) -> Felt<M> {
+        // (Through `app`, so that the compiler knows its `M`.)
+        of_app(app, Felt.Up(at))
+    }
+    fun moved(at: Point) -> Felt<M> {
+        // (Through `app`, so that the compiler knows its `M`.)
+        of_app(app, Felt.Moved(at))
+    }
+    fun resized(size: Size) -> Felt<M> {
+        // (Through `app`, so that the compiler knows its `M`.)
+        of_app(app, Felt.Resized(size))
+    }
+    fun wheeled(at: Point, by: Point) -> Felt<M> {
+        // (Through `app`, so that the compiler knows its `M`.)
+        of_app(app, Felt.Wheeled(at, by))
+    }
+    title = if app.head.title == "" { "Destrier" } else { app.head.title }
+    started: Felt<M> = Felt.Started
+    no_frames: ((Float) -> Felt<M>)? = none
+    no_keys: ((Key) -> Felt<M>)? = none
+    no_wheel: ((Point) -> Felt<M>)? = none
+    no_message: Felt<M>? = none
+    no_timers: ((Desk<S>) -> List<Every<Felt<M>>>)? = none
+    window = Window(
+        first,
+        draw,
+        update,
+        title,
+        960,
+        720,
+        no_frames,
+        no_keys,
+        no_keys,
+        down,
+        up,
+        moved,
+        resized,
+        no_wheel,
+        wheeled,
+        no_message,
+        no_message,
+        no_timers,
+        [Order.Send(started)],
+    )
+    window.start()
+}
+
+private fun of_app<S, M>(app: App<S, M>, felt: Felt<M>) -> Felt<M> {
+    felt
+}
+
+// Where `url` is among the app's routes.
+private fun desk_locate<S, M>(app: App<S, M>, url: String) -> Location {
+    locate(app.page().routes, url)
+}
+
+// What the app shows at `location`: its route's view, or its own.
+private fun view_at<S, M>(app: App<S, M>, state: S, location: Location) -> Ui<M> {
+    fun matching(route: Route<S, M>) -> Bool {
+        route.path == location.route
+    }
+    match app.routes.filter(matching).first() {
+        none => app.view(state)
+        route => route.show(state, location) ?? app.view(state)
+    }
+}
+
+private fun felt_step<S, M>(
+    app: App<S, M>,
+    desk: Desk<S>,
+    felt: Felt<M>,
+) -> Moved<Desk<S>, Felt<M>> {
+    match felt {
+        Felt.Started => {
+            opening: List<Command<M>> = match app.opened {
+                none => []
+                make => [Command.After(0, make(desk.location))]
+            }
+            obeyed(app, desk, app.run + opening)
+        }
+        Felt.Message { message } => {
+            step = app.update(desk.state, message)
+            obeyed(app, desk.with(state = step.state), step.run)
+        }
+        Felt.Down { at } => {
+            found = pressable_at(laid_out(app, desk).hits, at)
+            path = found? { found.path } else { "" }
+            stay(app, desk.with(pointer = at, down = path))
+        }
+        Felt.Up { at } => {
+            found = pressable_at(laid_out(app, desk).hits, at)
+            released = desk.with(pointer = at, down = "")
+            found? {
+                if found.path == desk.down && desk.down != "" {
+                    pressed(app, released, found)
+                } else {
+                    stay(app, released)
+                }
+            } else {
+                stay(app, released)
+            }
+        }
+        Felt.Moved { at } => stay(app, desk.with(pointer = at))
+        Felt.Resized { size } => stay(app, desk.with(size = size))
+        Felt.Wheeled { at, by } => {
+            found = scroller_at(laid_out(app, desk).hits, at)
+            found? {
+                offset = ((desk.offsets.get(found.path) ?? 0.0) + by.y)
+                    .maximum(0.0)
+                    .minimum(found.scroll)
+                stay(app, desk.with(offsets = desk.offsets.with(found.path, offset)))
+            } else {
+                stay(app, desk)
+            }
+        }
+    }
+}
+
+// A click on `hit`: its message, or its link followed.
+private fun pressed<S, M>(app: App<S, M>, desk: Desk<S>, hit: Hit<M>) -> Moved<Desk<S>, Felt<M>> {
+    match hit.clicked.first() {
+        none => obeyed(app, desk, [Command.Go(hit.link)])
+        tap => {
+            sent: Felt<M> = Felt.Message(tap.message)
+            Moved(desk, [Order.Send(sent)])
+        }
+    }
+}
+
+// The window after the app's commands: those of the window passed on, the
+// URL changed for `go`, `replace` and `back`, and what has no meaning on
+// the desktop (the head, the status) left out.
+private fun obeyed<S, M>(
+    app: App<S, M>,
+    desk: Desk<S>,
+    commands: List<Command<M>>,
+) -> Moved<Desk<S>, Felt<M>> {
+    fun went(
+        sofar: Moved<Desk<S>, Felt<M>>,
+        url: String,
+        history: List<String>,
+    ) -> Moved<Desk<S>, Felt<M>> {
+        // Another site: not opened from the window yet.
+        if !url.starts_with("/") {
+            return sofar
+        }
+        at = desk_locate(app, url)
+        moved = sofar.state.with(url = url, location = at, history = history, offsets = Map())
+        opened: List<Order<Felt<M>>> = match app.opened {
+            none => []
+            make => [Order.Send(Felt.Message(make(at)))]
+        }
+        Moved(moved, sofar.run + opened)
+    }
+    fun obey(sofar: Moved<Desk<S>, Felt<M>>, command: Command<M>) -> Moved<Desk<S>, Felt<M>> {
+        fun with(order: Order<Felt<M>>) -> Moved<Desk<S>, Felt<M>> {
+            sofar.with(run = sofar.run.append(order))
+        }
+        match command {
+            Command.Fetch { method, url, body, headers, done } => {
+                failed = Fetched(0, "", "fetch is not yet available on the desktop")
+                with(Order.Send(Felt.Message(done(failed))))
+            }
+            Command.After { milliseconds, message } => with(
+                Order.After(milliseconds, Felt.Message(message)),
+            )
+            Command.Save { key, value } => with(Order.Save(key, value))
+            Command.Load { key, done } => with(Order.Load(key, felt_of(done)))
+            Command.Remove { key } => with(Order.Remove(key))
+            Command.Title { text } => with(Order.Title(text))
+            Command.Sound { sound } => with(Order.Sound(sound))
+            Command.Go { url } => went(sofar, url, sofar.state.history.append(sofar.state.url))
+            Command.Replace { url } => went(sofar, url, sofar.state.history)
+            Command.Back => match sofar.state.history.last() {
+                none => sofar
+                url => {
+                    kept = sofar.state.history.slice(0, sofar.state.history.length() - 1)
+                    went(sofar, url, kept)
+                }
+            }
+            _ => sofar
+        }
+    }
+    commands.fold(stay(app, desk), obey)
+}
+
+// (Given the app, so that the compiler knows `M`.)
+private fun stay<S, M>(app: App<S, M>, desk: Desk<S>) -> Moved<Desk<S>, Felt<M>> {
+    orders: List<Order<Felt<M>>> = []
+    Moved(desk, orders)
+}
+
+private fun felt_of<M>(done: (String?) -> M) -> (String?) -> Felt<M> {
+    fun sent(value: String?) -> Felt<M> {
+        Felt.Message(done(value))
+    }
+    sent
+}
+
+// A widget's box that takes clicks or scrolls: its path, where it is, its
+// message or link, and how far it scrolls (0 when it does not).
+private class Hit<M> {
+    path: String
+    x: Float
+    y: Float
+    width: Float
+    height: Float
+    clicked: List<Tap<M>>
+    link: String
+    scroll: Float
+
+    fun holds(point: Point) -> Bool {
+        point.x >= self.x &&
+            point.x < self.x + self.width &&
+            point.y >= self.y &&
+            point.y < self.y + self.height
+    }
+}
+
+// The topmost widget under `point` that takes clicks.
+private fun pressable_at<M>(hits: List<Hit<M>>, point: Point) -> Hit<M>? {
+    fun fits(hit: Hit<M>) -> Bool {
+        hit.holds(point) && (hit.clicked.length() > 0 || hit.link != "")
+    }
+    hits.filter(fits).last()
+}
+
+// The innermost scrolling widget under `point`.
+private fun scroller_at<M>(hits: List<Hit<M>>, point: Point) -> Hit<M>? {
+    fun fits(hit: Hit<M>) -> Bool {
+        hit.holds(point) && hit.scroll > 0.0
+    }
+    hits.filter(fits).last()
+}
+
+// What the window shows: its drawings, and the boxes clicks and the wheel
+// find (parents before their widgets, so the last that holds a point is
+// the topmost).
+private class Laid<M> {
+    drawings: List<Drawing<Felt<M>>>
+    hits: List<Hit<M>>
+
+    fun then(more: Laid<M>) -> Laid<M> {
+        Laid(self.drawings + more.drawings, self.hits + more.hits)
+    }
+}
+
+// (Given the widgets, so that the compiler knows `M`.)
+private fun nothing_laid<M>(entries: List<Pair<String, Ui<M>>>) -> Laid<M> {
+    drawings: List<Drawing<Felt<M>>> = []
+    hits: List<Hit<M>> = []
+    Laid(drawings, hits)
+}
+
+// The same for every widget of a frame.
+private class Scope {
+    theme: Theme
+    window: Size
+    pointer: Point
+    down: String
+    offsets: Map<String, Float>
+}
+
+// What a widget passes on to the widgets inside it: its text's look, and
+// how opaque it is.
+private class Pen {
+    size: Float
+    color: Color
+    bold: Bool
+    underline: Bool
+    strike: Bool
+    line_height: Float
+    align: TextAlign
+    opacity: Float
+}
+
+// The window's widgets laid out and drawn. The window scrolls when they do
+// not fit in it.
+private fun laid_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
+    ui = view_at(app, desk.state, desk.location)
+    theme = app.theme
+    scope = Scope(theme, desk.size, desk.pointer, desk.down, desk.offsets)
+    pen = Pen(
+        theme.size.to_float(),
+        theme.on_surface,
+        false,
+        false,
+        false,
+        1.5,
+        TextAlign.Start,
+        1.0,
+    )
+    window = desk.size
+    style = styled(ui, pen, scope)
+    margin = pixels(style.margin, 0.0)
+    // As a block of a page: as wide as the window (or its own width).
+    own = floated(style.width) ??
+        (floated(style.max_width) ?? window.width).minimum(window.width - 2.0 * margin)
+    measured = measure(ui, pen, scope, "", own + 2.0 * margin)
+    width = own + 2.0 * margin
+    height = if style.fill_height ?? false {
+        measured.height.maximum(window.height)
+    } else {
+        measured.height
+    }
+    room = (height - window.height).maximum(0.0)
+    offset = (desk.offsets.get("") ?? 0.0).minimum(room)
+    window_hit = Hit("", 0.0, 0.0, window.width, window.height, [], "", room)
+    laid = place(ui, pen, scope, "", 0.0, 0.0 - offset, width, height)
+    Laid(laid.drawings, [window_hit] + laid.hits)
+}
+
+// `value` rounded to a whole number, or `otherwise` when it is not one.
+private fun whole(value: Float, otherwise: Int) -> Int {
+    match value.round().to_int() {
+        Failure(_) => otherwise
+        found => found
+    }
+}
+
+private fun floated(value: Int?) -> Float? {
+    value? { value.to_float() } else { none }
+}
+
+private fun pixels(value: Int?, otherwise: Float) -> Float {
+    value? { value.to_float() } else { otherwise }
+}
+
+// A color of the theme in use, for one of `theme()`'s tokens.
+private fun painted(color: Color, theme: Theme, opacity: Float) -> Color {
+    base = if color.alpha >= 0.0 {
+        color
+    } else {
+        index = color.red
+        if index == 0.0 {
+            theme.primary
+        } else if index == 1.0 {
+            theme.on_primary
+        } else if index == 2.0 {
+            theme.surface
+        } else if index == 3.0 {
+            theme.on_surface
+        } else if index == 4.0 {
+            theme.muted
+        } else if index == 5.0 {
+            theme.outline
+        } else {
+            theme.error
+        }
+    }
+    base.with_alpha(base.alpha * opacity)
+}
+
+// `color` moved toward white (`amount` above 0) or black (below), as the
+// web build's `brightness` filter does on buttons.
+private fun brightened(color: Color, amount: Float) -> Color {
+    fun part(value: Float) -> Float {
+        (value * (1.0 + amount)).maximum(0.0).minimum(1.0)
+    }
+    Color(part(color.red), part(color.green), part(color.blue), color.alpha)
+}
+
+// A widget's style: what its kind starts from, its own, and its narrow or
+// wide part for the window's width.
+private fun styled<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Style {
+    own = look_of(ui).style
+    theme = scope.theme
+    start = match ui {
+        Ui.Layout { kind, role, .. } => match kind {
+            Kind.Row => Style(align = Align.Center)
+            _ => Style(align = Align.Start)
+        }
+        Ui.Press => {
+            // Padding .5em 1em, unless the widget sets any.
+            padded = own.padding ?? own.padding_x ?? own.padding_y
+            em = pen.size
+            spaced = match padded {
+                none => Style(padding_x = whole(em, 16), padding_y = whole(em / 2.0, 8))
+                _ => Style()
+            }
+            spaced.merge(
+                Style(
+                    corner = theme.corner,
+                    background = theme.primary,
+                    color = theme.on_primary,
+                    align = Align.Center,
+                    justify = Justify.Center,
+                    underline = false,
+                ),
+            )
+        }
+        Ui.Link { to, .. } => Style(color = theme.primary, underline = true, align = Align.Center)
+        Ui.Words { text, role, .. } => match role {
+            Role.Heading { level } => Style(bold = true, line_height = 1.2)
+            _ => Style()
+        }
+        _ => Style()
+    }
+    plain = start.merge(own)
+    narrow = if scope.window.width < theme.narrow.to_float() {
+        plain.merge(own.narrow ?? Style())
+    } else {
+        plain
+    }
+    wide = if scope.window.width >= theme.wide.to_float() {
+        narrow.merge(own.wide ?? Style())
+    } else {
+        narrow
+    }
+    match ui {
+        Ui.Press { enabled, .. } => if enabled {
+            wide
+        } else {
+            wide.merge(Style(opacity = 0.5)).merge(own.disabled ?? Style())
+        }
+        _ => wide
+    }
+}
+
+// The pen a widget writes with and passes on.
+private fun pen_of<M>(ui: Ui<M>, style: Style, pen: Pen) -> Pen {
+    heading = match ui {
+        Ui.Words { text, role, .. } => match role {
+            Role.Heading { level } => {
+                factors = [2.0, 1.5, 1.25, 1.1, 1.0, 1.0]
+                factors.get(level - 1) ?? 1.0
+            }
+            _ => 1.0
+        }
+        _ => 1.0
+    }
+    Pen(
+        floated(style.size) ?? pen.size * heading,
+        style.color ?? pen.color,
+        style.bold ?? pen.bold,
+        style.underline ?? pen.underline,
+        style.strike ?? pen.strike,
+        style.line_height ?? pen.line_height,
+        style.text_align ?? pen.align,
+        pen.opacity * (style.opacity ?? 1.0),
+    )
+}
+
+// A widget's room around its content: padding and border on each side,
+// and a list's room for its markers on the left.
+private class Edges {
+    left: Float
+    top: Float
+    right: Float
+    bottom: Float
+}
+
+private fun edges_of<M>(ui: Ui<M>, style: Style, pen: Pen) -> Edges {
+    border = style.border? { style.border.width.to_float() } else { 0.0 }
+    x = pixels(style.padding_x ?? style.padding, 0.0) + border
+    y = pixels(style.padding_y ?? style.padding, 0.0) + border
+    marker = match ui {
+        Ui.Layout { kind, role, .. } => match role {
+            Role.List { ordered } => pen.size * 1.5
+            _ => 0.0
+        }
+        _ => 0.0
+    }
+    Edges(x + marker, y, x, y)
+}
+
+// The widgets of a layout that are shown, with their paths.
+private fun shown_items<M>(ui: Ui<M>, path: String) -> List<Pair<String, Ui<M>>> {
+    items = children_of(ui)
+    fun add(found: List<Pair<String, Ui<M>>>, index: Int) -> List<Pair<String, Ui<M>>> {
+        match items.get(index) {
+            none => found
+            item => {
+                look = look_of(item)
+                name = if look.id != "" { look.id } else { "{index}" }
+                if look.hidden { found } else { found.append("{path}/{name}" -> item) }
+            }
+        }
+    }
+    none_yet: List<Pair<String, Ui<M>>> = []
+    (0..items.length()).fold(none_yet, add)
+}
+
+// How a widget lays out what it holds.
+private fun kind_of<M>(ui: Ui<M>) -> Kind {
+    match ui {
+        Ui.Layout { kind, role, .. } => kind
+        _ => Kind.Row
+    }
+}
+
+private fun clamped(value: Float, low: Float?, high: Float?) -> Float {
+    capped = high? { value.minimum(high) } else { value }
+    low? { capped.maximum(low) } else { capped }
+}
+
+// The size a widget takes, its margin included, when it may be at most
+// `room` wide.
+private fun measure<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, room: Float) -> Size {
+    style = styled(ui, pen, scope)
+    inner_pen = pen_of(ui, style, pen)
+    edges = edges_of(ui, style, inner_pen)
+    margin = pixels(style.margin, 0.0)
+    box_room = (room - 2.0 * margin).maximum(0.0)
+    fixed = floated(style.width)
+    across = fixed ?? clamped(box_room, none, floated(style.max_width))
+    content = content_size(
+        ui,
+        style,
+        inner_pen,
+        scope,
+        path,
+        (across - edges.left - edges.right).maximum(0.0),
+    )
+    natural = if style.fill_width ?? false {
+        box_room
+    } else {
+        content.width + edges.left + edges.right
+    }
+    width = clamped(fixed ?? natural, floated(style.min_width), floated(style.max_width))
+    down = floated(style.height) ?? content.height + edges.top + edges.bottom
+    height = clamped(down, floated(style.min_height), floated(style.max_height))
+    Size(width + 2.0 * margin, height + 2.0 * margin)
+}
+
+// The size of a widget's content, at most `room` wide.
+private fun content_size<M>(
+    ui: Ui<M>,
+    style: Style,
+    pen: Pen,
+    scope: Scope,
+    path: String,
+    room: Float,
+) -> Size {
+    match ui {
+        Ui.Words { text, role, .. } => words_size(text, pen, room)
+        Ui.Picture { description, .. } => Size(0.0, 0.0)
+        Ui.Rule => Size(0.0, 1.0)
+        Ui.Space { grow, look } => Size(0.0, 0.0)
+        _ => {
+            entries = shown_items(ui, path)
+            gap = gap_of(ui, style, pen)
+            fun each(entry: Pair<String, Ui<M>>) -> Size {
+                measure(entry.second, pen, scope, entry.first, room)
+            }
+            sizes = entries.map(each)
+            gaps = gap * (entries.length() - 1).maximum(0).to_float()
+            fun widest(found: Float, size: Size) -> Float {
+                found.maximum(size.width)
+            }
+            fun tallest(found: Float, size: Size) -> Float {
+                found.maximum(size.height)
+            }
+            fun downward(found: Float, size: Size) -> Float {
+                found + size.height
+            }
+            match kind_of(ui) {
+                Kind.Stack => Size(sizes.fold(0.0, widest), sizes.fold(0.0, tallest))
+                Kind.Row => {
+                    if style.wrap ?? false {
+                        lines = wrapped(sizes, room, gap)
+                        fun line_width(found: Float, line: List<Size>) -> Float {
+                            found.maximum(along(line, gap))
+                        }
+                        fun line_height(found: Float, line: List<Size>) -> Float {
+                            found + line.fold(0.0, tallest)
+                        }
+                        line_gaps = gap * (lines.length() - 1).maximum(0).to_float()
+                        Size(lines.fold(0.0, line_width), lines.fold(0.0, line_height) + line_gaps)
+                    } else {
+                        // Growing widgets start from nothing (CSS's `flex-basis: 0`).
+                        fun across(found: Float, index: Int) -> Float {
+                            entry = entries.get(index)
+                            size = sizes.get(index) ?? Size(0.0, 0.0)
+                            growing = entry? { grow_of(entry.second, pen, scope) > 0 } else {
+                                false
+                            }
+                            found + (if growing { 0.0 } else { size.width })
+                        }
+                        Size((0..sizes.length()).fold(0.0, across) + gaps, sizes.fold(0.0, tallest))
+                    }
+                }
+                _ => Size(sizes.fold(0.0, widest), sizes.fold(0.0, downward) + gaps)
+            }
+        }
+    }
+}
+
+private fun along(line: List<Size>, gap: Float) -> Float {
+    fun add(found: Float, size: Size) -> Float {
+        found + size.width
+    }
+    line.fold(0.0, add) + gap * (line.length() - 1).maximum(0).to_float()
+}
+
+// Sizes put on lines at most `room` wide (each line at least one).
+private fun wrapped(sizes: List<Size>, room: Float, gap: Float) -> List<List<Size>> {
+    fun add(lines: List<List<Size>>, size: Size) -> List<List<Size>> {
+        match lines.last() {
+            none => [[size]]
+            line => {
+                if along(line.append(size), gap) <= room {
+                    lines.slice(0, lines.length() - 1).append(line.append(size))
+                } else {
+                    lines.append([size])
+                }
+            }
+        }
+    }
+    none_yet: List<List<Size>> = []
+    sizes.fold(none_yet, add)
+}
+
+// The size of text at most `room` wide: on one line when it fits, else
+// wrapped.
+private fun words_size(text: String, pen: Pen, room: Float) -> Size {
+    natural = text_size(text, size = pen.size, line_height = pen.line_height)
+    if natural.width <= room {
+        natural
+    } else {
+        wrapped = text_size(text, size = pen.size, width = room, line_height = pen.line_height)
+        Size(room, wrapped.height)
+    }
+}
+
+private fun gap_of<M>(ui: Ui<M>, style: Style, pen: Pen) -> Float {
+    match ui {
+        Ui.Press => pixels(style.gap, pen.size / 2.0)
+        _ => pixels(style.gap, 0.0)
+    }
+}
+
+private fun grow_of<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Int {
+    match ui {
+        Ui.Space { grow, look } => look.style.grow ?? grow
+        _ => styled(ui, pen, scope).grow ?? 0
+    }
+}
+
+// A widget drawn in its box (`x`, `y`, `width`, `height`, its margin
+// included).
+private fun place<M>(
+    ui: Ui<M>,
+    pen: Pen,
+    scope: Scope,
+    path: String,
+    x: Float,
+    y: Float,
+    width: Float,
+    height: Float,
+) -> Laid<M> {
+    base = styled(ui, pen, scope)
+    margin = pixels(base.margin, 0.0)
+    left = x + margin
+    top = y + margin
+    across = (width - 2.0 * margin).maximum(0.0)
+    down = (height - 2.0 * margin).maximum(0.0)
+    look = look_of(ui)
+    pointer = scope.pointer
+    over = pointer.x >= left &&
+        pointer.x < left + across &&
+        pointer.y >= top &&
+        pointer.y < top + down
+    enabled = match ui {
+        Ui.Press { enabled: on, .. } => on
+        _ => true
+    }
+    clickable = look.clicked.length() > 0 ||
+        (match ui {
+            Ui.Link => true
+            _ => false
+        })
+    held = over && scope.down == path && path != ""
+    // Hover and press change how a widget is painted, not where it is.
+    hovered = if over && enabled { base.merge(base.hover ?? Style()) } else { base }
+    style = if held && enabled { hovered.merge(base.pressed ?? Style()) } else { hovered }
+    inner_pen = pen_of(ui, style, pen)
+    theme = scope.theme
+    opacity = inner_pen.opacity
+    // Buttons light up under the pointer and darken pressed.
+    lit = match ui {
+        Ui.Press => if !enabled { 0.0 } else if held { -0.05 } else if over { 0.08 } else { 0.0 }
+        _ => 0.0
+    }
+    corner = pixels(style.corner, 0.0)
+    shadow = shadow_drawings(style.shadow ?? 0, left, top, across, down, corner, opacity)
+    border = style.border? {
+        Stroke(painted(style.border.color, theme, opacity), style.border.width.to_float())
+    } else {
+        Stroke(Color(0.0, 0.0, 0.0, 0.0), 0.0)
+    }
+    no_clicks: List<Click<Felt<M>>> = []
+    fill = style.background? { brightened(painted(style.background, theme, opacity), lit) } else {
+        Color(0.0, 0.0, 0.0, 0.0)
+    }
+    boxed: List<Drawing<Felt<M>>> = if fill.alpha > 0.0 || border.width > 0.0 {
+        [Drawing.Rectangle(left, top, across, down, corner, fill, border, no_clicks)]
+    } else {
+        []
+    }
+    link = match ui {
+        Ui.Link { to, .. } => to
+        _ => ""
+    }
+    hits: List<Hit<M>> = if clickable && enabled {
+        [Hit(path, left, top, across, down, look.clicked, link, 0.0)]
+    } else {
+        []
+    }
+    own = Laid(shadow + boxed, hits)
+    edges = edges_of(ui, base, inner_pen)
+    inner_x = left + edges.left
+    inner_y = top + edges.top
+    inner_width = (across - edges.left - edges.right).maximum(0.0)
+    inner_height = (down - edges.top - edges.bottom).maximum(0.0)
+    inside = match ui {
+        Ui.Words { text, role, .. } => Laid(
+            words_drawings(text, inner_pen, theme, inner_x, inner_y, inner_width),
+            [],
+        )
+        Ui.Rule => {
+            color = painted(style.color ?? theme.outline, theme, opacity)
+            Laid(
+                [
+                    Drawing.Rectangle(
+                        inner_x,
+                        inner_y,
+                        inner_width,
+                        1.0,
+                        0.0,
+                        color,
+                        Stroke(Color(0.0, 0.0, 0.0, 0.0), 0.0),
+                        no_clicks,
+                    ),
+                ],
+                [],
+            )
+        }
+        Ui.Picture { description, .. } => {
+            // Images from URLs are not read on the desktop yet: their box,
+            // outlined, with the description.
+            outline = Stroke(painted(theme.outline, theme, opacity), 1.0)
+            frame = Drawing.Rectangle(
+                inner_x,
+                inner_y,
+                inner_width,
+                inner_height,
+                corner,
+                Color(0.0, 0.0, 0.0, 0.0),
+                outline,
+                no_clicks,
+            )
+            Laid([frame], []).then(
+                Laid(
+                    words_drawings(
+                        description,
+                        inner_pen.with(color = theme.muted),
+                        theme,
+                        inner_x + 4.0,
+                        inner_y + 4.0,
+                        (inner_width - 8.0).maximum(0.0),
+                    ),
+                    [],
+                ),
+            )
+        }
+        Ui.Space => nothing_laid(shown_items(ui, path))
+        _ => laid_items(
+            ui,
+            style,
+            inner_pen,
+            scope,
+            path,
+            inner_x,
+            inner_y,
+            inner_width,
+            inner_height,
+        )
+    }
+    own.then(inside)
+}
+
+// A shadow under a box: a few soft layers, more the higher it floats.
+private fun shadow_drawings<M>(
+    level: Int,
+    x: Float,
+    y: Float,
+    width: Float,
+    height: Float,
+    corner: Float,
+    opacity: Float,
+) -> List<Drawing<Felt<M>>> {
+    no_clicks: List<Click<Felt<M>>> = []
+    clear = Stroke(Color(0.0, 0.0, 0.0, 0.0), 0.0)
+    fun layer(step: Int) -> Drawing<Felt<M>> {
+        spread = step.to_float()
+        drop = (level * level).to_float() * spread / 2.0
+        shade = Color(0.0, 0.0, 0.0, 0.05 * opacity)
+        Drawing.Rectangle(
+            x - spread,
+            y - spread + drop,
+            width + 2.0 * spread,
+            height + 2.0 * spread,
+            corner + spread,
+            shade,
+            clear,
+            no_clicks,
+        )
+    }
+    if level <= 0 { [] } else { (1..(level + 2)).to_list().reversed().map(layer) }
+}
+
+// Text drawn at (`x`, `y`) in a box `width` wide, aligned in it.
+private fun words_drawings<M>(
+    text: String,
+    pen: Pen,
+    theme: Theme,
+    x: Float,
+    y: Float,
+    width: Float,
+) -> List<Drawing<Felt<M>>> {
+    no_clicks: List<Click<Felt<M>>> = []
+    color = painted(pen.color, theme, pen.opacity)
+    align = match pen.align {
+        TextAlign.Center => Lined.Center
+        TextAlign.End => Lined.Right
+        _ => Lined.Left
+    }
+    style = TextStyle(pen.size, none, align, pen.line_height)
+    natural = text_size(text, size = pen.size, line_height = pen.line_height)
+    one_line = natural.width <= width
+    written = Drawing.Text(text, x, y, style, width, color, no_clicks)
+    // Bold: the same text again, a little to the right (the window's font
+    // has no bold face).
+    bold: List<Drawing<Felt<M>>> = if pen.bold {
+        [Drawing.Text(text, x + pen.size / 24.0, y, style, width, color, no_clicks)]
+    } else {
+        []
+    }
+    start = match pen.align {
+        TextAlign.Center => x + (width - natural.width) / 2.0
+        TextAlign.End => x + width - natural.width
+        _ => x
+    }
+    fun rule(at: Float) -> Drawing<Felt<M>> {
+        Drawing.Rectangle(
+            start,
+            at,
+            natural.width,
+            (pen.size / 16.0).maximum(1.0),
+            0.0,
+            color,
+            Stroke(Color(0.0, 0.0, 0.0, 0.0), 0.0),
+            no_clicks,
+        )
+    }
+    // Lines through or under text on one line.
+    middle = y + natural.height / 2.0
+    under = y + natural.height / 2.0 + pen.size * 0.45
+    struck: List<Drawing<Felt<M>>> = if pen.strike && one_line { [rule(middle)] } else { [] }
+    underlined: List<Drawing<Felt<M>>> = if pen.underline && one_line { [rule(under)] } else { [] }
+    [written] + bold + struck + underlined
+}
+
+// The widgets of a layout, a button or a link, in its content box.
+private fun laid_items<M>(
+    ui: Ui<M>,
+    style: Style,
+    pen: Pen,
+    scope: Scope,
+    path: String,
+    x: Float,
+    y: Float,
+    width: Float,
+    height: Float,
+) -> Laid<M> {
+    entries = shown_items(ui, path)
+    gap = gap_of(ui, style, pen)
+    align = style.align ?? Align.Start
+    justify = style.justify ?? Justify.Start
+    marker = match ui {
+        Ui.Layout { kind, role, .. } => match role {
+            Role.List { ordered } => if ordered { 2 } else { 1 }
+            _ => 0
+        }
+        _ => 0
+    }
+    match kind_of(ui) {
+        Kind.Stack => {
+            fun one(entry: Pair<String, Ui<M>>) -> Laid<M> {
+                child = entry.second
+                child_style = styled(child, pen, scope)
+                size = measure(child, pen, scope, entry.first, width)
+                w = if child_style.fill_width ?? false || align == Align.Stretch {
+                    width
+                } else {
+                    size.width.minimum(width)
+                }
+                h = if child_style.fill_height ?? false || align == Align.Stretch {
+                    height
+                } else {
+                    size.height
+                }
+                at_x = x + offset_for(align, width - w)
+                at_y = y + offset_for(align, height - h)
+                place(child, pen, scope, entry.first, at_x, at_y, w, h)
+            }
+            fun add(found: Laid<M>, entry: Pair<String, Ui<M>>) -> Laid<M> {
+                found.then(one(entry))
+            }
+            start = nothing_laid(entries)
+            entries.fold(start, add)
+        }
+        Kind.Row => {
+            if style.wrap ?? false {
+                row_lines(entries, pen, scope, x, y, width, gap, align)
+            } else {
+                row_items(entries, pen, scope, x, y, width, height, gap, align, justify)
+            }
+        }
+        Kind.Scroll => {
+            fun measured(entry: Pair<String, Ui<M>>) -> Size {
+                measure(entry.second, pen, scope, entry.first, width)
+            }
+            fun downward(found: Float, size: Size) -> Float {
+                found + size.height
+            }
+            total = entries.map(measured).fold(0.0, downward) +
+                gap * (entries.length() - 1).maximum(0).to_float()
+            room = (total - height).maximum(0.0)
+            offset = (scope.offsets.get(path) ?? 0.0).minimum(room)
+            laid = column_items(
+                entries,
+                pen,
+                scope,
+                x,
+                y - offset,
+                width,
+                total.maximum(height),
+                gap,
+                align,
+                justify,
+                marker,
+            )
+            scroller = Hit(path, x, y, width, height, [], "", room)
+            Laid([Drawing.Clip(Area(x, y, width, height), laid.drawings)], [scroller] + laid.hits)
+        }
+        _ => column_items(entries, pen, scope, x, y, width, height, gap, align, justify, marker)
+    }
+}
+
+// How far into `room` a widget goes for `align`.
+private fun offset_for(align: Align, room: Float) -> Float {
+    match align {
+        Align.Center => room / 2.0
+        Align.End => room
+        _ => 0.0
+    }
+}
+
+// Where the first widget starts and what goes between widgets for
+// `justify`, with `room` left over among `count` widgets.
+private fun spread(justify: Justify, room: Float, count: Int) -> Pair<Float, Float> {
+    left = room.maximum(0.0)
+    many = count.to_float()
+    match justify {
+        Justify.Center => left / 2.0 -> 0.0
+        Justify.End => left -> 0.0
+        Justify.SpaceBetween => if count > 1 { 0.0 -> left / (many - 1.0) } else { 0.0 -> 0.0 }
+        Justify.SpaceAround => if count > 0 { left / many / 2.0 -> left / many } else { 0.0 -> 0.0 }
+        Justify.SpaceEvenly => if count > 0 {
+            left / (many + 1.0) -> left / (many + 1.0)
+        } else {
+            0.0 -> 0.0
+        }
+        _ => 0.0 -> 0.0
+    }
+}
+
+// A column's widgets: one under the other, growing widgets sharing the
+// room left.
+private fun column_items<M>(
+    entries: List<Pair<String, Ui<M>>>,
+    pen: Pen,
+    scope: Scope,
+    x: Float,
+    y: Float,
+    width: Float,
+    height: Float,
+    gap: Float,
+    align: Align,
+    justify: Justify,
+    marker: Int,
+) -> Laid<M> {
+    fun measured(entry: Pair<String, Ui<M>>) -> Size {
+        measure(entry.second, pen, scope, entry.first, width)
+    }
+    sizes = entries.map(measured)
+    fun grows(entry: Pair<String, Ui<M>>) -> Int {
+        grow_of(entry.second, pen, scope)
+    }
+    growth = entries.map(grows)
+    fun downward(found: Float, size: Size) -> Float {
+        found + size.height
+    }
+    fun summed(found: Int, each: Int) -> Int {
+        found + each
+    }
+    total_growth = growth.fold(0, summed)
+    used = sizes.fold(0.0, downward) + gap * (entries.length() - 1).maximum(0).to_float()
+    left_over = (height - used).maximum(0.0)
+    spacing = if total_growth > 0 {
+        0.0 -> 0.0
+    } else {
+        spread(justify, left_over, entries.length())
+    }
+    fun add(found: Pair<Float, Laid<M>>, index: Int) -> Pair<Float, Laid<M>> {
+        match entries.get(index) {
+            none => found
+            entry => {
+                child = entry.second
+                child_style = styled(child, pen, scope)
+                size = sizes.get(index) ?? Size(0.0, 0.0)
+                grow = growth.get(index) ?? 0
+                extra = if total_growth > 0 {
+                    left_over * grow.to_float() / total_growth.to_float()
+                } else {
+                    0.0
+                }
+                stretched = align == Align.Stretch ||
+                    child_style.fill_width ?? false ||
+                    (match child {
+                        Ui.Rule => true
+                        _ => false
+                    })
+                w = if stretched { width } else { size.width.minimum(width) }
+                h = if child_style.fill_height ?? false { height } else { size.height + extra }
+                at_x = x + offset_for(align, width - w)
+                laid = place(child, pen, scope, entry.first, at_x, found.first, w, h)
+                marked = if marker == 0 {
+                    laid
+                } else {
+                    sign = if marker == 1 { "•" } else { "{index + 1}." }
+                    indent = pen.size * 1.5
+                    shown = words_drawings(
+                        sign,
+                        pen.with(align = TextAlign.End),
+                        scope.theme,
+                        x - indent,
+                        found.first,
+                        indent - pen.size * 0.4,
+                    )
+                    Laid(shown, []).then(laid)
+                }
+                found.first + h + gap + spacing.second -> found.second.then(marked)
+            }
+        }
+    }
+    start = nothing_laid(entries)
+    (0..entries.length()).fold(y + spacing.first -> start, add).second
+}
+
+// A row's widgets: side by side, growing widgets sharing the room left,
+// the others shrunk in proportion when they do not fit.
+private fun row_items<M>(
+    entries: List<Pair<String, Ui<M>>>,
+    pen: Pen,
+    scope: Scope,
+    x: Float,
+    y: Float,
+    width: Float,
+    height: Float,
+    gap: Float,
+    align: Align,
+    justify: Justify,
+) -> Laid<M> {
+    fun measured(entry: Pair<String, Ui<M>>) -> Size {
+        measure(entry.second, pen, scope, entry.first, width)
+    }
+    sizes = entries.map(measured)
+    fun grows(entry: Pair<String, Ui<M>>) -> Int {
+        grow_of(entry.second, pen, scope)
+    }
+    growth = entries.map(grows)
+    fun summed(found: Int, each: Int) -> Int {
+        found + each
+    }
+    total_growth = growth.fold(0, summed)
+    fun fixed(found: Float, index: Int) -> Float {
+        grow = growth.get(index) ?? 0
+        found + (if grow > 0 { 0.0 } else { (sizes.get(index) ?? Size(0.0, 0.0)).width })
+    }
+    gaps = gap * (entries.length() - 1).maximum(0).to_float()
+    used = (0..entries.length()).fold(0.0, fixed)
+    left_over = width - used - gaps
+    shrink = if left_over < 0.0 && used > 0.0 {
+        (used + left_over).maximum(0.0) / used
+    } else {
+        1.0
+    }
+    spacing = if total_growth > 0 {
+        0.0 -> 0.0
+    } else {
+        spread(justify, left_over, entries.length())
+    }
+    fun add(found: Pair<Float, Laid<M>>, index: Int) -> Pair<Float, Laid<M>> {
+        match entries.get(index) {
+            none => found
+            entry => {
+                child = entry.second
+                child_style = styled(child, pen, scope)
+                size = sizes.get(index) ?? Size(0.0, 0.0)
+                grow = growth.get(index) ?? 0
+                w = if grow > 0 {
+                    left_over.maximum(0.0) * grow.to_float() / total_growth.to_float()
+                } else {
+                    size.width * shrink
+                }
+                // Its height for the width it got.
+                tall = if w < size.width || grow > 0 {
+                    measure(child, pen, scope, entry.first, w).height
+                } else {
+                    size.height
+                }
+                stretched = align == Align.Stretch || child_style.fill_height ?? false
+                h = if stretched { height } else { tall }
+                at_y = y + offset_for(align, height - h)
+                laid = place(child, pen, scope, entry.first, found.first, at_y, w, h)
+                found.first + w + gap + spacing.second -> found.second.then(laid)
+            }
+        }
+    }
+    start = nothing_laid(entries)
+    (0..entries.length()).fold(x + spacing.first -> start, add).second
+}
+
+// A wrapping row's widgets, line by line.
+private fun row_lines<M>(
+    entries: List<Pair<String, Ui<M>>>,
+    pen: Pen,
+    scope: Scope,
+    x: Float,
+    y: Float,
+    width: Float,
+    gap: Float,
+    align: Align,
+) -> Laid<M> {
+    fun measured(entry: Pair<String, Ui<M>>) -> Size {
+        measure(entry.second, pen, scope, entry.first, width)
+    }
+    sizes = entries.map(measured)
+    // Each line: the indexes of its widgets.
+    fun add(lines: List<List<Int>>, index: Int) -> List<List<Int>> {
+        size = sizes.get(index) ?? Size(0.0, 0.0)
+        match lines.last() {
+            none => [[index]]
+            line => {
+                fun sized(each: Int) -> Size {
+                    sizes.get(each) ?? Size(0.0, 0.0)
+                }
+                if along(line.map(sized).append(size), gap) <= width {
+                    lines.slice(0, lines.length() - 1).append(line.append(index))
+                } else {
+                    lines.append([index])
+                }
+            }
+        }
+    }
+    none_yet: List<List<Int>> = []
+    lines = (0..entries.length()).fold(none_yet, add)
+    fun line_laid(found: Pair<Float, Laid<M>>, line: List<Int>) -> Pair<Float, Laid<M>> {
+        fun tallest(sofar: Float, each: Int) -> Float {
+            sofar.maximum((sizes.get(each) ?? Size(0.0, 0.0)).height)
+        }
+        high = line.fold(0.0, tallest)
+        fun one(sofar: Pair<Float, Laid<M>>, each: Int) -> Pair<Float, Laid<M>> {
+            match entries.get(each) {
+                none => sofar
+                entry => {
+                    size = sizes.get(each) ?? Size(0.0, 0.0)
+                    at_y = found.first + offset_for(align, high - size.height)
+                    laid = place(
+                        entry.second,
+                        pen,
+                        scope,
+                        entry.first,
+                        sofar.first,
+                        at_y,
+                        size.width,
+                        size.height,
+                    )
+                    sofar.first + size.width + gap -> sofar.second.then(laid)
+                }
+            }
+        }
+        start = nothing_laid(entries)
+        placed = line.fold(x -> start, one).second
+        found.first + high + gap -> found.second.then(placed)
+    }
+    start = nothing_laid(entries)
+    lines.fold(y -> start, line_laid).second
 }

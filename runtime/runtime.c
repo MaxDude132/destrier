@@ -12613,6 +12613,17 @@ static void page_serve(Closure *handler, Adapter1 adapter, const char *base) {
 }
 #endif
 
+// Where a `ui` app runs (`ui_target` in Destrier): 0 in a window of its
+// own, 1 in a browser's page, 2 rendering a page's HTML ahead (see
+// destrier_browser_next).
+int64_t destrier_ui_target(void) {
+#ifdef DESTRIER_WEB
+    return 1;
+#else
+    return getenv("DESTRIER_PAGE_RENDER") != NULL ? 2 : 0;
+#endif
+}
+
 void destrier_browser_next(Closure *handler, Adapter1 adapter) {
 #ifndef DESTRIER_WEB
     // Built natively, a page is its own renderer: with DESTRIER_PAGE_RENDER
