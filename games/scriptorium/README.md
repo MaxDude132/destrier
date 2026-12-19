@@ -33,11 +33,16 @@ dst test games/scriptorium                                 # the rules, saving a
 - **Save**: the ledger as JSON under `scriptorium-ledger`, with a `version` (now 2); `migrate` brings older versions up one step at a time (version 1 saves get no buildings and a rested bell). An unreadable save is kept under `scriptorium-ledger-unreadable` instead of being written over.
 - **Day and night**: the window's sky, the sun or moon, and the room's light follow the local hour.
 
-## What Destrier 1.1.0 is missing for it
+## What Destrier 1.1.0 was missing for it
 
-1. **The app's size at start.** `on_resize` is only sent when the window or page changes size, and the start event does not pass the size on, so `draw` assumes 400 x 760 until the first resize. On a phone 390 pixels wide the right edge is cut off until the page is resized. Sending `on_resize` (or giving the size to `on_show`) at start would fix it.
-2. **The local time zone in a page.** `Zone.local()` reads `/etc/localtime`, which a page does not have, so in a browser the game falls back to UTC and the day/night cycle is off by the player's offset. The page could pass `Intl.DateTimeFormat().resolvedOptions().timeZone` or the offset from `Date.getTimezoneOffset()`.
-3. **Trigonometry.** `Float` has no `sin`, `cos`, `atan2` or `pi`. The candle flicker and monks' nodding use a triangle wave, and the sun's path is a parabola.
-4. **`clip` is not in 1.1.0** (it is on `main`), so the window's sky is drawn with shapes that stay inside its frame rather than clipped.
-5. **No mantissa/exponent number.** Silver is a `Float` (to about 1.8e308), which is enough for this MVP; a later prestige loop may want a big number type.
-6. **No sound files yet.** The `sound` module is there; the game needs a few `.ogg` files (quill scratch, coin, bell).
+Items 1 to 5 were issues #212, #213, #214 and #216, all fixed for 1.2.0:
+
+1. **The app's size at start.** An app now gets `on_resize` with the real size before `on_show` (#212).
+2. **The local time zone in a page.** `Zone.local()` and `Zone.named` now work in a page, from the browser's own zone data (#213).
+3. **Trigonometry.** `Float` always had `sine`, `cosine` and `arc_tangent`; it now also has `Float.pi()`, `Float.tau()`, `Float.arc_tangent2(y, x)`, `exponential()`, `log()` and `log10()` (#214). The candle flicker and the sun's path can use them.
+4. **`clip`** ships in 1.2.0.
+5. **A mantissa/exponent number:** the `bignum` module's `BigFloat`, for a later prestige loop (#216).
+
+Still missing:
+
+1. **No sound files yet.** The `sound` module is there; the game needs a few `.ogg` files (quill scratch, coin, bell).

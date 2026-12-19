@@ -773,7 +773,11 @@ App(0, view, update).start()
     )
     .unwrap();
     let built = dst(&work, &["build", "--target", "web", "clock.dst"]);
-    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
     let ran = Command::new("node")
         .arg(root().join("tests/browser/page.mjs"))
         .arg(work.join("clock-web"))
@@ -783,8 +787,17 @@ App(0, view, update).start()
         .env("PAGE_URL", "/")
         .output()
         .expect("node runs");
-    assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
-    let shown = bare(String::from_utf8_lossy(&ran.stdout).lines().next().unwrap_or(""));
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let shown = bare(
+        String::from_utf8_lossy(&ran.stdout)
+            .lines()
+            .next()
+            .unwrap_or(""),
+    );
     assert_eq!(
         shown,
         "<div><div><span>America/Toronto: 2026-07-01T14:00:00-04:00 2026-01-15T13:00:00-05:00</span>\

@@ -4,7 +4,7 @@ Destrier's standard library comes in two parts.
 
 **Built in, no import.** Methods on the built-in types, and the few global functions (`print`, `read_line`, `panic`):
 
-- [Text, lists and numbers](text-lists-numbers.md): `String`, `List<T>`, generators, `Int`, `Float`, `Bool`, the global functions and the built-in error classes.
+- [Text, lists and numbers](text-lists-numbers.md): `String`, `List<T>`, generators, `Int`, `Float`, `BigFloat` (the `bignum` module), `Bool`, the global functions and the built-in error classes.
 - [Maps, sets and pairs](maps-sets-pairs.md): `Map<K, V>`, `Set<T>` and `Pair<A, B>` (`a -> b`).
 
 **Modules, imported by name.** `from json import parse`, with no prefix:

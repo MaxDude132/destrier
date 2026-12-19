@@ -1,0 +1,267 @@
+// Numbers far past `Float`'s range, for idle games: a `BigFloat` is a
+// mantissa and a power of ten, as break_infinity.js keeps its numbers.
+// It trades exactness for range: about 15 significant digits, like a
+// `Float`, with an exponent that is an `Int` and so never runs out. It is
+// not for money (a `Float` or `Int` of cents is).
+//
+//     cost = BigFloat.from(15.0).times(BigFloat.from(1.15).power(owned.to_float()))
+//     print(cost.to_short())    // "4.63e303", past where a Float stops
+
+// mantissa x 10^exponent, the mantissa from 1 to under 10 (or above -10
+// and to -1 for a negative number), or 0 for zero (with exponent 0).
+class BigFloat {
+    mantissa: Float = 0.0
+    exponent: Int = 0
+
+    // ----- Making one ------------------------------------------------
+
+    // The number a `Float` holds.
+    fun from(value: Float) -> BigFloat {
+        BigFloat.of(value, 0)
+    }
+
+    fun from_int(value: Int) -> BigFloat {
+        BigFloat.of(value.to_float(), 0)
+    }
+
+    // mantissa x 10^exponent, for any mantissa (moved into its range).
+    fun of(mantissa: Float, exponent: Int) -> BigFloat {
+        if mantissa == 0.0 || mantissa != mantissa {
+            return BigFloat(mantissa, 0)
+        }
+        size = mantissa.absolute()
+        if size == 1.0 / 0.0 {
+            return BigFloat(mantissa, 0)
+        }
+        shift = whole(size.log10().floor())
+        // (Below 1e-300 in two steps, as 10^-320 is not a Float.)
+        moved = if shift < -300 {
+            mantissa * 1e300 / ten_to(shift + 300)
+        } else {
+            mantissa / ten_to(shift)
+        }
+        // Rounding can leave it at 10 (or just under 1).
+        if moved.absolute() >= 10.0 {
+            BigFloat(moved / 10.0, exponent + shift + 1)
+        } else if moved.absolute() < 1.0 {
+            BigFloat(moved * 10.0, exponent + shift - 1)
+        } else {
+            BigFloat(moved, exponent + shift)
+        }
+    }
+
+    fun zero() -> BigFloat {
+        BigFloat(0.0, 0)
+    }
+
+    fun one() -> BigFloat {
+        BigFloat(1.0, 0)
+    }
+
+    // ----- Arithmetic ------------------------------------------------
+
+    fun plus(other: BigFloat) -> BigFloat {
+        if self.mantissa == 0.0 {
+            return other
+        }
+        if other.mantissa == 0.0 {
+            return self
+        }
+        bigger = if self.exponent >= other.exponent { self } else { other }
+        smaller = if self.exponent >= other.exponent { other } else { self }
+        gap = bigger.exponent - smaller.exponent
+        // Past 17 digits apart the smaller one is lost in rounding.
+        if gap > 17 {
+            return bigger
+        }
+        BigFloat.of(bigger.mantissa + smaller.mantissa / ten_to(gap), bigger.exponent)
+    }
+
+    fun minus(other: BigFloat) -> BigFloat {
+        self.plus(other.negated())
+    }
+
+    fun times(other: BigFloat) -> BigFloat {
+        if self.mantissa == 0.0 || other.mantissa == 0.0 {
+            return BigFloat.zero()
+        }
+        BigFloat.of(self.mantissa * other.mantissa, self.exponent + other.exponent)
+    }
+
+    // Divided by zero, the mantissa is infinite (or NaN), as with `Float`.
+    fun divided_by(other: BigFloat) -> BigFloat {
+        if other.mantissa == 0.0 {
+            return BigFloat(self.mantissa / 0.0, 0)
+        }
+        if self.mantissa == 0.0 {
+            return BigFloat.zero()
+        }
+        BigFloat.of(self.mantissa / other.mantissa, self.exponent - other.exponent)
+    }
+
+    fun negated() -> BigFloat {
+        BigFloat(0.0 - self.mantissa, self.exponent)
+    }
+
+    fun absolute() -> BigFloat {
+        BigFloat(self.mantissa.absolute(), self.exponent)
+    }
+
+    // This number to the power `exponent`: through its logarithm, so about
+    // 1e-13 apart from the exact value for 1.15^10000. A negative number
+    // to a power that is not whole is NaN, as with `Float`.
+    fun power(exponent: Float) -> BigFloat {
+        if exponent == 0.0 {
+            return BigFloat.one()
+        }
+        if self.mantissa == 0.0 {
+            return if exponent > 0.0 { BigFloat.zero() } else { BigFloat(1.0 / 0.0, 0) }
+        }
+        sign = if self.mantissa > 0.0 {
+            1.0
+        } else if exponent.floor() != exponent {
+            0.0 / 0.0
+        } else if exponent.absolute() % 2.0 == 1.0 {
+            -1.0
+        } else {
+            1.0
+        }
+        // The power's logarithm in two parts, whole and fraction, so that
+        // a huge exponent keeps the fraction's digits.
+        whole_part = self.exponent.to_float() * exponent
+        part = self.mantissa.absolute().log10() * exponent
+        whole_floor = whole_part.floor()
+        part_floor = part.floor()
+        fraction = whole_part - whole_floor + (part - part_floor)
+        tens = whole(whole_floor) + whole(part_floor)
+        BigFloat.of(sign * 10.0.power(fraction), tens)
+    }
+
+    // The base 10 logarithm, as a `Float`: -inf for zero, NaN below it.
+    fun log10() -> Float {
+        if self.mantissa <= 0.0 {
+            return self.mantissa.log10()
+        }
+        self.exponent.to_float() + self.mantissa.log10()
+    }
+
+    // The whole number at or below it.
+    fun floor() -> BigFloat {
+        if self.exponent >= 15 {
+            return self
+        }
+        if self.exponent < 0 {
+            return if self.mantissa < 0.0 { BigFloat(-1.0, 0) } else { BigFloat.zero() }
+        }
+        BigFloat.from(self.to_float().floor())
+    }
+
+    // ----- Comparing -------------------------------------------------
+
+    // Below 0 when this number is the smaller, 0 when the same, above 0
+    // when the larger.
+    fun compare(other: BigFloat) -> Int {
+        if self.mantissa == other.mantissa && self.exponent == other.exponent {
+            return 0
+        }
+        mine = sign_of(self.mantissa)
+        theirs = sign_of(other.mantissa)
+        if mine != theirs {
+            return if mine < theirs { -1 } else { 1 }
+        }
+        // Same sign: the larger exponent is the larger size.
+        larger = if self.exponent != other.exponent {
+            self.exponent > other.exponent
+        } else {
+            self.mantissa.absolute() > other.mantissa.absolute()
+        }
+        if larger == (mine > 0) { 1 } else { -1 }
+    }
+
+    fun equals(other: BigFloat) -> Bool {
+        self.compare(other) == 0
+    }
+
+    fun is_less_than(other: BigFloat) -> Bool {
+        self.compare(other) < 0
+    }
+
+    fun is_more_than(other: BigFloat) -> Bool {
+        self.compare(other) > 0
+    }
+
+    fun minimum(other: BigFloat) -> BigFloat {
+        if self.compare(other) <= 0 { self } else { other }
+    }
+
+    fun maximum(other: BigFloat) -> BigFloat {
+        if self.compare(other) >= 0 { self } else { other }
+    }
+
+    // ----- Showing ---------------------------------------------------
+
+    // As a `Float`: infinity past about 1.8e308, 0 below about 1e-308.
+    fun to_float() -> Float {
+        if self.exponent > 308 {
+            return self.mantissa / 0.0
+        }
+        if self.exponent < -330 {
+            return 0.0
+        }
+        // In two steps, so that 1e-320 still comes out.
+        if self.exponent < -300 {
+            return self.mantissa * ten_to(self.exponent + 300) / 1e300
+        }
+        self.mantissa * ten_to(self.exponent)
+    }
+
+    // Short enough to read at a glance, as `Float.to_short` gives (`1.23K`,
+    // `45.6M` ... `7.1Dc`), then `1.23e36` and on: "4.63e303".
+    fun to_short() -> String {
+        self.to_short_with(3)
+    }
+
+    fun to_short_with(digits: Int) -> String {
+        if self.exponent < 36 {
+            return self.to_float().to_short_with(digits)
+        }
+        scale = ten_to(digits - 1)
+        rounded = (self.mantissa * scale).round() / scale
+        shown = if rounded.absolute() >= 10.0 {
+            BigFloat(rounded / 10.0, self.exponent + 1)
+        } else {
+            BigFloat(rounded, self.exponent)
+        }
+        "{shown.mantissa.to_short_with(digits)}e{shown.exponent}"
+    }
+
+    // As a `Float` prints when it is in range ("1500.0", "1.5e+21"), else
+    // the same way past it: "1.5e+1000", "1e-600".
+    fun to_string() -> String {
+        if self.exponent > -300 && self.exponent < 300 {
+            return self.to_float().to_string()
+        }
+        sign = if self.exponent < 0 { "-" } else { "+" }
+        digits = self.mantissa.to_string()
+        // "1e+1000", as a Float writes 1e+21.
+        shown = if digits.ends_with(".0") { digits.slice(0, digits.length() - 2) } else { digits }
+        "{shown}e{sign}{self.exponent.absolute()}"
+    }
+}
+
+// 10^n for an Int n within Float's range.
+private fun ten_to(n: Int) -> Float {
+    10.0.power(n.to_float())
+}
+
+// A whole Float as an Int (0 for infinity and NaN).
+private fun whole(value: Float) -> Int {
+    match value.to_int() {
+        Failure(_) => 0
+        made => made
+    }
+}
+
+private fun sign_of(value: Float) -> Int {
+    if value > 0.0 { 1 } else if value < 0.0 { -1 } else { 0 }
+}

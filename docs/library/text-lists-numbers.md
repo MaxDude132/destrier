@@ -355,6 +355,49 @@ print("{1234567.0.to_short()} Ink, {999999.to_short()} lines, {4.71e15.to_short(
 1.23M Ink, 1M lines, 4.71Qa pages
 ```
 
+## Big numbers: `BigFloat`
+
+Idle and incremental games let numbers grow far past `1.8e308`, where a `Float` becomes `inf`. The `bignum` module's `BigFloat` keeps a number as a mantissa from 1 to under 10 and a power of ten that is an `Int`, the way break_infinity.js does. It has about the same 15 significant digits as a `Float` and a range that never runs out. It is not for money, where an `Int` of cents is exact.
+
+| Function | Gives |
+| --- | --- |
+| `BigFloat.from(f)`, `BigFloat.from_int(n)` | the number a `Float` or `Int` holds |
+| `BigFloat.of(mantissa, exponent)` | mantissa × 10^exponent, with any mantissa |
+| `BigFloat.zero()`, `BigFloat.one()` | 0 and 1 |
+| `plus`, `minus`, `times`, `divided_by` | arithmetic with another `BigFloat` (dividing by zero gives `inf`, as a `Float` does) |
+| `power(f)` | the number to a `Float` power |
+| `negated()`, `absolute()`, `floor()` | as on `Float` |
+| `log10()` | the base-10 logarithm, as a `Float` |
+| `compare(other)`, `equals(other)`, `is_less_than`, `is_more_than`, `minimum`, `maximum` | comparing |
+| `to_float()` | the nearest `Float` (`inf` past its range) |
+| `to_short()`, `to_short_with(digits)` | `"1.23M"` as `Float.to_short()` gives it, then `"4.63e303"` |
+| `to_string()` | `"1500.0"`, then `"1e+1000"` past a `Float`'s range |
+
+A `BigFloat` is a plain class, so `to_json` saves it as `{"mantissa":...,"exponent":...}` and `parse<BigFloat>` reads it back.
+
+```destrier
+from bignum import BigFloat
+
+// A building whose price grows by 15% with each one owned.
+fun price(owned: Int) -> BigFloat {
+    BigFloat.from(15.0).times(BigFloat.from(1.15).power(owned.to_float()))
+}
+
+print(price(10).to_short())
+print(price(10000).to_short())
+print(price(10000).to_float())
+print(price(10000).is_more_than(price(9999)))
+print(BigFloat.of(2.5, 1000).times(BigFloat.from(4.0)).to_string())
+```
+
+```text output
+60.7
+1.43e608
+inf
+true
+1e+1001
+```
+
 ## `Bool`
 
 `true` and `false`, with `&&`, `||` and `!`. `to_string()` gives `"true"` or `"false"`. An `if` condition must be a `Bool` (or a value with a `to_bool()` method); nothing else counts as true or false.

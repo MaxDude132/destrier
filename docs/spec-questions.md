@@ -1744,3 +1744,10 @@ Build step 5 (the thread pool) needed these.
     - **`Zone.local()` in a page** is the browser's zone by its database name (`Intl.DateTimeFormat().resolvedOptions().timeZone`, "UTC" when it has none), and **`Zone.named`** works there too: the runtime's web build asks `destrier.js` (imports `local_zone`, `zone_changes`, `zone_copy`) instead of reading `/etc/localtime` or `/usr/share/zoneinfo`.
     - **The changes** are worked out in the browser with `Intl.DateTimeFormat(timeZone)`: offsets week by week from 1970 to 2100, each change found to the second by halving, kept per zone (about 35 ms the first time). Rejected: shipping the zone database in each page (hundreds of KB), and a fixed offset from `getTimezoneOffset()` (wrong across a summer time change). Zones before 1970 and after 2100 keep the first and last offsets.
     - **Tests:** `tests/browser.rs` (`a_page_knows_the_browsers_time_zone`, run with `TZ=America/Toronto`: summer and winter times, Paris, an unknown zone).
+
+218. **`BigFloat`, numbers past a `Float`'s range (issue #216).** Asked by Maxime on 2026-12-19 ("All in that order"). Idle games such as Scriptorium let prices grow past `1.8e308`. Built on 2026-12-19:
+    - **A library class, not a built-in type:** `bignum`'s `BigFloat` is a `Float` mantissa (1 to under 10) and an `Int` power of ten, as break_infinity.js keeps them. Written in Destrier, so it is the same natively and in a page, and saves to JSON as a plain class.
+    - **Name:** not `Decimal`, which reads as an exact base-10 number for money (SQL's `NUMERIC`, Python's `decimal`). `BigFloat` says what it is: a float with a big exponent, exact only to about 15 digits.
+    - **Methods:** `from`, `from_int`, `of`, `zero`, `one`, `plus`, `minus`, `times`, `divided_by`, `power(Float)` (through logarithms), `negated`, `absolute`, `floor`, `log10`, `compare`, `equals`, `is_less_than`, `is_more_than`, `minimum`, `maximum`, `to_float`, `to_short` (as `Float.to_short`, then `4.63e303`), `to_string` (`1e+1000` past a `Float`).
+    - **Docs:** the `BigFloat` section of `docs/library/text-lists-numbers.md`.
+    - **Tests:** `tests/cases/run/bignum_module.dst`.
