@@ -2014,6 +2014,12 @@ fn a_big_program_is_written_in_parts_and_an_edit_rewrites_few() {
 /// tests/browser/app.mjs (a fake canvas and WebGPU); what it drew after the
 /// start and after each step.
 fn app(folder: &Path, file: &str, steps: &str) -> Vec<String> {
+    app_drawn_with(folder, file, steps, "webgpu")
+}
+
+/// `app`, drawn with `drawer`: "webgpu", or "webgl2" for a browser without
+/// WebGPU.
+fn app_drawn_with(folder: &Path, file: &str, steps: &str, drawer: &str) -> Vec<String> {
     let built = dst(folder, &["build", "--target", "web", file]);
     assert!(
         built.status.success(),
@@ -2028,6 +2034,7 @@ fn app(folder: &Path, file: &str, steps: &str) -> Vec<String> {
         .arg(&output)
         .arg(&stem)
         .arg(steps)
+        .arg(drawer)
         .output()
         .expect("node runs");
     assert!(
@@ -2132,4 +2139,51 @@ fn a_graphics_app_copies_its_images_to_the_gpu_once() {
     // in the page) stops it.
     assert_ne!(sum(&shown[0]), sum(&shown[1]), "{shown:?}");
     assert_eq!(sum(&shown[2]), sum(&shown[3]), "{shown:?}");
+}
+
+#[test]
+fn a_graphics_app_draws_with_webgl2_without_webgpu() {
+    if !tools() {
+        return;
+    }
+    let work = work("gallery_webgl2");
+    copy(
+        &root().join("examples/gallery.dst"),
+        &work.join("gallery.dst"),
+    );
+    for (folder, file) in [
+        ("images", "checker.png"),
+        ("images", "blobs.png"),
+        ("models", "toys.glb"),
+    ] {
+        std::fs::create_dir_all(work.join(folder)).unwrap();
+        copy(
+            &root().join("examples").join(folder).join(file),
+            &work.join(folder).join(file),
+        );
+    }
+    let steps = r#"[{"frames":3},{"click":[290,300]},{"frames":2},{"resize":[400,300]}]"#;
+    // WebGPU starts a pass for each segment, WebGL2 only draws: the rest is
+    // the same, draw for draw (the same triangles, views, 2D or 3D, atlas
+    // rows and vertices).
+    let without_passes = |lines: Vec<String>| -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| {
+                line.split(" | ")
+                    .filter(|part| !part.ends_with(" passes"))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            })
+            .collect()
+    };
+    let webgpu = without_passes(app_drawn_with(&work, "gallery.dst", steps, "webgpu"));
+    let webgl2 = without_passes(app_drawn_with(&work, "gallery.dst", steps, "webgl2"));
+    assert!(
+        webgl2[0].starts_with("title Gallery | ") && webgl2[0].contains("draws 3d 0+"),
+        "{}",
+        webgl2[0]
+    );
+    assert!(webgl2[0].contains(" view 1, 2d "), "{}", webgl2[0]);
+    assert_eq!(webgpu, webgl2);
 }

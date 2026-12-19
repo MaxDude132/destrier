@@ -613,34 +613,25 @@ function cText(memory, pointer) {
   return decoder.decode(bytes.subarray(0, end));
 }
 
-async function runApp(instance, memory, root, settings) {
-  const exports = instance.exports;
-  const [title, , , frames] = settings.split("\n");
-  const page = root.ownerDocument || document;
-  if (title) page.title = title;
-  page.body.style.margin = "0";
-  const canvas = page.createElement("canvas");
-  canvas.style.display = "block";
-  canvas.style.width = "100vw";
-  canvas.style.height = "100vh";
-  canvas.style.touchAction = "none";
-  canvas.tabIndex = 0;
-  root.appendChild(canvas);
-  if (!navigator.gpu) {
-    showProblem(root, "this browser cannot draw the app: it has no WebGPU");
-    return;
+// The atlas of images is 2048 pixels on each side; each view's lights are a
+// block of 128 floats (512 bytes), of which the shaders read the first 72.
+const GRAPHICS_ATLAS = 2048;
+
+// Draws with WebGPU, as wgpu-native draws on the desktop, with the same
+// shader; null when the browser has no WebGPU or it finds no GPU.
+async function webGpuDrawer(canvas) {
+  if (typeof navigator === "undefined" || !navigator.gpu) return null;
+  let device;
+  try {
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) return null;
+    device = await adapter.requestDevice();
+  } catch {
+    return null;
   }
-  const adapter = await navigator.gpu.requestAdapter();
-  if (!adapter) {
-    showProblem(root, "this browser cannot draw the app: WebGPU found no GPU");
-    return;
-  }
-  const device = await adapter.requestDevice();
   const context = canvas.getContext("webgpu");
   const format = navigator.gpu.getPreferredCanvasFormat();
   const module = device.createShaderModule({ code: GRAPHICS_SHADER });
-  const ATLAS = 2048;
-  const VIEW_BYTES = 512;
   const bindings = device.createBindGroupLayout({
     entries: [
       {
@@ -654,7 +645,7 @@ async function runApp(instance, memory, root, settings) {
   });
   const layout = device.createPipelineLayout({ bindGroupLayouts: [bindings] });
   const atlas = device.createTexture({
-    size: [ATLAS, ATLAS],
+    size: [GRAPHICS_ATLAS, GRAPHICS_ATLAS],
     format: "rgba8unorm",
     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
   });
@@ -695,22 +686,9 @@ async function runApp(instance, memory, root, settings) {
     });
   const flat = pipeline(false);
   const deep = pipeline(true);
-  let vertices = null;
-  let uniforms = null;
-  let group = null;
-  let size = { width: 0, height: 0, pixelWidth: 0, pixelHeight: 0 };
   let color = null;
   let depth = null;
-  const resize = () => {
-    const width = canvas.clientWidth || 1;
-    const height = canvas.clientHeight || 1;
-    const ratio = window.devicePixelRatio || 1;
-    const pixelWidth = Math.max(1, Math.round(width * ratio));
-    const pixelHeight = Math.max(1, Math.round(height * ratio));
-    if (pixelWidth === size.pixelWidth && pixelHeight === size.pixelHeight) return false;
-    size = { width, height, pixelWidth, pixelHeight };
-    canvas.width = pixelWidth;
-    canvas.height = pixelHeight;
+  const resize = (pixelWidth, pixelHeight) => {
     context.configure({ device, format, alphaMode: "opaque" });
     if (color) color.destroy();
     if (depth) depth.destroy();
@@ -723,9 +701,7 @@ async function runApp(instance, memory, root, settings) {
       });
     color = texture(format);
     depth = texture("depth24plus");
-    return true;
   };
-  resize();
 
   // A buffer at least `bytes` long, made anew (twice as long) when `old`
   // is too short.
@@ -736,19 +712,15 @@ async function runApp(instance, memory, root, settings) {
     while (room < bytes) room *= 2;
     return device.createBuffer({ size: room, usage: usage | GPUBufferUsage.COPY_DST });
   };
-  const draw = (segmentCount) => {
-    const buffer = memory().buffer;
-    const vertexCount = exports.destrier_graphics_vertex_count();
-    const data = new Float32Array(buffer, exports.destrier_graphics_vertices(), vertexCount * 20);
-    const segments = new Int32Array(buffer, exports.destrier_graphics_segments(), segmentCount * 5);
-    const clear = new Float32Array(buffer, exports.destrier_graphics_clear(), 4);
-    const viewCount = exports.destrier_graphics_view_count();
-    const views = new Float32Array(buffer, exports.destrier_graphics_views(), viewCount * 128);
-    if (vertexCount > 0) {
+  let vertices = null;
+  let uniforms = null;
+  let group = null;
+  const draw = ({ vertices: data, segments, segmentCount, clear, views, atlasTop, atlasRows, atlas: pixels }) => {
+    if (data.length > 0) {
       vertices = grown(vertices, data.byteLength, GPUBufferUsage.VERTEX);
       device.queue.writeBuffer(vertices, 0, data);
     }
-    if (viewCount > 0) {
+    if (views.length > 0) {
       const before = uniforms;
       uniforms = grown(uniforms, views.byteLength, GPUBufferUsage.UNIFORM);
       if (uniforms !== before) {
@@ -763,16 +735,12 @@ async function runApp(instance, memory, root, settings) {
       }
       device.queue.writeBuffer(uniforms, 0, views);
     }
-    const changed = exports.destrier_graphics_atlas_changed();
-    if (changed > 0) {
-      const top = Math.floor(changed / 65536);
-      const rows = (changed % 65536) - top;
-      const pixels = new Uint8Array(buffer, exports.destrier_graphics_atlas() + top * ATLAS * 4, rows * ATLAS * 4);
+    if (atlasRows > 0) {
       device.queue.writeTexture(
-        { texture: atlas, origin: [0, top] },
+        { texture: atlas, origin: [0, atlasTop] },
         pixels,
-        { bytesPerRow: ATLAS * 4, rowsPerImage: rows },
-        [ATLAS, rows],
+        { bytesPerRow: GRAPHICS_ATLAS * 4, rowsPerImage: atlasRows },
+        [GRAPHICS_ATLAS, atlasRows],
       );
     }
     const commands = device.createCommandEncoder();
@@ -797,13 +765,239 @@ async function runApp(instance, memory, root, settings) {
       });
       if (count > 0 && group) {
         pass.setPipeline(deepSegment ? deep : flat);
-        pass.setBindGroup(0, group, [segmentView * VIEW_BYTES]);
+        pass.setBindGroup(0, group, [segmentView * 512]);
         pass.setVertexBuffer(0, vertices);
         pass.draw(count, 1, first, 0);
       }
       pass.end();
     }
     device.queue.submit([commands.finish()]);
+  };
+  return { resize, draw };
+}
+
+// The same shader in GLSL for WebGL2. WebGL's clip space goes from -1 to 1
+// in depth where WebGPU's goes from 0 to 1; the rest is the same.
+const GRAPHICS_GL_VERTEX = `#version 300 es
+layout(location = 0) in vec4 position;
+layout(location = 1) in vec4 color;
+layout(location = 2) in vec4 surface;
+layout(location = 3) in vec4 normal;
+layout(location = 4) in vec4 world;
+out vec4 v_color;
+out vec4 v_surface;
+out vec4 v_normal;
+out vec4 v_world;
+void main() {
+    v_color = color;
+    v_surface = surface;
+    v_normal = normal;
+    v_world = world;
+    gl_Position = vec4(position.xy, position.z * 2.0 - position.w, position.w);
+}
+`;
+
+const GRAPHICS_GL_FRAGMENT = `#version 300 es
+precision highp float;
+struct Light { vec4 position; vec4 color; };
+layout(std140) uniform View { vec4 eye; vec4 ambient; Light lights[8]; } scene;
+uniform sampler2D atlas;
+in vec4 v_color;
+in vec4 v_surface;
+in vec4 v_normal;
+in vec4 v_world;
+out vec4 result;
+void main() {
+    vec4 sampled = texture(atlas, v_surface.xy);
+    vec4 base = v_color * mix(vec4(1.0), sampled, v_surface.z);
+    if (scene.eye.w < 0.5 || v_surface.w > 0.5) {
+        result = base;
+        return;
+    }
+    vec3 normal = normalize(v_normal.xyz);
+    vec3 to_eye = normalize(scene.eye.xyz - v_world.xyz);
+    vec3 lit = scene.ambient.rgb * base.rgb;
+    int count = int(scene.ambient.w);
+    for (int index = 0; index < 8; index++) {
+        if (index >= count) break;
+        Light light = scene.lights[index];
+        vec3 toward = light.position.xyz;
+        float strength = 1.0;
+        if (light.position.w > 0.5) {
+            vec3 offset = light.position.xyz - v_world.xyz;
+            float distance = length(offset);
+            toward = offset / max(distance, 0.0001);
+            if (light.color.w > 0.0) {
+                float fade = clamp(1.0 - distance / light.color.w, 0.0, 1.0);
+                strength = fade * fade;
+            }
+        }
+        float diffuse = max(dot(normal, toward), 0.0);
+        float shine = 0.0;
+        if (diffuse > 0.0) {
+            vec3 half_way = normalize(toward + to_eye);
+            shine = pow(max(dot(normal, half_way), 0.0), v_world.w) * v_normal.w;
+        }
+        lit += (base.rgb * diffuse + vec3(shine)) * light.color.rgb * strength;
+    }
+    result = vec4(lit, base.a);
+}
+`;
+
+// Draws with WebGL2 where the browser has no WebGPU: the same triangles,
+// lights and atlas, each segment one draw call. Null without WebGL2.
+function webGl2Drawer(canvas) {
+  const gl = canvas.getContext("webgl2", { alpha: false, antialias: true, depth: true });
+  if (!gl) return null;
+  const shader = (kind, source) => {
+    const made = gl.createShader(kind);
+    gl.shaderSource(made, source);
+    gl.compileShader(made);
+    if (!gl.getShaderParameter(made, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(made));
+    return made;
+  };
+  const program = gl.createProgram();
+  gl.attachShader(program, shader(gl.VERTEX_SHADER, GRAPHICS_GL_VERTEX));
+  gl.attachShader(program, shader(gl.FRAGMENT_SHADER, GRAPHICS_GL_FRAGMENT));
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+  gl.useProgram(program);
+  gl.uniformBlockBinding(program, gl.getUniformBlockIndex(program, "View"), 0);
+  gl.uniform1i(gl.getUniformLocation(program, "atlas"), 0);
+
+  const vertices = gl.createBuffer();
+  gl.bindVertexArray(gl.createVertexArray());
+  gl.bindBuffer(gl.ARRAY_BUFFER, vertices);
+  for (let index = 0; index < 5; index++) {
+    gl.enableVertexAttribArray(index);
+    gl.vertexAttribPointer(index, 4, gl.FLOAT, false, 80, index * 16);
+  }
+  const uniforms = gl.createBuffer();
+  // Each view is bound where it lies in the block of all views when the GPU
+  // allows that offset (most do); otherwise it is copied alone.
+  const aligned = 512 % gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT) === 0;
+  let views = new Float32Array(0);
+  const atlas = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, atlas);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, GRAPHICS_ATLAS, GRAPHICS_ATLAS);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.enable(gl.BLEND);
+  gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  gl.enable(gl.DEPTH_TEST);
+  gl.frontFace(gl.CCW);
+  gl.cullFace(gl.BACK);
+
+  const resize = (pixelWidth, pixelHeight) => gl.viewport(0, 0, pixelWidth, pixelHeight);
+  const draw = ({ vertices: data, segments, segmentCount, clear, views: blocks, atlasTop, atlasRows, atlas: pixels }) => {
+    gl.bindBuffer(gl.ARRAY_BUFFER, vertices);
+    if (data.length > 0) gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.UNIFORM_BUFFER, uniforms);
+    if (aligned) {
+      if (blocks.length > 0) gl.bufferData(gl.UNIFORM_BUFFER, blocks, gl.DYNAMIC_DRAW);
+    } else {
+      views = Float32Array.from(blocks);
+    }
+    if (atlasRows > 0) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, atlasTop, GRAPHICS_ATLAS, atlasRows, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    }
+    let shownView = -1;
+    for (let index = 0; index < segmentCount; index++) {
+      const [first, count, deepSegment, clearDepth, segmentView] = segments.subarray(index * 5, index * 5 + 5);
+      if (index === 0) {
+        gl.depthMask(true);
+        gl.clearColor(clear[0], clear[1], clear[2], clear[3]);
+        gl.clearDepth(1);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      } else if (clearDepth) {
+        gl.depthMask(true);
+        gl.clear(gl.DEPTH_BUFFER_BIT);
+      }
+      if (count === 0 || blocks.length === 0) continue;
+      if (deepSegment) {
+        gl.enable(gl.CULL_FACE);
+        gl.depthFunc(gl.LESS);
+        gl.depthMask(true);
+      } else {
+        gl.disable(gl.CULL_FACE);
+        gl.depthFunc(gl.ALWAYS);
+        gl.depthMask(false);
+      }
+      if (aligned) {
+        gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, uniforms, segmentView * 512, 288);
+      } else if (segmentView !== shownView) {
+        gl.bufferData(gl.UNIFORM_BUFFER, views.subarray(segmentView * 128, segmentView * 128 + 72), gl.DYNAMIC_DRAW);
+        gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, uniforms);
+        shownView = segmentView;
+      }
+      gl.drawArrays(gl.TRIANGLES, first, count);
+    }
+  };
+  return { resize, draw };
+}
+
+async function runApp(instance, memory, root, settings) {
+  const exports = instance.exports;
+  const [title, , , frames] = settings.split("\n");
+  const page = root.ownerDocument || document;
+  if (title) page.title = title;
+  page.body.style.margin = "0";
+  const canvas = page.createElement("canvas");
+  canvas.style.display = "block";
+  canvas.style.width = "100vw";
+  canvas.style.height = "100vh";
+  canvas.style.touchAction = "none";
+  canvas.tabIndex = 0;
+  root.appendChild(canvas);
+  let drawer;
+  try {
+    drawer = (await webGpuDrawer(canvas)) || webGl2Drawer(canvas);
+  } catch (problem) {
+    showProblem(root, `this browser cannot draw the app: ${problem.message || problem}`);
+    return;
+  }
+  if (!drawer) {
+    showProblem(root, "this browser cannot draw the app: it has neither WebGPU nor WebGL2");
+    return;
+  }
+  let size = { width: 0, height: 0, pixelWidth: 0, pixelHeight: 0 };
+  const resize = () => {
+    const width = canvas.clientWidth || 1;
+    const height = canvas.clientHeight || 1;
+    const ratio = window.devicePixelRatio || 1;
+    const pixelWidth = Math.max(1, Math.round(width * ratio));
+    const pixelHeight = Math.max(1, Math.round(height * ratio));
+    if (pixelWidth === size.pixelWidth && pixelHeight === size.pixelHeight) return false;
+    size = { width, height, pixelWidth, pixelHeight };
+    canvas.width = pixelWidth;
+    canvas.height = pixelHeight;
+    drawer.resize(pixelWidth, pixelHeight);
+    return true;
+  };
+  resize();
+  // What the runtime made of the frame, read from its memory.
+  const draw = (segmentCount) => {
+    const buffer = memory().buffer;
+    const vertexCount = exports.destrier_graphics_vertex_count();
+    const viewCount = exports.destrier_graphics_view_count();
+    const changed = exports.destrier_graphics_atlas_changed();
+    const top = Math.floor(changed / 65536);
+    const rows = changed > 0 ? (changed % 65536) - top : 0;
+    drawer.draw({
+      vertices: new Float32Array(buffer, exports.destrier_graphics_vertices(), vertexCount * 20),
+      segments: new Int32Array(buffer, exports.destrier_graphics_segments(), segmentCount * 5),
+      segmentCount,
+      clear: new Float32Array(buffer, exports.destrier_graphics_clear(), 4),
+      views: new Float32Array(buffer, exports.destrier_graphics_views(), viewCount * 128),
+      atlasTop: top,
+      atlasRows: rows,
+      atlas: rows > 0
+        ? new Uint8Array(buffer, exports.destrier_graphics_atlas() + top * GRAPHICS_ATLAS * 4, rows * GRAPHICS_ATLAS * 4)
+        : null,
+    });
   };
 
   let stopped = false;
