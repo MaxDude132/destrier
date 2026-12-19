@@ -6051,9 +6051,7 @@ impl Checker {
                 ],
                 Type::String,
             ),
-            "server_request_connection" => {
-                (vec![("request".to_string(), Type::Int)], Type::Int)
-            }
+            "server_request_connection" => (vec![("request".to_string(), Type::Int)], Type::Int),
             "server_request_body" => (vec![("request".to_string(), Type::Int)], Type::Bytes),
             "server_request_headers" => (
                 vec![("request".to_string(), Type::Int)],

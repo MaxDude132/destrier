@@ -1571,7 +1571,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.context.i64_type().fn_type(&[i64_type], false)
             }
             "destrier_server_request_body" => pointer_return.fn_type(&[i64_type], false),
-            "destrier_server_request_headers" => pointer_return.fn_type(&[i64_type, pointer], false),
+            "destrier_server_request_headers" => {
+                pointer_return.fn_type(&[i64_type, pointer], false)
+            }
             "destrier_server_request_attributes" => {
                 pointer_return.fn_type(&[i64_type, pointer, pointer], false)
             }

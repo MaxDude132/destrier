@@ -1867,14 +1867,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 ty: CType::Int,
             },
             "server_request_body" => Value {
-                value: self.call_runtime_value("destrier_server_request_body", &[values[0].value])?,
+                value: self
+                    .call_runtime_value("destrier_server_request_body", &[values[0].value])?,
                 ty: CType::Bytes,
             },
             "server_request_headers" => {
                 let empty = self.new_map(&CType::String, Some(&CType::String), span)?;
                 let map = self.call_runtime_value(
                     "destrier_server_request_headers",
-                    &[values[0].value, empty.into()],
+                    &[values[0].value, empty],
                 )?;
                 Value {
                     value: map,
@@ -1888,7 +1889,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let empty = self.new_map(&CType::String, Some(&CType::String), span)?;
                 let map = self.call_runtime_value(
                     "destrier_server_request_attributes",
-                    &[request.value, languages.value, empty.into()],
+                    &[request.value, languages.value, empty],
                 )?;
                 Value {
                     value: map,
@@ -1901,7 +1902,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let info = self.type_info(&CType::String)?;
                 let map = self.call_runtime_value(
                     "destrier_server_request_query",
-                    &[values[0].value, empty.into(), info.into()],
+                    &[values[0].value, empty, info.into()],
                 )?;
                 Value {
                     value: map,
@@ -1914,7 +1915,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     <[Value<'ctx>; 5]>::try_from(values).expect("five arguments");
                 let text = self.call_runtime_value(
                     "destrier_server_reply",
-                    &[request.value, status.value, reason.value, headers.value, body.value],
+                    &[
+                        request.value,
+                        status.value,
+                        reason.value,
+                        headers.value,
+                        body.value,
+                    ],
                 )?;
                 self.release(status.value, &CType::Int)?;
                 Value {
