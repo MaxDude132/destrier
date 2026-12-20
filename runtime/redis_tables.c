@@ -163,7 +163,7 @@ typedef struct Rt {
 
 static _Noreturn void rt_fail(Rt *rt, char *message) {
     rt->failure = message;
-    longjmp(*rt->fail, 1);
+    destrier_longjmp(*rt->fail, 1);
 }
 
 // ----- Rows ----------------------------------------------------------------------------
@@ -3104,7 +3104,7 @@ static char *rt_statement(RtConn *conn, Parsed *parsed, List *parameters, Cells 
     rt.parameters = parameters;
     rt.fail = &fail;
     rt.watch = watch;
-    if (setjmp(fail) != 0) {
+    if (destrier_setjmp(fail) != 0) {
         rt_cached_free(&rt);
         for (size_t index = 0; index < rt.inserting_count; index++) {
             destrier_release(rt.inserting[index]);
@@ -3139,7 +3139,7 @@ static char *rt_finish(RtConn *conn, bool commit, bool *conflict) {
     rt.meta = atomic_load_explicit(&conn->owner->mongo_meta, memory_order_acquire);
     rt.fail = &fail;
     *conflict = false;
-    if (setjmp(fail) != 0) {
+    if (destrier_setjmp(fail) != 0) {
         return rt.failure;
     }
     if (commit) {
@@ -3228,12 +3228,12 @@ static RdReply *rtc_call(RtCommand *command, size_t count, const char *const *wo
     if (reply == NULL) {
         command->conn->broken = true;
         command->failure = copy_text("the connection to Redis broke");
-        longjmp(*command->fail, 1);
+        destrier_longjmp(*command->fail, 1);
     }
     if (reply->kind == '-') {
         command->failure = text_format("Redis refused a command: %s", reply->text);
         rd_reply_free(reply);
-        longjmp(*command->fail, 1);
+        destrier_longjmp(*command->fail, 1);
     }
     return reply;
 }
@@ -3474,7 +3474,7 @@ static char *rt_json_command(RtConn *conn, const char *json, List *parameters) {
     }
     jmp_buf fail;
     RtCommand command = {conn, &fail, NULL};
-    if (setjmp(fail) != 0) {
+    if (destrier_setjmp(fail) != 0) {
         bson_free(&bson);
         return command.failure;
     }
@@ -3544,7 +3544,7 @@ static char *rt_description(RtConn *conn, const char *text) {
     MongoMeta *meta = atomic_load_explicit(&conn->owner->mongo_meta, memory_order_acquire);
     jmp_buf fail;
     RtCommand command = {conn, &fail, NULL};
-    if (setjmp(fail) != 0) {
+    if (destrier_setjmp(fail) != 0) {
         return command.failure;
     }
     for (size_t index = 0; index < conn->reshaped_count; index++) {

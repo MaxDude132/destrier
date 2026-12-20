@@ -43,6 +43,11 @@
 #include <emmintrin.h>
 #endif
 #include <stdatomic.h>
+#ifndef destrier_setjmp
+// Jumps out of the parsers on failure (win32.h has its own).
+#define destrier_setjmp(buffer) setjmp(buffer)
+#define destrier_longjmp(buffer, value) longjmp(buffer, value)
+#endif
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
