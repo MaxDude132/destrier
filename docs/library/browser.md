@@ -150,6 +150,7 @@ The browser module's HTML elements (`div`, `h1`, `p`, `button`, `a`, `input`...)
 | `upload(url, input, done, field = "file", headers = Map())` | Sends the file chosen in the file input whose `id` is `input` as a form (a POST with the file under `field`), for a server route reading `Form<...>` with an `Upload` or `Image` field; `done(reply)` as for `fetch`. |
 | `after(milliseconds, message)` | Sends `message` later |
 | `save(key, value)`, `load(key, done)`, `remove(key)` | The browser's local storage; `done(value)` gets a `String?` |
+| `persist(done)`, `persisted(done)` | Ask the browser to keep local storage for good, or read whether it does; `done` gets a `Bool` (see [Graphics](graphics.md)) |
 | `title(text)` | Sets the page's title |
 | `set_meta(name, content)` | Sets the head's `<meta>` tag named `name` (`description`, or `og:image` and the other Open Graph properties), adding it if there is none |
 | `language(code)` | Sets the `lang` of the page's `<html>` (`"fr"`, `"pt-BR"`), for a site whose URLs name the language; the HTML rendered ahead (below) gets it too. Without it the page keeps its `Head`'s `language` |

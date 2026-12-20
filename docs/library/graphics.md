@@ -105,7 +105,7 @@ built spinning_cube-web
 - `quit()`: closes the window and ends the program (nothing in a page);
 - `send(message)`: runs `update` again right away with `message`;
 - `play(file)`, `stop(channel)` and `volume(level)` of the [sound](sound.md) module: sounds and music;
-- `save(key, value)`, `load(key, done)` and `remove(key)`: data kept between runs (see below);
+- `save(key, value)`, `load(key, done)` and `remove(key)`: data kept between runs (see below), and `persist(done)` and `persisted(done)` to keep it for good in a browser;
 - `after(milliseconds, message)`: sends `message` once, later (the same as a page's `after`);
 - `copy(text)` and `paste(done)`: put text on the system's clipboard, and read it (`done` gets `""` when it holds none, or when a page is not allowed to read it);
 - `fetch(url, done, method, body, headers)`: an HTTP request, as a page's `fetch`: `done` gets a `Fetched` (its `status` and `body`, or status 0 and the `problem`). It runs beside the app, which keeps drawing meanwhile. In a page the browser sends it; in a window the URL needs its server (`https://...`). A test lists the waiting fetches with `fetched()` and answers the oldest with `answer(status, body)`;
@@ -174,6 +174,8 @@ print(app.test(storage = ["ink" -> "41"].to_map()).send(Msg.Earn).storage.get("i
 ```
 
 In a page, the data is in the browser's local storage, as a page's `save` keeps it. On the desktop, each key is a file of the app's data folder: `~/Library/Application Support/<title>` on macOS, `$XDG_DATA_HOME/<title>` (or `~/.local/share/<title>`) on Linux, named after the app's `title`, or the folder `DESTRIER_APP_DATA` names. A save is written to a new file renamed over the old one, so a crash leaves the old value or the new one, never half of one. `load`'s answer comes as the next message, right after the update that asked for it.
+
+In a page, the browser may clear local storage on its own: Safari deletes what a site saved once it goes 7 days without a visit (unless it was added to the Home Screen), and other browsers do when the device is short of space. `persist(done)` asks the browser to keep the site's data for good (`navigator.storage.persist()`) and sends `done(true)` when it now does; `persisted(done)` only reads whether it does. The browser decides on its own (Chrome from how much the site is used, Firefox may ask the person, Safari more readily for a Home Screen app), so `false` is a normal answer: ask again later, such as on the next start, and a game can show a note ("Add to Home Screen to keep your progress"). A browser without the Storage API answers `false`. On the desktop, saved data is files of the app's data folder, so both answer `true`. In a test, `app.test(persistent = true)` says what they answer (`false` by default). Pages have the same commands, from `browser` and `ui`.
 
 `Key` is an enum: `Left`, `Right`, `Up`, `Down`, `Space`, `Enter`, `Escape`, `Tab`, `Backspace`, `Shift`, `Control`, `Alt`, `Meta`, `Letter { letter }` (`"a"` to `"z"`, lowercase whatever the Shift key), `Digit { digit }`, and `Other { name }` for the rest (`"F1"`, `"Delete"`, ...). The same keys come in a window and in a page.
 

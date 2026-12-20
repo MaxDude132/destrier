@@ -1,0 +1,46 @@
+// Asking for saved data to be kept for good (issue #237): `persist` asks,
+// `persisted` only reads. A test answers with its `persistent`.
+from graphics import App, Scene, Step, scene, save, persist, persisted
+
+class Game {
+    kept: Bool? = none
+    note: String = ""
+}
+
+enum Msg {
+    Persisted { kept: Bool }
+    Checked { kept: Bool }
+    Write
+}
+
+fun draw(game: Game) -> Scene<Msg> {
+    scene {}
+}
+
+fun update(game: Game, message: Msg) -> Step<Game, Msg> {
+    match message {
+        Msg.Persisted { kept } => Step(game.with(kept = kept, note = "asked"))
+        Msg.Checked { kept } => Step(game.with(kept = kept, note = "read"))
+        // After the first save, check again without asking.
+        Msg.Write => Step(game, [save("ink", "1"), persisted(Msg.Checked)])
+    }
+}
+
+fun shown(game: Game) -> String {
+    match game.kept {
+        none => "not asked"
+        kept => "{kept} ({game.note})"
+    }
+}
+
+app = App(Game(), draw, update, run = [persist(Msg.Persisted)])
+
+// A browser that says no (the test's default).
+refused = app.test()
+print(shown(refused.state))
+// One that keeps the data, as the desktop always does.
+granted = app.test(persistent = true)
+print(shown(granted.state))
+print(shown(granted.send(Msg.Write).state))
+// Answered, not left in `run`.
+print(granted.send(Msg.Write).run.length())

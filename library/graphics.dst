@@ -938,6 +938,9 @@ enum Command<M> {
     Load { key: String, done: (String?) -> M }
     // Forgets what is kept under `key`.
     Remove { key: String }
+    // Asks to keep saved data for good (`ask`), or reads whether it is,
+    // and sends `done` of the answer.
+    Persist { ask: Bool, done: (Bool) -> M }
     // Puts `text` on the system's clipboard.
     Copy { text: String }
     // Reads the clipboard's text and sends `done` of it ("" when it holds
@@ -1004,6 +1007,24 @@ fun load<M>(key: String, done: (String?) -> M) -> Command<M> {
 // Forgets what `save` kept under `key`.
 fun remove<M>(key: String) -> Command<M> {
     Command.Remove(key)
+}
+
+// Asks for what `save` keeps to be kept for good, and sends `done(true)`
+// when it now is. In a page, browsers may clear local storage (Safari after
+// 7 days without a visit, others when the device is short of space) unless
+// the site's storage is persistent: this asks the browser for it, as
+// `browser`'s `persist` does, and the browser decides (`false` is a normal
+// answer; ask again later, such as on the next start). On the desktop, saved
+// data is files of the app's data folder, already kept: the answer is
+// `true`.
+fun persist<M>(done: (Bool) -> M) -> Command<M> {
+    Command.Persist(true, done)
+}
+
+// Sends `done(true)` when what `save` keeps is kept for good, without
+// asking (always on the desktop).
+fun persisted<M>(done: (Bool) -> M) -> Command<M> {
+    Command.Persist(false, done)
 }
 
 // Puts `text` on the system's clipboard (in a page, the browser's, when it
@@ -1237,12 +1258,17 @@ class App<S, M> {
     // The app without a window, for tests: send it messages and events,
     // and look at its state and scene. It starts as the app does (its `run`
     // commands done, then `on_show`), with `storage` as what `save` kept
-    // before and its clock at `now`.
-    fun test(storage: Map<String, String> = Map(), now: Instant = Instant(0)) -> AppTest<S, M> {
+    // before, its clock at `now`, and `persistent` as what `persist` and
+    // `persisted` answer.
+    fun test(
+        storage: Map<String, String> = Map(),
+        now: Instant = Instant(0),
+        persistent: Bool = false,
+    ) -> AppTest<S, M> {
         size = Size(self.width.to_float(), self.height.to_float())
         first = self.run + start_messages(self, size)
         started = settle(self, Step(self.state, first))
-        served(AppTest(self, started.state, size, started.run, storage, now))
+        served(AppTest(self, started.state, size, started.run, storage, now, persistent = persistent))
     }
 }
 
@@ -1258,6 +1284,8 @@ class AppTest<S, M> {
     storage: Map<String, String> = Map()
     // The time `clock` gives.
     now: Instant = Instant(0)
+    // What `persist` and `persisted` answer.
+    persistent: Bool = false
     // The milliseconds `wait` went through, and the timers of `after`
     // waiting then.
     waited: Int = 0
@@ -1453,6 +1481,10 @@ private fun served<S, M>(test: AppTest<S, M>) -> AppTest<S, M> {
         match command {
             Command.Save { key, value } => sofar.with(storage = sofar.storage.with(key, value))
             Command.Remove { key } => sofar.with(storage = sofar.storage.without(key))
+            Command.Persist { done, .. } => {
+                step = settle(sofar.app, Step(sofar.state, [Command.Send(done(sofar.persistent))]))
+                served(sofar.with(state = step.state, run = sofar.run + step.run))
+            }
             Command.Load { key, done } => {
                 step = settle(sofar.app, Step(sofar.state, [Command.Send(done(sofar.storage.get(key)))]))
                 served(sofar.with(state = step.state, run = sofar.run + step.run))
@@ -1732,6 +1764,11 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
                 waiting = sofar.running.waiting.with(at, command)
                 Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("load", at, key, ""))
             }
+            Command.Persist { ask, .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                asked = request(if ask { "persist" } else { "persisted" }, at, "", "")
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + asked)
+            }
             Command.Clock { .. } => {
                 waiting = sofar.running.waiting.with(at, command)
                 Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("clock", at, "", ""))
@@ -1954,6 +1991,11 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
             }
             _ => none
         }
+        // "persisted number 0/1": what `persist` or `persisted` asked for.
+        "persisted" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.Persist { done, .. } => done(lines.get(2) ?? "" == "1")
+            _ => none
+        }
         // "loaded number found value": what `load` asked for.
         "loaded" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
             Command.Load { key, done } => {
@@ -2000,7 +2042,8 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
         given => Step(running.state, running.run + started + clicks + [Command.Send(given)] + ticked)
     }
     step = settle(app, sent)
-    waiting = if kind == "loaded" || kind == "clock" || kind == "timer" { running.waiting.without((lines.get(1) ?? "").to_int() ?? -1) } else { running.waiting }
+    answer = kind == "loaded" || kind == "clock" || kind == "timer" || kind == "persisted"
+    waiting = if answer { running.waiting.without((lines.get(1) ?? "").to_int() ?? -1) } else { running.waiting }
     Running(app, step.state, size, step.run, waiting, running.next_id, running.periods, news.pointing, running.shown)
 }
 

@@ -61,7 +61,8 @@ from graphics import canvas as web_canvas
 from graphics import App as Window, Step as Moved, Command as Order, Align as Lined, Key, Every, KeyPress
 from browser import Html, Attribute, Handler, Page, PageRoute, PageTest, Location, Head, HeadTag
 from browser import Step, Command, Fetched, FormProblem, url_for, html_text
-from browser import fetch, upload, after, save, load, remove, title, language, go, replace, back
+from browser import fetch, upload, after, save, load, remove, persist, persisted, title, language
+from browser import go, replace, back
 from browser import set_meta, status, meta, meta_property, stylesheet, icon, script
 from browser import inline_script, inline_style, head_tag, locate
 
@@ -4488,6 +4489,7 @@ private fun obeyed<S, M>(
             Command.Save { key, value } => with(Order.Save(key, value))
             Command.Load { key, done } => with(Order.Load(key, felt_of(done)))
             Command.Remove { key } => with(Order.Remove(key))
+            Command.Persist { ask, done } => with(Order.Persist(ask, felt_of_answer(done)))
             Command.Title { text } => with(Order.Title(text))
             Command.Language { code } => sofar.with(state = sofar.state.with(language = code))
             Command.Sound { sound } => with(Order.Sound(sound))
@@ -4522,6 +4524,13 @@ private fun stay<S, M>(app: App<S, M>, desk: Desk<S>) -> Moved<Desk<S>, Felt<M>>
 
 private fun felt_of<M>(done: (String?) -> M) -> (String?) -> Felt<M> {
     fun sent(value: String?) -> Felt<M> {
+        Felt.Message(done(value))
+    }
+    sent
+}
+
+private fun felt_of_answer<M>(done: (Bool) -> M) -> (Bool) -> Felt<M> {
+    fun sent(value: Bool) -> Felt<M> {
         Felt.Message(done(value))
     }
     sent
