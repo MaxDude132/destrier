@@ -417,6 +417,137 @@ fun line<M>(
     Drawing.Line(points, width, color, closed, dash)
 }
 
+// One piece of a `path` or a `curve`, going on from where the one before
+// ended.
+enum Segment {
+    // A straight side to `to`.
+    LineTo { to: Point }
+    // A quadratic Bézier curve to `to`, pulled toward `control`.
+    QuadTo { control: Point, to: Point }
+    // A cubic Bézier curve to `to`, leaving toward `first` and coming in
+    // from `second`.
+    CubicTo { first: Point, second: Point, to: Point }
+    // An arc of the circle `radius` pixels around `center`, from the angle
+    // `start` to `end` (radians from the right, clockwise on the screen as
+    // y goes down; `end` below `start` goes the other way). A straight side
+    // leads to the arc's start when the path is not there already.
+    ArcTo { center: Point, radius: Float, start: Float, end: Float }
+}
+
+// A filled shape from `start` along `segments` and back: straight sides,
+// Bézier curves and arcs, filled, outlined and clicked as a `polygon` is
+// (its sides should not cross).
+//
+//     path(Point(0.0, 40.0), [
+//         Segment.QuadTo(Point(50.0, 0.0), Point(100.0, 40.0)),
+//         Segment.LineTo(Point(100.0, 60.0)),
+//         Segment.ArcTo(Point(50.0, 60.0), 50.0, 0.0, Float.pi()),
+//     ], fill = Color.hex("#c08040"))
+fun path<M>(
+    start: Point,
+    segments: List<Segment>,
+    fill: Color = Color(1.0, 1.0, 1.0),
+    stroke: Color = Color(0.0, 0.0, 0.0, 0.0),
+    stroke_width: Float = 1.0,
+    stroke_dash: List<Float> = [],
+    on_click: M? = none,
+    on_enter: M? = none,
+    on_leave: M? = none,
+    on_hold: M? = none,
+) -> Drawing<M> {
+    points = path_points(start, segments)
+    // Back at the start: the polygon closes itself.
+    last = points.last() ?? start
+    ends_at_start = points.length() > 2 && near_point(last, start)
+    sides = if ends_at_start { points.slice(0, points.length() - 1) } else { points }
+    Drawing.Polygon(sides, fill, Stroke(stroke, stroke_width, stroke_dash), gestured(on_click, on_enter, on_leave, on_hold))
+}
+
+// A line from `start` along `segments`, as `line` draws one through
+// points (`width`, `color`, `closed`, `dash`).
+fun curve<M>(
+    start: Point,
+    segments: List<Segment>,
+    width: Float = 1.0,
+    color: Color = Color(1.0, 1.0, 1.0),
+    closed: Bool = false,
+    dash: List<Float> = [],
+) -> Drawing<M> {
+    Drawing.Line(path_points(start, segments), width, color, closed, dash)
+}
+
+// The points a path goes through, its curves cut into straight pieces
+// about 3 pixels long.
+fun path_points(start: Point, segments: List<Segment>) -> List<Point> {
+    fun add(points: List<Point>, segment: Segment) -> List<Point> {
+        points + segment_points(points.last() ?? start, segment)
+    }
+    first: List<Point> = [start]
+    segments.fold(first, add)
+}
+
+private fun segment_points(from: Point, segment: Segment) -> List<Point> {
+    match segment {
+        Segment.LineTo { to } => [to]
+        Segment.QuadTo { control, to } => {
+            count = curve_steps(point_distance(from, control) + point_distance(control, to))
+            fun at(index: Int) -> Point {
+                t = index.to_float() / count.to_float()
+                u = 1.0 - t
+                Point(
+                    u * u * from.x + 2.0 * u * t * control.x + t * t * to.x,
+                    u * u * from.y + 2.0 * u * t * control.y + t * t * to.y,
+                )
+            }
+            (for index in 1..(count + 1) { at(index) }).to_list()
+        }
+        Segment.CubicTo { first, second, to } => {
+            length = point_distance(from, first) + point_distance(first, second) + point_distance(second, to)
+            count = curve_steps(length)
+            fun at(index: Int) -> Point {
+                t = index.to_float() / count.to_float()
+                u = 1.0 - t
+                a = u * u * u
+                b = 3.0 * u * u * t
+                c = 3.0 * u * t * t
+                d = t * t * t
+                Point(
+                    a * from.x + b * first.x + c * second.x + d * to.x,
+                    a * from.y + b * first.y + c * second.y + d * to.y,
+                )
+            }
+            (for index in 1..(count + 1) { at(index) }).to_list()
+        }
+        Segment.ArcTo { center, radius, start, end } => {
+            count = curve_steps(radius.absolute() * (end - start).absolute())
+            fun at(index: Int) -> Point {
+                angle = start + (end - start) * index.to_float() / count.to_float()
+                Point(center.x + radius * angle.cosine(), center.y + radius * angle.sine())
+            }
+            // No side of length 0 when the path is at the arc's start.
+            first = if near_point(at(0), from) { 1 } else { 0 }
+            (for index in first..(count + 1) { at(index) }).to_list()
+        }
+    }
+}
+
+private fun curve_steps(length: Float) -> Int {
+    match (length / 3.0).ceiling().maximum(2.0).minimum(128.0).to_int() {
+        Failure(_) => 16
+        whole => whole
+    }
+}
+
+private fun point_distance(from: Point, to: Point) -> Float {
+    dx = to.x - from.x
+    dy = to.y - from.y
+    (dx * dx + dy * dy).square_root()
+}
+
+private fun near_point(one: Point, other: Point) -> Bool {
+    point_distance(one, other) < 0.01
+}
+
 // An image (a PNG or JPEG file's bytes, usually from `asset`) with its top
 // left corner at (`x`, `y`), at its own size in pixels unless `width` or
 // `height` is given; only the `part` of it when one is given (a sprite

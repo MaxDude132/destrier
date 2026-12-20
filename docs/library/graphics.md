@@ -190,6 +190,7 @@ In a page, the browser may clear local storage on its own: Safari deletes what a
 | `ellipse(x, y, radius_x, radius_y, fill)` | An ellipse around (`x`, `y`). |
 | `polygon(points, fill)` | A polygon through a list of `Point`s, convex or not (its sides should not cross). |
 | `line(points, width, color, closed, dash)` | A line `width` pixels wide through the points, with round joins; back to the first point when `closed`. `dash` makes it dashed or dotted (below). |
+| `path(start, segments, fill)`, `curve(start, segments, width, color)` | A shape, or a line, with curved sides (see [Curves](#curves)). |
 | `sprite(image, x, y, width, height, part, tint)` | An image, from its top left corner (see [Images](#images)). |
 | `label(text, x, y, size, color)`, `paragraph(text, x, y, width, ...)` | Text (see [Text](#text)). |
 | `group(x, y, rotate, scale) { ... }` | Its items, scaled, turned by `rotate` radians (clockwise) and moved by (`x`, `y`), as one. Groups nest. |
@@ -197,6 +198,44 @@ In a page, the browser may clear local storage on its own: Safari deletes what a
 Rectangles, circles, ellipses and polygons take an outline too: `stroke = Color.hex("#ffffff")` and `stroke_width = 3.0` (pixels, centered on the shape's edge; no outline by default).
 
 A line or an outline can be dashed: `dash` on `line`, `stroke_dash` on the shapes, lists lengths along it, drawn and left out in turn and repeated from the start, as SVG's `stroke-dasharray`. `[6.0, 4.0]` draws 6 pixels, leaves 4, and so on; an odd count is taken twice (`[6.0]` is `[6.0, 6.0]`). Each dash ends round, so a dash of length 0 is a dot as wide as the line: `line(points, width = 3.0, dash = [0.0, 8.0])` is dotted, dots 8 pixels apart. The pattern goes on around corners and starts again with each line.
+
+### Curves
+
+`path` fills a shape that goes from `start` along a list of `Segment`s and back: `Segment.LineTo(to)` a straight side, `Segment.QuadTo(control, to)` and `Segment.CubicTo(first, second, to)` Bézier curves (as SVG's `Q` and `C`), `Segment.ArcTo(center, radius, start, end)` a piece of a circle between two angles in radians (from the right, clockwise on the screen; a straight side leads to it when the path is elsewhere). It is filled, outlined (`stroke`, `stroke_width`, `stroke_dash`) and clicked as a `polygon` is; its sides should not cross. `curve` draws a line along the same segments, with `line`'s `width`, `color`, `closed` and `dash`.
+
+```destrier
+from graphics import App, Scene, Step, Color, Point, Segment, scene, path
+
+// A ribbon: two curves and a notched end.
+fun draw(clicks: Int) -> Scene<Int> {
+    scene {
+        path(
+            Point(0.0, 0.0),
+            [
+                Segment.CubicTo(Point(20.0, 10.0), Point(30.0, -10.0), Point(60.0, 0.0)),
+                Segment.LineTo(Point(50.0, 10.0)),
+                Segment.LineTo(Point(60.0, 20.0)),
+                Segment.QuadTo(Point(30.0, 30.0), Point(0.0, 20.0)),
+            ],
+            fill = Color.hex("#8b1a1a"),
+            on_click = 1,
+        )
+    }
+}
+
+fun update(clicks: Int, message: Int) -> Step<Int, Int> {
+    Step(clicks + message)
+}
+
+// Inside the ribbon, then in its notch.
+print(App(0, draw, update).test().click(30.0, 15.0).click(58.0, 10.0).state)
+```
+
+```text output
+1
+```
+
+Curves are cut into straight pieces about 3 pixels long (`path_points(start, segments)` gives the points); scale a group up a lot and the pieces show.
 
 `Color(red, green, blue, alpha)` takes parts from 0.0 to 1.0 (sRGB; `alpha` 1.0 is opaque), and `Color.hex("#e6812f")` reads CSS notation (`#rgb`, `#rrggbb`, `#rrggbbaa`); `color.to_hex()` writes it back. Shapes with an alpha below 1.0 blend over what is under them.
 

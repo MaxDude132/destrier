@@ -1226,3 +1226,55 @@ App(0, draw, update, width = 64, height = 64).start()
     assert!(top.iter().any(|v| *v > 180), "no dash on top {top:?}");
     assert!(top.iter().any(|v| *v < 40), "no gap on top {top:?}");
 }
+
+#[test]
+fn curved_paths_fill_round_and_hollow_shapes() {
+    // Issue #246: a bowl, half a circle below a line with a curve dipping
+    // into it from above, so the shape is hollow at the top.
+    let work = work("curves");
+    std::fs::write(
+        work.join("curves.dst"),
+        r##"from graphics import App, Scene, Step, Color, Point, Segment, scene, path
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    bowl = [
+        Segment.ArcTo(Point(32.0, 24.0), 28.0, 0.0, Float.pi()),
+        Segment.QuadTo(Point(32.0, 56.0), Point(60.0, 24.0)),
+    ]
+    scene(background = Color.hex("#000000")) {
+        path(Point(60.0, 24.0), bowl, fill = Color.hex("#ffffff"))
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 64, height = 64).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "curves.dst", 1) else {
+        return;
+    };
+    // The quadratic curve dips to y = 40 in the middle: above it is empty,
+    // below it (down to the arc at 52) is filled.
+    assert!(shot.at(32, 30)[0] < 40, "hollow {:?}", shot.at(32, 30));
+    assert!(
+        near(shot.at(32, 46), [255, 255, 255], 30),
+        "bowl {:?}",
+        shot.at(32, 46)
+    );
+    assert!(
+        near(shot.at(8, 33), [255, 255, 255], 30),
+        "left side {:?}",
+        shot.at(8, 33)
+    );
+    // Round outside: the corners of the box around it stay empty.
+    assert!(shot.at(7, 47)[0] < 40, "corner {:?}", shot.at(7, 47));
+    assert!(shot.at(32, 56)[0] < 40, "below {:?}", shot.at(32, 56));
+}
