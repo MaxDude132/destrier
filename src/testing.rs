@@ -68,7 +68,7 @@ pub fn discover(path: &Path, filter: Option<&str>) -> Result<Found, String> {
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
         (root, vec![path.to_path_buf()])
     } else {
-        return Err(format!("cannot find `{}`", path.display()));
+        return Err(format!("cannot find `{}`", crate::source::shown_path(path)));
     };
     let mut tests = Vec::new();
     let mut skipped = Vec::new();

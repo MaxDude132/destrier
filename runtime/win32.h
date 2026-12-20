@@ -75,6 +75,14 @@ static inline char *dlerror(void) {
 typedef void *sigjmp_buf[5];
 #define sigsetjmp(buffer, save) __builtin_setjmp(buffer)
 #define siglongjmp(buffer, value) __builtin_longjmp(buffer, 1)
+// The same for plain setjmp (the Mongo and Redis parsers' failures):
+// MinGW's longjmp unwinds the frames between through Windows' unwinder,
+// which fails (0xC00000FF) on the stacks Destrier runs code on.
+#include <setjmp.h>
+#undef setjmp
+#undef longjmp
+#define setjmp(buffer) __builtin_setjmp((void **)(buffer))
+#define longjmp(buffer, value) __builtin_longjmp((void **)(buffer), 1)
 
 // Terminal settings: only echo, through the console's input mode (a
 // password typed is not shown).

@@ -759,7 +759,7 @@ pub fn difference(
     let mut diagnostic = Diagnostic::error(
         format!(
             "the schema declared here is not the one its migrations in `{}` lead to",
-            folder.display()
+            crate::source::shown_path(folder)
         ),
         span,
     )

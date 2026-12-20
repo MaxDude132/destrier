@@ -264,7 +264,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "pgvector did not build" }
           $env:PGPASSWORD = 'root'
           & "$env:PGBIN\psql.exe" -U postgres -c "CREATE USER destrier WITH PASSWORD 'secret' CREATEDB;"
-          & "$env:PGBIN\createdb.exe" -U postgres -O destrier destrier_test
+          # Byte order for text, as the Linux runner's C.UTF-8 database.
+          & "$env:PGBIN\createdb.exe" -U postgres -O destrier -E UTF8 -T template0 --locale=C destrier_test
           & "$env:PGBIN\psql.exe" -U postgres -d destrier_test -c "CREATE EXTENSION vector;"
           # MySQL 8.4 (the image's) on 3306.
           $mysql = (Get-ChildItem "$env:ProgramFiles\MySQL" -Directory | Where-Object Name -like 'MySQL Server 8.4*' | Select-Object -First 1).FullName

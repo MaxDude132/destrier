@@ -1785,7 +1785,10 @@ pub fn build_web(
     std::fs::write(&runtime, &source).map_err(write_error)?;
     std::fs::write(work.path.join("web.h"), WEB_HEADER).map_err(write_error)?;
     std::fs::create_dir_all(folder).map_err(|error| {
-        BuildError::Tool(format!("cannot create `{}`: {error}", folder.display()))
+        BuildError::Tool(format!(
+            "cannot create `{}`: {error}",
+            crate::source::shown_path(folder)
+        ))
     })?;
     let wasm = folder.join(format!("{name}.wasm"));
     let compiler = web_compiler()?;

@@ -37,7 +37,7 @@ pub fn lines_table(program: &crate::syntax::Program, source: &crate::source::Sou
     for ((file, line), function) in lines.lines.iter().zip(&lines.functions) {
         let name = &source.files[*file].name;
         let path = std::fs::canonicalize(name)
-            .map(|path| path.display().to_string())
+            .map(|path| crate::source::shown_path(&path))
             .unwrap_or_else(|_| name.clone());
         text.push_str(&format!("{path}\t{line}\t{function}\n"));
     }
@@ -401,7 +401,7 @@ fn shown(ty: &str, text: &Option<String>) -> String {
 
 fn canonical(path: &str) -> String {
     std::fs::canonicalize(path)
-        .map(|path| path.display().to_string())
+        .map(|path| crate::source::shown_path(&path))
         .unwrap_or_else(|_| path.to_string())
 }
 
