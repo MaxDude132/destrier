@@ -58,8 +58,8 @@ ok 1e-05 | 1e-05
 ok 0 | 0
 ok 0 | 0
 ok 1500 | 1500
-error $: expected a value, found `1` at character 1
-error $: expected a value, found `1` at character 1
+ok 1e999 | 1e999
+ok 0 | 0
 ok 1.2345678901234567e+19 | 1.2345678901234567e+19
 ok 9007199254740992.0 | 9007199254740992.0
 error $: expected a value, found `1` at character 1
@@ -388,7 +388,7 @@ ok {"name":"Ada \"x\" \\ é","n":[1,-2.5,30000000000,true,null,false],"o":{"k":"
  "f": {}
 }
 "quote \" backslash \\ newline \n tab \t \u0001\u001f\u000d é 😀 /"
-[0.1,0,1e+21,1.5e-07,2,9007199254740992.0,null,null]
+[0.1,0,1e+21,1.5e-07,2,9007199254740992.0,1e999,null]
 [0,-1,4.611686018427388e+18,-1.2345678901234567e+19]
 {"name":"Ada \"the\" first","count":3,"big":-9007199254740991,"ratio":0.75,"flags":[true,false],"nothing":null,"something":7,"scores":{"a\"b":1.5,"line\nbreak":2},"labels":["x","y"],"shapes":[{"type":"Circle","radius":1.5},{"type":"Square","side":2,"label":null},{"type":"Square","side":3,"label":"big"},{"type":"Empty"}],"color":"Green","raw":{"k":[1,"two",null,{}]},"day":"2026-12-15","nested":[[1,2],[],[3]],"empty":[]}
 true

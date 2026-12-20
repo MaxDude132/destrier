@@ -1,0 +1,28 @@
+// Issue #233: an infinite Float saves as 1e999 (too big for any double,
+// so JSON readers give infinity) and parses back; NaN saves as null,
+// which a Float refuses.
+from json import to_json, parse
+
+class Ledger {
+    silver: Float = 0.0
+    debt: Float = 0.0
+}
+
+big = 1.0e308 * 10.0
+text = to_json(Ledger(silver = big, debt = 0.0 - big))
+print(text)
+print(match parse<Ledger>(text) {
+    Failure(e) => "fail {e}"
+    back => "{back.silver} {back.debt} {back.silver == big}"
+})
+// As a plain value, and numbers too small for a Float, read as zero.
+print(match parse("[1e999, -1e999, 1e-999]") {
+    Failure(e) => "fail {e}"
+    value => value.to_string()
+})
+nan = big - big
+print(to_json(Ledger(silver = nan)))
+print(match parse<Ledger>(to_json(Ledger(silver = nan))) {
+    Failure(e) => "fail {e}"
+    back => "ok {back.silver}"
+})

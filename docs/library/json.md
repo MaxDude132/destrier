@@ -112,7 +112,7 @@ $.count: expected a whole number, found the number 2.5
 $.name: expected text, found the number 7; 1 more: $.count: expected a whole number, found null or nothing
 ```
 
-When writing, whole numbers print without a fraction, NaN and infinity print as `null` (JSON has no form for them), and text escapes `"`, `\` and control characters. `Int`s beyond 2^53 lose precision when read back, since JSON numbers are read as `Float`s.
+When writing, whole numbers print without a fraction, infinity prints as `1e999` and minus infinity as `-1e999` (too big for any double, so `parse`, JavaScript's `JSON.parse` and Python's `json` read them back as infinity), NaN prints as `null` (JSON has no form for it, and `parse` refuses it for a `Float`, so a NaN that was saved is found when it is read, not taken for a number), and text escapes `"`, `\` and control characters. `Int`s beyond 2^53 lose precision when read back, since JSON numbers are read as `Float`s.
 
 ## The `Json` enum
 

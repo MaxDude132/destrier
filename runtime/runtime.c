@@ -6797,7 +6797,7 @@ static const double json_exact_tens[] = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6
                                          1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
 
 // A number, checked against JSON's grammar and read as `to_float` reads it;
-// false when it is not one (or does not fit a Float).
+// false when it is not one.
 static bool json_build_number(JsonBuild *build, double *out) {
     const char *bytes = build->bytes;
     int64_t start = build->at;
@@ -6847,8 +6847,11 @@ static bool json_build_number(JsonBuild *build, double *out) {
     text[at - start] = '\0';
     char *end = NULL;
     errno = 0;
+    // Past a Float's range it reads as infinity (how `to_json` writes
+    // one: 1e999), and below it as 0 or the nearest tiny number, as
+    // JavaScript's and Python's JSON readers do.
     double value = strtod(text, &end);
-    bool read = end == text + (at - start) && errno != ERANGE;
+    bool read = end == text + (at - start);
     if (text != small) {
         free(text);
     }

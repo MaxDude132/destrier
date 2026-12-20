@@ -31,7 +31,7 @@ $[1]: expected a whole number, found the number 2.5
 {"content":5,"labels":["a","b"]}
 5
 "tab\there \"quoted\" back\\slash"
-[null,null,1.2345678901234567e+19,0.1]
+[null,1e999,1.2345678901234567e+19,0.1]
 {"a":[false,true],"b":[true]}
 []
 null
