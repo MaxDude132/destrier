@@ -2825,7 +2825,9 @@ private fun scoped(name: String) -> (String) -> String {
     put
 }
 
-// The CSS declarations of a style, without its states and widths.
+// The CSS declarations of a style, without its states and widths. (A
+// `hidden = false` shows the widget again with `revert-layer`: the display
+// its kind has in the base sheet's layer.)
 // (`held_width`: a style under this one sets `min_width`, which `grow`
 // must not undo.)
 private fun declarations(style: Style, held_width: Bool = false) -> String {
@@ -2918,7 +2920,6 @@ private fun declarations(style: Style, held_width: Bool = false) -> String {
         (style.saturation? { "filter:saturate({style.saturation});" } else { "" }) +
         painted("--ui-accent", style.accent) +
         (style.order? { "order:{style.order};" } else { "" }) +
-        // Shown again: the display its kind has (the base sheet's layer).
         flag(style.hidden, "display:none;", "display:revert-layer;")
 }
 
