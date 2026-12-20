@@ -355,4 +355,9 @@ jobs:
             tail -n +2 "$trail" | head -2000 | while read -r address; do
               awk -v a="$(printf '%016x' "$address")" '($1 "") <= (a "") {name = $2; next} {exit} END {print a, name}' symbols
             done | uniq -f1 | head -120
+            # The calls just before the first return addresses of the program.
+            tail -n +3 "$trail" | head -6 | while read -r address; do
+              echo "-- before $address"
+              objdump -d --no-show-raw-insn --start-address=$((address - 48)) --stop-address=$((address + 4)) "${trail%.txt}.exe" | tail -n 14
+            done
           done
