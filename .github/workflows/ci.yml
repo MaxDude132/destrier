@@ -335,6 +335,6 @@ jobs:
           ) | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - run: cargo test --no-fail-fast ${{ matrix.tests }}
         env:
-          # Programs say which exception stopped them, even one Windows
+          # Programs name each exception they meet, even one Windows
           # could not hand to a handler.
           DESTRIER_EXCEPTIONS: "1"
