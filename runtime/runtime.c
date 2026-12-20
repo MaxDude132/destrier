@@ -12712,8 +12712,29 @@ static void catch_stack_overflow(void) {}
 #elif defined(DESTRIER_WINDOWS)
 // Windows raises an exception when a thread's stack runs out, and keeps a
 // guard page's room for its handler.
+static LONG CALLBACK crashed(EXCEPTION_POINTERS *exception);
+
 static LONG CALLBACK stack_overflow(EXCEPTION_POINTERS *exception) {
-    if (exception->ExceptionRecord->ExceptionCode != EXCEPTION_STACK_OVERFLOW) {
+    DWORD code = exception->ExceptionRecord->ExceptionCode;
+    if (code != EXCEPTION_STACK_OVERFLOW) {
+        // A fault in the program itself ends it here, before Windows walks
+        // the stack to find a handler (a walk that can itself fail, with
+        // 0xC00000FF, and then nothing says where it was). Faults in other
+        // modules are left to them: some catch their own.
+        HMODULE module = NULL;
+        bool fatal = code == EXCEPTION_ACCESS_VIOLATION ||
+                     code == EXCEPTION_ILLEGAL_INSTRUCTION ||
+                     code == EXCEPTION_INT_DIVIDE_BY_ZERO ||
+                     code == EXCEPTION_PRIV_INSTRUCTION || code == EXCEPTION_IN_PAGE_ERROR;
+        if (fatal &&
+            GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCSTR)exception->ExceptionRecord->ExceptionAddress,
+                               &module) &&
+            module == GetModuleHandleA(NULL)) {
+            crashed(exception);
+            TerminateProcess(GetCurrentProcess(), (UINT)code);
+        }
         return EXCEPTION_CONTINUE_SEARCH;
     }
     fflush(stdout);
