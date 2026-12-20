@@ -396,6 +396,70 @@ static int windows_roots(mbedtls_x509_crt *roots) {
 }
 #endif
 
+#ifdef DESTRIER_IOS
+#include <CoreFoundation/CoreFoundation.h>
+#include <Security/Security.h>
+
+// iOS keeps no certificate file an app can read: the server's chain is
+// checked by the system (its trusted authorities, the user's added ones,
+// revocation), as Safari checks it. NULL when trusted, else why not.
+static char *ios_check_chain(mbedtls_ssl_context *ssl, const char *host, int verify) {
+    const mbedtls_x509_crt *chain = mbedtls_ssl_get_peer_cert(ssl);
+    if (chain == NULL) {
+        return strdup("the server sent no certificate");
+    }
+    CFMutableArrayRef certificates = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    for (const mbedtls_x509_crt *each = chain; each != NULL && each->raw.len > 0;
+         each = each->next) {
+        CFDataRef der = CFDataCreate(NULL, each->raw.p, (CFIndex)each->raw.len);
+        SecCertificateRef certificate = SecCertificateCreateWithData(NULL, der);
+        CFRelease(der);
+        if (certificate != NULL) {
+            CFArrayAppendValue(certificates, certificate);
+            CFRelease(certificate);
+        }
+    }
+    CFStringRef name = verify == 2 && host != NULL
+                           ? CFStringCreateWithCString(NULL, host, kCFStringEncodingUTF8)
+                           : NULL;
+    SecPolicyRef policy = SecPolicyCreateSSL(true, name);
+    SecTrustRef trust = NULL;
+    char *problem = NULL;
+    if (CFArrayGetCount(certificates) == 0 ||
+        SecTrustCreateWithCertificates(certificates, policy, &trust) != errSecSuccess) {
+        problem = strdup("the server's certificate cannot be read");
+    } else {
+        CFErrorRef failure = NULL;
+        if (!SecTrustEvaluateWithError(trust, &failure)) {
+            char reason[512] = "not trusted by the system";
+            if (failure != NULL) {
+                CFStringRef description = CFErrorCopyDescription(failure);
+                if (description != NULL) {
+                    CFStringGetCString(description, reason, sizeof reason,
+                                       kCFStringEncodingUTF8);
+                    CFRelease(description);
+                }
+                CFRelease(failure);
+            }
+            size_t size = strlen(reason) + 64;
+            problem = malloc(size);
+            if (problem != NULL) {
+                snprintf(problem, size, "the server's certificate is not trusted: %s", reason);
+            }
+        }
+    }
+    if (trust != NULL) {
+        CFRelease(trust);
+    }
+    CFRelease(policy);
+    if (name != NULL) {
+        CFRelease(name);
+    }
+    CFRelease(certificates);
+    return problem;
+}
+#endif
+
 void destrier_tls_end(DestrierTls *tls) {
     if (tls == NULL) {
         return;
@@ -436,7 +500,16 @@ DestrierTls *destrier_tls_start(int socket, const char *host, int verify, const 
         return NULL;
     }
     mbedtls_ssl_conf_rng(&tls->config, random_bytes, NULL);
-    if (verify > 0) {
+#ifdef DESTRIER_IOS
+    // Without a file of its own, the system checks the chain after the
+    // handshake (ios_check_chain).
+    bool system_checks = verify > 0 && root_file == NULL;
+#else
+    bool system_checks = false;
+#endif
+    if (system_checks) {
+        mbedtls_ssl_conf_authmode(&tls->config, MBEDTLS_SSL_VERIFY_NONE);
+    } else if (verify > 0) {
         int loaded = -1;
         if (root_file != NULL) {
             loaded = mbedtls_x509_crt_parse_file(&tls->roots, root_file);
@@ -486,8 +559,10 @@ DestrierTls *destrier_tls_start(int socket, const char *host, int verify, const 
     }
     result = mbedtls_ssl_setup(&tls->ssl, &tls->config);
     if (result == 0) {
-        // Without a name to check, the name check is skipped on purpose.
-        result = mbedtls_ssl_set_hostname(&tls->ssl, verify == 2 ? host : NULL);
+        // Without a name to check, the name check is skipped on purpose
+        // (when the system checks the chain, the name is still sent).
+        result = mbedtls_ssl_set_hostname(&tls->ssl,
+                                          verify == 2 || system_checks ? host : NULL);
     }
     if (result != 0) {
         *error = tls_failure("cannot set up TLS", result);
@@ -523,6 +598,16 @@ DestrierTls *destrier_tls_start(int socket, const char *host, int verify, const 
             return NULL;
         }
     }
+#ifdef DESTRIER_IOS
+    if (system_checks) {
+        char *problem = ios_check_chain(&tls->ssl, host, verify);
+        if (problem != NULL) {
+            *error = problem;
+            destrier_tls_end(tls);
+            return NULL;
+        }
+    }
+#endif
     return tls;
 }
 
