@@ -2767,7 +2767,8 @@ private fun look_attributes<M>(look: Look<M>) -> List<Attribute<M>> {
 private fun style_css(style: Style, theme: Theme) -> List<String> {
     fun nested(part: Style?, opening: String, closing: String) -> String? {
         part? {
-            text = declarations(part)
+            // A `min_width` set under it still holds against `grow`.
+            text = declarations(part, style.min_width? { true } else { false })
             if text == "" { none } else { "{opening}\{{text}}{closing}" }
         } else {
             none
@@ -2814,7 +2815,9 @@ private fun scoped(name: String) -> (String) -> String {
 }
 
 // The CSS declarations of a style, without its states and widths.
-private fun declarations(style: Style) -> String {
+// (`held_width`: a style under this one sets `min_width`, which `grow`
+// must not undo.)
+private fun declarations(style: Style, held_width: Bool = false) -> String {
     fun pixels(property: String, value: Int?) -> String {
         value? { "{property}:{value}px;" } else { "" }
     }
@@ -2853,7 +2856,14 @@ private fun declarations(style: Style) -> String {
         pixels("max-height", style.max_height) +
         flag(style.fill_width, "width:100%;align-self:stretch;", "") +
         flag(style.fill_height, "height:100%;", "") +
-        (style.grow? { "flex-grow:{style.grow};flex-basis:0;min-width:0;" } else { "" }) +
+        (style.grow? {
+            // Shrinking below its content's width, unless a `min_width`
+            // says how narrow it may get.
+            kept = held_width || (style.min_width? { true } else { false })
+            "flex-grow:{style.grow};flex-basis:0;" + (if kept { "" } else { "min-width:0;" })
+        } else {
+            ""
+        }) +
         (style.align? { "align-items:{align_css(style.align)};" } else { "" }) +
         (style.justify? { "justify-content:{justify_css(style.justify)};" } else { "" }) +
         flag(style.wrap, "flex-wrap:wrap;", "flex-wrap:nowrap;") +
@@ -3852,7 +3862,7 @@ private fun hovering<S, M>(app: App<S, M>, before: Desk<S>, at: Point, moved: Mo
     if path == before.hover {
         return moved
     }
-    waiting: List<Order<Felt<M>>> = if path != "" { [Order.After(600, of_app(app, Felt.Hovered(path)))] } else { [] }
+    waiting: List<Order<Felt<M>>> = if path != "" { [Order.After(600, of_app(app, Felt.Hovered(path)), 0)] } else { [] }
     Moved(moved.state.with(hover = path, tip = false), moved.run + waiting)
 }
 
@@ -4473,7 +4483,7 @@ private fun obeyed<S, M>(
                 }
             }
             Command.After { milliseconds, message } => with(
-                Order.After(milliseconds, Felt.Message(message)),
+                Order.After(milliseconds, Felt.Message(message), 0),
             )
             Command.Save { key, value } => with(Order.Save(key, value))
             Command.Load { key, done } => with(Order.Load(key, felt_of(done)))
@@ -6270,11 +6280,27 @@ private fun row_lines<M>(
             sofar.maximum((sizes.get(each) ?? Size(0.0, 0.0)).height)
         }
         high = line.fold(0.0, tallest)
+        // The room left on the line, shared by its growing widgets.
+        fun grow_of(each: Int) -> Int {
+            match entries.get(each) {
+                none => 0
+                entry => (styled(entry.second, pen, scope).grow ?? 0).maximum(0)
+            }
+        }
+        fun sized_at(each: Int) -> Size {
+            sizes.get(each) ?? Size(0.0, 0.0)
+        }
+        fun plus(sofar: Int, each: Int) -> Int {
+            sofar + grow_of(each)
+        }
+        growing = line.fold(0, plus)
+        spare = (width - along(line.map(sized_at), gap)).maximum(0.0)
         fun one(sofar: Pair<Float, Laid<M>>, each: Int) -> Pair<Float, Laid<M>> {
             match entries.get(each) {
                 none => sofar
                 entry => {
                     size = sizes.get(each) ?? Size(0.0, 0.0)
+                    extra = if growing > 0 { spare * grow_of(each).to_float() / growing.to_float() } else { 0.0 }
                     at_y = found.first + offset_for(align, high - size.height)
                     laid = place(
                         entry.second,
@@ -6283,10 +6309,10 @@ private fun row_lines<M>(
                         entry.first,
                         sofar.first,
                         at_y,
-                        size.width,
+                        size.width + extra,
                         size.height,
                     )
-                    sofar.first + size.width + gap -> sofar.second.then(laid)
+                    sofar.first + size.width + extra + gap -> sofar.second.then(laid)
                 }
             }
         }

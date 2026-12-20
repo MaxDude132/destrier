@@ -200,7 +200,7 @@ private fun value_at(text: String, tokens: List<String>, index: Int) -> Parsed<J
         // A number, already checked against JSON's grammar; any other
         // token is not a value and reads as no number.
         _ => {
-            number = token.to_float() ?? fail failure(text, index, "a value")
+            number = token.to_float() ?? beyond_range(token) ?? fail failure(text, index, "a value")
             parsed(Json.Number(number), index + 1)
         }
     }
@@ -299,11 +299,28 @@ private fun write_pretty(value: Json, indent: String, outer: String) -> String {
     }
 }
 
+// A number's text too big or too small for a Float: infinity (1e999, as
+// `to_json` writes it) or zero (1e-999), with its sign, as JavaScript's
+// and Python's JSON readers give them. None when it is no such number.
+private fun beyond_range(token: String) -> Float? {
+    lower = token.lowercase()
+    mark = lower.index_of("e") ?? return none
+    negative = lower.starts_with("-")
+    if lower.slice(mark + 1, mark + 2) == "-" {
+        if negative { -0.0 } else { 0.0 }
+    } else {
+        infinity = 1.0e308 * 10.0
+        if negative { 0.0 - infinity } else { infinity }
+    }
+}
+
 // Whole numbers print without a fraction: 3, not 3.0.
 private fun number_text(value: Float) -> String {
     if value - value != 0.0 {
-        // Infinity and NaN have no JSON form.
-        return "null"
+        // Infinity has no JSON form: 1e999 is too big for any double, so
+        // parsers read it back as infinity (as `parse` does). NaN has no
+        // number at all: null, which `parse` refuses for a Float.
+        return if value > 0.0 { "1e999" } else if value < 0.0 { "-1e999" } else { "null" }
     }
     match whole(value) {
         none => "{value}"

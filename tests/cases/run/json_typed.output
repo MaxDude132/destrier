@@ -10,7 +10,7 @@ error: $.tags: expected an array, found null or nothing
 error: $.name: expected text, found null or nothing
 error: $: unexpected `x` after the value, at character 91
 error: $: expected an object, found an array
-error: $: expected a value, found `1` at character 45
+{"id":1,"name":"a","tags":[],"score":1e999,"active":true,"note":null,"inner":null,"items":[],"nested":[]}
 error: $.active: expected true or false, found the number 1
 {"id":1,"name":"a","tags":[],"score":1,"active":true,"note":null,"inner":null,"items":[],"nested":[[]]}
 error: $.inner.weight: expected a number, found null or nothing

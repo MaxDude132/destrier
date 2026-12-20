@@ -1,8 +1,8 @@
 {"a":[1,2.5,0,1000,0.1,1.2345678901234568e+17,1.7976931348623157e+308],"b":{}}
 ["é😀� x","tab\there","\"q\"","/","日本"]
 [true,false,null,[],{"k":{"k":[null]}}]
-error $: expected a value, found `1` at character 2
-error $: expected a value, found `1` at character 2
+[1e999]
+[0]
 error $: expected a value, found `0` at character 2
 error $: expected `:`, found `1` at character 6
 error $: expected a value, found `]` at character 7

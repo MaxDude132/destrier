@@ -1,0 +1,39 @@
+// Issue #234: on_enter and on_leave when the pointer comes over a drawing
+// and goes, on_hold for a long press (a click then waits for the press to
+// end), each to the topmost drawing that has it.
+from graphics import App, Scene, Step, Color, scene, rectangle, label
+
+enum Msg {
+    Tap
+    In
+    Out
+    Hold
+}
+
+fun draw(log: List<String>) -> Scene<Msg> {
+    scene(background = Color.hex("#000000")) {
+        rectangle(x = 0.0, y = 0.0, width = 50.0, height = 50.0, on_click = Msg.Tap)
+        rectangle(x = 100.0, y = 0.0, width = 50.0, height = 50.0, on_enter = Msg.In, on_leave = Msg.Out)
+        rectangle(x = 200.0, y = 0.0, width = 50.0, height = 50.0, on_click = Msg.Tap, on_hold = Msg.Hold)
+        label("tip", x = 0.0, y = 100.0, on_enter = Msg.In)
+    }
+}
+
+fun update(log: List<String>, message: Msg) -> Step<List<String>, Msg> {
+    word = match message {
+        Msg.Tap => "tap"
+        Msg.In => "in"
+        Msg.Out => "out"
+        Msg.Hold => "hold"
+    }
+    Step(log.append(word))
+}
+
+start: List<String> = []
+app = App(start, draw, update, width = 300, height = 200)
+t = app.test()
+print(t.click(10.0, 10.0).state)
+print(t.hover(110.0, 10.0).hover(120.0, 10.0).hover(10.0, 10.0).state)
+print(t.tap(210.0, 10.0).state)
+print(t.hold(210.0, 10.0).state)
+print(t.hover(5.0, 105.0).hover(5.0, 150.0).state)

@@ -320,6 +320,15 @@ fun group<M>(
     Drawing.Group(Place(x, y, rotate, scale), items)
 }
 
+// Each 2D shape, `label`, `paragraph` and `sprite` can send messages when
+// the pointer acts on it: `on_click` when pressed, `on_enter` and
+// `on_leave` when the pointer comes over it and goes (a tooltip), and
+// `on_hold` when pressed for half a second without moving (the long press
+// that shows a tooltip on a touch screen). Each goes to the topmost
+// drawing under the pointer that has it, found as clicks are. A drawing
+// with `on_hold` sends its `on_click` when the press ends, if it was no
+// long press.
+
 // A polygon through `points`, convex or not (its sides should not cross).
 fun polygon<M>(
     points: List<Point>,
@@ -327,8 +336,11 @@ fun polygon<M>(
     stroke: Color = Color(0.0, 0.0, 0.0, 0.0),
     stroke_width: Float = 1.0,
     on_click: M? = none,
+    on_enter: M? = none,
+    on_leave: M? = none,
+    on_hold: M? = none,
 ) -> Drawing<M> {
-    Drawing.Polygon(points, fill, Stroke(stroke, stroke_width), listed(on_click))
+    Drawing.Polygon(points, fill, Stroke(stroke, stroke_width), gestured(on_click, on_enter, on_leave, on_hold))
 }
 
 // A rectangle from its top left corner, its corners rounded by
@@ -343,8 +355,11 @@ fun rectangle<M>(
     stroke: Color = Color(0.0, 0.0, 0.0, 0.0),
     stroke_width: Float = 1.0,
     on_click: M? = none,
+    on_enter: M? = none,
+    on_leave: M? = none,
+    on_hold: M? = none,
 ) -> Drawing<M> {
-    Drawing.Rectangle(x, y, width, height, corner_radius, fill, Stroke(stroke, stroke_width), listed(on_click))
+    Drawing.Rectangle(x, y, width, height, corner_radius, fill, Stroke(stroke, stroke_width), gestured(on_click, on_enter, on_leave, on_hold))
 }
 
 // A circle around (`x`, `y`).
@@ -356,8 +371,11 @@ fun circle<M>(
     stroke: Color = Color(0.0, 0.0, 0.0, 0.0),
     stroke_width: Float = 1.0,
     on_click: M? = none,
+    on_enter: M? = none,
+    on_leave: M? = none,
+    on_hold: M? = none,
 ) -> Drawing<M> {
-    Drawing.Ellipse(x, y, radius, radius, fill, Stroke(stroke, stroke_width), listed(on_click))
+    Drawing.Ellipse(x, y, radius, radius, fill, Stroke(stroke, stroke_width), gestured(on_click, on_enter, on_leave, on_hold))
 }
 
 fun ellipse<M>(
@@ -369,8 +387,11 @@ fun ellipse<M>(
     stroke: Color = Color(0.0, 0.0, 0.0, 0.0),
     stroke_width: Float = 1.0,
     on_click: M? = none,
+    on_enter: M? = none,
+    on_leave: M? = none,
+    on_hold: M? = none,
 ) -> Drawing<M> {
-    Drawing.Ellipse(x, y, radius_x, radius_y, fill, Stroke(stroke, stroke_width), listed(on_click))
+    Drawing.Ellipse(x, y, radius_x, radius_y, fill, Stroke(stroke, stroke_width), gestured(on_click, on_enter, on_leave, on_hold))
 }
 
 // A line `width` pixels wide through `points`, back to the first when
@@ -397,8 +418,11 @@ fun sprite<M>(
     part: Area? = none,
     tint: Color = Color(1.0, 1.0, 1.0),
     on_click: M? = none,
+    on_enter: M? = none,
+    on_leave: M? = none,
+    on_hold: M? = none,
 ) -> Drawing<M> {
-    Drawing.Sprite(image, x, y, width, height, part, tint, listed(on_click))
+    Drawing.Sprite(image, x, y, width, height, part, tint, gestured(on_click, on_enter, on_leave, on_hold))
 }
 
 // Text with its top left corner at (`x`, `y`), a line for each "\n" (see
@@ -414,10 +438,13 @@ fun label<M>(
     align: Align = Align.Left,
     line_height: Float = 1.25,
     on_click: M? = none,
+    on_enter: M? = none,
+    on_leave: M? = none,
+    on_hold: M? = none,
     slant: Float = 0.0,
     spacing: Float = 0.0,
 ) -> Drawing<M> {
-    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant, spacing), none, color, listed(on_click))
+    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant, spacing), none, color, gestured(on_click, on_enter, on_leave, on_hold))
 }
 
 // Text wrapped to lines at most `width` pixels wide, broken between words
@@ -435,10 +462,13 @@ fun paragraph<M>(
     align: Align = Align.Left,
     line_height: Float = 1.25,
     on_click: M? = none,
+    on_enter: M? = none,
+    on_leave: M? = none,
+    on_hold: M? = none,
     slant: Float = 0.0,
     spacing: Float = 0.0,
 ) -> Drawing<M> {
-    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant, spacing), width, color, listed(on_click))
+    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant, spacing), width, color, gestured(on_click, on_enter, on_leave, on_hold))
 }
 
 // The size of `text` as `label` (or, given a `width`, `paragraph`) draws
@@ -468,6 +498,15 @@ private fun measured(text: String, style: TextStyle, width: Float?) -> Size {
 // A message sent when something is clicked.
 class Click<M> {
     message: M
+    gesture: Gesture = Gesture.Press
+}
+
+// What the pointer does to a drawing to send a message (see `rectangle`).
+enum Gesture {
+    Press
+    Enter
+    Leave
+    Hold
 }
 
 // A scene's drawings sending other messages: each `on_click` message
@@ -491,7 +530,7 @@ fun clicks_at<M>(items: List<Drawing<M>>, point: Point, size: Size) -> List<M> {
 
 private fun mapped_clicks<M, N>(clicked: List<Click<M>>, change: (M) -> N) -> List<Click<N>> {
     fun one(click: Click<M>) -> Click<N> {
-        Click(change(click.message))
+        Click(change(click.message), click.gesture)
     }
     clicked.map(one)
 }
@@ -552,6 +591,17 @@ private fun mapped_solid<M, N>(item: Solid<M>, change: (M) -> N) -> Solid<N> {
 // The message of `on_click`, as a list of none or one.
 private fun listed<M>(message: M?) -> List<Click<M>> {
     message? { [Click(message)] } else { [] }
+}
+
+// A 2D drawing's messages, each with what sends it.
+private fun gestured<M>(on_click: M?, on_enter: M?, on_leave: M?, on_hold: M?) -> List<Click<M>> {
+    fun one(message: M?, gesture: Gesture) -> List<Click<M>> {
+        message? { [Click(message, gesture)] } else { [] }
+    }
+    one(on_click, Gesture.Press) +
+        one(on_enter, Gesture.Enter) +
+        one(on_leave, Gesture.Leave) +
+        one(on_hold, Gesture.Hold)
 }
 
 // The size of a PNG or JPEG image in pixels, read from its header; none
@@ -895,8 +945,9 @@ enum Command<M> {
     Paste { done: (String) -> M }
     // Reads the clock and sends `done` of the time (see `clock`).
     Clock { done: (Instant) -> M }
-    // Sends `message` once, `milliseconds` later (see `after`).
-    After { milliseconds: Int, message: M }
+    // Sends `message` once, `milliseconds` later (see `after`). (`press`:
+    // for a long press, that press's number; 0 for `after`.)
+    After { milliseconds: Int, message: M, press: Int = 0 }
     // An HTTP request; `done` gets its answer (see `fetch`).
     Fetch {
         method: String
@@ -970,7 +1021,7 @@ fun paste<M>(done: (String) -> M) -> Command<M> {
 // Sends `message` once, `milliseconds` from now, the same as a page's
 // `after`. For a steady tick, see `App.every`.
 fun after<M>(milliseconds: Int, message: M) -> Command<M> {
-    Command.After(milliseconds, message)
+    Command.After(milliseconds, message, 0)
 }
 
 // An HTTP request, as `browser`'s `fetch`: `done` gets the answer's status
@@ -1215,6 +1266,8 @@ class AppTest<S, M> {
     clipboard: String = ""
     // The fetches waiting for an answer (see `answer`), oldest first.
     fetches: List<Command<M>> = []
+    // What the pointer is doing to the drawings (see `hover` and `hold`).
+    pointing: Pointing<M> = Pointing()
 
     // The URLs the waiting fetches and downloads ask, oldest first: "GET
     // https://...".
@@ -1308,14 +1361,32 @@ class AppTest<S, M> {
     }
 
     // The app after a click at (`x`, `y`): the topmost drawing there with
-    // `on_click` gets it, then `on_pointer_down`.
+    // `on_click` gets it, then `on_pointer_down`. (A drawing with
+    // `on_hold` hears its click when the press ends: see `tap`.)
     fun click(x: Float, y: Float) -> AppTest<S, M> {
-        running = react_to(Running(self.app, self.state, self.size, []), "pointer_down\n{x}\n{y}\n1")
-        served(self.with(state = running.state, run = running.run))
+        evented(self, "pointer_down\n{x}\n{y}\n1")
     }
 
     fun pointer_move(x: Float, y: Float) -> AppTest<S, M> {
         evented(self, "pointer_move\n{x}\n{y}")
+    }
+
+    // The app after the pointer came to (`x`, `y`): the drawing it left
+    // gets its `on_leave`, and the topmost one there with `on_enter` or
+    // `on_leave` its `on_enter` (then `on_pointer_move`).
+    fun hover(x: Float, y: Float) -> AppTest<S, M> {
+        self.pointer_move(x, y)
+    }
+
+    // The app after a long press at (`x`, `y`): pressed, held half a
+    // second without moving (the topmost drawing there with `on_hold`
+    // gets it), and let go.
+    fun hold(x: Float, y: Float) -> AppTest<S, M> {
+        pressed = evented(self, "pointer_down\n{x}\n{y}\n1")
+        news = press_held(pressed.pointing, pressed.pointing.presses)
+        step = settle(pressed.app, Step(pressed.state, news.sent.map(send_command)))
+        held = served(pressed.with(state = step.state, run = pressed.run + step.run, pointing = news.pointing))
+        held.pointer_up(x, y)
     }
 
     // The app after a key press (`on_key`): `press(KeyPress(Key.Left,
@@ -1371,8 +1442,8 @@ class AppTest<S, M> {
 
 // A test's app after the runtime's `event`.
 private fun evented<S, M>(test: AppTest<S, M>, event: String) -> AppTest<S, M> {
-    running = react_to(Running(test.app, test.state, test.size, []), event)
-    served(test.with(state = running.state, run = running.run))
+    running = react_to(Running(test.app, test.state, test.size, [], pointing = test.pointing), event)
+    served(test.with(state = running.state, run = running.run, pointing = running.pointing))
 }
 
 // A test's app after its storage commands: what `save` and `remove` do to
@@ -1395,7 +1466,8 @@ private fun served<S, M>(test: AppTest<S, M>) -> AppTest<S, M> {
                 step = settle(sofar.app, Step(sofar.state, [Command.Send(done(sofar.clipboard))]))
                 served(sofar.with(state = step.state, run = sofar.run + step.run))
             }
-            Command.After { milliseconds, message } => {
+            // (A long press's timer: `hold` presses long.)
+            Command.After { milliseconds, message, press } => if press > 0 { sofar } else {
                 sofar.with(timers = sofar.timers.append(Timer(sofar.waited + milliseconds, message)))
             }
             Command.Fetch { .. } => sofar.with(fetches = sofar.fetches.append(command))
@@ -1507,6 +1579,118 @@ private class Running<S, M> {
     next_id: Int = 0
     // The milliseconds of the repeating timers the runtime runs.
     periods: List<Int> = []
+    // What the pointer is doing to the drawings, and the scene last shown
+    // (where it points).
+    pointing: Pointing<M> = Pointing()
+    shown: Scene<M>? = none
+}
+
+// What the pointer is doing to a scene's drawings.
+private class Pointing<M> {
+    // The drawing it is over that has `on_enter` or `on_leave` (its path,
+    // see `Found`), and that drawing's `on_leave` messages.
+    hovered: String = ""
+    leaving: List<M> = []
+    // The presses so far; whether one is going on, where it started, the
+    // `on_hold` messages of the drawing it is on, and its `on_click`
+    // messages kept until it ends (when that drawing has `on_hold`);
+    // `over` when it was held or moved away, and sends no more.
+    presses: Int = 0
+    down: Bool = false
+    at: Point = Point(0.0, 0.0)
+    holding: List<M> = []
+    kept: List<M> = []
+    over: Bool = false
+}
+
+// What a pointer event does: the pointing after it, the messages it sends
+// (in order), and whether a long press starts (its timer to set).
+private class Pointed<M> {
+    pointing: Pointing<M>
+    sent: List<M>
+    timed: Bool = false
+}
+
+// How far a press may move, in pixels, and still be a click or a long
+// press; and how long a long press is, in milliseconds.
+private fun press_slack() -> Float {
+    10.0
+}
+
+private fun hold_time() -> Int {
+    500
+}
+
+private fun gesture_messages<M>(found: Found<M>?, gesture: Gesture) -> List<M> {
+    fun kept(click: Click<M>) -> Bool {
+        click.gesture == gesture
+    }
+    fun message(click: Click<M>) -> M {
+        click.message
+    }
+    found? { found.clicks.filter(kept).map(message) } else { [] }
+}
+
+// The pointer at `point` over `items` after `kind` of event
+// ("pointer_move", "pointer_down", "pointer_up"; others change nothing).
+private fun pointed<M>(pointing: Pointing<M>, items: List<Drawing<M>>, kind: String, point: Point, size: Size) -> Pointed<M> {
+    none_sent: List<M> = []
+    if kind == "pointer_up" {
+        sent = if pointing.down && !pointing.over { pointing.kept } else { none_sent }
+        return Pointed(pointing.with(down = false, kept = none_sent, holding = none_sent), sent)
+    }
+    if kind != "pointer_move" && kind != "pointer_down" {
+        return Pointed(pointing, none_sent)
+    }
+    // Over a new drawing with `on_enter` or `on_leave`: the last one's
+    // `on_leave`, then the new one's `on_enter`.
+    hovering: List<Gesture> = [Gesture.Enter, Gesture.Leave]
+    hover = found_at(items, identity_affine(), point, size, hovering, "")
+    path = hover? { hover.path } else { "" }
+    moved_over = path != pointing.hovered
+    crossed = if moved_over { pointing.leaving + gesture_messages(hover, Gesture.Enter) } else { none_sent }
+    hovered = if moved_over {
+        pointing.with(hovered = path, leaving = gesture_messages(hover, Gesture.Leave))
+    } else {
+        pointing
+    }
+    if kind == "pointer_move" {
+        dx = point.x - pointing.at.x
+        dy = point.y - pointing.at.y
+        strayed = pointing.down && dx * dx + dy * dy > press_slack() * press_slack()
+        after = if strayed { hovered.with(over = true, kept = none_sent) } else { hovered }
+        return Pointed(after, crossed)
+    }
+    // A press: its drawing's clicks now, or when it ends if the drawing
+    // has `on_hold` (then a long press is timed).
+    pressing: List<Gesture> = [Gesture.Press]
+    holding: List<Gesture> = [Gesture.Hold]
+    press = found_at(items, identity_affine(), point, size, pressing, "")
+    hold = found_at(items, identity_affine(), point, size, holding, "")
+    clicks = gesture_messages(press, Gesture.Press)
+    held = gesture_messages(hold, Gesture.Hold)
+    press_path = press? { press.path } else { "" }
+    hold_path = hold? { hold.path } else { "" }
+    waits = press_path != "" && press_path == hold_path
+    started = hovered.with(
+        presses = hovered.presses + 1,
+        down = true,
+        at = point,
+        holding = held,
+        kept = if waits { clicks } else { none_sent },
+        over = false,
+    )
+    Pointed(started, crossed + (if waits { none_sent } else { clicks }), held.length() > 0)
+}
+
+// The long press numbered `press` is due: its drawing's `on_hold`
+// messages, if that press still goes on unmoved.
+private fun press_held<M>(pointing: Pointing<M>, press: Int) -> Pointed<M> {
+    none_sent: List<M> = []
+    if press != pointing.presses || !pointing.down || pointing.over {
+        return Pointed(pointing, none_sent)
+    }
+    Pointed(pointing.with(over = true, kept = none_sent), pointing.holding)
 }
 
 // The requests of the commands the runtime does for the app (`save`,
@@ -1626,8 +1810,9 @@ private fun app_handler<S, M>(running: Running<S, M>) -> (String) -> List<Float>
     fun react(event: String) -> List<Float> {
         next = react_to(running, event)
         asked = requests(next)
-        graphics_next(app_handler(asked.running.with(run = [])))
-        encoded = encode(running.app.draw(next.state), next.size)
+        drawn = running.app.draw(next.state)
+        graphics_next(app_handler(asked.running.with(run = [], shown = drawn)))
+        encoded = encode(drawn, next.size)
         graphics_images(encoded.images)
         graphics_requests(asked.text)
         perform(sounds_in(next.run))
@@ -1733,7 +1918,7 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
         "hidden" => app.on_hide
         // "timer number": an `after` is due.
         "timer" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
-            Command.After { milliseconds, message } => message
+            Command.After { milliseconds, message, press } => if press > 0 { none } else { message }
             _ => none
         }
         // "clock number nanoseconds": what `clock` asked for.
@@ -1782,12 +1967,31 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
     }
     size = if kind == "start" || kind == "resize" { resized } else { running.size }
     // A click goes first to the topmost drawing under the pointer that
-    // has `on_click`, then to `on_pointer_down`.
-    clicks = if kind == "pointer_down" {
-        clicked_at(app.draw(running.state).items, identity_affine(), point, running.size).map(click_command)
+    // has `on_click`, then to `on_pointer_down`; so do the pointer's other
+    // gestures (entering, leaving, a long press).
+    pointer = kind == "pointer_down" || kind == "pointer_up" || kind == "pointer_move"
+    timer_press = if kind == "timer" {
+        match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.After { press, .. } => press
+            _ => 0
+        }
     } else {
-        []
+        0
     }
+    news = if pointer {
+        items = (running.shown ?? app.draw(running.state)).items
+        pointed(running.pointing, items, kind, point, running.size)
+    } else if timer_press > 0 {
+        press_held(running.pointing, timer_press)
+    } else {
+        Pointed(running.pointing, [])
+    }
+    gestures = news.sent.map(send_command)
+    hold_timer: List<Command<M>> = match news.pointing.holding.first() {
+        none => []
+        first => if news.timed { [Command.After(hold_time(), first, news.pointing.presses)] } else { [] }
+    }
+    clicks = gestures + hold_timer
     // "tick milliseconds": the repeating timers of so many milliseconds.
     ticked = if kind == "tick" { ticks(app, running.state, (lines.get(1) ?? "").to_int() ?? 0) } else { [] }
     started = if kind == "start" { start_messages(app, resized) } else { [] }
@@ -1797,7 +2001,7 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
     }
     step = settle(app, sent)
     waiting = if kind == "loaded" || kind == "clock" || kind == "timer" { running.waiting.without((lines.get(1) ?? "").to_int() ?? -1) } else { running.waiting }
-    Running(app, step.state, size, step.run, waiting, running.next_id, running.periods)
+    Running(app, step.state, size, step.run, waiting, running.next_id, running.periods, news.pointing, running.shown)
 }
 
 // ----- The draw list -----------------------------------------------------------------
@@ -2408,40 +2612,99 @@ private fun solid_text<M>(solid: Solid<M>, indent: String) -> String {
 
 // ----- Clicks ------------------------------------------------------------------------
 
-private fun click_command<M>(click: Click<M>) -> Command<M> {
-    Command.Send(click.message)
+private fun send_command<M>(message: M) -> Command<M> {
+    Command.Send(message)
 }
 
 // The clicks of the topmost drawing of `items` (placed by `around`) under
 // `point` that has `on_click`; none when there is none.
 private fun clicked_at<M>(items: List<Drawing<M>>, around: Affine, point: Point, size: Size) -> List<Click<M>> {
-    fun look(found: List<Click<M>>, item: Drawing<M>) -> List<Click<M>> {
-        if found.length() > 0 { found } else { item_clicked_at(item, around, point, size) }
+    pressing: List<Gesture> = [Gesture.Press]
+    match found_at(items, around, point, size, pressing, "") {
+        none => []
+        found => found.clicks
     }
-    none_yet: List<Click<M>> = []
-    items.reversed().fold(none_yet, look)
 }
 
-private fun item_clicked_at<M>(item: Drawing<M>, around: Affine, point: Point, size: Size) -> List<Click<M>> {
-    none_yet: List<Click<M>> = []
+// The topmost drawing under a point with messages for some gestures:
+// where it is in the scene (its index in each list down to it, as
+// "2/0/5"), so that the same drawing is known again in the next frame, and
+// those messages.
+private class Found<M> {
+    path: String
+    clicks: List<Click<M>>
+}
+
+// The topmost drawing of `items` (placed by `around`, its path starting
+// with `path`) under `point` with clicks for one of the `wanted` gestures.
+private fun found_at<M>(
+    items: List<Drawing<M>>,
+    around: Affine,
+    point: Point,
+    size: Size,
+    wanted: List<Gesture>,
+    path: String,
+) -> Found<M>? {
+    found_from(items, items.length() - 1, around, point, size, wanted, path)
+}
+
+// The same from the drawing at `index` down to the first.
+private fun found_from<M>(
+    items: List<Drawing<M>>,
+    index: Int,
+    around: Affine,
+    point: Point,
+    size: Size,
+    wanted: List<Gesture>,
+    path: String,
+) -> Found<M>? {
+    item = items.get(index) ?? return none
+    match item_found_at(item, around, point, size, wanted, "{path}{index}") {
+        none => found_from(items, index - 1, around, point, size, wanted, path)
+        found => found
+    }
+}
+
+// The clicks of `clicked` for the `wanted` gestures.
+private fun wanted_clicks<M>(clicked: List<Click<M>>, wanted: List<Gesture>) -> List<Click<M>> {
+    fun kept(click: Click<M>) -> Bool {
+        wanted.contains(click.gesture)
+    }
+    clicked.filter(kept)
+}
+
+private fun item_found_at<M>(
+    item: Drawing<M>,
+    around: Affine,
+    point: Point,
+    size: Size,
+    wanted: List<Gesture>,
+    path: String,
+) -> Found<M>? {
+    unfound: Found<M>? = none
     match item {
-        Drawing.Group { place, items } => clicked_at(items, around.times(placed(place)), point, size)
-        Drawing.Polygon { points, fill, stroke, clicked } =>
-            if clicked.length() > 0 && inside_polygon(points, local(around, point)) { clicked } else { none_yet }
+        Drawing.Group { place, items } => found_at(items, around.times(placed(place)), point, size, wanted, path + "/")
+        Drawing.Polygon { points, fill, stroke, clicked } => {
+            kept = wanted_clicks(clicked, wanted)
+            if kept.length() > 0 && inside_polygon(points, local(around, point)) { Found(path, kept) } else { unfound }
+        }
         Drawing.Rectangle { x, y, width, height, corner_radius, fill, stroke, clicked } => {
+            kept = wanted_clicks(clicked, wanted)
             at = local(around, point)
             inside = at.x >= x && at.x <= x + width && at.y >= y && at.y <= y + height
-            if clicked.length() > 0 && inside { clicked } else { none_yet }
+            if kept.length() > 0 && inside { Found(path, kept) } else { unfound }
         }
         Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } => {
+            kept = wanted_clicks(clicked, wanted)
             at = local(around, point)
             dx = (at.x - x) / radius_x
             dy = (at.y - y) / radius_y
-            if clicked.length() > 0 && dx * dx + dy * dy <= 1.0 { clicked } else { none_yet }
+            if kept.length() > 0 && dx * dx + dy * dy <= 1.0 { Found(path, kept) } else { unfound }
         }
         Drawing.Sprite { image, x, y, width, height, part, tint, clicked } => {
-            if clicked.length() == 0 {
-                return none_yet
+            kept = wanted_clicks(clicked, wanted)
+            if kept.length() == 0 {
+                return unfound
             }
             natural = match part {
                 none => image_size(image) ?? Size(0.0, 0.0)
@@ -2450,34 +2713,37 @@ private fun item_clicked_at<M>(item: Drawing<M>, around: Affine, point: Point, s
             right = x + (width ?? natural.width)
             bottom = y + (height ?? natural.height)
             at = local(around, point)
-            if at.x >= x && at.x <= right && at.y >= y && at.y <= bottom { clicked } else { none_yet }
+            if at.x >= x && at.x <= right && at.y >= y && at.y <= bottom { Found(path, kept) } else { unfound }
         }
-        Drawing.Line { points, width, color, closed } => none_yet
-        Drawing.Gradient { .. } => none_yet
+        Drawing.Line { .. } => unfound
+        Drawing.Gradient { .. } => unfound
         Drawing.Clip { area, items, .. } => {
             at = local(around, point)
             inside = at.x >= area.x && at.x <= area.x + area.width && at.y >= area.y && at.y <= area.y + area.height
-            if inside { clicked_at(items, around, point, size) } else { none_yet }
+            if inside { found_at(items, around, point, size, wanted, path + "/") } else { unfound }
         }
         Drawing.Text { text, x, y, style, width, color, clicked } => {
-            if clicked.length() == 0 {
-                return none_yet
+            kept = wanted_clicks(clicked, wanted)
+            if kept.length() == 0 {
+                return unfound
             }
             box = measured(text, style, width)
             right = x + (width ?? box.width)
             at = local(around, point)
-            if at.x >= x && at.x <= right && at.y >= y && at.y <= y + box.height { clicked } else { none_yet }
+            if at.x >= x && at.x <= right && at.y >= y && at.y <= y + box.height { Found(path, kept) } else { unfound }
         }
         // The runtime finds the solid drawn nearest at the pointer, as it
         // draws the scene: over the whole surface, whatever group it is in.
         Drawing.View { camera, light, solids } => {
             clickable = solid_clicks(solids)
             if clickable.is_empty() {
-                return none_yet
+                return unfound
             }
             encoded = drawing_list(item, identity_affine(), 0)
             found = graphics_pick(encoded.numbers, encoded.images, size.width, size.height, point.x, point.y)
-            clickable.get(found) ?? none_yet
+            none_kept: List<Click<M>> = []
+            kept = wanted_clicks(clickable.get(found) ?? none_kept, wanted)
+            if kept.length() > 0 { Found("{path}#{found}", kept) } else { unfound }
         }
     }
 }

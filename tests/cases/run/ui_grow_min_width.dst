@@ -1,0 +1,27 @@
+// Issue #232: a `min_width` holds against `grow`, which lets a widget
+// shrink below its content only when no `min_width` is set (also when the
+// two are set in different layers), so a wrapping row of growing widgets
+// wraps on a narrow screen.
+from ui import App, Ui, Step, Style, row, text
+
+enum Msg {
+    Nothing
+}
+
+fun view(count: Int) -> Ui<Msg> {
+    row(wrap = true, gap = 0) {
+        text("first", style = Style(grow = 1, min_width = 300))
+        text("second", style = Style(min_width = 300, narrow = Style(grow = 1)))
+        text("third", style = Style(grow = 1))
+    }
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    Step(count)
+}
+
+app = App(0, view, update)
+html = app.test().html()
+print(html.slice((html.index_of("}}.s") ?? 0) + 2, html.index_of("</style>") ?? 0))
+// In a window 390 wide: one under the other.
+print(app.test().window(390.0, 200.0).text())

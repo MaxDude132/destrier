@@ -1,0 +1,5 @@
+{"silver":1e999,"debt":-1e999}
+inf -inf true
+[1e999,-1e999,0]
+{"silver":null,"debt":0}
+fail $.silver: expected a number, found null or nothing

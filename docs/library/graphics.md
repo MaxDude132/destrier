@@ -248,6 +248,48 @@ The runtime packs the images a frame draws into one texture (an atlas of 2048 by
 
 Each 2D shape takes `on_click = message`, and so does each 3D solid and model. A click (pointer down) goes to the **topmost** item under the pointer that has an `on_click`, whatever its group's place, then to `on_pointer_down` if the app has one. 2D shapes without `on_click` let clicks through.
 
+### Hover and long press
+
+The 2D shapes, `label`, `paragraph` and `sprite` also take `on_enter` and `on_leave`, sent when the pointer comes over the drawing and when it goes, and `on_hold`, sent when the drawing is pressed for half a second without the pointer moving more than 10 pixels: the long press a touch screen uses to show a tooltip. Each goes to the topmost drawing under the pointer that has it, found as clicks are (inside groups, turned and scaled), so a game does not repeat those hit tests in `on_pointer_move`. A drawing is known from one frame to the next by its place in the scene, so the pointer resting on it while it is drawn again sends nothing new. A drawing with `on_hold` sends its `on_click` when the press ends instead of when it starts, and only when it was no long press and the pointer did not move away, so a button can do one thing on a tap and show a note on a long press.
+
+```destrier
+from graphics import App, Scene, Step, Color, scene, rectangle, label
+
+enum Msg {
+    ShowNote
+    HideNote
+    Buy
+}
+
+fun draw(note: Bool) -> Scene<Msg> {
+    scene(background = Color.hex("#20160e")) {
+        rectangle(x = 20.0, y = 20.0, width = 120.0, height = 40.0, on_click = Msg.Buy, on_enter = Msg.ShowNote, on_leave = Msg.HideNote, on_hold = Msg.ShowNote)
+        if note { label("Ink: what the monks write with", x = 20.0, y = 70.0) }
+    }
+}
+
+fun update(note: Bool, message: Msg) -> Step<Bool, Msg> {
+    match message {
+        Msg.ShowNote => Step(true)
+        Msg.HideNote => Step(false)
+        Msg.Buy => Step(false)
+    }
+}
+
+app = App(false, draw, update, width = 300, height = 120)
+print(app.test().hover(40.0, 40.0).state)
+print(app.test().hover(40.0, 40.0).hover(200.0, 100.0).state)
+print(app.test().hold(40.0, 40.0).state)
+```
+
+```text output
+true
+false
+true
+```
+
+In a test, `hover(x, y)` moves the pointer there and `hold(x, y)` presses there long, then lets go; `tap(x, y)` presses and lets go at once.
+
 In a 3D scene, the click goes to the solid drawn **nearest** at the pointer, as the GPU draws it: the runtime encodes the scene as for drawing and finds the triangle under the pointer, so a model's own shape counts, not a box around it. A solid without `on_click` in front hides the ones behind it; 2D items after the 3D scene are over it and come first. `app.test().click(x, y)` finds 3D solids the same way.
 
 ### Text
@@ -481,7 +523,7 @@ print(app.test().frames(60).send(Msg.Clicked).state.clicks)
 1
 ```
 
-`app.test(storage = ..., now = ...)` starts the test as the app starts, its `run` commands done and `on_show` sent, with `storage` (a `Map<String, String>`) as what `save` kept before and its clock at `now` (an `Instant`); the test keeps storage in memory, in its `storage` field, and the clipboard in its `clipboard` field. `clock(now)` sets the time `clock` gives, and `hide()` and `show()` send `on_hide` and `on_show`, so that a test checks time away without waiting. `wait(milliseconds)` moves the test's time on: the timers of `after` and `every` due by then send their messages in the order they come, and its clock moves on as much. `send(message)`, `frames(count, seconds = 1/60)`, `key_down(key)`, `key_up(key)`, `press(key_press)` (`on_key`), `type_text(text)` (`on_text`), `click(x, y)`, `tap(x, y)` (down, then up), `pointer_move(x, y)`, `pointer_up(x, y)`, `wheel(x, y, dx, dy)` and `resize(width, height)` each give the test after it; `state` is the state, `scene()` the scene `draw` gives, `scene_text()` that scene as text, and `draw_list()` the numbers the GPU is sent (see below).
+`app.test(storage = ..., now = ...)` starts the test as the app starts, its `run` commands done and `on_show` sent, with `storage` (a `Map<String, String>`) as what `save` kept before and its clock at `now` (an `Instant`); the test keeps storage in memory, in its `storage` field, and the clipboard in its `clipboard` field. `clock(now)` sets the time `clock` gives, and `hide()` and `show()` send `on_hide` and `on_show`, so that a test checks time away without waiting. `wait(milliseconds)` moves the test's time on: the timers of `after` and `every` due by then send their messages in the order they come, and its clock moves on as much. `send(message)`, `frames(count, seconds = 1/60)`, `key_down(key)`, `key_up(key)`, `press(key_press)` (`on_key`), `type_text(text)` (`on_text`), `click(x, y)`, `tap(x, y)` (down, then up), `hover(x, y)`, `hold(x, y)` (a long press), `pointer_move(x, y)`, `pointer_up(x, y)`, `wheel(x, y, dx, dy)` and `resize(width, height)` each give the test after it; `state` is the state, `scene()` the scene `draw` gives, `scene_text()` that scene as text, and `draw_list()` the numbers the GPU is sent (see below).
 
 `scene_text` (also a function: `scene_text(scene)`) writes one item a line, a group's items indented under it, colors in hex, numbers without trailing zeros and images by their size, so that a test can compare a whole scene at once:
 
