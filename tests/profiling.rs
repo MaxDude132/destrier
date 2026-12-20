@@ -32,7 +32,7 @@ fn build(name: &str, environment: &[(&str, &str)]) -> PathBuf {
         "dst build failed:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    folder.join("program")
+    folder.join(format!("program{}", std::env::consts::EXE_SUFFIX))
 }
 
 /// The standard output of a tool, or `None` when it is not installed.

@@ -110,7 +110,7 @@ fn walk(root: &Path, folder: &Path, depth: usize, found: &mut Vec<(String, Strin
             && let Ok(text) = std::fs::read_to_string(&path)
         {
             let shown = path.strip_prefix(root).unwrap_or(&path);
-            found.push((shown.display().to_string(), text));
+            found.push((crate::source::shown_path(shown), text));
         }
     }
 }

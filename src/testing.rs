@@ -84,7 +84,7 @@ pub fn discover(path: &Path, filter: Option<&str>) -> Result<Found, String> {
         }
         let (program, _) = crate::parser::parse_program_at(&text, 0);
         let relative = file.strip_prefix(&root).unwrap_or(&file).to_path_buf();
-        let shown = relative.display().to_string();
+        let shown = crate::source::shown_path(&relative);
         let parts: Vec<String> = relative
             .with_extension("")
             .components()

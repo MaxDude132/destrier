@@ -226,6 +226,15 @@ jobs:
         run: |
           mkdir -p /c/tmp /d/tmp
           echo "C:\Program Files\Git\usr\bin" >> "$GITHUB_PATH"
+      # Pages and the admin build WebAssembly: the wasi-sdk's clang, wasm-ld and
+      # wasi-libc, as the Linux jobs' clang + wasi-libc packages.
+      - name: Install the wasi-sdk for the browser builds
+        shell: bash
+        run: |
+          curl -sSfL -o wasi-sdk.tar.gz https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sdk-25.0-x86_64-windows.tar.gz
+          echo "ebd4868f95a6e764bf29283e3bdf54df0df3902a29737176da9c17da218b939b  wasi-sdk.tar.gz" | sha256sum -c
+          tar xzf wasi-sdk.tar.gz -C "$RUNNER_TEMP" && rm wasi-sdk.tar.gz
+          echo "DESTRIER_WEB_CC=$RUNNER_TEMP\wasi-sdk-25.0-x86_64-windows\bin\clang.exe" >> "$GITHUB_ENV"
       # tests/graphics.rs draws off screen: wgpu-native on Direct3D 12's
       # software device (WARP), and ffmpeg for the video tests.
       - name: Install wgpu-native and ffmpeg for the graphics tests
