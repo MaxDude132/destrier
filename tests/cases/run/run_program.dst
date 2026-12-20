@@ -8,7 +8,7 @@ print(listing.output.trim_end())
 print(run("sh", ["-c", "echo out; echo err >&2"])!.errors)
 counted = run("wc", ["-l"], input = "a\nb\nc\n")!
 print(counted.output.trim_end())
-print(run("pwd", folder = "/tmp")!.output.trim_end())
+print(run("sh", ["-c", "basename $(pwd)"], folder = "/tmp")!.output.trim_end())
 print(run("sh", ["-c", "echo $GREETING"], environment = Map("GREETING" -> "bonjour"))!.output.trim_end())
 match run("sh", ["-c", "echo partial; exit 4"]) {
     Failure(error) => print("{error} {error.code ?? -1} {error.output.trim_end()}")

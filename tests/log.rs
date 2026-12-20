@@ -2,6 +2,8 @@
 //! fields, text and JSON lines, the three outputs, the environment's
 //! defaults, lines held by atomic blocks, and the server's request lines.
 
+mod support;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -212,11 +214,7 @@ app.serve(port = 0)!
         let mut answer = String::new();
         let _ = stream.read_to_string(&mut answer);
     }
-    Command::new("kill")
-        .arg("-TERM")
-        .arg(child.id().to_string())
-        .status()
-        .expect("kill runs");
+    support::stop_gracefully(&child);
     let mut stdout = String::new();
     child
         .stdout

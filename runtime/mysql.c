@@ -669,7 +669,7 @@ static int my_socket_connect(MyAddress *address, char **failure) {
             *failure = text_format("cannot connect to the database at %s: %s", place.sun_path,
                                    strerror(errno));
             if (fd >= 0) {
-                close(fd);
+                socket_close(fd);
             }
             return -1;
         }
@@ -698,7 +698,7 @@ static int my_socket_connect(MyAddress *address, char **failure) {
             break;
         }
         last_error = errno;
-        close(fd);
+        socket_close(fd);
         fd = -1;
     }
     freeaddrinfo(found);
@@ -734,7 +734,7 @@ static void my_close(Mysql *mysql) {
     }
     destrier_tls_end(mysql->tls);
     if (mysql->socket >= 0) {
-        close(mysql->socket);
+        socket_close(mysql->socket);
     }
     my_prepared_free(mysql);
     free(mysql->received);

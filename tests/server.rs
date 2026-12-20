@@ -2,6 +2,8 @@
 //! built, serves on a free port, and the tests talk to it the way clients
 //! do (raw HTTP/1.1, websocket frames, curl for HTTPS when it is there).
 
+mod support;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -293,11 +295,7 @@ impl Served {
     /// Stops the server as Ctrl-C would, and gives its exit code and what it
     /// printed on standard error.
     fn stop(mut self) -> (i32, String) {
-        Command::new("kill")
-            .arg("-TERM")
-            .arg(self.child.id().to_string())
-            .status()
-            .expect("kill runs");
+        support::stop_gracefully(&self.child);
         let status = self.child.wait().expect("the server stops");
         let mut printed = String::new();
         while let Ok(line) = self.errors.recv_timeout(Duration::from_secs(2)) {

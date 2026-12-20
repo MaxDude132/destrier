@@ -253,7 +253,7 @@ impl Server {
             Some(text) => Ok(text.clone()),
             None => std::fs::read_to_string(file),
         };
-        let shown = path.display().to_string();
+        let shown = crate::source::shown_path(&path);
         // A bug in the compiler must not take the editor's server down.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             match modules::load_with(&shown, text, &root, &read) {

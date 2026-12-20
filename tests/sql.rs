@@ -48,7 +48,7 @@ fn build(work: &Path, name: &str, source: &str) -> PathBuf {
         "{name}.dst does not compile:\n{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    work.join(name)
+    work.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
 fn run(work: &Path, program: &Path, threads: usize) -> Output {
@@ -574,7 +574,8 @@ fn mongo() {
             assert_eq!(
                 String::from_utf8_lossy(&output.stdout),
                 expected,
-                "{case_name} on MongoDB with {threads} threads; errors:\n{}",
+                "{case_name} on MongoDB with {threads} threads ({}); errors:\n{}",
+                output.status,
                 String::from_utf8_lossy(&output.stderr)
             );
             assert!(output.status.success(), "{case_name} on MongoDB");
@@ -943,7 +944,8 @@ fn redis() {
             assert_eq!(
                 String::from_utf8_lossy(&output.stdout),
                 expected,
-                "{case_name} on Redis with {threads} threads; errors:\n{}",
+                "{case_name} on Redis with {threads} threads ({}); errors:\n{}",
+                output.status,
                 String::from_utf8_lossy(&output.stderr)
             );
             assert!(output.status.success(), "{case_name} on Redis");

@@ -162,11 +162,32 @@ jobs:
         if: matrix.group == 'runtime'
         run: cargo test --doc
 
-  # dst built and tested on Windows: LLVM's own Windows build for the
-  # compiler, MinGW-w64's GCC (MSYS2) for the programs.
+  # dst built and tested on Windows, the same test groups as on Linux:
+  # LLVM's own Windows build for the compiler, MinGW-w64's GCC (MSYS2) for
+  # the programs. The databases run natively (Windows runners have no Linux
+  # containers): the image's Postgres 17 and MongoDB 7, MySQL 8.4 and 9,
+  # MariaDB 10.11 and 11.8 from their zip releases, and Memurai (Redis 7's
+  # commands, for Windows).
   windows:
-    name: test (windows)
+    name: test (windows ${{ matrix.group }})
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: admin
+            tests: --test admin --test redis --test testing
+            databases: true
+          - group: sql
+            tests: --test sql --test migrations
+            databases: true
+          - group: language
+            tests: --test cases --test docs
+          - group: tools
+            tests: --test probes --test browser --test lsp --test fix --test format --test log --test profiling
+          - group: runtime
+            tests: --lib --bins --test parallel --test mail --test bundle --test packages --test server --test examples --test graphics --test stores --test storage --test uploads --test oauth --test server_auth --test sound --test http --test graph_properties
+            graphics: true
     env:
       CARGO_PROFILE_DEV_OPT_LEVEL: 1
       CARGO_PROFILE_TEST_OPT_LEVEL: 1
@@ -195,10 +216,148 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ matrix.group }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Cases write in /tmp, which Windows programs read as the current
-      # drive's \tmp.
-      - name: Folders for /tmp
+      # drive's \tmp. Git's own tools (sh, ls, kill) are on PATH, as the
+      # tests that start POSIX programs expect.
+      - name: Folders for /tmp, and Git's POSIX tools
         shell: bash
-        run: mkdir -p /c/tmp /d/tmp
-      - run: cargo test --no-fail-fast --test cases
+        run: |
+          mkdir -p /c/tmp /d/tmp
+          echo "C:\Program Files\Git\usr\bin" >> "$GITHUB_PATH"
+      # Pages and the admin build WebAssembly: the wasi-sdk's clang, wasm-ld and
+      # wasi-libc, as the Linux jobs' clang + wasi-libc packages.
+      - name: Install the wasi-sdk for the browser builds
+        shell: bash
+        run: |
+          curl -sSfL -o wasi-sdk.tar.gz https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sdk-25.0-x86_64-windows.tar.gz
+          echo "ebd4868f95a6e764bf29283e3bdf54df0df3902a29737176da9c17da218b939b  wasi-sdk.tar.gz" | sha256sum -c
+          tar xzf wasi-sdk.tar.gz -C "$(cygpath -u "$RUNNER_TEMP")"
+          rm wasi-sdk.tar.gz
+          test -f "$(cygpath -u "$RUNNER_TEMP")/wasi-sdk-25.0-x86_64-windows/bin/clang.exe"
+          echo "DESTRIER_WEB_CC=$RUNNER_TEMP\wasi-sdk-25.0-x86_64-windows\bin\clang.exe" >> "$GITHUB_ENV"
+      # tests/graphics.rs draws off screen: wgpu-native on Direct3D 12's
+      # software device (WARP), and ffmpeg for the video tests.
+      - name: Install wgpu-native and ffmpeg for the graphics tests
+        if: matrix.graphics
+        shell: bash
+        run: |
+          curl -sSfL -o wgpu.zip https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-windows-x86_64-msvc-release.zip
+          echo "7e67d7445c42aeb85e30f88930fd8d7d83ee769e3390aeb1ada75ebf3cf78132  wgpu.zip" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/wgpu" && unzip -q wgpu.zip -d "$RUNNER_TEMP/wgpu" && rm wgpu.zip
+          echo "DESTRIER_GRAPHICS_LIBRARIES=$RUNNER_TEMP\wgpu\lib" >> "$GITHUB_ENV"
+          choco install ffmpeg -y --no-progress
+      - name: Start the databases
+        if: matrix.databases
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $data = "$env:RUNNER_TEMP\db"
+          New-Item -ItemType Directory -Force $data | Out-Null
+          # Postgres 17 (the image's), with pgvector built for it.
+          Set-Service postgresql-x64-17 -StartupType Manual
+          Start-Service postgresql-x64-17
+          git clone --quiet --depth 1 --branch v0.8.0 https://github.com/pgvector/pgvector.git "$data\pgvector"
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" && cd /d `"$data\pgvector`" && nmake /nologo /F Makefile.win && nmake /nologo /F Makefile.win install"
+          if ($LASTEXITCODE -ne 0) { throw "pgvector did not build" }
+          $env:PGPASSWORD = 'root'
+          & "$env:PGBIN\psql.exe" -U postgres -c "CREATE USER destrier WITH PASSWORD 'secret' CREATEDB;"
+          # Code point order and Unicode case, as the Linux runner's C.UTF-8 database.
+          & "$env:PGBIN\createdb.exe" -U postgres -O destrier -E UTF8 -T template0 --locale=C --locale-provider=builtin --builtin-locale=C.UTF-8 destrier_test
+          & "$env:PGBIN\psql.exe" -U postgres -d destrier_test -c "CREATE EXTENSION vector;"
+          # MySQL 8.4 (the image's) on 3306.
+          $mysql = (Get-ChildItem "$env:ProgramFiles\MySQL" -Directory | Where-Object Name -like 'MySQL Server 8.4*' | Select-Object -First 1).FullName
+          & "$mysql\bin\mysqld.exe" --initialize-insecure "--datadir=$data\mysql84"
+          Start-Process "$mysql\bin\mysqld.exe" -ArgumentList "--datadir=$data\mysql84", '--port=3306', '--mysqlx=OFF' -WindowStyle Hidden
+          # MySQL 9 (3308), MariaDB 10.11 (3307) and 11.8 (3309), from their zips.
+          # The newest MySQL 9, as the Linux job's mysql:9 image: the CDN serves the zip
+          # (downloads.mysql.com answers with an HTML page here).
+          foreach ($minor in 9..1) {
+            $name = "mysql-9.$minor.0-winx64.zip"
+            foreach ($url in @("https://cdn.mysql.com/Downloads/MySQL-9.$minor/$name", "https://cdn.mysql.com/archives/mysql-9.$minor/$name")) {
+              try { Invoke-WebRequest $url -OutFile "$data\mysql9.zip" -UserAgent 'Mozilla/5.0' -ErrorAction Stop } catch { continue }
+              if ((Get-Item "$data\mysql9.zip").Length -gt 50MB) { break }
+            }
+            if ((Test-Path "$data\mysql9.zip") -and (Get-Item "$data\mysql9.zip").Length -gt 50MB) { Write-Host "MySQL from $url"; break }
+          }
+          Expand-Archive "$data\mysql9.zip" "$data\mysql9-files"
+          $mysql9 = (Get-ChildItem "$data\mysql9-files" -Directory | Select-Object -First 1).FullName
+          & "$mysql9\bin\mysqld.exe" --initialize-insecure "--datadir=$data\mysql9"
+          Start-Process "$mysql9\bin\mysqld.exe" -ArgumentList "--datadir=$data\mysql9", '--port=3308', '--mysqlx=OFF' -WindowStyle Hidden
+          $mariadbs = @(@{series = '10.11'; port = 3307}, @{series = '11.8'; port = 3309})
+          foreach ($mariadb in $mariadbs) {
+            $release = Invoke-RestMethod "https://downloads.mariadb.org/rest-api/mariadb/$($mariadb.series)/latest/"
+            $file = $release.releases.PSObject.Properties.Value[0].files | Where-Object { $_.file_name -like '*winx64.zip' } | Select-Object -First 1
+            Invoke-WebRequest $file.file_download_url -OutFile "$data\mariadb$($mariadb.port).zip"
+            Expand-Archive "$data\mariadb$($mariadb.port).zip" "$data\mariadb$($mariadb.port)-files"
+            $root = (Get-ChildItem "$data\mariadb$($mariadb.port)-files" -Directory | Select-Object -First 1).FullName
+            & "$root\bin\mariadb-install-db.exe" "--datadir=$data\mariadb$($mariadb.port)" "--port=$($mariadb.port)"
+            Start-Process "$root\bin\mariadbd.exe" -ArgumentList "--datadir=$data\mariadb$($mariadb.port)", "--port=$($mariadb.port)" -WindowStyle Hidden
+            Set-Variable -Name "mariadb$($mariadb.port)" -Value $root
+          }
+          # MongoDB 7 (the image's), a replica set of one.
+          $mongod = (Get-Command mongod.exe -ErrorAction SilentlyContinue).Source
+          if (-not $mongod) { $mongod = (Get-ChildItem "$env:ProgramFiles\MongoDB" -Recurse -Filter mongod.exe | Select-Object -First 1).FullName }
+          New-Item -ItemType Directory -Force "$data\mongo" | Out-Null
+          Start-Process $mongod -ArgumentList '--replSet', 'rs0', '--dbpath', "$data\mongo", '--port', '27017', '--bind_ip', '127.0.0.1' -WindowStyle Hidden
+          # Redis's commands: Memurai.
+          choco install memurai-developer -y --no-progress
+          # Accounts, once each server answers.
+          $grant = "CREATE USER 'destrier'@'%' IDENTIFIED BY 'secret'; GRANT ALL ON *.* TO 'destrier'@'%'; CREATE DATABASE destrier_test;"
+          $clients = @(@{client = "$mysql\bin\mysql.exe"; port = 3306}, @{client = "$mysql9\bin\mysql.exe"; port = 3308}, @{client = "$mariadb3307\bin\mariadb.exe"; port = 3307}, @{client = "$mariadb3309\bin\mariadb.exe"; port = 3309})
+          foreach ($server in $clients) {
+            $done = $false
+            for ($try = 0; $try -lt 60 -and -not $done; $try++) {
+              & $server.client -uroot -h 127.0.0.1 "--port=$($server.port)" -e $grant 2>$null
+              if ($LASTEXITCODE -eq 0) { $done = $true } else { Start-Sleep 2 }
+            }
+            if (-not $done) { throw "the server on port $($server.port) never answered" }
+          }
+          for ($try = 0; $try -lt 30; $try++) {
+            mongosh --quiet --eval 'rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]})' 2>$null
+            if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep 2
+          }
+          for ($try = 0; $try -lt 30; $try++) {
+            if ((mongosh --quiet --eval 'db.hello().isWritablePrimary') -match 'true') { break }
+            Start-Sleep 2
+          }
+          @(
+            "DESTRIER_POSTGRES_URL=postgres://destrier:secret@localhost/destrier_test"
+            "DESTRIER_MYSQL_URL=mysql://destrier:secret@127.0.0.1:3306/destrier_test"
+            "DESTRIER_MARIADB_URL=mariadb://destrier:secret@127.0.0.1:3307/destrier_test"
+            "DESTRIER_MYSQL_VECTOR_URL=mysql://destrier:secret@127.0.0.1:3308/destrier_test"
+            "DESTRIER_MARIADB_VECTOR_URL=mariadb://destrier:secret@127.0.0.1:3309/destrier_test"
+            "DESTRIER_MONGO_URL=mongodb://127.0.0.1:27017/destrier_test"
+            "DESTRIER_REDIS_URL=redis://localhost:6379/15"
+          ) | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - name: A folder for exception trails
+        shell: bash
+        run: |
+          mkdir -p "$(cygpath -u "$RUNNER_TEMP")/trails"
+          echo "DESTRIER_EXCEPTIONS=$RUNNER_TEMP\trails" >> "$GITHUB_ENV"
+      - run: cargo test --no-fail-fast ${{ matrix.tests }}
+      # Programs name each exception they meet, even one Windows could not
+      # hand to a handler, with the functions on the stack then.
+      - name: Exception trails
+        if: failure()
+        shell: bash
+        run: |
+          cd "$(cygpath -u "$RUNNER_TEMP")/trails"
+          for trail in *.txt; do
+            [ -f "$trail" ] || continue
+            echo "== $trail"
+            head -1 "$trail"
+            # Each address by the function it falls in (the nearest text symbol before it).
+            nm -n --defined-only "${trail%.txt}.exe" | awk '$2 ~ /^[tT]$/ {print $1, $3}' > symbols
+            tail -n +2 "$trail" | head -2000 | while read -r address; do
+              awk -v a="$(printf '%016x' "$address")" '($1 "") <= (a "") {name = $2; next} {exit} END {print a, name}' symbols
+            done | uniq -f1 | head -120
+            # The calls just before the first return addresses of the program.
+            tail -n +3 "$trail" | head -6 | while read -r address; do
+              echo "-- before $address"
+              objdump -d --no-show-raw-insn --start-address=$((address - 48)) --stop-address=$((address + 4)) "${trail%.txt}.exe" | tail -n 14
+            done
+          done

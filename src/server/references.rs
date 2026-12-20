@@ -251,7 +251,7 @@ impl Server {
         if let Some(file) = found.unchecked.first() {
             return Err(format!(
                 "`{}` has errors: fix them before renaming, so that no use of `{}` is missed",
-                file.display(),
+                crate::source::shown_path(file),
                 found.name
             ));
         }

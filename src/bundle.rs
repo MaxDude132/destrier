@@ -41,7 +41,11 @@ pub fn run(arguments: &[String]) -> ExitCode {
         icon: None,
         id: None,
         version: "1.0.0".to_string(),
-        windows: cfg!(windows),
+        // A layout named for tests is that system's, whatever this one is.
+        windows: match std::env::var("DESTRIER_BUNDLE_LAYOUT").as_deref() {
+            Ok("macos" | "linux") => false,
+            _ => cfg!(windows),
+        },
     };
     let mut index = 0;
     while index < arguments.len() {
@@ -81,7 +85,7 @@ pub fn run(arguments: &[String]) -> ExitCode {
     }
     match bundle(&settings) {
         Ok(made) => {
-            println!("bundled {}", made.display());
+            println!("bundled {}", destrier::source::shown_path(&made));
             ExitCode::SUCCESS
         }
         Err(problem) => {
@@ -120,7 +124,8 @@ fn bundle(settings: &Settings) -> Result<PathBuf, String> {
     let work = std::env::temp_dir().join(format!("destrier-bundle-{}", std::process::id()));
     std::fs::create_dir_all(&work).map_err(|error| format!("cannot write {error}"))?;
     let windows = settings.windows;
-    let program = work.join(if windows {
+    // Built on Windows, it is an `.exe` whatever the layout (MinGW names it so).
+    let program = work.join(if windows || cfg!(windows) {
         format!("{stem}.exe")
     } else {
         stem.clone()
@@ -214,8 +219,12 @@ fn bundle(settings: &Settings) -> Result<PathBuf, String> {
         };
         for tool in &tools {
             let to = beside.join(tool.file_name().unwrap_or_default());
-            std::fs::copy(tool, &to)
-                .map_err(|error| format!("cannot copy {}: {error}", tool.display()))?;
+            std::fs::copy(tool, &to).map_err(|error| {
+                format!(
+                    "cannot copy {}: {error}",
+                    destrier::source::shown_path(tool)
+                )
+            })?;
         }
     }
     let _ = std::fs::remove_dir_all(&work);
@@ -341,7 +350,7 @@ fn media_tools(plays: bool, windows: bool) -> Vec<PathBuf> {
             if !found {
                 eprintln!(
                     "warning: {} was not found: the app will need it installed",
-                    path.display()
+                    destrier::source::shown_path(path)
                 );
             }
             found
@@ -355,8 +364,12 @@ fn copy_libraries(libraries: &[Library], into: &Path) -> Result<(), String> {
     for library in libraries {
         match library.find() {
             Some(found) => {
-                std::fs::copy(&found, into.join(library.names[0]))
-                    .map_err(|error| format!("cannot copy {}: {error}", found.display()))?;
+                std::fs::copy(&found, into.join(library.names[0])).map_err(|error| {
+                    format!(
+                        "cannot copy {}: {error}",
+                        destrier::source::shown_path(&found)
+                    )
+                })?;
             }
             None => eprintln!(
                 "warning: {} ({}) was not found: the app will need it installed (set \
@@ -377,13 +390,17 @@ struct Icon {
 const ICON_SIZES: [u32; 7] = [16, 32, 64, 128, 256, 512, 1024];
 
 fn read_icon(path: &Path) -> Result<Icon, String> {
-    let bytes =
-        std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let bytes = std::fs::read(path).map_err(|error| {
+        format!(
+            "cannot read {}: {error}",
+            destrier::source::shown_path(path)
+        )
+    })?;
     let problem = || {
         format!(
             "the icon {} must be a square PNG of 16, 32, 64, 128, 256, 512 or 1024 pixels \
              (1024 is best)",
-            path.display()
+            destrier::source::shown_path(path)
         )
     };
     if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
@@ -429,20 +446,33 @@ fn escaped_xml(text: &str) -> String {
 /// Removes what a bundle of the same name left, and makes `path` afresh.
 fn fresh(path: &Path) -> Result<(), String> {
     if path.exists() {
-        std::fs::remove_dir_all(path)
-            .map_err(|error| format!("cannot replace {}: {error}", path.display()))?;
+        std::fs::remove_dir_all(path).map_err(|error| {
+            format!(
+                "cannot replace {}: {error}",
+                destrier::source::shown_path(path)
+            )
+        })?;
     }
-    std::fs::create_dir_all(path)
-        .map_err(|error| format!("cannot write {}: {error}", path.display()))
+    std::fs::create_dir_all(path).map_err(|error| {
+        format!(
+            "cannot write {}: {error}",
+            destrier::source::shown_path(path)
+        )
+    })
 }
 
 fn write(path: &Path, bytes: impl AsRef<[u8]>) -> Result<(), String> {
-    std::fs::write(path, bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))
+    std::fs::write(path, bytes).map_err(|error| {
+        format!(
+            "cannot write {}: {error}",
+            destrier::source::shown_path(path)
+        )
+    })
 }
 
 fn executable_copy(program: &Path, to: &Path) -> Result<(), String> {
     std::fs::copy(program, to)
-        .map_err(|error| format!("cannot write {}: {error}", to.display()))?;
+        .map_err(|error| format!("cannot write {}: {error}", destrier::source::shown_path(to)))?;
     Ok(())
 }
 

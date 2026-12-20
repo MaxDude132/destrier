@@ -31,12 +31,20 @@ fn read_document(folder: &Path) -> Result<(String, DocumentMut), String> {
                 .unwrap_or_else(|| "project".to_string());
             format!("[package]\nname = \"{name}\"\n\n[dependencies]\n")
         }
-        Err(error) => return Err(format!("cannot read `{}`: {error}", file.display())),
+        Err(error) => {
+            return Err(format!(
+                "cannot read `{}`: {error}",
+                destrier::source::shown_path(&file)
+            ));
+        }
     };
     let original = std::fs::read_to_string(&file).unwrap_or_default();
-    let document = text
-        .parse::<DocumentMut>()
-        .map_err(|error| format!("`{}` is not valid TOML: {error}", file.display()))?;
+    let document = text.parse::<DocumentMut>().map_err(|error| {
+        format!(
+            "`{}` is not valid TOML: {error}",
+            destrier::source::shown_path(&file)
+        )
+    })?;
     Ok((original, document))
 }
 
@@ -45,7 +53,10 @@ fn read_document(folder: &Path) -> Result<(String, DocumentMut), String> {
 fn save(folder: &Path, original: &str, document: &DocumentMut) -> ExitCode {
     let file = folder.join(MANIFEST);
     if let Err(error) = std::fs::write(&file, document.to_string()) {
-        eprintln!("error: cannot write `{}`: {error}", file.display());
+        eprintln!(
+            "error: cannot write `{}`: {error}",
+            destrier::source::shown_path(&file)
+        );
         return ExitCode::FAILURE;
     }
     let mut sources = SourceMap { files: Vec::new() };
