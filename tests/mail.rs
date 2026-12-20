@@ -83,6 +83,27 @@ impl FakeServer {
             .collect()
     }
 
+    /// Waits until `count` commands starting with `word` are logged: a
+    /// client can send its last QUIT and exit before the server logs it.
+    fn wait_for(&self, word: &str, count: usize) {
+        for _ in 0..100 {
+            let logged = self
+                .entries()
+                .iter()
+                .filter_map(|entry| {
+                    entry
+                        .get("command")
+                        .map(|command| text(command).to_string())
+                })
+                .filter(|command| command.starts_with(word))
+                .count();
+            if logged >= count {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
     /// The messages it accepted.
     fn delivered(&self) -> Vec<serde_json::Value> {
         self.entries()
@@ -343,6 +364,7 @@ fn sessions_send_over_one_connection() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(output.status.success(), "{mode}");
+        server.wait_for("QUIT", 2);
         let commands: Vec<String> = server
             .entries()
             .iter()
