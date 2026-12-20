@@ -306,7 +306,7 @@ jobs:
           brew services start mysql
           brew services start redis
           mkdir -p "$RUNNER_TEMP/mongo"
-          mongod --replSet rs0 --dbpath "$RUNNER_TEMP/mongo" --port 27017 --bind_ip 127.0.0.1 --fork --logpath "$RUNNER_TEMP/mongo.log"
+          nohup mongod --replSet rs0 --dbpath "$RUNNER_TEMP/mongo" --port 27017 --bind_ip 127.0.0.1 --logpath "$RUNNER_TEMP/mongo.log" > /dev/null 2>&1 &
           for try in $(seq 1 60); do mysql -uroot -e "CREATE USER 'destrier'@'%' IDENTIFIED BY 'secret'; GRANT ALL ON *.* TO 'destrier'@'%'; CREATE DATABASE destrier_test;" && break; sleep 2; done
           for try in $(seq 1 30); do mongosh --quiet --eval 'rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]})' && break; sleep 2; done
           for try in $(seq 1 30); do mongosh --quiet --eval 'db.hello().isWritablePrimary' | grep -q true && break; sleep 2; done
