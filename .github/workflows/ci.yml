@@ -333,8 +333,22 @@ jobs:
             "DESTRIER_MONGO_URL=mongodb://127.0.0.1:27017/destrier_test"
             "DESTRIER_REDIS_URL=redis://localhost:6379/15"
           ) | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - name: A folder for exception trails
+        shell: bash
+        run: |
+          mkdir -p "$(cygpath -u "$RUNNER_TEMP")/trails"
+          echo "DESTRIER_EXCEPTIONS=$RUNNER_TEMP\trails" >> "$GITHUB_ENV"
       - run: cargo test --no-fail-fast ${{ matrix.tests }}
-        env:
-          # Programs name each exception they meet, even one Windows
-          # could not hand to a handler.
-          DESTRIER_EXCEPTIONS: "1"
+      # Programs name each exception they meet, even one Windows could not
+      # hand to a handler, with the functions on the stack then.
+      - name: Exception trails
+        if: failure()
+        shell: bash
+        run: |
+          cd "$(cygpath -u "$RUNNER_TEMP")/trails"
+          for trail in *.txt; do
+            [ -f "$trail" ] || continue
+            echo "== $trail"
+            head -1 "$trail"
+            tail -n +2 "$trail" | head -400 | xargs addr2line -f -e "${trail%.txt}.exe" | paste - - | awk '$1 != "??"' | uniq | head -80
+          done

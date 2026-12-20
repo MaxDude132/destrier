@@ -12714,6 +12714,47 @@ static void catch_stack_overflow(void) {}
 // guard page's room for its handler.
 static LONG CALLBACK crashed(EXCEPTION_POINTERS *exception);
 
+// With DESTRIER_EXCEPTIONS set to a folder: the program's own addresses
+// found on the stack (return addresses among them), as linked (image base
+// 0x140000000), in <folder>/<pid>.txt, and a copy of the program beside it,
+// for addr2line.
+static void exception_trail(EXCEPTION_POINTERS *exception) {
+    const char *folder = getenv("DESTRIER_EXCEPTIONS");
+    if (folder == NULL || strlen(folder) < 2) {
+        return;
+    }
+    char *base = (char *)GetModuleHandleA(NULL);
+    IMAGE_NT_HEADERS *headers =
+        (IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
+    uintptr_t low = (uintptr_t)base;
+    uintptr_t high = low + headers->OptionalHeader.SizeOfImage;
+    uintptr_t linked = 0x140000000u;
+    char path[MAX_PATH + 64];
+    snprintf(path, sizeof path, "%s\\%lu.txt", folder, (unsigned long)GetCurrentProcessId());
+    FILE *trail = fopen(path, "a");
+    if (trail == NULL) {
+        return;
+    }
+    CONTEXT *context = exception->ContextRecord;
+    fprintf(trail, "exception 0x%08lx\n0x%llx\n",
+            (unsigned long)exception->ExceptionRecord->ExceptionCode,
+            (unsigned long long)(context->Rip - low + linked));
+    uintptr_t *slot = (uintptr_t *)context->Rsp;
+    NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+    uintptr_t *top = (uintptr_t *)tib->StackBase;
+    for (int count = 0; slot < top && count < 200000; slot++, count++) {
+        if (*slot >= low && *slot < high) {
+            fprintf(trail, "0x%llx\n", (unsigned long long)(*slot - low + linked));
+        }
+    }
+    fclose(trail);
+    char program[MAX_PATH];
+    if (GetModuleFileNameA(NULL, program, sizeof program) > 0) {
+        snprintf(path, sizeof path, "%s\\%lu.exe", folder, (unsigned long)GetCurrentProcessId());
+        CopyFileA(program, path, FALSE);
+    }
+}
+
 static LONG CALLBACK stack_overflow(EXCEPTION_POINTERS *exception) {
     DWORD code = exception->ExceptionRecord->ExceptionCode;
     if (code != EXCEPTION_STACK_OVERFLOW) {
@@ -12739,6 +12780,7 @@ static LONG CALLBACK stack_overflow(EXCEPTION_POINTERS *exception) {
             // Every exception, even one another module handles: where a
             // program stops without a word.
             crashed(exception);
+            exception_trail(exception);
         }
         return EXCEPTION_CONTINUE_SEARCH;
     }
