@@ -364,11 +364,17 @@ impl Branching {
 /// Whether an edge with these reasons is no longer needed once the earlier
 /// statement has chosen a branch, when it then acts only on `acted` (what
 /// runs before any branch, and the chosen branch): the edge carries no data
-/// and none of its targets can be one of those.
+/// and none of its targets can be one of those. A pause or a clock read
+/// comes after everything written before it, whatever that acts on: its
+/// edge goes only when the chosen branch acts on nothing at all (`serve`
+/// once started the job runners while the branch telling the runtime how
+/// many to start still ran, and none started).
 pub fn released_by_branch(acted: &Targets, reasons: &[Reason]) -> bool {
     !reasons.is_empty()
         && reasons.iter().all(|reason| match reason {
             Reason::Data(_) | Reason::Guard => false,
+            Reason::Target(Target::Pause | Target::Clock)
+            | Reason::MaybeTarget(Target::Pause | Target::Clock) => acted.is_empty(),
             Reason::Target(target) | Reason::MaybeTarget(target) => acted
                 .iter()
                 .all(|other| conflict(target, other) == Overlap::Different),
@@ -3573,6 +3579,27 @@ mod tests {
         assert_eq!(normalize_path("/.."), "/");
         assert_eq!(normalize_path("."), ".");
         assert_eq!(normalize_path("a/.."), ".");
+    }
+
+    #[test]
+    fn a_branch_keeps_a_later_pause_waiting_while_it_acts() {
+        let state = Target::Web(FilePath::Literal("#state".to_string()), FileUse::Write);
+        let file = Target::File(FilePath::Literal("a.txt".to_string()), FileUse::Write);
+        let acting: Targets = [state.clone()].into_iter().collect();
+        let nothing = Targets::new();
+        for target in [Target::Pause, Target::Clock] {
+            let reasons = [Reason::Target(target.clone())];
+            // The branch still runs its effect: the pause or clock read waits.
+            assert!(!released_by_branch(&acting, &reasons), "{target:?}");
+            // The branch chosen does nothing: nothing is left to wait for.
+            assert!(released_by_branch(&nothing, &reasons), "{target:?}");
+            let maybe = [Reason::MaybeTarget(target.clone())];
+            assert!(!released_by_branch(&acting, &maybe), "{target:?}");
+        }
+        // A file the branch does not touch no longer needs it.
+        assert!(released_by_branch(&acting, &[Reason::Target(file.clone())]));
+        let writing: Targets = [file.clone()].into_iter().collect();
+        assert!(!released_by_branch(&writing, &[Reason::Target(file)]));
     }
 
     #[test]
