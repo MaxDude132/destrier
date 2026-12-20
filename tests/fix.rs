@@ -575,3 +575,26 @@ fun card_style() -> Style {
 "##;
     assert_eq!(fix_destrier(&path, before), (after.to_string(), 2));
 }
+
+#[test]
+fn says_when_a_file_does_not_parse() {
+    // Issue #243: not "nothing to fix" and exit code 0.
+    let file = place("unparsed");
+    std::fs::write(&file, "fun f() -> Int { 1 2 }\n").unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_dst"))
+        .arg("fix")
+        .arg(file.parent().unwrap())
+        .output()
+        .unwrap();
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{errors}");
+    assert!(errors.contains("expected a new line"), "{errors}");
+    assert!(
+        errors.contains("main.dst` was not fixed: it does not parse"),
+        "{errors}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "fun f() -> Int { 1 2 }\n"
+    );
+}

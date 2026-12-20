@@ -992,7 +992,20 @@ fn fix_files(paths: &[String]) -> ExitCode {
                 continue;
             }
         };
-        let (fixed, count) = if file.extension().is_some_and(|extension| extension == "md") {
+        let markdown = file.extension().is_some_and(|extension| extension == "md");
+        if !markdown {
+            // A file that does not parse cannot be fixed: say why, rather
+            // than leave it as if it had nothing to fix.
+            let (_, problems) = parser::parse_program(&text);
+            if !problems.is_empty() {
+                let source = SourceMap::single(SourceFile::new(shown.clone(), text));
+                eprint!("{}", render_all(&problems, &source));
+                eprintln!("error: `{shown}` was not fixed: it does not parse");
+                failed = true;
+                continue;
+            }
+        }
+        let (fixed, count) = if markdown {
             destrier::fix::fix_markdown(&file, &text)
         } else {
             destrier::fix::fix_destrier(&file, &text)
