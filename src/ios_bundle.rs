@@ -1,0 +1,595 @@
+//! `dst bundle --target ios-simulator|ios app.dst`: an iOS app, made on a
+//! Mac with Xcode.
+//!
+//! The program is the app's executable, built with DESTRIER_IOS_APP: it
+//! starts in SDL's UIKit application (runtime.c), with SDL3 and wgpu-native
+//! as frameworks in the app's `Frameworks` folder. The icon goes through
+//! Xcode's asset compiler (`actool`), the `Info.plist` is written here.
+//!
+//! SDL3 for iOS (its `.xcframework`, from SDL's macOS disk image) and
+//! wgpu-native for iOS are downloaded once into the cache folder (checked
+//! against their SHA-256), unless DESTRIER_IOS_LIBRARIES names a folder
+//! holding them.
+//!
+//! Signing is the developer's: a simulator app is signed ad hoc; an app
+//! for iPhones and iPads with the developer's own signing identity (from
+//! their keychain) and provisioning profile, named in `destrier.toml`
+//! (`[bundle.ios]` `identity` and `profile`) or with `--identity` and
+//! `--profile`. It is then also packed as `<name>.ipa`, ready for TestFlight
+//! and the App Store (through Transporter or `xcrun altool`) or for the
+//! devices the profile lists.
+
+use crate::ios::{MINIMUM_VERSION, Platform};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// What the app is made from.
+pub struct Request<'a> {
+    pub source: &'a Path,
+    /// The folder the app is written to.
+    pub folder: &'a Path,
+    pub stem: &'a str,
+    /// The name people see under the icon.
+    pub name: &'a str,
+    /// The bundle id, such as `com.example.tasks`: the profile's app id.
+    pub id: &'a str,
+    pub version: &'a str,
+    /// A square PNG.
+    pub icon: Option<&'a [u8]>,
+    pub platform: Platform,
+    pub signing: Option<Signing>,
+}
+
+/// The developer's signing: an identity of their keychain (`Apple
+/// Development: …` or `Apple Distribution: …`, or its SHA-1) and the
+/// provisioning profile made for the app's id in their Apple account.
+#[derive(Clone, Debug)]
+pub struct Signing {
+    pub identity: String,
+    pub profile: PathBuf,
+}
+
+/// SDL3's macOS disk image, which holds `SDL3.xcframework` with the iOS
+/// device and simulator frameworks.
+const SDL_VERSION: &str = "3.2.28";
+const SDL_URL: &str =
+    "https://github.com/libsdl-org/SDL/releases/download/release-3.2.28/SDL3-3.2.28.dmg";
+const SDL_SHA256: &str = "4040be448846cae5584613afe84070bde6e49dfdfca94b97be955ac89a0a386a";
+
+const WGPU_VERSION: &str = "29.0.1.1";
+fn wgpu_download(platform: Platform) -> (&'static str, &'static str) {
+    match platform {
+        Platform::Device => (
+            "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/\
+             wgpu-ios-aarch64-release.zip",
+            "e36c9913b9e5095a530fa9121c50b16a4e3dd020e1eebf601f2f47ce24d56941",
+        ),
+        Platform::Simulator => (
+            "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/\
+             wgpu-ios-aarch64-simulator-release.zip",
+            "750e706765bef3744313745194774d095c916fc21d2a0e7d4d7b0bc4d0c92789",
+        ),
+    }
+}
+
+/// Makes the app: `<Name>.app` in the request's folder, and for devices
+/// `<Name>.ipa` too. Returns what was made.
+pub fn bundle(request: &Request) -> Result<Vec<PathBuf>, String> {
+    if !cfg!(target_os = "macos") {
+        return Err("iOS apps are made on a Mac with Xcode".to_string());
+    }
+    if request.platform == Platform::Device && request.signing.is_none() {
+        return Err(
+            "an app for iPhones and iPads is signed with your own Apple identity and \
+             provisioning profile: name them in destrier.toml (`[bundle.ios]` identity and \
+             profile) or with --identity and --profile (`--target ios-simulator` needs none)"
+                .to_string(),
+        );
+    }
+    let work = std::env::temp_dir().join(format!("destrier-ios-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).map_err(|error| format!("cannot write {error}"))?;
+    let result = bundle_in(request, &work);
+    let _ = std::fs::remove_dir_all(&work);
+    result
+}
+
+fn bundle_in(request: &Request, work: &Path) -> Result<Vec<PathBuf>, String> {
+    let libraries = Libraries::find()?;
+    let app = request.folder.join(format!("{}.app", request.name));
+    let _ = std::fs::remove_dir_all(&app);
+    let frameworks = app.join("Frameworks");
+    std::fs::create_dir_all(&frameworks).map_err(|error| format!("cannot write {error}"))?;
+    build_program(request.source, request.platform, &app.join(request.stem))?;
+    // SDL3 as it comes; wgpu-native's library made a framework.
+    copy_tree(
+        &libraries.sdl(request.platform)?,
+        &frameworks.join("SDL3.framework"),
+    )?;
+    let wgpu = frameworks.join("wgpu_native.framework");
+    std::fs::create_dir_all(&wgpu).map_err(|error| format!("cannot write {error}"))?;
+    std::fs::copy(libraries.wgpu(request.platform)?, wgpu.join("wgpu_native"))
+        .map_err(|error| format!("cannot copy wgpu-native: {error}"))?;
+    run(
+        Command::new("xcrun")
+            .args(["install_name_tool", "-id"])
+            .arg("@rpath/wgpu_native.framework/wgpu_native")
+            .arg(wgpu.join("wgpu_native")),
+        "install_name_tool",
+    )?;
+    std::fs::write(
+        wgpu.join("Info.plist"),
+        framework_plist("wgpu_native", "org.destrier.wgpu-native", request.platform),
+    )
+    .map_err(|error| error.to_string())?;
+    std::fs::write(app.join("Info.plist"), info_plist(request))
+        .map_err(|error| error.to_string())?;
+    if let Some(icon) = request.icon {
+        compile_icon(icon, request.platform, &app, work)?;
+    }
+    let mut made = vec![app.clone()];
+    match &request.signing {
+        None => {
+            for framework in ["SDL3.framework", "wgpu_native.framework"] {
+                codesign(&frameworks.join(framework), "-", None)?;
+            }
+            codesign(&app, "-", None)?;
+        }
+        Some(signing) => {
+            std::fs::copy(&signing.profile, app.join("embedded.mobileprovision")).map_err(
+                |error| {
+                    format!(
+                        "cannot read the profile {}: {error}",
+                        signing.profile.display()
+                    )
+                },
+            )?;
+            let entitlements = entitlements(&signing.profile, work)?;
+            for framework in ["SDL3.framework", "wgpu_native.framework"] {
+                codesign(&frameworks.join(framework), &signing.identity, None)?;
+            }
+            codesign(&app, &signing.identity, Some(&entitlements))?;
+            let ipa = request.folder.join(format!("{}.ipa", request.name));
+            pack_ipa(&app, &ipa, work)?;
+            made.push(ipa);
+        }
+    }
+    Ok(made)
+}
+
+/// Builds the program as the app's executable at `output`.
+fn build_program(source: &Path, platform: Platform, output: &Path) -> Result<(), String> {
+    let dst = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("dst"));
+    let built = Command::new(dst)
+        .args(["build", "--target", platform.target()])
+        .arg(source)
+        .env("DESTRIER_DEV_OUTPUT", output)
+        .env("DESTRIER_IOS_APP", "1")
+        .status()
+        .map_err(|error| format!("cannot run dst: {error}"))?;
+    if built.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{}` does not build for {}",
+            source.display(),
+            platform.target()
+        ))
+    }
+}
+
+/// Text for a plist's `<string>`.
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn supported_platform(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Device => "iPhoneOS",
+        Platform::Simulator => "iPhoneSimulator",
+    }
+}
+
+/// The app's `Info.plist`: name, id, version, the program, iPhones and
+/// iPads in every orientation, full screen (a launch screen), iOS 15.
+pub fn info_plist(request: &Request) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleDisplayName</key><string>{name}</string>
+    <key>CFBundleExecutable</key><string>{stem}</string>
+    <key>CFBundleIdentifier</key><string>{id}</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>{name}</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>{version}</string>
+    <key>CFBundleVersion</key><string>{version}</string>
+    <key>CFBundleSupportedPlatforms</key><array><string>{platform}</string></array>
+    <key>LSRequiresIPhoneOS</key><true/>
+    <key>MinimumOSVersion</key><string>{minimum}</string>
+    <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+    <key>UILaunchScreen</key><dict/>
+    <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string><string>metal</string></array>
+    <key>UIStatusBarHidden</key><false/>
+    <key>UISupportedInterfaceOrientations</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+    </array>
+    <key>UISupportedInterfaceOrientations~ipad</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationPortraitUpsideDown</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+    </array>
+</dict>
+</plist>
+"#,
+        name = escape(request.name),
+        stem = escape(request.stem),
+        id = escape(request.id),
+        version = escape(request.version),
+        platform = supported_platform(request.platform),
+        minimum = MINIMUM_VERSION,
+    )
+}
+
+/// A framework's `Info.plist`.
+fn framework_plist(executable: &str, id: &str, platform: Platform) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>{executable}</string>
+    <key>CFBundleIdentifier</key><string>{id}</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>{executable}</string>
+    <key>CFBundlePackageType</key><string>FMWK</string>
+    <key>CFBundleShortVersionString</key><string>{WGPU_VERSION}</string>
+    <key>CFBundleVersion</key><string>{WGPU_VERSION}</string>
+    <key>CFBundleSupportedPlatforms</key><array><string>{platform}</string></array>
+    <key>MinimumOSVersion</key><string>{MINIMUM_VERSION}</string>
+</dict>
+</plist>
+"#,
+        platform = supported_platform(platform),
+    )
+}
+
+/// Whether `id` can be a bundle id: letters, digits, `-` and `.`.
+pub fn is_bundle_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('.')
+        && !id.ends_with('.')
+        && !id.contains("..")
+        && id.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '-' || character == '.'
+        })
+}
+
+/// The icon: an asset catalog with the one 1024-pixel image, compiled by
+/// `actool` into the app (`Assets.car` and the icon files), its keys
+/// merged into the app's `Info.plist`.
+fn compile_icon(icon: &[u8], platform: Platform, app: &Path, work: &Path) -> Result<(), String> {
+    let set = work.join("Assets.xcassets").join("AppIcon.appiconset");
+    std::fs::create_dir_all(&set).map_err(|error| format!("cannot write {error}"))?;
+    std::fs::write(set.join("icon.png"), icon).map_err(|error| error.to_string())?;
+    std::fs::write(
+        set.join("Contents.json"),
+        r#"{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"dst","version":1}}"#,
+    )
+    .map_err(|error| error.to_string())?;
+    std::fs::write(
+        work.join("Assets.xcassets").join("Contents.json"),
+        r#"{"info":{"author":"dst","version":1}}"#,
+    )
+    .map_err(|error| error.to_string())?;
+    let partial = work.join("icon.plist");
+    run(
+        Command::new("xcrun")
+            .arg("actool")
+            .arg(work.join("Assets.xcassets"))
+            .arg("--compile")
+            .arg(app)
+            .args(["--platform", platform.sdk()])
+            .args(["--minimum-deployment-target", MINIMUM_VERSION])
+            .args(["--app-icon", "AppIcon"])
+            .args(["--target-device", "iphone", "--target-device", "ipad"])
+            .arg("--output-partial-info-plist")
+            .arg(&partial)
+            .arg("--output-format")
+            .arg("human-readable-text"),
+        "actool",
+    )?;
+    run(
+        Command::new("/usr/libexec/PlistBuddy")
+            .arg("-c")
+            .arg(format!("Merge {}", partial.display()))
+            .arg(app.join("Info.plist")),
+        "PlistBuddy",
+    )
+}
+
+/// The entitlements the profile grants (its `Entitlements` dictionary),
+/// which the app is signed with.
+fn entitlements(profile: &Path, work: &Path) -> Result<PathBuf, String> {
+    let decoded = work.join("profile.plist");
+    let output = Command::new("security")
+        .args(["cms", "-D", "-i"])
+        .arg(profile)
+        .output()
+        .map_err(|error| format!("cannot run security: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{} is not a provisioning profile",
+            profile.display()
+        ));
+    }
+    std::fs::write(&decoded, &output.stdout).map_err(|error| error.to_string())?;
+    let output = Command::new("/usr/libexec/PlistBuddy")
+        .args(["-x", "-c", "Print :Entitlements"])
+        .arg(&decoded)
+        .output()
+        .map_err(|error| format!("cannot run PlistBuddy: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("{} has no entitlements", profile.display()));
+    }
+    let file = work.join("entitlements.plist");
+    std::fs::write(&file, &output.stdout).map_err(|error| error.to_string())?;
+    Ok(file)
+}
+
+/// Signs `path` with `identity` (`-` signs ad hoc).
+fn codesign(path: &Path, identity: &str, entitlements: Option<&Path>) -> Result<(), String> {
+    let mut command = Command::new("codesign");
+    command.args(["--force", "--sign", identity]);
+    if identity == "-" {
+        command.arg("--timestamp=none");
+    }
+    if let Some(entitlements) = entitlements {
+        command.arg("--entitlements").arg(entitlements);
+    }
+    run(command.arg(path), "codesign")
+}
+
+/// `Payload/<Name>.app`, zipped: what TestFlight, the App Store and
+/// devices take.
+fn pack_ipa(app: &Path, ipa: &Path, work: &Path) -> Result<(), String> {
+    let payload = work.join("ipa").join("Payload");
+    std::fs::create_dir_all(&payload).map_err(|error| format!("cannot write {error}"))?;
+    let name = app.file_name().ok_or("the app has no name")?;
+    copy_tree(app, &payload.join(name))?;
+    let _ = std::fs::remove_file(ipa);
+    let ipa = std::path::absolute(ipa).map_err(|error| error.to_string())?;
+    run(
+        Command::new("zip")
+            .args(["-qry"])
+            .arg(&ipa)
+            .arg("Payload")
+            .current_dir(work.join("ipa")),
+        "zip",
+    )
+}
+
+/// Copies a folder as it is (links and signatures kept): `ditto`.
+fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+    run(Command::new("ditto").arg(from).arg(to), "ditto")
+}
+
+fn run(command: &mut Command, what: &str) -> Result<(), String> {
+    let output = command
+        .output()
+        .map_err(|error| format!("cannot run {what}: {error}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{what} failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    }
+}
+
+/// SDL3 and wgpu-native for iOS: in the folder DESTRIER_IOS_LIBRARIES
+/// names, else downloaded into the cache.
+struct Libraries {
+    folder: PathBuf,
+    given: bool,
+}
+
+impl Libraries {
+    fn find() -> Result<Libraries, String> {
+        if let Some(folder) = std::env::var_os("DESTRIER_IOS_LIBRARIES") {
+            return Ok(Libraries {
+                folder: PathBuf::from(folder),
+                given: true,
+            });
+        }
+        let folder = crate::driver::user_cache_folder()
+            .ok_or("no cache folder for iOS's libraries (set DESTRIER_IOS_LIBRARIES)")?
+            .join("ios");
+        std::fs::create_dir_all(&folder).map_err(|error| format!("cannot write {error}"))?;
+        Ok(Libraries {
+            folder,
+            given: false,
+        })
+    }
+
+    /// `SDL3.xcframework`, copied out of SDL's disk image once.
+    fn xcframework(&self) -> Result<PathBuf, String> {
+        let kept = self
+            .folder
+            .join(format!("sdl-{SDL_VERSION}"))
+            .join("SDL3.xcframework");
+        if kept.is_dir() {
+            return Ok(kept);
+        }
+        if self.given {
+            return Err(format!("{} is missing", kept.display()));
+        }
+        let image = self.download(SDL_URL, SDL_SHA256, "SDL3 for iOS")?;
+        let mount = self.folder.join(format!("mount-{}", std::process::id()));
+        std::fs::create_dir_all(&mount).map_err(|error| format!("cannot write {error}"))?;
+        run(
+            Command::new("hdiutil")
+                .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
+                .arg(&mount)
+                .arg(&image),
+            "hdiutil attach",
+        )?;
+        let found = find_named(&mount, "SDL3.xcframework", 3);
+        let copied = match &found {
+            Some(found) => copy_tree(found, &kept),
+            None => Err("SDL's disk image holds no SDL3.xcframework".to_string()),
+        };
+        let _ = Command::new("hdiutil")
+            .args(["detach", "-quiet"])
+            .arg(&mount)
+            .status();
+        let _ = std::fs::remove_dir(&mount);
+        let _ = std::fs::remove_file(&image);
+        copied?;
+        Ok(kept)
+    }
+
+    /// The SDL3 framework for `platform`: the `.xcframework`'s slice for
+    /// iOS devices (`ios-arm64`) or the simulator (`…-simulator`).
+    fn sdl(&self, platform: Platform) -> Result<PathBuf, String> {
+        let xcframework = self.xcframework()?;
+        let slices = std::fs::read_dir(&xcframework).map_err(|error| error.to_string())?;
+        for slice in slices.filter_map(Result::ok) {
+            let name = slice.file_name().to_string_lossy().into_owned();
+            let simulator = name.ends_with("-simulator");
+            if name.starts_with("ios-")
+                && name.contains("arm64")
+                && simulator == (platform == Platform::Simulator)
+            {
+                let framework = slice.path().join("SDL3.framework");
+                if framework.is_dir() {
+                    return Ok(framework);
+                }
+            }
+        }
+        Err(format!(
+            "{} has no SDL3 framework for {}",
+            xcframework.display(),
+            platform.target()
+        ))
+    }
+
+    /// wgpu-native's library for `platform`.
+    fn wgpu(&self, platform: Platform) -> Result<PathBuf, String> {
+        let unpacked = self
+            .folder
+            .join(format!("wgpu-{WGPU_VERSION}-{}", platform.target()));
+        let library = unpacked.join("lib").join("libwgpu_native.dylib");
+        if library.is_file() {
+            return Ok(library);
+        }
+        if self.given {
+            return Err(format!("{} is missing", library.display()));
+        }
+        let (url, sha256) = wgpu_download(platform);
+        let zip = self.download(url, sha256, "wgpu-native for iOS")?;
+        std::fs::create_dir_all(&unpacked).map_err(|error| format!("cannot write {error}"))?;
+        run(
+            Command::new("unzip")
+                .args(["-q", "-o"])
+                .arg(&zip)
+                .arg("-d")
+                .arg(&unpacked),
+            "unzip",
+        )?;
+        let _ = std::fs::remove_file(&zip);
+        Ok(library)
+    }
+
+    fn download(&self, url: &str, sha256: &str, what: &str) -> Result<PathBuf, String> {
+        use sha2::Digest;
+        eprintln!("downloading {what} ({url})");
+        let file = self.folder.join(format!("download-{}", std::process::id()));
+        run(
+            Command::new("curl")
+                .args(["-sSfL", "--retry", "3", "-o"])
+                .arg(&file)
+                .arg(url),
+            &format!("downloading {what}"),
+        )?;
+        let bytes = std::fs::read(&file).map_err(|error| error.to_string())?;
+        let found: String = sha2::Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        if found != sha256 {
+            let _ = std::fs::remove_file(&file);
+            return Err(format!(
+                "{what} downloaded from {url} is not the file expected (SHA-256 {found})"
+            ));
+        }
+        Ok(file)
+    }
+}
+
+/// The first folder named `name` under `folder`, `depth` levels down at most.
+fn find_named(folder: &Path, name: &str, depth: usize) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(folder).ok()?;
+    let mut inner = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if entry.file_name() == name {
+            return Some(path);
+        }
+        if path.is_dir() {
+            inner.push(path);
+        }
+    }
+    if depth == 0 {
+        return None;
+    }
+    inner
+        .iter()
+        .find_map(|path| find_named(path, name, depth - 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundle_ids() {
+        assert!(is_bundle_id("com.example.tasks"));
+        assert!(is_bundle_id("org.destrier.spinning-cube"));
+        assert!(!is_bundle_id("com.example.spinning_cube"));
+        assert!(!is_bundle_id("com..example"));
+        assert!(!is_bundle_id(""));
+    }
+
+    #[test]
+    fn the_info_plist_names_the_program_and_the_simulator() {
+        let request = Request {
+            source: Path::new("cube.dst"),
+            folder: Path::new("."),
+            stem: "cube",
+            name: "Spinning <Cube>",
+            id: "org.destrier.cube",
+            version: "1.2.0",
+            icon: None,
+            platform: Platform::Simulator,
+            signing: None,
+        };
+        let plist = info_plist(&request);
+        assert!(plist.contains("<key>CFBundleExecutable</key><string>cube</string>"));
+        assert!(plist.contains("<string>Spinning &lt;Cube&gt;</string>"));
+        assert!(plist.contains("<string>iPhoneSimulator</string>"));
+        assert!(plist.contains("<key>MinimumOSVersion</key><string>15.0</string>"));
+    }
+}

@@ -434,7 +434,8 @@ __attribute__((unused)) static void program_library_folders(char *folders, size_
     snprintf(folders + used, size - used, "%s%s", used > 0 ? DESTRIER_LIST_SEPARATOR : "", own);
 #ifdef __APPLE__
     used = strlen(folders);
-    snprintf(folders + used, size - used, ":%s/../Frameworks", own);
+    // A macOS app's Contents/Frameworks; an iOS app's own Frameworks.
+    snprintf(folders + used, size - used, ":%s/../Frameworks:%s/Frameworks", own, own);
 #endif
 }
 #endif
@@ -3926,7 +3927,14 @@ String *destrier_append_file(String *path, String *contents) {
 String *destrier_delete_file(String *path) {
     if (current_group == NULL) {
         if (unlink(path->bytes) != 0) {
-            return string_from_c(strerror(errno));
+            // macOS answers EPERM for a folder, Linux EISDIR: the same
+            // message everywhere.
+            int error = errno;
+            struct stat seen;
+            if (error == EPERM && stat(path->bytes, &seen) == 0 && S_ISDIR(seen.st_mode)) {
+                error = EISDIR;
+            }
+            return string_from_c(strerror(error));
         }
         return NULL;
     }
@@ -12944,10 +12952,76 @@ static void catch_stack_overflow(void) {
 }
 #endif
 
+#if defined(__APPLE__) && !defined(DESTRIER_WEB)
+// ----- Apple's main thread ---------------------------------------------------------
+//
+// On macOS and iOS windows belong to the main thread (AppKit, UIKit), while
+// the script runs on a thread of its own (for its large stack). The main
+// thread waits for the script and meanwhile runs the jobs the script hands
+// it: the graphics module's window, with its events and frames.
+
+static pthread_mutex_t main_jobs_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t main_jobs_changed = PTHREAD_COND_INITIALIZER;
+static void (*main_job)(void *) = NULL;
+static void *main_job_data = NULL;
+static bool main_job_done = false;
+static bool main_script_done = false;
+static bool main_jobs_served = false;
+
+// Runs `job(data)` on the main thread and waits for it; at once when called
+// there, or when the main thread is not waiting for jobs.
+void destrier_on_main_thread(void (*job)(void *), void *data) {
+    pthread_mutex_lock(&main_jobs_lock);
+    if (pthread_main_np() || !main_jobs_served) {
+        pthread_mutex_unlock(&main_jobs_lock);
+        job(data);
+        return;
+    }
+    while (main_job != NULL) {
+        pthread_cond_wait(&main_jobs_changed, &main_jobs_lock);
+    }
+    main_job = job;
+    main_job_data = data;
+    main_job_done = false;
+    pthread_cond_broadcast(&main_jobs_changed);
+    while (!main_job_done) {
+        pthread_cond_wait(&main_jobs_changed, &main_jobs_lock);
+    }
+    main_job = NULL;
+    pthread_cond_broadcast(&main_jobs_changed);
+    pthread_mutex_unlock(&main_jobs_lock);
+}
+
+// The main thread, until the script ends: the jobs handed to it.
+static void serve_main_jobs(void) {
+    pthread_mutex_lock(&main_jobs_lock);
+    while (!main_script_done) {
+        if (main_job != NULL && !main_job_done) {
+            void (*job)(void *) = main_job;
+            void *data = main_job_data;
+            pthread_mutex_unlock(&main_jobs_lock);
+            job(data);
+            pthread_mutex_lock(&main_jobs_lock);
+            main_job_done = true;
+            pthread_cond_broadcast(&main_jobs_changed);
+        } else {
+            pthread_cond_wait(&main_jobs_changed, &main_jobs_lock);
+        }
+    }
+    pthread_mutex_unlock(&main_jobs_lock);
+}
+#endif
+
 static void *script_main(void *argument) {
     (void)argument;
     prepare_thread_stack();
     script_function();
+#if defined(__APPLE__) && !defined(DESTRIER_WEB)
+    pthread_mutex_lock(&main_jobs_lock);
+    main_script_done = true;
+    pthread_cond_broadcast(&main_jobs_changed);
+    pthread_mutex_unlock(&main_jobs_lock);
+#endif
     return NULL;
 }
 
@@ -14629,9 +14703,18 @@ int32_t destrier_main(void (*script)(void), int32_t argument_count, char **argum
     pthread_attr_init(&attributes);
     pthread_attr_setstacksize(&attributes, (size_t)256 * 1024 * 1024);
     pthread_t thread;
+#if defined(__APPLE__) && !defined(DESTRIER_WEB)
+    main_jobs_served = true;
+#endif
     if (pthread_create(&thread, &attributes, script_main, NULL) == 0) {
+#if defined(__APPLE__) && !defined(DESTRIER_WEB)
+        serve_main_jobs();
+#endif
         pthread_join(thread, NULL);
     } else {
+#if defined(__APPLE__) && !defined(DESTRIER_WEB)
+        main_jobs_served = false;
+#endif
         script();
     }
     pthread_attr_destroy(&attributes);
@@ -14747,5 +14830,70 @@ __attribute__((visibility("default"))) int SDL_main(int count, char **arguments)
     fflush(stdout);
     fflush(stderr);
     return code;
+}
+#endif
+
+#if defined(DESTRIER_IOS) && !defined(DESTRIER_IOS_APP)
+// A program run in the iOS simulator (`xcrun simctl spawn`) starts in the
+// simulator's own folder: DESTRIER_IOS_FOLDER names the one it was started
+// from (the tests and `dst run` set it).
+__attribute__((constructor)) static void ios_start_folder(void) {
+    const char *folder = getenv("DESTRIER_IOS_FOLDER");
+    if (folder != NULL && folder[0] != '\0' && chdir(folder) != 0) {
+        fprintf(stderr, "cannot enter %s\n", folder);
+    }
+}
+#endif
+
+#ifdef DESTRIER_IOS_APP
+// ----- An iOS app (`dst bundle --target ios`) ----------------------------------------
+//
+// The app starts in `destrier_ios_start` (the linker's entry point), which
+// hands the main thread to UIKit through SDL (`SDL_RunApp`, from the app's
+// Frameworks); SDL then calls the program's own `main` on that thread. The
+// program's files go in the app's Documents folder.
+
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+
+static int ios_program_main(int count, char **arguments) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    const char *home = getenv("HOME");
+    if (home != NULL) {
+        char documents[4096];
+        snprintf(documents, sizeof documents, "%s/Documents", home);
+        mkdir(documents, 0755);
+        setenv("DESTRIER_APP_DATA", documents, 0);
+        if (chdir(documents) != 0) {
+            fprintf(stderr, "cannot enter the app's folder %s\n", documents);
+        }
+    }
+    extern int main(int, char **);
+    return main(count, arguments);
+}
+
+__attribute__((visibility("default"), used)) int destrier_ios_start(int count,
+                                                                    char **arguments) {
+    char own[4096];
+    uint32_t size = sizeof own;
+    if (_NSGetExecutablePath(own, &size) != 0) {
+        own[0] = '\0';
+    }
+    char *slash = strrchr(own, '/');
+    if (slash != NULL) {
+        *slash = '\0';
+    }
+    char path[4096 + 64];
+    snprintf(path, sizeof path, "%s/Frameworks/SDL3.framework/SDL3", own);
+    void *sdl = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
+    int (*run)(int, char **, int (*)(int, char **), void *) = NULL;
+    if (sdl != NULL) {
+        *(void **)&run = dlsym(sdl, "SDL_RunApp");
+    }
+    if (run == NULL) {
+        fprintf(stderr, "cannot load SDL3 from %s: %s\n", path, dlerror());
+        return 1;
+    }
+    return run(count, arguments, ios_program_main, NULL);
 }
 #endif

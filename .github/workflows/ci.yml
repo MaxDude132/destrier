@@ -227,6 +227,124 @@ jobs:
           path: target/android-app.png
           if-no-files-found: ignore
 
+  # dst built and tested on macOS (Apple silicon), the same test groups as
+  # on Linux, with Homebrew's LLVM 18 and Xcode's Clang for the programs;
+  # then the `run/` cases cross-built for iOS and run in the iOS simulator.
+  macos:
+    name: test (${{ matrix.group }})
+    runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: macos admin
+            tests: --test admin --test redis --test testing
+            databases: true
+          - group: macos sql
+            tests: --test sql --test migrations
+            databases: true
+          - group: macos language
+            tests: --test cases --test docs
+          - group: macos tools
+            tests: --test probes --test browser --test lsp --test fix --test format --test log --test profiling
+          - group: macos runtime
+            tests: --lib --bins --test parallel --test mail --test bundle --test packages --test server --test examples --test graphics --test stores --test storage --test uploads --test oauth --test server_auth --test sound --test http --test graph_properties
+            graphics: true
+          - group: ios simulator
+            tests: --test cases
+            ios: true
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
+      CARGO_PROFILE_TEST_OPT_LEVEL: 1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install LLVM 18
+        run: |
+          brew install llvm@18 zstd
+          echo "LLVM_SYS_181_PREFIX=$(brew --prefix llvm@18)" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=$(brew --prefix)/lib" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.group }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Pages and the admin build WebAssembly with the wasi-sdk's clang.
+      - name: Install the wasi-sdk for the browser builds
+        run: |
+          curl -sSfL -o wasi-sdk.tar.gz https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sdk-25.0-arm64-macos.tar.gz
+          echo "e1e529ea226b1db0b430327809deae9246b580fa3cae32d31c82dfe770233587  wasi-sdk.tar.gz" | shasum -a 256 -c
+          tar xzf wasi-sdk.tar.gz -C "$RUNNER_TEMP" && rm wasi-sdk.tar.gz
+          echo "DESTRIER_WEB_CC=$RUNNER_TEMP/wasi-sdk-25.0-arm64-macos/bin/clang" >> "$GITHUB_ENV"
+      # tests/graphics.rs draws off screen: wgpu-native on Metal; ffmpeg for
+      # the video tests.
+      - name: Install wgpu-native and ffmpeg for the graphics tests
+        if: matrix.graphics
+        run: |
+          curl -sSfL -o wgpu.zip https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-macos-aarch64-release.zip
+          echo "a5797a37b1adf720bcd5dcffb291edbbd5b7b14be0a3874c28e6393a655a7a3e  wgpu.zip" | shasum -a 256 -c
+          mkdir -p "$RUNNER_TEMP/wgpu" && unzip -q wgpu.zip -d "$RUNNER_TEMP/wgpu" && rm wgpu.zip
+          echo "DESTRIER_GRAPHICS_LIBRARIES=$RUNNER_TEMP/wgpu/lib" >> "$GITHUB_ENV"
+          brew install ffmpeg
+      # Postgres 17 with pgvector, MySQL, MongoDB (a replica set of one) and
+      # Redis, from Homebrew.
+      - name: Start the databases
+        if: matrix.databases
+        run: |
+          brew tap mongodb/brew
+          brew trust mongodb/brew
+          brew install postgresql@17 mysql redis mongodb/brew/mongodb-community mongosh
+          pg="$(brew --prefix postgresql@17)/bin"
+          # pgvector built for this Postgres (Homebrew's is for its newest).
+          git clone --quiet --depth 1 --branch v0.8.0 https://github.com/pgvector/pgvector.git "$RUNNER_TEMP/pgvector"
+          make -C "$RUNNER_TEMP/pgvector" PG_CONFIG="$pg/pg_config" > /dev/null
+          make -C "$RUNNER_TEMP/pgvector" PG_CONFIG="$pg/pg_config" install > /dev/null
+          "$pg/initdb" -D "$RUNNER_TEMP/pg" -U postgres --locale-provider=builtin --builtin-locale=C.UTF-8 -E UTF8 > /dev/null
+          "$pg/pg_ctl" -D "$RUNNER_TEMP/pg" -l "$RUNNER_TEMP/pg.log" start
+          "$pg/psql" -U postgres -c "CREATE USER destrier WITH PASSWORD 'secret' CREATEDB;"
+          "$pg/createdb" -U postgres -O destrier destrier_test
+          "$pg/psql" -U postgres -d destrier_test -c "CREATE EXTENSION vector;"
+          brew services start mysql
+          brew services start redis
+          mkdir -p "$RUNNER_TEMP/mongo"
+          nohup mongod --replSet rs0 --dbpath "$RUNNER_TEMP/mongo" --port 27017 --bind_ip 127.0.0.1 --logpath "$RUNNER_TEMP/mongo.log" > /dev/null 2>&1 &
+          for try in $(seq 1 60); do mysql -uroot -e "CREATE USER 'destrier'@'%' IDENTIFIED BY 'secret'; GRANT ALL ON *.* TO 'destrier'@'%'; CREATE DATABASE destrier_test;" && break; sleep 2; done
+          for try in $(seq 1 30); do mongosh --quiet --eval 'rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]})' && break; sleep 2; done
+          for try in $(seq 1 30); do mongosh --quiet --eval 'db.hello().isWritablePrimary' | grep -q true && break; sleep 2; done
+          {
+            echo "DESTRIER_POSTGRES_URL=postgres://destrier:secret@localhost/destrier_test"
+            echo "DESTRIER_MYSQL_URL=mysql://destrier:secret@127.0.0.1:3306/destrier_test"
+            echo "DESTRIER_MONGO_URL=mongodb://127.0.0.1:27017/destrier_test"
+            echo "DESTRIER_REDIS_URL=redis://localhost:6379/15"
+          } >> "$GITHUB_ENV"
+      # An iPhone simulator, booted, for `xcrun simctl spawn`.
+      - name: Boot an iOS simulator
+        if: matrix.ios
+        run: |
+          device=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          found = [d for runtime, list in devices.items() if "iOS" in runtime for d in list if d["name"].startswith("iPhone")]
+          print(found[-1]["udid"])')
+          xcrun simctl boot "$device"
+          xcrun simctl bootstatus "$device"
+          {
+            echo "DESTRIER_IOS_SIMULATOR=$device"
+            echo "DESTRIER_CASES_IOS=1"
+          } >> "$GITHUB_ENV"
+      - run: cargo test --no-fail-fast ${{ matrix.tests }}
+      # An app made with `dst bundle --target ios-simulator`, installed,
+      # started and looked at (scripts/ios-simulator-app.sh).
+      - name: The app in the iOS simulator
+        if: (success() || failure()) && matrix.ios
+        run: cargo build && scripts/ios-simulator-app.sh
+      - name: The app's screen
+        if: always() && matrix.ios
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-app
+          path: target/ios-app.png
+          if-no-files-found: ignore
+
   # dst built and tested on Windows, the same test groups as on Linux:
   # LLVM's own Windows build for the compiler, MinGW-w64's GCC (MSYS2) for
   # the programs. The databases run natively (Windows runners have no Linux

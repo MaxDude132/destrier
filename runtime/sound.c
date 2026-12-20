@@ -505,7 +505,7 @@ static void sound_feed(void *data, void *stream, int wanted, int total) {
 // folders, then beside the program, then where the system looks.
 static void *sound_open_sdl(void) {
     static const char *const names[] = {"libSDL3.so.0", "libSDL3.so", "libSDL3.0.dylib",
-                                        "libSDL3.dylib", "SDL3.dll", NULL};
+                                        "libSDL3.dylib", "SDL3.dll", "SDL3.framework/SDL3", NULL};
     char folders[4096] = "";
     const char *listed = getenv("DESTRIER_GRAPHICS_LIBRARIES");
     if (listed != NULL) {

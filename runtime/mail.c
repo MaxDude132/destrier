@@ -316,11 +316,25 @@ static bool mail_connect(MailConnection *connection, const char *host, const cha
     }
     int last = ECONNREFUSED;
     for (struct addrinfo *at = found; at != NULL; at = at->ai_next) {
+#ifdef SOCK_CLOEXEC
         int fd = socket(at->ai_family, at->ai_socktype | SOCK_CLOEXEC, at->ai_protocol);
         if (fd < 0) {
             last = errno;
             continue;
         }
+#else
+        // Apple's systems: no SOCK_CLOEXEC, and SIGPIPE turned off per socket.
+        int fd = socket(at->ai_family, at->ai_socktype, at->ai_protocol);
+        if (fd < 0) {
+            last = errno;
+            continue;
+        }
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+        int quiet = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &quiet, sizeof quiet);
+#endif
+#endif
         socket_blocking(fd, 0);
         int result = connect(fd, at->ai_addr, at->ai_addrlen);
         if (result != 0 && errno == EINPROGRESS) {

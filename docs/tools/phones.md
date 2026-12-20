@@ -1,4 +1,4 @@
-# Phones: Android
+# Phones: Android and iOS
 
 `dst` builds programs and apps for Android phones and tablets from Linux, macOS or Windows. The compiler stays on your computer: it cross-builds for the phone, as it does for [Windows](commands.md#running-and-building). Programs need Android 10 (API level 29) or later, on 64-bit ARM (phones) or 64-bit x86 (the emulator, Chromebooks).
 
@@ -88,3 +88,74 @@ The test suites run with every program built for Android: on the emulator, or on
 - `scripts/android-emulator-tests.sh` runs the cases on the emulator or phone `adb` reaches, then installs a test app and taps it.
 
 CI runs both on every push.
+
+## iOS
+
+iOS programs are built on a Mac with Xcode (its iOS SDKs; `xcode-select`
+chooses which Xcode). `dst` itself runs on the Mac.
+
+```sh
+dst build --target ios-simulator tool.dst   # for the iOS simulator
+dst build --target ios tool.dst             # for iPhones and iPads
+```
+
+Programs run on iOS 15 and later. They use the same runtime as on macOS,
+with Apple's own allocator and the runtime's own HTTP client (iOS has no
+libcurl for programs).
+
+A simulator program runs with `xcrun simctl spawn booted ./tool`; it sees
+the Mac's files, and starts in the folder `DESTRIER_IOS_FOLDER` names
+(pass it as `SIMCTL_CHILD_DESTRIER_IOS_FOLDER=$PWD`).
+
+### iOS apps
+
+```sh
+dst bundle --target ios-simulator cube.dst   # Cube.app, for the simulator
+dst bundle --target ios cube.dst             # Cube.app and Cube.ipa, for devices
+```
+
+The app starts in SDL's UIKit application, which then runs the program
+on the main thread (as on macOS, the window belongs to the main thread;
+the rest of the program runs on its own thread). SDL3 and wgpu-native go
+in the app's `Frameworks` folder; they are downloaded once into dst's
+cache (`DESTRIER_IOS_LIBRARIES` names a folder holding them instead). The
+program's files, `save` and `load` included, go in the app's Documents
+folder. `--icon` (or `icon` in `[bundle]`) is compiled by Xcode's `actool`.
+
+Try a simulator app with:
+
+```sh
+xcrun simctl install booted Cube.app
+xcrun simctl launch --console booted org.destrier.cube
+```
+
+### Signing for iPhones and iPads
+
+An app for devices is signed with **your own** Apple account: nothing of
+it is in Destrier. Make the app's id and a provisioning profile in your
+Apple Developer account (or let Xcode make them), have the signing
+identity in your keychain, and name both in `destrier.toml`:
+
+```toml
+[bundle]
+name = "Cube"
+id = "com.example.cube"
+version = "1.0.0"
+
+[bundle.ios]
+identity = "Apple Distribution: Example Ltd (AB12CD34EF)"
+profile = "~/profiles/Cube_App_Store.mobileprovision"
+```
+
+or give them with `--identity` and `--profile`. The app is signed with the
+entitlements of the profile, and packed as `Cube.ipa`: with an App Store
+profile, upload it with Apple's Transporter app (or `xcrun altool`); with a
+development or ad hoc profile, install it on the devices the profile lists.
+A simulator app needs no signing (it is signed ad hoc).
+
+### Testing on iOS
+
+`DESTRIER_CASES_IOS=1 cargo test --test cases` runs the `run/` cases in the
+booted simulator (`DESTRIER_IOS_SIMULATOR` names another device), as the
+`test (ios simulator)` CI job does; `scripts/ios-simulator-app.sh` then
+installs and starts an app there.

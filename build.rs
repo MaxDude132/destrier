@@ -22,6 +22,7 @@ fn main() {
     }
     windows_libraries(windows, &out);
     android_libraries(&out);
+    ios_libraries(&out);
     dst_libraries();
 }
 
@@ -129,6 +130,60 @@ fn android_libraries(out: &std::path::Path) {
             .status()
             .expect("the archiver runs");
         assert!(status.success(), "archiving mimalloc for Android failed");
+    }
+}
+
+/// The bundled libraries for iOS programs, for devices
+/// (`libdestrier_bundled_ios.a`) and the simulator
+/// (`libdestrier_bundled_ios_simulator.a`), compiled by Xcode's Clang as
+/// programs are (src/ios.rs). Only on a Mac with Xcode's iOS SDKs; else
+/// the archives are empty and `dst` says so when an iOS program needs them.
+fn ios_libraries(out: &std::path::Path) {
+    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
+    let mac = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos");
+    let xcrun = |arguments: &[&str]| -> Option<String> {
+        let output = std::process::Command::new("xcrun")
+            .args(arguments)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())?;
+        Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    };
+    for (name, sdk, triple) in [
+        ("ios", "iphoneos", "arm64-apple-ios15.0"),
+        (
+            "ios_simulator",
+            "iphonesimulator",
+            "arm64-apple-ios15.0-simulator",
+        ),
+    ] {
+        let archive = out.join(format!("libdestrier_bundled_{name}.a"));
+        let found = if mac {
+            xcrun(&["--sdk", sdk, "--show-sdk-path"])
+                .zip(xcrun(&["--sdk", sdk, "--find", "clang"]))
+                .zip(xcrun(&["--sdk", sdk, "--find", "ar"]))
+        } else {
+            None
+        };
+        let Some(((root, compiler), archiver)) = found else {
+            std::fs::write(&archive, b"").expect("OUT_DIR is writable");
+            continue;
+        };
+        cross_archive(
+            &archive,
+            &out.join(format!("{name}-objects")),
+            &compiler,
+            &archiver,
+            &[
+                "-target",
+                triple,
+                "-isysroot",
+                &root,
+                "-DDESTRIER_IOS",
+                "-fPIC",
+            ],
+            "iOS",
+        );
     }
 }
 

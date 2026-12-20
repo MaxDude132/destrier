@@ -3640,7 +3640,7 @@ static void *graphics_open(const char *const *names) {
 
 static void graphics_load_sdl(void) {
     static const char *const names[] = {"libSDL3.so.0", "libSDL3.so", "libSDL3.0.dylib",
-                                        "libSDL3.dylib", "SDL3.dll", NULL};
+                                        "libSDL3.dylib", "SDL3.dll", "SDL3.framework/SDL3", NULL};
     void *library = graphics_open(names);
     if (library == NULL) {
         sdl.problem = "graphics: cannot load SDL3 (libSDL3): install it, or set "
@@ -3689,7 +3689,8 @@ static void graphics_load_sdl(void) {
 
 static void graphics_load_wgpu(void) {
     static const char *const names[] = {"libwgpu_native.so", "libwgpu_native.dylib",
-                                        "wgpu_native.dll", NULL};
+                                        "wgpu_native.dll", "wgpu_native.framework/wgpu_native",
+                                        NULL};
     void *library = graphics_open(names);
     if (library == NULL) {
         wgpu.problem = "graphics: cannot load wgpu-native (libwgpu_native): install it, or set "
@@ -4760,7 +4761,7 @@ static bool graphics_media_sound_ready(void) {
         return false;
     }
     static const char *const names[] = {"libSDL3.so.0", "libSDL3.so", "libSDL3.0.dylib",
-                                        "libSDL3.dylib", "SDL3.dll", NULL};
+                                        "libSDL3.dylib", "SDL3.dll", "SDL3.framework/SDL3", NULL};
     void *library = graphics_open(names);
     if (library == NULL) {
         return false;
@@ -5709,7 +5710,37 @@ static WGPUSurface graphics_window_surface(SDLWindow *window) {
 }
 
 
+static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter);
+
+#ifdef __APPLE__
+// On macOS and iOS the window is the main thread's (runtime.c).
+typedef struct {
+    String *text;
+    Closure *handler;
+    Adapter1 adapter;
+} GraphicsRunJob;
+
+void destrier_on_main_thread(void (*job)(void *), void *data);
+
+static void graphics_run_job(void *data) {
+    GraphicsRunJob *job = data;
+    graphics_run_here(job->text, job->handler, job->adapter);
+}
+#endif
+
 void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
+#ifdef __APPLE__
+    // Captured frames need no window: they stay on the script's thread.
+    if (getenv("DESTRIER_GRAPHICS_CAPTURE") == NULL) {
+        GraphicsRunJob job = {text, handler, adapter};
+        destrier_on_main_thread(graphics_run_job, &job);
+        return;
+    }
+#endif
+    graphics_run_here(text, handler, adapter);
+}
+
+static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) {
     GraphicsSettings settings = graphics_settings_read(text);
     graphics_find_data_folder(settings.title);
     destrier_graphics_next(handler, adapter);
