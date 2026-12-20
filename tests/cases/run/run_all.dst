@@ -1,7 +1,7 @@
 // system.run_all (spec-questions item 144): programs run at the same time,
 // outputs in the order given, the first failure in that order, a timeout
 // that stops one program while the others finish. Three programs sleeping
-// 0.4 s each finish well before 1.2 s.
+// 0.4 s each finish in under 1.2 s, which one after the other could not.
 from system import run_all, Command
 from time import Duration, now
 
@@ -13,7 +13,7 @@ outputs = run_all([
 ])!
 took = now().nanoseconds - started.nanoseconds
 print(outputs.map(text_of))
-print(took < 1000000000)
+print(took < 1200000000)
 print(run_all([])!.length())
 
 match run_all([

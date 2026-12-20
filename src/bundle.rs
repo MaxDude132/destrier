@@ -41,7 +41,11 @@ pub fn run(arguments: &[String]) -> ExitCode {
         icon: None,
         id: None,
         version: "1.0.0".to_string(),
-        windows: cfg!(windows),
+        // A layout named for tests is that system's, whatever this one is.
+        windows: match std::env::var("DESTRIER_BUNDLE_LAYOUT").as_deref() {
+            Ok("macos" | "linux") => false,
+            _ => cfg!(windows),
+        },
     };
     let mut index = 0;
     while index < arguments.len() {

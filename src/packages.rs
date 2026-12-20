@@ -220,11 +220,22 @@ pub fn normalize_url(url: &str) -> String {
         || url.starts_with("git@")
         || url.starts_with('/')
         || url.starts_with('.')
+        || is_drive_path(url)
     {
         url.to_string()
     } else {
         format!("https://{url}")
     }
+}
+
+/// A Windows path from its drive (`C:/repos/a` or `C:\repos\a`): a folder,
+/// not a host.
+fn is_drive_path(url: &str) -> bool {
+    let bytes = url.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
 }
 
 /// `github.com/a/markdown@1.2.0` split at its last `@`.
