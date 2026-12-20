@@ -82,8 +82,8 @@ static pthread_mutex_t graphics_shared_lock = PTHREAD_MUTEX_INITIALIZER;
 // What each item of a draw list starts with. A 2D transform is 6 numbers
 // (a b c d e f: x' = a x + c y + e, y' = b x + d y + f, in logical pixels); a
 // stroke is a color (4) and a width, drawn when the width is above 0; a
-// material is a color (4), specular, shininess, emissive (0 or 1), an
-// image's index (-1 for none) and the solid's number for clicks (-1 when it
+// material is a color (4), specular, shininess, emissive (0 or 1, plus 2
+// when its image is drawn pixelated), an image's index (-1 for none) and the solid's number for clicks (-1 when it
 // takes none); a model is 16 numbers, a 4 by 4 matrix by columns.
 enum {
     GRAPHICS_CLEAR = 1,       // r g b a
@@ -94,7 +94,7 @@ enum {
     GRAPHICS_POLYGON = 10,    // transform fill(4) stroke(5) count points(2 * count) dash
     GRAPHICS_RECTANGLE = 11,  // transform fill(4) stroke(5) x y width height radius dash
     GRAPHICS_ELLIPSE = 12,    // transform fill(4) stroke(5) x y radius_x radius_y dash
-    GRAPHICS_SPRITE = 13,     // transform tint(4) image x y width height part(4)
+    GRAPHICS_SPRITE = 13,     // transform tint(4) image x y width height part(4) smooth
     GRAPHICS_LINE = 14,       // transform color(4) width closed count points(2 * count) dash
     GRAPHICS_TEXT = 15,       // transform color(4) font size width align line_height slant spacing x y count bytes(count)
     GRAPHICS_CLIP = 16,       // transform x y width height radius: 2D items until UNCLIP drawn only inside
@@ -1202,12 +1202,31 @@ static void graphics_gradient(GraphicsFrame *frame, const double *transform, con
     free(points);
 }
 
+// Moves and stretches the box x y w h (in a 2D item's own space) so that
+// its edges, once through `transform`, fall on whole pixels of the frame,
+// when the transform neither turns nor slants it.
+static void graphics_snap(const double *transform, double *x, double *y, double *w, double *h) {
+    if (transform[1] != 0.0 || transform[2] != 0.0 || transform[0] == 0.0 || transform[3] == 0.0) {
+        return;
+    }
+    double left = round(transform[0] * *x + transform[4]);
+    double right = round(transform[0] * (*x + *w) + transform[4]);
+    double top = round(transform[3] * *y + transform[5]);
+    double bottom = round(transform[3] * (*y + *h) + transform[5]);
+    *x = (left - transform[4]) / transform[0];
+    *w = (right - left) / transform[0];
+    *y = (top - transform[5]) / transform[3];
+    *h = (bottom - top) / transform[3];
+}
+
 // An image (or the `part` of it: x y width height in its pixels, width
 // below 0 for all of it) in the rectangle x y width height (a width below 0
-// for the part's own size), tinted by `tint`.
+// for the part's own size), tinted by `tint`. Unless `smooth`, each of its
+// pixels shows as a sharp block (nearest-neighbour sampling, never a
+// neighbour's pixel), its edges on whole pixels of the frame.
 static void graphics_sprite(GraphicsFrame *frame, const double *transform, const double tint[4],
                             const GraphicsImage *image, const double *place, const double *part,
-                            double width, double height) {
+                            bool smooth, double width, double height) {
     double px = 0, py = 0, pw = image->width, ph = image->height;
     if (part[2] >= 0.0) {
         px = part[0], py = part[1], pw = part[2], ph = part[3];
@@ -1215,6 +1234,9 @@ static void graphics_sprite(GraphicsFrame *frame, const double *transform, const
     double x = place[0], y = place[1];
     double w = place[2] >= 0.0 ? place[2] : pw;
     double h = place[3] >= 0.0 ? place[3] : ph;
+    if (!smooth) {
+        graphics_snap(transform, &x, &y, &w, &h);
+    }
     double u0 = (image->x + px) / GRAPHICS_ATLAS, v0 = (image->y + py) / GRAPHICS_ATLAS;
     double u1 = (image->x + px + pw) / GRAPHICS_ATLAS, v1 = (image->y + py + ph) / GRAPHICS_ATLAS;
     const double corners[4][4] = {
@@ -1227,7 +1249,7 @@ static void graphics_sprite(GraphicsFrame *frame, const double *transform, const
     for (int index = 0; index < 6; index++) {
         const double *corner = corners[order[index]];
         graphics_point_2d(frame, transform, corner[0], corner[1], tint, width, height, corner[2],
-                          corner[3], 1.0);
+                          corner[3], smooth ? 1.0 : 3.0);
     }
 }
 
@@ -1301,6 +1323,7 @@ typedef struct GraphicsMaterial {
     double color[4];
     double specular, shininess, emissive;
     const GraphicsImage *image;  // NULL for none
+    bool smooth;                 // the image sampled smoothly, not pixelated
 } GraphicsMaterial;
 
 static GraphicsMaterial graphics_material(GraphicsFrame *frame, const double *values) {
@@ -1309,8 +1332,10 @@ static GraphicsMaterial graphics_material(GraphicsFrame *frame, const double *va
         .color = {values[0], values[1], values[2], values[3]},
         .specular = values[4],
         .shininess = values[5] > 1.0 ? values[5] : 1.0,
-        .emissive = values[6] != 0.0 ? 1.0 : 0.0,
+        // 1 for emissive, plus 2 for an image drawn pixelated.
+        .emissive = fmod(values[6], 2.0) != 0.0 ? 1.0 : 0.0,
         .image = graphics_frame_image(values[7]),
+        .smooth = values[6] < 2.0,
     };
     return material;
 }
@@ -1356,7 +1381,7 @@ static void graphics_triangle_3d(GraphicsFrame *frame, const GraphicsCamera *cam
             const GraphicsImage *image = material->image;
             vertex.u = (image->x + from->u * image->width) / GRAPHICS_ATLAS;
             vertex.v = (image->y + from->v * image->height) / GRAPHICS_ATLAS;
-            vertex.textured = 1.0;
+            vertex.textured = material->smooth ? 1.0 : 3.0;
         }
         graphics_vertex(frame, &vertex);
     }
@@ -2584,7 +2609,7 @@ static void graphics_shadow_draw(GraphicsFrame *frame, const double *transform,
         .x = mask->x, .y = mask->y, .width = mask->width, .height = mask->height};
     double place[4] = {mask->left + shadow[4], mask->top + shadow[5], mask->across, mask->down};
     static const double whole[4] = {0, 0, -1, -1};
-    graphics_sprite(frame, transform, shadow, &image, place, whole, width, height);
+    graphics_sprite(frame, transform, shadow, &image, place, whole, true, width, height);
 }
 
 // The shadow `shadow` (color(4) x y blur) of a polygon.
@@ -2827,15 +2852,15 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             break;
         }
         case GRAPHICS_SPRITE: {
-            GRAPHICS_NEED(19);
+            GRAPHICS_NEED(20);
             if (scene < 0) {
                 const GraphicsImage *image = graphics_frame_image(list[at + 10]);
                 if (image != NULL) {
                     graphics_sprite(frame, list + at, list + at + 6, image, list + at + 11,
-                                    list + at + 15, width, height);
+                                    list + at + 15, list[at + 19] != 0.0, width, height);
                 }
             }
-            at += 19;
+            at += 20;
             break;
         }
         case GRAPHICS_LINE: {
@@ -3804,10 +3829,13 @@ static const char graphics_shader[] =
     "    return out;\n"
     "}\n"
     "@fragment fn fragment_main(in: Out) -> @location(0) vec4f {\n"
-    "    let sampled = textureSample(atlas, atlas_sampler, in.surface.xy);\n"
-    "    let edge = max(fwidth(sampled.a), 0.0001) * 0.75;\n"
+    "    let filtered = textureSample(atlas, atlas_sampler, in.surface.xy);\n"
+    "    let texel = vec2i(floor(in.surface.xy * 2048.0));\n"
+    "    let blocky = textureLoad(atlas, clamp(texel, vec2i(0), vec2i(2047)), 0);\n"
+    "    let sampled = select(filtered, blocky, in.surface.z > 2.5);\n"
+    "    let edge = max(fwidth(filtered.a), 0.0001) * 0.75;\n"
     "    var base = in.color * mix(vec4f(1.0), sampled, min(in.surface.z, 1.0));\n"
-    "    if (in.surface.z > 1.5) {\n"
+    "    if (in.surface.z > 1.5 && in.surface.z < 2.5) {\n"
     "        let coverage = smoothstep(0.5 - edge, 0.5 + edge, sampled.a);\n"
     "        if (coverage < 0.004) {\n"
     "            discard;\n"

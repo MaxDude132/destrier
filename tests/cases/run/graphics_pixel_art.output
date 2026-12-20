@@ -1,0 +1,7 @@
+scene #000000
+  sprite image at 10,20 width 48 part 12,0 12x16 pixelated
+  sprite image at 0,0
+  scene3d eye 0,1.5,5 target 0,0,0 light -0.4,-1,-0.6 #ffffff 0.7 ambient 0.3
+    box at 0,0,0 1x1x1 color #ffffff texture pixelated
+
+[13.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 10.0, 20.0, 48.0, -1.0, 12.0, 0.0, 12.0, 16.0, 0.0]

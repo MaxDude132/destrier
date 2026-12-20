@@ -1,0 +1,22 @@
+// Pixel art (issues #265-#268): pixelated sprites and textures.
+from graphics import Scene, Step, App, Color, Area, Material, scene, sprite, scene3d, cube
+
+fun draw(state: Int) -> Scene<Int> {
+    sheet = "not an image".to_bytes()
+    scene {
+        sprite(sheet, 10.0, 20.0, width = 48.0, part = Area(12.0, 0.0, 12.0, 16.0), smooth = false)
+        sprite(sheet, 0.0, 0.0)
+        scene3d {
+            cube(size = 1.0, material = Material(texture = sheet, smooth = false))
+        }
+    }
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(state)
+}
+
+test = App(0, draw, update).test()
+print(test.scene_text())
+// A sprite: its op, transform, tint, image, place, part, then smooth (0).
+print(test.draw_list().slice(5, 26))

@@ -130,6 +130,9 @@ enum Drawing<M> {
         part: Area?
         tint: Color
         clicked: List<Click<M>>
+        // Drawn smoothly (filtered) or, when false, as sharp blocks, one per
+        // pixel of the image (see `sprite`).
+        smooth: Bool = true
     }
     Text {
         text: String
@@ -605,7 +608,11 @@ private fun near_point(one: Point, other: Point) -> Bool {
 // An image (a PNG or JPEG file's bytes, usually from `asset`) with its top
 // left corner at (`x`, `y`), at its own size in pixels unless `width` or
 // `height` is given; only the `part` of it when one is given (a sprite
-// sheet's frame); its colors multiplied by `tint`.
+// sheet's frame); its colors multiplied by `tint`. It is drawn smoothly
+// (its pixels blended where it is scaled), or, with `smooth = false`, as
+// pixel art: each of its pixels a sharp block of one color (nearest
+// neighbour), never a pixel from outside its `part`, and its edges moved to
+// whole pixels of the window.
 fun sprite<M>(
     image: Bytes,
     x: Float = 0.0,
@@ -618,8 +625,10 @@ fun sprite<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
+    smooth: Bool = true,
 ) -> Drawing<M> {
-    Drawing.Sprite(image, x, y, width, height, part, tint, gestured(on_click, on_enter, on_leave, on_hold))
+    clicks = gestured(on_click, on_enter, on_leave, on_hold)
+    Drawing.Sprite(image, x, y, width, height, part, tint, clicks, smooth)
 }
 
 // Text with its top left corner at (`x`, `y`), a line for each "\n" (see
@@ -749,8 +758,8 @@ private fun mapped_drawing<M, N>(item: Drawing<M>, change: (M) -> N) -> Drawing<
         Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } =>
             Drawing.Ellipse(x, y, radius_x, radius_y, fill, stroke, mapped_clicks(clicked, change))
         Drawing.Line { points, width, color, closed, dash } => Drawing.Line(points, width, color, closed, dash)
-        Drawing.Sprite { image, x, y, width, height, part, tint, clicked } =>
-            Drawing.Sprite(image, x, y, width, height, part, tint, mapped_clicks(clicked, change))
+        Drawing.Sprite { image, x, y, width, height, part, tint, clicked, smooth } =>
+            Drawing.Sprite(image, x, y, width, height, part, tint, mapped_clicks(clicked, change), smooth)
         Drawing.Text { text, x, y, style, width, color, clicked } =>
             Drawing.Text(text, x, y, style, width, color, mapped_clicks(clicked, change))
         Drawing.View { camera, light, solids } => {
@@ -876,6 +885,9 @@ class Material {
     shininess: Float = 32.0
     emissive: Bool = false
     texture: Bytes? = none
+    // The texture drawn smoothly or, when false, as sharp blocks, one per
+    // pixel of the image (pixel art; see `sprite`).
+    smooth: Bool = true
 }
 
 // Something in a 3D scene: a solid, a group of them, or a light.
@@ -2716,7 +2728,7 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
 //     10 polygon: transform(6) fill(4) stroke(5) count points(2 * count) dash
 //     11 rectangle: transform(6) fill(4) stroke(5) x y width height corner_radius dash
 //     12 ellipse: transform(6) fill(4) stroke(5) x y radius_x radius_y dash
-//     13 sprite: transform(6) tint(4) image x y width height part(4)
+//     13 sprite: transform(6) tint(4) image x y width height part(4) smooth (1 or 0)
 //     14 line: transform(6) color(4) width closed count points(2 * count) dash
 //        (a dash: count lengths(count))
 //     15 text: transform(6) color(4) font size width align line_height slant spacing x y count bytes(count)
@@ -2739,7 +2751,7 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
 //
 // A 2D transform (a b c d e f) takes (x, y) to (a x + c y + e, b x + d y + f).
 // A stroke is a color and a width (0 for none); a material is a color,
-// specular, shininess, emissive (1 or 0), an image (-1 for none) and a pick;
+// specular, shininess, emissive (1 or 0, plus 2 for a pixelated image), an image (-1 for none) and a pick;
 // a missing width or height is -1; a font is a file's index, or -1 for the
 // default font; an alignment is 0 (left), 1 (center) or 2 (right). A pick numbers the 3D scene's solids
 // that take clicks, in order from 0 (-1 for one that takes none): a click
@@ -2886,10 +2898,10 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             shape = [width, closing, points.length().to_float()] + point_numbers(points)
             plain([14.0] + head + color_numbers(color) + shape + dash_numbers(dash))
         }
-        Drawing.Sprite { image, x, y, width, height, part, tint, clicked } => {
+        Drawing.Sprite { image, x, y, width, height, part, tint, clicked, smooth } => {
             area = part ?? Area(0.0, 0.0, -1.0, -1.0)
             placing = [first.to_float(), x, y, width ?? -1.0, height ?? -1.0, area.x, area.y, area.width, area.height]
-            numbers = [13.0] + head + color_numbers(tint) + placing
+            numbers = [13.0] + head + color_numbers(tint) + placing + [if smooth { 1.0 } else { 0.0 }]
             Encoded(numbers, [image])
         }
         Drawing.Text { text, x, y, style, width, color, clicked } => {
@@ -2965,7 +2977,8 @@ private fun posed(pose: Pose) -> List<Float> {
 // A material's numbers; its texture, if any, is the frame's image `first`;
 // the solid is pick number `pick` when it takes clicks.
 private fun material_list<M>(color: Color, material: Material, first: Int, pick: Int, clicked: List<Click<M>>) -> Encoded {
-    emissive = if material.emissive { 1.0 } else { 0.0 }
+    // 1 for emissive, plus 2 for a texture drawn pixelated.
+    emissive = (if material.emissive { 1.0 } else { 0.0 }) + (if material.smooth { 0.0 } else { 2.0 })
     base = color_numbers(color) + [material.specular, material.shininess, emissive]
     picked = picked_list(pick, clicked)
     match material.texture {
@@ -3209,7 +3222,8 @@ private fun shown_material(color: Color, material: Material) -> String {
         }
     }
     emissive = if material.emissive { " emissive" } else { "" }
-    " color {color.to_hex()}{emissive}{texture}"
+    pixelated = if material.smooth { "" } else { " pixelated" }
+    " color {color.to_hex()}{emissive}{texture}{pixelated}"
 }
 
 // Text in quotes, its line breaks as "\n".
@@ -3298,7 +3312,7 @@ private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {
             placed = if shape.stops.is_empty() { "" } else { " stops {stops.map(number).join(" ")}" }
             "{indent}gradient {shown(x)},{shown(y)} {shown(width)}x{shown(height)}{corners}{spread} colors {colors.map(hex).join(" ")}{placed}\n"
         }
-        Drawing.Sprite { image, x, y, width, height, part, tint, clicked } => {
+        Drawing.Sprite { image, x, y, width, height, part, tint, clicked, smooth } => {
             size = match image_size(image) {
                 none => "image"
                 found => "image {shown(found.width)}x{shown(found.height)}"
@@ -3317,7 +3331,8 @@ private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {
             }
             white = tint.red == 1.0 && tint.green == 1.0 && tint.blue == 1.0 && tint.alpha == 1.0
             shown_tint = if white { "" } else { " tint {tint.to_hex()}" }
-            "{indent}sprite {size} at {shown(x)},{shown(y)}{shown_width}{shown_height}{shown_part}{shown_tint}{shown_click(clicked)}\n"
+            pixelated = if smooth { "" } else { " pixelated" }
+            "{indent}sprite {size} at {shown(x)},{shown(y)}{shown_width}{shown_height}{shown_part}{shown_tint}{pixelated}{shown_click(clicked)}\n"
         }
         Drawing.Text { text, x, y, style, width, color, clicked } => {
             wrapped = match width {
@@ -3464,7 +3479,7 @@ private fun item_found_at<M>(
             dy = (at.y - y) / radius_y
             if kept.length() > 0 && dx * dx + dy * dy <= 1.0 { Found(path, kept) } else { unfound }
         }
-        Drawing.Sprite { image, x, y, width, height, part, tint, clicked } => {
+        Drawing.Sprite { image, x, y, width, height, part, tint, clicked, .. } => {
             kept = wanted_clicks(clicked, wanted)
             if kept.length() == 0 {
                 return unfound

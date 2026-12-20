@@ -1401,3 +1401,115 @@ App(0, draw, update, width = 64, height = 64, run = [scroll_to("rows", y = 8.0)]
         shot.at(32, 44)
     );
 }
+
+/// Writes `pixels` (RGBA, `width` by `height`) as a PNG: one IDAT chunk of
+/// stored deflate blocks, no filters (what the tests' pixel art is drawn
+/// from).
+fn write_png(path: &Path, width: u32, height: u32, pixels: &[u8]) {
+    fn crc(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 { 0xEDB8_8320 ^ (crc >> 1) } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8], body: &[u8]) {
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        let mut typed = kind.to_vec();
+        typed.extend_from_slice(body);
+        out.extend_from_slice(&typed);
+        out.extend_from_slice(&crc(&typed).to_be_bytes());
+    }
+    let mut raw = Vec::new();
+    for row in pixels.chunks(width as usize * 4) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for byte in &raw {
+        a = (a + u32::from(*byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    let mut data = vec![0x78, 0x01];
+    let pieces: Vec<&[u8]> = raw.chunks(65535).collect();
+    for (index, piece) in pieces.iter().enumerate() {
+        data.push(u8::from(index + 1 == pieces.len()));
+        data.extend_from_slice(&(piece.len() as u16).to_le_bytes());
+        data.extend_from_slice(&(!(piece.len() as u16)).to_le_bytes());
+        data.extend_from_slice(piece);
+    }
+    data.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut header = Vec::new();
+    header.extend_from_slice(&width.to_be_bytes());
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut out, b"IHDR", &header);
+    chunk(&mut out, b"IDAT", &data);
+    chunk(&mut out, b"IEND", &[]);
+    std::fs::write(path, out).unwrap();
+}
+
+/// A sprite sheet of two frames of 2 by 1 pixels: red and green, then blue
+/// and white.
+fn write_sheet(work: &Path) {
+    let pixels = [
+        255, 0, 0, 255, 0, 255, 0, 255, // frame 1
+        0, 0, 255, 255, 255, 255, 255, 255, // frame 2
+    ];
+    write_png(&work.join("sheet.png"), 4, 1, &pixels);
+}
+
+#[test]
+fn pixelated_sprites_show_sharp_blocks_and_keep_to_their_frame() {
+    // Issue #265: the first frame of a sheet (red, green) scaled 32 times,
+    // pixelated on the top half and smooth on the bottom half; and a
+    // pixelated textured cube.
+    let work = work("pixelated");
+    write_sheet(&work);
+    std::fs::write(
+        work.join("pixels.dst"),
+        r##"from graphics import App, Scene, Step, Color, Area, scene, sprite, asset
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    sheet = asset("sheet.png")
+    frame = Area(0.0, 0.0, 2.0, 1.0)
+    scene(background = Color.hex("#000000")) {
+        sprite(sheet, 0.3, 0.0, width = 64.0, height = 32.0, part = frame, smooth = false)
+        sprite(sheet, 0.0, 32.0, width = 64.0, height = 32.0, part = frame)
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 64, height = 64).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "pixels.dst", 1) else {
+        return;
+    };
+    // Pixelated, moved to whole pixels: red up to 32, green from there to
+    // the edge, with no blue from the next frame.
+    for x in [0, 16, 31] {
+        assert!(near(shot.at(x, 16), [255, 0, 0], 2), "red at {x}: {:?}", shot.at(x, 16));
+    }
+    for x in [32, 48, 63] {
+        assert!(near(shot.at(x, 16), [0, 255, 0], 2), "green at {x}: {:?}", shot.at(x, 16));
+    }
+    // Smooth: the two colors blend in the middle.
+    let middle = shot.at(32, 48);
+    assert!(
+        middle[0] > 60 && middle[1] > 60,
+        "a smooth sprite blends its pixels {middle:?}"
+    );
+}

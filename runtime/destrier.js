@@ -675,11 +675,15 @@ struct Out {
     return out;
 }
 @fragment fn fragment_main(in: Out) -> @location(0) vec4f {
-    let sampled = textureSample(atlas, atlas_sampler, in.surface.xy);
+    let filtered = textureSample(atlas, atlas_sampler, in.surface.xy);
+    // An image drawn pixelated (3) takes the atlas's pixel under the point.
+    let texel = vec2i(floor(in.surface.xy * 2048.0));
+    let blocky = textureLoad(atlas, clamp(texel, vec2i(0), vec2i(2047)), 0);
+    let sampled = select(filtered, blocky, in.surface.z > 2.5);
     // A glyph's alpha is its distance to the glyph's edge (0.5 on it).
-    let edge = max(fwidth(sampled.a), 0.0001) * 0.75;
+    let edge = max(fwidth(filtered.a), 0.0001) * 0.75;
     var base = in.color * mix(vec4f(1.0), sampled, min(in.surface.z, 1.0));
-    if (in.surface.z > 1.5) {
+    if (in.surface.z > 1.5 && in.surface.z < 2.5) {
         let coverage = smoothstep(0.5 - edge, 0.5 + edge, sampled.a);
         if (coverage < 0.004) {
             discard;
@@ -934,10 +938,12 @@ in vec4 v_normal;
 in vec4 v_world;
 out vec4 result;
 void main() {
-    vec4 sampled = texture(atlas, v_surface.xy);
-    float edge = max(fwidth(sampled.a), 0.0001) * 0.75;
+    vec4 smoothed = texture(atlas, v_surface.xy);
+    ivec2 texel = clamp(ivec2(floor(v_surface.xy * 2048.0)), ivec2(0), ivec2(2047));
+    vec4 sampled = v_surface.z > 2.5 ? texelFetch(atlas, texel, 0) : smoothed;
+    float edge = max(fwidth(smoothed.a), 0.0001) * 0.75;
     vec4 base = v_color * mix(vec4(1.0), sampled, min(v_surface.z, 1.0));
-    if (v_surface.z > 1.5) {
+    if (v_surface.z > 1.5 && v_surface.z < 2.5) {
         float coverage = smoothstep(0.5 - edge, 0.5 + edge, sampled.a);
         if (coverage < 0.004) {
             discard;

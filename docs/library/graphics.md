@@ -193,7 +193,7 @@ In a page, the browser may clear local storage on its own: Safari deletes what a
 | `polygon(points, fill)` | A polygon through a list of `Point`s, convex or not (its sides should not cross). |
 | `line(points, width, color, closed, dash)` | A line `width` pixels wide through the points, with round joins; back to the first point when `closed`. `dash` makes it dashed or dotted (below). |
 | `path(start, segments, fill)`, `curve(start, segments, width, color)` | A shape, or a line, with curved sides (see [Curves](#curves)). |
-| `sprite(image, x, y, width, height, part, tint)` | An image, from its top left corner (see [Images](#images)). |
+| `sprite(image, x, y, width, height, part, tint, smooth)` | An image, from its top left corner (see [Images](#images) and [Pixel art](#pixel-art)). |
 | `label(text, x, y, size, color)`, `paragraph(text, x, y, width, ...)` | Text (see [Text](#text)). |
 | `group(x, y, rotate, scale) { ... }` | Its items, scaled, turned by `rotate` radians (clockwise) and moved by (`x`, `y`), as one. Groups nest. |
 
@@ -314,6 +314,10 @@ scene #000000
 `sprite` draws an image at its own size in pixels, or at `width` and `height` when given; `part = Area(x, y, width, height)` draws only that rectangle of it (a frame of a sprite sheet); `tint` multiplies its colors. `image_size(bytes)` gives an image's size in pixels (`Size?`, none when the bytes are not a PNG or JPEG), read from its header.
 
 The runtime packs the images a frame draws into one texture (an atlas of 2048 by 2048 pixels) the first time they are drawn, so that a scene of many sprites is drawn in one go; images are told apart by their bytes, so the same image drawn many times is copied once.
+
+### Pixel art
+
+Images are drawn smoothly: scaled up, their pixels blend into each other. Art drawn small to be shown big (a 12 by 16 monk at four times its size) wants each of its pixels a sharp square instead. `smooth = false` on a `sprite` draws it so: each pixel of the image a block of one color (nearest-neighbour sampling), never a pixel from beside its `part` (the next frame of the sheet does not bleed into it), and its edges moved to whole pixels of the window, so that every block is as big as the next. `Material(texture = ..., smooth = false)` does the same for a 3D solid's texture. `scene_text` shows such a sprite or material as `pixelated`.
 
 ### Clips
 
