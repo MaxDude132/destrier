@@ -20,6 +20,7 @@
 //! devices the profile lists.
 
 use crate::ios::{MINIMUM_VERSION, Platform};
+use crate::phone::Orientation;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -38,6 +39,8 @@ pub struct Request<'a> {
     pub icon: Option<&'a [u8]>,
     pub platform: Platform,
     pub signing: Option<Signing>,
+    /// The orientations the app takes when the phone turns.
+    pub orientation: Orientation,
 }
 
 /// The developer's signing: an identity of their keychain (`Apple
@@ -216,20 +219,7 @@ pub fn info_plist(request: &Request) -> String {
     <key>UILaunchScreen</key><dict/>
     <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string><string>metal</string></array>
     <key>UIStatusBarHidden</key><false/>
-    <key>UISupportedInterfaceOrientations</key>
-    <array>
-        <string>UIInterfaceOrientationPortrait</string>
-        <string>UIInterfaceOrientationLandscapeLeft</string>
-        <string>UIInterfaceOrientationLandscapeRight</string>
-    </array>
-    <key>UISupportedInterfaceOrientations~ipad</key>
-    <array>
-        <string>UIInterfaceOrientationPortrait</string>
-        <string>UIInterfaceOrientationPortraitUpsideDown</string>
-        <string>UIInterfaceOrientationLandscapeLeft</string>
-        <string>UIInterfaceOrientationLandscapeRight</string>
-    </array>
-</dict>
+{orientations}</dict>
 </plist>
 "#,
         name = escape(request.name),
@@ -238,7 +228,51 @@ pub fn info_plist(request: &Request) -> String {
         version = escape(request.version),
         platform = supported_platform(request.platform),
         minimum = MINIMUM_VERSION,
+        orientations = orientations(request.orientation),
     )
+}
+
+/// The orientations the app takes, on iPhones and on iPads. An iPad app
+/// limited to some must also ask for the whole screen (iPads otherwise
+/// require every orientation, for split view).
+fn orientations(orientation: Orientation) -> String {
+    let list = |key: &str, names: &[&str]| -> String {
+        let items: String = names
+            .iter()
+            .map(|name| format!("        <string>UIInterfaceOrientation{name}</string>\n"))
+            .collect();
+        format!("    <key>{key}</key>\n    <array>\n{items}    </array>\n")
+    };
+    match orientation {
+        Orientation::Any => {
+            list(
+                "UISupportedInterfaceOrientations",
+                &["Portrait", "LandscapeLeft", "LandscapeRight"],
+            ) + &list(
+                "UISupportedInterfaceOrientations~ipad",
+                &[
+                    "Portrait",
+                    "PortraitUpsideDown",
+                    "LandscapeLeft",
+                    "LandscapeRight",
+                ],
+            )
+        }
+        Orientation::Portrait => {
+            list("UISupportedInterfaceOrientations", &["Portrait"])
+                + &list(
+                    "UISupportedInterfaceOrientations~ipad",
+                    &["Portrait", "PortraitUpsideDown"],
+                )
+                + "    <key>UIRequiresFullScreen</key><true/>\n"
+        }
+        Orientation::Landscape => {
+            let sides = ["LandscapeLeft", "LandscapeRight"];
+            list("UISupportedInterfaceOrientations", &sides)
+                + &list("UISupportedInterfaceOrientations~ipad", &sides)
+                + "    <key>UIRequiresFullScreen</key><true/>\n"
+        }
+    }
 }
 
 /// A framework's `Info.plist`.
@@ -585,11 +619,34 @@ mod tests {
             icon: None,
             platform: Platform::Simulator,
             signing: None,
+            orientation: Orientation::Any,
         };
         let plist = info_plist(&request);
         assert!(plist.contains("<key>CFBundleExecutable</key><string>cube</string>"));
         assert!(plist.contains("<string>Spinning &lt;Cube&gt;</string>"));
         assert!(plist.contains("<string>iPhoneSimulator</string>"));
         assert!(plist.contains("<key>MinimumOSVersion</key><string>15.0</string>"));
+        assert!(plist.contains("UIInterfaceOrientationLandscapeLeft"));
+        assert!(!plist.contains("UIRequiresFullScreen"));
+    }
+
+    #[test]
+    fn a_portrait_app_stays_upright() {
+        let request = Request {
+            source: Path::new("book.dst"),
+            folder: Path::new("."),
+            stem: "book",
+            name: "Book",
+            id: "org.destrier.book",
+            version: "1.0.0",
+            icon: None,
+            platform: Platform::Device,
+            signing: None,
+            orientation: Orientation::Portrait,
+        };
+        let plist = info_plist(&request);
+        assert!(plist.contains("<string>UIInterfaceOrientationPortrait</string>"));
+        assert!(!plist.contains("Landscape"));
+        assert!(plist.contains("<key>UIRequiresFullScreen</key><true/>"));
     }
 }

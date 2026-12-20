@@ -1,0 +1,67 @@
+// Apps on phones (issues #255, #259, #260): the safe area in `Size.safe`,
+// the back button (`on_back`), and local notifications scheduled,
+// answered and cancelled, as a test sees them.
+from graphics import Color, App, Scene, Step, Size, Insets, Notification
+from graphics import notify_at, cancel_notification, ask_notifications, quit
+from time import Instant
+
+enum Msg {
+    Resized { size: Size }
+    Hidden
+    Shown
+    Back
+    Allowed { yes: Bool }
+}
+
+class Game {
+    top: Float = 0.0
+    log: List<String> = []
+}
+
+fun draw(game: Game) -> Scene<Msg> {
+    Scene(Color.hex("#000000"), [])
+}
+
+fun update(game: Game, message: Msg) -> Step<Game, Msg> {
+    match message {
+        Msg.Resized { size } => Step(game.with(top = size.safe.top))
+        Msg.Hidden => Step(game, [ask_notifications(Msg.Allowed)])
+        Msg.Allowed { yes } => if yes {
+            reminder = notify_at("ink", Instant(5000000000), "The ink\npot", "The pot ran dry")
+            Step(game.with(log = game.log.append("allowed")), [reminder])
+        } else {
+            Step(game.with(log = game.log.append("refused")))
+        }
+        Msg.Shown => Step(game, [cancel_notification("ink")])
+        Msg.Back => Step(game.with(log = game.log.append("back")), [quit()])
+    }
+}
+
+fun shown(notice: Notification) -> String {
+    "{notice.id}: {notice.title} / {notice.body} at {notice.at.nanoseconds}"
+}
+
+app = App(
+    Game(),
+    draw,
+    update,
+    on_resize = Msg.Resized,
+    on_hide = Msg.Hidden,
+    on_show = Msg.Shown,
+    on_back = Msg.Back,
+)
+phone = app.test(safe_area = Insets(top = 47.0, bottom = 34.0), notifications = true)
+print(phone.state.top)
+hidden = phone.hide()
+print(hidden.state.log)
+print(hidden.scheduled.values().map(shown))
+print(hidden.show().scheduled.length())
+backed = phone.back()
+print(backed.state.log)
+print(backed.run.length())
+turned = phone.resize(844.0, 390.0, Insets(left = 47.0, right = 47.0, bottom = 21.0))
+print("{turned.size.width} {turned.size.safe.left} {turned.state.top}")
+print(app.test().hide().state.log)
+// Without `on_back`, back leaves the app: nothing for the test to send.
+plain = App(Game(), draw, update)
+print(plain.test().back().state.log)

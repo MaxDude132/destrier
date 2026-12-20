@@ -1,0 +1,38 @@
+// Widgets on a phone (issues #255, #260): laid out inside the screen's
+// safe area (out of the notch and the home indicator), and Android's back
+// button sent to the app (`on_back`).
+from ui import App, Ui, Step, column, text, button
+from graphics import Insets
+
+enum Msg {
+    Open
+    Back
+}
+
+class Screen {
+    open: Bool = false
+}
+
+fun view(screen: Screen) -> Ui<Msg> {
+    column {
+        text(if screen.open { "Card" } else { "Home" })
+        button("Open", on_click = Msg.Open)
+    }
+}
+
+fun update(screen: Screen, message: Msg) -> Step<Screen, Msg> {
+    match message {
+        Msg.Open => Step(screen.with(open = true))
+        Msg.Back => Step(screen.with(open = false))
+    }
+}
+
+app = App(Screen(), view, update, on_back = Msg.Back)
+tested = app.test()
+print(tested.window_text(390.0, 844.0).split("\n").skip(1).first() ?? "")
+safe = Insets(top = 47.0, right = 0.0, bottom = 34.0, left = 0.0)
+print(tested.window_text(390.0, 844.0, safe).split("\n").skip(1).first() ?? "")
+opened = tested.click("Open")
+print(opened.ui_text())
+print(opened.back().ui_text())
+print(App(Screen(), view, update).test().click("Open").back().ui_text())

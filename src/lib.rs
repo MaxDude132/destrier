@@ -43,6 +43,7 @@ pub mod objects;
 pub mod packages;
 pub mod pages_fix;
 pub mod parser;
+pub mod phone;
 pub mod probes;
 pub mod redis;
 pub mod regex;

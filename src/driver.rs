@@ -1374,6 +1374,18 @@ pub fn link_program(
             "-framework",
             "CoreFoundation",
         ]);
+        // Apps reach UIKit and UserNotifications as Objective-C messages
+        // (graphics.c: the last save before iOS suspends the app, and
+        // `notify_at`).
+        link.args([
+            "-lobjc",
+            "-framework",
+            "Foundation",
+            "-framework",
+            "UIKit",
+            "-framework",
+            "UserNotifications",
+        ]);
         // An app starts in SDL's UIKit application (DESTRIER_IOS_APP, from
         // `dst bundle --target ios`), which then calls the program.
         if std::env::var_os("DESTRIER_IOS_APP").is_some() {

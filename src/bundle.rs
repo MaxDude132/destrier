@@ -18,7 +18,8 @@
 //! The name, id, version and icon may also be written in the project's
 //! `destrier.toml`, under `[bundle]`, and the developer's signing key under
 //! `[bundle.android]` (`keystore`, `key_alias`, `version_code`) and
-//! `[bundle.ios]` (`identity`, `profile`); options
+//! `[bundle.ios]` (`identity`, `profile`); phone apps also take an
+//! `orientation` (`any`, `portrait`, `landscape`) in `[bundle]`; options
 //! given to `dst bundle` win.
 //!
 //! The program's images, models, fonts and sounds are in it already
@@ -33,6 +34,7 @@ use std::process::{Command, ExitCode};
 
 const USAGE: &str = "usage: dst bundle [--name <name>] [--icon <icon.png>] [--id <id>] \
                      [--version <1.0.0>] [--target windows|android|ios|ios-simulator] \
+                     [--orientation any|portrait|landscape] \
                      [--abi arm64|x86_64] [--aab] [--keystore <file> --key-alias <alias>] \
                      [--identity <identity> --profile <file.mobileprovision>] <app.dst>";
 
@@ -54,11 +56,19 @@ struct Settings {
     key_alias: Option<String>,
     /// `[bundle.android]`'s `version_code`.
     version_code: Option<u32>,
+    /// `[bundle.android]`'s adaptive icon: `icon_background` (a PNG's path
+    /// or a `#RRGGBB` color), `icon_foreground` and `icon_monochrome`.
+    icon_background: Option<String>,
+    icon_foreground: Option<String>,
+    icon_monochrome: Option<String>,
     /// For iOS (`--target ios` or `ios-simulator`).
     ios: Option<destrier::ios::Platform>,
     /// The developer's Apple signing identity and provisioning profile.
     identity: Option<String>,
     profile: Option<String>,
+    /// The orientations a phone app takes (`--orientation`, `orientation`
+    /// in `[bundle]`).
+    orientation: Option<destrier::phone::Orientation>,
 }
 
 pub fn run(arguments: &[String]) -> ExitCode {
@@ -79,9 +89,13 @@ pub fn run(arguments: &[String]) -> ExitCode {
         keystore: None,
         key_alias: None,
         version_code: None,
+        icon_background: None,
+        icon_foreground: None,
+        icon_monochrome: None,
         ios: None,
         identity: None,
         profile: None,
+        orientation: None,
     };
     let mut index = 0;
     while index < arguments.len() {
@@ -134,6 +148,19 @@ pub fn run(arguments: &[String]) -> ExitCode {
                 index += 1;
             }
             "--aab" => settings.app_bundle = true,
+            "--orientation" => {
+                let Some(orientation) = value
+                    .as_deref()
+                    .and_then(destrier::phone::Orientation::named)
+                else {
+                    eprintln!(
+                        "error: `--orientation` is `any`, `portrait` or `landscape`\n{USAGE}"
+                    );
+                    return ExitCode::from(2);
+                };
+                settings.orientation = Some(orientation);
+                index += 1;
+            }
             "--keystore" | "--key-alias" => {
                 let Some(value) = value else {
                     eprintln!("error: `{option}` needs a value\n{USAGE}");
@@ -171,6 +198,10 @@ pub fn run(arguments: &[String]) -> ExitCode {
     }
     if settings.path.is_empty() {
         eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    if settings.orientation.is_some() && !settings.android && settings.ios.is_none() {
+        eprintln!("error: `--orientation` is for `--target android` and `ios`\n{USAGE}");
         return ExitCode::from(2);
     }
     if (settings.abi.is_some() || settings.app_bundle) && !settings.android {
@@ -285,6 +316,16 @@ fn read_project(settings: &mut Settings) -> Result<(), String> {
     if settings.icon.is_none() {
         settings.icon = text_of(bundle, "icon")?.map(path_of);
     }
+    if settings.orientation.is_none()
+        && let Some(name) = text_of(bundle, "orientation")?
+    {
+        settings.orientation =
+            Some(destrier::phone::Orientation::named(&name).ok_or_else(|| {
+                format!(
+                    "{shown}: `orientation` in `[bundle]` is \"any\", \"portrait\" or \"landscape\""
+                )
+            })?);
+    }
     if let Some(android) = bundle.get("android").and_then(|item| item.as_table_like()) {
         if settings.keystore.is_none() {
             settings.keystore = text_of(android, "keystore")?.map(path_of);
@@ -292,6 +333,15 @@ fn read_project(settings: &mut Settings) -> Result<(), String> {
         if settings.key_alias.is_none() {
             settings.key_alias = text_of(android, "key_alias")?;
         }
+        settings.icon_background = text_of(android, "icon_background")?.map(|text| {
+            if text.starts_with('#') {
+                text
+            } else {
+                path_of(text)
+            }
+        });
+        settings.icon_foreground = text_of(android, "icon_foreground")?.map(path_of);
+        settings.icon_monochrome = text_of(android, "icon_monochrome")?.map(path_of);
         if let Some(code) = android.get("version_code") {
             let code = code
                 .as_integer()
@@ -374,6 +424,7 @@ fn ios_bundle(settings: &Settings) -> Result<Vec<PathBuf>, String> {
         icon: icon.as_ref().map(|icon| icon.bytes.as_slice()),
         platform,
         signing,
+        orientation: settings.orientation.unwrap_or_default(),
     })
 }
 
@@ -400,6 +451,7 @@ fn android_bundle(settings: &Settings) -> Result<Vec<PathBuf>, String> {
              `com.example.tasks`); give one with --id or `id` in `[bundle]`"
         ));
     }
+    let adaptive = adaptive_icon(settings)?;
     let signing = match (&settings.keystore, &settings.key_alias) {
         (Some(keystore), Some(alias)) => Some(destrier::android_bundle::Signing {
             keystore: PathBuf::from(keystore),
@@ -435,13 +487,75 @@ fn android_bundle(settings: &Settings) -> Result<Vec<PathBuf>, String> {
         version: &settings.version,
         version_code: settings.version_code,
         icon: icon.as_ref().map(|icon| icon.bytes.as_slice()),
+        adaptive,
         abis: match settings.abi {
             Some(abi) => vec![abi],
             None => destrier::android::Abi::ALL.to_vec(),
         },
         app_bundle: settings.app_bundle,
         signing,
+        orientation: settings.orientation.unwrap_or_default(),
     })
+}
+
+/// The adaptive icon's layers `[bundle.android]` names: none when it names
+/// none (one is then made from `icon`).
+fn adaptive_icon(
+    settings: &Settings,
+) -> Result<Option<destrier::android_bundle::AdaptiveIcon>, String> {
+    let png = |path: &str, key: &str| -> Result<Vec<u8>, String> {
+        let bytes = std::fs::read(path).map_err(|error| {
+            format!(
+                "cannot read `{key}` {}: {error}",
+                destrier::source::shown_path(Path::new(path))
+            )
+        })?;
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(format!(
+                "`{key}` {} must be a PNG (108 dp: 432 pixels square is best)",
+                destrier::source::shown_path(Path::new(path))
+            ));
+        }
+        Ok(bytes)
+    };
+    let (background, foreground) = match (&settings.icon_background, &settings.icon_foreground) {
+        (None, None) => {
+            if settings.icon_monochrome.is_some() {
+                return Err(
+                    "`icon_monochrome` goes with `icon_background` and `icon_foreground` \
+                            in `[bundle.android]`"
+                        .to_string(),
+                );
+            }
+            return Ok(None);
+        }
+        (Some(background), Some(foreground)) => (background, foreground),
+        _ => {
+            return Err(
+                "an adaptive icon needs both `icon_background` and `icon_foreground` \
+                        in `[bundle.android]`"
+                    .to_string(),
+            );
+        }
+    };
+    let background = if let Some(hex) = background.strip_prefix('#') {
+        if !matches!(hex.len(), 6 | 8) || !hex.chars().all(|digit| digit.is_ascii_hexdigit()) {
+            return Err(format!(
+                "`icon_background` \"{background}\" is a color like \"#1F3F7A\", or a PNG's path"
+            ));
+        }
+        destrier::android_bundle::IconLayer::Color(background.clone())
+    } else {
+        destrier::android_bundle::IconLayer::Image(png(background, "icon_background")?)
+    };
+    Ok(Some(destrier::android_bundle::AdaptiveIcon {
+        background,
+        foreground: png(foreground, "icon_foreground")?,
+        monochrome: match &settings.icon_monochrome {
+            Some(path) => Some(png(path, "icon_monochrome")?),
+            None => None,
+        },
+    }))
 }
 
 /// The kind of bundle: the system's own, or the one DESTRIER_BUNDLE_LAYOUT

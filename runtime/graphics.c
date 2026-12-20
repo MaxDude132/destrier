@@ -3208,10 +3208,15 @@ void destrier_graphics_next(Closure *handler, Adapter1 adapter) {
 static void graphics_serve(void);
 #endif
 
+// How deep in `graphics_send` the program is (an event watch must not
+// send while it is).
+static int graphics_sending = 0;
+
 static void graphics_send(const char *event) {
     if (graphics_handler == NULL) {
         return;
     }
+    graphics_sending++;
     String *argument = destrier_string_new(event, (int64_t)strlen(event));
     // The handler sets the next one while it runs: keep this one alive.
     Closure *handler = graphics_handler;
@@ -3234,6 +3239,7 @@ static void graphics_send(const char *event) {
 #ifndef DESTRIER_WEB
     graphics_serve();
 #endif
+    graphics_sending--;
 }
 
 static void graphics_encode_last(double width, double height) {
@@ -3250,16 +3256,18 @@ static void graphics_encode_last(double width, double height) {
 }
 
 // What `App.start()` gives: the window's title, its size in logical pixels,
-// and whether the app wants an event every frame, one per line.
+// whether the app wants an event every frame, and whether it takes the back
+// button (`on_back`), one per line.
 typedef struct GraphicsSettings {
     char title[256];
     int width;
     int height;
     int frames;
+    int back;
 } GraphicsSettings;
 
 static GraphicsSettings graphics_settings_read(String *text) {
-    GraphicsSettings settings = {"Destrier", 800, 600, 0};
+    GraphicsSettings settings = {"Destrier", 800, 600, 0, 0};
     const char *line = text->bytes;
     const char *end = text->bytes + text->length;
     int index = 0;
@@ -3281,6 +3289,8 @@ static GraphicsSettings graphics_settings_read(String *text) {
             settings.height = atoi(line);
         } else if (index == 3) {
             settings.frames = atoi(line);
+        } else if (index == 4) {
+            settings.back = atoi(line);
         }
         index++;
         line = stop + 1;
@@ -3319,9 +3329,9 @@ destrier_graphics_settings(void) {
     if (!graphics_started) {
         return "";
     }
-    snprintf(text, sizeof text, "%s\n%d\n%d\n%d", graphics_web_settings.title,
+    snprintf(text, sizeof text, "%s\n%d\n%d\n%d\n%d", graphics_web_settings.title,
              graphics_web_settings.width, graphics_web_settings.height,
-             graphics_web_settings.frames);
+             graphics_web_settings.frames, graphics_web_settings.back);
     return text;
 }
 
@@ -3479,6 +3489,9 @@ enum {
     SDL_WINDOW_RESIZABLE_FLAG = 0x20,
     SDL_WINDOW_HIGH_PIXEL_DENSITY_FLAG = 0x2000,
     SDL_EVENT_QUIT_TYPE = 0x100,
+    // A phone's app about to go away: handled at once, in an event watch,
+    // as the system may stop the app soon after (graphics_watch).
+    SDL_EVENT_WILL_ENTER_BACKGROUND_TYPE = 0x103,
     // A phone's app going away (its surface is lost) and coming back.
     SDL_EVENT_DID_ENTER_BACKGROUND_TYPE = 0x104,
     SDL_EVENT_DID_ENTER_FOREGROUND_TYPE = 0x106,
@@ -3489,6 +3502,8 @@ enum {
     SDL_EVENT_WINDOW_FOCUS_GAINED_TYPE = 0x20E,
     SDL_EVENT_WINDOW_FOCUS_LOST_TYPE = 0x20F,
     SDL_EVENT_WINDOW_CLOSE_REQUESTED_TYPE = 0x210,
+    // The part of the window the system does not draw over changed.
+    SDL_EVENT_WINDOW_SAFE_AREA_CHANGED_TYPE = 0x215,
     SDL_EVENT_KEY_DOWN_TYPE = 0x300,
     SDL_EVENT_KEY_UP_TYPE = 0x301,
     SDL_EVENT_TEXT_EDITING_TYPE = 0x302,
@@ -3497,6 +3512,9 @@ enum {
     SDL_EVENT_MOUSE_BUTTON_DOWN_TYPE = 0x401,
     SDL_EVENT_MOUSE_BUTTON_UP_TYPE = 0x402,
     SDL_EVENT_MOUSE_WHEEL_TYPE = 0x403,
+    // Pushed by the runtime itself to wake the loop: answers from other
+    // threads wait (graphics_answer_later).
+    SDL_EVENT_USER_TYPE = 0x8000,
 };
 
 static struct {
@@ -3533,6 +3551,14 @@ static struct {
     // links open in the system's browser.
     bool (*StopTextInput)(SDLWindow *window);
     bool (*OpenURL)(const char *url);
+    // The part of the window the system leaves free (a phone's notch, its
+    // bars): x, y, width, height.
+    bool (*GetWindowSafeArea)(SDLWindow *window, int *rect);
+    bool (*AddEventWatch)(bool (*watch)(void *data, SDLEvent *event), void *data);
+    bool (*PushEvent)(SDLEvent *event);
+    // On Android: the activity, and the thread's JNI environment.
+    void *(*GetAndroidJNIEnv)(void);
+    void *(*GetAndroidActivity)(void);
 } sdl;
 
 // Whether the app runs on a phone (Android, iOS): one full-screen window,
@@ -3685,6 +3711,11 @@ static void graphics_load_sdl(void) {
     *(void **)&sdl.ShowWindow = dlsym(library, "SDL_ShowWindow");
     *(void **)&sdl.StopTextInput = dlsym(library, "SDL_StopTextInput");
     *(void **)&sdl.OpenURL = dlsym(library, "SDL_OpenURL");
+    *(void **)&sdl.GetWindowSafeArea = dlsym(library, "SDL_GetWindowSafeArea");
+    *(void **)&sdl.AddEventWatch = dlsym(library, "SDL_AddEventWatch");
+    *(void **)&sdl.PushEvent = dlsym(library, "SDL_PushEvent");
+    *(void **)&sdl.GetAndroidJNIEnv = dlsym(library, "SDL_GetAndroidJNIEnv");
+    *(void **)&sdl.GetAndroidActivity = dlsym(library, "SDL_GetAndroidActivity");
 }
 
 static void graphics_load_wgpu(void) {
@@ -5554,6 +5585,413 @@ static char *graphics_pasted(void) {
 
 // Does the requests gathered so far, and sends the answers of `load`;
 // those may make more requests, done in turn.
+// ----- Phones: answers from other threads, safe areas, hiding, the back
+// button, notifications ------------------------------------------------------------
+
+// Hands `event` (allocated, freed once sent) to the loop from any thread,
+// and wakes the loop.
+static void graphics_answer_later(char *event) {
+    pthread_mutex_lock(&graphics_fetch_lock);
+    graphics_answers = realloc(graphics_answers, sizeof(char *) * (graphics_answer_count + 1));
+    graphics_answers[graphics_answer_count++] = event;
+    pthread_mutex_unlock(&graphics_fetch_lock);
+    if (sdl.PushEvent != NULL) {
+        SDLEvent wake;
+        memset(&wake, 0, sizeof wake);
+        wake.type = SDL_EVENT_USER_TYPE;
+        sdl.PushEvent(&wake);
+    }
+}
+
+// The window's safe area as the end of a "start" or "resize" event: how
+// far in from the top, right, bottom and left the system draws nothing
+// over the app (a phone's status bar, notch, rounded corners, home
+// indicator), in logical pixels; 0 on the desktop.
+static void graphics_safe_text(SDLWindow *window, int width, int height, char *out,
+                               size_t room) {
+    int rect[4] = {0, 0, width, height};
+    if (window == NULL || sdl.GetWindowSafeArea == NULL || !sdl.GetWindowSafeArea(window, rect) ||
+        rect[2] <= 0 || rect[3] <= 0) {
+        rect[0] = 0;
+        rect[1] = 0;
+        rect[2] = width;
+        rect[3] = height;
+    }
+    int top = rect[1], left = rect[0];
+    int right = width - rect[0] - rect[2], bottom = height - rect[1] - rect[3];
+    snprintf(out, room, "\n%d\n%d\n%d\n%d", top > 0 ? top : 0, right > 0 ? right : 0,
+             bottom > 0 ? bottom : 0, left > 0 ? left : 0);
+}
+
+// Whether the app is hidden; how many times it was hidden (for the Android
+// activity, which waits for it as it pauses).
+static bool graphics_hidden = false;
+static long long graphics_hidden_count = 0;
+static pthread_mutex_t graphics_hide_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t graphics_hide_done = PTHREAD_COND_INITIALIZER;
+// The thread of the window's loop.
+static pthread_t graphics_loop_thread;
+
+// Tells the app it is hidden (`on_hide`), its commands done (`save`
+// written) when this returns.
+static void graphics_hide(void) {
+    graphics_hidden = true;
+#ifdef DESTRIER_SOUND_PLAYER
+    sound_pause(true);
+#endif
+    graphics_send("hidden");
+    pthread_mutex_lock(&graphics_hide_lock);
+    graphics_hidden_count++;
+    pthread_cond_broadcast(&graphics_hide_done);
+    pthread_mutex_unlock(&graphics_hide_lock);
+}
+
+#ifdef DESTRIER_IOS
+// iOS apps reach UIKit and UserNotifications through the Objective-C
+// runtime, as messages.
+#include <objc/message.h>
+#include <objc/runtime.h>
+
+void *objc_autoreleasePoolPush(void);
+void objc_autoreleasePoolPop(void *pool);
+
+#define GRAPHICS_SEND(type) ((type)objc_msgSend)
+
+static id graphics_ios_class(const char *name) {
+    return (id)objc_getClass(name);
+}
+
+static id graphics_ios_text(const char *text, size_t length) {
+    char *copied = malloc(length + 1);
+    memcpy(copied, text, length);
+    copied[length] = '\0';
+    id made = GRAPHICS_SEND(id (*)(id, SEL, const char *))(
+        graphics_ios_class("NSString"), sel_registerName("stringWithUTF8String:"), copied);
+    free(copied);
+    return made;
+}
+
+// A while more to run once the app goes away (`on_hide`'s save): iOS
+// suspends an app soon after it leaves the screen.
+static unsigned long graphics_ios_begin_task(void) {
+    id application = GRAPHICS_SEND(id (*)(id, SEL))(graphics_ios_class("UIApplication"),
+                                                    sel_registerName("sharedApplication"));
+    if (application == NULL) {
+        return 0;
+    }
+    return GRAPHICS_SEND(unsigned long (*)(id, SEL, void *))(
+        application, sel_registerName("beginBackgroundTaskWithExpirationHandler:"), NULL);
+}
+
+static void graphics_ios_end_task(unsigned long task) {
+    id application = GRAPHICS_SEND(id (*)(id, SEL))(graphics_ios_class("UIApplication"),
+                                                    sel_registerName("sharedApplication"));
+    if (application != NULL && task != 0) {
+        GRAPHICS_SEND(void (*)(id, SEL, unsigned long))(
+            application, sel_registerName("endBackgroundTask:"), task);
+    }
+}
+
+static id graphics_ios_notifications(void) {
+    id center = graphics_ios_class("UNUserNotificationCenter");
+    return center == NULL ? NULL
+                          : GRAPHICS_SEND(id (*)(id, SEL))(
+                                center, sel_registerName("currentNotificationCenter"));
+}
+#endif
+
+// Whether `event`, coming from SDL while the loop asks for events, hides
+// a phone's app: it is told at once (in this watch), as the system may stop
+// the app as soon as the event's callback returns.
+static bool graphics_watch(void *data, SDLEvent *event) {
+    (void)data;
+    if ((event->type == SDL_EVENT_WILL_ENTER_BACKGROUND_TYPE ||
+         event->type == SDL_EVENT_DID_ENTER_BACKGROUND_TYPE) &&
+        graphics_phone && !graphics_hidden && graphics_sending == 0 &&
+        pthread_equal(pthread_self(), graphics_loop_thread)) {
+#ifdef DESTRIER_IOS
+        unsigned long task = graphics_ios_begin_task();
+        graphics_hide();
+        graphics_ios_end_task(task);
+#else
+        graphics_hide();
+#endif
+    }
+    return true;
+}
+
+#if defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)
+// The app's Android activity (runtime/android/DestrierActivity.java): the
+// back button, `on_hide` before it pauses, and notifications.
+#include <jni.h>
+#include <stdarg.h>
+
+__attribute__((visibility("default"))) JNIEXPORT void JNICALL
+Java_org_destrier_app_DestrierActivity_nativeBack(JNIEnv *env, jclass class) {
+    (void)env;
+    (void)class;
+    graphics_answer_later(strdup("back"));
+}
+
+// How many times the app was hidden, or -1 when there is no app to wait for
+// (none open, or hidden already).
+__attribute__((visibility("default"))) JNIEXPORT jlong JNICALL
+Java_org_destrier_app_DestrierActivity_nativeHiddenTicket(JNIEnv *env, jclass class) {
+    (void)env;
+    (void)class;
+    if (!graphics_window_open || graphics_hidden) {
+        return -1;
+    }
+    pthread_mutex_lock(&graphics_hide_lock);
+    long long count = graphics_hidden_count;
+    pthread_mutex_unlock(&graphics_hide_lock);
+    return (jlong)count;
+}
+
+// Waits until the app was hidden after `ticket`, for up to `milliseconds`.
+__attribute__((visibility("default"))) JNIEXPORT void JNICALL
+Java_org_destrier_app_DestrierActivity_nativeWaitHidden(JNIEnv *env, jclass class, jlong ticket,
+                                                        jint milliseconds) {
+    (void)env;
+    (void)class;
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += milliseconds / 1000;
+    until.tv_nsec += (long)(milliseconds % 1000) * 1000000L;
+    if (until.tv_nsec >= 1000000000L) {
+        until.tv_sec++;
+        until.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&graphics_hide_lock);
+    while (graphics_hidden_count <= ticket && graphics_window_open) {
+        if (pthread_cond_timedwait(&graphics_hide_done, &graphics_hide_lock, &until) != 0) {
+            break;
+        }
+    }
+    pthread_mutex_unlock(&graphics_hide_lock);
+}
+
+__attribute__((visibility("default"))) JNIEXPORT void JNICALL
+Java_org_destrier_app_DestrierActivity_nativeNotificationsAnswer(JNIEnv *env, jclass class,
+                                                                 jint ticket, jboolean allowed) {
+    (void)env;
+    (void)class;
+    char *event = malloc(64);
+    snprintf(event, 64, "notifications\n%d\n%d", (int)ticket, allowed ? 1 : 0);
+    graphics_answer_later(event);
+}
+
+// `text` as a Java string (from UTF-8, through UTF-16: JNI's own UTF-8 is
+// not quite UTF-8).
+static jstring graphics_java_text(JNIEnv *env, const char *text, size_t length) {
+    jchar *units = malloc(sizeof(jchar) * (length + 1));
+    size_t count = 0;
+    for (size_t at = 0; at < length;) {
+        unsigned char first = (unsigned char)text[at];
+        uint32_t code = first;
+        size_t size = first < 0x80 ? 1 : first < 0xE0 ? 2 : first < 0xF0 ? 3 : 4;
+        if (at + size > length) {
+            break;
+        }
+        if (size == 2) {
+            code = ((uint32_t)(first & 0x1F) << 6) | (text[at + 1] & 0x3F);
+        } else if (size == 3) {
+            code = ((uint32_t)(first & 0x0F) << 12) | ((uint32_t)(text[at + 1] & 0x3F) << 6) |
+                   (text[at + 2] & 0x3F);
+        } else if (size == 4) {
+            code = ((uint32_t)(first & 0x07) << 18) | ((uint32_t)(text[at + 1] & 0x3F) << 12) |
+                   ((uint32_t)(text[at + 2] & 0x3F) << 6) | (text[at + 3] & 0x3F);
+        }
+        at += size;
+        if (code >= 0x10000) {
+            code -= 0x10000;
+            units[count++] = (jchar)(0xD800 + (code >> 10));
+            units[count++] = (jchar)(0xDC00 + (code & 0x3FF));
+        } else {
+            units[count++] = (jchar)code;
+        }
+    }
+    jstring made = (*env)->NewString(env, units, (jsize)count);
+    free(units);
+    return made;
+}
+
+// Calls the activity's `method`; for a `Z` (boolean) method, gives its
+// answer.
+static bool graphics_android_call(const char *method, const char *signature, ...) {
+    if (sdl.GetAndroidJNIEnv == NULL || sdl.GetAndroidActivity == NULL) {
+        return false;
+    }
+    JNIEnv *env = sdl.GetAndroidJNIEnv();
+    jobject activity = sdl.GetAndroidActivity();
+    if (env == NULL || activity == NULL) {
+        return false;
+    }
+    jclass class = (*env)->GetObjectClass(env, activity);
+    jmethodID found = (*env)->GetMethodID(env, class, method, signature);
+    bool answer = false;
+    if (found != NULL) {
+        va_list arguments;
+        va_start(arguments, signature);
+        if (signature[strlen(signature) - 1] == 'Z') {
+            answer = (*env)->CallBooleanMethodV(env, activity, found, arguments);
+        } else {
+            (*env)->CallVoidMethodV(env, activity, found, arguments);
+        }
+        va_end(arguments);
+    }
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+    }
+    (*env)->DeleteLocalRef(env, class);
+    (*env)->DeleteLocalRef(env, activity);
+    return answer;
+}
+#endif
+
+// `notify_at`: shows `title` and `body` at `at` (nanoseconds since 1970),
+// replacing what was asked before under `id`. Phones only.
+static void graphics_notify(const char *named_id, size_t id_length, long long at, const char *title,
+                            size_t title_length, const char *body, size_t body_length) {
+#if defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)
+    JNIEnv *env = sdl.GetAndroidJNIEnv != NULL ? sdl.GetAndroidJNIEnv() : NULL;
+    if (env == NULL) {
+        return;
+    }
+    jstring java_id = graphics_java_text(env, named_id, id_length);
+    jstring titled = graphics_java_text(env, title, title_length);
+    jstring said = graphics_java_text(env, body, body_length);
+    graphics_android_call("scheduleNotification",
+                          "(Ljava/lang/String;JLjava/lang/String;Ljava/lang/String;)V", java_id,
+                          (jlong)(at / 1000000LL), titled, said);
+    (*env)->DeleteLocalRef(env, java_id);
+    (*env)->DeleteLocalRef(env, titled);
+    (*env)->DeleteLocalRef(env, said);
+#elif defined(DESTRIER_IOS)
+    id center = graphics_ios_notifications();
+    if (center == NULL) {
+        return;
+    }
+    void *pool = objc_autoreleasePoolPush();
+    id content = GRAPHICS_SEND(id (*)(id, SEL))(graphics_ios_class("UNMutableNotificationContent"),
+                                                sel_registerName("new"));
+    GRAPHICS_SEND(void (*)(id, SEL, id))(content, sel_registerName("setTitle:"),
+                                         graphics_ios_text(title, title_length));
+    GRAPHICS_SEND(void (*)(id, SEL, id))(content, sel_registerName("setBody:"),
+                                         graphics_ios_text(body, body_length));
+    GRAPHICS_SEND(void (*)(id, SEL, id))(
+        content, sel_registerName("setSound:"),
+        GRAPHICS_SEND(id (*)(id, SEL))(graphics_ios_class("UNNotificationSound"),
+                                       sel_registerName("defaultSound")));
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    double seconds =
+        (double)(at - ((long long)now.tv_sec * 1000000000LL + now.tv_nsec)) / 1e9;
+    id trigger = GRAPHICS_SEND(id (*)(id, SEL, double, bool))(
+        graphics_ios_class("UNTimeIntervalNotificationTrigger"),
+        sel_registerName("triggerWithTimeInterval:repeats:"), seconds < 1 ? 1 : seconds, false);
+    id request = GRAPHICS_SEND(id (*)(id, SEL, id, id, id))(
+        graphics_ios_class("UNNotificationRequest"),
+        sel_registerName("requestWithIdentifier:content:trigger:"),
+        graphics_ios_text(named_id, id_length), content, trigger);
+    GRAPHICS_SEND(void (*)(id, SEL, id, void *))(
+        center, sel_registerName("addNotificationRequest:withCompletionHandler:"), request, NULL);
+    GRAPHICS_SEND(void (*)(id, SEL))(content, sel_registerName("release"));
+    objc_autoreleasePoolPop(pool);
+#else
+    (void)named_id;
+    (void)id_length;
+    (void)at;
+    (void)title;
+    (void)title_length;
+    (void)body;
+    (void)body_length;
+#endif
+}
+
+// `cancel_notification`: forgets what `notify_at` asked under `id`, and
+// takes it away if it shows.
+static void graphics_unnotify(const char *named_id, size_t id_length) {
+#if defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)
+    JNIEnv *env = sdl.GetAndroidJNIEnv != NULL ? sdl.GetAndroidJNIEnv() : NULL;
+    if (env == NULL) {
+        return;
+    }
+    jstring java_id = graphics_java_text(env, named_id, id_length);
+    graphics_android_call("cancelNotification", "(Ljava/lang/String;)V", java_id);
+    (*env)->DeleteLocalRef(env, java_id);
+#elif defined(DESTRIER_IOS)
+    id center = graphics_ios_notifications();
+    if (center == NULL) {
+        return;
+    }
+    void *pool = objc_autoreleasePoolPush();
+    id ids = GRAPHICS_SEND(id (*)(id, SEL, id))(graphics_ios_class("NSArray"),
+                                                sel_registerName("arrayWithObject:"),
+                                                graphics_ios_text(named_id, id_length));
+    GRAPHICS_SEND(void (*)(id, SEL, id))(
+        center, sel_registerName("removePendingNotificationRequestsWithIdentifiers:"), ids);
+    GRAPHICS_SEND(void (*)(id, SEL, id))(
+        center, sel_registerName("removeDeliveredNotificationsWithIdentifiers:"), ids);
+    objc_autoreleasePoolPop(pool);
+#else
+    (void)named_id;
+    (void)id_length;
+#endif
+}
+
+// `notifications_allowed` and `ask_notifications` (`ask`): answers
+// `number` with whether notifications may show. Off phones, never (and in
+// captures and tests, at once).
+static void graphics_notifications(long long number, bool ask) {
+#if defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)
+    if (ask) {
+        graphics_android_call("askNotifications", "(I)V", (jint)number);
+        return;
+    }
+    bool allowed = graphics_android_call("notificationsAllowed", "()Z");
+#elif defined(DESTRIER_IOS)
+    id center = graphics_ios_notifications();
+    if (center != NULL) {
+        long long ticket = number;
+        if (ask) {
+            void (^asked)(bool, id) = ^(bool granted, id problem) {
+                (void)problem;
+                char *event = malloc(64);
+                snprintf(event, 64, "notifications\n%lld\n%d", ticket, granted ? 1 : 0);
+                graphics_answer_later(event);
+            };
+            // Alerts, sounds and badges.
+            GRAPHICS_SEND(void (*)(id, SEL, unsigned long, void *))(
+                center, sel_registerName("requestAuthorizationWithOptions:completionHandler:"), 7,
+                (void *)asked);
+        } else {
+            void (^read)(id) = ^(id settings) {
+                // Authorized, provisional or ephemeral.
+                long status = GRAPHICS_SEND(long (*)(id, SEL))(
+                    settings, sel_registerName("authorizationStatus"));
+                char *event = malloc(64);
+                snprintf(event, 64, "notifications\n%lld\n%d", ticket,
+                         status >= 2 && status <= 4 ? 1 : 0);
+                graphics_answer_later(event);
+            };
+            GRAPHICS_SEND(void (*)(id, SEL, void *))(
+                center, sel_registerName("getNotificationSettingsWithCompletionHandler:"),
+                (void *)read);
+        }
+        return;
+    }
+    bool allowed = false;
+#else
+    (void)ask;
+    bool allowed = false;
+#endif
+    char event[64];
+    snprintf(event, sizeof event, "notifications\n%lld\n%d", number, allowed ? 1 : 0);
+    graphics_send(event);
+}
+
 static void graphics_serve(void) {
     while (graphics_requests_length > 0) {
         char *text = graphics_requests_text;
@@ -5562,10 +6000,10 @@ static void graphics_serve(void) {
         graphics_requests_length = 0;
         size_t at = 0;
         while (at < length) {
-            char kind[16];
+            char kind[32];
             long long number = 0, key_length = 0, value_length = 0;
             int used = 0;
-            if (sscanf(text + at, "%15s %lld %lld %lld\n%n", kind, &number, &key_length,
+            if (sscanf(text + at, "%31s %lld %lld %lld\n%n", kind, &number, &key_length,
                        &value_length, &used) != 4 ||
                 used <= 0 || key_length < 0 || value_length < 0 ||
                 at + (size_t)used + (size_t)key_length + (size_t)value_length > length) {
@@ -5640,6 +6078,22 @@ static void graphics_serve(void) {
                 free(pasted);
                 graphics_send(event);
                 free(event);
+            } else if (strcmp(kind, "notify") == 0) {
+                // The id as the key; "nanoseconds\ntitle\nbody" as the value.
+                const char *title = memchr(value, '\n', (size_t)value_length);
+                const char *body =
+                    title != NULL ? memchr(title + 1, '\n', (size_t)(value + value_length - title - 1))
+                                  : NULL;
+                if (title != NULL && body != NULL) {
+                    graphics_notify(key, (size_t)key_length, strtoll(value, NULL, 10), title + 1,
+                                    (size_t)(body - title - 1), body + 1,
+                                    (size_t)(value + value_length - body - 1));
+                }
+            } else if (strcmp(kind, "unnotify") == 0) {
+                graphics_unnotify(key, (size_t)key_length);
+            } else if (strcmp(kind, "notifications") == 0 ||
+                       strcmp(kind, "ask_notifications") == 0) {
+                graphics_notifications(number, strcmp(kind, "ask_notifications") == 0);
             } else if (strcmp(kind, "persist") == 0 || strcmp(kind, "persisted") == 0) {
                 // Saved data is files of the app's data folder: kept already.
                 char event[64];
@@ -5848,10 +6302,24 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
     gpu.width = (uint32_t)pixel_width;
     gpu.height = (uint32_t)pixel_height;
     graphics_size_textures();
-    snprintf(event, sizeof event, "start\n%d\n%d", width, height);
+    char safe[96];
+    graphics_safe_text(window, width, height, safe, sizeof safe);
+    snprintf(event, sizeof event, "start\n%d\n%d%s", width, height, safe);
     graphics_send(event);
+    // A phone's app is told it goes away in an event watch, before the
+    // system may stop it (graphics_watch).
+    graphics_loop_thread = pthread_self();
+    graphics_hidden = false;
+    if (graphics_phone && sdl.AddEventWatch != NULL) {
+        sdl.AddEventWatch(graphics_watch, NULL);
+    }
+#if defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)
+    // Back goes to the app when it has `on_back`.
+    if (settings.back) {
+        graphics_android_call("setBackWanted", "(Z)V", (jboolean)1);
+    }
+#endif
     uint64_t last = sdl.GetTicksNS();
-    bool hidden = false;
     bool running = true;
     bool changed = true;
     while (running) {
@@ -5871,8 +6339,8 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
             case SDL_EVENT_QUIT_TYPE:
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED_TYPE:
                 // The last moment to save: the app is hidden for good.
-                if (!hidden) {
-                    graphics_send("hidden");
+                if (!graphics_hidden) {
+                    graphics_hide();
                 }
                 running = false;
                 break;
@@ -5883,12 +6351,9 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
                     wgpu.SurfaceRelease(gpu.surface);
                     gpu.surface = NULL;
                 }
-                if (!hidden) {
-                    hidden = true;
-                    snprintf(event, sizeof event, "hidden");
-#ifdef DESTRIER_SOUND_PLAYER
-                    sound_pause(true);
-#endif
+                if (!graphics_hidden) {
+                    graphics_hide();
+                    changed = true;
                 }
                 break;
             case SDL_EVENT_DID_ENTER_FOREGROUND_TYPE:
@@ -5896,8 +6361,8 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
                     gpu.surface = graphics_window_surface(window);
                     graphics_size_textures();
                 }
-                if (hidden) {
-                    hidden = false;
+                if (graphics_hidden) {
+                    graphics_hidden = false;
                     snprintf(event, sizeof event, "shown");
                     last = sdl.GetTicksNS();
 #ifdef DESTRIER_SOUND_PLAYER
@@ -5906,17 +6371,14 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
                 }
                 break;
             case SDL_EVENT_WINDOW_MINIMIZED_TYPE:
-                if (!hidden) {
-                    hidden = true;
-                    snprintf(event, sizeof event, "hidden");
-#ifdef DESTRIER_SOUND_PLAYER
-                    sound_pause(true);
-#endif
+                if (!graphics_hidden) {
+                    graphics_hide();
+                    changed = true;
                 }
                 break;
             case SDL_EVENT_WINDOW_RESTORED_TYPE:
-                if (hidden) {
-                    hidden = false;
+                if (graphics_hidden) {
+                    graphics_hidden = false;
                     snprintf(event, sizeof event, "shown");
                     // The next frame's seconds start now, not when it was
                     // hidden.
@@ -5934,15 +6396,20 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
                 break;
             case SDL_EVENT_WINDOW_RESIZED_TYPE:
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED_TYPE:
+            case SDL_EVENT_WINDOW_SAFE_AREA_CHANGED_TYPE:
                 sdl.GetWindowSizeInPixels(window, &pixel_width, &pixel_height);
                 sdl.GetWindowSize(window, &width, &height);
-                if ((uint32_t)pixel_width != gpu.width || (uint32_t)pixel_height != gpu.height) {
+                if ((uint32_t)pixel_width != gpu.width || (uint32_t)pixel_height != gpu.height ||
+                    happened.type == SDL_EVENT_WINDOW_SAFE_AREA_CHANGED_TYPE) {
+                    bool sized =
+                        (uint32_t)pixel_width != gpu.width || (uint32_t)pixel_height != gpu.height;
                     gpu.width = (uint32_t)pixel_width;
                     gpu.height = (uint32_t)pixel_height;
-                    if (gpu.width > 0 && gpu.height > 0) {
+                    if (sized && gpu.width > 0 && gpu.height > 0) {
                         graphics_size_textures();
                     }
-                    snprintf(event, sizeof event, "resize\n%d\n%d", width, height);
+                    graphics_safe_text(window, width, height, safe, sizeof safe);
+                    snprintf(event, sizeof event, "resize\n%d\n%d%s", width, height, safe);
                 }
                 break;
             case SDL_EVENT_KEY_DOWN_TYPE:

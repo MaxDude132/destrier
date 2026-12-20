@@ -1,9 +1,11 @@
 // The emulator test's app (scripts/android-emulator-tests.sh): a button
-// filling the window; each tap is printed, which Android's log shows.
+// filling the window; each tap is printed, which Android's log shows, and
+// so is the back button, which then does not leave the app (`on_back`).
 from ui import App, Ui, Step, column, button
 
 enum Msg {
     Tapped
+    Back
 }
 
 class Taps {
@@ -22,7 +24,11 @@ fun update(taps: Taps, message: Msg) -> Step<Taps, Msg> {
             print("tapped {taps.count + 1}")
             Step(taps.with(count = taps.count + 1))
         }
+        Msg.Back => {
+            print("back after {taps.count} taps")
+            Step(taps)
+        }
     }
 }
 
-App(Taps(), view, update).start()
+App(Taps(), view, update, on_back = Msg.Back).start()

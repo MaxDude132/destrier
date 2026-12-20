@@ -40,6 +40,7 @@
 from graphics import Color,
     Point,
     Size,
+    Insets,
     Area,
     Scene,
     Drawing,
@@ -63,6 +64,7 @@ from graphics import App as Window, Step as Moved, Command as Order, Align as Li
 from browser import Html, Attribute, Handler, Page, PageRoute, PageTest, Location, Head, HeadTag
 from browser import Step, Command, Fetched, FormProblem, url_for, html_text
 from browser import fetch, upload, after, save, load, remove, persist, persisted, title, language
+from browser import notify_at, cancel_notification, notifications_allowed, ask_notifications
 from browser import go, replace, back
 from browser import set_meta, status, meta, meta_property, stylesheet, icon, script
 from browser import inline_script, inline_style, head_tag, locate
@@ -1702,6 +1704,9 @@ class App<S, M> {
     // The theme used when the system is set to dark mode; none keeps
     // `theme` always.
     dark_theme: Theme? = none
+    // Android's back button or gesture: with `on_back`, it sends this
+    // message instead of leaving the app (see `graphics`'s `App.on_back`).
+    on_back: M? = none
 
     // Shows the app and runs it until it is closed.
     fun start() -> () {
@@ -1755,6 +1760,15 @@ class AppTest<S, M> {
     // The app after `update` handled `message`.
     fun send(message: M) -> AppTest<S, M> {
         tested(self.app, self.page.send(message))
+    }
+
+    // The app after Android's back button was pressed (`on_back`;
+    // unchanged without it, as the app would have been left).
+    fun back() -> AppTest<S, M> {
+        match self.app.on_back {
+            none => self
+            message => self.send(message)
+        }
     }
 
     // The app after a click on the first widget, depth first, that sends a
@@ -1861,12 +1875,12 @@ class AppTest<S, M> {
 
     // What the app's window shows, `width` by `height` pixels, as
     // `graphics`'s `scene_text` writes a scene: where each widget is drawn
-    // on the desktop.
-    fun window_text(width: Float = 960.0, height: Float = 720.0) -> String {
+    // on the desktop (and on a phone whose screen has the `safe` area).
+    fun window_text(width: Float = 960.0, height: Float = 720.0, safe: Insets = Insets()) -> String {
         scene_text(
             Scene(
                 self.app.theme.surface,
-                laid_out(self.app, desk_of(self, width, height)).drawings,
+                laid_out(self.app, desk_of(self, width, height, safe)).drawings,
             ),
         )
     }
@@ -2064,10 +2078,10 @@ class WindowTest<S, M> {
 }
 
 // The window of a test, as it is first shown.
-private fun desk_of<S, M>(test: AppTest<S, M>, width: Float, height: Float) -> Desk<S> {
+private fun desk_of<S, M>(test: AppTest<S, M>, width: Float, height: Float, safe: Insets = Insets()) -> Desk<S> {
     Desk(
         test.state,
-        Size(width, height),
+        Size(width, height, safe),
         test.location.path,
         test.location,
         [],
@@ -3328,6 +3342,10 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
     no_wheel: ((Point) -> Felt<M>)? = none
     no_message: Felt<M>? = none
     no_timers: ((Desk<S>) -> List<Every<Felt<M>>>)? = none
+    backed: Felt<M>? = match app.on_back {
+        none => none
+        message => of_app(app, Felt.Message(message))
+    }
     window = Window(
         first,
         draw,
@@ -3353,6 +3371,7 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
         on_media = played,
         on_composing = composing,
         on_access = accessed,
+        on_back = backed,
     )
     window.start()
 }
@@ -4511,6 +4530,9 @@ private fun obeyed<S, M>(
             Command.Load { key, done } => with(Order.Load(key, felt_of(done)))
             Command.Remove { key } => with(Order.Remove(key))
             Command.Persist { ask, done } => with(Order.Persist(ask, felt_of_answer(done)))
+            Command.Notify { .. } => with(notice_order(app, command))
+            Command.Unnotify { id } => with(Order.Unnotify(id))
+            Command.Notifications { ask, done } => with(Order.Notifications(ask, felt_of_answer(done)))
             Command.Title { text } => with(Order.Title(text))
             Command.Language { code } => sofar.with(state = sofar.state.with(language = code))
             Command.Sound { sound } => with(Order.Sound(sound))
@@ -4548,6 +4570,14 @@ private fun felt_of<M>(done: (String?) -> M) -> (String?) -> Felt<M> {
         Felt.Message(done(value))
     }
     sent
+}
+
+// A page's `notify_at` as the window's.
+private fun notice_order<S, M>(app: App<S, M>, command: Command<M>) -> Order<Felt<M>> {
+    match command {
+        Command.Notify { id, at, title, body } => Order.Notify(id, at, title, body)
+        _ => Order.Unnotify("")
+    }
 }
 
 private fun felt_of_answer<M>(done: (Bool) -> M) -> (Bool) -> Felt<M> {
@@ -4770,22 +4800,27 @@ private fun laid_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
         1.0,
     )
     window = desk.size
+    // On a phone, the widgets stay inside the safe area (out of the status
+    // bar, the notch and the home indicator); the background fills all.
+    safe = window.safe
+    inner_width = (window.width - safe.left - safe.right).maximum(0.0)
+    inner_height = (window.height - safe.top - safe.bottom).maximum(0.0)
     style = styled(ui, pen, scope)
     margin = pixels(style.margin, 0.0)
     // As a block of a page: as wide as the window (or its own width).
     own = floated(style.width) ??
-        (floated(style.max_width) ?? window.width).minimum(window.width - 2.0 * margin)
+        (floated(style.max_width) ?? inner_width).minimum(inner_width - 2.0 * margin)
     measured = measure(ui, pen, scope, "", own + 2.0 * margin)
     width = own + 2.0 * margin
     height = if style.fill_height ?? false {
-        measured.height.maximum(window.height)
+        measured.height.maximum(inner_height)
     } else {
         measured.height
     }
-    room = (height - window.height).maximum(0.0)
+    room = (height - inner_height).maximum(0.0)
     offset = (desk.offsets.get("") ?? 0.0).minimum(room)
     window_hit = Hit("", 0.0, 0.0, window.width, window.height, [], "", room, ui)
-    laid = place(ui, pen, scope, "", 0.0, 0.0 - offset, width, height)
+    laid = place(ui, pen, scope, "", safe.left, safe.top - offset, width, height)
     fun float(found: Laid<M>, entry: Pair<String, Ui<M>>) -> Laid<M> {
         found.then(layer_laid(entry.second, pen, scope, entry.first))
     }

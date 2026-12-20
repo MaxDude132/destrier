@@ -1121,10 +1121,31 @@ class KeyPress {
     }
 }
 
-// The size of the window or canvas, in logical pixels.
+// The size of the window or canvas, in logical pixels, and its safe area.
 class Size {
     width: Float
     height: Float
+    // How far in from each side the system draws over the app: a phone's
+    // status bar, notch or camera, rounded corners, and its home indicator
+    // or gesture bar. Put buttons and text inside; backgrounds may fill the
+    // whole window. All 0 on the desktop.
+    safe: Insets = Insets()
+}
+
+// Distances in from each side of a window, in logical pixels.
+class Insets {
+    top: Float = 0.0
+    right: Float = 0.0
+    bottom: Float = 0.0
+    left: Float = 0.0
+}
+
+// A notification `notify_at` asked for (see `AppTest.scheduled`).
+class Notification {
+    id: String
+    at: Instant
+    title: String
+    body: String
 }
 
 // ----- Apps --------------------------------------------------------------------------
@@ -1179,6 +1200,14 @@ enum Command<M> {
     Access { tree: String }
     // The window's icon (see `window_icon`).
     Icon { image: Bytes }
+    // Shows a notification at `at`, replacing the one asked under `id`
+    // (see `notify_at`).
+    Notify { id: String, at: Instant, title: String, body: String }
+    // Forgets the notification asked under `id` (see `cancel_notification`).
+    Unnotify { id: String }
+    // Asks whether notifications may show (`ask`: asks the person when the
+    // system wants it), and sends `done` of the answer.
+    Notifications { ask: Bool, done: (Bool) -> M }
     // Moves the scroll area `id` to `x` and `y` (each left as it is when
     // none; see `scroll_to`).
     ScrollTo { id: String, x: Float?, y: Float? }
@@ -1245,6 +1274,36 @@ fun persist<M>(done: (Bool) -> M) -> Command<M> {
 // asking (always on the desktop).
 fun persisted<M>(done: (Bool) -> M) -> Command<M> {
     Command.Persist(false, done)
+}
+
+// Shows a notification with `title` and `body` at `at`, while the app is
+// not running too, on phones: a local one, without a server. Asking again
+// with the same `id` replaces it. It shows only once the person allowed
+// notifications (see `ask_notifications`); Android may bring it a few
+// minutes late, to save the battery. On the desktop and in a page, nothing
+// shows (a page may show it while it is open, when the browser allows).
+// Typical: in `on_hide`, for when the game has something to say; cancelled
+// in `on_show`.
+fun notify_at<M>(id: String, at: Instant, title: String, body: String) -> Command<M> {
+    Command.Notify(id, at, title.replace("\n", " "), body)
+}
+
+// Forgets the notification `notify_at` asked under `id`, and takes it
+// away when it shows.
+fun cancel_notification<M>(id: String) -> Command<M> {
+    Command.Unnotify(id)
+}
+
+// Sends `done(true)` when notifications may show, without asking.
+fun notifications_allowed<M>(done: (Bool) -> M) -> Command<M> {
+    Command.Notifications(false, done)
+}
+
+// Asks the person to allow notifications, when the system asks apps to
+// (iOS, Android 13 and later; once: later asks give the first answer), and
+// sends `done` of the answer. On the desktop the answer is `false`.
+fun ask_notifications<M>(done: (Bool) -> M) -> Command<M> {
+    Command.Notifications(true, done)
 }
 
 // Puts `text` on the system's clipboard (in a page, the browser's, when it
@@ -1440,7 +1499,9 @@ class App<S, M> {
     // The app was shown (once as it starts, then each time it comes back)
     // or hidden: the window minimized or restored, the page's tab left or
     // opened again, the phone locked or unlocked. The window closing and
-    // the page going away are hidden too, the last moment to `save`.
+    // the page going away are hidden too, the last moment to `save`. On a
+    // phone, the app keeps running until `on_hide`'s update and its
+    // commands are done (for up to some seconds).
     on_show: M? = none
     on_hide: M? = none
     // The repeating timers the state wants, read after each update (so a
@@ -1462,6 +1523,11 @@ class App<S, M> {
     // "<id> set <text>" (a field's new text); and "0 on" when a screen
     // reader starts listening (the tree is wanted from then on).
     on_access: ((String) -> M)? = none
+    // Android's back button or gesture: with `on_back`, it sends this
+    // message instead of leaving the app (which can then leave with
+    // `quit()`). Never sent on iOS (no back button), on the desktop, or in
+    // a page.
+    on_back: M? = none
 
     // Opens the window (or, in a page, fills the canvas) and runs the app
     // until it is closed or quits.
@@ -1470,7 +1536,11 @@ class App<S, M> {
             none => "0"
             _ => "1"
         }
-        settings = "{self.title}\n{self.width}\n{self.height}\n{frames}"
+        back = match self.on_back {
+            none => "0"
+            _ => "1"
+        }
+        settings = "{self.title}\n{self.width}\n{self.height}\n{frames}\n{back}"
         size = Size(self.width.to_float(), self.height.to_float())
         graphics_run(settings, app_handler(Running(self, self.state, size, self.run)))
     }
@@ -1478,17 +1548,20 @@ class App<S, M> {
     // The app without a window, for tests: send it messages and events,
     // and look at its state and scene. It starts as the app does (its `run`
     // commands done, then `on_show`), with `storage` as what `save` kept
-    // before, its clock at `now`, and `persistent` as what `persist` and
-    // `persisted` answer.
+    // before, its clock at `now`, `persistent` as what `persist` and
+    // `persisted` answer, `safe_area` as its window's (a phone's), and
+    // `notifications` as whether notifications are allowed.
     fun test(
         storage: Map<String, String> = Map(),
         now: Instant = Instant(0),
         persistent: Bool = false,
+        safe_area: Insets = Insets(),
+        notifications: Bool = false,
     ) -> AppTest<S, M> {
-        size = Size(self.width.to_float(), self.height.to_float())
+        size = Size(self.width.to_float(), self.height.to_float(), safe_area)
         first = self.run + start_messages(self, size)
         started = settle(self, Step(self.state, first))
-        served(AppTest(self, started.state, size, started.run, storage, now, persistent = persistent))
+        served(AppTest(self, started.state, size, started.run, storage, now, persistent = persistent, notifications = notifications))
     }
 }
 
@@ -1506,6 +1579,11 @@ class AppTest<S, M> {
     now: Instant = Instant(0)
     // What `persist` and `persisted` answer.
     persistent: Bool = false
+    // Whether notifications are allowed (what `notifications_allowed` and
+    // `ask_notifications` answer), and the ones asked for by `notify_at`
+    // and not cancelled, by id.
+    notifications: Bool = false
+    scheduled: Map<String, Notification> = Map()
     // The milliseconds `wait` went through, and the timers of `after`
     // waiting then.
     waited: Int = 0
@@ -1567,6 +1645,15 @@ class AppTest<S, M> {
         match self.app.on_hide {
             none => self
             hidden => self.send(hidden)
+        }
+    }
+
+    // The app after Android's back button was pressed (`on_back`;
+    // unchanged without it, as the app would have been left).
+    fun back() -> AppTest<S, M> {
+        match self.app.on_back {
+            none => self
+            backed => self.send(backed)
         }
     }
 
@@ -1695,10 +1782,11 @@ class AppTest<S, M> {
         evented(self, "wheel\n{dx}\n{dy}\n{x}\n{y}")
     }
 
-    // The app after its window took a new size.
-    fun resize(width: Float, height: Float) -> AppTest<S, M> {
-        tested = evented(self, "resize\n{width}\n{height}")
-        tested.with(size = Size(width, height))
+    // The app after its window took a new size (and, on a phone, safe
+    // area).
+    fun resize(width: Float, height: Float, safe: Insets = Insets()) -> AppTest<S, M> {
+        tested = evented(self, "resize\n{width}\n{height}\n{safe.top}\n{safe.right}\n{safe.bottom}\n{safe.left}")
+        tested.with(size = Size(width, height, safe))
     }
 
     // The draw list the runtime would get for this state.
@@ -1730,6 +1818,12 @@ private fun served<S, M>(test: AppTest<S, M>) -> AppTest<S, M> {
                 step = settle(sofar.app, Step(sofar.state, [Command.Send(done(sofar.persistent))]))
                 served(sofar.with(state = step.state, run = sofar.run + step.run))
             }
+            Command.Notifications { done, .. } => {
+                step = settle(sofar.app, Step(sofar.state, [Command.Send(done(sofar.notifications))]))
+                served(sofar.with(state = step.state, run = sofar.run + step.run))
+            }
+            Command.Notify { id, at, title, body } => sofar.with(scheduled = sofar.scheduled.with(id, Notification(id, at, title, body)))
+            Command.Unnotify { id } => sofar.with(scheduled = sofar.scheduled.without(id))
             Command.Load { key, done } => {
                 step = settle(sofar.app, Step(sofar.state, [Command.Send(done(sofar.storage.get(key)))]))
                 served(sofar.with(state = step.state, run = sofar.run + step.run))
@@ -2258,6 +2352,14 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
             Command.TextArea { x, y, width, height, cursor } => sofar.with(text = sofar.text + request("text_area", 0, "{x} {y} {width} {height} {cursor}", ""))
             Command.Access { tree } => sofar.with(text = sofar.text + request("access", 0, tree, ""))
             Command.Icon { image } => sofar.with(text = sofar.text + request("icon", 0, image.to_base64(), ""))
+            // "notify": the id; "nanoseconds\ntitle\nbody".
+            Command.Notify { id, .. } => sofar.with(text = sofar.text + request("notify", 0, id, notify_value(command)))
+            Command.Unnotify { id } => sofar.with(text = sofar.text + request("unnotify", 0, id, ""))
+            Command.Notifications { ask, .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                asked = request(if ask { "ask_notifications" } else { "notifications" }, at, "", "")
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + asked)
+            }
             Command.ScrollTo { id, x, y } => {
                 moved = scrolled_to(sofar.running.scrolling, id, x, y)
                 sofar.with(running = sofar.running.with(scrolling = moved))
@@ -2321,6 +2423,14 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
         }
         text = asked.text + request("every", 0, wanted.map(shown_period).join(","), "")
         Requests(asked.running.with(periods = wanted), text)
+    }
+}
+
+// What a `notify` request gives besides the id: "nanoseconds\ntitle\nbody".
+private fun notify_value<M>(command: Command<M>) -> String {
+    match command {
+        Command.Notify { at, title, body, .. } => "{at.nanoseconds}\n{title}\n{body}"
+        _ => ""
     }
 }
 
@@ -2397,7 +2507,9 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
     kind = lines.get(0) ?? ""
     app = running.app
     point = Point(number(lines, 1), number(lines, 2))
-    resized = Size(number(lines, 1), number(lines, 2))
+    // "resize width height top right bottom left" (and "start"): the safe
+    // area's sides after the size.
+    resized = Size(number(lines, 1), number(lines, 2), Insets(number(lines, 3), number(lines, 4), number(lines, 5), number(lines, 6)))
     message: M? = match kind {
         "frame" => match app.on_frame {
             none => none
@@ -2469,6 +2581,13 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
         "start" => none
         "shown" => app.on_show
         "hidden" => app.on_hide
+        "back" => app.on_back
+        // "notifications number 0/1": what `notifications_allowed` or
+        // `ask_notifications` asked for.
+        "notifications" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.Notifications { done, .. } => done(lines.get(2) ?? "" == "1")
+            _ => none
+        }
         // "timer number": an `after` is due.
         "timer" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
             Command.After { milliseconds, message, press } => if press > 0 { none } else { message }
@@ -2580,7 +2699,7 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
         given => Step(running.state, running.run + started + clicks + [Command.Send(given)] + ticked + scroll_news.run)
     }
     step = settle(app, sent)
-    answer = kind == "loaded" || kind == "clock" || kind == "timer" || kind == "persisted"
+    answer = kind == "loaded" || kind == "clock" || kind == "timer" || kind == "persisted" || kind == "notifications"
     waiting = if answer { running.waiting.without((lines.get(1) ?? "").to_int() ?? -1) } else { running.waiting }
     Running(app, step.state, size, step.run, waiting, running.next_id, running.periods, news.pointing, running.shown, scroll_news.scrolling)
 }
