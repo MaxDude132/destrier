@@ -32,6 +32,7 @@ pub mod format;
 pub mod frontend;
 pub mod graph;
 pub mod head;
+pub mod ios;
 pub mod items;
 pub mod json;
 pub mod lexer;

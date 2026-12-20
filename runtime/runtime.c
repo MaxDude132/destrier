@@ -14749,3 +14749,15 @@ __attribute__((visibility("default"))) int SDL_main(int count, char **arguments)
     return code;
 }
 #endif
+
+#if defined(DESTRIER_IOS) && !defined(DESTRIER_IOS_APP)
+// A program run in the iOS simulator (`xcrun simctl spawn`) starts in the
+// simulator's own folder: DESTRIER_IOS_FOLDER names the one it was started
+// from (the tests and `dst run` set it).
+__attribute__((constructor)) static void ios_start_folder(void) {
+    const char *folder = getenv("DESTRIER_IOS_FOLDER");
+    if (folder != NULL && folder[0] != '\0' && chdir(folder) != 0) {
+        fprintf(stderr, "cannot enter %s\n", folder);
+    }
+}
+#endif

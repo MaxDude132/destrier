@@ -56,7 +56,7 @@
 - [Editors and the language server](tools/editors.md)
 - [Profiling a program](tools/profiling.md)
 - [Debugging and coverage](tools/debugging.md)
-- [Phones: Android](tools/phones.md)
+- [Phones: Android and iOS](tools/phones.md)
 
 # Design rationale
 

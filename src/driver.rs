@@ -145,6 +145,22 @@ fn android_library(abi: crate::android::Abi) -> &'static [u8] {
 }
 
 /// mimalloc for Android programs on `abi` (empty without the NDK).
+/// SQLite, Mbed TLS and the runtime's TLS part compiled for iOS by
+/// build.rs, when `dst` was built on a Mac with Xcode (else empty).
+const IOS_DEVICE_SQL_LIBRARY: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/libdestrier_bundled_ios.a"));
+const IOS_SIMULATOR_SQL_LIBRARY: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/libdestrier_bundled_ios_simulator.a"
+));
+
+fn ios_library(platform: crate::ios::Platform) -> &'static [u8] {
+    match platform {
+        crate::ios::Platform::Device => IOS_DEVICE_SQL_LIBRARY,
+        crate::ios::Platform::Simulator => IOS_SIMULATOR_SQL_LIBRARY,
+    }
+}
+
 fn android_allocator(abi: crate::android::Abi) -> &'static [u8] {
     match abi {
         crate::android::Abi::Arm64 => {
@@ -244,9 +260,56 @@ pub fn for_android() -> Option<crate::android::Abi> {
     }
 }
 
+/// The iOS platform programs are cross-built for (`dst build --target
+/// ios`), set once at the start: 0 for none, else the index in
+/// [`crate::ios::Platform::ALL`] plus one.
+static CROSS_IOS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Builds the programs of this run for iOS `platform`.
+pub fn cross_build_for_ios(platform: crate::ios::Platform) {
+    let index = crate::ios::Platform::ALL
+        .iter()
+        .position(|each| *each == platform)
+        .unwrap_or(0);
+    CROSS_IOS.store(index as u8 + 1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The iOS platform programs are built for, if they are.
+pub fn for_ios() -> Option<crate::ios::Platform> {
+    match CROSS_IOS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        index => crate::ios::Platform::ALL.get(index as usize - 1).copied(),
+    }
+}
+
 /// Whether programs are cross-built for another system than this one.
 pub fn cross_building() -> bool {
-    for_android().is_some() || CROSS_WINDOWS.load(std::sync::atomic::Ordering::Relaxed)
+    for_android().is_some()
+        || for_ios().is_some()
+        || CROSS_WINDOWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The target machine for iOS `platform`, with Xcode's Clang compiling
+/// the runtime and linking.
+fn ios_machine(platform: crate::ios::Platform) -> Result<TargetMachine, BuildError> {
+    Target::initialize_aarch64(&InitializationConfig::default());
+    let triple = inkwell::targets::TargetTriple::create(&platform.triple());
+    let target =
+        Target::from_triple(&triple).map_err(|error| BuildError::Tool(error.to_string()))?;
+    target
+        .create_target_machine(
+            &triple,
+            platform.cpu(),
+            "",
+            if light_optimization() {
+                OptimizationLevel::Less
+            } else {
+                OptimizationLevel::Default
+            },
+            RelocMode::PIC,
+            CodeModel::Default,
+        )
+        .ok_or_else(|| BuildError::Tool("LLVM cannot create a target machine for iOS".to_string()))
 }
 
 /// The target machine for Android: Android 10 or later on `abi`, with the
@@ -319,6 +382,9 @@ fn windows_machine() -> Result<TargetMachine, BuildError> {
 fn target_machine() -> Result<TargetMachine, BuildError> {
     if let Some(abi) = for_android() {
         return android_machine(abi);
+    }
+    if let Some(platform) = for_ios() {
+        return ios_machine(platform);
     }
     if for_windows() {
         return windows_machine();
@@ -919,6 +985,12 @@ fn c_compiler() -> String {
             format!("{}-clang", abi.triple())
         });
     }
+    if let Some(platform) = for_ios() {
+        return crate::ios::compiler(platform).unwrap_or_else(|problem| {
+            eprintln!("error: {problem}");
+            "xcrun".to_string()
+        });
+    }
     if CROSS_WINDOWS.load(std::sync::atomic::Ordering::Relaxed) {
         return windows_cross_compiler();
     }
@@ -999,6 +1071,15 @@ impl RuntimeSource {
             // An app's library, started by SDL's activity (`dst bundle`).
             if std::env::var_os("DESTRIER_ANDROID_APP").is_some() {
                 flags.push("-DDESTRIER_ANDROID_APP".into());
+            }
+        } else if for_ios().is_some() {
+            // Apple's own allocator, and its own HTTP client: iOS has no
+            // libcurl for programs.
+            flags.extend(["-DDESTRIER_IOS".into(), "-fPIC".into()]);
+            flags.push("-DDESTRIER_HTTP_NATIVE".into());
+            parts.push(("http_native.c", HTTP_NATIVE_RUNTIME));
+            if std::env::var_os("DESTRIER_IOS_APP").is_some() {
+                flags.push("-DDESTRIER_IOS_APP".into());
             }
         } else {
             flags.push("-DDESTRIER_MIMALLOC".into());
@@ -1164,16 +1245,26 @@ pub fn link_program(
         objects.push(files);
     }
     let mut extra: Vec<std::ffi::OsString> = Vec::new();
-    // On Android the HTTP client's TLS comes from these libraries too: they
+    // On Android and iOS the HTTP client's TLS comes from these libraries too: they
     // are linked whenever `dst` has them (only what is used is taken).
-    let android_http = android.is_some_and(|abi| !android_library(abi).is_empty());
+    let ios = for_ios();
+    let android_http = android.is_some_and(|abi| !android_library(abi).is_empty())
+        || ios.is_some_and(|platform| !ios_library(platform).is_empty());
     if uses.sql || uses.server || uses.security || uses.mail || uses.redis || android_http {
         let library = work.path.join("libdestrier_bundled.a");
-        let bytes = match android {
-            Some(abi) => android_library(abi),
-            None if windows => WINDOWS_SQL_LIBRARY,
-            None => SQL_LIBRARY,
+        let bytes = match (android, ios) {
+            (Some(abi), _) => android_library(abi),
+            (_, Some(platform)) => ios_library(platform),
+            _ if windows => WINDOWS_SQL_LIBRARY,
+            _ => SQL_LIBRARY,
         };
+        if bytes.is_empty() && ios.is_some() {
+            return Err(BuildError::Tool(
+                "this `dst` was built without Xcode's iOS SDKs, so it has no SQLite and TLS for \
+                 iOS programs: install Xcode and build `dst` again"
+                    .to_string(),
+            ));
+        }
         if bytes.is_empty() && android.is_some() {
             return Err(BuildError::Tool(
                 "this `dst` was built without the Android NDK, so it has no SQLite and TLS for \
@@ -1193,7 +1284,7 @@ pub fn link_program(
     }
     let allocator_bytes = match android {
         Some(abi) => android_allocator(abi),
-        None if windows => &[],
+        None if windows || ios.is_some() => &[],
         None => ALLOCATOR_LIBRARY,
     };
     if !allocator_bytes.is_empty() {
@@ -1566,6 +1657,20 @@ pub fn cache_key(parts: &[&[u8]]) -> u64 {
         key.add(abi.triple().as_bytes());
         key.add(
             std::env::var("DESTRIER_ANDROID_CC")
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+    }
+    // A program cross-built for iOS is another program.
+    if let Some(platform) = for_ios() {
+        key.add(platform.triple().as_bytes());
+        key.add(
+            std::env::var("DESTRIER_IOS_CC")
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        key.add(
+            std::env::var("DESTRIER_IOS_APP")
                 .unwrap_or_default()
                 .as_bytes(),
         );

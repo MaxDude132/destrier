@@ -1,4 +1,4 @@
-# Phones: Android
+# Phones: Android and iOS
 
 `dst` builds programs and apps for Android phones and tablets from Linux, macOS or Windows. The compiler stays on your computer: it cross-builds for the phone, as it does for [Windows](commands.md#running-and-building). Programs need Android 10 (API level 29) or later, on 64-bit ARM (phones) or 64-bit x86 (the emulator, Chromebooks).
 
@@ -88,3 +88,27 @@ The test suites run with every program built for Android: on the emulator, or on
 - `scripts/android-emulator-tests.sh` runs the cases on the emulator or phone `adb` reaches, then installs a test app and taps it.
 
 CI runs both on every push.
+
+## iOS
+
+iOS programs are built on a Mac with Xcode (its iOS SDKs; `xcode-select`
+chooses which Xcode). `dst` itself runs on the Mac.
+
+```sh
+dst build --target ios-simulator tool.dst   # for the iOS simulator
+dst build --target ios tool.dst             # for iPhones and iPads
+```
+
+Programs run on iOS 15 and later. They use the same runtime as on macOS,
+with Apple's own allocator and the runtime's own HTTP client (iOS has no
+libcurl for programs).
+
+A simulator program runs with `xcrun simctl spawn booted ./tool`; it sees
+the Mac's files, and starts in the folder `DESTRIER_IOS_FOLDER` names
+(pass it as `SIMCTL_CHILD_DESTRIER_IOS_FOLDER=$PWD`).
+
+### Testing on iOS
+
+`DESTRIER_CASES_IOS=1 cargo test --test cases` runs the `run/` cases in the
+booted simulator (`DESTRIER_IOS_SIMULATOR` names another device), as the
+`test (ios simulator)` CI job does.

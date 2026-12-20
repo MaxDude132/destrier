@@ -47,7 +47,8 @@ Usage: dst <command> <file.dst>
        dst migrations make [--name label] <file.dst>
        dst build --target web [--api <url> | --data <folder> [--copy-data]]
                 [--site <url>] <file.dst>
-       dst build --target windows|android|android-x86_64 <file.dst>
+       dst build --target windows|android|android-x86_64|ios|ios-simulator
+                <file.dst>
        dst dev [--port 8000] [--target web] <file.dst>
        dst bundle [--name <name>] [--icon <icon.png>] [--id <id>]
                   [--version <1.0.0>] <app.dst>
@@ -76,8 +77,9 @@ Commands:
            they are rendered, so each path's HTML holds its content;
            --copy-data copies the data folder into the site; --site gives
            the site's address, for absolute canonical links on redirects;
-           --target windows, android (phones) or android-x86_64 (the
-           emulator) builds the program for that system
+           --target windows, android (phones), android-x86_64 (the
+           emulator), ios (iPhones and iPads) or ios-simulator builds the
+           program for that system
   dev      Build a page (or a server with a frontend), serve it, and rebuild
            and reload it each time one of its files is saved; an app of the
            graphics module opens its window instead, closed and opened again
@@ -422,13 +424,23 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
                 let forwarded = vec!["build".to_string(), path.to_string()];
                 return run_with(forwarded);
             }
+            // A program for iPhones and iPads (or, `ios-simulator`, the
+            // simulator), with Xcode on a Mac.
+            (Some(target), [path]) if destrier::ios::Platform::from_target(target).is_some() => {
+                if let Some(platform) = destrier::ios::Platform::from_target(target) {
+                    driver::cross_build_for_ios(platform);
+                }
+                let forwarded = vec!["build".to_string(), path.to_string()];
+                return run_with(forwarded);
+            }
             (Some(other), _)
                 if !["web", "native", "windows"].contains(&other)
-                    && destrier::android::Abi::from_target(other).is_none() =>
+                    && destrier::android::Abi::from_target(other).is_none()
+                    && destrier::ios::Platform::from_target(other).is_none() =>
             {
                 eprintln!(
-                    "error: unknown target `{other}`: use `web`, `native`, `windows`, `android` \
-                     or `android-x86_64`"
+                    "error: unknown target `{other}`: use `web`, `native`, `windows`, `android`, \
+                     `android-x86_64`, `ios` or `ios-simulator`"
                 );
                 return ExitCode::from(2);
             }

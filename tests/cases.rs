@@ -39,6 +39,10 @@
 //! the device or emulator `adb` reaches, from a copy of `tests/cases` there;
 //! with any other value, here, on a system that runs Android programs (Linux
 //! with Android's `/system` folder, see docs/tools/phones.md).
+//!
+//! With `DESTRIER_CASES_IOS` set, on a Mac with Xcode, only the `run/`
+//! cases run, each cross-built with `dst build --target ios-simulator` and
+//! run in the booted iOS simulator (`xcrun simctl spawn`).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -122,6 +126,9 @@ fn under_wine() -> bool {
     std::env::var_os("DESTRIER_CASES_WINE").is_some()
 }
 
+/// Cases that cannot pass in the iOS simulator, and why.
+const NOT_ON_IOS: &[(&str, &str)] = &[];
+
 /// How programs are run on Android, cross-built for it, if they are.
 #[derive(Clone, Copy, PartialEq)]
 enum OnAndroid {
@@ -138,10 +145,19 @@ fn on_android() -> Option<OnAndroid> {
     }
 }
 
+/// Whether programs are cross-built for the iOS simulator and run there
+/// (`xcrun simctl spawn`, on the device DESTRIER_IOS_SIMULATOR names, else
+/// the one booted).
+fn on_ios() -> bool {
+    std::env::var_os("DESTRIER_CASES_IOS").is_some()
+}
+
 /// Why `name` is skipped here, if it is.
 fn skipped(name: &str) -> Option<&'static str> {
     let (system, list) = if under_wine() {
         ("only programs are run under Wine", NOT_UNDER_WINE)
+    } else if on_ios() {
+        ("only programs are run on iOS", NOT_ON_IOS)
     } else if on_android() == Some(OnAndroid::Adb) {
         let found = NOT_ON_ANDROID_DEVICE
             .iter()
@@ -189,7 +205,7 @@ fn main() {
         }
         if let Some(why) = skipped(&name) {
             skipped_count += 1;
-            if !(under_wine() || on_android().is_some()) || name.starts_with("run/") {
+            if !(under_wine() || on_android().is_some() || on_ios()) || name.starts_with("run/") {
                 println!("skipped {name}: {why}");
             }
             continue;
@@ -263,6 +279,9 @@ fn dst_with(root: &Path, command: &str, case: &str, threads: Option<&str>) -> Ou
         && command == "run"
     {
         return run_on_android(root, case, threads, how);
+    }
+    if on_ios() && command == "run" {
+        return run_on_ios(root, case, threads);
     }
     let mut dst = Command::new(env!("CARGO_BIN_EXE_dst"));
     dst.arg(command)
@@ -384,6 +403,53 @@ fn run_on_android(root: &Path, case: &str, threads: Option<&str>, how: OnAndroid
                 .expect("adb runs")
         }
     };
+    let _ = std::fs::remove_file(&program);
+    Outcome {
+        success: output.status.success(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// Cross-builds the case for the iOS simulator and runs it there: the
+/// simulator's programs see the Mac's files, and start in the folder
+/// DESTRIER_IOS_FOLDER names (their own variables are passed with
+/// `SIMCTL_CHILD_` in front).
+fn run_on_ios(root: &Path, case: &str, threads: Option<&str>) -> Outcome {
+    let work = std::env::temp_dir().join(format!("destrier-ios-{}", std::process::id()));
+    std::fs::create_dir_all(&work).expect("the temporary folder is writable");
+    let program = work.join(case.replace('/', "_").replace(".dst", ""));
+    let mut build = Command::new(env!("CARGO_BIN_EXE_dst"));
+    build
+        .args(["build", "--target", "ios-simulator", case])
+        .current_dir(root)
+        .env("DESTRIER_DEV_OUTPUT", &program);
+    let name = case.rsplit('/').next().unwrap_or(case);
+    if name.starts_with("browser_") || name.starts_with("page_") {
+        build.env("DESTRIER_WEB_LAYER", "1");
+    }
+    let built = build.output().expect("the dst binary runs");
+    if !built.status.success() {
+        return Outcome {
+            success: false,
+            stdout: String::new(),
+            stderr: String::from_utf8_lossy(&built.stderr).into_owned(),
+        };
+    }
+    let device = std::env::var("DESTRIER_IOS_SIMULATOR")
+        .ok()
+        .filter(|device| !device.is_empty())
+        .unwrap_or_else(|| "booted".to_string());
+    let mut run = Command::new("xcrun");
+    run.args(["simctl", "spawn", &device])
+        .arg(&program)
+        .current_dir(root)
+        .env("SIMCTL_CHILD_DESTRIER_CHECK_LEAKS", "1")
+        .env("SIMCTL_CHILD_DESTRIER_IOS_FOLDER", root);
+    if let Some(threads) = threads {
+        run.env("SIMCTL_CHILD_DESTRIER_THREADS", threads);
+    }
+    let output = run.output().expect("xcrun runs");
     let _ = std::fs::remove_file(&program);
     Outcome {
         success: output.status.success(),
