@@ -5757,7 +5757,6 @@ typedef int32_t (*IcuDefault)(uint16_t *, int32_t, int *);
 typedef void (*IcuClose)(void *);
 
 static struct {
-    bool loaded;
     IcuOpen open;
     IcuSetMillis set_millis;
     IcuGet get;
@@ -5771,42 +5770,50 @@ static struct {
 // `icu_load`).
 static const char *icu_missing;
 
+static pthread_once_t icu_once = PTHREAD_ONCE_INIT;
+
+static void icu_find(void);
+
+// Zones are often loaded by several threads at once (independent
+// statements run side by side): the functions are found once, before any
+// of them is used.
 static bool icu_load(void) {
-    if (!icu.loaded) {
-        icu.loaded = true;
-        // `icu.dll` from Windows 10 1903; `icuin.dll` before it.
-        HMODULE library = LoadLibraryA("icu.dll");
-        if (library == NULL) {
-            library = LoadLibraryA("icuin.dll");
-        }
-        if (library == NULL) {
-            icu_missing = "Windows keeps no time zone files, and this one has no ICU (icu.dll)";
-            return false;
-        }
-        static const char *const names[] = {
-            "ucal_open", "ucal_setMillis", "ucal_get", "ucal_getTimeZoneTransitionDate",
-            "ucal_getCanonicalTimeZoneID", "ucal_getDefaultTimeZone", "ucal_close",
-        };
-        void *found[7];
-        for (int index = 0; index < 7; index++) {
-            found[index] = (void *)GetProcAddress(library, names[index]);
-            if (found[index] == NULL) {
-                static char message[128];
-                snprintf(message, sizeof message, "this Windows's ICU has no `%s`",
-                         names[index]);
-                icu_missing = message;
-                return false;
-            }
-        }
-        icu.open = (IcuOpen)found[0];
-        icu.set_millis = (IcuSetMillis)found[1];
-        icu.get = (IcuGet)found[2];
-        icu.transition = (IcuTransition)found[3];
-        icu.canonical = (IcuCanonical)found[4];
-        icu.default_zone = (IcuDefault)found[5];
-        icu.close = (IcuClose)found[6];
-    }
+    pthread_once(&icu_once, icu_find);
     return icu_missing == NULL;
+}
+
+static void icu_find(void) {
+    // `icu.dll` from Windows 10 1903; `icuin.dll` before it.
+    HMODULE library = LoadLibraryA("icu.dll");
+    if (library == NULL) {
+        library = LoadLibraryA("icuin.dll");
+    }
+    if (library == NULL) {
+        icu_missing = "Windows keeps no time zone files, and this one has no ICU (icu.dll)";
+        return;
+    }
+    static const char *const names[] = {
+        "ucal_open", "ucal_setMillis", "ucal_get", "ucal_getTimeZoneTransitionDate",
+        "ucal_getCanonicalTimeZoneID", "ucal_getDefaultTimeZone", "ucal_close",
+    };
+    void *found[7];
+    for (int index = 0; index < 7; index++) {
+        found[index] = (void *)GetProcAddress(library, names[index]);
+        if (found[index] == NULL) {
+            static char message[128];
+            snprintf(message, sizeof message, "this Windows's ICU has no `%s`",
+                     names[index]);
+            icu_missing = message;
+            return;
+        }
+    }
+    icu.open = (IcuOpen)found[0];
+    icu.set_millis = (IcuSetMillis)found[1];
+    icu.get = (IcuGet)found[2];
+    icu.transition = (IcuTransition)found[3];
+    icu.canonical = (IcuCanonical)found[4];
+    icu.default_zone = (IcuDefault)found[5];
+    icu.close = (IcuClose)found[6];
 }
 
 // The offset from UTC, in seconds, where `calendar` stands.
@@ -12707,7 +12714,31 @@ static void prepare_thread_stack(void) {
     SetThreadStackGuarantee(&room);
 }
 
+// Any other fault ends the program with its exception code (`dst run`
+// reports it); first it says where, by module and offset, as Windows keeps
+// no core files to look at.
+static LONG CALLBACK crashed(EXCEPTION_POINTERS *exception) {
+    void *address = exception->ExceptionRecord->ExceptionAddress;
+    HMODULE module = NULL;
+    char name[MAX_PATH] = "?";
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)address, &module) &&
+        GetModuleFileNameA(module, name, sizeof name) == 0) {
+        strcpy(name, "?");
+    }
+    const char *file = strrchr(name, '\\');
+    fflush(stdout);
+    fprintf(stderr, "panic: crashed (exception 0x%08lx in %s+0x%llx)\n",
+            (unsigned long)exception->ExceptionRecord->ExceptionCode,
+            file != NULL ? file + 1 : name,
+            (unsigned long long)((char *)address - (char *)module));
+    fflush(stderr);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static void catch_stack_overflow(void) {
+    SetUnhandledExceptionFilter(crashed);
     AddVectoredExceptionHandler(1, stack_overflow);
 }
 #else
