@@ -337,6 +337,10 @@ jobs:
       - name: The app in the iOS simulator
         if: (success() || failure()) && matrix.ios
         run: cargo build && scripts/ios-simulator-app.sh
+      # HTTPS checked by the system's trust store (scripts/ios-simulator-https.sh).
+      - name: HTTPS in the iOS simulator
+        if: (success() || failure()) && matrix.ios
+        run: cargo build && scripts/ios-simulator-https.sh
       - name: The app's screen
         if: always() && matrix.ios
         uses: actions/upload-artifact@v4

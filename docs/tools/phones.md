@@ -103,6 +103,13 @@ Programs run on iOS 15 and later. They use the same runtime as on macOS,
 with Apple's own allocator and the runtime's own HTTP client (iOS has no
 libcurl for programs).
 
+iOS has no certificate file a program can read, so HTTPS, mail, database
+and Redis connections hand the server's certificates to the system, which
+checks them as Safari does: Apple's trusted authorities, the ones the user
+or a device profile added, and revoked or expired certificates. A database
+address naming its own certificate file (`sslrootcert`, `ssl-ca`, `ca`)
+still uses that file.
+
 A simulator program runs with `xcrun simctl spawn booted ./tool`; it sees
 the Mac's files, and starts in the folder `DESTRIER_IOS_FOLDER` names
 (pass it as `SIMCTL_CHILD_DESTRIER_IOS_FOLDER=$PWD`).
@@ -159,3 +166,5 @@ A simulator app needs no signing (it is signed ad hoc).
 booted simulator (`DESTRIER_IOS_SIMULATOR` names another device), as the
 `test (ios simulator)` CI job does; `scripts/ios-simulator-app.sh` then
 installs and starts an app there.
+`scripts/ios-simulator-https.sh` checks that HTTPS trusts a real site and
+refuses bad certificates.

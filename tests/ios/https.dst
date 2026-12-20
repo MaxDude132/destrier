@@ -1,0 +1,10 @@
+// The iOS simulator test of HTTPS (scripts/ios-simulator-https.sh): the
+// system's trust store accepts a real site and refuses bad certificates.
+from http import get
+
+for url in ["https://github.com", "https://expired.badssl.com", "https://wrong.host.badssl.com"] {
+    match get(url) {
+        Failure(error) => print("{url} refused: {error}")
+        _ => print("{url} trusted")
+    }
+}

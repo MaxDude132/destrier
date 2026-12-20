@@ -1366,7 +1366,14 @@ pub fn link_program(
             link.args(["-landroid", "-shared", "-Wl,-soname,libmain.so"]);
         }
     } else if ios.is_some() {
-        link.arg("-ldl");
+        // The system checks servers' certificates (tls.c).
+        link.args([
+            "-ldl",
+            "-framework",
+            "Security",
+            "-framework",
+            "CoreFoundation",
+        ]);
         // An app starts in SDL's UIKit application (DESTRIER_IOS_APP, from
         // `dst bundle --target ios`), which then calls the program.
         if std::env::var_os("DESTRIER_IOS_APP").is_some() {
