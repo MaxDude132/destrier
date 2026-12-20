@@ -89,8 +89,10 @@ fn android_libraries(out: &std::path::Path) {
         ("x86_64", "x86_64-linux-android"),
     ] {
         let archive = out.join(format!("libdestrier_bundled_android_{abi}.a"));
+        let allocator = out.join(format!("libdestrier_alloc_android_{abi}.a"));
         let Some(tools) = &tools else {
             std::fs::write(&archive, b"").expect("OUT_DIR is writable");
+            std::fs::write(&allocator, b"").expect("OUT_DIR is writable");
             continue;
         };
         let script = if cfg!(windows) { ".cmd" } else { "" };
@@ -105,6 +107,28 @@ fn android_libraries(out: &std::path::Path) {
             &["-DDESTRIER_ANDROID", "-fPIC"],
             "Android",
         );
+        // mimalloc, as for every native program: Android's own allocator
+        // maps and unmaps each large block, which made growing lists some
+        // thousand times slower.
+        let object = out.join(format!("android-{abi}-mimalloc.o"));
+        let status = std::process::Command::new(&compiler)
+            .args(["-c", "-O3", "-w", "-fPIC", "-fno-omit-frame-pointer"])
+            .args(["-DMI_DEBUG=0", "-DMI_BUILD_RELEASE", "-DNDEBUG"])
+            .arg("-Iruntime/mimalloc/include")
+            .arg("runtime/mimalloc/src/static.c")
+            .arg("-o")
+            .arg(&object)
+            .status()
+            .expect("the NDK's Clang runs");
+        assert!(status.success(), "compiling mimalloc for Android failed");
+        let _ = std::fs::remove_file(&allocator);
+        let status = std::process::Command::new(&archiver)
+            .arg("rcs")
+            .arg(&allocator)
+            .arg(&object)
+            .status()
+            .expect("the archiver runs");
+        assert!(status.success(), "archiving mimalloc for Android failed");
     }
 }
 

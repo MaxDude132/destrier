@@ -62,6 +62,61 @@ const NOT_UNDER_WINE: &[(&str, &str)] = &[
 /// Cases that cannot pass on Android, and why.
 const NOT_ON_ANDROID: &[(&str, &str)] = &[];
 
+/// Cases that cannot pass on an Android device or emulator (through `adb`),
+/// and why: they write under `/tmp`, which Android has not (they pass on
+/// Android's C library on Linux, DESTRIER_CASES_ANDROID=1).
+const NOT_ON_ANDROID_DEVICE: &[(&str, &str)] = &[
+    ("run/atomic.dst", "writes under /tmp, which Android has not"),
+    (
+        "run/atomic_failure.dst",
+        "writes under /tmp, which Android has not",
+    ),
+    (
+        "run/atomic_panic.dst",
+        "writes under /tmp, which Android has not",
+    ),
+    (
+        "run/collecting_failures.dst",
+        "writes under /tmp, which Android has not",
+    ),
+    (
+        "run/files_and_effects.dst",
+        "writes under /tmp, which Android has not",
+    ),
+    (
+        "run/folders_and_files.dst",
+        "writes under /tmp, which Android has not",
+    ),
+    (
+        "run/i18n_catalogs.dst",
+        "writes under /tmp, which Android has not",
+    ),
+    (
+        "run/i18n_server.dst",
+        "writes under /tmp, which Android has not",
+    ),
+    (
+        "run/keyed_items.dst",
+        "writes under /tmp, which Android has not",
+    ),
+    (
+        "run/language_gaps.dst",
+        "writes under /tmp, which Android has not",
+    ),
+    (
+        "run/run_program.dst",
+        "runs programs in /tmp, which Android has not",
+    ),
+    (
+        "run/with_parallel.dst",
+        "writes under /tmp, which Android has not",
+    ),
+    (
+        "run/with_temporary_folder.dst",
+        "writes under /tmp, which Android has not",
+    ),
+];
+
 /// Whether programs are run under Wine, cross-built for Windows.
 fn under_wine() -> bool {
     std::env::var_os("DESTRIER_CASES_WINE").is_some()
@@ -87,6 +142,15 @@ fn on_android() -> Option<OnAndroid> {
 fn skipped(name: &str) -> Option<&'static str> {
     let (system, list) = if under_wine() {
         ("only programs are run under Wine", NOT_UNDER_WINE)
+    } else if on_android() == Some(OnAndroid::Adb) {
+        let found = NOT_ON_ANDROID_DEVICE
+            .iter()
+            .find(|(case, _)| *case == name)
+            .map(|(_, why)| *why);
+        if found.is_some() {
+            return found;
+        }
+        ("only programs are run on Android", NOT_ON_ANDROID)
     } else if on_android().is_some() {
         ("only programs are run on Android", NOT_ON_ANDROID)
     } else {
