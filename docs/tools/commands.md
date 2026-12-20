@@ -34,7 +34,7 @@
 | --- | --- |
 | `dst check file.dst` | Type checks the program and prints the type inferred for every binding and the signature of every declaration. Exits with code 1 on errors |
 | `dst graph file.dst` | Prints each function's effects and the dependency graph of every block: what each statement acts on and what it waits for (see [Effects and concurrency in depth](../language/effects.md#seeing-the-graph)) |
-| `dst fix files or folders` | Applies the fixes the compiler suggests, such as `?` to `!` on a value that can fail (spec item 100); a folder means every `.dst` and `.md` file in it, and in Markdown the code of each `destrier` block is fixed |
+| `dst fix files or folders` | Applies the fixes the compiler suggests, such as `?` to `!` on a value that can fail (spec item 100); a folder means every `.dst` and `.md` file in it, and in Markdown the code of each `destrier` block is fixed. A `.dst` file that does not parse is named with its errors and left as it is, and the exit code is 1 |
 | `dst format [--check] files or folders` | Rewrites files in the one Destrier style; with `--check`, lists the files that would change and exits with code 1 if any (see [Formatting](format.md)) |
 | `dst test [file or folder] [--match words] [--jobs n]` | Runs every function marked `@test` in the `.dst` files below the folder (default: the current one), each in its own process with fresh databases, several at once; exits with code 1 if any failed (see [Testing](testing.md)) |
 | `dst lsp` | The language server, for editors (see [Editors](editors.md)) |

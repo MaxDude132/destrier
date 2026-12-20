@@ -5096,6 +5096,11 @@ static void graphics_serve(void) {
                 free(pasted);
                 graphics_send(event);
                 free(event);
+            } else if (strcmp(kind, "persist") == 0 || strcmp(kind, "persisted") == 0) {
+                // Saved data is files of the app's data folder: kept already.
+                char event[64];
+                snprintf(event, sizeof event, "persisted\n%lld\n1", number);
+                graphics_send(event);
             } else if (strcmp(kind, "load") == 0) {
                 FILE *file = fopen(path, "rb");
                 char *event = NULL;

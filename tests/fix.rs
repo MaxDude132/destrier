@@ -150,29 +150,37 @@ fun card(title: String, body: String, more: List<Html<String>>) -> Html<String> 
     ])
 }
 "#;
-    let after = r#"from browser import Html, div, h2, p, a, input, unsafe_html, attribute
+    // The elements with a widget are rewritten into widgets as well; the
+    // rest is left (spec item 221).
+    let after = r#"from ui import Ui, Style, heading, link, text_field, column
+from browser import div, p, unsafe_html, attribute
 
-fun card(title: String, body: String, more: List<Html<String>>) -> Html<String> {
+fun card(title: String, body: String, more: List<Ui<String>>) -> Ui<String> {
     div(
         classes = "card",
         aria = Map("label" -> "Post"),
         data = Map("id" -> "7"),
         attributes = [attribute("lang", "en")],
     ) {
-        h2 { title }
+        heading(title, level = 2)
         p(on_click = "open") {
             "Read"
-            a(href = "/post") { "more" }
+            link("more", to = "/post")
         }
-        input(classes = "search")
+        text_field("", style = search_style())
         unsafe_html(body, tag = "article", classes = "prose")
-        div(children = more)
+        column(items = more)
     }
+}
+
+// The look of the CSS class "search", written by `dst fix`: fill it in.
+fun search_style() -> Style {
+    Style()
 }
 "#;
     let (fixed, count) = fix_destrier(&path, before);
     assert_eq!(fixed, after);
-    assert_eq!(count, 7);
+    assert_eq!(count, 11);
     assert_eq!(fix_destrier(&path, &fixed), (after.to_string(), 0));
 }
 
@@ -338,9 +346,10 @@ fun view(name: String) -> Ui<String> {
 }
 
 #[test]
-fn keeps_a_page_with_an_element_that_has_no_widget() {
-    // Rewritten whole or not at all: a cell spanning two columns has no
-    // widget, so the table stays as it is.
+fn leaves_an_element_that_has_no_widget_and_rewrites_the_rest() {
+    // A cell spanning two columns has no widget, so the table stays as it
+    // is, its rows and cells with it, and the rest is rewritten (issue
+    // #240; until then the whole file was kept).
     let path = place("kept-widgets");
     let before = r#"from browser import Html, div, h1, table, tr, td
 
@@ -355,7 +364,22 @@ fun view(rows: List<String>) -> Html<String> {
     }
 }
 "#;
-    assert_eq!(fix_destrier(&path, before), (before.to_string(), 0));
+    let after = r#"from ui import Ui, heading, column
+from browser import table, tr, td
+
+fun view(rows: List<String>) -> Ui<String> {
+    column {
+        heading("Rows")
+        table {
+            for row in rows {
+                tr { td(colspan = 2) { row } }
+            }
+        }
+    }
+}
+"#;
+    assert_eq!(fix_destrier(&path, before), (after.to_string(), 2));
+    assert_eq!(fix_destrier(&path, after), (after.to_string(), 0));
 }
 
 #[test]
@@ -574,4 +598,144 @@ fun card_style() -> Style {
 }
 "##;
     assert_eq!(fix_destrier(&path, before), (after.to_string(), 2));
+}
+
+#[test]
+fn says_when_a_file_does_not_parse() {
+    // Issue #243: not "nothing to fix" and exit code 0.
+    let file = place("unparsed");
+    std::fs::write(&file, "fun f() -> Int { 1 2 }\n").unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_dst"))
+        .arg("fix")
+        .arg(file.parent().unwrap())
+        .output()
+        .unwrap();
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{errors}");
+    assert!(errors.contains("expected a new line"), "{errors}");
+    assert!(
+        errors.contains("main.dst` was not fixed: it does not parse"),
+        "{errors}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "fun f() -> Int { 1 2 }\n"
+    );
+}
+
+#[test]
+fn fixes_a_span_given_its_pieces_as_a_list() {
+    // Issue #242: `children =` is the same as pieces in its block.
+    let path = place("span-children");
+    let before = r#"from browser import Html, span, strong
+
+fun list_of(names: List<String>) -> Html<String> {
+    fun one(name: String) -> Html<String> { strong { name } }
+    span(children = names.map(one))
+}
+"#;
+    let after = r#"from ui import Ui, text, row
+
+fun list_of(names: List<String>) -> Ui<String> {
+    fun one(name: String) -> Ui<String> { text(name, bold = true) }
+    row(items = names.map(one))
+}
+"#;
+    assert_eq!(fix_destrier(&path, before), (after.to_string(), 2));
+}
+
+#[test]
+fn fixes_inline_style_texts_into_styles() {
+    // Issue #241: what has a `Style` field is carried over, an interpolated
+    // number of pixels too, and the classes' style merged under it.
+    let path = place("inline-style");
+    let before = r##"from browser import Html, div
+
+fun view() -> Html<String> {
+    div(style = "color: red; padding: 8px; opacity: 1; line-height: 1.5") { "hi" }
+}
+
+fun meter(filled: Int) -> Html<String> {
+    div(classes = "bar", style = "height: {filled}px; width: {filled}%") { "x" }
+}
+"##;
+    let after = r##"from ui import Ui, Color, Style, column
+
+fun view() -> Ui<String> {
+    column(
+        style = Style(color = Color.hex("#ff0000"), padding = 8, opacity = 1.0, line_height = 1.5),
+    ) { "hi" }
+}
+
+fun meter(filled: Int) -> Ui<String> {
+    column(style = bar_style().merge(Style(height = filled))) { "x" }
+}
+
+// The look of the CSS class "bar", written by `dst fix`: fill it in.
+fun bar_style() -> Style {
+    Style()
+}
+"##;
+    assert_eq!(fix_destrier(&path, before), (after.to_string(), 2));
+}
+
+#[test]
+fn fixes_classes_chosen_by_if_or_match_or_made_from_values() {
+    // Issue #240: classes chosen by an `if` or a `match` become the same
+    // choice over styles; a class made from a value is left out (with a
+    // note), the written-out ones kept.
+    let path = place("chosen-classes");
+    let before = r#"from browser import Html, div, span, h1
+
+fun view(on: Bool, kind: String) -> Html<String> {
+    div(classes = if on { "a" } else { "b" }) {
+        span(classes = "card card-{kind}") { "there" }
+        h1(classes = match kind {
+            "big" => "large"
+            _ => "small"
+        }) { "Title" }
+    }
+}
+"#;
+    let after = r#"from ui import Ui, Style, text, heading, column
+
+fun view(on: Bool, kind: String) -> Ui<String> {
+    column(style = if on { a_style() } else { b_style() }) {
+        text("there", style = card_style())
+        heading(
+            "Title",
+            style = match kind {
+                "big" => large_style()
+                _ => small_style()
+            },
+        )
+    }
+}
+
+// The look of the CSS class "card", written by `dst fix`: fill it in.
+fun card_style() -> Style {
+    Style()
+}
+
+// The look of the CSS class "large", written by `dst fix`: fill it in.
+fun large_style() -> Style {
+    Style()
+}
+
+// The look of the CSS class "small", written by `dst fix`: fill it in.
+fun small_style() -> Style {
+    Style()
+}
+
+// The look of the CSS class "a", written by `dst fix`: fill it in.
+fun a_style() -> Style {
+    Style()
+}
+
+// The look of the CSS class "b", written by `dst fix`: fill it in.
+fun b_style() -> Style {
+    Style()
+}
+"#;
+    assert_eq!(fix_destrier(&path, before), (after.to_string(), 3));
 }

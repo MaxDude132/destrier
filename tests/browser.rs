@@ -2176,6 +2176,19 @@ fn app_drawn_with(folder: &Path, file: &str, steps: &str, drawer: &str) -> Vec<S
 /// `app_drawn_with`, its local storage holding `storage` (a JSON object) at
 /// the start; the last line shows what it holds at the end.
 fn app_stored(folder: &Path, file: &str, steps: &str, drawer: &str, storage: &str) -> Vec<String> {
+    app_run(folder, file, steps, drawer, storage, "")
+}
+
+/// `app_stored`, the browser answering `persist` as `persist` says
+/// ("granted", "refused", or "" for a browser without the Storage API).
+fn app_run(
+    folder: &Path,
+    file: &str,
+    steps: &str,
+    drawer: &str,
+    storage: &str,
+    persist: &str,
+) -> Vec<String> {
     let built = dst(folder, &["build", "--target", "web", file]);
     assert!(
         built.status.success(),
@@ -2192,6 +2205,7 @@ fn app_stored(folder: &Path, file: &str, steps: &str, drawer: &str, storage: &st
         .arg(steps)
         .arg(drawer)
         .env("APP_STORAGE", storage)
+        .env("APP_PERSIST", persist)
         .output()
         .expect("node runs");
     assert!(
@@ -2901,4 +2915,87 @@ app.start()
         shown.last().unwrap().contains("About Demo</h1>"),
         "{shown:?}"
     );
+}
+
+#[test]
+fn an_app_in_a_page_asks_to_keep_its_data_for_good() {
+    // Issue #237: `persist` asks the browser (navigator.storage.persist);
+    // a browser without the Storage API answers false.
+    if !tools() {
+        return;
+    }
+    let work = work("persist-app");
+    std::fs::write(
+        work.join("kept.dst"),
+        r#"from graphics import App, Scene, Step, scene, persist, persisted, title
+
+enum Msg {
+    Asked { kept: Bool }
+    Read { kept: Bool }
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    scene {}
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Asked { kept } => Step(state, [title("asked {kept}"), persisted(Msg.Read)])
+        Msg.Read { kept } => Step(state, [title("read {kept}")])
+    }
+}
+
+App(0, draw, update, run = [persist(Msg.Asked)]).start()
+"#,
+    )
+    .unwrap();
+    for (persist, answer) in [("granted", "true"), ("refused", "false"), ("", "false")] {
+        let shown = app_run(&work, "kept.dst", "[]", "webgpu", "{}", persist);
+        // (Only the last title is shown: `read` is asked for once `persist`
+        // answered.)
+        let titles: Vec<&String> = shown
+            .iter()
+            .filter(|line| line.starts_with("title "))
+            .collect();
+        assert!(
+            titles
+                .iter()
+                .any(|line| line.starts_with(&format!("title read {answer}"))),
+            "{persist}: {shown:?}"
+        );
+    }
+}
+
+#[test]
+fn a_widgets_page_asks_to_keep_its_data_for_good() {
+    // Issue #237, in a page of widgets: the test page has no Storage API,
+    // so the browser answers false, as an older browser does.
+    if !tools() {
+        return;
+    }
+    let work = work("persist-page");
+    std::fs::write(
+        work.join("kept.dst"),
+        r#"from ui import App, Ui, Step, column, text, persist
+
+fun view(kept: String) -> Ui<String> {
+    column {
+        text("kept: {kept}")
+    }
+}
+
+fun update(kept: String, message: String) -> Step<String, String> {
+    Step(message)
+}
+
+fun answered(kept: Bool) -> String {
+    "{kept}"
+}
+
+App("not asked", view, update, run = [persist(answered)]).start()
+"#,
+    )
+    .unwrap();
+    let shown = page(&work, "kept.dst", "[]");
+    assert!(shown.last().unwrap().contains("kept: false"), "{shown:?}");
 }

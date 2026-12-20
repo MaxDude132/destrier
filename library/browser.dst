@@ -2289,6 +2289,9 @@ enum Command<M> {
     Save { key: String, value: String }
     Load { key: String, done: (String?) -> M }
     Remove { key: String }
+    // Asks the browser to keep the site's data for good (`ask`), or reads
+    // whether it does, and sends `done` of the answer.
+    Persist { ask: Bool, done: (Bool) -> M }
     Title { text: String }
     Go { url: String }
     Replace { url: String }
@@ -2350,6 +2353,24 @@ fun load<M>(key: String, done: (String?) -> M) -> Command<M> {
 
 fun remove<M>(key: String) -> Command<M> {
     Command.Remove(key)
+}
+
+// Asks the browser to keep this site's saved data for good, and sends
+// `done(true)` when it now does. Browsers may otherwise clear local
+// storage: Safari after 7 days without a visit, others when the device is
+// short of space. Each browser decides on its own (Chrome from how much
+// the site is used, Firefox may ask the person, Safari more readily for a
+// site added to the Home Screen), so `false` is a normal answer, and the
+// request can be made again later, such as on the next start. A browser
+// without the Storage API answers `false`.
+fun persist<M>(done: (Bool) -> M) -> Command<M> {
+    Command.Persist(true, done)
+}
+
+// Sends `done(true)` when the browser already keeps this site's data for
+// good, without asking.
+fun persisted<M>(done: (Bool) -> M) -> Command<M> {
+    Command.Persist(false, done)
 }
 
 // Sets the page's title.
@@ -2983,9 +3004,9 @@ private fun escape(text: String) -> String {
 // The page's script and the program talk in text. The script sends an event
 // as lines: `start\n<url>`, `url\n<url>` (the URL changed),
 // `event <id>\n<value>`, `fetched <id>\n<status>\n<body>`, `timer <id>`,
-// `loaded <id>\n<0 or 1>\n<value>`. The program answers with
-// JSON: `{"view": <node>, "run": [<command>...]}` where a node is a string
-// (text), `[tag, {attributes}, [children]]` or, for `unsafe_html`,
+// `loaded <id>\n<0 or 1>\n<value>`, `persisted <id>\n<0 or 1>`. The program
+// answers with JSON: `{"view": <node>, "run": [<command>...]}` where a node
+// is a string (text), `[tag, {attributes}, [children]]` or, for `unsafe_html`,
 // `[tag, {attributes}, {"html": markup}]`, and an event attribute
 // `"on:click": 3` names handler 3 of this view.
 
@@ -3109,11 +3130,15 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
             }
             _ => none
         }
+        "persisted" => match running.waiting.get(number) {
+            Command.Persist { done, .. } => done(rest.get(0) ?? "" == "1")
+            _ => none
+        }
         _ => none
     }
     // Only an answer to a command ends its wait: an event's number names a
     // handler, not a command (issue #205).
-    answered = kind == "fetched" || kind == "timer" || kind == "loaded"
+    answered = kind == "fetched" || kind == "timer" || kind == "loaded" || kind == "persisted"
     waiting = if answered { running.waiting.without(number) } else { running.waiting }
     match message {
         none => Reacted(running.with(waiting = waiting), "")
@@ -3304,6 +3329,9 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
             ["do" -> text_json("load"), "id" -> number, "key" -> text_json(key)],
         )
         Command.Remove { key } => object(["do" -> text_json("remove"), "key" -> text_json(key)])
+        Command.Persist { ask, .. } => object(
+            ["do" -> text_json(if ask { "persist" } else { "persisted" }), "id" -> number],
+        )
         Command.Title { text } => object(["do" -> text_json("title"), "text" -> text_json(text)])
         Command.Go { url } => object(["do" -> text_json("go"), "url" -> text_json(url)])
         Command.Replace { url } => object(["do" -> text_json("replace"), "url" -> text_json(url)])

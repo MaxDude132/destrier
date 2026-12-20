@@ -276,6 +276,7 @@ A `Style` sets how a widget looks and takes room. Every field is optional: a sty
 | `hover`, `pressed`, `focused`, `disabled` | Styles laid over this one in those states |
 | `columns`, `min_column` | A grid's number of columns, or as many columns at least `min_column` pixels wide as fit |
 | `narrow`, `wide` | Styles laid over this one on screens narrower than the theme's `narrow` width (600) or at least its `wide` width (1,024) |
+| `order`, `hidden` | Where the widget goes among its siblings (lowest first, 0 when not set, the order written among equals), and whether it is left out, taking no room. Set in `narrow` or `wide`, they move a widget or show it only at some widths: `Style(narrow = Style(order = 1))` puts it after the others on phones, `Style(hidden = true, narrow = Style(hidden = false))` shows it only there |
 
 The fields used most are also arguments of the widgets themselves (`column(gap = 12, padding = 24)`), laid over `style`. A look used in many places is a function, and `merge` or `with` change it:
 

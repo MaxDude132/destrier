@@ -198,8 +198,20 @@ const gl = new Proxy(
   { get: (target, key) => (key in target ? target[key] : () => ({})) },
 );
 
+// The Storage API, when APP_PERSIST says what the browser answers
+// ("granted" or "refused"); none otherwise, as in an older browser.
+const persist = process.env.APP_PERSIST;
+const storageApi = persist
+  ? {
+      storage: {
+        persist: async () => persist === "granted",
+        persisted: async () => persist === "granted",
+      },
+    }
+  : {};
 Object.defineProperty(globalThis, "navigator", {
-  value: drawer === "webgl2" ? {} : {
+  value: drawer === "webgl2" ? { ...storageApi } : {
+    ...storageApi,
     gpu: {
       requestAdapter: async () => ({ requestDevice: async () => device }),
       getPreferredCanvasFormat: () => "bgra8unorm",

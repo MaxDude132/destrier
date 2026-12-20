@@ -120,6 +120,17 @@ function wasi(memory, out) {
 // or the browser does not draw them. A `<foreignObject>`'s children are HTML
 // again.
 
+// Whether the browser keeps the site's data for good, asking it to when
+// `ask` (navigator.storage.persist), or only reading it (persisted).
+// false where there is no Storage API (or it fails).
+function storageKept(ask) {
+  const storage = globalThis.navigator?.storage;
+  const read = storage && (ask ? storage.persist : storage.persisted);
+  return (read ? Promise.resolve().then(() => read.call(storage)) : Promise.resolve(false))
+    .then((kept) => kept === true)
+    .catch(() => false);
+}
+
 const SVG = "http://www.w3.org/2000/svg";
 
 // Whether a child of `parent` named `tag` is an SVG element.
@@ -510,6 +521,12 @@ function perform(command, send, replay) {
     }
     case "remove":
       localStorage.removeItem(command.key);
+      break;
+    case "persist":
+    case "persisted":
+      storageKept(command.do === "persist").then((kept) =>
+        send(`persisted ${command.id}\n${kept ? 1 : 0}`),
+      );
       break;
     case "title":
       document.title = command.text;
@@ -1278,6 +1295,11 @@ async function runApp(instance, memory, root, settings) {
         const reading = navigator.clipboard?.readText?.();
         if (reading) reading.then(answer, () => answer(""));
         else queueMicrotask(() => answer(""));
+      } else if (kind === "persist" || kind === "persisted") {
+        storageKept(kind === "persist").then((kept) => {
+          send(`persisted\n${number}\n${kept ? 1 : 0}`);
+          requestAnimationFrame(show);
+        });
       } else if (kind === "load") {
         const found = localStorage.getItem(key);
         queueMicrotask(() => {

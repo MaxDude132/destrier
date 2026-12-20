@@ -69,7 +69,8 @@ impl ClassLook {
     }
 }
 
-fn note_names(value: &str, used: &mut Vec<&'static str>) {
+/// The ui names (`Color`, `Border`...) a written value uses.
+pub fn note_names(value: &str, used: &mut Vec<&'static str>) {
     for name in ["Color", "Border", "Align", "Justify", "TextAlign"] {
         if (value.starts_with(name) || value.contains(&format!("{name}."))) && !used.contains(&name)
         {
@@ -260,8 +261,21 @@ fn read_rules(text: &str, media: Option<&str>, found: &mut Vec<Rule>) {
     }
 }
 
+/// The declarations of an inline `style` text (`color: red; padding: 8px`),
+/// as properties and values.
+pub fn inline_declarations(text: &str) -> Vec<(String, String)> {
+    text.split(';')
+        .filter_map(|declaration| {
+            let (property, value) = declaration.split_once(':')?;
+            let value = value.trim().trim_end_matches("!important").trim();
+            Some((property.trim().to_ascii_lowercase(), value.to_string()))
+        })
+        .filter(|(property, value)| !property.is_empty() && !value.is_empty())
+        .collect()
+}
+
 /// A declaration as `Style` fields; empty when it has none.
-fn declaration(property: &str, value: &str) -> Vec<(String, String)> {
+pub fn declaration(property: &str, value: &str) -> Vec<(String, String)> {
     let one = |name: &str, written: Option<String>| -> Vec<(String, String)> {
         written
             .map(|written| vec![(name.to_string(), written)])
