@@ -1,0 +1,84 @@
+// Inputs: text fields and areas, checkboxes, choices and sliders, kept in
+// the state (`value` in, `on_change` out); tested by name, as HTML, and in
+// a window with the mouse and the keyboard (focus, caret, selection,
+// clipboard).
+from ui import App, Ui, Step, FieldKind, Key, column, row, text_field, text_area, checkbox, choice, slider, button, text
+
+enum Msg {
+    Name { text: String }
+    Password { text: String }
+    Notes { text: String }
+    Agreed { on: Bool }
+    Size { option: String }
+    Volume { level: Float }
+    Saved
+}
+
+class Form {
+    name: String = ""
+    password: String = ""
+    notes: String = ""
+    agreed: Bool = false
+    size: String = "m"
+    volume: Float = 50.0
+    saved: Int = 0
+}
+
+fun view(form: Form) -> Ui<Msg> {
+    error = if form.name.length() > 8 { "Too long" } else { "" }
+    column(gap = 12, padding = 20) {
+        text_field(form.name, on_change = Msg.Name, label = "Name", placeholder = "Your name", on_submit = Msg.Saved, error = error, id = "name")
+        text_field(form.password, on_change = Msg.Password, kind = FieldKind.Password, label = "Password")
+        text_area(form.notes, on_change = Msg.Notes, label = "Notes", lines = 3)
+        checkbox(form.agreed, on_change = Msg.Agreed, label = "I agree")
+        choice(form.size, ["s", "m", "l"], on_change = Msg.Size, label = "Size", names = Map("s" -> "Small", "m" -> "Medium", "l" -> "Large"))
+        slider(form.volume, on_change = Msg.Volume, label = "Volume", step = 10.0)
+        button("Save", on_click = Msg.Saved, enabled = form.agreed)
+    }
+}
+
+fun update(form: Form, message: Msg) -> Step<Form, Msg> {
+    match message {
+        Msg.Name { text } => Step(form.with(name = text))
+        Msg.Password { text } => Step(form.with(password = text))
+        Msg.Notes { text } => Step(form.with(notes = text))
+        Msg.Agreed { on } => Step(form.with(agreed = on))
+        Msg.Size { option } => Step(form.with(size = option))
+        Msg.Volume { level } => Step(form.with(volume = level))
+        Msg.Saved => Step(form.with(saved = form.saved + 1))
+    }
+}
+
+app = App(Form(), view, update)
+test = app.test()
+print(test.ui_text())
+
+// By name: its id or its label.
+filled = test.type_into("name", "Ada").type_into("Notes", "one\ntwo").check("I agree").choose("Size", "l").slide("Volume", 80.0).submit("name")
+print(filled.ui_text())
+print(filled.state.saved)
+print(filled.html().split("</style>").get(1) ?? "")
+
+// In a window: a click in the name field puts the caret there; typing,
+// moving, selecting, deleting and the clipboard work as in any text box.
+window = test.window(400.0, 600.0)
+typed = window.tap(40.0, 60.0).type_text("Grace").press(Key.Left).press(Key.Left).press(Key.Backspace).type_text("A")
+print(typed.state().name)
+selected = typed.press(Key.Letter("a"), shortcut = true).press(Key.Letter("c"), shortcut = true)
+print(selected.clipboard)
+print(selected.press(Key.Right).press(Key.Letter("v"), shortcut = true).state().name)
+print(selected.press(Key.Enter).state().saved)
+// Tab goes on to the password field: shown as dots.
+secret = typed.press(Key.Tab).type_text("hush")
+print(secret.state().password)
+print(secret.text().contains("\"••••\""))
+// Enter in the text area starts a line.
+noted = typed.press(Key.Tab).press(Key.Tab).type_text("a").press(Key.Enter).type_text("b")
+print(noted.state().notes)
+// The checkbox, an option, and the slider dragged to its end.
+print(window.tap(30.0, 317.0).state().agreed)
+print(window.tap(30.0, 434.0).state().size)
+print(window.drag(30.0, 490.0, 400.0, 490.0).state().volume)
+// The arrows on the focused choice.
+print(window.tap(30.0, 400.0).press(Key.Down).state().size)
+print(window.text())

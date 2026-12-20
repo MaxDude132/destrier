@@ -1,0 +1,27 @@
+// Input methods in a window: what one composes shows at the caret,
+// underlined, until it is typed; the window tells the input methods where
+// the focused field is.
+from ui import App, Ui, Step, column, text_field
+
+enum Msg {
+    Changed { value: String }
+}
+
+fun view(value: String) -> Ui<Msg> {
+    column(padding = 0) {
+        text_field(value, on_change = Msg.Changed, label = "Name")
+    }
+}
+
+fun update(value: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Changed { value: changed } => Step(changed)
+    }
+}
+
+window = App("ab", view, update).test().window(300.0, 200.0).tap(100.0, 40.0)
+composing = window.compose("にほ")
+print(composing.text())
+typed = composing.type_text("日本")
+print(typed.state())
+print(typed.text())

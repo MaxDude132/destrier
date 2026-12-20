@@ -2708,6 +2708,16 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         used: bool,
         tail: bool,
     ) -> Result<Value<'ctx>> {
+        // `if ui_target() == 0 { desktop } else { page }` in `ui`: the
+        // browser build never runs the desktop part, so it is not compiled
+        // (nor the graphics engine it would bring in).
+        if self.web
+            && is_desktop_test(condition)
+            && let Some(branch) = else_branch
+        {
+            self.state().tail = tail;
+            return self.lower_expression(branch, used);
+        }
         self.push_scope();
         let then_start = self.append_block("if.then");
         let else_start = self.append_block("if.else");
@@ -3373,4 +3383,22 @@ pub(super) fn collect_names(expression: &Expression, names: &mut Vec<String>) {
         | ExpressionKind::None
         | ExpressionKind::Unit => {}
     }
+}
+
+/// `ui_target() == 0`: whether the program runs natively in a window.
+fn is_desktop_test(condition: &Expression) -> bool {
+    let ExpressionKind::Binary {
+        operator: crate::syntax::BinaryOperator::Equal,
+        left,
+        right,
+    } = &condition.kind
+    else {
+        return false;
+    };
+    let ExpressionKind::Call { callee, arguments } = &left.kind else {
+        return false;
+    };
+    arguments.is_empty()
+        && matches!(&callee.kind, ExpressionKind::Name(name) if name == "ui_target" || name.ends_with(".ui_target"))
+        && matches!(right.kind, ExpressionKind::Integer(0))
 }

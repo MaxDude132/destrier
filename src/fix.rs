@@ -29,6 +29,24 @@ pub fn fix_destrier(path: &Path, text: &str) -> (String, usize) {
         text = migrated;
         applied += count;
     }
+    match crate::widgets_fix::migrate(&text, &root) {
+        Some(crate::widgets_fix::Migrated::Done(migrated, count)) => {
+            text = migrated;
+            applied += count;
+        }
+        Some(crate::widgets_fix::Migrated::Kept(kept)) => {
+            // The file keeps its browser elements: written as widgets by
+            // hand, with what has none (spec item 203).
+            for (span, why) in kept {
+                let line = text[..span.start.min(text.len())].matches('\n').count() + 1;
+                eprintln!(
+                    "note: {}:{line}: kept the HTML elements of this file: {why}",
+                    path.display()
+                );
+            }
+        }
+        None => {}
+    }
     for _ in 0..ROUNDS {
         let (fixes, count) = fixes_for(path, &text, &root);
         if fixes.is_empty() {

@@ -88,8 +88,11 @@ built spinning_cube-web
 | `width`, `height` | The window's size in logical pixels; default 800 by 600. In a page the canvas fills the page. |
 | `on_frame` | `(Float) -> M`: a message each frame (about 60 a second), with the seconds since the last one. Without it, the app is drawn again only after an event, and an idle app uses no CPU. |
 | `on_key_down`, `on_key_up` | `(Key) -> M`: a key pressed or released (repeats are left out). |
+| `on_key` | `(KeyPress) -> M`: every key press, repeats included, with the keys held: `KeyPress(key, shift, control, alt, meta, repeat)`; `press.shortcut()` is Control, or Command on a Mac. For text editing and shortcuts. |
+| `on_text` | `(String) -> M`: text typed, as the system's keyboard layout makes it (accents and capitals included); not sent for shortcuts. |
 | `on_pointer_down`, `on_pointer_up`, `on_pointer_move` | `(Point) -> M`: the mouse or a finger, in logical pixels from the top left. |
-| `on_resize` | `(Size) -> M`: the window or page changed size. |
+| `on_resize` | `(Size) -> M`: the window or page's size, once as the app starts (before `on_show`, and before the first frame), then each time it changes. |
+| `on_wheel` | `(Point) -> M`: the mouse wheel or a touchpad turned, by so many pixels: a positive `y` asks to scroll down, a positive `x` to the right (a wheel's notch is about 50 pixels on the desktop; a page gives the browser's). `on_wheel_at` takes `(Point, Point) -> M`, with where the pointer is first. |
 | `on_show`, `on_hide` | `M`: the app was shown (once as it starts, then each time it comes back) or hidden: the window minimized or restored, the page's tab left or opened again, the phone locked. The window closing and the page going away are hidden too: the last moment to `save`. Sounds wait while the app is hidden, and the first frame after it comes back gives a frame's seconds, not the time away. |
 | `every` | `(S) -> List<Every<M>>`: the repeating timers the state wants, read after each update; `Every(1000, Msg.Tick)` sends `Msg.Tick` every second. A timer runs while the state asks for it, at a steady rate (each tick a period after the last was due), without `on_frame`, and with no burst of missed ticks after the app was hidden. Between ticks an app without `on_frame` uses no CPU. |
 | `run` | Commands done as the app starts, as if `update` had given them (`run = [load("save", Msg.Loaded)]`). |
@@ -104,7 +107,40 @@ built spinning_cube-web
 - `play(file)`, `stop(channel)` and `volume(level)` of the [sound](sound.md) module: sounds and music;
 - `save(key, value)`, `load(key, done)` and `remove(key)`: data kept between runs (see below);
 - `after(milliseconds, message)`: sends `message` once, later (the same as a page's `after`);
+- `copy(text)` and `paste(done)`: put text on the system's clipboard, and read it (`done` gets `""` when it holds none, or when a page is not allowed to read it);
+- `fetch(url, done, method, body, headers)`: an HTTP request, as a page's `fetch`: `done` gets a `Fetched` (its `status` and `body`, or status 0 and the `problem`). It runs beside the app, which keeps drawing meanwhile. In a page the browser sends it; in a window the URL needs its server (`https://...`). A test lists the waiting fetches with `fetched()` and answers the oldest with `answer(status, body)`;
+- `download(url, done)`: reads a file from the web as `Bytes` (an image for `sprite`, say), beside the app; `done` gets `none` when there is no answer or it is not a success;
+- `open_url(url)`: opens a web page in the system's browser (a new tab in a page), `mailto:` and `tel:` in the system's app for them; other kinds of URLs are not opened (`opens(url)` says which are);
+- `text_area(x, y, width, height, cursor)`: tells the system's input methods (for Chinese, Japanese, Korean...) where the text being typed is, so that their candidates show by it; `App.on_composing` gets the text one composes before it is typed (`""` when it ends);
+- `window_icon(image)`: sets the window's icon (in its title bar and the task bar) from an image's `Bytes`, such as `asset("icon.png")`; nothing in a page, nor on macOS, where an app's icon is its bundle's;
+- `access_tree(tree)`: tells screen readers what the window shows (see below); `App.on_access` gets what they ask for;
 - `clock(done)`: reads the wall clock and sends `done(time)`, an `Instant` of the [time](random-and-time.md) module. With `on_show`, it is how an idle game counts the time it was away: `Msg.Shown => Step(game, [clock(Msg.Now)])`.
+
+### Video and sound files
+
+`play_media(url, video = true, id = url)` plays a video or sound file of any kind the `ffmpeg` program reads (MP4, WebM, MP3, Ogg...), from a URL or a file, in the player `id`: `pause_media(id)` pauses it, `play_media` again plays on, `seek_media(url, seconds)` moves it, `stop_media(id)` stops it. A video's picture (640 by 360, letterboxed) is drawn with `sprite(media_picture(id), x, y, width, height)`; its sound goes to the speakers. `App(..., on_media = Msg.Media)` gets a `MediaState` when a player starts, pauses or ends, and a few times a second as it plays: `id`, `playing`, `ended`, `position` and `duration` (seconds), and `problem` (why it cannot play, empty when it can). The sound is the clock the pictures follow.
+
+Players run on the desktop: in a page, use the `ui` module's `video` and `audio`, which the browser plays. They need `ffmpeg` and `ffprobe`: the folder `DESTRIER_FFMPEG` names, else the program's own folder (where `dst bundle` puts them), else the `PATH`.
+
+### Screen readers
+
+The [`ui`](ui.md#screen-readers) module tells screen readers about its widgets by itself. An app drawing its own scenes can do it with `access_tree(tree)`, the whole tree as text each time it changes: a first line `focus <id>`, then a line per node, its fields separated by tabs:
+
+| Field | Meaning |
+|---|---|
+| id | A number, the same for the same node from one tree to the next. |
+| parent | The parent's id; `-` for the root, the first line. A parent comes before its children. |
+| role | `window`, `button`, `link`, `heading`, `paragraph`, `label`, `text_input`, `text_area`, `check_box`, `switch`, `radio`, `radio_group`, `option`, `slider`, `combo_box`, `list`, `list_item`, `menu`, `menu_item`, `dialog`, `status`, `image`, `video`, `audio`, `table`, `row`, `cell`, `navigation`, `header`, `footer`, `main`, `section`, `article`; anything else is a plain group. |
+| box | `x y width height`, in the window. |
+| level | A heading's level; 0 for none. |
+| states | Letters: `f` takes the focus, `c` can be pressed, `t`/`o` toggled on/off, `d` turned off, `e`/`x` expanded/collapsed, `s` selected, `+` steps up and down. |
+| label, value, tooltip | Text (a slider's value is between 0 and 1). |
+
+A line `language <code>` after the first one (`language fr`) says which language the window speaks.
+
+`App(..., on_access = Msg.Asked)` gets what a screen reader asks for: `"0 on"` when one starts listening (until then, there is no need to tell the tree), `"<id> press"`, `"<id> focus"`, `"<id> up"`, `"<id> down"` and `"<id> set <text>"` (a field's new text).
+
+The window reaches the system's accessibility service (AT-SPI on Linux, NSAccessibility on macOS) through `libdestrier_access`, a library built with [AccessKit](https://accesskit.dev) and shipped beside `dst`, which `dst run` and `dst bundle` find there (or in the folders of `DESTRIER_GRAPHICS_LIBRARIES`). Without it, or in a page, nothing happens.
 
 ### Keeping data between runs
 
@@ -202,6 +238,12 @@ scene #000000
 
 The runtime packs the images a frame draws into one texture (an atlas of 2048 by 2048 pixels) the first time they are drawn, so that a scene of many sprites is drawn in one go; images are told apart by their bytes, so the same image drawn many times is copied once.
 
+### Clips
+
+`gradient(x, y, width, height, colors, angle, corner_radius, stops, radial, center_x, center_y)` fills a rectangle with `colors` blending into each other, spread evenly along `angle` (radians: 0, the default, from left to right; pi / 2 from top to bottom) as far as its corners, as CSS's `linear-gradient` does: a sky behind hills, light falling on a wall. It takes no clicks. `stops` places the colors (0.0 the start, 1.0 the end, one for each color; one with none goes halfway between its neighbours), and two colors at the same stop meet in a hard line. `radial = true` spreads them in circles from a center (`center_x` and `center_y`, parts of the width and height, 0.5 by default) out to the farthest corner, as CSS's `radial-gradient(circle farthest-corner ...)`.
+
+`clip(x, y, width, height) { ... }` draws its items only inside that rectangle: what goes past it is cut off, as in a list that scrolls, and clicks outside it do not reach them. A clip in a group is moved, turned and scaled with it (as the box around it, when turned). Clips inside clips cut to both. `corner_radius` rounds its corners: what it holds is also cut to that outline (turned and scaled as drawn), as a card with round corners cuts the picture in it.
+
 ### Clicks
 
 Each 2D shape takes `on_click = message`, and so does each 3D solid and model. A click (pointer down) goes to the **topmost** item under the pointer that has an `on_click`, whatever its group's place, then to `on_pointer_down` if the app has one. 2D shapes without `on_click` let clicks through.
@@ -210,7 +252,7 @@ In a 3D scene, the click goes to the solid drawn **nearest** at the pointer, as 
 
 ### Text
 
-`label(text, x, y, size, color)` draws text from its top left corner, a line for each `"\n"`; `paragraph(text, x, y, width, size, color)` also wraps it to lines at most `width` pixels wide, broken between words (a word wider than a line is broken where it does not fit). Both take `font`, `align` (`Align.Left`, `Align.Center` or `Align.Right`: how the lines sit in the text's box) and `line_height` (how far apart lines are, times the size; 1.25 by default). `size` is pixels to the em, as in CSS (16 by default). `text_size(text, size, font, width, line_height)` measures text as they draw it: the width of its widest line and the height of its lines, so that `draw` can center a label or fit a box around it.
+`label(text, x, y, size, color)` draws text from its top left corner, a line for each `"\n"`; `paragraph(text, x, y, width, size, color)` also wraps it to lines at most `width` pixels wide, broken between words (a word wider than a line is broken where it does not fit). Both take `font`, `align` (`Align.Left`, `Align.Center` or `Align.Right`: how the lines sit in the text's box) `line_height` (how far apart lines are, times the size; 1.25 by default) `slant` (letters leaning right by that much of their height, 0.2 for italic, as the default font has no italic face) and `spacing` (pixels added after each letter). `size` is pixels to the em, as in CSS (16 by default). `text_size(text, size, font, width, line_height, spacing)` measures text as they draw it: the width of its widest line and the height of its lines, so that `draw` can center a label or fit a box around it.
 
 ```destrier
 from graphics import Scene, Color, Drawing, scene, group, rectangle, label, paragraph, text_size, scene_text
@@ -331,13 +373,13 @@ scene #000000
 
 A model is read once, the first time it is drawn, and kept; its images go into the atlas like other images.
 
-## Drawings in pages
+## Drawings among widgets
 
-`canvas(scene, width, height)` shows a scene inside a page (see [browser](browser.md)): it is an `Html<M>` element like `div` or `button`, so a page can put a board, a chart or a 3D view among its text and forms. The scene's `on_click` messages go to the page's `update`, found in the scene's own pixels, 2D items and 3D solids alike. `width` and `height` are the drawing's size in CSS pixels (default 300 by 150); `classes`, `id` and `style` are added to the element.
+The [ui](ui.md) module's `drawing(scene, width, height)` shows a scene among an app's widgets: it is a widget like `column` or `button`, so an app can put a board, a chart or a 3D view among its text and inputs, in a page or in a window. The scene's `on_click` messages go to the app's `update`, found in the scene's own pixels, 2D items and 3D solids alike. `width` and `height` are the drawing's size in pixels (default 300 by 150).
 
 ```destrier
-from browser import Page, Html, Step, div, p
-from graphics import Scene, Color, scene, rectangle, canvas
+from ui import Step, Ui, App, drawing, paragraph, column
+from graphics import Scene, Color, scene, rectangle
 
 enum Msg {
     Pick { name: String }
@@ -345,15 +387,29 @@ enum Msg {
 
 fun palette() -> Scene<Msg> {
     scene {
-        rectangle(x = 10.0, y = 10.0, width = 60.0, height = 60.0, fill = Color.hex("#c0392b"), on_click = Msg.Pick("red"))
-        rectangle(x = 80.0, y = 10.0, width = 60.0, height = 60.0, fill = Color.hex("#27ae60"), on_click = Msg.Pick("green"))
+        rectangle(
+            x = 10.0,
+            y = 10.0,
+            width = 60.0,
+            height = 60.0,
+            fill = Color.hex("#c0392b"),
+            on_click = Msg.Pick("red"),
+        )
+        rectangle(
+            x = 80.0,
+            y = 10.0,
+            width = 60.0,
+            height = 60.0,
+            fill = Color.hex("#27ae60"),
+            on_click = Msg.Pick("green"),
+        )
     }
 }
 
-fun view(picked: String) -> Html<Msg> {
-    div {
-        canvas(palette(), width = 150.0, height = 80.0)
-        p { "Picked: {picked}" }
+fun view(picked: String) -> Ui<Msg> {
+    column {
+        drawing(palette(), width = 150.0, height = 80.0)
+        paragraph("Picked: {picked}")
     }
 }
 
@@ -363,15 +419,17 @@ fun update(picked: String, message: Msg) -> Step<String, Msg> {
     }
 }
 
-page = Page("nothing", view, update)
-print(page.test().click_drawing(100.0, 40.0).html())
+page = App("nothing", view, update)
+print(page.test().click_drawing(100.0, 40.0).ui_text())
 ```
 
 ```text output
-<div><canvas data-width="150" data-height="80" style="display:block;width:150px;height:80px;touch-action:none"></canvas><p>Picked: green</p></div>
+column
+  drawing 150.0x80.0
+  paragraph "Picked: green"
 ```
 
-The page draws the scene again each time its view changes, with WebGPU or WebGL2 like an app; a page may hold several drawings. The scene is a plain value of the view, so it changes with the state, as the rest of the page does. A drawing has no `on_frame` or keys of its own: the page's commands (timers) and events are used for that. `click_drawing(x, y)` on a `PageTest` clicks the page's first drawing at a point of its scene. `examples/seat_picker.dst` picks seats in a drawing and lists them beside it.
+In a page, the scene is drawn again each time the view changes, with WebGPU or WebGL2 like a graphics app; an app may hold several drawings. The scene is a plain value of the view, so it changes with the state, as the rest of the app does. A drawing has no `on_frame` or keys of its own: the app's commands (timers) and events are used for that. `click_drawing(x, y)` on an `AppTest` clicks the app's first drawing at a point of its scene. `examples/seat_picker.dst` picks seats in a drawing and lists them beside it.
 
 ## Testing an app
 
@@ -423,7 +481,7 @@ print(app.test().frames(60).send(Msg.Clicked).state.clicks)
 1
 ```
 
-`app.test(storage = ..., now = ...)` starts the test as the app starts, its `run` commands done and `on_show` sent, with `storage` (a `Map<String, String>`) as what `save` kept before and its clock at `now` (an `Instant`); the test keeps storage in memory, in its `storage` field. `clock(now)` sets the time `clock` gives, and `hide()` and `show()` send `on_hide` and `on_show`, so that a test checks time away without waiting. `wait(milliseconds)` moves the test's time on: the timers of `after` and `every` due by then send their messages in the order they come, and its clock moves on as much. `send(message)`, `frames(count, seconds = 1/60)`, `key_down(key)`, `key_up(key)`, `click(x, y)` and `pointer_move(x, y)` each give the test after it; `state` is the state, `scene()` the scene `draw` gives, `scene_text()` that scene as text, and `draw_list()` the numbers the GPU is sent (see below).
+`app.test(storage = ..., now = ...)` starts the test as the app starts, its `run` commands done and `on_show` sent, with `storage` (a `Map<String, String>`) as what `save` kept before and its clock at `now` (an `Instant`); the test keeps storage in memory, in its `storage` field, and the clipboard in its `clipboard` field. `clock(now)` sets the time `clock` gives, and `hide()` and `show()` send `on_hide` and `on_show`, so that a test checks time away without waiting. `wait(milliseconds)` moves the test's time on: the timers of `after` and `every` due by then send their messages in the order they come, and its clock moves on as much. `send(message)`, `frames(count, seconds = 1/60)`, `key_down(key)`, `key_up(key)`, `press(key_press)` (`on_key`), `type_text(text)` (`on_text`), `click(x, y)`, `tap(x, y)` (down, then up), `pointer_move(x, y)`, `pointer_up(x, y)`, `wheel(x, y, dx, dy)` and `resize(width, height)` each give the test after it; `state` is the state, `scene()` the scene `draw` gives, `scene_text()` that scene as text, and `draw_list()` the numbers the GPU is sent (see below).
 
 `scene_text` (also a function: `scene_text(scene)`) writes one item a line, a group's items indented under it, colors in hex, numbers without trailing zeros and images by their size, so that a test can compare a whole scene at once:
 
@@ -471,7 +529,7 @@ Two variables draw without a window, for tests and screenshots: `DESTRIER_GRAPHI
 
 ## Shipping apps
 
-`dst bundle app.dst` builds an app ready to hand to people, for the system it runs on. The app's images, models, fonts and sounds are in the program already (`asset`); the bundle adds the libraries it loads, SDL3 and wgpu-native (only those it uses: a program that only plays sounds takes SDL3 alone), taken from the folders of `DESTRIER_GRAPHICS_LIBRARIES`, then from where the system keeps them. A library not found is left out with a warning, and the app then needs it installed where it runs.
+`dst bundle app.dst` builds an app ready to hand to people, for the system it runs on. The app's images, models, fonts and sounds are in the program already (`asset`); the bundle adds the libraries it loads, SDL3, wgpu-native and the screen readers' `libdestrier_access` (only those it uses: a program that only plays sounds takes SDL3 alone), taken from the folders of `DESTRIER_GRAPHICS_LIBRARIES`, then from `dst`'s own folder, then from where the system keeps them. A library not found is left out with a warning, and the app then needs it installed where it runs.
 
 ```text
 dst bundle --name "Spinning Cube" --icon icon.png --id org.example.cube --version 1.2.0 spinning_cube.dst
@@ -482,13 +540,16 @@ dst bundle --name "Spinning Cube" --icon icon.png --id org.example.cube --versio
 | `--name` | The app's name, as people see it. Default: the file's name in words (`spinning_cube.dst` gives `Spinning Cube`). |
 | `--icon` | A square PNG of 16, 32, 64, 128, 256, 512 or 1024 pixels (1024 is best: the system scales it down). |
 | `--id` | The bundle identifier on macOS (`org.example.cube`). Default: `org.destrier.` and the file's name. |
-| `--version` | The version macOS shows. Default `1.0.0`. |
+| `--version` | The version macOS and Windows show. Default `1.0.0`. |
+| `--target windows` | On Linux or macOS, a Windows app (with MinGW-w64 installed). |
 
 On **macOS** it writes `Spinning Cube.app`: the program in `Contents/MacOS`, the libraries in `Contents/Frameworks` (where the program looks for them), the icon as `.icns` in `Contents/Resources`, and an `Info.plist`. To hand it to people outside your own Mac, sign it with your Developer ID and have Apple notarize it (`codesign --deep --options runtime`, then `xcrun notarytool submit` and `xcrun stapler staple`); without that, macOS asks them to open it from the Finder's menu the first time.
 
 On **Linux** it writes the folder `spinning_cube-linux/`: the program with the libraries beside it, the icon, a `spinning_cube.desktop` menu entry, and `install.sh`, which copies the folder to `~/.local/share/spinning_cube` and puts the app in the person's menu. Archive the folder (`tar czf spinning_cube-linux.tar.gz spinning_cube-linux`) to hand it out. The machine needs Vulkan drivers (Mesa's are in every distribution).
 
-Windows is not a system Destrier builds for; a browser runs the same app from `dst build --target web`.
+An app that plays video or sound (`video`, `audio`, `play_media` in its file) needs `ffmpeg` and `ffprobe`. Set `DESTRIER_FFMPEG` to a folder of builds of them that run alone (static builds, from ffmpeg.org's download page) and the bundle ships them beside the program; without it, `dst bundle` says the app needs them installed.
+
+On **Windows** (or on Linux and macOS with `--target windows`, which cross-builds with MinGW-w64) it writes the folder `spinning_cube-windows/`: `spinning_cube.exe`, with the icon, name and version inside it (Explorer and the taskbar show them) and no console window, and `SDL3.dll`, `wgpu_native.dll` and `destrier_access.dll` beside it, where Windows looks first. Built elsewhere, the DLLs are taken from the folders of `DESTRIER_WINDOWS_LIBRARIES` (`SDL3-<version>-win32-x64.zip` from SDL's releases, `wgpu-windows-x86_64-msvc-release.zip` from wgpu-native's). Zip the folder to hand it out; `ffmpeg.exe` and `ffprobe.exe` come from `DESTRIER_FFMPEG` as above. The window draws with Direct3D 12 or Vulkan, which every Windows 10 and 11 machine has.
 
 ### Building bundles on GitHub Actions
 
@@ -552,3 +613,5 @@ Each time the app changes, the module turns the scene into a **draw list**, a `L
 `examples/gallery.dst` draws one of everything.
 
 See [the design rationale](../rationale/graphics.md) for why apps are built this way.
+
+`map_drawings(items, change)` gives a scene's drawings with their `on_click` messages passed through `change`, for a part of a program that draws with its own messages; `clicks_at(items, point, size)` gives the messages a click at `point` would send.

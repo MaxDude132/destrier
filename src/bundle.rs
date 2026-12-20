@@ -1,25 +1,28 @@
 //! `dst bundle app.dst`: an app ready to hand to people, for the system
 //! `dst` runs on.
 //!
-//! - on macOS, `<Name>.app`: the program in `Contents/MacOS`, SDL3 and
-//!   wgpu-native in `Contents/Frameworks`, the icon as `.icns` in
+//! - on macOS, `<Name>.app`: the program in `Contents/MacOS`, SDL3,
+//!   wgpu-native and the screen readers' library in `Contents/Frameworks`, the icon as `.icns` in
 //!   `Contents/Resources`, and an `Info.plist`;
 //! - on Linux, a folder `<name>-linux` holding the program with the
 //!   libraries beside it, the icon, a `.desktop` entry and `install.sh`,
-//!   which puts the app in the person's menu.
+//!   which puts the app in the person's menu;
+//! - on Windows (or from Linux or macOS with `--target windows`), a folder
+//!   `<name>-windows` holding `<name>.exe`, its icon and version inside it,
+//!   with the DLLs beside it.
 //!
 //! The program's images, models, fonts and sounds are in it already
 //! (`asset`). The libraries are the ones the program loads (graphics.c and
 //! sound.c look beside the program, and in `../Frameworks` on macOS), found
 //! where it would find them: the folders of DESTRIER_GRAPHICS_LIBRARIES, then
-//! the system's. One that is not found is left out, with a warning: the
+//! `dst`'s own folder, then the system's. One that is not found is left out, with a warning: the
 //! app then needs it installed.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const USAGE: &str = "usage: dst bundle [--name <name>] [--icon <icon.png>] [--id <id>] \
-                     [--version <1.0.0>] <app.dst>";
+                     [--version <1.0.0>] [--target windows] <app.dst>";
 
 struct Settings {
     path: String,
@@ -27,6 +30,8 @@ struct Settings {
     icon: Option<String>,
     id: Option<String>,
     version: String,
+    /// Cross-built for Windows (`--target windows`).
+    windows: bool,
 }
 
 pub fn run(arguments: &[String]) -> ExitCode {
@@ -36,12 +41,17 @@ pub fn run(arguments: &[String]) -> ExitCode {
         icon: None,
         id: None,
         version: "1.0.0".to_string(),
+        windows: cfg!(windows),
     };
     let mut index = 0;
     while index < arguments.len() {
         let value = arguments.get(index + 1).cloned();
         let option = arguments[index].as_str();
         match option {
+            "--target" if value.as_deref() == Some("windows") => {
+                settings.windows = true;
+                index += 1;
+            }
             "--name" | "--icon" | "--id" | "--version" => {
                 let Some(value) = value else {
                     eprintln!("error: `{option}` needs a value\n{USAGE}");
@@ -109,10 +119,25 @@ fn bundle(settings: &Settings) -> Result<PathBuf, String> {
     // The program, built as `dst build` builds it.
     let work = std::env::temp_dir().join(format!("destrier-bundle-{}", std::process::id()));
     std::fs::create_dir_all(&work).map_err(|error| format!("cannot write {error}"))?;
-    let program = work.join(&stem);
+    let windows = settings.windows;
+    let program = work.join(if windows {
+        format!("{stem}.exe")
+    } else {
+        stem.clone()
+    });
     let dst = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("dst"));
-    let built = Command::new(dst)
-        .arg("build")
+    let mut build = Command::new(dst);
+    build.arg("build");
+    if windows {
+        // No console, and the icon and version inside the program.
+        if !cfg!(windows) {
+            build.args(["--target", "windows"]);
+        }
+        build.env("DESTRIER_WINDOWS_GUI", "1");
+        let resources = windows_resources(&work, &name, &settings.version, icon.as_ref())?;
+        build.env("DESTRIER_WINDOWS_RESOURCES", resources);
+    }
+    let built = build
         .arg(&settings.path)
         .env("DESTRIER_DEV_OUTPUT", &program)
         .status()
@@ -124,22 +149,46 @@ fn bundle(settings: &Settings) -> Result<PathBuf, String> {
     let executable = std::fs::read(&program).map_err(|error| error.to_string())?;
     let mut libraries = Vec::new();
     let contains = |text: &[u8]| executable.windows(text.len()).any(|window| window == text);
-    let macos = for_macos();
+    let macos = !windows && for_macos();
     if contains(b"libSDL3") {
-        libraries.push(if macos {
+        libraries.push(if windows {
+            Library::new("SDL3", &["SDL3.dll"])
+        } else if macos {
             Library::new("SDL3", &["libSDL3.0.dylib", "libSDL3.dylib"])
         } else {
             Library::new("SDL3", &["libSDL3.so.0", "libSDL3.so"])
         });
     }
     if contains(b"libwgpu_native") {
-        libraries.push(if macos {
+        libraries.push(if windows {
+            Library::new("wgpu-native", &["wgpu_native.dll"])
+        } else if macos {
             Library::new("wgpu-native", &["libwgpu_native.dylib"])
         } else {
             Library::new("wgpu-native", &["libwgpu_native.so"])
         });
     }
-    let made = if macos {
+    // Screen readers' library (shipped beside `dst`).
+    if contains(b"libdestrier_access") {
+        libraries.push(if windows {
+            Library::new("screen readers", &["destrier_access.dll"])
+        } else if macos {
+            Library::new("screen readers", &["libdestrier_access.dylib"])
+        } else {
+            Library::new("screen readers", &["libdestrier_access.so"])
+        });
+    }
+    // The players' programs (ffmpeg, ffprobe), when the app plays video or
+    // sound and DESTRIER_FFMPEG names a folder holding builds of them that
+    // run alone (static builds).
+    let source_text = std::fs::read_to_string(source).unwrap_or_default();
+    let plays = ["video(", "audio(", "play_media("]
+        .iter()
+        .any(|call| source_text.contains(call));
+    let tools = media_tools(plays && contains(b"ffprobe"), windows);
+    let made = if windows {
+        windows_bundle(folder, &stem, &program, &libraries)
+    } else if macos {
         let id = settings
             .id
             .clone()
@@ -157,6 +206,18 @@ fn bundle(settings: &Settings) -> Result<PathBuf, String> {
     } else {
         linux_bundle(folder, &name, &stem, &program, &libraries, icon)
     };
+    if let Ok(made) = &made {
+        let beside = if macos {
+            made.join("Contents").join("MacOS")
+        } else {
+            made.clone()
+        };
+        for tool in &tools {
+            let to = beside.join(tool.file_name().unwrap_or_default());
+            std::fs::copy(tool, &to)
+                .map_err(|error| format!("cannot copy {}: {error}", tool.display()))?;
+        }
+    }
     let _ = std::fs::remove_dir_all(&work);
     made
 }
@@ -201,16 +262,33 @@ impl Library {
         Library { label, names }
     }
 
-    /// Where it is: the folders of DESTRIER_GRAPHICS_LIBRARIES, then the
-    /// system's usual ones.
+    /// Where it is: the folders of DESTRIER_GRAPHICS_LIBRARIES (of
+    /// DESTRIER_WINDOWS_LIBRARIES for a Windows DLL built elsewhere), then
+    /// `dst`'s own folder, then the system's usual ones.
     fn find(&self) -> Option<PathBuf> {
-        let mut folders: Vec<PathBuf> = std::env::var("DESTRIER_GRAPHICS_LIBRARIES")
-            .unwrap_or_default()
-            .split(':')
-            .filter(|folder| !folder.is_empty())
-            .map(PathBuf::from)
-            .collect();
-        if for_macos() {
+        let dll = self.names[0].ends_with(".dll");
+        let listed = if dll && !cfg!(windows) {
+            "DESTRIER_WINDOWS_LIBRARIES"
+        } else {
+            "DESTRIER_GRAPHICS_LIBRARIES"
+        };
+        let mut folders: Vec<PathBuf> = std::env::var_os(listed)
+            .map(|folders| std::env::split_paths(&folders).collect())
+            .unwrap_or_default();
+        if let Some(own) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        {
+            folders.push(own);
+        }
+        if dll {
+            // On Windows, the folders of PATH.
+            if cfg!(windows)
+                && let Some(paths) = std::env::var_os("PATH")
+            {
+                folders.extend(std::env::split_paths(&paths));
+            }
+        } else if for_macos() {
             folders.extend(["/opt/homebrew/lib", "/usr/local/lib"].map(PathBuf::from));
         } else {
             folders.extend(
@@ -231,6 +309,44 @@ impl Library {
                 .find(|path| path.is_file())
         })
     }
+}
+
+/// The ffmpeg and ffprobe programs to ship beside an app that `plays`
+/// video or sound: those of the folder DESTRIER_FFMPEG names; none (with a
+/// note) without it.
+fn media_tools(plays: bool, windows: bool) -> Vec<PathBuf> {
+    if !plays {
+        return Vec::new();
+    }
+    let Some(folder) = std::env::var_os("DESTRIER_FFMPEG").filter(|folder| !folder.is_empty())
+    else {
+        eprintln!(
+            "note: the app plays video or sound with ffmpeg: it needs ffmpeg and ffprobe \
+             installed, or set DESTRIER_FFMPEG to a folder of builds of them that run alone \
+             (static builds) to ship them inside the app"
+        );
+        return Vec::new();
+    };
+    let folder = PathBuf::from(folder);
+    let names = if windows {
+        ["ffmpeg.exe", "ffprobe.exe"]
+    } else {
+        ["ffmpeg", "ffprobe"]
+    };
+    names
+        .iter()
+        .map(|name| folder.join(name))
+        .filter(|path| {
+            let found = path.is_file();
+            if !found {
+                eprintln!(
+                    "warning: {} was not found: the app will need it installed",
+                    path.display()
+                );
+            }
+            found
+        })
+        .collect()
 }
 
 /// Copies the libraries into `into`, under the names the program tries
@@ -386,6 +502,90 @@ fn macos_bundle(
     write(&contents.join("Info.plist"), plist)?;
     write(&contents.join("PkgInfo"), "APPL????")?;
     Ok(app)
+}
+
+/// `<stem>-windows`: the program (its icon and version already inside it)
+/// with the DLLs it loads beside it, where Windows looks first.
+fn windows_bundle(
+    folder: &Path,
+    stem: &str,
+    program: &Path,
+    libraries: &[Library],
+) -> Result<PathBuf, String> {
+    let bundle = folder.join(format!("{stem}-windows"));
+    fresh(&bundle)?;
+    executable_copy(program, &bundle.join(format!("{stem}.exe")))?;
+    copy_libraries(libraries, &bundle)?;
+    Ok(bundle)
+}
+
+/// An `.ico` file holding the PNG as it is (Windows reads PNG icons, and
+/// scales them for the smaller places it shows them).
+fn ico(icon: &Icon) -> Vec<u8> {
+    // 0 is 256 pixels or more.
+    let side = if icon.size >= 256 { 0 } else { icon.size as u8 };
+    let mut file = Vec::with_capacity(icon.bytes.len() + 22);
+    file.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
+    file.extend_from_slice(&[side, side, 0, 0]);
+    file.extend_from_slice(&1u16.to_le_bytes());
+    file.extend_from_slice(&32u16.to_le_bytes());
+    file.extend_from_slice(&(icon.bytes.len() as u32).to_le_bytes());
+    file.extend_from_slice(&22u32.to_le_bytes());
+    file.extend_from_slice(&icon.bytes);
+    file
+}
+
+/// The program's resources (its icon, and its name and version as Windows
+/// shows them in the file's properties), compiled by windres into an object
+/// linked into it.
+fn windows_resources(
+    work: &Path,
+    name: &str,
+    version: &str,
+    icon: Option<&Icon>,
+) -> Result<PathBuf, String> {
+    let quoted = |text: &str| text.replace('"', "\"\"");
+    let mut numbers: Vec<u32> = version
+        .split('.')
+        .map(|part| part.parse().unwrap_or(0))
+        .collect();
+    numbers.resize(4, 0);
+    let numbers = numbers
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut script = String::new();
+    if let Some(icon) = icon {
+        write(&work.join("app.ico"), ico(icon))?;
+        script.push_str("1 ICON \"app.ico\"\n");
+    }
+    script.push_str(&format!(
+        "1 VERSIONINFO\nFILEVERSION {numbers}\nPRODUCTVERSION {numbers}\nBEGIN\n\
+         BLOCK \"StringFileInfo\"\nBEGIN\nBLOCK \"040904B0\"\nBEGIN\n\
+         VALUE \"FileDescription\", \"{name}\"\nVALUE \"ProductName\", \"{name}\"\n\
+         VALUE \"FileVersion\", \"{version}\"\nVALUE \"ProductVersion\", \"{version}\"\n\
+         END\nEND\nBLOCK \"VarFileInfo\"\nBEGIN\nVALUE \"Translation\", 0x409, 1200\n\
+         END\nEND\n",
+        name = quoted(name),
+        version = quoted(version),
+    ));
+    write(&work.join("app.rc"), script)?;
+    let object = work.join("app-resources.o");
+    let windres = destrier::driver::windows_resource_compiler();
+    let made = Command::new(&windres)
+        .current_dir(work)
+        .args(["-O", "coff", "-i", "app.rc", "-o"])
+        .arg(&object)
+        .output()
+        .map_err(|error| format!("cannot run `{windres}` for the program's icon: {error}"))?;
+    if !made.status.success() {
+        return Err(format!(
+            "`{windres}` failed:\n{}",
+            String::from_utf8_lossy(&made.stderr)
+        ));
+    }
+    Ok(object)
 }
 
 fn linux_bundle(

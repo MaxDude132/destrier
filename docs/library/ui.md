@@ -1,0 +1,519 @@
+# Widgets: one interface for every target
+
+```destrier check
+from ui import App, Ui, Step, Style, Border, Align, Justify, Theme, Color, theme
+from ui import column, row, stack, scroll, spacer, divider, list, text, heading, paragraph
+from ui import image, button, link, page_header, page_footer, navigation, main_area, section, article
+from ui import ui_text, fetch, after, go, Head, meta
+```
+
+The `ui` module builds screens from **widgets**: `column`, `row`, `text`, `button` and the rest. A program never names an HTML tag. It gives a tree of widgets, styled with `Style` values and a `Theme`, and the build target decides how the tree is shown. Built with `dst build --target web`, widgets become HTML elements with a generated stylesheet, rendered ahead for search engines like any [page](browser.md). Built natively (`dst run`, `dst build`, `dst dev`, `dst bundle`), the same program opens a window of the [graphics](graphics.md) engine and draws the same widgets there.
+
+> Widgets replace the [browser](browser.md) module's HTML elements and `Page`: `dst fix` rewrites a page written with elements (see [From HTML elements to widgets](browser.md#from-html-elements-to-widgets)). Screen readers on the desktop and animations come later; the [design](../spec-questions.md#item-198) lists them.
+
+An app is Elm style, as pages are: a **state**, a pure **view** from the state to widgets, and a pure **update** from the state and a **message** to a `Step` (the next state, and commands such as `fetch`, `after`, `save` or `go`).
+
+```destrier
+from ui import App, Ui, Step, Style, theme, column, row, heading, text, button, ui_text
+
+enum Msg {
+    Add
+    Clear
+}
+
+class Counter {
+    count: Int = 0
+}
+
+fun view(counter: Counter) -> Ui<Msg> {
+    column(gap = 12, padding = 24) {
+        heading("Counter")
+        row(gap = 8) {
+            text("{counter.count}", size = 24, id = "count")
+            button("Add", on_click = Msg.Add)
+            button("Clear", on_click = Msg.Clear, enabled = counter.count > 0)
+        }
+    }
+}
+
+fun update(counter: Counter, message: Msg) -> Step<Counter, Msg> {
+    match message {
+        Msg.Add => Step(counter.with(count = counter.count + 1))
+        Msg.Clear => Step(Counter())
+    }
+}
+
+app = App(Counter(), view, update)
+tried = app.test().click("Add").click("Add")
+print(tried.state.count)
+print(tried.ui_text())
+```
+
+```text output
+2
+column
+  heading 1 "Counter"
+  row
+    text "2" [#count]
+    button [clickable]
+      text "Add"
+    button [clickable]
+      text "Clear"
+```
+
+`app.start()` shows it: in a page with `dst build --target web counter.dst` (or `dst dev --target web counter.dst`), inside a server with `Server(frontend = "web/app.dst")`, or in a window with `dst run counter.dst` (`dst dev counter.dst` opens it again after each change).
+
+## Widgets
+
+Every widget takes its content as a block, and a string written where a widget goes is `text`.
+
+| Widget | What it is | On the web |
+| --- | --- | --- |
+| `column`, `row` | Widgets one under the other, or side by side | `div` with flexbox |
+| `stack` | Widgets over each other, the last on top | `div` with a grid |
+| `scroll` | A column that scrolls when its content does not fit | `div` with `overflow: auto` |
+| `spacer(grow = 1)`, `spacer(size = 8)` | Room taking a share of what is left, or a fixed size | empty `div` |
+| `divider()` | A thin line | `hr` |
+| `list(ordered = false)` | Its widgets as the items of a list | `ul` or `ol`, `li` |
+| `text(value)` | Text; `"\n"` starts a line | `span` |
+| `heading(value, level = 1)` | A heading, levels 1 to 6 | `h1` to `h6` |
+| `paragraph(value)` | A paragraph | `p` |
+| `image(source, description)` | An image from a URL or path; the description is read by screen readers | `img` |
+| `button(value, on_click, enabled)` | A button; turned off, it is shown so and sends nothing | `button` |
+| `link(value, to)` | A link to a page of the app (`url_for(post, slug = "x")`) or elsewhere | `a` |
+| `page_header`, `page_footer`, `navigation`, `main_area`, `section`, `article` | Columns that say which part of the page they are | `header`, `footer`, `nav`, `main`, `section`, `article` |
+
+Every widget also takes `id` (a stable name, for tests and lists), `tooltip`, `hidden`, and most take `label` (what a screen reader says when the content does not tell) and `on_click`.
+
+## Inputs
+
+Inputs are kept in the state, as everything else is: `value` comes from the state, and `on_change` sends what the person typed, ticked, chose or slid, for `update` to keep. Without `on_change` an input shows its value and cannot be changed; `enabled = false` greys it out.
+
+| Widget | What it is | On the web |
+| --- | --- | --- |
+| `text_field(value, on_change, label, placeholder, kind, on_submit, error, max_length)` | A line of text. `kind` is `FieldKind.Text`, `Password` (shown as dots), `Email`, `Number`, `Search`, `Url` or `Phone`; `on_submit` is sent on Enter; `error` shows under it in the theme's error color; no more than `max_length` characters can be typed | `label` around `input` |
+| `text_area(value, on_change, label, placeholder, lines = 4, error)` | Several lines of text; Enter starts a line | `label` around `textarea` |
+| `checkbox(checked, on_change, label)` | A box to tick; `on_change` gets the new `Bool` | `label` around `input type="checkbox"` |
+| `choice(selected, options, on_change, label, names)` | One of `options`, as round buttons; `names` maps an option to the text shown for it | `fieldset` of `input type="radio"` |
+| `slider(value, on_change, minimum = 0, maximum = 100, step = 1, label)` | A number set by dragging or with the arrow keys; `on_change` gets the `Float` | `input type="range"` |
+
+```destrier check
+from ui import App, Ui, Step, FieldKind, column, text_field, checkbox, choice, slider, button
+
+enum Msg {
+    Email { text: String }
+    Agreed { on: Bool }
+    Plan { option: String }
+    Seats { count: Float }
+    Sent
+}
+
+class Signup {
+    email: String = ""
+    agreed: Bool = false
+    plan: String = "free"
+    seats: Float = 1.0
+}
+
+fun view(form: Signup) -> Ui<Msg> {
+    error = if form.email != "" && !form.email.contains("@") { "Not an email address" } else { "" }
+    column(gap = 12, padding = 24) {
+        text_field(form.email, on_change = Msg.Email, label = "Email", kind = FieldKind.Email, on_submit = Msg.Sent, error = error)
+        choice(form.plan, ["free", "team"], on_change = Msg.Plan, label = "Plan", names = Map("free" -> "Free", "team" -> "Team"))
+        slider(form.seats, on_change = Msg.Seats, minimum = 1.0, maximum = 50.0, label = "Seats", enabled = form.plan == "team")
+        checkbox(form.agreed, on_change = Msg.Agreed, label = "I agree to the terms")
+        button("Sign up", on_click = Msg.Sent, enabled = form.agreed && error == "")
+    }
+}
+
+fun update(form: Signup, message: Msg) -> Step<Signup, Msg> {
+    match message {
+        Msg.Email { text } => Step(form.with(email = text))
+        Msg.Agreed { on } => Step(form.with(agreed = on))
+        Msg.Plan { option } => Step(form.with(plan = option))
+        Msg.Seats { count } => Step(form.with(seats = count))
+        Msg.Sent => Step(form)
+    }
+}
+
+App(Signup(), view, update)
+```
+
+On the desktop the inputs are drawn by Destrier and work as text boxes do elsewhere: a click puts the caret, Tab and Shift+Tab move the focus from input to input (and to buttons and links, which Enter and Space then press), Escape lets go of it. In a text field the arrows, Home and End move the caret (with Shift they select), Backspace and Delete erase, letters come as the keyboard layout makes them (accents and capitals included), and Ctrl+A, Ctrl+C, Ctrl+X and Ctrl+V (Command on a Mac) select all, copy, cut and paste with the system clipboard. The arrows also move a focused slider or choice.
+
+## Collections and overlays
+
+| Widget | What it is | On the web |
+| --- | --- | --- |
+| `grid(columns = 2, gap)` | Its widgets in equal columns, row after row | `div` with a CSS grid |
+| `table(headers, rows)` | A table: a header cell for each header, then each row, a list of one widget a column | `table`, `thead`, `tbody`, `th`, `td` |
+| `lazy_list(items, view, row_height = 40, height)` | A long list that scrolls, `view` making each item's row; every row is `row_height` pixels tall, so only the rows in sight are built and drawn in a window, and a page skips drawing the others | `div` of rows with `content-visibility: auto` |
+| `switch(on, on_change, label)` | A switch for a setting that takes effect at once | `input type="checkbox" role="switch"` |
+| `select(selected, options, on_change, label, names)` | One of `options` in a drop-down list | `select` |
+| `menu(label) { menu_item(text, on_click) ... }` | A button opening a list of items under it; choosing one, a click elsewhere or Escape closes it | `details` and `summary` |
+| `dialog(on_close, title) { ... }` | A dialog in the middle of the window, over a dimmed page that does nothing until it closes; `on_close` is sent on Escape or a click beside it | a fixed `div role="dialog"` over a backdrop |
+| `toast(on_close) { ... }` | A short note at the bottom of the window; the page under it still works, and a click sends `on_close` | a fixed `div role="status"` |
+
+A dialog and a toast are shown while the view gives them, so the state says when they are open, as everything else: `if state.asking { dialog(on_close = Msg.Cancel, title = "Delete?") { ... } }`. To hide a toast after a while, send a message later with `after(3000, Msg.Hide)`. Menus and drop-down lists open and close by themselves: their being open is kept by the renderer, as the caret is.
+
+```destrier check
+from ui import App, Ui, Step, column, row, table, lazy_list, select, menu, menu_item, dialog, button, text
+
+enum Msg {
+    Sort { by: String }
+    Ask
+    Cancel
+    Delete
+}
+
+class Files {
+    names: List<String> = ["notes.txt", "photo.png"]
+    sort: String = "name"
+    asking: Bool = false
+}
+
+fun view(files: Files) -> Ui<Msg> {
+    column(gap = 12, padding = 24) {
+        row(gap = 12) {
+            select(files.sort, ["name", "size"], on_change = Msg.Sort, label = "Sort by")
+            menu("File") {
+                menu_item("Delete all", on_click = Msg.Ask)
+            }
+        }
+        table(["Name", "Kind"], files.names.map(line))
+        lazy_list((1..10001).to_list(), number, row_height = 24, height = 240)
+        if files.asking {
+            dialog(on_close = Msg.Cancel, title = "Delete all files?") {
+                text("This cannot be undone.")
+                button("Delete", on_click = Msg.Delete)
+            }
+        }
+    }
+}
+
+fun line(name: String) -> List<Ui<Msg>> {
+    [text(name), text(name.split(".").last() ?? "")]
+}
+
+fun number(value: Int) -> Ui<Msg> {
+    text("Line {value}")
+}
+
+fun update(files: Files, message: Msg) -> Step<Files, Msg> {
+    match message {
+        Msg.Sort { by } => Step(files.with(sort = by))
+        Msg.Ask => Step(files.with(asking = true))
+        Msg.Cancel => Step(files.with(asking = false))
+        Msg.Delete => Step(files.with(names = [], asking = false))
+    }
+}
+
+App(Files(), view, update)
+```
+
+## Rich content
+
+| Widget | What it is | On the web |
+| --- | --- | --- |
+| `rich_text { "Read " span("this", bold = true) ... }` | A paragraph in pieces that look different: `span(text, bold, italic, code, strike, link)`; a string is a plain piece | `p` with `strong`, `em`, `code`, `s`, `a` |
+| `markdown(text)` | Markdown shown with widgets: headings, paragraphs, bold, italic, code, links, lists, quotations, code blocks, rules and images on their own line. HTML in it is shown as text, so Markdown from anyone is safe to show | the matching elements |
+| `drawing(scene, width, height)` | A [graphics](graphics.md) scene: shapes, sprites, text, 3D, their `on_click` messages sent to the app | `canvas` |
+| `video(source, description)`, `audio(source)` | A video or a sound with the browser's controls (in a window, Destrier's: play and pause, a track to click, the time; see below) | `video`, `audio` |
+| `on_target(web = ..., other = ...)` | Raw HTML on the web, a widget everywhere else | the HTML as written |
+
+Raw HTML and CSS exist only for the web, so they go through `on_target`, which also takes what to show on the other targets: a program always builds and shows something everywhere. `web_html(markup, tag = "div", css = "")` is HTML written as is (never put text from users in it: use `text` or `markdown` for that), and `web_style(css)` adds rules to the page's stylesheet. Neither is a widget, so neither can be used anywhere else.
+
+```destrier check
+from ui import App, Ui, Step, column, rich_text, span, markdown, drawing, on_target, web_html, link
+from graphics import scene, circle, Color
+
+enum Msg {
+    Clicked
+}
+
+fun view(clicks: Int) -> Ui<Msg> {
+    column(gap = 12, padding = 24) {
+        rich_text {
+            "Clicked "
+            span("{clicks}", bold = true)
+            " times. See "
+            span("the guide", link = "/guide")
+            "."
+        }
+        markdown("## Notes\n\n- **Fast**: builds in seconds\n- Runs `everywhere`")
+        drawing(scene(background = Color.hex("#f1f3f5")) {
+            circle(x = 50.0, y = 50.0, radius = 30.0, fill = Color.hex("#3b5bdb"), on_click = Msg.Clicked)
+        }, width = 100.0, height = 100.0)
+        on_target(
+            web = web_html("<iframe src=\"https://www.youtube.com/embed/xyz\" allowfullscreen></iframe>"),
+            other = link("Watch the video", to = "https://www.youtube.com/watch?v=xyz"),
+        )
+    }
+}
+
+fun update(clicks: Int, message: Msg) -> Step<Int, Msg> {
+    Step(clicks + 1)
+}
+
+App(0, view, update)
+```
+
+## Styles
+
+A `Style` sets how a widget looks and takes room. Every field is optional: a style sets only what it names. Sizes are whole logical pixels.
+
+| Fields | What they do |
+| --- | --- |
+| `padding`, `padding_x`, `padding_y`, `margin`, `gap` | Room inside, outside, and between a layout's widgets |
+| `width`, `height`, `min_width`, `max_width`, `min_height`, `max_height` | Sizes |
+| `fill_width`, `fill_height`, `grow` | Take all the room, or a share of what is left (`grow = 1` on two widgets splits it evenly) |
+| `align`, `justify`, `wrap` | Where a layout puts its widgets across it (`Align.Center`), how it spreads them along it (`Justify.SpaceBetween`), and whether a row goes on to a next line |
+| `background`, `color`, `border`, `corner`, `shadow`, `opacity` | Colors, a `Border(width, color)`, round corners, a shadow from 0 to 3 |
+| `gradient`, `texture`, `shadows`, `outline` | Colors blending into each other (`Gradient(colors, angle, stops, radial, center_x, center_y)`), an image tiled behind the content (`Texture(source, size, tile)`), several shadows, inset ones too (`Shadow(color, x, y, blur, spread, inset)`, in the place of `shadow`), and a line around the widget that takes no room (`Outline(width, color, offset)`) |
+| `size`, `bold`, `italic`, `underline`, `strike`, `font`, `line_height`, `text_align`, `letter_spacing`, `text_case`, `text_shadows` | Text; `letter_spacing` adds pixels after each letter, `text_case` shows it `TextCase.Upper`, `Lower`, `Capitalize` or `AsWritten`, `text_shadows` puts shadows or glows under its letters (`Shadow`s; their `spread` and `inset` are not used) and passes on to the widgets inside |
+| `sticky` | Kept in sight while the page (or the `scroll` holding it) scrolls, that many pixels under the top, as long as the widget holding it shows |
+| `saturation`, `accent` | How colorful the widget and all inside it are (1.0 as they are, 0.0 grey), and the color `theme().accent` stands for inside it |
+| `hover`, `pressed`, `focused`, `disabled` | Styles laid over this one in those states |
+| `columns`, `min_column` | A grid's number of columns, or as many columns at least `min_column` pixels wide as fit |
+| `narrow`, `wide` | Styles laid over this one on screens narrower than the theme's `narrow` width (600) or at least its `wide` width (1,024) |
+
+The fields used most are also arguments of the widgets themselves (`column(gap = 12, padding = 24)`), laid over `style`. A look used in many places is a function, and `merge` or `with` change it:
+
+```destrier
+from ui import Style, Border, Color, theme
+
+fun card() -> Style {
+    Style(padding = 16, background = theme().surface, border = Border(1, theme().outline), corner = 8, shadow = 1)
+}
+
+hovered = card().merge(Style(hover = Style(shadow = 2), narrow = Style(padding = 8)))
+print(hovered.padding ?? 0)
+print(card().with(padding = 4).padding ?? 0)
+```
+
+```text output
+16
+4
+```
+
+Fields apply in one fixed order (margin, border, background, padding, content), so the order they are written in never changes the result. On the web each distinct style is one generated CSS class, written once in the page's stylesheet; `narrow` and `wide` are media queries, so a page rendered ahead is already right for the screen before its script runs.
+
+A themed look, such as a board of dark wood with a stone texture, is written with the richer fields:
+
+```destrier
+from ui import Style, Gradient, Texture, Shadow, Outline, TextCase, Color
+
+fun board() -> Style {
+    Style(
+        padding = 16,
+        corner = 8,
+        gradient = Gradient([Color.hex("#4a3220"), Color.hex("#332115")]),
+        texture = Texture("/wood.png", size = 128),
+        shadows = [
+            Shadow(Color(1.0, 0.93, 0.8, 0.12), y = 1, blur = 0, inset = true),
+            Shadow(Color(0.0, 0.0, 0.0, 0.55), y = 10, blur = 26),
+        ],
+        outline = Outline(1, Color(0.0, 0.0, 0.0, 0.45), offset = -6),
+    )
+}
+
+fun label() -> Style {
+    Style(letter_spacing = 0.8, text_case = TextCase.Upper)
+}
+
+print(board().merge(label()).text_case == TextCase.Upper)
+```
+
+```text output
+true
+```
+
+`Gradient`'s `angle` is in degrees as in CSS: 180 (the default) from top to bottom, 90 from left to right. Its colors are spread evenly, or placed at `stops` (0.0 the start, 1.0 the end, one for each color; one with none goes halfway between its neighbours), and two colors at the same stop meet in a hard line. `radial = true` spreads them in circles from a center (`center_x` and `center_y`, parts of the width and height, 0.5 by default) out to the farthest corner:
+
+```destrier
+from ui import Style, Gradient, Shadow, Color
+
+dark = Color(0.0, 0.0, 0.0, 0.55)
+light = Color(1.0, 0.94, 0.84, 0.07)
+gold = Color.hex("#e6b14c")
+// A line carved into stone: dark above, light below, with no blur between.
+carved = Style(gradient = Gradient([dark, dark, light, light], stops = [0.0, 0.5, 0.5, 1.0]))
+// A rune's socket: gold in the middle, gone half way out.
+socket = Style(gradient = Gradient([gold, Color(0.0, 0.0, 0.0, 0.0)], stops = [0.0, 0.5], radial = true))
+// A glow around the letters.
+glowing = Style(text_shadows = [Shadow(gold.with_alpha(0.8), y = 0, blur = 10)])
+merged = carved.merge(socket).merge(glowing)
+print(match merged.gradient {
+    none => false
+    shown => shown.radial
+})
+```
+
+```text output
+true
+```
+
+In a window the texture must be a PNG or JPEG file (an SVG texture shows on the web only), blurred shadows are drawn as a few soft layers, and a blurred text shadow as faint copies of the text around it. In a window `saturation` changes the colors drawn, but pictures keep theirs.
+
+A bar kept in sight (`sticky = 8`), a grid of cards with as many columns as fit (`grid(min_column = 168)`), and cards greyed out when they cannot be bought (`saturation = 0.7` with `opacity`) need no style sheet either.
+
+A page keeps no style sheet of its own for its widgets: they carry no class names to select. The widgets' base rules sit in a cascade layer (`@layer ui`), so element rules a page adds in its `Head` (`h1`, `input`) still win over them.
+
+## Themes
+
+A `Theme` holds the colors, font and shapes every widget starts from: `primary` and `on_primary` (buttons, links), `surface` and `on_surface` (the page and its text), `muted`, `outline`, `error`, `font`, `size`, `corner`, and the `narrow` and `wide` widths. Give one to the app, and another for dark mode:
+
+```destrier check
+from ui import App, Ui, Step, Theme, Color, theme, column, text
+
+enum Msg {
+    Nothing
+}
+
+class State {
+    name: String = "Ada"
+}
+
+fun view(state: State) -> Ui<Msg> {
+    column(padding = 16, background = theme().surface) {
+        text("Hello {state.name}", color = theme().primary)
+    }
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    Step(state)
+}
+
+App(State(), view, update, theme = Theme(primary = Color.hex("#7048e8")), dark_theme = Theme.dark())
+```
+
+`theme()` gives the colors of the theme in use, whichever it is: `theme().primary` is the light theme's primary color in light mode and the dark theme's in dark mode, without a new view. A color written out (`Color.hex("#7048e8")`) stays that color.
+
+`theme().accent` is the theme's `accent` (its primary color when it sets none), or the color a widget holding it sets with its style's `accent`. One color set on a card reaches every part of it that asks for `theme().accent`, as a CSS variable would, without being passed to each piece:
+
+```destrier check
+from ui import App, Ui, Step, Style, Border, Color, theme, column, row, text
+
+enum Msg {
+    Nothing
+}
+
+fun rune(letter: String) -> Ui<Msg> {
+    text(letter, style = Style(color = theme().accent, bold = true))
+}
+
+fun card(name: String, clan: Color) -> Ui<Msg> {
+    column(style = Style(padding = 12, accent = clan, border = Border(2, theme().accent))) {
+        text(name)
+        rune("ᚱ")
+    }
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    row(gap = 12) {
+        card("Ravens", Color.hex("#4c6ef5"))
+        card("Wolves", Color.hex("#e03131"))
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, view, update)
+```
+
+## Routes, head and commands
+
+An app has routes, a head and commands exactly as a [page](browser.md) does: `@app.route("/blog/{slug}")` on a view giving `Ui<Msg>`, `url_for`, `App(..., head = Head(title = "Blog", tags = [meta("description", "...")]))`, `opened`, `paths` and `paths_from`. The `ui` module passes on the browser's commands and head functions (`fetch`, `after`, `save`, `load`, `go`, `title`, `status`, `Head`, `meta`, `stylesheet`...), so a program imports everything from `ui`.
+
+## On the desktop
+
+Natively, `app.start()` opens a window (960 by 720 logical pixels, titled with `head`'s title) and draws the widgets with the graphics engine. The tree is laid out as the web build's CSS lays it out: columns put their widgets one under the other and rows side by side, `grow` shares the room left, a row's widgets shrink when they do not fit, wrapping rows go on to more lines, `fill_width` takes the whole width, text wraps between words, and `scroll` areas cut off what does not fit and scroll with the mouse wheel or touchpad. The whole window scrolls when the widgets are taller than it. Buttons light up under the pointer and darken pressed; a style's `hover` and `pressed` parts are drawn too, but on the desktop they change how a widget is painted, not its size or place. `narrow` and `wide` follow the window's width.
+
+Links to paths of the app (`/about`) change the app's URL as in a page: routes, `opened`, `go`, `replace` and `back` work the same. Links to other sites (and `go` to one) open in the system's browser, `mailto:` and `tel:` links in the system's app for them, and the window stays where it is; other kinds of URLs (files, other apps' schemes) are not followed. A window test lists what was opened in its `opened` field. The head's `title` is the window's title, and `title(...)` changes it. Its `icon` (`icon("/favicon.png")`, read through `server` like images, or an image inside its URL) becomes the window's icon on Linux; on macOS an app's icon is its bundle's (`dst bundle --icon`). Its `language`, and `language(...)` later, tell screen readers which language the window speaks. `status`, `set_meta`, other head tags, search engines and prerendering are about pages served on the web: in a window they do nothing.
+
+Italic text leans (the window's font has no italic face). A widget's `tooltip` shows in a small dark box under the pointer once it rests on the widget for 600 milliseconds, and goes when the pointer leaves. A `menu` among another menu's items shows as an item with an arrow and opens its list beside it, the outer one staying open; choosing an item closes both. Input methods for languages typed in several keystrokes (Chinese, Japanese, Korean) work in text fields: what one composes shows at the caret, underlined, until it is typed, and the window tells the system where the field is, so that the list of candidates shows by it. The window's own font covers Latin, Greek and Cyrillic: other scripts need their characters in a font of the app.
+
+### Screen readers
+
+A window tells screen readers what it shows (Orca on Linux, VoiceOver on macOS), as a browser does for a page: headings with their level, paragraphs and text, buttons, links, text fields with their label and text, boxes to tick and switches with their state, options, drop-down lists, sliders, images and players with their description, lists, tables, dialogs and menus, each with its place in the window, and the widget with the focus. A screen reader can press a widget, move the focus to it, type a field's text or move a slider, as the person would with the keyboard. Rows and columns that only place widgets are left out, unless their role (`navigation`, `list`, `section`...) or their `label` says what they are; a widget's `label` names it for screen readers rather than its text.
+
+The window builds this tree only while a screen reader listens, and tells it again when it changes. It goes through the system's accessibility service with a small library shipped beside `dst` (`libdestrier_access`, made with [AccessKit](https://accesskit.dev)) and copied into apps by `dst bundle`; without it, the app works the same but screen readers do not see it.
+
+A window test shows the tree a screen reader gets with `access_text()`, a line a node (its number, its parent's, its role, its box, its heading level, its states, its label, its value and its tooltip, separated by tabs; see graphics' [`access_tree`](graphics.md#screen-readers)), and `access(line)` gives the window after a screen reader asked for something: `"4 press"`, `"5 focus"`, `"6 set Ada"`, `"7 up"`, `"7 down"`, the number being the node's.
+
+### Fetching in a window
+
+`fetch` works in a window too: the request runs beside the app, which keeps drawing and taking clicks, and `done` gets the answer as in a page. A page's paths (`/api/items`) reach the server that serves it; a window has none, so `App(..., server = "https://example.com")` says where they go (`https://example.com/api/items`). Whole URLs go where they say. Without `server`, a path answers status 0 and says why. `upload` needs a file input of a page, so in a window it answers status 0 too.
+
+Videos and sounds (`video`, `audio`) play in a window too, with a bar of controls drawn by Destrier: a click plays or pauses, a click on the track moves there, and the time shows where it is. Their sources are found as fetches' are (paths through `server`). The window decodes them with the `ffmpeg` program, which plays what browsers play (MP4, WebM, MP3, Ogg...): it needs `ffmpeg` and `ffprobe` installed, or shipped inside the app (see [Shipping apps](graphics.md#shipping-apps)); without them the bar says so. A window test lists what was asked of the players in `players` (`"play https://example.com/intro.mp4"`, `"pause /intro.mp4"`, `"seek /intro.mp4 12.5"`), and `news(source, playing, position, duration)` gives the window a player's news, as the runtime does.
+
+Images from URLs are read the same way: whole URLs as they are, paths of the site from `server`, and an image inside its URL (`data:image/png;base64,...`) at once. Until it comes (or when it is not found) an outlined box with the description stands in. It is drawn at its own size, made smaller to fit, or to the style's `width` or `height` with its shape kept, as a browser draws an `img`. A window test lists image reads among `fetched()`, and `answer_bytes(bytes)` gives the oldest its file.
+
+## Tests
+
+`app.test()` gives the app without a screen. `click(target)` clicks the first widget sending a message whose `id` or text is `target` (a button turned off sends nothing), `send(message)` sends a message, `open(url)` goes to a URL; `type_into(target, text)`, `submit(target)`, `check(target)`, `choose(target, option)` and `slide(target, value)` fill in the input whose `id` or label is `target`. `state`, `run` (the commands the last update gave), `view()`, `ui_text()` (the tree as an outline), `html()` (the web build's HTML) and `head_html()` (the head it writes) show the result; `click_drawing(x, y)` clicks the first drawing at a point of its scene.
+
+For the desktop, `window_text(width, height)` gives what the window shows at that size (960 by 720 by default), each drawing a line as graphics' `scene_text` writes them, and `click_at(x, y, width, height)` clicks where a widget is drawn:
+
+```destrier
+from ui import App, Ui, Step, column, button
+
+enum Msg {
+    Add
+}
+
+fun view(count: Int) -> Ui<Msg> {
+    column(padding = 20) {
+        button("Add {count}", on_click = Msg.Add)
+    }
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    Step(count + 1)
+}
+
+test = App(0, view, update).test()
+print(test.click_at(30.0, 30.0).click_at(30.0, 30.0).state)
+print(test.window_text(300.0, 200.0))
+```
+
+```text output
+2
+scene #ffffff
+  rectangle 20,20 78.242x40 corners 6 fill #3b5bdb
+  text "Add 0" at 36,28 width 46.242 size 16 line height 1.5 color #ffffff
+```
+
+`window(width, height)` goes further: it keeps what only the window knows (the focus, the caret, the selection, the scroll, open lists and menus, and the clipboard) from one step to the next. `tap(x, y)` (a drawing's `on_click` there first, as the window sends it), `drag(x, y, to_x, to_y)`, `press(key, shift, shortcut)`, `type_text(text)`, `compose(text)` (an input method's text, not typed yet), `hover(x, y)` (the pointer resting there, tooltips showing), `access(line)` (a screen reader asking, see [Screen readers](#screen-readers)) and `wheel(x, y, dy)` each give the window after them; `state()`, `text()`, `access_text()`, `url()` and `clipboard` show the result. `fetched()` lists the fetches waiting for an answer (`"GET https://example.com/api/items"`), and `answer(status, body)` answers the oldest:
+
+```destrier
+from ui import App, Ui, Step, Key, column, text_field
+
+enum Msg {
+    Name { text: String }
+}
+
+fun view(name: String) -> Ui<Msg> {
+    column(padding = 20) {
+        text_field(name, on_change = Msg.Name)
+    }
+}
+
+fun update(name: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Name { text } => Step(text)
+    }
+}
+
+window = App("", view, update).test().window(400.0, 300.0)
+typed = window.tap(40.0, 40.0).type_text("Grace").press(Key.Left, shift = true).press(Key.Backspace)
+print(typed.state())
+print(typed.press(Key.Letter("a"), shortcut = true).press(Key.Letter("c"), shortcut = true).clipboard)
+```
+
+```text output
+Grac
+Grac
+```

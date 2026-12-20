@@ -22,7 +22,7 @@
 // elements: `canvas(scene, width, height)`, its clicks sent to the page's
 // `update`.
 
-from browser import Html, Attribute, Handler
+from browser import Html, Attribute, Handler, Fetched
 from sound import SoundCommand, perform
 from time import Instant
 
@@ -141,6 +141,31 @@ enum Drawing<M> {
         clicked: List<Click<M>>
     }
     View { camera: Camera, light: Light, solids: List<Solid<M>> }
+    // Items drawn only inside `area` (in the space they are drawn in, as
+    // the box around it once moved, turned and scaled) and clicked only
+    // there. With round corners (`corner_radius`) they are also cut to its
+    // outline, turned and scaled as drawn.
+    Clip { area: Area, items: List<Drawing<M>>, corner_radius: Float = 0.0 }
+    // A rectangle filled with colors blending into each other (see
+    // `gradient`).
+    Gradient {
+        x: Float
+        y: Float
+        width: Float
+        height: Float
+        corner_radius: Float
+        angle: Float
+        colors: List<Color>
+        shape: GradientShape = GradientShape()
+    }
+}
+
+// Where a gradient's colors are and how they spread (see `gradient`).
+class GradientShape {
+    stops: List<Float> = []
+    radial: Bool = false
+    center_x: Float = 0.5
+    center_y: Float = 0.5
 }
 
 // How text is set: its size (pixels to the em in 2D, metres in 3D), its
@@ -152,6 +177,12 @@ class TextStyle {
     font: Bytes? = none
     align: Align = Align.Left
     line_height: Float = 1.25
+    // Leans the letters to the right by this much of their height (0.2
+    // for italic), for fonts with no italic face. Drawn in 2D only.
+    slant: Float = 0.0
+    // Room added after each letter, in pixels (or metres in 3D). Drawn
+    // in 2D only.
+    spacing: Float = 0.0
 }
 
 // How the lines of a text are aligned in its box.
@@ -185,7 +216,95 @@ class Place {
     scale: Float = 1.0
 }
 
+// Items drawn only inside the rectangle at (`x`, `y`), `width` by
+// `height`: what goes past it is cut off, as in a scrolling list. With
+// `corner_radius`, its corners are round and cut too.
+fun clip<M>(
+    x: Float,
+    y: Float,
+    width: Float,
+    height: Float,
+    corner_radius: Float = 0.0,
+    items: List<Drawing<M>> = [],
+) -> Drawing<M> {
+    Drawing.Clip(Area(x, y, width, height), items, corner_radius)
+}
+
 // The scene `draw` gives, with its items as a block.
+// A rectangle at (`x`, `y`), `width` by `height`, filled with `colors`
+// blending into each other, spread evenly from one side to the other along
+// `angle` (radians: 0 from left to right, the default, and pi / 2 from top
+// to bottom), as far as the box's corners. One color fills it plainly.
+//
+// `stops` says where each color is, from 0.0 (the start) to 1.0 (the
+// end), as CSS's color stops: a color with none goes halfway between its
+// neighbours' (the first at 0.0, the last at 1.0), and two colors at the
+// same place meet in a hard line. `radial` spreads them in circles out
+// from a center instead (`center_x` and `center_y`, as parts of the width
+// and height: 0.5 is the middle) to the farthest corner.
+fun gradient<M>(
+    x: Float = 0.0,
+    y: Float = 0.0,
+    width: Float = 100.0,
+    height: Float = 100.0,
+    colors: List<Color> = [],
+    angle: Float = 0.0,
+    corner_radius: Float = 0.0,
+    stops: List<Float> = [],
+    radial: Bool = false,
+    center_x: Float = 0.5,
+    center_y: Float = 0.5,
+) -> Drawing<M> {
+    shape = GradientShape(stops, radial, center_x, center_y)
+    Drawing.Gradient(x, y, width, height, corner_radius, angle, colors, shape)
+}
+
+// Where each of `count` colors of a gradient is, from 0.0 to 1.0, given
+// the `stops` set (as `gradient` says): never before the one ahead of it.
+fun gradient_stops(stops: List<Float>, count: Int) -> List<Float> {
+    if count <= 0 {
+        return []
+    }
+    fun given(index: Int) -> Float? {
+        if index < stops.length() {
+            stops.get(index)
+        } else if index == 0 {
+            0.0
+        } else if index == count - 1 {
+            1.0
+        } else {
+            none
+        }
+    }
+    // The next set stop after `index`, and its index.
+    fun next_set(index: Int) -> Pair<Int, Float> {
+        fun found(sofar: Pair<Int, Float>?, each: Int) -> Pair<Int, Float>? {
+            sofar? { sofar } else {
+                match given(each) {
+                    none => none
+                    at => each -> at
+                }
+            }
+        }
+        unset: Pair<Int, Float>? = none
+        ((index + 1)..count).fold(unset, found) ?? ((count - 1) -> 1.0)
+    }
+    fun place(sofar: List<Float>, index: Int) -> List<Float> {
+        before = sofar.last() ?? 0.0
+        at = match given(index) {
+            none => {
+                after = next_set(index)
+                // The last one placed, and evenly on to the next set one.
+                before + (after.second - before) / (after.first - index + 1).to_float()
+            }
+            set => set
+        }
+        sofar + [at.maximum(before)]
+    }
+    none_placed: List<Float> = []
+    (0..count).fold(none_placed, place)
+}
+
 fun scene<M>(background: Color = Color(0.0, 0.0, 0.0), items: List<Drawing<M>> = []) -> Scene<M> {
     Scene(background, items)
 }
@@ -295,8 +414,10 @@ fun label<M>(
     align: Align = Align.Left,
     line_height: Float = 1.25,
     on_click: M? = none,
+    slant: Float = 0.0,
+    spacing: Float = 0.0,
 ) -> Drawing<M> {
-    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height), none, color, listed(on_click))
+    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant, spacing), none, color, listed(on_click))
 }
 
 // Text wrapped to lines at most `width` pixels wide, broken between words
@@ -314,8 +435,10 @@ fun paragraph<M>(
     align: Align = Align.Left,
     line_height: Float = 1.25,
     on_click: M? = none,
+    slant: Float = 0.0,
+    spacing: Float = 0.0,
 ) -> Drawing<M> {
-    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height), width, color, listed(on_click))
+    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant, spacing), width, color, listed(on_click))
 }
 
 // The size of `text` as `label` (or, given a `width`, `paragraph`) draws
@@ -327,8 +450,9 @@ fun text_size(
     font: Bytes? = none,
     width: Float? = none,
     line_height: Float = 1.25,
+    spacing: Float = 0.0,
 ) -> Size {
-    style = TextStyle(size, font, Align.Left, line_height)
+    style = TextStyle(size, font, Align.Left, line_height, spacing = spacing)
     measured(text, style, width)
 }
 
@@ -336,14 +460,93 @@ private fun measured(text: String, style: TextStyle, width: Float?) -> Size {
     font = style.font ?? "".to_bytes()
     wrap = width ?? -1.0
     Size(
-        graphics_measure(text, font, style.size, wrap, style.line_height, 0),
-        graphics_measure(text, font, style.size, wrap, style.line_height, 1),
+        graphics_measure(text, font, style.size, wrap, style.line_height, style.spacing, 0),
+        graphics_measure(text, font, style.size, wrap, style.line_height, style.spacing, 1),
     )
 }
 
 // A message sent when something is clicked.
 class Click<M> {
     message: M
+}
+
+// A scene's drawings sending other messages: each `on_click` message
+// passed through `change` (as when a part of a program draws with its own
+// messages, or a widget wraps a scene).
+fun map_drawings<M, N>(items: List<Drawing<M>>, change: (M) -> N) -> List<Drawing<N>> {
+    fun one(item: Drawing<M>) -> Drawing<N> {
+        mapped_drawing(item, change)
+    }
+    items.map(one)
+}
+
+// The `on_click` messages of the topmost drawing at `point` (none or one),
+// as a click there would send them, for a window `size` big.
+fun clicks_at<M>(items: List<Drawing<M>>, point: Point, size: Size) -> List<M> {
+    fun message(click: Click<M>) -> M {
+        click.message
+    }
+    clicked_at(items, identity_affine(), point, size).map(message)
+}
+
+private fun mapped_clicks<M, N>(clicked: List<Click<M>>, change: (M) -> N) -> List<Click<N>> {
+    fun one(click: Click<M>) -> Click<N> {
+        Click(change(click.message))
+    }
+    clicked.map(one)
+}
+
+private fun mapped_drawing<M, N>(item: Drawing<M>, change: (M) -> N) -> Drawing<N> {
+    match item {
+        Drawing.Group { place, items } => Drawing.Group(place, map_drawings(items, change))
+        Drawing.Polygon { points, fill, stroke, clicked } =>
+            Drawing.Polygon(points, fill, stroke, mapped_clicks(clicked, change))
+        Drawing.Rectangle { x, y, width, height, corner_radius, fill, stroke, clicked } => {
+            moved = mapped_clicks(clicked, change)
+            Drawing.Rectangle(x, y, width, height, corner_radius, fill, stroke, moved)
+        }
+        Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } =>
+            Drawing.Ellipse(x, y, radius_x, radius_y, fill, stroke, mapped_clicks(clicked, change))
+        Drawing.Line { points, width, color, closed } => Drawing.Line(points, width, color, closed)
+        Drawing.Sprite { image, x, y, width, height, part, tint, clicked } =>
+            Drawing.Sprite(image, x, y, width, height, part, tint, mapped_clicks(clicked, change))
+        Drawing.Text { text, x, y, style, width, color, clicked } =>
+            Drawing.Text(text, x, y, style, width, color, mapped_clicks(clicked, change))
+        Drawing.View { camera, light, solids } => {
+            fun solid(each: Solid<M>) -> Solid<N> {
+                mapped_solid(each, change)
+            }
+            Drawing.View(camera, light, solids.map(solid))
+        }
+        Drawing.Clip { area, items, corner_radius } => Drawing.Clip(area, map_drawings(items, change), corner_radius)
+        Drawing.Gradient { x, y, width, height, corner_radius, angle, colors, shape } => {
+            Drawing.Gradient(x, y, width, height, corner_radius, angle, colors, shape)
+        }
+    }
+}
+
+private fun mapped_solid<M, N>(item: Solid<M>, change: (M) -> N) -> Solid<N> {
+    match item {
+        Solid.Group3 { pose, solids } => {
+            fun solid(each: Solid<M>) -> Solid<N> {
+                mapped_solid(each, change)
+            }
+            Solid.Group3(pose, solids.map(solid))
+        }
+        Solid.Box { pose, width, height, depth, color, material, clicked } =>
+            Solid.Box(pose, width, height, depth, color, material, mapped_clicks(clicked, change))
+        Solid.Sphere { pose, radius, color, material, clicked } =>
+            Solid.Sphere(pose, radius, color, material, mapped_clicks(clicked, change))
+        Solid.Plane { pose, width, depth, color, material, clicked } =>
+            Solid.Plane(pose, width, depth, color, material, mapped_clicks(clicked, change))
+        Solid.Mesh { pose, points, triangles, color, material, clicked } =>
+            Solid.Mesh(pose, points, triangles, color, material, mapped_clicks(clicked, change))
+        Solid.Model { pose, file, color, clicked } => Solid.Model(pose, file, color, mapped_clicks(clicked, change))
+        Solid.Label { at, text, style, color, clicked } =>
+            Solid.Label(at, text, style, color, mapped_clicks(clicked, change))
+        Solid.Sun { direction, color, intensity } => Solid.Sun(direction, color, intensity)
+        Solid.Lamp { at, color, intensity, range } => Solid.Lamp(at, color, intensity, range)
+    }
 }
 
 // The message of `on_click`, as a list of none or one.
@@ -644,6 +847,23 @@ enum Key {
     }
 }
 
+// A key pressed, with the keys held with it, for `on_key`; `repeat` when
+// it is held down and the system repeats it.
+class KeyPress {
+    key: Key
+    shift: Bool = false
+    control: Bool = false
+    alt: Bool = false
+    meta: Bool = false
+    repeat: Bool = false
+
+    // Held with the key that makes shortcuts: Control, or Command (Meta)
+    // on a Mac.
+    fun shortcut() -> Bool {
+        self.control || self.meta
+    }
+}
+
 // The size of the window or canvas, in logical pixels.
 class Size {
     width: Float
@@ -668,10 +888,36 @@ enum Command<M> {
     Load { key: String, done: (String?) -> M }
     // Forgets what is kept under `key`.
     Remove { key: String }
+    // Puts `text` on the system's clipboard.
+    Copy { text: String }
+    // Reads the clipboard's text and sends `done` of it ("" when it holds
+    // none).
+    Paste { done: (String) -> M }
     // Reads the clock and sends `done` of the time (see `clock`).
     Clock { done: (Instant) -> M }
     // Sends `message` once, `milliseconds` later (see `after`).
     After { milliseconds: Int, message: M }
+    // An HTTP request; `done` gets its answer (see `fetch`).
+    Fetch {
+        method: String
+        url: String
+        body: String
+        headers: Map<String, String>
+        done: (Fetched) -> M
+    }
+    // Reads the file at `url`, as bytes (see `download`).
+    Download { url: String, done: (Bytes?) -> M }
+    // Opens `url` in the system's browser (see `open_url`).
+    Open { url: String }
+    // Where the text being typed is (see `text_area`).
+    TextArea { x: Float, y: Float, width: Float, height: Float, cursor: Float }
+    // Plays, pauses, moves or stops a video or sound player (see
+    // `play_media`).
+    Media { action: String, id: String, url: String, video: Bool, seconds: Float }
+    // What the window shows, for screen readers (see `access_tree`).
+    Access { tree: String }
+    // The window's icon (see `window_icon`).
+    Icon { image: Bytes }
 
     // A sound command, as one of the app's: `[play(asset("ding.ogg"))]`.
     fun from(sound: SoundCommand) -> Command<M> {
@@ -709,10 +955,143 @@ fun remove<M>(key: String) -> Command<M> {
     Command.Remove(key)
 }
 
+// Puts `text` on the system's clipboard (in a page, the browser's, when it
+// allows it).
+fun copy<M>(text: String) -> Command<M> {
+    Command.Copy(text)
+}
+
+// Reads the clipboard and sends `done` of its text ("" when it holds none,
+// or when a page is not allowed to read it).
+fun paste<M>(done: (String) -> M) -> Command<M> {
+    Command.Paste(done)
+}
+
 // Sends `message` once, `milliseconds` from now, the same as a page's
 // `after`. For a steady tick, see `App.every`.
 fun after<M>(milliseconds: Int, message: M) -> Command<M> {
     Command.After(milliseconds, message)
+}
+
+// An HTTP request, as `browser`'s `fetch`: `done` gets the answer's status
+// and body, or status 0 and why there is none (no network, refused). It
+// runs beside the app, which keeps drawing and taking events meanwhile. A
+// body is sent as JSON unless a `content-type` header says otherwise. In a
+// page, the browser sends it, so a path (`/api/items`) reaches the server
+// of the page; in a window, a URL needs its server (`https://...`).
+fun fetch<M>(
+    url: String,
+    done: (Fetched) -> M,
+    method: String = "GET",
+    body: String = "",
+    headers: Map<String, String> = Map(),
+) -> Command<M> {
+    Command.Fetch(method, url, body, headers, done)
+}
+
+// Reads the file at `url` (an image to draw with `sprite`, a sound) and
+// sends `done` of its bytes, or of `none` when there is no answer or it is
+// not a success. It runs beside the app, as `fetch` does.
+fun download<M>(url: String, done: (Bytes?) -> M) -> Command<M> {
+    Command.Download(url, done)
+}
+
+// Opens `url` with the system's own app for it: a web page (`https://...`)
+// in the browser, `mailto:` in the mail app, `tel:` to call. Other kinds of
+// URLs (files, other apps' schemes) are not opened. In a page, a new tab.
+fun open_url<M>(url: String) -> Command<M> {
+    Command.Open(url)
+}
+
+// Tells the system's input methods (for languages typed in several
+// keystrokes, such as Chinese or Japanese) where the text being typed is,
+// so that their windows of candidates show by it: the box of the field and
+// the caret's x in it. Nothing in a page.
+fun text_area<M>(x: Float, y: Float, width: Float, height: Float, cursor: Float = 0.0) -> Command<M> {
+    Command.TextArea(x, y, width, height, cursor)
+}
+
+// Tells screen readers what the window shows, as a tree of nodes: the
+// whole tree each time, as text. The first line is `focus <id>`, then one
+// line per node, its fields separated by tabs: its id (a number), its
+// parent's id (`-` for the root, which comes first; a parent comes before
+// its children), its role (`window`, `button`, `link`, `heading`,
+// `paragraph`, `label`, `text_input`, `text_area`, `check_box`, `switch`,
+// `radio`, `slider`, `combo_box`, `list`, `list_item`, `menu`, `menu_item`,
+// `dialog`, `image`, `video`, `audio`, `table`, `row`, `cell`, `navigation`,
+// `header`, `footer`, `main`, `section`, `article`, `radio_group`, `option`,
+// `status`; anything else is a plain group), its box (`x y width height`), its
+// heading level (0 for none), its states (letters: `f` takes the focus,
+// `c` can be pressed, `t`/`o` toggled on/off, `d` turned off, `e`/`x`
+// expanded/collapsed, `s` selected, `+` steps up and down), its label, its
+// value and its tooltip. What a screen reader asks for comes back through
+// `App.on_access`. The `ui` module does all of this for its widgets.
+//
+// It needs the runtime's accessibility library (`libdestrier_access`,
+// shipped beside `dst` and by `dst bundle`); without it, or in a page,
+// nothing happens.
+fun access_tree<M>(tree: String) -> Command<M> {
+    Command.Access(tree)
+}
+
+// Sets the window's icon, shown in its title bar and the task bar: an
+// image's file (PNG, JPEG...), `asset("icon.png")` or downloaded. Nothing
+// in a page (its head's `icon` is the tab's) nor on macOS, where an app's
+// icon is its bundle's (`dst bundle --icon`).
+fun window_icon<M>(image: Bytes) -> Command<M> {
+    Command.Icon(image)
+}
+
+// Whether `open_url` opens `url`: web pages, mail and phone numbers.
+fun opens(url: String) -> Bool {
+    lower = url.lowercase()
+    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:") || lower.starts_with("tel:")
+}
+
+// Plays the video or sound file at `url` (a file of any kind `ffmpeg`
+// reads: MP4, WebM, MP3, Ogg...) in the player `id` (the URL when empty),
+// from where it was paused (the start the first time, and after it
+// ended). A video's picture is drawn with `sprite(media_picture(id), ...)`;
+// its sound, and a sound file's, go to the speakers. `on_media` tells how
+// it is doing. On the desktop only: it needs the `ffmpeg` program (see the
+// graphics docs); in a page, pages show `video` and `audio` elements.
+fun play_media<M>(url: String, video: Bool = true, id: String = "") -> Command<M> {
+    Command.Media("play", if id == "" { url } else { id }, url, video, 0.0)
+}
+
+// Pauses the player `id`.
+fun pause_media<M>(id: String) -> Command<M> {
+    Command.Media("pause", id, "", false, 0.0)
+}
+
+// Moves the player `id` to `seconds` from the start of `url`, playing on if
+// it played.
+fun seek_media<M>(url: String, seconds: Float, video: Bool = true, id: String = "") -> Command<M> {
+    Command.Media("seek", if id == "" { url } else { id }, url, video, seconds)
+}
+
+// Stops the player `id`: the next `play_media` starts again from the start.
+fun stop_media<M>(id: String) -> Command<M> {
+    Command.Media("stop", id, "", false, 0.0)
+}
+
+// Stands for the picture the player `id` shows now, in a `sprite` (640 by
+// 360 pixels, the video letterboxed in it); nothing is drawn before its
+// first picture.
+fun media_picture(id: String) -> Bytes {
+    (Bytes.from_list([0]) ?? "".to_bytes()) + "media:{id}".to_bytes()
+}
+
+// How a player of `play_media` is doing: where it is and how long its file
+// is, in seconds (0 when unknown), and why it cannot play (`ffmpeg`
+// missing), empty when it can.
+class MediaState {
+    id: String
+    playing: Bool
+    ended: Bool
+    position: Float
+    duration: Float
+    problem: String = ""
 }
 
 // A repeating timer of `App.every`: `message` every `milliseconds`.
@@ -749,10 +1128,23 @@ class App<S, M> {
     on_frame: ((Float) -> M)? = none
     on_key_down: ((Key) -> M)? = none
     on_key_up: ((Key) -> M)? = none
+    // Every key press, repeats too, with Shift, Control, Alt and Meta.
+    on_key: ((KeyPress) -> M)? = none
+    // Text typed, as the system's keyboard layout and input methods give
+    // it (a letter, an accented letter, a word from an input method).
+    on_text: ((String) -> M)? = none
     on_pointer_down: ((Point) -> M)? = none
     on_pointer_up: ((Point) -> M)? = none
     on_pointer_move: ((Point) -> M)? = none
+    // The window or page's size: once as the app starts (before
+    // `on_show`), then each time it changes.
     on_resize: ((Size) -> M)? = none
+    // The mouse wheel or a touchpad turned, by so many pixels: a positive
+    // `y` asks to scroll down (as the content moves up), a positive `x` to
+    // the right.
+    on_wheel: ((Point) -> M)? = none
+    // The same, with where the pointer was first.
+    on_wheel_at: ((Point, Point) -> M)? = none
     // The app was shown (once as it starts, then each time it comes back)
     // or hidden: the window minimized or restored, the page's tab left or
     // opened again, the phone locked or unlocked. The window closing and
@@ -766,6 +1158,18 @@ class App<S, M> {
     // hidden.
     every: ((S) -> List<Every<M>>)? = none
     run: List<Command<M>> = []
+    // The text an input method composes (for languages typed in several
+    // keystrokes) before it is typed: shown where it will go; "" when it
+    // is typed (`on_text`) or given up.
+    on_composing: ((String) -> M)? = none
+    // How the video and sound players are doing (see `play_media`): sent
+    // when one starts, pauses or ends, and a few times a second as it plays.
+    on_media: ((MediaState) -> M)? = none
+    // What a screen reader asks for, about a node of the tree told with
+    // `access_tree`: "<id> press", "<id> focus", "<id> up", "<id> down",
+    // "<id> set <text>" (a field's new text); and "0 on" when a screen
+    // reader starts listening (the tree is wanted from then on).
+    on_access: ((String) -> M)? = none
 
     // Opens the window (or, in a page, fills the canvas) and runs the app
     // until it is closed or quits.
@@ -785,10 +1189,7 @@ class App<S, M> {
     // before and its clock at `now`.
     fun test(storage: Map<String, String> = Map(), now: Instant = Instant(0)) -> AppTest<S, M> {
         size = Size(self.width.to_float(), self.height.to_float())
-        first = match self.on_show {
-            none => self.run
-            shown => self.run.append(Command.Send(shown))
-        }
+        first = self.run + start_messages(self, size)
         started = settle(self, Step(self.state, first))
         served(AppTest(self, started.state, size, started.run, storage, now))
     }
@@ -810,6 +1211,41 @@ class AppTest<S, M> {
     // waiting then.
     waited: Int = 0
     timers: List<Timer<M>> = []
+    // What `copy` put on the clipboard, and what `paste` reads.
+    clipboard: String = ""
+    // The fetches waiting for an answer (see `answer`), oldest first.
+    fetches: List<Command<M>> = []
+
+    // The URLs the waiting fetches and downloads ask, oldest first: "GET
+    // https://...".
+    fun fetched() -> List<String> {
+        fun asked(command: Command<M>) -> String {
+            match command {
+                Command.Fetch { method, url, .. } => "{method} {url}"
+                Command.Download { url, .. } => "GET {url}"
+                _ => ""
+            }
+        }
+        self.fetches.map(asked)
+    }
+
+    // The app after the oldest waiting fetch got an answer of `status` and
+    // `body` (status 0: no answer, `body` saying why); a download gets
+    // `body`'s bytes for a 2xx status. Unchanged when none waits.
+    fun answer(status: Int, body: String) -> AppTest<S, M> {
+        rest = self.fetches.skip(1)
+        match self.fetches.first() {
+            Command.Fetch { done, .. } => {
+                fetched = if status == 0 { Fetched(0, "", problem = body) } else { Fetched(status, body) }
+                self.with(fetches = rest).send(done(fetched))
+            }
+            Command.Download { done, .. } => {
+                bytes: Bytes? = if status >= 200 && status < 300 { body.to_bytes() } else { none }
+                self.with(fetches = rest).send(done(bytes))
+            }
+            _ => self
+        }
+    }
 
     // The app after `milliseconds` more: the timers of `after` and `every`
     // due by then send their messages, in the order they come, and the
@@ -879,8 +1315,47 @@ class AppTest<S, M> {
     }
 
     fun pointer_move(x: Float, y: Float) -> AppTest<S, M> {
-        running = react_to(Running(self.app, self.state, self.size, []), "pointer_move\n{x}\n{y}")
-        served(self.with(state = running.state, run = running.run))
+        evented(self, "pointer_move\n{x}\n{y}")
+    }
+
+    // The app after a key press (`on_key`): `press(KeyPress(Key.Left,
+    // shift = true))`.
+    fun press(press: KeyPress) -> AppTest<S, M> {
+        match self.app.on_key {
+            none => self
+            make => self.send(make(press))
+        }
+    }
+
+    // The app after `text` was typed (`on_text`), as one piece.
+    fun type_text(text: String) -> AppTest<S, M> {
+        match self.app.on_text {
+            none => self
+            make => self.send(make(text))
+        }
+    }
+
+    // The app after a click at (`x`, `y`) that is let go there: the
+    // pointer down (as `click`), then up.
+    fun tap(x: Float, y: Float) -> AppTest<S, M> {
+        self.click(x, y).pointer_up(x, y)
+    }
+
+    // The app after the pointer was let go at (`x`, `y`).
+    fun pointer_up(x: Float, y: Float) -> AppTest<S, M> {
+        evented(self, "pointer_up\n{x}\n{y}\n1")
+    }
+
+    // The app after the wheel turned by (`dx`, `dy`) pixels with the
+    // pointer at (`x`, `y`).
+    fun wheel(x: Float, y: Float, dx: Float, dy: Float) -> AppTest<S, M> {
+        evented(self, "wheel\n{dx}\n{dy}\n{x}\n{y}")
+    }
+
+    // The app after its window took a new size.
+    fun resize(width: Float, height: Float) -> AppTest<S, M> {
+        tested = evented(self, "resize\n{width}\n{height}")
+        tested.with(size = Size(width, height))
     }
 
     // The draw list the runtime would get for this state.
@@ -892,6 +1367,12 @@ class AppTest<S, M> {
     fun scene_text() -> String {
         scene_text(self.scene())
     }
+}
+
+// A test's app after the runtime's `event`.
+private fun evented<S, M>(test: AppTest<S, M>, event: String) -> AppTest<S, M> {
+    running = react_to(Running(test.app, test.state, test.size, []), event)
+    served(test.with(state = running.state, run = running.run))
 }
 
 // A test's app after its storage commands: what `save` and `remove` do to
@@ -909,9 +1390,16 @@ private fun served<S, M>(test: AppTest<S, M>) -> AppTest<S, M> {
                 step = settle(sofar.app, Step(sofar.state, [Command.Send(done(sofar.now))]))
                 served(sofar.with(state = step.state, run = sofar.run + step.run))
             }
+            Command.Copy { text } => sofar.with(clipboard = text)
+            Command.Paste { done } => {
+                step = settle(sofar.app, Step(sofar.state, [Command.Send(done(sofar.clipboard))]))
+                served(sofar.with(state = step.state, run = sofar.run + step.run))
+            }
             Command.After { milliseconds, message } => {
                 sofar.with(timers = sofar.timers.append(Timer(sofar.waited + milliseconds, message)))
             }
+            Command.Fetch { .. } => sofar.with(fetches = sofar.fetches.append(command))
+            Command.Download { .. } => sofar.with(fetches = sofar.fetches.append(command))
             _ => sofar.with(run = sofar.run.append(command))
         }
     }
@@ -1039,6 +1527,23 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
         match command {
             Command.Save { key, value } => sofar.with(text = sofar.text + request("save", 0, key, value))
             Command.Remove { key } => sofar.with(text = sofar.text + request("remove", 0, key, ""))
+            Command.Copy { text } => sofar.with(text = sofar.text + request("copy", 0, text, ""))
+            Command.Media { action, id, url, video, seconds } => {
+                flag = if video { "1" } else { "0" }
+                sofar.with(text = sofar.text + request(action, 0, "{id}\n{url}\n{flag}", "{seconds}"))
+            }
+            Command.TextArea { x, y, width, height, cursor } => sofar.with(text = sofar.text + request("text_area", 0, "{x} {y} {width} {height} {cursor}", ""))
+            Command.Access { tree } => sofar.with(text = sofar.text + request("access", 0, tree, ""))
+            Command.Icon { image } => sofar.with(text = sofar.text + request("icon", 0, image.to_base64(), ""))
+            Command.Open { url } => if opens(url) && !url.contains("\n") {
+                sofar.with(text = sofar.text + request("open", 0, url, ""))
+            } else {
+                sofar
+            }
+            Command.Paste { .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("paste", at, "", ""))
+            }
             Command.Load { key, .. } => {
                 waiting = sofar.running.waiting.with(at, command)
                 Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("load", at, key, ""))
@@ -1050,6 +1555,19 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
             Command.After { milliseconds, .. } => {
                 waiting = sofar.running.waiting.with(at, command)
                 Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("after", at, "{milliseconds}", ""))
+            }
+            // "fetch number": "METHOD URL", then a line per header, as the
+            // key; the body as the value.
+            Command.Fetch { method, url, body, headers, .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                asked = "{method} {url}\n{fetch_headers(body, headers)}"
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("fetch", at, asked, body))
+            }
+            // "download number": "GET URL" as the key; the answer's body
+            // comes back in base64.
+            Command.Download { url, .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("download", at, "GET {url}\n", ""))
             }
             _ => sofar
         }
@@ -1067,6 +1585,25 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
         text = asked.text + request("every", 0, wanted.map(shown_period).join(","), "")
         Requests(asked.running.with(periods = wanted), text)
     }
+}
+
+// The headers of a fetch, a line each, with `content-type` JSON when it
+// sends a body without saying its type.
+private fun fetch_headers(body: String, headers: Map<String, String>) -> String {
+    fun typed(found: Bool, each: Pair<String, String>) -> Bool {
+        found || each.first.lowercase() == "content-type"
+    }
+    given = if body.is_empty() || headers.entries().fold(false, typed) {
+        headers
+    } else {
+        headers.with("content-type", "application/json")
+    }
+    fun line(each: Pair<String, String>) -> String {
+        name = each.first.replace("\n", " ")
+        value = each.second.replace("\n", " ")
+        "{name}: {value}"
+    }
+    given.entries().map(line).join("\n")
 }
 
 // The state after `step`, its `Send` commands handled; the other commands.
@@ -1103,6 +1640,20 @@ private fun number(lines: List<String>, index: Int) -> Float {
     (lines.get(index) ?? "").to_float() ?? 0.0
 }
 
+// What an app hears when it starts: its size (`on_resize`, so that it
+// lays out for the real window or page before its first frame), then
+// `on_show`.
+private fun start_messages<S, M>(app: App<S, M>, size: Size) -> List<Command<M>> {
+    resized: List<Command<M>> = match app.on_resize {
+        none => []
+        make => [Command.Send(make(size))]
+    }
+    match app.on_show {
+        none => resized
+        shown => resized.append(Command.Send(shown))
+    }
+}
+
 private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, M> {
     lines = event.split("\n")
     kind = lines.get(0) ?? ""
@@ -1122,6 +1673,33 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
             none => none
             make => make(Key.named(lines.get(1) ?? ""))
         }
+        // "key_press name held repeat", `held` letters of "scam".
+        "key_press" => match app.on_key {
+            none => none
+            make => {
+                held = lines.get(2) ?? ""
+                make(KeyPress(Key.named(lines.get(1) ?? ""), held.contains("s"), held.contains("c"), held.contains("a"), held.contains("m"), lines.get(3) ?? "" == "1"))
+            }
+        }
+        "text" => match app.on_text {
+            none => none
+            make => make(lines.skip(1).join("\n"))
+        }
+        // "composing text": an input method's text not typed yet.
+        "composing" => match app.on_composing {
+            none => none
+            make => make(lines.skip(1).join("\n"))
+        }
+        // "access line": what a screen reader asks for.
+        "access" => match app.on_access {
+            none => none
+            make => make(lines.skip(1).join("\n"))
+        }
+        // "pasted number text".
+        "pasted" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.Paste { done } => done(lines.skip(2).join("\n"))
+            _ => none
+        }
         "pointer_down" => match app.on_pointer_down {
             none => none
             make => make(point)
@@ -1138,7 +1716,19 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
             none => none
             make => make(resized)
         }
-        "start" => app.on_show
+        // "wheel dx dy x y".
+        "wheel" => {
+            turned = Point(number(lines, 1), number(lines, 2))
+            match app.on_wheel_at {
+                none => match app.on_wheel {
+                    none => none
+                    make => make(turned)
+                }
+                make => make(Point(number(lines, 3), number(lines, 4)), turned)
+            }
+        }
+        // At start the app hears its size (`on_resize`) before `on_show`.
+        "start" => none
         "shown" => app.on_show
         "hidden" => app.on_hide
         // "timer number": an `after` is due.
@@ -1149,6 +1739,34 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
         // "clock number nanoseconds": what `clock` asked for.
         "clock" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
             Command.Clock { done } => done(Instant((lines.get(2) ?? "").to_int() ?? 0))
+            _ => none
+        }
+        // "fetched number status text": what `fetch` asked for; status 0
+        // and why when there was no answer.
+        "fetched" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.Fetch { done, .. } => {
+                status = (lines.get(2) ?? "").to_int() ?? 0
+                text = lines.skip(3).join("\n")
+                done(if status == 0 { Fetched(0, "", problem = text) } else { Fetched(status, text) })
+            }
+            _ => none
+        }
+        // "media id state position duration problem": a player's news,
+        // state 0 paused, 1 playing, 2 ended.
+        "media" => match app.on_media {
+            none => none
+            make => {
+                state = lines.get(2) ?? "0"
+                make(MediaState(lines.get(1) ?? "", state == "1", state == "2", number(lines, 3), number(lines, 4), lines.skip(5).join("\n")))
+            }
+        }
+        // "downloaded number status base64": what `download` asked for.
+        "downloaded" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.Download { done, .. } => {
+                status = (lines.get(2) ?? "").to_int() ?? 0
+                bytes: Bytes? = if status >= 200 && status < 300 { Bytes.from_base64(lines.get(3) ?? "") } else { none }
+                done(bytes)
+            }
             _ => none
         }
         // "loaded number found value": what `load` asked for.
@@ -1172,9 +1790,10 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
     }
     // "tick milliseconds": the repeating timers of so many milliseconds.
     ticked = if kind == "tick" { ticks(app, running.state, (lines.get(1) ?? "").to_int() ?? 0) } else { [] }
+    started = if kind == "start" { start_messages(app, resized) } else { [] }
     sent = match message {
-        none => Step(running.state, running.run + clicks + ticked)
-        given => Step(running.state, running.run + clicks + [Command.Send(given)] + ticked)
+        none => Step(running.state, running.run + started + clicks + ticked)
+        given => Step(running.state, running.run + started + clicks + [Command.Send(given)] + ticked)
     }
     step = settle(app, sent)
     waiting = if kind == "loaded" || kind == "clock" || kind == "timer" { running.waiting.without((lines.get(1) ?? "").to_int() ?? -1) } else { running.waiting }
@@ -1195,7 +1814,11 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
 //     12 ellipse: transform(6) fill(4) stroke(5) x y radius_x radius_y
 //     13 sprite: transform(6) tint(4) image x y width height part(4)
 //     14 line: transform(6) color(4) width closed count points(2 * count)
-//     15 text: transform(6) color(4) font size width align line_height x y count bytes(count)
+//     15 text: transform(6) color(4) font size width align line_height slant spacing x y count bytes(count)
+//     16 clip: transform(6) x y width height corner_radius (until 17)
+//     17 end of a clip
+//     18 gradient: transform(6) x y width height corner_radius angle radial center_x center_y
+//        count colors(4 * count) stops(count)
 //     20 box: model(16, by columns) material(9) width height depth
 //     21 sphere: model(16) material(9) radius
 //     22 plane: model(16) material(9) width depth
@@ -1311,6 +1934,13 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             plain([11.0] + head + color_numbers(fill) + stroke_numbers(stroke) + [x, y, width, height, corner_radius])
         Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } =>
             plain([12.0] + head + color_numbers(fill) + stroke_numbers(stroke) + [x, y, radius_x, radius_y])
+        Drawing.Clip { area, items, corner_radius } => {
+            fun add(done: Encoded, each: Drawing<M>) -> Encoded {
+                done.then(drawing_list(each, around, first + done.images.length()))
+            }
+            opened = plain([16.0] + head + [area.x, area.y, area.width, area.height, corner_radius])
+            items.fold(opened, add).then(plain([17.0]))
+        }
         Drawing.Line { points, width, color, closed } => {
             closing = if closed { 1.0 } else { 0.0 }
             plain([14.0] + head + color_numbers(color) + [width, closing, points.length().to_float()] + point_numbers(points))
@@ -1325,7 +1955,16 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             fonts = style_fonts(style)
             font_number = if fonts.is_empty() { -1.0 } else { first.to_float() }
             numbers = [15.0] + head + color_numbers(color) + [font_number, style.size, width ?? -1.0]
-            Encoded(numbers + style_numbers(style) + [x, y] + text_numbers(text), fonts)
+            Encoded(numbers + style_numbers(style) + [style.slant, style.spacing, x, y] + text_numbers(text), fonts)
+        }
+        Drawing.Gradient { x, y, width, height, corner_radius, angle, colors, shape } => {
+            fun add(done: List<Float>, color: Color) -> List<Float> {
+                done + color_numbers(color)
+            }
+            spread = [if shape.radial { 1.0 } else { 0.0 }, shape.center_x, shape.center_y]
+            box = [x, y, width, height, corner_radius, angle]
+            start = [18.0] + head + box + spread + [colors.length().to_float()]
+            plain(colors.fold(start, add) + gradient_stops(shape.stops, colors.length()))
         }
         Drawing.View { camera, light, solids } => {
             ambient = light.ambient
@@ -1646,7 +2285,9 @@ private fun shown_style(style: TextStyle) -> String {
         Align.Right => " right"
     }
     spacing = if style.line_height != 1.25 { " line height {shown(style.line_height)}" } else { "" }
-    " size {shown(style.size)}{font}{align}{spacing}"
+    slant = if style.slant != 0.0 { " slant {shown(style.slant)}" } else { "" }
+    letters = if style.spacing != 0.0 { " letter spacing {shown(style.spacing)}" } else { "" }
+    " size {shown(style.size)}{font}{align}{spacing}{slant}{letters}"
 }
 
 private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {
@@ -1669,9 +2310,33 @@ private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {
             size = if radius_x == radius_y { "circle {shown(x)},{shown(y)} radius {shown(radius_x)}" } else { "ellipse {shown(x)},{shown(y)} radii {shown(radius_x)},{shown(radius_y)}" }
             "{indent}{size} fill {fill.to_hex()}{shown_stroke(stroke)}{shown_click(clicked)}\n"
         }
+        Drawing.Clip { area, items, corner_radius } => {
+            fun add(done: String, each: Drawing<M>) -> String {
+                done + drawing_text(each, indent + "  ")
+            }
+            corners = if corner_radius > 0.0 { " corners {shown(corner_radius)}" } else { "" }
+            items.fold("{indent}clip {shown(area.x)},{shown(area.y)} {shown(area.width)}x{shown(area.height)}{corners}\n", add)
+        }
         Drawing.Line { points, width, color, closed } => {
             shape = if closed { " closed" } else { "" }
             "{indent}line {shown_points(points)} width {shown(width)} color {color.to_hex()}{shape}\n"
+        }
+        Drawing.Gradient { x, y, width, height, corner_radius, angle, colors, shape } => {
+            corners = if corner_radius > 0.0 { " corners {shown(corner_radius)}" } else { "" }
+            fun hex(color: Color) -> String {
+                color.to_hex()
+            }
+            fun number(each: Float) -> String {
+                shown(each)
+            }
+            spread = if shape.radial {
+                " radial at {shown(shape.center_x)},{shown(shape.center_y)}"
+            } else {
+                " angle {shown(angle)}"
+            }
+            stops = gradient_stops(shape.stops, colors.length())
+            placed = if shape.stops.is_empty() { "" } else { " stops {stops.map(number).join(" ")}" }
+            "{indent}gradient {shown(x)},{shown(y)} {shown(width)}x{shown(height)}{corners}{spread} colors {colors.map(hex).join(" ")}{placed}\n"
         }
         Drawing.Sprite { image, x, y, width, height, part, tint, clicked } => {
             size = match image_size(image) {
@@ -1788,6 +2453,12 @@ private fun item_clicked_at<M>(item: Drawing<M>, around: Affine, point: Point, s
             if at.x >= x && at.x <= right && at.y >= y && at.y <= bottom { clicked } else { none_yet }
         }
         Drawing.Line { points, width, color, closed } => none_yet
+        Drawing.Gradient { .. } => none_yet
+        Drawing.Clip { area, items, .. } => {
+            at = local(around, point)
+            inside = at.x >= area.x && at.x <= area.x + area.width && at.y >= area.y && at.y <= area.y + area.height
+            if inside { clicked_at(items, around, point, size) } else { none_yet }
+        }
         Drawing.Text { text, x, y, style, width, color, clicked } => {
             if clicked.length() == 0 {
                 return none_yet

@@ -505,3 +505,657 @@ App(Ticks(), draw, update, width = 64, height = 64, every = timers, run = [after
     };
     assert!(near(shot.at(32, 32), [0, 0xff, 0], 2));
 }
+
+#[test]
+fn widgets_draw_in_a_window_with_scrolling_areas_cut_off() {
+    let work = work("widgets");
+    std::fs::write(
+        work.join("widgets.dst"),
+        r##"from ui import App, Ui, Step, Style, Color, column, scroll, button
+
+enum Msg {
+    Go
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    column(padding = 20, gap = 10) {
+        button("Go", on_click = Msg.Go)
+        scroll(height = 50) {
+            column(width = 100, style = Style(height = 300, background = Color(1.0, 0.0, 0.0))) {}
+        }
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state + 1)
+}
+
+App(0, view, update).start()
+"##,
+    )
+    .unwrap();
+    let Some(image) = capture(&work, "widgets.dst", 1) else {
+        return;
+    };
+    assert_eq!((image.width, image.height), (960, 720));
+    // The button (the theme's primary, #3b5bdb), its text above it.
+    assert!(
+        near(image.at(24, 24), [0x3b, 0x5b, 0xdb], 3),
+        "{:?}",
+        image.at(24, 24)
+    );
+    // The red column inside the scrolling area, and cut off below it.
+    let below_button = 20 + 40 + 10;
+    assert!(
+        near(image.at(50, below_button + 25), [0xff, 0, 0], 3),
+        "{:?}",
+        image.at(50, below_button + 25)
+    );
+    assert!(
+        near(image.at(50, below_button + 80), [0xff, 0xff, 0xff], 3),
+        "{:?}",
+        image.at(50, below_button + 80)
+    );
+}
+
+/// Answers each HTTP request on `listener` with `body`, until the test
+/// ends; the request lines it got go to `asked`.
+fn serve_text(
+    listener: std::net::TcpListener,
+    body: &'static str,
+) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    serve_bytes(listener, "application/json", body.as_bytes())
+}
+
+/// Answers each HTTP request on `listener` with `body` of `kind`, until the
+/// test ends; the requests it got go to the list it gives.
+fn serve_bytes(
+    listener: std::net::TcpListener,
+    kind: &'static str,
+    body: &'static [u8],
+) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    use std::io::{Read, Write};
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = asked.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            // The head, then as much body as `content-length` says.
+            while let Ok(read) = stream.read(&mut chunk) {
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&request).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|line| {
+                            let lower = line.to_lowercase();
+                            lower
+                                .strip_prefix("content-length:")
+                                .map(|value| value.trim().to_string())
+                        })
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&request).to_string();
+            kept.lock().unwrap().push(text);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(&[head.as_bytes(), body].concat());
+        }
+    });
+    asked
+}
+
+#[test]
+fn a_window_fetches_paths_from_its_server() {
+    let work = work("fetch");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = serve_text(listener, "[\"tea\", \"jam\"]");
+    std::fs::write(
+        work.join("shop.dst"),
+        format!(
+            r##"from ui import App, Ui, Step, Fetched, column, text, fetch, save
+
+enum Msg {{
+    Got {{ answer: Fetched }}
+}}
+
+fun view(shown: String) -> Ui<Msg> {{
+    column {{
+        text(shown)
+    }}
+}}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {{
+    match message {{
+        Msg.Got {{ answer }} => Step(answer.body, [save("answer", "{{answer.status}} {{answer.body}}")])
+    }}
+}}
+
+asked = fetch("/api/items", Msg.Got, method = "POST", body = "\{{\"q\": 1}}")
+App("", view, update, server = "http://127.0.0.1:{port}", run = [asked]).start()
+"##
+        ),
+    )
+    .unwrap();
+    let data = work.join("data");
+    let variables = [("DESTRIER_APP_DATA", data.as_path())];
+    if capture_with(&work, "shop.dst", 1, &variables).is_none() {
+        return;
+    }
+    assert_eq!(
+        std::fs::read_to_string(data.join("answer")).unwrap(),
+        "200 [\"tea\", \"jam\"]"
+    );
+    let requests = asked.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].starts_with("POST /api/items HTTP/1.1\r\n"),
+        "{}",
+        requests[0]
+    );
+    assert!(
+        requests[0]
+            .to_lowercase()
+            .contains("content-type: application/json")
+    );
+    assert!(requests[0].ends_with("{\"q\": 1}"), "{}", requests[0]);
+}
+
+/// A PNG of 40 by 20 red pixels.
+const RED_PNG: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 40, 0, 0, 0, 20, 8, 6,
+    0, 0, 0, 255, 70, 127, 187, 0, 0, 0, 47, 73, 68, 65, 84, 120, 156, 237, 206, 49, 13, 0, 0, 8,
+    192, 176, 249, 55, 13, 42, 200, 56, 118, 244, 47, 3, 243, 25, 118, 160, 96, 65, 59, 80, 176,
+    160, 29, 40, 88, 208, 14, 20, 44, 104, 7, 10, 94, 91, 137, 123, 58, 27, 68, 221, 189, 73, 0, 0,
+    0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+#[test]
+fn a_window_shows_images_from_its_server() {
+    let work = work("images");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = serve_bytes(listener, "image/png", RED_PNG);
+    std::fs::write(
+        work.join("gallery.dst"),
+        format!(
+            r##"from ui import App, Ui, Step, column, image
+
+enum Msg {{
+    Nothing
+}}
+
+fun view(state: Int) -> Ui<Msg> {{
+    column {{
+        image("/red.png", "Red", width = 80)
+    }}
+}}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {{
+    Step(state)
+}}
+
+App(0, view, update, server = "http://127.0.0.1:{port}").start()
+"##
+        ),
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "gallery.dst", 1) else {
+        return;
+    };
+    // 80 by 40 at the top left corner (stretched from 40 by 20), white
+    // under it.
+    assert!(
+        near(shot.at(70, 30), [0xff, 0, 0], 8),
+        "{:?}",
+        shot.at(70, 30)
+    );
+    assert!(
+        near(shot.at(70, 50), [0xff, 0xff, 0xff], 8),
+        "{:?}",
+        shot.at(70, 50)
+    );
+    let requests = asked.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].starts_with("GET /red.png HTTP/1.1\r\n"),
+        "{}",
+        requests[0]
+    );
+}
+
+#[test]
+fn a_window_takes_its_icon_from_the_head() {
+    let work = work("icon");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = serve_bytes(listener, "image/png", RED_PNG);
+    std::fs::write(
+        work.join("iconed.dst"),
+        format!(
+            r##"from ui import App, Ui, Step, Head, column, text, icon
+
+enum Msg {{
+    Nothing
+}}
+
+fun view(state: Int) -> Ui<Msg> {{
+    column {{
+        text("Hello")
+    }}
+}}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {{
+    Step(state)
+}}
+
+head = Head(title = "Iconed", tags = [icon("/favicon.png")])
+App(0, view, update, head = head, server = "http://127.0.0.1:{port}").start()
+"##
+        ),
+    )
+    .unwrap();
+    let size = work.join("icon.txt");
+    let variables = [("DESTRIER_ICON_CAPTURE", size.as_path())];
+    if capture_with(&work, "iconed.dst", 2, &variables).is_none() {
+        return;
+    }
+    assert_eq!(std::fs::read_to_string(&size).unwrap(), "40 20\n");
+    let requests = asked.lock().unwrap();
+    assert!(
+        requests[0].starts_with("GET /favicon.png HTTP/1.1\r\n"),
+        "{}",
+        requests[0]
+    );
+}
+
+#[test]
+fn a_window_opens_other_sites_in_the_browser() {
+    let work = work("open");
+    std::fs::write(
+        work.join("links.dst"),
+        r##"from ui import App, Ui, Step, column, text, go
+
+enum Msg {
+    Nothing
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    column {
+        text("Links")
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+asked = [go("https://example.com/a b"), go("file:///etc/passwd"), go("mailto:team@example.com")]
+App(0, view, update, run = asked).start()
+"##,
+    )
+    .unwrap();
+    let opened = work.join("opened.txt");
+    let variables = [("DESTRIER_OPEN_CAPTURE", opened.as_path())];
+    if capture_with(&work, "links.dst", 1, &variables).is_none() {
+        return;
+    }
+    assert_eq!(
+        std::fs::read_to_string(&opened).unwrap(),
+        "https://example.com/a b\nmailto:team@example.com\n"
+    );
+}
+
+#[test]
+fn a_screen_reader_reads_and_presses_a_window() {
+    let work = work("access");
+    std::fs::write(
+        work.join("counter.dst"),
+        r##"from ui import App, Ui, Step, column, heading, button
+
+enum Msg {
+    Add
+}
+
+fun view(count: Int) -> Ui<Msg> {
+    column {
+        heading("Count: {count}")
+        button("Add one", on_click = Msg.Add)
+    }
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    Step(count + 1)
+}
+
+App(0, view, update).start()
+"##,
+    )
+    .unwrap();
+    // A screen reader listens, then presses "Add one" (node 3) twice.
+    let told = work.join("tree.txt");
+    let variables = [
+        ("DESTRIER_ACCESS_CAPTURE", told.as_path()),
+        ("DESTRIER_ACCESS_ASK", Path::new("3 press;3 press")),
+    ];
+    if capture_with(&work, "counter.dst", 5, &variables).is_none() {
+        return;
+    }
+    let tree = std::fs::read_to_string(&told).unwrap();
+    assert!(
+        tree.starts_with("focus 3\nlanguage en\n1\t-\twindow\t"),
+        "{tree}"
+    );
+    assert!(
+        tree.contains("\theading\t") && tree.contains("\tCount: 2\t"),
+        "{tree}"
+    );
+    assert!(
+        tree.contains("\tbutton\t") && tree.contains("\tfc\tAdd one\t"),
+        "{tree}"
+    );
+}
+
+#[test]
+fn a_player_draws_a_video_from_a_server() {
+    let work = work("video");
+    // A red video of two seconds with a tone, made by ffmpeg, which the
+    // players need.
+    let made = Command::new("ffmpeg")
+        .args([
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=320x180:d=2",
+        ])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=2",
+            "-shortest",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(work.join("red.mp4"))
+        .output();
+    if !made.is_ok_and(|made| made.status.success()) {
+        eprintln!("skipped: no ffmpeg here");
+        return;
+    }
+    let video: &'static [u8] = std::fs::read(work.join("red.mp4")).unwrap().leak();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    serve_bytes(listener, "video/mp4", video);
+    std::fs::write(
+        work.join("player.dst"),
+        format!(
+            r##"from graphics import App, Scene, Step, Color, MediaState, scene, sprite, play_media, media_picture, save
+
+enum Msg {{
+    News {{ state: MediaState }}
+}}
+
+fun draw(seen: String) -> Scene<Msg> {{
+    scene(background = Color.hex("#000000")) {{
+        sprite(media_picture("red"), width = 64.0, height = 36.0)
+    }}
+}}
+
+fun update(seen: String, message: Msg) -> Step<String, Msg> {{
+    match message {{
+        Msg.News {{ state }} => {{
+            told = "{{state.id}} {{state.playing}} {{state.duration}} {{state.problem}}"
+            Step(told, [save("news", told)])
+        }}
+    }}
+}}
+
+asked = play_media("http://127.0.0.1:{port}/red.mp4", id = "red")
+App("", draw, update, width = 64, height = 64, on_media = Msg.News, run = [asked]).start()
+"##
+        ),
+    )
+    .unwrap();
+    let data = work.join("data");
+    let variables = [("DESTRIER_APP_DATA", data.as_path())];
+    let Some(shot) = capture_with(&work, "player.dst", 3, &variables) else {
+        return;
+    };
+    // The picture (red) over the top 36 rows, black under it.
+    assert!(
+        near(shot.at(32, 18), [0xff, 0, 0], 12),
+        "{:?}",
+        shot.at(32, 18)
+    );
+    assert!(near(shot.at(32, 50), [0, 0, 0], 4), "{:?}", shot.at(32, 50));
+    let news = std::fs::read_to_string(data.join("news")).unwrap();
+    assert!(news.starts_with("red true 2."), "{news}");
+}
+
+#[test]
+fn slanted_text_leans_to_the_right() {
+    let work = work("slant");
+    std::fs::write(
+        work.join("lean.dst"),
+        r##"from graphics import App, Scene, Step, Color, scene, label
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    scene(background = Color.hex("#000000")) {
+        label("I", x = 20.0, y = 4.0, size = 48.0, color = Color.hex("#ffffff"), slant = 0.5)
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 64, height = 64).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "lean.dst", 1) else {
+        return;
+    };
+    // The leftmost lit pixel of a row.
+    let left = |y: usize| (0..64).find(|&x| shot.at(x, y)[0] > 128);
+    let rows: Vec<usize> = (0..64).filter(|&y| left(y).is_some()).collect();
+    let (top, bottom) = (rows[2], rows[rows.len() - 3]);
+    let lean = left(top).unwrap() as i64 - left(bottom).unwrap() as i64;
+    // Half the height between the rows, give or take.
+    let expected = (bottom - top) as i64 / 2;
+    assert!(
+        (lean - expected).abs() <= 3,
+        "top {top} at {:?}, bottom {bottom} at {:?}",
+        left(top),
+        left(bottom)
+    );
+}
+
+#[test]
+fn gradients_blend_and_letters_space_out() {
+    // Issue #224: a gradient from red at the top to blue at the bottom over
+    // the left half, and the same two letters close and spaced out.
+    let work = work("gradient");
+    std::fs::write(
+        work.join("blend.dst"),
+        r##"from graphics import App, Scene, Step, Color, scene, gradient, label
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    scene(background = Color.hex("#000000")) {
+        gradient(width = 32.0, height = 64.0, colors = [Color.hex("#ff0000"), Color.hex("#0000ff")], angle = Float.pi() / 2.0)
+        label("II", x = 34.0, y = 0.0, size = 20.0, color = Color.hex("#ffffff"))
+        label("II", x = 34.0, y = 32.0, size = 20.0, color = Color.hex("#ffffff"), spacing = 12.0)
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 64, height = 64).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "blend.dst", 1) else {
+        return;
+    };
+    assert!(
+        near(shot.at(16, 1), [250, 0, 5], 12),
+        "{:?}",
+        shot.at(16, 1)
+    );
+    assert!(
+        near(shot.at(16, 62), [5, 0, 250], 12),
+        "{:?}",
+        shot.at(16, 62)
+    );
+    assert!(
+        near(shot.at(16, 32), [127, 0, 128], 16),
+        "{:?}",
+        shot.at(16, 32)
+    );
+    // How far the lit pixels of a band of rows reach to the right.
+    let reach = |from: usize, to: usize| {
+        (34..64)
+            .filter(|&x| (from..to).any(|y| shot.at(x, y)[1] > 128))
+            .max()
+            .unwrap_or(0)
+    };
+    let (close, spaced) = (reach(0, 28), reach(32, 60));
+    assert!(spaced >= close + 10, "close to {close}, spaced to {spaced}");
+}
+
+#[test]
+fn gradient_stops_make_hard_lines_and_radial_ones_spread_out() {
+    // Issue #231: on the left, red down to the middle and blue from it, a
+    // hard line between (two colors at 0.5); on the right, white in the
+    // middle fading to black half way out, in circles.
+    let work = work("gradient-stops");
+    std::fs::write(
+        work.join("stops.dst"),
+        r##"from graphics import App, Scene, Step, Color, scene, gradient
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    red = Color.hex("#ff0000")
+    blue = Color.hex("#0000ff")
+    scene(background = Color.hex("#000000")) {
+        gradient(width = 32.0, height = 64.0, colors = [red, red, blue, blue], stops = [0.0, 0.5, 0.5, 1.0], angle = Float.pi() / 2.0)
+        gradient(x = 32.0, width = 32.0, height = 64.0, colors = [Color.hex("#ffffff"), Color.hex("#000000")], stops = [0.0, 0.5], radial = true)
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 64, height = 64).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "stops.dst", 1) else {
+        return;
+    };
+    // Plain red then plain blue, with nothing blended between.
+    for (y, expected) in [
+        (2, [255, 0, 0]),
+        (30, [255, 0, 0]),
+        (33, [0, 0, 255]),
+        (61, [0, 0, 255]),
+    ] {
+        assert!(
+            near(shot.at(16, y), expected, 12),
+            "row {y}: {:?}",
+            shot.at(16, y)
+        );
+    }
+    // White in the middle, grey a quarter of the way out (the farthest
+    // corner is about 35.8 pixels away; black from 17.9), black beyond.
+    let middle = shot.at(48, 32);
+    assert!(middle[0] > 230, "middle {middle:?}");
+    let quarter = shot.at(48, 41);
+    assert!(
+        quarter[0] > 60 && quarter[0] < 190,
+        "quarter way {quarter:?}"
+    );
+    // 14 pixels to the side: 0.78 of the way to black.
+    let side = shot.at(34, 32);
+    assert!(side[0] > 36 && side[0] < 80, "side {side:?}");
+    for (x, y) in [(48, 54), (48, 10), (62, 62), (34, 2)] {
+        assert!(shot.at(x, y)[0] < 12, "({x}, {y}): {:?}", shot.at(x, y));
+    }
+}
+
+#[test]
+fn a_clip_with_round_corners_cuts_them() {
+    let work = work("round-clip");
+    std::fs::write(
+        work.join("round.dst"),
+        r##"from graphics import App, Scene, Step, Color, scene, clip, rectangle
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    scene(background = Color.hex("#000000")) {
+        clip(8.0, 8.0, 48.0, 48.0, corner_radius = 16.0) {
+            rectangle(width = 64.0, height = 64.0, fill = Color.hex("#ffffff"))
+        }
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 64, height = 64).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "round.dst", 1) else {
+        return;
+    };
+    // Inside, outside the box, and in the box's corner past its curve.
+    assert!(
+        near(shot.at(32, 32), [255, 255, 255], 8),
+        "{:?}",
+        shot.at(32, 32)
+    );
+    assert!(near(shot.at(4, 32), [0, 0, 0], 8), "{:?}", shot.at(4, 32));
+    assert!(near(shot.at(10, 10), [0, 0, 0], 8), "{:?}", shot.at(10, 10));
+    assert!(near(shot.at(53, 53), [0, 0, 0], 8), "{:?}", shot.at(53, 53));
+    assert!(
+        near(shot.at(32, 9), [255, 255, 255], 8),
+        "{:?}",
+        shot.at(32, 9)
+    );
+}

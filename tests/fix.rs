@@ -175,3 +175,403 @@ fun card(title: String, body: String, more: List<Html<String>>) -> Html<String> 
     assert_eq!(count, 7);
     assert_eq!(fix_destrier(&path, &fixed), (after.to_string(), 0));
 }
+
+#[test]
+fn fixes_pages_into_widgets() {
+    // Since spec item 203 pages are written with the ui module's widgets.
+    let path = place("widgets");
+    let before = r#"from browser import Page,
+    Html,
+    Step,
+    PageTest,
+    div,
+    h1,
+    h2,
+    p,
+    ul,
+    li,
+    a,
+    img,
+    form,
+    input,
+    button,
+    unsafe_html,
+    span,
+    strong,
+    fetch
+
+enum Msg {
+    Typed { text: String }
+    Add
+}
+
+fun view(items: List<String>) -> Html<Msg> {
+    div(classes = "card wide", id = "main") {
+        h1 { "Items ({items.length()})" }
+        h2 { "Add one" }
+        form(on_submit = Msg.Add) {
+            input(value = "", placeholder = "New item", on_input = Msg.Typed)
+            button { "Add" }
+        }
+        ul {
+            for item in items {
+                li { item }
+            }
+        }
+        p { if items.is_empty() { "Nothing yet." } else { "Keep going." } }
+        span {
+            strong { "Note:" }
+            " saved on the server"
+        }
+        a(href = "/help") { "Help" }
+        img(src = "/logo.png", alt = "Logo")
+        unsafe_html("<b>bold</b>")
+    }
+}
+
+fun update(items: List<String>, message: Msg) -> Step<List<String>, Msg> {
+    Step(items)
+}
+
+empty: List<String> = []
+tested: PageTest<List<String>, Msg> = Page(empty, view, update).test()
+"#;
+    let after = r#"from ui import Step,
+    Ui,
+    AppTest,
+    App,
+    Style,
+    fetch,
+    heading,
+    text_field,
+    button,
+    column,
+    list,
+    paragraph,
+    text,
+    row,
+    link,
+    image,
+    web_html,
+    on_target
+
+enum Msg {
+    Typed { text: String }
+    Add
+}
+
+fun view(items: List<String>) -> Ui<Msg> {
+    column(style = card_style().merge(wide_style()), id = "main") {
+        heading("Items ({items.length()})")
+        heading("Add one", level = 2)
+        column {
+            text_field("", placeholder = "New item", on_change = Msg.Typed, on_submit = Msg.Add)
+            button("Add", on_click = Msg.Add)
+        }
+        list {
+            for item in items {
+                item
+            }
+        }
+        paragraph(if items.is_empty() { "Nothing yet." } else { "Keep going." })
+        row {
+            text("Note:", bold = true)
+            " saved on the server"
+        }
+        link("Help", to = "/help")
+        image(source = "/logo.png", description = "Logo")
+        on_target(web = web_html("<b>bold</b>"), other = text(""))
+    }
+}
+
+fun update(items: List<String>, message: Msg) -> Step<List<String>, Msg> {
+    Step(items)
+}
+
+empty: List<String> = []
+tested: AppTest<List<String>, Msg> = App(empty, view, update).test()
+
+// The look of the CSS class "card", written by `dst fix`: fill it in.
+fun card_style() -> Style {
+    Style()
+}
+
+// The look of the CSS class "wide", written by `dst fix`: fill it in.
+fun wide_style() -> Style {
+    Style()
+}
+"#;
+    let (fixed, count) = fix_destrier(&path, before);
+    assert_eq!(fixed, after);
+    assert_eq!(count, 14);
+    assert_eq!(fix_destrier(&path, &fixed), (after.to_string(), 0));
+}
+
+#[test]
+fn fixes_disabled_and_max_length_into_widgets() {
+    // Issue #224: `disabled = x` is `enabled = !x`, and `max_length` is a
+    // field's own.
+    let path = place("widgets-disabled");
+    let before = r#"from browser import Html, div, input, button
+
+fun view(name: String) -> Html<String> {
+    div {
+        input(value = name, max_length = 20, on_input = String.from, disabled = name == "")
+        button(disabled = true) { "Save" }
+        button(disabled = !name.is_empty()) { "Clear" }
+    }
+}
+"#;
+    let after = r#"from ui import Ui, text_field, button, column
+
+fun view(name: String) -> Ui<String> {
+    column {
+        text_field(name, max_length = 20, on_change = String.from, enabled = name != "")
+        button("Save", enabled = false)
+        button("Clear", enabled = name.is_empty())
+    }
+}
+"#;
+    let (fixed, count) = fix_destrier(&path, before);
+    assert_eq!(fixed, after);
+    assert_eq!(count, 4);
+}
+
+#[test]
+fn keeps_a_page_with_an_element_that_has_no_widget() {
+    // Rewritten whole or not at all: a cell spanning two columns has no
+    // widget, so the table stays as it is.
+    let path = place("kept-widgets");
+    let before = r#"from browser import Html, div, h1, table, tr, td
+
+fun view(rows: List<String>) -> Html<String> {
+    div {
+        h1 { "Rows" }
+        table {
+            for row in rows {
+                tr { td(colspan = 2) { row } }
+            }
+        }
+    }
+}
+"#;
+    assert_eq!(fix_destrier(&path, before), (before.to_string(), 0));
+}
+
+#[test]
+fn fixes_tables_selects_and_labelled_fields() {
+    // Spec item 211: a table of elements becomes the `table` widget (its
+    // header row the headers, a caption its label), a `select` of options
+    // the `select` widget, a `label` its field's label, and inputs of other
+    // kinds (a box to tick, an email, a submit button) their widgets.
+    let path = place("tables");
+    let before = r##"from browser import Page, Html, Step, div, h1, table, caption, thead, tbody, tr, th, td, form, label,
+    input, select, option, button, strong, textarea
+
+class Shop {
+    name: String
+    size: String
+    gift: Bool
+    note: String
+    items: List<String>
+}
+
+enum Msg {
+    Named { text: String }
+    Sized { size: String }
+    Gift { on: Bool }
+    Noted { text: String }
+    Order
+}
+
+fun view(shop: Shop) -> Html<Msg> {
+    div {
+        h1 { "Shop" }
+        table(classes = "grid") {
+            caption { "Basket" }
+            thead {
+                tr {
+                    th { "Item" }
+                    th { "Price" }
+                }
+            }
+            tbody {
+                for item in shop.items {
+                    tr {
+                        td { item }
+                        td { strong { "free" } }
+                    }
+                }
+                tr {
+                    td { "Total" }
+                    td {}
+                }
+            }
+        }
+        form(on_submit = Msg.Order) {
+            label(label_for = "name") { "Name" }
+            input(id = "name", name = "name", value = shop.name, on_input = Msg.Named)
+            select(value = shop.size, on_change = Msg.Sized) {
+                option(value = "s") { "Small" }
+                option(value = "l") { "Large" }
+                for extra in ["xl", "xxl"] {
+                    option { extra }
+                }
+            }
+            label {
+                input(kind = "checkbox", checked = shop.gift, on_check = Msg.Gift)
+                " Gift wrap"
+            }
+            textarea(value = shop.note, on_input = Msg.Noted, disabled = shop.gift)
+            input(kind = "email", value = "", placeholder = "Email")
+            input(kind = "submit", value = "Order")
+        }
+    }
+}
+
+fun update(shop: Shop, message: Msg) -> Step<Shop, Msg> {
+    Step(shop)
+}
+
+Page(Shop("", "s", false, "", ["tea"]), view, update).start()
+"##;
+    let after = r##"from ui import Step,
+    Ui,
+    FieldKind,
+    App,
+    Style,
+    heading,
+    text,
+    table,
+    text_field,
+    select,
+    checkbox,
+    text_area,
+    button,
+    column
+
+class Shop {
+    name: String
+    size: String
+    gift: Bool
+    note: String
+    items: List<String>
+}
+
+enum Msg {
+    Named { text: String }
+    Sized { size: String }
+    Gift { on: Bool }
+    Noted { text: String }
+    Order
+}
+
+fun view(shop: Shop) -> Ui<Msg> {
+    column {
+        heading("Shop")
+        table(
+            headers = ["Item", "Price"],
+            rows = [
+                for item in shop.items {
+                    [text(item), text("free", bold = true)]
+                },
+                [text("Total"), text("")],
+            ],
+            label = "Basket",
+            style = grid_style(),
+        )
+        column {
+            text_field(
+                shop.name,
+                id = "name",
+                on_change = Msg.Named,
+                label = "Name",
+                on_submit = Msg.Order,
+            )
+            select(
+                shop.size,
+                [
+                    "s",
+                    "l",
+                    for extra in ["xl", "xxl"] {
+                        extra
+                    },
+                ],
+                names = Map("s" -> "Small", "l" -> "Large"),
+                on_change = Msg.Sized,
+            )
+            checkbox(shop.gift, on_change = Msg.Gift, label = "Gift wrap")
+            text_area(shop.note, on_change = Msg.Noted, enabled = !shop.gift)
+            text_field("", placeholder = "Email", kind = FieldKind.Email, on_submit = Msg.Order)
+            button("Order", on_click = Msg.Order)
+        }
+    }
+}
+
+fun update(shop: Shop, message: Msg) -> Step<Shop, Msg> {
+    Step(shop)
+}
+
+App(Shop("", "s", false, "", ["tea"]), view, update).start()
+
+// The look of the CSS class "grid", written by `dst fix`: fill it in.
+fun grid_style() -> Style {
+    Style()
+}
+"##;
+    let (fixed, count) = fix_destrier(&path, before);
+    assert_eq!(fixed, after);
+    assert_eq!(count, 11);
+    assert_eq!(fix_destrier(&path, &fixed), (after.to_string(), 0));
+}
+
+#[test]
+fn fills_class_looks_from_the_sites_stylesheets() {
+    // Spec item 211: a class's function gets the look its stylesheet gives
+    // it (states and narrow screens too), naming what has no widget value.
+    let path = place("looks");
+    let folder = path.parent().unwrap();
+    std::fs::create_dir_all(folder.join("static")).unwrap();
+    std::fs::write(
+        folder.join("static/site.css"),
+        ".card { padding: 16px; background: #fff; border-radius: 8px; display: flex; }\n\
+         .card:hover { box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2); }\n\
+         @media (max-width: 600px) { .card { padding: 8px; } }\n\
+         .title { font-weight: 700; color: #333; }\n",
+    )
+    .unwrap();
+    let before = r##"from browser import Html, div, h1
+
+fun view(name: String) -> Html<String> {
+    div(classes = "card") {
+        h1(classes = "title") { name }
+    }
+}
+"##;
+    let after = r##"from ui import Ui, Style, Color, heading, column
+
+fun view(name: String) -> Ui<String> {
+    column(style = card_style()) {
+        heading(name, style = title_style())
+    }
+}
+
+// The look of the CSS class "title" (static/site.css), written by `dst fix`.
+fun title_style() -> Style {
+    Style(bold = true, color = Color.hex("#333333"))
+}
+
+// The look of the CSS class "card" (static/site.css), written by `dst fix`.
+// Not carried over: display: flex
+fun card_style() -> Style {
+    Style(
+        padding = 16,
+        background = Color.hex("#ffffff"),
+        corner = 8,
+        hover = Style(shadow = 2),
+        narrow = Style(padding = 8),
+    )
+}
+"##;
+    assert_eq!(fix_destrier(&path, before), (after.to_string(), 2));
+}

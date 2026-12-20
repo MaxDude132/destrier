@@ -3,7 +3,7 @@
 #
 #     curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh | sh
 #     curl -fsSL .../install.sh | sh -s -- --nightly
-#     sh install.sh --version 1.1.0 --dir /usr/local/bin
+#     sh install.sh --version 1.2.0 --dir /usr/local/bin
 #
 # It picks the archive for this system, checks it against the release's
 # SHA256SUMS, and puts `dst` in ~/.local/bin unless --dir says otherwise.
@@ -28,7 +28,7 @@ TEXT
 
 while [ $# -gt 0 ]; do
     case $1 in
-        --version) version=${2:?--version needs a version, like 1.1.0}; version=${version#v}; shift 2 ;;
+        --version) version=${2:?--version needs a version, like 1.2.0}; version=${version#v}; shift 2 ;;
         --nightly) version=nightly; shift ;;
         --dir) directory=${2:?--dir needs a folder}; shift 2 ;;
         -h | --help) usage; exit 0 ;;
@@ -44,7 +44,7 @@ fail() {
 case $(uname -s) in
     Linux) system=linux ;;
     Darwin) system=macos ;;
-    *) fail "no prebuilt dst for $(uname -s); on Windows, run this inside WSL, or build from source (see the README)" ;;
+    *) fail "no prebuilt dst for $(uname -s); on Windows, use install.ps1 in PowerShell (see docs/installing.md)" ;;
 esac
 case $(uname -m) in
     x86_64 | amd64) machine=x86_64 ;;
@@ -119,6 +119,13 @@ mkdir -p "$directory"
 cp "$work/dst-$version-$platform/dst" "$directory/dst.new"
 chmod +x "$directory/dst.new"
 mv "$directory/dst.new" "$directory/dst"
+# The screen readers' library, which windows load from dst's folder.
+for library in "$work/dst-$version-$platform"/libdestrier_access.*; do
+    [ -f "$library" ] || continue
+    name=$(basename "$library")
+    cp "$library" "$directory/$name.new"
+    mv "$directory/$name.new" "$directory/$name"
+done
 echo "Installed $("$directory/dst" --version) in $directory"
 
 case ":$PATH:" in

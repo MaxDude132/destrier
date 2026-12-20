@@ -1,4 +1,4 @@
-error: cannot read the asset `check/images/missing.png`: No such file or directory (os error 2)
+error: cannot read the asset `check/images/missing.png`: no such file
  --> check/asset_missing.dst:5:11
   |
 5 | missing = asset("images/missing.png")

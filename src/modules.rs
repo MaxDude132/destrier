@@ -41,8 +41,9 @@ pub const BUILT_IN_NAMES: [&str; 4] = ["Pair", "Pointer", "ForeignError", "TextE
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 23] = [
+const LIBRARY: [(&str, &str); 25] = [
     ("admin", include_str!("../library/admin.dst")),
+    ("bignum", include_str!("../library/bignum.dst")),
     ("browser", include_str!("../library/browser.dst")),
     ("files", include_str!("../library/files.dst")),
     ("graphics", include_str!("../library/graphics.dst")),
@@ -64,13 +65,14 @@ const LIBRARY: [(&str, &str); 23] = [
     ("storage", include_str!("../library/storage.dst")),
     ("system", include_str!("../library/system.dst")),
     ("time", include_str!("../library/time.dst")),
+    ("ui", include_str!("../library/ui.dst")),
     ("uuid", include_str!("../library/uuid.dst")),
 ];
 
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Destrier
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 27] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 28] = [
     (crate::stores::MODULE, &crate::stores::FUNCTIONS, true),
     (crate::redis::MODULE, &crate::redis::FUNCTIONS, true),
     ("browser", &["browser_next", "browser_fetch"], true),
@@ -88,6 +90,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 27] = [
         true,
     ),
     ("graphics", &["asset"], false),
+    ("ui", &["ui_target"], true),
     ("sound", &["sound_kind", "sound_run", "sound_wait"], true),
     (
         "http",
@@ -282,7 +285,7 @@ fn named_type(name: &str, span: Span) -> TypeExpression {
 /// `"lib/libx.a"`) rather than a library name (`"m"`).
 pub fn is_library_path(library: &str) -> bool {
     library.contains('/')
-        || [".c", ".a", ".so", ".dylib", ".o"]
+        || [".c", ".a", ".so", ".dylib", ".o", ".dll", ".lib"]
             .iter()
             .any(|extension| library.ends_with(extension))
 }
@@ -311,7 +314,7 @@ fn resolve_foreign_paths(items: &mut [Item], sources: &SourceMap) {
             let folder = file.parent().unwrap_or(Path::new(""));
             let joined = folder.join(&call.library);
             let resolved = std::fs::canonicalize(&joined).unwrap_or(joined);
-            call.library = resolved.display().to_string();
+            call.library = crate::source::shown_path(&resolved);
         }
     }
 }
@@ -477,7 +480,7 @@ fn make_apps(program: &mut Program) {
             let kind = match (module, name.name.as_str()) {
                 ("server", "Server") => AppKind::Server,
                 ("server", "Router") => AppKind::Router,
-                ("browser", "Page") => AppKind::Page,
+                ("browser", "Page") | ("ui", "App") => AppKind::Page,
                 ("admin", "Admin") => AppKind::Admin,
                 _ => continue,
             };
@@ -520,6 +523,21 @@ fn make_apps(program: &mut Program) {
     }
 }
 
+thread_local! {
+    /// Whether the program being loaded may import the web layer under
+    /// widgets: the admin's page, which the compiler writes.
+    static WEB_LAYER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `load` with the web layer under widgets importable (for a program
+/// the compiler writes itself, such as the admin's page).
+pub fn with_web_layer<T>(load: impl FnOnce() -> T) -> T {
+    WEB_LAYER.with(|allowed| allowed.set(true));
+    let result = load();
+    WEB_LAYER.with(|allowed| allowed.set(false));
+    result
+}
+
 /// The extension of Destrier files.
 pub const EXTENSION: &str = "dst";
 
@@ -533,6 +551,37 @@ pub struct Loaded {
 }
 
 /// One file of the program.
+/// What a library module imports from another library module and so
+/// passes on to its users: the module that declares `name`, and where.
+fn passed_on<'a>(
+    module: &'a Module,
+    name: &str,
+    modules: &'a [Module],
+    index_of: &HashMap<String, usize>,
+    packages: &crate::packages::Packages,
+) -> Option<(&'a Module, Span)> {
+    library_module(&module.name)?;
+    module.program.items.iter().find_map(|item| {
+        let Item::Import(import) = item else {
+            return None;
+        };
+        if !import
+            .names
+            .iter()
+            .any(|each| each.name == name && each.alias.is_none())
+        {
+            return None;
+        }
+        let target = module_name(&module.name, import, packages).ok()?;
+        library_module(&target)?;
+        let from = modules.get(*index_of.get(&target)?)?;
+        if from.private.contains(name) {
+            return None;
+        }
+        Some((from, *from.declared.get(name)?))
+    })
+}
+
 struct Module {
     /// `geometry.shapes`; empty for the entry script.
     name: String,
@@ -596,6 +645,8 @@ fn load_options(
     read: &dyn Fn(&Path) -> std::io::Result<String>,
     testing: bool,
 ) -> Result<Loaded, (Vec<Diagnostic>, SourceMap)> {
+    let text = crate::source::plain_lines(text);
+    let read = &|file: &Path| read(file).map(crate::source::plain_lines);
     let root = root.to_path_buf();
     let entry_path = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
     let entry_name = entry_module_name(&root, Path::new(path));
@@ -652,7 +703,7 @@ fn load_options(
                 found.sort();
                 let mut files = Vec::new();
                 for (stem, file) in found {
-                    let shown = file.display().to_string();
+                    let shown = crate::source::shown_path(&file);
                     let text = match read(&file) {
                         Ok(text) => text,
                         Err(error) => {
@@ -703,7 +754,7 @@ fn load_options(
                     continue;
                 }
                 let file = packages.file_of(&name);
-                let shown = file.display().to_string();
+                let shown = crate::source::shown_path(&file);
                 if std::fs::canonicalize(&file).is_ok_and(|file| file == entry_path) {
                     diagnostics.push(
                     Diagnostic::error("the entry script cannot be imported", path_span(&import))
@@ -814,7 +865,7 @@ fn load_options(
             diagnostics.append(&mut found);
             sources
                 .files
-                .push(SourceFile::new(file.display().to_string(), text).at(base));
+                .push(SourceFile::new(crate::source::shown_path(&file), text).at(base));
             index_of.insert(name.clone(), modules.len());
             modules.push(Module::new(name, program));
         }
@@ -938,7 +989,17 @@ fn load_options(
                 continue; // not found, already reported
             };
             for name in &import.names {
-                let Some(&declared) = target.declared.get(&name.name) else {
+                // A library module passes on what it imports itself
+                // (`ui` gives `browser`'s `Step` and `fetch`): its own users
+                // need not know which module declares them.
+                let (target, declared) = match target.declared.get(&name.name) {
+                    Some(&declared) => (target, Some(declared)),
+                    None => match passed_on(target, &name.name, &modules, &index_of, &packages) {
+                        Some((from, declared)) => (from, Some(declared)),
+                        None => (target, None),
+                    },
+                };
+                let Some(declared) = declared else {
                     let mut diagnostic = Diagnostic::error(
                         format!("`{}` has no `{}`", target.name, name.name),
                         name.span,
@@ -973,6 +1034,28 @@ fn load_options(
                         )
                         .with_label("cannot be imported")
                         .with_related(declared, "declared `private` here"),
+                    );
+                    continue;
+                }
+                // The web layer under widgets (spec item 203): a program
+                // writes widgets; library modules may still use it.
+                if library_module(&module.name).is_none()
+                    && crate::widgets_fix::is_web_layer(&target.name, &name.name)
+                    && !WEB_LAYER.with(std::cell::Cell::get)
+                    && std::env::var_os("DESTRIER_WEB_LAYER").is_none()
+                {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            format!(
+                                "`{}` of `{}` is the web layer under widgets",
+                                name.name, target.name
+                            ),
+                            name.span,
+                        )
+                        .with_label("cannot be imported")
+                        .with_help(
+                            "write the view with the `ui` module's widgets: `dst fix` rewrites a page written with HTML elements",
+                        ),
                     );
                     continue;
                 }
@@ -1747,7 +1830,9 @@ fn replay_migrations(
                 Diagnostic::error(
                     format!(
                         "`{}` is in the migrations of `{}` but holds no migration",
-                        found.folder.join(format!("{name}.{EXTENSION}")).display(),
+                        crate::source::shown_path(
+                            &found.folder.join(format!("{name}.{EXTENSION}"))
+                        ),
                         found.database
                     ),
                     declared.name.span,

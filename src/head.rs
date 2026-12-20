@@ -135,7 +135,8 @@ struct Finder {
 impl Visitor for Finder {
     fn expression(&mut self, expression: &mut Expression) {
         if let ExpressionKind::Call { callee, arguments } = &expression.kind
-            && matches!(&callee.kind, ExpressionKind::Name(name) if name == "browser.Page")
+            && let ExpressionKind::Name(name) = &callee.kind
+            && (name == "browser.Page" || name == "ui.App")
         {
             let named = arguments.iter().find(|argument| {
                 argument
@@ -143,11 +144,12 @@ impl Visitor for Finder {
                     .as_ref()
                     .is_some_and(|name| name.name == "head")
             });
-            // `Page(state, view, update, run, head)`.
+            // `Page(state, view, update, run, head)`;
+            // `App(state, view, update, run, opened, routes, head)`.
             let positional = arguments
                 .iter()
                 .filter(|argument| argument.name.is_none())
-                .nth(4);
+                .nth(if name == "ui.App" { 6 } else { 4 });
             if let Some(argument) = named.or(positional) {
                 self.found.push(argument.value.clone());
             }

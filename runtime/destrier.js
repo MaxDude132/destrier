@@ -265,6 +265,8 @@ function setAttributes(element, old, attributes, send) {
             return;
           }
           const target = happened.target;
+          // A dialog's backdrop hears clicks beside the dialog, not in it.
+          if (event === "click" && element.classList?.contains("ui-backdrop") && target !== element) return;
           if (event === "keydown" || event === "keyup") {
             const key = keyName(happened);
             if (keysStopped(element, key)) happened.preventDefault();
@@ -417,6 +419,25 @@ function navigate(href, send, replacing) {
   }
   send(`url\n${programUrl(url)}`);
   if (!replacing) scrollFor(url);
+}
+
+// Widget menus (`details.ui-menu`): choosing an item or clicking anywhere
+// else closes them, as Escape does.
+function closeMenus(root) {
+  const close = (keep) => {
+    for (const menu of root.querySelectorAll?.("details.ui-menu[open]") ?? []) {
+      if (menu !== keep) menu.removeAttribute("open");
+    }
+  };
+  document.addEventListener("click", (happened) => {
+    const target = happened.target;
+    const menu = target && target.closest ? target.closest("details.ui-menu") : null;
+    const item = target && target.closest ? target.closest(".ui-menu-items button") : null;
+    close(item ? null : menu);
+  });
+  document.addEventListener("keydown", (happened) => {
+    if (happened.key === "Escape") close(null);
+  });
 }
 
 // Link clicks inside the page: those to the page's own URLs change the page
@@ -1207,6 +1228,56 @@ async function runApp(instance, memory, root, settings) {
           send(`clock\n${number}\n${Date.now()}000000`);
           requestAnimationFrame(show);
         });
+      } else if (kind === "fetch") {
+        // "METHOD URL", then a header a line; the body.
+        const [asked, ...lines] = key.split("\n");
+        const space = asked.indexOf(" ");
+        const headers = {};
+        for (const line of lines) {
+          const colon = line.indexOf(":");
+          if (colon > 0) headers[line.slice(0, colon).trim()] = line.slice(colon + 1).trim();
+        }
+        const method = asked.slice(0, space);
+        const answer = (text) => {
+          send(`fetched\n${number}\n${text}`);
+          requestAnimationFrame(show);
+        };
+        fetch(asked.slice(space + 1), {
+          method,
+          headers,
+          body: method === "GET" || method === "HEAD" ? undefined : value,
+        }).then(
+          (response) => response.text().then((body) => answer(`${response.status}\n${body}`)),
+          (problem) => answer(`0\n${problem}`),
+        );
+      } else if (kind === "open") {
+        window.open(key, "_blank", "noopener");
+      } else if (kind === "download") {
+        const answer = (text) => {
+          send(`downloaded\n${number}\n${text}`);
+          requestAnimationFrame(show);
+        };
+        fetch(key.slice(4).trim()).then(
+          (response) => response.arrayBuffer().then((buffer) => {
+            let binary = "";
+            const bytes = new Uint8Array(buffer);
+            for (let at = 0; at < bytes.length; at += 0x8000) {
+              binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+            }
+            answer(`${response.status}\n${btoa(binary)}`);
+          }),
+          () => answer("0\n"),
+        );
+      } else if (kind === "copy") {
+        navigator.clipboard?.writeText(key).catch(() => {});
+      } else if (kind === "paste") {
+        const answer = (text) => {
+          send(`pasted\n${number}\n${text}`);
+          requestAnimationFrame(show);
+        };
+        const reading = navigator.clipboard?.readText?.();
+        if (reading) reading.then(answer, () => answer(""));
+        else queueMicrotask(() => answer(""));
       } else if (kind === "load") {
         const found = localStorage.getItem(key);
         queueMicrotask(() => {
@@ -1226,7 +1297,17 @@ async function runApp(instance, memory, root, settings) {
   send(`start\n${size.width}\n${size.height}`);
   show();
   window.addEventListener("keydown", (happened) => {
-    if (happened.repeat) return;
+    // Every press, repeats too, with the keys held; then the text it types.
+    const held = (happened.shiftKey ? "s" : "") + (happened.ctrlKey ? "c" : "") +
+      (happened.altKey ? "a" : "") + (happened.metaKey ? "m" : "");
+    send(`key_press\n${graphicsKey(happened)}\n${held}\n${happened.repeat ? 1 : 0}`);
+    if (happened.key.length === 1 && !happened.ctrlKey && !happened.metaKey) {
+      send(`text\n${happened.key}`);
+    }
+    if (happened.repeat) {
+      requestAnimationFrame(show);
+      return;
+    }
     send(`key_down\n${graphicsKey(happened)}`);
     if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", " ", "Tab", "Backspace"].includes(happened.key)) {
       happened.preventDefault();
@@ -1247,6 +1328,16 @@ async function runApp(instance, memory, root, settings) {
   canvas.addEventListener("pointerdown", pointer("pointer_down"));
   canvas.addEventListener("pointerup", pointer("pointer_up"));
   canvas.addEventListener("pointermove", pointer("pointer_move"));
+  // In pixels (lines and pages turned into pixels); positive y scrolls down.
+  canvas.addEventListener("wheel", (happened) => {
+    happened.preventDefault();
+    const box = canvas.getBoundingClientRect();
+    const scale = happened.deltaMode === 1 ? 16 : happened.deltaMode === 2 ? size.height : 1;
+    const x = happened.clientX - box.left;
+    const y = happened.clientY - box.top;
+    send(`wheel\n${happened.deltaX * scale}\n${happened.deltaY * scale}\n${x}\n${y}`);
+    requestAnimationFrame(show);
+  }, { passive: false });
   window.addEventListener("resize", () => {
     if (resize()) {
       send(`resize\n${size.width}\n${size.height}`);
@@ -1342,6 +1433,99 @@ function startSound(exports, memory, page) {
   }
 }
 
+// Time zones for the program (`Zone.local()`, `Zone.named`): a page has
+// no zone files, so the browser's own database (`Intl`) gives the zone's
+// name and the moments its offset changes, from 1970 to 2100, found week
+// by week and then to the second.
+const zoneCache = new Map();
+
+function zoneOffsets(name) {
+  let format;
+  try {
+    format = new Intl.DateTimeFormat("en-US", {
+      timeZone: name,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "numeric",
+      day: "numeric",
+      hour: "numeric",
+      minute: "numeric",
+      second: "numeric",
+    });
+  } catch {
+    return null;
+  }
+  // Seconds east of UTC at `seconds` since 1970.
+  return (seconds) => {
+    const parts = {};
+    for (const { type, value } of format.formatToParts(new Date(seconds * 1000))) {
+      parts[type] = Number(value);
+    }
+    const wall = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour % 24, parts.minute, parts.second);
+    return Math.round(wall / 1000 - seconds);
+  };
+}
+
+// [n, t1 .. tn, o0 .. on]: the offset is o0 before t1 and oi from ti on.
+export function zoneChanges(name) {
+  if (zoneCache.has(name)) return zoneCache.get(name);
+  const offset = zoneOffsets(name);
+  let changes = null;
+  if (offset) {
+    const start = Date.UTC(1970, 0, 1) / 1000;
+    const end = Date.UTC(2100, 0, 1) / 1000;
+    const week = 7 * 86400;
+    const moments = [];
+    const offsets = [offset(start)];
+    let before = offsets[0];
+    for (let at = start + week; at <= end; at += week) {
+      const now = offset(at);
+      if (now === before) continue;
+      let low = at - week;
+      let high = at;
+      while (high - low > 1) {
+        const middle = Math.floor((low + high) / 2);
+        if (offset(middle) === before) low = middle;
+        else high = middle;
+      }
+      moments.push(high);
+      offsets.push(now);
+      before = now;
+    }
+    changes = [moments.length, ...moments, ...offsets];
+  }
+  zoneCache.set(name, changes);
+  return changes;
+}
+
+export function localZone() {
+  try {
+    return new Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  } catch {
+    return "UTC";
+  }
+}
+
+function zoneImports(memory) {
+  let found = [];
+  return {
+    local_zone(into, room) {
+      const bytes = encoder.encode(localZone());
+      if (bytes.length > room) return -1;
+      new Uint8Array(memory().buffer, into, bytes.length).set(bytes);
+      return bytes.length;
+    },
+    zone_changes(pointer, length) {
+      const name = decoder.decode(new Uint8Array(memory().buffer, pointer, length));
+      found = zoneChanges(name) || [];
+      return found.length > 0 ? found.length : -1;
+    },
+    zone_copy(into) {
+      new Float64Array(memory().buffer, into, found.length).set(found);
+    },
+  };
+}
+
 // Loads the program from `url` and runs it in `root` (an element, emptied).
 // Gives a function that sends an event by hand (for tests).
 export async function run(url, root) {
@@ -1354,6 +1538,7 @@ export async function run(url, root) {
       panic(pointer, length) {
         throw new Panic(decoder.decode(new Uint8Array(memory().buffer, pointer, length)));
       },
+      ...zoneImports(memory),
     },
   };
   const response = fetch(url);
@@ -1464,6 +1649,7 @@ export async function run(url, root) {
     return send;
   }
   followLinks(root, send);
+  if (typeof document.addEventListener === "function") closeMenus(root);
   // Keys pressed when nothing has the focus go to the view's outermost
   // element, when it listens for them (`on_key`).
   if (typeof document.addEventListener === "function") document.addEventListener("keydown", (happened) => {

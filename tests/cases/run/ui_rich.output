@@ -1,0 +1,113 @@
+column
+  rich_text "Read " "the guide" (-> /guide) ", it is " "short" (b) " and " "free" (i) ": run " "dst dev" (code) "."
+  column
+    heading 1 "Title"
+    rich_text "Some " "bold" (b) " and " "italic" (i) " text with " "code" (code) " and a " "link" (-> https://example.com) "."
+    list
+      item
+        plain "one"
+      item
+        plain "two going on"
+    list (ordered)
+      item
+        plain "first"
+      item
+        plain "second"
+    quote
+      rich_text "A quote on two lines"
+    code "fun main() {}"
+    divider
+    image /cat.png
+    rich_text "<b>not html</b>"
+  drawing 100.0x60.0
+  text "0 hits"
+  video /intro.mp4
+  audio /theme.ogg
+  on_target (web: html)
+    link https://example.com
+      text "Watch it"
+  on_target (web: html)
+    text "plain"
+<div class="ui-column sc2c7b7b9529b"><p class="ui-paragraph">Read <a class="ui-link" href="/guide">the guide</a>, it is <strong>short</strong> and <em>free</em>: run <code class="ui-code">dst dev</code>.</p><div class="ui-column sad0104e2a7ab"><h1 class="ui-h1">Title</h1><p class="ui-paragraph">Some <strong>bold</strong> and <em>italic</em> text with <code class="ui-code">code</code> and a <a class="ui-link" href="https://example.com">link</a>.</p><ul class="ui-column sab04844bee22"><li class="ui-column"><span class="ui-text">one</span></li><li class="ui-column"><span class="ui-text">two going on</span></li></ul><ol class="ui-column sab04844bee22"><li class="ui-column"><span class="ui-text">first</span></li><li class="ui-column"><span class="ui-text">second</span></li></ol><blockquote class="ui-quote"><p class="ui-paragraph">A quote on two lines</p></blockquote><pre class="ui-pre">fun main() {}</pre><hr class="ui-divider"><img class="ui-image" src="/cat.png" alt="A cat"><p class="ui-paragraph">&lt;b&gt;not html&lt;/b&gt;</p></div><canvas data-width="100" data-height="60" style="display:block;width:100px;height:60px;touch-action:none" class="ui-drawing"></canvas><span class="ui-text">0 hits</span><video class="ui-video" src="/intro.mp4" controls>The intro</video><audio class="ui-audio" src="/theme.ogg" controls></audio><div><iframe src="https://example.com/embed"></iframe></div></div></div>
+true
+true
+scene #ffffff
+  text "Read" at 20,20 width 41.203 size 16 line height 1.5 color #1d2030
+  text "the" at 60.203,20 width 27.258 size 16 line height 1.5 color #3b5bdb
+  rectangle 60.203,39.2 26.258x1 fill #3b5bdb
+  text "guide" at 86.461,20 width 45.742 size 16 line height 1.5 color #3b5bdb
+  rectangle 86.461,39.2 44.742x1 fill #3b5bdb
+  text "," at 131.203,20 width 6.086 size 16 line height 1.5 color #1d2030
+  text "it" at 136.289,20 width 11.719 size 16 line height 1.5 color #1d2030
+  text "is" at 147.008,20 width 13.781 size 16 line height 1.5 color #1d2030
+  text "short" at 159.789,20 width 42.117 size 16 line height 1.5 color #1d2030
+  text "short" at 160.456,20 width 42.117 size 16 line height 1.5 color #1d2030
+  text "and" at 200.906,20 width 31.102 size 16 line height 1.5 color #1d2030
+  text "free" at 231.008,20 width 32.547 size 16 line height 1.5 slant 0.2 color #1d2030
+  text ":" at 262.555,20 width 6.391 size 16 line height 1.5 color #1d2030
+  text "run" at 267.945,20 width 27.859 size 16 line height 1.5 color #1d2030
+  rectangle 292.805,21.6 28.766x20.8 corners 3 fill #d0d4dc
+  text "dst" at 294.805,20 width 25.766 size 16 line height 1.5 color #1d2030
+  rectangle 317.57,21.6 33.469x20.8 corners 3 fill #d0d4dc
+  text "dev" at 319.57,20 width 30.469 size 16 line height 1.5 color #1d2030
+  text "." at 349.039,20 width 6.086 size 16 line height 1.5 color #1d2030
+  text "Title" at 20,56 width 69.578 size 32 line height 1.2 color #1d2030
+  text "Title" at 21.333,56 width 69.578 size 32 line height 1.2 color #1d2030
+  text "Some" at 20,106.4 width 46.375 size 16 line height 1.5 color #1d2030
+  text "bold" at 65.375,106.4 width 35.547 size 16 line height 1.5 color #1d2030
+  text "bold" at 66.042,106.4 width 35.547 size 16 line height 1.5 color #1d2030
+  text "and" at 99.922,106.4 width 31.102 size 16 line height 1.5 color #1d2030
+  text "italic" at 130.023,106.4 width 39.211 size 16 line height 1.5 slant 0.2 color #1d2030
+  text "text" at 168.234,106.4 width 32.578 size 16 line height 1.5 color #1d2030
+  text "with" at 199.813,106.4 width 34.945 size 16 line height 1.5 color #1d2030
+  rectangle 231.758,108 42.586x20.8 corners 3 fill #d0d4dc
+  text "code" at 233.758,106.4 width 39.586 size 16 line height 1.5 color #1d2030
+  text "and" at 272.344,106.4 width 31.102 size 16 line height 1.5 color #1d2030
+  text "a" at 302.445,106.4 width 10.805 size 16 line height 1.5 color #1d2030
+  text "link" at 312.25,106.4 width 29.297 size 16 line height 1.5 color #3b5bdb
+  rectangle 312.25,125.6 28.297x1 fill #3b5bdb
+  text "." at 340.547,106.4 width 6.086 size 16 line height 1.5 color #1d2030
+  text "•" at 20,142.4 width 17.6 size 16 right line height 1.5 color #1d2030
+  text "one" at 44,142.4 width 30.773 size 16 line height 1.5 color #1d2030
+  text "•" at 20,170.4 width 17.6 size 16 right line height 1.5 color #1d2030
+  text "two" at 44,170.4 width 30.148 size 16 line height 1.5 color #1d2030
+  text "going" at 73.148,170.4 width 45.688 size 16 line height 1.5 color #1d2030
+  text "on" at 117.836,170.4 width 20.93 size 16 line height 1.5 color #1d2030
+  text "1." at 20,206.4 width 17.6 size 16 right line height 1.5 color #1d2030
+  text "first" at 44,206.4 width 32.266 size 16 line height 1.5 color #1d2030
+  text "2." at 20,234.4 width 17.6 size 16 right line height 1.5 color #1d2030
+  text "second" at 44,234.4 width 58.063 size 16 line height 1.5 color #1d2030
+  text "A" at 36,270.4 width 11.945 size 16 line height 1.5 color #5c6370
+  text "quote" at 46.945,270.4 width 47.203 size 16 line height 1.5 color #5c6370
+  text "on" at 93.148,270.4 width 20.93 size 16 line height 1.5 color #5c6370
+  text "two" at 113.078,270.4 width 30.148 size 16 line height 1.5 color #5c6370
+  text "lines" at 142.227,270.4 width 38.211 size 16 line height 1.5 color #5c6370
+  rectangle 20,306.4 460x45 corners 6 fill #d0d4dc
+  text "fun main() {}" at 36,318.4 width 428 size 14 line height 1.5 color #1d2030
+  rectangle 20,363.4 460x1 fill #d0d4dc
+  rectangle 20,376.4 0x0 fill #00000000 stroke #d0d4dc 1
+  text "A cat" at 24,380.4 width 0 size 16 line height 1.5 color #5c6370
+  text "<b>not" at 20,388.4 width 64.172 size 16 line height 1.5 color #1d2030
+  text "html</b>" at 83.172,388.4 width 79.805 size 16 line height 1.5 color #1d2030
+  clip 20,424.4 100x60
+    rectangle 20,424.4 100x60 fill #102030
+    group at 20,424.4
+      rectangle 10,10 40x40 fill #ff0000 clickable
+  text "0 hits" at 20,496.4 width 44.461 size 16 line height 1.5 color #1d2030
+  rectangle 20,532.4 460x270 corners 6 fill #000000
+  text "The intro" at 32,544.4 width 436 size 16 line height 1.5 color #cccccc
+  polygon 34,774.4 48,782.4 34,790.4 fill #ffffff
+  rectangle 64,780.4 292x4 corners 2 fill #ffffff4d
+  rectangle 64,780.4 0x4 corners 2 fill #3b5bdb
+  text "0:00" at 368,774.4 size 13 line height 1.2 color #ffffff
+  rectangle 20,814.4 300x40 corners 6 fill #f2f2f2
+  polygon 34,826.4 48,834.4 34,842.4 fill #1d2030
+  rectangle 64,832.4 132x4 corners 2 fill #1d20304d
+  rectangle 64,832.4 0x4 corners 2 fill #3b5bdb
+  text "0:00" at 208,826.4 size 13 line height 1.2 color #1d2030
+  text "Watch it" at 20,866.4 width 65.617 size 16 line height 1.5 color #3b5bdb
+  rectangle 20,885.6 65.617x1 fill #3b5bdb
+  text "plain" at 20,902.4 width 38.992 size 16 line height 1.5 color #1d2030
+
+2
+/guide

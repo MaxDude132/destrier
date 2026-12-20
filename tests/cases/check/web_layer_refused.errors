@@ -1,0 +1,36 @@
+error: `Page` of `browser` is the web layer under widgets
+ --> check/web_layer_refused.dst:3:21
+  |
+3 | from browser import Page, Html, Step, div, classes
+  |                     ^^^^ cannot be imported
+  = help: write the view with the `ui` module's widgets: `dst fix` rewrites a page written with HTML elements
+
+error: `Html` of `browser` is the web layer under widgets
+ --> check/web_layer_refused.dst:3:27
+  |
+3 | from browser import Page, Html, Step, div, classes
+  |                           ^^^^ cannot be imported
+  = help: write the view with the `ui` module's widgets: `dst fix` rewrites a page written with HTML elements
+
+error: `div` of `browser` is the web layer under widgets
+ --> check/web_layer_refused.dst:3:39
+  |
+3 | from browser import Page, Html, Step, div, classes
+  |                                       ^^^ cannot be imported
+  = help: write the view with the `ui` module's widgets: `dst fix` rewrites a page written with HTML elements
+
+error: `classes` of `browser` is the web layer under widgets
+ --> check/web_layer_refused.dst:3:44
+  |
+3 | from browser import Page, Html, Step, div, classes
+  |                                            ^^^^^^^ cannot be imported
+  = help: write the view with the `ui` module's widgets: `dst fix` rewrites a page written with HTML elements
+
+error: `canvas` of `graphics` is the web layer under widgets
+ --> check/web_layer_refused.dst:4:22
+  |
+4 | from graphics import canvas
+  |                      ^^^^^^ cannot be imported
+  = help: write the view with the `ui` module's widgets: `dst fix` rewrites a page written with HTML elements
+
+5 errors found in check/web_layer_refused.dst

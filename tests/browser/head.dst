@@ -1,10 +1,8 @@
 // A page with its own head (tests/browser.rs, a_page_sets_its_head).
-from browser import Page,
-    Html,
-    Step,
+from ui import Step,
     Head,
-    div,
-    button,
+    Ui,
+    App,
     title,
     set_meta,
     language,
@@ -12,11 +10,13 @@ from browser import Page,
     meta_property,
     stylesheet,
     icon,
-    link,
     script,
     inline_script,
     inline_style,
-    head_tag
+    head_tag,
+    button,
+    column
+from browser import link
 
 enum Msg {
     Rename
@@ -43,10 +43,10 @@ head = Head(
     ],
 )
 
-fun view(count: Int) -> Html<Msg> {
-    div {
+fun view(count: Int) -> Ui<Msg> {
+    column {
         "{count}"
-        button(on_click = Msg.Rename) { "rename" }
+        button("rename", on_click = Msg.Rename)
     }
 }
 
@@ -62,4 +62,4 @@ fun update(count: Int, message: Msg) -> Step<Int, Msg> {
     )
 }
 
-Page(0, view, update, head = head).start()
+App(0, view, update, head = head).start()

@@ -4,7 +4,7 @@ Destrier's standard library comes in two parts.
 
 **Built in, no import.** Methods on the built-in types, and the few global functions (`print`, `read_line`, `panic`):
 
-- [Text, lists and numbers](text-lists-numbers.md): `String`, `List<T>`, generators, `Int`, `Float`, `Bool`, the global functions and the built-in error classes.
+- [Text, lists and numbers](text-lists-numbers.md): `String`, `List<T>`, generators, `Int`, `Float`, `BigFloat` (the `bignum` module), `Bool`, the global functions and the built-in error classes.
 - [Maps, sets and pairs](maps-sets-pairs.md): `Map<K, V>`, `Set<T>` and `Pair<A, B>` (`a -> b`).
 
 **Modules, imported by name.** `from json import parse`, with no prefix:
@@ -16,6 +16,7 @@ Destrier's standard library comes in two parts.
 - [JSON](json.md): the `json` module, typed (`parse<User>`, `to_json`) and untyped (the `Json` enum).
 - [HTTP](http.md): the `http` module (`get`, `post`, `put`, `delete`, `send`).
 - [Web servers](server.md): the `server` module (FastAPI-style apps: routes declared with annotations, parameters read and checked from the request, JSON answers, dependencies, middleware, websockets, OpenAPI docs, forms and uploads checked by their bytes, a media folder, sessions and signing in, CORS, rate limits).
+- [Widgets: one interface for every target](ui.md): the `ui` module (one widget set for every target: layout, text, images, buttons and links, structure widgets, `Style` values and a `Theme` with dark mode, Elm style apps with routes and a head; on the web, semantic HTML with a generated stylesheet, rendered ahead; `app.test()` clicking widgets).
 - [Pages in the browser](browser.md): the `browser` module (Elm-style pages compiled to WebAssembly: HTML and SVG views, events as messages, forms read into a class, commands for fetch, uploads, timers and local storage, routes and links, the page's head, HTML rendered ahead for search engines, `page.test()`).
 - [Graphics: apps that draw](graphics.md): the `graphics` module (apps in a window or a page's canvas, Elm style: 2D shapes, lines and sprites and lit 3D solids and glTF models in one scene, text in 2D and 3D, clicks on all, images embedded with `asset`, drawn with the GPU through WebGPU, keys, pointer and clicks as messages, `app.test()`).
 - [Sound](sound.md): the `sound` module (WAV and Ogg Vorbis files played and mixed by the runtime, as commands of apps and pages or from a program of its own: `play`, `stop`, `volume`, channels, loops; SDL3 on the desktop, Web Audio in a browser).

@@ -227,7 +227,16 @@ pub fn generate(
     };
     program.items.retain(|item| !matches!(item, Item::App(_)));
     for item in &mut program.items {
-        super::visit::walk_item(&mut rewriter, item);
+        // A library module's own `app` (a parameter of `ui`) is never the
+        // program's.
+        let library = match item {
+            Item::Function(function) => crate::modules::is_library_name(&function.name.name),
+            Item::Class(class) => crate::modules::is_library_name(&class.name.name),
+            _ => false,
+        };
+        if !library {
+            super::visit::walk_item(&mut rewriter, item);
+        }
     }
     diagnostics.append(&mut rewriter.diagnostics);
     let mut job_calls = JobCalls {

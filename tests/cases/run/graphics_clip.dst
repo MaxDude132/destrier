@@ -1,0 +1,67 @@
+// Clips: what a `clip` holds is drawn and clicked only inside its area;
+// the wheel reaches `on_wheel_at` with where the pointer is.
+from graphics import App, Scene, Step, Color, Point, scene, clip, rectangle, group
+
+enum Msg {
+    Hit { name: String }
+    Wheel { at: Point, by: Point }
+}
+
+class Board {
+    hits: List<String> = []
+    offset: Float = 0.0
+}
+
+fun draw(board: Board) -> Scene<Msg> {
+    scene {
+        group(x = 10.0) {
+            clip(0.0, 0.0, 100.0, 50.0) {
+                rectangle(
+                    0.0,
+                    0.0 - board.offset,
+                    100.0,
+                    200.0,
+                    fill = Color(1.0, 0.0, 0.0),
+                    on_click = Msg.Hit("inside"),
+                )
+            }
+        }
+        rectangle(0.0, 100.0, 50.0, 50.0, on_click = Msg.Hit("below"))
+    }
+}
+
+fun update(board: Board, message: Msg) -> Step<Board, Msg> {
+    match message {
+        Msg.Hit { name } => Step(board.with(hits = board.hits.append(name)))
+        Msg.Wheel { at, by } => Step(board.with(offset = board.offset + by.y))
+    }
+}
+
+app = App(Board(), draw, update, on_wheel_at = Msg.Wheel)
+test = app.test()
+print(test.scene_text())
+// Inside the clip, then where the clipped rectangle goes on but is cut off.
+print(test.click(20.0, 20.0).click(20.0, 120.0).click(20.0, 80.0).state.hits)
+scrolled = test.wheel(20.0, 20.0, 0.0, 30.0)
+print(scrolled.state.offset)
+print(scrolled.scene_text())
+// The draw list: 16 opens the clip (transform, then x y width height and
+// the radius of its corners), 17
+// closes it.
+print(test.draw_list().slice(5, 17))
+print(test.draw_list().slice(38, 39))
+
+// A clip with round corners.
+fun rounded(state: Int) -> Scene<Int> {
+    scene {
+        clip(0.0, 0.0, 40.0, 30.0, corner_radius = 8.0) {
+            rectangle(width = 50.0, height = 50.0)
+        }
+    }
+}
+fun kept(state: Int, message: Int) -> Step<Int, Int> {
+    Step(state)
+}
+round = App(0, rounded, kept).test()
+print(round.scene_text())
+print(round.draw_list().slice(5, 17))

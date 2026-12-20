@@ -15,9 +15,12 @@
 //! pause, stop on entry, the call stack, and the bindings of the innermost
 //! frame (as `print` shows them), also on hover.
 
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -104,6 +107,7 @@ impl Sender {
     }
 }
 
+#[cfg(unix)]
 /// The program being debugged.
 struct Session {
     probes: Vec<Probe>,
@@ -115,6 +119,7 @@ struct Session {
     _work: crate::driver::WorkDirectory,
 }
 
+#[cfg(unix)]
 impl Session {
     fn command(&mut self, command: &str) {
         let _ = self.socket.write_all(format!("{command}\n").as_bytes());
@@ -153,6 +158,14 @@ fn read_message(input: &mut impl BufRead) -> Option<Value> {
     serde_json::from_slice(&body).ok()
 }
 
+/// Runs the adapter until the editor disconnects: not on Windows yet,
+/// where programs have no debugger to talk to.
+#[cfg(not(unix))]
+pub fn run() -> Result<(), Error> {
+    Err("`dst debug` runs on Linux and macOS for now".into())
+}
+
+#[cfg(unix)]
 /// Runs the adapter until the editor disconnects.
 pub fn run() -> Result<(), Error> {
     let sender = Sender {
@@ -402,6 +415,7 @@ fn canonical(path: &str) -> String {
         .unwrap_or_else(|_| path.to_string())
 }
 
+#[cfg(unix)]
 /// Builds the program with debugger probes and starts it, stopped until
 /// `run`. Errors are the message the editor shows.
 fn launch(arguments: &Value, sender: &Sender) -> Result<Session, String> {
@@ -461,6 +475,7 @@ fn launch(arguments: &Value, sender: &Sender) -> Result<Session, String> {
         })
         .unwrap_or_default();
     let mut command = Command::new(&executable);
+    crate::driver::libraries_beside_dst(&mut command);
     command
         .args(&program_arguments)
         .current_dir(&folder)
@@ -528,6 +543,7 @@ fn launch(arguments: &Value, sender: &Sender) -> Result<Session, String> {
     })
 }
 
+#[cfg(unix)]
 /// Waits for the program to connect, or to end before it does.
 fn accept(listener: &UnixListener, child: &mut Child) -> Result<UnixStream, String> {
     listener
@@ -552,6 +568,7 @@ fn accept(listener: &UnixListener, child: &mut Child) -> Result<UnixStream, Stri
     }
 }
 
+#[cfg(unix)]
 /// Reads what the program sends: a stop at a time, then the end of the
 /// program, which closes the socket; `readers` forward its output.
 fn listen(

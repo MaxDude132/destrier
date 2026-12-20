@@ -1,0 +1,33 @@
+scene #ffffff
+  text "Counter" at 24,24 width 95.906 size 24 line height 1.2 color #1d2030
+  text "Counter" at 25,24 width 95.906 size 24 line height 1.2 color #1d2030
+  text "0" at 24,66.8 width 15.27 size 24 line height 1.5 color #1d2030
+  rectangle 228.328,64.8 62.977x40 corners 6 fill #3b5bdb
+  text "Add" at 244.328,72.8 width 30.977 size 16 line height 1.5 color #ffffff
+  rectangle 299.305,64.8 76.695x40 corners 6 fill #3b5bdb80
+  text "Reset" at 315.305,72.8 width 44.695 size 16 line height 1.5 color #ffffff80
+  rectangle 24,116.8 352x1 fill #d0d4dc
+  text "A paragraph long enough to wrap onto more than one line when the window is narrow." at 24,129.8 width 352 size 16 line height 1.5 color #1d2030
+  text "1." at 24,213.8 width 17.6 size 16 right line height 1.5 color #1d2030
+  text "One" at 48,213.8 width 32.578 size 16 line height 1.5 color #1d2030
+  text "2." at 24,237.8 width 17.6 size 16 right line height 1.5 color #1d2030
+  text "Two" at 48,237.8 width 30 size 16 line height 1.5 color #1d2030
+  clip 24,273.8 10.156x40
+    text "a" at 24,273.8 width 9.805 size 16 line height 1.5 color #1d2030
+    text "b" at 24,297.8 width 10.156 size 16 line height 1.5 color #1d2030
+    text "c" at 24,321.8 width 8.797 size 16 line height 1.5 color #1d2030
+  text "red" at 24,325.8 width 26.227 size 16 line height 1.5 color #1d2030
+  text "green" at 54.227,325.8 width 46.211 size 16 line height 1.5 color #1d2030
+  text "blue" at 24,353.8 width 34.586 size 16 line height 1.5 color #1d2030
+  rectangle 24,389.8 100x40 corners 4 fill #5c6370
+  text "on top" at 48.383,397.8 width 51.234 size 16 line height 1.5 color #ffffff
+  text "About" at 24,441.8 width 47.305 size 16 line height 1.5 color #3b5bdb
+  rectangle 24,461 47.305x1 fill #3b5bdb
+
+1
+0
+0
+blue
+green
+/about
+0

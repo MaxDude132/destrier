@@ -1,0 +1,40 @@
+// Images from URLs in a window: read beside the app, drawn at their own
+// size (made smaller to fit, or to the style's width with their shape
+// kept); an image inside its URL is read at once.
+from ui import App, Ui, Step, column, image
+
+enum Msg {
+    Nothing
+}
+
+fun wide() -> String {
+    "iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAYAAAD/Rn+7AAAAL0lEQVR4nO3OMQ0AAAjAsPk3DSrIOHb0LwPzGXagYEE7ULCgHShY0A4ULGgHCl5biXs6G0TdvUkAAAAASUVORK5CYII="
+}
+fun square() -> String {
+    "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAEklEQVR4nGP4z8DwHx9mGBkKAMLXf4EvceABAAAAAElFTkSuQmCC"
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    column(padding = 0) {
+        image("/cat.png", "A cat")
+        image("https://cdn.example.com/dog.png", "A dog", width = 80)
+        image("data:image/png;base64,{square()}", "A square")
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+alone = App(0, view, update).test().window(200.0, 300.0)
+print(alone.fetched())
+print(alone.text())
+window = App(0, view, update, server = "https://example.com").test().window(200.0, 300.0)
+print(window.fetched())
+match Bytes.from_base64(wide()) {
+    none => print("not base64")
+    bytes => {
+        print(window.answer_bytes(bytes).answer(404, "").text())
+        print(window.answer(404, "").answer_bytes(bytes).text())
+    }
+}

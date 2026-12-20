@@ -1,0 +1,24 @@
+[package]
+name = "destrier_access"
+version = "1.2.0"
+edition = "2024"
+description = "Screen reader support for Destrier windows: AccessKit behind a small C interface the runtime loads"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+accesskit = "0.25"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+accesskit_unix = "0.24"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+accesskit_macos = "0.27"
+
+[target.'cfg(windows)'.dependencies]
+accesskit_windows = "0.35"
+
+# Built on its own (not with dst): `cargo build --release` in this folder.
+[workspace]

@@ -1,0 +1,25 @@
+// Tooltips and italic in a window: a widget's tooltip shows when the
+// pointer rests on it, and goes when it leaves; italic text leans.
+from ui import App, Ui, Step, column, button, text, Style
+
+enum Msg {
+    Save
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    column(padding = 0, gap = 8) {
+        button("Save", on_click = Msg.Save, tooltip = "Saves the draft")
+        text("Leaning", style = Style(italic = true), tooltip = "Only a word")
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state + 1)
+}
+
+window = App(0, view, update).test().window(300.0, 200.0)
+on_button = window.hover(20.0, 20.0)
+print(on_button.text())
+on_text = on_button.hover(20.0, 55.0)
+print(on_text.text())
+print(on_text.hover(250.0, 150.0).text())

@@ -21,6 +21,15 @@
 #include <string.h>
 #include <stdio.h>
 
+// Arrays on the stack of a size known only at run time (MSVC, which
+// compiles this file into `dst` on Windows, has no variable-length arrays).
+#ifdef _MSC_VER
+#include <malloc.h>
+#define REGEX_ON_STACK(type, count) ((type *)_alloca(sizeof(type) * (size_t)(count)))
+#else
+#define REGEX_ON_STACK(type, count) ((type *)__builtin_alloca(sizeof(type) * (size_t)(count)))
+#endif
+
 // The largest program a pattern may compile to, and the largest count in
 // `{n,m}`: both keep matching fast and memory small.
 #define REGEX_MAX_INSTRUCTIONS 30000
@@ -1031,7 +1040,7 @@ static void regex_compile_node(RegexCompiler *compiler, const RegexNode *node) {
         return;
     case NODE_ALTERNATE: {
         // split L1, next; L1: first; jump end; next: split L2, ...
-        int jumps[node->count];
+        int *jumps = REGEX_ON_STACK(int, node->count);
         for (int index = 0; index < node->count; index++) {
             if (index + 1 < node->count) {
                 int split = regex_emit(compiler, REGEX_SPLIT);
@@ -1089,7 +1098,7 @@ static void regex_compile_node(RegexCompiler *compiler, const RegexNode *node) {
         }
         // `{n,m}`: m - n nested optional copies, each skipping to the end.
         int extra = node->max - node->min;
-        int splits[extra > 0 ? extra : 1];
+        int *splits = REGEX_ON_STACK(int, extra > 0 ? extra : 1);
         for (int count = 0; count < extra; count++) {
             splits[count] = regex_emit(compiler, REGEX_SPLIT);
             int body = compiler->program->length;

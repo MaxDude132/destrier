@@ -70,6 +70,14 @@ typedef int sigjmp_buf[1];
 DESTRIER_WEB_IMPORT("panic") _Noreturn void destrier_web_panic(const char *message, int32_t length);
 #define siglongjmp(buffer, value) __builtin_trap()
 
+// Time zones: the browser's, and the changes of a zone of the database,
+// as the page's script works them out with `Intl` (there are no zone
+// files). `zone_changes` gives how many numbers they take (-1 for a zone
+// the browser does not know); `zone_copy` then writes them as doubles.
+DESTRIER_WEB_IMPORT("local_zone") int32_t destrier_web_local_zone(char *into, int32_t room);
+DESTRIER_WEB_IMPORT("zone_changes") int32_t destrier_web_zone_changes(const char *name, int32_t length);
+DESTRIER_WEB_IMPORT("zone_copy") void destrier_web_zone_copy(double *into);
+
 // Shared libraries: never found, so the http module reports it missing.
 #define RTLD_NOW 0
 #define RTLD_LOCAL 0

@@ -1,0 +1,46 @@
+.saacc2647a7eb{gap:0px;}.s203df7ca37b0{background:var(--ui-surface);position:sticky;top:8px;z-index:1;text-shadow:0px 0px 10px #e6b14ccc;}.s29a159bd185b{gap:10px;width:100%;align-self:stretch;grid-template-columns:repeat(auto-fill,minmax(min(100px,100%),1fr));}.sa9d1adae1ba5{padding:4px;background-image:radial-gradient(circle farthest-corner at 50% 25%,#e6b14c 0%,#00000000 50%);filter:saturate(1.0);--ui-accent:#ff0000;}.scffc1a960974{color:var(--ui-accent);}.s4fea2e20426d{padding:4px;background-image:radial-gradient(circle farthest-corner at 50% 25%,#e6b14c 0%,#00000000 50%);filter:saturate(0.0);--ui-accent:#00ff00;}.s97db06b5cd4c{padding:4px;background-image:radial-gradient(circle farthest-corner at 50% 25%,#e6b14c 0%,#00000000 50%);filter:saturate(1.0);--ui-accent:#0000ff;}.s79794400994d{height:400px;width:100%;align-self:stretch;background-image:linear-gradient(180deg,#0000008c 0%,#0000008c 50%,#fff0d612 50%);}
+true
+scene #ffffff
+  gradient 0,24 103.333x32 radial at 0.5,0.25 colors #e6b14c #00000000 stops 0 0.5
+  text "ᚱ" at 4,28 width 9.602 size 16 line height 1.5 color #ff0000
+  gradient 113.333,24 103.333x32 radial at 0.5,0.25 colors #b5b5b5 #00000000 stops 0 0.5
+  text "ᚱ" at 117.333,28 width 9.602 size 16 line height 1.5 color #b6b6b6
+  gradient 226.667,24 103.333x32 radial at 0.5,0.25 colors #e6b14c #00000000 stops 0 0.5
+  text "ᚱ" at 230.667,28 width 9.602 size 16 line height 1.5 color #0000ff
+  gradient 0,56 330x400 angle 1.571 colors #0000008c #0000008c #fff0d612 stops 0 0.5 0.5
+  clip 0,0 330x200
+    group at 0,8
+      rectangle 0,0 72.094x24 fill #ffffff
+      text "Your turn" at 0,0 width 72.094 size 16 line height 1.5 color #e6b14c44
+      text "Your turn" at 5,0 width 72.094 size 16 line height 1.5 color #e6b14c44
+      text "Your turn" at 3.536,3.536 width 72.094 size 16 line height 1.5 color #e6b14c44
+      text "Your turn" at 0,5 width 72.094 size 16 line height 1.5 color #e6b14c44
+      text "Your turn" at -3.536,3.536 width 72.094 size 16 line height 1.5 color #e6b14c44
+      text "Your turn" at -5,0 width 72.094 size 16 line height 1.5 color #e6b14c44
+      text "Your turn" at -3.536,-3.536 width 72.094 size 16 line height 1.5 color #e6b14c44
+      text "Your turn" at 0,-5 width 72.094 size 16 line height 1.5 color #e6b14c44
+      text "Your turn" at 3.536,-3.536 width 72.094 size 16 line height 1.5 color #e6b14c44
+      text "Your turn" at 0,0 width 72.094 size 16 line height 1.5 color #1d2030
+
+scene #ffffff
+  gradient 0,-126 103.333x32 radial at 0.5,0.25 colors #e6b14c #00000000 stops 0 0.5
+  text "ᚱ" at 4,-122 width 9.602 size 16 line height 1.5 color #ff0000
+  gradient 113.333,-126 103.333x32 radial at 0.5,0.25 colors #b5b5b5 #00000000 stops 0 0.5
+  text "ᚱ" at 117.333,-122 width 9.602 size 16 line height 1.5 color #b6b6b6
+  gradient 226.667,-126 103.333x32 radial at 0.5,0.25 colors #e6b14c #00000000 stops 0 0.5
+  text "ᚱ" at 230.667,-122 width 9.602 size 16 line height 1.5 color #0000ff
+  gradient 0,-94 330x400 angle 1.571 colors #0000008c #0000008c #fff0d612 stops 0 0.5 0.5
+  clip 0,0 330x200
+    group at 0,158
+      rectangle 0,-150 72.094x24 fill #ffffff
+      text "Your turn" at 0,-150 width 72.094 size 16 line height 1.5 color #e6b14c44
+      text "Your turn" at 5,-150 width 72.094 size 16 line height 1.5 color #e6b14c44
+      text "Your turn" at 3.536,-146.464 width 72.094 size 16 line height 1.5 color #e6b14c44
+      text "Your turn" at 0,-145 width 72.094 size 16 line height 1.5 color #e6b14c44
+      text "Your turn" at -3.536,-146.464 width 72.094 size 16 line height 1.5 color #e6b14c44
+      text "Your turn" at -5,-150 width 72.094 size 16 line height 1.5 color #e6b14c44
+      text "Your turn" at -3.536,-153.536 width 72.094 size 16 line height 1.5 color #e6b14c44
+      text "Your turn" at 0,-155 width 72.094 size 16 line height 1.5 color #e6b14c44
+      text "Your turn" at 3.536,-153.536 width 72.094 size 16 line height 1.5 color #e6b14c44
+      text "Your turn" at 0,-150 width 72.094 size 16 line height 1.5 color #1d2030
+

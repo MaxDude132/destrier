@@ -29,9 +29,10 @@ pub const TAILWIND: &str = "https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"
 const NAME: &str = "admin";
 
 /// The library modules (their full names start with one of these).
-const LIBRARY: [&str; 20] = [
-    "admin", "browser", "files", "hashing", "http", "i18n", "json", "log", "mail", "oauth", "path",
-    "random", "regex", "security", "server", "sql", "storage", "system", "time", "uuid",
+const LIBRARY: [&str; 21] = [
+    "admin", "bignum", "browser", "files", "hashing", "http", "i18n", "json", "log", "mail",
+    "oauth", "path", "random", "regex", "security", "server", "sql", "storage", "system", "time",
+    "uuid",
 ];
 
 /// Whether [`embedded_files`] builds a page for `program`: it has an admin
@@ -132,7 +133,8 @@ fn build(
     std::fs::write(&entry, &text)
         .map_err(|error| format!("error: cannot write the admin's page: {error}\n"))?;
     let path = entry.to_string_lossy().into_owned();
-    let loaded = modules::load(&path, text.clone())
+    // The admin's page is HTML: the web layer under widgets.
+    let loaded = modules::with_web_layer(|| modules::load(&path, text.clone()))
         .map_err(|(diagnostics, sources)| render_all(&diagnostics, &sources))?;
     let mut program = loaded.program;
     let mut sources = loaded.sources;
@@ -248,6 +250,7 @@ fn page_source(spec: &AdminSpec, copier: &Copier) -> (String, HashMap<String, St
     out.push_str(
         "from admin import Schema, Table, Column, Views, Message, admin_state, admin_view, admin_update\n\
          from browser import Page, Head, Html, script\n\
+         from ui import web_piece, web_base_css\n\
          from json import Json, parse\n\
          from time import Date, Instant\n",
     );
@@ -286,7 +289,11 @@ fn page_source(spec: &AdminSpec, copier: &Copier) -> (String, HashMap<String, St
                 &format!("view_{}", view_method(table, field)),
                 "found",
             );
-            let _ = writeln!(out, "                {} => {call}", quoted(field));
+            let _ = writeln!(
+                out,
+                "                {} => web_piece({call})",
+                quoted(field)
+            );
         }
         out.push_str("                _ => none\n            }\n        }\n");
     }
@@ -304,7 +311,7 @@ fn page_source(spec: &AdminSpec, copier: &Copier) -> (String, HashMap<String, St
         let call = method_call(table, &admin, "view_panel", "found");
         let _ = write!(
             out,
-            "        {slug} => match parse<{class}>(row.to_string()) {{\n            Failure(error) => none\n            found => {call}\n        }}\n",
+            "        {slug} => match parse<{class}>(row.to_string()) {{\n            Failure(error) => none\n            found => web_piece({call})\n        }}\n",
             slug = quoted(&table.slug),
         );
     }
@@ -319,10 +326,20 @@ fn page_source(spec: &AdminSpec, copier: &Copier) -> (String, HashMap<String, St
         out,
         "schema = Schema({title}, [\n{tables}\n])\n\
          head = Head(title = {title}, tags = [script({tailwind})])\n\
-         Page(admin_state(schema, Views(admin_cell, admin_panel)), admin_view, admin_update, opened = Message.Opened, head = head).start()\n",
+         Page(admin_state(schema, Views(admin_cell, admin_panel, {style})), admin_view, admin_update, opened = Message.Opened, head = head).start()\n",
         title = quoted(&spec.title),
         tables = tables.join(",\n"),
         tailwind = quoted(TAILWIND),
+        // The widgets' stylesheet, when a view gives widgets.
+        style = if spec
+            .tables
+            .iter()
+            .any(|table| !table.views.is_empty() || table.methods.contains_key("view_panel"))
+        {
+            "web_base_css()"
+        } else {
+            "\"\""
+        },
     );
     (out, names)
 }

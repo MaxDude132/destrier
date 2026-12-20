@@ -65,12 +65,39 @@ fn check_tools() -> bool {
     true
 }
 
+/// (The browser module's own programs here use the web layer under
+/// widgets, which programs do not import: spec item 203.)
 fn dst(folder: &Path, arguments: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_dst"))
         .args(arguments)
+        .env("DESTRIER_WEB_LAYER", "1")
         .current_dir(folder)
         .output()
         .expect("dst runs")
+}
+
+/// `html` without the widgets' stylesheet (the one each app writes, not a
+/// page's own) and class names: what the page
+/// shows, as the tests compare it.
+fn bare(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find("<style>@layer ui{body{margin:0}:root{--ui-") {
+        out.push_str(&rest[..start]);
+        rest = rest[start..]
+            .find("</style>")
+            .map_or("", |end| &rest[start + end + "</style>".len()..]);
+    }
+    out.push_str(rest);
+    let mut bare = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    while let Some(start) = rest.find(" class=\"ui-") {
+        bare.push_str(&rest[..start]);
+        let after = &rest[start + " class=\"".len()..];
+        rest = after.find('"').map_or("", |end| &after[end + 1..]);
+    }
+    bare.push_str(rest);
+    bare
 }
 
 /// Builds `file` (in `folder`) for the web and runs the steps on its page;
@@ -123,8 +150,25 @@ fn page_with(
     );
     String::from_utf8_lossy(&ran.stdout)
         .lines()
-        .map(str::to_string)
+        .map(|line| if raw() { line.to_string() } else { bare(line) })
         .collect()
+}
+
+thread_local! {
+    /// Whether [`page_with`] keeps the widgets' stylesheet and class names.
+    static RAW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn raw() -> bool {
+    RAW.with(std::cell::Cell::get)
+}
+
+/// Like [`page`], with the HTML as the page has it, stylesheet included.
+fn page_raw(folder: &Path, file: &str, steps: &str) -> Vec<String> {
+    RAW.with(|raw| raw.set(true));
+    let shown = page(folder, file, steps);
+    RAW.with(|raw| raw.set(false));
+    shown
 }
 
 #[test]
@@ -142,6 +186,7 @@ fn the_counter_counts() {
         "counter.dst",
         r#"[{"click":"+"},{"click":"+"},{"click":"-"},{"click":"Reset"}]"#,
     );
+    let shown: Vec<String> = shown.iter().map(|html| bare(html)).collect();
     let counts: Vec<&str> = shown
         .iter()
         .map(|html| {
@@ -155,7 +200,11 @@ fn the_counter_counts() {
         counts,
         ["Count: 0", "Count: 1", "Count: 2", "Count: 1", "Count: 0"]
     );
-    assert!(shown[0].contains("<button>+</button>"), "{}", shown[0]);
+    assert!(
+        shown[0].contains(r#"<button type="button"><span>+</span></button>"#),
+        "{}",
+        shown[0]
+    );
 }
 
 #[test]
@@ -168,9 +217,10 @@ fn the_notes_page_talks_to_its_server() {
     let shown = page(
         &work,
         "web/app.dst",
-        r#"[{"type":[0,"milk"]},{"submit":0,"wait":60},{"type":[0,"bread"]},{"submit":0,"wait":60},
-            {"click":"x","wait":60},{"type":[0,"  "]},{"submit":0,"wait":60}]"#,
+        r#"[{"type":[0,"milk"]},{"click":"Add","wait":60},{"type":[0,"bread"]},{"click":"Add","wait":60},
+            {"click":"x","wait":60},{"type":[0,"  "]},{"click":"Add","wait":60}]"#,
     );
+    let shown: Vec<String> = shown.iter().map(|html| bare(html)).collect();
     assert!(shown[0].contains("Notes (0)"), "{}", shown[0]);
     assert!(
         shown[1].contains("value=\"milk\""),
@@ -294,7 +344,7 @@ Page("Max", view, update, run = start, head = head, paths = ["/", "/about/", "/b
         String::from_utf8_lossy(&built.stderr)
     );
     let folder = work.join("site-web");
-    let index = std::fs::read_to_string(folder.join("index.html")).unwrap();
+    let index = bare(&std::fs::read_to_string(folder.join("index.html")).unwrap());
     assert!(
         index.contains(
             "<div id=\"app\"><div><h1>Hello, Max &amp; co</h1><p>A small site.</p></div></div>"
@@ -321,12 +371,12 @@ Page("Max", view, update, run = start, head = head, paths = ["/", "/about/", "/b
         "{index}"
     );
     assert!(index.contains("from \"./destrier.js\""), "{index}");
-    let about = std::fs::read_to_string(folder.join("about/index.html")).unwrap();
+    let about = bare(&std::fs::read_to_string(folder.join("about/index.html")).unwrap());
     assert!(
         about.contains("from \"../destrier.js\"") && about.contains("run(\"../site.wasm\""),
         "{about}"
     );
-    let post = std::fs::read_to_string(folder.join("blog/first/index.html")).unwrap();
+    let post = bare(&std::fs::read_to_string(folder.join("blog/first/index.html")).unwrap());
     assert!(
         post.contains("from \"../../destrier.js\"") && post.contains("Hello, Max"),
         "{post}"
@@ -394,10 +444,11 @@ fn a_rendered_page_replays_its_first_fetches() {
     let shown = page_with(
         &work,
         "web/app.dst",
-        r#"[{"type":[0,"milk"]},{"submit":0,"wait":60}]"#,
+        r#"[{"type":[0,"milk"]},{"click":"Add","wait":60}]"#,
         Some(replay),
         "/",
     );
+    let shown: Vec<String> = shown.iter().map(|html| bare(html)).collect();
     assert!(
         shown[0].contains("Notes (1)") && shown[0].contains("<span>from the server &lt;3</span>"),
         "the first state is the rendered one: {}",
@@ -678,8 +729,105 @@ fn a_page_cannot_import_files() {
 }
 
 #[test]
+fn a_page_knows_the_browsers_time_zone() {
+    // Issue #213: a page has no zone files; `Zone.local()` and
+    // `Zone.named` ask the browser's own database.
+    let work = work("zones");
+    std::fs::write(
+        work.join("clock.dst"),
+        r#"from ui import App, Ui, Step, column, text
+from time import Zone, Instant
+
+fun shown(zone: Zone) -> String {
+    summer = Instant(1782928800 * 1000000000).in_zone(zone)
+    winter = Instant(1768500000 * 1000000000).in_zone(zone)
+    "{zone.name}: {summer} {winter}"
+}
+
+fun view(count: Int) -> Ui<Int> {
+    local = match Zone.local() {
+        Failure(error) => error.to_string()
+        zone => shown(zone)
+    }
+    paris = match Zone.named("Europe/Paris") {
+        Failure(error) => error.to_string()
+        zone => shown(zone)
+    }
+    mars = match Zone.named("Mars/Olympus") {
+        Failure(error) => error.to_string()
+        zone => zone.name
+    }
+    column {
+        text(local)
+        text(paris)
+        text(mars)
+    }
+}
+
+fun update(count: Int, message: Int) -> Step<Int, Int> {
+    Step(count + message)
+}
+
+App(0, view, update).start()
+"#,
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "--target", "web", "clock.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let ran = Command::new("node")
+        .arg(root().join("tests/browser/page.mjs"))
+        .arg(work.join("clock-web"))
+        .arg("clock")
+        .arg("[]")
+        .env("TZ", "America/Toronto")
+        .env("PAGE_URL", "/")
+        .output()
+        .expect("node runs");
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let shown = bare(
+        String::from_utf8_lossy(&ran.stdout)
+            .lines()
+            .next()
+            .unwrap_or(""),
+    );
+    assert_eq!(
+        shown,
+        "<div><div><span>America/Toronto: 2026-07-01T14:00:00-04:00 2026-01-15T13:00:00-05:00</span>\
+         <span>Europe/Paris: 2026-07-01T20:00:00+02:00 2026-01-15T19:00:00+01:00</span>\
+         <span>unknown time zone `Mars/Olympus`: the browser does not know this time zone</span>\
+         </div></div>"
+    );
+}
+
+#[test]
 fn a_page_run_natively_says_where_it_runs() {
-    let ran = dst(&root().join("examples"), &["run", "counter.dst"]);
+    // (An app of the `ui` module opens a window instead.)
+    let work = work("native-page");
+    std::fs::write(
+        work.join("page.dst"),
+        r#"from browser import Page, Html, Step, text
+
+fun view(count: Int) -> Html<Int> {
+    text("{count}")
+}
+
+fun update(count: Int, message: Int) -> Step<Int, Int> {
+    Step(count + message)
+}
+
+Page(0, view, update).start()
+"#,
+    )
+    .unwrap();
+    let ran = dst(&work, &["run", "page.dst"]);
     assert_eq!(ran.status.code(), Some(1));
     let errors = String::from_utf8_lossy(&ran.stderr);
     assert!(errors.contains("a page runs in a browser"), "{errors}");
@@ -766,7 +914,7 @@ fn a_server_serves_the_page_it_was_built_with() {
     let (status, head, body) = get(port, "/");
     assert!(status.contains("200"), "{status}");
     assert!(head.contains("text/html"), "{head}");
-    let page = String::from_utf8_lossy(&body).into_owned();
+    let page = bare(&String::from_utf8_lossy(&body));
     assert!(page.contains("run(\"/app.wasm\""), "{page}");
     // Rendered for this request, after the page's first fetch to this
     // server, which the page holds for the browser.
@@ -777,7 +925,7 @@ fn a_server_serves_the_page_it_was_built_with() {
     // A note added since shows on the next request.
     post(port, "/api/notes", r#"{"text": "added later"}"#);
     let (_, _, body) = get(port, "/");
-    let page = String::from_utf8_lossy(&body).into_owned();
+    let page = bare(&String::from_utf8_lossy(&body));
     assert!(
         page.contains("<span>added later</span>") && page.contains("Notes (2)"),
         "{page}"
@@ -791,11 +939,11 @@ fn a_server_serves_the_page_it_was_built_with() {
     let (status, _, body) = get(port, "/destrier.js");
     assert!(
         status.contains("200")
-            && String::from_utf8_lossy(&body).contains("export async function run")
+            && bare(&String::from_utf8_lossy(&body)).contains("export async function run")
     );
     let (status, _, body) = get(port, "/api/notes");
     assert!(status.contains("200"), "{status}");
-    assert!(String::from_utf8_lossy(&body).contains("added later"));
+    assert!(bare(&String::from_utf8_lossy(&body)).contains("added later"));
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -815,7 +963,7 @@ fn a_page_sets_its_head() {
         "head.dst",
         r#"[{"head":1},{"click":"rename"},{"head":1}]"#,
     );
-    let index = std::fs::read_to_string(work.join("head-web/index.html")).unwrap();
+    let index = bare(&std::fs::read_to_string(work.join("head-web/index.html")).unwrap());
     for expected in [
         "<html lang=\"fr\">",
         "<title>Maxime · Portfolio</title>",
@@ -858,7 +1006,7 @@ fn a_page_without_a_head_gets_the_default_one() {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    let index = std::fs::read_to_string(work.join("counter-web/index.html")).unwrap();
+    let index = bare(&std::fs::read_to_string(work.join("counter-web/index.html")).unwrap());
     assert!(index.contains("<html lang=\"en\">"), "{index}");
     assert!(
         index.contains("<title>counter</title>\n  </head>"),
@@ -983,13 +1131,13 @@ fn links_and_back_change_the_page_without_loading_it() {
     // The built folder has a 404.html for deep links on static hosts, which
     // loads its files from the root.
     let folder = work.join("routes-web");
-    let missing = std::fs::read_to_string(folder.join("404.html")).unwrap();
+    let missing = bare(&std::fs::read_to_string(folder.join("404.html")).unwrap());
     assert!(
         missing.contains("from \"/destrier.js\"") && missing.contains("run(\"/routes.wasm\""),
         "{missing}"
     );
     // `/` is rendered ahead from its route, after `opened`.
-    let index = std::fs::read_to_string(folder.join("index.html")).unwrap();
+    let index = bare(&std::fs::read_to_string(folder.join("index.html")).unwrap());
     assert!(
         index.contains("<h1>Home</h1><p>visits 1 at /</p>"),
         "{index}"
@@ -1015,7 +1163,7 @@ fn a_page_opened_at_a_deep_link_shows_that_route() {
     assert!(shown[0].contains("<h1>Post: a/b</h1>"), "{}", shown[0]);
     assert_eq!(shown[1], "at /");
     let shown = page_at(&work, "routes.dst", "[]", "/archive/abc");
-    assert_eq!(shown[0], "<h1>Not found</h1>");
+    assert_eq!(shown[0], "<div><h1>Not found</h1></div>");
 }
 
 /// The page server of `tests/browser/blog.dst`: a post's text, 404 for
@@ -1111,7 +1259,7 @@ fn a_server_renders_a_deep_link_with_its_content() {
     // fetch made against this server, and the title and meta it set.
     let (status, body) = get_html(port, "/blog/hello");
     assert!(status.contains("200"), "{status}");
-    let page = String::from_utf8_lossy(&body).into_owned();
+    let page = bare(&String::from_utf8_lossy(&body));
     assert!(
         page.contains("<h1>Post hello</h1><p>the text of hello</p>"),
         "{page}"
@@ -1126,20 +1274,20 @@ fn a_server_renders_a_deep_link_with_its_content() {
     );
     assert!(page.contains(r#""url":"/api/posts/hello""#), "{page}");
     let (_, body) = get_html(port, "/blog/second");
-    assert!(String::from_utf8_lossy(&body).contains("<p>the text of second</p>"));
+    assert!(bare(&String::from_utf8_lossy(&body)).contains("<p>the text of second</p>"));
     // A post the server does not have: the page's `status(404)`, with its
     // not-found view, so search engines do not index it.
     let (status, head, body) = get_html_head(port, "/blog/gone");
     assert!(status.contains("404"), "{status}");
     assert!(!head.to_lowercase().contains("location:"), "{head}");
-    let page = String::from_utf8_lossy(&body).into_owned();
+    let page = bare(&String::from_utf8_lossy(&body));
     assert!(page.contains("<h1>Not found</h1>"), "{page}");
     assert!(page.contains("<title>Not found</title>"), "{page}");
     // A page that forgets `status(404)`: its fetch's 404 makes the answer a
     // 404 anyway, not a soft 404.
     let (status, _, body) = get_html_head(port, "/plain/gone");
     assert!(status.contains("404"), "{status}");
-    assert!(String::from_utf8_lossy(&body).contains("<h1>Not found</h1>"));
+    assert!(bare(&String::from_utf8_lossy(&body)).contains("<h1>Not found</h1>"));
     let (status, _, _) = get_html_head(port, "/plain/hello");
     assert!(status.contains("200"), "{status}");
     // A post that moved: `status(301)` then `replace(url)` is a redirect.
@@ -1170,7 +1318,8 @@ fn a_server_renders_a_deep_link_with_its_content() {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    let post = std::fs::read_to_string(work.join("web/blog-web/blog/hello/index.html")).unwrap();
+    let post =
+        bare(&std::fs::read_to_string(work.join("web/blog-web/blog/hello/index.html")).unwrap());
     assert!(
         post.contains("<h1>Post hello</h1><p>the text of hello</p>"),
         "{post}"
@@ -1179,7 +1328,8 @@ fn a_server_renders_a_deep_link_with_its_content() {
         post.contains("<title>Post: the text of hello</title>"),
         "{post}"
     );
-    let moved = std::fs::read_to_string(work.join("web/blog-web/blog/old/index.html")).unwrap();
+    let moved =
+        bare(&std::fs::read_to_string(work.join("web/blog-web/blog/old/index.html")).unwrap());
     assert!(
         moved.contains(r#"<meta http-equiv="refresh" content="0; url=/blog/new">"#),
         "{moved}"
@@ -1238,7 +1388,7 @@ fn a_static_build_renders_paths_from_a_data_folder() {
         "{redirects}"
     );
     assert!(!folder.join("api").exists());
-    let post = std::fs::read_to_string(folder.join("blog/hello/index.html")).unwrap();
+    let post = bare(&std::fs::read_to_string(folder.join("blog/hello/index.html")).unwrap());
     assert!(
         post.contains("<h1>Post hello</h1><p>the text of hello</p>"),
         "{post}"
@@ -1249,7 +1399,7 @@ fn a_static_build_renders_paths_from_a_data_folder() {
     );
     // The answers go with the page, for the browser to start from.
     assert!(post.contains(r#""url":"/api/posts/hello""#), "{post}");
-    let second = std::fs::read_to_string(folder.join("blog/second/index.html")).unwrap();
+    let second = bare(&std::fs::read_to_string(folder.join("blog/second/index.html")).unwrap());
     assert!(second.contains("<p>plain</p>"), "{second}");
     // With the site's address, and the data copied for later fetches:
     // `hello.json` is also `hello`, the path a static host answers.
@@ -1278,7 +1428,7 @@ fn a_static_build_renders_paths_from_a_data_folder() {
     );
     assert!(folder.join("api/posts/hello.json").is_file());
     assert!(folder.join("api/posts/second").is_file());
-    let moved = std::fs::read_to_string(folder.join("blog/old/index.html")).unwrap();
+    let moved = bare(&std::fs::read_to_string(folder.join("blog/old/index.html")).unwrap());
     assert!(
         moved.contains(r#"<link rel="canonical" href="https://example.com/blog/hello">"#),
         "{moved}"
@@ -1344,14 +1494,14 @@ fn a_server_serves_a_page_with_routes_at_each_route() {
         let (status, body) = get_html(port, path);
         assert!(status.contains("200"), "{path}: {status}");
         assert!(
-            String::from_utf8_lossy(&body).contains("run(\"/routes.wasm\""),
+            bare(&String::from_utf8_lossy(&body)).contains("run(\"/routes.wasm\""),
             "{path}"
         );
     }
     // Elsewhere, the page with a 404: it shows its view for unknown URLs.
     let (status, body) = get_html(port, "/nowhere/at/all");
     assert!(status.contains("404"), "{status}");
-    assert!(String::from_utf8_lossy(&body).contains("routes.wasm"));
+    assert!(bare(&String::from_utf8_lossy(&body)).contains("routes.wasm"));
     // The server's own routes come first, and clients that don't ask for
     // HTML get the server's answers.
     let (status, body) = get_html(port, "/api/hello");
@@ -1359,7 +1509,7 @@ fn a_server_serves_a_page_with_routes_at_each_route() {
     assert_eq!(body, b"hi");
     let (status, _, body) = get(port, "/blog/hello");
     assert!(status.contains("404"), "{status}");
-    assert!(String::from_utf8_lossy(&body).contains("detail"));
+    assert!(bare(&String::from_utf8_lossy(&body)).contains("detail"));
     let (status, _, _) = get(port, "/!routes");
     assert!(status.contains("404"), "{status}");
     let _ = child.kill();
@@ -1446,7 +1596,7 @@ app.serve(port = 0)!
     // rendered for the request instead.
     let (status, body) = get_html(port, "/index.html");
     assert!(status.contains("200"), "{status}");
-    assert!(String::from_utf8_lossy(&body).contains("<h1>page</h1>"));
+    assert!(bare(&String::from_utf8_lossy(&body)).contains("<h1>page</h1>"));
     let (status, _, body) = get(port, "/app.wasm");
     assert!(status.contains("200"), "{status}");
     assert_eq!(&body[..4], b"\0asm");
@@ -1522,10 +1672,10 @@ app.serve(port = 0)!
     assert!(status.contains("302"), "{status}");
     let (status, body) = get_html(port, "/fr");
     assert!(status.contains("200"), "{status}");
-    assert!(String::from_utf8_lossy(&body).contains("Home in fr"));
+    assert!(bare(&String::from_utf8_lossy(&body)).contains("Home in fr"));
     let (status, body) = get_html(port, "/fr/nowhere");
     assert!(status.contains("404"), "{status}");
-    assert!(String::from_utf8_lossy(&body).contains("Not found"));
+    assert!(bare(&String::from_utf8_lossy(&body)).contains("Not found"));
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -1545,7 +1695,7 @@ fn slash_is_built_only_when_the_page_shows_it() {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    let index = std::fs::read_to_string(work.join("app-web/index.html")).unwrap();
+    let index = bare(&std::fs::read_to_string(work.join("app-web/index.html")).unwrap());
     assert!(
         index.contains("app.wasm") && !index.contains("Not found"),
         "{index}"
@@ -1580,7 +1730,7 @@ fn slash_is_built_only_when_the_page_shows_it() {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    let index = std::fs::read_to_string(work.join("app-web/index.html")).unwrap();
+    let index = bare(&std::fs::read_to_string(work.join("app-web/index.html")).unwrap());
     assert!(index.contains("<h1>Root</h1>"), "{index}");
 }
 
@@ -1640,7 +1790,7 @@ app.serve(port = 0)!
     );
     let (mut child, port) = start_server(&work, "site");
     let (status, body) = get_html(port, "/");
-    let page = String::from_utf8_lossy(&body).into_owned();
+    let page = bare(&String::from_utf8_lossy(&body));
     assert!(status.contains("200"), "{status}");
     // The title the fetch's answer sets wins over the one written after
     // the fetch in the same step, as in the browser.
@@ -1811,7 +1961,7 @@ fn a_server_rebuilt_takes_what_did_not_change_from_the_cache() {
         .and_then(|port| port.parse().ok())
         .unwrap_or_else(|| panic!("no port in `{first}`"));
     let (status, _, body) = get(port, "/");
-    let served = String::from_utf8_lossy(&body).into_owned();
+    let served = bare(&String::from_utf8_lossy(&body));
     assert!(status.contains("200"), "{status}");
     assert!(served.contains("<h1>Saved notes (0)</h1>"), "{served}");
     let (_, _, wasm) = get(port, "/app.wasm");
@@ -1916,14 +2066,14 @@ app.serve(port = 0)!
         .unwrap_or_else(|| panic!("no port in `{first}`"));
     let (status, body) = get_html(port, "/words/hello/");
     assert!(status.contains("200"), "{status}");
-    assert!(String::from_utf8_lossy(&body).contains("<p>hello</p>"));
+    assert!(bare(&String::from_utf8_lossy(&body)).contains("<p>hello</p>"));
     // Many requests at once share the renderers: at most one per thread.
     let asking: Vec<_> = (0..24)
         .map(|index| {
             std::thread::spawn(move || {
                 let (status, body) = get_html(port, &format!("/words/w{index}/"));
                 assert!(status.contains("200"), "{status}");
-                let page = String::from_utf8_lossy(&body).into_owned();
+                let page = bare(&String::from_utf8_lossy(&body));
                 assert!(page.contains(&format!("<p>w{index}</p>")), "{page}");
             })
         })
@@ -1952,7 +2102,7 @@ app.serve(port = 0)!
     // standard error; the next render works.
     let (status, body) = get_html(port, "/words/boom/");
     assert!(status.contains("200"), "{status}");
-    assert!(!String::from_utf8_lossy(&body).contains("<p>boom</p>"));
+    assert!(!bare(&String::from_utf8_lossy(&body)).contains("<p>boom</p>"));
     let said: Vec<String> = lines
         .by_ref()
         .map_while(Result::ok)
@@ -1963,7 +2113,7 @@ app.serve(port = 0)!
         "{said:?}"
     );
     let (_, body) = get_html(port, "/words/again/");
-    assert!(String::from_utf8_lossy(&body).contains("<p>again</p>"));
+    assert!(bare(&String::from_utf8_lossy(&body)).contains("<p>again</p>"));
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -2246,20 +2396,29 @@ fn a_page_shows_a_drawing_and_sends_its_clicks() {
         "seat_picker.dst",
         r#"[{"point":[45,145]},{"point":[125,225]},{"point":[10,10]},{"point":[45,145]},{"click":"Clear"}]"#,
     );
+    let shown: Vec<String> = shown.iter().map(|html| bare(html)).collect();
     assert!(
         shown[0].contains(r#"<canvas data-width="400" data-height="320" style="display:block;width:400px;height:320px;touch-action:none"></canvas>"#),
         "{}",
         shown[0]
     );
     assert!(shown[0].contains("No seat picked yet."), "{}", shown[0]);
-    assert!(shown[1].contains("<li>A1</li>"), "{}", shown[1]);
     assert!(
-        shown[2].contains("<ul><li>A1</li><li>C3</li></ul>"),
+        shown[1].contains("<li><span>A1</span></li>"),
+        "{}",
+        shown[1]
+    );
+    assert!(
+        shown[2].contains("<ul><li><span>A1</span></li><li><span>C3</span></li></ul>"),
         "{}",
         shown[2]
     );
     assert_eq!(shown[3], shown[2]);
-    assert!(shown[4].contains("<ul><li>C3</li></ul>"), "{}", shown[4]);
+    assert!(
+        shown[4].contains("<ul><li><span>C3</span></li></ul>"),
+        "{}",
+        shown[4]
+    );
     assert!(shown[5].contains("No seat picked yet."), "{}", shown[5]);
 }
 
@@ -2535,6 +2694,211 @@ App(Ticks(), draw, update, every = timers, run = [after(300, Msg.Done)]).start()
     );
     assert!(
         shown[2].starts_with("title ticks 3 done true |"),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn widgets_become_html_with_a_generated_stylesheet() {
+    if !tools() {
+        return;
+    }
+    let work = work("widgets");
+    std::fs::write(
+        work.join("count.dst"),
+        r#"from ui import App, Ui, Step, Style, theme, column, row, heading, text, button
+
+enum Msg {
+    Add
+}
+
+class Count {
+    count: Int = 0
+}
+
+fun view(state: Count) -> Ui<Msg> {
+    column(gap = 12, padding = 24) {
+        heading("Count")
+        row(gap = 8, style = Style(hover = Style(background = theme().outline))) {
+            text("{state.count}", size = 24, id = "count")
+            button("Add", on_click = Msg.Add)
+        }
+    }
+}
+
+fun update(state: Count, message: Msg) -> Step<Count, Msg> {
+    Step(state.with(count = state.count + 1))
+}
+
+App(Count(), view, update).start()
+"#,
+    )
+    .unwrap();
+    let shown = page_raw(&work, "count.dst", r#"[{"click":"Add"},{"click":"Add"}]"#);
+    assert_eq!(shown.len(), 3, "{shown:?}");
+    for (index, html) in shown.iter().enumerate() {
+        assert!(
+            html.contains(&format!(r#"id="count">{index}</span>"#)),
+            "{html}"
+        );
+        assert!(html.contains("<style>"), "{html}");
+        assert!(
+            html.contains(":hover{background:var(--ui-outline);}"),
+            "{html}"
+        );
+        assert!(html.contains(r#"<h1 class="ui-h1">Count</h1>"#), "{html}");
+        assert!(!html.contains("<div>"), "{html}");
+    }
+}
+
+#[test]
+fn widget_inputs_send_what_is_typed_ticked_chosen_and_slid() {
+    if !tools() {
+        return;
+    }
+    let work = work("widget-inputs");
+    std::fs::write(
+        work.join("form.dst"),
+        r#"from ui import App, Ui, Step, column, text_field, checkbox, choice, slider, text
+
+enum Msg {
+    Name { text: String }
+    Agreed { on: Bool }
+    Size { option: String }
+    Volume { level: Float }
+}
+
+class Form {
+    name: String = ""
+    agreed: Bool = false
+    size: String = "s"
+    volume: Float = 0.0
+}
+
+fun view(form: Form) -> Ui<Msg> {
+    column {
+        text_field(form.name, on_change = Msg.Name, label = "Name")
+        checkbox(form.agreed, on_change = Msg.Agreed, label = "I agree")
+        choice(form.size, ["s", "l"], on_change = Msg.Size, label = "Size")
+        slider(form.volume, on_change = Msg.Volume, label = "Volume")
+        text("{form.name}/{form.agreed}/{form.size}/{form.volume}", id = "shown")
+    }
+}
+
+fun update(form: Form, message: Msg) -> Step<Form, Msg> {
+    match message {
+        Msg.Name { text } => Step(form.with(name = text))
+        Msg.Agreed { on } => Step(form.with(agreed = on))
+        Msg.Size { option } => Step(form.with(size = option))
+        Msg.Volume { level } => Step(form.with(volume = level))
+    }
+}
+
+App(Form(), view, update).start()
+"#,
+    )
+    .unwrap();
+    let shown = page_raw(
+        &work,
+        "form.dst",
+        r#"[{"type":[0,"Ada"]},{"check":1},{"check":3},{"type":[4,"40"]}]"#,
+    );
+    assert_eq!(shown.len(), 5, "{shown:?}");
+    assert!(
+        shown[0].contains(r#"id="shown">/false/s/0.0</span>"#),
+        "{}",
+        shown[0]
+    );
+    assert!(
+        shown[1].contains(r#"id="shown">Ada/false/s/0.0</span>"#),
+        "{}",
+        shown[1]
+    );
+    assert!(
+        shown[2].contains(r#"id="shown">Ada/true/s/0.0</span>"#),
+        "{}",
+        shown[2]
+    );
+    assert!(
+        shown[3].contains(r#"id="shown">Ada/true/l/0.0</span>"#),
+        "{}",
+        shown[3]
+    );
+    assert!(
+        shown[4].contains(r#"id="shown">Ada/true/l/40.0</span>"#),
+        "{}",
+        shown[4]
+    );
+    assert!(
+        shown[4].contains(r#"<input type="checkbox""#),
+        "{}",
+        shown[4]
+    );
+}
+
+#[test]
+fn widget_routes_are_rendered_ahead() {
+    if !tools() {
+        return;
+    }
+    let work = work("widget-routes");
+    std::fs::write(
+        work.join("site.dst"),
+        r#"from ui import App, Ui, Step, Head, column, heading, link, navigation, url_for
+
+enum Msg {
+    Nothing
+}
+
+class Site {
+    name: String = "Demo"
+}
+
+fun view(site: Site) -> Ui<Msg> {
+    heading("Not found")
+}
+
+@app.route("/")
+fun home(site: Site) -> Ui<Msg> {
+    column {
+        navigation { link("About", to = url_for(about)) }
+        heading("Welcome to {site.name}")
+    }
+}
+
+@app.route("/about")
+fun about(site: Site) -> Ui<Msg> {
+    heading("About {site.name}")
+}
+
+fun update(site: Site, message: Msg) -> Step<Site, Msg> {
+    Step(site)
+}
+
+app = App(Site(), view, update, head = Head(title = "Demo"))
+app.start()
+"#,
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "--target", "web", "site.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let home = std::fs::read_to_string(work.join("site-web/index.html")).unwrap();
+    assert!(home.contains("<title>Demo</title>"), "{home}");
+    assert!(
+        home.contains(r#"<nav class="ui-column"><a class="ui-link" href="/about">"#),
+        "{home}"
+    );
+    assert!(home.contains("Welcome to Demo</h1>"), "{home}");
+    let about = bare(&std::fs::read_to_string(work.join("site-web/about/index.html")).unwrap());
+    assert!(about.contains("About Demo</h1>"), "{about}");
+    let shown = page_raw(&work, "site.dst", r#"[{"link":"About"}]"#);
+    assert!(shown.iter().any(|line| line == "at /about"), "{shown:?}");
+    assert!(
+        shown.last().unwrap().contains("About Demo</h1>"),
         "{shown:?}"
     );
 }

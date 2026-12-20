@@ -163,6 +163,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             {
                 return self.bytes_static(&field.name, arguments, span);
             }
+            // `Float.pi()`, `Float.arc_tangent2(y, x)`
+            if let ExpressionKind::Name(name) = &object.kind
+                && name == "Float"
+                && self.lookup(name).is_none()
+                && !self.class_names.contains_key(name)
+            {
+                return self.float_static(&field.name, arguments, span);
+            }
             // `Class.static_method(...)`
             if let ExpressionKind::Name(name) = &object.kind
                 && self.lookup(name).is_none()
@@ -1313,6 +1321,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "graphics_images" => vec!["images".into()],
             "graphics_requests" => vec!["text".into()],
             "sound_kind" => vec!["file".into()],
+            "ui_target" => Vec::new(),
             "sound_run" => vec!["numbers".into(), "files".into(), "names".into()],
             "sound_wait" => vec!["channel".into()],
             "graphics_frame" => vec![
@@ -1327,6 +1336,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "size".into(),
                 "width".into(),
                 "line_height".into(),
+                "spacing".into(),
                 "part".into(),
             ],
             "graphics_pick" => vec![
@@ -1837,8 +1847,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
             }
             "graphics_measure" => {
-                let [text, font, size, width, line_height, part] =
-                    <[Value<'ctx>; 6]>::try_from(values).expect("six arguments");
+                let [text, font, size, width, line_height, spacing, part] =
+                    <[Value<'ctx>; 7]>::try_from(values).expect("seven arguments");
                 let measured = self.call_runtime_value(
                     "destrier_graphics_measure",
                     &[
@@ -1847,6 +1857,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                         size.value,
                         width.value,
                         line_height.value,
+                        spacing.value,
                         part.value,
                     ],
                 )?;
@@ -1856,6 +1867,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Value {
                     value: measured,
                     ty: CType::Float,
+                }
+            }
+            "ui_target" => {
+                let target = self
+                    .call_runtime_value("destrier_ui_target", &[])?
+                    .into_int_value();
+                Value {
+                    value: self.int_from_count(target)?.into(),
+                    ty: CType::Int,
                 }
             }
             "sound_kind" => {

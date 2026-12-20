@@ -1,6 +1,6 @@
 // A page's steps hold sound commands too (`[play(...)]`); in a test they
 // are only values.
-from browser import Page, Html, Step, Command, p
+from ui import Step, Command, Ui, App, paragraph
 from graphics import asset
 from sound import play, volume
 
@@ -11,8 +11,8 @@ enum Msg {
 
 ding = asset("sounds/ding.wav")
 
-fun view(hits: Int) -> Html<Msg> {
-    p { "Hits: {hits}" }
+fun view(hits: Int) -> Ui<Msg> {
+    paragraph("Hits: {hits}")
 }
 
 fun update(hits: Int, message: Msg) -> Step<Int, Msg> {
@@ -29,7 +29,7 @@ fun shown(command: Command<Msg>) -> String {
     }
 }
 
-page = Page(0, view, update)
+page = App(0, view, update)
 sent = page.test().send(Msg.Hit)
-print("{sent.html()}: {sent.run.map(shown).join(", ")}")
+print("{sent.ui_text().trim()}: {sent.run.map(shown).join(", ")}")
 print(sent.send(Msg.Quiet).run.map(shown).join(", "))

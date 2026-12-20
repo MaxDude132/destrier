@@ -1,0 +1,21 @@
+scene #000000
+  group at 10,0
+    clip 0,0 100x50
+      rectangle 0,0 100x200 fill #ff0000 clickable
+  rectangle 0,100 50x50 fill #ffffff clickable
+
+["inside", "below"]
+30.0
+scene #000000
+  group at 10,0
+    clip 0,0 100x50
+      rectangle 0,-30 100x200 fill #ff0000 clickable
+  rectangle 0,100 50x50 fill #ffffff clickable
+
+[16.0, 1.0, 0.0, 0.0, 1.0, 10.0, 0.0, 0.0, 0.0, 100.0, 50.0, 0.0]
+[17.0]
+scene #000000
+  clip 0,0 40x30 corners 8
+    rectangle 0,0 50x50 fill #ffffff
+
+[16.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 40.0, 30.0, 8.0]

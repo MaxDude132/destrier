@@ -55,7 +55,12 @@ class Destrier < Formula
   end
 
   def install
-    bin.install "dst"
+    # dst looks for the screen readers' library (libdestrier_access, in
+    # newer releases) in its own folder, so both go in libexec and bin
+    # gets a script that runs dst from there.
+    libexec.install "dst"
+    libexec.install Dir["libdestrier_access.*"]
+    bin.write_exec_script libexec/"dst"
   end
 
   def caveats

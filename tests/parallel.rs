@@ -42,7 +42,17 @@ impl Drop for Work {
 
 /// Compiles a program into `work`, returning the executable.
 fn build(source: &Path, work: &Work) -> PathBuf {
-    let output = Command::new(env!("CARGO_BIN_EXE_dst"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dst"));
+    // The browser module's own cases use the web layer under widgets,
+    // which programs no longer import, as in tests/cases.rs (spec item 203).
+    let name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if name.starts_with("browser_") || name.starts_with("page_") {
+        command.env("DESTRIER_WEB_LAYER", "1");
+    }
+    let output = command
         .arg("build")
         .arg(source)
         .current_dir(&work.0)
@@ -106,37 +116,54 @@ fn programs_give_the_same_output_with_any_number_of_threads() {
         .filter(|path| path.extension().is_some_and(|extension| extension == "dst"))
         .collect();
     cases.sort();
-    let work = Work::new("stress");
-    for case in cases {
-        let expected_output = std::fs::read_to_string(case.with_extension("output"))
-            .expect("every run case has an .output file");
-        let expected_errors = std::fs::read_to_string(case.with_extension("errors")).ok();
-        let executable = build(&case, &work);
-        for threads in [1, 2, 4, 8] {
-            for attempt in 0..runs {
-                let result = run(&executable, &work, threads, false);
-                let context = format!(
-                    "{} with {threads} threads, run {}",
-                    case.display(),
-                    attempt + 1
-                );
-                assert_eq!(result.stdout, expected_output, "{context}: output differs");
-                match &expected_errors {
-                    Some(errors) => {
-                        // `expect` names its file as the program was built:
-                        // here by its full path, in `tests/cases` from there.
-                        let cases = format!("{}/", root().join("cases").display());
-                        let stderr = result.stderr.replace(&cases, "");
-                        assert_eq!(&stderr, errors, "{context}: errors differ");
-                        assert_ne!(result.code, Some(0), "{context}: should fail");
-                    }
-                    None => assert_eq!(
-                        result.code,
-                        Some(0),
-                        "{context}: failed (a leak exits with 3):\n{}",
-                        result.stderr
-                    ),
+    // The programs are built and run by one worker per core, each taking
+    // the next program from the list; one program's runs stay in order.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |count| count.get());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let work = Work::new("stress");
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(case) = cases.get(index) else { break };
+                    stress(case, &work, runs);
                 }
+            });
+        }
+    });
+}
+
+/// Builds one run case and runs it `runs` times with each thread count.
+fn stress(case: &Path, work: &Work, runs: usize) {
+    let expected_output = std::fs::read_to_string(case.with_extension("output"))
+        .expect("every run case has an .output file");
+    let expected_errors = std::fs::read_to_string(case.with_extension("errors")).ok();
+    let executable = build(case, work);
+    for threads in [1, 2, 4, 8] {
+        for attempt in 0..runs {
+            let result = run(&executable, work, threads, false);
+            let context = format!(
+                "{} with {threads} threads, run {}",
+                case.display(),
+                attempt + 1
+            );
+            assert_eq!(result.stdout, expected_output, "{context}: output differs");
+            match &expected_errors {
+                Some(errors) => {
+                    // `expect` names its file as the program was built:
+                    // here by its full path, in `tests/cases` from there.
+                    let cases = format!("{}/", root().join("cases").display());
+                    let stderr = result.stderr.replace(&cases, "");
+                    assert_eq!(&stderr, errors, "{context}: errors differ");
+                    assert_ne!(result.code, Some(0), "{context}: should fail");
+                }
+                None => assert_eq!(
+                    result.code,
+                    Some(0),
+                    "{context}: failed (a leak exits with 3):\n{}",
+                    result.stderr
+                ),
             }
         }
     }

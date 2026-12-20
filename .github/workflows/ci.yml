@@ -1,73 +1,204 @@
 name: CI
 
+# Lint in one job and the tests in five more, all at once. Each test job
+# builds the tests and runs its own group of test files (`tests/*.rs`),
+# grouped so every job takes about as long; only the jobs whose tests use
+# databases start them. The lint job fails when a test file is in no group.
+
 on:
   push:
     branches: [main]
+    # Markdown at the top (README...) and the benchmarks, which no test
+    # reads. The docs/ pages are tested (`--test docs`), so they still run.
+    paths-ignore: ["*.md", "benchmarks/**"]
   pull_request:
+    paths-ignore: ["*.md", "benchmarks/**"]
+
+# A new push to a pull request cancels the run of the push before it.
+# Every push to main gets a run of its own, never cancelled.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  LLVM_PACKAGES: llvm-18-dev libpolly-18-dev zlib1g-dev libzstd-dev clang-18 lld-18 wasi-libc libclang-rt-18-dev-wasm32
 
 jobs:
-  test:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Every test file is in a test group
+        run: |
+          missing=0
+          for file in tests/*.rs; do
+            name=$(basename "$file" .rs)
+            if ! grep -qE "^ +tests: .*--test $name( |$)" .github/workflows/ci.yml; then
+              echo "::error file=$file::tests/$name.rs is in no test group of .github/workflows/ci.yml"
+              missing=1
+            fi
+          done
+          exit $missing
       - name: Install LLVM 18
-        run: sudo apt-get update && sudo apt-get install -y llvm-18-dev libpolly-18-dev zlib1g-dev libzstd-dev clang-18 lld-18 wasi-libc libclang-rt-18-dev-wasm32
+        run: sudo apt-get update && sudo apt-get install -y $LLVM_PACKAGES
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      # pgvector for the vector columns, its extension made by a superuser.
-      # The package follows the runner's Postgres version.
-      - name: Start Postgres for the sql tests
+      - name: The screen readers' library
+        working-directory: access
         run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+
+  test:
+    name: test (${{ matrix.group }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: admin
+            tests: --test admin --test redis --test testing
+            databases: true
+          - group: sql
+            tests: --test sql --test migrations
+            databases: true
+          - group: language
+            tests: --test cases --test docs
+          - group: tools
+            tests: --test probes --test browser --test lsp --test fix --test format --test log --test profiling
+          # The programs of tests/cases cross-built for Windows (MinGW-w64)
+          # and run under Wine; the `windows` job runs them on Windows.
+          - group: wine
+            tests: --test cases
+            wine: true
+          - group: runtime
+            tests: --lib --bins --test parallel --test mail --test bundle --test packages --test server --test examples --test graphics --test stores --test storage --test uploads --test oauth --test server_auth --test sound --test http --test graph_properties
+            graphics: true
+    env:
+      # The compiler built with light optimisation: the tests compile many
+      # programs with it, about 30% faster, for ~40 s more building it.
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
+      CARGO_PROFILE_TEST_OPT_LEVEL: 1
+      # The runner's default `clang` is a newer one without the
+      # WebAssembly runtime library; clang-18 has it (installed below).
+      DESTRIER_WEB_CC: clang-18
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install LLVM 18
+        run: sudo apt-get update && sudo apt-get install -y $LLVM_PACKAGES
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Every server at once: Postgres (with pgvector, its extension made by
+      # a superuser) and MySQL 8 are the runner's; MariaDB 10.11, MySQL 9 and
+      # MariaDB 11.8 (vectors), MongoDB (a replica set of one, which
+      # transactions need) and Redis run in containers.
+      - name: Start the databases
+        if: matrix.databases
+        run: |
+          for image in mariadb:10.11 mysql:9 mariadb:11.8 mongo:7 redis:7; do docker pull -q "$image" & done
           version=$(ls /usr/lib/postgresql | sort -n | tail -1)
           sudo apt-get install -y "postgresql-$version-pgvector"
-          sudo systemctl start postgresql.service
+          sudo systemctl start postgresql.service mysql.service
+          wait
+          docker run --detach --name mariadb -p 3307:3306 -e MARIADB_USER=destrier -e MARIADB_PASSWORD=secret -e MARIADB_DATABASE=destrier_test -e MARIADB_ROOT_PASSWORD=root mariadb:10.11
+          docker run --detach --name mysql9 -p 3308:3306 -e MYSQL_USER=destrier -e MYSQL_PASSWORD=secret -e MYSQL_DATABASE=destrier_test -e MYSQL_ROOT_PASSWORD=root mysql:9
+          docker run --detach --name mariadb11 -p 3309:3306 -e MARIADB_USER=destrier -e MARIADB_PASSWORD=secret -e MARIADB_DATABASE=destrier_test -e MARIADB_ROOT_PASSWORD=root mariadb:11.8
+          docker run --detach --name mongo -p 27017:27017 mongo:7 --replSet rs0 --bind_ip_all
+          docker run --detach --name redis -p 6379:6379 redis:7
           sudo -u postgres psql -c "CREATE USER destrier WITH PASSWORD 'secret' CREATEDB;"
           sudo -u postgres createdb -O destrier destrier_test
           sudo -u postgres psql -d destrier_test -c "CREATE EXTENSION vector;"
-      # The runner's MySQL 8 (user root, password root), and MariaDB in a
-      # container beside it.
-      - name: Start MySQL and MariaDB for the sql tests
-        run: |
-          sudo systemctl start mysql.service
           mysql -uroot -proot -e "CREATE USER 'destrier'@'%' IDENTIFIED BY 'secret'; GRANT ALL ON *.* TO 'destrier'@'%'; CREATE DATABASE destrier_test;"
-          docker run --detach --name mariadb -p 3307:3306 -e MARIADB_USER=destrier -e MARIADB_PASSWORD=secret -e MARIADB_DATABASE=destrier_test -e MARIADB_ROOT_PASSWORD=root mariadb:10.11
           for try in $(seq 1 30); do docker exec mariadb mariadb -uroot -proot -e "GRANT ALL ON *.* TO 'destrier'@'%'" && break; sleep 2; done
-      # Vectors need MySQL 9 and MariaDB 11.7: newer servers beside them.
-      - name: Start MySQL 9 and MariaDB 11.8 for vector columns
-        run: |
-          docker run --detach --name mysql9 -p 3308:3306 -e MYSQL_USER=destrier -e MYSQL_PASSWORD=secret -e MYSQL_DATABASE=destrier_test -e MYSQL_ROOT_PASSWORD=root mysql:9
-          docker run --detach --name mariadb11 -p 3309:3306 -e MARIADB_USER=destrier -e MARIADB_PASSWORD=secret -e MARIADB_DATABASE=destrier_test -e MARIADB_ROOT_PASSWORD=root mariadb:11.8
           for try in $(seq 1 60); do docker exec mysql9 mysql -uroot -proot -e "SELECT 1" && break; sleep 2; done
           for try in $(seq 1 30); do docker exec mariadb11 mariadb -uroot -proot -e "SELECT 1" && break; sleep 2; done
-      # MongoDB as a replica set of one, which transactions need.
-      - name: Start MongoDB for the sql tests
-        run: |
-          docker run --detach --name mongo -p 27017:27017 mongo:7 --replSet rs0 --bind_ip_all
           for try in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]})' && break; sleep 2; done
           for try in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'db.hello().isWritablePrimary' | grep -q true && break; sleep 2; done
-      - name: Start Redis for the redis tests
-        run: docker run -d --name redis -p 6379:6379 redis:7
+          {
+            echo "DESTRIER_POSTGRES_URL=postgres://destrier:secret@localhost/destrier_test"
+            echo "DESTRIER_MYSQL_URL=mysql://destrier:secret@127.0.0.1:3306/destrier_test"
+            echo "DESTRIER_MARIADB_URL=mariadb://destrier:secret@127.0.0.1:3307/destrier_test"
+            echo "DESTRIER_MYSQL_VECTOR_URL=mysql://destrier:secret@127.0.0.1:3308/destrier_test"
+            echo "DESTRIER_MARIADB_VECTOR_URL=mariadb://destrier:secret@127.0.0.1:3309/destrier_test"
+            echo "DESTRIER_MONGO_URL=mongodb://127.0.0.1:27017/destrier_test"
+            echo "DESTRIER_REDIS_URL=redis://localhost:6379/15"
+          } >> "$GITHUB_ENV"
       # tests/graphics.rs draws off screen: wgpu-native on Mesa's software
       # Vulkan (lavapipe).
       - name: Install wgpu-native and lavapipe for the graphics tests
+        if: matrix.graphics
         run: |
           sudo apt-get install -y mesa-vulkan-drivers
           curl -sSfL -o wgpu.zip https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
           echo "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  wgpu.zip" | sha256sum -c
           mkdir -p "$RUNNER_TEMP/wgpu" && unzip -q wgpu.zip -d "$RUNNER_TEMP/wgpu" && rm wgpu.zip
-      - run: cargo test
-        env:
-          DESTRIER_POSTGRES_URL: postgres://destrier:secret@localhost/destrier_test
-          DESTRIER_MYSQL_URL: mysql://destrier:secret@127.0.0.1:3306/destrier_test
-          DESTRIER_MARIADB_URL: mariadb://destrier:secret@127.0.0.1:3307/destrier_test
-          DESTRIER_MYSQL_VECTOR_URL: mysql://destrier:secret@127.0.0.1:3308/destrier_test
-          DESTRIER_MARIADB_VECTOR_URL: mariadb://destrier:secret@127.0.0.1:3309/destrier_test
-          DESTRIER_MONGO_URL: mongodb://127.0.0.1:27017/destrier_test
-          DESTRIER_REDIS_URL: redis://localhost:6379/15
-          DESTRIER_GRAPHICS_LIBRARIES: ${{ runner.temp }}/wgpu/lib
-          # The runner's default `clang` is a newer one without the
-          # WebAssembly runtime library; clang-18 has it (installed above).
-          DESTRIER_WEB_CC: clang-18
+          echo "DESTRIER_GRAPHICS_LIBRARIES=$RUNNER_TEMP/wgpu/lib" >> "$GITHUB_ENV"
+      - name: Install MinGW-w64 and Wine
+        if: matrix.wine
+        run: |
+          sudo apt-get install -y gcc-mingw-w64-x86-64-posix wine64
+          # Wine 9 names its 64-bit loader wine64; Wine 10 has one `wine`.
+          wine=$(command -v wine64 || command -v wine)
+          if [ -x /usr/lib/wine/wine64 ]; then wine=/usr/lib/wine/wine64; fi
+          mkdir -p "$RUNNER_TEMP/wine"
+          {
+            echo "WINEPREFIX=$RUNNER_TEMP/wine"
+            echo "DESTRIER_WINE=$wine"
+            echo "DESTRIER_CASES_WINE=1"
+          } >> "$GITHUB_ENV"
+          WINEPREFIX="$RUNNER_TEMP/wine" WINEDEBUG=-all "$wine" wineboot -i || true
+      - run: cargo test --no-fail-fast ${{ matrix.tests }}
+      - name: Doc tests
+        if: matrix.group == 'runtime'
+        run: cargo test --doc
+
+  # dst built and tested on Windows: LLVM's own Windows build for the
+  # compiler, MinGW-w64's GCC (MSYS2) for the programs.
+  windows:
+    name: test (windows)
+    runs-on: windows-latest
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
+      CARGO_PROFILE_TEST_OPT_LEVEL: 1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install LLVM 18
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/llvm" && cd "$RUNNER_TEMP/llvm"
+          curl -sSfL -o llvm.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz
+          tar -xf llvm.tar.xz --strip-components=1 && rm llvm.tar.xz
+          # LLVM's Windows build lists libxml2 (for lld's manifests, which
+          # dst never uses) among its libraries: an empty one stands in.
+          echo > lib/empty.c
+          bin/clang.exe --target=x86_64-pc-windows-msvc -c lib/empty.c -o lib/empty.obj
+          bin/llvm-lib.exe /out:lib/libxml2s.lib lib/empty.obj
+          echo "LLVM_SYS_181_PREFIX=$RUNNER_TEMP\llvm" >> "$GITHUB_ENV"
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: MinGW-w64's GCC first on PATH
+        shell: bash
+        run: echo "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Cases write in /tmp, which Windows programs read as the current
+      # drive's \tmp.
+      - name: Folders for /tmp
+        shell: bash
+        run: mkdir -p /c/tmp /d/tmp
+      - run: cargo test --no-fail-fast --test cases
