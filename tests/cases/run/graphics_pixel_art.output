@@ -2,8 +2,12 @@ scene #000000
   sprite image at 10,20 width 48 part 12,0 12x16 pixelated
   sprite image at 0,0
   sprite image at 4,4 flip_x swap #7a4b2a->#2a4b7a
+  text "Novice" at 3.3,40.6 size 7.4 crisp color #ffffff
   scene3d eye 0,1.5,5 target 0,0,0 light -0.4,-1,-0.6 #ffffff 0.7 ambient 0.3
     box at 0,0,0 1x1x1 color #ffffff texture pixelated
 
 [13.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 10.0, 20.0, 48.0, -1.0, 12.0, 0.0, 12.0, 16.0, 0.0, 0.0, 0.0, 0.0]
 [1.0, 1.0, 0.0, 1.0, 0.47843137254901963, 0.29411764705882354, 0.16470588235294117, 1.0, 0.16470588235294117, 0.29411764705882354, 0.47843137254901963, 1.0]
+true true
+9.0 9.25
+true

@@ -199,6 +199,10 @@ class TextStyle {
     // Room added after each letter, in pixels (or metres in 3D). Drawn
     // in 2D only.
     spacing: Float = 0.0
+    // Crisp text, for pixel fonts: set at a whole size (and letter
+    // spacing), each letter drawn without smoothing (each of its pixels
+    // fully the color or not at all) and on whole pixels. Drawn in 2D only.
+    crisp: Bool = false
 }
 
 // How the lines of a text are aligned in its box.
@@ -669,8 +673,10 @@ fun label<M>(
     slant: Float = 0.0,
     spacing: Float = 0.0,
     shadow: DropShadow? = none,
+    crisp: Bool = false,
 ) -> Drawing<M> {
-    shadowed(shadow, Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant, spacing), none, color, gestured(on_click, on_enter, on_leave, on_hold)))
+    style = TextStyle(size, font, align, line_height, slant, spacing, crisp)
+    shadowed(shadow, Drawing.Text(text, x, y, style, none, color, gestured(on_click, on_enter, on_leave, on_hold)))
 }
 
 // Text wrapped to lines at most `width` pixels wide, broken between words
@@ -694,8 +700,10 @@ fun paragraph<M>(
     slant: Float = 0.0,
     spacing: Float = 0.0,
     shadow: DropShadow? = none,
+    crisp: Bool = false,
 ) -> Drawing<M> {
-    shadowed(shadow, Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant, spacing), width, color, gestured(on_click, on_enter, on_leave, on_hold)))
+    style = TextStyle(size, font, align, line_height, slant, spacing, crisp)
+    shadowed(shadow, Drawing.Text(text, x, y, style, width, color, gestured(on_click, on_enter, on_leave, on_hold)))
 }
 
 // The size of `text` as `label` (or, given a `width`, `paragraph`) draws
@@ -708,17 +716,21 @@ fun text_size(
     width: Float? = none,
     line_height: Float = 1.25,
     spacing: Float = 0.0,
+    crisp: Bool = false,
 ) -> Size {
-    style = TextStyle(size, font, Align.Left, line_height, spacing = spacing)
+    style = TextStyle(size, font, Align.Left, line_height, spacing = spacing, crisp = crisp)
     measured(text, style, width)
 }
 
 private fun measured(text: String, style: TextStyle, width: Float?) -> Size {
     font = style.font ?? "".to_bytes()
     wrap = width ?? -1.0
+    // Parts 2 and 3: the width and height of crisp text.
+    across = if style.crisp { 2 } else { 0 }
+    down = if style.crisp { 3 } else { 1 }
     Size(
-        graphics_measure(text, font, style.size, wrap, style.line_height, style.spacing, 0),
-        graphics_measure(text, font, style.size, wrap, style.line_height, style.spacing, 1),
+        graphics_measure(text, font, style.size, wrap, style.line_height, style.spacing, across),
+        graphics_measure(text, font, style.size, wrap, style.line_height, style.spacing, down),
     )
 }
 
@@ -2753,7 +2765,8 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
 //        (each 1 or 0) count swaps(8 * count: a color, then its new color)
 //     14 line: transform(6) color(4) width closed count points(2 * count) dash
 //        (a dash: count lengths(count))
-//     15 text: transform(6) color(4) font size width align line_height slant spacing x y count bytes(count)
+//     15 text: transform(6) color(4) font size width align line_height slant spacing crisp (1 or 0)
+//        x y count bytes(count)
 //     16 clip: transform(6) x y width height corner_radius (until 17)
 //     17 end of a clip
 //     18 gradient: transform(6) x y width height corner_radius angle radial center_x center_y
@@ -2939,7 +2952,8 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             fonts = style_fonts(style)
             font_number = if fonts.is_empty() { -1.0 } else { first.to_float() }
             numbers = [15.0] + head + color_numbers(color) + [font_number, style.size, width ?? -1.0]
-            Encoded(numbers + style_numbers(style) + [style.slant, style.spacing, x, y] + text_numbers(text), fonts)
+            looks = [style.slant, style.spacing, flag(style.crisp), x, y]
+            Encoded(numbers + style_numbers(style) + looks + text_numbers(text), fonts)
         }
         Drawing.Gradient { x, y, width, height, corner_radius, angle, colors, shape } => {
             fun add(done: List<Float>, color: Color) -> List<Float> {
@@ -3277,7 +3291,8 @@ private fun shown_style(style: TextStyle) -> String {
     spacing = if style.line_height != 1.25 { " line height {shown(style.line_height)}" } else { "" }
     slant = if style.slant != 0.0 { " slant {shown(style.slant)}" } else { "" }
     letters = if style.spacing != 0.0 { " letter spacing {shown(style.spacing)}" } else { "" }
-    " size {shown(style.size)}{font}{align}{spacing}{slant}{letters}"
+    crisp = if style.crisp { " crisp" } else { "" }
+    " size {shown(style.size)}{font}{align}{spacing}{slant}{letters}{crisp}"
 }
 
 private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {

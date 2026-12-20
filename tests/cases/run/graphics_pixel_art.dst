@@ -1,6 +1,6 @@
 // Pixel art (issues #265-#268): pixelated sprites and textures, sprites
-// flipped and with colors swapped.
-from graphics import Scene, Step, App, Color, ColorSwap, Area, Material, scene, sprite, scene3d, cube
+// flipped and with colors swapped, crisp text.
+from graphics import Scene, Step, App, Color, ColorSwap, Area, Material, scene, sprite, scene3d, cube, label, text_size
 
 fun draw(state: Int) -> Scene<Int> {
     sheet = "not an image".to_bytes()
@@ -10,6 +10,7 @@ fun draw(state: Int) -> Scene<Int> {
         brown = Color.hex("#7a4b2a")
         blue = Color.hex("#2a4b7a")
         sprite(sheet, 4.0, 4.0, flip_x = true, swap = [ColorSwap(brown, blue)])
+        label("Novice", 3.3, 40.6, size = 7.4, crisp = true)
         scene3d {
             cube(size = 1.0, material = Material(texture = sheet, smooth = false))
         }
@@ -28,3 +29,9 @@ print(test.draw_list().slice(5, 29))
 // Flipped left to right, with one swap: smooth, flip_x, flip_y, the
 // count, then a color and its new color.
 print(test.draw_list().slice(73, 85))
+// Crisp text is set at a whole size: its size in whole pixels.
+crisp = text_size("Scribe Illuminator", size = 7.4, crisp = true)
+smooth = text_size("Scribe Illuminator", size = 7.4)
+print("{crisp.width == crisp.width.round()} {crisp.height == crisp.height.round()}")
+print("{crisp.height} {smooth.height}")
+print(test.scene_text().contains("crisp"))

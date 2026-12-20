@@ -1567,3 +1567,57 @@ App(0, draw, update, width = 64, height = 64).start()
         assert!(near(shot.at(48, y), right, 2), "right of row {y}: {:?}", shot.at(48, y));
     }
 }
+
+#[test]
+fn crisp_text_has_no_soft_edges() {
+    // Issue #267: white text on black, crisp on the top half (at a size and
+    // place between whole pixels) and smooth on the bottom half.
+    let work = work("crisp-text");
+    std::fs::write(
+        work.join("crisp.dst"),
+        r##"from graphics import App, Scene, Step, Color, scene, label
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    white = Color.hex("#ffffff")
+    scene(background = Color.hex("#000000")) {
+        label("Scriptorium", 2.4, 3.7, size = 11.6, color = white, crisp = true)
+        label("Scriptorium", 2.4, 35.7, size = 11.6, color = white)
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 96, height = 64).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "crisp.dst", 1) else {
+        return;
+    };
+    let count = |top: usize, bottom: usize| {
+        let mut lit = 0;
+        let mut between = 0;
+        for y in top..bottom {
+            for x in 0..96 {
+                let red = shot.at(x, y)[0];
+                if red >= 250 {
+                    lit += 1;
+                } else if red > 5 {
+                    between += 1;
+                }
+            }
+        }
+        (lit, between)
+    };
+    let (lit, between) = count(0, 32);
+    assert!(lit > 60, "crisp text drew {lit} white pixels");
+    assert_eq!(between, 0, "crisp text has {between} soft pixels");
+    let (_, soft) = count(32, 64);
+    assert!(soft > 20, "smooth text has soft edges ({soft})");
+}

@@ -97,7 +97,8 @@ enum {
     GRAPHICS_SPRITE = 13,     // transform tint(4) image x y width height part(4) smooth flip_x flip_y
                               // count swaps(8 * count: a color, then its new color)
     GRAPHICS_LINE = 14,       // transform color(4) width closed count points(2 * count) dash
-    GRAPHICS_TEXT = 15,       // transform color(4) font size width align line_height slant spacing x y count bytes(count)
+    GRAPHICS_TEXT = 15,       // transform color(4) font size width align line_height slant spacing crisp x y
+                              // count bytes(count)
     GRAPHICS_CLIP = 16,       // transform x y width height radius: 2D items until UNCLIP drawn only inside
     GRAPHICS_UNCLIP = 17,
     GRAPHICS_GRADIENT = 18,   // transform x y width height radius angle radial cx cy count
@@ -2092,6 +2093,67 @@ static const GraphicsGlyph *graphics_glyph(GraphicsFont *font, int32_t number, i
     return slot;
 }
 
+// How much of a pixel a crisp glyph must cover to fill it (of 255): under
+// half, so that strokes thinner than a pixel, in a font not made for its
+// size, still show.
+#define GRAPHICS_CRISP_CUT 64
+
+// The glyph `glyph` of the font numbered `number` for crisp text, drawn at
+// `pixels` pixels to the em without smoothing (each pixel of it fully
+// covered or not at all), white with the coverage as alpha; its box in
+// whole pixels from the pen. Kept beside the distance fields, under a key
+// of its own for each size. NULL when it shows nothing.
+static const GraphicsGlyph *graphics_crisp_glyph(GraphicsFont *font, int32_t number,
+                                                 int32_t glyph, int32_t pixels_to_em) {
+    // Fonts are numbered from 0, sizes kept below 2^18: the key stays
+    // positive and apart from a distance field's (its number alone).
+    int32_t key = number + 4096 * (pixels_to_em < 262143 ? pixels_to_em : 262143) + 4096;
+    GraphicsGlyph *slot = graphics_glyph_slot(key, glyph);
+    if (slot->font >= 0 && slot->generation == graphics_atlas.generation) {
+        return slot->width > 0 ? slot : NULL;
+    }
+    if (slot->font < 0) {
+        graphics_glyphs.count++;
+    }
+    *slot = (GraphicsGlyph){.font = key, .glyph = glyph, .generation = graphics_atlas.generation};
+    float scale = stbtt_ScaleForMappingEmToPixels(&font->info, (float)pixels_to_em);
+    int left = 0, top = 0, right = 0, bottom = 0;
+    stbtt_GetGlyphBitmapBox(&font->info, glyph, scale, scale, &left, &top, &right, &bottom);
+    int width = right - left, height = bottom - top;
+    if (width <= 0 || height <= 0) {
+        return NULL;
+    }
+    unsigned char *coverage = malloc((size_t)width * height);
+    stbtt_MakeGlyphBitmap(&font->info, coverage, width, height, width, scale, scale, glyph);
+    if (graphics_atlas.pixels == NULL) {
+        graphics_atlas.pixels = calloc((size_t)GRAPHICS_ATLAS * GRAPHICS_ATLAS, 4);
+    }
+    int32_t x = 0, y = 0;
+    if (!graphics_atlas_place(width, height, &x, &y)) {
+        graphics_atlas_clear();
+        slot->generation = graphics_atlas.generation;
+        if (!graphics_atlas_place(width, height, &x, &y)) {
+            free(coverage);
+            return NULL;
+        }
+    }
+    unsigned char *pixels = malloc((size_t)width * height * 4);
+    for (int at = 0; at < width * height; at++) {
+        pixels[at * 4] = pixels[at * 4 + 1] = pixels[at * 4 + 2] = 255;
+        pixels[at * 4 + 3] = coverage[at] >= GRAPHICS_CRISP_CUT ? 255 : 0;
+    }
+    graphics_atlas_copy(pixels, width, height, x, y);
+    free(pixels);
+    free(coverage);
+    slot->x = x;
+    slot->y = y;
+    slot->width = width;
+    slot->height = height;
+    slot->left = left;
+    slot->top = top;
+    return slot;
+}
+
 // The next character of UTF-8 `text` at `*at` (moved past it); U+FFFD for
 // a malformed byte.
 static int32_t graphics_next_character(const char *text, int64_t length, int64_t *at) {
@@ -2120,17 +2182,21 @@ static int32_t graphics_next_character(const char *text, int64_t length, int64_t
 }
 
 // How far `glyph` moves the pen after the glyph `before` (0 for none), in
-// font units, kerning included.
-static double graphics_advance(GraphicsFont *font, int32_t before, int32_t glyph) {
+// font units, kerning included; for crisp text (`crisp`, its pixels per
+// font unit, above 0), rounded to whole pixels.
+static double graphics_advance(GraphicsFont *font, int32_t before, int32_t glyph, double crisp) {
     int advance = 0, bearing = 0;
     stbtt_GetGlyphHMetrics(&font->info, glyph, &advance, &bearing);
     double kern = before > 0 ? stbtt_GetGlyphKernAdvance(&font->info, before, glyph) : 0;
+    if (crisp > 0) {
+        return round((advance + kern) * crisp) / crisp;
+    }
     return advance + kern;
 }
 
 // The width of text[start, end) in font units, trailing spaces left out.
 static double graphics_run_width(GraphicsFont *font, const char *text, int64_t start,
-                                 int64_t end, double spacing) {
+                                 int64_t end, double spacing, double crisp) {
     while (end > start && text[end - 1] == ' ') {
         end--;
     }
@@ -2138,7 +2204,7 @@ static double graphics_run_width(GraphicsFont *font, const char *text, int64_t s
     int32_t before = 0;
     for (int64_t at = start; at < end;) {
         int32_t glyph = stbtt_FindGlyphIndex(&font->info, graphics_next_character(text, end, &at));
-        width += graphics_advance(font, before, glyph) + spacing;
+        width += graphics_advance(font, before, glyph, crisp) + spacing;
         before = glyph;
     }
     return width;
@@ -2153,10 +2219,11 @@ typedef struct GraphicsLine {
 // Cuts `text` into lines, at "\n" and, when `wrap` (font units) is above 0,
 // after the last space that keeps a line within it (or, for a word wider
 // than a line, before the character that does not fit), with `spacing`
-// (font units) after each letter. The lines go in `*lines` (to free);
-// gives their number.
+// (font units) after each letter, advances rounded to whole pixels for
+// crisp text (`crisp` pixels per font unit, 0 for none). The lines go in
+// `*lines` (to free); gives their number.
 static size_t graphics_layout(GraphicsFont *font, const char *text, int64_t length, double wrap,
-                              double spacing, GraphicsLine **lines) {
+                              double spacing, double crisp, GraphicsLine **lines) {
     size_t count = 0, capacity = 4;
     *lines = malloc(capacity * sizeof **lines);
 #define GRAPHICS_LINE_ADD(from, to)                                                    \
@@ -2166,7 +2233,7 @@ static size_t graphics_layout(GraphicsFont *font, const char *text, int64_t leng
             *lines = realloc(*lines, capacity * sizeof **lines);                       \
         }                                                                              \
         (*lines)[count++] = (GraphicsLine){(from), (to),                               \
-                                           graphics_run_width(font, text, (from), (to), spacing)}; \
+                                           graphics_run_width(font, text, (from), (to), spacing, crisp)}; \
     } while (0)
     int64_t start = 0;
     while (true) {
@@ -2188,7 +2255,7 @@ static size_t graphics_layout(GraphicsFont *font, const char *text, int64_t leng
                 int64_t here = at;
                 int32_t character = graphics_next_character(text, end, &at);
                 int32_t glyph = stbtt_FindGlyphIndex(&font->info, character);
-                width += graphics_advance(font, before, glyph) + spacing;
+                width += graphics_advance(font, before, glyph, crisp) + spacing;
                 before = glyph;
                 if (character == ' ') {
                     space = at;
@@ -2221,13 +2288,15 @@ static size_t graphics_layout(GraphicsFont *font, const char *text, int64_t leng
 // Text as the draw list gives it: its font, size (pixels or metres to the
 // em), width to wrap at (-1 for none), alignment (0 left, 1 center, 2
 // right), line height (times the size) and the room after each letter (in
-// the units of its size).
+// the units of its size). Crisp text is set at a whole size, its glyphs
+// drawn without smoothing at that size, each on whole pixels.
 typedef struct GraphicsText {
     GraphicsFont *font;
     int32_t font_number;
     double size, wrap, align, line_height, spacing;
     const char *text;
     int64_t length;
+    bool crisp;
 } GraphicsText;
 
 // Calls `glyph_at` for each glyph of `text`, with its box (left, top,
@@ -2236,14 +2305,21 @@ typedef struct GraphicsText {
 // text's width and height.
 typedef void (*GraphicsGlyphAt)(void *context, const GraphicsGlyph *glyph, const double box[5]);
 
-static void graphics_text_walk(const GraphicsText *text, GraphicsGlyphAt glyph_at, void *context,
+static void graphics_text_walk(const GraphicsText *given, GraphicsGlyphAt glyph_at, void *context,
                                double *width, double *height) {
+    GraphicsText crisp_text = *given;
+    if (given->crisp) {
+        crisp_text.size = fmax(round(given->size), 1.0);
+        crisp_text.spacing = round(given->spacing);
+    }
+    const GraphicsText *text = given->crisp ? &crisp_text : given;
     GraphicsFont *font = text->font;
     double unit = text->size / font->units_per_em;
+    double crisp = text->crisp ? unit : 0.0;
     GraphicsLine *lines = NULL;
     size_t count = graphics_layout(font, text->text, text->length,
                                    text->wrap > 0 ? text->wrap / unit : 0,
-                                   unit > 0 ? text->spacing / unit : 0, &lines);
+                                   unit > 0 ? text->spacing / unit : 0, crisp, &lines);
     double widest = 0;
     for (size_t index = 0; index < count; index++) {
         if (lines[index].width * unit > widest) {
@@ -2252,6 +2328,9 @@ static void graphics_text_walk(const GraphicsText *text, GraphicsGlyphAt glyph_a
     }
     double box = text->wrap > 0 ? text->wrap : widest;
     double line_height = text->size * text->line_height;
+    if (text->crisp) {
+        line_height = fmax(round(line_height), 1.0);
+    }
     *width = widest;
     *height = line_height * (double)count;
     if (glyph_at != NULL) {
@@ -2266,10 +2345,28 @@ static void graphics_text_walk(const GraphicsText *text, GraphicsGlyphAt glyph_a
                        : text->align == 2 ? box - line->width * unit
                                           : 0.0;
             double y = line_height * (double)index + baseline;
+            if (text->crisp) {
+                pen = floor(pen);
+                y = round(y);
+            }
             int32_t before = 0;
             for (int64_t at = line->start; at < line->end;) {
                 int32_t glyph = stbtt_FindGlyphIndex(
                     &font->info, graphics_next_character(text->text, line->end, &at));
+                if (text->crisp) {
+                    const GraphicsGlyph *placed =
+                        graphics_no_images ? NULL
+                                           : graphics_crisp_glyph(font, text->font_number, glyph,
+                                                                  (int32_t)text->size);
+                    if (placed != NULL) {
+                        double box_at[5] = {pen + placed->left, y + placed->top, placed->width,
+                                            placed->height, y};
+                        glyph_at(context, placed, box_at);
+                    }
+                    pen += graphics_advance(font, before, glyph, crisp) * unit + text->spacing;
+                    before = glyph;
+                    continue;
+                }
                 int advance = 0, bearing = 0;
                 stbtt_GetGlyphHMetrics(&font->info, glyph, &advance, &bearing);
                 if (before > 0) {
@@ -2331,18 +2428,25 @@ typedef struct GraphicsText2D {
     // Leaning to the right: x moves by this much of the height above the
     // baseline.
     double slant;
+    // Crisp: each glyph an image drawn pixelated, on whole pixels.
+    bool crisp;
 } GraphicsText2D;
 
 static void graphics_glyph_2d(void *context, const GraphicsGlyph *glyph, const double box[5]) {
     GraphicsText2D *at = context;
+    // The glyph's box and baseline in the item's space.
+    double placed[5] = {at->x + box[0], at->y + box[1], box[2], box[3], at->y + box[4]};
+    if (at->crisp) {
+        graphics_snap(at->transform, &placed[0], &placed[1], &placed[2], &placed[3]);
+    }
     double corners[4][4];
-    graphics_glyph_corners(glyph, box, corners);
+    graphics_glyph_corners(glyph, placed, corners);
     static const int order[6] = {0, 1, 2, 0, 2, 3};
     for (int index = 0; index < 6; index++) {
         const double *corner = corners[order[index]];
-        double leaned = at->slant * (box[4] - corner[1]);
-        graphics_point_2d(at->frame, at->transform, at->x + corner[0] + leaned, at->y + corner[1],
-                          at->color, at->width, at->height, corner[2], corner[3], 2.0);
+        double leaned = at->slant * (placed[4] - corner[1]);
+        graphics_point_2d(at->frame, at->transform, corner[0] + leaned, corner[1], at->color,
+                          at->width, at->height, corner[2], corner[3], at->crisp ? 3.0 : 2.0);
     }
 }
 
@@ -2392,7 +2496,8 @@ static void graphics_glyph_3d(void *context, const GraphicsGlyph *glyph, const d
 
 // The size of text (`graphics_measure` in Destrier): its width (`part` 0,
 // a small Int) or height (1), in the units of `size`, with `font` (empty for the
-// default font), wrapped at `width` when it is above 0.
+// default font), wrapped at `width` when it is above 0; `part` 2 and 3 for
+// the same of crisp text.
 double destrier_graphics_measure(String *text, String *font_bytes, double size, double width,
                                  double line_height, double spacing, int64_t part_word) {
     int64_t part = small_value(part_word);
@@ -2408,11 +2513,12 @@ double destrier_graphics_measure(String *text, String *font_bytes, double size, 
         .spacing = spacing,
         .text = text->bytes,
         .length = text->length,
+        .crisp = part >= 2,
     };
     double measured_width = 0, measured_height = 0;
     graphics_text_walk(&text_of, NULL, NULL, &measured_width, &measured_height);
     GRAPHICS_SHARED_UNLOCK();
-    return part == 0 ? measured_width : measured_height;
+    return part % 2 == 0 ? measured_width : measured_height;
 }
 
 // ----- Soft shadows ----------------------------------------------------------------
@@ -2747,7 +2853,7 @@ static void graphics_shadow_text(GraphicsFrame *frame, const double *transform,
     uint64_t key = 7809847782465536322ull;
     double header[10] = {blur,       scale,       x,          y,           slant,
                          text->size, text->wrap,  text->align, text->line_height,
-                         text->spacing + text->font_number * 1000.0};
+                         text->spacing + text->font_number * 1000.0 + (text->crisp ? 0.5 : 0.0)};
     key = graphics_shadow_hash(key, header, 10);
     for (int64_t index = 0; index < text->length; index++) {
         key = (key ^ (unsigned char)text->text[index]) * 1099511628211ull;
@@ -2956,25 +3062,26 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             }
             break;
         case GRAPHICS_TEXT: {
-            GRAPHICS_NEED(20);
-            int64_t count = (int64_t)list[at + 19];
-            GRAPHICS_NEED(20 + count);
+            GRAPHICS_NEED(21);
+            int64_t count = (int64_t)list[at + 20];
+            GRAPHICS_NEED(21 + count);
             if (scene < 0 && !graphics_no_images) {
                 char *kept = NULL;
-                GraphicsText text = graphics_text_read(list + at + 10, count, list + at + 20, &kept);
+                GraphicsText text = graphics_text_read(list + at + 10, count, list + at + 21, &kept);
                 text.spacing = list[at + 16];
+                text.crisp = list[at + 17] != 0.0;
                 if (shadow != NULL) {
-                    graphics_shadow_text(frame, list + at, &text, list[at + 17], list[at + 18],
+                    graphics_shadow_text(frame, list + at, &text, list[at + 18], list[at + 19],
                                          list[at + 15], shadow, width, height);
                 }
-                GraphicsText2D drawn = {frame,         list + at, list + at + 6,
-                                        list[at + 17], list[at + 18], width,
-                                        height,        list[at + 15]};
+                GraphicsText2D drawn = {frame,         list + at,     list + at + 6,
+                                        list[at + 18], list[at + 19], width,
+                                        height,        list[at + 15], text.crisp};
                 double text_width = 0, text_height = 0;
                 graphics_text_walk(&text, graphics_glyph_2d, &drawn, &text_width, &text_height);
                 free(kept);
             }
-            at += 20 + count;
+            at += 21 + count;
             break;
         }
         case GRAPHICS_GRADIENT: {

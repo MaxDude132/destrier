@@ -321,6 +321,8 @@ Images are drawn smoothly: scaled up, their pixels blend into each other. Art dr
 
 `flip_x = true` mirrors a sprite left to right in its box (a monk walking the other way), `flip_y = true` top to bottom. `swap = [ColorSwap(from, to), ...]` replaces colors of the image: each pixel exactly `from` (its red, green, blue and alpha as bytes) becomes `to`, so that one sheet serves every rank of monk, each in its own robe, where `tint` could only darken them all. The runtime keeps a recolored copy of the image for each list of swaps it is drawn with.
 
+Text is drawn from its font's outlines, smoothed: the edges of its letters blend into what is behind them, which a pixel font made on a grid of 5 or 7 pixels does not want. `crisp = true` on `label`, `paragraph` and `text_size` (or `TextStyle.crisp`) sets text for such a font: at a whole size (`size` rounded, and `spacing` and the line height), each letter drawn at that size without smoothing (each of its pixels fully the color or not at all) and on whole pixels, its advances rounded so that `text_size` and wrapping measure it as drawn. Give it the size the font was made for (or a whole multiple of it), as a TrueType or OpenType file: a pixel font is usually one, and an image of letters can be turned into one with a tool such as BitFontMaker. 3D labels stay smooth.
+
 ```destrier
 from graphics import Scene, Color, ColorSwap, Area, scene, sprite, asset, scene_text
 
@@ -460,7 +462,7 @@ In a 3D scene, the click goes to the solid drawn **nearest** at the pointer, as 
 
 ### Text
 
-`label(text, x, y, size, color)` draws text from its top left corner, a line for each `"\n"`; `paragraph(text, x, y, width, size, color)` also wraps it to lines at most `width` pixels wide, broken between words (a word wider than a line is broken where it does not fit). Both take `font`, `align` (`Align.Left`, `Align.Center` or `Align.Right`: how the lines sit in the text's box) `line_height` (how far apart lines are, times the size; 1.25 by default) `slant` (letters leaning right by that much of their height, 0.2 for italic, as the default font has no italic face) and `spacing` (pixels added after each letter). `size` is pixels to the em, as in CSS (16 by default). `text_size(text, size, font, width, line_height, spacing)` measures text as they draw it: the width of its widest line and the height of its lines, so that `draw` can center a label or fit a box around it.
+`label(text, x, y, size, color)` draws text from its top left corner, a line for each `"\n"`; `paragraph(text, x, y, width, size, color)` also wraps it to lines at most `width` pixels wide, broken between words (a word wider than a line is broken where it does not fit). Both take `font`, `align` (`Align.Left`, `Align.Center` or `Align.Right`: how the lines sit in the text's box) `line_height` (how far apart lines are, times the size; 1.25 by default) `slant` (letters leaning right by that much of their height, 0.2 for italic, as the default font has no italic face) `spacing` (pixels added after each letter) and `crisp` (see [Pixel art](#pixel-art)). `size` is pixels to the em, as in CSS (16 by default). `text_size(text, size, font, width, line_height, spacing, crisp)` measures text as they draw it: the width of its widest line and the height of its lines, so that `draw` can center a label or fit a box around it.
 
 ```destrier
 from graphics import Scene, Color, Drawing, scene, group, rectangle, label, paragraph, text_size, scene_text
