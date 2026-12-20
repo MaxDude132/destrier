@@ -350,5 +350,9 @@ jobs:
             [ -f "$trail" ] || continue
             echo "== $trail"
             head -1 "$trail"
-            tail -n +2 "$trail" | head -400 | xargs addr2line -f -e "${trail%.txt}.exe" | paste - - | awk '$1 != "??"' | uniq | head -80
+            # Each address by the function it falls in (the nearest text symbol before it).
+            nm -n --defined-only "${trail%.txt}.exe" | awk '$2 ~ /^[tT]$/ {print $1, $3}' > symbols
+            tail -n +2 "$trail" | head -2000 | while read -r address; do
+              awk -v a="$(printf '%016x' "$address")" '($1 "") <= (a "") {name = $2; next} {exit} END {print a, name}' symbols
+            done | uniq -f1 | head -120
           done
