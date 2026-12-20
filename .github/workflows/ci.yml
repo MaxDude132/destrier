@@ -328,6 +328,18 @@ jobs:
             echo "DESTRIER_CASES_IOS=1"
           } >> "$GITHUB_ENV"
       - run: cargo test --no-fail-fast ${{ matrix.tests }}
+      # An app made with `dst bundle --target ios-simulator`, installed,
+      # started and looked at (scripts/ios-simulator-app.sh).
+      - name: The app in the iOS simulator
+        if: (success() || failure()) && matrix.ios
+        run: cargo build && scripts/ios-simulator-app.sh
+      - name: The app's screen
+        if: always() && matrix.ios
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-app
+          path: target/ios-app.png
+          if-no-files-found: ignore
 
   # dst built and tested on Windows, the same test groups as on Linux:
   # LLVM's own Windows build for the compiler, MinGW-w64's GCC (MSYS2) for

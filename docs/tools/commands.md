@@ -14,6 +14,8 @@
 | `dst bundle [--name N] [--icon icon.png] [--id id] [--version v] app.dst` | Builds an app ready to hand out, with the libraries it loads: on macOS `N.app`, on Linux the folder `app-linux/` with a menu entry and `install.sh` (see [Shipping apps](../library/graphics.md#shipping-apps)) |
 | `dst build --target android tool.dst` | Builds the program for Android phones (`android-x86_64`: for the emulator), with the Android NDK (see [Phones](phones.md)) |
 | `dst bundle --target android [--aab] app.dst` | Builds an Android app, `app.apk` (and with `--aab` an App Bundle for Google Play), signed with your key from `destrier.toml` or the debug key (see [Phones](phones.md)) |
+| `dst build --target ios tool.dst` | Builds the program for iPhones and iPads (`ios-simulator`: for the simulator), on a Mac with Xcode (see [Phones](phones.md)) |
+| `dst bundle --target ios-simulator\|ios app.dst` | Builds an iOS app, `App.app` (and for devices `App.ipa`, signed with your Apple identity and profile from `destrier.toml`) (see [Phones](phones.md)) |
 | `dst coverage [--lcov file] [--html folder] file.dst [arguments]` | Runs the program like `dst run`, counting how many times each line of code runs, then prints which lines ran, per file, on standard error; `--lcov` also writes them in the LCOV format, `--html` as a report to open in a browser (see [Debugging and coverage](debugging.md#coverage)) |
 | `dst debug` | The debugger, for editors: speaks the Debug Adapter Protocol on standard input and output, and builds and runs the file an editor's `launch` names (see [Debugging and coverage](debugging.md)) |
 | `dst --version` | The version; nightly builds add their commit and date |
@@ -96,6 +98,7 @@ For programs built by `dst`:
 | `DESTRIER_ANDROID_LIBRARIES=folder` | SDL3 and wgpu-native for Android, for `dst bundle --target android` offline, instead of downloading them |
 | `DESTRIER_ANDROID_KEYSTORE_PASSWORD`, `DESTRIER_ANDROID_KEY_PASSWORD` | The passwords of your Android signing key, for `dst bundle --target android` |
 | `DESTRIER_RUN_ON_ANDROID=x86_64` | `dst run` and `dst test` build programs for Android and run them here, on a Linux given Android's system files (see [Testing on Android](phones.md#testing-on-android)) |
+| `DESTRIER_IOS_LIBRARIES=folder` | SDL3 and wgpu-native for iOS, for `dst bundle --target ios` offline, instead of downloading them |
 | `DESTRIER_GRAPHICS_LIBRARIES=folders` | Where apps look first for SDL3 and wgpu-native, and where `dst bundle` takes them from (folders separated by `:`) |
 | `DESTRIER_GRAPHICS_CAPTURE=shot.png`, `DESTRIER_GRAPHICS_FRAMES=n` | An app draws `n` frames off screen and writes the last one to a PNG (see [graphics](../library/graphics.md#running-apps)) |
 | `DESTRIER_SOUND_CAPTURE=heard.wav` | What a program plays is mixed into a WAV file instead of the speakers (see [sound](../library/sound.md#running)) |

@@ -11,11 +11,14 @@
 //!   `<name>-windows` holding `<name>.exe`, its icon and version inside it,
 //!   with the DLLs beside it;
 //! - with `--target android`, `<name>.apk` (and with `--aab` an App Bundle
-//!   for Google Play): see src/android_bundle.rs.
+//!   for Google Play): see src/android_bundle.rs;
+//! - with `--target ios-simulator` or `ios`, on a Mac with Xcode,
+//!   `<Name>.app` (and for devices `<Name>.ipa`): see src/ios_bundle.rs.
 //!
 //! The name, id, version and icon may also be written in the project's
 //! `destrier.toml`, under `[bundle]`, and the developer's signing key under
-//! `[bundle.android]` (`keystore`, `key_alias`, `version_code`); options
+//! `[bundle.android]` (`keystore`, `key_alias`, `version_code`) and
+//! `[bundle.ios]` (`identity`, `profile`); options
 //! given to `dst bundle` win.
 //!
 //! The program's images, models, fonts and sounds are in it already
@@ -29,8 +32,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const USAGE: &str = "usage: dst bundle [--name <name>] [--icon <icon.png>] [--id <id>] \
-                     [--version <1.0.0>] [--target windows|android] [--abi arm64|x86_64] \
-                     [--aab] [--keystore <file> --key-alias <alias>] <app.dst>";
+                     [--version <1.0.0>] [--target windows|android|ios|ios-simulator] \
+                     [--abi arm64|x86_64] [--aab] [--keystore <file> --key-alias <alias>] \
+                     [--identity <identity> --profile <file.mobileprovision>] <app.dst>";
 
 struct Settings {
     path: String,
@@ -50,6 +54,11 @@ struct Settings {
     key_alias: Option<String>,
     /// `[bundle.android]`'s `version_code`.
     version_code: Option<u32>,
+    /// For iOS (`--target ios` or `ios-simulator`).
+    ios: Option<destrier::ios::Platform>,
+    /// The developer's Apple signing identity and provisioning profile.
+    identity: Option<String>,
+    profile: Option<String>,
 }
 
 pub fn run(arguments: &[String]) -> ExitCode {
@@ -70,6 +79,9 @@ pub fn run(arguments: &[String]) -> ExitCode {
         keystore: None,
         key_alias: None,
         version_code: None,
+        ios: None,
+        identity: None,
+        profile: None,
     };
     let mut index = 0;
     while index < arguments.len() {
@@ -83,6 +95,30 @@ pub fn run(arguments: &[String]) -> ExitCode {
             "--target" if value.as_deref() == Some("android") => {
                 settings.android = true;
                 settings.windows = false;
+                index += 1;
+            }
+            "--target"
+                if value
+                    .as_deref()
+                    .and_then(destrier::ios::Platform::from_target)
+                    .is_some() =>
+            {
+                settings.ios = value
+                    .as_deref()
+                    .and_then(destrier::ios::Platform::from_target);
+                settings.windows = false;
+                index += 1;
+            }
+            "--identity" | "--profile" => {
+                let Some(value) = value else {
+                    eprintln!("error: `{option}` needs a value\n{USAGE}");
+                    return ExitCode::from(2);
+                };
+                if option == "--identity" {
+                    settings.identity = Some(value);
+                } else {
+                    settings.profile = Some(value);
+                }
                 index += 1;
             }
             "--abi" => {
@@ -147,6 +183,24 @@ pub fn run(arguments: &[String]) -> ExitCode {
     }
     if settings.version.is_empty() {
         settings.version = "1.0.0".to_string();
+    }
+    if (settings.identity.is_some() || settings.profile.is_some()) && settings.ios.is_none() {
+        eprintln!("error: `--identity` and `--profile` are for `--target ios`\n{USAGE}");
+        return ExitCode::from(2);
+    }
+    if settings.ios.is_some() {
+        return match ios_bundle(&settings) {
+            Ok(made) => {
+                for file in made {
+                    println!("bundled {}", destrier::source::shown_path(&file));
+                }
+                ExitCode::SUCCESS
+            }
+            Err(problem) => {
+                eprintln!("error: {problem}");
+                ExitCode::FAILURE
+            }
+        };
     }
     if settings.android {
         return match android_bundle(&settings) {
@@ -248,7 +302,79 @@ fn read_project(settings: &mut Settings) -> Result<(), String> {
             settings.version_code = Some(code as u32);
         }
     }
+    if let Some(ios) = bundle.get("ios").and_then(|item| item.as_table_like()) {
+        if settings.identity.is_none() {
+            settings.identity = text_of(ios, "identity")?;
+        }
+        if settings.profile.is_none() {
+            settings.profile = text_of(ios, "profile")?.map(path_of);
+        }
+    }
     Ok(())
+}
+
+/// `dst bundle --target ios` or `ios-simulator`.
+fn ios_bundle(settings: &Settings) -> Result<Vec<PathBuf>, String> {
+    let platform = settings.ios.unwrap_or(destrier::ios::Platform::Simulator);
+    let source = Path::new(&settings.path);
+    let stem = source
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .ok_or_else(|| format!("`{}` is not a file", settings.path))?;
+    let name = settings.name.clone().unwrap_or_else(|| title_of(&stem));
+    let icon = match &settings.icon {
+        Some(path) => Some(read_icon(Path::new(path))?),
+        None => None,
+    };
+    let id = settings
+        .id
+        .clone()
+        .unwrap_or_else(|| format!("org.destrier.{}", stem.replace('_', "-").to_lowercase()));
+    if !destrier::ios_bundle::is_bundle_id(&id) {
+        return Err(format!(
+            "`{id}` is not an iOS bundle id: letters, digits, `-` and `.` (like \
+             `com.example.tasks`); give one with --id or `id` in `[bundle]`"
+        ));
+    }
+    // Signing only matters for devices: a simulator app is signed ad hoc.
+    let signing = match (&settings.identity, &settings.profile) {
+        _ if platform == destrier::ios::Platform::Simulator => None,
+        (Some(identity), Some(profile)) => Some(destrier::ios_bundle::Signing {
+            identity: identity.clone(),
+            profile: PathBuf::from(profile),
+        }),
+        (None, None) => None,
+        _ => {
+            return Err(
+                "signing needs both the identity and the provisioning profile (`identity` and \
+                 `profile` in `[bundle.ios]`, or --identity and --profile)"
+                    .to_string(),
+            );
+        }
+    };
+    if let Some(signing) = &signing
+        && !signing.profile.is_file()
+    {
+        return Err(format!(
+            "the provisioning profile {} does not exist",
+            destrier::source::shown_path(&signing.profile)
+        ));
+    }
+    let folder = source
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    destrier::ios_bundle::bundle(&destrier::ios_bundle::Request {
+        source,
+        folder,
+        stem: &stem,
+        name: &name,
+        id: &id,
+        version: &settings.version,
+        icon: icon.as_ref().map(|icon| icon.bytes.as_slice()),
+        platform,
+        signing,
+    })
 }
 
 /// `dst bundle --target android`.

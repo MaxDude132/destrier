@@ -1365,6 +1365,13 @@ pub fn link_program(
         if std::env::var_os("DESTRIER_ANDROID_APP").is_some() {
             link.args(["-landroid", "-shared", "-Wl,-soname,libmain.so"]);
         }
+    } else if ios.is_some() {
+        link.arg("-ldl");
+        // An app starts in SDL's UIKit application (DESTRIER_IOS_APP, from
+        // `dst bundle --target ios`), which then calls the program.
+        if std::env::var_os("DESTRIER_IOS_APP").is_some() {
+            link.arg("-Wl,-e,_destrier_ios_start");
+        }
     } else {
         link.arg("-ldl");
     }
