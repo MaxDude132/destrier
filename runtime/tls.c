@@ -7,13 +7,19 @@
 // below.
 
 #include <errno.h>
+#ifdef DESTRIER_WINDOWS
+// Winsock, with the POSIX names the calls below use.
+#include "win32.h"
+#endif
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef DESTRIER_WINDOWS
 #include <sys/socket.h>
+#endif
 #include <unistd.h>
 
 #include "mbedtls/base64.h"

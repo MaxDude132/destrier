@@ -50,6 +50,21 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if !defined(DESTRIER_WEB) && !defined(DESTRIER_WINDOWS)
+#include <fcntl.h>
+// Sockets: closed as files are, and made to block or not through fcntl
+// (win32.h gives Windows its own).
+static inline int socket_close(int fd) {
+    return close(fd);
+}
+static inline int socket_blocking(int fd, int blocking) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) {
+        return -1;
+    }
+    return fcntl(fd, F_SETFL, blocking ? flags & ~O_NONBLOCK : flags | O_NONBLOCK);
+}
+#endif
 #if defined(__GLIBC__)
 #include <malloc.h>
 #elif defined(__APPLE__)
@@ -5757,7 +5772,7 @@ typedef int32_t (*IcuDefault)(uint16_t *, int32_t, int *);
 typedef void (*IcuClose)(void *);
 
 static struct {
-    IcuOpen open;
+    IcuOpen open_calendar;
     IcuSetMillis set_millis;
     IcuGet get;
     IcuTransition transition;
@@ -5807,7 +5822,7 @@ static void icu_find(void) {
             return;
         }
     }
-    icu.open = (IcuOpen)found[0];
+    icu.open_calendar = (IcuOpen)found[0];
     icu.set_millis = (IcuSetMillis)found[1];
     icu.get = (IcuGet)found[2];
     icu.transition = (IcuTransition)found[3];
@@ -5843,7 +5858,7 @@ static bool icu_zone(const char *name, ZoneData *zone) {
     if (status > 0 || !system) {
         return false;
     }
-    void *calendar = icu.open(wide, length, "en_US", 1, &status);
+    void *calendar = icu.open_calendar(wide, length, "en_US", 1, &status);
     if (status > 0 || calendar == NULL) {
         return false;
     }
@@ -12790,7 +12805,7 @@ static void *script_main(void *argument) {
 static Closure *page_handler;
 static Adapter1 page_adapter;
 
-#if !defined(DESTRIER_WEB) && !defined(DESTRIER_WINDOWS)
+#if !defined(DESTRIER_WEB)
 #ifdef __linux__
 #include <sys/syscall.h>
 #endif
@@ -12857,6 +12872,18 @@ static bool page_read_line(int descriptor, char *line, size_t room) {
 // program stops at the end of its input. A panic stops it as it stops a
 // single render: the server sees the answer missing and starts another.
 static void page_serve(Closure *handler, Adapter1 adapter, const char *base) {
+    // Where answers go: descriptor 3, or on Windows the pipe whose handle
+    // the server names (it has no descriptor 3 to give).
+    int answers = 3;
+#ifdef DESTRIER_WINDOWS
+    const char *handle = getenv("DESTRIER_PAGE_ANSWERS");
+    answers = handle == NULL
+                  ? -1
+                  : _open_osfhandle((intptr_t)strtoull(handle, NULL, 10), _O_BINARY);
+    if (answers < 0) {
+        exit(1);
+    }
+#else
     // Descriptors the server had open when it started this program, and
     // did not mean to give it, close: a client's socket kept open here
     // would keep the client waiting.
@@ -12870,6 +12897,7 @@ static void page_serve(Closure *handler, Adapter1 adapter, const char *base) {
             close((int)descriptor);
         }
     }
+#endif
     page_serving = true;
     destrier_retain(handler);
     for (;;) {
@@ -12905,8 +12933,8 @@ static void page_serve(Closure *handler, Adapter1 adapter, const char *base) {
         fflush(stderr);
         char length[32];
         int written = snprintf(length, sizeof length, "%lld\n", (long long)result->length);
-        if (!page_write_all(3, length, (size_t)written) ||
-            !page_write_all(3, result->bytes, (size_t)result->length)) {
+        if (!page_write_all(answers, length, (size_t)written) ||
+            !page_write_all(answers, result->bytes, (size_t)result->length)) {
             exit(0);
         }
         destrier_release(result);
@@ -12942,11 +12970,9 @@ void destrier_browser_next(Closure *handler, Adapter1 adapter) {
         }
         rendering = true;
         const char *base = getenv("DESTRIER_PAGE_BASE");
-#ifndef DESTRIER_WINDOWS
         if (strcmp(wanted, "?serve") == 0) {
             page_serve(handler, adapter, base);
         }
-#endif
         char *text;
         if (strcmp(wanted, "?paths") == 0) {
             // With the server `paths_from` URLs are fetched from.
@@ -13955,7 +13981,7 @@ void destrier_admin_command(void (*script)(void)) {
     admin_script = script;
 }
 
-#if !defined(DESTRIER_WEB) && !defined(DESTRIER_WINDOWS)
+#if !defined(DESTRIER_WEB)
 // One line of standard input, without its newline; not shown when it comes
 // from a terminal. NULL at the end of the input.
 static char *admin_read_password(const char *prompt, bool terminal) {
@@ -14046,9 +14072,13 @@ static int admin_command(int32_t argument_count, char **arguments) {
 // (src/codegen/probes.rs): weak references would do for ELF, where an
 // undefined weak symbol is null, but the macOS linker refuses them.
 
-#if !defined(DESTRIER_WEB) && !defined(DESTRIER_WINDOWS)
+#if !defined(DESTRIER_WEB)
+#ifndef DESTRIER_WINDOWS
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#endif
 
 extern const int32_t destrier_probe_mode;
 extern const int64_t destrier_probe_count;
@@ -14127,8 +14157,8 @@ static bool debug_read_line(char *line, size_t size) {
         if (debug_buffered == sizeof debug_buffer) {
             debug_buffered = 0;
         }
-        ssize_t got = read(debug_socket, debug_buffer + debug_buffered,
-                           sizeof debug_buffer - debug_buffered);
+        ssize_t got = recv(debug_socket, debug_buffer + debug_buffered,
+                           sizeof debug_buffer - debug_buffered, 0);
         if (got < 0 && errno == EINTR) {
             continue;
         }
@@ -14153,7 +14183,7 @@ static _Thread_local bool debug_showing = false;
 static void debug_send(const char *text) {
     size_t length = strlen(text);
     while (length > 0 && debug_socket >= 0) {
-        ssize_t written = write(debug_socket, text, length);
+        ssize_t written = send(debug_socket, text, length, MSG_NOSIGNAL);
         if (written <= 0) {
             if (written < 0 && errno == EINTR) {
                 continue;
@@ -14229,12 +14259,31 @@ static void start_debugger(void) {
     if (path == NULL || destrier_probe_mode != 2) {
         return;
     }
-    int connection = socket(AF_UNIX, SOCK_STREAM, 0);
-    struct sockaddr_un address;
-    memset(&address, 0, sizeof address);
-    address.sun_family = AF_UNIX;
-    strncpy(address.sun_path, path, sizeof address.sun_path - 1);
-    if (connection < 0 || connect(connection, (struct sockaddr *)&address, sizeof address) != 0) {
+    // `tcp:<port>`: the debugger on this computer's loopback address (as on
+    // Windows), else the path of a Unix socket.
+    int connection;
+    bool reached;
+    if (strncmp(path, "tcp:", 4) == 0) {
+        connection = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in address;
+        memset(&address, 0, sizeof address);
+        address.sin_family = AF_INET;
+        address.sin_port = htons((uint16_t)atoi(path + 4));
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        reached = connection >= 0 &&
+                  connect(connection, (struct sockaddr *)&address, sizeof address) == 0;
+        int yes = 1;
+        setsockopt(connection, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof yes);
+    } else {
+        connection = socket(AF_UNIX, SOCK_STREAM, 0);
+        struct sockaddr_un address;
+        memset(&address, 0, sizeof address);
+        address.sun_family = AF_UNIX;
+        strncpy(address.sun_path, path, sizeof address.sun_path - 1);
+        reached = connection >= 0 &&
+                  connect(connection, (struct sockaddr *)&address, sizeof address) == 0;
+    }
+    if (!reached) {
         fprintf(stderr, "error: cannot reach the debugger at %s\n", path);
         exit(1);
     }
@@ -14395,7 +14444,7 @@ int32_t destrier_main(void (*script)(void), int32_t argument_count, char **argum
     _setmode(_fileno(stdin), 0x8000);
     SetConsoleOutputCP(65001);
 #endif
-#if !defined(DESTRIER_WEB) && !defined(DESTRIER_WINDOWS)
+#if !defined(DESTRIER_WEB)
     int adding = admin_command(argument_count, arguments);
     if (adding > 0) {
         return adding;
@@ -14404,9 +14453,14 @@ int32_t destrier_main(void (*script)(void), int32_t argument_count, char **argum
         script_function = admin_script;
     }
 #endif
+#ifdef DESTRIER_WINDOWS
+    destrier_win_sockets_start();
+    // Files read and written as they are: no `\r\n` for `\n`.
+    _fmode = _O_BINARY;
+#endif
     track_peak = getenv("DESTRIER_STATS") != NULL;
     atexit(remove_temporaries);
-#if !defined(DESTRIER_WEB) && !defined(DESTRIER_WINDOWS)
+#if !defined(DESTRIER_WEB)
     if (destrier_probe_mode == 1) {
         atexit(write_coverage);
     }

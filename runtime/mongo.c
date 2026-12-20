@@ -1270,7 +1270,7 @@ done:
 static void mongo_close(Mongo *mongo) {
     destrier_tls_end(mongo->tls);
     if (mongo->socket >= 0) {
-        close(mongo->socket);
+        socket_close(mongo->socket);
     }
     free(mongo->received);
     free(mongo->database);
@@ -1379,7 +1379,7 @@ static char *mongo_connect(Database *database, Connection *connection) {
         if (mongo->socket >= 0) {
             destrier_tls_end(mongo->tls);
             mongo->tls = NULL;
-            close(mongo->socket);
+            socket_close(mongo->socket);
             mongo->socket = -1;
         }
         free(failure);

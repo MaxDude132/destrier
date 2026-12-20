@@ -28,28 +28,29 @@
 //! and review the diff. Pass a filter to run only matching cases:
 //! `cargo test --test cases -- match`.
 //!
-//! On Windows, and on Linux with `DESTRIER_CASES_WINE=1` (only the `run/`
-//! cases: each is cross-built with `dst build --target windows` and run
-//! under Wine), a program using a part of the runtime Windows lacks yet
-//! (databases, servers) is skipped, as are the cases of [`NOT_ON_WINDOWS`].
+//! On Windows every case runs (those starting POSIX programs find Git's
+//! `sh` and `ls` on PATH). On Linux with `DESTRIER_CASES_WINE=1` only the
+//! `run/` cases run, each cross-built with `dst build --target windows` and
+//! run under Wine, but for those of [`NOT_UNDER_WINE`].
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Cases that cannot pass on Windows, and why.
-const NOT_ON_WINDOWS: &[(&str, &str)] = &[
-    ("run/run_all.dst", "runs POSIX programs (sh)"),
-    ("run/run_program.dst", "runs POSIX programs (sh, echo, ls)"),
-];
-
 /// Cases that cannot pass under Wine, and why.
-const NOT_UNDER_WINE: &[(&str, &str)] = &[(
-    "run/stack_overflow.dst",
-    "Wine keeps no room on a thread's stack for the handler",
-)];
-
-/// What `dst` says when a program uses a part Windows lacks yet.
-const NOT_ON_WINDOWS_YET: &str = "a Windows program cannot use";
+const NOT_UNDER_WINE: &[(&str, &str)] = &[
+    (
+        "run/run_all.dst",
+        "starts POSIX programs (sh), which Wine has not",
+    ),
+    (
+        "run/run_program.dst",
+        "starts POSIX programs (sh, echo, ls), which Wine has not",
+    ),
+    (
+        "run/stack_overflow.dst",
+        "Wine keeps no room on a thread's stack for the handler",
+    ),
+];
 
 /// Whether programs are run under Wine, cross-built for Windows.
 fn under_wine() -> bool {
@@ -58,18 +59,14 @@ fn under_wine() -> bool {
 
 /// Why `name` is skipped here, if it is.
 fn skipped(name: &str) -> Option<&'static str> {
-    let windows = cfg!(windows) || under_wine();
-    if under_wine() && !name.starts_with("run/") {
+    if !under_wine() {
+        return None;
+    }
+    if !name.starts_with("run/") {
         return Some("only programs are run under Wine");
     }
-    let lists: &[&[(&str, &str)]] = match (windows, under_wine()) {
-        (false, _) => &[],
-        (true, false) => &[NOT_ON_WINDOWS],
-        (true, true) => &[NOT_ON_WINDOWS, NOT_UNDER_WINE],
-    };
-    lists
+    NOT_UNDER_WINE
         .iter()
-        .flat_map(|list| list.iter())
         .find(|(case, _)| *case == name)
         .map(|(_, why)| *why)
 }
@@ -108,10 +105,6 @@ fn main() {
             Ok(()) => {
                 passed += 1;
                 println!("ok      {name}");
-            }
-            Err(message) if message.contains(NOT_ON_WINDOWS_YET) => {
-                skipped_count += 1;
-                println!("skipped {name}: {}", message.lines().last().unwrap_or(""));
             }
             Err(message) => {
                 println!("FAILED  {name}");

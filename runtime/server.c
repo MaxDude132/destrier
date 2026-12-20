@@ -21,32 +21,74 @@
 // handler; requests that write the same file take turns, in the order they
 // arrived (see "Order of writes across requests").
 
-#include <arpa/inet.h>
 #include <ctype.h>
 #include <fcntl.h>
+#include <stdarg.h>
+#include <strings.h>
+#ifndef DESTRIER_WINDOWS
+#include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/socket.h>
+#endif
 #ifdef __GLIBC__
 #include <stdio_ext.h>
 #endif
-#include <stdarg.h>
-#include <strings.h>
-#include <sys/socket.h>
 #if defined(__linux__)
 #include <sys/syscall.h>
 #elif defined(__APPLE__)
 #include <mach/mach.h>
 #endif
-#if defined(__linux__) && !defined(DESTRIER_KQUEUE)
+#if defined(DESTRIER_WINDOWS)
+// Windows: wepoll (runtime/wepoll), epoll's calls on Winsock's own poller,
+// included first by win32.h. It reports a socket once (EPOLLONESHOT) but
+// has no edge-triggered mode.
+#define WEB_EPOLL 1
+#define EPOLL_CLOEXEC 0
+static int web_epoll_create1(int flags) {
+    HANDLE poller = epoll_create1(flags);
+    return poller == NULL ? -1 : (int)(intptr_t)poller;
+}
+static int web_epoll_ctl(int poller, int operation, int descriptor, struct epoll_event *event) {
+    return epoll_ctl((HANDLE)(intptr_t)poller, operation, (SOCKET)descriptor, event);
+}
+static int web_epoll_wait(int poller, struct epoll_event *events, int most, int milliseconds) {
+    return epoll_wait((HANDLE)(intptr_t)poller, events, most, milliseconds);
+}
+static void web_epoll_close(int poller) {
+    epoll_close((HANDLE)(intptr_t)poller);
+}
+#elif defined(__linux__) && !defined(DESTRIER_KQUEUE)
 #include <sys/epoll.h>
+#define WEB_EPOLL 1
+#define web_epoll_create1 epoll_create1
+#define web_epoll_ctl epoll_ctl
+#define web_epoll_wait epoll_wait
+#define web_epoll_close close
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || \
     defined(DESTRIER_KQUEUE)
 // DESTRIER_KQUEUE: kqueue on Linux too, through libkqueue (to test it there).
 #include <sys/event.h>
+#define WEB_EPOLL 0
 #else
 #error "the web server needs epoll or kqueue"
+#endif
+
+// The pipes that wake the server's threads (to stop, to take a ready
+// connection) are watched by the poller: on Windows, which watches only
+// sockets, they are pairs of connected sockets.
+#ifdef DESTRIER_WINDOWS
+#define web_pipe destrier_win_socketpair
+#define web_pipe_write(descriptor, bytes, length) send((descriptor), (bytes), (length), 0)
+#define web_pipe_read(descriptor, bytes, length) recv((descriptor), (bytes), (length), 0)
+#define web_pipe_close socket_close
+#else
+#define web_pipe pipe
+#define web_pipe_write write
+#define web_pipe_read read
+#define web_pipe_close close
 #endif
 
 #ifndef MSG_NOSIGNAL
@@ -460,17 +502,56 @@ static void web_stop_signal(int signal) {
     (void)signal;
     if (web_stop[1] >= 0) {
         char byte = 1;
-        ssize_t written = write(web_stop[1], &byte, 1);
+        ssize_t written = web_pipe_write(web_stop[1], &byte, 1);
         (void)written;
     }
 }
+
+#ifdef DESTRIER_WINDOWS
+static BOOL WINAPI web_stop_console(DWORD event) {
+    (void)event;
+    web_stop_signal(0);
+    return TRUE;
+}
+
+// Windows sends no SIGTERM: another program asks the server to stop as
+// Ctrl-C would by setting the event `Local\destrier-stop-<process id>`
+// (how the tests stop it; a service manager can too).
+static DWORD WINAPI web_stop_event_wait(LPVOID event) {
+    WaitForSingleObject((HANDLE)event, INFINITE);
+    web_stop_signal(0);
+    return 0;
+}
+
+static void web_stop_event_start(void) {
+    static bool started = false;
+    if (started) {
+        return;
+    }
+    started = true;
+    char name[64];
+    snprintf(name, sizeof name, "Local\\destrier-stop-%lu", (unsigned long)GetCurrentProcessId());
+    HANDLE event = CreateEventA(NULL, TRUE, FALSE, name);
+    if (event != NULL) {
+        HANDLE thread = CreateThread(NULL, 0, web_stop_event_wait, event, 0, NULL);
+        if (thread != NULL) {
+            CloseHandle(thread);
+        }
+    }
+}
+#endif
 
 static bool web_stopping(void) {
     return atomic_load(&web_closing);
 }
 
 static void web_close_on_exec(int descriptor) {
+#ifdef DESTRIER_WINDOWS
+    // Sockets: handles a started program must not inherit.
+    SetHandleInformation((HANDLE)(intptr_t)descriptor, HANDLE_FLAG_INHERIT, 0);
+#else
     fcntl(descriptor, F_SETFD, FD_CLOEXEC);
+#endif
 }
 
 // ----- Order of writes across requests --------------------------------------------
@@ -2752,6 +2833,89 @@ static WebRenderer *web_renderers = NULL;
 static int web_renderer_most = 0;
 static pthread_cond_t web_renderer_free = PTHREAD_COND_INITIALIZER;
 
+#ifdef DESTRIER_WINDOWS
+// Windows: the renderer's input and answers are anonymous pipes; it finds
+// its answers' pipe by the handle in DESTRIER_PAGE_ANSWERS (Windows has no
+// descriptor 3 to give it), and its own prints go to NUL.
+static bool web_renderer_start(WebRenderer *renderer) {
+    SECURITY_ATTRIBUTES inherited = {sizeof inherited, NULL, TRUE};
+    HANDLE in_read, in_write, out_read, out_write;
+    if (!CreatePipe(&in_read, &in_write, &inherited, 0)) {
+        return false;
+    }
+    if (!CreatePipe(&out_read, &out_write, &inherited, 0)) {
+        CloseHandle(in_read);
+        CloseHandle(in_write);
+        return false;
+    }
+    // This program's ends stay here.
+    SetHandleInformation(in_write, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nothing = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_WRITE, &inherited,
+                                 OPEN_EXISTING, 0, NULL);
+    // Its environment: this one's, without DESTRIER_PAGE_*, and its own.
+    char *current = GetEnvironmentStringsA();
+    WebText block = {0};
+    for (char *entry = current; entry != NULL && *entry != '\0'; entry += strlen(entry) + 1) {
+        if (strncmp(entry, "DESTRIER_PAGE_", 14) != 0) {
+            web_add(&block, entry, strlen(entry) + 1);
+        }
+    }
+    if (current != NULL) {
+        FreeEnvironmentStringsA(current);
+    }
+    web_add_format(&block, "DESTRIER_PAGE_RENDER=?serve%c", 0);
+    web_add_format(&block, "DESTRIER_PAGE_BASE=%s%c", web_base, 0);
+    web_add_format(&block, "DESTRIER_PAGE_ANSWERS=%llu%c",
+                   (unsigned long long)(uintptr_t)out_write, 0);
+    web_add(&block, "", 1);
+    STARTUPINFOA start;
+    memset(&start, 0, sizeof start);
+    start.cb = sizeof start;
+    start.dwFlags = STARTF_USESTDHANDLES;
+    start.hStdInput = in_read;
+    start.hStdOutput = nothing;
+    start.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION process;
+    char command[MAX_PATH + 3];
+    snprintf(command, sizeof command, "\"%s\"", web_renderer_path);
+    BOOL started = CreateProcessA(web_renderer_path, command, NULL, NULL, TRUE,
+                                  CREATE_NO_WINDOW, block.bytes, NULL, &start, &process);
+    free(block.bytes);
+    CloseHandle(in_read);
+    CloseHandle(out_write);
+    if (nothing != INVALID_HANDLE_VALUE) {
+        CloseHandle(nothing);
+    }
+    if (!started) {
+        CloseHandle(in_write);
+        CloseHandle(out_read);
+        errno = ENOENT;
+        return false;
+    }
+    CloseHandle(process.hThread);
+    renderer->pid = (pid_t)(intptr_t)process.hProcess;
+    renderer->to = _open_osfhandle((intptr_t)in_write, _O_BINARY);
+    renderer->from = _open_osfhandle((intptr_t)out_read, _O_BINARY | _O_RDONLY);
+    return true;
+}
+
+// Whether the renderer's answers can be read within `milliseconds` (or its
+// pipe closed, which a read then says): 1, else 0.
+static int web_renderer_readable(int descriptor, int milliseconds) {
+    HANDLE pipe = (HANDLE)_get_osfhandle(descriptor);
+    for (int waited = 0;; waited++) {
+        DWORD available = 0;
+        if (!PeekNamedPipe(pipe, NULL, 0, NULL, &available, NULL) || available > 0) {
+            return 1;
+        }
+        if (waited >= milliseconds) {
+            return 0;
+        }
+        Sleep(1);
+    }
+}
+#else
 // Starts a renderer in `renderer` (marked as starting); false when it
 // cannot be started.
 static bool web_renderer_start(WebRenderer *renderer) {
@@ -2819,6 +2983,7 @@ static bool web_renderer_start(WebRenderer *renderer) {
     renderer->from = out[0];
     return true;
 }
+#endif
 
 // Stops a renderer that failed or took too long.
 static void web_renderer_stop(WebRenderer *renderer) {
@@ -2949,8 +3114,12 @@ static int web_renderer_ask(WebRenderer *renderer, const char *path, const WebTe
         if (left <= 0) {
             return -1;
         }
+#ifdef DESTRIER_WINDOWS
+        int ready = web_renderer_readable(renderer->from, (int)left);
+#else
         struct pollfd wait = {.fd = renderer->from, .events = POLLIN};
         int ready = poll(&wait, 1, (int)left);
+#endif
         if (ready < 0 && errno == EINTR) {
             continue;
         }
@@ -4392,9 +4561,17 @@ static uint64_t web_token(WebConnection *connection) {
     return ((uint64_t)connection->generation << 32) | ((uint64_t)connection->slot + 3);
 }
 
+static void web_epoll_close_any(int poller) {
+#if WEB_EPOLL
+    web_epoll_close(poller);
+#else
+    close(poller);
+#endif
+}
+
 static bool web_poller_open(void) {
-#if defined(__linux__) && !defined(DESTRIER_KQUEUE)
-    web_poller = epoll_create1(EPOLL_CLOEXEC);
+#if WEB_EPOLL
+    web_poller = web_epoll_create1(EPOLL_CLOEXEC);
 #else
     web_poller = kqueue();
     if (web_poller >= 0) {
@@ -4407,12 +4584,13 @@ static bool web_poller_open(void) {
 // Asks the poller to report `descriptor` once when it can be read: for the
 // first time (`first`), or again.
 static bool web_poller_watch(int descriptor, uint64_t token, bool first) {
-#if defined(__linux__) && !defined(DESTRIER_KQUEUE)
+#if WEB_EPOLL
     struct epoll_event event;
     memset(&event, 0, sizeof event);
     event.events = EPOLLIN | EPOLLONESHOT;
     event.data.u64 = token;
-    return epoll_ctl(web_poller, first ? EPOLL_CTL_ADD : EPOLL_CTL_MOD, descriptor, &event) == 0;
+    return web_epoll_ctl(web_poller, first ? EPOLL_CTL_ADD : EPOLL_CTL_MOD, descriptor, &event) ==
+           0;
 #else
     struct kevent event;
     EV_SET(&event, (uintptr_t)descriptor, EVFILT_READ,
@@ -4427,7 +4605,7 @@ static bool web_poller_watch(int descriptor, uint64_t token, bool first) {
 // that has the connection reads until the socket is empty (or the buffer
 // full, `unread`); bytes that come after are a new edge. Reports that come
 // while a thread has it only set `wanted` (see `web_take_readable`).
-#if defined(__linux__) && !defined(DESTRIER_KQUEUE)
+#if defined(__linux__) && !defined(DESTRIER_KQUEUE) && !defined(DESTRIER_WINDOWS)
 #define WEB_EDGE 1
 #else
 #define WEB_EDGE 0
@@ -4442,17 +4620,17 @@ static bool web_poller_watch_connection(int descriptor, uint64_t token, bool fir
     memset(&event, 0, sizeof event);
     event.events = EPOLLIN | EPOLLET;
     event.data.u64 = token;
-    return epoll_ctl(web_poller, EPOLL_CTL_ADD, descriptor, &event) == 0;
+    return web_epoll_ctl(web_poller, EPOLL_CTL_ADD, descriptor, &event) == 0;
 #else
     return web_poller_watch(descriptor, token, first);
 #endif
 }
 
 static void web_poller_forget(int descriptor) {
-#if defined(__linux__) && !defined(DESTRIER_KQUEUE)
+#if WEB_EPOLL
     struct epoll_event event;
     memset(&event, 0, sizeof event);
-    epoll_ctl(web_poller, EPOLL_CTL_DEL, descriptor, &event);
+    web_epoll_ctl(web_poller, EPOLL_CTL_DEL, descriptor, &event);
 #else
     struct kevent event;
     EV_SET(&event, (uintptr_t)descriptor, EVFILT_READ, EV_DELETE, 0, 0, NULL);
@@ -4533,9 +4711,9 @@ static bool web_take_kept(uint64_t *token) {
 static int web_poller_wait(uint64_t *token, int milliseconds) {
     uint64_t tokens[WEB_BATCH];
     int got;
-#if defined(__linux__) && !defined(DESTRIER_KQUEUE)
+#if WEB_EPOLL
     struct epoll_event events[WEB_BATCH];
-    got = epoll_wait(web_poller, events, WEB_BATCH, milliseconds);
+    got = web_epoll_wait(web_poller, events, WEB_BATCH, milliseconds);
     for (int index = 0; index < got; index++) {
         tokens[index] = events[index].data.u64;
     }
@@ -4559,7 +4737,7 @@ static int web_poller_wait(uint64_t *token, int milliseconds) {
         }
         if (atomic_load(&web_waiting) > 0) {
             char byte = 1;
-            ssize_t written = write(web_ready_pipe[1], &byte, 1);
+            ssize_t written = web_pipe_write(web_ready_pipe[1], &byte, 1);
             (void)written;  // a full pipe is readable anyway
         }
     }
@@ -4620,7 +4798,7 @@ static void web_ready_push(WebConnection *connection) {
     web_ready[web_ready_count++] = connection;
     pthread_mutex_unlock(&web_ready_lock);
     char byte = 1;
-    ssize_t written = write(web_ready_pipe[1], &byte, 1);
+    ssize_t written = web_pipe_write(web_ready_pipe[1], &byte, 1);
     (void)written;  // a full pipe is readable anyway
 }
 
@@ -4655,7 +4833,7 @@ static void web_end(WebConnection *connection) {
     // the poller is told, not left to see the socket closed.
     web_poller_forget(connection->socket);
     destrier_tls_end(connection->tls);
-    close(connection->socket);
+    socket_close(connection->socket);
     pthread_mutex_lock(&connection->lock);
     WebMessage *messages = connection->messages;
     char *buffer = connection->buffer;
@@ -4749,7 +4927,7 @@ static void web_accept(void) {
         web_close_on_exec(client);
         // Accepted sockets do not take the listener's O_NONBLOCK on Linux,
         // but do on macOS: reads never wait (MSG_DONTWAIT), sends do.
-        fcntl(client, F_SETFL, fcntl(client, F_GETFL) & ~O_NONBLOCK);
+        socket_blocking(client, 1);
         int yes = 1;
         setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof yes);
 #ifdef SO_NOSIGPIPE
@@ -4762,7 +4940,7 @@ static void web_accept(void) {
         }
         WebConnection *connection = web_slot_take();
         if (connection == NULL) {
-            close(client);
+            socket_close(client);
             continue;
         }
         pthread_mutex_lock(&connection->lock);
@@ -4792,7 +4970,7 @@ static void web_accept(void) {
 // Takes one connection from the ready queue.
 static void web_take_ready(void) {
     char drained[256];
-    while (read(web_ready_pipe[0], drained, sizeof drained) > 0) {
+    while (web_pipe_read(web_ready_pipe[0], drained, sizeof drained) > 0) {
     }
     pthread_mutex_lock(&web_ready_lock);
     WebConnection *connection = NULL;
@@ -4812,7 +4990,7 @@ static void web_take_ready(void) {
     }
     if (more) {
         char byte = 1;
-        ssize_t written = write(web_ready_pipe[1], &byte, 1);
+        ssize_t written = web_pipe_write(web_ready_pipe[1], &byte, 1);
         (void)written;
     }
     web_poller_watch(web_ready_pipe[0], WEB_TOKEN_READY, false);
@@ -5076,14 +5254,17 @@ static int web_listen(const char *host, int port, String **problem, int *bound_p
             continue;
         }
         web_close_on_exec(listener);
+#ifndef DESTRIER_WINDOWS
+        // (On Windows it would let another program take the port.)
         int yes = 1;
         setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+#endif
         if (bind(listener, address->ai_addr, address->ai_addrlen) == 0 &&
             listen(listener, 512) == 0) {
             break;
         }
         last_error = errno;
-        close(listener);
+        socket_close(listener);
         listener = -1;
     }
     freeaddrinfo(found);
@@ -5305,18 +5486,18 @@ String *destrier_server_run(String *host, int64_t port_word, String *certificate
                  any || strchr(own, ':') == NULL ? "" : "]", bound_port);
     }
 #endif
-    if (problem == NULL && pipe(web_stop) != 0) {
+    if (problem == NULL && web_pipe(web_stop) != 0) {
         problem = web_problem("cannot listen: %s", strerror(errno));
     }
-    if (problem == NULL && (pipe(web_ready_pipe) != 0 || !web_poller_open())) {
+    if (problem == NULL && (web_pipe(web_ready_pipe) != 0 || !web_poller_open())) {
         problem = web_problem("cannot listen: %s", strerror(errno));
     }
     if (problem == NULL) {
         web_close_on_exec(web_ready_pipe[0]);
         web_close_on_exec(web_ready_pipe[1]);
-        fcntl(web_ready_pipe[0], F_SETFL, O_NONBLOCK);
-        fcntl(web_ready_pipe[1], F_SETFL, O_NONBLOCK);
-        fcntl(listener, F_SETFL, fcntl(listener, F_GETFL) | O_NONBLOCK);
+        socket_blocking(web_ready_pipe[0], 0);
+        socket_blocking(web_ready_pipe[1], 0);
+        socket_blocking(listener, 0);
         if (!web_poller_watch(listener, WEB_TOKEN_LISTENER, true) ||
             !web_poller_watch(web_ready_pipe[0], WEB_TOKEN_READY, true)) {
             problem = web_problem("cannot listen: %s", strerror(errno));
@@ -5324,19 +5505,19 @@ String *destrier_server_run(String *host, int64_t port_word, String *certificate
     }
     if (problem != NULL) {
         if (listener >= 0) {
-            close(listener);
+            socket_close(listener);
         }
         for (int end = 0; end < 2; end++) {
             if (web_stop[end] >= 0) {
-                close(web_stop[end]);
+                web_pipe_close(web_stop[end]);
             }
             if (web_ready_pipe[end] >= 0) {
-                close(web_ready_pipe[end]);
+                web_pipe_close(web_ready_pipe[end]);
             }
             web_stop[end] = web_ready_pipe[end] = -1;
         }
         if (web_poller >= 0) {
-            close(web_poller);
+            web_epoll_close_any(web_poller);
             web_poller = -1;
         }
         destrier_tls_server_end(web_tls);
@@ -5355,6 +5536,12 @@ String *destrier_server_run(String *host, int64_t port_word, String *certificate
     web_mounts = web_fields(files->bytes, (size_t)files->length);
     web_sockets = web_fields(sockets->bytes, (size_t)sockets->length);
 
+#ifdef DESTRIER_WINDOWS
+    // Ctrl-C, Ctrl-Break and the console closing stop the server, and so
+    // does its stop event.
+    SetConsoleCtrlHandler(web_stop_console, TRUE);
+    web_stop_event_start();
+#else
     struct sigaction stop_action, old_interrupt, old_terminate, old_pipe;
     memset(&stop_action, 0, sizeof stop_action);
     stop_action.sa_handler = web_stop_signal;
@@ -5366,6 +5553,7 @@ String *destrier_server_run(String *host, int64_t port_word, String *certificate
     ignore.sa_handler = SIG_IGN;
     sigemptyset(&ignore.sa_mask);
     sigaction(SIGPIPE, &ignore, &old_pipe);
+#endif
 
     fflush(stdout);
     fprintf(stderr, "server: listening on %s://%s:%d (Ctrl-C to stop)\n",
@@ -5439,20 +5627,24 @@ String *destrier_server_run(String *host, int64_t port_word, String *certificate
         pthread_mutex_unlock(&web_lock);
     }
 
-    close(listener);
+    socket_close(listener);
     web_listener = -1;
+#ifdef DESTRIER_WINDOWS
+    SetConsoleCtrlHandler(web_stop_console, FALSE);
+#else
     sigaction(SIGINT, &old_interrupt, NULL);
     sigaction(SIGTERM, &old_terminate, NULL);
     sigaction(SIGPIPE, &old_pipe, NULL);
+#endif
     if (finished) {
         // Threads that did not finish still use these.
-        close(web_stop[0]);
-        close(web_stop[1]);
+        web_pipe_close(web_stop[0]);
+        web_pipe_close(web_stop[1]);
         web_stop[0] = web_stop[1] = -1;
-        close(web_ready_pipe[0]);
-        close(web_ready_pipe[1]);
+        web_pipe_close(web_ready_pipe[0]);
+        web_pipe_close(web_ready_pipe[1]);
         web_ready_pipe[0] = web_ready_pipe[1] = -1;
-        close(web_poller);
+        web_epoll_close_any(web_poller);
         web_poller = -1;
         destrier_tls_server_end(web_tls);
         web_tls = NULL;

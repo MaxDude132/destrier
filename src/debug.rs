@@ -7,7 +7,7 @@
 //! code of the program's own files, statements run in order, as written,
 //! and every binding kept until its scope ends so that it can be shown. The
 //! program then runs with `DESTRIER_DEBUG` naming a Unix socket where this
-//! adapter listens; the runtime's side of the protocol is described in
+//! adapter listens (on Windows `tcp:<port>`, on the loopback address); the runtime's side of the protocol is described in
 //! `runtime/runtime.c` (Probes). What the program prints comes to the
 //! editor as output events.
 //!
@@ -15,13 +15,13 @@
 //! pause, stop on entry, the call stack, and the bindings of the innermost
 //! frame (as `print` shows them), also on hover.
 
-#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
-
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(not(unix))]
+use std::net::{TcpListener as DebugListener, TcpStream as DebugStream};
 #[cfg(unix)]
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::{UnixListener as DebugListener, UnixStream as DebugStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -107,19 +107,17 @@ impl Sender {
     }
 }
 
-#[cfg(unix)]
 /// The program being debugged.
 struct Session {
     probes: Vec<Probe>,
     child: Child,
-    socket: UnixStream,
+    socket: DebugStream,
     stop: Arc<Mutex<Stop>>,
     /// Breakpoints by file, as probes.
     breakpoints: HashMap<String, Vec<usize>>,
     _work: crate::driver::WorkDirectory,
 }
 
-#[cfg(unix)]
 impl Session {
     fn command(&mut self, command: &str) {
         let _ = self.socket.write_all(format!("{command}\n").as_bytes());
@@ -158,14 +156,6 @@ fn read_message(input: &mut impl BufRead) -> Option<Value> {
     serde_json::from_slice(&body).ok()
 }
 
-/// Runs the adapter until the editor disconnects: not on Windows yet,
-/// where programs have no debugger to talk to.
-#[cfg(not(unix))]
-pub fn run() -> Result<(), Error> {
-    Err("`dst debug` runs on Linux and macOS for now".into())
-}
-
-#[cfg(unix)]
 /// Runs the adapter until the editor disconnects.
 pub fn run() -> Result<(), Error> {
     let sender = Sender {
@@ -415,7 +405,6 @@ fn canonical(path: &str) -> String {
         .unwrap_or_else(|_| path.to_string())
 }
 
-#[cfg(unix)]
 /// Builds the program with debugger probes and starts it, stopped until
 /// `run`. Errors are the message the editor shows.
 fn launch(arguments: &Value, sender: &Sender) -> Result<Session, String> {
@@ -429,7 +418,11 @@ fn launch(arguments: &Value, sender: &Sender) -> Result<Session, String> {
         .unwrap_or_else(|| PathBuf::from("."));
     let work = crate::driver::WorkDirectory::new()
         .map_err(|_| "cannot make a temporary folder for the program".to_string())?;
-    let executable = work.path.join("program");
+    let executable = work.path.join(if cfg!(windows) {
+        "program.exe"
+    } else {
+        "program"
+    });
     let table = work.path.join("lines");
     let dst = std::env::current_exe().map_err(|error| error.to_string())?;
     sender.output("console", &format!("building {program} for the debugger\n"));
@@ -462,8 +455,7 @@ fn launch(arguments: &Value, sender: &Sender) -> Result<Session, String> {
         })
         .collect();
 
-    let address = work.path.join("debug.socket");
-    let listener = UnixListener::bind(&address)
+    let (listener, address) = debug_listener(&work.path)
         .map_err(|error| format!("cannot open the debugger's socket: {error}"))?;
     let program_arguments: Vec<String> = arguments["args"]
         .as_array()
@@ -543,9 +535,24 @@ fn launch(arguments: &Value, sender: &Sender) -> Result<Session, String> {
     })
 }
 
+/// Where the program reaches this adapter: a Unix socket in `folder`, and
+/// the path the program is given.
 #[cfg(unix)]
+fn debug_listener(folder: &Path) -> std::io::Result<(DebugListener, std::ffi::OsString)> {
+    let address = folder.join("debug.socket");
+    Ok((DebugListener::bind(&address)?, address.into_os_string()))
+}
+
+/// On Windows: a port on the loopback address, given as `tcp:<port>`.
+#[cfg(not(unix))]
+fn debug_listener(_folder: &Path) -> std::io::Result<(DebugListener, std::ffi::OsString)> {
+    let listener = DebugListener::bind(("127.0.0.1", 0))?;
+    let port = listener.local_addr()?.port();
+    Ok((listener, format!("tcp:{port}").into()))
+}
+
 /// Waits for the program to connect, or to end before it does.
-fn accept(listener: &UnixListener, child: &mut Child) -> Result<UnixStream, String> {
+fn accept(listener: &DebugListener, child: &mut Child) -> Result<DebugStream, String> {
     listener
         .set_nonblocking(true)
         .map_err(|error| error.to_string())?;
@@ -568,11 +575,10 @@ fn accept(listener: &UnixListener, child: &mut Child) -> Result<UnixStream, Stri
     }
 }
 
-#[cfg(unix)]
 /// Reads what the program sends: a stop at a time, then the end of the
 /// program, which closes the socket; `readers` forward its output.
 fn listen(
-    socket: UnixStream,
+    socket: DebugStream,
     stop: Arc<Mutex<Stop>>,
     sender: Sender,
     readers: Vec<std::thread::JoinHandle<()>>,

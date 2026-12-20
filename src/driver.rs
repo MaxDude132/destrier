@@ -35,6 +35,9 @@ const WEB_HEADER: &str = include_str!("../runtime/web.h");
 
 /// The runtime's stand-ins for POSIX calls on Windows.
 const WINDOWS_HEADER: &str = include_str!("../runtime/win32.h");
+/// epoll's calls for Windows (wepoll), for the web server's poller.
+const WEPOLL_SOURCE: &str = include_str!("../runtime/wepoll/wepoll.c");
+const WEPOLL_HEADER: &str = include_str!("../runtime/wepoll/wepoll.h");
 
 /// The runtime's part for SQL databases, added to programs that use them.
 const SQL_RUNTIME: &str = include_str!("../runtime/sql.c");
@@ -113,6 +116,11 @@ const REDIS_TABLES_RUNTIME: &str = include_str!("../runtime/redis_tables.c");
 
 /// SQLite (and the other bundled C libraries), compiled when `dst` was built.
 const SQL_LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libdestrier_bundled.a"));
+
+/// The same libraries for Windows programs, compiled by MinGW-w64's GCC
+/// (empty when `dst` was built without it: see build.rs).
+const WINDOWS_SQL_LIBRARY: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/libdestrier_bundled_windows.a"));
 
 /// mimalloc, compiled when `dst` was built: every native program allocates
 /// its objects with it (runtime/mimalloc/README.md).
@@ -841,21 +849,6 @@ pub fn windows_resource_compiler() -> String {
     }
 }
 
-/// What a Windows program cannot use yet (the runtime's parts not ported):
-/// the first one this program uses.
-fn not_on_windows(uses: Uses) -> Option<&'static str> {
-    [
-        (uses.sql, "databases (`sql`)"),
-        (uses.server, "web servers (`server`)"),
-        (uses.security, "the `security` module"),
-        (uses.mail, "the `mail` module"),
-        (uses.redis, "Redis"),
-    ]
-    .into_iter()
-    .find(|(used, _)| *used)
-    .map(|(_, part)| part)
-}
-
 /// The runtime a program is linked with: its source, the parts that source
 /// includes, and the C compiler's flags. It depends on what the program
 /// uses, and on whether a server serves files built in (`frontend`).
@@ -905,6 +898,9 @@ impl RuntimeSource {
             source.push_str("\n#include \"server.c\"\n");
             parts.push(("server.c", SERVER_RUNTIME));
             flags.push("-DDESTRIER_SERVER".into());
+            if for_windows() {
+                parts.extend([("wepoll.c", WEPOLL_SOURCE), ("wepoll.h", WEPOLL_HEADER)]);
+            }
         }
         if uses.security {
             source.push_str("\n#include \"security.c\"\n");
@@ -1036,11 +1032,6 @@ pub fn link_program(
         |error: std::io::Error| BuildError::Tool(format!("cannot write the runtime: {error}"));
     let frontend = uses.server && !embedded.is_empty();
     let windows = for_windows();
-    if windows && let Some(part) = not_on_windows(uses) {
-        return Err(BuildError::Tool(format!(
-            "a Windows program cannot use {part} yet: build it for Linux or macOS"
-        )));
-    }
     let mut objects = compiled.objects.clone();
     if frontend {
         let files = work.path.join("embedded.o");
@@ -1050,7 +1041,19 @@ pub fn link_program(
     let mut extra: Vec<std::ffi::OsString> = Vec::new();
     if uses.sql || uses.server || uses.security || uses.mail || uses.redis {
         let library = work.path.join("libdestrier_bundled.a");
-        std::fs::write(&library, SQL_LIBRARY).map_err(write_error)?;
+        let bytes = if windows {
+            WINDOWS_SQL_LIBRARY
+        } else {
+            SQL_LIBRARY
+        };
+        if bytes.is_empty() {
+            return Err(BuildError::Tool(
+                "this `dst` was built without MinGW-w64's GCC, so it has no SQLite and TLS for \
+                 Windows programs: install MinGW-w64 and build `dst` again"
+                    .to_string(),
+            ));
+        }
+        std::fs::write(&library, bytes).map_err(write_error)?;
         extra.push(library.into_os_string());
     }
     if !windows {
@@ -1115,6 +1118,8 @@ pub fn link_program(
         // MinGW's own libraries inside the program, so that it runs alone;
         // a bundled app opens no console (DESTRIER_WINDOWS_GUI).
         link.arg("-static");
+        // Winsock, and the system's random numbers (Mbed TLS).
+        link.args(["-lws2_32", "-lbcrypt"]);
         if std::env::var_os("DESTRIER_WINDOWS_GUI").is_some() {
             link.arg("-mwindows");
         }
@@ -1289,6 +1294,8 @@ fn compiled_runtime(
         source,
         WEB_HEADER,
         WINDOWS_HEADER,
+        WEPOLL_SOURCE,
+        WEPOLL_HEADER,
         SQL_RUNTIME,
         MYSQL_RUNTIME,
         MONGO_RUNTIME,
