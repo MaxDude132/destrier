@@ -373,6 +373,29 @@ static const char *const root_files[] = {
     NULL,
 };
 
+#ifdef DESTRIER_WINDOWS
+#include <wincrypt.h>
+
+// Windows keeps no bundle file: the trusted authorities are those of the
+// system's "ROOT" store. The count read, or -1 when none could be.
+static int windows_roots(mbedtls_x509_crt *roots) {
+    HCERTSTORE store = CertOpenSystemStoreW(0, L"ROOT");
+    if (store == NULL) {
+        return -1;
+    }
+    int count = 0;
+    PCCERT_CONTEXT each = NULL;
+    while ((each = CertEnumCertificatesInStore(store, each)) != NULL) {
+        if ((each->dwCertEncodingType & X509_ASN_ENCODING) != 0 &&
+            mbedtls_x509_crt_parse_der(roots, each->pbCertEncoded, each->cbCertEncoded) == 0) {
+            count++;
+        }
+    }
+    CertCloseStore(store, 0);
+    return count > 0 ? count : -1;
+}
+#endif
+
 void destrier_tls_end(DestrierTls *tls) {
     if (tls == NULL) {
         return;
@@ -430,6 +453,11 @@ DestrierTls *destrier_tls_start(int socket, const char *host, int verify, const 
                     loaded = mbedtls_x509_crt_parse_file(&tls->roots, root_files[index]);
                 }
             }
+#ifdef DESTRIER_WINDOWS
+            if (loaded < 0) {
+                loaded = windows_roots(&tls->roots);
+            }
+#endif
             if (loaded < 0) {
                 *error = strdup("cannot find the system's trusted certificates to check the "
                                 "server's; give a file with sslrootcert=path");

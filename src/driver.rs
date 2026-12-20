@@ -1119,7 +1119,7 @@ pub fn link_program(
         // a bundled app opens no console (DESTRIER_WINDOWS_GUI).
         link.arg("-static");
         // Winsock, and the system's random numbers (Mbed TLS).
-        link.args(["-lws2_32", "-lbcrypt"]);
+        link.args(["-lws2_32", "-lbcrypt", "-lcrypt32"]);
         if std::env::var_os("DESTRIER_WINDOWS_GUI").is_some() {
             link.arg("-mwindows");
         }
