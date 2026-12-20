@@ -384,6 +384,14 @@ class Style {
     // The color `theme().accent` stands for in this widget and all inside
     // it, so that one color set on a card reaches every part of it.
     accent: Color? = none
+    // Where the widget goes among its siblings: lowest first, the order
+    // written among equals (0 when not set). Set in `narrow` or `wide`, it
+    // moves a widget at a width.
+    order: Int? = none
+    // Not shown, and taking no room. Set in `narrow` or `wide` (`true`
+    // there, or `false` over a `true`), it shows a widget only at some
+    // widths.
+    hidden: Bool? = none
 
     // This style with `other` laid over it: what `other` sets wins.
     fun merge(other: Style) -> Style {
@@ -437,6 +445,8 @@ class Style {
             other.text_shadows ?? self.text_shadows,
             other.saturation ?? self.saturation,
             other.accent ?? self.accent,
+            other.order ?? self.order,
+            other.hidden ?? self.hidden,
         )
     }
 }
@@ -2906,7 +2916,10 @@ private fun declarations(style: Style, held_width: Bool = false) -> String {
         (style.sticky? { "position:sticky;top:{style.sticky}px;z-index:1;" } else { "" }) +
         (style.text_shadows? { "text-shadow:{text_shadows_css(style.text_shadows)};" } else { "" }) +
         (style.saturation? { "filter:saturate({style.saturation});" } else { "" }) +
-        painted("--ui-accent", style.accent)
+        painted("--ui-accent", style.accent) +
+        (style.order? { "order:{style.order};" } else { "" }) +
+        // Shown again: the display its kind has (the base sheet's layer).
+        flag(style.hidden, "display:none;", "display:revert-layer;")
 }
 
 private fun text_shadows_css(shadows: List<Shadow>) -> String {
@@ -5000,21 +5013,63 @@ private fun edges_of<M>(ui: Ui<M>, style: Style, pen: Pen) -> Edges {
     Edges(x + marker, y, x, y)
 }
 
-// The widgets of a layout that are shown, with their paths.
-private fun shown_items<M>(ui: Ui<M>, path: String) -> List<Pair<String, Ui<M>>> {
+// The widgets of a layout that are shown, with their paths, in their
+// styles' `order` (at the window's width); a path keeps the place written.
+private fun shown_items<M>(ui: Ui<M>, path: String, scope: Scope) -> List<Pair<String, Ui<M>>> {
     items = children_of(ui)
-    fun add(found: List<Pair<String, Ui<M>>>, index: Int) -> List<Pair<String, Ui<M>>> {
+    fun add(found: List<Placed<M>>, index: Int) -> List<Placed<M>> {
         match items.get(index) {
             none => found
             item => {
                 look = look_of(item)
                 name = if look.id != "" { look.id } else { "{index}" }
-                if look.hidden || floats(item) { found } else { found.append("{path}/{name}" -> item) }
+                at = at_width(look.style, scope)
+                if look.hidden || at.hidden ?? false || floats(item) {
+                    found
+                } else {
+                    found.append(Placed("{path}/{name}", item, at.order ?? 0))
+                }
             }
         }
     }
-    none_yet: List<Pair<String, Ui<M>>> = []
-    (0..items.length()).fold(none_yet, add)
+    none_yet: List<Placed<M>> = []
+    kept = (0..items.length()).fold(none_yet, add)
+    fun ordered(one: Placed<M>) -> Int {
+        one.order
+    }
+    orders = kept.map(ordered).to_set().to_list().sorted()
+    fun in_order(sofar: List<Pair<String, Ui<M>>>, order: Int) -> List<Pair<String, Ui<M>>> {
+        fun this_one(one: Placed<M>) -> Bool {
+            one.order == order
+        }
+        fun entry(one: Placed<M>) -> Pair<String, Ui<M>> {
+            one.path -> one.ui
+        }
+        sofar + kept.filter(this_one).map(entry)
+    }
+    no_entries: List<Pair<String, Ui<M>>> = []
+    orders.fold(no_entries, in_order)
+}
+
+// A widget among its siblings, with its path and its `order`.
+private class Placed<M> {
+    path: String
+    ui: Ui<M>
+    order: Int
+}
+
+// A style with its narrow or wide part laid over it, for the window's width.
+private fun at_width(style: Style, scope: Scope) -> Style {
+    narrow = if scope.window.width < scope.theme.narrow.to_float() {
+        style.merge(style.narrow ?? Style())
+    } else {
+        style
+    }
+    if scope.window.width >= scope.theme.wide.to_float() {
+        narrow.merge(style.wide ?? Style())
+    } else {
+        narrow
+    }
 }
 
 // Whether a widget is drawn over the window rather than in its place: a
@@ -5210,7 +5265,7 @@ private fun content_size<M>(
             Size(240.0.minimum(room), top + 20.0)
         }
         _ => {
-            entries = shown_items(ui, path)
+            entries = shown_items(ui, path, scope)
             gap = gap_of(ui, style, pen)
             fun each(entry: Pair<String, Ui<M>>) -> Size {
                 measure(entry.second, pen, scope, entry.first, room)
@@ -5544,7 +5599,7 @@ private fun place<M>(
                 ),
             )
         }
-        Ui.Space => nothing_laid(shown_items(ui, path))
+        Ui.Space => nothing_laid(shown_items(ui, path, scope))
         Ui.Field { .. } => field_laid(ui, inner_pen, scope, path, inner_x, inner_y, inner_width)
         Ui.Check { .. } => check_laid(ui, inner_pen, scope, path, inner_x, inner_y, inner_width, inner_height)
         Ui.Choice { popup, .. } => if popup {
@@ -5982,7 +6037,7 @@ private fun laid_items<M>(
     width: Float,
     height: Float,
 ) -> Laid<M> {
-    entries = shown_items(ui, path)
+    entries = shown_items(ui, path, scope)
     gap = gap_of(ui, style, pen)
     align = style.align ?? Align.Start
     justify = style.justify ?? Justify.Start
@@ -6450,7 +6505,7 @@ private fun lazy_laid<M>(
             fun one(found: Laid<M>, index: Int) -> Laid<M> {
                 found.then(place(build(index), pen, scope, "{path}/{index}", x, y - offset + index.to_float() * tall, width, tall))
             }
-            laid = (first..last + 1).fold(nothing_laid(shown_items(ui, path)), one)
+            laid = (first..last + 1).fold(nothing_laid(shown_items(ui, path, scope)), one)
             scroller = Hit(path, x, y, width, height, [], "", room, ui)
             Laid(
                 [Drawing.Clip(Area(x, y, width, height), laid.drawings)],
@@ -6461,7 +6516,7 @@ private fun lazy_laid<M>(
                 laid.boxes,
             )
         }
-        _ => nothing_laid(shown_items(ui, path))
+        _ => nothing_laid(shown_items(ui, path, scope))
     }
 }
 
@@ -6556,7 +6611,7 @@ private fun select_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, x: F
             listed = Laid([], [], panel_drawings(x, top, width, list_height, theme, opacity), [])
             own.then((0..options.length()).fold(listed, add))
         }
-        _ => nothing_laid(shown_items(ui, path))
+        _ => nothing_laid(shown_items(ui, path, scope))
     }
 }
 
@@ -6590,7 +6645,7 @@ private fun menu_laid<M>(
     }
     beside = scope.opened != path
     theme = scope.theme
-    entries = shown_items(ui, path)
+    entries = shown_items(ui, path, scope)
     across = width.maximum(200.0)
     fun each(entry: Pair<String, Ui<M>>) -> Float {
         measure(entry.second, pen, scope, entry.first, across).height
@@ -6664,7 +6719,7 @@ private fun layer_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String) -> La
                 }
             }
         }
-        _ => nothing_laid(shown_items(ui, path))
+        _ => nothing_laid(shown_items(ui, path, scope))
     }
 }
 
@@ -6750,7 +6805,7 @@ private fun rich_flow<M>(
         hits = if linked { [Hit("{path}~{token.first}", x, y, wide, line, no_taps, span.link, 0.0, ui)] } else { no_hits }
         Flow(x + wide, y, flow.widest.maximum(x + wide - left), flow.laid.then(Laid(drawn, hits)))
     }
-    start = Flow(left, top, 0.0, nothing_laid(shown_items(ui, path)))
+    start = Flow(left, top, 0.0, nothing_laid(shown_items(ui, path, scope)))
     ended = tokens.fold(start, one)
     ended.with(size = Size(ended.widest, ended.y - top + line))
 }
@@ -6900,7 +6955,7 @@ private fun field_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, x: Fl
             hit = Hit(path, x, box_y, width, parts.box, no_taps, "", 0.0, ui, text_x, text_y, pen.size, pen.line_height)
             Laid(titled + [box, cut] + mistake, [hit])
         }
-        _ => nothing_laid(shown_items(ui, path))
+        _ => nothing_laid(shown_items(ui, path, scope))
     }
 }
 
@@ -6948,7 +7003,7 @@ private fun check_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, x: Fl
             no_taps: List<Tap<M>> = []
             Laid([box] + tick + ring + text, [Hit(path, x, y, width, height, no_taps, "", 0.0, ui)])
         }
-        _ => nothing_laid(shown_items(ui, path))
+        _ => nothing_laid(shown_items(ui, path, scope))
     }
 }
 
@@ -6989,7 +7044,7 @@ private fun choice_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, x: F
             }
             (0..options.length()).fold(Laid(legend, []), add)
         }
-        _ => nothing_laid(shown_items(ui, path))
+        _ => nothing_laid(shown_items(ui, path, scope))
     }
 }
 
@@ -7015,6 +7070,6 @@ private fun slider_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, x: F
             hit = Hit(path, x, y + top, width, 20.0, no_taps, "", 0.0, ui, x + 8.0)
             Laid(legend + [track, filled, knob] + ring, [hit])
         }
-        _ => nothing_laid(shown_items(ui, path))
+        _ => nothing_laid(shown_items(ui, path, scope))
     }
 }

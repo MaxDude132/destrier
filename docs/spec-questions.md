@@ -1819,3 +1819,9 @@ Build step 5 (the thread pool) needed these.
     - **`persist(done)` and `persisted(done)`**, in `browser` (passed on by `ui`) and `graphics`, beside `save`/`load`/`remove`: `navigator.storage.persist()` and `persisted()`, `done` getting a `Bool`. No Storage API, or a failure, answers `false` rather than failing.
     - **On the desktop** both answer `true` (the data is files of the app's data folder); a ui app in a window passes them to graphics.
     - **Tests:** `app.test(persistent = true)` (graphics `AppTest.persistent`, `false` by default) says what they answer. `tests/cases/run/graphics_persist.dst`; `tests/browser.rs` (an app in a page with the browser granting, refusing, or without the API; a widgets page).
+
+223. **Moving a widget at a width (issue #239).** Asked by Maxime on 2026-12-20. Found moving Jarls of the North to widgets: a turn bar wants End turn beside the title on phones and after the counters on wide screens, which the page did with CSS `order`. Built on 2026-12-20:
+    - **`Style.order: Int?`** (CSS `order`; in a window, a layout lays its widgets by order, lowest first, the order written among equals) and **`Style.hidden: Bool?`** (CSS `display:none`; left out in a window). Both mean most in `narrow` and `wide`; `hidden = false` there over a `true` shows the widget again (CSS `display:revert-layer`, back to its kind's display in the base sheet's `ui` layer).
+    - **My call:** both of the issue's first and third ideas, not grid placement (`row`/`column`/`span` in a grid): `order` answers the turn bar directly, and `hidden` covers what `order` cannot (a shorter label on phones). Grid placement can come later if a page needs it.
+    - **Window paths:** a widget keeps the path of its written place when moved, so its scroll, focus and other state stay with it.
+    - **Tests:** `tests/cases/run/ui_order_at_width.dst` (the issue's turn bar, its CSS, and the window at 1000 and 390 pixels).

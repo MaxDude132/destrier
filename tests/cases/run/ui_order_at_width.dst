@@ -1,0 +1,50 @@
+// Issue #239: a widget moved among its siblings at a width (`order` in
+// `narrow`), and one shown only at some widths (`hidden` in `narrow` and
+// `wide`), as CSS on the web and laid out in a window.
+from ui import App, Color, Step, Style, Ui, button, column, row, text
+
+enum Msg {
+    End
+}
+
+fun counter(label: String) -> Ui<Msg> {
+    column(style = Style(padding = 8, background = Color.hex("#333"), color = Color.hex("#fff"))) {
+        text(label)
+    }
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    row(gap = 16, wrap = true, fill_width = true) {
+        column(grow = 1, style = Style(min_width = 200)) { text("Your turn, Astrid") }
+        // On phones, the counters go under the title and the button.
+        row(gap = 8, style = Style(narrow = Style(fill_width = true, order = 1))) {
+            counter("Silver 3")
+            counter("Damage 2")
+        }
+        button("End turn", on_click = Msg.End)
+        // A long label on wide screens, a short one on phones.
+        text("Turn 4 of 12", style = Style(narrow = Style(hidden = true)))
+        text("4/12", style = Style(hidden = true, narrow = Style(hidden = false)))
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state + 1)
+}
+
+fun words(line: String) -> Bool {
+    line.contains("text ")
+}
+
+app = App(0, view, update)
+html = app.test().html()
+start = html.index_of("</style>") ?? 0
+print(html.slice((html.index_of("}}.s") ?? 0) + 2, start))
+
+// Wide: the title, the counters, the button and the long label, in the
+// order written.
+print(app.test().window(1000.0, 200.0).text().split("\n").filter(words).join("\n"))
+print("")
+// A phone: the title and the button on the first line, the counters on
+// the next, and the short label.
+print(app.test().window(390.0, 300.0).text().split("\n").filter(words).join("\n"))

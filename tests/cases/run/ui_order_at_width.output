@@ -1,0 +1,12 @@
+.s678c62fc21b5{gap:16px;width:100%;align-self:stretch;flex-wrap:wrap;}.sac56611e861d{min-width:200px;flex-grow:1;flex-basis:0;}.sc573d00bcc9a{gap:8px;}@media (max-width: 599px){.sc573d00bcc9a{width:100%;align-self:stretch;order:1;}}.s1229e032a122{padding:8px;background:#333333;color:#ffffff;}@media (max-width: 599px){.s4564dd6034ae{display:none;}}.s5ead00462c76{display:none;}@media (max-width: 599px){.s5ead00462c76{display:revert-layer;}}
+  text "Your turn, Astrid" at 0,8 width 129 size 16 line height 1.5 color #1d2030
+  text "Silver 3" at 597.531,8 width 60.203 size 16 line height 1.5 color #ffffff
+  text "Damage 2" at 681.734,8 width 82.781 size 16 line height 1.5 color #ffffff
+  text "End turn" at 804.516,8 width 68.344 size 16 line height 1.5 color #ffffff
+  text "Turn 4 of 12" at 904.859,8 width 95.141 size 16 line height 1.5 color #1d2030
+
+  text "Your turn, Astrid" at 0,8 width 129 size 16 line height 1.5 color #1d2030
+  text "End turn" at 253.727,8 width 68.344 size 16 line height 1.5 color #ffffff
+  text "4/12" at 354.07,8 width 35.93 size 16 line height 1.5 color #1d2030
+  text "Silver 3" at 8,64 width 60.203 size 16 line height 1.5 color #ffffff
+  text "Damage 2" at 92.203,64 width 82.781 size 16 line height 1.5 color #ffffff
