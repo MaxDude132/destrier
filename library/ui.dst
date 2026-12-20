@@ -5712,7 +5712,7 @@ private fun saturated_drawings<M>(drawings: List<Drawing<M>>, amount: Float) -> 
                 Drawing.Rectangle(x, y, width, height, corner_radius, color(fill), stroke(line), clicked)
             Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke: line, clicked } =>
                 Drawing.Ellipse(x, y, radius_x, radius_y, color(fill), stroke(line), clicked)
-            Drawing.Line { points, width, color: shade, closed } => Drawing.Line(points, width, color(shade), closed)
+            Drawing.Line { points, width, color: shade, closed, dash } => Drawing.Line(points, width, color(shade), closed, dash)
             Drawing.Text { text, x, y, style, width, color: shade, clicked } =>
                 Drawing.Text(text, x, y, style, width, color(shade), clicked)
             Drawing.Clip { area, items, corner_radius } => Drawing.Clip(area, saturated_drawings(items, amount), corner_radius)
@@ -6994,7 +6994,7 @@ private fun check_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, x: Fl
             edge = if checked { painted(theme.primary, theme, opacity) } else { painted(theme.muted, theme, opacity) }
             box = Drawing.Rectangle(x, top, 18.0, 18.0, 4.0, fill, Stroke(edge, 1.5), no_clicks)
             tick: List<Drawing<Felt<M>>> = if checked {
-                [Drawing.Line([Point(x + 4.0, top + 9.5), Point(x + 7.5, top + 13.0), Point(x + 14.0, top + 5.5)], 2.0, painted(theme.on_primary, theme, opacity), false)]
+                [Drawing.Line([Point(x + 4.0, top + 9.5), Point(x + 7.5, top + 13.0), Point(x + 14.0, top + 5.5)], 2.0, painted(theme.on_primary, theme, opacity), false, [])]
             } else {
                 []
             }

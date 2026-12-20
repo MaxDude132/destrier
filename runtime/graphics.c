@@ -77,11 +77,13 @@ enum {
     GRAPHICS_CLEAR = 1,       // r g b a
     GRAPHICS_BEGIN_3D = 2,    // eye(3) target(3) up(3) fov near far ambient(3)
     GRAPHICS_END_3D = 3,
-    GRAPHICS_POLYGON = 10,    // transform fill(4) stroke(5) count points(2 * count)
-    GRAPHICS_RECTANGLE = 11,  // transform fill(4) stroke(5) x y width height radius
-    GRAPHICS_ELLIPSE = 12,    // transform fill(4) stroke(5) x y radius_x radius_y
+    // A stroke is color(4) width; a dash is count lengths(count), on and
+    // off in turn (none: solid).
+    GRAPHICS_POLYGON = 10,    // transform fill(4) stroke(5) count points(2 * count) dash
+    GRAPHICS_RECTANGLE = 11,  // transform fill(4) stroke(5) x y width height radius dash
+    GRAPHICS_ELLIPSE = 12,    // transform fill(4) stroke(5) x y radius_x radius_y dash
     GRAPHICS_SPRITE = 13,     // transform tint(4) image x y width height part(4)
-    GRAPHICS_LINE = 14,       // transform color(4) width closed count points(2 * count)
+    GRAPHICS_LINE = 14,       // transform color(4) width closed count points(2 * count) dash
     GRAPHICS_TEXT = 15,       // transform color(4) font size width align line_height slant spacing x y count bytes(count)
     GRAPHICS_CLIP = 16,       // transform x y width height radius: 2D items until UNCLIP drawn only inside
     GRAPHICS_UNCLIP = 17,
@@ -837,6 +839,102 @@ static void graphics_polyline(GraphicsFrame *frame, const double *transform, con
         graphics_dot(frame, transform, points[2 * index], points[2 * index + 1], half, color,
                      width, height);
     }
+}
+
+// `graphics_polyline` cut into dashes: `dashes` (`dash_count` of them) are
+// lengths along the line, on and off in turn, repeated (an odd count goes
+// round twice, as in SVG). Each dash has round ends, so a dash of length 0
+// is a dot. Without dashes (or with none longer than 0), a solid line.
+static void graphics_stroke(GraphicsFrame *frame, const double *transform, const double *points,
+                            int64_t count, bool closed, double thickness, const double color[4],
+                            const double *dashes, int64_t dash_count, double width,
+                            double height) {
+    double total = 0.0;
+    for (int64_t index = 0; index < dash_count; index++) {
+        total += dashes[index] > 0.0 ? dashes[index] : 0.0;
+    }
+    if (dash_count <= 0 || total <= 0.0) {
+        graphics_polyline(frame, transform, points, count, closed, thickness, color, width,
+                          height);
+        return;
+    }
+    if (count < 2 || thickness <= 0.0 || color[3] <= 0.0) {
+        return;
+    }
+    int64_t pattern = dash_count % 2 == 1 ? 2 * dash_count : dash_count;
+    double half = thickness / 2.0;
+    // The dash being drawn: its points so far.
+    int64_t capacity = 16, made = 0;
+    double *run = malloc((size_t)capacity * 2 * sizeof *run);
+    int64_t part = 0;  // which length of the pattern, even ones drawn
+    double left = dashes[0] > 0.0 ? dashes[0] : 0.0;  // of it, still to go
+    bool drawing = true;
+#define GRAPHICS_RUN_ADD(px, py)                                         \
+    do {                                                                 \
+        if (made == capacity) {                                          \
+            capacity *= 2;                                               \
+            run = realloc(run, (size_t)capacity * 2 * sizeof *run);      \
+        }                                                                \
+        run[2 * made] = (px);                                            \
+        run[2 * made + 1] = (py);                                        \
+        made++;                                                          \
+    } while (0)
+#define GRAPHICS_RUN_END()                                                                   \
+    do {                                                                                     \
+        if (made == 1) {                                                                     \
+            graphics_dot(frame, transform, run[0], run[1], half, color, width, height);      \
+        } else if (made > 1) {                                                               \
+            graphics_polyline(frame, transform, run, made, false, thickness, color, width,   \
+                              height);                                                       \
+            graphics_dot(frame, transform, run[0], run[1], half, color, width, height);      \
+            graphics_dot(frame, transform, run[2 * made - 2], run[2 * made - 1], half, color, \
+                         width, height);                                                     \
+        }                                                                                    \
+        made = 0;                                                                            \
+    } while (0)
+    GRAPHICS_RUN_ADD(points[0], points[1]);
+    int64_t sides = closed ? count : count - 1;
+    for (int64_t index = 0; index < sides; index++) {
+        const double *a = points + 2 * index;
+        const double *b = points + 2 * ((index + 1) % count);
+        double dx = b[0] - a[0], dy = b[1] - a[1];
+        double length = sqrt(dx * dx + dy * dy);
+        double done = 0.0;
+        while (length - done > left) {
+            // The current length of the pattern ends on this side.
+            done += left;
+            double x = a[0] + dx * done / length, y = a[1] + dy * done / length;
+            if (drawing) {
+                GRAPHICS_RUN_ADD(x, y);
+                GRAPHICS_RUN_END();
+            }
+            part = (part + 1) % pattern;
+            drawing = part % 2 == 0;
+            left = dashes[part % dash_count];
+            left = left > 0.0 ? left : 0.0;
+            if (drawing) {
+                GRAPHICS_RUN_ADD(x, y);
+                if (left == 0.0) {
+                    // A dot: drawn at once, then the gap.
+                    GRAPHICS_RUN_END();
+                    part = (part + 1) % pattern;
+                    drawing = false;
+                    left = dashes[part % dash_count];
+                    left = left > 0.0 ? left : 0.0;
+                }
+            }
+        }
+        left -= length - done;
+        if (drawing) {
+            GRAPHICS_RUN_ADD(b[0], b[1]);
+        }
+    }
+    if (drawing) {
+        GRAPHICS_RUN_END();
+    }
+#undef GRAPHICS_RUN_ADD
+#undef GRAPHICS_RUN_END
+    free(run);
 }
 
 // The outline of a rectangle with rounded corners, as points.
@@ -2280,33 +2378,39 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
         case GRAPHICS_POLYGON: {
             GRAPHICS_NEED(16);
             int64_t count = (int64_t)list[at + 15];
-            GRAPHICS_NEED(16 + 2 * count);
+            GRAPHICS_NEED(17 + 2 * count);
+            int64_t dashes = (int64_t)list[at + 16 + 2 * count];
+            GRAPHICS_NEED(17 + 2 * count + dashes);
             if (scene < 0) {
                 const double *points = list + at + 16;
                 graphics_polygon_fill(frame, list + at, points, count, list + at + 6, width,
                                       height);
-                graphics_polyline(frame, list + at, points, count, true, list[at + 14],
-                                  list + at + 10, width, height);
+                graphics_stroke(frame, list + at, points, count, true, list[at + 14],
+                                list + at + 10, list + at + 17 + 2 * count, dashes, width, height);
             }
-            at += 16 + 2 * count;
+            at += 17 + 2 * count + dashes;
             break;
         }
         case GRAPHICS_RECTANGLE: {
-            GRAPHICS_NEED(20);
+            GRAPHICS_NEED(21);
+            int64_t dashes = (int64_t)list[at + 20];
+            GRAPHICS_NEED(21 + dashes);
             if (scene < 0) {
                 int64_t count = 0;
                 double *points = graphics_rounded(list + at + 15, list[at + 19], &count);
                 graphics_polygon_fill(frame, list + at, points, count, list + at + 6, width,
                                       height);
-                graphics_polyline(frame, list + at, points, count, true, list[at + 14],
-                                  list + at + 10, width, height);
+                graphics_stroke(frame, list + at, points, count, true, list[at + 14],
+                                list + at + 10, list + at + 21, dashes, width, height);
                 free(points);
             }
-            at += 20;
+            at += 21 + dashes;
             break;
         }
         case GRAPHICS_ELLIPSE: {
-            GRAPHICS_NEED(19);
+            GRAPHICS_NEED(20);
+            int64_t dashes = (int64_t)list[at + 19];
+            GRAPHICS_NEED(20 + dashes);
             if (scene < 0) {
                 const double *shape = list + at + 15;
                 enum { SIDES = 64 };
@@ -2318,10 +2422,10 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
                 }
                 graphics_polygon_fill(frame, list + at, points, SIDES, list + at + 6, width,
                                       height);
-                graphics_polyline(frame, list + at, points, SIDES, true, list[at + 14],
-                                  list + at + 10, width, height);
+                graphics_stroke(frame, list + at, points, SIDES, true, list[at + 14],
+                                list + at + 10, list + at + 20, dashes, width, height);
             }
-            at += 19;
+            at += 20 + dashes;
             break;
         }
         case GRAPHICS_SPRITE: {
@@ -2339,12 +2443,15 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
         case GRAPHICS_LINE: {
             GRAPHICS_NEED(13);
             int64_t count = (int64_t)list[at + 12];
-            GRAPHICS_NEED(13 + 2 * count);
+            GRAPHICS_NEED(14 + 2 * count);
+            int64_t dashes = (int64_t)list[at + 13 + 2 * count];
+            GRAPHICS_NEED(14 + 2 * count + dashes);
             if (scene < 0) {
-                graphics_polyline(frame, list + at, list + at + 13, count, list[at + 11] != 0.0,
-                                  list[at + 10], list + at + 6, width, height);
+                graphics_stroke(frame, list + at, list + at + 13, count, list[at + 11] != 0.0,
+                                list[at + 10], list + at + 6, list + at + 14 + 2 * count, dashes,
+                                width, height);
             }
-            at += 13 + 2 * count;
+            at += 14 + 2 * count + dashes;
             break;
         }
         case GRAPHICS_CLIP:

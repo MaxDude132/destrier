@@ -189,12 +189,14 @@ In a page, the browser may clear local storage on its own: Safari deletes what a
 | `circle(x, y, radius, fill)` | A circle around (`x`, `y`). |
 | `ellipse(x, y, radius_x, radius_y, fill)` | An ellipse around (`x`, `y`). |
 | `polygon(points, fill)` | A polygon through a list of `Point`s, convex or not (its sides should not cross). |
-| `line(points, width, color, closed)` | A line `width` pixels wide through the points, with round joins; back to the first point when `closed`. |
+| `line(points, width, color, closed, dash)` | A line `width` pixels wide through the points, with round joins; back to the first point when `closed`. `dash` makes it dashed or dotted (below). |
 | `sprite(image, x, y, width, height, part, tint)` | An image, from its top left corner (see [Images](#images)). |
 | `label(text, x, y, size, color)`, `paragraph(text, x, y, width, ...)` | Text (see [Text](#text)). |
 | `group(x, y, rotate, scale) { ... }` | Its items, scaled, turned by `rotate` radians (clockwise) and moved by (`x`, `y`), as one. Groups nest. |
 
 Rectangles, circles, ellipses and polygons take an outline too: `stroke = Color.hex("#ffffff")` and `stroke_width = 3.0` (pixels, centered on the shape's edge; no outline by default).
+
+A line or an outline can be dashed: `dash` on `line`, `stroke_dash` on the shapes, lists lengths along it, drawn and left out in turn and repeated from the start, as SVG's `stroke-dasharray`. `[6.0, 4.0]` draws 6 pixels, leaves 4, and so on; an odd count is taken twice (`[6.0]` is `[6.0, 6.0]`). Each dash ends round, so a dash of length 0 is a dot as wide as the line: `line(points, width = 3.0, dash = [0.0, 8.0])` is dotted, dots 8 pixels apart. The pattern goes on around corners and starts again with each line.
 
 `Color(red, green, blue, alpha)` takes parts from 0.0 to 1.0 (sRGB; `alpha` 1.0 is opaque), and `Color.hex("#e6812f")` reads CSS notation (`#rgb`, `#rrggbb`, `#rrggbbaa`); `color.to_hex()` writes it back. Shapes with an alpha below 1.0 blend over what is under them.
 

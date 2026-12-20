@@ -1825,3 +1825,9 @@ Build step 5 (the thread pool) needed these.
     - **My call:** both of the issue's first and third ideas, not grid placement (`row`/`column`/`span` in a grid): `order` answers the turn bar directly, and `hidden` covers what `order` cannot (a shorter label on phones). Grid placement can come later if a page needs it.
     - **Window paths:** a widget keeps the path of its written place when moved, so its scroll, focus and other state stay with it.
     - **Tests:** `tests/cases/run/ui_order_at_width.dst` (the issue's turn bar, its CSS, and the window at 1000 and 390 pixels).
+
+224. **Dashed and dotted lines (issue #245).** Asked by Maxime on 2026-12-20 ("New issues were created, can you implement them?"), for Scriptorium's "Open book" redesign (a dotted leader between a chapter's name and its page). Built on 2026-12-20:
+    - **`dash: List<Float>`** on `Line` and `Stroke` (`line(dash = ...)`; `stroke_dash` on `rectangle`, `circle`, `ellipse`, `polygon`): lengths drawn and left out in turn, repeated, an odd count taken twice, as SVG's `stroke-dasharray`. None (the default) is a solid line.
+    - **Round ends:** every dash ends in a half circle as wide as the line, so `[0.0, gap]` draws dots. My call, for the issue's dotted lines: no `linecap` choice, since the whole module draws lines with round joins already; butt ends can come later.
+    - **Drawing:** the runtime cuts the line (and outlines, around their rounded corners) into runs along its length, the pattern going on across corners, and draws each run as a line with round ends. A pattern adding up to 0 draws a solid line. The draw list gives each stroke its dash count and lengths after it.
+    - **Tests:** `tests/cases/run/graphics_dash.dst` (the scene's text and draw list); `tests/graphics.rs` (`dashed_and_dotted_lines_leave_gaps`, in pixels).

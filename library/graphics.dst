@@ -120,7 +120,7 @@ enum Drawing<M> {
         stroke: Stroke
         clicked: List<Click<M>>
     }
-    Line { points: List<Point>, width: Float, color: Color, closed: Bool }
+    Line { points: List<Point>, width: Float, color: Color, closed: Bool, dash: List<Float> = [] }
     Sprite {
         image: Bytes
         x: Float
@@ -197,6 +197,9 @@ enum Align {
 class Stroke {
     color: Color = Color(0.0, 0.0, 0.0, 0.0)
     width: Float = 1.0
+    // Dashes: lengths along the line, drawn and left out in turn, repeated
+    // (see `line`); none for a solid line.
+    dash: List<Float> = []
 }
 
 // A rectangle of pixels in an image, from its top left corner.
@@ -335,12 +338,13 @@ fun polygon<M>(
     fill: Color = Color(1.0, 1.0, 1.0),
     stroke: Color = Color(0.0, 0.0, 0.0, 0.0),
     stroke_width: Float = 1.0,
+    stroke_dash: List<Float> = [],
     on_click: M? = none,
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
 ) -> Drawing<M> {
-    Drawing.Polygon(points, fill, Stroke(stroke, stroke_width), gestured(on_click, on_enter, on_leave, on_hold))
+    Drawing.Polygon(points, fill, Stroke(stroke, stroke_width, stroke_dash), gestured(on_click, on_enter, on_leave, on_hold))
 }
 
 // A rectangle from its top left corner, its corners rounded by
@@ -354,12 +358,13 @@ fun rectangle<M>(
     fill: Color = Color(1.0, 1.0, 1.0),
     stroke: Color = Color(0.0, 0.0, 0.0, 0.0),
     stroke_width: Float = 1.0,
+    stroke_dash: List<Float> = [],
     on_click: M? = none,
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
 ) -> Drawing<M> {
-    Drawing.Rectangle(x, y, width, height, corner_radius, fill, Stroke(stroke, stroke_width), gestured(on_click, on_enter, on_leave, on_hold))
+    Drawing.Rectangle(x, y, width, height, corner_radius, fill, Stroke(stroke, stroke_width, stroke_dash), gestured(on_click, on_enter, on_leave, on_hold))
 }
 
 // A circle around (`x`, `y`).
@@ -370,12 +375,13 @@ fun circle<M>(
     fill: Color = Color(1.0, 1.0, 1.0),
     stroke: Color = Color(0.0, 0.0, 0.0, 0.0),
     stroke_width: Float = 1.0,
+    stroke_dash: List<Float> = [],
     on_click: M? = none,
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
 ) -> Drawing<M> {
-    Drawing.Ellipse(x, y, radius, radius, fill, Stroke(stroke, stroke_width), gestured(on_click, on_enter, on_leave, on_hold))
+    Drawing.Ellipse(x, y, radius, radius, fill, Stroke(stroke, stroke_width, stroke_dash), gestured(on_click, on_enter, on_leave, on_hold))
 }
 
 fun ellipse<M>(
@@ -386,23 +392,29 @@ fun ellipse<M>(
     fill: Color = Color(1.0, 1.0, 1.0),
     stroke: Color = Color(0.0, 0.0, 0.0, 0.0),
     stroke_width: Float = 1.0,
+    stroke_dash: List<Float> = [],
     on_click: M? = none,
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
 ) -> Drawing<M> {
-    Drawing.Ellipse(x, y, radius_x, radius_y, fill, Stroke(stroke, stroke_width), gestured(on_click, on_enter, on_leave, on_hold))
+    Drawing.Ellipse(x, y, radius_x, radius_y, fill, Stroke(stroke, stroke_width, stroke_dash), gestured(on_click, on_enter, on_leave, on_hold))
 }
 
 // A line `width` pixels wide through `points`, back to the first when
-// `closed`, with round joins.
+// `closed`, with round joins. `dash` makes it dashed or dotted: lengths
+// along the line, drawn and left out in turn and repeated (`[6.0, 4.0]`
+// dashes 6 pixels long with gaps of 4). Each dash has round ends, so a
+// length of 0 is a dot: `[0.0, 6.0]` is a dotted line, a dot every 6
+// pixels. An odd number of lengths goes round twice, as in SVG.
 fun line<M>(
     points: List<Point>,
     width: Float = 1.0,
     color: Color = Color(1.0, 1.0, 1.0),
     closed: Bool = false,
+    dash: List<Float> = [],
 ) -> Drawing<M> {
-    Drawing.Line(points, width, color, closed)
+    Drawing.Line(points, width, color, closed, dash)
 }
 
 // An image (a PNG or JPEG file's bytes, usually from `asset`) with its top
@@ -546,7 +558,7 @@ private fun mapped_drawing<M, N>(item: Drawing<M>, change: (M) -> N) -> Drawing<
         }
         Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } =>
             Drawing.Ellipse(x, y, radius_x, radius_y, fill, stroke, mapped_clicks(clicked, change))
-        Drawing.Line { points, width, color, closed } => Drawing.Line(points, width, color, closed)
+        Drawing.Line { points, width, color, closed, dash } => Drawing.Line(points, width, color, closed, dash)
         Drawing.Sprite { image, x, y, width, height, part, tint, clicked } =>
             Drawing.Sprite(image, x, y, width, height, part, tint, mapped_clicks(clicked, change))
         Drawing.Text { text, x, y, style, width, color, clicked } =>
@@ -2147,6 +2159,11 @@ private fun stroke_numbers(stroke: Stroke) -> List<Float> {
     color_numbers(stroke.color) + [width]
 }
 
+// A dash pattern as the draw list has it: its count, then its lengths.
+private fun dash_numbers(dash: List<Float>) -> List<Float> {
+    [dash.length().to_float()] + dash
+}
+
 private fun point_numbers(points: List<Point>) -> List<Float> {
     fun add(done: List<Float>, point: Point) -> List<Float> {
         done + [point.x, point.y]
@@ -2175,12 +2192,18 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             none_yet: List<Float> = []
             items.fold(plain(none_yet), add)
         }
-        Drawing.Polygon { points, fill, stroke, clicked } =>
-            plain([10.0] + head + color_numbers(fill) + stroke_numbers(stroke) + [points.length().to_float()] + point_numbers(points))
-        Drawing.Rectangle { x, y, width, height, corner_radius, fill, stroke, clicked } =>
-            plain([11.0] + head + color_numbers(fill) + stroke_numbers(stroke) + [x, y, width, height, corner_radius])
-        Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } =>
-            plain([12.0] + head + color_numbers(fill) + stroke_numbers(stroke) + [x, y, radius_x, radius_y])
+        Drawing.Polygon { points, fill, stroke, clicked } => {
+            shape = [points.length().to_float()] + point_numbers(points)
+            plain([10.0] + head + color_numbers(fill) + stroke_numbers(stroke) + shape + dash_numbers(stroke.dash))
+        }
+        Drawing.Rectangle { x, y, width, height, corner_radius, fill, stroke, clicked } => {
+            box = [x, y, width, height, corner_radius]
+            plain([11.0] + head + color_numbers(fill) + stroke_numbers(stroke) + box + dash_numbers(stroke.dash))
+        }
+        Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } => {
+            shape = [x, y, radius_x, radius_y]
+            plain([12.0] + head + color_numbers(fill) + stroke_numbers(stroke) + shape + dash_numbers(stroke.dash))
+        }
         Drawing.Clip { area, items, corner_radius } => {
             fun add(done: Encoded, each: Drawing<M>) -> Encoded {
                 done.then(drawing_list(each, around, first + done.images.length()))
@@ -2188,9 +2211,10 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             opened = plain([16.0] + head + [area.x, area.y, area.width, area.height, corner_radius])
             items.fold(opened, add).then(plain([17.0]))
         }
-        Drawing.Line { points, width, color, closed } => {
+        Drawing.Line { points, width, color, closed, dash } => {
             closing = if closed { 1.0 } else { 0.0 }
-            plain([14.0] + head + color_numbers(color) + [width, closing, points.length().to_float()] + point_numbers(points))
+            shape = [width, closing, points.length().to_float()] + point_numbers(points)
+            plain([14.0] + head + color_numbers(color) + shape + dash_numbers(dash))
         }
         Drawing.Sprite { image, x, y, width, height, part, tint, clicked } => {
             area = part ?? Area(0.0, 0.0, -1.0, -1.0)
@@ -2488,7 +2512,11 @@ private fun shown_points(points: List<Point>) -> String {
 }
 
 private fun shown_stroke(stroke: Stroke) -> String {
-    if stroke.color.alpha > 0.0 { " stroke {stroke.color.to_hex()} {shown(stroke.width)}" } else { "" }
+    if stroke.color.alpha > 0.0 { " stroke {stroke.color.to_hex()} {shown(stroke.width)}{shown_dash(stroke.dash)}" } else { "" }
+}
+
+private fun shown_dash(dash: List<Float>) -> String {
+    if dash.is_empty() { "" } else { " dash {dash.map(shown).join(" ")}" }
 }
 
 private fun shown_click<M>(clicked: List<Click<M>>) -> String {
@@ -2564,9 +2592,9 @@ private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {
             corners = if corner_radius > 0.0 { " corners {shown(corner_radius)}" } else { "" }
             items.fold("{indent}clip {shown(area.x)},{shown(area.y)} {shown(area.width)}x{shown(area.height)}{corners}\n", add)
         }
-        Drawing.Line { points, width, color, closed } => {
+        Drawing.Line { points, width, color, closed, dash } => {
             shape = if closed { " closed" } else { "" }
-            "{indent}line {shown_points(points)} width {shown(width)} color {color.to_hex()}{shape}\n"
+            "{indent}line {shown_points(points)} width {shown(width)} color {color.to_hex()}{shape}{shown_dash(dash)}\n"
         }
         Drawing.Gradient { x, y, width, height, corner_radius, angle, colors, shape } => {
             corners = if corner_radius > 0.0 { " corners {shown(corner_radius)}" } else { "" }

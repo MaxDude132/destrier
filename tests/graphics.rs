@@ -1159,3 +1159,70 @@ App(0, draw, update, width = 64, height = 64).start()
         shot.at(32, 9)
     );
 }
+
+#[test]
+fn dashed_and_dotted_lines_leave_gaps() {
+    // Issue #245: a line of 8-pixel dashes with 8-pixel gaps across the
+    // top, a dotted line (round dots 4 wide, 12 apart) across the bottom,
+    // and a dashed outline around a rectangle in the middle.
+    let work = work("dashes");
+    std::fs::write(
+        work.join("dashes.dst"),
+        r##"from graphics import App, Scene, Step, Color, Point, scene, line, rectangle
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    white = Color.hex("#ffffff")
+    scene(background = Color.hex("#000000")) {
+        line([Point(0.0, 8.0), Point(64.0, 8.0)], width = 4.0, color = white, dash = [8.0, 8.0])
+        line([Point(4.0, 56.0), Point(64.0, 56.0)], width = 4.0, color = white, dash = [0.0, 12.0])
+        rectangle(16.0, 20.0, 32.0, 24.0, fill = Color(0.0, 0.0, 0.0, 0.0), stroke = white, stroke_width = 2.0, stroke_dash = [4.0, 4.0])
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 64, height = 64).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "dashes.dst", 1) else {
+        return;
+    };
+    // Dashes: drawn from 0 to 8 (round caps reach 2 further), left out
+    // from 10 to 14, drawn again from 16.
+    assert!(
+        near(shot.at(4, 8), [255, 255, 255], 30),
+        "dash {:?}",
+        shot.at(4, 8)
+    );
+    assert!(shot.at(12, 8)[0] < 40, "gap {:?}", shot.at(12, 8));
+    assert!(
+        near(shot.at(20, 8), [255, 255, 255], 30),
+        "dash {:?}",
+        shot.at(20, 8)
+    );
+    assert!(shot.at(28, 8)[0] < 40, "gap {:?}", shot.at(28, 8));
+    // Dots at 4, 16, 28: round, nothing between.
+    for x in [4, 16, 28, 40] {
+        assert!(shot.at(x, 56)[0] > 180, "dot at {x}: {:?}", shot.at(x, 56));
+    }
+    for x in [10, 22, 34] {
+        assert!(
+            shot.at(x, 56)[0] < 40,
+            "between dots at {x}: {:?}",
+            shot.at(x, 56)
+        );
+    }
+    // A dot is round: its corner stays dark.
+    assert!(shot.at(6, 58)[0] < 200, "dot corner {:?}", shot.at(6, 58));
+    // The outline along the top of the rectangle has both dashes and gaps.
+    let top: Vec<u8> = (17..47).map(|x| shot.at(x, 20)[0]).collect();
+    assert!(top.iter().any(|v| *v > 180), "no dash on top {top:?}");
+    assert!(top.iter().any(|v| *v < 40), "no gap on top {top:?}");
+}
