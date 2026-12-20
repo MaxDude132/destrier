@@ -237,6 +237,38 @@ print(App(0, draw, update).test().click(30.0, 15.0).click(58.0, 10.0).state)
 
 Curves are cut into straight pieces about 3 pixels long (`path_points(start, segments)` gives the points); scale a group up a lot and the pieces show.
 
+### Shadows
+
+`rectangle`, `circle`, `ellipse`, `polygon`, `path`, `label` and `paragraph` take a soft shadow, drawn under them: `shadow = DropShadow(color, x, y, blur)`, as CSS's `box-shadow` and `text-shadow`. The shape's outline (or the text's letters) is filled with `color`, moved `x` and `y` pixels and blurred over `blur` pixels (a Gaussian blur whose sigma is half of `blur`, as in CSS; `blur = 0.0` is a sharp shadow). By default a shadow is black at 35%, 4 pixels down, blurred over 8. Clicks go to the shape, never its shadow. Widgets' `shadow` and `shadows` in a window are drawn the same way.
+
+```destrier
+from graphics import App, Scene, Step, Color, DropShadow, scene, rectangle, label
+
+fun draw(state: Int) -> Scene<Int> {
+    scene(background = Color.hex("#f4ecd8")) {
+        rectangle(20.0, 20.0, 160.0, 100.0, corner_radius = 8.0, shadow = DropShadow(blur = 16.0))
+        label("Chapter I", 36.0, 40.0, size = 24.0, color = Color.hex("#3a2a1a"), shadow = DropShadow(y = 1.0, blur = 2.0))
+    }
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(state)
+}
+
+print(App(0, draw, update).test().scene_text())
+```
+
+```text output
+scene #f4ecd8
+  shadow #00000059 0,4 blur 16
+    rectangle 20,20 160x100 corners 8 fill #ffffff
+  shadow #00000059 0,1 blur 2
+    text "Chapter I" at 36,40 size 24 color #3a2a1a
+
+```
+
+The blur is done once per shape and size and kept with the scene's images, so a shadow that does not change costs a picture like a `sprite`.
+
 `Color(red, green, blue, alpha)` takes parts from 0.0 to 1.0 (sRGB; `alpha` 1.0 is opaque), and `Color.hex("#e6812f")` reads CSS notation (`#rgb`, `#rrggbb`, `#rrggbbaa`); `color.to_hex()` writes it back. Shapes with an alpha below 1.0 blend over what is under them.
 
 ### Images

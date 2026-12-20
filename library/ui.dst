@@ -56,7 +56,8 @@ from graphics import Color,
     MediaState,
     media_picture,
     gradient_stops,
-    GradientShape
+    GradientShape,
+    DropShadow
 from graphics import canvas as web_canvas
 from graphics import App as Window, Step as Moved, Command as Order, Align as Lined, Key, Every, KeyPress
 from browser import Html, Attribute, Handler, Page, PageRoute, PageTest, Location, Head, HeadTag
@@ -5702,11 +5703,15 @@ private fun saturated_drawings<M>(drawings: List<Drawing<M>>, amount: Float) -> 
         Color(part(red), part(green), part(blue), each.alpha)
     }
     fun stroke(each: Stroke) -> Stroke {
-        Stroke(color(each.color), each.width)
+        Stroke(color(each.color), each.width, each.dash)
     }
     fun one(item: Drawing<M>) -> Drawing<M> {
         match item {
             Drawing.Group { place, items } => Drawing.Group(place, saturated_drawings(items, amount))
+            Drawing.Shadowed { shadow, items } => {
+                tinted = shadow.with(color = color(shadow.color))
+                Drawing.Shadowed(tinted, saturated_drawings(items, amount))
+            }
             Drawing.Polygon { points, fill, stroke: line, clicked } => Drawing.Polygon(points, color(fill), stroke(line), clicked)
             Drawing.Rectangle { x, y, width, height, corner_radius, fill, stroke: line, clicked } =>
                 Drawing.Rectangle(x, y, width, height, corner_radius, color(fill), stroke(line), clicked)
@@ -5725,7 +5730,7 @@ private fun saturated_drawings<M>(drawings: List<Drawing<M>>, amount: Float) -> 
 }
 
 // Shadows of a style's own under a box (its inset ones are drawn with its
-// background), the first on top: each a few layers growing over its blur.
+// background), the first on top: each blurred by the runtime as CSS does.
 private fun outer_shadows<M>(
     shadows: List<Shadow>,
     theme: Theme,
@@ -5736,36 +5741,35 @@ private fun outer_shadows<M>(
     corner: Float,
     opacity: Float,
 ) -> List<Drawing<Felt<M>>> {
-    no_clicks: List<Click<Felt<M>>> = []
-    clear = Stroke(Color(0.0, 0.0, 0.0, 0.0), 0.0)
     fun one(shadow: Shadow) -> List<Drawing<Felt<M>>> {
         if shadow.inset {
             return []
         }
-        blur = shadow.blur.to_float()
-        steps = if blur > 0.0 { 4 } else { 1 }
-        color = painted(shadow.color, theme, opacity)
-        shade = color.with(alpha = color.alpha / steps.to_float())
-        fun layer(step: Int) -> Drawing<Felt<M>> {
-            grow = shadow.spread.to_float() + blur * (step.to_float() + 0.5) / steps.to_float() - blur / 2.0
-            Drawing.Rectangle(
-                x + shadow.x.to_float() - grow,
-                y + shadow.y.to_float() - grow,
-                (width + 2.0 * grow).maximum(0.0),
-                (height + 2.0 * grow).maximum(0.0),
-                (corner + grow).maximum(0.0),
-                shade,
-                clear,
-                no_clicks,
-            )
-        }
-        (0..steps).to_list().reversed().map(layer)
+        spread = shadow.spread.to_float()
+        drop = DropShadow(painted(shadow.color, theme, opacity), shadow.x.to_float(), shadow.y.to_float(), shadow.blur.to_float())
+        no_clicks: List<Click<Felt<M>>> = []
+        [shadow_box(drop, x - spread, y - spread, width + 2.0 * spread, height + 2.0 * spread, corner + spread, no_clicks)]
     }
     fun add(sofar: List<Drawing<Felt<M>>>, shadow: Shadow) -> List<Drawing<Felt<M>>> {
         one(shadow) + sofar
     }
     none_yet: List<Drawing<Felt<M>>> = []
     shadows.fold(none_yet, add)
+}
+
+// The shadow of a box, the box itself left out (it is drawn over it).
+private fun shadow_box<M>(
+    drop: DropShadow,
+    x: Float,
+    y: Float,
+    width: Float,
+    height: Float,
+    corner: Float,
+    no_clicks: List<Click<M>>,
+) -> Drawing<M> {
+    clear = Stroke(Color(0.0, 0.0, 0.0, 0.0), 0.0)
+    box = Drawing.Rectangle(x, y, width.maximum(0.0), height.maximum(0.0), corner.maximum(0.0), Color(0.0, 0.0, 0.0, 0.0), clear, no_clicks)
+    Drawing.Shadowed(drop, [box])
 }
 
 // What a style draws over its background color, inside its border: its
@@ -5930,24 +5934,20 @@ private fun shadow_drawings<M>(
     corner: Float,
     opacity: Float,
 ) -> List<Drawing<Felt<M>>> {
-    no_clicks: List<Click<Felt<M>>> = []
-    clear = Stroke(Color(0.0, 0.0, 0.0, 0.0), 0.0)
-    fun layer(step: Int) -> Drawing<Felt<M>> {
-        spread = step.to_float()
-        drop = (level * level).to_float() * spread / 2.0
-        shade = Color(0.0, 0.0, 0.0, 0.05 * opacity)
-        Drawing.Rectangle(
-            x - spread,
-            y - spread + drop,
-            width + 2.0 * spread,
-            height + 2.0 * spread,
-            corner + spread,
-            shade,
-            clear,
-            no_clicks,
-        )
+    // The shadows of `shadow_css`, the first on top.
+    fun drop(down: Float, blur: Float, alpha: Float) -> Drawing<Felt<M>> {
+        no_clicks: List<Click<Felt<M>>> = []
+        shadow_box(DropShadow(Color(0.0, 0.0, 0.0, alpha * opacity), 0.0, down, blur), x, y, width, height, corner, no_clicks)
     }
-    if level <= 0 { [] } else { (1..(level + 2)).to_list().reversed().map(layer) }
+    if level <= 0 {
+        []
+    } else if level == 1 {
+        [drop(1.0, 2.0, 0.08), drop(1.0, 3.0, 0.12)]
+    } else if level == 2 {
+        [drop(2.0, 4.0, 0.08), drop(4.0, 10.0, 0.12)]
+    } else {
+        [drop(4.0, 10.0, 0.1), drop(12.0, 28.0, 0.16)]
+    }
 }
 
 // Text drawn at (`x`, `y`) in a box `width` wide, aligned in it.

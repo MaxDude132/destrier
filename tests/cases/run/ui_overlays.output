@@ -75,10 +75,10 @@ scene #ffffff
     text "Row 2" at 20,316 width 560 size 16 line height 1.5 color #1d2030
     text "Row 3" at 20,336 width 560 size 16 line height 1.5 color #1d2030
   rectangle 0,0 600x500 fill #00000066
-  rectangle 56,181.6 488x172.8 corners 10 fill #0000000d
-  rectangle 57,178.1 486x170.8 corners 9 fill #0000000d
-  rectangle 58,174.6 484x168.8 corners 8 fill #0000000d
-  rectangle 59,171.1 482x166.8 corners 7 fill #0000000d
+  shadow #0000001a 0,4 blur 10
+    rectangle 60,167.6 480x164.8 corners 6 fill #00000000
+  shadow #00000029 0,12 blur 28
+    rectangle 60,167.6 480x164.8 corners 6 fill #00000000
   rectangle 60,167.6 480x164.8 corners 6 fill #ffffff
   text "Delete?" at 84,191.6 width 91.594 size 24 line height 1.2 color #1d2030
   text "Delete?" at 85,191.6 width 91.594 size 24 line height 1.2 color #1d2030

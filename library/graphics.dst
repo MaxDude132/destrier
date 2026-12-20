@@ -146,6 +146,9 @@ enum Drawing<M> {
     // there. With round corners (`corner_radius`) they are also cut to its
     // outline, turned and scaled as drawn.
     Clip { area: Area, items: List<Drawing<M>>, corner_radius: Float = 0.0 }
+    // Items with a soft shadow under each (see `DropShadow`): a polygon,
+    // rectangle, ellipse or text (the shapes and text inside a group).
+    Shadowed { shadow: DropShadow, items: List<Drawing<M>> }
     // A rectangle filled with colors blending into each other (see
     // `gradient`).
     Gradient {
@@ -200,6 +203,18 @@ class Stroke {
     // Dashes: lengths along the line, drawn and left out in turn, repeated
     // (see `line`); none for a solid line.
     dash: List<Float> = []
+}
+
+// A soft shadow under a shape or a text, as CSS's `box-shadow` and
+// `text-shadow`: the shape's outline in `color`, moved `x` and `y` pixels
+// and blurred over `blur` pixels (a Gaussian blur, its sigma half of
+// `blur`, as in CSS). Given as `shadow` to `rectangle`, `circle`,
+// `ellipse`, `polygon`, `path`, `label` and `paragraph`.
+class DropShadow {
+    color: Color = Color(0.0, 0.0, 0.0, 0.35)
+    x: Float = 0.0
+    y: Float = 4.0
+    blur: Float = 8.0
 }
 
 // A rectangle of pixels in an image, from its top left corner.
@@ -343,8 +358,9 @@ fun polygon<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
+    shadow: DropShadow? = none,
 ) -> Drawing<M> {
-    Drawing.Polygon(points, fill, Stroke(stroke, stroke_width, stroke_dash), gestured(on_click, on_enter, on_leave, on_hold))
+    shadowed(shadow, Drawing.Polygon(points, fill, Stroke(stroke, stroke_width, stroke_dash), gestured(on_click, on_enter, on_leave, on_hold)))
 }
 
 // A rectangle from its top left corner, its corners rounded by
@@ -363,8 +379,9 @@ fun rectangle<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
+    shadow: DropShadow? = none,
 ) -> Drawing<M> {
-    Drawing.Rectangle(x, y, width, height, corner_radius, fill, Stroke(stroke, stroke_width, stroke_dash), gestured(on_click, on_enter, on_leave, on_hold))
+    shadowed(shadow, Drawing.Rectangle(x, y, width, height, corner_radius, fill, Stroke(stroke, stroke_width, stroke_dash), gestured(on_click, on_enter, on_leave, on_hold)))
 }
 
 // A circle around (`x`, `y`).
@@ -380,8 +397,9 @@ fun circle<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
+    shadow: DropShadow? = none,
 ) -> Drawing<M> {
-    Drawing.Ellipse(x, y, radius, radius, fill, Stroke(stroke, stroke_width, stroke_dash), gestured(on_click, on_enter, on_leave, on_hold))
+    shadowed(shadow, Drawing.Ellipse(x, y, radius, radius, fill, Stroke(stroke, stroke_width, stroke_dash), gestured(on_click, on_enter, on_leave, on_hold)))
 }
 
 fun ellipse<M>(
@@ -397,8 +415,9 @@ fun ellipse<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
+    shadow: DropShadow? = none,
 ) -> Drawing<M> {
-    Drawing.Ellipse(x, y, radius_x, radius_y, fill, Stroke(stroke, stroke_width, stroke_dash), gestured(on_click, on_enter, on_leave, on_hold))
+    shadowed(shadow, Drawing.Ellipse(x, y, radius_x, radius_y, fill, Stroke(stroke, stroke_width, stroke_dash), gestured(on_click, on_enter, on_leave, on_hold)))
 }
 
 // A line `width` pixels wide through `points`, back to the first when
@@ -454,13 +473,14 @@ fun path<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
+    shadow: DropShadow? = none,
 ) -> Drawing<M> {
     points = path_points(start, segments)
     // Back at the start: the polygon closes itself.
     last = points.last() ?? start
     ends_at_start = points.length() > 2 && near_point(last, start)
     sides = if ends_at_start { points.slice(0, points.length() - 1) } else { points }
-    Drawing.Polygon(sides, fill, Stroke(stroke, stroke_width, stroke_dash), gestured(on_click, on_enter, on_leave, on_hold))
+    shadowed(shadow, Drawing.Polygon(sides, fill, Stroke(stroke, stroke_width, stroke_dash), gestured(on_click, on_enter, on_leave, on_hold)))
 }
 
 // A line from `start` along `segments`, as `line` draws one through
@@ -586,8 +606,9 @@ fun label<M>(
     on_hold: M? = none,
     slant: Float = 0.0,
     spacing: Float = 0.0,
+    shadow: DropShadow? = none,
 ) -> Drawing<M> {
-    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant, spacing), none, color, gestured(on_click, on_enter, on_leave, on_hold))
+    shadowed(shadow, Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant, spacing), none, color, gestured(on_click, on_enter, on_leave, on_hold)))
 }
 
 // Text wrapped to lines at most `width` pixels wide, broken between words
@@ -610,8 +631,9 @@ fun paragraph<M>(
     on_hold: M? = none,
     slant: Float = 0.0,
     spacing: Float = 0.0,
+    shadow: DropShadow? = none,
 ) -> Drawing<M> {
-    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant, spacing), width, color, gestured(on_click, on_enter, on_leave, on_hold))
+    shadowed(shadow, Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant, spacing), width, color, gestured(on_click, on_enter, on_leave, on_hold)))
 }
 
 // The size of `text` as `label` (or, given a `width`, `paragraph`) draws
@@ -681,6 +703,7 @@ private fun mapped_clicks<M, N>(clicked: List<Click<M>>, change: (M) -> N) -> Li
 private fun mapped_drawing<M, N>(item: Drawing<M>, change: (M) -> N) -> Drawing<N> {
     match item {
         Drawing.Group { place, items } => Drawing.Group(place, map_drawings(items, change))
+        Drawing.Shadowed { shadow, items } => Drawing.Shadowed(shadow, map_drawings(items, change))
         Drawing.Polygon { points, fill, stroke, clicked } =>
             Drawing.Polygon(points, fill, stroke, mapped_clicks(clicked, change))
         Drawing.Rectangle { x, y, width, height, corner_radius, fill, stroke, clicked } => {
@@ -737,6 +760,11 @@ private fun listed<M>(message: M?) -> List<Click<M>> {
 }
 
 // A 2D drawing's messages, each with what sends it.
+// A drawing with `shadow` under it, when there is one.
+private fun shadowed<M>(shadow: DropShadow?, item: Drawing<M>) -> Drawing<M> {
+    shadow? { Drawing.Shadowed(shadow, [item]) } else { item }
+}
+
 private fun gestured<M>(on_click: M?, on_enter: M?, on_leave: M?, on_hold: M?) -> List<Click<M>> {
     fun one(message: M?, gesture: Gesture) -> List<Click<M>> {
         message? { [Click(message, gesture)] } else { [] }
@@ -2295,6 +2323,16 @@ private fun dash_numbers(dash: List<Float>) -> List<Float> {
     [dash.length().to_float()] + dash
 }
 
+// A shadow's numbers (19, color, x, y, blur) before the item it is under,
+// or before each in a group.
+private fun shadowed_list<M>(shadow: DropShadow, item: Drawing<M>, around: Affine, first: Int) -> Encoded {
+    match item {
+        Drawing.Group { place, items } =>
+            drawing_list(Drawing.Shadowed(shadow, items), around.times(placed(place)), first)
+        _ => plain([19.0] + color_numbers(shadow.color) + [shadow.x, shadow.y, shadow.blur]).then(drawing_list(item, around, first))
+    }
+}
+
 private fun point_numbers(points: List<Point>) -> List<Float> {
     fun add(done: List<Float>, point: Point) -> List<Float> {
         done + [point.x, point.y]
@@ -2319,6 +2357,13 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             inner = around.times(placed(place))
             fun add(done: Encoded, each: Drawing<M>) -> Encoded {
                 done.then(drawing_list(each, inner, first + done.images.length()))
+            }
+            none_yet: List<Float> = []
+            items.fold(plain(none_yet), add)
+        }
+        Drawing.Shadowed { shadow, items } => {
+            fun add(done: Encoded, each: Drawing<M>) -> Encoded {
+                done.then(shadowed_list(shadow, each, around, first + done.images.length()))
             }
             none_yet: List<Float> = []
             items.fold(plain(none_yet), add)
@@ -2706,6 +2751,13 @@ private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {
             }
             items.fold("{indent}group at {shown(place.x)},{shown(place.y)}{rotate}{scale}\n", add)
         }
+        Drawing.Shadowed { shadow, items } => {
+            fun add(done: String, each: Drawing<M>) -> String {
+                done + drawing_text(each, indent + "  ")
+            }
+            moved = "{shown(shadow.x)},{shown(shadow.y)}"
+            items.fold("{indent}shadow {shadow.color.to_hex()} {moved} blur {shown(shadow.blur)}\n", add)
+        }
         Drawing.Polygon { points, fill, stroke, clicked } =>
             "{indent}polygon {shown_points(points)} fill {fill.to_hex()}{shown_stroke(stroke)}{shown_click(clicked)}\n"
         Drawing.Rectangle { x, y, width, height, corner_radius, fill, stroke, clicked } => {
@@ -2886,6 +2938,7 @@ private fun item_found_at<M>(
     unfound: Found<M>? = none
     match item {
         Drawing.Group { place, items } => found_at(items, around.times(placed(place)), point, size, wanted, path + "/")
+        Drawing.Shadowed { shadow, items } => found_at(items, around, point, size, wanted, path + "/")
         Drawing.Polygon { points, fill, stroke, clicked } => {
             kept = wanted_clicks(clicked, wanted)
             if kept.length() > 0 && inside_polygon(points, local(around, point)) { Found(path, kept) } else { unfound }

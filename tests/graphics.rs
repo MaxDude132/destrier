@@ -1278,3 +1278,61 @@ App(0, draw, update, width = 64, height = 64).start()
     assert!(shot.at(7, 47)[0] < 40, "corner {:?}", shot.at(7, 47));
     assert!(shot.at(32, 56)[0] < 40, "below {:?}", shot.at(32, 56));
 }
+
+#[test]
+fn soft_shadows_fade_smoothly_under_shapes_and_text() {
+    // Issue #247: a white card with a shadow 8 pixels down, blurred over
+    // 12, on a light background; a dark text with a shadow under it.
+    let work = work("shadows");
+    std::fs::write(
+        work.join("shadows.dst"),
+        r##"from graphics import App, Scene, Step, Color, DropShadow, scene, rectangle, label
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    shadow = DropShadow(Color(0.0, 0.0, 0.0, 0.6), 0.0, 8.0, 12.0)
+    scene(background = Color.hex("#ffffff")) {
+        rectangle(16.0, 8.0, 96.0, 40.0, fill = Color.hex("#ffffff"), shadow = shadow)
+        label("H", 40.0, 70.0, size = 40.0, color = Color.hex("#ffffff"), shadow = DropShadow(Color(0.0, 0.0, 0.0, 1.0), 6.0, 6.0, 2.0))
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 128, height = 128).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "shadows.dst", 1) else {
+        return;
+    };
+    // Inside the card: its own white over the shadow.
+    assert!(shot.at(64, 28)[0] > 245, "card {:?}", shot.at(64, 28));
+    // Below the card the shadow darkens the background, most near the
+    // card, fading to nothing; with no step bigger than a few levels from
+    // pixel to pixel (stacked shapes would show bands).
+    let column: Vec<i32> = (48..80).map(|y| shot.at(64, y)[0] as i32).collect();
+    assert!(column[0] < 200, "next to the card {column:?}");
+    assert!(*column.last().unwrap() > 250, "far below {column:?}");
+    for pair in column.windows(2) {
+        assert!(pair[1] >= pair[0] - 2, "darker going down {column:?}");
+        assert!(pair[1] - pair[0] <= 16, "a band {column:?}");
+    }
+    // Above the card the shadow (moved down) shows less than below it.
+    assert!(
+        shot.at(64, 6)[0] > column[2] as u8,
+        "above {:?}",
+        shot.at(64, 6)
+    );
+    // The letter's shadow: dark to its lower right, beyond the white letter.
+    let dark = (70..118)
+        .flat_map(|y| (40..80).map(move |x| (x, y)))
+        .filter(|(x, y)| shot.at(*x, *y)[0] < 80)
+        .count();
+    assert!(dark > 40, "no shadow under the letter ({dark} dark pixels)");
+}
