@@ -396,7 +396,9 @@ static void sound_play(String *bytes, int channel, double volume, int loop, doub
 
 #ifndef DESTRIER_WEB
 
+#ifndef DESTRIER_WINDOWS
 #include <dlfcn.h>
+#endif
 
 static FILE *sound_capture_file = NULL;
 static int64_t sound_captured = 0;
@@ -503,7 +505,7 @@ static void sound_feed(void *data, void *stream, int wanted, int total) {
 // folders, then beside the program, then where the system looks.
 static void *sound_open_sdl(void) {
     static const char *const names[] = {"libSDL3.so.0", "libSDL3.so", "libSDL3.0.dylib",
-                                        "libSDL3.dylib", NULL};
+                                        "libSDL3.dylib", "SDL3.dll", NULL};
     char folders[4096] = "";
     const char *listed = getenv("DESTRIER_GRAPHICS_LIBRARIES");
     if (listed != NULL) {
@@ -514,7 +516,7 @@ static void *sound_open_sdl(void) {
     for (const char *const *name = names; *name != NULL; name++) {
         const char *folder = folders;
         while (*folder != '\0') {
-            const char *end = strchr(folder, ':');
+            const char *end = strchr(folder, DESTRIER_LIST_SEPARATOR[0]);
             size_t size = end != NULL ? (size_t)(end - folder) : strlen(folder);
             if (size > 0) {
                 snprintf(path, sizeof path, "%.*s/%s", (int)size, folder, *name);
@@ -524,7 +526,7 @@ static void *sound_open_sdl(void) {
                 }
             }
             folder += size;
-            if (*folder == ':') {
+            if (*folder == DESTRIER_LIST_SEPARATOR[0]) {
                 folder++;
             }
         }

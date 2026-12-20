@@ -1243,7 +1243,7 @@ fn read_manifest_file(folder: &Path, sources: &mut SourceMap) -> Result<Manifest
     let base = sources.end() + 1;
     sources
         .files
-        .push(SourceFile::new(file.display().to_string(), text.clone()).at(base));
+        .push(SourceFile::new(crate::source::shown_path(&file), text.clone()).at(base));
     parse_manifest(&text, base)
 }
 

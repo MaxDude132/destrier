@@ -287,7 +287,10 @@ type Adapter = accesskit_unix::Adapter;
 #[cfg(target_os = "macos")]
 type Adapter = accesskit_macos::SubclassingAdapter;
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+type Adapter = accesskit_windows::SubclassingAdapter;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 type Adapter = ();
 
 thread_local! {
@@ -295,12 +298,14 @@ thread_local! {
 }
 
 /// Starts telling the system about the window. `window` is the `NSWindow`
-/// on macOS and unused on Linux. Returns 1 when an adapter runs.
+/// on macOS, the `HWND` on Windows, and unused on Linux. Returns 1 when an
+/// adapter runs.
 ///
 /// # Safety
 ///
-/// On macOS `window` must be a valid `NSWindow` pointer with a content view,
-/// and every call must come from the main thread.
+/// On macOS `window` must be a valid `NSWindow` pointer with a content view;
+/// on Windows a valid window not shown yet. Every call must come from the
+/// thread that made the window.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn destrier_access_start(window: *mut c_void) -> c_int {
     let shared = shared();
@@ -325,7 +330,17 @@ pub unsafe extern "C" fn destrier_access_start(window: *mut c_void) -> c_int {
             )
         })
     };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    let adapter: Option<Adapter> = if window.is_null() {
+        None
+    } else {
+        Some(accesskit_windows::SubclassingAdapter::new(
+            accesskit_windows::HWND(window),
+            Activation(Arc::clone(shared)),
+            Actions(Arc::clone(shared)),
+        ))
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let adapter: Option<Adapter> = {
         let _ = (window, shared);
         None
@@ -360,11 +375,11 @@ pub unsafe extern "C" fn destrier_access_update(text: *const c_char, length: usi
         if let Some(adapter) = cell.borrow_mut().as_mut() {
             #[cfg(target_os = "linux")]
             adapter.update_if_active(|| update);
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             if let Some(events) = adapter.update_if_active(|| update) {
                 events.raise();
             }
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
             let _ = (adapter, update);
         }
     });
@@ -382,6 +397,7 @@ pub extern "C" fn destrier_access_focus(focused: c_int) {
             if let Some(events) = adapter.update_view_focus_state(focused != 0) {
                 events.raise();
             }
+            // On Windows the adapter follows the window's own messages.
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let _ = (adapter, focused);
         }

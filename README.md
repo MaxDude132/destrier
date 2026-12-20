@@ -33,7 +33,7 @@ The compiler reads a `.dst` file and the files it imports, checks them, and comp
 
 ## Installing
 
-Prebuilt `dst` binaries are published for Linux (x86_64 and arm64) and macOS on Apple Silicon on the [releases page](https://github.com/MaxDude132/destrier/releases). The install script picks the right one, checks its SHA-256 sum and puts `dst` in `~/.local/bin`:
+Prebuilt `dst` binaries are published for Linux (x86_64 and arm64), macOS on Apple Silicon and Windows (x86_64) on the [releases page](https://github.com/MaxDude132/destrier/releases). The install script picks the right one, checks its SHA-256 sum and puts `dst` in `~/.local/bin`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh | sh
@@ -56,7 +56,8 @@ What a release needs on your machine:
 - **A C compiler**, which `dst` uses to compile the runtime and link each program: on macOS, the Xcode Command Line Tools (`xcode-select --install`); on Linux, `gcc` or `clang` (`sudo apt install gcc` on Ubuntu or Debian). `CC` names another one.
 - **The programs `dst` builds** need only the C library too, including those using `sql` (SQLite and Postgres are linked in). Programs using `http` load libcurl when they make their first request; macOS and most Linux desktops and servers have it, and minimal containers can add it with `apt install libcurl4` or the like.
 - **Programs calling C libraries** ([`foreign` blocks](docs/language/foreign.md)) also need the shared libraries they name, where they run; libraries given as a C file or a `.a` file are built into the program.
-- **Windows**: there is no native build yet, because the runtime uses POSIX threads and files. Install the Linux build inside [WSL](https://learn.microsoft.com/windows/wsl/install).
+- **Windows**: install `dst` from PowerShell with `irm https://raw.githubusercontent.com/MaxDude132/destrier/main/install.ps1 | iex` (`-Nightly`, `-Version 1.1.0` and `-Dir <folder>` work as above; it puts `dst.exe` in `%LOCALAPPDATA%\destrier\bin` and on your `PATH`). Programs are compiled and linked by MinGW-w64's GCC: `winget install -e --id BrechtSanders.WinLibs.POSIX.UCRT`, or MSYS2's `mingw-w64-ucrt-x86_64-gcc`. The programs `dst` builds there are `.exe` files that need nothing else (windowed apps load SDL3 and wgpu-native as elsewhere). Windows programs cannot use databases, servers, `security`, `mail` or Redis yet (`dst` says so when one does), and `dst debug` and `dst coverage` are for Linux and macOS for now.
+- **Windows programs built elsewhere**: on Linux or macOS with MinGW-w64 installed (`sudo apt install gcc-mingw-w64-x86-64-posix`, `brew install mingw-w64`), `dst build --target windows app.dst` writes `app.exe`, and `dst bundle --target windows app.dst` a folder to hand out (see [graphics](docs/library/graphics.md#shipping-apps)).
 
 To build from source instead, see [Building](#building).
 

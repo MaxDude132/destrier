@@ -285,7 +285,7 @@ fn named_type(name: &str, span: Span) -> TypeExpression {
 /// `"lib/libx.a"`) rather than a library name (`"m"`).
 pub fn is_library_path(library: &str) -> bool {
     library.contains('/')
-        || [".c", ".a", ".so", ".dylib", ".o"]
+        || [".c", ".a", ".so", ".dylib", ".o", ".dll", ".lib"]
             .iter()
             .any(|extension| library.ends_with(extension))
 }
@@ -314,7 +314,7 @@ fn resolve_foreign_paths(items: &mut [Item], sources: &SourceMap) {
             let folder = file.parent().unwrap_or(Path::new(""));
             let joined = folder.join(&call.library);
             let resolved = std::fs::canonicalize(&joined).unwrap_or(joined);
-            call.library = resolved.display().to_string();
+            call.library = crate::source::shown_path(&resolved);
         }
     }
 }
@@ -645,6 +645,8 @@ fn load_options(
     read: &dyn Fn(&Path) -> std::io::Result<String>,
     testing: bool,
 ) -> Result<Loaded, (Vec<Diagnostic>, SourceMap)> {
+    let text = crate::source::plain_lines(text);
+    let read = &|file: &Path| read(file).map(crate::source::plain_lines);
     let root = root.to_path_buf();
     let entry_path = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
     let entry_name = entry_module_name(&root, Path::new(path));
@@ -701,7 +703,7 @@ fn load_options(
                 found.sort();
                 let mut files = Vec::new();
                 for (stem, file) in found {
-                    let shown = file.display().to_string();
+                    let shown = crate::source::shown_path(&file);
                     let text = match read(&file) {
                         Ok(text) => text,
                         Err(error) => {
@@ -752,7 +754,7 @@ fn load_options(
                     continue;
                 }
                 let file = packages.file_of(&name);
-                let shown = file.display().to_string();
+                let shown = crate::source::shown_path(&file);
                 if std::fs::canonicalize(&file).is_ok_and(|file| file == entry_path) {
                     diagnostics.push(
                     Diagnostic::error("the entry script cannot be imported", path_span(&import))
@@ -863,7 +865,7 @@ fn load_options(
             diagnostics.append(&mut found);
             sources
                 .files
-                .push(SourceFile::new(file.display().to_string(), text).at(base));
+                .push(SourceFile::new(crate::source::shown_path(&file), text).at(base));
             index_of.insert(name.clone(), modules.len());
             modules.push(Module::new(name, program));
         }
@@ -1828,7 +1830,9 @@ fn replay_migrations(
                 Diagnostic::error(
                     format!(
                         "`{}` is in the migrations of `{}` but holds no migration",
-                        found.folder.join(format!("{name}.{EXTENSION}")).display(),
+                        crate::source::shown_path(
+                            &found.folder.join(format!("{name}.{EXTENSION}"))
+                        ),
                         found.database
                     ),
                     declared.name.span,

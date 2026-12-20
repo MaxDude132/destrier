@@ -2,9 +2,9 @@ name: Release
 
 # Pushing a tag `vX.Y.Z` (matching the version in Cargo.toml) publishes the
 # release `vX.Y.Z`. Every push to main replaces the `nightly` prerelease.
-# Both build `dst` for three platforms, check each build with
+# Both build `dst` for four platforms, check each build with
 # scripts/check-release.sh, and attach `dst-<version>-<platform>.tar.gz`
-# archives and a SHA256SUMS file. A pull request that changes how releases
+# archives (`.zip` for Windows) and a SHA256SUMS file. A pull request that changes how releases
 # are built, or a manual run, builds and checks everything but publishes
 # nothing.
 on:
@@ -54,6 +54,9 @@ jobs:
           # within its 15-minute queue limit; the newer image has more.
           - platform: macos-arm64
             runner: macos-26
+          # Windows: LLVM's own Windows build (MSVC), not built here.
+          - platform: windows-x86_64
+            runner: windows-latest
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container }}
     env:
@@ -99,18 +102,44 @@ jobs:
       # 90 minutes. Changing scripts/build-llvm.sh builds it again.
       # It is saved as soon as it is built, so a later step failing does not
       # throw it away.
+      - name: Install LLVM (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/llvm" && cd "$RUNNER_TEMP/llvm"
+          curl -sSfL -o llvm.tar.xz "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/clang+llvm-$LLVM_VERSION-x86_64-pc-windows-msvc.tar.xz"
+          tar -xf llvm.tar.xz --strip-components=1 && rm llvm.tar.xz
+          # LLVM's Windows build lists libxml2 (for lld's manifests, which
+          # dst never uses) among its libraries: an empty one stands in.
+          echo > lib/empty.c
+          bin/clang.exe --target=x86_64-pc-windows-msvc -c lib/empty.c -o lib/empty.obj
+          bin/llvm-lib.exe /out:lib/libxml2s.lib lib/empty.obj
+          echo "LLVM_SYS_181_PREFIX=$RUNNER_TEMP\\llvm" >> "$GITHUB_ENV"
+      # The programs dst builds on Windows are compiled by MinGW-w64's GCC.
+      - uses: msys2/setup-msys2@v2
+        if: runner.os == 'Windows'
+        id: msys2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: MinGW-w64's GCC first on PATH
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "${{ steps.msys2.outputs.msys2-location }}\\ucrt64\\bin" >> "$GITHUB_PATH"
+
       - name: Restore LLVM
+        if: runner.os != 'Windows'
         id: llvm-cache
         uses: actions/cache/restore@v4
         with:
           path: ~/llvm
           key: llvm-${{ env.LLVM_VERSION }}-${{ matrix.platform }}-${{ hashFiles('scripts/build-llvm.sh') }}
       - name: Build LLVM
-        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        if: runner.os != 'Windows' && steps.llvm-cache.outputs.cache-hit != 'true'
         shell: bash
         run: scripts/build-llvm.sh ~/llvm
       - name: Save LLVM
-        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        if: runner.os != 'Windows' && steps.llvm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/llvm
@@ -124,7 +153,9 @@ jobs:
       - name: Build dst
         shell: bash
         run: |
-          export LLVM_SYS_181_PREFIX=$HOME/llvm
+          if [ "$RUNNER_OS" != Windows ]; then
+            export LLVM_SYS_181_PREFIX=$HOME/llvm
+          fi
           if [ "$RUNNER_OS" = Linux ]; then
             # LLVM needs the C++ library, and inkwell always asks for libffi.
             # A folder holding only their static archives makes `-lstdc++`
@@ -142,14 +173,35 @@ jobs:
         # from dst's folder; shipped beside dst.
         run: cargo build --release --locked --manifest-path access/Cargo.toml
 
+      - name: Check the build (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          version=$(target/release/dst.exe --version | tr -d '\r')
+          echo "$version"
+          [ "$version" = "$EXPECTED" ] || { echo "error: expected \`$EXPECTED\`" >&2; exit 1; }
+          mkdir -p check
+          printf 'fun twice(n: Int) -> Int {\n    n * 2\n}\n\nprint("built on Windows: {twice(21)}")\n' > check/hello.dst
+          target/release/dst.exe build check/hello.dst
+          [ "$(./hello.exe | tr -d '\r')" = "built on Windows: 42" ]
       - name: Check the build
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           # Without its symbol table, dst is about 15% smaller.
           strip target/release/dst
           scripts/check-release.sh target/release/dst "$EXPECTED"
 
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          folder=dst-$NAME-${{ matrix.platform }}
+          mkdir -p "dist/$folder"
+          cp target/release/dst.exe README.md access/target/release/destrier_access.dll "dist/$folder/"
+          cd dist && 7z a -tzip "$folder.zip" "$folder" > /dev/null
       - name: Package
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           folder=dst-$NAME-${{ matrix.platform }}
@@ -161,7 +213,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: dst-${{ matrix.platform }}
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
           if-no-files-found: error
 
   publish:
@@ -180,7 +234,7 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: |
-          sha256sum -- *.tar.gz > SHA256SUMS
+          sha256sum -- *.tar.gz *.zip > SHA256SUMS
           cat SHA256SUMS
       - name: Publish the tagged release
         if: startsWith(github.ref, 'refs/tags/v')

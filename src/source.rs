@@ -1,6 +1,44 @@
 //! Source files and byte spans.
 
 use std::ops::Range;
+use std::path::Path;
+
+/// A path as messages show it: with `/` between folders everywhere, so a
+/// message reads the same on Windows as on Linux and macOS, and without the
+/// `\\?\` start Windows gives a path made whole (`canonicalize`), which C
+/// compilers do not read.
+pub fn shown_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    if cfg!(windows) {
+        text.strip_prefix(r"\\?\")
+            .unwrap_or(&text)
+            .replace('\\', "/")
+    } else {
+        text
+    }
+}
+
+/// Source text with Windows line endings (`\r\n`) made plain `\n`, so a
+/// file saved on Windows reads as the same program: a `\r` would otherwise
+/// end up in multiline strings and in the columns of messages.
+pub fn plain_lines(text: String) -> String {
+    if text.contains("\r\n") {
+        text.replace("\r\n", "\n")
+    } else {
+        text
+    }
+}
+
+/// What went wrong reading a file, the same on every system when it is
+/// missing (Windows says "the path" or "the file" depending on which part
+/// is missing).
+pub fn read_problem(error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        "no such file".to_string()
+    } else {
+        error.to_string()
+    }
+}
 
 /// A byte range in a source file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]

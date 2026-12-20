@@ -42,7 +42,11 @@ pub fn read(checked: &mut Checked, sources: &SourceMap) -> Vec<Diagnostic> {
             }
             Err(error) => problems.push(
                 Diagnostic::error(
-                    format!("cannot read the asset `{}`: {error}", path.display()),
+                    format!(
+                        "cannot read the asset `{}`: {}",
+                        crate::source::shown_path(&path),
+                        crate::source::read_problem(&error)
+                    ),
                     *span,
                 )
                 .with_label("read when the program is built"),

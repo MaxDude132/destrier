@@ -33,9 +33,11 @@ static void sound_pause(bool paused);
 #endif
 
 #ifndef DESTRIER_WEB
+#ifndef DESTRIER_WINDOWS
 #include <dlfcn.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#endif
 #include "webgpu/wgpu.h"
 // wgpu-native's own functions have no proc types in its header.
 typedef WGPUBool (*WGPUProcDevicePoll)(WGPUDevice device, WGPUBool wait,
@@ -3012,6 +3014,7 @@ static struct {
     void *(*CreateSurfaceFrom)(int width, int height, uint32_t format, void *pixels, int pitch);
     void (*DestroySurface)(void *surface);
     bool (*SetWindowIcon)(SDLWindow *window, void *surface);
+    bool (*ShowWindow)(SDLWindow *window);
 } sdl;
 
 // The window, once open (for the input methods' area).
@@ -3084,7 +3087,7 @@ static void *graphics_open(const char *const *names) {
     for (const char *const *name = names; *name != NULL; name++) {
         const char *folder = folders;
         while (*folder != '\0') {
-            const char *end = strchr(folder, ':');
+            const char *end = strchr(folder, DESTRIER_LIST_SEPARATOR[0]);
             size_t length = end != NULL ? (size_t)(end - folder) : strlen(folder);
             if (length > 0) {
                 snprintf(path, sizeof path, "%.*s/%s", (int)length, folder, *name);
@@ -3094,7 +3097,7 @@ static void *graphics_open(const char *const *names) {
                 }
             }
             folder += length;
-            if (*folder == ':') {
+            if (*folder == DESTRIER_LIST_SEPARATOR[0]) {
                 folder++;
             }
         }
@@ -3110,7 +3113,7 @@ static void *graphics_open(const char *const *names) {
 
 static void graphics_load_sdl(void) {
     static const char *const names[] = {"libSDL3.so.0", "libSDL3.so", "libSDL3.0.dylib",
-                                        "libSDL3.dylib", NULL};
+                                        "libSDL3.dylib", "SDL3.dll", NULL};
     void *library = graphics_open(names);
     if (library == NULL) {
         sdl.problem = "graphics: cannot load SDL3 (libSDL3): install it, or set "
@@ -3152,10 +3155,12 @@ static void graphics_load_sdl(void) {
     *(void **)&sdl.CreateSurfaceFrom = dlsym(library, "SDL_CreateSurfaceFrom");
     *(void **)&sdl.DestroySurface = dlsym(library, "SDL_DestroySurface");
     *(void **)&sdl.SetWindowIcon = dlsym(library, "SDL_SetWindowIcon");
+    *(void **)&sdl.ShowWindow = dlsym(library, "SDL_ShowWindow");
 }
 
 static void graphics_load_wgpu(void) {
-    static const char *const names[] = {"libwgpu_native.so", "libwgpu_native.dylib", NULL};
+    static const char *const names[] = {"libwgpu_native.so", "libwgpu_native.dylib",
+                                        "wgpu_native.dll", NULL};
     void *library = graphics_open(names);
     if (library == NULL) {
         wgpu.problem = "graphics: cannot load wgpu-native (libwgpu_native): install it, or set "
@@ -4226,7 +4231,7 @@ static bool graphics_media_sound_ready(void) {
         return false;
     }
     static const char *const names[] = {"libSDL3.so.0", "libSDL3.so", "libSDL3.0.dylib",
-                                        "libSDL3.dylib", NULL};
+                                        "libSDL3.dylib", "SDL3.dll", NULL};
     void *library = graphics_open(names);
     if (library == NULL) {
         return false;
@@ -4252,6 +4257,11 @@ static bool graphics_media_sound_ready(void) {
 
 // The path of the program `name` (ffmpeg, ffprobe) into `path`.
 static void graphics_media_tool(const char *name, char *path, size_t size) {
+#ifdef DESTRIER_WINDOWS
+    char named[64];
+    snprintf(named, sizeof named, "%s.exe", name);
+    name = named;
+#endif
     const char *given = getenv("DESTRIER_FFMPEG");
     if (given != NULL && given[0] != '\0') {
         snprintf(path, size, "%s/%s", given, name);
@@ -4260,7 +4270,8 @@ static void graphics_media_tool(const char *name, char *path, size_t size) {
     char folders[8192] = "";
     program_library_folders(folders, sizeof folders);
     char *rest = folders;
-    for (char *folder = strsep(&rest, ":"); folder != NULL; folder = strsep(&rest, ":")) {
+    for (char *folder = strsep(&rest, DESTRIER_LIST_SEPARATOR); folder != NULL;
+         folder = strsep(&rest, DESTRIER_LIST_SEPARATOR)) {
         if (folder[0] == '\0') {
             continue;
         }
@@ -4274,6 +4285,61 @@ static void graphics_media_tool(const char *name, char *path, size_t size) {
 
 // Starts `arguments[0]` with its output on a pipe (its errors dropped):
 // the reading end, or -1.
+#ifdef DESTRIER_WINDOWS
+// On Windows: one command line, each argument quoted, the process's handle
+// kept as its pid_t, and the pipe's end as a C runtime descriptor.
+static int graphics_media_spawn(char *const arguments[], pid_t *child) {
+    size_t room = 1;
+    for (char *const *argument = arguments; *argument != NULL; argument++) {
+        room += strlen(*argument) * 2 + 3;
+    }
+    char *line = malloc(room);
+    size_t at = 0;
+    for (char *const *argument = arguments; *argument != NULL; argument++) {
+        if (at > 0) {
+            line[at++] = ' ';
+        }
+        line[at++] = '"';
+        for (const char *letter = *argument; *letter != '\0'; letter++) {
+            if (*letter == '"' || *letter == '\\') {
+                line[at++] = '\\';
+            }
+            line[at++] = *letter;
+        }
+        line[at++] = '"';
+    }
+    line[at] = '\0';
+    SECURITY_ATTRIBUTES inherited = {sizeof inherited, NULL, TRUE};
+    HANDLE reading, writing;
+    if (!CreatePipe(&reading, &writing, &inherited, 0)) {
+        free(line);
+        return -1;
+    }
+    SetHandleInformation(reading, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nothing = CreateFileA("NUL", GENERIC_READ | GENERIC_WRITE, 0, &inherited,
+                                 OPEN_EXISTING, 0, NULL);
+    STARTUPINFOA start;
+    memset(&start, 0, sizeof start);
+    start.cb = sizeof start;
+    start.dwFlags = STARTF_USESTDHANDLES;
+    start.hStdInput = nothing;
+    start.hStdOutput = writing;
+    start.hStdError = nothing;
+    PROCESS_INFORMATION started;
+    BOOL made = CreateProcessA(NULL, line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL,
+                               &start, &started);
+    free(line);
+    CloseHandle(writing);
+    CloseHandle(nothing);
+    if (!made) {
+        CloseHandle(reading);
+        return -1;
+    }
+    CloseHandle(started.hThread);
+    *child = (pid_t)(intptr_t)started.hProcess;
+    return _open_osfhandle((intptr_t)reading, 0x8000 /* _O_BINARY */);
+}
+#else
 static int graphics_media_spawn(char *const arguments[], pid_t *child) {
     int ends[2];
     if (pipe(ends) != 0) {
@@ -4295,6 +4361,7 @@ static int graphics_media_spawn(char *const arguments[], pid_t *child) {
     }
     return ends[0];
 }
+#endif
 
 // Reads `length` bytes, all or none: false at the end.
 static bool graphics_media_read(int pipe_end, unsigned char *into, size_t length) {
@@ -4715,6 +4782,12 @@ static void graphics_open_url(const char *url, size_t length) {
             fclose(file);
         }
     } else if (graphics_window_open) {
+#ifdef DESTRIER_WINDOWS
+        // ShellExecute's answer above 32 is success.
+        if ((intptr_t)ShellExecuteA(NULL, "open", copied, NULL, NULL, 1) <= 32) {
+            fprintf(stderr, "graphics: cannot open %s\n", copied);
+        }
+#else
 #ifdef __APPLE__
         char *arguments[] = {"open", copied, NULL};
 #else
@@ -4735,6 +4808,7 @@ static void graphics_open_url(const char *url, size_t length) {
         } else {
             fprintf(stderr, "graphics: cannot open %s: no `%s` here\n", copied, arguments[0]);
         }
+#endif
     }
     free(copied);
 }
@@ -4821,7 +4895,7 @@ static struct {
 
 static void graphics_access_start(void *native_window) {
     static const char *const names[] = {"libdestrier_access.so", "libdestrier_access.dylib",
-                                        NULL};
+                                        "destrier_access.dll", NULL};
     void *library = graphics_open(names);
     if (library == NULL) {
         return;
@@ -5101,9 +5175,16 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
         fprintf(stderr, "graphics: cannot open a window: %s\n", sdl.GetError());
         exit(1);
     }
+    uint64_t window_flags = SDL_WINDOW_RESIZABLE_FLAG | SDL_WINDOW_HIGH_PIXEL_DENSITY_FLAG;
+#ifdef DESTRIER_WINDOWS
+    // Shown once the screen readers' adapter is on it: on Windows it must
+    // come before the window is first shown.
+    if (sdl.ShowWindow != NULL) {
+        window_flags |= 0x8ull; // SDL_WINDOW_HIDDEN
+    }
+#endif
     SDLWindow *window =
-        sdl.CreateWindow(settings.title, settings.width, settings.height,
-                         SDL_WINDOW_RESIZABLE_FLAG | SDL_WINDOW_HIGH_PIXEL_DENSITY_FLAG);
+        sdl.CreateWindow(settings.title, settings.width, settings.height, window_flags);
     if (window == NULL) {
         fprintf(stderr, "graphics: cannot open a window: %s\n", sdl.GetError());
         exit(1);
@@ -5119,6 +5200,7 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
     WGPUSurfaceSourceWaylandSurface wayland = {
         .chain = {.sType = WGPUSType_SurfaceSourceWaylandSurface}};
     WGPUSurfaceSourceMetalLayer metal = {.chain = {.sType = WGPUSType_SurfaceSourceMetalLayer}};
+    WGPUSurfaceSourceWindowsHWND hwnd = {.chain = {.sType = WGPUSType_SurfaceSourceWindowsHWND}};
     WGPUSurfaceDescriptor surface = {.label = graphics_text("destrier")};
     if (driver != NULL && strcmp(driver, "x11") == 0) {
         xlib.display = sdl.GetPointerProperty(properties, "SDL.window.x11.display", NULL);
@@ -5128,6 +5210,10 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
         wayland.display = sdl.GetPointerProperty(properties, "SDL.window.wayland.display", NULL);
         wayland.surface = sdl.GetPointerProperty(properties, "SDL.window.wayland.surface", NULL);
         surface.nextInChain = &wayland.chain;
+    } else if (driver != NULL && strcmp(driver, "windows") == 0) {
+        hwnd.hinstance = sdl.GetPointerProperty(properties, "SDL.window.win32.instance", NULL);
+        hwnd.hwnd = sdl.GetPointerProperty(properties, "SDL.window.win32.hwnd", NULL);
+        surface.nextInChain = &hwnd.chain;
     } else if (driver != NULL && strcmp(driver, "cocoa") == 0 && sdl.Metal_CreateView != NULL) {
         metal.layer = sdl.Metal_GetLayer(sdl.Metal_CreateView(window));
         surface.nextInChain = &metal.chain;
@@ -5137,7 +5223,14 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
         exit(1);
     }
     // Screen readers: on macOS, through the window's own view.
+#ifdef DESTRIER_WINDOWS
+    graphics_access_start(sdl.GetPointerProperty(properties, "SDL.window.win32.hwnd", NULL));
+    if (sdl.ShowWindow != NULL) {
+        sdl.ShowWindow(window);
+    }
+#else
     graphics_access_start(sdl.GetPointerProperty(properties, "SDL.window.cocoa.window", NULL));
+#endif
     gpu.surface = wgpu.InstanceCreateSurface(gpu.instance, &surface);
     graphics_start_gpu();
     WGPUSurfaceCapabilities capabilities = {0};

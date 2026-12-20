@@ -44,7 +44,7 @@ fail() {
 case $(uname -s) in
     Linux) system=linux ;;
     Darwin) system=macos ;;
-    *) fail "no prebuilt dst for $(uname -s); on Windows, run this inside WSL, or build from source (see the README)" ;;
+    *) fail "no prebuilt dst for $(uname -s); on Windows, use install.ps1 in PowerShell (see docs/installing.md)" ;;
 esac
 case $(uname -m) in
     x86_64 | amd64) machine=x86_64 ;;

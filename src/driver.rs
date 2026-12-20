@@ -33,6 +33,9 @@ const RUNTIME: &str = concat!(
 /// The runtime's stand-ins for threads and signals in a browser.
 const WEB_HEADER: &str = include_str!("../runtime/web.h");
 
+/// The runtime's stand-ins for POSIX calls on Windows.
+const WINDOWS_HEADER: &str = include_str!("../runtime/win32.h");
+
 /// The runtime's part for SQL databases, added to programs that use them.
 const SQL_RUNTIME: &str = include_str!("../runtime/sql.c");
 
@@ -157,7 +160,59 @@ fn configure_llvm() {
     });
 }
 
+/// Whether programs are built for Windows from another system
+/// (`dst build --target windows`, with MinGW-w64), set once at the start.
+static CROSS_WINDOWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Builds the programs of this run for Windows (`--target windows`).
+pub fn cross_build_for_windows() {
+    CROSS_WINDOWS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether programs are built for Windows: on Windows, or cross-built.
+pub fn for_windows() -> bool {
+    cfg!(windows) || CROSS_WINDOWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The target machine for Windows: 64-bit x86 with MinGW-w64's C library
+/// and its GCC, which compiles the runtime and links programs there.
+fn windows_machine() -> Result<TargetMachine, BuildError> {
+    Target::initialize_x86(&InitializationConfig::default());
+    let triple = inkwell::targets::TargetTriple::create("x86_64-w64-windows-gnu");
+    let target =
+        Target::from_triple(&triple).map_err(|error| BuildError::Tool(error.to_string()))?;
+    // On Windows, tuned for this processor like other systems; cross-built,
+    // for any 64-bit x86 one from the last fifteen years.
+    let (cpu, features) = if cfg!(windows) {
+        (
+            TargetMachine::get_host_cpu_name().to_string(),
+            TargetMachine::get_host_cpu_features().to_string(),
+        )
+    } else {
+        ("x86-64-v2".to_string(), String::new())
+    };
+    target
+        .create_target_machine(
+            &triple,
+            &cpu,
+            &features,
+            if light_optimization() {
+                OptimizationLevel::Less
+            } else {
+                OptimizationLevel::Default
+            },
+            RelocMode::Default,
+            CodeModel::Default,
+        )
+        .ok_or_else(|| {
+            BuildError::Tool("LLVM cannot create a target machine for Windows".to_string())
+        })
+}
+
 fn target_machine() -> Result<TargetMachine, BuildError> {
+    if for_windows() {
+        return windows_machine();
+    }
     Target::initialize_native(&InitializationConfig::default()).map_err(BuildError::Tool)?;
     let triple = TargetMachine::get_default_triple();
     let target =
@@ -222,6 +277,17 @@ fn optimized_module<'ctx>(
         .starts_with("wasm");
     let module =
         codegen::generate_for(context, program, checked, source, threads).map_err(program_error)?;
+    if machine
+        .get_triple()
+        .as_str()
+        .to_string_lossy()
+        .contains("windows")
+    {
+        runtime_thread_locals(context, &module)?;
+        if let Err(problem) = module.verify() {
+            return Err(BuildError::Tool(format!("windows: {problem}")));
+        }
+    }
     module.set_triple(&machine.get_triple());
     module.set_data_layout(&machine.get_target_data().get_data_layout());
     // The debugger's stack has a frame per call: nothing is inlined.
@@ -287,6 +353,59 @@ fn optimized_module<'ctx>(
         let _ = module.print_to_file(path);
     }
     Ok(module)
+}
+
+/// On Windows, MinGW's GCC keeps the runtime's thread-local variables its
+/// own way (emulated), which LLVM's code cannot reach: generated code finds
+/// the one it shares (`destrier_split_floor`) through a runtime function
+/// returning its address on the calling thread.
+fn runtime_thread_locals<'ctx>(
+    context: &'ctx Context,
+    module: &Module<'ctx>,
+) -> Result<(), BuildError> {
+    use inkwell::values::{AsValueRef, BasicValue};
+    let Some(global) = module.get_global("destrier_split_floor") else {
+        return Ok(());
+    };
+    let pointer = context.ptr_type(inkwell::AddressSpace::default());
+    let place = module.add_function(
+        "destrier_split_floor_place",
+        pointer.fn_type(&[], false),
+        Some(inkwell::module::Linkage::External),
+    );
+    let builder = context.create_builder();
+    let address = global.as_pointer_value();
+    let mut users = Vec::new();
+    let mut found = address.get_first_use();
+    while let Some(using) = found {
+        if let inkwell::values::AnyValueEnum::InstructionValue(instruction) = using.get_user() {
+            users.push(instruction);
+        }
+        found = using.get_next_use();
+    }
+    for instruction in users {
+        builder.position_before(&instruction);
+        let call = builder
+            .build_call(place, &[], "floor_place")
+            .map_err(|error| BuildError::Tool(error.to_string()))?;
+        let Some(value) = call.try_as_basic_value().basic() else {
+            continue;
+        };
+        for index in 0..instruction.get_num_operands() {
+            if let Some(inkwell::values::Operand::Value(operand)) = instruction.get_operand(index)
+                && operand.as_value_ref() == address.as_value_ref()
+            {
+                instruction.set_operand(index, value);
+            }
+        }
+    }
+    // Uses that are not instructions (none are made today) keep the
+    // global, which then stays as LLVM declared it.
+    if address.get_first_use().is_none() {
+        // SAFETY: nothing uses the global any more.
+        unsafe { global.delete() };
+    }
+    Ok(())
 }
 
 /// The LLVM IR of a program, before optimization, for `dst llvm`.
@@ -683,7 +802,58 @@ pub fn compile_program(
 /// The C compiler that compiles the runtime and links programs: `CC`, or
 /// `cc`.
 fn c_compiler() -> String {
-    std::env::var("CC").unwrap_or_else(|_| "cc".to_string())
+    if CROSS_WINDOWS.load(std::sync::atomic::Ordering::Relaxed) {
+        return windows_cross_compiler();
+    }
+    let default = if cfg!(windows) { "gcc" } else { "cc" };
+    std::env::var("CC").unwrap_or_else(|_| default.to_string())
+}
+
+/// MinGW-w64's GCC on Linux or macOS: DESTRIER_WINDOWS_CC, else the first
+/// of its usual names found (the POSIX threads one first: the runtime's
+/// threads are pthreads).
+fn windows_cross_compiler() -> String {
+    if let Ok(compiler) = std::env::var("DESTRIER_WINDOWS_CC") {
+        return compiler;
+    }
+    let found = |name: &str| {
+        std::env::var_os("PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|folder| folder.join(name).is_file())
+        })
+    };
+    ["x86_64-w64-mingw32-gcc-posix", "x86_64-w64-mingw32-gcc"]
+        .into_iter()
+        .find(|name| found(name))
+        .unwrap_or("x86_64-w64-mingw32-gcc")
+        .to_string()
+}
+
+/// MinGW-w64's resource compiler, beside its GCC: `windres`, or
+/// `x86_64-w64-mingw32-windres` on Linux and macOS.
+pub fn windows_resource_compiler() -> String {
+    if cfg!(windows) {
+        return std::env::var("WINDRES").unwrap_or_else(|_| "windres".to_string());
+    }
+    let compiler = windows_cross_compiler();
+    match compiler.rfind("-gcc") {
+        Some(at) => format!("{}-windres", &compiler[..at]),
+        None => "x86_64-w64-mingw32-windres".to_string(),
+    }
+}
+
+/// What a Windows program cannot use yet (the runtime's parts not ported):
+/// the first one this program uses.
+fn not_on_windows(uses: Uses) -> Option<&'static str> {
+    [
+        (uses.sql, "databases (`sql`)"),
+        (uses.server, "web servers (`server`)"),
+        (uses.security, "the `security` module"),
+        (uses.mail, "the `mail` module"),
+        (uses.redis, "Redis"),
+    ]
+    .into_iter()
+    .find(|(used, _)| *used)
+    .map(|(_, part)| part)
 }
 
 /// The runtime a program is linked with: its source, the parts that source
@@ -706,9 +876,16 @@ impl RuntimeSource {
         // (runtime/mimalloc), linked with the program.
         let mut flags: Vec<std::ffi::OsString> =
             vec!["-O2".into(), "-std=c11".into(), "-pthread".into()];
-        flags.push("-DDESTRIER_MIMALLOC".into());
         let mut source = RUNTIME.to_string();
         let mut parts = Vec::new();
+        // On Windows: MinGW-w64's C library under win32.h, and its own
+        // allocator (mimalloc is compiled for the system `dst` runs on).
+        if for_windows() {
+            flags.push("-DDESTRIER_WINDOWS".into());
+            parts.push(("win32.h", WINDOWS_HEADER));
+        } else {
+            flags.push("-DDESTRIER_MIMALLOC".into());
+        }
         if uses.sql {
             source.push_str("\n#include \"sql.c\"\n");
             parts.extend([
@@ -839,7 +1016,7 @@ pub fn libraries_beside_dst(command: &mut std::process::Command) {
     };
     let mut folders = std::env::var("DESTRIER_GRAPHICS_LIBRARIES").unwrap_or_default();
     if !folders.is_empty() {
-        folders.push(':');
+        folders.push(if cfg!(windows) { ';' } else { ':' });
     }
     folders.push_str(&folder.to_string_lossy());
     command.env("DESTRIER_GRAPHICS_LIBRARIES", folders);
@@ -858,6 +1035,12 @@ pub fn link_program(
     let write_error =
         |error: std::io::Error| BuildError::Tool(format!("cannot write the runtime: {error}"));
     let frontend = uses.server && !embedded.is_empty();
+    let windows = for_windows();
+    if windows && let Some(part) = not_on_windows(uses) {
+        return Err(BuildError::Tool(format!(
+            "a Windows program cannot use {part} yet: build it for Linux or macOS"
+        )));
+    }
     let mut objects = compiled.objects.clone();
     if frontend {
         let files = work.path.join("embedded.o");
@@ -870,9 +1053,11 @@ pub fn link_program(
         std::fs::write(&library, SQL_LIBRARY).map_err(write_error)?;
         extra.push(library.into_os_string());
     }
-    let allocator = work.path.join("libdestrier_alloc.a");
-    std::fs::write(&allocator, ALLOCATOR_LIBRARY).map_err(write_error)?;
-    extra.push(allocator.into_os_string());
+    if !windows {
+        let allocator = work.path.join("libdestrier_alloc.a");
+        std::fs::write(&allocator, ALLOCATOR_LIBRARY).map_err(write_error)?;
+        extra.push(allocator.into_os_string());
+    }
 
     // The runtime, compiled while the program's object was written when
     // the guess made then (whether files are served) was right.
@@ -916,8 +1101,8 @@ pub fn link_program(
         objects.push(glue_object);
     }
     let libraries = foreign_libraries(&compiler, &compiled.foreign.libraries, work)?;
-    let result = Command::new(&compiler)
-        .arg("-O2")
+    let mut link = Command::new(&compiler);
+    link.arg("-O2")
         .arg("-o")
         .arg(output)
         .args(&objects)
@@ -925,14 +1110,26 @@ pub fn link_program(
         .args(&libraries)
         .args(&extra)
         .arg("-lm")
-        .arg("-pthread")
-        .arg("-ldl")
-        .output()
-        .map_err(|error| {
-            BuildError::Tool(format!(
-                "cannot run the C compiler `{compiler}` to link the program: {error}"
-            ))
-        })?;
+        .arg("-pthread");
+    if windows {
+        // MinGW's own libraries inside the program, so that it runs alone;
+        // a bundled app opens no console (DESTRIER_WINDOWS_GUI).
+        link.arg("-static");
+        if std::env::var_os("DESTRIER_WINDOWS_GUI").is_some() {
+            link.arg("-mwindows");
+        }
+        // Its icon and version, compiled by `dst bundle` (windres).
+        if let Some(resources) = std::env::var_os("DESTRIER_WINDOWS_RESOURCES") {
+            link.arg(resources);
+        }
+    } else {
+        link.arg("-ldl");
+    }
+    let result = link.output().map_err(|error| {
+        BuildError::Tool(format!(
+            "cannot run the C compiler `{compiler}` to link the program: {error}"
+        ))
+    })?;
     if !result.status.success() {
         return Err(BuildError::Tool(format!(
             "linking with `{compiler}` failed:\n{}",
@@ -960,6 +1157,10 @@ fn foreign_libraries(
         .unwrap_or_default();
     for (index, library) in libraries.iter().enumerate() {
         if !crate::modules::is_library_path(library) {
+            // On Windows the C library is always linked, and has no `-lc`.
+            if library == "c" && for_windows() {
+                continue;
+            }
             arguments.push(format!("-l{library}").into());
             continue;
         }
@@ -999,6 +1200,10 @@ fn foreign_libraries(
         let mut search = std::ffi::OsString::from("-L");
         search.push(&folder);
         arguments.insert(0, search);
+        // Windows finds a program's libraries beside it, or on PATH.
+        if for_windows() {
+            continue;
+        }
         let mut run = std::ffi::OsString::from("-Wl,-rpath,");
         run.push(&folder);
         arguments.push(run);
@@ -1083,6 +1288,7 @@ fn compiled_runtime(
     for part in [
         source,
         WEB_HEADER,
+        WINDOWS_HEADER,
         SQL_RUNTIME,
         MYSQL_RUNTIME,
         MONGO_RUNTIME,
@@ -1200,6 +1406,15 @@ pub fn cache_key(parts: &[&[u8]]) -> u64 {
     ] {
         key.add(std::env::var(variable).unwrap_or_default().as_bytes());
     }
+    // A program cross-built for Windows is another program.
+    if CROSS_WINDOWS.load(std::sync::atomic::Ordering::Relaxed) {
+        key.add(b"windows");
+        key.add(
+            std::env::var("DESTRIER_WINDOWS_CC")
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+    }
     for part in parts {
         key.add(part);
     }
@@ -1311,6 +1526,11 @@ fn cache_folder() -> Option<PathBuf> {
 pub fn user_cache_folder() -> Option<PathBuf> {
     if let Some(folder) = std::env::var_os("XDG_CACHE_HOME").filter(|folder| !folder.is_empty()) {
         return Some(PathBuf::from(folder).join("destrier"));
+    }
+    // On Windows, the user's local application data.
+    if cfg!(windows) {
+        let local = std::env::var_os("LOCALAPPDATA").filter(|folder| !folder.is_empty())?;
+        return Some(PathBuf::from(local).join("destrier").join("cache"));
     }
     let home = PathBuf::from(std::env::var_os("HOME").filter(|home| !home.is_empty())?);
     if cfg!(target_os = "macos") {

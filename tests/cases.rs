@@ -27,9 +27,52 @@
 //!
 //! and review the diff. Pass a filter to run only matching cases:
 //! `cargo test --test cases -- match`.
+//!
+//! On Windows, and on Linux with `DESTRIER_CASES_WINE=1` (only the `run/`
+//! cases: each is cross-built with `dst build --target windows` and run
+//! under Wine), a program using a part of the runtime Windows lacks yet
+//! (databases, servers) is skipped, as are the cases of [`NOT_ON_WINDOWS`].
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Cases that cannot pass on Windows, and why.
+const NOT_ON_WINDOWS: &[(&str, &str)] = &[
+    ("run/run_all.dst", "runs POSIX programs (sh)"),
+    ("run/run_program.dst", "runs POSIX programs (sh, echo, ls)"),
+];
+
+/// Cases that cannot pass under Wine, and why.
+const NOT_UNDER_WINE: &[(&str, &str)] = &[(
+    "run/stack_overflow.dst",
+    "Wine keeps no room on a thread's stack for the handler",
+)];
+
+/// What `dst` says when a program uses a part Windows lacks yet.
+const NOT_ON_WINDOWS_YET: &str = "a Windows program cannot use";
+
+/// Whether programs are run under Wine, cross-built for Windows.
+fn under_wine() -> bool {
+    std::env::var_os("DESTRIER_CASES_WINE").is_some()
+}
+
+/// Why `name` is skipped here, if it is.
+fn skipped(name: &str) -> Option<&'static str> {
+    let windows = cfg!(windows) || under_wine();
+    if under_wine() && !name.starts_with("run/") {
+        return Some("only programs are run under Wine");
+    }
+    let lists: &[&[(&str, &str)]] = match (windows, under_wine()) {
+        (false, _) => &[],
+        (true, false) => &[NOT_ON_WINDOWS],
+        (true, true) => &[NOT_ON_WINDOWS, NOT_UNDER_WINE],
+    };
+    lists
+        .iter()
+        .flat_map(|list| list.iter())
+        .find(|(case, _)| *case == name)
+        .map(|(_, why)| *why)
+}
 
 fn main() {
     let filter: Option<String> = std::env::args()
@@ -45,6 +88,7 @@ fn main() {
     cases.sort();
 
     let mut passed = 0;
+    let mut skipped_count = 0;
     let mut failures = Vec::new();
     for case in &cases {
         let name = relative(&root, case);
@@ -53,10 +97,21 @@ fn main() {
         {
             continue;
         }
+        if let Some(why) = skipped(&name) {
+            skipped_count += 1;
+            if !under_wine() || name.starts_with("run/") {
+                println!("skipped {name}: {why}");
+            }
+            continue;
+        }
         match run_case(&root, case, bless) {
             Ok(()) => {
                 passed += 1;
                 println!("ok      {name}");
+            }
+            Err(message) if message.contains(NOT_ON_WINDOWS_YET) => {
+                skipped_count += 1;
+                println!("skipped {name}: {}", message.lines().last().unwrap_or(""));
             }
             Err(message) => {
                 println!("FAILED  {name}");
@@ -68,7 +123,10 @@ fn main() {
     for (name, message) in &failures {
         println!("\n---- {name} ----\n{message}");
     }
-    println!("\n{passed} passed, {} failed", failures.len());
+    println!(
+        "\n{passed} passed, {} failed, {skipped_count} skipped",
+        failures.len()
+    );
     if !failures.is_empty() {
         std::process::exit(1);
     }
@@ -112,6 +170,9 @@ fn dst(root: &Path, command: &str, case: &str) -> Outcome {
 
 /// Runs `dst`, with the pool's thread count set when `threads` is given.
 fn dst_with(root: &Path, command: &str, case: &str, threads: Option<&str>) -> Outcome {
+    if under_wine() && command == "run" {
+        return run_under_wine(root, case, threads);
+    }
     let mut dst = Command::new(env!("CARGO_BIN_EXE_dst"));
     dst.arg(command)
         .arg(case)
@@ -127,6 +188,47 @@ fn dst_with(root: &Path, command: &str, case: &str, threads: Option<&str>) -> Ou
         dst.env("DESTRIER_WEB_LAYER", "1");
     }
     let output = dst.output().expect("the dst binary runs");
+    Outcome {
+        success: output.status.success(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// Cross-builds the case for Windows and runs it under Wine (`wine`, or
+/// DESTRIER_WINE), from the folder `dst run` would run it in.
+fn run_under_wine(root: &Path, case: &str, threads: Option<&str>) -> Outcome {
+    let work = std::env::temp_dir().join(format!("destrier-wine-{}", std::process::id()));
+    std::fs::create_dir_all(&work).expect("the temporary folder is writable");
+    let program = work.join(format!("{}.exe", case.replace('/', "_")));
+    let mut build = Command::new(env!("CARGO_BIN_EXE_dst"));
+    build
+        .args(["build", "--target", "windows", case])
+        .current_dir(root)
+        .env("DESTRIER_DEV_OUTPUT", &program);
+    let name = case.rsplit('/').next().unwrap_or(case);
+    if name.starts_with("browser_") || name.starts_with("page_") {
+        build.env("DESTRIER_WEB_LAYER", "1");
+    }
+    let built = build.output().expect("the dst binary runs");
+    if !built.status.success() {
+        return Outcome {
+            success: false,
+            stdout: String::new(),
+            stderr: String::from_utf8_lossy(&built.stderr).into_owned(),
+        };
+    }
+    let wine = std::env::var("DESTRIER_WINE").unwrap_or_else(|_| "wine".to_string());
+    let mut run = Command::new(wine);
+    run.arg(&program)
+        .current_dir(root)
+        .env("DESTRIER_CHECK_LEAKS", "1")
+        .env("WINEDEBUG", "-all");
+    if let Some(threads) = threads {
+        run.env("DESTRIER_THREADS", threads);
+    }
+    let output = run.output().expect("Wine runs");
+    let _ = std::fs::remove_file(&program);
     Outcome {
         success: output.status.success(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -241,7 +343,10 @@ fn run_program_on(
     match read(&errors_path) {
         Some(expected_errors) => {
             if ran.success {
-                return Err("expected the program to fail, but it succeeded".to_string());
+                return Err(format!(
+                    "expected the program to fail, but it succeeded; it wrote to standard error:\n{}",
+                    ran.stderr
+                ));
             }
             compare("standard error", &expected_errors, &ran.stderr)?;
         }
