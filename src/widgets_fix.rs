@@ -24,10 +24,10 @@
 //! ```
 //!
 //! Tables, `select`s and labelled fields are taken apart into their
-//! widgets (spec item 211). A file is rewritten whole or not at all: an
-//! element or attribute with no widget (a spanning cell, `aria`, a `style`
-//! text...) leaves it as it was, and
-//! `dst fix` names what it kept. Each CSS class becomes a function giving
+//! widgets (spec item 211). An element or attribute with no widget (a
+//! spanning cell, `aria`...) is left as it was, the rest of the file
+//! rewritten all the same, and `dst fix` names what it left (spec item
+//! 221). Each CSS class becomes a function giving
 //! a `Style`, written empty at the end of the file for the look to be
 //! filled in: classes have no meaning off the web.
 
@@ -198,6 +198,8 @@ pub fn migrate(text: &str, folder: &Path) -> Option<Migrated> {
         styles: Vec::new(),
         kept: Vec::new(),
         notes: Vec::new(),
+        left: Vec::new(),
+        left_names: HashSet::new(),
         source: text.to_string(),
         count: 0,
         loose: Vec::new(),
@@ -212,8 +214,9 @@ pub fn migrate(text: &str, folder: &Path) -> Option<Migrated> {
             "a `table`"
         };
         rewriter
-            .kept
+            .left
             .push((span, format!("`{name}` outside {holder}")));
+        rewriter.left_names.insert(name);
     }
     // A widget's name the file also gives something of its own would
     // call that instead.
@@ -236,8 +239,21 @@ pub fn migrate(text: &str, folder: &Path) -> Option<Migrated> {
         return Some(Migrated::Kept(rewriter.kept));
     }
     if rewriter.count == 0 {
-        return None;
+        return (!rewriter.left.is_empty()).then(|| Migrated::Kept(rewriter.left.clone()));
     }
+    // What is left is said first, in the order of the file.
+    let mut notes: Vec<(Span, String)> = std::mem::take(&mut rewriter.left)
+        .into_iter()
+        .map(|(span, why)| {
+            (
+                span,
+                format!("left as an HTML element, to write with widgets by hand: {why}"),
+            )
+        })
+        .collect();
+    notes.append(&mut rewriter.notes);
+    notes.sort_by_key(|(span, _)| span.start);
+    rewriter.notes = notes;
     // The classes' looks, from the site's stylesheets.
     let classes: Vec<String> = rewriter
         .styles
@@ -292,6 +308,11 @@ struct Rewriter {
     kept: Vec<(Span, String)>,
     /// What was rewritten but leaves something to do by hand.
     notes: Vec<(Span, String)>,
+    /// The elements left as they were (no widget for them), with why: the
+    /// rest of the file is rewritten all the same.
+    left: Vec<(Span, String)>,
+    /// The browser names those elements call, kept in its import.
+    left_names: HashSet<String>,
     /// The file's text.
     source: String,
     count: usize,
@@ -390,16 +411,111 @@ impl Rewriter {
         (!self.is_widget(value)).then(|| value.clone())
     }
 
-    /// The function standing for the CSS classes in `value`.
+    /// The style standing for the CSS classes in `value`: written out
+    /// (`"card big"`), chosen by an `if` or `match` whose branches are, or
+    /// with classes made from values (`"card {kind}"`, whose made classes
+    /// are named in a note).
     fn style_of(&mut self, value: &Expression) -> Result<Expression, String> {
-        let ExpressionKind::String(parts) = &value.kind else {
-            return Err("classes that are not written out".to_string());
-        };
-        let [StringPart::Text(classes)] = parts.as_slice() else {
-            return Err("classes that are not written out".to_string());
+        let not_written = || "classes that are not written out".to_string();
+        match &value.kind {
+            ExpressionKind::String(parts) => Ok(self.classes_style(parts, value.span)),
+            ExpressionKind::If {
+                condition,
+                then_block,
+                else_branch: Some(other),
+            } => {
+                let then_block = self.block_style(then_block)?;
+                let other = self.style_of(other)?;
+                Ok(Expression {
+                    kind: ExpressionKind::If {
+                        condition: condition.clone(),
+                        then_block,
+                        else_branch: Some(Box::new(other)),
+                    },
+                    span: value.span,
+                })
+            }
+            ExpressionKind::Block(block) => Ok(Expression {
+                kind: ExpressionKind::Block(self.block_style(block)?),
+                span: value.span,
+            }),
+            ExpressionKind::Match { subject, arms } => {
+                let mut styled = Vec::new();
+                for arm in arms {
+                    let mut arm = arm.clone();
+                    arm.body = self.style_of(&arm.body)?;
+                    styled.push(arm);
+                }
+                Ok(Expression {
+                    kind: ExpressionKind::Match {
+                        subject: subject.clone(),
+                        arms: styled,
+                    },
+                    span: value.span,
+                })
+            }
+            _ => Err(not_written()),
+        }
+    }
+
+    /// A block giving classes, giving their style instead.
+    fn block_style(&mut self, block: &Block) -> Result<Block, String> {
+        let value =
+            block_value(block).ok_or_else(|| "classes that are not written out".to_string())?;
+        let mut block = block.clone();
+        block.statements = vec![Statement::Expression(self.style_of(value)?)];
+        Ok(block)
+    }
+
+    /// The style of a classes text: its written-out classes' functions
+    /// merged, `Style()` when it has none. A class made from a value
+    /// (`"card-{kind}"`) has no function to stand for it: a note names it.
+    fn classes_style(&mut self, parts: &[StringPart], span: Span) -> Expression {
+        let mut template = String::new();
+        let mut holes: Vec<String> = Vec::new();
+        for part in parts {
+            match part {
+                StringPart::Text(text) => template.push_str(text),
+                StringPart::Interpolation(inner) => {
+                    template.push_str(&format!("\u{1}{}\u{1}", holes.len()));
+                    let written = self.source.get(inner.span.start..inner.span.end);
+                    holes.push(written.unwrap_or("...").to_string());
+                }
+            }
+        }
+        let mut written = Vec::new();
+        for word in template.split_whitespace() {
+            if !word.contains('\u{1}') {
+                written.push(word.to_string());
+                continue;
+            }
+            let mut shown = word.to_string();
+            for (index, hole) in holes.iter().enumerate() {
+                shown = shown.replace(&format!("\u{1}{index}\u{1}"), &format!("{{{hole}}}"));
+            }
+            self.notes.push((
+                span,
+                format!(
+                    "the class `{shown}` is made from a value, so it has no style function: \
+                     add its look by hand"
+                ),
+            ));
+        }
+        if written.is_empty() {
+            self.use_name("Style");
+            return call("Style", Vec::new(), span);
+        }
+        self.written_classes(&written, span)
+    }
+
+    /// The functions standing for written-out CSS classes, merged.
+    fn written_classes(&mut self, classes: &[String], span: Span) -> Expression {
+        let value = Expression {
+            kind: ExpressionKind::Unit,
+            span,
         };
         let mut style: Option<Expression> = None;
-        for class in classes.split_whitespace() {
+        for class in classes {
             let mut function: String = class
                 .chars()
                 .map(|c| {
@@ -441,7 +557,7 @@ impl Rewriter {
                 },
             });
         }
-        style.ok_or_else(|| "empty classes".to_string())
+        style.unwrap_or_else(|| call("Style", Vec::new(), span))
     }
 
     /// The `Style` an inline `style` text gives: what has a field goes in
@@ -1329,12 +1445,32 @@ impl Rewriter {
                     return;
                 }
                 let parts = parts_of(arguments);
-                match self.widget(&name, parts, expression.span) {
+                // What a rewrite that fails wrote is taken back.
+                let before = (self.used.len(), self.styles.len(), self.notes.len());
+                let made = self.widget(&name, parts, expression.span);
+                if made.is_err() {
+                    self.used.truncate(before.0);
+                    self.styles.truncate(before.1);
+                    self.notes.truncate(before.2);
+                }
+                match made {
                     Ok(widget) => {
                         *expression = widget;
                         self.count += 1;
                     }
-                    Err(why) => self.kept.push((expression.span, why)),
+                    Err(why) => {
+                        // Left as it is, and the rows, cells or options in
+                        // it with it.
+                        let span = expression.span;
+                        self.loose
+                            .retain(|(inner, _)| inner.start < span.start || span.end < inner.end);
+                        let mut called = Called(self, HashSet::new());
+                        crate::web::visit::Visitor::expression(&mut called, expression);
+                        let names = called.1;
+                        self.left_names.extend(names);
+                        self.left_names.insert(name);
+                        self.left.push((span, why));
+                    }
                 }
             }
             _ => {}
@@ -1387,7 +1523,10 @@ impl Rewriter {
             let names = std::mem::take(&mut import.names);
             let mut kept = Vec::new();
             for name in names {
-                if gone.contains(name.name.as_str()) && name.alias.is_none() {
+                if gone.contains(name.name.as_str())
+                    && name.alias.is_none()
+                    && !self.left_names.contains(&name.name)
+                {
                     continue;
                 }
                 if exported.contains(&name.name) && name.alias.is_none() {
@@ -1844,4 +1983,16 @@ fn respanned(mut expression: Expression, span: Span) -> Expression {
     }
     crate::web::visit::Visitor::expression(&mut Respan(span), &mut expression);
     expression
+}
+
+/// The browser elements an expression calls, by their browser names.
+struct Called<'a>(&'a Rewriter, HashSet<String>);
+
+impl crate::web::visit::Visitor for Called<'_> {
+    fn expression(&mut self, expression: &mut Expression) {
+        crate::web::visit::walk_expression(self, expression);
+        if let Some(name) = self.0.called(expression) {
+            self.1.insert(name);
+        }
+    }
 }
