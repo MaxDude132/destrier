@@ -342,7 +342,10 @@ fn build_from(
     // The native renderer (none for `dst dev`, which rebuilds on each save)
     // is built on a thread of its own while the WebAssembly is.
     let work = driver::WorkDirectory::new().map_err(shown)?;
-    let renderer = work.path.join("renderer");
+    // MinGW names what it links `.exe`.
+    let renderer = work
+        .path
+        .join(format!("renderer{}", std::env::consts::EXE_SUFFIX));
     let cached_renderer = format!("page-{key:016x}.renderer");
     let renderer_wanted = reload.is_none()
         && !app
