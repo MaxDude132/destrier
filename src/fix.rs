@@ -30,7 +30,11 @@ pub fn fix_destrier(path: &Path, text: &str) -> (String, usize) {
         applied += count;
     }
     match crate::widgets_fix::migrate(&text, &root) {
-        Some(crate::widgets_fix::Migrated::Done(migrated, count)) => {
+        Some(crate::widgets_fix::Migrated::Done(migrated, count, notes)) => {
+            for (span, why) in notes {
+                let line = text[..span.start.min(text.len())].matches('\n').count() + 1;
+                eprintln!("note: {}:{line}: {why}", path.display());
+            }
             text = migrated;
             applied += count;
         }

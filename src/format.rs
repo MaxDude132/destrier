@@ -1400,6 +1400,14 @@ impl Formatter<'_> {
             ExpressionKind::Integer(value) if expression.span.start == expression.span.end => {
                 text(value.to_string())
             }
+            ExpressionKind::Float(value) if expression.span.start == expression.span.end => {
+                let written = value.to_string();
+                text(if written.contains(['.', 'e', 'i', 'N']) {
+                    written
+                } else {
+                    format!("{written}.0")
+                })
+            }
             ExpressionKind::Integer(_)
             | ExpressionKind::BigInteger(_)
             | ExpressionKind::Float(_) => text(self.slice(expression.span)),

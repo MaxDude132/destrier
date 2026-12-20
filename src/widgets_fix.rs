@@ -42,7 +42,9 @@ use crate::syntax::*;
 /// What the rewrite gives: the new text and how many calls it rewrote, or
 /// the calls it could not rewrite, with why.
 pub enum Migrated {
-    Done(String, usize),
+    /// The text, the calls rewritten, and notes on what is left to do by
+    /// hand (an inline style's properties with no `Style` field...).
+    Done(String, usize, Vec<(Span, String)>),
     Kept(Vec<(Span, String)>),
 }
 
@@ -195,6 +197,8 @@ pub fn migrate(text: &str, folder: &Path) -> Option<Migrated> {
         used: Vec::new(),
         styles: Vec::new(),
         kept: Vec::new(),
+        notes: Vec::new(),
+        source: text.to_string(),
         count: 0,
         loose: Vec::new(),
     };
@@ -271,7 +275,7 @@ pub fn migrate(text: &str, folder: &Path) -> Option<Migrated> {
     for (class, function) in &rewriter.styles {
         formatted.push_str(&style_function(class, function, looks.get(class)));
     }
-    Some(Migrated::Done(formatted, rewriter.count))
+    Some(Migrated::Done(formatted, rewriter.count, rewriter.notes))
 }
 
 struct Rewriter {
@@ -286,6 +290,10 @@ struct Rewriter {
     styles: Vec<(String, String)>,
     /// What could not be rewritten.
     kept: Vec<(Span, String)>,
+    /// What was rewritten but leaves something to do by hand.
+    notes: Vec<(Span, String)>,
+    /// The file's text.
+    source: String,
     count: usize,
     /// Rows, cells and options not (yet) taken by their table or list.
     loose: Vec<(Span, String)>,
@@ -434,6 +442,108 @@ impl Rewriter {
             });
         }
         style.ok_or_else(|| "empty classes".to_string())
+    }
+
+    /// The `Style` an inline `style` text gives: what has a field goes in
+    /// it, an interpolated whole number of pixels too (`"width: {w}px"`),
+    /// and the rest is named in a note, to carry over by hand.
+    fn inline_style(&mut self, value: &Expression) -> Result<Expression, String> {
+        let ExpressionKind::String(parts) = &value.kind else {
+            return Err("a `style` that is not written out".to_string());
+        };
+        // The text with each interpolation as a mark: \u{1}index\u{1}.
+        let mut template = String::new();
+        let mut holes: Vec<&Expression> = Vec::new();
+        for part in parts {
+            match part {
+                StringPart::Text(text) => template.push_str(text),
+                StringPart::Interpolation(inner) => {
+                    template.push_str(&format!("\u{1}{}\u{1}", holes.len()));
+                    holes.push(inner);
+                }
+            }
+        }
+        let shown = |text: &str| -> String {
+            let mut out = text.to_string();
+            for (index, hole) in holes.iter().enumerate() {
+                let written = self
+                    .source
+                    .get(hole.span.start..hole.span.end)
+                    .unwrap_or("...");
+                out = out.replace(&format!("\u{1}{index}\u{1}"), &format!("{{{written}}}"));
+            }
+            out
+        };
+        let mut written: Vec<String> = Vec::new();
+        let mut given: Vec<(String, Expression)> = Vec::new();
+        let mut left: Vec<String> = Vec::new();
+        for (property, text) in crate::css_styles::inline_declarations(&template) {
+            if !text.contains('\u{1}') {
+                let values = crate::css_styles::declaration(&property, &text);
+                if values.is_empty() {
+                    left.push(format!("{property}: {text}"));
+                }
+                for (name, value) in values {
+                    written.retain(|known| !known.starts_with(&format!("{name} = ")));
+                    written.push(format!("{name} = {value}"));
+                }
+                continue;
+            }
+            // `{w}px` or `{w}` for a field in whole pixels.
+            let hole = text
+                .strip_suffix("px")
+                .unwrap_or(&text)
+                .strip_prefix('\u{1}')
+                .and_then(|rest| rest.strip_suffix('\u{1}'))
+                .and_then(|index| index.parse::<usize>().ok())
+                .and_then(|index| holes.get(index));
+            let field = match crate::css_styles::declaration(&property, "7px").as_slice() {
+                [(name, seven)] if seven == "7" => Some(name.clone()),
+                _ => None,
+            };
+            match (hole, field) {
+                (Some(hole), Some(field)) => given.push((field, (*hole).clone())),
+                _ => left.push(format!("{property}: {}", shown(&text))),
+            }
+        }
+        if !left.is_empty() {
+            self.notes.push((
+                value.span,
+                format!(
+                    "this `style` text has no `Style` field for `{}`: carry it over by hand",
+                    left.join("; ")
+                ),
+            ));
+        }
+        let code = format!("Style({})", written.join(", "));
+        let mut used = Vec::new();
+        crate::css_styles::note_names(&code, &mut used);
+        for name in used {
+            self.use_name(name);
+        }
+        self.use_name("Style");
+        let (program, problems) = parser::parse_as_written(&format!("x = {code}\n"));
+        let style = match program.items.first() {
+            Some(Item::Statement(Statement::Binding { value: style, .. }))
+                if problems.is_empty() =>
+            {
+                style.clone()
+            }
+            _ => return Err("a `style` text".to_string()),
+        };
+        let mut style = respanned(style, Span::at(value.span.start));
+        if let ExpressionKind::Call { arguments, .. } = &mut style.kind {
+            for (name, hole) in given {
+                arguments.retain(|argument| {
+                    argument
+                        .name
+                        .as_ref()
+                        .is_none_or(|known| known.name != name)
+                });
+                arguments.push(named_argument(&name, hole));
+            }
+        }
+        Ok(style)
     }
 
     /// The widget call for the element call `name(...)`.
@@ -1117,7 +1227,11 @@ impl Rewriter {
                 }
                 ("checkbox", "on_check") => "on_change",
                 (_, "children") => "items",
-                (_, "style") => return Err("a `style` text".to_string()),
+                (_, "style") => {
+                    let style = self.inline_style(&value)?;
+                    given.push(("style".to_string(), style));
+                    continue;
+                }
                 ("link", "href") => "to",
                 ("image", "src") => "source",
                 ("image", "alt") => "description",
@@ -1129,6 +1243,23 @@ impl Rewriter {
                 return Err(format!("`{attribute}` on `{widget}`"));
             }
             given.push((renamed.to_string(), value));
+        }
+        // Classes and a `style` text: one style, the text's over the
+        // classes' as in CSS.
+        let mut styles = given.iter().filter(|(name, _)| name == "style").count();
+        while styles > 1 {
+            let first = given
+                .iter()
+                .position(|(name, _)| name == "style")
+                .unwrap_or(0);
+            let (_, base) = given.remove(first);
+            let next = given
+                .iter()
+                .position(|(name, _)| name == "style")
+                .unwrap_or(0);
+            let over = std::mem::replace(&mut given[next].1, boolean(false, span));
+            given[next].1 = merged(base, over);
+            styles -= 1;
         }
         if widget == "checkbox" && !given.iter().any(|(name, _)| name == "checked") {
             given.insert(0, ("checked".to_string(), boolean(false, span)));
@@ -1667,4 +1798,50 @@ fn style_function(
     };
     text.push_str(&format!("fun {function}() -> Style {{\n{body}\n}}\n"));
     text
+}
+
+/// `base.merge(over)`.
+fn merged(base: Expression, over: Expression) -> Expression {
+    let span = base.span;
+    Expression {
+        kind: ExpressionKind::Call {
+            callee: Box::new(Expression {
+                kind: ExpressionKind::Field {
+                    object: Box::new(base),
+                    field: Identifier {
+                        name: "merge".to_string(),
+                        span,
+                    },
+                },
+                span,
+            }),
+            arguments: vec![positional_argument(over)],
+        },
+        span,
+    }
+}
+
+/// Code parsed apart from the file, its places moved to `span`: an empty
+/// one, so the formatter writes its literals from their values and finds
+/// no comments in it.
+fn respanned(mut expression: Expression, span: Span) -> Expression {
+    struct Respan(Span);
+    impl crate::web::visit::Visitor for Respan {
+        fn expression(&mut self, expression: &mut Expression) {
+            crate::web::visit::walk_expression(self, expression);
+            expression.span = self.0;
+            if let ExpressionKind::Field { field, .. } = &mut expression.kind {
+                field.span = self.0;
+            }
+            if let ExpressionKind::Call { arguments, .. } = &mut expression.kind {
+                for argument in arguments {
+                    if let Some(name) = &mut argument.name {
+                        name.span = self.0;
+                    }
+                }
+            }
+        }
+    }
+    crate::web::visit::Visitor::expression(&mut Respan(span), &mut expression);
+    expression
 }

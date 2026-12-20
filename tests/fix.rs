@@ -619,3 +619,38 @@ fun list_of(names: List<String>) -> Ui<String> {
 "#;
     assert_eq!(fix_destrier(&path, before), (after.to_string(), 2));
 }
+
+#[test]
+fn fixes_inline_style_texts_into_styles() {
+    // Issue #241: what has a `Style` field is carried over, an interpolated
+    // number of pixels too, and the classes' style merged under it.
+    let path = place("inline-style");
+    let before = r##"from browser import Html, div
+
+fun view() -> Html<String> {
+    div(style = "color: red; padding: 8px; opacity: 1; line-height: 1.5") { "hi" }
+}
+
+fun meter(filled: Int) -> Html<String> {
+    div(classes = "bar", style = "height: {filled}px; width: {filled}%") { "x" }
+}
+"##;
+    let after = r##"from ui import Ui, Color, Style, column
+
+fun view() -> Ui<String> {
+    column(
+        style = Style(color = Color.hex("#ff0000"), padding = 8, opacity = 1.0, line_height = 1.5),
+    ) { "hi" }
+}
+
+fun meter(filled: Int) -> Ui<String> {
+    column(style = bar_style().merge(Style(height = filled))) { "x" }
+}
+
+// The look of the CSS class "bar", written by `dst fix`: fill it in.
+fun bar_style() -> Style {
+    Style()
+}
+"##;
+    assert_eq!(fix_destrier(&path, before), (after.to_string(), 2));
+}
