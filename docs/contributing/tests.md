@@ -5,6 +5,10 @@ cargo test
 ```
 
 runs everything below. CI also runs `cargo fmt --check` and `cargo clippy -- -D warnings`. Building needs LLVM 18's development files (`sudo apt install llvm-18-dev libpolly-18-dev libzstd-dev` on Ubuntu) and a C compiler. The browser tests also need `clang-18 lld-18 wasi-libc libclang-rt-18-dev-wasm32` and `DESTRIER_WEB_CC=clang-18` when the default `clang` is another version, and the SQL tests run on Postgres, MySQL and MariaDB too when `DESTRIER_POSTGRES_URL`, `DESTRIER_MYSQL_URL` (`mysql://user:password@127.0.0.1:3306/name`) and `DESTRIER_MARIADB_URL` (`mariadb://...`) are set, as in CI. The MySQL and MariaDB tests drop and create again the database their URL names. The Redis tests run when `DESTRIER_REDIS_URL` names a Redis server whose database they may empty (`redis://localhost:6379/15`, as in CI).
+
+The cases run on one worker per core (`DESTRIER_CASES_JOBS=1` runs them one at a time); those whose source names `/tmp` run one after another, since two of them may write the same file.
+
+On a pull request CI runs the Linux jobs, which include Windows programs under Wine and Android programs on Android's C library. The Windows, macOS, iOS simulator and Android emulator jobs run on every push to main, every night, by hand (Actions, CI, Run workflow), and on a pull request with the `all platforms` label.
 ## Case files
 
 Each case is a `.dst` file under `tests/cases`, with one or more expectation files next to it:

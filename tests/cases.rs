@@ -28,6 +28,10 @@
 //! and review the diff. Pass a filter to run only matching cases:
 //! `cargo test --test cases -- match`.
 //!
+//! The cases run on one worker per core (`DESTRIER_CASES_JOBS` names
+//! another count), but for those whose source names `/tmp`: they run one
+//! after another, as two of them may write the same file.
+//!
 //! On Windows every case runs (those starting POSIX programs find Git's
 //! `sh` and `ls` on PATH). On Linux with `DESTRIER_CASES_WINE=1` only the
 //! `run/` cases run, each cross-built with `dst build --target windows` and
@@ -202,9 +206,8 @@ fn main() {
     collect(&root, &mut cases);
     cases.sort();
 
-    let mut passed = 0;
     let mut skipped_count = 0;
-    let mut failures = Vec::new();
+    let mut to_run = Vec::new();
     for case in &cases {
         let name = relative(&root, case);
         if let Some(filter) = &filter
@@ -219,17 +222,58 @@ fn main() {
             }
             continue;
         }
-        match run_case(&root, case, bless) {
-            Ok(()) => {
-                passed += 1;
-                println!("ok      {name}");
-            }
-            Err(message) => {
-                println!("FAILED  {name}");
-                failures.push((name, message));
-            }
-        }
+        to_run.push((name, case));
     }
+
+    // One worker per core (DESTRIER_CASES_JOBS names another count), each
+    // taking the next case from the list. The programs that write under
+    // /tmp, where two of them may use the same file, run one after another
+    // on a lane of their own.
+    let (alone, together): (Vec<_>, Vec<_>) = to_run
+        .into_iter()
+        .partition(|(_, case)| writes_under_tmp(case));
+    let workers = std::env::var("DESTRIER_CASES_JOBS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|&count: &usize| count > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |count| count.get()));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = std::sync::Mutex::new(Vec::new());
+    let report = |name: &String, result: Result<(), String>| {
+        match &result {
+            Ok(()) => println!("ok      {name}"),
+            Err(_) => println!("FAILED  {name}"),
+        }
+        results
+            .lock()
+            .expect("no worker panicked")
+            .push((name.clone(), result));
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for (name, case) in &alone {
+                report(name, run_case(&root, case, bless));
+            }
+        });
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((name, case)) = together.get(index) else {
+                        break;
+                    };
+                    report(name, run_case(&root, case, bless));
+                }
+            });
+        }
+    });
+    let mut results = results.into_inner().expect("no worker panicked");
+    results.sort_by(|left, right| left.0.cmp(&right.0));
+    let passed = results.iter().filter(|(_, result)| result.is_ok()).count();
+    let failures: Vec<(String, String)> = results
+        .into_iter()
+        .filter_map(|(name, result)| result.err().map(|message| (name, message)))
+        .collect();
 
     for (name, message) in &failures {
         println!("\n---- {name} ----\n{message}");
@@ -241,6 +285,12 @@ fn main() {
     if !failures.is_empty() {
         std::process::exit(1);
     }
+}
+
+/// Whether the case's program may write under /tmp (named in its source),
+/// where another case may use the same file.
+fn writes_under_tmp(case: &Path) -> bool {
+    read(case).is_some_and(|source| source.contains("/tmp"))
 }
 
 fn collect(directory: &Path, cases: &mut Vec<PathBuf>) {
