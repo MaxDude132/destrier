@@ -291,6 +291,7 @@ jobs:
         if: matrix.databases
         run: |
           brew tap mongodb/brew
+          brew trust mongodb/brew
           brew install postgresql@17 pgvector mysql redis mongodb/brew/mongodb-community mongosh
           pg="$(brew --prefix postgresql@17)/bin"
           "$pg/initdb" -D "$RUNNER_TEMP/pg" -U postgres --locale-provider=builtin --builtin-locale=C.UTF-8 -E UTF8 > /dev/null

@@ -56,6 +56,14 @@ fn every_function_has_a_readable_symbol() {
     let names: Vec<&str> = symbols
         .lines()
         .filter_map(|line| line.split_whitespace().nth(2))
+        // Mach-O names start with `_` (C's names on macOS).
+        .map(|name| {
+            if cfg!(target_os = "macos") {
+                name.strip_prefix('_').unwrap_or(name)
+            } else {
+                name
+            }
+        })
         .collect();
     let has = |wanted: &dyn Fn(&str) -> bool| names.iter().any(|name| wanted(name));
     assert!(

@@ -3926,7 +3926,14 @@ String *destrier_append_file(String *path, String *contents) {
 String *destrier_delete_file(String *path) {
     if (current_group == NULL) {
         if (unlink(path->bytes) != 0) {
-            return string_from_c(strerror(errno));
+            // macOS answers EPERM for a folder, Linux EISDIR: the same
+            // message everywhere.
+            int error = errno;
+            struct stat seen;
+            if (error == EPERM && stat(path->bytes, &seen) == 0 && S_ISDIR(seen.st_mode)) {
+                error = EISDIR;
+            }
+            return string_from_c(strerror(error));
         }
         return NULL;
     }

@@ -17,6 +17,11 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <time.h>
+// Apple's systems before macOS 14 / iOS 17 lack MSG_NOSIGNAL (SO_NOSIGPIPE
+// is set on each socket there).
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 // TLS from the bundled libraries (tls.c), when `dst` carries them for this
 // system: weak, so that a program links without them and only HTTPS fails.
@@ -430,10 +435,23 @@ static int native_connect(NativeCurl *handle, NativeUrl *url, int64_t deadline) 
     }
     int connected = -1;
     for (struct addrinfo *each = found; each != NULL && connected < 0; each = each->ai_next) {
+#ifdef SOCK_CLOEXEC
         int fd = socket(each->ai_family, each->ai_socktype | SOCK_CLOEXEC, each->ai_protocol);
         if (fd < 0) {
             continue;
         }
+#else
+        // Apple's systems: no SOCK_CLOEXEC, and SIGPIPE turned off per socket.
+        int fd = socket(each->ai_family, each->ai_socktype, each->ai_protocol);
+        if (fd < 0) {
+            continue;
+        }
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+        int quiet = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &quiet, sizeof quiet);
+#endif
+#endif
         int flags = fcntl(fd, F_GETFL, 0);
         fcntl(fd, F_SETFL, flags | O_NONBLOCK);
         int result = connect(fd, each->ai_addr, each->ai_addrlen);
