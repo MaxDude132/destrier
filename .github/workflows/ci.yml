@@ -260,7 +260,16 @@ jobs:
           & "$mysql\bin\mysqld.exe" --initialize-insecure "--datadir=$data\mysql84"
           Start-Process "$mysql\bin\mysqld.exe" -ArgumentList "--datadir=$data\mysql84", '--port=3306', '--mysqlx=OFF' -WindowStyle Hidden
           # MySQL 9 (3308), MariaDB 10.11 (3307) and 11.8 (3309), from their zips.
-          Invoke-WebRequest https://downloads.mysql.com/archives/get/p/23/file/mysql-9.1.0-winx64.zip -OutFile "$data\mysql9.zip"
+          # downloads.mysql.com answers with an HTML page here; the CDN serves the zip itself.
+          $mysql9Urls = @(
+            'https://cdn.mysql.com/archives/mysql-9.1/mysql-9.1.0-winx64.zip',
+            'https://cdn.mysql.com/Downloads/MySQL-9.1/mysql-9.1.0-winx64.zip',
+            'https://dev.mysql.com/get/Downloads/MySQL-9.1/mysql-9.1.0-winx64.zip')
+          foreach ($url in $mysql9Urls) {
+            try { Invoke-WebRequest $url -OutFile "$data\mysql9.zip" -UserAgent 'Mozilla/5.0' -ErrorAction Stop } catch { Write-Host "MySQL 9 from $url failed: $($_.Exception.Message)"; continue }
+            if ((Get-Item "$data\mysql9.zip").Length -gt 50MB) { break }
+            Write-Host "MySQL 9 from $url is not a zip"
+          }
           Expand-Archive "$data\mysql9.zip" "$data\mysql9-files"
           $mysql9 = (Get-ChildItem "$data\mysql9-files" -Directory | Select-Object -First 1).FullName
           & "$mysql9\bin\mysqld.exe" --initialize-insecure "--datadir=$data\mysql9"
