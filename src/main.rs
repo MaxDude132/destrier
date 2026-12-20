@@ -2,7 +2,7 @@
 
 use destrier::diagnostic::render_all;
 use destrier::driver::{self, BuildError};
-use destrier::source::{SourceFile, SourceMap};
+use destrier::source::{SourceFile, SourceMap, shown_path};
 use destrier::{format, graph, json, lexer, lift, modules, parser, tree};
 use std::process::ExitCode;
 
@@ -212,13 +212,13 @@ fn report_coverage(
     if let Some(folder) = HTML_FOLDER.get() {
         let folder = std::path::Path::new(folder);
         std::fs::create_dir_all(folder)
-            .map_err(|error| format!("cannot create `{}`: {error}", folder.display()))?;
+            .map_err(|error| format!("cannot create `{}`: {error}", shown_path(folder)))?;
         for (name, page) in coverage.html() {
             let path = folder.join(name);
             std::fs::write(&path, page)
-                .map_err(|error| format!("cannot write `{}`: {error}", path.display()))?;
+                .map_err(|error| format!("cannot write `{}`: {error}", shown_path(&path)))?;
         }
-        eprintln!("wrote {}", folder.join("index.html").display());
+        eprintln!("wrote {}", shown_path(&folder.join("index.html")));
     }
     Ok(())
 }
@@ -300,7 +300,7 @@ fn build_page(path: &str, options: destrier::frontend::StaticOptions) -> ExitCod
             for note in &built.notes {
                 eprintln!("{note}");
             }
-            println!("built {}", folder.display());
+            println!("built {}", shown_path(&folder));
             ExitCode::SUCCESS
         }
         Err(report) => {
@@ -930,7 +930,7 @@ fn format_files(arguments: &[String]) -> ExitCode {
     let mut failed = false;
     let mut unformatted = false;
     for file in files {
-        let shown = file.display().to_string();
+        let shown = shown_path(&file);
         let text = match std::fs::read_to_string(&file) {
             Ok(text) => text,
             Err(error) => {
@@ -983,7 +983,7 @@ fn fix_files(paths: &[String]) -> ExitCode {
     }
     let mut failed = false;
     for file in files {
-        let shown = file.display().to_string();
+        let shown = shown_path(&file);
         let text = match std::fs::read_to_string(&file) {
             Ok(text) => text,
             Err(error) => {
@@ -1156,7 +1156,7 @@ fn make_migrations(arguments: &[String]) -> ExitCode {
         if let Err(error) = std::fs::create_dir_all(&migrations.folder) {
             eprintln!(
                 "error: cannot create `{}`: {error}",
-                migrations.folder.display()
+                shown_path(&migrations.folder)
             );
             return ExitCode::FAILURE;
         }
@@ -1165,10 +1165,10 @@ fn make_migrations(arguments: &[String]) -> ExitCode {
                 .folder
                 .join(format!("{}.{}", file.name, modules::EXTENSION));
             if let Err(error) = std::fs::write(&target, &file.text) {
-                eprintln!("error: cannot write `{}`: {error}", target.display());
+                eprintln!("error: cannot write `{}`: {error}", shown_path(&target));
                 return ExitCode::FAILURE;
             }
-            println!("{}: wrote {}", migrations.short, target.display());
+            println!("{}: wrote {}", migrations.short, shown_path(&target));
             if file.todo {
                 println!("  replace each TODO_ value in it with the value existing rows get");
             }

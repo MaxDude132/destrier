@@ -260,15 +260,15 @@ jobs:
           & "$mysql\bin\mysqld.exe" --initialize-insecure "--datadir=$data\mysql84"
           Start-Process "$mysql\bin\mysqld.exe" -ArgumentList "--datadir=$data\mysql84", '--port=3306', '--mysqlx=OFF' -WindowStyle Hidden
           # MySQL 9 (3308), MariaDB 10.11 (3307) and 11.8 (3309), from their zips.
-          # downloads.mysql.com answers with an HTML page here; the CDN serves the zip itself.
-          $mysql9Urls = @(
-            'https://cdn.mysql.com/archives/mysql-9.1/mysql-9.1.0-winx64.zip',
-            'https://cdn.mysql.com/Downloads/MySQL-9.1/mysql-9.1.0-winx64.zip',
-            'https://dev.mysql.com/get/Downloads/MySQL-9.1/mysql-9.1.0-winx64.zip')
-          foreach ($url in $mysql9Urls) {
-            try { Invoke-WebRequest $url -OutFile "$data\mysql9.zip" -UserAgent 'Mozilla/5.0' -ErrorAction Stop } catch { Write-Host "MySQL 9 from $url failed: $($_.Exception.Message)"; continue }
-            if ((Get-Item "$data\mysql9.zip").Length -gt 50MB) { break }
-            Write-Host "MySQL 9 from $url is not a zip"
+          # The newest MySQL 9, as the Linux job's mysql:9 image: the CDN serves the zip
+          # (downloads.mysql.com answers with an HTML page here).
+          foreach ($minor in 9..1) {
+            $name = "mysql-9.$minor.0-winx64.zip"
+            foreach ($url in @("https://cdn.mysql.com/Downloads/MySQL-9.$minor/$name", "https://cdn.mysql.com/archives/mysql-9.$minor/$name")) {
+              try { Invoke-WebRequest $url -OutFile "$data\mysql9.zip" -UserAgent 'Mozilla/5.0' -ErrorAction Stop } catch { continue }
+              if ((Get-Item "$data\mysql9.zip").Length -gt 50MB) { break }
+            }
+            if ((Test-Path "$data\mysql9.zip") -and (Get-Item "$data\mysql9.zip").Length -gt 50MB) { Write-Host "MySQL from $url"; break }
           }
           Expand-Archive "$data\mysql9.zip" "$data\mysql9-files"
           $mysql9 = (Get-ChildItem "$data\mysql9-files" -Directory | Select-Object -First 1).FullName

@@ -393,6 +393,55 @@ static inline int destrier_win_connect(int fd, const struct sockaddr *to, int le
 }
 #define connect destrier_win_connect
 
+// "localhost" names ::1 first on Windows, and a refused connection there
+// takes about two seconds (Windows sends the SYN again before it gives up),
+// while servers such as Redis listen on 127.0.0.1 only: IPv4 goes first.
+// The answers are copied (one block each, freed by the freeaddrinfo below),
+// so the list Windows made is never relinked.
+static inline int destrier_win_getaddrinfo(const char *node, const char *service,
+                                           const struct addrinfo *hints,
+                                           struct addrinfo **found) {
+    struct addrinfo *system = NULL;
+    int result = getaddrinfo(node, service, hints, &system);
+    if (result != 0) {
+        return result;
+    }
+    bool local = node != NULL && _stricmp(node, "localhost") == 0;
+    struct addrinfo *first = NULL, **end = &first;
+    for (int round = 0; round < 2; round++) {
+        for (struct addrinfo *each = system; each != NULL; each = each->ai_next) {
+            bool ipv4 = each->ai_family == AF_INET;
+            if (local ? (round == 0) != ipv4 : round == 1) {
+                continue;
+            }
+            struct addrinfo *copy = malloc(sizeof *copy + each->ai_addrlen);
+            if (copy == NULL) {
+                continue;
+            }
+            *copy = *each;
+            copy->ai_canonname = NULL;
+            copy->ai_addr = (struct sockaddr *)(copy + 1);
+            memcpy(copy->ai_addr, each->ai_addr, each->ai_addrlen);
+            copy->ai_next = NULL;
+            *end = copy;
+            end = &copy->ai_next;
+        }
+    }
+    freeaddrinfo(system);
+    *found = first;
+    return first == NULL ? EAI_MEMORY : 0;
+}
+
+static inline void destrier_win_freeaddrinfo(struct addrinfo *list) {
+    while (list != NULL) {
+        struct addrinfo *next = list->ai_next;
+        free(list);
+        list = next;
+    }
+}
+#define getaddrinfo destrier_win_getaddrinfo
+#define freeaddrinfo destrier_win_freeaddrinfo
+
 static inline int destrier_win_accept(int fd, struct sockaddr *from, socklen_t *length) {
     SOCKET made = accept((SOCKET)fd, from, length);
     if (made == INVALID_SOCKET) {
