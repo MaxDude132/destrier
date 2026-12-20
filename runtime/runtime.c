@@ -14561,3 +14561,110 @@ int32_t destrier_main(void (*script)(void), int32_t argument_count, char **argum
     return destrier_finish();
 #endif
 }
+
+#ifdef DESTRIER_ANDROID_APP
+// ----- An Android app (`dst bundle --target android`) ---------------------------------
+//
+// The program is the library `libmain.so`, which SDL's Android activity loads
+// beside `libSDL3.so` and starts by calling `SDL_main` on a thread of its own.
+// What the program prints goes to Android's log (`adb logcat -s destrier`),
+// and its files, `save`/`load` included, to the app's own folders.
+
+#include <android/log.h>
+#include <dlfcn.h>
+
+// Copies what is written to `fd` (a pipe's read end) into Android's log, a
+// line at a time, as `priority`.
+typedef struct AndroidLogPipe {
+    int fd;
+    int priority;
+} AndroidLogPipe;
+
+static void *android_log_lines(void *given) {
+    AndroidLogPipe pipe_ = *(AndroidLogPipe *)given;
+    free(given);
+    char line[4096];
+    size_t used = 0;
+    for (;;) {
+        ssize_t got = read(pipe_.fd, line + used, sizeof line - 1 - used);
+        if (got <= 0) {
+            break;
+        }
+        used += (size_t)got;
+        char *start = line;
+        char *end;
+        while ((end = memchr(start, '\n', used - (size_t)(start - line))) != NULL) {
+            *end = '\0';
+            __android_log_write(pipe_.priority, "destrier", start);
+            start = end + 1;
+        }
+        used -= (size_t)(start - line);
+        memmove(line, start, used);
+        if (used == sizeof line - 1) {
+            line[used] = '\0';
+            __android_log_write(pipe_.priority, "destrier", line);
+            used = 0;
+        }
+    }
+    return NULL;
+}
+
+static void android_log_into(int fd, int priority) {
+    int ends[2];
+    if (pipe(ends) != 0) {
+        return;
+    }
+    dup2(ends[1], fd);
+    close(ends[1]);
+    AndroidLogPipe *given = malloc(sizeof *given);
+    given->fd = ends[0];
+    given->priority = priority;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, android_log_lines, given) == 0) {
+        pthread_detach(thread);
+    } else {
+        free(given);
+    }
+}
+
+// The app's folders, from SDL (loaded already by the activity).
+static void android_app_folders(void) {
+    void *sdl = dlopen("libSDL3.so", RTLD_NOW | RTLD_NOLOAD);
+    if (sdl == NULL) {
+        sdl = dlopen("libSDL3.so", RTLD_NOW);
+    }
+    if (sdl == NULL) {
+        return;
+    }
+    const char *(*internal)(void) = (const char *(*)(void))dlsym(sdl,
+                                                                 "SDL_GetAndroidInternalStoragePath");
+    const char *(*cache)(void) = (const char *(*)(void))dlsym(sdl, "SDL_GetAndroidCachePath");
+    const char *files = internal != NULL ? internal() : NULL;
+    const char *temporary = cache != NULL ? cache() : NULL;
+    if (files != NULL) {
+        setenv("HOME", files, 0);
+        setenv("DESTRIER_APP_DATA", files, 0);
+        if (chdir(files) != 0) {
+            fprintf(stderr, "cannot enter the app's folder %s\n", files);
+        }
+    }
+    if (temporary != NULL) {
+        setenv("TMPDIR", temporary, 0);
+    }
+}
+
+__attribute__((visibility("default"))) int SDL_main(int count, char **arguments) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    setvbuf(stderr, NULL, _IOLBF, 0);
+    android_log_into(1, ANDROID_LOG_INFO);
+    android_log_into(2, ANDROID_LOG_WARN);
+    android_app_folders();
+    // The program's own `main` (code generation names it so).
+    extern int main(int, char **);
+    char *name[] = {"app", NULL};
+    int code = main(count > 0 ? count : 1, count > 0 ? arguments : name);
+    fflush(stdout);
+    fflush(stderr);
+    return code;
+}
+#endif

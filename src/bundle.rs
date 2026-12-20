@@ -9,7 +9,14 @@
 //!   which puts the app in the person's menu;
 //! - on Windows (or from Linux or macOS with `--target windows`), a folder
 //!   `<name>-windows` holding `<name>.exe`, its icon and version inside it,
-//!   with the DLLs beside it.
+//!   with the DLLs beside it;
+//! - with `--target android`, `<name>.apk` (and with `--aab` an App Bundle
+//!   for Google Play): see src/android_bundle.rs.
+//!
+//! The name, id, version and icon may also be written in the project's
+//! `destrier.toml`, under `[bundle]`, and the developer's signing key under
+//! `[bundle.android]` (`keystore`, `key_alias`, `version_code`); options
+//! given to `dst bundle` win.
 //!
 //! The program's images, models, fonts and sounds are in it already
 //! (`asset`). The libraries are the ones the program loads (graphics.c and
@@ -22,7 +29,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const USAGE: &str = "usage: dst bundle [--name <name>] [--icon <icon.png>] [--id <id>] \
-                     [--version <1.0.0>] [--target windows] <app.dst>";
+                     [--version <1.0.0>] [--target windows|android] [--abi arm64|x86_64] \
+                     [--aab] [--keystore <file> --key-alias <alias>] <app.dst>";
 
 struct Settings {
     path: String,
@@ -32,6 +40,16 @@ struct Settings {
     version: String,
     /// Cross-built for Windows (`--target windows`).
     windows: bool,
+    /// For Android phones (`--target android`).
+    android: bool,
+    /// Only this processor (`--abi`), else both.
+    abi: Option<destrier::android::Abi>,
+    /// Also an App Bundle for Google Play (`--aab`).
+    app_bundle: bool,
+    keystore: Option<String>,
+    key_alias: Option<String>,
+    /// `[bundle.android]`'s `version_code`.
+    version_code: Option<u32>,
 }
 
 pub fn run(arguments: &[String]) -> ExitCode {
@@ -40,12 +58,18 @@ pub fn run(arguments: &[String]) -> ExitCode {
         name: None,
         icon: None,
         id: None,
-        version: "1.0.0".to_string(),
+        version: String::new(),
         // A layout named for tests is that system's, whatever this one is.
         windows: match std::env::var("DESTRIER_BUNDLE_LAYOUT").as_deref() {
             Ok("macos" | "linux") => false,
             _ => cfg!(windows),
         },
+        android: false,
+        abi: None,
+        app_bundle: false,
+        keystore: None,
+        key_alias: None,
+        version_code: None,
     };
     let mut index = 0;
     while index < arguments.len() {
@@ -54,6 +78,36 @@ pub fn run(arguments: &[String]) -> ExitCode {
         match option {
             "--target" if value.as_deref() == Some("windows") => {
                 settings.windows = true;
+                index += 1;
+            }
+            "--target" if value.as_deref() == Some("android") => {
+                settings.android = true;
+                settings.windows = false;
+                index += 1;
+            }
+            "--abi" => {
+                let abi = match value.as_deref() {
+                    Some("arm64") | Some("arm64-v8a") => destrier::android::Abi::Arm64,
+                    Some("x86_64") => destrier::android::Abi::X86_64,
+                    _ => {
+                        eprintln!("error: `--abi` is `arm64` or `x86_64`\n{USAGE}");
+                        return ExitCode::from(2);
+                    }
+                };
+                settings.abi = Some(abi);
+                index += 1;
+            }
+            "--aab" => settings.app_bundle = true,
+            "--keystore" | "--key-alias" => {
+                let Some(value) = value else {
+                    eprintln!("error: `{option}` needs a value\n{USAGE}");
+                    return ExitCode::from(2);
+                };
+                if option == "--keystore" {
+                    settings.keystore = Some(value);
+                } else {
+                    settings.key_alias = Some(value);
+                }
                 index += 1;
             }
             "--name" | "--icon" | "--id" | "--version" => {
@@ -83,6 +137,31 @@ pub fn run(arguments: &[String]) -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     }
+    if (settings.abi.is_some() || settings.app_bundle) && !settings.android {
+        eprintln!("error: `--abi` and `--aab` are for `--target android`\n{USAGE}");
+        return ExitCode::from(2);
+    }
+    if let Err(problem) = read_project(&mut settings) {
+        eprintln!("error: {problem}");
+        return ExitCode::FAILURE;
+    }
+    if settings.version.is_empty() {
+        settings.version = "1.0.0".to_string();
+    }
+    if settings.android {
+        return match android_bundle(&settings) {
+            Ok(made) => {
+                for file in made {
+                    println!("bundled {}", destrier::source::shown_path(&file));
+                }
+                ExitCode::SUCCESS
+            }
+            Err(problem) => {
+                eprintln!("error: {problem}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match bundle(&settings) {
         Ok(made) => {
             println!("bundled {}", destrier::source::shown_path(&made));
@@ -93,6 +172,145 @@ pub fn run(arguments: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Fills what the options left out from the `[bundle]` section of the
+/// project's `destrier.toml` (the one beside the app, or above it).
+fn read_project(settings: &mut Settings) -> Result<(), String> {
+    let source = Path::new(&settings.path);
+    let start = source
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let Some(project) = destrier::packages::find_manifest(start) else {
+        return Ok(());
+    };
+    let manifest = project.join(destrier::packages::MANIFEST);
+    let shown = destrier::source::shown_path(&manifest);
+    let text = std::fs::read_to_string(&manifest).map_err(|error| error.to_string())?;
+    let document = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|error| format!("{shown}: {error}"))?;
+    let Some(bundle) = document.get("bundle").and_then(|item| item.as_table_like()) else {
+        return Ok(());
+    };
+    let folder = project;
+    let text_of = |table: &dyn toml_edit::TableLike, key: &str| -> Result<Option<String>, String> {
+        match table.get(key) {
+            None => Ok(None),
+            Some(item) => item
+                .as_str()
+                .map(|text| Some(text.to_string()))
+                .ok_or_else(|| format!("{shown}: `{key}` in `[bundle]` must be text")),
+        }
+    };
+    // A path in the file is from the file's folder; `~/` is the home folder.
+    let path_of = |text: String| -> String {
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+        if let (Some(rest), Some(home)) = (text.strip_prefix("~/"), home) {
+            return PathBuf::from(home).join(rest).to_string_lossy().into_owned();
+        }
+        if Path::new(&text).is_absolute() {
+            text
+        } else {
+            folder.join(text).to_string_lossy().into_owned()
+        }
+    };
+    if settings.name.is_none() {
+        settings.name = text_of(bundle, "name")?;
+    }
+    if settings.id.is_none() {
+        settings.id = text_of(bundle, "id")?;
+    }
+    if settings.version.is_empty() {
+        settings.version = text_of(bundle, "version")?.unwrap_or_default();
+    }
+    if settings.icon.is_none() {
+        settings.icon = text_of(bundle, "icon")?.map(path_of);
+    }
+    if let Some(android) = bundle.get("android").and_then(|item| item.as_table_like()) {
+        if settings.keystore.is_none() {
+            settings.keystore = text_of(android, "keystore")?.map(path_of);
+        }
+        if settings.key_alias.is_none() {
+            settings.key_alias = text_of(android, "key_alias")?;
+        }
+        if let Some(code) = android.get("version_code") {
+            let code = code
+                .as_integer()
+                .filter(|code| *code > 0 && *code <= 2_100_000_000)
+                .ok_or_else(|| {
+                    format!("{shown}: `version_code` in `[bundle.android]` must be a whole number above 0")
+                })?;
+            settings.version_code = Some(code as u32);
+        }
+    }
+    Ok(())
+}
+
+/// `dst bundle --target android`.
+fn android_bundle(settings: &Settings) -> Result<Vec<PathBuf>, String> {
+    let source = Path::new(&settings.path);
+    let stem = source
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .ok_or_else(|| format!("`{}` is not a file", settings.path))?;
+    let name = settings.name.clone().unwrap_or_else(|| title_of(&stem));
+    let icon = match &settings.icon {
+        Some(path) => Some(read_icon(Path::new(path))?),
+        None => None,
+    };
+    let id = settings
+        .id
+        .clone()
+        .unwrap_or_else(|| format!("org.destrier.{}", stem.replace('-', "_").to_lowercase()));
+    if !destrier::android_bundle::is_application_id(&id) {
+        return Err(format!(
+            "`{id}` is not an Android application id: two or more parts separated by `.`, \
+             each starting with a letter, then letters, digits and `_` (like \
+             `com.example.tasks`); give one with --id or `id` in `[bundle]`"
+        ));
+    }
+    let signing = match (&settings.keystore, &settings.key_alias) {
+        (Some(keystore), Some(alias)) => Some(destrier::android_bundle::Signing {
+            keystore: PathBuf::from(keystore),
+            alias: alias.clone(),
+        }),
+        (None, None) => None,
+        _ => {
+            return Err("signing needs both the keystore and the key's alias (`keystore` and \
+                 `key_alias` in `[bundle.android]`, or --keystore and --key-alias)"
+                .to_string());
+        }
+    };
+    if let Some(signing) = &signing
+        && !signing.keystore.is_file()
+    {
+        return Err(format!(
+            "the keystore {} does not exist",
+            destrier::source::shown_path(&signing.keystore)
+        ));
+    }
+    let folder = source
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    destrier::android_bundle::bundle(&destrier::android_bundle::Request {
+        source,
+        folder,
+        stem: &stem,
+        name: &name,
+        id: &id,
+        version: &settings.version,
+        version_code: settings.version_code,
+        icon: icon.as_ref().map(|icon| icon.bytes.as_slice()),
+        abis: match settings.abi {
+            Some(abi) => vec![abi],
+            None => destrier::android::Abi::ALL.to_vec(),
+        },
+        app_bundle: settings.app_bundle,
+        signing,
+    })
 }
 
 /// The kind of bundle: the system's own, or the one DESTRIER_BUNDLE_LAYOUT

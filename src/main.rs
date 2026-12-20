@@ -47,6 +47,7 @@ Usage: dst <command> <file.dst>
        dst migrations make [--name label] <file.dst>
        dst build --target web [--api <url> | --data <folder> [--copy-data]]
                 [--site <url>] <file.dst>
+       dst build --target windows|android|android-x86_64 <file.dst>
        dst dev [--port 8000] [--target web] <file.dst>
        dst bundle [--name <name>] [--icon <icon.png>] [--id <id>]
                   [--version <1.0.0>] <app.dst>
@@ -74,7 +75,9 @@ Commands:
            --api <url> or --data <folder> answers the pages' fetches while
            they are rendered, so each path's HTML holds its content;
            --copy-data copies the data folder into the site; --site gives
-           the site's address, for absolute canonical links on redirects
+           the site's address, for absolute canonical links on redirects;
+           --target windows, android (phones) or android-x86_64 (the
+           emulator) builds the program for that system
   dev      Build a page (or a server with a frontend), serve it, and rebuild
            and reload it each time one of its files is saved; an app of the
            graphics module opens its window instead, closed and opened again
@@ -125,6 +128,17 @@ fn main() -> ExitCode {
     // How `dst debug` builds the program it debugs.
     if std::env::var("DESTRIER_PROBES").is_ok_and(|probes| probes == "debug") {
         destrier::probes::set_mode(destrier::probes::Mode::Debug);
+    }
+    // Every program built for Android and run here, for the test suites on
+    // a Linux that runs Android programs (docs/android.md): `x86_64`, or
+    // `arm64` on an ARM Linux.
+    if let Ok(abi) = std::env::var("DESTRIER_RUN_ON_ANDROID") {
+        let abi = if abi == "arm64" {
+            destrier::android::Abi::Arm64
+        } else {
+            destrier::android::Abi::X86_64
+        };
+        driver::cross_build_for_android(abi);
     }
     run_with(std::env::args().skip(1).collect())
 }
@@ -399,8 +413,23 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
                 let forwarded = vec!["build".to_string(), path.to_string()];
                 return run_with(forwarded);
             }
-            (Some(other), _) if !["web", "native", "windows"].contains(&other) => {
-                eprintln!("error: unknown target `{other}`: use `web`, `native` or `windows`");
+            // A program for Android phones (or, `android-x86_64`, the
+            // emulator), with the Android NDK.
+            (Some(target), [path]) if destrier::android::Abi::from_target(target).is_some() => {
+                if let Some(abi) = destrier::android::Abi::from_target(target) {
+                    driver::cross_build_for_android(abi);
+                }
+                let forwarded = vec!["build".to_string(), path.to_string()];
+                return run_with(forwarded);
+            }
+            (Some(other), _)
+                if !["web", "native", "windows"].contains(&other)
+                    && destrier::android::Abi::from_target(other).is_none() =>
+            {
+                eprintln!(
+                    "error: unknown target `{other}`: use `web`, `native`, `windows`, `android` \
+                     or `android-x86_64`"
+                );
                 return ExitCode::from(2);
             }
             _ => {
