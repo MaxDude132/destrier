@@ -38,7 +38,7 @@
 //! names another) and run on Android: with `DESTRIER_CASES_ANDROID=adb`, on
 //! the device or emulator `adb` reaches, from a copy of `tests/cases` there;
 //! with any other value, here, on a system that runs Android programs (Linux
-//! with Android's `/system` folder, see docs/android.md).
+//! with Android's `/system` folder, see docs/tools/phones.md).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

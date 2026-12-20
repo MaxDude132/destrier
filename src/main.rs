@@ -130,7 +130,7 @@ fn main() -> ExitCode {
         destrier::probes::set_mode(destrier::probes::Mode::Debug);
     }
     // Every program built for Android and run here, for the test suites on
-    // a Linux that runs Android programs (docs/android.md): `x86_64`, or
+    // a Linux that runs Android programs (docs/tools/phones.md): `x86_64`, or
     // `arm64` on an ARM Linux.
     if let Ok(abi) = std::env::var("DESTRIER_RUN_ON_ANDROID") {
         let abi = if abi == "arm64" {

@@ -11,7 +11,7 @@
 //! SDL3 for Android, wgpu-native for Android and bundletool are downloaded
 //! once into the cache folder (checked against their SHA-256), unless
 //! DESTRIER_ANDROID_LIBRARIES names a folder holding them (see
-//! docs/tools/android.md).
+//! docs/tools/phones.md).
 //!
 //! Signing is the developer's: an APK is signed with the key the project's
 //! `destrier.toml` (`[bundle.android]`) or `--keystore` names, else with
@@ -122,14 +122,11 @@ fn bundle_in(request: &Request, sdk: &Sdk, work: &Path) -> Result<Vec<PathBuf>, 
     std::fs::create_dir_all(&resources).map_err(|error| format!("cannot write {error}"))?;
     let manifest = work.join("AndroidManifest.xml");
     std::fs::write(&manifest, manifest_text(request)).map_err(|error| error.to_string())?;
-    let compiled_icon = match request.icon {
-        Some(icon) => Some(compile_icon(sdk, icon, work)?),
-        None => None,
-    };
+    let compiled = compile_resources(sdk, request.icon, work)?;
     let mut made = Vec::new();
     let apk = request.folder.join(format!("{}.apk", request.stem));
     let linked = work.join("linked");
-    link_resources(sdk, &manifest, compiled_icon.as_deref(), &linked, false)?;
+    link_resources(sdk, &manifest, &compiled, &linked, false)?;
     let unsigned = work.join("unsigned.apk");
     write_zip(&unsigned, &apk_entries(&linked, &files)?)?;
     let aligned = work.join("aligned.apk");
@@ -148,13 +145,15 @@ fn bundle_in(request: &Request, sdk: &Sdk, work: &Path) -> Result<Vec<PathBuf>, 
     made.push(apk);
     if request.app_bundle {
         let Some(signing) = &request.signing else {
-            return Err("an App Bundle for Google Play is signed with your own upload key: \
+            return Err(
+                "an App Bundle for Google Play is signed with your own upload key: \
                  name it in destrier.toml (`[bundle.android]` keystore and key_alias) or with \
                  --keystore and --key-alias"
-                .to_string());
+                    .to_string(),
+            );
         };
         let linked = work.join("linked-proto");
-        link_resources(sdk, &manifest, compiled_icon.as_deref(), &linked, true)?;
+        link_resources(sdk, &manifest, &compiled, &linked, true)?;
         let module = work.join("base.zip");
         write_zip(&module, &module_entries(&linked, &files)?)?;
         let bundletool = libraries.bundletool()?;
@@ -224,7 +223,7 @@ fn manifest_text(request: &Request) -> String {
         android:hasCode="true"
         android:extractNativeLibs="false"
         android:hardwareAccelerated="true"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        android:theme="@style/DestrierTheme">
         <activity
             android:name="org.libsdl.app.SDLActivity"
             android:exported="true"
@@ -266,7 +265,9 @@ pub fn is_application_id(id: &str) -> bool {
     parts.len() >= 2
         && parts.iter().all(|part| {
             let mut letters = part.chars();
-            letters.next().is_some_and(|first| first.is_ascii_alphabetic())
+            letters
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic())
                 && letters.all(|letter| letter.is_ascii_alphanumeric() || letter == '_')
         })
 }
@@ -279,19 +280,37 @@ fn escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// The icon compiled by aapt2 (`mipmap/ic_launcher.png`).
-fn compile_icon(sdk: &Sdk, icon: &[u8], work: &Path) -> Result<PathBuf, String> {
-    let folder = work.join("res").join("mipmap-xxxhdpi");
-    std::fs::create_dir_all(&folder).map_err(|error| format!("cannot write {error}"))?;
-    let png = folder.join("ic_launcher.png");
-    std::fs::write(&png, icon).map_err(|error| error.to_string())?;
-    let compiled = work.join("icon.zip");
+/// The app's theme: the system's, without a title bar, and with the app
+/// kept out of the status and navigation bars (Android 15 would draw it
+/// under them, edge to edge).
+const STYLES: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="DestrierTheme" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
+    </style>
+</resources>
+"#;
+
+/// The resources compiled by aapt2: the theme, and the icon
+/// (`mipmap/ic_launcher.png`) when there is one.
+fn compile_resources(sdk: &Sdk, icon: Option<&[u8]>, work: &Path) -> Result<PathBuf, String> {
+    let res = work.join("res");
+    let values = res.join("values");
+    std::fs::create_dir_all(&values).map_err(|error| format!("cannot write {error}"))?;
+    std::fs::write(values.join("styles.xml"), STYLES).map_err(|error| error.to_string())?;
+    if let Some(icon) = icon {
+        let folder = res.join("mipmap-xxxhdpi");
+        std::fs::create_dir_all(&folder).map_err(|error| format!("cannot write {error}"))?;
+        std::fs::write(folder.join("ic_launcher.png"), icon).map_err(|error| error.to_string())?;
+    }
+    let compiled = work.join("resources.zip");
     run(
         Command::new(sdk.tool("aapt2"))
             .arg("compile")
+            .arg("--dir")
+            .arg(&res)
             .arg("-o")
-            .arg(&compiled)
-            .arg(&png),
+            .arg(&compiled),
         "aapt2 compile",
     )?;
     Ok(compiled)
@@ -302,7 +321,7 @@ fn compile_icon(sdk: &Sdk, icon: &[u8], work: &Path) -> Result<PathBuf, String> 
 fn link_resources(
     sdk: &Sdk,
     manifest: &Path,
-    icon: Option<&Path>,
+    compiled: &Path,
     into: &Path,
     proto: bool,
 ) -> Result<(), String> {
@@ -320,9 +339,7 @@ fn link_resources(
     if proto {
         link.arg("--proto-format");
     }
-    if let Some(icon) = icon {
-        link.arg(icon);
-    }
+    link.arg(compiled);
     run(&mut link, "aapt2 link")
 }
 
@@ -337,7 +354,10 @@ struct Entry {
 fn apk_entries(linked: &Path, files: &Path) -> Result<Vec<Entry>, String> {
     let mut entries = Vec::new();
     // The manifest first, as Android's tools write it.
-    entries.push(entry("AndroidManifest.xml", &linked.join("AndroidManifest.xml"))?);
+    entries.push(entry(
+        "AndroidManifest.xml",
+        &linked.join("AndroidManifest.xml"),
+    )?);
     for (name, path) in walk(linked)? {
         if name != "AndroidManifest.xml" {
             entries.push(entry(&name, &path)?);
@@ -557,8 +577,20 @@ fn debug_key() -> Result<Signing, String> {
                 .args(["-genkeypair", "-keystore"])
                 .arg(&keystore)
                 .args(["-storepass", "android", "-keypass", "android"])
-                .args(["-alias", "androiddebugkey", "-keyalg", "RSA", "-keysize", "2048"])
-                .args(["-validity", "10000", "-dname", "CN=Android Debug,O=Android,C=US"]),
+                .args([
+                    "-alias",
+                    "androiddebugkey",
+                    "-keyalg",
+                    "RSA",
+                    "-keysize",
+                    "2048",
+                ])
+                .args([
+                    "-validity",
+                    "10000",
+                    "-dname",
+                    "CN=Android Debug,O=Android,C=US",
+                ]),
             "keytool",
         )?;
     }
@@ -621,7 +653,9 @@ impl Sdk {
                        \"platforms;android-35\"`, and set ANDROID_HOME to its folder";
         let sdk = crate::android::sdk().ok_or(missing)?;
         let build_tools = newest(&sdk.join("build-tools"), |folder| {
-            folder.join(if cfg!(windows) { "aapt2.exe" } else { "aapt2" }).is_file()
+            folder
+                .join(if cfg!(windows) { "aapt2.exe" } else { "aapt2" })
+                .is_file()
         })
         .ok_or_else(|| format!("the Android SDK at {} has no build tools", sdk.display()))?;
         let platform = newest(&sdk.join("platforms"), |folder| {
@@ -825,7 +859,11 @@ fn unzip(zip: &Path, into: &Path) -> Result<(), String> {
         )
     } else {
         run(
-            Command::new("unzip").args(["-q", "-o"]).arg(zip).arg("-d").arg(into),
+            Command::new("unzip")
+                .args(["-q", "-o"])
+                .arg(zip)
+                .arg("-d")
+                .arg(into),
             "unzip",
         )
     }

@@ -1,0 +1,64 @@
+#!/bin/sh
+# The tests run on an Android emulator (CI's `android emulator` job, or any
+# device `adb` reaches): the programs of tests/cases, cross-built and run
+# there, then an app bundled as an APK, installed, started and tapped.
+#
+#     scripts/android-emulator-tests.sh
+#
+# Needs `dst` built (target/debug/dst), the Android SDK (ANDROID_HOME) and
+# NDK, and an emulator or phone on `adb`. The app's screen is saved as
+# target/android-app.png.
+set -eu
+
+adb wait-for-device
+abi=$(adb shell getprop ro.product.cpu.abi | tr -d '\r')
+case "$abi" in
+    x86_64) target=android-x86_64 ;;
+    arm64-v8a) target=android ;;
+    *) echo "no Destrier programs for $abi"; exit 1 ;;
+esac
+
+# The programs of tests/cases.
+DESTRIER_CASES_ANDROID=adb DESTRIER_ANDROID_TARGET=$target cargo test --test cases
+
+# The app: built, installed and started.
+work=$(mktemp -d)
+cp tests/android/tap.dst "$work/"
+case "$abi" in
+    x86_64) only=x86_64 ;;
+    *) only=arm64 ;;
+esac
+target/debug/dst bundle --target android --abi "$only" --id org.destrier.tap "$work/tap.dst"
+adb install -r "$work/tap.apk"
+adb logcat -c
+adb shell am start -W -n org.destrier.tap/org.libsdl.app.SDLActivity
+sleep 8
+if ! adb shell pidof org.destrier.tap >/dev/null; then
+    echo "the app is not running:"
+    adb logcat -d | tail -100
+    exit 1
+fi
+# A tap on the button (at the window's top left, below the status bar), in
+# pixels: the density's scale times its place in the app.
+density=$(adb shell wm density | sed -n 's/.*: \([0-9]*\).*/\1/p' | tail -1 | tr -d '\r')
+top=$(adb shell dumpsys window | sed -n 's/.*statusBars.*frame=\[[0-9]*,[0-9]*\]\[[0-9]*,\([0-9]*\)\].*/\1/p' | head -1 | tr -d '\r')
+x=$((60 * density / 160))
+y=$((${top:-0} + 44 * density / 160))
+adb shell input tap "$x" "$y"
+sleep 2
+adb shell input tap "$x" "$y"
+sleep 2
+adb exec-out screencap -p > target/android-app.png
+adb logcat -d -s destrier:* > "$work/log.txt" || true
+cat "$work/log.txt"
+if ! grep -q "tapped 2" "$work/log.txt"; then
+    echo "the app did not get the taps; its log:"
+    adb logcat -d | grep -iE "destrier|SDL|wgpu|DEBUG|AndroidRuntime" | tail -150
+    exit 1
+fi
+if adb logcat -d | grep -q "FATAL EXCEPTION\|Fatal signal"; then
+    echo "the app crashed:"
+    adb logcat -d | tail -150
+    exit 1
+fi
+echo "the app runs on Android, and taps reach it"

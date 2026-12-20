@@ -184,7 +184,7 @@ fn cross_archive(
                         break;
                     };
                     let object = objects.join(format!("{index}.o"));
-                    let output = std::process::Command::new(&compiler)
+                    let output = std::process::Command::new(compiler)
                         .args(["-c", "-O2", "-w", "-Iruntime"])
                         .args(flags)
                         .args(["-Iruntime/mbedtls/include", "-Iruntime/mbedtls/library"])
@@ -222,7 +222,7 @@ fn cross_archive(
         );
     }
     let _ = std::fs::remove_file(archive);
-    let status = std::process::Command::new(&archiver)
+    let status = std::process::Command::new(archiver)
         .arg("rcs")
         .arg(archive)
         .args((0..sources.len()).map(|index| objects.join(format!("{index}.o"))))

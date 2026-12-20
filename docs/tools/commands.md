@@ -12,6 +12,8 @@
 | `dst dev [--port 8000] page.dst` | Builds a page, serves it at `http://127.0.0.1:8000/`, and rebuilds it and reloads the browser each time one of its files is saved. Given a server with `Server(frontend = ...)`, builds and runs the server instead, restarting it on each save; the server serves the page. Reloads are sent from the next port (8001). A server is optimized less than by `dst build` (`DESTRIER_OPTIMIZE=light`), to restart sooner |
 | `dst dev app.dst` | For an [app](../library/graphics.md) of the `graphics` module: builds it, opens its window, and builds it again on each save of its files (its `.dst` files and those `asset` reads), closing the window and opening the new one. `--target web` serves its page instead, as for a page |
 | `dst bundle [--name N] [--icon icon.png] [--id id] [--version v] app.dst` | Builds an app ready to hand out, with the libraries it loads: on macOS `N.app`, on Linux the folder `app-linux/` with a menu entry and `install.sh` (see [Shipping apps](../library/graphics.md#shipping-apps)) |
+| `dst build --target android tool.dst` | Builds the program for Android phones (`android-x86_64`: for the emulator), with the Android NDK (see [Phones](phones.md)) |
+| `dst bundle --target android [--aab] app.dst` | Builds an Android app, `app.apk` (and with `--aab` an App Bundle for Google Play), signed with your key from `destrier.toml` or the debug key (see [Phones](phones.md)) |
 | `dst coverage [--lcov file] [--html folder] file.dst [arguments]` | Runs the program like `dst run`, counting how many times each line of code runs, then prints which lines ran, per file, on standard error; `--lcov` also writes them in the LCOV format, `--html` as a report to open in a browser (see [Debugging and coverage](debugging.md#coverage)) |
 | `dst debug` | The debugger, for editors: speaks the Debug Adapter Protocol on standard input and output, and builds and runs the file an editor's `launch` names (see [Debugging and coverage](debugging.md)) |
 | `dst --version` | The version; nightly builds add their commit and date |
@@ -90,6 +92,10 @@ For programs built by `dst`:
 | `DESTRIER_CHECK_LEAKS=1` | Fails the program at exit if a value was never freed (used by the tests) |
 | `DESTRIER_FRAME_POINTERS=0` | Set when running `dst build` or `dst run`: builds the program without frame pointers, a few percent faster on code that is mostly calls to tiny functions, but no longer readable by profilers' call graphs (see [profiling](profiling.md)) |
 | `DESTRIER_COVERAGE_FILE=path` | Set by `dst coverage`: where a program built with coverage counters writes them when it ends |
+| `ANDROID_NDK_HOME=folder`, `ANDROID_HOME=folder` | The Android NDK and SDK, for `--target android` (see [Phones](phones.md)) |
+| `DESTRIER_ANDROID_LIBRARIES=folder` | SDL3 and wgpu-native for Android, for `dst bundle --target android` offline, instead of downloading them |
+| `DESTRIER_ANDROID_KEYSTORE_PASSWORD`, `DESTRIER_ANDROID_KEY_PASSWORD` | The passwords of your Android signing key, for `dst bundle --target android` |
+| `DESTRIER_RUN_ON_ANDROID=x86_64` | `dst run` and `dst test` build programs for Android and run them here, on a Linux given Android's system files (see [Testing on Android](phones.md#testing-on-android)) |
 | `DESTRIER_GRAPHICS_LIBRARIES=folders` | Where apps look first for SDL3 and wgpu-native, and where `dst bundle` takes them from (folders separated by `:`) |
 | `DESTRIER_GRAPHICS_CAPTURE=shot.png`, `DESTRIER_GRAPHICS_FRAMES=n` | An app draws `n` frames off screen and writes the last one to a PNG (see [graphics](../library/graphics.md#running-apps)) |
 | `DESTRIER_SOUND_CAPTURE=heard.wav` | What a program plays is mixed into a WAV file instead of the speakers (see [sound](../library/sound.md#running)) |

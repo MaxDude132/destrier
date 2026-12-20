@@ -208,7 +208,10 @@ fn read_project(settings: &mut Settings) -> Result<(), String> {
     let path_of = |text: String| -> String {
         let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
         if let (Some(rest), Some(home)) = (text.strip_prefix("~/"), home) {
-            return PathBuf::from(home).join(rest).to_string_lossy().into_owned();
+            return PathBuf::from(home)
+                .join(rest)
+                .to_string_lossy()
+                .into_owned();
         }
         if Path::new(&text).is_absolute() {
             text
@@ -278,9 +281,11 @@ fn android_bundle(settings: &Settings) -> Result<Vec<PathBuf>, String> {
         }),
         (None, None) => None,
         _ => {
-            return Err("signing needs both the keystore and the key's alias (`keystore` and \
+            return Err(
+                "signing needs both the keystore and the key's alias (`keystore` and \
                  `key_alias` in `[bundle.android]`, or --keystore and --key-alias)"
-                .to_string());
+                    .to_string(),
+            );
         }
     };
     if let Some(signing) = &signing

@@ -124,10 +124,14 @@ const WINDOWS_SQL_LIBRARY: &[u8] =
 
 /// The same libraries for Android programs, one archive per processor,
 /// compiled by the NDK's Clang (empty when `dst` was built without it).
-const ANDROID_ARM64_SQL_LIBRARY: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/libdestrier_bundled_android_arm64.a"));
-const ANDROID_X86_64_SQL_LIBRARY: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/libdestrier_bundled_android_x86_64.a"));
+const ANDROID_ARM64_SQL_LIBRARY: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/libdestrier_bundled_android_arm64.a"
+));
+const ANDROID_X86_64_SQL_LIBRARY: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/libdestrier_bundled_android_x86_64.a"
+));
 
 /// mimalloc, compiled when `dst` was built: every native program allocates
 /// its objects with it (runtime/mimalloc/README.md).

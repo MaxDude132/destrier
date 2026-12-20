@@ -79,6 +79,21 @@ jobs:
           - group: wine
             tests: --test cases
             wine: true
+          # The same tests with every program built for Android (Android 10,
+          # x86_64) and run on Android's C library and dynamic linker, taken
+          # from the emulator's system image (scripts/android-system.sh):
+          # Android's kernel is Linux. The `android emulator` job runs them
+          # on the emulator itself.
+          - group: android language
+            tests: --test cases --test examples
+            android: true
+          - group: android runtime
+            tests: --test parallel --test mail --test server --test stores --test storage --test uploads --test oauth --test server_auth --test http --test log --test testing
+            android: true
+          - group: android sql
+            tests: --test sql --test migrations --test admin --test redis
+            databases: true
+            android: true
           - group: runtime
             tests: --lib --bins --test parallel --test mail --test bundle --test packages --test server --test examples --test graphics --test stores --test storage --test uploads --test oauth --test server_auth --test sound --test http --test graph_properties
             graphics: true
@@ -157,10 +172,60 @@ jobs:
             echo "DESTRIER_CASES_WINE=1"
           } >> "$GITHUB_ENV"
           WINEPREFIX="$RUNNER_TEMP/wine" WINEDEBUG=-all "$wine" wineboot -i || true
+      - name: Let the runner run Android programs
+        if: matrix.android
+        run: |
+          sudo apt-get install -y gdisk
+          sudo scripts/android-system.sh "$RUNNER_TEMP/android-system"
+          {
+            echo "DESTRIER_RUN_ON_ANDROID=x86_64"
+            echo "DESTRIER_CASES_ANDROID=1"
+          } >> "$GITHUB_ENV"
       - run: cargo test --no-fail-fast ${{ matrix.tests }}
       - name: Doc tests
         if: matrix.group == 'runtime'
         run: cargo test --doc
+
+  # The programs of tests/cases run on the Android emulator (Android 14,
+  # x86_64), then an app made with `dst bundle --target android`, installed
+  # and tapped (scripts/android-emulator-tests.sh). The runner's Android SDK
+  # and NDK build them.
+  android-emulator:
+    name: test (android emulator)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
+      CARGO_PROFILE_TEST_OPT_LEVEL: 1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install LLVM 18
+        run: sudo apt-get update && sudo apt-get install -y $LLVM_PACKAGES
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build dst
+        run: cargo build && cargo test --no-run --test cases
+      - name: Let the emulator use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: scripts/android-emulator-tests.sh
+      - name: The app's screen
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-app
+          path: target/android-app.png
+          if-no-files-found: ignore
 
   # dst built and tested on Windows, the same test groups as on Linux:
   # LLVM's own Windows build for the compiler, MinGW-w64's GCC (MSYS2) for

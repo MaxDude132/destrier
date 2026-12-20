@@ -1,6 +1,6 @@
 #!/bin/sh
 # Lets this Linux (x86_64) run Android programs, for the tests (see
-# docs/tools/android.md): Android's `/system` and its runtime APEX
+# docs/tools/phones.md): Android's `/system` and its runtime APEX
 # (`/apex/com.android.runtime`, Bionic and the dynamic linker), taken from
 # the emulator's system image, at the paths Android programs look for them.
 # Programs then run as on a phone, on this kernel, which is Android's too.
