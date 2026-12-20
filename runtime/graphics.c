@@ -44,6 +44,18 @@ typedef WGPUBool (*WGPUProcDevicePoll)(WGPUDevice device, WGPUBool wait,
                                        WGPUSubmissionIndex const *index);
 #endif
 
+// The fonts, glyphs and atlas are shared: measuring text (`text_size`,
+// which a program may call from many threads of its pool at once) and
+// picking take this lock. (A page runs on one thread.)
+#ifndef DESTRIER_WEB
+static pthread_mutex_t graphics_shared_lock = PTHREAD_MUTEX_INITIALIZER;
+#define GRAPHICS_SHARED_LOCK() pthread_mutex_lock(&graphics_shared_lock)
+#define GRAPHICS_SHARED_UNLOCK() pthread_mutex_unlock(&graphics_shared_lock)
+#else
+#define GRAPHICS_SHARED_LOCK() ((void)0)
+#define GRAPHICS_SHARED_UNLOCK() ((void)0)
+#endif
+
 #define STB_IMAGE_IMPLEMENTATION
 #define STB_IMAGE_STATIC
 #define STBI_ONLY_PNG
@@ -2299,6 +2311,7 @@ double destrier_graphics_measure(String *text, String *font_bytes, double size, 
                                  double line_height, double spacing, int64_t part_word) {
     int64_t part = small_value(part_word);
     int32_t number = 0;
+    GRAPHICS_SHARED_LOCK();
     GraphicsText text_of = {
         .font = graphics_font(font_bytes, &number),
         .font_number = number,
@@ -2312,6 +2325,7 @@ double destrier_graphics_measure(String *text, String *font_bytes, double size, 
     };
     double measured_width = 0, measured_height = 0;
     graphics_text_walk(&text_of, NULL, NULL, &measured_width, &measured_height);
+    GRAPHICS_SHARED_UNLOCK();
     return part == 0 ? measured_width : measured_height;
 }
 
@@ -3064,6 +3078,7 @@ void destrier_graphics_requests(String *text) {
 int64_t destrier_graphics_pick(List *list, List *files, double width, double height, double x,
                                double y) {
     static GraphicsFrame frame;
+    GRAPHICS_SHARED_LOCK();
     List *kept = graphics_images_list;
     graphics_images_list = files;
     graphics_no_images = 1;
@@ -3116,6 +3131,7 @@ int64_t destrier_graphics_pick(List *list, List *files, double width, double hei
             }
         }
     }
+    GRAPHICS_SHARED_UNLOCK();
     return found >= 0 ? found : -1;
 }
 
