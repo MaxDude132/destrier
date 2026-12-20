@@ -2670,7 +2670,7 @@ fun draw(ticks: Ticks) -> Scene<Msg> {
 }
 
 fun timers(ticks: Ticks) -> List<Every<Msg>> {
-    if ticks.count < 3 { [Every(40, Msg.Tick)] } else { [] }
+    if ticks.count < 3 { [Every(20, Msg.Tick)] } else { [] }
 }
 
 fun update(ticks: Ticks, message: Msg) -> Step<Ticks, Msg> {
@@ -2685,7 +2685,8 @@ App(Ticks(), draw, update, every = timers, run = [after(300, Msg.Done)]).start()
 "#,
     )
     .unwrap();
-    // Three ticks of 40 ms, then none (the state stops asking); the
+    // Three ticks of 20 ms (well within 200 ms where timers are coarse,
+    // as on Windows), then none (the state stops asking); the
     // `after` comes at 300 ms.
     let shown = app(&work, "tick.dst", r#"[{"sleep": 200}, {"sleep": 300}]"#);
     assert!(
