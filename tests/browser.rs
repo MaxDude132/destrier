@@ -2999,3 +2999,49 @@ App("not asked", view, update, run = [persist(answered)]).start()
     let shown = page(&work, "kept.dst", "[]");
     assert!(shown.last().unwrap().contains("kept: false"), "{shown:?}");
 }
+
+#[test]
+fn a_scroll_area_in_a_page_glides_after_a_flick_and_stops_at_its_end() {
+    // Issue #248: a flick up glides on (the runtime's own timers), stops
+    // at the end of the list, and a tap then buys the row under it.
+    if !tools() {
+        return;
+    }
+    let work = work("scroll-area");
+    std::fs::write(
+        work.join("scroll.dst"),
+        r##"from graphics import App, Scene, Step, Color, Drawing, scene, scroll_area, rectangle, title
+
+fun row(index: Int) -> Drawing<Int> {
+    rectangle(0.0, index.to_float() * 40.0, 300.0, 38.0, fill = Color.hex("#e8dcc0"), on_click = index)
+}
+
+fun draw(state: Int) -> Scene<Int> {
+    scene {
+        scroll_area("monks", 0.0, 50.0, 300.0, 200.0, content_height = 800.0, items = (0..20).to_list().map(row))
+    }
+}
+
+fun update(state: Int, bought: Int) -> Step<Int, Int> {
+    Step(bought, [title("bought {bought}")])
+}
+
+App(0, draw, update, title = "shop").start()
+"##,
+    )
+    .unwrap();
+    let shown = app(
+        &work,
+        "scroll.dst",
+        r#"[{"drag":[100,240,100,60,3]},{"sleep":40},{"sleep":2500},{"sleep":60},{"click":[100,110]}]"#,
+    );
+    let sum = |line: &str| line.rsplit("sum ").next().unwrap().to_string();
+    // The drag moved the rows; the glide went on after it; then it stopped.
+    assert_ne!(sum(&shown[0]), sum(&shown[1]), "{shown:?}");
+    assert_ne!(sum(&shown[1]), sum(&shown[2]), "{shown:?}");
+    assert_eq!(sum(&shown[3]), sum(&shown[4]), "{shown:?}");
+    // At the end (600 down), (100, 110) is on row 16; the flick bought
+    // nothing.
+    assert!(shown[4].starts_with("title shop | "), "{}", shown[4]);
+    assert!(shown[5].starts_with("title bought 16 | "), "{}", shown[5]);
+}

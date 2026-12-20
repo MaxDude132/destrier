@@ -1336,3 +1336,68 @@ App(0, draw, update, width = 128, height = 128).start()
         .count();
     assert!(dark > 40, "no shadow under the letter ({dark} dark pixels)");
 }
+
+#[test]
+fn a_scroll_area_draws_what_it_holds_where_it_is_scrolled() {
+    // Issue #248: rows of 16 pixels, red then blue in turn, in an area 32
+    // pixels tall at y = 16, scrolled to 8 as the app starts.
+    let work = work("scroll-area");
+    std::fs::write(
+        work.join("scroll.dst"),
+        r##"from graphics import App, Scene, Step, Color, Drawing, scene, scroll_area, rectangle, scroll_to
+
+enum Msg {
+    Nothing
+}
+
+fun row(index: Int) -> Drawing<Msg> {
+    color = if index % 2 == 0 { Color.hex("#ff0000") } else { Color.hex("#0000ff") }
+    rectangle(0.0, index.to_float() * 16.0, 64.0, 16.0, fill = color)
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    scene(background = Color.hex("#000000")) {
+        scroll_area("rows", 0.0, 16.0, 64.0, 32.0, content_height = 160.0, items = (0..10).to_list().map(row))
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 64, height = 64, run = [scroll_to("rows", y = 8.0)]).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "scroll.dst", 2) else {
+        return;
+    };
+    // Outside the area: nothing.
+    assert!(
+        shot.at(32, 8)[0] < 20 && shot.at(32, 8)[2] < 20,
+        "above {:?}",
+        shot.at(32, 8)
+    );
+    assert!(
+        shot.at(32, 56)[0] < 20 && shot.at(32, 56)[2] < 20,
+        "below {:?}",
+        shot.at(32, 56)
+    );
+    // Scrolled by 8: the first row's last half (red) from 16 to 24, then
+    // the second (blue) to 40, then red again.
+    assert!(
+        near(shot.at(32, 20), [255, 0, 0], 20),
+        "first row {:?}",
+        shot.at(32, 20)
+    );
+    assert!(
+        near(shot.at(32, 30), [0, 0, 255], 20),
+        "second row {:?}",
+        shot.at(32, 30)
+    );
+    assert!(
+        near(shot.at(32, 44), [255, 0, 0], 20),
+        "third row {:?}",
+        shot.at(32, 44)
+    );
+}

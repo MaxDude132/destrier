@@ -319,6 +319,60 @@ The runtime packs the images a frame draws into one texture (an atlas of 2048 by
 
 `clip(x, y, width, height) { ... }` draws its items only inside that rectangle: what goes past it is cut off, as in a list that scrolls, and clicks outside it do not reach them. A clip in a group is moved, turned and scaled with it (as the box around it, when turned). Clips inside clips cut to both. `corner_radius` rounds its corners: what it holds is also cut to that outline (turned and scaled as drawn), as a card with round corners cuts the picture in it.
 
+### Scroll areas
+
+`scroll_area(id, x, y, width, height, content_width, content_height) { ... }` is a clip whose items scroll: they are drawn from the area's top left corner, moved up (and left) by how far it is scrolled, from 0 to the content's size less the area's (`content_width` and `content_height` are the area's own by default: no scrolling that way). The runtime keeps where each area is, by its `id`, so the app's state holds nothing for it:
+
+- a finger or the mouse dragging it moves it once it went more than 10 pixels; let go while moving, it goes on, slowing down, and stops at either end;
+- a press inside it clicks a drawing (`on_click`) only when let go without that drag, so a flick over a list of buttons buys nothing;
+- the wheel or a touchpad over it moves it, and `on_wheel` does not hear it (outside every area, it does);
+- the command `scroll_to(id, x, y)` moves it there (as far as it goes), `x` or `y` left as it is when not given.
+
+```destrier
+from graphics import App, Scene, Step, Color, Drawing, scene, scroll_area, rectangle, label, scroll_to
+
+enum Msg {
+    Hire { monk: Int }
+    Back
+}
+
+fun monk(index: Int) -> Drawing<Msg> {
+    rectangle(0.0, index.to_float() * 48.0, 320.0, 44.0, fill = Color.hex("#e8dcc0"), on_click = Msg.Hire(index))
+}
+
+fun draw(hired: List<Int>) -> Scene<Msg> {
+    scene {
+        label("Monks", 16.0, 8.0, on_click = Msg.Back)
+        scroll_area("monks", 0.0, 40.0, 320.0, 400.0, content_height = 30.0 * 48.0, items = (0..30).to_list().map(monk))
+    }
+}
+
+fun update(hired: List<Int>, message: Msg) -> Step<List<Int>, Msg> {
+    match message {
+        Msg.Hire { monk } => Step(hired.append(monk))
+        // Back to the top of the list.
+        Msg.Back => Step(hired, [scroll_to("monks", y = 0.0)])
+    }
+}
+
+none_yet: List<Int> = []
+test = App(none_yet, draw, update).test()
+// A flick up: the list goes on to its end (in a test, at once); no monk hired.
+flicked = test.drag(160.0, 400.0, 160.0, 100.0, steps = 3)
+print(flicked.scroll_offset("monks").y)
+// A tap hires the monk under it.
+print(flicked.tap(160.0, 60.0).state)
+print(flicked.tap(30.0, 15.0).scroll_offset("monks").y)
+```
+
+```text output
+1040.0
+[22]
+0.0
+```
+
+In a test, `drag(from_x, from_y, to_x, to_y, steps)` presses, moves and lets go (a glide ends at once), `scroll_offset(id)` says where an area is, and a click inside an area needs `tap` (pressed and let go).
+
 ### Clicks
 
 Each 2D shape takes `on_click = message`, and so does each 3D solid and model. A click (pointer down) goes to the **topmost** item under the pointer that has an `on_click`, whatever its group's place, then to `on_pointer_down` if the app has one. 2D shapes without `on_click` let clicks through.

@@ -1347,8 +1347,15 @@ async function runApp(instance, memory, root, settings) {
     send(kind === "pointer_move" ? `${kind}\n${x}\n${y}` : `${kind}\n${x}\n${y}\n${happened.button + 1}`);
     requestAnimationFrame(show);
   };
-  canvas.addEventListener("pointerdown", pointer("pointer_down"));
+  const pressed = pointer("pointer_down");
+  canvas.addEventListener("pointerdown", (happened) => {
+    // A drag (a scroll area's) goes on outside the canvas until let go.
+    if (happened.pointerId !== undefined) canvas.setPointerCapture?.(happened.pointerId);
+    pressed(happened);
+  });
   canvas.addEventListener("pointerup", pointer("pointer_up"));
+  // The browser took the touch (or it ended oddly): let go there.
+  canvas.addEventListener("pointercancel", pointer("pointer_up"));
   canvas.addEventListener("pointermove", pointer("pointer_move"));
   // In pixels (lines and pages turned into pixels); positive y scrolls down.
   canvas.addEventListener("wheel", (happened) => {
