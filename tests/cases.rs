@@ -127,7 +127,16 @@ fn under_wine() -> bool {
 }
 
 /// Cases that cannot pass in the iOS simulator, and why.
-const NOT_ON_IOS: &[(&str, &str)] = &[];
+const NOT_ON_IOS: &[(&str, &str)] = &[
+    (
+        "run/run_all.dst",
+        "starts programs (sh), which iOS has not and apps may not start",
+    ),
+    (
+        "run/run_program.dst",
+        "starts programs (echo, sh), which iOS has not and apps may not start",
+    ),
+];
 
 /// How programs are run on Android, cross-built for it, if they are.
 #[derive(Clone, Copy, PartialEq)]

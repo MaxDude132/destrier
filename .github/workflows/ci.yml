@@ -292,8 +292,12 @@ jobs:
         run: |
           brew tap mongodb/brew
           brew trust mongodb/brew
-          brew install postgresql@17 pgvector mysql redis mongodb/brew/mongodb-community mongosh
+          brew install postgresql@17 mysql redis mongodb/brew/mongodb-community mongosh
           pg="$(brew --prefix postgresql@17)/bin"
+          # pgvector built for this Postgres (Homebrew's is for its newest).
+          git clone --quiet --depth 1 --branch v0.8.0 https://github.com/pgvector/pgvector.git "$RUNNER_TEMP/pgvector"
+          make -C "$RUNNER_TEMP/pgvector" PG_CONFIG="$pg/pg_config" > /dev/null
+          make -C "$RUNNER_TEMP/pgvector" PG_CONFIG="$pg/pg_config" install > /dev/null
           "$pg/initdb" -D "$RUNNER_TEMP/pg" -U postgres --locale-provider=builtin --builtin-locale=C.UTF-8 -E UTF8 > /dev/null
           "$pg/pg_ctl" -D "$RUNNER_TEMP/pg" -l "$RUNNER_TEMP/pg.log" start
           "$pg/psql" -U postgres -c "CREATE USER destrier WITH PASSWORD 'secret' CREATEDB;"
