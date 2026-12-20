@@ -86,9 +86,11 @@ fn a_linux_bundle_holds_the_app_its_libraries_and_a_menu_entry() {
     assert!(entry.contains("Icon=spinning_cube\n"), "{entry}");
     // install.sh copies the folder and writes the entry with its paths.
     let data = work.join("data");
+    // A path a shell keeps as it is (Windows' backslashes would not be).
+    let shown = data.display().to_string().replace('\\', "/");
     let installed = Command::new("sh")
         .arg(folder.join("install.sh"))
-        .env("XDG_DATA_HOME", &data)
+        .env("XDG_DATA_HOME", &shown)
         .output()
         .expect("sh runs");
     assert!(
@@ -100,11 +102,11 @@ fn a_linux_bundle_holds_the_app_its_libraries_and_a_menu_entry() {
     let program = data.join("spinning_cube/spinning_cube");
     assert!(program.is_file());
     assert!(
-        entry.contains(&format!("Exec={}\n", program.display())),
+        entry.contains(&format!("Exec={shown}/spinning_cube/spinning_cube\n")),
         "{entry}"
     );
     assert!(
-        entry.contains(&format!("Icon={}.png\n", program.display())),
+        entry.contains(&format!("Icon={shown}/spinning_cube/spinning_cube.png\n")),
         "{entry}"
     );
     // The program itself runs from the bundle: it is the app, built.

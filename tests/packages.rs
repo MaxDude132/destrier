@@ -49,7 +49,7 @@ impl Place {
         git(&repository, &["add", "-A"]);
         git(&repository, &["commit", "-q", "--allow-empty", "-m", tag]);
         git(&repository, &["tag", "-f", tag]);
-        repository.display().to_string()
+        repository.display().to_string().replace('\\', "/")
     }
 
     fn dst(&self, arguments: &[&str]) -> Output {

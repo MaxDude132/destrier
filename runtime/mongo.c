@@ -1270,7 +1270,7 @@ done:
 static void mongo_close(Mongo *mongo) {
     destrier_tls_end(mongo->tls);
     if (mongo->socket >= 0) {
-        close(mongo->socket);
+        socket_close(mongo->socket);
     }
     free(mongo->received);
     free(mongo->database);
@@ -1379,7 +1379,7 @@ static char *mongo_connect(Database *database, Connection *connection) {
         if (mongo->socket >= 0) {
             destrier_tls_end(mongo->tls);
             mongo->tls = NULL;
-            close(mongo->socket);
+            socket_close(mongo->socket);
             mongo->socket = -1;
         }
         free(failure);
@@ -2026,7 +2026,7 @@ static _Noreturn void sql_fail(Lexer *lexer, const char *what) {
         lexer->failure = text_format("MongoDB cannot run this statement: %s near `%.30s`", what,
                                      lexer->at);
     }
-    longjmp(*lexer->fail, 1);
+    destrier_longjmp(*lexer->fail, 1);
 }
 
 static void lex(Lexer *lexer) {
@@ -2626,7 +2626,7 @@ static char *parse_statement(const char *text, Parsed *parsed) {
     memset(parsed, 0, sizeof(Parsed));
     jmp_buf fail;
     Lexer lexer = {.at = text, .fail = &fail};
-    if (setjmp(fail) != 0) {
+    if (destrier_setjmp(fail) != 0) {
         free(lexer.text.bytes);
         return lexer.failure;
     }
@@ -2855,7 +2855,7 @@ static _Noreturn void build_fail(Builder *builder, char *message) {
     } else {
         free(message);
     }
-    longjmp(*builder->fail, 1);
+    destrier_longjmp(*builder->fail, 1);
 }
 
 static const char *stage_key(Stages *stages, char out[16]) {
@@ -6247,7 +6247,7 @@ static char *mongo_statement(Mongo *mongo, Parsed *parsed, List *parameters, Cel
     builder->meta = mongo_meta(mongo);
     builder->fail = &fail;
     char *failure = NULL;
-    if (setjmp(fail) != 0) {
+    if (destrier_setjmp(fail) != 0) {
         failure = builder->failure != NULL ? builder->failure : copy_text("the statement failed");
         for (size_t index = 0; index < builder->inserting_count; index++) {
             destrier_release(builder->inserting[index]);

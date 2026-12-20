@@ -10,11 +10,19 @@
 // Connections are pooled per URL: a command takes an idle one, or opens one,
 // and gives it back when the answer is read; a broken one is closed.
 
+#ifndef DESTRIER_WINDOWS
 #include <netdb.h>
+#endif
 #include <stdarg.h>
+#ifndef DESTRIER_WINDOWS
 #include <netinet/in.h>
+#endif
+#ifndef DESTRIER_WINDOWS
 #include <netinet/tcp.h>
+#endif
+#ifndef DESTRIER_WINDOWS
 #include <poll.h>
+#endif
 #include <pthread.h>
 
 typedef struct DestrierTls DestrierTls;
@@ -306,7 +314,7 @@ static void rd_close(Redis *redis) {
         destrier_tls_end(redis->tls);
     }
     if (redis->socket >= 0) {
-        close(redis->socket);
+        socket_close(redis->socket);
     }
     free(redis->received);
     free(redis->out.bytes);
@@ -627,7 +635,7 @@ static int rd_socket(RdAddress *address, char **failure) {
             break;
         }
         last_error = errno;
-        close(fd);
+        socket_close(fd);
         fd = -1;
     }
     freeaddrinfo(found);

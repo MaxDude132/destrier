@@ -45,7 +45,7 @@ pub fn fix_destrier(path: &Path, text: &str) -> (String, usize) {
                 let line = text[..span.start.min(text.len())].matches('\n').count() + 1;
                 eprintln!(
                     "note: {}:{line}: kept the HTML elements of this file: {why}",
-                    path.display()
+                    crate::source::shown_path(path)
                 );
             }
         }
@@ -116,7 +116,7 @@ pub fn fix_markdown(path: &Path, text: &str) -> (String, usize) {
 /// The edits of the diagnostics that fall inside the entry file, and how
 /// many diagnostics they fix.
 fn fixes_for(path: &Path, text: &str, root: &Path) -> (Vec<(Span, String)>, usize) {
-    let shown = path.display().to_string();
+    let shown = crate::source::shown_path(path);
     let diagnostics: Vec<Diagnostic> =
         match modules::load_with(&shown, text.to_string(), root, &|file| {
             std::fs::read_to_string(file)

@@ -15,11 +15,19 @@
 
 #include <ctype.h>
 #include <fcntl.h>
+#ifndef DESTRIER_WINDOWS
 #include <netdb.h>
+#endif
+#ifndef DESTRIER_WINDOWS
 #include <netinet/in.h>
+#endif
+#ifndef DESTRIER_WINDOWS
 #include <poll.h>
+#endif
 #include <stdarg.h>
+#ifndef DESTRIER_WINDOWS
 #include <sys/time.h>
+#endif
 
 typedef struct DestrierTls DestrierTls;
 DestrierTls *destrier_tls_start(int socket, const char *host, int verify, const char *root_file,
@@ -132,7 +140,7 @@ static void mail_close(MailConnection *connection) {
         destrier_tls_end(connection->tls);
     }
     if (connection->socket >= 0) {
-        close(connection->socket);
+        socket_close(connection->socket);
     }
     free(connection->host);
     free(connection);
@@ -313,8 +321,7 @@ static bool mail_connect(MailConnection *connection, const char *host, const cha
             last = errno;
             continue;
         }
-        int flags = fcntl(fd, F_GETFL, 0);
-        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        socket_blocking(fd, 0);
         int result = connect(fd, at->ai_addr, at->ai_addrlen);
         if (result != 0 && errno == EINPROGRESS) {
             struct pollfd wait = {fd, POLLOUT, 0};
@@ -324,7 +331,13 @@ static bool mail_connect(MailConnection *connection, const char *host, const cha
                 socklen_t size = sizeof problem;
                 getsockopt(fd, SOL_SOCKET, SO_ERROR, &problem, &size);
                 result = problem == 0 ? 0 : -1;
+#ifdef DESTRIER_WINDOWS
+                // Winsock's own number for the problem.
+                WSASetLastError(problem);
+                destrier_win_socket_errno();
+#else
                 errno = problem;
+#endif
             } else {
                 result = -1;
                 errno = ready == 0 ? ETIMEDOUT : errno;
@@ -332,12 +345,12 @@ static bool mail_connect(MailConnection *connection, const char *host, const cha
         }
         if (result != 0) {
             last = errno;
-            close(fd);
+            socket_close(fd);
             continue;
         }
-        fcntl(fd, F_SETFL, flags);
+        socket_blocking(fd, 1);
         struct timeval limit = {(time_t)(milliseconds / 1000),
-                                (suseconds_t)(milliseconds % 1000 * 1000)};
+                                (long)(milliseconds % 1000 * 1000)};
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit);
         connection->socket = fd;

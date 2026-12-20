@@ -2,6 +2,8 @@
 //! kinds read from content, image sizes, the server's limits, `only` and
 //! `limit` in `validate`, storing in the media folder and serving it.
 
+mod support;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -170,11 +172,7 @@ impl Served {
     }
 
     fn stop(mut self) -> (i32, String) {
-        Command::new("kill")
-            .arg("-TERM")
-            .arg(self.child.id().to_string())
-            .status()
-            .expect("kill runs");
+        support::stop_gracefully(&self.child);
         let status = self.child.wait().expect("the server stops");
         let mut printed = String::new();
         while let Ok(line) = self.errors.recv_timeout(Duration::from_secs(2)) {

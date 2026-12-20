@@ -17,15 +17,25 @@
 
 #include <ctype.h>
 #include <setjmp.h>
+#ifndef DESTRIER_WINDOWS
 #include <netdb.h>
+#endif
+#ifndef DESTRIER_WINDOWS
 #include <netinet/in.h>
+#endif
+#ifndef DESTRIER_WINDOWS
 #include <netinet/tcp.h>
+#endif
 #include <pthread.h>
 #include <stdarg.h>
 #include <strings.h>
+#ifndef DESTRIER_WINDOWS
 #include <sys/socket.h>
+#endif
 #include <strings.h>
+#ifndef DESTRIER_WINDOWS
 #include <sys/un.h>
+#endif
 
 // ----- SQLite's interface, as far as it is used -------------------------------
 
@@ -3383,7 +3393,7 @@ static int socket_connect(Address *address, char **failure) {
             *failure = text_format("cannot connect to Postgres at %s: %s", place.sun_path,
                                    strerror(errno));
             if (fd >= 0) {
-                close(fd);
+                socket_close(fd);
             }
             return -1;
         }
@@ -3412,7 +3422,7 @@ static int socket_connect(Address *address, char **failure) {
             break;
         }
         last_error = errno;
-        close(fd);
+        socket_close(fd);
         fd = -1;
     }
     freeaddrinfo(found);
@@ -3435,7 +3445,7 @@ static void postgres_close(Postgres *postgres) {
     }
     destrier_tls_end(postgres->tls);
     if (postgres->socket >= 0) {
-        close(postgres->socket);
+        socket_close(postgres->socket);
     }
     free(postgres->received);
     free(postgres->out.bytes);

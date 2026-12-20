@@ -109,7 +109,7 @@ impl Coverage {
         let mut text = String::new();
         for file in &self.files {
             let path = std::fs::canonicalize(&file.name)
-                .map(|path| path.display().to_string())
+                .map(|path| crate::source::shown_path(&path))
                 .unwrap_or_else(|_| file.name.clone());
             let _ = writeln!(text, "TN:");
             let _ = writeln!(text, "SF:{path}");

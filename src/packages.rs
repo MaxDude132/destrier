@@ -220,11 +220,22 @@ pub fn normalize_url(url: &str) -> String {
         || url.starts_with("git@")
         || url.starts_with('/')
         || url.starts_with('.')
+        || is_drive_path(url)
     {
         url.to_string()
     } else {
         format!("https://{url}")
     }
+}
+
+/// A Windows path from its drive (`C:/repos/a` or `C:\repos\a`): a folder,
+/// not a host.
+fn is_drive_path(url: &str) -> bool {
+    let bytes = url.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
 }
 
 /// `github.com/a/markdown@1.2.0` split at its last `@`.
@@ -637,9 +648,12 @@ pub fn read_lock(folder: &Path) -> Result<Lock, String> {
     let Ok(text) = std::fs::read_to_string(&file) else {
         return Ok(Lock::new());
     };
-    let document: toml_edit::DocumentMut = text
-        .parse()
-        .map_err(|error| format!("`{}` is not valid TOML: {error}", file.display()))?;
+    let document: toml_edit::DocumentMut = text.parse().map_err(|error| {
+        format!(
+            "`{}` is not valid TOML: {error}",
+            crate::source::shown_path(&file)
+        )
+    })?;
     let mut lock = Lock::new();
     if let Some(packages) = document
         .get("package")
@@ -660,7 +674,7 @@ pub fn read_lock(folder: &Path) -> Result<Lock, String> {
             ) else {
                 return Err(format!(
                     "`{}` has an incomplete [[package]]",
-                    file.display()
+                    crate::source::shown_path(&file)
                 ));
             };
             lock.insert((url, version), Locked { commit, checksum });
@@ -813,7 +827,10 @@ pub fn fetch(url: &str, version: Version) -> Result<Fetched, FetchError> {
     }
     let parent = folder.parent().unwrap_or(&packages).to_path_buf();
     std::fs::create_dir_all(&parent).map_err(|error| {
-        FetchError::Failed(format!("cannot create `{}`: {error}", parent.display()))
+        FetchError::Failed(format!(
+            "cannot create `{}`: {error}",
+            crate::source::shown_path(&parent)
+        ))
     })?;
     let temporary = parent.join(format!(".download-{}-{version}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temporary);
@@ -1017,7 +1034,7 @@ pub fn resolve(root: &Path, sources: &mut SourceMap) -> Result<Packages, Vec<Dia
                         Diagnostic::error(
                             format!(
                                 "a downloaded package cannot use the folder `{}`",
-                                path.display()
+                                crate::source::shown_path(path)
                             ),
                             requirement.span,
                         )
@@ -1032,7 +1049,10 @@ pub fn resolve(root: &Path, sources: &mut SourceMap) -> Result<Packages, Vec<Dia
                 let Ok(folder) = std::fs::canonicalize(&folder) else {
                     problems.push(
                         Diagnostic::error(
-                            format!("cannot find the folder `{}`", folder.display()),
+                            format!(
+                                "cannot find the folder `{}`",
+                                crate::source::shown_path(&folder)
+                            ),
                             requirement.span,
                         )
                         .with_label("no such folder"),
@@ -1048,7 +1068,7 @@ pub fn resolve(root: &Path, sources: &mut SourceMap) -> Result<Packages, Vec<Dia
         }
         let label = match (&requirement.source, version) {
             (Source::Git { url, .. }, Some(version)) => format!("{url} {version}"),
-            _ => folder.display().to_string(),
+            _ => crate::source::shown_path(&folder),
         };
         let manifest = if folder.join(MANIFEST).is_file() {
             match read_manifest_file(&folder, sources) {
@@ -1235,7 +1255,10 @@ fn read_manifest_file(folder: &Path, sources: &mut SourceMap) -> Result<Manifest
         Ok(text) => text,
         Err(error) => {
             return Err(vec![Diagnostic::error(
-                format!("cannot read `{}`: {error}", file.display()),
+                format!(
+                    "cannot read `{}`: {error}",
+                    crate::source::shown_path(&file)
+                ),
                 Span::at(0),
             )]);
         }

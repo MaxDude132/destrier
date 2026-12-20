@@ -130,7 +130,7 @@ pub fn build_static(path: &str, folder: &Path, options: StaticOptions) -> Result
             if !data.is_dir() {
                 return Err(format!(
                     "error: `--data {}` is not a folder\n",
-                    data.display()
+                    crate::source::shown_path(data)
                 ));
             }
             Some(serve_data(data.clone())?)
@@ -175,7 +175,12 @@ pub fn build_static(path: &str, folder: &Path, options: StaticOptions) -> Result
             {
                 let place = folder.join(&page.path[1..]).join("index.html");
                 std::fs::write(&place, redirect_html(&format!("{site}{location}"))).map_err(
-                    |error| format!("error: cannot write `{}`: {error}\n", place.display()),
+                    |error| {
+                        format!(
+                            "error: cannot write `{}`: {error}\n",
+                            crate::source::shown_path(&place)
+                        )
+                    },
                 )?;
             }
         }
@@ -190,7 +195,7 @@ pub fn build_static(path: &str, folder: &Path, options: StaticOptions) -> Result
                     "note: the pages fetched `{asked}` from `{}`, which the built folder does \
                      not hold: in the browser, fetches after the first render go to the host. \
                      Build with `--copy-data`, or serve those files there.",
-                    data.display()
+                    crate::source::shown_path(data)
                 ));
             }
         }
@@ -208,7 +213,10 @@ fn copy_folder(data: &Path, folder: &Path) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
     let mut waiting = vec![data.to_path_buf()];
     let failed = |place: &Path, error: std::io::Error| {
-        format!("error: cannot copy `{}`: {error}\n", place.display())
+        format!(
+            "error: cannot copy `{}`: {error}\n",
+            crate::source::shown_path(place)
+        )
     };
     while let Some(at) = waiting.pop() {
         let entries = std::fs::read_dir(&at).map_err(|error| failed(&at, error))?;
@@ -228,7 +236,7 @@ fn copy_folder(data: &Path, folder: &Path) -> Result<Vec<String>, String> {
             if name == "index.json" {
                 notes.push(format!(
                     "note: `{}` is copied, but static hosts do not answer its folder's path with it",
-                    relative.display()
+                    crate::source::shown_path(relative)
                 ));
             } else if let Some(stem) = name.strip_suffix(".json") {
                 let bare = folder.join(relative).with_file_name(stem);
@@ -241,7 +249,7 @@ fn copy_folder(data: &Path, folder: &Path) -> Result<Vec<String>, String> {
                 if place.is_dir() {
                     return Err(format!(
                         "error: `--copy-data`: `{}` is a page's folder in the build",
-                        relative.display()
+                        crate::source::shown_path(relative)
                     ));
                 }
                 if let Some(parent) = place.parent() {
@@ -334,7 +342,10 @@ fn build_from(
     // The native renderer (none for `dst dev`, which rebuilds on each save)
     // is built on a thread of its own while the WebAssembly is.
     let work = driver::WorkDirectory::new().map_err(shown)?;
-    let renderer = work.path.join("renderer");
+    // MinGW names what it links `.exe`.
+    let renderer = work
+        .path
+        .join(format!("renderer{}", std::env::consts::EXE_SUFFIX));
     let cached_renderer = format!("page-{key:016x}.renderer");
     let renderer_wanted = reload.is_none()
         && !app
@@ -703,7 +714,7 @@ pub fn data_file(folder: &Path, target: &str) -> Option<PathBuf> {
         }
         file.push(part);
     }
-    let json = PathBuf::from(format!("{}.json", file.display()));
+    let json = PathBuf::from(format!("{}.json", crate::source::shown_path(&file)));
     [file.clone(), json, file.join("index.json")]
         .into_iter()
         .find(|candidate| candidate.is_file())

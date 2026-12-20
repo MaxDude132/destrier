@@ -153,8 +153,9 @@ fn stress(case: &Path, work: &Work, runs: usize) {
                 Some(errors) => {
                     // `expect` names its file as the program was built:
                     // here by its full path, in `tests/cases` from there.
-                    let cases = format!("{}/", root().join("cases").display());
-                    let stderr = result.stderr.replace(&cases, "");
+                    // Windows shows the path with backslashes.
+                    let cases = format!("{}/", root().join("cases").display()).replace('\\', "/");
+                    let stderr = result.stderr.replace('\\', "/").replace(&cases, "");
                     assert_eq!(&stderr, errors, "{context}: errors differ");
                     assert_ne!(result.code, Some(0), "{context}: should fail");
                 }

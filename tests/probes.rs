@@ -85,7 +85,10 @@ fn coverage_counts_each_line_of_code() {
     let lcov = std::fs::read_to_string(folder.join("app.lcov")).unwrap();
     let path = std::fs::canonicalize(folder.join("app.dst")).unwrap();
     assert!(
-        lcov.starts_with(&format!("TN:\nSF:{}\n", path.display())),
+        lcov.starts_with(&format!(
+            "TN:\nSF:{}\n",
+            destrier::source::shown_path(&path)
+        )),
         "{lcov}"
     );
     // The loop's body ran three times, the function never.
