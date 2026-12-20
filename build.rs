@@ -21,6 +21,7 @@ fn main() {
         program_libraries();
     }
     windows_libraries(windows, &out);
+    android_libraries(&out);
     dst_libraries();
 }
 
@@ -55,8 +56,136 @@ fn windows_libraries(on_windows: bool, out: &std::path::Path) {
         std::fs::write(&archive, b"").expect("OUT_DIR is writable");
         return;
     }
-    let objects = out.join("windows-objects");
-    std::fs::create_dir_all(&objects).expect("OUT_DIR is writable");
+    cross_archive(
+        &archive,
+        &out.join("windows-objects"),
+        &compiler,
+        &archiver,
+        &["-DDESTRIER_WINDOWS"],
+        "Windows",
+    );
+}
+
+/// The bundled libraries for Android programs, one archive per processor
+/// (`libdestrier_bundled_android_<abi>.a`), compiled by the NDK's Clang for
+/// Android 10 (API level 29), as programs are (src/android.rs). Without the
+/// NDK, the archives are empty and `dst` says so when an Android program
+/// needs them.
+fn android_libraries(out: &std::path::Path) {
+    for variable in [
+        "DESTRIER_ANDROID_NDK",
+        "ANDROID_NDK_HOME",
+        "ANDROID_NDK_ROOT",
+        "ANDROID_NDK_LATEST_HOME",
+        "ANDROID_NDK",
+        "ANDROID_HOME",
+        "ANDROID_SDK_ROOT",
+    ] {
+        println!("cargo:rerun-if-env-changed={variable}");
+    }
+    let tools = android_ndk_tools();
+    for (abi, triple) in [
+        ("arm64", "aarch64-linux-android"),
+        ("x86_64", "x86_64-linux-android"),
+    ] {
+        let archive = out.join(format!("libdestrier_bundled_android_{abi}.a"));
+        let allocator = out.join(format!("libdestrier_alloc_android_{abi}.a"));
+        let Some(tools) = &tools else {
+            std::fs::write(&archive, b"").expect("OUT_DIR is writable");
+            std::fs::write(&allocator, b"").expect("OUT_DIR is writable");
+            continue;
+        };
+        let script = if cfg!(windows) { ".cmd" } else { "" };
+        let extension = if cfg!(windows) { ".exe" } else { "" };
+        let compiler = tools.join(format!("{triple}29-clang{script}"));
+        let archiver = tools.join(format!("llvm-ar{extension}"));
+        cross_archive(
+            &archive,
+            &out.join(format!("android-{abi}-objects")),
+            &compiler.to_string_lossy(),
+            &archiver.to_string_lossy(),
+            &["-DDESTRIER_ANDROID", "-fPIC"],
+            "Android",
+        );
+        // mimalloc, as for every native program: Android's own allocator
+        // maps and unmaps each large block, which made growing lists some
+        // thousand times slower.
+        let object = out.join(format!("android-{abi}-mimalloc.o"));
+        let status = std::process::Command::new(&compiler)
+            .args(["-c", "-O3", "-w", "-fPIC", "-fno-omit-frame-pointer"])
+            .args(["-DMI_DEBUG=0", "-DMI_BUILD_RELEASE", "-DNDEBUG"])
+            .arg("-Iruntime/mimalloc/include")
+            .arg("runtime/mimalloc/src/static.c")
+            .arg("-o")
+            .arg(&object)
+            .status()
+            .expect("the NDK's Clang runs");
+        assert!(status.success(), "compiling mimalloc for Android failed");
+        let _ = std::fs::remove_file(&allocator);
+        let status = std::process::Command::new(&archiver)
+            .arg("rcs")
+            .arg(&allocator)
+            .arg(&object)
+            .status()
+            .expect("the archiver runs");
+        assert!(status.success(), "archiving mimalloc for Android failed");
+    }
+}
+
+/// The NDK's `toolchains/llvm/prebuilt/<host>/bin`, found as `dst` finds
+/// it (src/android.rs): from the variables naming the NDK, else the newest
+/// `ndk/<version>` of the Android SDK.
+fn android_ndk_tools() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let named = [
+        "DESTRIER_ANDROID_NDK",
+        "ANDROID_NDK_HOME",
+        "ANDROID_NDK_ROOT",
+        "ANDROID_NDK_LATEST_HOME",
+        "ANDROID_NDK",
+    ]
+    .into_iter()
+    .filter_map(|variable| std::env::var_os(variable).filter(|folder| !folder.is_empty()))
+    .map(PathBuf::from)
+    .find(|folder| folder.join("toolchains").is_dir());
+    let ndk = named.or_else(|| {
+        ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
+            .into_iter()
+            .filter_map(|variable| std::env::var_os(variable).filter(|folder| !folder.is_empty()))
+            .filter_map(|sdk| std::fs::read_dir(PathBuf::from(sdk).join("ndk")).ok())
+            .flat_map(|entries| entries.filter_map(Result::ok).map(|entry| entry.path()))
+            .filter(|path| path.join("toolchains").is_dir())
+            .max_by_key(|path| {
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .split('.')
+                    .map(|part| part.parse::<u64>().unwrap_or(0))
+                    .collect::<Vec<_>>()
+            })
+    })?;
+    let host = if cfg!(windows) {
+        "windows-x86_64"
+    } else if cfg!(target_os = "macos") {
+        "darwin-x86_64"
+    } else {
+        "linux-x86_64"
+    };
+    let tools = ndk.join("toolchains/llvm/prebuilt").join(host).join("bin");
+    tools.is_dir().then_some(tools)
+}
+
+/// Compiles SQLite, Mbed TLS, the runtime's TLS part and Argon2 with
+/// `compiler` (and `flags`) on every core, into `archive`.
+fn cross_archive(
+    archive: &std::path::Path,
+    objects: &std::path::Path,
+    compiler: &str,
+    archiver: &str,
+    flags: &[&str],
+    system: &str,
+) {
+    std::fs::create_dir_all(objects).expect("OUT_DIR is writable");
     let mut sources: Vec<std::path::PathBuf> = std::fs::read_dir("runtime/mbedtls/library")
         .expect("runtime/mbedtls/library is part of the repository")
         .map(|entry| entry.expect("readable folder").path())
@@ -79,8 +208,9 @@ fn windows_libraries(on_windows: bool, out: &std::path::Path) {
                         break;
                     };
                     let object = objects.join(format!("{index}.o"));
-                    let output = std::process::Command::new(&compiler)
-                        .args(["-c", "-O2", "-w", "-DDESTRIER_WINDOWS", "-Iruntime"])
+                    let output = std::process::Command::new(compiler)
+                        .args(["-c", "-O2", "-w", "-Iruntime"])
+                        .args(flags)
                         .args(["-Iruntime/mbedtls/include", "-Iruntime/mbedtls/library"])
                         .args(["-DSQLITE_DQS=0", "-DSQLITE_THREADSAFE=1"])
                         .args([
@@ -111,18 +241,18 @@ fn windows_libraries(on_windows: bool, out: &std::path::Path) {
     let failures = failures.into_inner().expect("not poisoned");
     if !failures.is_empty() {
         panic!(
-            "compiling the Windows libraries failed:\n{}",
+            "compiling the {system} libraries failed:\n{}",
             failures.join("\n")
         );
     }
-    let _ = std::fs::remove_file(&archive);
-    let status = std::process::Command::new(&archiver)
+    let _ = std::fs::remove_file(archive);
+    let status = std::process::Command::new(archiver)
         .arg("rcs")
-        .arg(&archive)
+        .arg(archive)
         .args((0..sources.len()).map(|index| objects.join(format!("{index}.o"))))
         .status()
         .expect("the archiver runs");
-    assert!(status.success(), "archiving the Windows libraries failed");
+    assert!(status.success(), "archiving the {system} libraries failed");
 }
 
 /// The libraries `dst` itself links: mimalloc and the regex engine.

@@ -3463,6 +3463,9 @@ enum {
     SDL_WINDOW_RESIZABLE_FLAG = 0x20,
     SDL_WINDOW_HIGH_PIXEL_DENSITY_FLAG = 0x2000,
     SDL_EVENT_QUIT_TYPE = 0x100,
+    // A phone's app going away (its surface is lost) and coming back.
+    SDL_EVENT_DID_ENTER_BACKGROUND_TYPE = 0x104,
+    SDL_EVENT_DID_ENTER_FOREGROUND_TYPE = 0x106,
     SDL_EVENT_WINDOW_RESIZED_TYPE = 0x206,
     SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED_TYPE = 0x207,
     SDL_EVENT_WINDOW_MINIMIZED_TYPE = 0x209,
@@ -3510,7 +3513,19 @@ static struct {
     void (*DestroySurface)(void *surface);
     bool (*SetWindowIcon)(SDLWindow *window, void *surface);
     bool (*ShowWindow)(SDLWindow *window);
+    // On phones: the on-screen keyboard follows the focused text field, and
+    // links open in the system's browser.
+    bool (*StopTextInput)(SDLWindow *window);
+    bool (*OpenURL)(const char *url);
 } sdl;
+
+// Whether the app runs on a phone (Android, iOS): one full-screen window,
+// a keyboard on the screen, and a surface lost while the app is away.
+#if defined(__ANDROID__) || (defined(__APPLE__) && defined(DESTRIER_IOS))
+static const bool graphics_phone = true;
+#else
+static const bool graphics_phone = false;
+#endif
 
 // The window, once open (for the input methods' area).
 static SDLWindow *graphics_window = NULL;
@@ -3531,6 +3546,7 @@ static SDLWindow *graphics_window = NULL;
     X(SurfaceGetCapabilities)                 \
     X(SurfaceCapabilitiesFreeMembers)         \
     X(SurfaceConfigure)                       \
+    X(SurfaceRelease)                         \
     X(SurfaceGetCurrentTexture)               \
     X(SurfacePresent)                         \
     X(TextureCreateView)                      \
@@ -3651,6 +3667,8 @@ static void graphics_load_sdl(void) {
     *(void **)&sdl.DestroySurface = dlsym(library, "SDL_DestroySurface");
     *(void **)&sdl.SetWindowIcon = dlsym(library, "SDL_SetWindowIcon");
     *(void **)&sdl.ShowWindow = dlsym(library, "SDL_ShowWindow");
+    *(void **)&sdl.StopTextInput = dlsym(library, "SDL_StopTextInput");
+    *(void **)&sdl.OpenURL = dlsym(library, "SDL_OpenURL");
 }
 
 static void graphics_load_wgpu(void) {
@@ -5276,6 +5294,10 @@ static void graphics_open_url(const char *url, size_t length) {
             fprintf(file, "%s\n", copied);
             fclose(file);
         }
+    } else if (graphics_window_open && graphics_phone) {
+        if (sdl.OpenURL == NULL || !sdl.OpenURL(copied)) {
+            fprintf(stderr, "graphics: cannot open %s\n", copied);
+        }
     } else if (graphics_window_open) {
 #ifdef DESTRIER_WINDOWS
         // ShellExecute's answer above 32 is success.
@@ -5572,6 +5594,16 @@ static void graphics_serve(void) {
                 double area[5] = {0};
                 if (sscanf(key, "%lf %lf %lf %lf %lf", &area[0], &area[1], &area[2], &area[3],
                            &area[4]) == 5 &&
+                    graphics_window != NULL && graphics_phone) {
+                    // On a phone the keyboard shows only while a text field
+                    // has the focus (an empty area: none has).
+                    if (area[2] > 0 && area[3] > 0) {
+                        sdl.StartTextInput(graphics_window);
+                    } else if (sdl.StopTextInput != NULL) {
+                        sdl.StopTextInput(graphics_window);
+                    }
+                }
+                if (area[2] > 0 && area[3] > 0 &&
                     graphics_window != NULL && sdl.SetTextInputArea != NULL) {
                     int rect[4] = {(int)area[0], (int)area[1], (int)area[2], (int)area[3]};
                     sdl.SetTextInputArea(graphics_window, rect, (int)area[4]);
@@ -5619,6 +5651,47 @@ static void graphics_serve(void) {
         free(text);
     }
 }
+
+// The window's surface, by the system's kind of window.
+static WGPUSurface graphics_window_surface(SDLWindow *window) {
+    const char *driver = sdl.GetCurrentVideoDriver();
+    SDLPropertiesID properties = sdl.GetWindowProperties(window);
+    WGPUSurfaceSourceXlibWindow xlib = {.chain = {.sType = WGPUSType_SurfaceSourceXlibWindow}};
+    WGPUSurfaceSourceWaylandSurface wayland = {
+        .chain = {.sType = WGPUSType_SurfaceSourceWaylandSurface}};
+    WGPUSurfaceSourceMetalLayer metal = {.chain = {.sType = WGPUSType_SurfaceSourceMetalLayer}};
+    WGPUSurfaceSourceWindowsHWND hwnd = {.chain = {.sType = WGPUSType_SurfaceSourceWindowsHWND}};
+    WGPUSurfaceSourceAndroidNativeWindow android = {
+        .chain = {.sType = WGPUSType_SurfaceSourceAndroidNativeWindow}};
+    WGPUSurfaceDescriptor surface = {.label = graphics_text("destrier")};
+    if (driver != NULL && strcmp(driver, "x11") == 0) {
+        xlib.display = sdl.GetPointerProperty(properties, "SDL.window.x11.display", NULL);
+        xlib.window = (uint64_t)sdl.GetNumberProperty(properties, "SDL.window.x11.window", 0);
+        surface.nextInChain = &xlib.chain;
+    } else if (driver != NULL && strcmp(driver, "wayland") == 0) {
+        wayland.display = sdl.GetPointerProperty(properties, "SDL.window.wayland.display", NULL);
+        wayland.surface = sdl.GetPointerProperty(properties, "SDL.window.wayland.surface", NULL);
+        surface.nextInChain = &wayland.chain;
+    } else if (driver != NULL && strcmp(driver, "windows") == 0) {
+        hwnd.hinstance = sdl.GetPointerProperty(properties, "SDL.window.win32.instance", NULL);
+        hwnd.hwnd = sdl.GetPointerProperty(properties, "SDL.window.win32.hwnd", NULL);
+        surface.nextInChain = &hwnd.chain;
+    } else if (driver != NULL && strcmp(driver, "android") == 0) {
+        android.window = sdl.GetPointerProperty(properties, "SDL.window.android.window", NULL);
+        surface.nextInChain = &android.chain;
+    } else if (driver != NULL &&
+               (strcmp(driver, "cocoa") == 0 || strcmp(driver, "uikit") == 0) &&
+               sdl.Metal_CreateView != NULL) {
+        metal.layer = sdl.Metal_GetLayer(sdl.Metal_CreateView(window));
+        surface.nextInChain = &metal.chain;
+    } else {
+        fprintf(stderr, "graphics: cannot draw in a window of `%s`\n",
+                driver != NULL ? driver : "this system");
+        exit(1);
+    }
+    return wgpu.InstanceCreateSurface(gpu.instance, &surface);
+}
+
 
 void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
     GraphicsSettings settings = graphics_settings_read(text);
@@ -5689,39 +5762,14 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
         fprintf(stderr, "graphics: cannot open a window: %s\n", sdl.GetError());
         exit(1);
     }
-    // Typed text as text events (`on_text`), with the system's input methods.
-    sdl.StartTextInput(window);
+    // Typed text as text events (`on_text`), with the system's input methods;
+    // on a phone, once a text field has the focus (it shows the keyboard).
+    if (!graphics_phone) {
+        sdl.StartTextInput(window);
+    }
     graphics_window = window;
     graphics_window_open = true;
-    // The window's surface, by the system's kind of window.
-    const char *driver = sdl.GetCurrentVideoDriver();
     SDLPropertiesID properties = sdl.GetWindowProperties(window);
-    WGPUSurfaceSourceXlibWindow xlib = {.chain = {.sType = WGPUSType_SurfaceSourceXlibWindow}};
-    WGPUSurfaceSourceWaylandSurface wayland = {
-        .chain = {.sType = WGPUSType_SurfaceSourceWaylandSurface}};
-    WGPUSurfaceSourceMetalLayer metal = {.chain = {.sType = WGPUSType_SurfaceSourceMetalLayer}};
-    WGPUSurfaceSourceWindowsHWND hwnd = {.chain = {.sType = WGPUSType_SurfaceSourceWindowsHWND}};
-    WGPUSurfaceDescriptor surface = {.label = graphics_text("destrier")};
-    if (driver != NULL && strcmp(driver, "x11") == 0) {
-        xlib.display = sdl.GetPointerProperty(properties, "SDL.window.x11.display", NULL);
-        xlib.window = (uint64_t)sdl.GetNumberProperty(properties, "SDL.window.x11.window", 0);
-        surface.nextInChain = &xlib.chain;
-    } else if (driver != NULL && strcmp(driver, "wayland") == 0) {
-        wayland.display = sdl.GetPointerProperty(properties, "SDL.window.wayland.display", NULL);
-        wayland.surface = sdl.GetPointerProperty(properties, "SDL.window.wayland.surface", NULL);
-        surface.nextInChain = &wayland.chain;
-    } else if (driver != NULL && strcmp(driver, "windows") == 0) {
-        hwnd.hinstance = sdl.GetPointerProperty(properties, "SDL.window.win32.instance", NULL);
-        hwnd.hwnd = sdl.GetPointerProperty(properties, "SDL.window.win32.hwnd", NULL);
-        surface.nextInChain = &hwnd.chain;
-    } else if (driver != NULL && strcmp(driver, "cocoa") == 0 && sdl.Metal_CreateView != NULL) {
-        metal.layer = sdl.Metal_GetLayer(sdl.Metal_CreateView(window));
-        surface.nextInChain = &metal.chain;
-    } else {
-        fprintf(stderr, "graphics: cannot draw in a window of `%s`\n",
-                driver != NULL ? driver : "this system");
-        exit(1);
-    }
     // Screen readers: on macOS, through the window's own view.
 #ifdef DESTRIER_WINDOWS
     graphics_access_start(sdl.GetPointerProperty(properties, "SDL.window.win32.hwnd", NULL));
@@ -5731,7 +5779,7 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
 #else
     graphics_access_start(sdl.GetPointerProperty(properties, "SDL.window.cocoa.window", NULL));
 #endif
-    gpu.surface = wgpu.InstanceCreateSurface(gpu.instance, &surface);
+    gpu.surface = graphics_window_surface(window);
     graphics_start_gpu();
     WGPUSurfaceCapabilities capabilities = {0};
     wgpu.SurfaceGetCapabilities(gpu.surface, gpu.adapter, &capabilities);
@@ -5780,6 +5828,35 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
                     graphics_send("hidden");
                 }
                 running = false;
+                break;
+            case SDL_EVENT_DID_ENTER_BACKGROUND_TYPE:
+                // The surface goes with the window Android gave: none is
+                // drawn on until the app comes back.
+                if (graphics_phone && gpu.surface != NULL) {
+                    wgpu.SurfaceRelease(gpu.surface);
+                    gpu.surface = NULL;
+                }
+                if (!hidden) {
+                    hidden = true;
+                    snprintf(event, sizeof event, "hidden");
+#ifdef DESTRIER_SOUND_PLAYER
+                    sound_pause(true);
+#endif
+                }
+                break;
+            case SDL_EVENT_DID_ENTER_FOREGROUND_TYPE:
+                if (graphics_phone && gpu.surface == NULL) {
+                    gpu.surface = graphics_window_surface(window);
+                    graphics_size_textures();
+                }
+                if (hidden) {
+                    hidden = false;
+                    snprintf(event, sizeof event, "shown");
+                    last = sdl.GetTicksNS();
+#ifdef DESTRIER_SOUND_PLAYER
+                    sound_pause(false);
+#endif
+                }
                 break;
             case SDL_EVENT_WINDOW_MINIMIZED_TYPE:
                 if (!hidden) {
@@ -5912,7 +5989,7 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
             changed = true;
         }
         last = now;
-        if (!changed || gpu.width == 0 || gpu.height == 0) {
+        if (!changed || gpu.width == 0 || gpu.height == 0 || gpu.surface == NULL) {
             continue;
         }
         changed = false;

@@ -458,6 +458,20 @@ DestrierTls *destrier_tls_start(int socket, const char *host, int verify, const 
                 loaded = windows_roots(&tls->roots);
             }
 #endif
+#ifdef __ANDROID__
+            // Android keeps the authorities one file each: the updatable
+            // ones (Android 14), then the system's.
+            static const char *const android_roots[] = {
+                "/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts", NULL};
+            for (int index = 0; android_roots[index] != NULL && loaded < 0; index++) {
+                // Its count of files it could not read, or below 0 on failure.
+                if (access(android_roots[index], R_OK) == 0 &&
+                    mbedtls_x509_crt_parse_path(&tls->roots, android_roots[index]) >= 0 &&
+                    tls->roots.version != 0) {
+                    loaded = 1;
+                }
+            }
+#endif
             if (loaded < 0) {
                 *error = strdup("cannot find the system's trusted certificates to check the "
                                 "server's; give a file with sslrootcert=path");

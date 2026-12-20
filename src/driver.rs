@@ -33,6 +33,9 @@ const RUNTIME: &str = concat!(
 /// The runtime's stand-ins for threads and signals in a browser.
 const WEB_HEADER: &str = include_str!("../runtime/web.h");
 
+/// An HTTP client over the runtime's TLS, where libcurl cannot be loaded.
+const HTTP_NATIVE_RUNTIME: &str = include_str!("../runtime/http_native.c");
+
 /// The runtime's stand-ins for POSIX calls on Windows.
 const WINDOWS_HEADER: &str = include_str!("../runtime/win32.h");
 /// epoll's calls for Windows (wepoll), for the web server's poller.
@@ -122,6 +125,43 @@ const SQL_LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libdestrier
 const WINDOWS_SQL_LIBRARY: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/libdestrier_bundled_windows.a"));
 
+/// The same libraries for Android programs, one archive per processor,
+/// compiled by the NDK's Clang (empty when `dst` was built without it).
+const ANDROID_ARM64_SQL_LIBRARY: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/libdestrier_bundled_android_arm64.a"
+));
+const ANDROID_X86_64_SQL_LIBRARY: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/libdestrier_bundled_android_x86_64.a"
+));
+
+/// The bundled libraries for Android programs on `abi`.
+fn android_library(abi: crate::android::Abi) -> &'static [u8] {
+    match abi {
+        crate::android::Abi::Arm64 => ANDROID_ARM64_SQL_LIBRARY,
+        crate::android::Abi::X86_64 => ANDROID_X86_64_SQL_LIBRARY,
+    }
+}
+
+/// mimalloc for Android programs on `abi` (empty without the NDK).
+fn android_allocator(abi: crate::android::Abi) -> &'static [u8] {
+    match abi {
+        crate::android::Abi::Arm64 => {
+            include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/libdestrier_alloc_android_arm64.a"
+            ))
+        }
+        crate::android::Abi::X86_64 => {
+            include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/libdestrier_alloc_android_x86_64.a"
+            ))
+        }
+    }
+}
+
 /// mimalloc, compiled when `dst` was built: every native program allocates
 /// its objects with it (runtime/mimalloc/README.md).
 const ALLOCATOR_LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libdestrier_alloc.a"));
@@ -182,6 +222,65 @@ pub fn for_windows() -> bool {
     cfg!(windows) || CROSS_WINDOWS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The Android processor programs are cross-built for (`dst build --target
+/// android`), set once at the start: 0 for none, else the index in
+/// [`crate::android::Abi::ALL`] plus one.
+static CROSS_ANDROID: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Builds the programs of this run for Android phones with `abi`.
+pub fn cross_build_for_android(abi: crate::android::Abi) {
+    let index = crate::android::Abi::ALL
+        .iter()
+        .position(|each| *each == abi)
+        .unwrap_or(0);
+    CROSS_ANDROID.store(index as u8 + 1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The Android processor programs are built for, if they are.
+pub fn for_android() -> Option<crate::android::Abi> {
+    match CROSS_ANDROID.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        index => crate::android::Abi::ALL.get(index as usize - 1).copied(),
+    }
+}
+
+/// Whether programs are cross-built for another system than this one.
+pub fn cross_building() -> bool {
+    for_android().is_some() || CROSS_WINDOWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The target machine for Android: Android 10 or later on `abi`, with the
+/// NDK's Clang compiling the runtime and linking.
+fn android_machine(abi: crate::android::Abi) -> Result<TargetMachine, BuildError> {
+    match abi {
+        crate::android::Abi::Arm64 => Target::initialize_aarch64(&InitializationConfig::default()),
+        crate::android::Abi::X86_64 => Target::initialize_x86(&InitializationConfig::default()),
+    }
+    let triple = inkwell::targets::TargetTriple::create(&format!(
+        "{}{}",
+        abi.triple(),
+        crate::android::API_LEVEL
+    ));
+    let target =
+        Target::from_triple(&triple).map_err(|error| BuildError::Tool(error.to_string()))?;
+    target
+        .create_target_machine(
+            &triple,
+            abi.cpu(),
+            "",
+            if light_optimization() {
+                OptimizationLevel::Less
+            } else {
+                OptimizationLevel::Default
+            },
+            RelocMode::PIC,
+            CodeModel::Default,
+        )
+        .ok_or_else(|| {
+            BuildError::Tool("LLVM cannot create a target machine for Android".to_string())
+        })
+}
+
 /// The target machine for Windows: 64-bit x86 with MinGW-w64's C library
 /// and its GCC, which compiles the runtime and links programs there.
 fn windows_machine() -> Result<TargetMachine, BuildError> {
@@ -218,6 +317,9 @@ fn windows_machine() -> Result<TargetMachine, BuildError> {
 }
 
 fn target_machine() -> Result<TargetMachine, BuildError> {
+    if let Some(abi) = for_android() {
+        return android_machine(abi);
+    }
     if for_windows() {
         return windows_machine();
     }
@@ -810,6 +912,13 @@ pub fn compile_program(
 /// The C compiler that compiles the runtime and links programs: `CC`, or
 /// `cc`.
 fn c_compiler() -> String {
+    if let Some(abi) = for_android() {
+        // A missing NDK is reported when the compiler cannot be run.
+        return crate::android::compiler(abi).unwrap_or_else(|problem| {
+            eprintln!("error: {problem}");
+            format!("{}-clang", abi.triple())
+        });
+    }
     if CROSS_WINDOWS.load(std::sync::atomic::Ordering::Relaxed) {
         return windows_cross_compiler();
     }
@@ -876,6 +985,21 @@ impl RuntimeSource {
         if for_windows() {
             flags.push("-DDESTRIER_WINDOWS".into());
             parts.push(("win32.h", WINDOWS_HEADER));
+        } else if let Some(abi) = for_android() {
+            // mimalloc built for Android when `dst` was (else Android's own
+            // allocator). Position-independent, for a program as for an
+            // app's library.
+            flags.extend(["-DDESTRIER_ANDROID".into(), "-fPIC".into()]);
+            if !android_allocator(abi).is_empty() {
+                flags.push("-DDESTRIER_MIMALLOC".into());
+            }
+            // Its own HTTP client: an app cannot load the system's libcurl.
+            flags.push("-DDESTRIER_HTTP_NATIVE".into());
+            parts.push(("http_native.c", HTTP_NATIVE_RUNTIME));
+            // An app's library, started by SDL's activity (`dst bundle`).
+            if std::env::var_os("DESTRIER_ANDROID_APP").is_some() {
+                flags.push("-DDESTRIER_ANDROID_APP".into());
+            }
         } else {
             flags.push("-DDESTRIER_MIMALLOC".into());
         }
@@ -1032,6 +1156,7 @@ pub fn link_program(
         |error: std::io::Error| BuildError::Tool(format!("cannot write the runtime: {error}"));
     let frontend = uses.server && !embedded.is_empty();
     let windows = for_windows();
+    let android = for_android();
     let mut objects = compiled.objects.clone();
     if frontend {
         let files = work.path.join("embedded.o");
@@ -1039,13 +1164,23 @@ pub fn link_program(
         objects.push(files);
     }
     let mut extra: Vec<std::ffi::OsString> = Vec::new();
-    if uses.sql || uses.server || uses.security || uses.mail || uses.redis {
+    // On Android the HTTP client's TLS comes from these libraries too: they
+    // are linked whenever `dst` has them (only what is used is taken).
+    let android_http = android.is_some_and(|abi| !android_library(abi).is_empty());
+    if uses.sql || uses.server || uses.security || uses.mail || uses.redis || android_http {
         let library = work.path.join("libdestrier_bundled.a");
-        let bytes = if windows {
-            WINDOWS_SQL_LIBRARY
-        } else {
-            SQL_LIBRARY
+        let bytes = match android {
+            Some(abi) => android_library(abi),
+            None if windows => WINDOWS_SQL_LIBRARY,
+            None => SQL_LIBRARY,
         };
+        if bytes.is_empty() && android.is_some() {
+            return Err(BuildError::Tool(
+                "this `dst` was built without the Android NDK, so it has no SQLite and TLS for \
+                 Android programs: set ANDROID_NDK_HOME and build `dst` again"
+                    .to_string(),
+            ));
+        }
         if bytes.is_empty() {
             return Err(BuildError::Tool(
                 "this `dst` was built without MinGW-w64's GCC, so it has no SQLite and TLS for \
@@ -1056,9 +1191,14 @@ pub fn link_program(
         std::fs::write(&library, bytes).map_err(write_error)?;
         extra.push(library.into_os_string());
     }
-    if !windows {
+    let allocator_bytes = match android {
+        Some(abi) => android_allocator(abi),
+        None if windows => &[],
+        None => ALLOCATOR_LIBRARY,
+    };
+    if !allocator_bytes.is_empty() {
         let allocator = work.path.join("libdestrier_alloc.a");
-        std::fs::write(&allocator, ALLOCATOR_LIBRARY).map_err(write_error)?;
+        std::fs::write(&allocator, allocator_bytes).map_err(write_error)?;
         extra.push(allocator.into_os_string());
     }
 
@@ -1126,6 +1266,13 @@ pub fn link_program(
         // Its icon and version, compiled by `dst bundle` (windres).
         if let Some(resources) = std::env::var_os("DESTRIER_WINDOWS_RESOURCES") {
             link.arg(resources);
+        }
+    } else if android.is_some() {
+        // Android's log, where an app's output goes; an app is a library
+        // its activity loads (DESTRIER_ANDROID_APP, from `dst bundle`).
+        link.args(["-ldl", "-llog"]);
+        if std::env::var_os("DESTRIER_ANDROID_APP").is_some() {
+            link.args(["-landroid", "-shared", "-Wl,-soname,libmain.so"]);
         }
     } else {
         link.arg("-ldl");
@@ -1307,6 +1454,7 @@ fn compiled_runtime(
         REDIS_TABLES_RUNTIME,
         EMBEDDED_DECLARATIONS,
         GRAPHICS_RUNTIME,
+        HTTP_NATIVE_RUNTIME,
         STB_TRUETYPE_HEADER,
         SOUND_RUNTIME,
         STB_VORBIS_HEADER,
@@ -1412,6 +1560,15 @@ pub fn cache_key(parts: &[&[u8]]) -> u64 {
         "DESTRIER_OPTIMIZE",
     ] {
         key.add(std::env::var(variable).unwrap_or_default().as_bytes());
+    }
+    // A program cross-built for Android is another program.
+    if let Some(abi) = for_android() {
+        key.add(abi.triple().as_bytes());
+        key.add(
+            std::env::var("DESTRIER_ANDROID_CC")
+                .unwrap_or_default()
+                .as_bytes(),
+        );
     }
     // A program cross-built for Windows is another program.
     if CROSS_WINDOWS.load(std::sync::atomic::Ordering::Relaxed) {

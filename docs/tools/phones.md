@@ -1,0 +1,90 @@
+# Phones: Android
+
+`dst` builds programs and apps for Android phones and tablets from Linux, macOS or Windows. The compiler stays on your computer: it cross-builds for the phone, as it does for [Windows](commands.md#running-and-building). Programs need Android 10 (API level 29) or later, on 64-bit ARM (phones) or 64-bit x86 (the emulator, Chromebooks).
+
+## What you need
+
+- The **Android NDK**, which compiles the runtime against Android's C library and links programs. `dst` finds it from `ANDROID_NDK_HOME` (or `ANDROID_NDK_ROOT`, `ANDROID_NDK_LATEST_HOME`, `DESTRIER_ANDROID_NDK`), else as the newest `ndk/<version>` of the Android SDK.
+- For apps, the **Android SDK** with its build tools and a platform (`build-tools;35.0.1` and `platforms;android-35`, from Android Studio's SDK Manager or `sdkmanager`), found from `ANDROID_HOME` (or `ANDROID_SDK_ROOT`, or where Android Studio puts it), and a **JDK** (17 or later: `d8` and `apksigner` are Java programs, and `keytool` makes the debug key).
+
+```text
+sdkmanager "ndk;28.2.13676358" "build-tools;35.0.1" "platforms;android-35" "platform-tools"
+export ANDROID_HOME=~/Android/Sdk
+```
+
+A program using databases, servers, `security` or `mail` links SQLite and Mbed TLS built for Android. `dst` carries them when it was built with the NDK installed, as the release builds are.
+
+## Programs
+
+```text
+dst build --target android tool.dst          # for phones (arm64)
+dst build --target android-x86_64 tool.dst   # for the emulator
+adb push tool /data/local/tmp/ && adb shell /data/local/tmp/tool
+```
+
+A program runs as it does on Linux: its standard output, files, threads, network and processes work the same.
+
+## Apps
+
+An app of the [`ui`](../library/ui.md) or [`graphics`](../library/graphics.md) module becomes an Android app with `dst bundle --target android`:
+
+```text
+dst bundle --target android --name "Tasks" --id com.example.tasks --icon icon.png tasks.dst
+adb install tasks.apk
+```
+
+It writes `tasks.apk`, with the app built for both processors, SDL3's Android activity, SDL3 and wgpu-native for Android, the icon and the version. SDL3 and wgpu-native are downloaded once into the cache folder (`~/.cache/destrier/android`), checked against their SHA-256; set `DESTRIER_ANDROID_LIBRARIES` to a folder holding them to build offline. `--abi arm64` or `--abi x86_64` builds for one processor only (a smaller APK, made faster).
+
+On the phone, the app fills the screen below the status bar. Taps are clicks, a finger dragged in a scroll area scrolls it, and the on-screen keyboard shows while a text field has the focus. What the app prints goes to Android's log (`adb logcat -s destrier`). `save` and `load` keep their data in the app's own folder, which Android removes with the app. Links open in the phone's browser. When the app is sent to the background, it gets `on_hide`, and `on_show` when it comes back; the back button closes it.
+
+The window draws with Vulkan where the phone has it, else OpenGL ES.
+
+## Signing
+
+Android installs only signed apps. Without a key of yours, `dst bundle` signs the APK with the Android SDK's debug key (`~/.android/debug.keystore`, made the first time, as Android Studio makes it). It installs on any phone and emulator, but Google Play refuses it.
+
+For Google Play, sign with your own **upload key**: a keystore you make once with the JDK's `keytool` and keep safe (Google Play holds the app's signing key, and accepts updates signed with your upload key).
+
+```text
+keytool -genkeypair -keystore upload.jks -alias upload -keyalg RSA -keysize 2048 -validity 10000
+```
+
+Name it in the project's `destrier.toml`, with the app's name, id and version, so every bundle uses them:
+
+```toml
+[bundle]
+name = "Tasks"
+id = "com.example.tasks"
+version = "1.4.0"
+icon = "icon.png"
+
+[bundle.android]
+keystore = "~/keys/upload.jks"
+key_alias = "upload"
+```
+
+Then `dst bundle --target android --aab tasks.dst` writes `tasks.apk` and `tasks.aab`, the Android App Bundle to upload to the Play Console, both signed with your key. The passwords are never in a file: `dst` takes them from `DESTRIER_ANDROID_KEYSTORE_PASSWORD` and `DESTRIER_ANDROID_KEY_PASSWORD` (the key's defaults to the keystore's), and without them the signing tools ask. `--keystore` and `--key-alias` give the key on the command line instead.
+
+Google Play tells versions apart by their version code, a number that must grow with each upload. `dst bundle` makes it from the version (`1.4.0` is 1004000); `version_code = 42` under `[bundle.android]` sets it instead.
+
+| `[bundle]` | Meaning |
+| --- | --- |
+| `name` | The name under the icon. Default: the file's name in words. |
+| `id` | The application id (`com.example.tasks`), which Google Play knows the app by. Default: `org.destrier.` and the file's name. |
+| `version` | The version people see. Default `1.0.0`. |
+| `icon` | A square PNG (512 pixels or more is best), from the folder of `destrier.toml`. |
+
+| `[bundle.android]` | Meaning |
+| --- | --- |
+| `keystore` | Your keystore (`~/` is your home folder). |
+| `key_alias` | Your key's alias in it. |
+| `version_code` | Google Play's version code, instead of the one made from the version. |
+
+## Testing on Android
+
+The test suites run with every program built for Android: on the emulator, or on a Linux machine given Android's own system files.
+
+- `scripts/android-system.sh` unpacks Android 14's `/system` and runtime (Bionic, its dynamic linker) from the emulator's image, so this Linux runs Android programs directly: Android's kernel is Linux. Then `DESTRIER_RUN_ON_ANDROID=x86_64` makes `dst run` and `dst test` build every program for Android and run it, and `DESTRIER_CASES_ANDROID=1 cargo test --test cases` does the same for the language's cases.
+- `scripts/android-emulator-tests.sh` runs the cases on the emulator or phone `adb` reaches, then installs a test app and taps it.
+
+CI runs both on every push.

@@ -326,14 +326,15 @@ pub fn parse_manifest(text: &str, base: usize) -> Result<Manifest, Vec<Diagnosti
         }
     }
     for (key, _) in table.iter() {
-        if key != "package" && key != "dependencies" {
+        // `[bundle]` is read by `dst bundle` (src/bundle.rs).
+        if key != "package" && key != "dependencies" && key != "bundle" {
             let span = table
                 .key(key)
                 .map_or(Span::at(base), |key| span_of(key.span(), base));
             problems.push(
                 Diagnostic::error(format!("`{MANIFEST}` has no section `{key}`"), span)
                     .with_label("unknown")
-                    .with_help("its sections are `[package]` and `[dependencies]`"),
+                    .with_help("its sections are `[package]`, `[dependencies]` and `[bundle]`"),
             );
         }
     }

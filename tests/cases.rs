@@ -32,6 +32,13 @@
 //! `sh` and `ls` on PATH). On Linux with `DESTRIER_CASES_WINE=1` only the
 //! `run/` cases run, each cross-built with `dst build --target windows` and
 //! run under Wine, but for those of [`NOT_UNDER_WINE`].
+//!
+//! With `DESTRIER_CASES_ANDROID` set, only the `run/` cases run, each
+//! cross-built with `dst build --target android-x86_64` (DESTRIER_ANDROID_TARGET
+//! names another) and run on Android: with `DESTRIER_CASES_ANDROID=adb`, on
+//! the device or emulator `adb` reaches, from a copy of `tests/cases` there;
+//! with any other value, here, on a system that runs Android programs (Linux
+//! with Android's `/system` folder, see docs/tools/phones.md).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -52,21 +59,107 @@ const NOT_UNDER_WINE: &[(&str, &str)] = &[
     ),
 ];
 
+/// Cases that cannot pass on Android, and why.
+const NOT_ON_ANDROID: &[(&str, &str)] = &[];
+
+/// Cases that cannot pass on an Android device or emulator (through `adb`),
+/// and why: they write under `/tmp`, which Android has not (they pass on
+/// Android's C library on Linux, DESTRIER_CASES_ANDROID=1).
+const NOT_ON_ANDROID_DEVICE: &[(&str, &str)] = &[
+    ("run/atomic.dst", "writes under /tmp, which Android has not"),
+    (
+        "run/atomic_failure.dst",
+        "writes under /tmp, which Android has not",
+    ),
+    (
+        "run/atomic_panic.dst",
+        "writes under /tmp, which Android has not",
+    ),
+    (
+        "run/collecting_failures.dst",
+        "writes under /tmp, which Android has not",
+    ),
+    (
+        "run/files_and_effects.dst",
+        "writes under /tmp, which Android has not",
+    ),
+    (
+        "run/folders_and_files.dst",
+        "writes under /tmp, which Android has not",
+    ),
+    (
+        "run/i18n_catalogs.dst",
+        "writes under /tmp, which Android has not",
+    ),
+    (
+        "run/i18n_server.dst",
+        "writes under /tmp, which Android has not",
+    ),
+    (
+        "run/keyed_items.dst",
+        "writes under /tmp, which Android has not",
+    ),
+    (
+        "run/language_gaps.dst",
+        "writes under /tmp, which Android has not",
+    ),
+    (
+        "run/run_program.dst",
+        "runs programs in /tmp, which Android has not",
+    ),
+    (
+        "run/with_parallel.dst",
+        "writes under /tmp, which Android has not",
+    ),
+    (
+        "run/with_temporary_folder.dst",
+        "writes under /tmp, which Android has not",
+    ),
+];
+
 /// Whether programs are run under Wine, cross-built for Windows.
 fn under_wine() -> bool {
     std::env::var_os("DESTRIER_CASES_WINE").is_some()
 }
 
+/// How programs are run on Android, cross-built for it, if they are.
+#[derive(Clone, Copy, PartialEq)]
+enum OnAndroid {
+    /// Through `adb`, on a device or the emulator.
+    Adb,
+    /// Here, on a Linux whose kernel runs them (Android's `/system` added).
+    Here,
+}
+
+fn on_android() -> Option<OnAndroid> {
+    match std::env::var("DESTRIER_CASES_ANDROID").ok()?.as_str() {
+        "adb" => Some(OnAndroid::Adb),
+        _ => Some(OnAndroid::Here),
+    }
+}
+
 /// Why `name` is skipped here, if it is.
 fn skipped(name: &str) -> Option<&'static str> {
-    if !under_wine() {
+    let (system, list) = if under_wine() {
+        ("only programs are run under Wine", NOT_UNDER_WINE)
+    } else if on_android() == Some(OnAndroid::Adb) {
+        let found = NOT_ON_ANDROID_DEVICE
+            .iter()
+            .find(|(case, _)| *case == name)
+            .map(|(_, why)| *why);
+        if found.is_some() {
+            return found;
+        }
+        ("only programs are run on Android", NOT_ON_ANDROID)
+    } else if on_android().is_some() {
+        ("only programs are run on Android", NOT_ON_ANDROID)
+    } else {
         return None;
-    }
+    };
     if !name.starts_with("run/") {
-        return Some("only programs are run under Wine");
+        return Some(system);
     }
-    NOT_UNDER_WINE
-        .iter()
+    list.iter()
         .find(|(case, _)| *case == name)
         .map(|(_, why)| *why)
 }
@@ -96,7 +189,7 @@ fn main() {
         }
         if let Some(why) = skipped(&name) {
             skipped_count += 1;
-            if !under_wine() || name.starts_with("run/") {
+            if !(under_wine() || on_android().is_some()) || name.starts_with("run/") {
                 println!("skipped {name}: {why}");
             }
             continue;
@@ -166,6 +259,11 @@ fn dst_with(root: &Path, command: &str, case: &str, threads: Option<&str>) -> Ou
     if under_wine() && command == "run" {
         return run_under_wine(root, case, threads);
     }
+    if let Some(how) = on_android()
+        && command == "run"
+    {
+        return run_on_android(root, case, threads, how);
+    }
     let mut dst = Command::new(env!("CARGO_BIN_EXE_dst"));
     dst.arg(command)
         .arg(case)
@@ -227,6 +325,94 @@ fn run_under_wine(root: &Path, case: &str, threads: Option<&str>) -> Outcome {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
+}
+
+/// Cross-builds the case for Android and runs it there, from the folder
+/// `dst run` would run it in (a copy of `tests/cases` on the device).
+fn run_on_android(root: &Path, case: &str, threads: Option<&str>, how: OnAndroid) -> Outcome {
+    let work = std::env::temp_dir().join(format!("destrier-android-{}", std::process::id()));
+    std::fs::create_dir_all(&work).expect("the temporary folder is writable");
+    let file = case.replace('/', "_").replace(".dst", "");
+    let program = work.join(&file);
+    let target =
+        std::env::var("DESTRIER_ANDROID_TARGET").unwrap_or_else(|_| "android-x86_64".to_string());
+    let mut build = Command::new(env!("CARGO_BIN_EXE_dst"));
+    build
+        .args(["build", "--target", &target, case])
+        .current_dir(root)
+        .env("DESTRIER_DEV_OUTPUT", &program);
+    let name = case.rsplit('/').next().unwrap_or(case);
+    if name.starts_with("browser_") || name.starts_with("page_") {
+        build.env("DESTRIER_WEB_LAYER", "1");
+    }
+    let built = build.output().expect("the dst binary runs");
+    if !built.status.success() {
+        return Outcome {
+            success: false,
+            stdout: String::new(),
+            stderr: String::from_utf8_lossy(&built.stderr).into_owned(),
+        };
+    }
+    let output = match how {
+        OnAndroid::Here => {
+            let mut run = Command::new(&program);
+            run.current_dir(root).env("DESTRIER_CHECK_LEAKS", "1");
+            if let Some(threads) = threads {
+                run.env("DESTRIER_THREADS", threads);
+            }
+            run.output().expect("the Android program runs here")
+        }
+        OnAndroid::Adb => {
+            let folder = android_cases(root);
+            let pushed = Command::new("adb")
+                .args(["push", "-q"])
+                .arg(&program)
+                .arg(format!("{folder}/{file}"))
+                .output()
+                .expect("adb runs");
+            assert!(pushed.status.success(), "adb push failed");
+            let threads = threads
+                .map(|threads| format!("DESTRIER_THREADS={threads} "))
+                .unwrap_or_default();
+            Command::new("adb")
+                .arg("shell")
+                .arg(format!(
+                    "cd {folder} && DESTRIER_CHECK_LEAKS=1 {threads}./{file}; status=$?; \
+                     rm -f {file}; exit $status"
+                ))
+                .output()
+                .expect("adb runs")
+        }
+    };
+    let _ = std::fs::remove_file(&program);
+    Outcome {
+        success: output.status.success(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// The copy of `tests/cases` on the device `adb` reaches, made once.
+fn android_cases(root: &Path) -> &'static str {
+    static COPIED: std::sync::Once = std::sync::Once::new();
+    const FOLDER: &str = "/data/local/tmp/destrier-cases";
+    COPIED.call_once(|| {
+        let _ = Command::new("adb")
+            .args(["shell", &format!("rm -rf {FOLDER}")])
+            .output();
+        let pushed = Command::new("adb")
+            .args(["push", "-q"])
+            .arg(root)
+            .arg(FOLDER)
+            .output()
+            .expect("adb runs");
+        assert!(
+            pushed.status.success(),
+            "adb push of tests/cases failed: {}",
+            String::from_utf8_lossy(&pushed.stderr)
+        );
+    });
+    FOLDER
 }
 
 fn run_case(root: &Path, case: &Path, bless: bool) -> Result<(), String> {

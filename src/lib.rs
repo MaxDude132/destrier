@@ -10,6 +10,8 @@
 //! both, [`lift`] moves local functions to the top level.
 
 pub mod admin_page;
+pub mod android;
+pub mod android_bundle;
 pub mod assets;
 pub mod checker;
 pub mod codegen;

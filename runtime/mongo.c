@@ -1902,6 +1902,8 @@ static const char *field_of(const char *column) {
 
 // ----- Reading the statements' SQL -------------------------------------------------------
 
+/* Android's <linux/tty.h> (through <sys/ioctl.h>) names a line discipline N_NULL. */
+#undef N_NULL
 typedef enum {
     N_COLUMN,
     N_PARAMETER,

@@ -145,6 +145,18 @@ jobs:
           path: ~/llvm
           key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
 
+      # The Android NDK, so that dst carries SQLite, Mbed TLS and mimalloc
+      # built for Android (build.rs). The macOS and Windows runners have it;
+      # the Linux container gets it (the NDK runs on x86_64 Linux only).
+      - name: Install the Android NDK (Linux)
+        if: matrix.platform == 'linux-x86_64'
+        run: |
+          apt-get install -y --no-install-recommends unzip
+          curl -sSfL -o ndk.zip https://dl.google.com/android/repository/android-ndk-r28c-linux.zip
+          echo "a7b54a5de87fecd125a17d54f73c446199e72a64  ndk.zip" | sha1sum -c
+          unzip -q ndk.zip -d "$HOME" && rm ndk.zip
+          echo "ANDROID_NDK_HOME=$HOME/android-ndk-r28c" >> "$GITHUB_ENV"
+
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:

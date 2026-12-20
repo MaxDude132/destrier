@@ -1,0 +1,28 @@
+// The emulator test's app (scripts/android-emulator-tests.sh): a button
+// filling the window; each tap is printed, which Android's log shows.
+from ui import App, Ui, Step, column, button
+
+enum Msg {
+    Tapped
+}
+
+class Taps {
+    count: Int = 0
+}
+
+fun view(taps: Taps) -> Ui<Msg> {
+    column(padding = 24) {
+        button("Tapped {taps.count} times", on_click = Msg.Tapped)
+    }
+}
+
+fun update(taps: Taps, message: Msg) -> Step<Taps, Msg> {
+    match message {
+        Msg.Tapped => {
+            print("tapped {taps.count + 1}")
+            Step(taps.with(count = taps.count + 1))
+        }
+    }
+}
+
+App(Taps(), view, update).start()

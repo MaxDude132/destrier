@@ -3693,8 +3693,14 @@ private fun area_told<S, M>(app: App<S, M>, moved: Moved<Desk<S>, Felt<M>>) -> M
     } else {
         ""
     }
-    if area == desk.area || area == "" {
-        return moved.with(state = desk.with(area = area))
+    if area == desk.area {
+        return moved
+    }
+    // No field has the focus any more: an empty area, which hides a
+    // phone's keyboard.
+    if area == "" {
+        hidden: Order<Felt<M>> = Order.TextArea(0.0, 0.0, 0.0, 0.0, 0.0)
+        return Moved(desk.with(area = ""), moved.run.append(hidden))
     }
     parts = area.split(" ")
     fun at(index: Int) -> Float {

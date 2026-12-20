@@ -713,6 +713,7 @@ dst bundle --name "Spinning Cube" --icon icon.png --id org.example.cube --versio
 | `--id` | The bundle identifier on macOS (`org.example.cube`). Default: `org.destrier.` and the file's name. |
 | `--version` | The version macOS and Windows show. Default `1.0.0`. |
 | `--target windows` | On Linux or macOS, a Windows app (with MinGW-w64 installed). |
+| `--target android` | An Android app (`.apk`, and with `--aab` an App Bundle for Google Play): see [Phones](../tools/phones.md). |
 
 On **macOS** it writes `Spinning Cube.app`: the program in `Contents/MacOS`, the libraries in `Contents/Frameworks` (where the program looks for them), the icon as `.icns` in `Contents/Resources`, and an `Info.plist`. To hand it to people outside your own Mac, sign it with your Developer ID and have Apple notarize it (`codesign --deep --options runtime`, then `xcrun notarytool submit` and `xcrun stapler staple`); without that, macOS asks them to open it from the Finder's menu the first time.
 

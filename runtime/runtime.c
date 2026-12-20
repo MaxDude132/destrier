@@ -70,6 +70,10 @@ static inline int socket_blocking(int fd, int blocking) {
     return fcntl(fd, F_SETFL, blocking ? flags & ~O_NONBLOCK : flags | O_NONBLOCK);
 }
 #endif
+#ifdef __ANDROID__
+// The system's properties (its time zone).
+#include <sys/system_properties.h>
+#endif
 #if defined(__GLIBC__)
 #include <malloc.h>
 #elif defined(__APPLE__)
@@ -5889,6 +5893,47 @@ static bool icu_zone(const char *name, ZoneData *zone) {
 // `*error` set.
 String *destrier_local_zone(void);
 
+#ifdef __ANDROID__
+// Android keeps every zone in one file, `tzdata`: a header ("tzdata2024a",
+// then the offsets of its index, its data and its end, big-endian), an
+// index of 52-byte entries (the name in 40 bytes, then its offset in the
+// data and its length), and each zone's TZif bytes. The bytes of the zone
+// `name`, or NULL.
+static FILE *android_zone_file(const char *name, size_t *length) {
+    static const char *const files[] = {"/apex/com.android.tzdata/etc/tz/tzdata",
+                                        "/system/usr/share/zoneinfo/tzdata", NULL};
+    for (int index = 0; files[index] != NULL; index++) {
+        FILE *file = fopen(files[index], "rb");
+        if (file == NULL) {
+            continue;
+        }
+        unsigned char header[24];
+        if (fread(header, 1, sizeof header, file) != sizeof header ||
+            memcmp(header, "tzdata", 6) != 0) {
+            fclose(file);
+            continue;
+        }
+        int64_t index_at = big_endian(header + 12, 4);
+        int64_t data_at = big_endian(header + 16, 4);
+        fseek(file, (long)index_at, SEEK_SET);
+        unsigned char entry[52];
+        for (int64_t at = index_at; at + 52 <= data_at; at += 52) {
+            if (fread(entry, 1, sizeof entry, file) != sizeof entry) {
+                break;
+            }
+            if (strncmp((const char *)entry, name, 40) == 0 && strlen(name) < 40) {
+                int64_t offset = big_endian(entry + 40, 4);
+                *length = (size_t)big_endian(entry + 44, 4);
+                fseek(file, (long)(data_at + offset), SEEK_SET);
+                return file;
+            }
+        }
+        fclose(file);
+    }
+    return NULL;
+}
+#endif
+
 List *destrier_zone_data(String *path, const TypeInfo *info, String **error) {
 #ifdef DESTRIER_WEB
     // In a page there are no zone files: the browser works out the zone's
@@ -5916,8 +5961,21 @@ List *destrier_zone_data(String *path, const TypeInfo *info, String **error) {
     }
 #endif
     FILE *file = fopen(path->bytes, "rb");
+    // How many bytes to read: all of the file, or a zone's in Android's.
+    size_t limit = (size_t)-1;
+#ifdef __ANDROID__
+    const char *zones = "/usr/share/zoneinfo/";
+    if (file == NULL && strncmp(path->bytes, zones, strlen(zones)) == 0) {
+        file = android_zone_file(path->bytes + strlen(zones), &limit);
+    }
+#endif
     if (file == NULL) {
         int problem = errno;
+#ifdef __ANDROID__
+        if (strncmp(path->bytes, zones, strlen(zones)) == 0) {
+            problem = ENOENT;
+        }
+#endif
 #ifdef DESTRIER_WINDOWS
         const char *database = "/usr/share/zoneinfo/";
         if (strncmp(path->bytes, database, strlen(database)) == 0) {
@@ -5940,7 +5998,10 @@ List *destrier_zone_data(String *path, const TypeInfo *info, String **error) {
     }
     size_t capacity = 4096, length = 0, read;
     unsigned char *bytes = allocate_bytes(capacity);
-    while ((read = fread(bytes + length, 1, capacity - length, file)) > 0) {
+    while (length < limit &&
+           (read = fread(bytes + length, 1,
+                         capacity - length < limit - length ? capacity - length : limit - length,
+                         file)) > 0) {
         length += read;
         if (length == capacity) {
             capacity *= 2;
@@ -6091,6 +6152,13 @@ String *destrier_local_zone(void) {
                 return string_from_c(name);
             }
         }
+    }
+#endif
+#ifdef __ANDROID__
+    // Android's zone is a system property, not a link.
+    char property[PROP_VALUE_MAX] = "";
+    if (__system_property_get("persist.sys.timezone", property) > 0) {
+        return string_from_c(property);
     }
 #endif
     char target[4096];
@@ -7749,7 +7817,16 @@ enum {
     CURL_GLOBAL_ALL = 3,
 };
 
+#ifdef DESTRIER_HTTP_NATIVE
+static void native_curl(void);
+#endif
+
 static void load_curl(void) {
+#ifdef DESTRIER_HTTP_NATIVE
+    // Requests made by the runtime itself (http_native.c).
+    native_curl();
+    return;
+#endif
     const char *names[] = {"libcurl.so.4", "libcurl.so", "libcurl-gnutls.so.4",
                            "libcurl.4.dylib", "libcurl.dylib", "libcurl-x64.dll",
                            "libcurl.dll", NULL};
@@ -7810,6 +7887,10 @@ static size_t http_body(char *bytes, size_t size, size_t count, void *data) {
     buffer_add(data, bytes, size * count);
     return size * count;
 }
+
+#ifdef DESTRIER_HTTP_NATIVE
+#include "http_native.c"
+#endif
 
 // Keeps the header lines of the last response (redirects start over), one
 // per line without the line break; the status line comes first.
@@ -14561,3 +14642,110 @@ int32_t destrier_main(void (*script)(void), int32_t argument_count, char **argum
     return destrier_finish();
 #endif
 }
+
+#ifdef DESTRIER_ANDROID_APP
+// ----- An Android app (`dst bundle --target android`) ---------------------------------
+//
+// The program is the library `libmain.so`, which SDL's Android activity loads
+// beside `libSDL3.so` and starts by calling `SDL_main` on a thread of its own.
+// What the program prints goes to Android's log (`adb logcat -s destrier`),
+// and its files, `save`/`load` included, to the app's own folders.
+
+#include <android/log.h>
+#include <dlfcn.h>
+
+// Copies what is written to `fd` (a pipe's read end) into Android's log, a
+// line at a time, as `priority`.
+typedef struct AndroidLogPipe {
+    int fd;
+    int priority;
+} AndroidLogPipe;
+
+static void *android_log_lines(void *given) {
+    AndroidLogPipe pipe_ = *(AndroidLogPipe *)given;
+    free(given);
+    char line[4096];
+    size_t used = 0;
+    for (;;) {
+        ssize_t got = read(pipe_.fd, line + used, sizeof line - 1 - used);
+        if (got <= 0) {
+            break;
+        }
+        used += (size_t)got;
+        char *start = line;
+        char *end;
+        while ((end = memchr(start, '\n', used - (size_t)(start - line))) != NULL) {
+            *end = '\0';
+            __android_log_write(pipe_.priority, "destrier", start);
+            start = end + 1;
+        }
+        used -= (size_t)(start - line);
+        memmove(line, start, used);
+        if (used == sizeof line - 1) {
+            line[used] = '\0';
+            __android_log_write(pipe_.priority, "destrier", line);
+            used = 0;
+        }
+    }
+    return NULL;
+}
+
+static void android_log_into(int fd, int priority) {
+    int ends[2];
+    if (pipe(ends) != 0) {
+        return;
+    }
+    dup2(ends[1], fd);
+    close(ends[1]);
+    AndroidLogPipe *given = malloc(sizeof *given);
+    given->fd = ends[0];
+    given->priority = priority;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, android_log_lines, given) == 0) {
+        pthread_detach(thread);
+    } else {
+        free(given);
+    }
+}
+
+// The app's folders, from SDL (loaded already by the activity).
+static void android_app_folders(void) {
+    void *sdl = dlopen("libSDL3.so", RTLD_NOW | RTLD_NOLOAD);
+    if (sdl == NULL) {
+        sdl = dlopen("libSDL3.so", RTLD_NOW);
+    }
+    if (sdl == NULL) {
+        return;
+    }
+    const char *(*internal)(void) = (const char *(*)(void))dlsym(sdl,
+                                                                 "SDL_GetAndroidInternalStoragePath");
+    const char *(*cache)(void) = (const char *(*)(void))dlsym(sdl, "SDL_GetAndroidCachePath");
+    const char *files = internal != NULL ? internal() : NULL;
+    const char *temporary = cache != NULL ? cache() : NULL;
+    if (files != NULL) {
+        setenv("HOME", files, 0);
+        setenv("DESTRIER_APP_DATA", files, 0);
+        if (chdir(files) != 0) {
+            fprintf(stderr, "cannot enter the app's folder %s\n", files);
+        }
+    }
+    if (temporary != NULL) {
+        setenv("TMPDIR", temporary, 0);
+    }
+}
+
+__attribute__((visibility("default"))) int SDL_main(int count, char **arguments) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    setvbuf(stderr, NULL, _IOLBF, 0);
+    android_log_into(1, ANDROID_LOG_INFO);
+    android_log_into(2, ANDROID_LOG_WARN);
+    android_app_folders();
+    // The program's own `main` (code generation names it so).
+    extern int main(int, char **);
+    char *name[] = {"app", NULL};
+    int code = main(count > 0 ? count : 1, count > 0 ? arguments : name);
+    fflush(stdout);
+    fflush(stderr);
+    return code;
+}
+#endif
