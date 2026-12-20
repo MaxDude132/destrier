@@ -598,3 +598,24 @@ fn says_when_a_file_does_not_parse() {
         "fun f() -> Int { 1 2 }\n"
     );
 }
+
+#[test]
+fn fixes_a_span_given_its_pieces_as_a_list() {
+    // Issue #242: `children =` is the same as pieces in its block.
+    let path = place("span-children");
+    let before = r#"from browser import Html, span, strong
+
+fun list_of(names: List<String>) -> Html<String> {
+    fun one(name: String) -> Html<String> { strong { name } }
+    span(children = names.map(one))
+}
+"#;
+    let after = r#"from ui import Ui, text, row
+
+fun list_of(names: List<String>) -> Ui<String> {
+    fun one(name: String) -> Ui<String> { text(name, bold = true) }
+    row(items = names.map(one))
+}
+"#;
+    assert_eq!(fix_destrier(&path, before), (after.to_string(), 2));
+}

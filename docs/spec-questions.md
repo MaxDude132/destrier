@@ -1809,4 +1809,5 @@ Build step 5 (the thread pool) needed these.
 
 221. **`dst fix` leftovers from moving a site to widgets (issues #240-#243).** Asked by Maxime on 2026-12-20 ("fix them one by one"). Built on 2026-12-20:
     - **A file that does not parse (#243)** is no longer skipped silently: `dst fix` prints its parse errors as `dst check` does, then "`file` was not fixed: it does not parse", leaves it, goes on with the other files, and exits with 1. Markdown blocks are left out of this (a block can be a fragment).
-    - **Tests:** `tests/fix.rs` (`says_when_a_file_does_not_parse`).
+    - **A `span` given `children =` a list (#242)** becomes a `row` of those `items`, as a `span` with several pieces in its block already did.
+    - **Tests:** `tests/fix.rs` (`says_when_a_file_does_not_parse`, `fixes_a_span_given_its_pieces_as_a_list`).

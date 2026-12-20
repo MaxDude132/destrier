@@ -545,8 +545,11 @@ impl Rewriter {
                     arguments.push(positional_argument(value));
                     items = None;
                 }
-                None if widget == "text" && items.is_some() => {
-                    // Several pieces side by side.
+                None if widget == "text"
+                    && (items.is_some() || named.iter().any(|(name, _)| name == "children")) =>
+                {
+                    // Several pieces side by side, in its block or given as
+                    // a list (`children`, which becomes the row's `items`).
                     return self.finish("row", arguments, given, named, items, span);
                 }
                 None => return Err(format!("`{name}` whose content is not one text")),
