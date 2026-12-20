@@ -1,0 +1,30 @@
+// `text_size` measured from many threads of the pool at once, with fonts
+// it has not read yet (issue #251: the fonts' cache was shared without a
+// lock, and the program crashed). Bytes that are no font measure with the
+// default one.
+from graphics import text_size
+
+fun width_of(index: Int) -> Float {
+    font = "not a font {index}".to_bytes()
+    text_size(
+        "Brother {index} copies the psalter",
+        size = 12.0 + (index % 7).to_float(),
+        font = font,
+    ).width
+}
+
+fun round(index: Int) -> Bool {
+    widths = for each in 0..400 { width_of(each + index) }
+    widths.to_list().all(positive)
+}
+
+fun positive(width: Float) -> Bool {
+    width > 0.0
+}
+
+rounds = for index in 0..40 { round(index) }
+print(rounds.to_list().all(same))
+
+fun same(value: Bool) -> Bool {
+    value
+}
