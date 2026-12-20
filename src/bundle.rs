@@ -124,7 +124,8 @@ fn bundle(settings: &Settings) -> Result<PathBuf, String> {
     let work = std::env::temp_dir().join(format!("destrier-bundle-{}", std::process::id()));
     std::fs::create_dir_all(&work).map_err(|error| format!("cannot write {error}"))?;
     let windows = settings.windows;
-    let program = work.join(if windows {
+    // Built on Windows, it is an `.exe` whatever the layout (MinGW names it so).
+    let program = work.join(if windows || cfg!(windows) {
         format!("{stem}.exe")
     } else {
         stem.clone()
