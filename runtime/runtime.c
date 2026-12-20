@@ -12735,6 +12735,11 @@ static LONG CALLBACK stack_overflow(EXCEPTION_POINTERS *exception) {
             crashed(exception);
             TerminateProcess(GetCurrentProcess(), (UINT)code);
         }
+        if (code >= 0xC0000000u && getenv("DESTRIER_EXCEPTIONS") != NULL) {
+            // Every error-severity exception, even one another module
+            // handles: where a program stops without a word.
+            crashed(exception);
+        }
         return EXCEPTION_CONTINUE_SEARCH;
     }
     fflush(stdout);
