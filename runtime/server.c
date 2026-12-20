@@ -2726,17 +2726,19 @@ static const char *web_media_type(const char *path) {
 // head, \x02 for the view). Search engines and link previews then see the
 // content; the program in the browser takes over from there.
 
+#ifndef DESTRIER_WINDOWS
 #include <spawn.h>
 #include <sys/wait.h>
 
 extern char **environ;
+#endif
 
 // How long one rendering may take before the page is served as built.
 #define WEB_RENDER_MILLISECONDS 5000
 
 static char web_base[128];
 static pthread_mutex_t web_renderer_lock = PTHREAD_MUTEX_INITIALIZER;
-static char web_renderer_path[64];
+static char web_renderer_path[300];
 // 0 not written yet, 1 written, -1 cannot be written.
 static int web_renderer_state = 0;
 
@@ -2759,10 +2761,23 @@ static void web_renderer_remove(void) {
 static bool web_renderer_ready(const WebEmbedded *renderer) {
     pthread_mutex_lock(&web_renderer_lock);
     if (web_renderer_state == 0) {
+#ifdef DESTRIER_WINDOWS
+        // Windows starts only a file named .exe, from its temporary folder.
+        char folder[MAX_PATH + 1];
+        DWORD length = GetTempPathA(sizeof folder, folder);
+        int file = -1;
+        for (int attempt = 0; attempt < 100 && file < 0 && length > 0 && length < 240;
+             attempt++) {
+            snprintf(web_renderer_path, sizeof web_renderer_path, "%sdestrier-page-%lu-%d.exe",
+                     folder, (unsigned long)GetCurrentProcessId(), attempt);
+            file = open(web_renderer_path, O_WRONLY | O_CREAT | O_EXCL, 0700);
+        }
+#else
         const char *folder = getenv("TMPDIR");
         snprintf(web_renderer_path, sizeof web_renderer_path, "%s/destrier-page-XXXXXX",
-                 folder != NULL && strlen(folder) < 40 ? folder : "/tmp");
+                 folder != NULL && strlen(folder) < 200 ? folder : "/tmp");
         int file = mkstemp(web_renderer_path);
+#endif
         bool written = file >= 0;
         size_t done = 0;
         while (written && done < renderer->length) {
@@ -2774,7 +2789,9 @@ static bool web_renderer_ready(const WebEmbedded *renderer) {
             }
         }
         if (file >= 0) {
+#ifndef DESTRIER_WINDOWS
             written = written && fchmod(file, 0700) == 0;
+#endif
             close(file);
         }
         if (written) {
