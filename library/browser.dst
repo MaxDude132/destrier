@@ -32,6 +32,7 @@
 
 from json import Json, JsonError, parse, to_json
 from sound import SoundCommand, perform
+from time import Instant
 
 // ----- HTML ----------------------------------------------------------------
 
@@ -2301,6 +2302,12 @@ enum Command<M> {
     Language { code: String }
     // Plays or stops sounds (`play`, `stop` and `volume` of `sound`).
     Sound { sound: SoundCommand }
+    // Shows a notification at `at` (see `notify_at`), forgets one
+    // (`cancel_notification`), or reads whether they may show, asking
+    // when `ask` (`ask_notifications`).
+    Notify { id: String, at: Instant, title: String, body: String }
+    Unnotify { id: String }
+    Notifications { ask: Bool, done: (Bool) -> M }
 
     // A sound command, as one of the page's: `[play(asset("ding.ogg"))]`.
     fun from(sound: SoundCommand) -> Command<M> {
@@ -2371,6 +2378,31 @@ fun persist<M>(done: (Bool) -> M) -> Command<M> {
 // good, without asking.
 fun persisted<M>(done: (Bool) -> M) -> Command<M> {
     Command.Persist(false, done)
+}
+
+// Shows a notification with `title` and `body` at `at`, replacing the one
+// asked under `id`. In a page, it shows while the page is open, once the
+// person allowed notifications (`ask_notifications`); a widgets app
+// (`ui`) on a phone shows it while it is not running too (see `graphics`'s
+// `notify_at`).
+fun notify_at<M>(id: String, at: Instant, title: String, body: String) -> Command<M> {
+    Command.Notify(id, at, title.replace("\n", " "), body)
+}
+
+// Forgets the notification `notify_at` asked under `id`.
+fun cancel_notification<M>(id: String) -> Command<M> {
+    Command.Unnotify(id)
+}
+
+// Sends `done(true)` when notifications may show, without asking.
+fun notifications_allowed<M>(done: (Bool) -> M) -> Command<M> {
+    Command.Notifications(false, done)
+}
+
+// Asks the person to allow notifications (the browser or the phone asks
+// them), and sends `done` of the answer.
+fun ask_notifications<M>(done: (Bool) -> M) -> Command<M> {
+    Command.Notifications(true, done)
 }
 
 // Sets the page's title.
@@ -3134,11 +3166,15 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
             Command.Persist { done, .. } => done(rest.get(0) ?? "" == "1")
             _ => none
         }
+        "notifications" => match running.waiting.get(number) {
+            Command.Notifications { done, .. } => done(rest.get(0) ?? "" == "1")
+            _ => none
+        }
         _ => none
     }
     // Only an answer to a command ends its wait: an event's number names a
     // handler, not a command (issue #205).
-    answered = kind == "fetched" || kind == "timer" || kind == "loaded" || kind == "persisted"
+    answered = kind == "fetched" || kind == "timer" || kind == "loaded" || kind == "persisted" || kind == "notifications"
     waiting = if answered { running.waiting.without(number) } else { running.waiting }
     match message {
         none => Reacted(running.with(waiting = waiting), "")
@@ -3297,6 +3333,24 @@ private fun handlers_in<M>(attributes: List<Attribute<M>>) -> List<Handler<M>> {
     attributes.map(own).present()
 }
 
+// A `notify` or `unnotify` command for the page's script; `at` in
+// milliseconds since 1970.
+private fun notice_json<M>(command: Command<M>) -> Json {
+    match command {
+        Command.Notify { id, at, title, body } => object(
+            [
+                "do" -> text_json("notify"),
+                "key" -> text_json(id),
+                "at" -> number_json((at.nanoseconds / 1000000).to_float()),
+                "title" -> text_json(title),
+                "body" -> text_json(body),
+            ],
+        )
+        Command.Unnotify { id } => object(["do" -> text_json("unnotify"), "key" -> text_json(id)])
+        _ => object([])
+    }
+}
+
 private fun command_json<M>(id: Int, command: Command<M>) -> Json {
     number = number_json(id.to_float())
     match command {
@@ -3331,6 +3385,11 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
         Command.Remove { key } => object(["do" -> text_json("remove"), "key" -> text_json(key)])
         Command.Persist { ask, .. } => object(
             ["do" -> text_json(if ask { "persist" } else { "persisted" }), "id" -> number],
+        )
+        Command.Notify { .. } => notice_json(command)
+        Command.Unnotify { .. } => notice_json(command)
+        Command.Notifications { ask, .. } => object(
+            ["do" -> text_json(if ask { "ask_notifications" } else { "notifications" }), "id" -> number],
         )
         Command.Title { text } => object(["do" -> text_json("title"), "text" -> text_json(text)])
         Command.Go { url } => object(["do" -> text_json("go"), "url" -> text_json(url)])

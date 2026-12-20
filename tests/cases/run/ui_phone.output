@@ -1,0 +1,14 @@
+  text "Home" at 0,0 width 47.25 size 16 line height 1.5 color #1d2030
+  text "Home" at 0,47 width 47.25 size 16 line height 1.5 color #1d2030
+column
+  text "Card"
+  button [clickable]
+    text "Open"
+column
+  text "Home"
+  button [clickable]
+    text "Open"
+column
+  text "Card"
+  button [clickable]
+    text "Open"

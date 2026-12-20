@@ -5,12 +5,14 @@
 ## What you need
 
 - The **Android NDK**, which compiles the runtime against Android's C library and links programs. `dst` finds it from `ANDROID_NDK_HOME` (or `ANDROID_NDK_ROOT`, `ANDROID_NDK_LATEST_HOME`, `DESTRIER_ANDROID_NDK`), else as the newest `ndk/<version>` of the Android SDK.
-- For apps, the **Android SDK** with its build tools and a platform (`build-tools;35.0.1` and `platforms;android-35`, from Android Studio's SDK Manager or `sdkmanager`), found from `ANDROID_HOME` (or `ANDROID_SDK_ROOT`, or where Android Studio puts it), and a **JDK** (17 or later: `d8` and `apksigner` are Java programs, and `keytool` makes the debug key).
+- For apps, the **Android SDK** with its build tools and a platform (`build-tools;36.0.0` and `platforms;android-36`, from Android Studio's SDK Manager or `sdkmanager`), found from `ANDROID_HOME` (or `ANDROID_SDK_ROOT`, or where Android Studio puts it), and a **JDK** (17 or later: `javac` compiles the app's activity, `d8` and `apksigner` are Java programs, and `keytool` makes the debug key).
 
 ```text
-sdkmanager "ndk;28.2.13676358" "build-tools;35.0.1" "platforms;android-35" "platform-tools"
+sdkmanager "ndk;28.2.13676358" "build-tools;36.0.0" "platforms;android-36" "platform-tools"
 export ANDROID_HOME=~/Android/Sdk
 ```
+
+Apps target Android 16 (API level 36), which Google Play asks of new apps and updates ([Play's target API level requirements](https://developer.android.com/google/play/requirements/target-sdk)); they still run from Android 10.
 
 A program using databases, servers, `security` or `mail` links SQLite and Mbed TLS built for Android. `dst` carries them when it was built with the NDK installed, as the release builds are.
 
@@ -33,11 +35,33 @@ dst bundle --target android --name "Tasks" --id com.example.tasks --icon icon.pn
 adb install tasks.apk
 ```
 
-It writes `tasks.apk`, with the app built for both processors, SDL3's Android activity, SDL3 and wgpu-native for Android, the icon and the version. SDL3 and wgpu-native are downloaded once into the cache folder (`~/.cache/destrier/android`), checked against their SHA-256; set `DESTRIER_ANDROID_LIBRARIES` to a folder holding them to build offline. `--abi arm64` or `--abi x86_64` builds for one processor only (a smaller APK, made faster).
+It writes `tasks.apk`, with the app built for both processors, its activity (Destrier's, over SDL3's), SDL3 and wgpu-native for Android, the icon and the version. SDL3 and wgpu-native are downloaded once into the cache folder (`~/.cache/destrier/android`), checked against their SHA-256; set `DESTRIER_ANDROID_LIBRARIES` to a folder holding them to build offline. `--abi arm64` or `--abi x86_64` builds for one processor only (a smaller APK, made faster).
 
-On the phone, the app fills the screen below the status bar. Taps are clicks, a finger dragged in a scroll area scrolls it, and the on-screen keyboard shows while a text field has the focus. What the app prints goes to Android's log (`adb logcat -s destrier`). `save` and `load` keep their data in the app's own folder, which Android removes with the app. Links open in the phone's browser. When the app is sent to the background, it gets `on_hide`, and `on_show` when it comes back; the back button closes it.
+On the phone, the app fills the screen. Taps are clicks, a finger dragged in a scroll area scrolls it, and the on-screen keyboard shows while a text field has the focus. What the app prints goes to Android's log (`adb logcat -s destrier`). `save` and `load` keep their data in the app's own folder, which Android removes with the app. Links open in the phone's browser.
 
 The window draws with Vulkan where the phone has it, else OpenGL ES.
+
+### The screen's safe area
+
+From Android 15 the app draws edge to edge, under the status bar and the navigation bar (or gesture bar); a notch or camera hole covers part of the screen too, as on iPhones. `Size.safe` (given to `on_resize`, and again when it changes, such as when the phone turns) says how far in from each side the system draws over the app, so that a `graphics` app keeps its buttons and text inside while its background fills the screen. A [`ui`](../library/ui.md) app's widgets stay inside the safe area on their own.
+
+### Turning the phone
+
+`orientation = "portrait"` (or `"landscape"`) in `[bundle]`, or `--orientation portrait`, keeps the app upright (or on its side) when the phone turns; the default, `"any"`, turns with the phone. On iOS it also keeps iPads to those orientations (the app then takes the whole screen, without split view). Android 16 ignores it on tablets and foldables (screens 600 dp wide and more): an app there still gets a wide window, and should lay itself out for it.
+
+### Going to the background
+
+When the app is sent to the background, it gets `on_hide`, and `on_show` when it comes back. The system may end an app in the background without warning, so `on_hide` is the last moment to `save`: the app keeps running until `on_hide`'s update and its commands (`save`, `remove`) are done, for up to two seconds on Android (before the activity pauses) and some seconds on iOS (a background task). `save` writes a new file and renames it over the old one, so a save cut short leaves the last whole one.
+
+### The back button
+
+On Android the back button (or the back gesture) leaves the app, unless the app has `on_back`: then it sends that message instead (closing a card or going back a page), and the app leaves with `quit()` from its main screen. It works with predictive back (Android 13 and later), and is never sent on iOS.
+
+### Notifications
+
+`notify_at(id, at, title, body)` shows a notification at `at` (an `Instant`), while the app is not running too: a local one, with no server. Asking again with the same id replaces it, and `cancel_notification(id)` forgets it (and takes it away if it shows). It shows only once the person allowed notifications: `ask_notifications(done)` asks them (Android 13 and later, and iOS, ask once; later asks give the first answer), and `notifications_allowed(done)` reads the answer without asking. A typical idle game schedules one in `on_hide`, for when its stores are full, and cancels it in `on_show`.
+
+On Android the notification comes from an alarm, which Android may bring a few minutes late to save the battery, and which is set again when the phone restarts. On the desktop nothing shows (the answer is `false`); in a page it shows while the page is open, through the browser's notifications.
 
 ## Signing
 
@@ -73,19 +97,25 @@ Google Play tells versions apart by their version code, a number that must grow 
 | `id` | The application id (`com.example.tasks`), which Google Play knows the app by. Default: `org.destrier.` and the file's name. |
 | `version` | The version people see. Default `1.0.0`. |
 | `icon` | A square PNG (512 pixels or more is best), from the folder of `destrier.toml`. |
+| `orientation` | `"any"` (the default), `"portrait"` or `"landscape"`: how the app turns with the phone (Android and iOS). |
 
 | `[bundle.android]` | Meaning |
 | --- | --- |
 | `keystore` | Your keystore (`~/` is your home folder). |
 | `key_alias` | Your key's alias in it. |
 | `version_code` | Google Play's version code, instead of the one made from the version. |
+| `icon_background` | The adaptive icon's back layer: a color (`"#1E88E5"`) or a PNG. |
+| `icon_foreground` | Its front layer: a PNG of 432 pixels or more whose middle 66% stays visible; launchers cut the rest to their own shape and move it. |
+| `icon_monochrome` | A one-color PNG for Android 13's themed icons (optional). |
+
+Android 8 and later show launcher icons as adaptive icons: two layers the launcher cuts to a circle, a squircle or a rounded square and moves a little under the finger. With `icon_background` and `icon_foreground`, `dst bundle` writes that icon, and the square `icon` stays for older phones. Without them, it makes one from `icon`: the square shrunk into the safe middle, on the color of its top left pixel (white when that pixel is see-through), so no part of it is cut away.
 
 ## Testing on Android
 
 The test suites run with every program built for Android: on the emulator, or on a Linux machine given Android's own system files.
 
 - `scripts/android-system.sh` unpacks Android 14's `/system` and runtime (Bionic, its dynamic linker) from the emulator's image, so this Linux runs Android programs directly: Android's kernel is Linux. Then `DESTRIER_RUN_ON_ANDROID=x86_64` makes `dst run` and `dst test` build every program for Android and run it, and `DESTRIER_CASES_ANDROID=1 cargo test --test cases` does the same for the language's cases.
-- `scripts/android-emulator-tests.sh` runs the cases on the emulator or phone `adb` reaches, then installs a test app and taps it.
+- `scripts/android-emulator-tests.sh` runs the cases on the emulator or phone `adb` reaches, then installs a test app, taps it and presses back.
 
 CI runs both on every push.
 

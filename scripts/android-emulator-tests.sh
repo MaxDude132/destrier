@@ -31,7 +31,7 @@ esac
 target/debug/dst bundle --target android --abi "$only" --id org.destrier.tap "$work/tap.dst"
 adb install -r "$work/tap.apk"
 adb logcat -c
-adb shell am start -W -n org.destrier.tap/org.libsdl.app.SDLActivity
+adb shell am start -W -n org.destrier.tap/org.destrier.app.DestrierActivity
 sleep 8
 if ! adb shell pidof org.destrier.tap >/dev/null; then
     echo "the app is not running:"
@@ -48,6 +48,9 @@ adb shell input tap "$x" "$y"
 sleep 2
 adb shell input tap "$x" "$y"
 sleep 2
+# Back goes to the app (`on_back`), which stays open.
+adb shell input keyevent KEYCODE_BACK
+sleep 2
 adb exec-out screencap -p > target/android-app.png
 adb logcat -d -s destrier:* > "$work/log.txt" || true
 cat "$work/log.txt"
@@ -56,9 +59,14 @@ if ! grep -q "tapped 2" "$work/log.txt"; then
     adb logcat -d | grep -iE "destrier|SDL|wgpu|DEBUG|AndroidRuntime" | tail -150
     exit 1
 fi
+if ! grep -q "back after 2 taps" "$work/log.txt" || ! adb shell pidof org.destrier.tap >/dev/null; then
+    echo "the back button did not reach the app, or left it"
+    adb logcat -d | grep -iE "destrier|SDL|AndroidRuntime" | tail -80
+    exit 1
+fi
 if adb logcat -d | grep -q "FATAL EXCEPTION\|Fatal signal"; then
     echo "the app crashed:"
     adb logcat -d | tail -150
     exit 1
 fi
-echo "the app runs on Android, and taps reach it"
+echo "the app runs on Android, and taps and the back button reach it"

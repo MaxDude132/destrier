@@ -131,6 +131,58 @@ function storageKept(ask) {
     .catch(() => false);
 }
 
+// Notifications asked with `notify_at`: shown with the Notifications API
+// while the page is open, if the person allowed them (a closed page shows
+// none). Whether they are allowed, asking when `ask`.
+const noticeTimers = new Map();
+function noticesAllowed(ask) {
+  const Notice = globalThis.Notification;
+  if (!Notice) return Promise.resolve(false);
+  if (Notice.permission === "granted") return Promise.resolve(true);
+  if (!ask || Notice.permission === "denied") return Promise.resolve(false);
+  return Promise.resolve()
+    .then(() => Notice.requestPermission())
+    .then((answer) => answer === "granted")
+    .catch(() => false);
+}
+function unnotice(id) {
+  const timer = noticeTimers.get(id);
+  if (timer !== undefined) clearTimeout(timer);
+  noticeTimers.delete(id);
+}
+// `at` in milliseconds since 1970.
+function notice(id, at, title, body) {
+  unnotice(id);
+  const Notice = globalThis.Notification;
+  if (!Notice) return;
+  const wait = Math.max(0, Math.min(at - Date.now(), 2147483647));
+  noticeTimers.set(id, setTimeout(() => {
+    noticeTimers.delete(id);
+    if (Notice.permission !== "granted") return;
+    try {
+      new Notice(title, { body, tag: id });
+    } catch {
+      // Phones' browsers show them only through a service worker.
+    }
+  }, wait));
+}
+
+// The safe area of a page filling the screen, as the end of a "start" or
+// "resize" event: how far in from the top, right, bottom and left a phone
+// draws over it (with `viewport-fit=cover`), in CSS pixels.
+function safeInsets() {
+  if (!document.body?.appendChild || typeof getComputedStyle !== "function") return "";
+  const probe = document.createElement("div");
+  probe.style.cssText =
+    "position:fixed;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top) " +
+    "env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)";
+  document.body.appendChild(probe);
+  const style = getComputedStyle(probe);
+  const sides = [style.paddingTop, style.paddingRight, style.paddingBottom, style.paddingLeft];
+  probe.remove();
+  return sides.map((side) => `\n${parseFloat(side) || 0}`).join("");
+}
+
 const SVG = "http://www.w3.org/2000/svg";
 
 // Whether a child of `parent` named `tag` is an SVG element.
@@ -526,6 +578,18 @@ function perform(command, send, replay) {
     case "persisted":
       storageKept(command.do === "persist").then((kept) =>
         send(`persisted ${command.id}\n${kept ? 1 : 0}`),
+      );
+      break;
+    case "notify":
+      notice(command.key, command.at, command.title, command.body);
+      break;
+    case "unnotify":
+      unnotice(command.key);
+      break;
+    case "notifications":
+    case "ask_notifications":
+      noticesAllowed(command.do === "ask_notifications").then((allowed) =>
+        send(`notifications ${command.id}\n${allowed ? 1 : 0}`),
       );
       break;
     case "title":
@@ -1300,6 +1364,17 @@ async function runApp(instance, memory, root, settings) {
           send(`persisted\n${number}\n${kept ? 1 : 0}`);
           requestAnimationFrame(show);
         });
+      } else if (kind === "notify") {
+        // "nanoseconds\ntitle\nbody".
+        const [nanoseconds, title, ...body] = value.split("\n");
+        notice(key, Number(BigInt(nanoseconds) / 1000000n), title, body.join("\n"));
+      } else if (kind === "unnotify") {
+        unnotice(key);
+      } else if (kind === "notifications" || kind === "ask_notifications") {
+        noticesAllowed(kind === "ask_notifications").then((allowed) => {
+          send(`notifications\n${number}\n${allowed ? 1 : 0}`);
+          requestAnimationFrame(show);
+        });
       } else if (kind === "load") {
         const found = localStorage.getItem(key);
         queueMicrotask(() => {
@@ -1316,7 +1391,13 @@ async function runApp(instance, memory, root, settings) {
     }
   };
 
-  send(`start\n${size.width}\n${size.height}`);
+  // The canvas fills the screen, under a phone's notch and bars too: the
+  // app is told the safe area (`Size.safe`).
+  const viewport = document.querySelector?.('meta[name="viewport"]');
+  if (viewport && !viewport.content.includes("viewport-fit")) {
+    viewport.content += ", viewport-fit=cover";
+  }
+  send(`start\n${size.width}\n${size.height}${safeInsets()}`);
   show();
   window.addEventListener("keydown", (happened) => {
     // Every press, repeats too, with the keys held; then the text it types.
@@ -1369,7 +1450,7 @@ async function runApp(instance, memory, root, settings) {
   }, { passive: false });
   window.addEventListener("resize", () => {
     if (resize()) {
-      send(`resize\n${size.width}\n${size.height}`);
+      send(`resize\n${size.width}\n${size.height}${safeInsets()}`);
       requestAnimationFrame(show);
     }
   });
