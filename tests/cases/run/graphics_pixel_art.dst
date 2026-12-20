@@ -1,11 +1,15 @@
-// Pixel art (issues #265-#268): pixelated sprites and textures.
-from graphics import Scene, Step, App, Color, Area, Material, scene, sprite, scene3d, cube
+// Pixel art (issues #265-#268): pixelated sprites and textures, sprites
+// flipped and with colors swapped.
+from graphics import Scene, Step, App, Color, ColorSwap, Area, Material, scene, sprite, scene3d, cube
 
 fun draw(state: Int) -> Scene<Int> {
     sheet = "not an image".to_bytes()
     scene {
         sprite(sheet, 10.0, 20.0, width = 48.0, part = Area(12.0, 0.0, 12.0, 16.0), smooth = false)
         sprite(sheet, 0.0, 0.0)
+        brown = Color.hex("#7a4b2a")
+        blue = Color.hex("#2a4b7a")
+        sprite(sheet, 4.0, 4.0, flip_x = true, swap = [ColorSwap(brown, blue)])
         scene3d {
             cube(size = 1.0, material = Material(texture = sheet, smooth = false))
         }
@@ -18,5 +22,9 @@ fun update(state: Int, message: Int) -> Step<Int, Int> {
 
 test = App(0, draw, update).test()
 print(test.scene_text())
-// A sprite: its op, transform, tint, image, place, part, then smooth (0).
-print(test.draw_list().slice(5, 26))
+// A sprite: its op, transform, tint, image, place, part, then smooth (0),
+// flip_x, flip_y and its swaps (none).
+print(test.draw_list().slice(5, 29))
+// Flipped left to right, with one swap: smooth, flip_x, flip_y, the
+// count, then a color and its new color.
+print(test.draw_list().slice(73, 85))

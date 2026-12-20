@@ -133,6 +133,11 @@ enum Drawing<M> {
         // Drawn smoothly (filtered) or, when false, as sharp blocks, one per
         // pixel of the image (see `sprite`).
         smooth: Bool = true
+        // Mirrored left to right, top to bottom.
+        flip_x: Bool = false
+        flip_y: Bool = false
+        // Colors of the image replaced by others (see `ColorSwap`).
+        swap: List<ColorSwap> = []
     }
     Text {
         text: String
@@ -223,6 +228,15 @@ class DropShadow {
     x: Float = 0.0
     y: Float = 4.0
     blur: Float = 8.0
+}
+
+// A color of an image replaced by another where a `sprite` draws it: each
+// pixel exactly `from` (red, green, blue and alpha, as bytes from 0 to 255)
+// becomes `to`, so that one sprite sheet serves in other colors (a palette
+// swap).
+class ColorSwap {
+    from: Color
+    to: Color
 }
 
 // A rectangle of pixels in an image, from its top left corner.
@@ -612,7 +626,9 @@ private fun near_point(one: Point, other: Point) -> Bool {
 // (its pixels blended where it is scaled), or, with `smooth = false`, as
 // pixel art: each of its pixels a sharp block of one color (nearest
 // neighbour), never a pixel from outside its `part`, and its edges moved to
-// whole pixels of the window.
+// whole pixels of the window. `flip_x` mirrors it left to right (a monk
+// facing the other way), `flip_y` top to bottom, in its box; `swap`
+// replaces exact colors of the image by others (see `ColorSwap`).
 fun sprite<M>(
     image: Bytes,
     x: Float = 0.0,
@@ -626,9 +642,12 @@ fun sprite<M>(
     on_leave: M? = none,
     on_hold: M? = none,
     smooth: Bool = true,
+    flip_x: Bool = false,
+    flip_y: Bool = false,
+    swap: List<ColorSwap> = [],
 ) -> Drawing<M> {
     clicks = gestured(on_click, on_enter, on_leave, on_hold)
-    Drawing.Sprite(image, x, y, width, height, part, tint, clicks, smooth)
+    Drawing.Sprite(image, x, y, width, height, part, tint, clicks, smooth, flip_x, flip_y, swap)
 }
 
 // Text with its top left corner at (`x`, `y`), a line for each "\n" (see
@@ -758,8 +777,10 @@ private fun mapped_drawing<M, N>(item: Drawing<M>, change: (M) -> N) -> Drawing<
         Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } =>
             Drawing.Ellipse(x, y, radius_x, radius_y, fill, stroke, mapped_clicks(clicked, change))
         Drawing.Line { points, width, color, closed, dash } => Drawing.Line(points, width, color, closed, dash)
-        Drawing.Sprite { image, x, y, width, height, part, tint, clicked, smooth } =>
-            Drawing.Sprite(image, x, y, width, height, part, tint, mapped_clicks(clicked, change), smooth)
+        Drawing.Sprite { image, x, y, width, height, part, tint, clicked, smooth, flip_x, flip_y, swap } => {
+            moved = mapped_clicks(clicked, change)
+            Drawing.Sprite(image, x, y, width, height, part, tint, moved, smooth, flip_x, flip_y, swap)
+        }
         Drawing.Text { text, x, y, style, width, color, clicked } =>
             Drawing.Text(text, x, y, style, width, color, mapped_clicks(clicked, change))
         Drawing.View { camera, light, solids } => {
@@ -2728,7 +2749,8 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
 //     10 polygon: transform(6) fill(4) stroke(5) count points(2 * count) dash
 //     11 rectangle: transform(6) fill(4) stroke(5) x y width height corner_radius dash
 //     12 ellipse: transform(6) fill(4) stroke(5) x y radius_x radius_y dash
-//     13 sprite: transform(6) tint(4) image x y width height part(4) smooth (1 or 0)
+//     13 sprite: transform(6) tint(4) image x y width height part(4) smooth flip_x flip_y
+//        (each 1 or 0) count swaps(8 * count: a color, then its new color)
 //     14 line: transform(6) color(4) width closed count points(2 * count) dash
 //        (a dash: count lengths(count))
 //     15 text: transform(6) color(4) font size width align line_height slant spacing x y count bytes(count)
@@ -2808,6 +2830,11 @@ private fun placed(place: Place) -> Affine {
     cosine = place.rotate.cosine() * place.scale
     sine = place.rotate.sine() * place.scale
     Affine(cosine, sine, 0.0 - sine, cosine, place.x, place.y)
+}
+
+// 1 for true, 0 for false.
+private fun flag(value: Bool) -> Float {
+    if value { 1.0 } else { 0.0 }
 }
 
 private fun color_numbers(color: Color) -> List<Float> {
@@ -2898,10 +2925,14 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             shape = [width, closing, points.length().to_float()] + point_numbers(points)
             plain([14.0] + head + color_numbers(color) + shape + dash_numbers(dash))
         }
-        Drawing.Sprite { image, x, y, width, height, part, tint, clicked, smooth } => {
+        Drawing.Sprite { image, x, y, width, height, part, tint, clicked, smooth, flip_x, flip_y, swap } => {
             area = part ?? Area(0.0, 0.0, -1.0, -1.0)
             placing = [first.to_float(), x, y, width ?? -1.0, height ?? -1.0, area.x, area.y, area.width, area.height]
-            numbers = [13.0] + head + color_numbers(tint) + placing + [if smooth { 1.0 } else { 0.0 }]
+            look = [flag(smooth), flag(flip_x), flag(flip_y), swap.length().to_float()]
+            fun add(done: List<Float>, each: ColorSwap) -> List<Float> {
+                done + color_numbers(each.from) + color_numbers(each.to)
+            }
+            numbers = swap.fold([13.0] + head + color_numbers(tint) + placing + look, add)
             Encoded(numbers, [image])
         }
         Drawing.Text { text, x, y, style, width, color, clicked } => {
@@ -3312,7 +3343,7 @@ private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {
             placed = if shape.stops.is_empty() { "" } else { " stops {stops.map(number).join(" ")}" }
             "{indent}gradient {shown(x)},{shown(y)} {shown(width)}x{shown(height)}{corners}{spread} colors {colors.map(hex).join(" ")}{placed}\n"
         }
-        Drawing.Sprite { image, x, y, width, height, part, tint, clicked, smooth } => {
+        Drawing.Sprite { image, x, y, width, height, part, tint, clicked, smooth, flip_x, flip_y, swap } => {
             size = match image_size(image) {
                 none => "image"
                 found => "image {shown(found.width)}x{shown(found.height)}"
@@ -3332,7 +3363,13 @@ private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {
             white = tint.red == 1.0 && tint.green == 1.0 && tint.blue == 1.0 && tint.alpha == 1.0
             shown_tint = if white { "" } else { " tint {tint.to_hex()}" }
             pixelated = if smooth { "" } else { " pixelated" }
-            "{indent}sprite {size} at {shown(x)},{shown(y)}{shown_width}{shown_height}{shown_part}{shown_tint}{pixelated}{shown_click(clicked)}\n"
+            flips = (if flip_x { " flip_x" } else { "" }) + (if flip_y { " flip_y" } else { "" })
+            fun swapped(each: ColorSwap) -> String {
+                " {each.from.to_hex()}->{each.to.to_hex()}"
+            }
+            swaps = if swap.is_empty() { "" } else { " swap" + swap.map(swapped).join("") }
+            looks = pixelated + flips + swaps
+            "{indent}sprite {size} at {shown(x)},{shown(y)}{shown_width}{shown_height}{shown_part}{shown_tint}{looks}{shown_click(clicked)}\n"
         }
         Drawing.Text { text, x, y, style, width, color, clicked } => {
             wrapped = match width {

@@ -193,7 +193,7 @@ In a page, the browser may clear local storage on its own: Safari deletes what a
 | `polygon(points, fill)` | A polygon through a list of `Point`s, convex or not (its sides should not cross). |
 | `line(points, width, color, closed, dash)` | A line `width` pixels wide through the points, with round joins; back to the first point when `closed`. `dash` makes it dashed or dotted (below). |
 | `path(start, segments, fill)`, `curve(start, segments, width, color)` | A shape, or a line, with curved sides (see [Curves](#curves)). |
-| `sprite(image, x, y, width, height, part, tint, smooth)` | An image, from its top left corner (see [Images](#images) and [Pixel art](#pixel-art)). |
+| `sprite(image, x, y, width, height, part, tint, smooth, flip_x, flip_y, swap)` | An image, from its top left corner (see [Images](#images) and [Pixel art](#pixel-art)). |
 | `label(text, x, y, size, color)`, `paragraph(text, x, y, width, ...)` | Text (see [Text](#text)). |
 | `group(x, y, rotate, scale) { ... }` | Its items, scaled, turned by `rotate` radians (clockwise) and moved by (`x`, `y`), as one. Groups nest. |
 
@@ -318,6 +318,37 @@ The runtime packs the images a frame draws into one texture (an atlas of 2048 by
 ### Pixel art
 
 Images are drawn smoothly: scaled up, their pixels blend into each other. Art drawn small to be shown big (a 12 by 16 monk at four times its size) wants each of its pixels a sharp square instead. `smooth = false` on a `sprite` draws it so: each pixel of the image a block of one color (nearest-neighbour sampling), never a pixel from beside its `part` (the next frame of the sheet does not bleed into it), and its edges moved to whole pixels of the window, so that every block is as big as the next. `Material(texture = ..., smooth = false)` does the same for a 3D solid's texture. `scene_text` shows such a sprite or material as `pixelated`.
+
+`flip_x = true` mirrors a sprite left to right in its box (a monk walking the other way), `flip_y = true` top to bottom. `swap = [ColorSwap(from, to), ...]` replaces colors of the image: each pixel exactly `from` (its red, green, blue and alpha as bytes) becomes `to`, so that one sheet serves every rank of monk, each in its own robe, where `tint` could only darken them all. The runtime keeps a recolored copy of the image for each list of swaps it is drawn with.
+
+```destrier
+from graphics import Scene, Color, ColorSwap, Area, scene, sprite, asset, scene_text
+
+fun monks() -> Bytes {
+    asset("images/blobs.png")
+}
+
+fun draw(facing_left: Bool) -> Scene<Int> {
+    brown = Color.hex("#7a4b2a")
+    blue = Color.hex("#2a4b7a")
+    frame = Area(0.0, 0.0, 32.0, 32.0)
+    scene {
+        // A novice, four times as big, each pixel a sharp block.
+        sprite(monks(), x = 10.0, y = 10.0, part = frame, width = 128.0, height = 128.0, smooth = false)
+        // A scribe: the same sprite in blue, facing the other way.
+        sprite(monks(), x = 150.0, y = 10.0, part = frame, width = 128.0, height = 128.0, smooth = false, flip_x = facing_left, swap = [ColorSwap(brown, blue)])
+    }
+}
+
+print(scene_text(draw(true)))
+```
+
+```text output
+scene #000000
+  sprite image 128x32 at 10,10 width 128 height 128 part 0,0 32x32 pixelated
+  sprite image 128x32 at 150,10 width 128 height 128 part 0,0 32x32 pixelated flip_x swap #7a4b2a->#2a4b7a
+
+```
 
 ### Clips
 

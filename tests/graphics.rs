@@ -1513,3 +1513,57 @@ App(0, draw, update, width = 64, height = 64).start()
         "a smooth sprite blends its pixels {middle:?}"
     );
 }
+
+#[test]
+fn sprites_flip_and_swap_their_colors() {
+    // Issue #268: the first frame (red, green) as is on the top row,
+    // flipped left to right on the second, its red swapped for yellow on
+    // the third, and flipped top to bottom with both colors swapped on the
+    // last.
+    let work = work("flip-swap");
+    write_sheet(&work);
+    std::fs::write(
+        work.join("flips.dst"),
+        r##"from graphics import App, Scene, Step, Color, ColorSwap, Area, scene, sprite, asset
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    sheet = asset("sheet.png")
+    frame = Area(0.0, 0.0, 2.0, 1.0)
+    red = Color.hex("#ff0000")
+    green = Color.hex("#00ff00")
+    yellow = Color.hex("#ffff00")
+    purple = Color.hex("#800080")
+    scene(background = Color.hex("#000000")) {
+        sprite(sheet, 0.0, 0.0, width = 64.0, height = 16.0, part = frame, smooth = false)
+        sprite(sheet, 0.0, 16.0, width = 64.0, height = 16.0, part = frame, smooth = false, flip_x = true)
+        sprite(sheet, 0.0, 32.0, width = 64.0, height = 16.0, part = frame, smooth = false, swap = [ColorSwap(red, yellow)])
+        sprite(sheet, 0.0, 48.0, width = 64.0, height = 16.0, part = frame, smooth = false, flip_y = true, swap = [ColorSwap(red, purple), ColorSwap(green, red)])
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 64, height = 64).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "flips.dst", 1) else {
+        return;
+    };
+    let rows: [(usize, [u8; 3], [u8; 3]); 4] = [
+        (8, [255, 0, 0], [0, 255, 0]),
+        (24, [0, 255, 0], [255, 0, 0]),
+        (40, [255, 255, 0], [0, 255, 0]),
+        (56, [128, 0, 128], [255, 0, 0]),
+    ];
+    for (y, left, right) in rows {
+        assert!(near(shot.at(16, y), left, 2), "left of row {y}: {:?}", shot.at(16, y));
+        assert!(near(shot.at(48, y), right, 2), "right of row {y}: {:?}", shot.at(48, y));
+    }
+}

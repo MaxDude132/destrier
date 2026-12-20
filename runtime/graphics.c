@@ -94,7 +94,8 @@ enum {
     GRAPHICS_POLYGON = 10,    // transform fill(4) stroke(5) count points(2 * count) dash
     GRAPHICS_RECTANGLE = 11,  // transform fill(4) stroke(5) x y width height radius dash
     GRAPHICS_ELLIPSE = 12,    // transform fill(4) stroke(5) x y radius_x radius_y dash
-    GRAPHICS_SPRITE = 13,     // transform tint(4) image x y width height part(4) smooth
+    GRAPHICS_SPRITE = 13,     // transform tint(4) image x y width height part(4) smooth flip_x flip_y
+                              // count swaps(8 * count: a color, then its new color)
     GRAPHICS_LINE = 14,       // transform color(4) width closed count points(2 * count) dash
     GRAPHICS_TEXT = 15,       // transform color(4) font size width align line_height slant spacing x y count bytes(count)
     GRAPHICS_CLIP = 16,       // transform x y width height radius: 2D items until UNCLIP drawn only inside
@@ -194,6 +195,7 @@ typedef struct GraphicsImage {
     const String *bytes;
     int64_t length;
     uint64_t sample;
+    uint64_t swapped;             // a hash of the colors swapped in it; 0 for none
     int32_t x, y, width, height;  // in the atlas; width 0 when it cannot be read
 } GraphicsImage;
 
@@ -624,9 +626,30 @@ static void graphics_atlas_copy(const unsigned char *pixels, int32_t width, int3
 static const GraphicsImage *graphics_media_image(const char *id, size_t length);
 #endif
 
-// The image `bytes` in the atlas, decoded and packed the first time. Bytes
-// of "\0media:" and a player's id stand for that player's picture.
-static const GraphicsImage *graphics_atlas_image(const String *bytes) {
+// A color of a swap (0.0 to 1.0) as a byte.
+static unsigned char graphics_byte(double value) {
+    return (unsigned char)lround((value < 0.0 ? 0.0 : value > 1.0 ? 1.0 : value) * 255.0);
+}
+
+// A hash of `count` color swaps (8 numbers each: from, then to), never 0;
+// 0 for none.
+static uint64_t graphics_swaps_hash(const double *swaps, int64_t count) {
+    if (count <= 0) {
+        return 0;
+    }
+    uint64_t hash = 1469598103934665603ull;
+    for (int64_t index = 0; index < count * 8; index++) {
+        hash = (hash ^ graphics_byte(swaps[index])) * 1099511628211ull;
+    }
+    return hash == 0 ? 1 : hash;
+}
+
+// The image `bytes` in the atlas, decoded and packed the first time, with
+// `count` color swaps (8 numbers each: a color, then the color its pixels
+// become; a copy of its own per list of swaps). Bytes of "\0media:" and a
+// player's id stand for that player's picture.
+static const GraphicsImage *graphics_atlas_image_swapped(const String *bytes, const double *swaps,
+                                                         int64_t swap_count) {
     static const GraphicsImage nothing = {0};
     if (bytes->length >= 7 && memcmp(bytes->bytes, "\0media:", 7) == 0) {
 #ifndef DESTRIER_WEB
@@ -638,9 +661,11 @@ static const GraphicsImage *graphics_atlas_image(const String *bytes) {
 #endif
     }
     uint64_t sample = graphics_sample(bytes);
+    uint64_t swapped = graphics_swaps_hash(swaps, swap_count);
     for (size_t index = 0; index < graphics_atlas.count; index++) {
         GraphicsImage *image = &graphics_atlas.images[index];
         if (image->length == bytes->length && image->sample == sample &&
+            image->swapped == swapped &&
             (image->bytes == bytes ||
              memcmp(image->bytes->bytes, bytes->bytes, (size_t)bytes->length) == 0)) {
             return image;
@@ -654,6 +679,21 @@ static const GraphicsImage *graphics_atlas_image(const String *bytes) {
     if (bytes->length > 0 && bytes->length < INT32_MAX) {
         pixels = stbi_load_from_memory((const unsigned char *)bytes->bytes, (int)bytes->length,
                                        &width, &height, &channels, 4);
+    }
+    if (pixels != NULL && swap_count > 0) {
+        for (int64_t at = 0; at < (int64_t)width * height; at++) {
+            unsigned char *pixel = pixels + at * 4;
+            for (int64_t index = 0; index < swap_count; index++) {
+                const double *swap = swaps + index * 8;
+                if (pixel[0] == graphics_byte(swap[0]) && pixel[1] == graphics_byte(swap[1]) &&
+                    pixel[2] == graphics_byte(swap[2]) && pixel[3] == graphics_byte(swap[3])) {
+                    for (int channel = 0; channel < 4; channel++) {
+                        pixel[channel] = graphics_byte(swap[4 + channel]);
+                    }
+                    break;
+                }
+            }
+        }
     }
     int32_t x = 0, y = 0;
     bool placed = pixels != NULL && graphics_atlas_place(width, height, &x, &y);
@@ -683,6 +723,7 @@ static const GraphicsImage *graphics_atlas_image(const String *bytes) {
         .bytes = bytes,
         .length = bytes->length,
         .sample = sample,
+        .swapped = swapped,
         .x = x,
         .y = y,
         .width = placed ? width : 0,
@@ -691,15 +732,25 @@ static const GraphicsImage *graphics_atlas_image(const String *bytes) {
     return image;
 }
 
-// The frame's image at `index` (a number of the draw list), or NULL.
-static const GraphicsImage *graphics_frame_image(double index) {
+static const GraphicsImage *graphics_atlas_image(const String *bytes) {
+    return graphics_atlas_image_swapped(bytes, NULL, 0);
+}
+
+// The frame's image at `index` (a number of the draw list), with `count`
+// color swaps, or NULL.
+static const GraphicsImage *graphics_frame_image_swapped(double index, const double *swaps,
+                                                         int64_t count) {
     if (graphics_no_images || graphics_images_list == NULL || index < 0 ||
         index >= (double)graphics_images_list->length) {
         return NULL;
     }
     String **items = (String **)graphics_images_list->data;
-    const GraphicsImage *image = graphics_atlas_image(items[(int64_t)index]);
+    const GraphicsImage *image = graphics_atlas_image_swapped(items[(int64_t)index], swaps, count);
     return image->width > 0 ? image : NULL;
+}
+
+static const GraphicsImage *graphics_frame_image(double index) {
+    return graphics_frame_image_swapped(index, NULL, 0);
 }
 
 // ----- 2D --------------------------------------------------------------------------
@@ -1226,7 +1277,7 @@ static void graphics_snap(const double *transform, double *x, double *y, double 
 // neighbour's pixel), its edges on whole pixels of the frame.
 static void graphics_sprite(GraphicsFrame *frame, const double *transform, const double tint[4],
                             const GraphicsImage *image, const double *place, const double *part,
-                            bool smooth, double width, double height) {
+                            bool smooth, bool flip_x, bool flip_y, double width, double height) {
     double px = 0, py = 0, pw = image->width, ph = image->height;
     if (part[2] >= 0.0) {
         px = part[0], py = part[1], pw = part[2], ph = part[3];
@@ -1239,6 +1290,16 @@ static void graphics_sprite(GraphicsFrame *frame, const double *transform, const
     }
     double u0 = (image->x + px) / GRAPHICS_ATLAS, v0 = (image->y + py) / GRAPHICS_ATLAS;
     double u1 = (image->x + px + pw) / GRAPHICS_ATLAS, v1 = (image->y + py + ph) / GRAPHICS_ATLAS;
+    if (flip_x) {
+        double kept = u0;
+        u0 = u1;
+        u1 = kept;
+    }
+    if (flip_y) {
+        double kept = v0;
+        v0 = v1;
+        v1 = kept;
+    }
     const double corners[4][4] = {
         {x, y, u0, v0},
         {x + w, y, u1, v0},
@@ -2609,7 +2670,8 @@ static void graphics_shadow_draw(GraphicsFrame *frame, const double *transform,
         .x = mask->x, .y = mask->y, .width = mask->width, .height = mask->height};
     double place[4] = {mask->left + shadow[4], mask->top + shadow[5], mask->across, mask->down};
     static const double whole[4] = {0, 0, -1, -1};
-    graphics_sprite(frame, transform, shadow, &image, place, whole, true, width, height);
+    graphics_sprite(frame, transform, shadow, &image, place, whole, true, false, false, width,
+                    height);
 }
 
 // The shadow `shadow` (color(4) x y blur) of a polygon.
@@ -2852,15 +2914,19 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             break;
         }
         case GRAPHICS_SPRITE: {
-            GRAPHICS_NEED(20);
+            GRAPHICS_NEED(23);
+            int64_t swaps = (int64_t)list[at + 22];
+            GRAPHICS_NEED(23 + 8 * swaps);
             if (scene < 0) {
-                const GraphicsImage *image = graphics_frame_image(list[at + 10]);
+                const GraphicsImage *image =
+                    graphics_frame_image_swapped(list[at + 10], list + at + 23, swaps);
                 if (image != NULL) {
                     graphics_sprite(frame, list + at, list + at + 6, image, list + at + 11,
-                                    list + at + 15, list[at + 19] != 0.0, width, height);
+                                    list + at + 15, list[at + 19] != 0.0, list[at + 20] != 0.0,
+                                    list[at + 21] != 0.0, width, height);
                 }
             }
-            at += 20;
+            at += 23 + 8 * swaps;
             break;
         }
         case GRAPHICS_LINE: {
