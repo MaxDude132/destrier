@@ -1,0 +1,7 @@
+scene #000000
+  line 0,10 100,10 width 2 color #ffffff dash 6 4
+  line 0,20 100,20 width 3 color #ffffff dash 0 8
+  rectangle 0,30 40x20 fill #ffffff stroke #ff0000 1 dash 5
+  circle 60,40 radius 10 fill #ffffff stroke #00ff00 1
+
+[14.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 2.0, 0.0, 2.0, 0.0, 10.0, 100.0, 10.0, 2.0, 6.0, 4.0]

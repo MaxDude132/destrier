@@ -49,7 +49,7 @@ print(scrolled.scene_text())
 // the radius of its corners), 17
 // closes it.
 print(test.draw_list().slice(5, 17))
-print(test.draw_list().slice(38, 39))
+print(test.draw_list().slice(39, 40))
 
 // A clip with round corners.
 fun rounded(state: Int) -> Scene<Int> {

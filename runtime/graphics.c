@@ -77,16 +77,20 @@ enum {
     GRAPHICS_CLEAR = 1,       // r g b a
     GRAPHICS_BEGIN_3D = 2,    // eye(3) target(3) up(3) fov near far ambient(3)
     GRAPHICS_END_3D = 3,
-    GRAPHICS_POLYGON = 10,    // transform fill(4) stroke(5) count points(2 * count)
-    GRAPHICS_RECTANGLE = 11,  // transform fill(4) stroke(5) x y width height radius
-    GRAPHICS_ELLIPSE = 12,    // transform fill(4) stroke(5) x y radius_x radius_y
+    // A stroke is color(4) width; a dash is count lengths(count), on and
+    // off in turn (none: solid).
+    GRAPHICS_POLYGON = 10,    // transform fill(4) stroke(5) count points(2 * count) dash
+    GRAPHICS_RECTANGLE = 11,  // transform fill(4) stroke(5) x y width height radius dash
+    GRAPHICS_ELLIPSE = 12,    // transform fill(4) stroke(5) x y radius_x radius_y dash
     GRAPHICS_SPRITE = 13,     // transform tint(4) image x y width height part(4)
-    GRAPHICS_LINE = 14,       // transform color(4) width closed count points(2 * count)
+    GRAPHICS_LINE = 14,       // transform color(4) width closed count points(2 * count) dash
     GRAPHICS_TEXT = 15,       // transform color(4) font size width align line_height slant spacing x y count bytes(count)
     GRAPHICS_CLIP = 16,       // transform x y width height radius: 2D items until UNCLIP drawn only inside
     GRAPHICS_UNCLIP = 17,
     GRAPHICS_GRADIENT = 18,   // transform x y width height radius angle radial cx cy count
                               // colors(4 * count) stops(count)
+    GRAPHICS_SHADOW = 19,     // color(4) x y blur: a soft shadow under the next polygon,
+                              // rectangle, ellipse or text
     GRAPHICS_BOX = 20,        // model material(9) width height depth
     GRAPHICS_SPHERE = 21,     // model material(9) radius
     GRAPHICS_PLANE = 22,      // model material(9) width depth
@@ -837,6 +841,102 @@ static void graphics_polyline(GraphicsFrame *frame, const double *transform, con
         graphics_dot(frame, transform, points[2 * index], points[2 * index + 1], half, color,
                      width, height);
     }
+}
+
+// `graphics_polyline` cut into dashes: `dashes` (`dash_count` of them) are
+// lengths along the line, on and off in turn, repeated (an odd count goes
+// round twice, as in SVG). Each dash has round ends, so a dash of length 0
+// is a dot. Without dashes (or with none longer than 0), a solid line.
+static void graphics_stroke(GraphicsFrame *frame, const double *transform, const double *points,
+                            int64_t count, bool closed, double thickness, const double color[4],
+                            const double *dashes, int64_t dash_count, double width,
+                            double height) {
+    double total = 0.0;
+    for (int64_t index = 0; index < dash_count; index++) {
+        total += dashes[index] > 0.0 ? dashes[index] : 0.0;
+    }
+    if (dash_count <= 0 || total <= 0.0) {
+        graphics_polyline(frame, transform, points, count, closed, thickness, color, width,
+                          height);
+        return;
+    }
+    if (count < 2 || thickness <= 0.0 || color[3] <= 0.0) {
+        return;
+    }
+    int64_t pattern = dash_count % 2 == 1 ? 2 * dash_count : dash_count;
+    double half = thickness / 2.0;
+    // The dash being drawn: its points so far.
+    int64_t capacity = 16, made = 0;
+    double *run = malloc((size_t)capacity * 2 * sizeof *run);
+    int64_t part = 0;  // which length of the pattern, even ones drawn
+    double left = dashes[0] > 0.0 ? dashes[0] : 0.0;  // of it, still to go
+    bool drawing = true;
+#define GRAPHICS_RUN_ADD(px, py)                                         \
+    do {                                                                 \
+        if (made == capacity) {                                          \
+            capacity *= 2;                                               \
+            run = realloc(run, (size_t)capacity * 2 * sizeof *run);      \
+        }                                                                \
+        run[2 * made] = (px);                                            \
+        run[2 * made + 1] = (py);                                        \
+        made++;                                                          \
+    } while (0)
+#define GRAPHICS_RUN_END()                                                                   \
+    do {                                                                                     \
+        if (made == 1) {                                                                     \
+            graphics_dot(frame, transform, run[0], run[1], half, color, width, height);      \
+        } else if (made > 1) {                                                               \
+            graphics_polyline(frame, transform, run, made, false, thickness, color, width,   \
+                              height);                                                       \
+            graphics_dot(frame, transform, run[0], run[1], half, color, width, height);      \
+            graphics_dot(frame, transform, run[2 * made - 2], run[2 * made - 1], half, color, \
+                         width, height);                                                     \
+        }                                                                                    \
+        made = 0;                                                                            \
+    } while (0)
+    GRAPHICS_RUN_ADD(points[0], points[1]);
+    int64_t sides = closed ? count : count - 1;
+    for (int64_t index = 0; index < sides; index++) {
+        const double *a = points + 2 * index;
+        const double *b = points + 2 * ((index + 1) % count);
+        double dx = b[0] - a[0], dy = b[1] - a[1];
+        double length = sqrt(dx * dx + dy * dy);
+        double done = 0.0;
+        while (length - done > left) {
+            // The current length of the pattern ends on this side.
+            done += left;
+            double x = a[0] + dx * done / length, y = a[1] + dy * done / length;
+            if (drawing) {
+                GRAPHICS_RUN_ADD(x, y);
+                GRAPHICS_RUN_END();
+            }
+            part = (part + 1) % pattern;
+            drawing = part % 2 == 0;
+            left = dashes[part % dash_count];
+            left = left > 0.0 ? left : 0.0;
+            if (drawing) {
+                GRAPHICS_RUN_ADD(x, y);
+                if (left == 0.0) {
+                    // A dot: drawn at once, then the gap.
+                    GRAPHICS_RUN_END();
+                    part = (part + 1) % pattern;
+                    drawing = false;
+                    left = dashes[part % dash_count];
+                    left = left > 0.0 ? left : 0.0;
+                }
+            }
+        }
+        left -= length - done;
+        if (drawing) {
+            GRAPHICS_RUN_ADD(b[0], b[1]);
+        }
+    }
+    if (drawing) {
+        GRAPHICS_RUN_END();
+    }
+#undef GRAPHICS_RUN_ADD
+#undef GRAPHICS_RUN_END
+    free(run);
 }
 
 // The outline of a rectangle with rounded corners, as points.
@@ -2215,6 +2315,365 @@ double destrier_graphics_measure(String *text, String *font_bytes, double size, 
     return part == 0 ? measured_width : measured_height;
 }
 
+// ----- Soft shadows ----------------------------------------------------------------
+
+// A shadow is its shape's coverage, blurred on the CPU and packed into the
+// atlas as white with the coverage as alpha, then drawn as a sprite tinted
+// with the shadow's color under the shape. Masks are kept by a hash of
+// what made them until the atlas starts over.
+typedef struct GraphicsShadowMask {
+    uint64_t key;
+    int32_t generation;
+    int32_t x, y, width, height;  // in the atlas
+    double left, top, across, down;  // the mask's box, in the shape's space
+} GraphicsShadowMask;
+
+#define GRAPHICS_SHADOW_MASKS 256
+#define GRAPHICS_SHADOW_SIDE 512
+
+static GraphicsShadowMask graphics_shadow_masks[GRAPHICS_SHADOW_MASKS];
+static size_t graphics_shadow_next;
+
+static uint64_t graphics_shadow_hash(uint64_t hash, const double *values, int64_t count) {
+    for (int64_t index = 0; index < count; index++) {
+        // Hundredths of a pixel: the same shape drawn again finds its mask.
+        int64_t rounded = (int64_t)llround(values[index] * 100.0);
+        for (int byte = 0; byte < 8; byte++) {
+            hash = (hash ^ (uint64_t)((rounded >> (byte * 8)) & 0xff)) * 1099511628211ull;
+        }
+    }
+    return hash;
+}
+
+static const GraphicsShadowMask *graphics_shadow_found(uint64_t key) {
+    for (size_t index = 0; index < GRAPHICS_SHADOW_MASKS; index++) {
+        const GraphicsShadowMask *mask = &graphics_shadow_masks[index];
+        if (mask->key == key && mask->width > 0 &&
+            mask->generation == graphics_atlas.generation) {
+            return mask;
+        }
+    }
+    return NULL;
+}
+
+// The sizes of three box blurs that together blur about as a Gaussian of
+// `sigma` pixels would (each box 2 radius + 1 wide).
+static void graphics_shadow_boxes(double sigma, int32_t radii[3]) {
+    double ideal = sqrt(12.0 * sigma * sigma / 3.0 + 1.0);
+    int32_t lower = (int32_t)floor(ideal);
+    if (lower % 2 == 0) {
+        lower--;
+    }
+    int32_t upper = lower + 2;
+    double wanted = (12.0 * sigma * sigma - 3.0 * lower * lower - 12.0 * lower - 9.0) /
+                    (-4.0 * lower - 4.0);
+    int32_t smaller = (int32_t)llround(wanted);
+    for (int index = 0; index < 3; index++) {
+        int32_t size = index < smaller ? lower : upper;
+        radii[index] = size > 1 ? (size - 1) / 2 : 0;
+    }
+}
+
+// One box blur along rows (`step` 1) or columns (`step` width) of `from`
+// into `to`.
+static void graphics_shadow_pass(const float *from, float *to, int32_t width, int32_t height,
+                                 int32_t radius, bool rows) {
+    int32_t lines = rows ? height : width, length = rows ? width : height;
+    size_t step = rows ? 1 : (size_t)width;
+    double scale = 1.0 / (2 * radius + 1);
+    for (int32_t line = 0; line < lines; line++) {
+        const float *in = from + (rows ? (size_t)line * width : (size_t)line);
+        float *out = to + (rows ? (size_t)line * width : (size_t)line);
+        double sum = 0;
+        for (int32_t at = -radius; at <= radius; at++) {
+            if (at >= 0 && at < length) {
+                sum += in[(size_t)at * step];
+            }
+        }
+        for (int32_t at = 0; at < length; at++) {
+            out[(size_t)at * step] = (float)(sum * scale);
+            int32_t enters = at + radius + 1, leaves = at - radius;
+            if (enters < length) {
+                sum += in[(size_t)enters * step];
+            }
+            if (leaves >= 0) {
+                sum -= in[(size_t)leaves * step];
+            }
+        }
+    }
+}
+
+// Even-odd coverage of a polygon (in mask pixels), four rows of samples a
+// pixel with exact coverage along each.
+static void graphics_shadow_fill(float *coverage, int32_t width, int32_t height,
+                                 const double *points, int64_t count) {
+    double *crossings = malloc((size_t)(count + 1) * sizeof *crossings);
+    for (int32_t row = 0; row < height; row++) {
+        for (int sub = 0; sub < 4; sub++) {
+            double y = row + (sub + 0.5) / 4.0;
+            int64_t found = 0;
+            for (int64_t index = 0; index < count; index++) {
+                const double *a = points + 2 * index;
+                const double *b = points + 2 * ((index + 1) % count);
+                if ((a[1] <= y) != (b[1] <= y)) {
+                    crossings[found++] = a[0] + (y - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
+                }
+            }
+            for (int64_t one = 1; one < found; one++) {
+                double value = crossings[one];
+                int64_t place = one;
+                while (place > 0 && crossings[place - 1] > value) {
+                    crossings[place] = crossings[place - 1];
+                    place--;
+                }
+                crossings[place] = value;
+            }
+            float *line = coverage + (size_t)row * width;
+            for (int64_t pair = 0; pair + 1 < found; pair += 2) {
+                double from = fmax(crossings[pair], 0.0);
+                double to = fmin(crossings[pair + 1], (double)width);
+                for (int32_t column = (int32_t)floor(from); column < width && column < to;
+                     column++) {
+                    double covered = fmin(to, column + 1.0) - fmax(from, (double)column);
+                    if (covered > 0) {
+                        line[column] += (float)(covered / 4.0);
+                    }
+                }
+            }
+        }
+    }
+    free(crossings);
+}
+
+typedef struct GraphicsShadowText {
+    float *coverage;
+    int32_t width, height;
+    double left, top, scale, x, y, size, slant;
+} GraphicsShadowText;
+
+// A glyph's coverage, read from its distance field in the atlas.
+static void graphics_shadow_glyph(void *context, const GraphicsGlyph *glyph, const double box[5]) {
+    GraphicsShadowText *at = context;
+    if (glyph->width <= 0 || glyph->height <= 0 || graphics_atlas.pixels == NULL) {
+        return;
+    }
+    double reach = at->slant * box[3];
+    double from_x = (at->x + box[0] - fmax(0.0, -reach) - at->left) * at->scale;
+    double to_x = (at->x + box[0] + box[2] + fmax(0.0, reach) - at->left) * at->scale;
+    double from_y = (at->y + box[1] - at->top) * at->scale;
+    double to_y = (at->y + box[1] + box[3] - at->top) * at->scale;
+    // Distance field units to mask pixels.
+    double per_pixel = at->size / GRAPHICS_GLYPH_EM * at->scale / GRAPHICS_GLYPH_SPREAD;
+    for (int32_t row = (int32_t)fmax(floor(from_y), 0); row < at->height && row < to_y; row++) {
+        double local_y = at->top + (row + 0.5) / at->scale - at->y;
+        double gy = (local_y - box[1]) / box[3] * glyph->height;
+        if (gy < 0 || gy >= glyph->height) {
+            continue;
+        }
+        double leaned = at->slant * (box[4] - local_y);
+        for (int32_t column = (int32_t)fmax(floor(from_x), 0); column < at->width && column < to_x;
+             column++) {
+            double local_x = at->left + (column + 0.5) / at->scale - at->x - leaned;
+            double gx = (local_x - box[0]) / box[2] * glyph->width;
+            if (gx < 0 || gx >= glyph->width) {
+                continue;
+            }
+            int32_t px = glyph->x + (int32_t)gx, py = glyph->y + (int32_t)gy;
+            double distance =
+                graphics_atlas.pixels[((size_t)py * GRAPHICS_ATLAS + px) * 4 + 3] - 128.0;
+            double covered = fmin(fmax(distance * per_pixel + 0.5, 0.0), 1.0);
+            float *cell = at->coverage + (size_t)row * at->width + column;
+            if (covered > *cell) {
+                *cell = (float)covered;
+            }
+        }
+    }
+}
+
+// Blurs `coverage` (`width` by `height`) by `sigma` pixels and packs it into
+// the atlas as the mask `key`.
+static const GraphicsShadowMask *graphics_shadow_pack(uint64_t key, float *coverage,
+                                                      int32_t width, int32_t height, double sigma,
+                                                      const double box[4]) {
+    if (sigma > 0.1) {
+        int32_t radii[3];
+        graphics_shadow_boxes(sigma, radii);
+        float *spare = malloc((size_t)width * height * sizeof *spare);
+        for (int pass = 0; pass < 3; pass++) {
+            graphics_shadow_pass(coverage, spare, width, height, radii[pass], true);
+            graphics_shadow_pass(spare, coverage, width, height, radii[pass], false);
+        }
+        free(spare);
+    }
+    unsigned char *pixels = malloc((size_t)width * height * 4);
+    for (size_t index = 0; index < (size_t)width * height; index++) {
+        float value = coverage[index];
+        pixels[4 * index] = pixels[4 * index + 1] = pixels[4 * index + 2] = 255;
+        pixels[4 * index + 3] =
+            (unsigned char)lrint(fmin(fmax(value, 0.0f), 1.0f) * 255.0);
+    }
+    if (graphics_atlas.pixels == NULL) {
+        graphics_atlas.pixels = calloc((size_t)GRAPHICS_ATLAS * GRAPHICS_ATLAS, 4);
+    }
+    int32_t x = 0, y = 0;
+    bool placed = graphics_atlas_place(width, height, &x, &y);
+    if (!placed) {
+        graphics_atlas_clear();
+        placed = graphics_atlas_place(width, height, &x, &y);
+    }
+    GraphicsShadowMask *mask = &graphics_shadow_masks[graphics_shadow_next];
+    graphics_shadow_next = (graphics_shadow_next + 1) % GRAPHICS_SHADOW_MASKS;
+    *mask = (GraphicsShadowMask){0};
+    if (placed) {
+        graphics_atlas_copy(pixels, width, height, x, y);
+        *mask = (GraphicsShadowMask){
+            .key = key,
+            .generation = graphics_atlas.generation,
+            .x = x,
+            .y = y,
+            .width = width,
+            .height = height,
+            .left = box[0],
+            .top = box[1],
+            .across = box[2],
+            .down = box[3],
+        };
+    }
+    free(pixels);
+    return placed ? mask : NULL;
+}
+
+// How many mask pixels a unit of the shape's space takes: its transform's
+// scale (twice that for small blurs, whose edges show), less when the mask
+// would be too big for the atlas.
+static double graphics_shadow_scale(const double *transform, double blur, double across,
+                                    double down) {
+    double scale = sqrt(fabs(transform[0] * transform[3] - transform[1] * transform[2]));
+    if (scale <= 0) {
+        return 0;
+    }
+    if (blur * scale < 6.0) {
+        scale *= 2.0;
+    }
+    double biggest = fmax(across, down) * scale;
+    if (biggest > GRAPHICS_SHADOW_SIDE) {
+        scale *= GRAPHICS_SHADOW_SIDE / biggest;
+    }
+    return scale;
+}
+
+// Draws a mask moved by (`dx`, `dy`), tinted with `color`.
+static void graphics_shadow_draw(GraphicsFrame *frame, const double *transform,
+                                 const GraphicsShadowMask *mask, const double *shadow,
+                                 double width, double height) {
+    GraphicsImage image = {
+        .x = mask->x, .y = mask->y, .width = mask->width, .height = mask->height};
+    double place[4] = {mask->left + shadow[4], mask->top + shadow[5], mask->across, mask->down};
+    static const double whole[4] = {0, 0, -1, -1};
+    graphics_sprite(frame, transform, shadow, &image, place, whole, width, height);
+}
+
+// The shadow `shadow` (color(4) x y blur) of a polygon.
+static void graphics_shadow_polygon(GraphicsFrame *frame, const double *transform,
+                                    const double *points, int64_t count, const double *shadow,
+                                    double width, double height) {
+    if (count < 3 || shadow[3] <= 0.0) {
+        return;
+    }
+    double blur = fmax(shadow[6], 0.0);
+    double low_x = points[0], high_x = points[0], low_y = points[1], high_y = points[1];
+    for (int64_t index = 1; index < count; index++) {
+        low_x = fmin(low_x, points[2 * index]);
+        high_x = fmax(high_x, points[2 * index]);
+        low_y = fmin(low_y, points[2 * index + 1]);
+        high_y = fmax(high_y, points[2 * index + 1]);
+    }
+    // A Gaussian of sigma blur / 2 (as CSS) fades out by 3 sigma.
+    double margin = 1.5 * blur + 1.0;
+    double box[4] = {low_x - margin, low_y - margin, high_x - low_x + 2 * margin,
+                     high_y - low_y + 2 * margin};
+    double scale = graphics_shadow_scale(transform, blur, box[2], box[3]);
+    if (scale <= 0) {
+        return;
+    }
+    uint64_t key = 1469598103934665603ull;
+    double header[3] = {blur, scale, (double)count};
+    key = graphics_shadow_hash(key, header, 3);
+    key = graphics_shadow_hash(key, points, 2 * count);
+    const GraphicsShadowMask *mask = graphics_shadow_found(key);
+    if (mask == NULL) {
+        int32_t mask_width = (int32_t)ceil(box[2] * scale);
+        int32_t mask_height = (int32_t)ceil(box[3] * scale);
+        if (mask_width <= 0 || mask_height <= 0) {
+            return;
+        }
+        box[2] = mask_width / scale;
+        box[3] = mask_height / scale;
+        double *moved = malloc((size_t)count * 2 * sizeof *moved);
+        for (int64_t index = 0; index < count; index++) {
+            moved[2 * index] = (points[2 * index] - box[0]) * scale;
+            moved[2 * index + 1] = (points[2 * index + 1] - box[1]) * scale;
+        }
+        float *coverage = calloc((size_t)mask_width * mask_height, sizeof *coverage);
+        graphics_shadow_fill(coverage, mask_width, mask_height, moved, count);
+        mask = graphics_shadow_pack(key, coverage, mask_width, mask_height, blur / 2.0 * scale,
+                                    box);
+        free(coverage);
+        free(moved);
+    }
+    if (mask != NULL) {
+        graphics_shadow_draw(frame, transform, mask, shadow, width, height);
+    }
+}
+
+// The shadow of a text, at (x, y) in its space.
+static void graphics_shadow_text(GraphicsFrame *frame, const double *transform,
+                                 const GraphicsText *text, double x, double y, double slant,
+                                 const double *shadow, double width, double height) {
+    if (shadow[3] <= 0.0 || text->length == 0) {
+        return;
+    }
+    double blur = fmax(shadow[6], 0.0);
+    double across = 0, down = 0;
+    graphics_text_walk(text, NULL, NULL, &across, &down);
+    double lean = fabs(slant) * down;
+    double margin = 1.5 * blur + 1.0 + text->size * 0.25 + lean;
+    double box[4] = {x - margin, y - margin, across + 2 * margin, down + 2 * margin};
+    double scale = graphics_shadow_scale(transform, blur, box[2], box[3]);
+    if (scale <= 0) {
+        return;
+    }
+    uint64_t key = 7809847782465536322ull;
+    double header[10] = {blur,       scale,       x,          y,           slant,
+                         text->size, text->wrap,  text->align, text->line_height,
+                         text->spacing + text->font_number * 1000.0};
+    key = graphics_shadow_hash(key, header, 10);
+    for (int64_t index = 0; index < text->length; index++) {
+        key = (key ^ (unsigned char)text->text[index]) * 1099511628211ull;
+    }
+    const GraphicsShadowMask *mask = graphics_shadow_found(key);
+    if (mask == NULL) {
+        int32_t mask_width = (int32_t)ceil(box[2] * scale);
+        int32_t mask_height = (int32_t)ceil(box[3] * scale);
+        if (mask_width <= 0 || mask_height <= 0) {
+            return;
+        }
+        box[2] = mask_width / scale;
+        box[3] = mask_height / scale;
+        float *coverage = calloc((size_t)mask_width * mask_height, sizeof *coverage);
+        GraphicsShadowText drawn = {coverage, mask_width, mask_height, box[0], box[1],
+                                    scale,    x,          y,           text->size, slant};
+        double ignored_width = 0, ignored_height = 0;
+        graphics_text_walk(text, graphics_shadow_glyph, &drawn, &ignored_width, &ignored_height);
+        mask = graphics_shadow_pack(key, coverage, mask_width, mask_height, blur / 2.0 * scale,
+                                    box);
+        free(coverage);
+    }
+    if (mask != NULL) {
+        graphics_shadow_draw(frame, transform, mask, shadow, width, height);
+    }
+}
+
 // Adds a light to the scene's uniforms: `position` (w 1 for a lamp) and
 // `color` (w the range).
 static void graphics_light(GraphicsFrame *frame, int32_t view, const double position[4],
@@ -2247,9 +2706,20 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
         frame->problem = "a draw list ends early"; \
         return;                                    \
     }
+    // A shadow waiting for the item after it.
+    double shadow_numbers[7];
+    bool shadow_waiting = false;
     while (at < length) {
         int operation = (int)list[at++];
+        const double *shadow = shadow_waiting && scene < 0 ? shadow_numbers : NULL;
+        shadow_waiting = false;
         switch (operation) {
+        case GRAPHICS_SHADOW:
+            GRAPHICS_NEED(7);
+            memcpy(shadow_numbers, list + at, sizeof shadow_numbers);
+            shadow_waiting = true;
+            at += 7;
+            break;
         case GRAPHICS_CLEAR:
             GRAPHICS_NEED(4);
             for (int index = 0; index < 4; index++) {
@@ -2280,33 +2750,47 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
         case GRAPHICS_POLYGON: {
             GRAPHICS_NEED(16);
             int64_t count = (int64_t)list[at + 15];
-            GRAPHICS_NEED(16 + 2 * count);
+            GRAPHICS_NEED(17 + 2 * count);
+            int64_t dashes = (int64_t)list[at + 16 + 2 * count];
+            GRAPHICS_NEED(17 + 2 * count + dashes);
             if (scene < 0) {
                 const double *points = list + at + 16;
+                if (shadow != NULL) {
+                    graphics_shadow_polygon(frame, list + at, points, count, shadow, width,
+                                            height);
+                }
                 graphics_polygon_fill(frame, list + at, points, count, list + at + 6, width,
                                       height);
-                graphics_polyline(frame, list + at, points, count, true, list[at + 14],
-                                  list + at + 10, width, height);
+                graphics_stroke(frame, list + at, points, count, true, list[at + 14],
+                                list + at + 10, list + at + 17 + 2 * count, dashes, width, height);
             }
-            at += 16 + 2 * count;
+            at += 17 + 2 * count + dashes;
             break;
         }
         case GRAPHICS_RECTANGLE: {
-            GRAPHICS_NEED(20);
+            GRAPHICS_NEED(21);
+            int64_t dashes = (int64_t)list[at + 20];
+            GRAPHICS_NEED(21 + dashes);
             if (scene < 0) {
                 int64_t count = 0;
                 double *points = graphics_rounded(list + at + 15, list[at + 19], &count);
+                if (shadow != NULL) {
+                    graphics_shadow_polygon(frame, list + at, points, count, shadow, width,
+                                            height);
+                }
                 graphics_polygon_fill(frame, list + at, points, count, list + at + 6, width,
                                       height);
-                graphics_polyline(frame, list + at, points, count, true, list[at + 14],
-                                  list + at + 10, width, height);
+                graphics_stroke(frame, list + at, points, count, true, list[at + 14],
+                                list + at + 10, list + at + 21, dashes, width, height);
                 free(points);
             }
-            at += 20;
+            at += 21 + dashes;
             break;
         }
         case GRAPHICS_ELLIPSE: {
-            GRAPHICS_NEED(19);
+            GRAPHICS_NEED(20);
+            int64_t dashes = (int64_t)list[at + 19];
+            GRAPHICS_NEED(20 + dashes);
             if (scene < 0) {
                 const double *shape = list + at + 15;
                 enum { SIDES = 64 };
@@ -2316,12 +2800,16 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
                     points[2 * side] = shape[0] + shape[2] * cos(angle);
                     points[2 * side + 1] = shape[1] + shape[3] * sin(angle);
                 }
+                if (shadow != NULL) {
+                    graphics_shadow_polygon(frame, list + at, points, SIDES, shadow, width,
+                                            height);
+                }
                 graphics_polygon_fill(frame, list + at, points, SIDES, list + at + 6, width,
                                       height);
-                graphics_polyline(frame, list + at, points, SIDES, true, list[at + 14],
-                                  list + at + 10, width, height);
+                graphics_stroke(frame, list + at, points, SIDES, true, list[at + 14],
+                                list + at + 10, list + at + 20, dashes, width, height);
             }
-            at += 19;
+            at += 20 + dashes;
             break;
         }
         case GRAPHICS_SPRITE: {
@@ -2339,12 +2827,15 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
         case GRAPHICS_LINE: {
             GRAPHICS_NEED(13);
             int64_t count = (int64_t)list[at + 12];
-            GRAPHICS_NEED(13 + 2 * count);
+            GRAPHICS_NEED(14 + 2 * count);
+            int64_t dashes = (int64_t)list[at + 13 + 2 * count];
+            GRAPHICS_NEED(14 + 2 * count + dashes);
             if (scene < 0) {
-                graphics_polyline(frame, list + at, list + at + 13, count, list[at + 11] != 0.0,
-                                  list[at + 10], list + at + 6, width, height);
+                graphics_stroke(frame, list + at, list + at + 13, count, list[at + 11] != 0.0,
+                                list[at + 10], list + at + 6, list + at + 14 + 2 * count, dashes,
+                                width, height);
             }
-            at += 13 + 2 * count;
+            at += 14 + 2 * count + dashes;
             break;
         }
         case GRAPHICS_CLIP:
@@ -2367,6 +2858,10 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
                 char *kept = NULL;
                 GraphicsText text = graphics_text_read(list + at + 10, count, list + at + 20, &kept);
                 text.spacing = list[at + 16];
+                if (shadow != NULL) {
+                    graphics_shadow_text(frame, list + at, &text, list[at + 17], list[at + 18],
+                                         list[at + 15], shadow, width, height);
+                }
                 GraphicsText2D drawn = {frame,         list + at, list + at + 6,
                                         list[at + 17], list[at + 18], width,
                                         height,        list[at + 15]};

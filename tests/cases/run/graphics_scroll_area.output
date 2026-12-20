@@ -1,0 +1,15 @@
+["scene #000000", "  scroll \"monks\" at 0,50 300x200 content 300x800 offset 0,0", "    rectangle 0,0 300x38 fill #e8dcc0 clickable", "    text \"Monk 0\" at 8,8 size 16 color #302010"]
+[]
+["bought 1"]
+["bought 1"]
+100.0
+[]
+["bought 4"]
+true
+600.0
+0.0
+120.0
+["wheel 120.0"]
+600.0
+0.0
+["  scroll \"monks\" at 0,50 300x200 content 300x800 offset 0,100", "    rectangle 0,0 300x38 fill #e8dcc0 clickable"]

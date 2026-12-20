@@ -120,7 +120,7 @@ enum Drawing<M> {
         stroke: Stroke
         clicked: List<Click<M>>
     }
-    Line { points: List<Point>, width: Float, color: Color, closed: Bool }
+    Line { points: List<Point>, width: Float, color: Color, closed: Bool, dash: List<Float> = [] }
     Sprite {
         image: Bytes
         x: Float
@@ -146,6 +146,14 @@ enum Drawing<M> {
     // there. With round corners (`corner_radius`) they are also cut to its
     // outline, turned and scaled as drawn.
     Clip { area: Area, items: List<Drawing<M>>, corner_radius: Float = 0.0 }
+    // Items with a soft shadow under each (see `DropShadow`): a polygon,
+    // rectangle, ellipse or text (the shapes and text inside a group).
+    Shadowed { shadow: DropShadow, items: List<Drawing<M>> }
+    // Items drawn inside `area`, from its top left corner, moved up and
+    // left by `offset`, which the runtime keeps for the area named `id` as
+    // it is dragged, its wheel turned, or `scroll_to` asks (see
+    // `scroll_area`). `content` is the size of what it holds.
+    Scroll { id: String, area: Area, content: Size, offset: Point, items: List<Drawing<M>> }
     // A rectangle filled with colors blending into each other (see
     // `gradient`).
     Gradient {
@@ -197,6 +205,21 @@ enum Align {
 class Stroke {
     color: Color = Color(0.0, 0.0, 0.0, 0.0)
     width: Float = 1.0
+    // Dashes: lengths along the line, drawn and left out in turn, repeated
+    // (see `line`); none for a solid line.
+    dash: List<Float> = []
+}
+
+// A soft shadow under a shape or a text, as CSS's `box-shadow` and
+// `text-shadow`: the shape's outline in `color`, moved `x` and `y` pixels
+// and blurred over `blur` pixels (a Gaussian blur, its sigma half of
+// `blur`, as in CSS). Given as `shadow` to `rectangle`, `circle`,
+// `ellipse`, `polygon`, `path`, `label` and `paragraph`.
+class DropShadow {
+    color: Color = Color(0.0, 0.0, 0.0, 0.35)
+    x: Float = 0.0
+    y: Float = 4.0
+    blur: Float = 8.0
 }
 
 // A rectangle of pixels in an image, from its top left corner.
@@ -228,6 +251,35 @@ fun clip<M>(
     items: List<Drawing<M>> = [],
 ) -> Drawing<M> {
     Drawing.Clip(Area(x, y, width, height), items, corner_radius)
+}
+
+// A scroll area: `items` drawn inside the area at (`x`, `y`), `width` by
+// `height`, as `clip` draws them, from its top left corner (0, 0 is that
+// corner, before any scrolling), moved by how far it is scrolled. What it
+// holds is `content_width` by `content_height` pixels (by default the
+// area's own size: no scrolling that way), and it scrolls from 0 to that
+// size less the area's. The runtime keeps where each area is, by `id`
+// (one per area of the scene): a finger or the mouse dragging it moves it,
+// and on after it is let go, slowing down; the wheel or a touchpad over it
+// moves it (and `on_wheel` does not hear it); `scroll_to` moves it. A
+// press inside it clicks a drawing when it is let go without moving more
+// than 10 pixels; dragged, it clicks nothing.
+//
+//     scroll_area("monks", 0.0, 80.0, 360.0, 480.0, content_height = 72.0 * count) {
+//         ...
+//     }
+fun scroll_area<M>(
+    id: String,
+    x: Float,
+    y: Float,
+    width: Float,
+    height: Float,
+    content_width: Float? = none,
+    content_height: Float? = none,
+    items: List<Drawing<M>> = [],
+) -> Drawing<M> {
+    content = Size(content_width ?? width, content_height ?? height)
+    Drawing.Scroll(id, Area(x, y, width, height), content, Point(0.0, 0.0), items)
 }
 
 // The scene `draw` gives, with its items as a block.
@@ -335,12 +387,14 @@ fun polygon<M>(
     fill: Color = Color(1.0, 1.0, 1.0),
     stroke: Color = Color(0.0, 0.0, 0.0, 0.0),
     stroke_width: Float = 1.0,
+    stroke_dash: List<Float> = [],
     on_click: M? = none,
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
+    shadow: DropShadow? = none,
 ) -> Drawing<M> {
-    Drawing.Polygon(points, fill, Stroke(stroke, stroke_width), gestured(on_click, on_enter, on_leave, on_hold))
+    shadowed(shadow, Drawing.Polygon(points, fill, Stroke(stroke, stroke_width, stroke_dash), gestured(on_click, on_enter, on_leave, on_hold)))
 }
 
 // A rectangle from its top left corner, its corners rounded by
@@ -354,12 +408,14 @@ fun rectangle<M>(
     fill: Color = Color(1.0, 1.0, 1.0),
     stroke: Color = Color(0.0, 0.0, 0.0, 0.0),
     stroke_width: Float = 1.0,
+    stroke_dash: List<Float> = [],
     on_click: M? = none,
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
+    shadow: DropShadow? = none,
 ) -> Drawing<M> {
-    Drawing.Rectangle(x, y, width, height, corner_radius, fill, Stroke(stroke, stroke_width), gestured(on_click, on_enter, on_leave, on_hold))
+    shadowed(shadow, Drawing.Rectangle(x, y, width, height, corner_radius, fill, Stroke(stroke, stroke_width, stroke_dash), gestured(on_click, on_enter, on_leave, on_hold)))
 }
 
 // A circle around (`x`, `y`).
@@ -370,12 +426,14 @@ fun circle<M>(
     fill: Color = Color(1.0, 1.0, 1.0),
     stroke: Color = Color(0.0, 0.0, 0.0, 0.0),
     stroke_width: Float = 1.0,
+    stroke_dash: List<Float> = [],
     on_click: M? = none,
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
+    shadow: DropShadow? = none,
 ) -> Drawing<M> {
-    Drawing.Ellipse(x, y, radius, radius, fill, Stroke(stroke, stroke_width), gestured(on_click, on_enter, on_leave, on_hold))
+    shadowed(shadow, Drawing.Ellipse(x, y, radius, radius, fill, Stroke(stroke, stroke_width, stroke_dash), gestured(on_click, on_enter, on_leave, on_hold)))
 }
 
 fun ellipse<M>(
@@ -386,23 +444,162 @@ fun ellipse<M>(
     fill: Color = Color(1.0, 1.0, 1.0),
     stroke: Color = Color(0.0, 0.0, 0.0, 0.0),
     stroke_width: Float = 1.0,
+    stroke_dash: List<Float> = [],
     on_click: M? = none,
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
+    shadow: DropShadow? = none,
 ) -> Drawing<M> {
-    Drawing.Ellipse(x, y, radius_x, radius_y, fill, Stroke(stroke, stroke_width), gestured(on_click, on_enter, on_leave, on_hold))
+    shadowed(shadow, Drawing.Ellipse(x, y, radius_x, radius_y, fill, Stroke(stroke, stroke_width, stroke_dash), gestured(on_click, on_enter, on_leave, on_hold)))
 }
 
 // A line `width` pixels wide through `points`, back to the first when
-// `closed`, with round joins.
+// `closed`, with round joins. `dash` makes it dashed or dotted: lengths
+// along the line, drawn and left out in turn and repeated (`[6.0, 4.0]`
+// dashes 6 pixels long with gaps of 4). Each dash has round ends, so a
+// length of 0 is a dot: `[0.0, 6.0]` is a dotted line, a dot every 6
+// pixels. An odd number of lengths goes round twice, as in SVG.
 fun line<M>(
     points: List<Point>,
     width: Float = 1.0,
     color: Color = Color(1.0, 1.0, 1.0),
     closed: Bool = false,
+    dash: List<Float> = [],
 ) -> Drawing<M> {
-    Drawing.Line(points, width, color, closed)
+    Drawing.Line(points, width, color, closed, dash)
+}
+
+// One piece of a `path` or a `curve`, going on from where the one before
+// ended.
+enum Segment {
+    // A straight side to `to`.
+    LineTo { to: Point }
+    // A quadratic Bézier curve to `to`, pulled toward `control`.
+    QuadTo { control: Point, to: Point }
+    // A cubic Bézier curve to `to`, leaving toward `first` and coming in
+    // from `second`.
+    CubicTo { first: Point, second: Point, to: Point }
+    // An arc of the circle `radius` pixels around `center`, from the angle
+    // `start` to `end` (radians from the right, clockwise on the screen as
+    // y goes down; `end` below `start` goes the other way). A straight side
+    // leads to the arc's start when the path is not there already.
+    ArcTo { center: Point, radius: Float, start: Float, end: Float }
+}
+
+// A filled shape from `start` along `segments` and back: straight sides,
+// Bézier curves and arcs, filled, outlined and clicked as a `polygon` is
+// (its sides should not cross).
+//
+//     path(Point(0.0, 40.0), [
+//         Segment.QuadTo(Point(50.0, 0.0), Point(100.0, 40.0)),
+//         Segment.LineTo(Point(100.0, 60.0)),
+//         Segment.ArcTo(Point(50.0, 60.0), 50.0, 0.0, Float.pi()),
+//     ], fill = Color.hex("#c08040"))
+fun path<M>(
+    start: Point,
+    segments: List<Segment>,
+    fill: Color = Color(1.0, 1.0, 1.0),
+    stroke: Color = Color(0.0, 0.0, 0.0, 0.0),
+    stroke_width: Float = 1.0,
+    stroke_dash: List<Float> = [],
+    on_click: M? = none,
+    on_enter: M? = none,
+    on_leave: M? = none,
+    on_hold: M? = none,
+    shadow: DropShadow? = none,
+) -> Drawing<M> {
+    points = path_points(start, segments)
+    // Back at the start: the polygon closes itself.
+    last = points.last() ?? start
+    ends_at_start = points.length() > 2 && near_point(last, start)
+    sides = if ends_at_start { points.slice(0, points.length() - 1) } else { points }
+    shadowed(shadow, Drawing.Polygon(sides, fill, Stroke(stroke, stroke_width, stroke_dash), gestured(on_click, on_enter, on_leave, on_hold)))
+}
+
+// A line from `start` along `segments`, as `line` draws one through
+// points (`width`, `color`, `closed`, `dash`).
+fun curve<M>(
+    start: Point,
+    segments: List<Segment>,
+    width: Float = 1.0,
+    color: Color = Color(1.0, 1.0, 1.0),
+    closed: Bool = false,
+    dash: List<Float> = [],
+) -> Drawing<M> {
+    Drawing.Line(path_points(start, segments), width, color, closed, dash)
+}
+
+// The points a path goes through, its curves cut into straight pieces
+// about 3 pixels long.
+fun path_points(start: Point, segments: List<Segment>) -> List<Point> {
+    fun add(points: List<Point>, segment: Segment) -> List<Point> {
+        points + segment_points(points.last() ?? start, segment)
+    }
+    first: List<Point> = [start]
+    segments.fold(first, add)
+}
+
+private fun segment_points(from: Point, segment: Segment) -> List<Point> {
+    match segment {
+        Segment.LineTo { to } => [to]
+        Segment.QuadTo { control, to } => {
+            count = curve_steps(point_distance(from, control) + point_distance(control, to))
+            fun at(index: Int) -> Point {
+                t = index.to_float() / count.to_float()
+                u = 1.0 - t
+                Point(
+                    u * u * from.x + 2.0 * u * t * control.x + t * t * to.x,
+                    u * u * from.y + 2.0 * u * t * control.y + t * t * to.y,
+                )
+            }
+            (for index in 1..(count + 1) { at(index) }).to_list()
+        }
+        Segment.CubicTo { first, second, to } => {
+            length = point_distance(from, first) + point_distance(first, second) + point_distance(second, to)
+            count = curve_steps(length)
+            fun at(index: Int) -> Point {
+                t = index.to_float() / count.to_float()
+                u = 1.0 - t
+                a = u * u * u
+                b = 3.0 * u * u * t
+                c = 3.0 * u * t * t
+                d = t * t * t
+                Point(
+                    a * from.x + b * first.x + c * second.x + d * to.x,
+                    a * from.y + b * first.y + c * second.y + d * to.y,
+                )
+            }
+            (for index in 1..(count + 1) { at(index) }).to_list()
+        }
+        Segment.ArcTo { center, radius, start, end } => {
+            count = curve_steps(radius.absolute() * (end - start).absolute())
+            fun at(index: Int) -> Point {
+                angle = start + (end - start) * index.to_float() / count.to_float()
+                Point(center.x + radius * angle.cosine(), center.y + radius * angle.sine())
+            }
+            // No side of length 0 when the path is at the arc's start.
+            first = if near_point(at(0), from) { 1 } else { 0 }
+            (for index in first..(count + 1) { at(index) }).to_list()
+        }
+    }
+}
+
+private fun curve_steps(length: Float) -> Int {
+    match (length / 3.0).ceiling().maximum(2.0).minimum(128.0).to_int() {
+        Failure(_) => 16
+        whole => whole
+    }
+}
+
+private fun point_distance(from: Point, to: Point) -> Float {
+    dx = to.x - from.x
+    dy = to.y - from.y
+    (dx * dx + dy * dy).square_root()
+}
+
+private fun near_point(one: Point, other: Point) -> Bool {
+    point_distance(one, other) < 0.01
 }
 
 // An image (a PNG or JPEG file's bytes, usually from `asset`) with its top
@@ -443,8 +640,9 @@ fun label<M>(
     on_hold: M? = none,
     slant: Float = 0.0,
     spacing: Float = 0.0,
+    shadow: DropShadow? = none,
 ) -> Drawing<M> {
-    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant, spacing), none, color, gestured(on_click, on_enter, on_leave, on_hold))
+    shadowed(shadow, Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant, spacing), none, color, gestured(on_click, on_enter, on_leave, on_hold)))
 }
 
 // Text wrapped to lines at most `width` pixels wide, broken between words
@@ -467,8 +665,9 @@ fun paragraph<M>(
     on_hold: M? = none,
     slant: Float = 0.0,
     spacing: Float = 0.0,
+    shadow: DropShadow? = none,
 ) -> Drawing<M> {
-    Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant, spacing), width, color, gestured(on_click, on_enter, on_leave, on_hold))
+    shadowed(shadow, Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant, spacing), width, color, gestured(on_click, on_enter, on_leave, on_hold)))
 }
 
 // The size of `text` as `label` (or, given a `width`, `paragraph`) draws
@@ -538,6 +737,9 @@ private fun mapped_clicks<M, N>(clicked: List<Click<M>>, change: (M) -> N) -> Li
 private fun mapped_drawing<M, N>(item: Drawing<M>, change: (M) -> N) -> Drawing<N> {
     match item {
         Drawing.Group { place, items } => Drawing.Group(place, map_drawings(items, change))
+        Drawing.Shadowed { shadow, items } => Drawing.Shadowed(shadow, map_drawings(items, change))
+        Drawing.Scroll { id, area, content, offset, items } =>
+            Drawing.Scroll(id, area, content, offset, map_drawings(items, change))
         Drawing.Polygon { points, fill, stroke, clicked } =>
             Drawing.Polygon(points, fill, stroke, mapped_clicks(clicked, change))
         Drawing.Rectangle { x, y, width, height, corner_radius, fill, stroke, clicked } => {
@@ -546,7 +748,7 @@ private fun mapped_drawing<M, N>(item: Drawing<M>, change: (M) -> N) -> Drawing<
         }
         Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } =>
             Drawing.Ellipse(x, y, radius_x, radius_y, fill, stroke, mapped_clicks(clicked, change))
-        Drawing.Line { points, width, color, closed } => Drawing.Line(points, width, color, closed)
+        Drawing.Line { points, width, color, closed, dash } => Drawing.Line(points, width, color, closed, dash)
         Drawing.Sprite { image, x, y, width, height, part, tint, clicked } =>
             Drawing.Sprite(image, x, y, width, height, part, tint, mapped_clicks(clicked, change))
         Drawing.Text { text, x, y, style, width, color, clicked } =>
@@ -594,6 +796,11 @@ private fun listed<M>(message: M?) -> List<Click<M>> {
 }
 
 // A 2D drawing's messages, each with what sends it.
+// A drawing with `shadow` under it, when there is one.
+private fun shadowed<M>(shadow: DropShadow?, item: Drawing<M>) -> Drawing<M> {
+    shadow? { Drawing.Shadowed(shadow, [item]) } else { item }
+}
+
 private fun gestured<M>(on_click: M?, on_enter: M?, on_leave: M?, on_hold: M?) -> List<Click<M>> {
     fun one(message: M?, gesture: Gesture) -> List<Click<M>> {
         message? { [Click(message, gesture)] } else { [] }
@@ -972,6 +1179,12 @@ enum Command<M> {
     Access { tree: String }
     // The window's icon (see `window_icon`).
     Icon { image: Bytes }
+    // Moves the scroll area `id` to `x` and `y` (each left as it is when
+    // none; see `scroll_to`).
+    ScrollTo { id: String, x: Float?, y: Float? }
+    // The runtime's own: the next step of a scroll area going on after it
+    // was let go.
+    Glide { ticket: Int }
 
     // A sound command, as one of the app's: `[play(asset("ding.ogg"))]`.
     fun from(sound: SoundCommand) -> Command<M> {
@@ -989,6 +1202,13 @@ fun title<M>(text: String) -> Command<M> {
 
 fun send<M>(message: M) -> Command<M> {
     Command.Send(message)
+}
+
+// Scrolls the scroll area `id` (see `scroll_area`) so that `y` pixels of
+// what it holds are above its top (and `x` left of its left side), each
+// kept as it is when not given; as far as it goes.
+fun scroll_to<M>(id: String, x: Float? = none, y: Float? = none) -> Command<M> {
+    Command.ScrollTo(id, x, y)
 }
 
 // Keeps `value` under `key` between runs: in a page, in the browser's
@@ -1296,6 +1516,8 @@ class AppTest<S, M> {
     fetches: List<Command<M>> = []
     // What the pointer is doing to the drawings (see `hover` and `hold`).
     pointing: Pointing<M> = Pointing()
+    // Where the scroll areas are (see `drag` and `scroll_offset`).
+    scrolling: Scrolling = Scrolling()
 
     // The URLs the waiting fetches and downloads ask, oldest first: "GET
     // https://...".
@@ -1384,8 +1606,30 @@ class AppTest<S, M> {
         }
     }
 
+    // The scene drawn for this state, its scroll areas where they are.
     fun scene() -> Scene<M> {
-        self.app.draw(self.state)
+        scrolled_scene(self.app.draw(self.state), self.scrolling.offsets)
+    }
+
+    // How far the scroll area `id` is scrolled (0, 0 when there is none).
+    fun scroll_offset(id: String) -> Point {
+        scroll_named(self.scene().items, 0, id) ?? Point(0.0, 0.0)
+    }
+
+    // The app after the pointer was pressed at (`from_x`, `from_y`), moved
+    // in `steps` even steps to (`to_x`, `to_y`) and let go there: a finger
+    // dragging a scroll area (which then glides to its stop at once, in a
+    // test).
+    fun drag(from_x: Float, from_y: Float, to_x: Float, to_y: Float, steps: Int = 10) -> AppTest<S, M> {
+        pressed = evented(self, "pointer_down\n{from_x}\n{from_y}\n1")
+        fun step(test: AppTest<S, M>, index: Int) -> AppTest<S, M> {
+            part = index.to_float() / steps.maximum(1).to_float()
+            x = from_x + (to_x - from_x) * part
+            y = from_y + (to_y - from_y) * part
+            evented(test, "pointer_move\n{x}\n{y}")
+        }
+        moved = (1..(steps.maximum(1) + 1)).to_list().fold(pressed, step)
+        moved.pointer_up(to_x, to_y)
     }
 
     // The app after a click at (`x`, `y`): the topmost drawing there with
@@ -1470,8 +1714,9 @@ class AppTest<S, M> {
 
 // A test's app after the runtime's `event`.
 private fun evented<S, M>(test: AppTest<S, M>, event: String) -> AppTest<S, M> {
-    running = react_to(Running(test.app, test.state, test.size, [], pointing = test.pointing), event)
-    served(test.with(state = running.state, run = running.run, pointing = running.pointing))
+    started = Running(test.app, test.state, test.size, [], pointing = test.pointing, scrolling = test.scrolling)
+    running = react_to(started, event)
+    served(test.with(state = running.state, run = running.run, pointing = running.pointing, scrolling = running.scrolling))
 }
 
 // A test's app after its storage commands: what `save` and `remove` do to
@@ -1504,6 +1749,8 @@ private fun served<S, M>(test: AppTest<S, M>) -> AppTest<S, M> {
             }
             Command.Fetch { .. } => sofar.with(fetches = sofar.fetches.append(command))
             Command.Download { .. } => sofar.with(fetches = sofar.fetches.append(command))
+            Command.ScrollTo { id, x, y } => sofar.with(scrolling = scrolled_to(sofar.scrolling, id, x, y))
+            Command.Glide { ticket } => sofar.with(scrolling = glided(sofar.scrolling, ticket))
             _ => sofar.with(run = sofar.run.append(command))
         }
     }
@@ -1615,6 +1862,8 @@ private class Running<S, M> {
     // (where it points).
     pointing: Pointing<M> = Pointing()
     shown: Scene<M>? = none
+    // Where the scroll areas are.
+    scrolling: Scrolling = Scrolling()
 }
 
 // What the pointer is doing to a scene's drawings.
@@ -1665,7 +1914,14 @@ private fun gesture_messages<M>(found: Found<M>?, gesture: Gesture) -> List<M> {
 
 // The pointer at `point` over `items` after `kind` of event
 // ("pointer_move", "pointer_down", "pointer_up"; others change nothing).
-private fun pointed<M>(pointing: Pointing<M>, items: List<Drawing<M>>, kind: String, point: Point, size: Size) -> Pointed<M> {
+private fun pointed<M>(
+    pointing: Pointing<M>,
+    items: List<Drawing<M>>,
+    kind: String,
+    point: Point,
+    size: Size,
+    in_scroll: Bool = false,
+) -> Pointed<M> {
     none_sent: List<M> = []
     if kind == "pointer_up" {
         sent = if pointing.down && !pointing.over { pointing.kept } else { none_sent }
@@ -1694,7 +1950,8 @@ private fun pointed<M>(pointing: Pointing<M>, items: List<Drawing<M>>, kind: Str
         return Pointed(after, crossed)
     }
     // A press: its drawing's clicks now, or when it ends if the drawing
-    // has `on_hold` (then a long press is timed).
+    // has `on_hold` (then a long press is timed) or is in a scroll area
+    // (which a drag moves instead).
     pressing: List<Gesture> = [Gesture.Press]
     holding: List<Gesture> = [Gesture.Hold]
     press = found_at(items, identity_affine(), point, size, pressing, "")
@@ -1703,7 +1960,7 @@ private fun pointed<M>(pointing: Pointing<M>, items: List<Drawing<M>>, kind: Str
     held = gesture_messages(hold, Gesture.Hold)
     press_path = press? { press.path } else { "" }
     hold_path = hold? { hold.path } else { "" }
-    waits = press_path != "" && press_path == hold_path
+    waits = press_path != "" && (press_path == hold_path || in_scroll)
     started = hovered.with(
         presses = hovered.presses + 1,
         down = true,
@@ -1723,6 +1980,256 @@ private fun press_held<M>(pointing: Pointing<M>, press: Int) -> Pointed<M> {
         return Pointed(pointing, none_sent)
     }
     Pointed(pointing.with(over = true, kept = none_sent), pointing.holding)
+}
+
+// ----- Scroll areas ----------------------------------------------------------------
+
+// Where the scroll areas are, and the drag or glide going on.
+private class Scrolling {
+    // How far each area is scrolled, by id (as `scroll_to` asked: drawn
+    // only as far as it goes).
+    offsets: Map<String, Point> = Map()
+    // The area a press started in ("" when none): where in it the press
+    // started (in its space), its offset then, how far it goes, and how to
+    // read the pointer in its space.
+    dragging: String = ""
+    start: Point = Point(0.0, 0.0)
+    from: Point = Point(0.0, 0.0)
+    limit: Point = Point(0.0, 0.0)
+    around: Affine = Affine(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    // Moved more than the slack: a drag, which clicks nothing.
+    moving: Bool = false
+    // The pointer's last place, and how fast what the area holds moves,
+    // in pixels a step (a pointer move, or 16 milliseconds of a glide).
+    last: Point = Point(0.0, 0.0)
+    velocity: Point = Point(0.0, 0.0)
+    // The area going on after it was let go, and the number of its glide
+    // (a new press, the wheel or `scroll_to` ends it).
+    gliding: String = ""
+    ticket: Int = 0
+}
+
+// A scroll area under the pointer: its id, its place, offset and limit.
+private class ScrollHit {
+    id: String
+    around: Affine
+    offset: Point
+    limit: Point
+}
+
+// What a scroll area does with an event: the scrolling after it, the
+// glide it starts, whether a press started inside one (its clicks wait
+// for the end of the press), and whether it took the wheel.
+private class Scrolled<M> {
+    scrolling: Scrolling
+    run: List<Command<M>>
+    pressed: Bool = false
+    took_wheel: Bool = false
+}
+
+// How much of its speed a glide keeps each step of 16 milliseconds.
+private fun glide_keeps() -> Float {
+    0.96
+}
+
+private fun scroll_limit(area: Area, content: Size) -> Point {
+    Point((content.width - area.width).maximum(0.0), (content.height - area.height).maximum(0.0))
+}
+
+private fun clamped(offset: Point, limit: Point) -> Point {
+    Point(offset.x.maximum(0.0).minimum(limit.x), offset.y.maximum(0.0).minimum(limit.y))
+}
+
+// The scene with its scroll areas at the offsets kept, as far as each goes.
+private fun scrolled_scene<M>(scene: Scene<M>, offsets: Map<String, Point>) -> Scene<M> {
+    if offsets.is_empty() {
+        return scene
+    }
+    Scene(scene.background, scrolled_from(scene.items, 0, offsets, []))
+}
+
+private fun scrolled_from<M>(
+    items: List<Drawing<M>>,
+    index: Int,
+    offsets: Map<String, Point>,
+    done: List<Drawing<M>>,
+) -> List<Drawing<M>> {
+    item = items.get(index) ?? return done
+    scrolled_from(items, index + 1, offsets, done.append(scrolled_item(item, offsets)))
+}
+
+private fun scrolled_item<M>(item: Drawing<M>, offsets: Map<String, Point>) -> Drawing<M> {
+    none_yet: List<Drawing<M>> = []
+    match item {
+        Drawing.Group { place, items } => Drawing.Group(place, scrolled_from(items, 0, offsets, none_yet))
+        Drawing.Clip { area, items, corner_radius } =>
+            Drawing.Clip(area, scrolled_from(items, 0, offsets, none_yet), corner_radius)
+        Drawing.Shadowed { shadow, items } => Drawing.Shadowed(shadow, scrolled_from(items, 0, offsets, none_yet))
+        Drawing.Scroll { id, area, content, offset, items } => {
+            kept = clamped(offsets.get(id) ?? offset, scroll_limit(area, content))
+            Drawing.Scroll(id, area, content, kept, scrolled_from(items, 0, offsets, none_yet))
+        }
+        _ => item
+    }
+}
+
+// The innermost scroll area under `point`, from the drawing at `index`
+// down to the first (the topmost first).
+private fun scroll_under<M>(items: List<Drawing<M>>, index: Int, around: Affine, point: Point) -> ScrollHit? {
+    item = items.get(index) ?? return none
+    match scroll_in(item, around, point) {
+        none => scroll_under(items, index - 1, around, point)
+        hit => hit
+    }
+}
+
+private fun scroll_in<M>(item: Drawing<M>, around: Affine, point: Point) -> ScrollHit? {
+    unfound: ScrollHit? = none
+    match item {
+        Drawing.Group { place, items } => {
+            inner = around.times(placed(place))
+            scroll_under(items, items.length() - 1, inner, point)
+        }
+        Drawing.Shadowed { shadow, items } => scroll_under(items, items.length() - 1, around, point)
+        Drawing.Clip { area, items, .. } => {
+            at = local(around, point)
+            inside = at.x >= area.x && at.x <= area.x + area.width && at.y >= area.y && at.y <= area.y + area.height
+            if inside { scroll_under(items, items.length() - 1, around, point) } else { unfound }
+        }
+        Drawing.Scroll { id, area, content, offset, items } => {
+            at = local(around, point)
+            inside = at.x >= area.x && at.x <= area.x + area.width && at.y >= area.y && at.y <= area.y + area.height
+            if !inside {
+                return unfound
+            }
+            inner = around.times(placed(Place(area.x - offset.x, area.y - offset.y)))
+            match scroll_under(items, items.length() - 1, inner, point) {
+                none => ScrollHit(id, around, offset, scroll_limit(area, content))
+                hit => hit
+            }
+        }
+        _ => unfound
+    }
+}
+
+// The offset of the scroll area `id` among `items`, as drawn.
+private fun scroll_named<M>(items: List<Drawing<M>>, index: Int, id: String) -> Point? {
+    item = items.get(index) ?? return none
+    found: Point? = match item {
+        Drawing.Group { place, items: inner } => scroll_named(inner, 0, id)
+        Drawing.Shadowed { shadow, items: inner } => scroll_named(inner, 0, id)
+        Drawing.Clip { area, items: inner, .. } => scroll_named(inner, 0, id)
+        Drawing.Scroll { id: named, offset, items: inner, .. } => if named == id { offset } else { scroll_named(inner, 0, id) }
+        _ => none
+    }
+    found ?? scroll_named(items, index + 1, id)
+}
+
+// A pointer event or the wheel over the scroll areas of `items` (as
+// shown): a press inside one starts a drag, which moves it once it went
+// further than the slack, and glides on when let go moving; the wheel
+// over one that can move that way moves it.
+private fun scroll_event<M>(
+    scrolling: Scrolling,
+    items: List<Drawing<M>>,
+    kind: String,
+    point: Point,
+    turned: Point,
+) -> Scrolled<M> {
+    none_run: List<Command<M>> = []
+    unchanged = Scrolled(scrolling, none_run)
+    if kind == "pointer_down" {
+        hit = scroll_under(items, items.length() - 1, identity_affine(), point) ?? return Scrolled(scrolling.with(dragging = ""), none_run)
+        at = local(hit.around, point)
+        pressed = scrolling.with(
+            dragging = hit.id,
+            start = at,
+            from = hit.offset,
+            limit = hit.limit,
+            around = hit.around,
+            moving = false,
+            last = at,
+            velocity = Point(0.0, 0.0),
+            gliding = "",
+            ticket = scrolling.ticket + 1,
+        )
+        return Scrolled(pressed, none_run, pressed = true)
+    }
+    if kind == "pointer_move" && scrolling.dragging != "" {
+        at = local(scrolling.around, point)
+        dx = at.x - scrolling.start.x
+        dy = at.y - scrolling.start.y
+        moving = scrolling.moving || dx * dx + dy * dy > press_slack() * press_slack()
+        if !moving {
+            return Scrolled(scrolling.with(last = at), none_run)
+        }
+        offset = clamped(Point(scrolling.from.x - dx, scrolling.from.y - dy), scrolling.limit)
+        step = Point(scrolling.last.x - at.x, scrolling.last.y - at.y)
+        velocity = Point(
+            0.5 * scrolling.velocity.x + 0.5 * step.x,
+            0.5 * scrolling.velocity.y + 0.5 * step.y,
+        )
+        offsets = scrolling.offsets.with(scrolling.dragging, offset)
+        return Scrolled(scrolling.with(offsets = offsets, moving = true, last = at, velocity = velocity), none_run)
+    }
+    if kind == "pointer_up" && scrolling.dragging != "" {
+        speed = scrolling.velocity
+        fast = scrolling.moving && speed.x * speed.x + speed.y * speed.y > 1.0
+        let_go = scrolling.with(dragging = "", moving = false)
+        if fast {
+            glide: List<Command<M>> = [Command.Glide(scrolling.ticket)]
+            return Scrolled(let_go.with(gliding = scrolling.dragging), glide)
+        }
+        return Scrolled(let_go, none_run)
+    }
+    if kind == "wheel" {
+        hit = scroll_under(items, items.length() - 1, identity_affine(), point) ?? return unchanged
+        can = (turned.x != 0.0 && hit.limit.x > 0.0) || (turned.y != 0.0 && hit.limit.y > 0.0)
+        if !can {
+            return unchanged
+        }
+        offset = clamped(Point(hit.offset.x + turned.x, hit.offset.y + turned.y), hit.limit)
+        wheeled = scrolling.with(offsets = scrolling.offsets.with(hit.id, offset), gliding = "", ticket = scrolling.ticket + 1)
+        return Scrolled(wheeled, none_run, took_wheel = true)
+    }
+    unchanged
+}
+
+// A step of the glide numbered `ticket`, if it still goes on: the area
+// moves by its speed, which falls, and stops at either end.
+private fun glide_step<M>(scrolling: Scrolling, ticket: Int) -> Scrolled<M> {
+    none_run: List<Command<M>> = []
+    if ticket != scrolling.ticket || scrolling.gliding == "" || scrolling.dragging != "" {
+        return Scrolled(scrolling, none_run)
+    }
+    id = scrolling.gliding
+    offset = scrolling.offsets.get(id) ?? Point(0.0, 0.0)
+    speed = scrolling.velocity
+    wanted = Point(offset.x + speed.x, offset.y + speed.y)
+    moved = clamped(wanted, scrolling.limit)
+    across = if moved.x == wanted.x { speed.x * glide_keeps() } else { 0.0 }
+    down = if moved.y == wanted.y { speed.y * glide_keeps() } else { 0.0 }
+    going = across * across + down * down > 0.25
+    glided = scrolling.with(
+        offsets = scrolling.offsets.with(id, moved),
+        velocity = Point(across, down),
+        gliding = if going { id } else { "" },
+    )
+    next: List<Command<M>> = [Command.Glide(ticket)]
+    Scrolled(glided, if going { next } else { none_run })
+}
+
+// A glide to its end at once (in a test).
+private fun glided(scrolling: Scrolling, ticket: Int) -> Scrolling {
+    news: Scrolled<Int> = glide_step(scrolling, ticket)
+    if news.run.is_empty() { news.scrolling } else { glided(news.scrolling, ticket) }
+}
+
+// Moves the area `id` as `scroll_to` asks, ending a glide.
+private fun scrolled_to(scrolling: Scrolling, id: String, x: Float?, y: Float?) -> Scrolling {
+    now = scrolling.offsets.get(id) ?? Point(0.0, 0.0)
+    offset = Point(x ?? now.x, y ?? now.y)
+    scrolling.with(offsets = scrolling.offsets.with(id, offset), gliding = "", ticket = scrolling.ticket + 1)
 }
 
 // The requests of the commands the runtime does for the app (`save`,
@@ -1751,6 +2258,15 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
             Command.TextArea { x, y, width, height, cursor } => sofar.with(text = sofar.text + request("text_area", 0, "{x} {y} {width} {height} {cursor}", ""))
             Command.Access { tree } => sofar.with(text = sofar.text + request("access", 0, tree, ""))
             Command.Icon { image } => sofar.with(text = sofar.text + request("icon", 0, image.to_base64(), ""))
+            Command.ScrollTo { id, x, y } => {
+                moved = scrolled_to(sofar.running.scrolling, id, x, y)
+                sofar.with(running = sofar.running.with(scrolling = moved))
+            }
+            // A glide's next step, 16 milliseconds on.
+            Command.Glide { .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("after", at, "16", ""))
+            }
             Command.Open { url } => if opens(url) && !url.contains("\n") {
                 sofar.with(text = sofar.text + request("open", 0, url, ""))
             } else {
@@ -1847,7 +2363,7 @@ private fun app_handler<S, M>(running: Running<S, M>) -> (String) -> List<Float>
     fun react(event: String) -> List<Float> {
         next = react_to(running, event)
         asked = requests(next)
-        drawn = running.app.draw(next.state)
+        drawn = scrolled_scene(running.app.draw(next.state), asked.running.scrolling.offsets)
         graphics_next(app_handler(asked.running.with(run = [], shown = drawn)))
         encoded = encode(drawn, next.size)
         graphics_images(encoded.images)
@@ -2020,9 +2536,29 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
     } else {
         0
     }
+    shown_items = (running.shown ?? scrolled_scene(app.draw(running.state), running.scrolling.offsets)).items
+    glide_ticket = if kind == "timer" {
+        match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.Glide { ticket } => ticket
+            _ => -1
+        }
+    } else {
+        -1
+    }
+    // "wheel dx dy x y": over a scroll area, the wheel is its own.
+    wheel_at = Point(number(lines, 3), number(lines, 4))
+    turned_by = Point(number(lines, 1), number(lines, 2))
+    scroll_news: Scrolled<M> = if glide_ticket >= 0 {
+        glide_step(running.scrolling, glide_ticket)
+    } else if kind == "wheel" {
+        scroll_event(running.scrolling, shown_items, kind, wheel_at, turned_by)
+    } else if pointer {
+        scroll_event(running.scrolling, shown_items, kind, point, turned_by)
+    } else {
+        Scrolled(running.scrolling, [])
+    }
     news = if pointer {
-        items = (running.shown ?? app.draw(running.state)).items
-        pointed(running.pointing, items, kind, point, running.size)
+        pointed(running.pointing, shown_items, kind, point, running.size, scroll_news.pressed)
     } else if timer_press > 0 {
         press_held(running.pointing, timer_press)
     } else {
@@ -2037,14 +2573,16 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
     // "tick milliseconds": the repeating timers of so many milliseconds.
     ticked = if kind == "tick" { ticks(app, running.state, (lines.get(1) ?? "").to_int() ?? 0) } else { [] }
     started = if kind == "start" { start_messages(app, resized) } else { [] }
-    sent = match message {
-        none => Step(running.state, running.run + started + clicks + ticked)
-        given => Step(running.state, running.run + started + clicks + [Command.Send(given)] + ticked)
+    unsent: M? = none
+    heard = if scroll_news.took_wheel { unsent } else { message }
+    sent = match heard {
+        none => Step(running.state, running.run + started + clicks + ticked + scroll_news.run)
+        given => Step(running.state, running.run + started + clicks + [Command.Send(given)] + ticked + scroll_news.run)
     }
     step = settle(app, sent)
     answer = kind == "loaded" || kind == "clock" || kind == "timer" || kind == "persisted"
     waiting = if answer { running.waiting.without((lines.get(1) ?? "").to_int() ?? -1) } else { running.waiting }
-    Running(app, step.state, size, step.run, waiting, running.next_id, running.periods, news.pointing, running.shown)
+    Running(app, step.state, size, step.run, waiting, running.next_id, running.periods, news.pointing, running.shown, scroll_news.scrolling)
 }
 
 // ----- The draw list -----------------------------------------------------------------
@@ -2056,16 +2594,19 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
 //     1  clear: r g b a
 //     2  begin 3D: eye(3) target(3) up(3) field_of_view near far ambient(3)
 //     3  end 3D
-//     10 polygon: transform(6) fill(4) stroke(5) count points(2 * count)
-//     11 rectangle: transform(6) fill(4) stroke(5) x y width height corner_radius
-//     12 ellipse: transform(6) fill(4) stroke(5) x y radius_x radius_y
+//     10 polygon: transform(6) fill(4) stroke(5) count points(2 * count) dash
+//     11 rectangle: transform(6) fill(4) stroke(5) x y width height corner_radius dash
+//     12 ellipse: transform(6) fill(4) stroke(5) x y radius_x radius_y dash
 //     13 sprite: transform(6) tint(4) image x y width height part(4)
-//     14 line: transform(6) color(4) width closed count points(2 * count)
+//     14 line: transform(6) color(4) width closed count points(2 * count) dash
+//        (a dash: count lengths(count))
 //     15 text: transform(6) color(4) font size width align line_height slant spacing x y count bytes(count)
 //     16 clip: transform(6) x y width height corner_radius (until 17)
 //     17 end of a clip
 //     18 gradient: transform(6) x y width height corner_radius angle radial center_x center_y
 //        count colors(4 * count) stops(count)
+//     19 shadow: color(4) x y blur, under the polygon, rectangle, ellipse or
+//        text after it
 //     20 box: model(16, by columns) material(9) width height depth
 //     21 sphere: model(16) material(9) radius
 //     22 plane: model(16) material(9) width depth
@@ -2147,6 +2688,21 @@ private fun stroke_numbers(stroke: Stroke) -> List<Float> {
     color_numbers(stroke.color) + [width]
 }
 
+// A dash pattern as the draw list has it: its count, then its lengths.
+private fun dash_numbers(dash: List<Float>) -> List<Float> {
+    [dash.length().to_float()] + dash
+}
+
+// A shadow's numbers (19, color, x, y, blur) before the item it is under,
+// or before each in a group.
+private fun shadowed_list<M>(shadow: DropShadow, item: Drawing<M>, around: Affine, first: Int) -> Encoded {
+    match item {
+        Drawing.Group { place, items } =>
+            drawing_list(Drawing.Shadowed(shadow, items), around.times(placed(place)), first)
+        _ => plain([19.0] + color_numbers(shadow.color) + [shadow.x, shadow.y, shadow.blur]).then(drawing_list(item, around, first))
+    }
+}
+
 private fun point_numbers(points: List<Point>) -> List<Float> {
     fun add(done: List<Float>, point: Point) -> List<Float> {
         done + [point.x, point.y]
@@ -2175,12 +2731,30 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             none_yet: List<Float> = []
             items.fold(plain(none_yet), add)
         }
-        Drawing.Polygon { points, fill, stroke, clicked } =>
-            plain([10.0] + head + color_numbers(fill) + stroke_numbers(stroke) + [points.length().to_float()] + point_numbers(points))
-        Drawing.Rectangle { x, y, width, height, corner_radius, fill, stroke, clicked } =>
-            plain([11.0] + head + color_numbers(fill) + stroke_numbers(stroke) + [x, y, width, height, corner_radius])
-        Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } =>
-            plain([12.0] + head + color_numbers(fill) + stroke_numbers(stroke) + [x, y, radius_x, radius_y])
+        // A clip, its items moved by the offset.
+        Drawing.Scroll { id, area, content, offset, items } => {
+            moved = Drawing.Group(Place(area.x - offset.x, area.y - offset.y), items)
+            drawing_list(Drawing.Clip(area, [moved], 0.0), around, first)
+        }
+        Drawing.Shadowed { shadow, items } => {
+            fun add(done: Encoded, each: Drawing<M>) -> Encoded {
+                done.then(shadowed_list(shadow, each, around, first + done.images.length()))
+            }
+            none_yet: List<Float> = []
+            items.fold(plain(none_yet), add)
+        }
+        Drawing.Polygon { points, fill, stroke, clicked } => {
+            shape = [points.length().to_float()] + point_numbers(points)
+            plain([10.0] + head + color_numbers(fill) + stroke_numbers(stroke) + shape + dash_numbers(stroke.dash))
+        }
+        Drawing.Rectangle { x, y, width, height, corner_radius, fill, stroke, clicked } => {
+            box = [x, y, width, height, corner_radius]
+            plain([11.0] + head + color_numbers(fill) + stroke_numbers(stroke) + box + dash_numbers(stroke.dash))
+        }
+        Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } => {
+            shape = [x, y, radius_x, radius_y]
+            plain([12.0] + head + color_numbers(fill) + stroke_numbers(stroke) + shape + dash_numbers(stroke.dash))
+        }
         Drawing.Clip { area, items, corner_radius } => {
             fun add(done: Encoded, each: Drawing<M>) -> Encoded {
                 done.then(drawing_list(each, around, first + done.images.length()))
@@ -2188,9 +2762,10 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             opened = plain([16.0] + head + [area.x, area.y, area.width, area.height, corner_radius])
             items.fold(opened, add).then(plain([17.0]))
         }
-        Drawing.Line { points, width, color, closed } => {
+        Drawing.Line { points, width, color, closed, dash } => {
             closing = if closed { 1.0 } else { 0.0 }
-            plain([14.0] + head + color_numbers(color) + [width, closing, points.length().to_float()] + point_numbers(points))
+            shape = [width, closing, points.length().to_float()] + point_numbers(points)
+            plain([14.0] + head + color_numbers(color) + shape + dash_numbers(dash))
         }
         Drawing.Sprite { image, x, y, width, height, part, tint, clicked } => {
             area = part ?? Area(0.0, 0.0, -1.0, -1.0)
@@ -2488,7 +3063,11 @@ private fun shown_points(points: List<Point>) -> String {
 }
 
 private fun shown_stroke(stroke: Stroke) -> String {
-    if stroke.color.alpha > 0.0 { " stroke {stroke.color.to_hex()} {shown(stroke.width)}" } else { "" }
+    if stroke.color.alpha > 0.0 { " stroke {stroke.color.to_hex()} {shown(stroke.width)}{shown_dash(stroke.dash)}" } else { "" }
+}
+
+private fun shown_dash(dash: List<Float>) -> String {
+    if dash.is_empty() { "" } else { " dash {dash.map(shown).join(" ")}" }
 }
 
 private fun shown_click<M>(clicked: List<Click<M>>) -> String {
@@ -2547,6 +3126,21 @@ private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {
             }
             items.fold("{indent}group at {shown(place.x)},{shown(place.y)}{rotate}{scale}\n", add)
         }
+        Drawing.Shadowed { shadow, items } => {
+            fun add(done: String, each: Drawing<M>) -> String {
+                done + drawing_text(each, indent + "  ")
+            }
+            moved = "{shown(shadow.x)},{shown(shadow.y)}"
+            items.fold("{indent}shadow {shadow.color.to_hex()} {moved} blur {shown(shadow.blur)}\n", add)
+        }
+        Drawing.Scroll { id, area, content, offset, items } => {
+            fun add(done: String, each: Drawing<M>) -> String {
+                done + drawing_text(each, indent + "  ")
+            }
+            box = "{shown(area.x)},{shown(area.y)} {shown(area.width)}x{shown(area.height)}"
+            held = "content {shown(content.width)}x{shown(content.height)}"
+            items.fold("{indent}scroll \"{id}\" at {box} {held} offset {shown(offset.x)},{shown(offset.y)}\n", add)
+        }
         Drawing.Polygon { points, fill, stroke, clicked } =>
             "{indent}polygon {shown_points(points)} fill {fill.to_hex()}{shown_stroke(stroke)}{shown_click(clicked)}\n"
         Drawing.Rectangle { x, y, width, height, corner_radius, fill, stroke, clicked } => {
@@ -2564,9 +3158,9 @@ private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {
             corners = if corner_radius > 0.0 { " corners {shown(corner_radius)}" } else { "" }
             items.fold("{indent}clip {shown(area.x)},{shown(area.y)} {shown(area.width)}x{shown(area.height)}{corners}\n", add)
         }
-        Drawing.Line { points, width, color, closed } => {
+        Drawing.Line { points, width, color, closed, dash } => {
             shape = if closed { " closed" } else { "" }
-            "{indent}line {shown_points(points)} width {shown(width)} color {color.to_hex()}{shape}\n"
+            "{indent}line {shown_points(points)} width {shown(width)} color {color.to_hex()}{shape}{shown_dash(dash)}\n"
         }
         Drawing.Gradient { x, y, width, height, corner_radius, angle, colors, shape } => {
             corners = if corner_radius > 0.0 { " corners {shown(corner_radius)}" } else { "" }
@@ -2727,6 +3321,13 @@ private fun item_found_at<M>(
     unfound: Found<M>? = none
     match item {
         Drawing.Group { place, items } => found_at(items, around.times(placed(place)), point, size, wanted, path + "/")
+        Drawing.Shadowed { shadow, items } => found_at(items, around, point, size, wanted, path + "/")
+        Drawing.Scroll { id, area, content, offset, items } => {
+            at = local(around, point)
+            inside = at.x >= area.x && at.x <= area.x + area.width && at.y >= area.y && at.y <= area.y + area.height
+            inner = around.times(placed(Place(area.x - offset.x, area.y - offset.y)))
+            if inside { found_at(items, inner, point, size, wanted, path + "/") } else { unfound }
+        }
         Drawing.Polygon { points, fill, stroke, clicked } => {
             kept = wanted_clicks(clicked, wanted)
             if kept.length() > 0 && inside_polygon(points, local(around, point)) { Found(path, kept) } else { unfound }

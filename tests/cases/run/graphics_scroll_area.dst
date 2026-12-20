@@ -1,0 +1,98 @@
+// A scroll area: a list of 20 rows 40 pixels tall in an area 200 tall. A
+// drag moves it (and clicks nothing), a tap clicks a row, the wheel over
+// it moves it, `scroll_to` moves it, and it stops at its ends.
+from graphics import App,
+    Scene,
+    Step,
+    Color,
+    Point,
+    Drawing,
+    scene,
+    scroll_area,
+    rectangle,
+    label,
+    scroll_to
+
+enum Msg {
+    Bought { row: Int }
+    Wheel { by: Point }
+    Top
+    Far
+}
+
+class Shop {
+    log: List<String> = []
+}
+
+fun row(index: Int) -> List<Drawing<Msg>> {
+    y = index.to_float() * 40.0
+    [
+        rectangle(0.0, y, 300.0, 38.0, fill = Color.hex("#e8dcc0"), on_click = Msg.Bought(index)),
+        label("Monk {index}", 8.0, y + 8.0, size = 16.0, color = Color.hex("#302010")),
+    ]
+}
+
+fun draw(shop: Shop) -> Scene<Msg> {
+    rows = (0..20).to_list().map(row)
+    fun add(done: List<Drawing<Msg>>, each: List<Drawing<Msg>>) -> List<Drawing<Msg>> {
+        done + each
+    }
+    none_yet: List<Drawing<Msg>> = []
+    scene {
+        scroll_area(
+            "monks",
+            0.0,
+            50.0,
+            300.0,
+            200.0,
+            content_height = 800.0,
+            items = rows.fold(none_yet, add),
+        )
+        rectangle(0.0, 0.0, 300.0, 40.0, on_click = Msg.Top)
+    }
+}
+
+fun update(shop: Shop, message: Msg) -> Step<Shop, Msg> {
+    match message {
+        Msg.Bought { row } => Step(shop.with(log = shop.log.append("bought {row}")))
+        Msg.Wheel { by } => Step(shop.with(log = shop.log.append("wheel {by.y}")))
+        Msg.Top => Step(shop.with(log = shop.log.append("top")), [scroll_to("monks", y = 0.0)])
+        Msg.Far => Step(shop, [scroll_to("monks", y = 10000.0)])
+    }
+}
+
+app = App(Shop(), draw, update, on_wheel = Msg.Wheel)
+test = app.test()
+print(test.scene_text().split("\n").slice(0, 4))
+// A tap on the second row buys it; a press alone waits for the end.
+print(test.click(100.0, 110.0).state.log)
+print(test.tap(100.0, 110.0).state.log)
+// A small wobble is still a tap.
+print(test.click(100.0, 110.0).pointer_move(104.0, 114.0).pointer_up(104.0, 114.0).state.log)
+// Dragged up 100 pixels slowly: scrolled by 100, nothing bought.
+slow = test.drag(100.0, 200.0, 100.0, 100.0, steps = 100)
+print(slow.scroll_offset("monks").y)
+print(slow.state.log)
+// Now the row under (100, 110) is row 4: 60 + 100 = 160 down in the list.
+print(slow.tap(100.0, 110.0).state.log)
+// A quick flick goes on after the finger leaves, and stops at the end.
+flick = test.drag(100.0, 240.0, 100.0, 60.0, steps = 3)
+print(flick.scroll_offset("monks").y > 180.0)
+print(
+    flick
+        .drag(100.0, 240.0, 100.0, 60.0, steps = 3)
+        .drag(100.0, 240.0, 100.0, 60.0, steps = 3)
+        .scroll_offset("monks")
+        .y,
+)
+// Dragged down from the top: it stays at 0.
+print(test.drag(100.0, 100.0, 100.0, 200.0).scroll_offset("monks").y)
+// The wheel over it scrolls it, and the app does not hear it; elsewhere
+// the app does.
+wheeled = test.wheel(100.0, 150.0, 0.0, 120.0)
+print(wheeled.scroll_offset("monks").y)
+print(wheeled.wheel(100.0, 20.0, 0.0, 120.0).state.log)
+// `scroll_to`, as far as it goes.
+print(test.send(Msg.Far).scroll_offset("monks").y)
+print(test.send(Msg.Far).tap(100.0, 20.0).scroll_offset("monks").y)
+print(slow.scene_text().split("\n").slice(1, 3))

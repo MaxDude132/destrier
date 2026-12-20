@@ -189,12 +189,85 @@ In a page, the browser may clear local storage on its own: Safari deletes what a
 | `circle(x, y, radius, fill)` | A circle around (`x`, `y`). |
 | `ellipse(x, y, radius_x, radius_y, fill)` | An ellipse around (`x`, `y`). |
 | `polygon(points, fill)` | A polygon through a list of `Point`s, convex or not (its sides should not cross). |
-| `line(points, width, color, closed)` | A line `width` pixels wide through the points, with round joins; back to the first point when `closed`. |
+| `line(points, width, color, closed, dash)` | A line `width` pixels wide through the points, with round joins; back to the first point when `closed`. `dash` makes it dashed or dotted (below). |
+| `path(start, segments, fill)`, `curve(start, segments, width, color)` | A shape, or a line, with curved sides (see [Curves](#curves)). |
 | `sprite(image, x, y, width, height, part, tint)` | An image, from its top left corner (see [Images](#images)). |
 | `label(text, x, y, size, color)`, `paragraph(text, x, y, width, ...)` | Text (see [Text](#text)). |
 | `group(x, y, rotate, scale) { ... }` | Its items, scaled, turned by `rotate` radians (clockwise) and moved by (`x`, `y`), as one. Groups nest. |
 
 Rectangles, circles, ellipses and polygons take an outline too: `stroke = Color.hex("#ffffff")` and `stroke_width = 3.0` (pixels, centered on the shape's edge; no outline by default).
+
+A line or an outline can be dashed: `dash` on `line`, `stroke_dash` on the shapes, lists lengths along it, drawn and left out in turn and repeated from the start, as SVG's `stroke-dasharray`. `[6.0, 4.0]` draws 6 pixels, leaves 4, and so on; an odd count is taken twice (`[6.0]` is `[6.0, 6.0]`). Each dash ends round, so a dash of length 0 is a dot as wide as the line: `line(points, width = 3.0, dash = [0.0, 8.0])` is dotted, dots 8 pixels apart. The pattern goes on around corners and starts again with each line.
+
+### Curves
+
+`path` fills a shape that goes from `start` along a list of `Segment`s and back: `Segment.LineTo(to)` a straight side, `Segment.QuadTo(control, to)` and `Segment.CubicTo(first, second, to)` Bézier curves (as SVG's `Q` and `C`), `Segment.ArcTo(center, radius, start, end)` a piece of a circle between two angles in radians (from the right, clockwise on the screen; a straight side leads to it when the path is elsewhere). It is filled, outlined (`stroke`, `stroke_width`, `stroke_dash`) and clicked as a `polygon` is; its sides should not cross. `curve` draws a line along the same segments, with `line`'s `width`, `color`, `closed` and `dash`.
+
+```destrier
+from graphics import App, Scene, Step, Color, Point, Segment, scene, path
+
+// A ribbon: two curves and a notched end.
+fun draw(clicks: Int) -> Scene<Int> {
+    scene {
+        path(
+            Point(0.0, 0.0),
+            [
+                Segment.CubicTo(Point(20.0, 10.0), Point(30.0, -10.0), Point(60.0, 0.0)),
+                Segment.LineTo(Point(50.0, 10.0)),
+                Segment.LineTo(Point(60.0, 20.0)),
+                Segment.QuadTo(Point(30.0, 30.0), Point(0.0, 20.0)),
+            ],
+            fill = Color.hex("#8b1a1a"),
+            on_click = 1,
+        )
+    }
+}
+
+fun update(clicks: Int, message: Int) -> Step<Int, Int> {
+    Step(clicks + message)
+}
+
+// Inside the ribbon, then in its notch.
+print(App(0, draw, update).test().click(30.0, 15.0).click(58.0, 10.0).state)
+```
+
+```text output
+1
+```
+
+Curves are cut into straight pieces about 3 pixels long (`path_points(start, segments)` gives the points); scale a group up a lot and the pieces show.
+
+### Shadows
+
+`rectangle`, `circle`, `ellipse`, `polygon`, `path`, `label` and `paragraph` take a soft shadow, drawn under them: `shadow = DropShadow(color, x, y, blur)`, as CSS's `box-shadow` and `text-shadow`. The shape's outline (or the text's letters) is filled with `color`, moved `x` and `y` pixels and blurred over `blur` pixels (a Gaussian blur whose sigma is half of `blur`, as in CSS; `blur = 0.0` is a sharp shadow). By default a shadow is black at 35%, 4 pixels down, blurred over 8. Clicks go to the shape, never its shadow. Widgets' `shadow` and `shadows` in a window are drawn the same way.
+
+```destrier
+from graphics import App, Scene, Step, Color, DropShadow, scene, rectangle, label
+
+fun draw(state: Int) -> Scene<Int> {
+    scene(background = Color.hex("#f4ecd8")) {
+        rectangle(20.0, 20.0, 160.0, 100.0, corner_radius = 8.0, shadow = DropShadow(blur = 16.0))
+        label("Chapter I", 36.0, 40.0, size = 24.0, color = Color.hex("#3a2a1a"), shadow = DropShadow(y = 1.0, blur = 2.0))
+    }
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(state)
+}
+
+print(App(0, draw, update).test().scene_text())
+```
+
+```text output
+scene #f4ecd8
+  shadow #00000059 0,4 blur 16
+    rectangle 20,20 160x100 corners 8 fill #ffffff
+  shadow #00000059 0,1 blur 2
+    text "Chapter I" at 36,40 size 24 color #3a2a1a
+
+```
+
+The blur is done once per shape and size and kept with the scene's images, so a shadow that does not change costs a picture like a `sprite`.
 
 `Color(red, green, blue, alpha)` takes parts from 0.0 to 1.0 (sRGB; `alpha` 1.0 is opaque), and `Color.hex("#e6812f")` reads CSS notation (`#rgb`, `#rrggbb`, `#rrggbbaa`); `color.to_hex()` writes it back. Shapes with an alpha below 1.0 blend over what is under them.
 
@@ -245,6 +318,60 @@ The runtime packs the images a frame draws into one texture (an atlas of 2048 by
 `gradient(x, y, width, height, colors, angle, corner_radius, stops, radial, center_x, center_y)` fills a rectangle with `colors` blending into each other, spread evenly along `angle` (radians: 0, the default, from left to right; pi / 2 from top to bottom) as far as its corners, as CSS's `linear-gradient` does: a sky behind hills, light falling on a wall. It takes no clicks. `stops` places the colors (0.0 the start, 1.0 the end, one for each color; one with none goes halfway between its neighbours), and two colors at the same stop meet in a hard line. `radial = true` spreads them in circles from a center (`center_x` and `center_y`, parts of the width and height, 0.5 by default) out to the farthest corner, as CSS's `radial-gradient(circle farthest-corner ...)`.
 
 `clip(x, y, width, height) { ... }` draws its items only inside that rectangle: what goes past it is cut off, as in a list that scrolls, and clicks outside it do not reach them. A clip in a group is moved, turned and scaled with it (as the box around it, when turned). Clips inside clips cut to both. `corner_radius` rounds its corners: what it holds is also cut to that outline (turned and scaled as drawn), as a card with round corners cuts the picture in it.
+
+### Scroll areas
+
+`scroll_area(id, x, y, width, height, content_width, content_height) { ... }` is a clip whose items scroll: they are drawn from the area's top left corner, moved up (and left) by how far it is scrolled, from 0 to the content's size less the area's (`content_width` and `content_height` are the area's own by default: no scrolling that way). The runtime keeps where each area is, by its `id`, so the app's state holds nothing for it:
+
+- a finger or the mouse dragging it moves it once it went more than 10 pixels; let go while moving, it goes on, slowing down, and stops at either end;
+- a press inside it clicks a drawing (`on_click`) only when let go without that drag, so a flick over a list of buttons buys nothing;
+- the wheel or a touchpad over it moves it, and `on_wheel` does not hear it (outside every area, it does);
+- the command `scroll_to(id, x, y)` moves it there (as far as it goes), `x` or `y` left as it is when not given.
+
+```destrier
+from graphics import App, Scene, Step, Color, Drawing, scene, scroll_area, rectangle, label, scroll_to
+
+enum Msg {
+    Hire { monk: Int }
+    Back
+}
+
+fun monk(index: Int) -> Drawing<Msg> {
+    rectangle(0.0, index.to_float() * 48.0, 320.0, 44.0, fill = Color.hex("#e8dcc0"), on_click = Msg.Hire(index))
+}
+
+fun draw(hired: List<Int>) -> Scene<Msg> {
+    scene {
+        label("Monks", 16.0, 8.0, on_click = Msg.Back)
+        scroll_area("monks", 0.0, 40.0, 320.0, 400.0, content_height = 30.0 * 48.0, items = (0..30).to_list().map(monk))
+    }
+}
+
+fun update(hired: List<Int>, message: Msg) -> Step<List<Int>, Msg> {
+    match message {
+        Msg.Hire { monk } => Step(hired.append(monk))
+        // Back to the top of the list.
+        Msg.Back => Step(hired, [scroll_to("monks", y = 0.0)])
+    }
+}
+
+none_yet: List<Int> = []
+test = App(none_yet, draw, update).test()
+// A flick up: the list goes on to its end (in a test, at once); no monk hired.
+flicked = test.drag(160.0, 400.0, 160.0, 100.0, steps = 3)
+print(flicked.scroll_offset("monks").y)
+// A tap hires the monk under it.
+print(flicked.tap(160.0, 60.0).state)
+print(flicked.tap(30.0, 15.0).scroll_offset("monks").y)
+```
+
+```text output
+1040.0
+[22]
+0.0
+```
+
+In a test, `drag(from_x, from_y, to_x, to_y, steps)` presses, moves and lets go (a glide ends at once), `scroll_offset(id)` says where an area is, and a click inside an area needs `tap` (pressed and let go).
 
 ### Clicks
 

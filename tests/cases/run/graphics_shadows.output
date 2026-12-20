@@ -1,0 +1,10 @@
+scene #f4ecd8
+  shadow #00000059 0,4 blur 12
+    rectangle 20,20 100x60 corners 6 fill #ffffff clickable
+  shadow #40200080 4,4 blur 0
+    circle 200,50 radius 30 fill #ffffff
+  shadow #00000059 1,2 blur 3
+    text "Chapter I" at 20,120 size 24 color #202020
+
+[19.0, 0.0, 0.0, 0.0, 0.35, 0.0, 4.0, 12.0, 11.0]
+1

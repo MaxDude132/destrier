@@ -3,10 +3,8 @@ true
 <div class="ui-column sb7356fe73b03"><button class="ui-button s939b5901d1fa" type="button"><span class="ui-text">Played 0</span></button><span class="ui-text scc58fe83262c">one two</span></div></div>
 .s1243f95a6121{background-image:url("data:image/svg+xml,\3c svg a=\"1\26 2\">\\\3c /svg>");background-size:100% 100%;background-repeat:no-repeat;}
 scene #ffffff
-  rectangle -9.75,0.25 259.5x115.5 corners 17.75 fill #00000023
-  rectangle -3.25,6.75 246.5x102.5 corners 11.25 fill #00000023
-  rectangle 3.25,13.25 233.5x89.5 corners 4.75 fill #00000023
-  rectangle 9.75,19.75 220.5x76.5 fill #00000023
+  shadow #0000008c 0,10 blur 26
+    rectangle 0,0 240x96 corners 8 fill #00000000
   gradient 0,0 240x96 corners 8 angle 1.571 colors #4a3220 #332115
   clip 0,0 240x96 corners 8
     sprite image 8x8 at 0,0 width 120 height 120

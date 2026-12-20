@@ -1,0 +1,41 @@
+// Soft shadows: `shadow` on a shape or a text puts its outline, moved and
+// blurred, under it; in a group, under each shape.
+from graphics import Scene,
+    Step,
+    App,
+    Color,
+    Point,
+    DropShadow,
+    scene,
+    group,
+    rectangle,
+    circle,
+    label
+
+fun draw(state: Int) -> Scene<String> {
+    soft = DropShadow(blur = 12.0)
+    scene(background = Color.hex("#f4ecd8")) {
+        rectangle(20.0, 20.0, 100.0, 60.0, corner_radius = 6.0, shadow = soft, on_click = "card")
+        circle(200.0, 50.0, 30.0, shadow = DropShadow(Color.hex("#40200080"), 4.0, 4.0, 0.0))
+        label(
+            "Chapter I",
+            20.0,
+            120.0,
+            size = 24.0,
+            color = Color.hex("#202020"),
+            shadow = DropShadow(x = 1.0, y = 2.0, blur = 3.0),
+        )
+    }
+}
+
+fun update(state: Int, message: String) -> Step<Int, String> {
+    Step(state + 1)
+}
+
+test = App(0, draw, update).test()
+print(test.scene_text())
+// The shadow's numbers come first: 19, its color, x, y and blur, then the
+// rectangle's.
+print(test.draw_list().slice(5, 14))
+// Clicks go to the shape, not its shadow.
+print(test.click(60.0, 50.0).click(60.0, 90.0).state)

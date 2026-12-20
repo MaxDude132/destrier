@@ -2,6 +2,7 @@
 // graphics `App`) in Node, with a fake canvas and a fake WebGPU that record
 // what runtime/destrier.js draws, then follows a script of steps given as
 // JSON: `{"key": "ArrowLeft"}` (pressed and released), `{"click": [x, y]}`,
+// `{"drag": [x1, y1, x2, y2, steps]}`,
 // `{"frames": n}` (n animation frames, 1/60 s apart), `{"resize": [w, h]}`.
 // With `webgl2` after the steps, the browser has no WebGPU and a fake
 // WebGL2 records the draws instead (a pass for each draw call).
@@ -252,6 +253,18 @@ for (const step of JSON.parse(stepsText)) {
     const [x, y] = step.click;
     fire("canvas", "pointerdown", { clientX: x, clientY: y, button: 0 });
     fire("canvas", "pointerup", { clientX: x, clientY: y, button: 0 });
+    flushFrames();
+  } else if (step.drag !== undefined) {
+    // Pressed at (x1, y1), moved in `count` steps (a frame apart) to (x2, y2)
+    // and let go there.
+    const [x1, y1, x2, y2, count] = step.drag;
+    fire("canvas", "pointerdown", { clientX: x1, clientY: y1, button: 0 });
+    for (let index = 1; index <= count; index++) {
+      const part = index / count;
+      fire("canvas", "pointermove", { clientX: x1 + (x2 - x1) * part, clientY: y1 + (y2 - y1) * part, button: 0 });
+      flushFrames();
+    }
+    fire("canvas", "pointerup", { clientX: x2, clientY: y2, button: 0 });
     flushFrames();
   } else if (step.frames !== undefined) {
     for (let index = 0; index < step.frames; index++) flushFrames();

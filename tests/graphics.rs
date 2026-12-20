@@ -1159,3 +1159,245 @@ App(0, draw, update, width = 64, height = 64).start()
         shot.at(32, 9)
     );
 }
+
+#[test]
+fn dashed_and_dotted_lines_leave_gaps() {
+    // Issue #245: a line of 8-pixel dashes with 8-pixel gaps across the
+    // top, a dotted line (round dots 4 wide, 12 apart) across the bottom,
+    // and a dashed outline around a rectangle in the middle.
+    let work = work("dashes");
+    std::fs::write(
+        work.join("dashes.dst"),
+        r##"from graphics import App, Scene, Step, Color, Point, scene, line, rectangle
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    white = Color.hex("#ffffff")
+    scene(background = Color.hex("#000000")) {
+        line([Point(0.0, 8.0), Point(64.0, 8.0)], width = 4.0, color = white, dash = [8.0, 8.0])
+        line([Point(4.0, 56.0), Point(64.0, 56.0)], width = 4.0, color = white, dash = [0.0, 12.0])
+        rectangle(16.0, 20.0, 32.0, 24.0, fill = Color(0.0, 0.0, 0.0, 0.0), stroke = white, stroke_width = 2.0, stroke_dash = [4.0, 4.0])
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 64, height = 64).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "dashes.dst", 1) else {
+        return;
+    };
+    // Dashes: drawn from 0 to 8 (round caps reach 2 further), left out
+    // from 10 to 14, drawn again from 16.
+    assert!(
+        near(shot.at(4, 8), [255, 255, 255], 30),
+        "dash {:?}",
+        shot.at(4, 8)
+    );
+    assert!(shot.at(12, 8)[0] < 40, "gap {:?}", shot.at(12, 8));
+    assert!(
+        near(shot.at(20, 8), [255, 255, 255], 30),
+        "dash {:?}",
+        shot.at(20, 8)
+    );
+    assert!(shot.at(28, 8)[0] < 40, "gap {:?}", shot.at(28, 8));
+    // Dots at 4, 16, 28: round, nothing between.
+    for x in [4, 16, 28, 40] {
+        assert!(shot.at(x, 56)[0] > 180, "dot at {x}: {:?}", shot.at(x, 56));
+    }
+    for x in [10, 22, 34] {
+        assert!(
+            shot.at(x, 56)[0] < 40,
+            "between dots at {x}: {:?}",
+            shot.at(x, 56)
+        );
+    }
+    // A dot is round: its corner stays dark.
+    assert!(shot.at(6, 58)[0] < 200, "dot corner {:?}", shot.at(6, 58));
+    // The outline along the top of the rectangle has both dashes and gaps.
+    let top: Vec<u8> = (17..47).map(|x| shot.at(x, 20)[0]).collect();
+    assert!(top.iter().any(|v| *v > 180), "no dash on top {top:?}");
+    assert!(top.iter().any(|v| *v < 40), "no gap on top {top:?}");
+}
+
+#[test]
+fn curved_paths_fill_round_and_hollow_shapes() {
+    // Issue #246: a bowl, half a circle below a line with a curve dipping
+    // into it from above, so the shape is hollow at the top.
+    let work = work("curves");
+    std::fs::write(
+        work.join("curves.dst"),
+        r##"from graphics import App, Scene, Step, Color, Point, Segment, scene, path
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    bowl = [
+        Segment.ArcTo(Point(32.0, 24.0), 28.0, 0.0, Float.pi()),
+        Segment.QuadTo(Point(32.0, 56.0), Point(60.0, 24.0)),
+    ]
+    scene(background = Color.hex("#000000")) {
+        path(Point(60.0, 24.0), bowl, fill = Color.hex("#ffffff"))
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 64, height = 64).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "curves.dst", 1) else {
+        return;
+    };
+    // The quadratic curve dips to y = 40 in the middle: above it is empty,
+    // below it (down to the arc at 52) is filled.
+    assert!(shot.at(32, 30)[0] < 40, "hollow {:?}", shot.at(32, 30));
+    assert!(
+        near(shot.at(32, 46), [255, 255, 255], 30),
+        "bowl {:?}",
+        shot.at(32, 46)
+    );
+    assert!(
+        near(shot.at(8, 33), [255, 255, 255], 30),
+        "left side {:?}",
+        shot.at(8, 33)
+    );
+    // Round outside: the corners of the box around it stay empty.
+    assert!(shot.at(7, 47)[0] < 40, "corner {:?}", shot.at(7, 47));
+    assert!(shot.at(32, 56)[0] < 40, "below {:?}", shot.at(32, 56));
+}
+
+#[test]
+fn soft_shadows_fade_smoothly_under_shapes_and_text() {
+    // Issue #247: a white card with a shadow 8 pixels down, blurred over
+    // 12, on a light background; a dark text with a shadow under it.
+    let work = work("shadows");
+    std::fs::write(
+        work.join("shadows.dst"),
+        r##"from graphics import App, Scene, Step, Color, DropShadow, scene, rectangle, label
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    shadow = DropShadow(Color(0.0, 0.0, 0.0, 0.6), 0.0, 8.0, 12.0)
+    scene(background = Color.hex("#ffffff")) {
+        rectangle(16.0, 8.0, 96.0, 40.0, fill = Color.hex("#ffffff"), shadow = shadow)
+        label("H", 40.0, 70.0, size = 40.0, color = Color.hex("#ffffff"), shadow = DropShadow(Color(0.0, 0.0, 0.0, 1.0), 6.0, 6.0, 2.0))
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 128, height = 128).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "shadows.dst", 1) else {
+        return;
+    };
+    // Inside the card: its own white over the shadow.
+    assert!(shot.at(64, 28)[0] > 245, "card {:?}", shot.at(64, 28));
+    // Below the card the shadow darkens the background, most near the
+    // card, fading to nothing; with no step bigger than a few levels from
+    // pixel to pixel (stacked shapes would show bands).
+    let column: Vec<i32> = (48..80).map(|y| shot.at(64, y)[0] as i32).collect();
+    assert!(column[0] < 200, "next to the card {column:?}");
+    assert!(*column.last().unwrap() > 250, "far below {column:?}");
+    for pair in column.windows(2) {
+        assert!(pair[1] >= pair[0] - 2, "darker going down {column:?}");
+        assert!(pair[1] - pair[0] <= 16, "a band {column:?}");
+    }
+    // Above the card the shadow (moved down) shows less than below it.
+    assert!(
+        shot.at(64, 6)[0] > column[2] as u8,
+        "above {:?}",
+        shot.at(64, 6)
+    );
+    // The letter's shadow: dark to its lower right, beyond the white letter.
+    let dark = (70..118)
+        .flat_map(|y| (40..80).map(move |x| (x, y)))
+        .filter(|(x, y)| shot.at(*x, *y)[0] < 80)
+        .count();
+    assert!(dark > 40, "no shadow under the letter ({dark} dark pixels)");
+}
+
+#[test]
+fn a_scroll_area_draws_what_it_holds_where_it_is_scrolled() {
+    // Issue #248: rows of 16 pixels, red then blue in turn, in an area 32
+    // pixels tall at y = 16, scrolled to 8 as the app starts.
+    let work = work("scroll-area");
+    std::fs::write(
+        work.join("scroll.dst"),
+        r##"from graphics import App, Scene, Step, Color, Drawing, scene, scroll_area, rectangle, scroll_to
+
+enum Msg {
+    Nothing
+}
+
+fun row(index: Int) -> Drawing<Msg> {
+    color = if index % 2 == 0 { Color.hex("#ff0000") } else { Color.hex("#0000ff") }
+    rectangle(0.0, index.to_float() * 16.0, 64.0, 16.0, fill = color)
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    scene(background = Color.hex("#000000")) {
+        scroll_area("rows", 0.0, 16.0, 64.0, 32.0, content_height = 160.0, items = (0..10).to_list().map(row))
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 64, height = 64, run = [scroll_to("rows", y = 8.0)]).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "scroll.dst", 2) else {
+        return;
+    };
+    // Outside the area: nothing.
+    assert!(
+        shot.at(32, 8)[0] < 20 && shot.at(32, 8)[2] < 20,
+        "above {:?}",
+        shot.at(32, 8)
+    );
+    assert!(
+        shot.at(32, 56)[0] < 20 && shot.at(32, 56)[2] < 20,
+        "below {:?}",
+        shot.at(32, 56)
+    );
+    // Scrolled by 8: the first row's last half (red) from 16 to 24, then
+    // the second (blue) to 40, then red again.
+    assert!(
+        near(shot.at(32, 20), [255, 0, 0], 20),
+        "first row {:?}",
+        shot.at(32, 20)
+    );
+    assert!(
+        near(shot.at(32, 30), [0, 0, 255], 20),
+        "second row {:?}",
+        shot.at(32, 30)
+    );
+    assert!(
+        near(shot.at(32, 44), [255, 0, 0], 20),
+        "third row {:?}",
+        shot.at(32, 44)
+    );
+}

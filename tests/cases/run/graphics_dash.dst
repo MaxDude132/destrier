@@ -1,0 +1,22 @@
+// Dashed and dotted lines: `dash` on a line, `stroke_dash` on a shape's
+// outline, lengths drawn and left out in turn.
+from graphics import Scene, Step, App, Color, Point, scene, line, rectangle, circle
+
+fun draw(state: Int) -> Scene<Int> {
+    scene {
+        line([Point(0.0, 10.0), Point(100.0, 10.0)], width = 2.0, dash = [6.0, 4.0])
+        line([Point(0.0, 20.0), Point(100.0, 20.0)], width = 3.0, dash = [0.0, 8.0])
+        rectangle(0.0, 30.0, 40.0, 20.0, stroke = Color.hex("#ff0000"), stroke_dash = [5.0])
+        circle(60.0, 40.0, 10.0, stroke = Color.hex("#00ff00"))
+    }
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(state)
+}
+
+test = App(0, draw, update).test()
+print(test.scene_text())
+// A line: its op, transform, color, width, closed, point count and points,
+// then the dash count and lengths.
+print(test.draw_list().slice(5, 26))
