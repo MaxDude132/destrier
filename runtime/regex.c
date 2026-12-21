@@ -1,6 +1,9 @@
 // Regular expressions: a parser and a Pike virtual machine, so that matching
 // takes time linear in the text whatever the pattern (no backtracking, so no
-// backreferences or lookaround). Spec item 147.
+// backreferences). Spec item 147. Lookaround (spec item 250) stays linear:
+// before a search, each lookahead and lookbehind is worked out once for every
+// position of the text by a pass of its own (backward for lookahead, forward
+// for lookbehind), and the search reads the answers as assertions.
 //
 // The engine part (up to "Runtime glue") stands alone: `build.rs` compiles it
 // into `dst` with `DESTRIER_REGEX_ENGINE_ONLY`, so that the type checker
@@ -10,7 +13,8 @@
 // Patterns use the syntax of RE2, Go and Rust: literals, `.`, classes
 // (`[a-z]`, `[^0-9]`, `\d \w \s` and their capitals), groups (`( )`, `(?: )`,
 // `(?<name> )`, `(?P<name> )`), alternation, the quantifiers `* + ? {n}
-// {n,} {n,m}` and their lazy forms, anchors (`^ $ \A \z \b \B`) and the flags
+// {n,} {n,m}` and their lazy forms, anchors (`^ $ \A \z \b \B`), lookaround
+// (`(?= )`, `(?! )`, `(?<= )`, `(?<! )`, whose groups capture nothing) and the flags
 // `i` (ignore case), `m` (`^` and `$` at line ends), `s` (`.` matches `\n`)
 // and `x` (spaces and `#` comments are ignored), as `(?i)` or `(?i: )`.
 // Text is UTF-8 and matched character by character.
@@ -73,6 +77,18 @@ enum {
     REGEX_NOT_WORD_BOUNDARY,
 };
 
+// An assertion of code REGEX_LOOK + n holds where lookaround n does.
+#define REGEX_LOOK 64
+#define REGEX_MAX_LOOKS 100
+
+// A lookahead or lookbehind: its own program, run over the whole text
+// before a search (see `regex_looks_work_out`).
+typedef struct RegexLook {
+    struct RegexProgram *program;
+    bool behind;
+    bool negated;
+} RegexLook;
+
 typedef struct RegexInstruction {
     uint8_t op;
     bool fold;
@@ -95,6 +111,12 @@ typedef struct RegexProgram {
     size_t prefix_length;
     bool starts_known;
     uint8_t starts[256];
+    // Lookarounds, in the order they are worked out (inner ones first).
+    RegexLook *looks;
+    int look_count;
+    // A lookaround's program uses its pattern's classes: it does not own
+    // them.
+    bool borrowed_classes;
     // The memory of the matching machine, kept from one search to the
     // next. A program is only used by one thread at a time (the runtime
     // keeps one per thread), so it can own it.
@@ -227,6 +249,7 @@ enum {
     NODE_GROUP,
     NODE_REPEAT,
     NODE_ASSERT,
+    NODE_LOOK,
 };
 
 typedef struct RegexNode {
@@ -238,6 +261,8 @@ typedef struct RegexNode {
     int min;          // NODE_REPEAT
     int max;          // NODE_REPEAT: -1 for no limit
     bool greedy;
+    bool behind;      // NODE_LOOK: lookbehind
+    bool negated;     // NODE_LOOK: `(?! )` or `(?<! )`
     struct RegexNode **children;
     int count;
     int capacity;
@@ -260,6 +285,10 @@ typedef struct RegexParser {
     RegexNode **nodes;  // every node, to free them
     int node_count;
     int node_capacity;
+    // The lookaround nodes, in the order they close.
+    RegexNode **looks;
+    int look_count;
+    int look_capacity;
 } RegexParser;
 
 static void *regex_grow(void *items, int *capacity, int needed, size_t size) {
@@ -634,8 +663,8 @@ static bool regex_parse_flags(RegexParser *parser, RegexFlags *flags, size_t sta
         if (flag == NULL) {
             if (letter == '=' || letter == '!' || letter == '<') {
                 regex_fail_at(parser, start,
-                              "lookahead and lookbehind are not supported: they would make "
-                              "matching slower than linear time");
+                              "lookaround goes right after `(?`, without flags: `(?=`, `(?!`, "
+                              "`(?<=` or `(?<!`");
             } else {
                 char message[64];
                 snprintf(message, sizeof message,
@@ -719,18 +748,43 @@ static RegexNode *regex_parse_atom(RegexParser *parser, RegexFlags *flags, int d
         RegexFlags inner = *flags;
         if (!regex_at_end(parser) && parser->text[parser->at] == '?') {
             parser->at++;
+            bool ahead = !regex_at_end(parser) &&
+                         (parser->text[parser->at] == '=' || parser->text[parser->at] == '!');
+            bool behind = parser->at + 1 < parser->length && parser->text[parser->at] == '<' &&
+                          (parser->text[parser->at + 1] == '=' ||
+                           parser->text[parser->at + 1] == '!');
+            if (ahead || behind) {
+                parser->at += behind ? 1 : 0;
+                bool negated = parser->text[parser->at] == '!';
+                parser->at++;
+                RegexNode *inside = regex_parse_alternation(parser, &inner, depth + 1);
+                if (inside == NULL) {
+                    return NULL;
+                }
+                if (regex_at_end(parser) || parser->text[parser->at] != ')') {
+                    regex_fail_at(parser, start, "a `(` is not closed by `)`");
+                    return NULL;
+                }
+                parser->at++;
+                if (parser->look_count >= REGEX_MAX_LOOKS) {
+                    regex_fail_at(parser, start, "a pattern has at most 100 lookarounds");
+                    return NULL;
+                }
+                RegexNode *node = regex_node(parser, NODE_LOOK);
+                node->behind = behind;
+                node->negated = negated;
+                node->code = (uint32_t)parser->look_count;
+                regex_add_child(node, inside);
+                parser->looks = regex_grow(parser->looks, &parser->look_capacity,
+                                           parser->look_count + 1, sizeof(RegexNode *));
+                parser->looks[parser->look_count++] = node;
+                return node;
+            }
             if (!regex_at_end(parser) &&
                 (parser->text[parser->at] == '<' ||
                  (parser->text[parser->at] == 'P' && parser->at + 1 < parser->length &&
                   parser->text[parser->at + 1] == '<'))) {
                 parser->at += parser->text[parser->at] == 'P' ? 2 : 1;
-                if (!regex_at_end(parser) &&
-                    (parser->text[parser->at] == '=' || parser->text[parser->at] == '!')) {
-                    regex_fail_at(parser, start,
-                                  "lookbehind is not supported: it would make matching slower "
-                                  "than linear time");
-                    return NULL;
-                }
                 group = regex_new_group(parser);
                 if (group > REGEX_MAX_GROUPS) {
                     regex_fail_at(parser, start, "a pattern has at most 1000 groups");
@@ -987,6 +1041,10 @@ typedef struct RegexCompiler {
     RegexProgram *program;
     int capacity;
     bool too_large;
+    // For a lookaround's program: no captures, and for a lookahead (run
+    // backward) its parts in reverse order.
+    bool no_saves;
+    bool reversed;
 } RegexCompiler;
 
 static int regex_emit(RegexCompiler *compiler, uint8_t op) {
@@ -1035,9 +1093,15 @@ static void regex_compile_node(RegexCompiler *compiler, const RegexNode *node) {
     }
     case NODE_CONCAT:
         for (int index = 0; index < node->count; index++) {
-            regex_compile_node(compiler, node->children[index]);
+            int which = compiler->reversed ? node->count - 1 - index : index;
+            regex_compile_node(compiler, node->children[which]);
         }
         return;
+    case NODE_LOOK: {
+        int at = regex_emit(compiler, REGEX_ASSERT);
+        compiler->program->code[at].code = REGEX_LOOK + node->code;
+        return;
+    }
     case NODE_ALTERNATE: {
         // split L1, next; L1: first; jump end; next: split L2, ...
         int *jumps = REGEX_ON_STACK(int, node->count);
@@ -1065,12 +1129,12 @@ static void regex_compile_node(RegexCompiler *compiler, const RegexNode *node) {
         return;
     }
     case NODE_GROUP: {
-        if (node->group > 0) {
+        if (node->group > 0 && !compiler->no_saves) {
             int save = regex_emit(compiler, REGEX_SAVE);
             compiler->program->code[save].x = node->group * 2;
         }
         regex_compile_node(compiler, node->children[0]);
-        if (node->group > 0) {
+        if (node->group > 0 && !compiler->no_saves) {
             int save = regex_emit(compiler, REGEX_SAVE);
             compiler->program->code[save].x = node->group * 2 + 1;
         }
@@ -1277,10 +1341,16 @@ void destrier_regex_free(RegexProgram *program) {
         return;
     }
     free(program->code);
-    for (int index = 0; index < program->class_count; index++) {
-        free(program->classes[index].ranges);
+    if (!program->borrowed_classes) {
+        for (int index = 0; index < program->class_count; index++) {
+            free(program->classes[index].ranges);
+        }
+        free(program->classes);
     }
-    free(program->classes);
+    for (int index = 0; index < program->look_count; index++) {
+        destrier_regex_free(program->looks[index].program);
+    }
+    free(program->looks);
     if (program->names != NULL) {
         for (int group = 1; group <= program->groups; group++) {
             free(program->names[group]);
@@ -1322,6 +1392,35 @@ RegexProgram *destrier_regex_compile(const char *pattern, size_t length, char **
         save = regex_emit(&compiler, REGEX_SAVE);
         program->code[save].x = 1;
         regex_emit(&compiler, REGEX_MATCH);
+        // Each lookaround: its pattern alone, ending in a match, without
+        // captures; a lookahead's written backward, since it runs from the
+        // end of the text.
+        if (parser.look_count > 0) {
+            program->looks = calloc((size_t)parser.look_count, sizeof(RegexLook));
+            if (program->looks == NULL) {
+                abort();
+            }
+        }
+        for (int index = 0; index < parser.look_count && !compiler.too_large; index++) {
+            const RegexNode *look = parser.looks[index];
+            RegexProgram *own = calloc(1, sizeof(RegexProgram));
+            if (own == NULL) {
+                abort();
+            }
+            own->borrowed_classes = true;
+            RegexCompiler inner = {
+                .program = own,
+                .no_saves = true,
+                .reversed = !look->behind,
+            };
+            regex_compile_node(&inner, look->children[0]);
+            regex_emit(&inner, REGEX_MATCH);
+            program->looks[index] =
+                (RegexLook){.program = own, .behind = look->behind, .negated = look->negated};
+            program->look_count = index + 1;
+            compiler.too_large = compiler.too_large || inner.too_large ||
+                                 program->length + own->length > REGEX_MAX_INSTRUCTIONS;
+        }
         if (compiler.too_large) {
             regex_fail_at(&parser, 0,
                           "the pattern is too large once its repetitions are written out");
@@ -1332,6 +1431,7 @@ RegexProgram *destrier_regex_compile(const char *pattern, size_t length, char **
         free(parser.nodes[index]);
     }
     free(parser.nodes);
+    free(parser.looks);
     if (parser.error != NULL) {
         destrier_regex_free(program);
         *error = parser.error;
@@ -1339,6 +1439,11 @@ RegexProgram *destrier_regex_compile(const char *pattern, size_t length, char **
     }
     *error = NULL;
     regex_analyze(program);
+    for (int index = 0; index < program->look_count; index++) {
+        RegexProgram *own = program->looks[index].program;
+        own->classes = program->classes;
+        own->class_count = program->class_count;
+    }
     return program;
 }
 
@@ -1390,9 +1495,20 @@ struct RegexScratch {
     size_t visited_words;
     struct RegexJob *jobs;
     size_t jobs_capacity;
+    // Where each lookaround holds, a bit per byte position of the text they
+    // were worked out for (`looks_ready`, until `regex_looks_forget`).
+    uint64_t **look_bits;
+    size_t look_words;
+    bool looks_ready;
 };
 
 static void regex_scratch_free(RegexScratch *scratch) {
+    if (scratch->look_bits != NULL) {
+        for (size_t index = 0; index < REGEX_MAX_LOOKS; index++) {
+            free(scratch->look_bits[index]);
+        }
+        free(scratch->look_bits);
+    }
     free(scratch->visited);
     free(scratch->jobs);
     free(scratch->marks);
@@ -1440,6 +1556,8 @@ typedef struct RegexMachine {
     unsigned generation;
     RegexStackEntry *stack;
     int64_t *work;
+    // Where the pattern's lookarounds hold (see `RegexScratch`).
+    uint64_t *const *looks;
 } RegexMachine;
 
 static bool regex_word_at(const RegexMachine *machine, size_t at, bool before) {
@@ -1468,7 +1586,188 @@ static bool regex_holds(const RegexMachine *machine, uint32_t kind, size_t at) {
     case REGEX_NOT_WORD_BOUNDARY:
         return regex_word_at(machine, at, true) == regex_word_at(machine, at, false);
     default:
+        if (kind >= REGEX_LOOK && machine->looks != NULL) {
+            const uint64_t *bits = machine->looks[kind - REGEX_LOOK];
+            return bits != NULL && (bits[at >> 6] >> (at & 63) & 1);
+        }
         return false;
+    }
+}
+
+static inline bool regex_step_matches(const RegexInstruction *instruction,
+                                      const RegexProgram *program, uint32_t code);
+
+// Follows `pc` at `at` through jumps, splits, saves and assertions, adding
+// the instructions it reaches that take a character or match to `set`
+// (marked with `generation`): the closure of a lookaround's pass.
+static void regex_look_add(const RegexMachine *machine, const RegexProgram *own, int pc,
+                           size_t at, int *set, int *count, unsigned *marks,
+                           unsigned generation, int *stack) {
+    int top = 0;
+    stack[top++] = pc;
+    while (top > 0) {
+        pc = stack[--top];
+        if (marks[pc] == generation) {
+            continue;
+        }
+        marks[pc] = generation;
+        const RegexInstruction *instruction = &own->code[pc];
+        switch (instruction->op) {
+        case REGEX_JUMP:
+            stack[top++] = instruction->x;
+            break;
+        case REGEX_SPLIT:
+            stack[top++] = instruction->y;
+            stack[top++] = instruction->x;
+            break;
+        case REGEX_SAVE:
+            stack[top++] = pc + 1;
+            break;
+        case REGEX_ASSERT:
+            if (regex_holds(machine, instruction->code, at)) {
+                stack[top++] = pc + 1;
+            }
+            break;
+        default:
+            set[(*count)++] = pc;
+            break;
+        }
+    }
+}
+
+// Works out where lookaround `index` holds, for every byte position of the
+// text that starts a character (and its end): a lookbehind's pattern runs
+// forward from every position at once, marking where it can end; a
+// lookahead's, written backward, runs backward the same way, marking where
+// it can start. Each pass is a Pike machine without captures: linear.
+static void regex_look_work_out(const RegexMachine *machine, const RegexLook *look,
+                                uint64_t *bits) {
+    const RegexProgram *own = look->program;
+    size_t length = machine->length;
+    const unsigned char *text = machine->text;
+    size_t size = (size_t)own->length;
+    int *lists = malloc(2 * size * sizeof(int));
+    int *stack = malloc((2 * size + 2) * sizeof(int));
+    unsigned *marks = calloc(size, sizeof(unsigned));
+    if (lists == NULL || stack == NULL || marks == NULL) {
+        abort();
+    }
+    int *current = lists;
+    int *next = lists + size;
+    int current_count = 0;
+    unsigned generation = 1;
+    memset(bits, 0, ((length + 1 + 63) / 64) * sizeof(uint64_t));
+    size_t at = look->behind ? 0 : length;
+    while (true) {
+        // Threads that reached `at` from the step before keep their marks:
+        // the start is added in the same generation.
+        regex_look_add(machine, own, 0, at, current, &current_count, marks, generation, stack);
+        bool matched = false;
+        for (int index = 0; index < current_count && !matched; index++) {
+            matched = own->code[current[index]].op == REGEX_MATCH;
+        }
+        if (matched != look->negated) {
+            bits[at >> 6] |= (uint64_t)1 << (at & 63);
+        }
+        if (look->behind ? at >= length : at == 0) {
+            break;
+        }
+        // The character after `at` (forward) or before it (backward).
+        size_t width = 1;
+        uint32_t code;
+        size_t from;
+        if (look->behind) {
+            from = at;
+            code = text[at] < 0x80 ? text[at] : regex_decode(text + at, length - at, &width);
+        } else {
+            from = at - 1;
+            while (from > 0 && (text[from] & 0xC0) == 0x80) {
+                from--;
+            }
+            code = regex_decode(text + from, length - from, &width);
+            width = at - from;
+        }
+        size_t then = look->behind ? at + width : from;
+        generation++;
+        if (generation == 0) {
+            memset(marks, 0, size * sizeof(unsigned));
+            generation = 1;
+        }
+        int next_count = 0;
+        for (int index = 0; index < current_count; index++) {
+            const RegexInstruction *instruction = &own->code[current[index]];
+            if (instruction->op != REGEX_MATCH && regex_step_matches(instruction, own, code)) {
+                regex_look_add(machine, own, current[index] + 1, then, next, &next_count, marks,
+                               generation, stack);
+            }
+        }
+        int *swap = current;
+        current = next;
+        next = swap;
+        current_count = next_count;
+        at = then;
+    }
+    free(lists);
+    free(stack);
+    free(marks);
+}
+
+// Works out every lookaround of `program` for the text, once per text (see
+// `regex_looks_forget`); gives the machine's view of them.
+static uint64_t *const *regex_looks(RegexProgram *program, RegexScratch *scratch,
+                                    const unsigned char *text, size_t length) {
+    if (program->look_count == 0) {
+        return NULL;
+    }
+    if (scratch->looks_ready) {
+        return scratch->look_bits;
+    }
+    size_t words = (length + 1 + 63) / 64;
+    if (scratch->look_bits == NULL) {
+        scratch->look_bits = calloc(REGEX_MAX_LOOKS, sizeof(uint64_t *));
+        if (scratch->look_bits == NULL) {
+            abort();
+        }
+    }
+    if (words > scratch->look_words) {
+        for (int index = 0; index < program->look_count; index++) {
+            free(scratch->look_bits[index]);
+            scratch->look_bits[index] = NULL;
+        }
+        scratch->look_words = words;
+    }
+    for (int index = 0; index < program->look_count; index++) {
+        if (scratch->look_bits[index] == NULL) {
+            scratch->look_bits[index] = malloc(scratch->look_words * sizeof(uint64_t));
+            if (scratch->look_bits[index] == NULL) {
+                abort();
+            }
+        }
+    }
+    // Inner lookarounds come first in the list, so they are known by the
+    // time an outer one's pass reads them.
+    RegexMachine machine = {
+        .program = program,
+        .text = text,
+        .length = length,
+        .looks = scratch->look_bits,
+    };
+    for (int index = 0; index < program->look_count; index++) {
+        // A lookaround not yet worked out holds nowhere meanwhile.
+        memset(scratch->look_bits[index], 0, words * sizeof(uint64_t));
+    }
+    for (int index = 0; index < program->look_count; index++) {
+        regex_look_work_out(&machine, &program->looks[index], scratch->look_bits[index]);
+    }
+    scratch->looks_ready = true;
+    return scratch->look_bits;
+}
+
+// Before searching another text with `program`: its lookarounds must be
+// worked out again.
+void destrier_regex_looks_forget(RegexProgram *program) {
+    if (program->scratch != NULL) {
+        program->scratch->looks_ready = false;
     }
 }
 
@@ -1637,7 +1936,12 @@ static bool regex_backtrack(RegexProgram *program, RegexScratch *scratch, const 
     const unsigned char *bytes = (const unsigned char *)text;
     const RegexInstruction *code = program->code;
     int64_t *work = scratch->work;
-    RegexMachine machine = {.program = program, .text = bytes, .length = length};
+    RegexMachine machine = {
+        .program = program,
+        .text = bytes,
+        .length = length,
+        .looks = regex_looks(program, scratch, bytes, length),
+    };
     size_t from = start;
     while (true) {
         if (can_skip) {
@@ -1747,6 +2051,7 @@ bool destrier_regex_execute(RegexProgram *program, const char *text, size_t leng
         .generation = scratch->generation,
         .stack = scratch->stack,
         .work = scratch->work,
+        .looks = regex_looks(program, scratch, (const unsigned char *)text, length),
     };
     RegexThreads *current = &scratch->lists[0];
     RegexThreads *next = &scratch->lists[1];
@@ -2004,6 +2309,7 @@ static size_t regex_byte_of(String *text, int64_t start) {
 List *destrier_regex_run(String *pattern, String *text, int64_t start_word, int64_t mode_word,
                          const TypeInfo *info) {
     RegexProgram *program = regex_program(pattern);
+    destrier_regex_looks_forget(program);
     int64_t start = is_small(start_word) ? small_value(start_word) : INT64_MAX;
     int64_t mode = is_small(mode_word) ? small_value(mode_word) : 0;
     if (mode == 3 || mode == 4) {

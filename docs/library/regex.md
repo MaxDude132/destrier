@@ -1,6 +1,6 @@
 # Regular expressions
 
-The `regex` module finds, checks, replaces and splits text by pattern. Patterns use the syntax of RE2, Go and Rust, and matching always takes time in proportion to the length of the text, whatever the pattern: a pattern cannot hang a server on a crafted input. That is why there are no backreferences (`\1`) and no lookaround (`(?=...)`, `(?<=...)`), which need backtracking.
+The `regex` module finds, checks, replaces and splits text by pattern. Patterns use the syntax of RE2, Go and Rust, and matching always takes time in proportion to the length of the text, whatever the pattern: a pattern cannot hang a server on a crafted input. That is why there are no backreferences (`\1`), which need backtracking. Lookaround (`(?=...)`, `(?<=...)`) is there, kept linear: see [Lookaround](#lookaround).
 
 Write patterns as raw strings, `r"..."`: their backslashes and braces are kept as written, where a plain string would read `\d` as an unknown escape and `{4}` as an interpolation.
 
@@ -153,9 +153,35 @@ true
 | `(x)`, `(?<name>x)`, `(?P<name>x)` | A group, numbered and maybe named |
 | `(?:x)` | A group that is not captured |
 | `x\|y` | `x` or `y`, trying `x` first |
+| `(?=x)`, `(?!x)` | Lookahead: what follows matches `x`, or does not; takes no characters |
+| `(?<=x)`, `(?<!x)` | Lookbehind: what comes before matches `x`, or does not; takes no characters |
 | `(?i)`, `(?m)`, `(?s)`, `(?x)`, `(?i:x)`, `(?-i)` | Flags for the rest of the group, or for `x`: `i` ignores case (Latin, Greek and Cyrillic letters), `m` makes `^` and `$` match at line ends, `s` lets `.` match `\n`, `x` ignores spaces and `#` comments in the pattern |
 
-Text is matched character by character, and positions are counted in characters, as `String.slice` counts them. Not supported, each with its own error: backreferences, lookahead and lookbehind, possessive quantifiers (`a*+`), POSIX classes (`[[:alpha:]]`) and `\Z`.
+Text is matched character by character, and positions are counted in characters, as `String.slice` counts them. Not supported, each with its own error: backreferences, possessive quantifiers (`a*+`), POSIX classes (`[[:alpha:]]`) and `\Z`.
+
+### Lookaround
+
+A lookaround checks the text around a position without taking it into the match: `\w+(?=!)` finds words followed by `!` without the `!`, `(?<=\$)\d+` amounts after a `$`, `\b(?!the)\w+` words that do not start with "the". Lookbehind takes any pattern, of any length, and lookarounds nest.
+
+```destrier
+from regex import Regex
+
+fun text(found: regex.Match) -> String {
+    found.text()
+}
+
+print(Regex(r"(?<=\$)\d+").find_all("cost $12, then 30, then $7").map(text))
+print(Regex(r"^(?=.*\d)(?=.*[a-z]).{8,}$").matches("secret42word"))
+print(Regex(r"\B(?=(\d{3})+$)").replace("1234567", ","))
+```
+
+```text output
+["12", "7"]
+true
+1,234,567
+```
+
+Matching stays linear: before a search, each lookaround is worked out once for every position of the text, in one pass over it (backward for lookahead, forward for lookbehind), so a pattern with lookaround costs a pass more per lookaround, never a search per position. Groups inside a lookaround capture nothing: their `group(n)` is always none.
 
 ## Raw strings
 

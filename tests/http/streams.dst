@@ -1,0 +1,43 @@
+// Run by tests/http.rs, which serves the base URL it writes to standard
+// input: `/events` sends its lines 100 ms apart, `/cut` stops in the middle.
+from http import stream, download, Request, HttpError, Client
+from time import now
+
+base = read_line() ?? panic("no base URL")
+
+fun events(base: String) -> Unit ! HttpError {
+    answer = stream(Request.get("{base}/events"))!
+    print("{answer.status} {answer.header("Content-Type") ?? "no type"}")
+    start = now()
+    for line in answer.lines() {
+        // Each line is read as it comes, before the body ends (300 ms on).
+        print("{line!} early: {now().since(start).whole_milliseconds() < 250}")
+    }
+}
+
+fun cut(base: String) -> Int ! HttpError {
+    answer = stream(Request.get("{base}/cut"))!
+    chunks = answer.chunks().to_list()
+    for chunk in chunks {
+        chunk!
+    }
+    chunks.length()
+}
+
+events(base)!
+match cut(base) {
+    Failure(error) => print("cut: {error.url == "{base}/cut"} {error.status ?? 0}")
+    total => print("not cut: {total}")
+}
+match stream(Request.get("{base}/missing")) {
+    Failure(error) => print("{error} {(error.body ?? "".to_bytes()).to_text()!}")
+    _ => print("not missing")
+}
+with api = Client.open(base) {
+    posted = api.stream(Request.post("/items", "pear"))!
+    for chunk in posted.chunks() {
+        print("{posted.status}: {chunk!.to_text()!}")
+    }
+}
+saved = download("{base}/hello", "hello.txt")!
+print("{saved.status} {saved.body.is_empty()}")
