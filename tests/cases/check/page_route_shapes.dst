@@ -22,6 +22,11 @@ fun tags(blog: Blog, names: List<String>) -> Ui<Msg> {
     text("tags")
 }
 
+@app.route("/shelf/{row}/{book}")
+fun shelf(blog: Blog, row: List<String>, book: String) -> Ui<Msg> {
+    text("shelf")
+}
+
 @app.route("/a")
 fun a(blog: Blog) -> Ui<Msg> {
     text("a")

@@ -392,6 +392,7 @@ fun update(blog: Blog, message: Msg) -> Step<Blog, Msg> {
 app.start()
 ```
 
+- **Values in the path** are read with the view's parameter types: `String`, `Int`, `Float`, `Bool` or `Uuid` (`@app.route("/orders/{id}")` with `id: Uuid`). A last part taken as `List<String>` gets **the rest of the path**, one part or more, each decoded: `@app.route("/docs/{page}")` with `page: List<String>` shows `/docs/guide/install` with `page` as `["guide", "install"]`, and `url_for(docs, page = ["guide", "install"])` gives that URL back. Only the last part can take a list; the route's `Location.route` shows it as `"/docs/\{page...}"`, and its `params` hold the rest as it is in the URL.
 - **The view of a URL** is its route's. When no route matches, or a value does not fit its type (`/archive/abc` for an `Int`), the page shows the `view` given to `App` (here `not_found`). A page without routes shows its `view` at every URL, as before.
 - **Links** are `link` widgets: a click on a link to one of the page's own URLs changes the page without loading it again, and so do the browser's Back and Forward buttons. Links to other URLs (the server's `/docs`, another site, `target="_blank"`, a click with Ctrl or ⌘) load as usual, and a link to a `#fragment` of the same page scrolls to it. After a change of page, the page scrolls to the top, or to the URL's fragment.
 - **`url_for(view, name = value)`** gives a route's URL from its values: `url_for(post, slug = "hello-world")` is `/blog/hello-world`, and values other than the path's go in the query. It is checked when the program is built: a function that is no route, a name the route does not have, or a `{name}` of the path left out is an error. Values are encoded for the URL (`a b` becomes `a%20b`).
@@ -585,7 +586,7 @@ Rendering ahead has limits worth knowing:
 
 A page runs in the browser's sandbox, on one thread, so:
 
-- The modules that need the computer the program runs on are **build-time errors** in a page: `files`, `system`, `sql`, `server`, `http`, `security`, `mail`, `storage`, `hashing` and `uuid`. Ask a server instead, with `fetch`. `regex` works in pages, to check what is typed as it is typed.
+- The modules that need the computer the program runs on are **build-time errors** in a page: `files`, `system`, `sql`, `server`, `http`, `security`, `mail`, `storage` and `hashing`. Ask a server instead, with `fetch`. `uuid` works in pages (`Uuid.random()` takes the browser's randomness). `regex` works in pages, to check what is typed as it is typed.
 - Everything else works: text, lists, maps and sets, `json`, `random` (seeded from the browser's random source), `path`, and `time` (`now()` reads the browser's clock; named time zones are not available, since they are read from the system's files).
 - `print` writes to the browser's console, and a panic shows its message at the bottom of the page and in the console; the page keeps its last state and keeps answering events.
 - Statements still run as soon as their inputs are ready, in the same order rules as anywhere else, but on one thread: there are no worker threads in a page.

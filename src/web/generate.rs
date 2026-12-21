@@ -1282,7 +1282,7 @@ impl Generator {
             return name.clone();
         }
         let name = self.fresh("validate");
-        let invalid = self.server("Invalid");
+        let invalid = self.name("validation.Invalid");
         writeln!(
             self.source,
             "fun {name}(value: {class}) -> ({class} ! {invalid}) {{\n    value.validate()\n}}\n"
@@ -1342,7 +1342,7 @@ impl Generator {
     }
 
     /// The match arm answering a handler's or dependency's failure: its
-    /// status and its JSON, or for `server.Invalid` the 422 list, placed
+    /// status and its JSON, or for `validation.Invalid` the 422 list, placed
     /// where the parameter it names is read from.
     fn failure_arm(&mut self, error: &TypeExpression, inputs: &[Input]) -> String {
         let places: Vec<String> = inputs
@@ -1355,7 +1355,7 @@ impl Generator {
             })
             .collect();
         let answer = self.server("invalid_failure");
-        if type_text(error) == "server.Invalid" {
+        if type_text(error) == "validation.Invalid" {
             return format!(
                 "Failure(error) => fail {answer}(error, [{}])",
                 places.join(", ")
@@ -1366,7 +1366,7 @@ impl Generator {
         let other = format!("{failure}(error.status(), {to_json}(error))");
         // A shape `Invalid` fits may hold one: it is answered the same way.
         if self.invalid_fits(error) {
-            let invalid = self.server("Invalid");
+            let invalid = self.name("validation.Invalid");
             return format!(
                 "Failure(error) => fail match error {{\n            {invalid} {{ message, field, location }} => {answer}({invalid}(message, field = field, location = location), [{}])\n            _ => {other}\n        }}",
                 places.join(", ")
@@ -1375,7 +1375,7 @@ impl Generator {
         format!("Failure(error) => fail {other}")
     }
 
-    /// Whether `server.Invalid` fits a failure type that is a shape: the
+    /// Whether `validation.Invalid` fits a failure type that is a shape: the
     /// shape asks only for its fields and `status`.
     fn invalid_fits(&self, error: &TypeExpression) -> bool {
         let members = match &error.kind {
