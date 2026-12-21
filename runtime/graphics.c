@@ -6660,6 +6660,200 @@ static void graphics_notifications(long long number, bool ask) {
     graphics_send(event);
 }
 
+// ----- Websockets (`open_socket`) ----------------------------------------------------
+//
+// An app's sockets go through the runtime's websocket client
+// (websocket.c), by the URL the app named them with. What each tells comes
+// to the loop as events: "socket number", then "opened" and the protocol,
+// "text" and the text, "bytes" and base64, or "closed", the code and the
+// reason.
+
+#ifdef DESTRIER_WEBSOCKET
+typedef struct {
+    long long number;
+    // Replaced by a socket opened at the same URL: tells nothing more.
+    bool quiet;
+} GraphicsSocketTicket;
+
+typedef struct {
+    char *url;
+    int64_t socket;
+    GraphicsSocketTicket *ticket;
+} GraphicsSocket;
+
+static pthread_mutex_t graphics_sockets_lock = PTHREAD_MUTEX_INITIALIZER;
+static GraphicsSocket *graphics_sockets = NULL;
+static size_t graphics_socket_count = 0;
+
+// Forgets the entry at `index` (the lock held).
+static void graphics_socket_forget(size_t index) {
+    free(graphics_sockets[index].url);
+    graphics_sockets[index] = graphics_sockets[--graphics_socket_count];
+}
+
+static void graphics_socket_heard(void *data, int kind, int code, const char *bytes,
+                                  size_t length) {
+    GraphicsSocketTicket *ticket = data;
+    pthread_mutex_lock(&graphics_sockets_lock);
+    bool quiet = ticket->quiet;
+    if (kind == WS_CLOSED) {
+        for (size_t index = 0; index < graphics_socket_count; index++) {
+            if (graphics_sockets[index].ticket == ticket) {
+                graphics_socket_forget(index);
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&graphics_sockets_lock);
+    if (!quiet) {
+        WsBytes event = {0};
+        char head[96];
+        const char *names[] = {"opened", "text", "bytes", "closed"};
+        if (kind == WS_CLOSED) {
+            snprintf(head, sizeof head, "socket\n%lld\nclosed\n%d\n", ticket->number, code);
+        } else {
+            snprintf(head, sizeof head, "socket\n%lld\n%s\n", ticket->number, names[kind]);
+        }
+        ws_add_c(&event, head);
+        if (kind == WS_BINARY) {
+            ws_base64(&event, (const unsigned char *)bytes, length);
+        } else if (kind != WS_CLOSED || ws_utf8((const unsigned char *)bytes, length)) {
+            ws_add(&event, bytes, length);
+        }
+        graphics_answer_later(event.bytes);
+    }
+    if (kind == WS_CLOSED) {
+        free(ticket);
+    }
+}
+
+typedef struct {
+    int64_t socket;
+    int code;
+    char *reason;
+} GraphicsSocketClose;
+
+static void *graphics_socket_close_thread(void *argument) {
+    GraphicsSocketClose *closing = argument;
+    ws_close(closing->socket, closing->code, closing->reason, true);
+    free(closing->reason);
+    free(closing);
+    return NULL;
+}
+
+// Closes a socket beside the loop (closing waits for the server's answer).
+static void graphics_socket_close(int64_t socket, int code, const char *reason) {
+    GraphicsSocketClose *closing = malloc(sizeof(GraphicsSocketClose));
+    closing->socket = socket;
+    closing->code = code >= 1000 && code <= 4999 ? code : 1000;
+    closing->reason = strdup(reason);
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, graphics_socket_close_thread, closing) == 0) {
+        pthread_detach(thread);
+    } else {
+        graphics_socket_close_thread(closing);
+    }
+}
+
+// The socket opened at `url`, or 0 (the lock held).
+static int64_t graphics_socket_at(const char *url, size_t length, size_t *index) {
+    for (size_t at = 0; at < graphics_socket_count; at++) {
+        if (strlen(graphics_sockets[at].url) == length &&
+            memcmp(graphics_sockets[at].url, url, length) == 0) {
+            *index = at;
+            return graphics_sockets[at].socket;
+        }
+    }
+    return 0;
+}
+
+static void graphics_socket_open(long long number, const char *url, size_t url_length,
+                                 const char *protocols, size_t protocols_length) {
+    char *address = strndup(url, url_length);
+    WsBytes headers = {0};
+    ws_add(&headers, "", 0);
+    if (protocols_length > 0) {
+        ws_add_c(&headers, "Sec-WebSocket-Protocol: ");
+        for (size_t at = 0; at < protocols_length; at++) {
+            if (protocols[at] == '\n') {
+                ws_add_c(&headers, ", ");
+            } else {
+                ws_add(&headers, protocols + at, 1);
+            }
+        }
+    }
+    GraphicsSocketTicket *ticket = calloc(1, sizeof(GraphicsSocketTicket));
+    ticket->number = number;
+    int64_t replaced = 0;
+    pthread_mutex_lock(&graphics_sockets_lock);
+    size_t index = 0;
+    replaced = graphics_socket_at(url, url_length, &index);
+    if (replaced != 0) {
+        graphics_sockets[index].ticket->quiet = true;
+        graphics_socket_forget(index);
+    }
+    // The lock is held while it opens, so that what it tells waits for its
+    // entry.
+    int64_t socket = ws_open(address, headers.bytes, 30000, graphics_socket_heard, ticket);
+    graphics_sockets = realloc(graphics_sockets,
+                               sizeof(GraphicsSocket) * (graphics_socket_count + 1));
+    graphics_sockets[graphics_socket_count++] = (GraphicsSocket){address, socket, ticket};
+    pthread_mutex_unlock(&graphics_sockets_lock);
+    free(headers.bytes);
+    if (replaced != 0) {
+        graphics_socket_close(replaced, 1000, "");
+    }
+}
+
+static void graphics_socket_send(const char *url, size_t url_length, const char *text,
+                                 size_t text_length) {
+    pthread_mutex_lock(&graphics_sockets_lock);
+    size_t index = 0;
+    int64_t socket = graphics_socket_at(url, url_length, &index);
+    pthread_mutex_unlock(&graphics_sockets_lock);
+    if (socket != 0) {
+        char *problem = NULL;
+        if (!ws_send(socket, false, text, text_length, &problem)) {
+            free(problem);
+        }
+    }
+}
+
+static void graphics_socket_end(const char *url, size_t url_length, const char *value,
+                                size_t value_length) {
+    pthread_mutex_lock(&graphics_sockets_lock);
+    size_t index = 0;
+    int64_t socket = graphics_socket_at(url, url_length, &index);
+    pthread_mutex_unlock(&graphics_sockets_lock);
+    if (socket != 0) {
+        // The code, then the reason.
+        char *text = strndup(value, value_length);
+        char *line = strchr(text, '\n');
+        graphics_socket_close(socket, atoi(text), line != NULL ? line + 1 : "");
+        free(text);
+    }
+}
+
+// Off screen (captures, tests): each frame waits for the sockets to tell
+// what they have to tell, until none is open (at most 5 seconds), so that
+// a capture shows the same thing every run.
+static void graphics_capture_sockets(void) {
+    int64_t until = ws_now() + 5000;
+    for (;;) {
+        graphics_send_answers();
+        pthread_mutex_lock(&graphics_sockets_lock);
+        size_t open = graphics_socket_count;
+        pthread_mutex_unlock(&graphics_sockets_lock);
+        if (open == 0 || ws_now() >= until) {
+            graphics_send_answers();
+            return;
+        }
+        struct timespec pause = {0, 5 * 1000000};
+        nanosleep(&pause, NULL);
+    }
+}
+#endif
+
 static void graphics_serve(void) {
     while (graphics_requests_length > 0) {
         char *text = graphics_requests_text;
@@ -6705,6 +6899,15 @@ static void graphics_serve(void) {
                                false);
             } else if (strcmp(kind, "download") == 0) {
                 graphics_fetch(number, key, (size_t)key_length, value, (size_t)value_length, true);
+#ifdef DESTRIER_WEBSOCKET
+            } else if (strcmp(kind, "socket_open") == 0) {
+                graphics_socket_open(number, key, (size_t)key_length, value,
+                                     (size_t)value_length);
+            } else if (strcmp(kind, "socket_send") == 0) {
+                graphics_socket_send(key, (size_t)key_length, value, (size_t)value_length);
+            } else if (strcmp(kind, "socket_close") == 0) {
+                graphics_socket_end(key, (size_t)key_length, value, (size_t)value_length);
+#endif
             } else if (strcmp(kind, "play") == 0 || strcmp(kind, "pause") == 0 ||
                        strcmp(kind, "seek") == 0 || strcmp(kind, "stop") == 0) {
                 // The player as the key, the seconds as the value.
@@ -6911,6 +7114,9 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
             graphics_fire_timers();
             graphics_media_tell();
             graphics_access_answer();
+#ifdef DESTRIER_WEBSOCKET
+            graphics_capture_sockets();
+#endif
             if (!settings.frames) {
                 continue;
             }
