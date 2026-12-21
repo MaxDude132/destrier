@@ -248,6 +248,12 @@ soon as their arguments exist, on any thread, in any order. Declare a function
 A function that reads memory through a pointer is not pure, since a later
 call may free it.
 
+Calls into two different blocks are not ordered with each other. Declare the
+functions that share memory in one block: `malloc` and `free` from C's library
+declared beside the functions that read the memory (any block may name a
+function of the C library), so that a `free` never runs before a read written
+above it.
+
 A handle's release function runs when the handle is no longer used, wherever
 that is: it is not ordered with the library's other calls.
 
