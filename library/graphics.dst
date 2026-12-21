@@ -1345,14 +1345,17 @@ fun persisted<M>(done: (Bool) -> M) -> Command<M> {
     Command.Persist(false, done)
 }
 
-// Shows a notification with `title` and `body` at `at`, while the app is
-// not running too, on phones: a local one, without a server. Asking again
-// with the same `id` replaces it. It shows only once the person allowed
-// notifications (see `ask_notifications`); Android may bring it a few
-// minutes late, to save the battery. On the desktop and in a page, nothing
-// shows (a page may show it while it is open, when the browser allows).
-// Typical: in `on_hide`, for when the game has something to say; cancelled
-// in `on_show`.
+// Shows a notification with `title` and `body` at `at`: a local one,
+// without a server. Asking again with the same `id` replaces it. On phones
+// and in a Mac app bundle it shows while the app is not running too, once
+// the person allowed notifications (see `ask_notifications`); Android may
+// bring it a few minutes late, to save the battery. On Linux (through the
+// desktop's notifications server), Windows (the notification area's
+// balloon, a toast on Windows 10 and later) and a program run outside an
+// app bundle on a Mac, it shows when due while the app runs. In a page, it
+// shows while the page is open, when the browser allows. Typical: in
+// `on_hide`, for when the game has something to say; cancelled in
+// `on_show`.
 fun notify_at<M>(id: String, at: Instant, title: String, body: String) -> Command<M> {
     Command.Notify(id, at, title.replace("\n", " "), body)
 }
@@ -1369,8 +1372,10 @@ fun notifications_allowed<M>(done: (Bool) -> M) -> Command<M> {
 }
 
 // Asks the person to allow notifications, when the system asks apps to
-// (iOS, Android 13 and later; once: later asks give the first answer), and
-// sends `done` of the answer. On the desktop the answer is `false`.
+// (iOS, Android 13 and later, a Mac app bundle; once: later asks give the
+// first answer), and sends `done` of the answer. On Linux the answer is
+// whether the desktop has a notifications server; on Windows and for a
+// program outside a Mac app bundle, `true`.
 fun ask_notifications<M>(done: (Bool) -> M) -> Command<M> {
     Command.Notifications(true, done)
 }

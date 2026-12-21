@@ -1937,9 +1937,9 @@ App(0, draw, update, width = 64, height = 64, windows = windows).start()
 fn files_dropped_on_a_window_are_read() {
     let work = work("drop");
     std::fs::write(work.join("notes.txt"), "first notes").unwrap();
-    // Windows names cannot hold a tab: the tabbed file is dropped elsewhere.
-    let tabbed_too = !cfg!(windows);
-    if tabbed_too {
+    // Windows allows no tab in a name: the tab case is left to the others.
+    let tabs = !cfg!(windows);
+    if tabs {
         std::fs::write(work.join("tab\tname.txt"), "x").unwrap();
     }
     std::fs::write(
@@ -1986,13 +1986,8 @@ App(0, draw, update, width = 20, height = 20, on_drop = dropped).start()
         work.display(),
         work.join("missing").display()
     );
-    let mut expected = format!("12.0 7.0\nnotes.txt|{}|11", notes.display());
-    if tabbed_too {
+    if tabs {
         dropping.push_str(&format!(";{}", tabbed.display()));
-        expected.push_str(&format!(
-            "\ntab name.txt|{}|1",
-            work.join("tab name.txt").display()
-        ));
     }
     let variables = [
         ("DESTRIER_APP_DATA", data.as_path()),
@@ -2000,6 +1995,14 @@ App(0, draw, update, width = 20, height = 20, on_drop = dropped).start()
     ];
     if capture_with(&work, "dropped.dst", 1, &variables).is_none() {
         return;
+    }
+    let mut expected = format!("12.0 7.0\nnotes.txt|{}|11", notes.display());
+    if tabs {
+        // A tab in a name or path comes as a space (one line per file).
+        expected.push_str(&format!(
+            "\ntab name.txt|{}|1",
+            work.join("tab name.txt").display()
+        ));
     }
     assert_eq!(
         std::fs::read_to_string(data.join("dropped")).unwrap(),
@@ -2130,4 +2133,72 @@ App(0, draw, update, width = 20, height = 20, run = [open_files(opened, kinds = 
     capture_with(&work, "dialogs.dst", 1, &variables).unwrap();
     assert_eq!(std::fs::read_to_string(data.join("opened")).unwrap(), "");
     assert_eq!(std::fs::read_to_string(data.join("saved")).unwrap(), "no");
+}
+
+#[test]
+fn a_window_shows_notifications_when_due() {
+    let work = work("notify");
+    std::fs::write(
+        work.join("notices.dst"),
+        r##"from graphics import App, Scene, Step, Command, scene, notify_at, cancel_notification, notifications_allowed
+from time import Instant
+
+class State {
+    allowed: Bool = false
+}
+
+enum Msg {
+    Allowed { yes: Bool }
+}
+
+fun draw(state: State) -> Scene<Msg> {
+    scene()
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    match message {
+        Msg.Allowed { yes } => {
+            asked: List<Command<Msg>> = if yes {
+                [
+                    notify_at("due", Instant(0), "Harvest", "The wheat is ready"),
+                    notify_at("later", Instant(4102444800000000000), "Year 2100", "Not yet"),
+                    notify_at("gone", Instant(0), "Gone", "Taken back"),
+                    cancel_notification("gone"),
+                    notify_at("twice", Instant(0), "First", "Replaced"),
+                    notify_at("twice", Instant(0), "Second", "Kept"),
+                ]
+            } else {
+                []
+            }
+            Step(State(yes), asked)
+        }
+    }
+}
+
+fun allowed(yes: Bool) -> Msg {
+    Msg.Allowed(yes)
+}
+
+App(State(), draw, update, width = 20, height = 20, run = [notifications_allowed(allowed)]).start()
+"##,
+    )
+    .unwrap();
+    let shown = work.join("shown.txt");
+    let variables = [("DESTRIER_NOTIFY_CAPTURE", shown.as_path())];
+    if capture_with(&work, "notices.dst", 3, &variables).is_none() {
+        return;
+    }
+    let mut lines: Vec<String> = std::fs::read_to_string(&shown)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    lines.sort();
+    assert_eq!(
+        lines,
+        [
+            "shown due\tHarvest\tThe wheat is ready",
+            "shown twice\tSecond\tKept",
+        ]
+    );
 }
