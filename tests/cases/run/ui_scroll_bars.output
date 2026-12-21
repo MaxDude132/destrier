@@ -1,0 +1,12 @@
+first:
+  rectangle 192,2 6x20 corners 3 fill #1d203059
+  rectangle 392,2 6x176 corners 3 fill #1d203059
+area dragged 38 down:
+  rectangle 190,40 8x20 corners 4 fill #1d20308c
+  rectangle 392,2 6x176 corners 3 fill #1d203059
+Map("/0" -> 200.0)
+area paged:
+Map("/0" -> 90.0)
+window dragged 50 down:
+Map("" -> 83.33333333333333)
+Map()

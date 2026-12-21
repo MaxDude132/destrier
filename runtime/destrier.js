@@ -617,6 +617,34 @@ function closeMenus(root) {
 
 // Link clicks inside the page: those to the page's own URLs change the page
 // without loading it, as `go` does.
+// An app with a canvas (`data-canvas`: its width and height in art
+// pixels, whole scales only, growing): its root scaled by the largest
+// whole number that fits the window (or any scale), in its middle; grown
+// to fill the window at that scale.
+function fitCanvas(root) {
+  const element = root.firstElementChild;
+  if (!element || typeof element.getAttribute !== "function") return;
+  const setting = element.getAttribute("data-canvas");
+  if (!setting) return;
+  const [width, height, whole, grow] = setting.split(" ").map(Number);
+  const view = (root.ownerDocument && root.ownerDocument.defaultView) || globalThis;
+  const across = view.innerWidth || width;
+  const down = view.innerHeight || height;
+  let scale = Math.min(across / width, down / height);
+  if (whole && scale >= 1) scale = Math.floor(scale);
+  const shownWidth = grow ? Math.max(width, Math.floor(across / scale)) : width;
+  const shownHeight = grow ? Math.max(height, Math.floor(down / scale)) : height;
+  const left = Math.floor((across - shownWidth * scale) / 2);
+  const top = Math.floor((down - shownHeight * scale) / 2);
+  element.style.width = `${shownWidth}px`;
+  element.style.height = `${shownHeight}px`;
+  element.style.transform = `translate(${left}px, ${top}px) scale(${scale})`;
+  if (!root.__destrierFitting && typeof view.addEventListener === "function") {
+    root.__destrierFitting = true;
+    view.addEventListener("resize", () => fitCanvas(root));
+  }
+}
+
 function followLinks(root, send) {
   root.addEventListener("click", (happened) => {
     if (happened.defaultPrevented || happened.button !== 0) return;
@@ -911,6 +939,10 @@ struct Out {
             discard;
         }
         base = vec4f(in.color.rgb, in.color.a * coverage);
+    }
+    // A crisp 3D label's letter (4): its empty pixels hide nothing.
+    if (in.surface.z > 3.5 && sampled.a < 0.5) {
+        discard;
     }
     if (scene.eye.w < 0.5 || in.surface.w > 0.5) {
         return base;
@@ -1247,6 +1279,9 @@ void main() {
             discard;
         }
         base = vec4(v_color.rgb, v_color.a * coverage);
+    }
+    if (v_surface.z > 3.5 && sampled.a < 0.5) {
+        discard;
     }
     if (scene.eye.w < 0.5 || v_surface.w > 0.5) {
         result = base;
@@ -2338,6 +2373,7 @@ export async function run(url, root) {
     }
     patch(root, root.firstChild, shown, reply.view, send);
     shown = reply.view;
+    fitCanvas(root);
     if (drawings.size > 0) {
       try {
         drawDrawings(instance.exports, memory, ask);

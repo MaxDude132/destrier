@@ -1705,6 +1705,115 @@ App(0, draw, update, width = 96, height = 64).start()
 }
 
 #[test]
+fn crisp_3d_labels_have_no_soft_edges() {
+    // A 3D label drawn crisp (top) and smooth (bottom), white on black, at
+    // a size in metres that covers no whole number of pixels.
+    let work = work("crisp-label3d");
+    std::fs::write(
+        work.join("label.dst"),
+        r##"from graphics import App, Scene, Step, Color, Vector, scene, scene3d, label3d
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    white = Color.hex("#ffffff")
+    scene(background = Color.hex("#000000")) {
+        scene3d {
+            label3d("Scriptorium", at = Vector(0.0, 0.8, 0.0), size = 0.37, color = white, crisp = true)
+            label3d("Scriptorium", at = Vector(0.0, -0.8, 0.0), size = 0.37, color = white)
+        }
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 160, height = 120).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "label.dst", 1) else {
+        return;
+    };
+    let count = |top: usize, bottom: usize| {
+        let mut lit = 0;
+        let mut between = 0;
+        for y in top..bottom {
+            for x in 0..160 {
+                let red = shot.at(x, y)[0];
+                if red >= 250 {
+                    lit += 1;
+                } else if red > 5 {
+                    between += 1;
+                }
+            }
+        }
+        (lit, between)
+    };
+    let (lit, between) = count(0, 60);
+    assert!(lit > 80, "the crisp label drew {lit} white pixels");
+    assert_eq!(between, 0, "the crisp label has {between} soft pixels");
+    let (_, soft) = count(60, 120);
+    assert!(soft > 20, "the smooth label has soft edges ({soft})");
+}
+
+#[test]
+fn widgets_on_a_canvas_are_scaled_by_whole_numbers() {
+    // A ui app on a canvas of 40 by 30 art pixels opens its window at 24
+    // times that (960 by 720), its text crisp: every block of 24 by 24
+    // pixels is one color.
+    let work = work("ui-canvas");
+    std::fs::write(
+        work.join("art.dst"),
+        r##"from ui import App, Step, Ui, Style, Size, Color, column, text
+
+enum Msg {
+    Go
+}
+
+fun view(count: Int) -> Ui<Msg> {
+    column(style = Style(padding = 4, background = Color.hex("#ff0000"), fill_width = true, height = 30)) {
+        text("Hi", style = Style(size = 8, color = Color.hex("#ffffff")))
+    }
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    Step(count + 1)
+}
+
+App(0, view, update, canvas = Size(40.0, 30.0)).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "art.dst", 2) else {
+        return;
+    };
+    assert_eq!((shot.width, shot.height), (960, 720));
+    let mut white = 0;
+    for art_y in 0..30 {
+        for art_x in 0..40 {
+            let first = shot.at(art_x * 24, art_y * 24);
+            assert!(
+                near(first, [255, 0, 0], 2) || near(first, [255, 255, 255], 2),
+                "art pixel {art_x},{art_y} is {first:?}"
+            );
+            white += usize::from(near(first, [255, 255, 255], 2));
+            for (dx, dy) in [(23, 0), (0, 23), (23, 23), (11, 13)] {
+                let pixel = shot.at(art_x * 24 + dx, art_y * 24 + dy);
+                assert!(
+                    near(pixel, [first[0], first[1], first[2]], 2),
+                    "block {art_x},{art_y}"
+                );
+            }
+        }
+    }
+    assert!(white > 10, "the text drew {white} art pixels");
+}
+
+#[test]
 fn a_canvas_of_fixed_size_is_scaled_by_whole_numbers() {
     // Issue #266: a canvas of 40 by 30 art pixels in a window of 200 by 100:
     // scaled 3 times (120 by 90), in the middle, the rest blue. A white

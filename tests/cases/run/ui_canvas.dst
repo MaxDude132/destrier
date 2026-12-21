@@ -1,0 +1,35 @@
+// An app with a `canvas`: in a window it is laid out at the canvas's size
+// (which the window shows scaled) with crisp text; in a page its root is
+// as big as the canvas, for the page's script to scale, the page around it
+// in the border's color.
+from ui import App, Ui, Step, Style, Size, Color, column, text, button
+
+enum Msg {
+    Go
+}
+
+fun view(count: Int) -> Ui<Msg> {
+    column(style = Style(padding = 4, gap = 2, fill_width = true)) {
+        text("Hi {count}", style = Style(size = 8))
+        button("Go", on_click = Msg.Go, style = Style(size = 8, padding = 2))
+    }
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    Step(count + 1)
+}
+
+app = App(
+    0,
+    view,
+    update,
+    canvas = Size(40.0, 30.0),
+    canvas_border = Color.hex("#0000ff"),
+    canvas_grow = true,
+)
+print(app.test().window_text(40.0, 30.0))
+html = app.test().html()
+fun canvas_part(piece: String) -> Bool {
+    piece.contains("canvas") || piece.contains("html,body")
+}
+print(html.split("}").filter(canvas_part).join("}\n"))

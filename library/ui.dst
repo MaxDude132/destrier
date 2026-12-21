@@ -398,6 +398,24 @@ class Style {
     // there, or `false` over a `true`), it shows a widget only at some
     // widths.
     hidden: Bool? = none
+    // Drawn moved by so many pixels, scaled (1.0 as it is) and turned by
+    // so many degrees clockwise around its middle, without changing the
+    // room it takes or moving the widgets around it.
+    shift_x: Int? = none
+    shift_y: Int? = none
+    scale: Float? = none
+    rotate: Float? = none
+    // How the widget goes from one look to the next: its colors, opacity,
+    // sizes, room, corners, shift, scale and turn move over the
+    // transition's time instead of at once, when the view changes them or
+    // the pointer or the keyboard's focus does (`hover`, `pressed`...).
+    transition: Transition? = none
+    // The look the widget starts from when it shows, going to its own over
+    // its `transition`'s time (200 milliseconds without one):
+    // `appear = Style(opacity = 0.0, shift_y = 8)` fades it in from below.
+    appear: Style? = none
+    // A look the widget goes to and back, over and over (see `Animation`).
+    animation: Animation? = none
 
     // This style with `other` laid over it: what `other` sets wins.
     fun merge(other: Style) -> Style {
@@ -453,6 +471,13 @@ class Style {
             other.accent ?? self.accent,
             other.order ?? self.order,
             other.hidden ?? self.hidden,
+            other.shift_x ?? self.shift_x,
+            other.shift_y ?? self.shift_y,
+            other.scale ?? self.scale,
+            other.rotate ?? self.rotate,
+            other.transition ?? self.transition,
+            merged(self.appear, other.appear),
+            other.animation ?? self.animation,
         )
     }
 }
@@ -525,6 +550,49 @@ class Outline {
     width: Int = 1
     color: Color = theme().outline
     offset: Int = 0
+}
+
+// How long a widget takes to go from one look to the next, in
+// milliseconds, how it speeds up and slows down, and how long it waits
+// first.
+//
+//     button("Save", style = Style(
+//         transition = Transition(150),
+//         hover = Style(background = theme().accent, scale = 1.05),
+//     ))
+class Transition {
+    duration: Int = 200
+    ease: Ease = Ease.Out
+    delay: Int = 0
+}
+
+// A look a widget goes to over `duration` milliseconds and back, for a
+// pulse, a glow or a spinner. It plays `repeat` times one way (each time
+// there and back counts two when `alternate`), forever when none; when
+// not `alternate`, each time starts again from the widget's own look.
+//
+//     // Breathing: half transparent and back, every two seconds.
+//     Style(animation = Animation(Style(opacity = 0.5)))
+//     // A spinner: a whole turn a second, always the same way.
+//     Style(animation = Animation(Style(rotate = 360.0), 1000, Ease.Linear, alternate = false))
+class Animation {
+    to: Style
+    duration: Int = 1000
+    ease: Ease = Ease.InOut
+    repeat: Int? = none
+    alternate: Bool = true
+    delay: Int = 0
+}
+
+// How a change speeds up and slows down, as CSS's easing functions:
+// steady, starting slowly, ending slowly, both, or a cubic Bézier curve
+// from (0, 0) to (1, 1) through `x1, y1` and `x2, y2`.
+enum Ease {
+    Linear
+    In
+    Out
+    InOut
+    Curve { x1: Float, y1: Float, x2: Float, y2: Float }
 }
 
 // How the letters of a text are shown.
@@ -1710,6 +1778,18 @@ class App<S, M> {
     // Android's back button or gesture: with `on_back`, it sends this
     // message instead of leaving the app (see `graphics`'s `App.on_back`).
     on_back: M? = none
+    // Pixel art: the app is laid out on a canvas of this size, in art
+    // pixels, which is shown scaled up by the largest whole number that
+    // fits the window (any scale that fits when `canvas_whole` is false),
+    // in its middle, the rest filled with `canvas_border`. With
+    // `canvas_grow`, `canvas` is the least size: the canvas grows to fill
+    // the window at that scale. In a window its text is crisp (see
+    // `graphics`'s `TextStyle.crisp`); in a page the widgets are scaled
+    // likewise, their text drawn by the browser.
+    canvas: Size? = none
+    canvas_whole: Bool = true
+    canvas_border: Color = Color(0.0, 0.0, 0.0)
+    canvas_grow: Bool = false
     // Files dropped on the app from the system (a file manager, the
     // desktop), read whole: their names, their paths (none in a page) and
     // their bytes. In a page, the app's outermost element has the class
@@ -1733,12 +1813,12 @@ class App<S, M> {
     fun page() -> Page<S, M> {
         shown_app = self
         fun shown(state: S) -> Html<M> {
-            dropped_on(web_root(shown_app.view(state), shown_app.theme, shown_app.dark_theme), shown_app.on_drop)
+            canvas_root(shown_app, dropped_on(web_root(shown_app.view(state), shown_app.theme, shown_app.dark_theme), shown_app.on_drop))
         }
         fun routed(route: Route<S, M>) -> PageRoute<S, M> {
             fun show(state: S, location: Location) -> Html<M>? {
                 found = route.show(state, location)
-                found? { dropped_on(web_root(found, shown_app.theme, shown_app.dark_theme), shown_app.on_drop) } else { none }
+                found? { canvas_root(shown_app, dropped_on(web_root(found, shown_app.theme, shown_app.dark_theme), shown_app.on_drop)) } else { none }
             }
             PageRoute(route.path, show)
         }
@@ -1934,8 +2014,11 @@ class AppTest<S, M> {
     // desktop does: clicks, keys, typed text, the wheel.
     fun window(width: Float = 960.0, height: Float = 720.0) -> WindowTest<S, M> {
         shown = WindowTest(self.app, desk_of(self, width, height))
-        // The images from URLs it shows are asked for as it opens.
-        shown.followed(pictures_asked(self.app, stay(self.app, shown.desk)))
+        // The images from URLs it shows are asked for as it opens, and its
+        // widgets start from their `appear` looks.
+        started: Felt<M> = Felt.Started
+        opened = looks_moved(self.app, shown.desk, of_app(self.app, started), stay(self.app, shown.desk))
+        shown.followed(pictures_asked(self.app, opened))
     }
 
     // The app after a click at (`x`, `y`) in its window, `width` by
@@ -2105,6 +2188,33 @@ class WindowTest<S, M> {
     // The window after `text` was typed.
     fun type_text(text: String) -> WindowTest<S, M> {
         self.felt(of_app(self.app, Felt.Typed(text)))
+    }
+
+    // The window after the app got `message`.
+    fun send(message: M) -> WindowTest<S, M> {
+        self.felt(of_app(self.app, Felt.Message(message)))
+    }
+
+    // The window `milliseconds` later: its transitions and animations
+    // moved on by that many frames' ticks (one each 16 milliseconds), as
+    // the window sends them while something moves.
+    fun wait(milliseconds: Int) -> WindowTest<S, M> {
+        fun tick(sofar: WindowTest<S, M>, index: Int) -> WindowTest<S, M> {
+            if moving_now(sofar.desk) { sofar.felt(of_app(sofar.app, Felt.Tick)) } else { sofar }
+        }
+        (0..milliseconds / 16).fold(self, tick)
+    }
+
+    // Whether something moves: a transition or an animation plays (the
+    // window draws a frame each 16 milliseconds meanwhile).
+    fun moving() -> Bool {
+        moving_now(self.desk)
+    }
+
+    // How far each scrolling area is scrolled, in pixels, by its path ("/"
+    // and the place or `id` of each widget holding it; "" for the window).
+    fun scrolled() -> Map<String, Float> {
+        self.desk.offsets
     }
 
     // The window after the wheel turned by `dy` pixels at (`x`, `y`).
@@ -2443,6 +2553,34 @@ fun web_root<M>(ui: Ui<M>, theme: Theme, dark: Theme?) -> Html<M> {
     css = base_css(theme, dark) + rules.join("")
     sheet: Html<M> = Html.UnsafeHtml("style", [], css)
     Html.Element("div", [Attribute.Property("class", "ui-root")], [sheet, lowered.html])
+}
+
+// The root of an app with a `canvas`, in a page: as big as the canvas,
+// scaled by the page's script to fit the window (`data-canvas`: width,
+// height, whole scales only, growing), the page around it in the border's
+// color.
+private fun canvas_root<S, M>(app: App<S, M>, root: Html<M>) -> Html<M> {
+    art = app.canvas
+    art? {
+        match root {
+            Html.Element { tag, attributes, children } => {
+                width = whole(art.width, 1)
+                height = whole(art.height, 1)
+                whole_only = if app.canvas_whole { 1 } else { 0 }
+                grows = if app.canvas_grow { 1 } else { 0 }
+                setting = "{width} {height} {whole_only} {grows}"
+                css = "html,body\{margin:0;overflow:hidden;background:{color_css(app.canvas_border)}}" +
+                    ".ui-root[data-canvas]\{position:fixed;left:0;top:0;width:{width}px;height:{height}px;" +
+                    "min-height:0;overflow:auto;transform-origin:0 0}" +
+                    ".ui-root[data-canvas] img\{image-rendering:pixelated}"
+                sheet: Html<M> = Html.UnsafeHtml("style", [], css)
+                Html.Element(tag, attributes + [Attribute.Property("data-canvas", setting)], [sheet] + children)
+            }
+            _ => root
+        }
+    } else {
+        root
+    }
 }
 
 // The app's outermost element, taking dropped files when the app does.
@@ -2883,9 +3021,11 @@ private fun style_css(style: Style, theme: Theme) -> List<String> {
             none
         }
     }
-    own = declarations(style)
+    motion = motion_css(style)
+    own = declarations(style) + motion.first
     first: String? = if own != "" { "&\{{own}}" } else { none }
-    parts: List<String?> = [
+    frames: List<String?> = motion.second.map(present_text)
+    parts: List<String?> = frames + [
         first,
         nested(style.hover, "&:hover", ""),
         nested(style.focused, "&:focus-visible", ""),
@@ -2895,6 +3035,14 @@ private fun style_css(style: Style, theme: Theme) -> List<String> {
         nested(style.wide, "@media (min-width: {theme.wide}px)\{&", "}"),
     ]
     parts.present()
+}
+
+private fun is_set<T>(value: T?) -> Bool {
+    value? { true } else { false }
+}
+
+private fun present_text(text: String) -> String? {
+    text
 }
 
 // A short name for a style's CSS: two 32-bit polynomial hashes of its
@@ -3018,7 +3166,62 @@ private fun declarations(style: Style, held_width: Bool = false) -> String {
         (style.saturation? { "filter:saturate({style.saturation});" } else { "" }) +
         painted("--ui-accent", style.accent) +
         (style.order? { "order:{style.order};" } else { "" }) +
-        flag(style.hidden, "display:none;", "display:revert-layer;")
+        flag(style.hidden, "display:none;", "display:revert-layer;") +
+        (if is_set(style.shift_x) || is_set(style.shift_y) {
+            "translate:{style.shift_x ?? 0}px {style.shift_y ?? 0}px;"
+        } else {
+            ""
+        }) +
+        (style.scale? { "scale:{style.scale};" } else { "" }) +
+        (style.rotate? { "rotate:{style.rotate}deg;" } else { "" })
+}
+
+// A style's transition and animations as CSS: its declarations, and the
+// keyframes they name (each named from a digest of its own CSS).
+private fun motion_css(style: Style) -> Pair<String, List<String>> {
+    changing = style.transition? {
+        transition = style.transition
+        "transition:all {transition.duration}ms {ease_css(transition.ease)} {transition.delay}ms;"
+    } else {
+        ""
+    }
+    timing = style.transition ?? Transition()
+    appearing: Pair<String, String>? = style.appear? {
+        frames = "\{from\{{declarations(style.appear)}}}"
+        name = "ui-in-{digest(frames)}"
+        "{name} {timing.duration}ms {ease_css(timing.ease)} {timing.delay}ms both" -> "@keyframes {name}{frames}"
+    } else {
+        none
+    }
+    looping: Pair<String, String>? = style.animation? {
+        animation = style.animation
+        frames = "\{to\{{declarations(animation.to)}}}"
+        name = "ui-loop-{digest(frames)}"
+        count = animation.repeat? { "{animation.repeat}" } else { "infinite" }
+        way = if animation.alternate { "alternate" } else { "normal" }
+        "{name} {animation.duration}ms {ease_css(animation.ease)} {animation.delay}ms {count} {way} both" -> "@keyframes {name}{frames}"
+    } else {
+        none
+    }
+    played = [appearing, looping].present()
+    fun first_of_pair(pair: Pair<String, String>) -> String {
+        pair.first
+    }
+    fun second_of_pair(pair: Pair<String, String>) -> String {
+        pair.second
+    }
+    animated = if played.is_empty() { "" } else { "animation:{played.map(first_of_pair).join(",")};" }
+    (changing + animated) -> played.map(second_of_pair)
+}
+
+private fun ease_css(ease: Ease) -> String {
+    match ease {
+        Ease.Linear => "linear"
+        Ease.In => "ease-in"
+        Ease.Out => "ease-out"
+        Ease.InOut => "ease-in-out"
+        Ease.Curve { x1, y1, x2, y2 } => "cubic-bezier({x1},{y1},{x2},{y2})"
+    }
 }
 
 private fun text_shadows_css(shadows: List<Shadow>) -> String {
@@ -3336,6 +3539,51 @@ private class Desk<S> {
     // The language of what it shows, for screen readers: the head's, then
     // `language`'s.
     language: String = ""
+    // The scrolling area whose bar's thumb is dragged, by its path ("" is
+    // the window's); where the pointer went down, and the area's offset
+    // then.
+    dragging: String? = none
+    drag_from: Float = 0.0
+    drag_offset: Float = 0.0
+    // The animations' clock, in milliseconds: it moves only while
+    // something moves. The widgets changing look (by path), and the look
+    // each widget with a transition or an animation had when last laid
+    // out, with when it first showed.
+    clock: Float = 0.0
+    motions: Map<String, Motion> = Map()
+    looks: Map<String, Looked> = Map()
+}
+
+// A widget going from one look to another, from `start` on the clock.
+private class Motion {
+    from: Style
+    to: Style
+    start: Float
+    timing: Transition
+
+    fun done(clock: Float) -> Bool {
+        clock >= self.start + self.timing.delay.to_float() + self.timing.duration.to_float()
+    }
+}
+
+// The look a widget was last laid out with, and when it first showed.
+private class Looked {
+    style: Style
+    since: Float
+
+    // Whether its animation still plays at `clock`.
+    fun playing(clock: Float) -> Bool {
+        self.style.animation? {
+            animation = self.style.animation
+            animation.repeat? {
+                clock < self.since + animation.delay.to_float() + animation.duration.to_float() * animation.repeat.to_float()
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+    }
 }
 
 // What reaches the window's `update`: the app's messages, and the events
@@ -3362,6 +3610,8 @@ private enum Felt<M> {
     Access { line: String }
     // The image of the head's `icon`, read from its URL.
     Iconed { bytes: Bytes? }
+    // A frame's time passed while widgets move (see `Desk.clock`).
+    Tick
 }
 
 // Runs the app in a window until it is closed.
@@ -3369,7 +3619,7 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
     url = "/"
     first = Desk(
         app.state,
-        Size(960.0, 720.0),
+        app.canvas ?? Size(960.0, 720.0),
         url,
         desk_locate(app, url),
         [],
@@ -3419,12 +3669,24 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
         of_app(app, Felt.Access(line))
     }
     title = if app.head.title == "" { "Destrier" } else { app.head.title }
+    // A canvas opens the window at the largest whole scale of it that fits
+    // 960 by 720.
+    opening = match app.canvas {
+        none => Size(960.0, 720.0)
+        art => {
+            fits = (960.0 / art.width.maximum(1.0)).minimum(720.0 / art.height.maximum(1.0)).floor().maximum(1.0)
+            Size(art.width * fits, art.height * fits)
+        }
+    }
     started: Felt<M> = Felt.Started
     no_frames: ((Float) -> Felt<M>)? = none
     no_keys: ((Key) -> Felt<M>)? = none
     no_wheel: ((Point) -> Felt<M>)? = none
     no_message: Felt<M>? = none
-    no_timers: ((Desk<S>) -> List<Every<Felt<M>>>)? = none
+    fun ticking(desk: Desk<S>) -> List<Every<Felt<M>>> {
+        tick: Felt<M> = Felt.Tick
+        if moving_now(desk) { [Every(16, of_app(app, tick))] } else { [] }
+    }
     backed: Felt<M>? = match app.on_back {
         none => none
         message => of_app(app, Felt.Message(message))
@@ -3444,8 +3706,8 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
         draw,
         update,
         title,
-        960,
-        720,
+        whole(opening.width, 960),
+        whole(opening.height, 720),
         no_frames,
         no_keys,
         no_keys,
@@ -3459,12 +3721,16 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
         wheeled,
         no_message,
         no_message,
-        no_timers,
+        ticking,
         [Order.Send(started)],
         on_media = played,
         on_composing = composing,
         on_access = accessed,
         on_back = backed,
+        canvas = app.canvas,
+        canvas_whole = app.canvas_whole,
+        canvas_border = app.canvas_border,
+        canvas_grow = app.canvas_grow,
         on_drop = dropping,
     )
     window.start()
@@ -3501,7 +3767,319 @@ private fun felt_step<S, M>(
         Felt.Down => desk.with(composing = "")
         _ => desk
     }
-    access_told(app, area_told(app, pictures_asked(app, felt_moved(app, ended, felt))))
+    access_told(app, area_told(app, pictures_asked(app, looks_moved(app, desk, felt, felt_moved(app, ended, felt)))))
+}
+
+// Whether widgets move: a transition or an animation plays.
+private fun moving_now<S>(desk: Desk<S>) -> Bool {
+    if !desk.motions.is_empty() {
+        return true
+    }
+    fun playing(looked: Looked) -> Bool {
+        looked.playing(desk.clock)
+    }
+    desk.looks.values().any(playing)
+}
+
+// The window after `moved`, its widgets' looks followed: a widget showing
+// for the first time with an `appear` look starts from it, one whose look
+// changed with a `transition` goes from the look it shows now to its new
+// one. On a frame's tick, the clock moves on and the transitions done end.
+private fun looks_moved<S, M>(
+    app: App<S, M>,
+    before: Desk<S>,
+    felt: Felt<M>,
+    moved: Moved<Desk<S>, Felt<M>>,
+) -> Moved<Desk<S>, Felt<M>> {
+    desk = moved.state
+    match felt {
+        Felt.Tick => {
+            clock = desk.clock + 16.0
+            return Moved(desk.with(clock = clock, motions = motions_going(desk.motions, clock)), moved.run)
+        }
+        // The pointer moving changes no look when no widget has one to
+        // follow.
+        Felt.Moved => if desk.looks.is_empty() {
+            return moved
+        }
+        _ => {}
+    }
+    laid = laid_out(app, desk)
+    clock = desk.clock
+    theme = app.theme
+    fun follow(
+        found: Pair<Map<String, Looked>, Map<String, Motion>>,
+        entry: Pair<String, Style>,
+    ) -> Pair<Map<String, Looked>, Map<String, Motion>> {
+        path = entry.first
+        target = entry.second
+        timing = target.transition ?? Transition()
+        match desk.looks.get(path) {
+            none => {
+                looks = found.first.with(path, Looked(target, clock))
+                motions = target.appear? {
+                    found.second.with(path, Motion(target.merge(target.appear), target, clock, timing))
+                } else {
+                    found.second
+                }
+                looks -> motions
+            }
+            last => {
+                looks = found.first.with(path, Looked(target, last.since))
+                changed = target.transition? { motion_key(last.style, theme) != motion_key(target, theme) } else { false }
+                if changed {
+                    // From where it is now, partway through a change or not.
+                    shown = moving_values(last.style, desk.motions.get(path), none, clock, theme)
+                    looks -> found.second.with(path, Motion(shown, target, clock, timing))
+                } else {
+                    looks -> found.second
+                }
+            }
+        }
+    }
+    no_looks: Map<String, Looked> = Map()
+    start = no_looks -> motions_going(desk.motions, clock)
+    followed = laid.looks.fold(start, follow)
+    // Changes of widgets no longer shown end with them.
+    fun shown(found: Map<String, Motion>, path: String) -> Map<String, Motion> {
+        if followed.first.contains_key(path) { found } else { found.without(path) }
+    }
+    motions = followed.second.keys().fold(followed.second, shown)
+    Moved(desk.with(looks = followed.first, motions = motions), moved.run)
+}
+
+// The changes not done at `clock`.
+private fun motions_going(motions: Map<String, Motion>, clock: Float) -> Map<String, Motion> {
+    fun kept(found: Map<String, Motion>, path: String) -> Map<String, Motion> {
+        match motions.get(path) {
+            none => found
+            motion => if motion.done(clock) { found.without(path) } else { found }
+        }
+    }
+    motions.keys().fold(motions, kept)
+}
+
+// The values a transition moves, as text: two looks with the same text
+// look the same.
+private fun motion_key(style: Style, theme: Theme) -> String {
+    fun color(value: Color?) -> String {
+        value? { painted(value, theme, 1.0).to_hex() } else { "-" }
+    }
+    fun number(value: Float?) -> String {
+        value? { "{value}" } else { "-" }
+    }
+    fun whole_number(value: Int?) -> String {
+        value? { "{value}" } else { "-" }
+    }
+    border = style.border? { "{style.border.width} {color(style.border.color)}" } else { "-" }
+    [
+        number(style.opacity),
+        color(style.background),
+        color(style.color),
+        border,
+        whole_number(style.corner),
+        whole_number(style.width),
+        whole_number(style.height),
+        whole_number(style.padding),
+        whole_number(style.padding_x),
+        whole_number(style.padding_y),
+        whole_number(style.margin),
+        whole_number(style.gap),
+        whole_number(style.size),
+        whole_number(style.shift_x),
+        whole_number(style.shift_y),
+        number(style.scale),
+        number(style.rotate),
+        number(style.saturation),
+        number(style.letter_spacing),
+    ].join(" ")
+}
+
+// How far along a change is at `clock`, eased: 0.0 to 1.0.
+private fun progress(start: Float, timing: Transition, clock: Float) -> Float {
+    passed = clock - start - timing.delay.to_float()
+    part = if timing.duration <= 0 { 1.0 } else { passed / timing.duration.to_float() }
+    eased(timing.ease, part.maximum(0.0).minimum(1.0))
+}
+
+// `ease` at `part` (0.0 to 1.0) of the way, as CSS computes it.
+private fun eased(ease: Ease, part: Float) -> Float {
+    match ease {
+        Ease.Linear => part
+        Ease.In => bezier(0.42, 0.0, 1.0, 1.0, part)
+        Ease.Out => bezier(0.0, 0.0, 0.58, 1.0, part)
+        Ease.InOut => bezier(0.42, 0.0, 0.58, 1.0, part)
+        Ease.Curve { x1, y1, x2, y2 } => bezier(x1.maximum(0.0).minimum(1.0), y1, x2.maximum(0.0).minimum(1.0), y2, part)
+    }
+}
+
+// The cubic Bézier curve from (0, 0) to (1, 1) through (`x1`, `y1`) and
+// (`x2`, `y2`): its y where its x is `x` (found by halving, 30 times).
+private fun bezier(x1: Float, y1: Float, x2: Float, y2: Float, x: Float) -> Float {
+    if x <= 0.0 {
+        return 0.0
+    }
+    if x >= 1.0 {
+        return 1.0
+    }
+    fun at(a: Float, b: Float, t: Float) -> Float {
+        u = 1.0 - t
+        3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+    }
+    fun halve(range: Pair<Float, Float>, step: Int) -> Pair<Float, Float> {
+        middle = (range.first + range.second) / 2.0
+        if at(x1, x2, middle) < x { middle -> range.second } else { range.first -> middle }
+    }
+    found = (0..30).fold(0.0 -> 1.0, halve)
+    at(y1, y2, (found.first + found.second) / 2.0)
+}
+
+// `style` as it shows at `clock`: partway through its change (`motion`),
+// and where its animation is (`looked`: when it first showed).
+private fun moving_values(style: Style, motion: Motion?, looked: Looked?, clock: Float, theme: Theme) -> Style {
+    changed = motion? {
+        blend(motion.from, motion.to, progress(motion.start, motion.timing, clock), theme, style)
+    } else {
+        style
+    }
+    animation = changed.animation
+    animation? {
+        since = looked? { looked.since } else { clock }
+        passed = clock - since - animation.delay.to_float()
+        length = animation.duration.to_float().maximum(1.0)
+        rounds = (passed / length).maximum(0.0)
+        ended = animation.repeat? { rounds >= animation.repeat.to_float() } else { false }
+        // The round it is in (the last one, ended), and how far into it.
+        round = if ended {
+            animation.repeat? { (animation.repeat - 1).maximum(0) } else { 0 }
+        } else {
+            match rounds.floor().to_int() {
+                Failure(_) => 0
+                whole => whole
+            }
+        }
+        into = if ended { 1.0 } else { rounds - round.to_float() }
+        way = if animation.alternate && round % 2 == 1 { 1.0 - into } else { into }
+        blend(changed, changed.merge(animation.to), eased(animation.ease, way), theme, changed)
+    } else {
+        changed
+    }
+}
+
+// `onto` with each value that differs between `from` and `to` set
+// `part` of the way from one to the other.
+private fun blend(from: Style, to: Style, part: Float, theme: Theme, onto: Style) -> Style {
+    fun float(a: Float?, b: Float?, unset: Float?, own: Float?) -> Float? {
+        first = a ?? unset
+        second = b ?? unset
+        first? {
+            second? {
+                if first == second { own } else { first + (second - first) * part }
+            } else {
+                own
+            }
+        } else {
+            own
+        }
+    }
+    fun whole_value(a: Int?, b: Int?, unset: Int?, own: Int?) -> Int? {
+        first = a ?? unset
+        second = b ?? unset
+        first? {
+            second? {
+                if first == second {
+                    own
+                } else {
+                    moved = first.to_float() + (second - first).to_float() * part
+                    match moved.round().to_int() {
+                        Failure(_) => own
+                        rounded => rounded
+                    }
+                }
+            } else {
+                own
+            }
+        } else {
+            own
+        }
+    }
+    // (A background missing on one side fades from or to clear.)
+    fun color(a: Color?, b: Color?, own: Color?, fades: Bool) -> Color? {
+        first = a? { painted(a, theme, 1.0) } else { none }
+        second = b? { painted(b, theme, 1.0) } else { none }
+        start = first ?? (if fades { second? { second.with_alpha(0.0) } else { none } } else { none })
+        end = second ?? (if fades { first? { first.with_alpha(0.0) } else { none } } else { none })
+        start? {
+            end? {
+                if start.to_hex() == end.to_hex() && start.alpha == end.alpha {
+                    own
+                } else {
+                    Color(
+                        start.red + (end.red - start.red) * part,
+                        start.green + (end.green - start.green) * part,
+                        start.blue + (end.blue - start.blue) * part,
+                        start.alpha + (end.alpha - start.alpha) * part,
+                    )
+                }
+            } else {
+                own
+            }
+        } else {
+            own
+        }
+    }
+    border_width = whole_value(
+        from.border? { from.border.width } else { none },
+        to.border? { to.border.width } else { none },
+        none,
+        onto.border? { onto.border.width } else { none },
+    )
+    border_color = color(
+        from.border? { from.border.color } else { none },
+        to.border? { to.border.color } else { none },
+        onto.border? { onto.border.color } else { none },
+        false,
+    )
+    border: Border? = onto.border? {
+        Border(border_width ?? onto.border.width, border_color ?? onto.border.color)
+    } else {
+        none
+    }
+    onto.with(
+        opacity = float(from.opacity, to.opacity, 1.0, onto.opacity),
+        background = color(from.background, to.background, onto.background, true),
+        color = color(from.color, to.color, onto.color, false),
+        border = border,
+        corner = whole_value(from.corner, to.corner, 0, onto.corner),
+        width = whole_value(from.width, to.width, none, onto.width),
+        height = whole_value(from.height, to.height, none, onto.height),
+        padding = whole_value(from.padding, to.padding, none, onto.padding),
+        padding_x = whole_value(from.padding_x, to.padding_x, none, onto.padding_x),
+        padding_y = whole_value(from.padding_y, to.padding_y, none, onto.padding_y),
+        margin = whole_value(from.margin, to.margin, 0, onto.margin),
+        gap = whole_value(from.gap, to.gap, none, onto.gap),
+        size = whole_value(from.size, to.size, none, onto.size),
+        shift_x = whole_value(from.shift_x, to.shift_x, 0, onto.shift_x),
+        shift_y = whole_value(from.shift_y, to.shift_y, 0, onto.shift_y),
+        scale = float(from.scale, to.scale, 1.0, onto.scale),
+        rotate = float(from.rotate, to.rotate, 0.0, onto.rotate),
+        saturation = float(from.saturation, to.saturation, 1.0, onto.saturation),
+        letter_spacing = float(from.letter_spacing, to.letter_spacing, 0.0, onto.letter_spacing),
+    )
+}
+
+// A widget's style as it shows now, in a window.
+private fun moving(style: Style, path: String, scope: Scope) -> Style {
+    motion = scope.motions.get(path)
+    looked = scope.looks.get(path)
+    match motion {
+        none => match looked {
+            none => return style
+            _ => {}
+        }
+        _ => {}
+    }
+    moving_values(style, motion, looked, scope.clock, scope.theme)
 }
 
 // The window after `moved`, telling a listening screen reader what it
@@ -3798,7 +4376,7 @@ private fun area_told<S, M>(app: App<S, M>, moved: Moved<Desk<S>, Felt<M>>) -> M
                 shown = shown_value(value, kind)
                 before = shown.slice(0, desk.caret.minimum(shown.length()).maximum(0))
                 row = before.split("\n").last() ?? ""
-                cursor = found.text_x - found.x + text_size(row, size = found.size).width
+                cursor = found.text_x - found.x + text_size(row, size = found.size, crisp = found.crisp).width
                 "{found.x} {found.y} {found.width} {found.height} {cursor}"
             }
             _ => ""
@@ -3892,6 +4470,8 @@ private fun felt_moved<S, M>(
     felt: Felt<M>,
 ) -> Moved<Desk<S>, Felt<M>> {
     match felt {
+        // (The clock moves in `looks_moved`.)
+        Felt.Tick => stay(app, desk)
         Felt.Access { line } => accessed(app, desk, line)
         Felt.Played { state } => stay(app, desk.with(media = desk.media.with(state.id, state)))
         Felt.Pictured { source, bytes } => {
@@ -3918,8 +4498,23 @@ private fun felt_moved<S, M>(
             obeyed(app, desk.with(state = step.state), step.run)
         }
         Felt.Down { at } => {
-            found = pressable_at(laid_out(app, desk).hits, at)
+            hits = laid_out(app, desk).hits
             pointed = desk.with(pointer = at, tip = false)
+            // A scrolling area's bar: its thumb is dragged; elsewhere on
+            // the bar, the area moves by a page toward the pointer.
+            bar = if desk.opened == "" { bar_at(hits, at) } else { none }
+            bar? {
+                now = (desk.offsets.get(bar.path) ?? 0.0).minimum(bar.scroll)
+                thumb = bar_thumb(bar, now)
+                if at.y >= thumb.y && at.y < thumb.y + thumb.height {
+                    return stay(app, pointed.with(dragging = bar.path, drag_from = at.y, drag_offset = now, down = ""))
+                }
+                page = (bar.height * 0.9).maximum(1.0)
+                paged = if at.y < thumb.y { now - page } else { now + page }
+                kept = paged.maximum(0.0).minimum(bar.scroll)
+                return stay(app, pointed.with(offsets = desk.offsets.with(bar.path, kept), down = ""))
+            }
+            found = pressable_at(hits, at)
             // A click outside an open list or menu only closes it.
             if desk.opened != "" {
                 inside = found? { found.path.starts_with(desk.opened) } else { false }
@@ -3942,6 +4537,10 @@ private fun felt_moved<S, M>(
             }
         }
         Felt.Up { at } => {
+            match desk.dragging {
+                none => {}
+                _ => return stay(app, desk.with(pointer = at, down = "", dragging = none))
+            }
             found = pressable_at(laid_out(app, desk).hits, at)
             released = desk.with(pointer = at, down = "")
             found? {
@@ -4011,6 +4610,22 @@ private fun tipped_at<M>(hits: List<Hit<M>>, point: Point) -> Hit<M>? {
 
 private fun pointer_moved<S, M>(app: App<S, M>, desk: Desk<S>, at: Point) -> Moved<Desk<S>, Felt<M>> {
     moved = desk.with(pointer = at)
+    // Dragging a scrolling area's thumb: the content follows, as far as
+    // the thumb moved along its bar.
+    dragged = desk.dragging
+    dragged? {
+        found = scroller_by(laid_out(app, desk).hits, dragged)
+        return found? {
+            thumb = bar_thumb(found, desk.drag_offset)
+            travel = (found.height - thumb.height).maximum(1.0)
+            offset = (desk.drag_offset + (at.y - desk.drag_from) * found.scroll / travel)
+                .maximum(0.0)
+                .minimum(found.scroll)
+            stay(app, moved.with(offsets = desk.offsets.with(dragged, offset)))
+        } else {
+            stay(app, moved.with(dragging = none))
+        }
+    }
     // Dragging a slider.
     if desk.down == "" {
         return stay(app, moved)
@@ -4273,7 +4888,7 @@ private fun caret_at<M>(hit: Hit<M>, text: String, lines: Int, point: Point) -> 
     }
     start = rows.slice(0, index).fold(0, before)
     fun nearest(found: Pair<Int, Float>, column: Int) -> Pair<Int, Float> {
-        x = hit.text_x + text_size(line.slice(0, column), size = hit.size).width
+        x = hit.text_x + text_size(line.slice(0, column), size = hit.size, crisp = hit.crisp).width
         away = (x - point.x).absolute()
         if away < found.second { column -> away } else { found }
     }
@@ -4726,6 +5341,8 @@ private class Hit<M> {
     size: Float = 16.0
     line_height: Float = 1.5
     option: Int = -1
+    // Its text is crisp (an app with a `canvas`).
+    crisp: Bool = false
 
     // Whether it takes clicks and the keyboard's focus.
     fun takes() -> Bool {
@@ -4777,12 +5394,67 @@ private fun hit_by<M>(hits: List<Hit<M>>, path: String) -> Hit<M>? {
     hits.filter(fits).first()
 }
 
+// The scrolling widget at `path`.
+private fun scroller_by<M>(hits: List<Hit<M>>, path: String) -> Hit<M>? {
+    fun fits(hit: Hit<M>) -> Bool {
+        hit.path == path && hit.scroll > 0.0
+    }
+    hits.filter(fits).first()
+}
+
 // The innermost scrolling widget under `point`.
 private fun scroller_at<M>(hits: List<Hit<M>>, point: Point) -> Hit<M>? {
     fun fits(hit: Hit<M>) -> Bool {
         hit.holds(point) && hit.scroll > 0.0
     }
     hits.filter(fits).last()
+}
+
+// A scrolling area's bar: its thumb, at the right edge, as long as the
+// share of the content that shows, where the offset puts it. The pointer
+// takes it in the last `bar_reach()` pixels of the area.
+private fun bar_thumb<M>(hit: Hit<M>, offset: Float) -> Area {
+    content = hit.height + hit.scroll
+    long = (hit.height * hit.height / content.maximum(1.0)).maximum(24.0).minimum(hit.height)
+    travel = (hit.height - long).maximum(0.0)
+    share = if hit.scroll > 0.0 { (offset / hit.scroll).maximum(0.0).minimum(1.0) } else { 0.0 }
+    Area(hit.x + hit.width - bar_reach(), hit.y + travel * share, bar_reach(), long)
+}
+
+// How far from its right edge a scrolling area's bar takes the pointer.
+private fun bar_reach() -> Float {
+    12.0
+}
+
+// Whether the pointer at `point` is on the bar of the scrolling area
+// `hit`.
+private fun on_bar<M>(hit: Hit<M>, point: Point) -> Bool {
+    hit.scroll > 0.0 &&
+        point.x >= hit.x + hit.width - bar_reach() &&
+        point.x < hit.x + hit.width &&
+        point.y >= hit.y &&
+        point.y < hit.y + hit.height
+}
+
+// The innermost scrolling area whose bar is under `point`.
+private fun bar_at<M>(hits: List<Hit<M>>, point: Point) -> Hit<M>? {
+    fun fits(hit: Hit<M>) -> Bool {
+        on_bar(hit, point)
+    }
+    hits.filter(fits).last()
+}
+
+// The bar of a scrolling area that does not show all it holds: a thin
+// rounded thumb, wider and darker under the pointer or dragged.
+private fun bar_drawings<M>(hit: Hit<M>, offset: Float, scope: Scope) -> List<Drawing<Felt<M>>> {
+    if hit.scroll <= 0.0 || hit.height <= 0.0 {
+        return []
+    }
+    thumb = bar_thumb(hit, offset)
+    lit = on_bar(hit, scope.pointer) || scope.dragging == hit.path
+    across = if lit { 8.0 } else { 6.0 }
+    color = painted(scope.theme.on_surface, scope.theme, if lit { 0.55 } else { 0.35 })
+    [plain_rectangle(thumb.x + thumb.width - across - 2.0, thumb.y + 2.0, across, (thumb.height - 4.0).maximum(0.0), across / 2.0, color)]
 }
 
 // What the window shows: its drawings, and the boxes clicks and the wheel
@@ -4800,6 +5472,9 @@ private class Laid<M> {
     // Every widget's box, parents before what they hold, for screen
     // readers (see `access_text`).
     boxes: List<Hit<M>> = []
+    // The look of each widget with a transition or an animation, by path,
+    // before it moves (see `looks_moved`).
+    looks: List<Pair<String, Style>> = []
 
     fun then(more: Laid<M>) -> Laid<M> {
         Laid(
@@ -4809,6 +5484,7 @@ private class Laid<M> {
             self.over_hits + more.over_hits,
             self.modal || more.modal,
             self.boxes + more.boxes,
+            self.looks + more.looks,
         )
     }
 }
@@ -4846,6 +5522,13 @@ private class Scope {
     // Where the content of the widget holding this one ends: a sticky
     // widget goes no lower.
     holder_bottom: Float = 1000000000.0
+    // The scrolling area whose bar is dragged, by its path.
+    dragging: String? = none
+    // The animations' clock, the widgets changing look and the looks last
+    // laid out (see `Desk`).
+    clock: Float = 0.0
+    motions: Map<String, Motion> = Map()
+    looks: Map<String, Looked> = Map()
 }
 
 // What a widget passes on to the widgets inside it: its text's look, and
@@ -4866,6 +5549,9 @@ private class Pen {
     case: TextCase = TextCase.AsWritten
     // Shadows under the letters.
     glows: List<Shadow> = []
+    // Crisp text, for an app with a `canvas` (see `graphics`'s
+    // `TextStyle.crisp`).
+    crisp: Bool = false
 }
 
 // Text as a pen shows it: in capitals, small letters or capitalized.
@@ -4904,6 +5590,10 @@ private fun laid_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
         desk.submenu,
         desk.composing,
         Area(0.0, 0.0, desk.size.width, desk.size.height),
+        dragging = desk.dragging,
+        clock = desk.clock,
+        motions = desk.motions,
+        looks = desk.looks,
     )
     // (Through an optional, so that the pen's alignment can be any.)
     unset: TextAlign? = none
@@ -4917,6 +5607,7 @@ private fun laid_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
         1.5,
         start,
         1.0,
+        crisp = app.canvas? { true } else { false },
     )
     window = desk.size
     // On a phone, the widgets stay inside the safe area (out of the status
@@ -4947,9 +5638,10 @@ private fun laid_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
     under: List<Hit<M>> = if floating.modal { [] } else { [window_hit] + floating.hits }
     all_hits = under + floating.over_hits
     Laid(
-        floating.drawings + floating.over + tip_drawings(all_hits, desk, pen, theme),
+        floating.drawings + bar_drawings(window_hit, offset, scope) + floating.over + tip_drawings(all_hits, desk, pen, theme),
         all_hits,
         boxes = [window_hit] + floating.boxes,
+        looks = floating.looks,
     )
 }
 
@@ -5149,6 +5841,7 @@ private fun pen_of<M>(ui: Ui<M>, style: Style, pen: Pen) -> Pen {
         style.letter_spacing ?? pen.spacing,
         style.text_case ?? pen.case,
         style.text_shadows ?? pen.glows,
+        pen.crisp,
     )
 }
 
@@ -5331,7 +6024,7 @@ private fun measure<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, room: Fl
     if is_target(ui) {
         return measure(fallback_of(ui), pen, scope, path, room)
     }
-    style = styled(ui, pen, scope)
+    style = moving(styled(ui, pen, scope), path, scope)
     inner_pen = pen_of(ui, style, pen)
     edges = edges_of(ui, style, inner_pen)
     margin = pixels(style.margin, 0.0)
@@ -5507,11 +6200,11 @@ private fun wrapped(sizes: List<Size>, room: Float, gap: Float) -> List<List<Siz
 // wrapped.
 private fun words_size(written: String, pen: Pen, room: Float) -> Size {
     text = cased(written, pen)
-    natural = text_size(text, size = pen.size, line_height = pen.line_height, spacing = pen.spacing)
+    natural = text_size(text, size = pen.size, crisp = pen.crisp, line_height = pen.line_height, spacing = pen.spacing)
     if natural.width <= room {
         natural
     } else {
-        wrapped = text_size(text, size = pen.size, width = room, line_height = pen.line_height, spacing = pen.spacing)
+        wrapped = text_size(text, size = pen.size, crisp = pen.crisp, width = room, line_height = pen.line_height, spacing = pen.spacing)
         Size(room, wrapped.height)
     }
 }
@@ -5548,12 +6241,14 @@ private fun place<M>(
     if is_target(ui) {
         return place(fallback_of(ui), pen, scope, path, x, y, width, height)
     }
-    base = styled(ui, pen, scope)
+    unmoved = styled(ui, pen, scope)
     // A widget setting the accent color lays itself out again with it.
-    match accent_scope(base, scope) {
+    match accent_scope(unmoved, scope) {
         none => {}
         accented => return place(ui, pen, accented, path, x, y, width, height)
     }
+    // As it shows now, partway through a transition or an animation.
+    base = moving(unmoved, path, scope)
     margin = pixels(base.margin, 0.0)
     left = x + margin
     top = y + margin
@@ -5576,8 +6271,15 @@ private fun place<M>(
         })
     held = over && scope.down == path && path != ""
     // Hover and press change how a widget is painted, not where it is.
-    hovered = if over && enabled { base.merge(base.hover ?? Style()) } else { base }
-    style = if held && enabled { hovered.merge(base.pressed ?? Style()) } else { hovered }
+    hovered = if over && enabled { unmoved.merge(unmoved.hover ?? Style()) } else { unmoved }
+    target = if held && enabled { hovered.merge(unmoved.pressed ?? Style()) } else { hovered }
+    style = moving(target, path, scope)
+    // The look a transition or an animation follows.
+    followed: List<Pair<String, Style>> = if is_set(target.transition) || is_set(target.appear) || is_set(target.animation) {
+        [path -> target]
+    } else {
+        []
+    }
     inner_pen = pen_of(ui, style, pen)
     theme = scope.theme
     opacity = inner_pen.opacity
@@ -5681,7 +6383,7 @@ private fun place<M>(
     }
     no_boxes: List<Hit<M>> = []
     boxes = if seen { [Hit(path, left, top, across, down, look.clicked, link, 0.0, ui)] } else { no_boxes }
-    own = Laid(shadow + boxed + outlined + ring, hits, boxes = boxes)
+    own = Laid(shadow + boxed + outlined + ring, hits, boxes = boxes, looks = followed)
     edges = edges_of(ui, base, inner_pen)
     inner_x = left + edges.left
     inner_y = top + edges.top
@@ -5783,10 +6485,11 @@ private fun place<M>(
             inner_height,
         )
     }
-    drawn = match style.saturation {
+    painted_all = match style.saturation {
         none => own.then(inside)
         amount => saturated(own.then(inside), amount)
     }
+    drawn = transformed(painted_all, style, left, top, across, down)
     match style.sticky {
         none => drawn
         offset => stuck(drawn, offset.to_float(), top, down, scope)
@@ -5834,6 +6537,48 @@ private fun stuck<M>(laid: Laid<M>, offset: Float, top: Float, height: Float, sc
         (laid.hits + laid.over_hits).map(lowered),
         laid.modal,
         laid.boxes.map(lowered),
+        laid.looks,
+    )
+}
+
+// A widget's drawings moved by its `shift_x` and `shift_y`, and scaled and
+// turned around the middle of its box (`left`, `top`, `across`, `down`);
+// the boxes clicks find moved and scaled with them (not turned).
+private fun transformed<M>(laid: Laid<M>, style: Style, left: Float, top: Float, across: Float, down: Float) -> Laid<M> {
+    dx = (style.shift_x ?? 0).to_float()
+    dy = (style.shift_y ?? 0).to_float()
+    scale = style.scale ?? 1.0
+    turn = (style.rotate ?? 0.0) * 3.141592653589793 / 180.0
+    if dx == 0.0 && dy == 0.0 && scale == 1.0 && turn == 0.0 {
+        return laid
+    }
+    middle_x = left + across / 2.0
+    middle_y = top + down / 2.0
+    fun placed(drawings: List<Drawing<Felt<M>>>) -> List<Drawing<Felt<M>>> {
+        if drawings.is_empty() {
+            return drawings
+        }
+        inner = Drawing.Group(Place(-middle_x, -middle_y), drawings)
+        [Drawing.Group(Place(middle_x + dx, middle_y + dy, turn, scale), [inner])]
+    }
+    fun moved(hit: Hit<M>) -> Hit<M> {
+        hit.with(
+            x = middle_x + dx + (hit.x - middle_x) * scale,
+            y = middle_y + dy + (hit.y - middle_y) * scale,
+            width = hit.width * scale,
+            height = hit.height * scale,
+            text_x = middle_x + dx + (hit.text_x - middle_x) * scale,
+            text_y = middle_y + dy + (hit.text_y - middle_y) * scale,
+        )
+    }
+    Laid(
+        placed(laid.drawings),
+        laid.hits.map(moved),
+        placed(laid.over),
+        laid.over_hits.map(moved),
+        laid.modal,
+        laid.boxes.map(moved),
+        laid.looks,
     )
 }
 
@@ -5848,6 +6593,7 @@ private fun saturated<M>(laid: Laid<M>, amount: Float) -> Laid<M> {
         laid.over_hits,
         laid.modal,
         laid.boxes,
+        laid.looks,
     )
 }
 
@@ -6127,8 +6873,16 @@ private fun words_drawings<M>(
         TextAlign.End => Lined.Right
         _ => Lined.Left
     }
-    style = TextStyle(pen.size, none, align, pen.line_height, slant = if pen.italic { 0.2 } else { 0.0 }, spacing = pen.spacing)
-    natural = text_size(text, size = pen.size, line_height = pen.line_height, spacing = pen.spacing)
+    style = TextStyle(
+        pen.size,
+        none,
+        align,
+        pen.line_height,
+        slant = if pen.italic { 0.2 } else { 0.0 },
+        spacing = pen.spacing,
+        crisp = pen.crisp,
+    )
+    natural = text_size(text, size = pen.size, crisp = pen.crisp, line_height = pen.line_height, spacing = pen.spacing)
     one_line = natural.width <= width
     written = Drawing.Text(text, x, y, style, width, color, no_clicks)
     // Bold: the same text again, a little to the right (the window's font
@@ -6268,12 +7022,13 @@ private fun laid_items<M>(
             )
             scroller = Hit(path, x, y, width, height, [], "", room, ui)
             Laid(
-                [Drawing.Clip(Area(x, y, width, height), laid.drawings)],
+                [Drawing.Clip(Area(x, y, width, height), laid.drawings)] + bar_drawings(scroller, offset, scope),
                 [scroller] + laid.hits,
                 laid.over,
                 laid.over_hits,
                 laid.modal,
                 laid.boxes,
+                laid.looks,
             )
         }
         Kind.Grid => grid_items(ui, entries, style, pen, scope, x, y, width, gap)
@@ -6669,12 +7424,13 @@ private fun lazy_laid<M>(
             laid = (first..last + 1).fold(nothing_laid(shown_items(ui, path, scope)), one)
             scroller = Hit(path, x, y, width, height, [], "", room, ui)
             Laid(
-                [Drawing.Clip(Area(x, y, width, height), laid.drawings)],
+                [Drawing.Clip(Area(x, y, width, height), laid.drawings)] + bar_drawings(scroller, offset, scope),
                 [scroller] + laid.hits,
                 laid.over,
                 laid.over_hits,
                 laid.modal,
                 laid.boxes,
+                laid.looks,
             )
         }
         _ => nothing_laid(shown_items(ui, path, scope))
@@ -6821,7 +7577,7 @@ private fun menu_laid<M>(
     start: Justify = Justify.Start
     laid = column_items(entries, pen, scope, left, top + 4.0, across, inner, 0.0, stretch, start, 0)
     panel = panel_drawings(left, top, across, inner + 8.0, theme, pen.opacity)
-    own.then(Laid([], [], panel + laid.drawings + laid.over, laid.hits + laid.over_hits, boxes = laid.boxes))
+    own.then(Laid([], [], panel + laid.drawings + laid.over, laid.hits + laid.over_hits, boxes = laid.boxes, looks = laid.looks))
 }
 
 // A dialog or a toast, over the window.
@@ -6858,6 +7614,7 @@ private fun layer_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String) -> La
                         [backdrop, blocker] + laid.hits + laid.over_hits,
                         true,
                         [backdrop] + laid.boxes,
+                        laid.looks,
                     )
                 }
                 _ => {
@@ -6876,7 +7633,7 @@ private fun layer_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String) -> La
                     top = window.height - 24.0 - size.height
                     laid = place(panel, pen, scope, path, left, top, size.width, size.height)
                     hit = Hit(path, left, top, size.width, size.height, closed, "", 0.0, ui)
-                    Laid([], [], laid.drawings + laid.over, [hit] + laid.hits + laid.over_hits, boxes = [hit] + laid.boxes)
+                    Laid([], [], laid.drawings + laid.over, [hit] + laid.hits + laid.over_hits, boxes = [hit] + laid.boxes, looks = laid.looks)
                 }
             }
         }
@@ -6940,11 +7697,11 @@ private fun rich_flow<M>(
         }
         if text == " " {
             // A space moves on; only code and links show it.
-            gap = text_size(" ", size = pen.size).width
+            gap = text_size(" ", size = pen.size, crisp = pen.crisp).width
             return flow.with(x = flow.x + gap)
         }
         span = spans.get(token.first) ?? Span("")
-        wide = text_size(text, size = pen.size).width
+        wide = text_size(text, size = pen.size, crisp = pen.crisp).width
         wraps = !starting && text != " " && flow.x + wide > left + width
         x = if wraps { left } else { flow.x }
         y = if wraps { flow.y + line } else { flow.y }
@@ -7011,7 +7768,7 @@ private fun plain_rectangle<M>(x: Float, y: Float, width: Float, height: Float, 
 // Text on lines as written (no wrapping), its top left at (`x`, `y`).
 private fun raw_text<M>(text: String, pen: Pen, color: Color, x: Float, y: Float) -> Drawing<Felt<M>> {
     no_clicks: List<Click<Felt<M>>> = []
-    Drawing.Text(text, x, y, TextStyle(pen.size, none, Lined.Left, pen.line_height), none, color, no_clicks)
+    Drawing.Text(text, x, y, TextStyle(pen.size, none, Lined.Left, pen.line_height, crisp = pen.crisp), none, color, no_clicks)
 }
 
 // A text field or area: its label, its box with the text (or the
@@ -7054,7 +7811,7 @@ private fun field_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, x: Fl
                 before = shown.slice(0, index)
                 row = before.split("\n")
                 last = row.last() ?? ""
-                Point(text_size(last, size = pen.size).width, (row.length() - 1).to_float() * tall)
+                Point(text_size(last, size = pen.size, crisp = pen.crisp).width, (row.length() - 1).to_float() * tall)
             }
             caret_at_place = place_of(caret)
             shift = if focused && lines == 1 { (caret_at_place.x - inner + 2.0).maximum(0.0) } else { 0.0 }
@@ -7076,8 +7833,8 @@ private fun field_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, x: Fl
                 to = high.minimum(end)
                 index = found.second.length()
                 boxes = if focused && to > from {
-                    left = text_size(row.slice(0, from - start), size = pen.size).width
-                    right = text_size(row.slice(0, to - start), size = pen.size).width
+                    left = text_size(row.slice(0, from - start), size = pen.size, crisp = pen.crisp).width
+                    right = text_size(row.slice(0, to - start), size = pen.size, crisp = pen.crisp).width
                     found.second.append(plain_rectangle(text_x + left, text_y + row_of(shown, start) * tall, right - left, tall, 0.0, painted(theme.primary, theme, 0.25)))
                 } else {
                     found.second
@@ -7089,7 +7846,7 @@ private fun field_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, x: Fl
             // What an input method composes, not typed yet: at the caret,
             // underlined, over the text after it.
             composing = if focused { scope.composing } else { "" }
-            composed_width = if composing != "" { text_size(composing, size = pen.size).width } else { 0.0 }
+            composed_width = if composing != "" { text_size(composing, size = pen.size, crisp = pen.crisp).width } else { 0.0 }
             composed: List<Drawing<Felt<M>>> = if composing != "" {
                 left = text_x + caret_at_place.x
                 top = text_y + caret_at_place.y
@@ -7113,7 +7870,7 @@ private fun field_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, x: Fl
                 []
             }
             no_taps: List<Tap<M>> = []
-            hit = Hit(path, x, box_y, width, parts.box, no_taps, "", 0.0, ui, text_x, text_y, pen.size, pen.line_height)
+            hit = Hit(path, x, box_y, width, parts.box, no_taps, "", 0.0, ui, text_x, text_y, pen.size, pen.line_height, crisp = pen.crisp)
             Laid(titled + [box, cut] + mistake, [hit])
         }
         _ => nothing_laid(shown_items(ui, path, scope))

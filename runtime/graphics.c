@@ -110,7 +110,7 @@ enum {
     GRAPHICS_PLANE = 22,      // model material(9) width depth
     GRAPHICS_MESH = 23,       // model material(9) count points(3 * count) triangles indices(3 * triangles)
     GRAPHICS_MODEL = 24,      // model tint(4) file pick
-    GRAPHICS_LABEL = 25,      // model color(4) font size align line_height pick count bytes(count)
+    GRAPHICS_LABEL = 25,      // model color(4) font size align line_height crisp pick count bytes(count)
     GRAPHICS_SUN = 30,        // direction(3) color(3) intensity
     GRAPHICS_LAMP = 31,       // model color(3) intensity range
     GRAPHICS_QUIT = 100,
@@ -2459,6 +2459,10 @@ typedef struct GraphicsText3D {
     double center[3];
     const double *color;
     double box_width, box_height;
+    // Crisp: the center in clip space, and the box's top left corner and
+    // the surface's size, in its pixels.
+    double clip[4];
+    double left, top, surface_width, surface_height;
 } GraphicsText3D;
 
 // A glyph of a 3D label: facing the eye, the label's box centered on its
@@ -2493,6 +2497,80 @@ static void graphics_glyph_3d(void *context, const GraphicsGlyph *glyph, const d
             vertex.clip[row] = matrix[row] * world[0] + matrix[4 + row] * world[1] +
                                matrix[8 + row] * world[2] + matrix[12 + row] * world[3];
         }
+        graphics_vertex(at->frame, &vertex);
+    }
+}
+
+// A point of the world in clip space, through the camera.
+static void graphics_clip_of(const GraphicsCamera *camera, const double world[3], double clip[4]) {
+    const double *matrix = camera->view_projection;
+    for (int row = 0; row < 4; row++) {
+        clip[row] = matrix[row] * world[0] + matrix[4 + row] * world[1] +
+                    matrix[8 + row] * world[2] + matrix[12 + row];
+    }
+}
+
+// Readies a crisp 3D label: its size becomes the pixels to the em that its
+// metres cover at its center (as far from the eye as the center is), and
+// its box is placed around the center on whole pixels of the surface
+// (`width` by `height`). False when the center is behind the eye.
+static bool graphics_crisp_label(GraphicsText3D *at, GraphicsText *text, double width,
+                                 double height) {
+    graphics_clip_of(at->camera, at->center, at->clip);
+    if (at->clip[3] <= 1e-9) {
+        return false;
+    }
+    double above[3];
+    for (int axis = 0; axis < 3; axis++) {
+        above[axis] = at->center[axis] + at->camera->upward[axis] * text->size;
+    }
+    double raised[4];
+    graphics_clip_of(at->camera, above, raised);
+    double center_y = (1.0 - at->clip[1] / at->clip[3]) / 2.0 * height;
+    double raised_y = raised[3] > 1e-9 ? (1.0 - raised[1] / raised[3]) / 2.0 * height : center_y;
+    text->size = fabs(center_y - raised_y);
+    text->crisp = true;
+    graphics_text_walk(text, NULL, NULL, &at->box_width, &at->box_height);
+    double center_x = (at->clip[0] / at->clip[3] + 1.0) / 2.0 * width;
+    at->left = round(center_x - at->box_width / 2.0);
+    at->top = round(center_y - at->box_height / 2.0);
+    at->surface_width = width;
+    at->surface_height = height;
+    return true;
+}
+
+// A glyph of a crisp 3D label: a pixelated image on whole pixels of the
+// surface, as deep as the label's center (4: drawn as 3, its empty pixels
+// left out, so that they hide nothing behind them).
+static void graphics_glyph_crisp_3d(void *context, const GraphicsGlyph *glyph,
+                                    const double box[5]) {
+    GraphicsText3D *at = context;
+    double placed[4] = {at->left + box[0], at->top + box[1], box[2], box[3]};
+    double corners[4][4];
+    graphics_glyph_corners(glyph, placed, corners);
+    // Counterclockwise as the eye sees it (y up), as `graphics_glyph_3d`.
+    static const int order[6] = {0, 2, 1, 0, 3, 2};
+    double w = at->clip[3];
+    for (int index = 0; index < 6; index++) {
+        const double *corner = corners[order[index]];
+        GraphicsVertex vertex = {
+            .color = {at->color[0], at->color[1], at->color[2], at->color[3]},
+            .u = corner[2],
+            .v = corner[3],
+            .textured = 4.0,
+            .emissive = 1.0,
+            .shininess = 1.0,
+        };
+        for (int axis = 0; axis < 3; axis++) {
+            vertex.world[axis] = at->center[axis];
+        }
+        graphics_cross(at->camera->side, at->camera->upward, vertex.normal);
+        // Kept at the center's w: the same depth, and no perspective
+        // across the label.
+        vertex.clip[0] = (corner[0] / at->surface_width * 2.0 - 1.0) * w;
+        vertex.clip[1] = (1.0 - corner[1] / at->surface_height * 2.0) * w;
+        vertex.clip[2] = at->clip[2];
+        vertex.clip[3] = w;
         graphics_vertex(at->frame, &vertex);
     }
 }
@@ -3151,35 +3229,46 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             at += 22;
             break;
         case GRAPHICS_LABEL: {
-            GRAPHICS_NEED(26);
-            int64_t count = (int64_t)list[at + 25];
-            GRAPHICS_NEED(26 + count);
+            GRAPHICS_NEED(27);
+            int64_t count = (int64_t)list[at + 26];
+            GRAPHICS_NEED(27 + count);
             if (scene >= 0) {
                 const double *model = list + at;
                 double values[5] = {list[at + 20], list[at + 21], -1.0, list[at + 22],
                                     list[at + 23]};
                 char *kept = NULL;
-                GraphicsText text = graphics_text_read(values, count, list + at + 26, &kept);
-                frame->pick = (int32_t)list[at + 24];
+                GraphicsText text = graphics_text_read(values, count, list + at + 27, &kept);
+                frame->pick = (int32_t)list[at + 25];
                 GraphicsText3D drawn = {.frame = frame, .camera = &camera, .color = list + at + 16};
                 for (int axis = 0; axis < 3; axis++) {
                     drawn.center[axis] = model[12 + axis];
                 }
-                // Measured first: glyphs are placed around the box's center.
-                graphics_text_walk(&text, NULL, NULL, &drawn.box_width, &drawn.box_height);
-                if (frame->picking) {
+                GraphicsGlyphAt glyph_at = graphics_glyph_3d;
+                bool shown = true;
+                if (list[at + 24] != 0.0) {
+                    // Crisp: at the whole pixels to the em it covers where
+                    // it stands, placed on whole pixels of the surface.
+                    shown = graphics_crisp_label(&drawn, &text, width, height);
+                    glyph_at = graphics_glyph_crisp_3d;
+                } else {
+                    // Measured first: glyphs are placed around the box's
+                    // center.
+                    graphics_text_walk(&text, NULL, NULL, &drawn.box_width, &drawn.box_height);
+                }
+                if (!shown) {
+                    // Behind the eye: nothing to draw.
+                } else if (frame->picking) {
                     // A click anywhere on the label's box finds it.
                     static const GraphicsGlyph whole = {.width = 1, .height = 1};
                     double box[5] = {0, 0, drawn.box_width, drawn.box_height, 0};
-                    graphics_glyph_3d(&drawn, &whole, box);
+                    glyph_at(&drawn, &whole, box);
                 } else {
                     double ignored_width = 0, ignored_height = 0;
-                    graphics_text_walk(&text, graphics_glyph_3d, &drawn, &ignored_width,
-                                       &ignored_height);
+                    graphics_text_walk(&text, glyph_at, &drawn, &ignored_width, &ignored_height);
                 }
                 free(kept);
             }
-            at += 26 + count;
+            at += 27 + count;
             break;
         }
         case GRAPHICS_SUN:
@@ -4312,6 +4401,9 @@ static const char graphics_shader[] =
     "            discard;\n"
     "        }\n"
     "        base = vec4f(in.color.rgb, in.color.a * coverage);\n"
+    "    }\n"
+    "    if (in.surface.z > 3.5 && sampled.a < 0.5) {\n"
+    "        discard;\n"
     "    }\n"
     "    if (scene.eye.w < 0.5 || in.surface.w > 0.5) {\n"
     "        return base;\n"
