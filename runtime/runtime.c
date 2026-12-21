@@ -14123,6 +14123,9 @@ typedef struct BgProcess {
     HANDLE process;
     HANDLE input;
     HANDLE pipes[2];
+    // The signal `stop` (15) or `kill` (9) stands for once it ended the
+    // program, so that `wait` answers as it does on Linux and macOS.
+    int stopped_by;
 #else
     pid_t child;
     int input;
@@ -14872,10 +14875,18 @@ String *destrier_process_control(int64_t number_word, String *operation, String 
         return string_from_c("");
     }
     if (strcmp(what, "stop") == 0 || strcmp(what, "kill") == 0) {
-        // Windows has no polite stop for a program without a window.
-        if (process->answer == NULL) {
-            TerminateProcess(process->process, 1);
+        // Windows has no polite stop for a program without a window: it is
+        // ended, and `wait` reports the signal it stands for.
+        // Marked under the lock before it ends, for a `wait` in another thread.
+        pthread_mutex_lock(&process->lock);
+        if (process->answer == NULL && process->stopped_by == 0 &&
+            WaitForSingleObject(process->process, 0) == WAIT_TIMEOUT) {
+            process->stopped_by = strcmp(what, "stop") == 0 ? 15 : 9;
+            if (!TerminateProcess(process->process, 1)) {
+                process->stopped_by = 0;
+            }
         }
+        pthread_mutex_unlock(&process->lock);
         return string_from_c("");
     }
     if (process->answer == NULL) {
@@ -14896,12 +14907,18 @@ String *destrier_process_control(int64_t number_word, String *operation, String 
         GetExitCodeProcess(process->process, &code);
         CloseHandle(process->process);
         char message[320] = "";
-        if (code != 0) {
-            snprintf(message, sizeof message, "%.256s exited with code %d", process->program,
-                     (int)code);
-        }
         pthread_mutex_lock(&process->lock);
-        bg_answer(process, code == 0 ? "ok" : "exited", (int)code, message);
+        if (process->stopped_by != 0) {
+            snprintf(message, sizeof message, "%.256s was stopped by signal %d",
+                     process->program, process->stopped_by);
+            bg_answer(process, "signal", process->stopped_by, message);
+        } else {
+            if (code != 0) {
+                snprintf(message, sizeof message, "%.256s exited with code %d",
+                         process->program, (int)code);
+            }
+            bg_answer(process, code == 0 ? "ok" : "exited", (int)code, message);
+        }
         pthread_mutex_unlock(&process->lock);
     }
     return destrier_string_new(process->answer, (int64_t)process->answer_length);
