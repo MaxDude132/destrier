@@ -60,9 +60,10 @@ from graphics import Color,
     GradientShape,
     DropShadow
 from graphics import canvas as web_canvas
-from graphics import App as Window, Step as Moved, Command as Order, Align as Lined, Key, Every, KeyPress
+from graphics import App as Window, Step as Moved, Command as Order, Align as Lined, Key, Every, KeyPress, Dropped
 from browser import Html, Attribute, Handler, Page, PageRoute, PageTest, Location, Head, HeadTag
-from browser import Step, Command, Fetched, FormProblem, url_for, html_text
+from browser import Step, Command, Fetched, FormProblem, PickedFile, url_for, html_text
+from browser import on_drop as drop_attribute
 from browser import SocketEvent, open_socket, send_socket, close_socket
 from browser import fetch, upload, after, save, load, remove, persist, persisted, title, language
 from browser import notify_at, cancel_notification, notifications_allowed, ask_notifications
@@ -1788,6 +1789,11 @@ class App<S, M> {
     canvas_whole: Bool = true
     canvas_border: Color = Color(0.0, 0.0, 0.0)
     canvas_grow: Bool = false
+    // Files dropped on the app from the system (a file manager, the
+    // desktop), read whole: their names, their paths (none in a page) and
+    // their bytes. In a page, the app's outermost element has the class
+    // `dragging` while files are dragged over it. Not on phones.
+    on_drop: ((List<PickedFile>) -> M)? = none
 
     // Shows the app and runs it until it is closed.
     fun start() -> () {
@@ -1806,12 +1812,12 @@ class App<S, M> {
     fun page() -> Page<S, M> {
         shown_app = self
         fun shown(state: S) -> Html<M> {
-            canvas_root(shown_app, web_root(shown_app.view(state), shown_app.theme, shown_app.dark_theme))
+            canvas_root(shown_app, dropped_on(web_root(shown_app.view(state), shown_app.theme, shown_app.dark_theme), shown_app.on_drop))
         }
         fun routed(route: Route<S, M>) -> PageRoute<S, M> {
             fun show(state: S, location: Location) -> Html<M>? {
                 found = route.show(state, location)
-                found? { canvas_root(shown_app, web_root(found, shown_app.theme, shown_app.dark_theme)) } else { none }
+                found? { canvas_root(shown_app, dropped_on(web_root(found, shown_app.theme, shown_app.dark_theme), shown_app.on_drop)) } else { none }
             }
             PageRoute(route.path, show)
         }
@@ -1849,6 +1855,15 @@ class AppTest<S, M> {
         match self.app.on_back {
             none => self
             message => self.send(message)
+        }
+    }
+
+    // The app after `files` were dropped on it (`on_drop`; unchanged
+    // without it).
+    fun drop(files: List<PickedFile>) -> AppTest<S, M> {
+        match self.app.on_drop {
+            none => self
+            make => self.send(make(files))
         }
     }
 
@@ -2536,6 +2551,17 @@ private fun canvas_root<S, M>(app: App<S, M>, root: Html<M>) -> Html<M> {
         }
     } else {
         root
+    }
+}
+
+// The app's outermost element, taking dropped files when the app does.
+private fun dropped_on<M>(html: Html<M>, make: ((List<PickedFile>) -> M)?) -> Html<M> {
+    match make {
+        none => html
+        given => match html {
+            Html.Element { tag, attributes, children } => Html.Element(tag, attributes.append(drop_attribute(given)), children)
+            _ => html
+        }
     }
 }
 
@@ -3636,6 +3662,16 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
         none => none
         message => of_app(app, Felt.Message(message))
     }
+    fun dropped(given: Dropped) -> Felt<M> {
+        match app.on_drop {
+            none => Felt.Started
+            make => of_app(app, Felt.Message(make(given.files)))
+        }
+    }
+    dropping: ((Dropped) -> Felt<M>)? = match app.on_drop {
+        none => none
+        _ => dropped
+    }
     window = Window(
         first,
         draw,
@@ -3666,6 +3702,7 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
         canvas_whole = app.canvas_whole,
         canvas_border = app.canvas_border,
         canvas_grow = app.canvas_grow,
+        on_drop = dropping,
     )
     window.start()
 }

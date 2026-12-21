@@ -469,6 +469,10 @@ Italic text leans (the window's font has no italic face). A widget's `tooltip` s
 
 `App(..., canvas = Size(180.0, 320.0))` lays the app out on a canvas of that many art pixels, as graphics apps do (see [Pixel art](graphics.md#pixel-art)): the window opens at the largest whole multiple of it that fits 960 by 720 and shows it scaled up by the largest whole number that fits (any scale with `canvas_whole = false`), in its middle, the rest in `canvas_border`; with `canvas_grow = true` the canvas grows to fill the window at that scale. Every size in the styles is in art pixels, the widgets' text is crisp (each letter at a whole size, without smoothing, on whole art pixels), and clicks land on the canvas. In a page, the app's root is as big as the canvas and the page's script scales it the same way, the page around it in `canvas_border`; the browser draws its text (smooth, at the scaled size), and `narrow` and `wide` still follow the browser's window.
 
+### Dropped files
+
+`App(..., on_drop = Msg.Dropped)` takes files dropped on the app from a file manager or the desktop, in a window and in a page: the message gets a `List<PickedFile>`, each with its `name`, its `bytes` (read whole) and, in a window, its full `path` (`""` in a page, where the browser gives none). In a page the app's outermost element has the class `dragging` while files are dragged over it. An `AppTest`'s `drop(files)` sends it (`PickedFile("notes.txt", "hello".to_bytes())`). Phones send none.
+
 ### On phones
 
 Bundled for [Android or iOS](../tools/phones.md), the app fills the screen, and its widgets stay inside the screen's safe area (out of the status bar, the notch and the home indicator) while its background fills it all. `App(..., on_back = Msg.Back)` takes Android's back button: it sends that message instead of leaving the app (an `AppTest`'s `back()` sends it). `notify_at(id, at, title, body)`, `cancel_notification(id)`, `notifications_allowed(done)` and `ask_notifications(done)` schedule local notifications, shown while the app is not running too; in a page they show while it is open.
