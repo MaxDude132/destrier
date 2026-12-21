@@ -1355,9 +1355,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ],
             "regex_error" | "regex_names" => vec!["pattern".into()],
             "hash_run" => vec!["algorithm".into(), "secret".into(), "data".into()],
-            "server_state" | "security_run" | "mail_run" | "log_run" => {
+            "server_state" | "security_run" | "mail_run" | "log_run" | "socket_run" => {
                 vec!["operation".into(), "arguments".into()]
             }
+            "socket_messages" => vec!["arguments".into()],
             "server_stream" => vec!["connection".into(), "text".into()],
             "redis_run" => vec![
                 "target".into(),
@@ -2082,13 +2083,27 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::List(Rc::new(CType::String)),
                 }
             }
-            short @ ("server_state" | "security_run" | "mail_run" | "log_run") => {
+            "socket_messages" => {
+                let [arguments] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
+                let info = self.type_info(&CType::String)?;
+                let result = self.call_runtime_value(
+                    "destrier_socket_messages",
+                    &[arguments.value, info.into()],
+                )?;
+                self.release(arguments.value, &CType::String)?;
+                Value {
+                    value: result,
+                    ty: CType::Generator(Rc::new(CType::String)),
+                }
+            }
+            short @ ("server_state" | "security_run" | "mail_run" | "log_run" | "socket_run") => {
                 let [operation, arguments] =
                     <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
                 let runtime = match short {
                     "server_state" => "destrier_server_state",
                     "security_run" => "destrier_security_run",
                     "log_run" => "destrier_log_run",
+                    "socket_run" => "destrier_socket_run",
                     _ => "destrier_mail_run",
                 };
                 let result =

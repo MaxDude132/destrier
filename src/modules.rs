@@ -101,6 +101,8 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 28] = [
             "http_close",
             "client_read",
             "client_write",
+            "socket_run",
+            "socket_messages",
         ],
         true,
     ),
