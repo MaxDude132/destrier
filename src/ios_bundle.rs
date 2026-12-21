@@ -424,7 +424,7 @@ fn bundle_in(request: &Request, work: &Path) -> Result<Vec<PathBuf>, String> {
                     )
                 },
             )?;
-            let entitlements = entitlements(&signing.profile, work)?;
+            let entitlements = entitlements(&signing.profile, request.id, work)?;
             for framework in ["SDL3.framework", "wgpu_native.framework"] {
                 codesign(&frameworks.join(framework), &signing.identity, None)?;
             }
@@ -648,7 +648,7 @@ fn compile_icon(icon: &[u8], platform: Platform, app: &Path, work: &Path) -> Res
 
 /// The entitlements the profile grants (its `Entitlements` dictionary),
 /// which the app is signed with.
-fn entitlements(profile: &Path, work: &Path) -> Result<PathBuf, String> {
+fn entitlements(profile: &Path, id: &str, work: &Path) -> Result<PathBuf, String> {
     let decoded = work.join("profile.plist");
     let output = Command::new("security")
         .args(["cms", "-D", "-i"])
@@ -672,7 +672,33 @@ fn entitlements(profile: &Path, work: &Path) -> Result<PathBuf, String> {
     }
     let file = work.join("entitlements.plist");
     std::fs::write(&file, &output.stdout).map_err(|error| error.to_string())?;
+    // A wildcard profile (Xcode's "iOS Team Provisioning Profile: *", the
+    // one a free Personal Team gets) grants `TEAMID.*`: the app is signed
+    // with its own id in its place, as Xcode does, else iOS refuses it.
+    let granted = Command::new("/usr/libexec/PlistBuddy")
+        .args(["-c", "Print :application-identifier"])
+        .arg(&file)
+        .output()
+        .map_err(|error| format!("cannot run PlistBuddy: {error}"))?;
+    if let Some(own) = app_identifier(String::from_utf8_lossy(&granted.stdout).trim(), id) {
+        run(
+            Command::new("/usr/libexec/PlistBuddy")
+                .arg("-c")
+                .arg(format!("Set :application-identifier {own}"))
+                .arg(&file),
+            "PlistBuddy",
+        )?;
+    }
     Ok(file)
+}
+
+/// The app's `application-identifier` when the profile grants a wildcard
+/// (`AB12CD34EF.*`, or `AB12CD34EF.com.example.*`): the team's prefix and
+/// the app's id. `None` when it names one app already.
+fn app_identifier(granted: &str, id: &str) -> Option<String> {
+    let prefix = granted.strip_suffix('*')?;
+    let (team, rest) = prefix.split_once('.')?;
+    Some(format!("{team}.{id}")).filter(|_| id.starts_with(rest))
 }
 
 /// Signs `path` with `identity` (`-` signs ad hoc).
@@ -891,6 +917,26 @@ fn find_named(folder: &Path, name: &str, depth: usize) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wildcard_profiles() {
+        assert_eq!(
+            app_identifier("AB12CD34EF.*", "com.example.tasks").as_deref(),
+            Some("AB12CD34EF.com.example.tasks")
+        );
+        assert_eq!(
+            app_identifier("AB12CD34EF.com.example.*", "com.example.tasks").as_deref(),
+            Some("AB12CD34EF.com.example.tasks")
+        );
+        assert_eq!(
+            app_identifier("AB12CD34EF.org.other.*", "com.example.tasks"),
+            None
+        );
+        assert_eq!(
+            app_identifier("AB12CD34EF.com.example.tasks", "com.example.tasks"),
+            None
+        );
+    }
 
     #[test]
     fn bundle_ids() {
