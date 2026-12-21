@@ -1539,7 +1539,8 @@ pub fn link_program(
         // a bundled app opens no console (DESTRIER_WINDOWS_GUI).
         link.arg("-static");
         // Winsock, and the system's random numbers (Mbed TLS).
-        link.args(["-lws2_32", "-lbcrypt", "-lcrypt32"]);
+        // DNS records for `mongodb+srv://` addresses.
+        link.args(["-lws2_32", "-lbcrypt", "-lcrypt32", "-ldnsapi"]);
         if std::env::var_os("DESTRIER_WINDOWS_GUI").is_some() {
             link.arg("-mwindows");
         }
@@ -1558,6 +1559,7 @@ pub fn link_program(
         // The system checks servers' certificates (tls.c).
         link.args([
             "-ldl",
+            "-lresolv",
             "-framework",
             "Security",
             "-framework",
@@ -1581,7 +1583,8 @@ pub fn link_program(
             link.arg("-Wl,-e,_destrier_ios_start");
         }
     } else {
-        link.arg("-ldl");
+        // `-lresolv`: DNS records for `mongodb+srv://` addresses.
+        link.args(["-ldl", "-lresolv"]);
     }
     let result = link.output().map_err(|error| {
         BuildError::Tool(format!(

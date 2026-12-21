@@ -2161,3 +2161,144 @@ fn redis_vector_index_is_built_at_launch() {
     );
     vector_index_built_at_launch("redis", &location, Some(&reset));
 }
+
+/// A `mongodb+srv://` URL takes one name and no port, and a name with no
+/// SRV records fails, saying so (finding real records needs a DNS server
+/// of the test's own: checked by hand). Android has no SRV lookup.
+#[test]
+fn mongo_srv_addresses_are_checked() {
+    let work = work("mongo_srv");
+    let missing = if std::env::var_os("DESTRIER_RUN_ON_ANDROID").is_some() {
+        "mongodb+srv:// URLs are not supported here"
+    } else {
+        "no SRV records found (_mongodb._tcp.cluster0.destrier.invalid)"
+    };
+    for (name, url, expected) in [
+        (
+            "port",
+            "mongodb+srv://cluster0.example.com:27017/shop",
+            "gives one name and no port",
+        ),
+        (
+            "missing",
+            "mongodb+srv://cluster0.destrier.invalid/shop",
+            missing,
+        ),
+    ] {
+        let program = build(
+            &work,
+            name,
+            &format!(
+                "from sql import mongo, SqlError\n\ndatabase Shop on mongo({url:?}) {{\n    table Item {{\n        name: String\n    }}\n}}\n\n\
+                 match Item.all() {{\n    Failure(problem) => print(\"failed: {{problem}}\")\n    _ => print(\"connected\")\n}}\n"
+            ),
+        );
+        let output = run(&work, &program, 1);
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            printed.contains(expected),
+            "{url}: expected `{expected}`, got:\n{printed}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// With `readPreference=secondary` in the URL, an atomic block that only
+/// reads runs on a secondary, its reads at one snapshot time; with
+/// `secondaryPreferred` and no secondary (CI's replica set of one), it runs
+/// on the primary.
+#[test]
+fn mongo_reading_blocks_use_secondaries() {
+    let mut urls = Vec::new();
+    if let Ok(url) = std::env::var("DESTRIER_MONGO_URL") {
+        let base = url.split('?').next().unwrap_or(&url).to_string();
+        let base = base
+            .rsplit_once('/')
+            .map_or(base.clone(), |(start, _)| start.to_string());
+        urls.push((
+            format!("{base}/destrier_reads?readPreference=secondaryPreferred"),
+            false,
+        ));
+    }
+    if let Ok(url) = std::env::var("DESTRIER_MONGO_SECONDARY_URL") {
+        urls.push((url, true));
+    }
+    if urls.is_empty() {
+        eprintln!("skipped: set DESTRIER_MONGO_URL or DESTRIER_MONGO_SECONDARY_URL");
+        return;
+    }
+    let work = work("mongo_secondaries");
+    for (index, (url, secondary)) in urls.iter().enumerate() {
+        let database = format!(
+            "from sql import mongo, SqlError\n\ndatabase Notes on mongo({url:?}) {{\n    table Note {{\n        text: String\n        size: Int\n    }}\n}}\n\n"
+        );
+        let reset = build(
+            &work,
+            &format!("reset{index}"),
+            &format!(
+                "from sql import mongo, SqlError\n\ndatabase Reset on mongo({url:?}) {{\n}}\n\n\
+                 fun run() -> Unit ! SqlError {{\n    Reset.command(\"\\{{\\\"dropDatabase\\\": 1}}\")!\n}}\n\nrun()!\n"
+            ),
+        );
+        let output = run(&work, &reset, 1);
+        assert!(
+            output.status.success(),
+            "{url}: emptying failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let write = build(
+            &work,
+            &format!("write{index}"),
+            &format!(
+                "{database}fun run() -> Unit ! SqlError {{\n    Note.create(\"a\", 1)!\n    Note.create(\"b\", 2)!\n    Note.create(\"c\", 3)!\n}}\n\nrun()!\n"
+            ),
+        );
+        let read = build(
+            &work,
+            &format!("read{index}"),
+            &format!(
+                "{database}fun show() -> Unit ! SqlError {{\n    atomic {{\n        notes = Note.order_by(Note.size).all()!\n        big = Note.filter(Note.size > 1).all()!\n        print(\"{{notes.length()}} notes, {{big.length()}} big\")\n    }}\n}}\n\nshow()!\n"
+            ),
+        );
+        let output = run(&work, &write, 1);
+        assert!(
+            output.status.success(),
+            "{url}: writing failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // A secondary catches up with the primary a moment later.
+        let mut last = String::new();
+        for _ in 0..100 {
+            let output = Command::new(&read)
+                .current_dir(&work)
+                .env("DESTRIER_CHECK_LEAKS", "1")
+                .env("DESTRIER_MONGO_LOG", "1")
+                .output()
+                .expect("the program runs");
+            let printed = String::from_utf8_lossy(&output.stdout).to_string();
+            let log = String::from_utf8_lossy(&output.stderr).to_string();
+            assert!(output.status.success(), "{url}: reading failed:\n{log}");
+            assert_eq!(
+                log.contains("\"$readPreference\""),
+                *secondary,
+                "{url}: the block ran on the wrong member:\n{log}"
+            );
+            if *secondary {
+                assert!(
+                    log.contains("\"atClusterTime\""),
+                    "{url}: no shared snapshot:\n{log}"
+                );
+                assert!(
+                    !log.contains("startTransaction"),
+                    "{url}: a transaction:\n{log}"
+                );
+            }
+            last = printed;
+            if last.trim() == "3 notes, 2 big" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(last.trim(), "3 notes, 2 big", "{url}");
+    }
+}
