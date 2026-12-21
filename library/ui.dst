@@ -67,6 +67,8 @@ from browser import on_drop as drop_attribute
 from browser import SocketEvent, open_socket, send_socket, close_socket
 from browser import fetch, upload, after, save, load, remove, persist, persisted, title, language
 from browser import notify_at, cancel_notification, notifications_allowed, ask_notifications
+from browser import haptic, share, save_secret, load_secret, remove_secret
+from device import Haptic, SharedFile
 from browser import open_files, save_file
 from browser import go, replace, back
 from browser import set_meta, status, meta, meta_property, stylesheet, icon, script
@@ -5258,6 +5260,11 @@ private fun obeyed<S, M>(
             Command.Notify { .. } => with(notice_order(app, command))
             Command.Unnotify { id } => with(Order.Unnotify(id))
             Command.Notifications { ask, done } => with(Order.Notifications(ask, felt_of_answer(done)))
+            Command.Feel { haptic } => with(Order.Feel(haptic))
+            Command.Share { text, title, files } => with(Order.Share(text, title, files))
+            Command.SaveSecret { key, value } => with(Order.SaveSecret(key, value))
+            Command.LoadSecret { key, done } => with(Order.LoadSecret(key, felt_of(done)))
+            Command.RemoveSecret { key } => with(Order.RemoveSecret(key))
             Command.OpenFiles { kinds, many, done } => with(Order.OpenFiles(kinds, many, felt_of_files(done)))
             Command.SaveFile { name, bytes, done } => with(Order.SaveFile(name, bytes, felt_of_answer(done)))
             Command.Title { text } => with(Order.Title(text))

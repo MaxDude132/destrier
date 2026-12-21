@@ -151,6 +151,8 @@ The browser module's HTML elements (`div`, `h1`, `p`, `button`, `a`, `input`...)
 | `after(milliseconds, message)` | Sends `message` later |
 | `save(key, value)`, `load(key, done)`, `remove(key)` | The browser's local storage; `done(value)` gets a `String?` |
 | `persist(done)`, `persisted(done)` | Ask the browser to keep local storage for good, or read whether it does; `done` gets a `Bool` (see [Graphics](graphics.md)) |
+| `haptic(feel)`, `share(text, title, files)` | A short vibration where the browser has them, and the browser's share sheet (see [The phone's features](device.md)) |
+| `save_secret(key, value)`, `load_secret(key, done)`, `remove_secret(key)` | In a page, local storage as `save` (see [The phone's features](device.md#secrets)) |
 | `title(text)` | Sets the page's title |
 | `set_meta(name, content)` | Sets the head's `<meta>` tag named `name` (`description`, or `og:image` and the other Open Graph properties), adding it if there is none |
 | `language(code)` | Sets the `lang` of the page's `<html>` (`"fr"`, `"pt-BR"`), for a site whose URLs name the language; the HTML rendered ahead (below) gets it too. Without it the page keeps its `Head`'s `language` |

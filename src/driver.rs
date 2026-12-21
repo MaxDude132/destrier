@@ -1582,6 +1582,13 @@ pub fn link_program(
         if std::env::var_os("DESTRIER_IOS_APP").is_some() {
             link.arg("-Wl,-e,_destrier_ios_start");
         }
+        // A simulator app's entitlements (`dst bundle --target
+        // ios-simulator`): the simulator reads them from this section.
+        if let Some(entitlements) = std::env::var_os("DESTRIER_IOS_ENTITLEMENTS") {
+            let mut section = std::ffi::OsString::from("-Wl,-sectcreate,__TEXT,__entitlements,");
+            section.push(entitlements);
+            link.arg(section);
+        }
     } else {
         // `-lresolv`: DNS records for `mongodb+srv://` addresses.
         link.args(["-ldl", "-lresolv"]);
@@ -1893,6 +1900,11 @@ pub fn cache_key(parts: &[&[u8]]) -> u64 {
                 .unwrap_or_default()
                 .as_bytes(),
         );
+        // The entitlements' file (its text is the app's id): another app
+        // is another program.
+        if let Ok(entitlements) = std::env::var("DESTRIER_IOS_ENTITLEMENTS") {
+            key.add(std::fs::read(&entitlements).unwrap_or_default().as_slice());
+        }
     }
     // A program cross-built for Windows is another program.
     if CROSS_WINDOWS.load(std::sync::atomic::Ordering::Relaxed) {

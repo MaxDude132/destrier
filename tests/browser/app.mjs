@@ -242,9 +242,21 @@ const storageApi = persist
 const gamepads = [];
 const rumbles = [];
 const padApi = { getGamepads: () => gamepads };
+// A phone's browser: what `haptic` and `share` asked of it, shown at the
+// end.
+const phoneAsked = [];
+const phoneApi = {
+  vibrate: (pattern) => phoneAsked.push(`vibrate ${JSON.stringify(pattern)}`),
+  canShare: () => true,
+  share: async ({ text, title, files }) => {
+    const names = (files ?? []).map((file) => `${file.name} ${file.type} ${file.size}`);
+    phoneAsked.push(`share ${title ?? ""}|${text ?? ""}|${names.join(",")}`);
+  },
+};
 Object.defineProperty(globalThis, "navigator", {
-  value: drawer === "webgl2" ? { ...storageApi, ...padApi } : {
+  value: drawer === "webgl2" ? { ...storageApi, ...phoneApi, ...padApi } : {
     ...storageApi,
+    ...phoneApi,
     ...padApi,
     gpu: {
       requestAdapter: async () => ({ requestDevice: async () => device }),
@@ -341,4 +353,5 @@ for (const step of JSON.parse(stepsText)) {
   console.log(shown());
 }
 if (stored.size > 0) console.log(`storage ${JSON.stringify(Object.fromEntries(stored))}`);
+for (const asked of phoneAsked) console.log(`phone: ${asked}`);
 if (rumbles.length > 0) console.log(`rumbles ${rumbles.join(", ")}`);

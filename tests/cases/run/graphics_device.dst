@@ -1,0 +1,42 @@
+// The phone's features in a test: `haptic` and `share` left in `run`,
+// secrets kept in the test's `secrets` (`app.test(secrets = ...)`).
+from graphics import App, Scene, Step, Color, haptic, share, save_secret, load_secret, remove_secret
+from device import Haptic, SharedFile
+
+enum Msg {
+    Tap
+    Loaded { value: String? }
+}
+
+class Phone {
+    log: List<String> = []
+}
+
+fun draw(phone: Phone) -> Scene<Msg> {
+    Scene(Color.hex("#000000"), [])
+}
+
+fun update(phone: Phone, message: Msg) -> Step<Phone, Msg> {
+    match message {
+        Msg.Tap => {
+            note = SharedFile("a.txt", "x".to_bytes(), "text/plain")
+            asked = [
+                haptic(Haptic.Failure),
+                share(text = "hi", files = [note]),
+                save_secret("token", "t-2"),
+                load_secret("token", Msg.Loaded),
+                load_secret("old", Msg.Loaded),
+                remove_secret("old"),
+                load_secret("old", Msg.Loaded),
+            ]
+            Step(phone, asked)
+        }
+        Msg.Loaded { value } => Step(phone.with(log = phone.log.append(value ?? "none")))
+    }
+}
+
+none_kept: Map<String, String> = Map()
+tapped = App(Phone(), draw, update).test(secrets = none_kept.with("old", "t-1")).send(Msg.Tap)
+print(tapped.state.log)
+print(tapped.secrets)
+print(tapped.run.length())
