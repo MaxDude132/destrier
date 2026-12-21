@@ -218,7 +218,7 @@ fn every_run_case_prints_the_same_with_probes() {
                             }
                             // The browser module's own cases use the web layer
                             // under widgets, as in tests/cases.rs (spec item 203).
-                            if web_layer_case(&case) {
+                            if web_layer_case(case) {
                                 command.env("DESTRIER_WEB_LAYER", "1");
                             }
                             let output = command
