@@ -626,10 +626,112 @@ function followLinks(root, send) {
   window.addEventListener("popstate", () => send(`url\n${programUrl(new URL(location.href))}`));
 }
 
+// ----- Websockets (`open_socket`) ------------------------------------------------------
+
+// The sockets open, by the URL the program named them with. Each tells the
+// program what happens with `tell`: "opened" and the protocol, "text" and
+// the text, "bytes" and base64, or "closed", the code and the reason.
+const sockets = new Map();
+
+// A path (`/chat`) reaches the page's own server; http(s) URLs mean ws(s).
+function socketAddress(url) {
+  const resolved = new URL(url, location.href);
+  if (resolved.protocol === "http:") resolved.protocol = "ws:";
+  if (resolved.protocol === "https:") resolved.protocol = "wss:";
+  return resolved.href;
+}
+
+function bytesBase64(bytes) {
+  let binary = "";
+  for (let at = 0; at < bytes.length; at += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+  }
+  return btoa(binary);
+}
+
+function socketOpen(url, protocols, tell) {
+  // Opened again: the old socket closes without a word.
+  const old = sockets.get(url);
+  if (old) {
+    old.quiet = true;
+    sockets.delete(url);
+    try {
+      old.socket.close();
+    } catch {}
+  }
+  const entry = { socket: null, waiting: [], quiet: false, failed: "", ended: false };
+  try {
+    entry.socket = new WebSocket(socketAddress(url), protocols);
+  } catch (error) {
+    queueMicrotask(() => tell(`closed\n1006\n${error.message || error}`));
+    return;
+  }
+  const socket = entry.socket;
+  socket.binaryType = "arraybuffer";
+  sockets.set(url, entry);
+  socket.addEventListener("open", () => {
+    if (entry.quiet) return;
+    tell(`opened\n${socket.protocol}`);
+    // What was sent meanwhile goes out now.
+    for (const text of entry.waiting) socket.send(text);
+    entry.waiting = [];
+  });
+  socket.addEventListener("message", (event) => {
+    if (entry.quiet) return;
+    if (typeof event.data === "string") tell(`text\n${event.data}`);
+    else tell(`bytes\n${bytesBase64(new Uint8Array(event.data))}`);
+  });
+  // The end, told once.
+  const finish = (code, reason) => {
+    if (sockets.get(url) === entry) sockets.delete(url);
+    if (entry.quiet || entry.ended) return;
+    entry.ended = true;
+    tell(`closed\n${code}\n${reason}`);
+  };
+  // Browsers say no more about a failure. A close event follows (some
+  // runtimes give none when the socket never opened).
+  socket.addEventListener("error", () => {
+    entry.failed = "the connection failed";
+    setTimeout(() => finish(1006, entry.failed), 1000);
+  });
+  socket.addEventListener("close", (event) => {
+    const reason = event.reason || (event.code === 1006 ? entry.failed || "the connection was lost" : "");
+    finish(event.code, reason);
+  });
+}
+
+function socketSend(url, text) {
+  const entry = sockets.get(url);
+  if (!entry) return;
+  if (entry.socket.readyState === WebSocket.CONNECTING) entry.waiting.push(text);
+  else if (entry.socket.readyState === WebSocket.OPEN) entry.socket.send(text);
+}
+
+function socketClose(url, code, reason) {
+  const entry = sockets.get(url);
+  if (!entry) return;
+  entry.waiting = [];
+  try {
+    entry.socket.close(code, reason);
+  } catch {
+    // Browsers take only 1000 and 3000 to 4999, and 123 bytes of reason.
+    entry.socket.close();
+  }
+}
+
 // ----- Commands ----------------------------------------------------------------------
 
 function perform(command, send, replay) {
   switch (command.do) {
+    case "socket_open":
+      socketOpen(command.url, command.protocols, (text) => send(`socket ${command.id}\n${text}`));
+      break;
+    case "socket_send":
+      socketSend(command.url, command.text);
+      break;
+    case "socket_close":
+      socketClose(command.url, command.code, command.reason);
+      break;
     case "fetch": {
       // An answer the page was rendered with (see `run`).
       const kept = replay.get(`${command.method} ${command.url}\n${command.body}`);
@@ -1713,6 +1815,18 @@ async function runApp(instance, memory, root, settings) {
           (response) => response.text().then((body) => answer(`${response.status}\n${body}`)),
           (problem) => answer(`0\n${problem}`),
         );
+      } else if (kind === "socket_open") {
+        // The URL; the protocols asked for, a line each.
+        socketOpen(key, value === "" ? [] : value.split("\n"), (text) => {
+          send(`socket\n${number}\n${text}`);
+          requestAnimationFrame(show);
+        });
+      } else if (kind === "socket_send") {
+        socketSend(key, value);
+      } else if (kind === "socket_close") {
+        // The code, then the reason.
+        const line = value.indexOf("\n");
+        socketClose(key, Number(line < 0 ? value : value.slice(0, line)), line < 0 ? "" : value.slice(line + 1));
       } else if (kind === "open") {
         window.open(key, "_blank", "noopener");
       } else if (kind === "download") {
