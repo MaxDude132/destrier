@@ -1887,6 +1887,115 @@ App(0, draw, update, width = 96, height = 64).start()
 }
 
 #[test]
+fn crisp_3d_labels_have_no_soft_edges() {
+    // A 3D label drawn crisp (top) and smooth (bottom), white on black, at
+    // a size in metres that covers no whole number of pixels.
+    let work = work("crisp-label3d");
+    std::fs::write(
+        work.join("label.dst"),
+        r##"from graphics import App, Scene, Step, Color, Vector, scene, scene3d, label3d
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    white = Color.hex("#ffffff")
+    scene(background = Color.hex("#000000")) {
+        scene3d {
+            label3d("Scriptorium", at = Vector(0.0, 0.8, 0.0), size = 0.37, color = white, crisp = true)
+            label3d("Scriptorium", at = Vector(0.0, -0.8, 0.0), size = 0.37, color = white)
+        }
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 160, height = 120).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "label.dst", 1) else {
+        return;
+    };
+    let count = |top: usize, bottom: usize| {
+        let mut lit = 0;
+        let mut between = 0;
+        for y in top..bottom {
+            for x in 0..160 {
+                let red = shot.at(x, y)[0];
+                if red >= 250 {
+                    lit += 1;
+                } else if red > 5 {
+                    between += 1;
+                }
+            }
+        }
+        (lit, between)
+    };
+    let (lit, between) = count(0, 60);
+    assert!(lit > 80, "the crisp label drew {lit} white pixels");
+    assert_eq!(between, 0, "the crisp label has {between} soft pixels");
+    let (_, soft) = count(60, 120);
+    assert!(soft > 20, "the smooth label has soft edges ({soft})");
+}
+
+#[test]
+fn widgets_on_a_canvas_are_scaled_by_whole_numbers() {
+    // A ui app on a canvas of 40 by 30 art pixels opens its window at 24
+    // times that (960 by 720), its text crisp: every block of 24 by 24
+    // pixels is one color.
+    let work = work("ui-canvas");
+    std::fs::write(
+        work.join("art.dst"),
+        r##"from ui import App, Step, Ui, Style, Size, Color, column, text
+
+enum Msg {
+    Go
+}
+
+fun view(count: Int) -> Ui<Msg> {
+    column(style = Style(padding = 4, background = Color.hex("#ff0000"), fill_width = true, height = 30)) {
+        text("Hi", style = Style(size = 8, color = Color.hex("#ffffff")))
+    }
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    Step(count + 1)
+}
+
+App(0, view, update, canvas = Size(40.0, 30.0)).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "art.dst", 2) else {
+        return;
+    };
+    assert_eq!((shot.width, shot.height), (960, 720));
+    let mut white = 0;
+    for art_y in 0..30 {
+        for art_x in 0..40 {
+            let first = shot.at(art_x * 24, art_y * 24);
+            assert!(
+                near(first, [255, 0, 0], 2) || near(first, [255, 255, 255], 2),
+                "art pixel {art_x},{art_y} is {first:?}"
+            );
+            white += usize::from(near(first, [255, 255, 255], 2));
+            for (dx, dy) in [(23, 0), (0, 23), (23, 23), (11, 13)] {
+                let pixel = shot.at(art_x * 24 + dx, art_y * 24 + dy);
+                assert!(
+                    near(pixel, [first[0], first[1], first[2]], 2),
+                    "block {art_x},{art_y}"
+                );
+            }
+        }
+    }
+    assert!(white > 10, "the text drew {white} art pixels");
+}
+
+#[test]
 fn a_canvas_of_fixed_size_is_scaled_by_whole_numbers() {
     // Issue #266: a canvas of 40 by 30 art pixels in a window of 200 by 100:
     // scaled 3 times (120 by 90), in the middle, the rest blue. A white
@@ -2055,4 +2164,386 @@ App(Art(), draw, update, width = 200, height = 100, canvas = Size(40.0, 30.0), c
             shot.at(x, y)
         );
     }
+}
+
+#[test]
+fn other_windows_are_drawn_apart_from_the_main_one() {
+    let work = work("windows");
+    std::fs::write(
+        work.join("windows.dst"),
+        r##"from graphics import App, Scene, Step, Window, Color, scene, rectangle
+
+enum Msg {
+    Closed
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    scene(background = Color.hex("#000080"))
+}
+
+fun windows(state: Int) -> List<Window<Msg>> {
+    tools = scene(background = Color.hex("#ffffff")) {
+        rectangle(10.0, 10.0, 20.0, 20.0, fill = Color.hex("#ff0000"))
+    }
+    [Window("tools", "Tools", tools, Msg.Closed, width = 80.0, height = 60.0)]
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 64, height = 64, windows = windows).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "windows.dst", 1) else {
+        return;
+    };
+    // The main window has none of the other's drawings (no panel either).
+    assert!(
+        near(shot.at(20, 20), [0, 0, 128], 8),
+        "{:?}",
+        shot.at(20, 20)
+    );
+    assert!(
+        near(shot.at(40, 40), [0, 0, 128], 8),
+        "{:?}",
+        shot.at(40, 40)
+    );
+    let tools = read_png(&work.join("shot-tools.png"));
+    assert_eq!((tools.width, tools.height), (80, 60));
+    assert!(
+        near(tools.at(20, 20), [255, 0, 0], 8),
+        "{:?}",
+        tools.at(20, 20)
+    );
+    assert!(
+        near(tools.at(50, 40), [255, 255, 255], 8),
+        "{:?}",
+        tools.at(50, 40)
+    );
+}
+
+#[test]
+fn files_dropped_on_a_window_are_read() {
+    let work = work("drop");
+    std::fs::write(work.join("notes.txt"), "first notes").unwrap();
+    // Windows allows no tab in a name: the tab case is left to the others.
+    let tabs = !cfg!(windows);
+    if tabs {
+        std::fs::write(work.join("tab\tname.txt"), "x").unwrap();
+    }
+    std::fs::write(
+        work.join("dropped.dst"),
+        r##"from graphics import App, Scene, Step, Command, Dropped, scene, save
+from browser import PickedFile
+
+enum Msg {
+    Drop { dropped: Dropped }
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    scene()
+}
+
+fun shown(file: PickedFile) -> String {
+    "{file.name}|{file.path}|{file.bytes.length()}"
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Drop { dropped } => {
+            listed = dropped.files.map(shown).join("\n")
+            Step(state + 1, [save("dropped", "{dropped.at.x} {dropped.at.y}\n{listed}")])
+        }
+    }
+}
+
+fun dropped(given: Dropped) -> Msg {
+    Msg.Drop(given)
+}
+
+App(0, draw, update, width = 20, height = 20, on_drop = dropped).start()
+"##,
+    )
+    .unwrap();
+    let data = work.join("data");
+    let notes = work.join("notes.txt");
+    let tabbed = work.join("tab\tname.txt");
+    // A folder and a missing file are left out.
+    let mut dropping = format!(
+        "12;7;{};{};{}",
+        notes.display(),
+        work.display(),
+        work.join("missing").display()
+    );
+    if tabs {
+        dropping.push_str(&format!(";{}", tabbed.display()));
+    }
+    let variables = [
+        ("DESTRIER_APP_DATA", data.as_path()),
+        ("DESTRIER_DROP_CAPTURE", Path::new(&dropping)),
+    ];
+    if capture_with(&work, "dropped.dst", 1, &variables).is_none() {
+        return;
+    }
+    let mut expected = format!("12.0 7.0\nnotes.txt|{}|11", notes.display());
+    if tabs {
+        // A tab in a name or path comes as a space (one line per file).
+        expected.push_str(&format!(
+            "\ntab name.txt|{}|1",
+            work.join("tab name.txt").display()
+        ));
+    }
+    assert_eq!(
+        std::fs::read_to_string(data.join("dropped")).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn files_dropped_on_a_widgets_window_are_read() {
+    let work = work("drop-ui");
+    std::fs::write(work.join("notes.txt"), "first notes").unwrap();
+    std::fs::write(
+        work.join("dropped.dst"),
+        r##"from ui import App, Ui, Step, PickedFile, column, text, save
+
+enum Msg {
+    Dropped { files: List<PickedFile> }
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    column {
+        text("Drop here")
+    }
+}
+
+fun named(file: PickedFile) -> String {
+    "{file.name} {file.bytes.length()}"
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Dropped { files } => Step(state + 1, [save("dropped", files.map(named).join(","))])
+    }
+}
+
+fun dropped(files: List<PickedFile>) -> Msg {
+    Msg.Dropped(files)
+}
+
+App(0, view, update, on_drop = dropped).start()
+"##,
+    )
+    .unwrap();
+    let data = work.join("data");
+    let dropping = format!("5;5;{}", work.join("notes.txt").display());
+    let variables = [
+        ("DESTRIER_APP_DATA", data.as_path()),
+        ("DESTRIER_DROP_CAPTURE", Path::new(&dropping)),
+    ];
+    if capture_with(&work, "dropped.dst", 1, &variables).is_none() {
+        return;
+    }
+    assert_eq!(
+        std::fs::read_to_string(data.join("dropped")).unwrap(),
+        "notes.txt 11"
+    );
+}
+
+#[test]
+fn a_window_opens_and_saves_files_through_dialogs() {
+    let work = work("dialogs");
+    std::fs::write(work.join("in.txt"), "hello").unwrap();
+    std::fs::write(
+        work.join("dialogs.dst"),
+        r##"from graphics import App, Scene, Step, scene, open_files, save_file, save
+from browser import PickedFile
+
+enum Msg {
+    Opened { files: List<PickedFile> }
+    Saved { done: Bool }
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    scene()
+}
+
+fun named(file: PickedFile) -> String {
+    "{file.name} {file.bytes.length()}"
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Opened { files } => {
+            kept = save("opened", files.map(named).join(","))
+            Step(state + 1, [kept, save_file("out.txt", "saved text".to_bytes(), Msg.Saved)])
+        }
+        Msg.Saved { done } => Step(state + 1, [save("saved", if done { "yes" } else { "no" })])
+    }
+}
+
+fun opened(files: List<PickedFile>) -> Msg {
+    Msg.Opened(files)
+}
+
+App(0, draw, update, width = 20, height = 20, run = [open_files(opened, kinds = ["txt"], many = true)]).start()
+"##,
+    )
+    .unwrap();
+    let data = work.join("data");
+    let chosen = format!(
+        "{};{}",
+        work.join("in.txt").display(),
+        work.join("dialogs.dst").display()
+    );
+    let target = work.join("out.txt");
+    let variables = [
+        ("DESTRIER_APP_DATA", data.as_path()),
+        ("DESTRIER_OPEN_DIALOG", Path::new(&chosen)),
+        ("DESTRIER_SAVE_DIALOG", target.as_path()),
+    ];
+    if capture_with(&work, "dialogs.dst", 1, &variables).is_none() {
+        return;
+    }
+    let source = std::fs::read(work.join("dialogs.dst")).unwrap().len();
+    assert_eq!(
+        std::fs::read_to_string(data.join("opened")).unwrap(),
+        format!("in.txt 5,dialogs.dst {source}")
+    );
+    assert_eq!(std::fs::read_to_string(data.join("saved")).unwrap(), "yes");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "saved text");
+    // Cancelled: nothing chosen, nothing saved.
+    std::fs::remove_dir_all(&data).unwrap();
+    let empty = Path::new("");
+    let variables = [
+        ("DESTRIER_APP_DATA", data.as_path()),
+        ("DESTRIER_OPEN_DIALOG", empty),
+    ];
+    capture_with(&work, "dialogs.dst", 1, &variables).unwrap();
+    assert_eq!(std::fs::read_to_string(data.join("opened")).unwrap(), "");
+    assert_eq!(std::fs::read_to_string(data.join("saved")).unwrap(), "no");
+}
+
+#[test]
+fn a_window_shows_notifications_when_due() {
+    let work = work("notify");
+    std::fs::write(
+        work.join("notices.dst"),
+        r##"from graphics import App, Scene, Step, Command, scene, notify_at, cancel_notification, notifications_allowed
+from time import Instant
+
+class State {
+    allowed: Bool = false
+}
+
+enum Msg {
+    Allowed { yes: Bool }
+}
+
+fun draw(state: State) -> Scene<Msg> {
+    scene()
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    match message {
+        Msg.Allowed { yes } => {
+            asked: List<Command<Msg>> = if yes {
+                [
+                    notify_at("due", Instant(0), "Harvest", "The wheat is ready"),
+                    notify_at("later", Instant(4102444800000000000), "Year 2100", "Not yet"),
+                    notify_at("gone", Instant(0), "Gone", "Taken back"),
+                    cancel_notification("gone"),
+                    notify_at("twice", Instant(0), "First", "Replaced"),
+                    notify_at("twice", Instant(0), "Second", "Kept"),
+                ]
+            } else {
+                []
+            }
+            Step(State(yes), asked)
+        }
+    }
+}
+
+fun allowed(yes: Bool) -> Msg {
+    Msg.Allowed(yes)
+}
+
+App(State(), draw, update, width = 20, height = 20, run = [notifications_allowed(allowed)]).start()
+"##,
+    )
+    .unwrap();
+    let shown = work.join("shown.txt");
+    let variables = [("DESTRIER_NOTIFY_CAPTURE", shown.as_path())];
+    if capture_with(&work, "notices.dst", 3, &variables).is_none() {
+        return;
+    }
+    let mut lines: Vec<String> = std::fs::read_to_string(&shown)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    lines.sort();
+    assert_eq!(
+        lines,
+        [
+            "shown due\tHarvest\tThe wheat is ready",
+            "shown twice\tSecond\tKept",
+        ]
+    );
+}
+
+#[test]
+fn a_window_hears_its_gamepads() {
+    let work = work("pads");
+    std::fs::write(
+        work.join("pads.dst"),
+        r##"from graphics import App, Scene, Step, Gamepad, PadButton, scene, title, save, rumble
+
+enum Msg {
+    Pad { news: Gamepad }
+}
+
+fun draw(log: List<String>) -> Scene<Msg> {
+    scene()
+}
+
+fun told(news: Gamepad) -> String {
+    match news {
+        Gamepad.Connected { pad, name } => "{pad} on {name}"
+        Gamepad.Disconnected { pad } => "{pad} off"
+        Gamepad.Pressed { pad, button } => "{pad} down {button == PadButton.East}"
+        Gamepad.Released { pad, button } => "{pad} up"
+        Gamepad.Moved { pad, axis, value } => "{pad} axis {value}"
+    }
+}
+
+fun update(log: List<String>, message: Msg) -> Step<List<String>, Msg> {
+    match message {
+        Msg.Pad { news } => {
+            next = log.append(told(news))
+            Step(next, [title(told(news)), save("pads", next.join(";")), rumble(0, 1.0, 50)])
+        }
+    }
+}
+
+none_yet: List<String> = []
+App(none_yet, draw, update, width = 20, height = 20, on_gamepad = Msg.Pad).start()
+"##,
+    )
+    .unwrap();
+    let data = work.join("data");
+    let news = "connected 0 Xbox Controller;button 0 1 1;axis 0 0 -0.5;button 0 1 0;disconnected 0";
+    let variables = [
+        ("DESTRIER_APP_DATA", data.as_path()),
+        ("DESTRIER_PAD_CAPTURE", Path::new(news)),
+    ];
+    if capture_with(&work, "pads.dst", 1, &variables).is_none() {
+        return;
+    }
+    assert_eq!(
+        std::fs::read_to_string(data.join("pads")).unwrap(),
+        "0 on Xbox Controller;0 down true;0 axis -0.5;0 up;0 off"
+    );
 }

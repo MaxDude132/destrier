@@ -1,0 +1,107 @@
+// Images resized and written again: thumbnails of uploads, pictures made
+// smaller before they are stored.
+//
+//     from images import fit, cover, ImageError
+//
+//     small = fit(read_bytes("photo.jpg")!, 800, 600)!      // inside 800 x 600
+//     square = cover(read_bytes("photo.jpg")!, 200, 200)!   // exactly 200 x 200
+//
+// PNG and JPEG images are read and written; a JPEG's orientation (from a
+// phone's camera) is applied, so what comes out is upright. Shrinking
+// averages the pixels each new one covers, so small pictures stay smooth.
+
+// Why an image could not be read or written.
+class ImageError {
+    message: String
+
+    fun status() -> Int {
+        422
+    }
+
+    fun to_string() -> String {
+        self.message
+    }
+}
+
+// An image's size in pixels, upright, and its kind ("png" or "jpeg").
+class ImageInfo {
+    width: Int
+    height: Int
+    kind: String
+}
+
+// The size and kind of `image`.
+fun image_info(image: Bytes) -> ImageInfo ! ImageError {
+    text = plain(answered(image_run("info", image))!)
+    parts = text.split(" ")
+    ImageInfo(
+        (parts.get(0) ?? "0").to_int() ?? 0,
+        (parts.get(1) ?? "0").to_int() ?? 0,
+        parts.get(2) ?? "",
+    )
+}
+
+// `image` made to fit inside `width` x `height`, its proportions kept; never
+// larger than it is. `kind` is "png" or "jpeg" (empty: the image's own);
+// `quality`, from 1 to 100, is a JPEG's.
+fun fit(
+    image: Bytes,
+    width: Int,
+    height: Int,
+    kind: String = "",
+    quality: Int = 85,
+) -> Bytes ! ImageError {
+    resized(image, "fit", width, height, kind, quality)!
+}
+
+// `image` filling `width` x `height` exactly, its proportions kept: what
+// sticks out is cut off, the middle kept. For square thumbnails.
+fun cover(
+    image: Bytes,
+    width: Int,
+    height: Int,
+    kind: String = "",
+    quality: Int = 85,
+) -> Bytes ! ImageError {
+    resized(image, "cover", width, height, kind, quality)!
+}
+
+// `image` stretched to `width` x `height`, whatever its proportions.
+fun resize(
+    image: Bytes,
+    width: Int,
+    height: Int,
+    kind: String = "",
+    quality: Int = 85,
+) -> Bytes ! ImageError {
+    resized(image, "exact", width, height, kind, quality)!
+}
+
+private fun resized(
+    image: Bytes,
+    mode: String,
+    width: Int,
+    height: Int,
+    kind: String,
+    quality: Int,
+) -> Bytes ! ImageError {
+    wanted = if kind == "" { "-" } else { kind.lowercase() }
+    answered(image_run("resize {mode} {width} {height} {wanted} {quality}", image))!
+}
+
+// The runtime's answer: "o" and the bytes, or "e" and why not.
+private fun answered(answer: Bytes) -> Bytes ! ImageError {
+    rest = answer.slice(1, answer.length())
+    if (answer.get(0) ?? 0) == 101 {
+        fail ImageError(plain(rest))
+    }
+    rest
+}
+
+// Bytes the runtime wrote as text.
+private fun plain(bytes: Bytes) -> String {
+    match bytes.to_text() {
+        Failure(_) => ""
+        text => text
+    }
+}

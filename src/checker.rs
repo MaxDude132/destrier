@@ -6286,6 +6286,13 @@ impl Checker {
                 ],
                 Type::String,
             ),
+            "image_run" => (
+                vec![
+                    ("request".to_string(), Type::String),
+                    ("image".to_string(), Type::Bytes),
+                ],
+                Type::Bytes,
+            ),
             "regex_names" => (
                 vec![("pattern".to_string(), Type::String)],
                 Type::List(Box::new(Type::String)),
@@ -6306,6 +6313,13 @@ impl Checker {
                 let text = |name: &str| (name.to_string(), Type::String);
                 (
                     vec![text("target"), text("url"), text("key")],
+                    Type::Generator(Box::new(Type::String)),
+                )
+            }
+            "redis_follow" => {
+                let text = |name: &str| (name.to_string(), Type::String);
+                (
+                    vec![text("target"), text("url"), text("key"), text("after")],
                     Type::Generator(Box::new(Type::String)),
                 )
             }

@@ -1942,6 +1942,7 @@ impl<'a> Analyzer<'a> {
                 | "regex_error"
                 | "regex_names"
                 | "hash_run"
+                | "image_run"
                 // The rows read together: a cache of what the program reads,
                 // whose reads count as the table reads that fill it.
                 | "sql_batch_new"
@@ -2032,7 +2033,7 @@ impl<'a> Analyzer<'a> {
                     value.effects.insert(Target::Console);
                     return value;
                 }
-                "redis_run" | "redis_listen" | "redis_subscribe" => {
+                "redis_run" | "redis_listen" | "redis_follow" | "redis_subscribe" => {
                     // Each declared key is a target: reads of it may
                     // overlap, writes wait for what came before. A block's
                     // `run` (any command) is a target of its own.

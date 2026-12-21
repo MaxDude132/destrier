@@ -1,0 +1,56 @@
+// Scrolling areas in a window draw a bar when they hold more than shows:
+// its thumb as long as the share that shows, where the offset puts it.
+// Dragging the thumb scrolls the content as far as the thumb moved;
+// pressing the bar above or below it moves by a page; the window's own
+// bar works the same.
+from ui import App, Ui, Step, Style, column, scroll, text
+
+enum Msg {
+    Nothing
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    column(gap = 0) {
+        scroll(height = 100, style = Style(width = 200)) {
+            for index in 0..10 {
+                text("row {index}", style = Style(height = 50))
+            }
+        }
+        for index in 0..8 {
+            text("line {index}", style = Style(height = 50))
+        }
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+fun bars(window: String) -> String {
+    // The thumbs: rounded rectangles 6 or 8 wide.
+    lines = window.split("\n")
+    fun thumb(line: String) -> Bool {
+        line.contains("rectangle") && (line.contains(" 6x") || line.contains(" 8x"))
+    }
+    lines.filter(thumb).join("\n")
+}
+
+window = App(0, view, update).test().window(400.0, 300.0)
+print("first:")
+print(bars(window.text()))
+// The area's bar: 100 of 500 shows, a thumb 24 long at least (20 here,
+// so 24), at the top.
+dragged = window.drag(196.0, 10.0, 196.0, 48.0)
+print("area dragged 38 down:")
+print(bars(dragged.text()))
+print(dragged.scrolled())
+paged = window.tap(196.0, 90.0)
+print("area paged:")
+print(paged.scrolled())
+// The window's bar: 300 of 500 shows.
+own = window.drag(396.0, 20.0, 396.0, 70.0)
+print("window dragged 50 down:")
+print(own.scrolled())
+// Pressing beside the bar still clicks what is there: nothing moves.
+beside = window.tap(150.0, 10.0)
+print(beside.scrolled())

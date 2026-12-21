@@ -63,7 +63,7 @@ On Android the back button (or the back gesture) leaves the app, unless the app 
 
 `notify_at(id, at, title, body)` shows a notification at `at` (an `Instant`), while the app is not running too: a local one, with no server. Asking again with the same id replaces it, and `cancel_notification(id)` forgets it (and takes it away if it shows). It shows only once the person allowed notifications: `ask_notifications(done)` asks them (Android 13 and later, and iOS, ask once; later asks give the first answer), and `notifications_allowed(done)` reads the answer without asking. A typical idle game schedules one in `on_hide`, for when its stores are full, and cancels it in `on_show`.
 
-On Android the notification comes from an alarm, which Android may bring a few minutes late to save the battery, and which is set again when the phone restarts. On the desktop nothing shows (the answer is `false`); in a page it shows while the page is open, through the browser's notifications.
+On Android the notification comes from an alarm, which Android may bring a few minutes late to save the battery, and which is set again when the phone restarts. On the desktop the system's notifications show too: from a Mac app bundle as on iOS, on Linux, Windows and from `dst run` on a Mac when due while the app runs (see [graphics](../library/graphics.md)); in a page it shows while the page is open, through the browser's notifications.
 
 ### The phone's features
 

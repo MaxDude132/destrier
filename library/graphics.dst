@@ -22,7 +22,8 @@
 // elements: `canvas(scene, width, height)`, its clicks sent to the page's
 // `update`.
 
-from browser import Html, Attribute, Handler, Fetched, SocketEvent, socket_event
+from browser import Html, Attribute, Handler, Fetched, PickedFile, picked_files
+from browser import SocketEvent, socket_event
 from sound import SoundCommand, perform
 from time import Instant
 from device import Haptic, SharedFile, Position, PositionError, Photo, PhotoError, DeviceProblem
@@ -203,7 +204,9 @@ class TextStyle {
     spacing: Float = 0.0
     // Crisp text, for pixel fonts: set at a whole size (and letter
     // spacing), each letter drawn without smoothing (each of its pixels
-    // fully the color or not at all) and on whole pixels. Drawn in 2D only.
+    // fully the color or not at all) and on whole pixels. In 3D (`label3d`),
+    // its size in metres is rounded to the whole pixels it covers on the
+    // screen where the label stands.
     crisp: Bool = false
 }
 
@@ -1076,7 +1079,11 @@ fun model<M>(
 }
 
 // Text in a 3D scene: its box centered on `at`, always facing the eye,
-// `size` metres to the em; hidden by the solids in front of it.
+// `size` metres to the em; hidden by the solids in front of it. `crisp`
+// text, for pixel fonts and pixel art, is drawn as 2D crisp text is: at the
+// whole number of pixels to the em that `size` covers where it stands,
+// each letter without smoothing and on whole pixels of the screen (or of
+// the app's `canvas`).
 fun label3d<M>(
     text: String,
     at: Vector = Vector(0.0, 0.0, 0.0),
@@ -1086,8 +1093,10 @@ fun label3d<M>(
     align: Align = Align.Center,
     line_height: Float = 1.25,
     on_click: M? = none,
+    crisp: Bool = false,
 ) -> Solid<M> {
-    Solid.Label(at, text, TextStyle(size, font, align, line_height), color, listed(on_click))
+    style = TextStyle(size, font, align, line_height, crisp = crisp)
+    Solid.Label(at, text, style, color, listed(on_click))
 }
 
 // A light from far away, shining along `direction` everywhere alike.
@@ -1195,6 +1204,93 @@ class Insets {
     left: Float = 0.0
 }
 
+// What a gamepad did (see `App.on_gamepad`). Gamepads are numbered from
+// 0 as they connect (a number freed when one leaves goes to the next).
+enum Gamepad {
+    // A gamepad connected (or was there as the app started), with its name.
+    Connected { pad: Int, name: String }
+    Disconnected { pad: Int }
+    Pressed { pad: Int, button: PadButton }
+    Released { pad: Int, button: PadButton }
+    // A stick or trigger moved: sticks from -1 to 1 (left and up are
+    // negative), triggers from 0 to 1.
+    Moved { pad: Int, axis: PadAxis, value: Float }
+}
+
+// A gamepad's button, by where it is on the pad, whatever its label: the
+// four on the right are `South` (A on an Xbox pad, the cross on a
+// PlayStation one, B on a Nintendo one), `East`, `West` and `North`.
+enum PadButton {
+    South
+    East
+    West
+    North
+    Back
+    Guide
+    Start
+    LeftStick
+    RightStick
+    LeftShoulder
+    RightShoulder
+    Up
+    Down
+    Left
+    Right
+    // Another button (share, paddles, a touchpad), by the system's number.
+    Other { number: Int }
+
+    // The button of the system's number (SDL's order).
+    fun numbered(number: Int) -> PadButton {
+        match number {
+            0 => PadButton.South
+            1 => PadButton.East
+            2 => PadButton.West
+            3 => PadButton.North
+            4 => PadButton.Back
+            5 => PadButton.Guide
+            6 => PadButton.Start
+            7 => PadButton.LeftStick
+            8 => PadButton.RightStick
+            9 => PadButton.LeftShoulder
+            10 => PadButton.RightShoulder
+            11 => PadButton.Up
+            12 => PadButton.Down
+            13 => PadButton.Left
+            14 => PadButton.Right
+            _ => PadButton.Other(number)
+        }
+    }
+}
+
+// A gamepad's stick (each across, `X`, and down, `Y`) or trigger.
+enum PadAxis {
+    LeftX
+    LeftY
+    RightX
+    RightY
+    LeftTrigger
+    RightTrigger
+
+    // The axis of the system's number (SDL's order).
+    fun numbered(number: Int) -> PadAxis {
+        match number {
+            0 => PadAxis.LeftX
+            1 => PadAxis.LeftY
+            2 => PadAxis.RightX
+            3 => PadAxis.RightY
+            4 => PadAxis.LeftTrigger
+            _ => PadAxis.RightTrigger
+        }
+    }
+}
+
+// Files dropped on the window or the page's canvas (see `App.on_drop`),
+// and where (the pointer's place as they were let go).
+class Dropped {
+    files: List<PickedFile>
+    at: Point
+}
+
 // A notification `notify_at` asked for (see `AppTest.scheduled`).
 class Notification {
     id: String
@@ -1280,6 +1376,12 @@ enum Command<M> {
     // Asks for the app's push token and sends `done` of it (see
     // `ask_push`).
     AskPush { done: (String ! PushError) -> M }
+    // Shakes gamepad `pad` (see `rumble`).
+    Rumble { pad: Int, strength: Float, milliseconds: Int }
+    // Shows the system's dialog to open files (see `open_files`).
+    OpenFiles { kinds: List<String>, many: Bool, done: (List<PickedFile>) -> M }
+    // Shows the system's dialog to save a file (see `save_file`).
+    SaveFile { name: String, bytes: Bytes, done: (Bool) -> M }
     // Moves the scroll area `id` to `x` and `y` (each left as it is when
     // none; see `scroll_to`).
     ScrollTo { id: String, x: Float?, y: Float? }
@@ -1352,14 +1454,17 @@ fun persisted<M>(done: (Bool) -> M) -> Command<M> {
     Command.Persist(false, done)
 }
 
-// Shows a notification with `title` and `body` at `at`, while the app is
-// not running too, on phones: a local one, without a server. Asking again
-// with the same `id` replaces it. It shows only once the person allowed
-// notifications (see `ask_notifications`); Android may bring it a few
-// minutes late, to save the battery. On the desktop and in a page, nothing
-// shows (a page may show it while it is open, when the browser allows).
-// Typical: in `on_hide`, for when the game has something to say; cancelled
-// in `on_show`.
+// Shows a notification with `title` and `body` at `at`: a local one,
+// without a server. Asking again with the same `id` replaces it. On phones
+// and in a Mac app bundle it shows while the app is not running too, once
+// the person allowed notifications (see `ask_notifications`); Android may
+// bring it a few minutes late, to save the battery. On Linux (through the
+// desktop's notifications server), Windows (the notification area's
+// balloon, a toast on Windows 10 and later) and a program run outside an
+// app bundle on a Mac, it shows when due while the app runs. In a page, it
+// shows while the page is open, when the browser allows. Typical: in
+// `on_hide`, for when the game has something to say; cancelled in
+// `on_show`.
 fun notify_at<M>(id: String, at: Instant, title: String, body: String) -> Command<M> {
     Command.Notify(id, at, title.replace("\n", " "), body)
 }
@@ -1376,8 +1481,10 @@ fun notifications_allowed<M>(done: (Bool) -> M) -> Command<M> {
 }
 
 // Asks the person to allow notifications, when the system asks apps to
-// (iOS, Android 13 and later; once: later asks give the first answer), and
-// sends `done` of the answer. On the desktop the answer is `false`.
+// (iOS, Android 13 and later, a Mac app bundle; once: later asks give the
+// first answer), and sends `done` of the answer. On Linux the answer is
+// whether the desktop has a notifications server; on Windows and for a
+// program outside a Mac app bundle, `true`.
 fun ask_notifications<M>(done: (Bool) -> M) -> Command<M> {
     Command.Notifications(true, done)
 }
@@ -1463,6 +1570,33 @@ fun pick_photo<M>(done: (Photo? ! PhotoError) -> M) -> Command<M> {
 // each time the app starts: the token can change.
 fun ask_push<M>(done: (String ! PushError) -> M) -> Command<M> {
     Command.AskPush(done)
+}
+
+// Shakes gamepad `pad` for `milliseconds`, at `strength` from 0 to 1 (its
+// heavy and light motors alike), when it can. Nothing for a pad without
+// motors, or in a browser that cannot (Firefox, Safari).
+fun rumble<M>(pad: Int, strength: Float = 1.0, milliseconds: Int = 200) -> Command<M> {
+    Command.Rumble(pad, strength, milliseconds)
+}
+
+// Shows the system's dialog to open a file (several with `many`), and
+// sends `done` of the files chosen, read whole (none when the person
+// cancelled). `kinds` lists the extensions offered (`["png", "jpg"]`);
+// empty, any file. In a page, the browser's file picker (asked right after
+// a click or a key, as browsers want: a page cannot open it by itself); its
+// files have no `path`. Not on phones (`done([])`).
+fun open_files<M>(done: (List<PickedFile>) -> M, kinds: List<String> = [], many: Bool = false) -> Command<M> {
+    Command.OpenFiles(kinds, many, done)
+}
+
+// Shows the system's dialog to save `bytes` as a file, `name` offered as
+// its name, writes it where the person chose, and sends `done(true)` once
+// it is written (`false` when they cancelled, or it could not be written).
+// In a page, the browser downloads it as `name` (to its downloads folder,
+// or where the person chooses, as the browser is set): `done(true)`. Not on
+// phones (`done(false)`).
+fun save_file<M>(name: String, bytes: Bytes, done: (Bool) -> M) -> Command<M> {
+    Command.SaveFile(name, bytes, done)
 }
 
 // Puts `text` on the system's clipboard (in a page, the browser's, when it
@@ -1637,6 +1771,19 @@ class Every<M> {
     message: M
 }
 
+// A window of the app besides its own (see `App.windows`), named `id`
+// (one per window), with its `title`, drawing `scene` at `width` by
+// `height` logical pixels; `on_close` is sent when it is asked to close
+// (its close button), which it does once `windows` no longer lists it.
+class Window<M> {
+    id: String
+    title: String
+    scene: Scene<M>
+    on_close: M
+    width: Float = 480.0
+    height: Float = 360.0
+}
+
 // Reads the wall clock (as `time`'s `now()` does) and sends `done` of the
 // time: `update` stays pure, and a test sets the time.
 fun clock<M>(done: (Instant) -> M) -> Command<M> {
@@ -1728,6 +1875,23 @@ class App<S, M> {
     canvas_whole: Bool = true
     canvas_border: Color = Color(0.0, 0.0, 0.0)
     canvas_grow: Bool = false
+    // Files dropped on the window from the system (a file manager, the
+    // desktop), read whole: their names, their paths (none in a page) and
+    // their bytes, and where they were let go. Not on phones.
+    on_drop: ((Dropped) -> M)? = none
+    // The app's other windows, read after each update: a window opens when
+    // the state first lists it (by its id) and closes when it no longer
+    // does. On the desktop each is a window of the system; in a page and on
+    // a phone, a panel drawn over the app, which its title bar moves.
+    // Pointers and the wheel over a window act on its scene's drawings
+    // (`on_click`, scroll areas...), not on `on_pointer_down` and the rest;
+    // keys and text go to the app's `on_key` and the rest wherever they
+    // are typed.
+    windows: ((S) -> List<Window<M>>)? = none
+    // Gamepads: connected, buttons pressed and released, sticks and
+    // triggers moved (see `Gamepad`). In a page, the browser tells of a
+    // gamepad once one of its buttons was pressed.
+    on_gamepad: ((Gamepad) -> M)? = none
     // A notification from the app's server came (see `ask_push`): while
     // the app ran, or the person opened the app by tapping it.
     on_push: ((Push) -> M)? = none
@@ -1749,7 +1913,11 @@ class App<S, M> {
         art_size = "{whole_pixels(art.width)}\n{whole_pixels(art.height)}"
         grow = if self.canvas_grow { "1" } else { "0" }
         drawn_on = "{art_size}\n{whole}\n{border.red}\n{border.green}\n{border.blue}\n{grow}"
-        settings = "{self.title}\n{self.width}\n{self.height}\n{frames}\n{back}\n{drawn_on}"
+        pads = match self.on_gamepad {
+            none => "0"
+            _ => "1"
+        }
+        settings = "{self.title}\n{self.width}\n{self.height}\n{frames}\n{back}\n{drawn_on}\n{pads}"
         size = self.canvas ?? Size(self.width.to_float(), self.height.to_float())
         graphics_run(settings, app_handler(Running(self, self.state, size, self.run)))
     }
@@ -1768,12 +1936,13 @@ class App<S, M> {
         safe_area: Insets = Insets(),
         notifications: Bool = false,
         secrets: Map<String, String> = Map(),
+        panels: Bool = false,
     ) -> AppTest<S, M> {
         size = told_size(self, self.width.to_float(), self.height.to_float(), safe_area)
         first = self.run + start_messages(self, size)
         started = settle(self, Step(self.state, first))
-        tested = AppTest(self, started.state, size, started.run, storage, now, persistent = persistent, notifications = notifications, secrets = secrets)
-        served(tested)
+        windowing = Windowing(real = !panels)
+        served(AppTest(self, started.state, size, started.run, storage, now, persistent = persistent, notifications = notifications, secrets = secrets, windowing = windowing))
     }
 }
 
@@ -1806,6 +1975,8 @@ class AppTest<S, M> {
     clipboard: String = ""
     // The fetches waiting for an answer (see `answer`), oldest first.
     fetches: List<Command<M>> = []
+    // The file dialogs open (see `choose_files` and `confirm_save`), oldest first.
+    dialogs: List<Command<M>> = []
     // What was asked of websockets, in order: "open wss://...", "send
     // wss://... text", "close wss://..." (see `socket_event`).
     sockets: List<String> = []
@@ -1815,6 +1986,46 @@ class AppTest<S, M> {
     pointing: Pointing<M> = Pointing()
     // Where the scroll areas are (see `drag` and `scroll_offset`).
     scrolling: Scrolling = Scrolling()
+    // How the other windows show: real windows, or panels (see `test`).
+    windowing: Windowing = Windowing(real = true)
+
+    // The file dialogs open, oldest first: "open png,jpg", "open many *",
+    // "save notes.txt (12 bytes)".
+    fun dialogs_open() -> List<String> {
+        fun shown(command: Command<M>) -> String {
+            match command {
+                Command.OpenFiles { kinds, many, .. } => {
+                    listed = if kinds.is_empty() { "*" } else { kinds.join(",") }
+                    if many { "open many {listed}" } else { "open {listed}" }
+                }
+                Command.SaveFile { name, bytes, .. } => "save {name} ({bytes.length()} bytes)"
+                _ => ""
+            }
+        }
+        self.dialogs.map(shown)
+    }
+
+    // The app after the person chose `files` in the oldest open dialog to
+    // open files (none: they cancelled). Unchanged when none is open.
+    fun choose_files(files: List<PickedFile>) -> AppTest<S, M> {
+        at = dialog_at(self.dialogs, true)
+        rest = self.dialogs.slice(0, if at < 0 { 0 } else { at }) + self.dialogs.skip(at + 1)
+        match self.dialogs.get(at) {
+            Command.OpenFiles { done, .. } => self.with(dialogs = rest).send(done(files))
+            _ => self
+        }
+    }
+
+    // The app after the oldest open dialog to save a file was answered:
+    // saved (`saved`), or cancelled. Unchanged when none is open.
+    fun confirm_save(saved: Bool = true) -> AppTest<S, M> {
+        at = dialog_at(self.dialogs, false)
+        rest = self.dialogs.slice(0, if at < 0 { 0 } else { at }) + self.dialogs.skip(at + 1)
+        match self.dialogs.get(at) {
+            Command.SaveFile { done, .. } => self.with(dialogs = rest).send(done(saved))
+            _ => self
+        }
+    }
 
     // The URLs the waiting fetches and downloads ask, oldest first: "GET
     // https://...".
@@ -1889,6 +2100,24 @@ class AppTest<S, M> {
         match self.app.on_back {
             none => self
             backed => self.send(backed)
+        }
+    }
+
+    // The app after a gamepad's `news` (`on_gamepad`; unchanged without
+    // it).
+    fun gamepad(news: Gamepad) -> AppTest<S, M> {
+        match self.app.on_gamepad {
+            none => self
+            make => self.send(make(news))
+        }
+    }
+
+    // The app after `files` were dropped on it at `x`, `y` (`on_drop`;
+    // unchanged without it).
+    fun drop(files: List<PickedFile>, x: Float = 0.0, y: Float = 0.0) -> AppTest<S, M> {
+        match self.app.on_drop {
+            none => self
+            make => self.send(make(Dropped(files, Point(x, y))))
         }
     }
 
@@ -1982,9 +2211,37 @@ class AppTest<S, M> {
         }
     }
 
-    // The scene drawn for this state, its scroll areas where they are.
+    // The scene drawn for this state, its scroll areas where they are (with
+    // the other windows' panels over it, in a test of `panels`).
     fun scene() -> Scene<M> {
-        scrolled_scene(self.app.draw(self.state), self.scrolling.offsets)
+        composed(self.app, self.state, self.windowing, self.size, self.scrolling.offsets).drawn
+    }
+
+    // The other windows open (`App.windows`), their scroll areas where
+    // they are.
+    fun windows() -> List<Window<M>> {
+        fun scrolled(window: Window<M>) -> Window<M> {
+            window.with(scene = scrolled_scene(window.scene, self.scrolling.offsets))
+        }
+        app_windows(self.app, self.state).map(scrolled)
+    }
+
+    // The app after a click at (`x`, `y`) in the other window `id` (a
+    // real one): the topmost drawing of its scene there with `on_click`
+    // gets it. (In a test of `panels`, `click` the panel where it is.)
+    fun click_in(id: String, x: Float, y: Float) -> AppTest<S, M> {
+        evented(self, "in_window\n{id}\npointer_down\n{x}\n{y}\n1")
+    }
+
+    // The same, let go there.
+    fun tap_in(id: String, x: Float, y: Float) -> AppTest<S, M> {
+        evented(self.click_in(id, x, y), "in_window\n{id}\npointer_up\n{x}\n{y}\n1")
+    }
+
+    // The app after the other window `id`'s close button was pressed (its
+    // `on_close`).
+    fun close_window(id: String) -> AppTest<S, M> {
+        evented(self, "window_closed\n{id}")
     }
 
     // How far the scroll area `id` is scrolled (0, 0 when there is none).
@@ -2116,9 +2373,9 @@ private fun told_size<S, M>(app: App<S, M>, width: Float, height: Float, safe: I
 
 // A test's app after the runtime's `event`.
 private fun evented<S, M>(test: AppTest<S, M>, event: String) -> AppTest<S, M> {
-    started = Running(test.app, test.state, test.size, [], pointing = test.pointing, scrolling = test.scrolling)
+    started = Running(test.app, test.state, test.size, [], pointing = test.pointing, scrolling = test.scrolling, windowing = test.windowing)
     running = react_to(started, event)
-    served(test.with(state = running.state, run = running.run, pointing = running.pointing, scrolling = running.scrolling))
+    served(test.with(state = running.state, run = running.run, pointing = running.pointing, scrolling = running.scrolling, windowing = running.windowing))
 }
 
 // A test's app after its storage commands: what `save` and `remove` do to
@@ -2163,6 +2420,8 @@ private fun served<S, M>(test: AppTest<S, M>) -> AppTest<S, M> {
             }
             Command.Fetch { .. } => sofar.with(fetches = sofar.fetches.append(command))
             Command.Download { .. } => sofar.with(fetches = sofar.fetches.append(command))
+            Command.OpenFiles { .. } => sofar.with(dialogs = sofar.dialogs.append(command))
+            Command.SaveFile { .. } => sofar.with(dialogs = sofar.dialogs.append(command))
             Command.OpenSocket { url, .. } => sofar.with(
                 sockets = sofar.sockets.append("open {url}"),
                 open_sockets = sofar.open_sockets.with(url, command),
@@ -2176,6 +2435,23 @@ private fun served<S, M>(test: AppTest<S, M>) -> AppTest<S, M> {
     }
     none_yet: List<Command<M>> = []
     test.run.fold(test.with(run = none_yet), serve)
+}
+
+// Where the oldest dialog to open files (`opening`) or to save one is
+// among `dialogs`; -1 when none is.
+private fun dialog_at<M>(dialogs: List<Command<M>>, opening: Bool) -> Int {
+    fun found(sofar: Int, each: Pair<Int, Command<M>>) -> Int {
+        if sofar >= 0 {
+            return sofar
+        }
+        fits = match each.second {
+            Command.OpenFiles { .. } => opening
+            Command.SaveFile { .. } => !opening
+            _ => false
+        }
+        if fits { each.first } else { -1 }
+    }
+    dialogs.with_index().fold(-1, found)
 }
 
 // A timer of `after` in a test: when it is due (in the test's
@@ -2284,6 +2560,180 @@ private class Running<S, M> {
     shown: Scene<M>? = none
     // Where the scroll areas are.
     scrolling: Scrolling = Scrolling()
+    // How the other windows show, and where their panels are.
+    windowing: Windowing = Windowing()
+}
+
+// ----- Other windows ---------------------------------------------------------------
+//
+// The app's other windows (`App.windows`) are real windows when the
+// runtime opens them (the desktop: `real`, as "start" says), or panels
+// drawn over the app (in a page, on a phone). Either way, the pointer acts
+// on one scene holding them all, as the main window's drawings do: with
+// real windows, each window's scene is placed far to the left of the main
+// one (see `window_offset`), and a pointer in it is told there; with
+// panels, the panels are drawn over the main scene.
+private class Windowing {
+    real: Bool = false
+    // Where each panel was moved to, by window id; the panel its title bar
+    // is moving ("" when none), and where in it the pointer holds it.
+    placed: Map<String, Point> = Map()
+    moving: String = ""
+    grabbed: Point = Point(0.0, 0.0)
+}
+
+// The windows `state` wants.
+private fun app_windows<S, M>(app: App<S, M>, state: S) -> List<Window<M>> {
+    none_open: List<Window<M>> = []
+    match app.windows {
+        none => none_open
+        listed => listed(state)
+    }
+}
+
+// Where window number `index`'s scene is placed, across, in the one scene
+// the pointer acts on (real windows).
+private fun window_offset(index: Int) -> Float {
+    -100000.0 * (index + 1).to_float()
+}
+
+// The index of the window `id` in `windows`, or -1.
+private fun window_index<M>(windows: List<Window<M>>, id: String) -> Int {
+    fun found(sofar: Int, index: Int) -> Int {
+        if sofar >= 0 {
+            sofar
+        } else {
+            match windows.get(index) {
+                none => -1
+                window => if window.id == id { index } else { -1 }
+            }
+        }
+    }
+    (0..windows.length()).fold(-1, found)
+}
+
+// A panel's title bar's height, and its close button's width.
+private fun panel_bar() -> Float {
+    32.0
+}
+
+// The size a panel shows of its window in a page or screen of `shown`:
+// its window's, as much as fits.
+private fun panel_size<M>(window: Window<M>, shown: Size) -> Size {
+    Size(window.width.minimum(shown.width).maximum(0.0), window.height.minimum(shown.height - panel_bar()).maximum(0.0))
+}
+
+// Where panel number `index` is: where it was moved, or a little down and
+// right of the one before; always with some of its title bar on screen.
+private fun panel_at<M>(windowing: Windowing, window: Window<M>, index: Int, shown: Size) -> Point {
+    step = 24.0 + 32.0 * index.to_float()
+    given = windowing.placed.get(window.id) ?? Point(step, step)
+    width = panel_size(window, shown).width
+    x = given.x.minimum(shown.width - 48.0).maximum(48.0 - width)
+    y = given.y.minimum(shown.height - panel_bar()).maximum(0.0)
+    Point(x, y)
+}
+
+// The panel number `index` shows, at `at`: its frame and title bar, a
+// close button sending its `on_close`, and its scene (without 3D views,
+// which a panel does not draw), cut to the panel.
+private fun panel<M>(window: Window<M>, at: Point, shown: Size) -> Drawing<M> {
+    bar = panel_bar()
+    size = panel_size(window, shown)
+    frame_color = Color(0.17, 0.18, 0.21)
+    edge = Stroke(Color(1.0, 1.0, 1.0, 0.14), 1.0)
+    none_clicked: List<Click<M>> = []
+    frame = Drawing.Shadowed(DropShadow(blur = 16.0), [Drawing.Rectangle(0.0, 0.0, size.width, size.height + bar, 8.0, frame_color, edge, none_clicked)])
+    title_width = (size.width - bar - 16.0).maximum(0.0)
+    title = Drawing.Clip(Area(12.0, 0.0, title_width, bar), [Drawing.Text(window.title, 12.0, 8.0, TextStyle(size = 14.0), none, Color(0.93, 0.94, 0.96), none_clicked)])
+    cross = Color(0.85, 0.86, 0.9)
+    left = size.width - bar / 2.0 - 5.0
+    right = size.width - bar / 2.0 + 5.0
+    top = bar / 2.0 - 5.0
+    bottom = bar / 2.0 + 5.0
+    closing = gestured(window.on_close, none, none, none)
+    close = Drawing.Rectangle(size.width - bar, 0.0, bar, bar, 8.0, Color(0.0, 0.0, 0.0, 0.0), Stroke(), closing)
+    one = Drawing.Line([Point(left, top), Point(right, bottom)], 1.5, cross, false)
+    other = Drawing.Line([Point(right, top), Point(left, bottom)], 1.5, cross, false)
+    back = Drawing.Rectangle(0.0, 0.0, size.width, size.height, 0.0, window.scene.background, Stroke(), none_clicked)
+    inside = Drawing.Group(Place(0.0, bar), [back] + flat_items(window.scene.items))
+    content = Drawing.Clip(Area(0.0, bar, size.width, size.height), [inside], 0.0)
+    Drawing.Group(Place(at.x, at.y), [frame, title, one, other, close, content])
+}
+
+// `items` without their 3D views.
+private fun flat_items<M>(given: List<Drawing<M>>) -> List<Drawing<M>> {
+    fun flat(item: Drawing<M>) -> Bool {
+        match item {
+            Drawing.View { .. } => false
+            _ => true
+        }
+    }
+    fun inner(item: Drawing<M>) -> Drawing<M> {
+        match item {
+            Drawing.Group { place, items } => Drawing.Group(place, flat_items(items))
+            Drawing.Clip { area, items, corner_radius } => Drawing.Clip(area, flat_items(items), corner_radius)
+            Drawing.Shadowed { shadow, items } => Drawing.Shadowed(shadow, flat_items(items))
+            Drawing.Scroll { id, area, content, offset, items } => Drawing.Scroll(id, area, content, offset, flat_items(items))
+            _ => item
+        }
+    }
+    given.filter(flat).map(inner)
+}
+
+// The index of the topmost panel at `point` (-1 when none).
+private fun panel_under<M>(windows: List<Window<M>>, windowing: Windowing, shown: Size, point: Point) -> Int {
+    fun found(sofar: Int, index: Int) -> Int {
+        match windows.get(index) {
+            none => sofar
+            window => {
+                at = panel_at(windowing, window, index, shown)
+                size = panel_size(window, shown)
+                inside = point.x >= at.x && point.x < at.x + size.width && point.y >= at.y && point.y < at.y + size.height + panel_bar()
+                if inside { index } else { sofar }
+            }
+        }
+    }
+    (0..windows.length()).fold(-1, found)
+}
+
+// What the app shows for `state`: `drawn`, the main window's scene
+// (holding the panels, if any), `whole`, the one scene the pointer acts on,
+// and the real windows, each with its scene scrolled (none with panels).
+private class Composed<M> {
+    drawn: Scene<M>
+    whole: Scene<M>
+    windows: List<Window<M>>
+}
+
+private fun composed<S, M>(app: App<S, M>, state: S, windowing: Windowing, shown: Size, offsets: Map<String, Point>) -> Composed<M> {
+    main = scrolled_scene(app.draw(state), offsets)
+    windows = app_windows(app, state)
+    fun scrolled(window: Window<M>) -> Window<M> {
+        window.with(scene = scrolled_scene(window.scene, offsets))
+    }
+    open = windows.map(scrolled)
+    none_open: List<Window<M>> = []
+    if open.length() == 0 {
+        return Composed(main, main, none_open)
+    }
+    fun placed(index: Int) -> Drawing<M> {
+        match open.get(index) {
+            none => Drawing.Group(Place(), [])
+            window => if windowing.real {
+                Drawing.Group(Place(window_offset(index), 0.0), window.scene.items)
+            } else {
+                panel(window, panel_at(windowing, window, index, shown), shown)
+            }
+        }
+    }
+    others = (0..open.length()).to_list().map(placed)
+    whole = Scene(main.background, main.items + others)
+    if windowing.real {
+        Composed(main, whole, open)
+    } else {
+        Composed(whole, whole, none_open)
+    }
 }
 
 // What the pointer is doing to a scene's drawings.
@@ -2671,6 +3121,8 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
             Command.Save { key, value } => sofar.with(text = sofar.text + request("save", 0, key, value))
             Command.Remove { key } => sofar.with(text = sofar.text + request("remove", 0, key, ""))
             Command.Copy { text } => sofar.with(text = sofar.text + request("copy", 0, text, ""))
+            // "rumble": "pad strength milliseconds".
+            Command.Rumble { pad, strength, milliseconds } => sofar.with(text = sofar.text + request("rumble", 0, "{pad} {strength} {milliseconds}", ""))
             Command.Media { action, id, url, video, seconds } => {
                 flag = if video { "1" } else { "0" }
                 sofar.with(text = sofar.text + request(action, 0, "{id}\n{url}\n{flag}", "{seconds}"))
@@ -2737,6 +3189,18 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
             Command.Paste { .. } => {
                 waiting = sofar.running.waiting.with(at, command)
                 Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("paste", at, "", ""))
+            }
+            // "open_files number": the extensions, by ",", then "1" for many.
+            Command.OpenFiles { kinds, many, .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                asked = request("open_files", at, kinds.join(","), if many { "1" } else { "0" })
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + asked)
+            }
+            // "save_file number": the name, then the bytes in base64.
+            Command.SaveFile { name, bytes, .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                asked = request("save_file", at, name.replace("\n", " "), bytes.to_base64())
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + asked)
             }
             Command.Load { key, .. } => {
                 waiting = sofar.running.waiting.with(at, command)
@@ -2816,6 +3280,24 @@ private fun haptic_name(feel: Haptic) -> String {
     }
 }
 
+// A gamepad's news from its event: "pad connected number name", "pad
+// disconnected number", "pad button number button 1/0", "pad axis number
+// axis value".
+private fun pad_news(lines: List<String>) -> Gamepad {
+    pad = (lines.get(2) ?? "").to_int() ?? 0
+    which = (lines.get(3) ?? "").to_int() ?? 0
+    match lines.get(1) ?? "" {
+        "connected" => Gamepad.Connected(pad, lines.skip(3).join("\n"))
+        "button" => if lines.get(4) ?? "" == "1" {
+            Gamepad.Pressed(pad, PadButton.numbered(which))
+        } else {
+            Gamepad.Released(pad, PadButton.numbered(which))
+        }
+        "axis" => Gamepad.Moved(pad, PadAxis.numbered(which), number(lines, 4))
+        _ => Gamepad.Disconnected(pad)
+    }
+}
+
 // What a `notify` request gives besides the id: "nanoseconds\ntitle\nbody".
 private fun notify_value<M>(command: Command<M>) -> String {
     match command {
@@ -2863,15 +3345,40 @@ private fun app_handler<S, M>(running: Running<S, M>) -> (String) -> List<Float>
     fun react(event: String) -> List<Float> {
         next = react_to(running, event)
         asked = requests(next)
-        drawn = scrolled_scene(running.app.draw(next.state), asked.running.scrolling.offsets)
-        graphics_next(app_handler(asked.running.with(run = [], shown = drawn)))
-        encoded = encode(drawn, next.size)
-        graphics_images(encoded.images)
+        shown = composed(running.app, next.state, next.windowing, next.size, asked.running.scrolling.offsets)
+        graphics_next(app_handler(asked.running.with(run = [], shown = shown.whole)))
+        encoded = encode(shown.drawn, next.size)
+        others = windows_list(shown.windows, encoded.images.length())
+        graphics_images(encoded.images + others.images)
         graphics_requests(asked.text)
         perform(sounds_in(next.run))
-        encoded.numbers + commands_list(next.run)
+        others.numbers + encoded.numbers + commands_list(next.run)
     }
     react
+}
+
+// The real windows' part of the draw list, before the main window's: for
+// each, 102, its id and title (each a count, then its bytes), its width
+// and height, and how many numbers its own draw list takes, then that
+// list (its images numbered from `first`, after the main window's).
+private fun windows_list<M>(windows: List<Window<M>>, first: Int) -> Encoded {
+    fun text(given: String) -> List<Float> {
+        fun byte(value: Int) -> Float {
+            value.to_float()
+        }
+        bytes = given.to_bytes().to_list()
+        [bytes.length().to_float()] + bytes.map(byte)
+    }
+    fun add(done: Encoded, window: Window<M>) -> Encoded {
+        fun more(sofar: Encoded, item: Drawing<M>) -> Encoded {
+            sofar.then(drawing_list(item, identity_affine(), first + done.images.length() + sofar.images.length()))
+        }
+        own = window.scene.items.fold(plain([1.0] + color_numbers(window.scene.background)), more)
+        head = [102.0] + text(window.id) + text(window.title) + [window.width, window.height, own.numbers.length().to_float()]
+        Encoded(done.numbers + head + own.numbers, done.images + own.images)
+    }
+    none_yet: List<Float> = []
+    windows.fold(plain(none_yet), add)
 }
 
 private fun number(lines: List<String>, index: Int) -> Float {
@@ -2892,10 +3399,16 @@ private fun start_messages<S, M>(app: App<S, M>, size: Size) -> List<Command<M>>
     }
 }
 
-private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, M> {
+// The app after the runtime's `event`; `elsewhere` for an event of
+// another real window (see `in_window`), which `on_pointer_down` and the
+// rest do not hear.
+private fun react_to<S, M>(running: Running<S, M>, event: String, elsewhere: Bool = false) -> Running<S, M> {
     lines = event.split("\n")
     kind = lines.get(0) ?? ""
     app = running.app
+    if kind == "in_window" {
+        return in_window(running, lines)
+    }
     point = Point(number(lines, 1), number(lines, 2))
     // "resize width height top right bottom left" (and "start"): the safe
     // area's sides after the size.
@@ -2969,9 +3482,27 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
         }
         // At start the app hears its size (`on_resize`) before `on_show`.
         "start" => none
+        // "window_closed id": another window's close button.
+        "window_closed" => {
+            listed = app_windows(app, running.state)
+            match listed.get(window_index(listed, lines.get(1) ?? "")) {
+                none => none
+                window => window.on_close
+            }
+        }
         "shown" => app.on_show
         "hidden" => app.on_hide
         "back" => app.on_back
+        // "pad what number ...": a gamepad's news (see runtime/graphics.c).
+        "pad" => match app.on_gamepad {
+            none => none
+            make => make(pad_news(lines))
+        }
+        // "drop x y" then a line per file (see `picked_files`).
+        "drop" => match app.on_drop {
+            none => none
+            make => make(Dropped(picked_files(lines.skip(3).join("\n")), point))
+        }
         // "notifications number 0/1": what `notifications_allowed` or
         // `ask_notifications` asked for.
         "notifications" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
@@ -3042,6 +3573,16 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
             none => none
             make => make(pushed(lines.skip(2)))
         }
+        // "opened_files number" then a line per file (see `picked_files`).
+        "opened_files" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.OpenFiles { done, .. } => done(picked_files(lines.skip(2).join("\n")))
+            _ => none
+        }
+        // "saved_file number 0/1".
+        "saved_file" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.SaveFile { done, .. } => done(lines.get(2) ?? "" == "1")
+            _ => none
+        }
         // "socket number event...": what a socket opened with
         // `open_socket` tells (see `socket_event`).
         "socket" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
@@ -3079,7 +3620,52 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
     } else {
         0
     }
-    shown_items = (running.shown ?? scrolled_scene(app.draw(running.state), running.scrolling.offsets)).items
+    // "start width height top right bottom left real": whether the other
+    // windows are real ones.
+    windowing_then = if kind == "start" {
+        running.windowing.with(real = lines.get(7) ?? "" == "1")
+    } else {
+        running.windowing
+    }
+    all_items = (running.shown ?? composed(app, running.state, windowing_then, running.size, running.scrolling.offsets).whole).items
+    // Over a panel, the pointer acts on that panel only (and the app's
+    // `on_pointer_down` and the rest do not hear it); pressed on its title
+    // bar, it moves the panel until let go.
+    open = app_windows(app, running.state)
+    panels = !windowing_then.real && open.length() > 0
+    pointer_at = if kind == "wheel" { Point(number(lines, 3), number(lines, 4)) } else { point }
+    over = if panels && (pointer || kind == "wheel") { panel_under(open, windowing_then, running.size, pointer_at) } else { -1 }
+    bar_grab: Point? = match open.get(over) {
+        none => none
+        window => {
+            at = panel_at(windowing_then, window, over, running.size)
+            wide = panel_size(window, running.size).width
+            if point.y < at.y + panel_bar() && point.x < at.x + wide - panel_bar() { Point(point.x - at.x, point.y - at.y) } else { none }
+        }
+    }
+    windowing = if kind == "pointer_down" && over >= 0 {
+        over_id = match open.get(over) {
+            none => ""
+            window => window.id
+        }
+        bar_grab? { windowing_then.with(moving = over_id, grabbed = bar_grab) } else { windowing_then }
+    } else if kind == "pointer_move" && windowing_then.moving != "" {
+        held = windowing_then.grabbed
+        windowing_then.with(placed = windowing_then.placed.with(windowing_then.moving, Point(point.x - held.x, point.y - held.y)))
+    } else if kind == "pointer_up" {
+        windowing_then.with(moving = "")
+    } else {
+        windowing_then
+    }
+    kept_panel = all_items.length() - open.length() + over
+    fun masked(index: Int) -> Drawing<M> {
+        match all_items.get(index) {
+            none => Drawing.Group(Place(), [])
+            item => if index == kept_panel { item } else { Drawing.Group(Place(), []) }
+        }
+    }
+    shown_items = if over >= 0 { (0..all_items.length()).to_list().map(masked) } else { all_items }
+    own_pointer = !elsewhere && over < 0 && windowing.moving == "" && windowing_then.moving == ""
     glide_ticket = if kind == "timer" {
         match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
             Command.Glide { ticket } => ticket
@@ -3117,7 +3703,8 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
     ticked = if kind == "tick" { ticks(app, running.state, (lines.get(1) ?? "").to_int() ?? 0) } else { [] }
     started = if kind == "start" { start_messages(app, resized) } else { [] }
     unsent: M? = none
-    heard = if scroll_news.took_wheel { unsent } else { message }
+    pointed_elsewhere = (pointer || kind == "wheel") && !own_pointer
+    heard = if scroll_news.took_wheel || pointed_elsewhere { unsent } else { message }
     sent = match heard {
         none => Step(running.state, running.run + started + clicks + ticked + scroll_news.run)
         given => Step(running.state, running.run + started + clicks + [Command.Send(given)] + ticked + scroll_news.run)
@@ -3125,9 +3712,26 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
     step = settle(app, sent)
     // A socket waits for its events until it closes.
     socket_closed = kind == "socket" && lines.get(2) ?? "" == "closed"
-    answer = kind == "loaded" || kind == "clock" || kind == "timer" || kind == "persisted" || kind == "notifications" || kind == "position" || kind == "photo" || kind == "push_token" || socket_closed
+    answer = kind == "loaded" || kind == "clock" || kind == "timer" || kind == "persisted" || kind == "notifications" || kind == "opened_files" || kind == "saved_file" || kind == "position" || kind == "photo" || kind == "push_token" || socket_closed
     waiting = if answer { running.waiting.without((lines.get(1) ?? "").to_int() ?? -1) } else { running.waiting }
-    Running(app, step.state, size, step.run, waiting, running.next_id, running.periods, news.pointing, running.shown, scroll_news.scrolling)
+    Running(app, step.state, size, step.run, waiting, running.next_id, running.periods, news.pointing, running.shown, scroll_news.scrolling, windowing)
+}
+
+// The app after the event of another real window, "in_window id event":
+// that event, its point moved to where the window's scene is in the whole
+// scene (see `window_offset`).
+private fun in_window<S, M>(running: Running<S, M>, lines: List<String>) -> Running<S, M> {
+    index = window_index(app_windows(running.app, running.state), lines.get(1) ?? "")
+    if index < 0 {
+        return running
+    }
+    inner = lines.skip(2)
+    across = if inner.get(0) ?? "" == "wheel" { 3 } else { 1 }
+    fun moved(at: Int) -> String {
+        line = inner.get(at) ?? ""
+        if at == across { "{(line.to_float() ?? 0.0) + window_offset(index)}" } else { line }
+    }
+    react_to(running, (0..inner.length()).to_list().map(moved).join("\n"), true)
 }
 
 // ----- The draw list -----------------------------------------------------------------
@@ -3159,11 +3763,14 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
 //     22 plane: model(16) material(9) width depth
 //     23 mesh: model(16) material(9) count points(3 * count) triangles indices(3 * triangles)
 //     24 model: model(16) tint(4) file pick
-//     25 label: model(16) color(4) font size align line_height pick count bytes(count)
+//     25 label: model(16) color(4) font size align line_height crisp pick count bytes(count)
 //     30 sun: direction(3) color(3) intensity
 //     31 lamp: model(16) color(3) intensity range
 //     100 quit
 //     101 title: count bytes(count)
+//     102 another window: count bytes(count) (its id), count bytes(count)
+//         (its title), width height, count numbers(count) (its draw list);
+//         before the main window's items (see `windows_list`)
 //
 // A 2D transform (a b c d e f) takes (x, y) to (a x + c y + e, b x + d y + f).
 // A stroke is a color and a width (0 for none); a material is a color,
@@ -3463,7 +4070,8 @@ private fun solid_list<M>(solid: Solid<M>, around: List<Float>, first: Int, pick
             fonts = style_fonts(style)
             font_number = if fonts.is_empty() { -1.0 } else { first.to_float() }
             placed_at = multiplied(around, posed(Pose(at = at)))
-            numbers = [25.0] + placed_at + color_numbers(color) + [font_number, style.size] + style_numbers(style)
+            crisp = if style.crisp { 1.0 } else { 0.0 }
+            numbers = [25.0] + placed_at + color_numbers(color) + [font_number, style.size] + style_numbers(style) + [crisp]
             Encoded(numbers, fonts).then(picked_list(pick, clicked)).then(plain(text_numbers(text)))
         }
         Solid.Sun { direction, color, intensity } =>

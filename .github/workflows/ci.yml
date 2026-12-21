@@ -141,7 +141,16 @@ jobs:
           docker run --detach --name mysql9 -p 3308:3306 -e MYSQL_USER=destrier -e MYSQL_PASSWORD=secret -e MYSQL_DATABASE=destrier_test -e MYSQL_ROOT_PASSWORD=root mysql:9
           docker run --detach --name mariadb11 -p 3309:3306 -e MARIADB_USER=destrier -e MARIADB_PASSWORD=secret -e MARIADB_DATABASE=destrier_test -e MARIADB_ROOT_PASSWORD=root mariadb:11.8
           docker run --detach --name mongo -p 27017:27017 mongo:7 --replSet rs0 --bind_ip_all
+          # A second replica set, of a primary and a secondary, for blocks
+          # that read on a secondary (readPreference).
+          docker run --detach --name mongo-a --network host mongo:7 --replSet rs1 --bind_ip 127.0.0.1 --port 27020
+          docker run --detach --name mongo-b --network host mongo:7 --replSet rs1 --bind_ip 127.0.0.1 --port 27021
           docker run --detach --name redis -p 6379:6379 redis:7
+          # A Redis Cluster of three nodes, on the host's network (the
+          # nodes tell clients their addresses).
+          for port in 7000 7001 7002; do
+            docker run --detach --name "redis$port" --network host redis:7 redis-server --port "$port" --cluster-enabled yes --save "" --appendonly no
+          done
           sudo -u postgres psql -c "CREATE USER destrier WITH PASSWORD 'secret' CREATEDB;"
           sudo -u postgres createdb -O destrier destrier_test
           sudo -u postgres psql -d destrier_test -c "CREATE EXTENSION vector;"
@@ -151,6 +160,10 @@ jobs:
           for try in $(seq 1 30); do docker exec mariadb11 mariadb -uroot -proot -e "SELECT 1" && break; sleep 2; done
           for try in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]})' && break; sleep 2; done
           for try in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'db.hello().isWritablePrimary' | grep -q true && break; sleep 2; done
+          for try in $(seq 1 30); do docker exec mongo-a mongosh --quiet --port 27020 --eval 'rs.initiate({_id: "rs1", members: [{_id: 0, host: "127.0.0.1:27020", priority: 2}, {_id: 1, host: "127.0.0.1:27021", priority: 1}]})' && break; sleep 2; done
+          for try in $(seq 1 60); do docker exec mongo-a mongosh --quiet --port 27020 --eval 'rs.status().members.map(m => m.stateStr).sort().join()' | grep -q "PRIMARY,SECONDARY" && break; sleep 2; done
+          for try in $(seq 1 30); do docker exec redis7000 redis-cli -p 7000 --cluster create 127.0.0.1:7000 127.0.0.1:7001 127.0.0.1:7002 --cluster-replicas 0 --cluster-yes && break; sleep 2; done
+          for try in $(seq 1 30); do docker exec redis7000 redis-cli -p 7000 cluster info | grep -q cluster_state:ok && break; sleep 1; done
           {
             echo "DESTRIER_POSTGRES_URL=postgres://destrier:secret@localhost/destrier_test"
             echo "DESTRIER_MYSQL_URL=mysql://destrier:secret@127.0.0.1:3306/destrier_test"
@@ -158,7 +171,9 @@ jobs:
             echo "DESTRIER_MYSQL_VECTOR_URL=mysql://destrier:secret@127.0.0.1:3308/destrier_test"
             echo "DESTRIER_MARIADB_VECTOR_URL=mariadb://destrier:secret@127.0.0.1:3309/destrier_test"
             echo "DESTRIER_MONGO_URL=mongodb://127.0.0.1:27017/destrier_test"
+            echo "DESTRIER_MONGO_SECONDARY_URL=mongodb://127.0.0.1:27020/destrier_reads?readPreference=secondary"
             echo "DESTRIER_REDIS_URL=redis://localhost:6379/15"
+            echo "DESTRIER_REDIS_CLUSTER_URL=redis://127.0.0.1:7000"
           } >> "$GITHUB_ENV"
       # tests/graphics.rs draws off screen: wgpu-native on Mesa's software
       # Vulkan (lavapipe).

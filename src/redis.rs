@@ -44,10 +44,15 @@ pub const GENERATED_FILE: &str = "<redis>";
 pub const MODULE: &str = "#redis";
 
 /// The functions of the pseudo-module [`MODULE`].
-pub const FUNCTIONS: [&str; 3] = ["redis_run", "redis_listen", "redis_subscribe"];
+pub const FUNCTIONS: [&str; 4] = [
+    "redis_run",
+    "redis_listen",
+    "redis_follow",
+    "redis_subscribe",
+];
 
 /// The library names generated code uses, as written there.
-const LIBRARY_NAMES: [(&str, &str); 17] = [
+const LIBRARY_NAMES: [(&str, &str); 19] = [
     ("RedisError#", "redis.RedisError"),
     ("Reply#", "redis.Reply"),
     ("Address#", "sql.Location"),
@@ -64,6 +69,8 @@ const LIBRARY_NAMES: [(&str, &str); 17] = [
     ("corrupt#", "redis.reply_corrupt"),
     ("milliseconds#", "redis.reply_milliseconds"),
     ("set#", "redis.reply_set"),
+    ("seconds#", "redis.reply_seconds"),
+    ("group_made#", "redis.reply_group_made"),
     ("Duration#", "time.Duration"),
 ];
 
@@ -474,6 +481,9 @@ fn key_source(
             methods.push_str(&common);
         }
         RedisKind::List => {
+            let wait_pop = format!(
+                "redis_run#({target}, \"wait\", {url}, [\"BLPOP\", {the_key}, seconds#(timeout)])"
+            );
             let pop = |command: &str, index: &str| {
                 format!(
                     r#"tokens = checked#({take})!
@@ -519,7 +529,13 @@ fn key_source(
     fun size() -> Int ! RedisError# {{
         number#(checked#({size})!)
     }}
+
+    fun wait_pop(timeout: Duration#) -> {value}? ! RedisError# {{
+        found = texts#(checked#({wait})!).get(1) ?? return none
+        {decode}(found)!
+    }}
 "#,
+                wait = wait_pop,
                 push = write(&format!("\"RPUSH\", {the_key}, to_json#(item)")),
                 push_front = write(&format!("\"LPUSH\", {the_key}, to_json#(item)")),
                 pop = pop("LPOP", "0"),
@@ -607,6 +623,173 @@ fn key_source(
                 all = read(&format!("\"HGETALL\", {the_key}")),
                 fields = read(&format!("\"HKEYS\", {the_key}")),
                 size = read(&format!("\"HLEN\", {the_key}")),
+            ));
+            methods.push_str(&common);
+        }
+        RedisKind::Sorted => {
+            let peek_score = format!(
+                "redis_run#({target}, \"peek\", {url}, [\"ZSCORE\", {the_key}, to_json#(item)])"
+            );
+            helpers.push_str(&format!(
+                r#"fun {entry}(pair: Pair<String, String>) -> Pair<{value}, Float> ! RedisError# {{
+    Pair({decode}(pair.first)!, pair.second.to_float() ?? 0.0)
+}}
+
+"#
+            ));
+            methods.push_str(&format!(
+                r#"
+    fun add(item: {value}, score: Float) -> Unit ! RedisError# {{
+        done#({add})!
+    }}
+
+    fun increase(item: {value}, by: Float) -> Float ! RedisError# {{
+        tokens = checked#({increase})!
+        if held#(tokens) {{
+            ((text#(checked#({peek})!) ?? "0").to_float() ?? 0.0) + by
+        }} else {{
+            (text#(tokens) ?? "0").to_float() ?? 0.0
+        }}
+    }}
+
+    fun remove(item: {value}) -> Unit ! RedisError# {{
+        done#({remove})!
+    }}
+
+    fun score(item: {value}) -> Float? ! RedisError# {{
+        found = text#(checked#({score})!) ?? return none
+        found.to_float()
+    }}
+
+    fun rank(item: {value}) -> Int? ! RedisError# {{
+        tokens = checked#({rank})!
+        if (tokens.get(1) ?? "_") == "_" {{
+            return none
+        }}
+        number#(tokens)
+    }}
+
+    fun lowest(count: Int) -> List<Pair<{value}, Float>> ! RedisError# {{
+        if count <= 0 {{
+            return []
+        }}
+        pairs#(checked#({lowest})!).map({entry}).all_or_failure()!
+    }}
+
+    fun highest(count: Int) -> List<Pair<{value}, Float>> ! RedisError# {{
+        if count <= 0 {{
+            return []
+        }}
+        pairs#(checked#({highest})!).map({entry}).all_or_failure()!
+    }}
+
+    fun between(low: Float, high: Float) -> List<{value}> ! RedisError# {{
+        texts#(checked#({between})!).map({decode}).all_or_failure()!
+    }}
+
+    fun size() -> Int ! RedisError# {{
+        number#(checked#({size})!)
+    }}
+"#,
+                add = write(&format!(
+                    "\"ZADD\", {the_key}, \"{{score}}\", to_json#(item)"
+                )),
+                increase = write(&format!(
+                    "\"ZINCRBY\", {the_key}, \"{{by}}\", to_json#(item)"
+                )),
+                peek = peek_score,
+                remove = write(&format!("\"ZREM\", {the_key}, to_json#(item)")),
+                score = read(&format!("\"ZSCORE\", {the_key}, to_json#(item)")),
+                rank = read(&format!("\"ZRANK\", {the_key}, to_json#(item)")),
+                lowest = read(&format!(
+                    "\"ZRANGE\", {the_key}, \"0\", \"{{count - 1}}\", \"WITHSCORES\""
+                )),
+                highest = read(&format!(
+                    "\"ZREVRANGE\", {the_key}, \"0\", \"{{count - 1}}\", \"WITHSCORES\""
+                )),
+                between = read(&format!(
+                    "\"ZRANGEBYSCORE\", {the_key}, \"{{low}}\", \"{{high}}\""
+                )),
+                size = read(&format!("\"ZCARD\", {the_key}")),
+            ));
+            methods.push_str(&common);
+        }
+        RedisKind::Stream => {
+            let create_group = format!(
+                "redis_run#({target}, \"raw\", {url}, [\"XGROUP\", \"CREATE\", {the_key}, group, \"0\", \"MKSTREAM\"])"
+            );
+            let what_entry = format!("an entry of {} is not of its type", short(full));
+            helpers.push_str(&format!(
+                r#"fun {entry}(texts: List<String>) -> List<Pair<String, {value}>> ! RedisError# {{
+    entries = for index in 0..(texts.length() / 3) {{
+        Pair(texts.get(3 * index) ?? "", texts.get(3 * index + 2) ?? "")
+    }}
+    fun decoded(pair: Pair<String, String>) -> Pair<String, {value}> ! RedisError# {{
+        Pair(pair.first, {decode}(pair.second)!)
+    }}
+    entries.to_list().map(decoded).all_or_failure()!
+}}
+
+fun {message}(text: String) -> Pair<String, {value}> {{
+    at = text.index_of("\n") ?? 0
+    match parse#<{value}>(text.slice(at + 1, text.length())) {{
+        Failure(error) => panic("redis: {what}: {{error}}")
+        item => Pair(text.slice(0, at), item)
+    }}
+}}
+
+"#,
+                what = what_entry,
+            ));
+            methods.push_str(&format!(
+                r#"
+    fun add(item: {value}) -> Unit ! RedisError# {{
+        done#({add})!
+    }}
+
+    fun read(after: String = "0", count: Int = 100) -> List<Pair<String, {value}>> ! RedisError# {{
+        if count <= 0 {{
+            return []
+        }}
+        {entry}(texts#(checked#({read})!))!
+    }}
+
+    fun follow(after: String = "$") -> Generator<Pair<String, {value}>> {{
+        redis_follow#({target}, {url}, {the_key}, after).map({message})
+    }}
+
+    fun read_group(
+        group: String,
+        consumer: String,
+        count: Int = 10,
+        wait: Duration#? = none,
+    ) -> List<Pair<String, {value}>> ! RedisError# {{
+        group_made#({create})!
+        blocking = match wait {{
+            none => ["COUNT", "{{count.maximum(1)}}"]
+            given => ["COUNT", "{{count.maximum(1)}}", "BLOCK", milliseconds#(given)]
+        }}
+        words = ["XREADGROUP", "GROUP", group, consumer] + blocking + ["STREAMS", {the_key}, ">"]
+        {entry}(texts#(checked#(redis_run#({target}, "wait", {url}, words))!).skip(1))!
+    }}
+
+    fun acknowledge(group: String, id: String) -> Unit ! RedisError# {{
+        done#({acknowledge})!
+    }}
+
+    fun size() -> Int ! RedisError# {{
+        number#(checked#({size})!)
+    }}
+"#,
+                add = write(&format!(
+                    "\"XADD\", {the_key}, \"*\", \"v\", to_json#(item)"
+                )),
+                read = read(&format!(
+                    "\"XRANGE\", {the_key}, \"({{after}}\", \"+\", \"COUNT\", \"{{count}}\""
+                )),
+                create = create_group,
+                acknowledge = write(&format!("\"XACK\", {the_key}, group, id")),
+                size = read(&format!("\"XLEN\", {the_key}")),
             ));
             methods.push_str(&common);
         }

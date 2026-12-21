@@ -408,6 +408,102 @@ function keysStopped(element, key) {
   return keys ? keys.split(" ").includes(key) : false;
 }
 
+// The bytes of a file in base64.
+function base64(bytes) {
+  let text = "";
+  for (let at = 0; at < bytes.length; at += 0x8000) {
+    text += String.fromCharCode.apply(null, bytes.subarray(at, at + 0x8000));
+  }
+  return btoa(text);
+}
+
+// Files as the program reads them (`picked_files`): a line each,
+// "name<TAB>path<TAB>base64"; a page's files have no path.
+async function filesText(files) {
+  const lines = [];
+  for (const file of files) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    lines.push(`${file.name.replace(/[\t\n\r]/g, " ")}\t\t${base64(bytes)}`);
+  }
+  return lines.join("\n");
+}
+
+// The browser's file picker (`open_files`): the files chosen, as lines
+// ("" when none, or when the picker was closed). Browsers open it only
+// right after a click or a key.
+function pickFiles(kinds, many) {
+  return new Promise((done) => {
+    if (typeof document.createElement !== "function") {
+      done("");
+      return;
+    }
+    const input = document.createElement("input");
+    input.type = "file";
+    if (kinds.length > 0) input.accept = kinds.map((kind) => `.${kind}`).join(",");
+    input.multiple = many;
+    let answered = false;
+    const answer = (files) => {
+      if (answered) return;
+      answered = true;
+      filesText(files).then(done);
+    };
+    input.addEventListener("change", () => answer(Array.from(input.files || [])));
+    input.addEventListener("cancel", () => answer([]));
+    input.click();
+  });
+}
+
+// Saves `base64`'s bytes as a download named `name` (`save_file`); gives
+// whether the browser took it.
+function downloadFile(name, base64Bytes) {
+  try {
+    const text = atob(base64Bytes);
+    const bytes = new Uint8Array(text.length);
+    for (let index = 0; index < text.length; index++) bytes[index] = text.charCodeAt(index);
+    const url = URL.createObjectURL(new Blob([bytes]));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// The files of a drop (not text or links dragged in).
+function droppedFiles(happened) {
+  const files = happened.dataTransfer ? Array.from(happened.dataTransfer.files || []) : [];
+  return filesText(files);
+}
+
+// Files dragged over an element with `on_drop` may be dropped there, and
+// give it the class `dragging` meanwhile.
+function listenForDrops(element) {
+  let inside = 0;
+  const carriesFiles = (happened) =>
+    happened.dataTransfer && Array.from(happened.dataTransfer.types || []).includes("Files");
+  element.addEventListener("dragenter", (happened) => {
+    if (!carriesFiles(happened) || element.__destrier.drop === undefined) return;
+    happened.preventDefault();
+    inside++;
+    element.classList?.add("dragging");
+  });
+  element.addEventListener("dragover", (happened) => {
+    if (!carriesFiles(happened) || element.__destrier.drop === undefined) return;
+    happened.preventDefault();
+    happened.dataTransfer.dropEffect = "copy";
+  });
+  element.addEventListener("dragleave", () => {
+    inside = Math.max(0, inside - 1);
+    if (inside === 0) element.classList?.remove("dragging");
+  });
+  element.addEventListener("drop", () => {
+    inside = 0;
+  });
+}
+
 function setAttributes(element, old, attributes, send) {
   for (const name of Object.keys(old)) {
     if (name in attributes) continue;
@@ -427,9 +523,18 @@ function setAttributes(element, old, attributes, send) {
     } else if (name.startsWith("on:")) {
       const event = name.slice(3);
       if (!(event in element.__destrier)) {
+        if (event === "drop") listenForDrops(element);
         element.addEventListener(event, (happened) => {
           const id = element.__destrier[event];
           if (id === undefined) return;
+          if (event === "drop") {
+            // Files dropped (`on_drop`): read, then sent as lines.
+            happened.preventDefault();
+            happened.stopPropagation();
+            element.classList?.remove("dragging");
+            droppedFiles(happened).then((lines) => send(`event ${id}\n${lines}`));
+            return;
+          }
           if (event === "submit") happened.preventDefault();
           if (element.__destrier.draw !== undefined && event.startsWith("pointer")) {
             // A drawing's point, in the scene's own pixels.
@@ -626,6 +731,34 @@ function closeMenus(root) {
 
 // Link clicks inside the page: those to the page's own URLs change the page
 // without loading it, as `go` does.
+// An app with a canvas (`data-canvas`: its width and height in art
+// pixels, whole scales only, growing): its root scaled by the largest
+// whole number that fits the window (or any scale), in its middle; grown
+// to fill the window at that scale.
+function fitCanvas(root) {
+  const element = root.firstElementChild;
+  if (!element || typeof element.getAttribute !== "function") return;
+  const setting = element.getAttribute("data-canvas");
+  if (!setting) return;
+  const [width, height, whole, grow] = setting.split(" ").map(Number);
+  const view = (root.ownerDocument && root.ownerDocument.defaultView) || globalThis;
+  const across = view.innerWidth || width;
+  const down = view.innerHeight || height;
+  let scale = Math.min(across / width, down / height);
+  if (whole && scale >= 1) scale = Math.floor(scale);
+  const shownWidth = grow ? Math.max(width, Math.floor(across / scale)) : width;
+  const shownHeight = grow ? Math.max(height, Math.floor(down / scale)) : height;
+  const left = Math.floor((across - shownWidth * scale) / 2);
+  const top = Math.floor((down - shownHeight * scale) / 2);
+  element.style.width = `${shownWidth}px`;
+  element.style.height = `${shownHeight}px`;
+  element.style.transform = `translate(${left}px, ${top}px) scale(${scale})`;
+  if (!root.__destrierFitting && typeof view.addEventListener === "function") {
+    root.__destrierFitting = true;
+    view.addEventListener("resize", () => fitCanvas(root));
+  }
+}
+
 function followLinks(root, send) {
   root.addEventListener("click", (happened) => {
     if (happened.defaultPrevented || happened.button !== 0) return;
@@ -803,6 +936,14 @@ function perform(command, send, replay) {
         send(`persisted ${command.id}\n${kept ? 1 : 0}`),
       );
       break;
+    case "open_files":
+      pickFiles(command.kinds, command.many).then((lines) => send(`opened_files ${command.id}\n${lines}`));
+      break;
+    case "save_file": {
+      const saved = downloadFile(command.name, command.bytes);
+      queueMicrotask(() => send(`saved_file ${command.id}\n${saved ? 1 : 0}`));
+      break;
+    }
     case "notify":
       notice(command.key, command.at, command.title, command.body);
       break;
@@ -940,6 +1081,10 @@ struct Out {
             discard;
         }
         base = vec4f(in.color.rgb, in.color.a * coverage);
+    }
+    // A crisp 3D label's letter (4): its empty pixels hide nothing.
+    if (in.surface.z > 3.5 && sampled.a < 0.5) {
+        discard;
     }
     if (scene.eye.w < 0.5 || in.surface.w > 0.5) {
         return base;
@@ -1276,6 +1421,9 @@ void main() {
             discard;
         }
         base = vec4(v_color.rgb, v_color.a * coverage);
+    }
+    if (v_surface.z > 3.5 && sampled.a < 0.5) {
+        discard;
     }
     if (scene.eye.w < 0.5 || v_surface.w > 0.5) {
         result = base;
@@ -1688,9 +1836,92 @@ function drawDrawings(exports, memory, ask) {
   }
 }
 
+// SDL's numbers of the standard mapping's buttons (index by index; 6 and 7
+// are the triggers, told as axes 4 and 5).
+const PAD_BUTTONS = [0, 1, 2, 3, 9, 10, -1, -1, 4, 6, 7, 8, 11, 12, 13, 14, 5];
+
+// The gamepads (`on_gamepad`): the browser tells of them only by their
+// state, read each frame while one is connected, and told as "pad" events
+// as runtime/graphics.c does. `rumble` reaches them through `padRumble`.
+const gamepadState = { known: [], rumble: null };
+
+function watchGamepads(send, redraw) {
+  if (typeof navigator === "undefined" || typeof navigator.getGamepads !== "function") return;
+  let watching = false;
+  const look = () => {
+    const found = Array.from(navigator.getGamepads() || []);
+    let any = false;
+    let changed = false;
+    for (let slot = 0; slot < Math.max(found.length, gamepadState.known.length); slot++) {
+      const pad = found[slot];
+      const known = gamepadState.known[slot];
+      if (!pad || !pad.connected) {
+        if (known) {
+          gamepadState.known[slot] = null;
+          send(`pad\ndisconnected\n${slot}`);
+          changed = true;
+        }
+        continue;
+      }
+      any = true;
+      if (!known) {
+        // At rest at first: only what is already moved or pressed is told.
+        gamepadState.known[slot] = { buttons: [], axes: [0, 0, 0, 0, 0, 0] };
+        send(`pad\nconnected\n${slot}\n${pad.id.replace(/[\r\n]/g, " ")}`);
+        changed = true;
+      }
+      const state = gamepadState.known[slot];
+      pad.buttons.forEach((button, index) => {
+        const sdl = PAD_BUTTONS[index] ?? 100 + index;
+        if (index === 6 || index === 7) {
+          const value = Math.round(button.value * 1000) / 1000;
+          if (state.axes[index - 2] !== value) {
+            state.axes[index - 2] = value;
+            send(`pad\naxis\n${slot}\n${index - 2}\n${value}`);
+            changed = true;
+          }
+          return;
+        }
+        if (Boolean(state.buttons[index]) !== button.pressed) {
+          state.buttons[index] = button.pressed;
+          send(`pad\nbutton\n${slot}\n${sdl}\n${button.pressed ? 1 : 0}`);
+          changed = true;
+        }
+      });
+      pad.axes.slice(0, 4).forEach((given, index) => {
+        const value = Math.round(given * 1000) / 1000;
+        if (state.axes[index] !== value) {
+          state.axes[index] = value;
+          send(`pad\naxis\n${slot}\n${index}\n${value}`);
+          changed = true;
+        }
+      });
+    }
+    if (changed) redraw();
+    if (any) requestAnimationFrame(look);
+    else watching = false;
+  };
+  const start = () => {
+    if (watching) return;
+    watching = true;
+    requestAnimationFrame(look);
+  };
+  window.addEventListener("gamepadconnected", start);
+  window.addEventListener("gamepaddisconnected", start);
+  gamepadState.rumble = (slot, strength, milliseconds) => {
+    const pad = (navigator.getGamepads() || [])[slot];
+    pad?.vibrationActuator?.playEffect?.("dual-rumble", {
+      duration: milliseconds,
+      strongMagnitude: strength,
+      weakMagnitude: strength,
+    }).catch?.(() => {});
+  };
+  start();
+}
+
 async function runApp(instance, memory, root, settings) {
   const exports = instance.exports;
-  const [title, , , frames, , artWidth, artHeight, , red, green, blue] = settings.split("\n");
+  const [title, , , frames, , artWidth, artHeight, , red, green, blue, , pads] = settings.split("\n");
   // A canvas of fixed size (pixel art), or none.
   const art = Number(artWidth) > 0 && Number(artHeight) > 0
     ? { width: Number(artWidth), height: Number(artHeight), border: [Number(red), Number(green), Number(blue)] }
@@ -1883,8 +2114,23 @@ async function runApp(instance, memory, root, settings) {
           }),
           () => answer("0\n"),
         );
+      } else if (kind === "rumble") {
+        const [slot, strength, milliseconds] = key.split(" ").map(Number);
+        gamepadState.rumble?.(slot, Math.min(1, Math.max(0, strength)), milliseconds);
       } else if (kind === "copy") {
         navigator.clipboard?.writeText(key).catch(() => {});
+      } else if (kind === "open_files") {
+        // The extensions by ","; the value "1" for many.
+        pickFiles(key === "" ? [] : key.split(","), value === "1").then((lines) => {
+          send(`opened_files\n${number}\n${lines}`);
+          requestAnimationFrame(show);
+        });
+      } else if (kind === "save_file") {
+        const saved = downloadFile(key, value);
+        queueMicrotask(() => {
+          send(`saved_file\n${number}\n${saved ? 1 : 0}`);
+          requestAnimationFrame(show);
+        });
       } else if (kind === "paste") {
         const answer = (text) => {
           send(`pasted\n${number}\n${text}`);
@@ -2013,6 +2259,26 @@ async function runApp(instance, memory, root, settings) {
     send(`wheel\n${happened.deltaX * scale}\n${happened.deltaY * scale}\n${x}\n${y}`);
     requestAnimationFrame(show);
   }, { passive: false });
+  if (pads === "1") watchGamepads(send, () => requestAnimationFrame(show));
+  // Files dropped on the canvas (`on_drop`): "drop x y", then a line each.
+  const carriesFiles = (happened) =>
+    happened.dataTransfer && Array.from(happened.dataTransfer.types || []).includes("Files");
+  canvas.addEventListener("dragover", (happened) => {
+    if (!carriesFiles(happened)) return;
+    happened.preventDefault();
+    happened.dataTransfer.dropEffect = "copy";
+  });
+  canvas.addEventListener("drop", (happened) => {
+    if (!carriesFiles(happened)) return;
+    happened.preventDefault();
+    const box = canvas.getBoundingClientRect();
+    const x = happened.clientX - box.left;
+    const y = happened.clientY - box.top;
+    droppedFiles(happened).then((lines) => {
+      send(`drop\n${x}\n${y}\n${lines}`);
+      requestAnimationFrame(show);
+    });
+  });
   window.addEventListener("resize", () => resized());
   // Hidden: the tab left or the phone locked; shown again. Leaving the page
   // is hidden too (pagehide: the last moment to save on a phone).
@@ -2282,6 +2548,7 @@ export async function run(url, root) {
     }
     patch(root, root.firstChild, shown, reply.view, send);
     shown = reply.view;
+    fitCanvas(root);
     if (drawings.size > 0) {
       try {
         drawDrawings(instance.exports, memory, ask);
@@ -2320,6 +2587,21 @@ export async function run(url, root) {
   }
   followLinks(root, send);
   if (typeof document.addEventListener === "function") closeMenus(root);
+  // Files dropped beside the page's drop zones (`on_drop`) are not opened
+  // by the browser in place of the page: they go to the view's outermost
+  // element when it takes them (a widgets app's `on_drop`), as keys do.
+  if (typeof document.addEventListener === "function") {
+    for (const name of ["dragover", "drop"]) {
+      document.addEventListener(name, (happened) => {
+        if (!happened.dataTransfer || !Array.from(happened.dataTransfer.types || []).includes("Files")) return;
+        happened.preventDefault();
+        const first = root.firstElementChild;
+        if (name !== "drop" || !first || !first.__destrier || first.__destrier.drop === undefined) return;
+        const id = first.__destrier.drop;
+        droppedFiles(happened).then((lines) => send(`event ${id}\n${lines}`));
+      });
+    }
+  }
   // Keys pressed when nothing has the focus go to the view's outermost
   // element, when it listens for them (`on_key`).
   if (typeof document.addEventListener === "function") document.addEventListener("keydown", (happened) => {

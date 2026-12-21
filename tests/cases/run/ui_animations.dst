@@ -1,0 +1,105 @@
+// Transitions and animations. In a window: a widget with an `appear` look
+// starts from it and goes to its own over its transition's time; one with
+// a `transition` goes from the look it shows to its new one when the
+// view (or the pointer) changes it; an `animation` goes to its look and
+// back; `shift_x`, `scale` and `rotate` move the drawing, not the room it
+// takes. The clock moves 16 milliseconds a frame while something moves.
+// In a page, the same styles are CSS transitions and keyframes.
+from ui import App, Ui, Step, Style, Transition, Animation, Ease, Color, column, text, button
+
+enum Msg {
+    Toggle
+}
+
+fun view(on: Bool) -> Ui<Msg> {
+    column(gap = 0) {
+        text(
+            "fades in",
+            style = Style(
+                height = 20,
+                appear = Style(opacity = 0.0, shift_y = 10),
+                transition = Transition(160, Ease.Linear),
+            ),
+        )
+        text(
+            "changes",
+            style = Style(
+                height = 20,
+                background = if on { Color.hex("#ff0000") } else { Color.hex("#0000ff") },
+                width = if on { 200 } else { 100 },
+                transition = Transition(320, Ease.Linear),
+            ),
+        )
+        text(
+            "pulses",
+            style = Style(
+                height = 20,
+                animation = Animation(Style(opacity = 0.0), 320, Ease.Linear, repeat = 2),
+            ),
+        )
+        button("Toggle", on_click = Msg.Toggle, style = Style(scale = 2.0, rotate = 90.0))
+        button(
+            "Hover",
+            on_click = Msg.Toggle,
+            style = Style(
+                margin = 40,
+                background = Color.hex("#000000"),
+                transition = Transition(160, Ease.Linear),
+                hover = Style(background = Color.hex("#ffffff")),
+            ),
+        )
+    }
+}
+
+fun update(on: Bool, message: Msg) -> Step<Bool, Msg> {
+    Step(!on)
+}
+
+// The lines of the window's scene with `word` in them, or a rectangle
+// just before them.
+fun lines_of(window: String, word: String) -> String {
+    lines = window.split("\n")
+    fun has(line: String) -> Bool {
+        line.contains(word)
+    }
+    lines.filter(has).join("\n")
+}
+
+app = App(false, view, update)
+window = app.test().window(400.0, 300.0)
+print("at the start, fading in:")
+print(lines_of(window.text(), "fades in"))
+print(window.moving())
+half = window.wait(80)
+print("80 ms later:")
+print(lines_of(half.text(), "fades in"))
+done = half.wait(200)
+print("done:")
+print(lines_of(done.text(), "fades in"))
+print(lines_of(done.text(), "x20 fill"))
+toggled = done.send(Msg.Toggle)
+print("toggled, 160 ms of 320:")
+print(lines_of(toggled.wait(160).text(), "x20 fill"))
+print("toggled, done:")
+print(lines_of(toggled.wait(400).text(), "x20 fill"))
+print("pulses at 0, 160, 320, 480, 640 and after:")
+for ms in [0, 160, 320, 480, 640, 800] {
+    print(lines_of(window.wait(ms).text(), "pulses"))
+}
+print("still moving after the pulses end: {window.wait(800).moving()}")
+print("the button, scaled and turned:")
+print(lines_of(window.text(), "group at"))
+print("the pointer over a button, then 80 ms later, then done:")
+over = window.wait(800).hover(60.0, 150.0)
+print(lines_of(over.text(), "corners 6 fill"))
+print(lines_of(over.wait(80).text(), "corners 6 fill"))
+print(lines_of(over.wait(400).text(), "corners 6 fill"))
+print("in a page:")
+html = app.test().html()
+fun css(line: String) -> Bool {
+    line.contains("transition") ||
+        line.contains("keyframes") ||
+        line.contains("animation") ||
+        line.contains("rotate")
+}
+print(html.split("}").filter(css).join("}\n"))

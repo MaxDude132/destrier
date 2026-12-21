@@ -1,16 +1,18 @@
 // system.start: a program running alongside this one, its output read line
 // by line as it writes it, input written to it, stopped, waited for.
 from system import start, RunError
-from time import now
 
 fun main() -> Unit ! RunError {
-    script = "echo one; echo warning >&2; sleep 1; echo two; printf 'three'"
+    // The program waits for an answer to its first line: the loop must get
+    // that line while the program still runs, or both would wait forever.
+    script = "echo one; echo warning >&2; read reply; echo got $reply; printf 'three'"
     talker = start("sh", ["-c", script])!
     print("{talker.program} has an id: {talker.id > 0}")
-    began = now()
     for line in talker.lines() {
-        // The first line comes before the program ends, a second later.
-        print("{line}, early: {now().since(began).whole_milliseconds() < 700}")
+        print(line)
+        if line == "one" {
+            talker.write("two\n")!
+        }
     }
     rest = talker.wait()!
     print("unread errors: {rest.errors.trim_end()}, output: [{rest.output}]")
