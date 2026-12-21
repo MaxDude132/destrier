@@ -1937,7 +1937,11 @@ App(0, draw, update, width = 64, height = 64, windows = windows).start()
 fn files_dropped_on_a_window_are_read() {
     let work = work("drop");
     std::fs::write(work.join("notes.txt"), "first notes").unwrap();
-    std::fs::write(work.join("tab\tname.txt"), "x").unwrap();
+    // Windows names cannot hold a tab: the tabbed file is dropped elsewhere.
+    let tabbed_too = !cfg!(windows);
+    if tabbed_too {
+        std::fs::write(work.join("tab\tname.txt"), "x").unwrap();
+    }
     std::fs::write(
         work.join("dropped.dst"),
         r##"from graphics import App, Scene, Step, Command, Dropped, scene, save
@@ -1976,13 +1980,20 @@ App(0, draw, update, width = 20, height = 20, on_drop = dropped).start()
     let notes = work.join("notes.txt");
     let tabbed = work.join("tab\tname.txt");
     // A folder and a missing file are left out.
-    let dropping = format!(
-        "12;7;{};{};{};{}",
+    let mut dropping = format!(
+        "12;7;{};{};{}",
         notes.display(),
         work.display(),
-        work.join("missing").display(),
-        tabbed.display()
+        work.join("missing").display()
     );
+    let mut expected = format!("12.0 7.0\nnotes.txt|{}|11", notes.display());
+    if tabbed_too {
+        dropping.push_str(&format!(";{}", tabbed.display()));
+        expected.push_str(&format!(
+            "\ntab name.txt|{}|1",
+            work.join("tab name.txt").display()
+        ));
+    }
     let variables = [
         ("DESTRIER_APP_DATA", data.as_path()),
         ("DESTRIER_DROP_CAPTURE", Path::new(&dropping)),
@@ -1992,11 +2003,7 @@ App(0, draw, update, width = 20, height = 20, on_drop = dropped).start()
     }
     assert_eq!(
         std::fs::read_to_string(data.join("dropped")).unwrap(),
-        format!(
-            "12.0 7.0\nnotes.txt|{}|11\ntab name.txt|{}|1",
-            notes.display(),
-            work.join("tab name.txt").display()
-        )
+        expected
     );
 }
 

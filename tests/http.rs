@@ -83,9 +83,10 @@ fn answer(stream: TcpStream, log: &Mutex<Vec<String>>) {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         if path == "/events" {
-            // The end comes well after the lines, so that a slow machine
-            // still reads each line before it (streams.dst checks 900 ms).
-            std::thread::sleep(std::time::Duration::from_millis(900));
+            // The end comes well after the lines (2.3 s in), so that a slow
+            // machine still reads each line within 900 ms and the end after,
+            // even when the program starts its clock late.
+            std::thread::sleep(std::time::Duration::from_millis(2000));
             let _ = stream.write_all(b"5\r\nlast!\r\n0\r\n\r\n");
         }
         return;
