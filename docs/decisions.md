@@ -174,6 +174,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | A window takes its icon and language from the head; status and meta stay web-only | 2026-12-19 | [item 212](spec-questions.md#item-212) |
 | `dst` on Windows: MinGW-w64's GCC for programs, Windows releases and `install.ps1`; `--target windows` cross-builds; no databases or servers there yet | 2026-12-19 | [item 213](spec-questions.md#item-213) |
 | A type parameter hides only the types of its own file: classes named `A`, `B`, `T` no longer clash with `Pair` or library generics | 2026-12-21 | [item 249](spec-questions.md#item-249) |
+| Websocket client: `http.WebSocket`, and `open_socket`/`send_socket`/`close_socket` commands in pages and apps, sockets named by URL | 2026-12-21 | [item 250](spec-questions.md#item-250) |
 | Widget animations as styles: `transition`, `appear`, `animation` (`Transition`, `Animation`, `Ease`), and `shift_x`, `shift_y`, `scale`, `rotate`; CSS on the web, a clock ticking only while something moves in a window | 2026-12-21 | [item 251](spec-questions.md#item-251) |
 | Widget apps take a fixed `canvas` as graphics apps do: crisp text in a window, the root scaled by the page's script on the web | 2026-12-21 | [item 252](spec-questions.md#item-252) |
 | Scroll bars in windows: a thin bar on every area holding more than shows, its thumb dragged, the bar pressed to move a page | 2026-12-21 | [item 253](spec-questions.md#item-253) |
