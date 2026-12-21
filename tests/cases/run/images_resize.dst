@@ -1,0 +1,54 @@
+// The `images` module: sizes read upright, fit, cover, resize, kinds
+// written, and what cannot be read.
+from images import image_info, fit, cover, resize, ImageError
+
+// 32 x 24, red then blue, its EXIF saying "turn a quarter right".
+photo = Bytes.from_base64(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/4QAiRXhpZgAATU0AKgAAAAgAAQESAAMAAAABAAYAAA" +
+    "AAAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsL" +
+    "EBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFB" +
+    "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAAYACADASIAAhEB" +
+    "AxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBA" +
+    "QAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJico" +
+    "KSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJ" +
+    "WWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx" +
+    "8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBA" +
+    "QDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl" +
+    "8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhY" +
+    "aHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk" +
+    "5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD50ooor8MP9UzwKiiiv9xj/HQ99ooor/" +
+    "Dk/wBizwKiiiv9xj/HQ//Z"
+) ?? "".to_bytes()
+
+// 20 x 10, the left half green, the right half transparent.
+sprite = Bytes.from_base64(
+    "iVBORw0KGgoAAAANSUhEUgAAABQAAAAKCAYAAAC0VX7mAAAAIklEQVR4nGNkOMHwn4EYYM" +
+    "HASIwyJqIMIwGMGjhq4GAwEABoQAIU4PgQAgAAAABJRU5ErkJggg=="
+) ?? "".to_bytes()
+
+fun shown(image: Bytes) -> String {
+    match image_info(image) {
+        Failure(problem) => "error: {problem.message}"
+        info => "{info.width} x {info.height} {info.kind}"
+    }
+}
+
+fun made(result: Bytes ! ImageError) -> String {
+    match result {
+        Failure(problem) => "error: {problem.message}"
+        image => shown(image)
+    }
+}
+
+print("photo: {shown(photo)}")
+print("sprite: {shown(sprite)}")
+print("fit 12 x 12: {made(fit(photo, 12, 12))}")
+print("fit larger: {made(fit(photo, 100, 100))}")
+print("cover 10 x 10: {made(cover(photo, 10, 10, kind = "png"))}")
+print("resize 40 x 5: {made(resize(sprite, 40, 5))}")
+print("as jpeg: {made(fit(sprite, 10, 10, kind = "jpeg", quality = 50))}")
+print("not an image: {made(fit("hello".to_bytes(), 10, 10))}")
+print("webp: {made(fit("RIFF0000WEBPVP8 ".to_bytes(), 10, 10))}")
+print("zero: {made(fit(photo, 0, 10))}")
+print("gif out: {made(fit(photo, 10, 10, kind = "gif"))}")
+print("quality: {made(fit(photo, 10, 10, kind = "jpeg", quality = 101))}")
