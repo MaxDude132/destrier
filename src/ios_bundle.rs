@@ -355,7 +355,25 @@ fn bundle_in(request: &Request, work: &Path) -> Result<Vec<PathBuf>, String> {
     let _ = std::fs::remove_dir_all(&app);
     let frameworks = app.join("Frameworks");
     std::fs::create_dir_all(&frameworks).map_err(|error| format!("cannot write {error}"))?;
-    build_program(request.source, request.platform, &app.join(request.stem))?;
+    // The simulator reads an app's entitlements from its executable's
+    // `__entitlements` section, not from its signature (Xcode links them
+    // there too): without an application identifier, the Keychain refuses
+    // the app's secrets (errSecMissingEntitlement).
+    let simulated = match request.platform {
+        Platform::Simulator => {
+            let file = work.join("simulated.entitlements");
+            std::fs::write(&file, simulated_entitlements(request.id))
+                .map_err(|error| format!("cannot write {}: {error}", file.display()))?;
+            Some(file)
+        }
+        Platform::Device => None,
+    };
+    build_program(
+        request.source,
+        request.platform,
+        &app.join(request.stem),
+        simulated.as_deref(),
+    )?;
     // SDL3 as it comes; wgpu-native's library made a framework.
     copy_tree(
         &libraries.sdl(request.platform)?,
@@ -441,13 +459,23 @@ fn bundle_in(request: &Request, work: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 /// Builds the program as the app's executable at `output`.
-fn build_program(source: &Path, platform: Platform, output: &Path) -> Result<(), String> {
+fn build_program(
+    source: &Path,
+    platform: Platform,
+    output: &Path,
+    entitlements: Option<&Path>,
+) -> Result<(), String> {
     let dst = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("dst"));
-    let built = Command::new(dst)
+    let mut command = Command::new(dst);
+    command
         .args(["build", "--target", platform.target()])
         .arg(source)
         .env("DESTRIER_DEV_OUTPUT", output)
-        .env("DESTRIER_IOS_APP", "1")
+        .env("DESTRIER_IOS_APP", "1");
+    if let Some(entitlements) = entitlements {
+        command.env("DESTRIER_IOS_ENTITLEMENTS", entitlements);
+    }
+    let built = command
         .status()
         .map_err(|error| format!("cannot run dst: {error}"))?;
     if built.success() {
@@ -459,6 +487,21 @@ fn build_program(source: &Path, platform: Platform, output: &Path) -> Result<(),
             platform.target()
         ))
     }
+}
+
+/// The entitlements a simulator app is linked with: its application
+/// identifier, which is also its Keychain group.
+fn simulated_entitlements(id: &str) -> String {
+    let id = escape(id);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n<dict>\n\
+         \t<key>application-identifier</key>\n\t<string>{id}</string>\n\
+         \t<key>keychain-access-groups</key>\n\t<array>\n\t\t<string>{id}</string>\n\t</array>\n\
+         </dict>\n</plist>\n"
+    )
 }
 
 /// Text for a plist's `<string>`.
@@ -1073,6 +1116,17 @@ mod tests {
                 "<key>DTCompiler</key><string>com.apple.compilers.llvm.clang.1_0</string>"
             )
         );
+    }
+
+    #[test]
+    fn a_simulator_app_is_linked_with_its_application_identifier() {
+        let plist = simulated_entitlements("org.example.a&b");
+        assert!(
+            plist.contains(
+                "<key>application-identifier</key>\n\t<string>org.example.a&amp;b</string>"
+            )
+        );
+        assert!(plist.contains("<key>keychain-access-groups</key>"));
     }
 
     #[test]
