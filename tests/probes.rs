@@ -188,19 +188,23 @@ fn every_run_case_prints_the_same_with_probes() {
         .filter(|path| path.with_extension("output").is_file())
         .collect();
     cases.sort();
+    // One worker per core, each taking the next case from the list: the
+    // `ui_*` cases build for seconds each, and cut into one slice per core in
+    // name order they all fell in the last slice, which ran 2.5 times longer
+    // than the others.
     let threads = std::thread::available_parallelism().map_or(2, |count| count.get());
-    let chunks: Vec<Vec<PathBuf>> = cases
-        .chunks(cases.len().div_ceil(threads))
-        .map(<[PathBuf]>::to_vec)
-        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
     let failures: Vec<String> = std::thread::scope(|scope| {
-        let handles: Vec<_> = chunks
-            .into_iter()
-            .map(|chunk| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
                 let root = root.clone();
+                let cases = &cases;
+                let next = &next;
                 scope.spawn(move || {
                     let mut failures = Vec::new();
-                    for case in chunk {
+                    while let Some(case) =
+                        cases.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
                         let name = case.strip_prefix(&root).unwrap().display().to_string();
                         let expected =
                             std::fs::read_to_string(case.with_extension("output")).unwrap();
