@@ -31,7 +31,7 @@ pear
 HI
 ```
 
-A type parameter is usually a single capital letter, `T`, `K`, `V`, `R`: the one exception to the rule that names are full words. Full names work too (`<Item>`).
+A type parameter is usually a single capital letter, `T`, `K`, `V`, `R`: the one exception to the rule that names are full words. Full names work too (`<Item>`). A type parameter may not take the name of a type of its own file, such as a class `T` beside `fun first<T>`; the type parameters of other files do not matter, so a program can have classes named `A`, `B` or `T` although the built-in `Pair<A, B>` and library functions such as `parse<T>` use those names.
 
 ## Types write their arguments
 
