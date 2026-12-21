@@ -1,0 +1,54 @@
+// The right side of `||` sees the left side false, that of `&&` sees it
+// true, and a match arm sees its guard true (spec item 249).
+class Box {
+    label: String?
+}
+
+fun empty(x: String?) -> Bool {
+    x is none || x.length() == 0
+}
+
+fun long(x: String?) -> Bool {
+    !(x is none) && x.length() > 3
+}
+
+fun both(a: Int?, b: Int?) -> Bool {
+    a is none || b is none || a + b > 10
+}
+
+fun path(box: Box) -> Bool {
+    box.label is none || box.label.starts_with("x")
+}
+
+fun parse(text: String) -> Int ! String {
+    if text == "" { fail "empty" } else { text.length() }
+}
+
+fun failed_or_big(text: String) -> Bool {
+    result = parse(text)
+    result is Failure(_) || result > 2
+}
+
+fun guard(n: Int, x: String?) -> String {
+    match n {
+        0 if !(x is none) => x
+        _ => "other"
+    }
+}
+
+print(empty(none))
+print(empty(""))
+print(empty("ab"))
+print(long("abcd"))
+print(long(none))
+print(both(5, 6))
+print(both(none, 1))
+print(both(1, 2))
+print(path(Box("xy")))
+print(path(Box("yx")))
+print(path(Box(none)))
+print(failed_or_big(""))
+print(failed_or_big("abc"))
+print(failed_or_big("a"))
+print(guard(0, "hi"))
+print(guard(0, none))

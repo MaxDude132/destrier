@@ -1,0 +1,47 @@
+// Lists (and map values) of different classes join into one of what the
+// classes share (spec item 249).
+class Cat {
+    name: String
+
+    fun speak() -> String {
+        "meow {self.name}"
+    }
+}
+
+class Dog {
+    name: String
+    age: Int
+
+    fun speak() -> String {
+        "woof {self.name}"
+    }
+}
+
+fun cat(flag: Bool) -> Cat? {
+    if flag { Cat("o") } else { none }
+}
+
+fun pets(flag: Bool) -> List<String> {
+    animals = if flag { [Cat("a"), Cat("b")] } else { [Dog("c", 3)] }
+    (for animal in animals { animal.speak() }).to_list()
+}
+
+fun nested(flag: Bool) -> String ! IndexError {
+    groups = if flag { [[Cat("a")], [Cat("b")]] } else { [[Dog("c", 1)]] }
+    maybe = if flag { [cat(true), cat(false)] } else { [Dog("y", 2)] }
+    first = maybe[0]!
+    "{groups.length()} {groups[0]![0]!.speak()} {first? { first.speak() } else { "-" }}"
+}
+
+fun by_name(flag: Bool) -> String {
+    animals = if flag { Map("a" -> Cat("a")) } else { Map("b" -> Dog("b", 4)) }
+    found = animals.get("a")
+    found? { found.speak() } else { "none" }
+}
+
+print(pets(true))
+print(pets(false))
+print(nested(true)!)
+print(nested(false)!)
+print(by_name(true))
+print(by_name(false))

@@ -1,0 +1,9 @@
+// A module passes on what it imports (spec item 249), unless the import is
+// written `private from`.
+from modules.passing.outer import Circle, circle_area, double
+from modules.passing.front import circle_area as area_again
+
+circle = Circle(1.0)
+print(circle_area(circle))
+print(double(circle))
+print(area_again(Circle(2.0)))

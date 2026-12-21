@@ -573,6 +573,9 @@ pub struct Import {
     pub path: Vec<Identifier>,
     /// The imported names, in order.
     pub names: Vec<ImportName>,
+    /// Written `private from ...`: the file uses the names but does not pass
+    /// them on to the files importing it.
+    pub private: bool,
     pub span: Span,
 }
 

@@ -317,6 +317,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                             next,
                         )?;
                         self.builder.position_at_end(body);
+                        // The arm runs only when its guard is true.
+                        let mut narrowed = Vec::new();
+                        super::lower::condition_names(guard, true, &mut narrowed);
+                        self.narrow_names(&narrowed)?;
                     }
                     _ => {
                         return Err(CodegenError::new(

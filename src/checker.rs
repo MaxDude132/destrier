@@ -44,6 +44,9 @@ pub struct Checked {
     /// Every function declared inside a function body, by the span of its
     /// name.
     pub local_functions: HashMap<Span, LocalFunction>,
+    /// Local functions with default values, by where their name starts,
+    /// for the helpers of calls leaving arguments out.
+    pub local_defaults: HashMap<usize, Function>,
     /// The calls `parse<T>(text)` and `to_json(value)` of the `json` module,
     /// for which code is generated (see [`crate::json`]).
     pub json_requests: Vec<JsonRequest>,
@@ -82,6 +85,10 @@ pub struct Checked {
     /// sides are compared as: `true` for the left side's, `false` for the
     /// right's.
     pub comparison_types: HashMap<Span, bool>,
+    /// The `==` and `!=` comparing values typed by a shape or a type
+    /// parameter, by span: values of different classes are never equal
+    /// there, whatever their `equals` would say (`Self` in shapes).
+    pub shape_equalities: HashSet<Span>,
     /// Calls writing their type arguments (`first<Int>([])`), by the call's
     /// span: the type of each parameter with them filled in. The type
     /// arguments are then taken off the call (see [`crate::lift`]).
@@ -180,6 +187,7 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         annotations: std::mem::take(&mut checker.annotations),
         expression_types: std::mem::take(&mut checker.expression_types),
         local_functions: std::mem::take(&mut checker.local_functions),
+        local_defaults: std::mem::take(&mut checker.local_defaults),
         json_requests: std::mem::take(&mut checker.json_requests),
         equality_requests: std::mem::take(&mut checker.equality_requests),
         default_requests: std::mem::take(&mut checker.default_requests),
@@ -190,6 +198,7 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         narrowed_fields: std::mem::take(&mut checker.narrowed_fields),
         eager_fors: std::mem::take(&mut checker.eager_fors),
         comparison_types: std::mem::take(&mut checker.comparison_types),
+        shape_equalities: std::mem::take(&mut checker.shape_equalities),
         explicit_calls: std::mem::take(&mut checker.explicit_calls),
         fetches: std::mem::take(&mut checker.fetches),
         batch_values: std::mem::take(&mut checker.batch_values),
@@ -492,6 +501,10 @@ struct Checker {
     /// The local functions whose bodies are being checked, outermost first.
     capture_frames: Vec<CaptureFrame>,
     local_functions: HashMap<Span, LocalFunction>,
+    local_defaults: HashMap<usize, Function>,
+    /// How many shapes `{ ... }` are being resolved: `Self` names the
+    /// value's type inside one.
+    shape_depth: usize,
     scopes: Vec<Vec<usize>>,
     context: Option<Context>,
     /// Bindings of each function, in program order, for the summary.
@@ -529,6 +542,7 @@ struct Checker {
     consumed_fors: HashSet<Span>,
     eager_fors: HashSet<Span>,
     comparison_types: HashMap<Span, bool>,
+    shape_equalities: HashSet<Span>,
     explicit_calls: HashMap<Span, Vec<Type>>,
     fetches: HashMap<Span, String>,
     batch_values: HashMap<Span, Option<usize>>,
@@ -1611,45 +1625,11 @@ impl Checker {
                 self.resolve_named_type(name, arguments, ty.span, declarations)
             }
             TypeKind::Shape(members) => {
-                let mut shape = Shape::default();
-                let mut names: HashMap<String, Span> = HashMap::default();
-                for member in members {
-                    match member {
-                        ShapeMember::Field(field) => {
-                            let field_type =
-                                self.resolve_type(&field.type_expression, declarations);
-                            if let Some(previous) =
-                                names.insert(field.name.name.clone(), field.name.span)
-                            {
-                                self.duplicate_member(&field.name, previous, "this shape");
-                                continue;
-                            }
-                            shape.fields.push((field.name.name.clone(), field_type));
-                        }
-                        ShapeMember::Method(method) => {
-                            let (parameters, has_self) =
-                                self.parameters(&method.parameters, declarations, true);
-                            debug_assert!(has_self, "the parser gives shape methods `self`");
-                            let return_type = match &method.return_type {
-                                Some(ty) => self.resolve_type(ty, declarations),
-                                None => Type::Unit,
-                            };
-                            if let Some(previous) =
-                                names.insert(method.name.name.clone(), method.name.span)
-                            {
-                                self.duplicate_member(&method.name, previous, "this shape");
-                                continue;
-                            }
-                            shape.methods.push(Signature {
-                                defaults: None,
-                                name: method.name.name.clone(),
-                                parameters,
-                                return_type,
-                            });
-                        }
-                    }
-                }
-                Type::Shape(Rc::new(shape))
+                // `Self` in the members is the type of the value.
+                self.shape_depth += 1;
+                let shape = self.resolve_shape_members(members, declarations);
+                self.shape_depth -= 1;
+                shape
             }
             TypeKind::Function {
                 parameters,
@@ -1744,6 +1724,49 @@ impl Checker {
         }
     }
 
+    /// The members of a shape written `{ ... }`.
+    fn resolve_shape_members(
+        &mut self,
+        members: &[ShapeMember],
+        declarations: &[&TypeDeclaration],
+    ) -> Type {
+        let mut shape = Shape::default();
+        let mut names: HashMap<String, Span> = HashMap::default();
+        for member in members {
+            match member {
+                ShapeMember::Field(field) => {
+                    let field_type = self.resolve_type(&field.type_expression, declarations);
+                    if let Some(previous) = names.insert(field.name.name.clone(), field.name.span) {
+                        self.duplicate_member(&field.name, previous, "this shape");
+                        continue;
+                    }
+                    shape.fields.push((field.name.name.clone(), field_type));
+                }
+                ShapeMember::Method(method) => {
+                    let (parameters, has_self) =
+                        self.parameters(&method.parameters, declarations, true);
+                    debug_assert!(has_self, "the parser gives shape methods `self`");
+                    let return_type = match &method.return_type {
+                        Some(ty) => self.resolve_type(ty, declarations),
+                        None => Type::Unit,
+                    };
+                    if let Some(previous) = names.insert(method.name.name.clone(), method.name.span)
+                    {
+                        self.duplicate_member(&method.name, previous, "this shape");
+                        continue;
+                    }
+                    shape.methods.push(Signature {
+                        defaults: None,
+                        name: method.name.name.clone(),
+                        parameters,
+                        return_type,
+                    });
+                }
+            }
+        }
+        Type::Shape(Rc::new(shape))
+    }
+
     fn resolve_named_type(
         &mut self,
         name: &Identifier,
@@ -1751,6 +1774,22 @@ impl Checker {
         span: Span,
         declarations: &[&TypeDeclaration],
     ) -> Type {
+        if name.name == SELF_TYPE
+            && arguments.is_empty()
+            && !self.declarations.contains_key(SELF_TYPE)
+        {
+            if self.shape_depth > 0 {
+                return self_type();
+            }
+            self.error(
+                Diagnostic::error("`Self` is only known inside a shape", span)
+                    .with_label("not in a shape")
+                    .with_help(
+                        "`Self` stands for the value's own type in a shape: `type Equatable = { fun equals(other: Self) -> Bool }`; elsewhere, name the type",
+                    ),
+            );
+            return Type::Error;
+        }
         let generic = matches!(name.name.as_str(), "List" | "Generator" | "Set" | "Map");
         let generic_class = match self.declarations.get(&name.name) {
             Some(Declaration::Class(id)) if !self.types.classes[*id].type_parameters.is_empty() => {
@@ -3658,27 +3697,18 @@ impl Checker {
     fn local_function(&mut self, function: &Function) {
         let key = function.name.span;
         let (mut signature, _) = self.signature(function, &[], None);
-        if signature.defaults.take().is_some()
-            && let Some(default) =
-                function
-                    .parameters
-                    .iter()
-                    .find_map(|parameter| match parameter {
-                        Parameter::Named {
-                            default: Some(default),
-                            ..
-                        } => Some(default),
-                        _ => None,
-                    })
-        {
-            self.error(
-                Diagnostic::error(
-                    "a function inside a body cannot have default values yet",
-                    default.span,
-                )
-                .with_label("default value")
-                .with_help("move the function to the top level, or pass every argument"),
-            );
+        // Its default values belong to this declaration, found again by
+        // where its name stands (local names need not be unique).
+        if let Some(defaults) = &signature.defaults {
+            signature.defaults = Some(Rc::new(Defaults {
+                owner: DefaultsOwner::Local {
+                    name: function.name.name.clone(),
+                    at: function.name.span.start,
+                },
+                required: defaults.required,
+            }));
+            self.local_defaults
+                .insert(function.name.span.start, function.clone());
         }
         let before = self.locals.len();
         self.bind(
@@ -3723,12 +3753,18 @@ impl Checker {
         }
         self.push_scope();
         for parameter in &function.parameters {
-            if let Parameter::Named { name, .. } = parameter
+            if let Parameter::Named { name, default, .. } = parameter
                 && let Some((_, ty)) = signature
                     .parameters
                     .iter()
                     .find(|(parameter, _)| *parameter == name.name)
             {
+                // A default value sees the parameters before it and the
+                // bindings around the function.
+                if let Some(default) = default {
+                    let later = later_parameters(&function.parameters, &name.name);
+                    self.check_default(default, ty, &name.name, &later);
+                }
                 self.bind(&name.name, ty.clone(), name.span);
                 if let Some(index) = self.lookup(&name.name)
                     && index >= boundary
@@ -3835,7 +3871,27 @@ impl Checker {
             return self.default_operator(left, right);
         }
         let left_type = self.expression(left, true);
-        let right_type = self.expression(right, true);
+        // The right side of `||` runs only when the left is false, and that
+        // of `&&` only when it is true: it sees what that outcome tells of
+        // names and paths (`x is none || x.length() == 0`).
+        let right_type = match operator {
+            BinaryOperator::Or | BinaryOperator::And => {
+                let mut facts = Vec::new();
+                self.condition_facts(left, operator == BinaryOperator::And, &mut facts);
+                if facts.is_empty() {
+                    self.expression(right, true)
+                } else {
+                    self.push_scope();
+                    for (name, ty) in &facts {
+                        self.narrow(name, ty.clone());
+                    }
+                    let ty = self.expression(right, true);
+                    self.pop_scope();
+                    ty
+                }
+            }
+            _ => self.expression(right, true),
+        };
         if left_type.is_error() || right_type.is_error() {
             return match operator {
                 BinaryOperator::Equal
@@ -3998,6 +4054,13 @@ impl Checker {
                         && equals.return_type == Type::Bool
                         && self.types.fits(&right_type, &equals.parameters[0].1)
                 });
+                if opted_in
+                    && [&left_type, &right_type]
+                        .iter()
+                        .any(|ty| matches!(ty, Type::Shape(_) | Type::Parameter(_)))
+                {
+                    self.shape_equalities.insert(span);
+                }
                 // Two values of one enum compare variant and fields, when
                 // every field compares with `==`.
                 let mut enum_problem = None;
@@ -5121,6 +5184,32 @@ impl Checker {
             ExpressionKind::Name(name) => format!("`{name}`"),
             _ => "this value".to_string(),
         };
+        // A function declared in this body, called by its own name, keeps
+        // its default values.
+        if let ExpressionKind::Name(name) = &callee.kind
+            && let Some(index) = self.lookup(name)
+            && let Some(key) = self.locals[index].function
+            && let Type::Function(signature) = &callee_type
+            && signature.defaults.is_some()
+        {
+            let requests = self.default_requests.len();
+            let ty = self.call_signature(&signature.clone(), arguments, span, &description);
+            let own = self.capture_frames.iter().any(|frame| frame.own == key);
+            if own && self.default_requests.len() > requests {
+                self.default_requests.truncate(requests);
+                self.error(
+                    Diagnostic::error(
+                        format!("`{name}` must be given every argument when it calls itself"),
+                        span,
+                    )
+                    .with_label("arguments left out")
+                    .with_help(format!(
+                        "a function declared inside a body cannot use its default values in its own body; pass them, or move `{name}` to the top level"
+                    )),
+                );
+            }
+            return ty;
+        }
         self.call_value(&callee_type, arguments, span, callee.span, &description)
     }
 
@@ -6984,6 +7073,12 @@ impl Checker {
             if let Some(guard) = &arm.guard {
                 let guard_type = self.expression(guard, true);
                 self.require_condition(&guard_type, guard.span);
+                // The arm runs only when its guard is true.
+                let mut facts = Vec::new();
+                self.condition_facts(guard, true, &mut facts);
+                for (name, ty) in facts {
+                    self.narrow(&name, ty);
+                }
             } else {
                 covered.add(cover);
                 // Every variant of an enum covered: the whole enum is.

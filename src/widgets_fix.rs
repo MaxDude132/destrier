@@ -1567,6 +1567,7 @@ impl Rewriter {
         program.items.insert(
             at,
             Item::Import(Import {
+                private: false,
                 level: 0,
                 path: vec![Identifier {
                     name: "ui".to_string(),
