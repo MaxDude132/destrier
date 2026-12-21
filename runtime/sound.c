@@ -93,7 +93,8 @@ static double sound_master = 1.0;
 static double sound_rate = 48000.0;
 static uint64_t sound_order = 0;
 static float sound_mixed[2 * SOUND_MIX];
-// 0 not started, 1 playing (a device, a capture or a page), -1 no sound.
+// 0 not started, 1 playing (a device, a capture or a page), 2 the device
+// opening (sound_start), -1 no sound.
 static int sound_state = 0;
 
 // What kind of file `bytes` holds: 1 WAV, 2 Ogg, 0 neither (`sound_kind`).
@@ -540,7 +541,69 @@ static void *sound_open_sdl(void) {
     return NULL;
 }
 
+// SDL's audio, on the thread of the first sound: 1 when it is there.
+static int sound_load_sdl(void) {
+    void *library = sound_open_sdl();
+    if (library == NULL) {
+        fprintf(stderr, "sound: cannot load SDL3 (libSDL3): install it, or set "
+                        "DESTRIER_GRAPHICS_LIBRARIES to the folder that holds it\n");
+        return 0;
+    }
+    *(void **)&sound_sdl.InitSubSystem = dlsym(library, "SDL_InitSubSystem");
+    *(void **)&sound_sdl.GetError = dlsym(library, "SDL_GetError");
+    *(void **)&sound_sdl.OpenAudioDeviceStream = dlsym(library, "SDL_OpenAudioDeviceStream");
+    *(void **)&sound_sdl.PutAudioStreamData = dlsym(library, "SDL_PutAudioStreamData");
+    *(void **)&sound_sdl.ResumeAudioStreamDevice = dlsym(library, "SDL_ResumeAudioStreamDevice");
+    if (sound_sdl.InitSubSystem == NULL || sound_sdl.GetError == NULL ||
+        sound_sdl.OpenAudioDeviceStream == NULL || sound_sdl.PutAudioStreamData == NULL ||
+        sound_sdl.ResumeAudioStreamDevice == NULL) {
+        fprintf(stderr, "sound: this SDL3 lacks its audio functions\n");
+        return 0;
+    }
+    if (!sound_sdl.InitSubSystem(0x10u /* SDL_INIT_AUDIO */)) {
+        fprintf(stderr, "sound: cannot use the speakers: %s\n", sound_sdl.GetError());
+        return 0;
+    }
+    return 1;
+}
+
+// Opens the speakers, on a thread of its own (sound_start), without the
+// mixer's lock: SDL's device asks for samples (sound_feed) as it starts. 1
+// when they play.
+static int sound_open_speakers(void) {
+    SDLSoundSpec spec = {0x8120 /* SDL_AUDIO_F32LE */, 2, (int)sound_rate};
+    void *stream =
+        sound_sdl.OpenAudioDeviceStream(0xFFFFFFFFu /* default playback */, &spec, sound_feed, NULL);
+    if (stream == NULL || !sound_sdl.ResumeAudioStreamDevice(stream)) {
+        fprintf(stderr, "sound: cannot open the speakers: %s\n", sound_sdl.GetError());
+        return 0;
+    }
+    return 1;
+}
+
+static void *sound_open_thread(void *data) {
+    (void)data;
+    int opened = sound_open_speakers();
+    pthread_mutex_lock(&sound_lock);
+    sound_state = opened ? 1 : -1;
+    if (!opened) {
+        // The sounds given meanwhile never play: none is waited for.
+        for (int number = 0; number < SOUND_VOICES; number++) {
+            if (sound_voices[number].used) {
+                sound_voices[number].finished = 1;
+            }
+        }
+    }
+    pthread_mutex_unlock(&sound_lock);
+    return NULL;
+}
+
 // The speakers, the first time a sound plays: 1 when sounds can play.
+// Under the lock. The speakers open on a thread of their own, as the
+// system may take seconds to start them (the iOS simulator some 20 on a
+// Mac, issue #277): the app's window, whose thread gives the first sound,
+// keeps drawing. Sounds given meanwhile wait in the mixer and play once
+// they are open.
 static int sound_start(void) {
     if (sound_state != 0) {
         return sound_state > 0;
@@ -563,35 +626,21 @@ static int sound_start(void) {
     if (graphics != NULL && graphics[0] != '\0') {
         return 0;
     }
-    void *library = sound_open_sdl();
-    if (library == NULL) {
-        fprintf(stderr, "sound: cannot load SDL3 (libSDL3): install it, or set "
-                        "DESTRIER_GRAPHICS_LIBRARIES to the folder that holds it\n");
+    if (!sound_load_sdl()) {
         return 0;
     }
-    *(void **)&sound_sdl.InitSubSystem = dlsym(library, "SDL_InitSubSystem");
-    *(void **)&sound_sdl.GetError = dlsym(library, "SDL_GetError");
-    *(void **)&sound_sdl.OpenAudioDeviceStream = dlsym(library, "SDL_OpenAudioDeviceStream");
-    *(void **)&sound_sdl.PutAudioStreamData = dlsym(library, "SDL_PutAudioStreamData");
-    *(void **)&sound_sdl.ResumeAudioStreamDevice = dlsym(library, "SDL_ResumeAudioStreamDevice");
-    if (sound_sdl.InitSubSystem == NULL || sound_sdl.GetError == NULL ||
-        sound_sdl.OpenAudioDeviceStream == NULL || sound_sdl.PutAudioStreamData == NULL ||
-        sound_sdl.ResumeAudioStreamDevice == NULL) {
-        fprintf(stderr, "sound: this SDL3 lacks its audio functions\n");
+    pthread_t thread;
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    int made = pthread_create(&thread, &attributes, sound_open_thread, NULL);
+    pthread_attr_destroy(&attributes);
+    if (made != 0) {
+        fprintf(stderr, "sound: cannot start the speakers' thread\n");
         return 0;
     }
-    if (!sound_sdl.InitSubSystem(0x10u /* SDL_INIT_AUDIO */)) {
-        fprintf(stderr, "sound: cannot use the speakers: %s\n", sound_sdl.GetError());
-        return 0;
-    }
-    SDLSoundSpec spec = {0x8120 /* SDL_AUDIO_F32LE */, 2, (int)sound_rate};
-    void *stream =
-        sound_sdl.OpenAudioDeviceStream(0xFFFFFFFFu /* default playback */, &spec, sound_feed, NULL);
-    if (stream == NULL || !sound_sdl.ResumeAudioStreamDevice(stream)) {
-        fprintf(stderr, "sound: cannot open the speakers: %s\n", sound_sdl.GetError());
-        return 0;
-    }
-    sound_state = 1;
+    // Starting: sounds are kept for when they are open.
+    sound_state = 2;
     return 1;
 }
 
