@@ -35,5 +35,5 @@ fun read
 
 top level
   effects: redis News
-  286: redis_subscribe#("News", Block#0.url(), "News", Handler#0)
+  291: redis_subscribe#("News", Block#0.url(), "News", Handler#0)
        effects: redis News

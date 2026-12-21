@@ -1876,6 +1876,256 @@ App(Art(), draw, update, width = 200, height = 100, canvas = Size(40.0, 30.0), c
 }
 
 #[test]
+fn other_windows_are_drawn_apart_from_the_main_one() {
+    let work = work("windows");
+    std::fs::write(
+        work.join("windows.dst"),
+        r##"from graphics import App, Scene, Step, Window, Color, scene, rectangle
+
+enum Msg {
+    Closed
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    scene(background = Color.hex("#000080"))
+}
+
+fun windows(state: Int) -> List<Window<Msg>> {
+    tools = scene(background = Color.hex("#ffffff")) {
+        rectangle(10.0, 10.0, 20.0, 20.0, fill = Color.hex("#ff0000"))
+    }
+    [Window("tools", "Tools", tools, Msg.Closed, width = 80.0, height = 60.0)]
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 64, height = 64, windows = windows).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "windows.dst", 1) else {
+        return;
+    };
+    // The main window has none of the other's drawings (no panel either).
+    assert!(
+        near(shot.at(20, 20), [0, 0, 128], 8),
+        "{:?}",
+        shot.at(20, 20)
+    );
+    assert!(
+        near(shot.at(40, 40), [0, 0, 128], 8),
+        "{:?}",
+        shot.at(40, 40)
+    );
+    let tools = read_png(&work.join("shot-tools.png"));
+    assert_eq!((tools.width, tools.height), (80, 60));
+    assert!(
+        near(tools.at(20, 20), [255, 0, 0], 8),
+        "{:?}",
+        tools.at(20, 20)
+    );
+    assert!(
+        near(tools.at(50, 40), [255, 255, 255], 8),
+        "{:?}",
+        tools.at(50, 40)
+    );
+}
+
+#[test]
+fn files_dropped_on_a_window_are_read() {
+    let work = work("drop");
+    std::fs::write(work.join("notes.txt"), "first notes").unwrap();
+    std::fs::write(work.join("tab\tname.txt"), "x").unwrap();
+    std::fs::write(
+        work.join("dropped.dst"),
+        r##"from graphics import App, Scene, Step, Command, Dropped, scene, save
+from browser import PickedFile
+
+enum Msg {
+    Drop { dropped: Dropped }
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    scene()
+}
+
+fun shown(file: PickedFile) -> String {
+    "{file.name}|{file.path}|{file.bytes.length()}"
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Drop { dropped } => {
+            listed = dropped.files.map(shown).join("\n")
+            Step(state + 1, [save("dropped", "{dropped.at.x} {dropped.at.y}\n{listed}")])
+        }
+    }
+}
+
+fun dropped(given: Dropped) -> Msg {
+    Msg.Drop(given)
+}
+
+App(0, draw, update, width = 20, height = 20, on_drop = dropped).start()
+"##,
+    )
+    .unwrap();
+    let data = work.join("data");
+    let notes = work.join("notes.txt");
+    let tabbed = work.join("tab\tname.txt");
+    // A folder and a missing file are left out.
+    let dropping = format!(
+        "12;7;{};{};{};{}",
+        notes.display(),
+        work.display(),
+        work.join("missing").display(),
+        tabbed.display()
+    );
+    let variables = [
+        ("DESTRIER_APP_DATA", data.as_path()),
+        ("DESTRIER_DROP_CAPTURE", Path::new(&dropping)),
+    ];
+    if capture_with(&work, "dropped.dst", 1, &variables).is_none() {
+        return;
+    }
+    assert_eq!(
+        std::fs::read_to_string(data.join("dropped")).unwrap(),
+        format!(
+            "12.0 7.0\nnotes.txt|{}|11\ntab name.txt|{}|1",
+            notes.display(),
+            work.join("tab name.txt").display()
+        )
+    );
+}
+
+#[test]
+fn files_dropped_on_a_widgets_window_are_read() {
+    let work = work("drop-ui");
+    std::fs::write(work.join("notes.txt"), "first notes").unwrap();
+    std::fs::write(
+        work.join("dropped.dst"),
+        r##"from ui import App, Ui, Step, PickedFile, column, text, save
+
+enum Msg {
+    Dropped { files: List<PickedFile> }
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    column {
+        text("Drop here")
+    }
+}
+
+fun named(file: PickedFile) -> String {
+    "{file.name} {file.bytes.length()}"
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Dropped { files } => Step(state + 1, [save("dropped", files.map(named).join(","))])
+    }
+}
+
+fun dropped(files: List<PickedFile>) -> Msg {
+    Msg.Dropped(files)
+}
+
+App(0, view, update, on_drop = dropped).start()
+"##,
+    )
+    .unwrap();
+    let data = work.join("data");
+    let dropping = format!("5;5;{}", work.join("notes.txt").display());
+    let variables = [
+        ("DESTRIER_APP_DATA", data.as_path()),
+        ("DESTRIER_DROP_CAPTURE", Path::new(&dropping)),
+    ];
+    if capture_with(&work, "dropped.dst", 1, &variables).is_none() {
+        return;
+    }
+    assert_eq!(
+        std::fs::read_to_string(data.join("dropped")).unwrap(),
+        "notes.txt 11"
+    );
+}
+
+#[test]
+fn a_window_opens_and_saves_files_through_dialogs() {
+    let work = work("dialogs");
+    std::fs::write(work.join("in.txt"), "hello").unwrap();
+    std::fs::write(
+        work.join("dialogs.dst"),
+        r##"from graphics import App, Scene, Step, scene, open_files, save_file, save
+from browser import PickedFile
+
+enum Msg {
+    Opened { files: List<PickedFile> }
+    Saved { done: Bool }
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    scene()
+}
+
+fun named(file: PickedFile) -> String {
+    "{file.name} {file.bytes.length()}"
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Opened { files } => {
+            kept = save("opened", files.map(named).join(","))
+            Step(state + 1, [kept, save_file("out.txt", "saved text".to_bytes(), Msg.Saved)])
+        }
+        Msg.Saved { done } => Step(state + 1, [save("saved", if done { "yes" } else { "no" })])
+    }
+}
+
+fun opened(files: List<PickedFile>) -> Msg {
+    Msg.Opened(files)
+}
+
+App(0, draw, update, width = 20, height = 20, run = [open_files(opened, kinds = ["txt"], many = true)]).start()
+"##,
+    )
+    .unwrap();
+    let data = work.join("data");
+    let chosen = format!(
+        "{};{}",
+        work.join("in.txt").display(),
+        work.join("dialogs.dst").display()
+    );
+    let target = work.join("out.txt");
+    let variables = [
+        ("DESTRIER_APP_DATA", data.as_path()),
+        ("DESTRIER_OPEN_DIALOG", Path::new(&chosen)),
+        ("DESTRIER_SAVE_DIALOG", target.as_path()),
+    ];
+    if capture_with(&work, "dialogs.dst", 1, &variables).is_none() {
+        return;
+    }
+    let source = std::fs::read(work.join("dialogs.dst")).unwrap().len();
+    assert_eq!(
+        std::fs::read_to_string(data.join("opened")).unwrap(),
+        format!("in.txt 5,dialogs.dst {source}")
+    );
+    assert_eq!(std::fs::read_to_string(data.join("saved")).unwrap(), "yes");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "saved text");
+    // Cancelled: nothing chosen, nothing saved.
+    std::fs::remove_dir_all(&data).unwrap();
+    let empty = Path::new("");
+    let variables = [
+        ("DESTRIER_APP_DATA", data.as_path()),
+        ("DESTRIER_OPEN_DIALOG", empty),
+    ];
+    capture_with(&work, "dialogs.dst", 1, &variables).unwrap();
+    assert_eq!(std::fs::read_to_string(data.join("opened")).unwrap(), "");
+    assert_eq!(std::fs::read_to_string(data.join("saved")).unwrap(), "no");
+}
+
+#[test]
 fn a_window_shows_notifications_when_due() {
     let work = work("notify");
     std::fs::write(

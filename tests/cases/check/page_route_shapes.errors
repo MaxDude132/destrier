@@ -1,14 +1,14 @@
 error: `route` attaches a view to a page
-  --> check/page_route_shapes.dst:40:2
+  --> check/page_route_shapes.dst:45:2
    |
-40 | @api.route("/c")
+45 | @api.route("/c")
    |  ^^^^^^^^^^^^^^^ not a page
    = help: a server's routes are `@app.get(path)`, `@app.post(path)`...; `@app.route(path)` is for `app = App(...)` of the `ui` module
 
 error: a page takes only `@app.route(path)`
-  --> check/page_route_shapes.dst:35:2
+  --> check/page_route_shapes.dst:40:2
    |
-35 | @app.get("/b")
+40 | @app.get("/b")
    |  ^^^^^^^^^^^^^ a server's annotation
    = help: a page's annotation is `@app.route(path)`, on a function giving its view
 
@@ -17,20 +17,27 @@ error: the path's `{slug}` is no parameter of the view
    |
 15 | @app.route("/blog/{slug}")
    |            ^^^^^^^^^^^^^^ not a parameter
-   = help: add `slug: String` (or `Int`, `Float`, `Bool`) to the view's parameters
+   = help: add `slug: String` (or `Int`, `Float`, `Bool`, `Uuid`) to the view's parameters
 
 error: a route's `names` cannot be a list
   --> check/page_route_shapes.dst:21:29
    |
 21 | fun tags(blog: Blog, names: List<String>) -> Ui<Msg> {
    |                             ^^^^^^^^^^^^ a list
-   = help: a route's values are one `String`, `Int`, `Float` or `Bool` each
+   = help: a route's values are one `String`, `Int`, `Float`, `Bool` or `Uuid` each; only the path's last part takes the rest of the path, as `List<String>`
+
+error: the path's `{row}` is one part
+  --> check/page_route_shapes.dst:26:28
+   |
+26 | fun shelf(blog: Blog, row: List<String>, book: String) -> Ui<Msg> {
+   |                            ^^^^^^^^^^^^ a list
+   = help: only the path's last part takes the rest of the path, as `List<String>`
 
 error: two views for the path `/a`
-  --> check/page_route_shapes.dst:30:2
+  --> check/page_route_shapes.dst:35:2
    |
-30 | @app.route("/a")
+35 | @app.route("/a")
    |  ^^^^^^^^^^^^^^^ a second route with this path
    = help: each path of a page shows one view
 
-5 errors found in check/page_route_shapes.dst
+6 errors found in check/page_route_shapes.dst

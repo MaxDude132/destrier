@@ -294,6 +294,102 @@ function keysStopped(element, key) {
   return keys ? keys.split(" ").includes(key) : false;
 }
 
+// The bytes of a file in base64.
+function base64(bytes) {
+  let text = "";
+  for (let at = 0; at < bytes.length; at += 0x8000) {
+    text += String.fromCharCode.apply(null, bytes.subarray(at, at + 0x8000));
+  }
+  return btoa(text);
+}
+
+// Files as the program reads them (`picked_files`): a line each,
+// "name<TAB>path<TAB>base64"; a page's files have no path.
+async function filesText(files) {
+  const lines = [];
+  for (const file of files) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    lines.push(`${file.name.replace(/[\t\n\r]/g, " ")}\t\t${base64(bytes)}`);
+  }
+  return lines.join("\n");
+}
+
+// The browser's file picker (`open_files`): the files chosen, as lines
+// ("" when none, or when the picker was closed). Browsers open it only
+// right after a click or a key.
+function pickFiles(kinds, many) {
+  return new Promise((done) => {
+    if (typeof document.createElement !== "function") {
+      done("");
+      return;
+    }
+    const input = document.createElement("input");
+    input.type = "file";
+    if (kinds.length > 0) input.accept = kinds.map((kind) => `.${kind}`).join(",");
+    input.multiple = many;
+    let answered = false;
+    const answer = (files) => {
+      if (answered) return;
+      answered = true;
+      filesText(files).then(done);
+    };
+    input.addEventListener("change", () => answer(Array.from(input.files || [])));
+    input.addEventListener("cancel", () => answer([]));
+    input.click();
+  });
+}
+
+// Saves `base64`'s bytes as a download named `name` (`save_file`); gives
+// whether the browser took it.
+function downloadFile(name, base64Bytes) {
+  try {
+    const text = atob(base64Bytes);
+    const bytes = new Uint8Array(text.length);
+    for (let index = 0; index < text.length; index++) bytes[index] = text.charCodeAt(index);
+    const url = URL.createObjectURL(new Blob([bytes]));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// The files of a drop (not text or links dragged in).
+function droppedFiles(happened) {
+  const files = happened.dataTransfer ? Array.from(happened.dataTransfer.files || []) : [];
+  return filesText(files);
+}
+
+// Files dragged over an element with `on_drop` may be dropped there, and
+// give it the class `dragging` meanwhile.
+function listenForDrops(element) {
+  let inside = 0;
+  const carriesFiles = (happened) =>
+    happened.dataTransfer && Array.from(happened.dataTransfer.types || []).includes("Files");
+  element.addEventListener("dragenter", (happened) => {
+    if (!carriesFiles(happened) || element.__destrier.drop === undefined) return;
+    happened.preventDefault();
+    inside++;
+    element.classList?.add("dragging");
+  });
+  element.addEventListener("dragover", (happened) => {
+    if (!carriesFiles(happened) || element.__destrier.drop === undefined) return;
+    happened.preventDefault();
+    happened.dataTransfer.dropEffect = "copy";
+  });
+  element.addEventListener("dragleave", () => {
+    inside = Math.max(0, inside - 1);
+    if (inside === 0) element.classList?.remove("dragging");
+  });
+  element.addEventListener("drop", () => {
+    inside = 0;
+  });
+}
+
 function setAttributes(element, old, attributes, send) {
   for (const name of Object.keys(old)) {
     if (name in attributes) continue;
@@ -313,9 +409,18 @@ function setAttributes(element, old, attributes, send) {
     } else if (name.startsWith("on:")) {
       const event = name.slice(3);
       if (!(event in element.__destrier)) {
+        if (event === "drop") listenForDrops(element);
         element.addEventListener(event, (happened) => {
           const id = element.__destrier[event];
           if (id === undefined) return;
+          if (event === "drop") {
+            // Files dropped (`on_drop`): read, then sent as lines.
+            happened.preventDefault();
+            happened.stopPropagation();
+            element.classList?.remove("dragging");
+            droppedFiles(happened).then((lines) => send(`event ${id}\n${lines}`));
+            return;
+          }
           if (event === "submit") happened.preventDefault();
           if (element.__destrier.draw !== undefined && event.startsWith("pointer")) {
             // A drawing's point, in the scene's own pixels.
@@ -436,10 +541,17 @@ function programUrl(url) {
   return path + query + fragment;
 }
 
-// Whether a route's path (`/blog/{slug}`) matches a URL's path.
+// Whether a route's path (`/blog/{slug}`) matches a URL's path. A last
+// `{name...}` takes the rest of the path, one part or more.
 function fits(route, pathname) {
-  const wanted = route.split("/").filter((piece) => piece !== "");
-  const given = pathname.split("/").filter((piece) => piece !== "");
+  let wanted = route.split("/").filter((piece) => piece !== "");
+  let given = pathname.split("/").filter((piece) => piece !== "");
+  const last = wanted[wanted.length - 1];
+  if (last !== undefined && last.startsWith("{") && last.endsWith("...}")) {
+    if (given.length < wanted.length) return false;
+    given = given.slice(0, wanted.length - 1);
+    wanted = wanted.slice(0, -1);
+  }
   if (wanted.length !== given.length) return false;
   return wanted.every(
     (piece, index) => (piece.startsWith("{") && piece.endsWith("}")) || piece === decoded(given[index]),
@@ -682,6 +794,14 @@ function perform(command, send, replay) {
         send(`persisted ${command.id}\n${kept ? 1 : 0}`),
       );
       break;
+    case "open_files":
+      pickFiles(command.kinds, command.many).then((lines) => send(`opened_files ${command.id}\n${lines}`));
+      break;
+    case "save_file": {
+      const saved = downloadFile(command.name, command.bytes);
+      queueMicrotask(() => send(`saved_file ${command.id}\n${saved ? 1 : 0}`));
+      break;
+    }
     case "notify":
       notice(command.key, command.at, command.title, command.body);
       break;
@@ -1734,6 +1854,18 @@ async function runApp(instance, memory, root, settings) {
         );
       } else if (kind === "copy") {
         navigator.clipboard?.writeText(key).catch(() => {});
+      } else if (kind === "open_files") {
+        // The extensions by ","; the value "1" for many.
+        pickFiles(key === "" ? [] : key.split(","), value === "1").then((lines) => {
+          send(`opened_files\n${number}\n${lines}`);
+          requestAnimationFrame(show);
+        });
+      } else if (kind === "save_file") {
+        const saved = downloadFile(key, value);
+        queueMicrotask(() => {
+          send(`saved_file\n${number}\n${saved ? 1 : 0}`);
+          requestAnimationFrame(show);
+        });
       } else if (kind === "paste") {
         const answer = (text) => {
           send(`pasted\n${number}\n${text}`);
@@ -1831,6 +1963,25 @@ async function runApp(instance, memory, root, settings) {
     send(`wheel\n${happened.deltaX * scale}\n${happened.deltaY * scale}\n${x}\n${y}`);
     requestAnimationFrame(show);
   }, { passive: false });
+  // Files dropped on the canvas (`on_drop`): "drop x y", then a line each.
+  const carriesFiles = (happened) =>
+    happened.dataTransfer && Array.from(happened.dataTransfer.types || []).includes("Files");
+  canvas.addEventListener("dragover", (happened) => {
+    if (!carriesFiles(happened)) return;
+    happened.preventDefault();
+    happened.dataTransfer.dropEffect = "copy";
+  });
+  canvas.addEventListener("drop", (happened) => {
+    if (!carriesFiles(happened)) return;
+    happened.preventDefault();
+    const box = canvas.getBoundingClientRect();
+    const x = happened.clientX - box.left;
+    const y = happened.clientY - box.top;
+    droppedFiles(happened).then((lines) => {
+      send(`drop\n${x}\n${y}\n${lines}`);
+      requestAnimationFrame(show);
+    });
+  });
   window.addEventListener("resize", () => resized());
   // Hidden: the tab left or the phone locked; shown again. Leaving the page
   // is hidden too (pagehide: the last moment to save on a phone).
@@ -2138,6 +2289,21 @@ export async function run(url, root) {
   }
   followLinks(root, send);
   if (typeof document.addEventListener === "function") closeMenus(root);
+  // Files dropped beside the page's drop zones (`on_drop`) are not opened
+  // by the browser in place of the page: they go to the view's outermost
+  // element when it takes them (a widgets app's `on_drop`), as keys do.
+  if (typeof document.addEventListener === "function") {
+    for (const name of ["dragover", "drop"]) {
+      document.addEventListener(name, (happened) => {
+        if (!happened.dataTransfer || !Array.from(happened.dataTransfer.types || []).includes("Files")) return;
+        happened.preventDefault();
+        const first = root.firstElementChild;
+        if (name !== "drop" || !first || !first.__destrier || first.__destrier.drop === undefined) return;
+        const id = first.__destrier.drop;
+        droppedFiles(happened).then((lines) => send(`event ${id}\n${lines}`));
+      });
+    }
+  }
   // Keys pressed when nothing has the focus go to the view's outermost
   // element, when it listens for them (`on_key`).
   if (typeof document.addEventListener === "function") document.addEventListener("keydown", (happened) => {

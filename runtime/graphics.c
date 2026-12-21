@@ -115,6 +115,9 @@ enum {
     GRAPHICS_LAMP = 31,       // model color(3) intensity range
     GRAPHICS_QUIT = 100,
     GRAPHICS_TITLE = 101,     // count bytes(count)
+    GRAPHICS_WINDOW = 102,    // count bytes(count) count bytes(count) width height count
+                              // numbers(count): another window (id, title, size, draw
+                              // list), drawn apart (see `Other windows`)
 };
 
 // Floats per vertex: the position in clip space (x y z w), the color (r g b
@@ -3208,6 +3211,21 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
         case GRAPHICS_QUIT:
             frame->quit = 1;
             break;
+        case GRAPHICS_WINDOW: {
+            // Another window's part: not this frame's.
+            for (int text = 0; text < 2; text++) {
+                GRAPHICS_NEED(1);
+                int64_t count = (int64_t)list[at];
+                GRAPHICS_NEED(1 + count);
+                at += 1 + count;
+            }
+            GRAPHICS_NEED(3);
+            int64_t count = (int64_t)list[at + 2];
+            at += 3;
+            GRAPHICS_NEED(count);
+            at += count;
+            break;
+        }
         case GRAPHICS_TITLE: {
             GRAPHICS_NEED(1);
             int64_t count = (int64_t)list[at];
@@ -3559,6 +3577,18 @@ static void graphics_send(const char *given) {
     }
     char rewritten[256];
     const char *event = graphics_canvas_event(given, rewritten, sizeof rewritten);
+    // A drop ("drop x y" then its files): its place in art pixels.
+    char *dropped = NULL;
+    if (graphics_canvas.on && strncmp(given, "drop\n", 5) == 0) {
+        char *after = NULL;
+        double x = strtod(given + 5, &after);
+        double y = after != NULL && *after == '\n' ? strtod(after + 1, &after) : 0;
+        const char *files = after != NULL && *after == '\n' ? after + 1 : "";
+        graphics_canvas_point(&x, &y);
+        dropped = malloc(strlen(files) + 96);
+        sprintf(dropped, "drop\n%.9g\n%.9g\n%s", x, y, files);
+        event = dropped;
+    }
     graphics_sending++;
     String *argument = destrier_string_new(event, (int64_t)strlen(event));
     // The handler sets the next one while it runs: keep this one alive.
@@ -3583,6 +3613,7 @@ static void graphics_send(const char *given) {
     graphics_serve();
 #endif
     graphics_sending--;
+    free(dropped);
 }
 
 static void graphics_encode_last(double width, double height) {
@@ -3870,6 +3901,13 @@ typedef union SDLEvent {
         uint32_t window;
         int32_t first, second;
     } window;
+    struct {
+        uint32_t type, reserved;
+        uint64_t timestamp;
+        uint32_t window;
+        float x, y;
+        const char *source, *data;
+    } drop;
     uint8_t padding[128];
 } SDLEvent;
 
@@ -3901,6 +3939,12 @@ enum {
     SDL_EVENT_MOUSE_BUTTON_DOWN_TYPE = 0x401,
     SDL_EVENT_MOUSE_BUTTON_UP_TYPE = 0x402,
     SDL_EVENT_MOUSE_WHEEL_TYPE = 0x403,
+    // Files dropped on the window: a begin, a file each, then complete
+    // (where they were let go).
+    SDL_EVENT_DROP_FILE_TYPE = 0x1000,
+    SDL_EVENT_DROP_BEGIN_TYPE = 0x1002,
+    SDL_EVENT_DROP_COMPLETE_TYPE = 0x1003,
+    SDL_EVENT_DROP_POSITION_TYPE = 0x1004,
     // Pushed by the runtime itself to wake the loop: answers from other
     // threads wait (graphics_answer_later).
     SDL_EVENT_USER_TYPE = 0x8000,
@@ -3936,6 +3980,7 @@ static struct {
     void (*DestroySurface)(void *surface);
     bool (*SetWindowIcon)(SDLWindow *window, void *surface);
     bool (*ShowWindow)(SDLWindow *window);
+    uint32_t (*GetWindowID)(SDLWindow *window);
     // On phones: the on-screen keyboard follows the focused text field, and
     // links open in the system's browser.
     bool (*StopTextInput)(SDLWindow *window);
@@ -3948,6 +3993,14 @@ static struct {
     // On Android: the activity, and the thread's JNI environment.
     void *(*GetAndroidJNIEnv)(void);
     void *(*GetAndroidActivity)(void);
+    // The system's file dialogs (`open_files`, `save_file`): the callback
+    // gets the paths chosen (none: cancelled; NULL: failed).
+    void (*ShowOpenFileDialog)(void (*done)(void *data, const char *const *files, int filter),
+                               void *data, SDLWindow *window, const void *filters, int count,
+                               const char *start, bool many);
+    void (*ShowSaveFileDialog)(void (*done)(void *data, const char *const *files, int filter),
+                               void *data, SDLWindow *window, const void *filters, int count,
+                               const char *start);
 } sdl;
 
 // Whether the app runs on a phone (Android, iOS): one full-screen window,
@@ -4099,6 +4152,7 @@ static void graphics_load_sdl(void) {
     *(void **)&sdl.DestroySurface = dlsym(library, "SDL_DestroySurface");
     *(void **)&sdl.SetWindowIcon = dlsym(library, "SDL_SetWindowIcon");
     *(void **)&sdl.ShowWindow = dlsym(library, "SDL_ShowWindow");
+    *(void **)&sdl.GetWindowID = dlsym(library, "SDL_GetWindowID");
     *(void **)&sdl.StopTextInput = dlsym(library, "SDL_StopTextInput");
     *(void **)&sdl.OpenURL = dlsym(library, "SDL_OpenURL");
     *(void **)&sdl.GetWindowSafeArea = dlsym(library, "SDL_GetWindowSafeArea");
@@ -4106,6 +4160,8 @@ static void graphics_load_sdl(void) {
     *(void **)&sdl.PushEvent = dlsym(library, "SDL_PushEvent");
     *(void **)&sdl.GetAndroidJNIEnv = dlsym(library, "SDL_GetAndroidJNIEnv");
     *(void **)&sdl.GetAndroidActivity = dlsym(library, "SDL_GetAndroidActivity");
+    *(void **)&sdl.ShowOpenFileDialog = dlsym(library, "SDL_ShowOpenFileDialog");
+    *(void **)&sdl.ShowSaveFileDialog = dlsym(library, "SDL_ShowSaveFileDialog");
 }
 
 static void graphics_load_wgpu(void) {
@@ -5014,6 +5070,113 @@ static void graphics_store(const char *key, int64_t key_length, const char *valu
         fprintf(stderr, "graphics: cannot save in %s: %s\n", graphics_data_folder, strerror(errno));
         unlink(temporary);
     }
+}
+
+// ----- Files given to the app (`on_drop`, file dialogs) --------------------------------
+
+// The file at `path` as the program reads given files (`picked_files`):
+// "name<TAB>path<TAB>base64" (tabs and line breaks in the name and path made
+// spaces). NULL when it cannot be read (a folder, a missing file).
+static char *graphics_file_line(const char *path) {
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) {
+        return NULL;
+    }
+    struct stat about;
+    if (fstat(fileno(file), &about) != 0 || !S_ISREG(about.st_mode)) {
+        fclose(file);
+        return NULL;
+    }
+    char chunk[65536];
+    size_t read;
+    char *gathered = NULL;
+    size_t length = 0;
+    while ((read = fread(chunk, 1, sizeof chunk, file)) > 0) {
+        gathered = realloc(gathered, length + read);
+        memcpy(gathered + length, chunk, read);
+        length += read;
+    }
+    fclose(file);
+    String *bytes = destrier_string_new(gathered != NULL ? gathered : "", (int64_t)length);
+    free(gathered);
+    String *encoded = destrier_bytes_to_base64(bytes, 0);
+    destrier_release(bytes);
+    const char *name = path;
+    for (const char *at = path; *at != '\0'; at++) {
+#ifdef DESTRIER_WINDOWS
+        if (*at == '/' || *at == '\\') {
+#else
+        if (*at == '/') {
+#endif
+            name = at + 1;
+        }
+    }
+    size_t path_length = strlen(path);
+    char *line = malloc(path_length * 2 + (size_t)encoded->length + 4);
+    size_t at = 0;
+    for (const char *from = name; *from != '\0'; from++) {
+        line[at++] = *from == '\t' || *from == '\n' || *from == '\r' ? ' ' : *from;
+    }
+    line[at++] = '\t';
+    for (const char *from = path; *from != '\0'; from++) {
+        line[at++] = *from == '\t' || *from == '\n' || *from == '\r' ? ' ' : *from;
+    }
+    line[at++] = '\t';
+    memcpy(line + at, encoded->bytes, (size_t)encoded->length);
+    at += (size_t)encoded->length;
+    line[at] = '\0';
+    destrier_release(encoded);
+    return line;
+}
+
+// The files of a drop, gathered until it is complete (paths, `\n` after
+// each).
+static char *graphics_dropped = NULL;
+static size_t graphics_dropped_length = 0;
+
+static void graphics_drop_add(const char *path) {
+    size_t length = strlen(path);
+    graphics_dropped = realloc(graphics_dropped, graphics_dropped_length + length + 2);
+    memcpy(graphics_dropped + graphics_dropped_length, path, length);
+    graphics_dropped_length += length;
+    graphics_dropped[graphics_dropped_length++] = '\n';
+    graphics_dropped[graphics_dropped_length] = '\0';
+}
+
+// Sends the drop of the files gathered, let go at `x`, `y` (logical
+// pixels): "drop x y", then a line per file that could be read.
+static void graphics_drop_send(double x, double y) {
+    if (graphics_dropped == NULL) {
+        return;
+    }
+    size_t room = 96;
+    char *event = malloc(room);
+    size_t length = (size_t)snprintf(event, room, "drop\n%.9g\n%.9g\n", x, y);
+    char *path = graphics_dropped;
+    bool first = true;
+    while (*path != '\0') {
+        char *end = strchr(path, '\n');
+        *end = '\0';
+        char *line = graphics_file_line(path);
+        if (line != NULL) {
+            size_t line_length = strlen(line);
+            event = realloc(event, length + line_length + 2);
+            if (!first) {
+                event[length++] = '\n';
+            }
+            memcpy(event + length, line, line_length);
+            length += line_length;
+            event[length] = '\0';
+            first = false;
+            free(line);
+        }
+        path = end + 1;
+    }
+    free(graphics_dropped);
+    graphics_dropped = NULL;
+    graphics_dropped_length = 0;
+    graphics_send(event);
+    free(event);
 }
 
 // ----- Timers (`after`, `App.every`) ------------------------------------------------
@@ -7285,6 +7448,167 @@ static void graphics_notifications(long long number, bool ask) {
     graphics_send(event);
 }
 
+// ----- File dialogs (`open_files`, `save_file`) -------------------------------------
+//
+// SDL's dialogs: the portal's or GTK's (zenity) on Linux, the system's on
+// macOS and Windows. The answer comes later, maybe from another thread, as an
+// "opened_files number" event with a line per file read (see
+// graphics_file_line), or "saved_file number 0/1". With DESTRIER_OPEN_DIALOG
+// or DESTRIER_SAVE_DIALOG set, they answer instead (tests): the paths chosen
+// to open ("path;path..."), the path to save to; unset or empty, cancelled.
+
+typedef struct GraphicsDialog {
+    long long number;
+    bool saving;
+    // What to save (a copy: the answer may come on another thread).
+    char *bytes;
+    size_t length;
+} GraphicsDialog;
+
+// The answer to an open dialog from its paths (NULL or none: cancelled).
+static char *graphics_opened_event(long long number, const char *const *files) {
+    size_t length = 0;
+    char *event = malloc(64);
+    length = (size_t)snprintf(event, 64, "opened_files\n%lld\n", number);
+    bool first = true;
+    for (size_t index = 0; files != NULL && files[index] != NULL; index++) {
+        char *line = graphics_file_line(files[index]);
+        if (line == NULL) {
+            continue;
+        }
+        size_t line_length = strlen(line);
+        event = realloc(event, length + line_length + 2);
+        if (!first) {
+            event[length++] = '\n';
+        }
+        memcpy(event + length, line, line_length);
+        length += line_length;
+        event[length] = '\0';
+        first = false;
+        free(line);
+    }
+    return event;
+}
+
+// Writes the dialog's bytes to `path`, whole or not at all; gives whether
+// it did.
+static bool graphics_save_bytes(const GraphicsDialog *dialog, const char *path) {
+    char temporary[PATH_MAX];
+    snprintf(temporary, sizeof temporary, "%s.saving", path);
+    FILE *file = fopen(temporary, "wb");
+    if (file == NULL) {
+        return false;
+    }
+    bool written = fwrite(dialog->bytes, 1, dialog->length, file) == dialog->length;
+    written = fclose(file) == 0 && written;
+#ifdef DESTRIER_WINDOWS
+    // rename does not replace a file on Windows.
+    if (written) {
+        unlink(path);
+    }
+#endif
+    if (!written || rename(temporary, path) != 0) {
+        unlink(temporary);
+        return false;
+    }
+    return true;
+}
+
+static char *graphics_dialog_event(GraphicsDialog *dialog, const char *const *files) {
+    if (!dialog->saving) {
+        return graphics_opened_event(dialog->number, files);
+    }
+    bool saved = files != NULL && files[0] != NULL && graphics_save_bytes(dialog, files[0]);
+    char *event = malloc(64);
+    snprintf(event, 64, "saved_file\n%lld\n%d", dialog->number, saved ? 1 : 0);
+    return event;
+}
+
+static void graphics_dialog_done(void *data, const char *const *files, int filter) {
+    (void)filter;
+    GraphicsDialog *dialog = data;
+    char *event = graphics_dialog_event(dialog, files);
+    free(dialog->bytes);
+    free(dialog);
+    graphics_answer_later(event);
+}
+
+// Shows a dialog: to open files (`kinds`, extensions by ","; `many`), or
+// to save `bytes` (as `name`).
+static void graphics_dialog(long long number, bool saving, const char *given, size_t given_length,
+                            const char *value, size_t value_length) {
+    GraphicsDialog *dialog = malloc(sizeof(GraphicsDialog));
+    dialog->number = number;
+    dialog->saving = saving;
+    dialog->bytes = NULL;
+    dialog->length = 0;
+    char *text = strndup(given, given_length);
+    bool many = false;
+    if (saving) {
+        String *encoded = destrier_string_new(value, (int64_t)value_length);
+        String *bytes = destrier_bytes_from_base64(encoded);
+        destrier_release(encoded);
+        if (bytes != NULL) {
+            dialog->length = (size_t)bytes->length;
+            dialog->bytes = malloc(dialog->length + 1);
+            memcpy(dialog->bytes, bytes->bytes, dialog->length);
+            destrier_release(bytes);
+        }
+    } else {
+        many = value_length > 0 && value[0] == '1';
+    }
+    const char *opens = getenv("DESTRIER_OPEN_DIALOG");
+    const char *saves = getenv("DESTRIER_SAVE_DIALOG");
+    const char *answers = opens == NULL && saves == NULL ? NULL : saving ? saves : opens;
+    bool tested = opens != NULL || saves != NULL;
+    bool can = !graphics_phone && graphics_window != NULL && sdl.ShowOpenFileDialog != NULL &&
+               sdl.ShowSaveFileDialog != NULL;
+    if (tested || !can) {
+        // Tests, and where there is no dialog: answered at once.
+        char *copied = strdup(answers != NULL ? answers : "");
+        const char *files[64];
+        size_t count = 0;
+        char *rest = copied;
+        char *path;
+        while (rest != NULL && count < 63 && (path = strsep(&rest, ";")) != NULL) {
+            if (path[0] != '\0') {
+                files[count++] = path;
+            }
+        }
+        files[count] = NULL;
+        char *event = graphics_dialog_event(dialog, files);
+        free(dialog->bytes);
+        free(dialog);
+        free(copied);
+        free(text);
+        if (graphics_window_open) {
+            graphics_answer_later(event);
+        } else {
+            graphics_send(event);
+            free(event);
+        }
+        return;
+    }
+    if (saving) {
+        sdl.ShowSaveFileDialog(graphics_dialog_done, dialog, graphics_window, NULL, 0, text);
+    } else {
+        // One filter of the extensions given ("png;jpg"); none: any file.
+        struct {
+            const char *name, *pattern;
+        } filter = {"Files", text};
+        for (char *at = text; *at != '\0'; at++) {
+            if (*at == ',') {
+                *at = ';';
+            }
+        }
+        sdl.ShowOpenFileDialog(graphics_dialog_done, dialog, graphics_window,
+                               text[0] != '\0' ? &filter : NULL, text[0] != '\0' ? 1 : 0, NULL,
+                               many);
+    }
+    // SDL copies the filters and the start before the dialog returns.
+    free(text);
+}
+
 // ----- Websockets (`open_socket`) ----------------------------------------------------
 //
 // An app's sockets go through the runtime's websocket client
@@ -7559,6 +7883,9 @@ static void graphics_serve(void) {
                     int rect[4] = {(int)area[0], (int)area[1], (int)area[2], (int)area[3]};
                     sdl.SetTextInputArea(graphics_window, rect, (int)area[4]);
                 }
+            } else if (strcmp(kind, "open_files") == 0 || strcmp(kind, "save_file") == 0) {
+                graphics_dialog(number, strcmp(kind, "save_file") == 0, key, (size_t)key_length,
+                                value, (size_t)value_length);
             } else if (strcmp(kind, "open") == 0) {
                 graphics_open_url(key, (size_t)key_length);
             } else if (strcmp(kind, "access") == 0) {
@@ -7659,6 +7986,281 @@ static WGPUSurface graphics_window_surface(SDLWindow *window) {
     return wgpu.InstanceCreateSurface(gpu.instance, &surface);
 }
 
+// ----- Other windows (`App.windows`) ------------------------------------------------
+//
+// On the desktop, the app's other windows are windows of their own. The
+// draw list starts with their parts (GRAPHICS_WINDOW): after each frame of
+// the main window, the windows listed are opened (once, by id), retitled,
+// drawn, and those no longer listed closed. Each has its own surface and
+// textures, swapped into `gpu` while it is drawn. Their pointer events go to
+// the app as "in_window id event", and their close buttons as
+// "window_closed id". Captured frames draw them off screen too, each saved
+// beside the main one as `<name>-<id>.png`.
+
+#define GRAPHICS_OTHERS 16
+
+typedef struct {
+    char id[128];
+    char title[256];
+    SDLWindow *window;  // NULL off screen
+    uint32_t number;    // SDL's id of the window
+    WGPUSurface surface;
+    WGPUTexture color, depth, target;
+    uint32_t pixel_width, pixel_height;
+    double width, height;  // in logical pixels
+    int64_t start, length;  // its draw list, in the main one
+    bool listed;
+} GraphicsOther;
+
+static GraphicsOther graphics_others[GRAPHICS_OTHERS];
+static size_t graphics_other_count = 0;
+
+// Puts `other`'s surface, size and textures in `gpu` (and back, called
+// again).
+static void graphics_other_swap(GraphicsOther *other) {
+#define GRAPHICS_SWAP(type, one, two) \
+    do {                              \
+        type kept = (one);            \
+        (one) = (two);                \
+        (two) = kept;                 \
+    } while (0)
+    GRAPHICS_SWAP(WGPUSurface, gpu.surface, other->surface);
+    GRAPHICS_SWAP(WGPUTexture, gpu.color, other->color);
+    GRAPHICS_SWAP(WGPUTexture, gpu.depth, other->depth);
+    GRAPHICS_SWAP(WGPUTexture, gpu.target, other->target);
+    GRAPHICS_SWAP(uint32_t, gpu.width, other->pixel_width);
+    GRAPHICS_SWAP(uint32_t, gpu.height, other->pixel_height);
+#undef GRAPHICS_SWAP
+}
+
+// The other window of SDL's id `number`, or NULL (the main window's).
+static GraphicsOther *graphics_other_of(uint32_t number) {
+    for (size_t index = 0; index < graphics_other_count; index++) {
+        if (graphics_others[index].window != NULL && graphics_others[index].number == number) {
+            return &graphics_others[index];
+        }
+    }
+    return NULL;
+}
+
+static void graphics_other_close(GraphicsOther *other) {
+    WGPUTexture textures[] = {other->color, other->depth, other->target};
+    for (size_t index = 0; index < 3; index++) {
+        if (textures[index] != NULL) {
+            wgpu.TextureRelease(textures[index]);
+        }
+    }
+    if (other->surface != NULL) {
+        wgpu.SurfaceRelease(other->surface);
+    }
+    if (other->window != NULL) {
+        sdl.DestroyWindow(other->window);
+    }
+    memset(other, 0, sizeof *other);
+}
+
+// The size of `other`'s window again, its textures made for it.
+static void graphics_other_sized(GraphicsOther *other) {
+    if (other->window != NULL) {
+        int pixel_width = 0, pixel_height = 0, width = 0, height = 0;
+        sdl.GetWindowSizeInPixels(other->window, &pixel_width, &pixel_height);
+        sdl.GetWindowSize(other->window, &width, &height);
+        other->pixel_width = (uint32_t)(pixel_width > 0 ? pixel_width : 0);
+        other->pixel_height = (uint32_t)(pixel_height > 0 ? pixel_height : 0);
+        other->width = width;
+        other->height = height;
+    }
+    if (other->pixel_width == 0 || other->pixel_height == 0) {
+        return;
+    }
+    graphics_other_swap(other);
+    graphics_size_textures();
+    graphics_other_swap(other);
+}
+
+// Reads a text of the draw list (a count, then its bytes) into `out`.
+static bool graphics_list_text(const double *list, int64_t length, int64_t *at, char *out,
+                               size_t room) {
+    if (*at >= length) {
+        return false;
+    }
+    int64_t count = (int64_t)list[*at];
+    if (count < 0 || *at + 1 + count > length) {
+        return false;
+    }
+    size_t kept = 0;
+    for (int64_t index = 0; index < count; index++) {
+        if (kept + 1 < room) {
+            out[kept++] = (char)(int)list[*at + 1 + index];
+        }
+    }
+    out[kept] = '\0';
+    *at += 1 + count;
+    return true;
+}
+
+// Opens, retitles and closes the other windows as the last draw list
+// lists them; `on_screen` false for captured frames.
+static void graphics_others_follow(bool on_screen) {
+    for (size_t index = 0; index < graphics_other_count; index++) {
+        graphics_others[index].listed = false;
+    }
+    const double *list = graphics_list != NULL ? (const double *)graphics_list->data : NULL;
+    int64_t length = graphics_list != NULL ? graphics_list->length : 0;
+    int64_t at = 0;
+    while (list != NULL && at < length && (int)list[at] == GRAPHICS_WINDOW) {
+        at++;
+        char id[128], title[256];
+        if (!graphics_list_text(list, length, &at, id, sizeof id) ||
+            !graphics_list_text(list, length, &at, title, sizeof title) || at + 3 > length) {
+            break;
+        }
+        double width = list[at], height = list[at + 1];
+        int64_t count = (int64_t)list[at + 2];
+        at += 3;
+        if (count < 0 || at + count > length) {
+            break;
+        }
+        GraphicsOther *other = NULL;
+        for (size_t index = 0; index < graphics_other_count; index++) {
+            if (strcmp(graphics_others[index].id, id) == 0) {
+                other = &graphics_others[index];
+            }
+        }
+        if (other == NULL && graphics_other_count < GRAPHICS_OTHERS) {
+            other = &graphics_others[graphics_other_count++];
+            memset(other, 0, sizeof *other);
+            snprintf(other->id, sizeof other->id, "%s", id);
+            snprintf(other->title, sizeof other->title, "%s", title);
+            int across = width >= 1 ? (int)width : 1, down = height >= 1 ? (int)height : 1;
+            if (on_screen) {
+                other->window = sdl.CreateWindow(
+                    title, across, down, SDL_WINDOW_RESIZABLE_FLAG | SDL_WINDOW_HIGH_PIXEL_DENSITY_FLAG);
+                if (other->window == NULL) {
+                    fprintf(stderr, "graphics: cannot open the window `%s`: %s\n", id,
+                            sdl.GetError());
+                    graphics_other_count--;
+                    other = NULL;
+                } else {
+                    if (!graphics_phone) {
+                        sdl.StartTextInput(other->window);
+                    }
+                    other->number = sdl.GetWindowID != NULL ? sdl.GetWindowID(other->window) : 0;
+                    other->surface = graphics_window_surface(other->window);
+                }
+            } else {
+                other->pixel_width = (uint32_t)across;
+                other->pixel_height = (uint32_t)down;
+                other->width = across;
+                other->height = down;
+            }
+            if (other != NULL) {
+                graphics_other_sized(other);
+            }
+        }
+        if (other != NULL) {
+            other->listed = true;
+            other->start = at;
+            other->length = count;
+            if (strcmp(other->title, title) != 0) {
+                snprintf(other->title, sizeof other->title, "%s", title);
+                if (other->window != NULL) {
+                    sdl.SetWindowTitle(other->window, title);
+                }
+            }
+        }
+        at += count;
+    }
+    size_t kept = 0;
+    for (size_t index = 0; index < graphics_other_count; index++) {
+        if (graphics_others[index].listed) {
+            graphics_others[kept++] = graphics_others[index];
+        } else {
+            graphics_other_close(&graphics_others[index]);
+        }
+    }
+    graphics_other_count = kept;
+}
+
+// Encodes `other`'s part of the last draw list as the frame to draw.
+static bool graphics_other_encode(GraphicsOther *other) {
+    if (graphics_list == NULL ||
+        other->start + other->length > (int64_t)graphics_list->length) {
+        return false;
+    }
+    graphics_encode(&graphics_frame, (const double *)graphics_list->data + other->start,
+                    other->length, other->width > 0 ? other->width : 1.0,
+                    other->height > 0 ? other->height : 1.0);
+    if (graphics_frame.problem != NULL) {
+        fprintf(stderr, "graphics: %s\n", graphics_frame.problem);
+        return false;
+    }
+    return true;
+}
+
+// Draws the other windows (after the main one, whose frame this replaces).
+static void graphics_others_draw(void) {
+    bool canvas = graphics_canvas.on;
+    graphics_canvas.on = false;
+    for (size_t index = 0; index < graphics_other_count; index++) {
+        GraphicsOther *other = &graphics_others[index];
+        if (other->surface == NULL || other->pixel_width == 0 || other->pixel_height == 0 ||
+            !graphics_other_encode(other)) {
+            continue;
+        }
+        graphics_other_swap(other);
+        WGPUSurfaceTexture next = {0};
+        wgpu.SurfaceGetCurrentTexture(gpu.surface, &next);
+        if (next.status == WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal ||
+            next.status == WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
+            WGPUTextureView view = wgpu.TextureCreateView(next.texture, NULL);
+            graphics_draw(view);
+            wgpu.SurfacePresent(gpu.surface);
+            wgpu.TextureViewRelease(view);
+        } else {
+            graphics_size_textures();
+        }
+        if (next.texture != NULL) {
+            wgpu.TextureRelease(next.texture);
+        }
+        graphics_other_swap(other);
+    }
+    graphics_canvas.on = canvas;
+}
+
+// Saves each other window's frame beside the main one's, captured at
+// `path` (`<name>-<id>.png`).
+static void graphics_capture(const char *path);
+static void graphics_others_capture(const char *path) {
+    graphics_others_follow(false);
+    bool canvas = graphics_canvas.on;
+    graphics_canvas.on = false;
+    size_t stem = strlen(path);
+    if (stem >= 4 && strcmp(path + stem - 4, ".png") == 0) {
+        stem -= 4;
+    }
+    for (size_t index = 0; index < graphics_other_count; index++) {
+        GraphicsOther *other = &graphics_others[index];
+        if (!graphics_other_encode(other)) {
+            exit(1);
+        }
+        char *named = malloc(stem + strlen(other->id) + 8);
+        sprintf(named, "%.*s-%s.png", (int)stem, path, other->id);
+        graphics_other_swap(other);
+        graphics_capture(named);
+        graphics_other_swap(other);
+        free(named);
+    }
+    graphics_canvas.on = canvas;
+}
+
+static void graphics_others_close(void) {
+    for (size_t index = 0; index < graphics_other_count; index++) {
+        graphics_other_close(&graphics_others[index]);
+    }
+    graphics_other_count = 0;
+}
+
 
 static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter);
 
@@ -7713,8 +8315,27 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
         graphics_start_pipelines();
         graphics_size_textures();
         graphics_captured_time = 0;
-        snprintf(event, sizeof event, "start\n%d\n%d", settings.width, settings.height);
+        // The other windows are windows of their own (drawn off screen).
+        snprintf(event, sizeof event, "start\n%d\n%d\n0\n0\n0\n0\n1", settings.width,
+                 settings.height);
         graphics_send(event);
+        // DESTRIER_DROP_CAPTURE: "x;y;path;path...", files dropped as the
+        // app starts (tests).
+        const char *dropping = getenv("DESTRIER_DROP_CAPTURE");
+        if (dropping != NULL && dropping[0] != '\0') {
+            char *copied = strdup(dropping);
+            char *rest = copied;
+            double drop_x = strtod(strsep(&rest, ";"), NULL);
+            double drop_y = rest != NULL ? strtod(strsep(&rest, ";"), NULL) : 0;
+            char *path;
+            while (rest != NULL && (path = strsep(&rest, ";")) != NULL) {
+                if (path[0] != '\0') {
+                    graphics_drop_add(path);
+                }
+            }
+            graphics_drop_send(drop_x, drop_y);
+            free(copied);
+        }
         const char *count = getenv("DESTRIER_GRAPHICS_FRAMES");
         int frames = count != NULL ? atoi(count) : 0;
         for (int index = 0; index < frames; index++) {
@@ -7742,6 +8363,8 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
             exit(1);
         }
         graphics_capture(capture);
+        graphics_others_capture(capture);
+        graphics_others_close();
         return;
     }
     graphics_load_sdl();
@@ -7809,7 +8432,10 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
     graphics_size_textures();
     char safe[96];
     graphics_safe_text(window, width, height, safe, sizeof safe);
-    snprintf(event, sizeof event, "start\n%d\n%d%s", width, height, safe);
+    // On the desktop, the other windows are windows of their own; on a
+    // phone, panels the app draws.
+    snprintf(event, sizeof event, "start\n%d\n%d%s%s", width, height, safe,
+             graphics_phone ? "" : "\n1");
     graphics_send(event);
     // A phone's app is told it goes away in an event watch, before the
     // system may stop it (graphics_watch).
@@ -7825,6 +8451,7 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
     }
 #endif
     uint64_t last = sdl.GetTicksNS();
+    double drop_x = 0, drop_y = 0;
     bool running = true;
     bool changed = true;
     while (running) {
@@ -7844,6 +8471,27 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
             waiting = false;
             char key[64];
             event[0] = '\0';
+            // Another window's events (`App.windows`).
+            GraphicsOther *other = NULL;
+            if ((happened.type >= 0x200 && happened.type < 0x300) ||
+                (happened.type >= SDL_EVENT_MOUSE_MOTION_TYPE &&
+                 happened.type <= SDL_EVENT_MOUSE_WHEEL_TYPE)) {
+                // (`window` is at the same place in each of these.)
+                other = graphics_other_of(happened.type < 0x300 ? happened.window.window
+                                                                : happened.motion.window);
+            }
+            if (other != NULL && happened.type >= 0x200 && happened.type < 0x300) {
+                if (happened.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED_TYPE) {
+                    snprintf(event, sizeof event, "window_closed\n%s", other->id);
+                    graphics_send(event);
+                    changed = true;
+                } else if (happened.type == SDL_EVENT_WINDOW_RESIZED_TYPE ||
+                           happened.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED_TYPE) {
+                    graphics_other_sized(other);
+                    changed = true;
+                }
+                continue;
+            }
             switch (happened.type) {
             case SDL_EVENT_QUIT_TYPE:
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED_TYPE:
@@ -7974,6 +8622,30 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
                                                                            : "pointer_up",
                          happened.button.x, happened.button.y, happened.button.button);
                 break;
+            case SDL_EVENT_DROP_BEGIN_TYPE:
+                free(graphics_dropped);
+                graphics_dropped = NULL;
+                graphics_dropped_length = 0;
+                break;
+            case SDL_EVENT_DROP_POSITION_TYPE:
+                drop_x = happened.drop.x;
+                drop_y = happened.drop.y;
+                break;
+            case SDL_EVENT_DROP_FILE_TYPE:
+                if (happened.drop.data != NULL) {
+                    graphics_drop_add(happened.drop.data);
+                }
+                break;
+            case SDL_EVENT_DROP_COMPLETE_TYPE:
+                // Where it was let go: the complete event's place, else the
+                // last seen while dragging.
+                if (happened.drop.x != 0 || happened.drop.y != 0) {
+                    drop_x = happened.drop.x;
+                    drop_y = happened.drop.y;
+                }
+                graphics_drop_send(drop_x, drop_y);
+                changed = true;
+                break;
             case SDL_EVENT_MOUSE_WHEEL_TYPE: {
                 // In pixels, as a browser gives them: positive `y` scrolls
                 // down (the content moves up), a notch some 50 pixels.
@@ -7986,7 +8658,14 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
             default:
                 break;
             }
-            if (event[0] != '\0') {
+            if (event[0] != '\0' && other != NULL) {
+                // A pointer in another window: told as that window's.
+                char *told = malloc(strlen(event) + strlen(other->id) + 16);
+                sprintf(told, "in_window\n%s\n%s", other->id, event);
+                graphics_send(told);
+                free(told);
+                changed = true;
+            } else if (event[0] != '\0') {
                 graphics_send(event);
                 changed = true;
             }
@@ -8042,10 +8721,13 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
         wgpu.SurfacePresent(gpu.surface);
         wgpu.TextureViewRelease(view);
         wgpu.TextureRelease(next.texture);
+        graphics_others_follow(true);
+        graphics_others_draw();
     }
 #ifdef DESTRIER_WINDOWS
     graphics_tray_remove();
 #endif
+    graphics_others_close();
     sdl.DestroyWindow(window);
     sdl.Quit();
 }

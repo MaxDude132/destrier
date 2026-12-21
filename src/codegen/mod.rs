@@ -1531,7 +1531,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 bool_type.fn_type(&[pointer, pointer], false)
             }
             "destrier_read_line" => pointer_return.fn_type(&[], false),
-            "destrier_process_run" => pointer_return.fn_type(&[pointer], false),
+            "destrier_process_run" | "destrier_process_start" => {
+                pointer_return.fn_type(&[pointer], false)
+            }
+            "destrier_process_control" => {
+                pointer_return.fn_type(&[i64_type, pointer, pointer], false)
+            }
+            "destrier_process_lines" => {
+                pointer_return.fn_type(&[i64_type, i64_type, pointer], false)
+            }
             "destrier_exit" => void.fn_type(&[i64_type], false),
             "destrier_int_from_i64" | "destrier_int_negate" => {
                 self.context.i64_type().fn_type(&[i64_type], false)
@@ -1601,6 +1609,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             "destrier_regex_error" => pointer_return.fn_type(&[pointer], false),
             "destrier_hash_run" => pointer_return.fn_type(&[pointer; 3], false),
+            "destrier_image_run" => pointer_return.fn_type(&[pointer; 2], false),
             "destrier_regex_run" => {
                 pointer_return.fn_type(&[pointer, pointer, i64_type, i64_type, pointer], false)
             }
@@ -1624,6 +1633,19 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 false,
             ),
             "destrier_http_open" => self.context.i64_type().fn_type(&[], false),
+            "destrier_http_stream" => pointer_return.fn_type(
+                &[pointer, pointer, pointer, pointer, i64_type, pointer],
+                false,
+            ),
+            "destrier_http_head" | "destrier_piece_lines" => {
+                pointer_return.fn_type(&[pointer, pointer], false)
+            }
+            "destrier_http_download" => pointer_return.fn_type(
+                &[
+                    pointer, pointer, pointer, pointer, i64_type, pointer, pointer,
+                ],
+                false,
+            ),
             "destrier_http_close" => void.fn_type(&[i64_type], false),
             "destrier_store_get" => pointer_return.fn_type(&[pointer, i64_type, pointer], false),
             "destrier_store_put" => {
@@ -1712,6 +1734,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_server_fields" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_redis_run" => pointer_return.fn_type(&[pointer; 5], false),
             "destrier_redis_listen" => pointer_return.fn_type(&[pointer; 4], false),
+            "destrier_redis_follow" => pointer_return.fn_type(&[pointer; 5], false),
             "destrier_redis_subscribe" => void.fn_type(&[pointer; 5], false),
             "destrier_server_state"
             | "destrier_security_run"
