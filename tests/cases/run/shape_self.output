@@ -1,0 +1,10 @@
+2
+0
+2
+user a == user a
+user a != city a
+city b != city c
+false
+true
+true
+2
