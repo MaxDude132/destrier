@@ -332,3 +332,25 @@ fn ios_build_numbers_and_the_encryption_answer_are_checked() {
         "{errors}"
     );
 }
+
+#[test]
+fn an_ios_app_s_own_privacy_manifest_must_exist() {
+    let work = work("ios-privacy");
+    std::fs::write(
+        work.join("destrier.toml"),
+        "[bundle.ios]\nprivacy_manifest = \"PrivacyInfo.xcprivacy\"\n",
+    )
+    .unwrap();
+    let made = bundle(
+        &work,
+        "linux",
+        &["--target", "ios-simulator", "spinning_cube.dst"],
+    );
+    assert!(!made.status.success());
+    let errors = String::from_utf8_lossy(&made.stderr);
+    assert!(errors.contains("the privacy manifest"), "{errors}");
+    assert!(
+        errors.contains("PrivacyInfo.xcprivacy does not exist"),
+        "{errors}"
+    );
+}

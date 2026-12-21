@@ -49,6 +49,135 @@ pub struct Request<'a> {
     /// on every build: `uses_encryption` in `[bundle.ios]`. Not written
     /// when not given (the answer is the developer's).
     pub uses_encryption: Option<bool>,
+    /// The app's own privacy manifest (`privacy_manifest` in
+    /// `[bundle.ios]`), instead of the one made from what the program
+    /// calls: an app that collects data declares it there.
+    pub privacy_manifest: Option<&'a Path>,
+}
+
+/// One of Apple's "required reason" API groups: the names that show a
+/// binary uses it (C functions, Objective-C classes, selectors and
+/// constants), and the reason given for it in the privacy manifest.
+struct ReasonApi {
+    category: &'static str,
+    reason: &'static str,
+    names: &'static [&'static str],
+}
+
+/// The groups the runtime, SQLite, SDL and wgpu-native may call, each with
+/// the reason that fits Destrier's use: file times of the app's own files
+/// (`C617.1`), elapsed time (`35F9.1`), free space before writing
+/// (`E174.1`), the app's own defaults (`CA92.1`).
+const REASON_APIS: &[ReasonApi] = &[
+    ReasonApi {
+        category: "NSPrivacyAccessedAPICategoryFileTimestamp",
+        reason: "C617.1",
+        names: &[
+            "stat",
+            "fstat",
+            "lstat",
+            "fstatat",
+            "getattrlist",
+            "fgetattrlist",
+            "getattrlistat",
+            "getattrlistbulk",
+            "creationDate",
+            "modificationDate",
+            "fileModificationDate",
+            "NSURLContentModificationDateKey",
+            "NSURLCreationDateKey",
+        ],
+    },
+    ReasonApi {
+        category: "NSPrivacyAccessedAPICategorySystemBootTime",
+        reason: "35F9.1",
+        names: &["mach_absolute_time", "systemUptime"],
+    },
+    ReasonApi {
+        category: "NSPrivacyAccessedAPICategoryDiskSpace",
+        reason: "E174.1",
+        names: &[
+            "statfs",
+            "fstatfs",
+            "statvfs",
+            "fstatvfs",
+            "NSFileSystemFreeSize",
+            "NSFileSystemSize",
+            "NSURLVolumeAvailableCapacityKey",
+            "NSURLVolumeAvailableCapacityForImportantUsageKey",
+            "NSURLVolumeAvailableCapacityForOpportunisticUsageKey",
+            "NSURLVolumeTotalCapacityKey",
+        ],
+    },
+    ReasonApi {
+        category: "NSPrivacyAccessedAPICategoryUserDefaults",
+        reason: "CA92.1",
+        names: &["NSUserDefaults"],
+    },
+];
+
+/// Whether the strings of a Mach-O file (its NUL-separated tables) name
+/// `name`: an imported symbol (`_stat`), a class
+/// (`_OBJC_CLASS_$_NSUserDefaults`) or a selector or class looked up by
+/// name (`systemUptime`).
+fn names(strings: &std::collections::HashSet<&[u8]>, name: &str) -> bool {
+    [
+        name.to_string(),
+        format!("_{name}"),
+        format!("_OBJC_CLASS_$_{name}"),
+    ]
+    .iter()
+    .any(|candidate| strings.contains(candidate.as_bytes()))
+}
+
+/// A privacy manifest (`PrivacyInfo.xcprivacy`) for `binary`: no tracking,
+/// no data collected, and a reason for each required-reason API group it
+/// calls, which App Store Connect requires since 2024-05-01 (ITMS-91053).
+pub fn privacy_manifest(binary: &[u8]) -> String {
+    let strings: std::collections::HashSet<&[u8]> = binary.split(|byte| *byte == 0).collect();
+    let used: String = REASON_APIS
+        .iter()
+        .filter(|api| api.names.iter().any(|name| names(&strings, name)))
+        .map(|api| {
+            format!(
+                "        <dict>
+            <key>NSPrivacyAccessedAPIType</key>
+            <string>{}</string>
+            <key>NSPrivacyAccessedAPITypeReasons</key>
+            <array><string>{}</string></array>
+        </dict>
+",
+                api.category, api.reason
+            )
+        })
+        .collect();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSPrivacyTracking</key><false/>
+    <key>NSPrivacyTrackingDomains</key><array/>
+    <key>NSPrivacyCollectedDataTypes</key><array/>
+    <key>NSPrivacyAccessedAPITypes</key>
+    <array>
+{used}    </array>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// Writes `folder/PrivacyInfo.xcprivacy` for the binary `binary`, unless
+/// the folder (a framework as it comes) has one.
+fn write_privacy_manifest(folder: &Path, binary: &Path) -> Result<(), String> {
+    let manifest = folder.join("PrivacyInfo.xcprivacy");
+    if manifest.exists() {
+        return Ok(());
+    }
+    let bytes = std::fs::read(binary)
+        .map_err(|error| format!("cannot read {}: {error}", binary.display()))?;
+    std::fs::write(&manifest, privacy_manifest(&bytes)).map_err(|error| error.to_string())
 }
 
 /// The Xcode and SDK the app is made with, written into its `Info.plist`
@@ -257,6 +386,24 @@ fn bundle_in(request: &Request, work: &Path) -> Result<Vec<PathBuf>, String> {
     if let Some(icon) = request.icon {
         compile_icon(icon, request.platform, &app, work)?;
     }
+    // Privacy manifests: the app's own, or one made from what the program
+    // calls; each framework's from what it calls, unless it has one.
+    match request.privacy_manifest {
+        Some(own) => {
+            std::fs::copy(own, app.join("PrivacyInfo.xcprivacy")).map_err(|error| {
+                format!(
+                    "cannot read the privacy manifest {}: {error}",
+                    own.display()
+                )
+            })?;
+        }
+        None => write_privacy_manifest(&app, &app.join(request.stem))?,
+    }
+    write_privacy_manifest(
+        &frameworks.join("SDL3.framework"),
+        &frameworks.join("SDL3.framework").join("SDL3"),
+    )?;
+    write_privacy_manifest(&wgpu, &wgpu.join("wgpu_native"))?;
     let mut made = vec![app.clone()];
     match &request.signing {
         None => {
@@ -758,6 +905,7 @@ mod tests {
             orientation: Orientation::Any,
             build: None,
             uses_encryption: None,
+            privacy_manifest: None,
         };
         let plist = info_plist(&request, None);
         assert!(plist.contains("<key>CFBundleExecutable</key><string>cube</string>"));
@@ -786,6 +934,7 @@ mod tests {
             orientation: Orientation::Any,
             build: Some("42"),
             uses_encryption: Some(false),
+            privacy_manifest: None,
         };
         let toolchain = Toolchain {
             platform: "iphoneos".to_string(),
@@ -812,6 +961,28 @@ mod tests {
                 "<key>DTCompiler</key><string>com.apple.compilers.llvm.clang.1_0</string>"
             )
         );
+    }
+
+    #[test]
+    fn the_privacy_manifest_gives_a_reason_for_each_api_the_binary_calls() {
+        // What a Mach-O string table holds: imported symbols, NUL-separated.
+        let binary =
+            b"\xcf\xfa\xed\xfe\0_fstat\0_mach_absolute_time\0_OBJC_CLASS_$_NSUserDefaults\0";
+        let manifest = privacy_manifest(binary);
+        assert!(manifest.contains("<key>NSPrivacyTracking</key><false/>"));
+        assert!(manifest.contains("<key>NSPrivacyCollectedDataTypes</key><array/>"));
+        assert!(manifest.contains("NSPrivacyAccessedAPICategoryFileTimestamp"));
+        assert!(manifest.contains("<string>C617.1</string>"));
+        assert!(manifest.contains("NSPrivacyAccessedAPICategorySystemBootTime"));
+        assert!(manifest.contains("<string>35F9.1</string>"));
+        assert!(manifest.contains("NSPrivacyAccessedAPICategoryUserDefaults"));
+        assert!(!manifest.contains("DiskSpace"));
+        // A longer name holding a shorter one is not that one.
+        let manifest = privacy_manifest(b"\0_fstatfs\0_my_stat\0");
+        assert!(manifest.contains("NSPrivacyAccessedAPICategoryDiskSpace"));
+        assert!(!manifest.contains("FileTimestamp"));
+        let manifest = privacy_manifest(b"\0_open\0");
+        assert!(!manifest.contains("NSPrivacyAccessedAPIType<"));
     }
 
     #[test]
@@ -848,6 +1019,7 @@ mod tests {
             orientation: Orientation::Portrait,
             build: None,
             uses_encryption: None,
+            privacy_manifest: None,
         };
         let plist = info_plist(&request, None);
         assert!(plist.contains("<string>UIInterfaceOrientationPortrait</string>"));

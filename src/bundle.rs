@@ -18,8 +18,8 @@
 //! The name, id, version and icon may also be written in the project's
 //! `destrier.toml`, under `[bundle]`, and the developer's signing key under
 //! `[bundle.android]` (`keystore`, `key_alias`, `version_code`) and
-//! `[bundle.ios]` (`identity`, `profile`, `build`, `uses_encryption`);
-//! phone apps also take an
+//! `[bundle.ios]` (`identity`, `profile`, `build`, `uses_encryption`,
+//! `privacy_manifest`); phone apps also take an
 //! `orientation` (`any`, `portrait`, `landscape`) in `[bundle]`; options
 //! given to `dst bundle` win.
 //!
@@ -72,6 +72,8 @@ struct Settings {
     build: Option<String>,
     /// `uses_encryption` in `[bundle.ios]`.
     uses_encryption: Option<bool>,
+    /// `privacy_manifest` in `[bundle.ios]`: the app's own.
+    privacy_manifest: Option<String>,
     /// The orientations a phone app takes (`--orientation`, `orientation`
     /// in `[bundle]`).
     orientation: Option<destrier::phone::Orientation>,
@@ -103,6 +105,7 @@ pub fn run(arguments: &[String]) -> ExitCode {
         profile: None,
         build: None,
         uses_encryption: None,
+        privacy_manifest: None,
         orientation: None,
     };
     let mut index = 0;
@@ -399,6 +402,7 @@ fn read_project(settings: &mut Settings) -> Result<(), String> {
             }
             settings.build = Some(build);
         }
+        settings.privacy_manifest = text_of(ios, "privacy_manifest")?.map(path_of);
         if let Some(uses) = ios.get("uses_encryption") {
             settings.uses_encryption = Some(uses.as_bool().ok_or_else(|| {
                 format!("{shown}: `uses_encryption` in `[bundle.ios]` is true or false")
@@ -455,6 +459,14 @@ fn ios_bundle(settings: &Settings) -> Result<Vec<PathBuf>, String> {
             destrier::source::shown_path(&signing.profile)
         ));
     }
+    if let Some(manifest) = &settings.privacy_manifest
+        && !Path::new(manifest).is_file()
+    {
+        return Err(format!(
+            "the privacy manifest {} does not exist",
+            destrier::source::shown_path(Path::new(manifest))
+        ));
+    }
     let folder = source
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -472,6 +484,7 @@ fn ios_bundle(settings: &Settings) -> Result<Vec<PathBuf>, String> {
         orientation: settings.orientation.unwrap_or_default(),
         build: settings.build.as_deref(),
         uses_encryption: settings.uses_encryption,
+        privacy_manifest: settings.privacy_manifest.as_deref().map(Path::new),
     })
 }
 

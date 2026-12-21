@@ -207,6 +207,7 @@ uses_encryption = false
 | `profile` | Your provisioning profile (`~/` is your home folder). |
 | `build` | The build number (`CFBundleVersion`): a whole number, or up to three separated by dots (`"1.4.2"`). Each upload of a version needs a new one, so a fixed TestFlight build keeps its version. `--build 43` gives it on the command line. Default: the version. |
 | `uses_encryption` | The answer to App Store Connect's encryption question (`ITSAppUsesNonExemptEncryption`), so it is not asked on every build. An app whose only encryption is HTTPS can usually answer `false` under Apple's exemption, but the answer is yours: without the key, nothing is written and App Store Connect asks. |
+| `privacy_manifest` | Your own privacy manifest (`PrivacyInfo.xcprivacy`), instead of the one `dst bundle` makes. An app that collects data, or tracks, declares it there. |
 
 `dst bundle` also writes the keys Xcode puts in every app, naming the
 Xcode and iOS SDK it was made with (`DTPlatformName`, `DTSDKName`,
@@ -214,6 +215,19 @@ Xcode and iOS SDK it was made with (`DTPlatformName`, `DTSDKName`,
 requires (ITMS-90507, ITMS-90534) and reads to check that the app is
 built with a recent enough SDK. They come from `xcrun`, `xcodebuild` and
 `sw_vers`, so the Xcode `xcode-select` chooses is the one named.
+
+Each app also carries a privacy manifest (`PrivacyInfo.xcprivacy`), which
+App Store Connect requires of apps that call Apple's "required reason"
+APIs (ITMS-91053). `dst bundle` writes one for the program, and one for
+SDL3 and wgpu-native (which come without), saying that the app tracks no
+one and collects no data, and giving a reason for each group of those APIs
+the binary calls, found from the names it imports: file times of the
+app's own files (`C617.1`, as `stat` reads them), elapsed time (`35F9.1`,
+`mach_absolute_time`), free space before writing (`E174.1`, `statfs`,
+which SQLite calls) and the app's own defaults (`CA92.1`). An app that
+collects data, such as an account's email, gives its own manifest with
+`privacy_manifest`; check what App Store Connect's privacy report shows
+before submitting.
 
 ### Testing on iOS
 
