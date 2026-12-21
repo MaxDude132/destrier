@@ -201,7 +201,9 @@ class TextStyle {
     spacing: Float = 0.0
     // Crisp text, for pixel fonts: set at a whole size (and letter
     // spacing), each letter drawn without smoothing (each of its pixels
-    // fully the color or not at all) and on whole pixels. Drawn in 2D only.
+    // fully the color or not at all) and on whole pixels. In 3D (`label3d`),
+    // its size in metres is rounded to the whole pixels it covers on the
+    // screen where the label stands.
     crisp: Bool = false
 }
 
@@ -1074,7 +1076,11 @@ fun model<M>(
 }
 
 // Text in a 3D scene: its box centered on `at`, always facing the eye,
-// `size` metres to the em; hidden by the solids in front of it.
+// `size` metres to the em; hidden by the solids in front of it. `crisp`
+// text, for pixel fonts and pixel art, is drawn as 2D crisp text is: at the
+// whole number of pixels to the em that `size` covers where it stands,
+// each letter without smoothing and on whole pixels of the screen (or of
+// the app's `canvas`).
 fun label3d<M>(
     text: String,
     at: Vector = Vector(0.0, 0.0, 0.0),
@@ -1084,8 +1090,10 @@ fun label3d<M>(
     align: Align = Align.Center,
     line_height: Float = 1.25,
     on_click: M? = none,
+    crisp: Bool = false,
 ) -> Solid<M> {
-    Solid.Label(at, text, TextStyle(size, font, align, line_height), color, listed(on_click))
+    style = TextStyle(size, font, align, line_height, crisp = crisp)
+    Solid.Label(at, text, style, color, listed(on_click))
 }
 
 // A light from far away, shining along `direction` everywhere alike.
@@ -2831,7 +2839,7 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
 //     22 plane: model(16) material(9) width depth
 //     23 mesh: model(16) material(9) count points(3 * count) triangles indices(3 * triangles)
 //     24 model: model(16) tint(4) file pick
-//     25 label: model(16) color(4) font size align line_height pick count bytes(count)
+//     25 label: model(16) color(4) font size align line_height crisp pick count bytes(count)
 //     30 sun: direction(3) color(3) intensity
 //     31 lamp: model(16) color(3) intensity range
 //     100 quit
@@ -3135,7 +3143,8 @@ private fun solid_list<M>(solid: Solid<M>, around: List<Float>, first: Int, pick
             fonts = style_fonts(style)
             font_number = if fonts.is_empty() { -1.0 } else { first.to_float() }
             placed_at = multiplied(around, posed(Pose(at = at)))
-            numbers = [25.0] + placed_at + color_numbers(color) + [font_number, style.size] + style_numbers(style)
+            crisp = if style.crisp { 1.0 } else { 0.0 }
+            numbers = [25.0] + placed_at + color_numbers(color) + [font_number, style.size] + style_numbers(style) + [crisp]
             Encoded(numbers, fonts).then(picked_list(pick, clicked)).then(plain(text_numbers(text)))
         }
         Solid.Sun { direction, color, intensity } =>

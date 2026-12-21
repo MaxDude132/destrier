@@ -16,6 +16,7 @@ scene #ffffff
     text "a" at 24,273.8 width 9.805 size 16 line height 1.5 color #1d2030
     text "b" at 24,297.8 width 10.156 size 16 line height 1.5 color #1d2030
     text "c" at 24,321.8 width 8.797 size 16 line height 1.5 color #1d2030
+  rectangle 26.156,275.8 6x20 corners 3 fill #1d203059
   text "red" at 24,325.8 width 26.227 size 16 line height 1.5 color #1d2030
   text "green" at 54.227,325.8 width 46.211 size 16 line height 1.5 color #1d2030
   text "blue" at 24,353.8 width 34.586 size 16 line height 1.5 color #1d2030
@@ -23,6 +24,7 @@ scene #ffffff
   text "on top" at 48.383,397.8 width 51.234 size 16 line height 1.5 color #ffffff
   text "About" at 24,441.8 width 47.305 size 16 line height 1.5 color #3b5bdb
   rectangle 24,461 47.305x1 fill #3b5bdb
+  rectangle 392,2 6x179.748 corners 3 fill #1d203059
 
 1
 0

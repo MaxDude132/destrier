@@ -9,7 +9,7 @@ from ui import ui_text, fetch, after, go, Head, meta
 
 The `ui` module builds screens from **widgets**: `column`, `row`, `text`, `button` and the rest. A program never names an HTML tag. It gives a tree of widgets, styled with `Style` values and a `Theme`, and the build target decides how the tree is shown. Built with `dst build --target web`, widgets become HTML elements with a generated stylesheet, rendered ahead for search engines like any [page](browser.md). Built natively (`dst run`, `dst build`, `dst dev`, `dst bundle`), the same program opens a window of the [graphics](graphics.md) engine and draws the same widgets there.
 
-> Widgets replace the [browser](browser.md) module's HTML elements and `Page`: `dst fix` rewrites a page written with elements (see [From HTML elements to widgets](browser.md#from-html-elements-to-widgets)). Screen readers on the desktop and animations come later; the [design](../spec-questions.md#item-198) lists them.
+> Widgets replace the [browser](browser.md) module's HTML elements and `Page`: `dst fix` rewrites a page written with elements (see [From HTML elements to widgets](browser.md#from-html-elements-to-widgets)). The [design](../spec-questions.md#item-198) explains the choices.
 
 An app is Elm style, as pages are: a **state**, a pure **view** from the state to widgets, and a pure **update** from the state and a **message** to a `Step` (the next state, and commands such as `fetch`, `after`, `save` or `go`).
 
@@ -276,6 +276,8 @@ A `Style` sets how a widget looks and takes room. Every field is optional: a sty
 | `hover`, `pressed`, `focused`, `disabled` | Styles laid over this one in those states |
 | `columns`, `min_column` | A grid's number of columns, or as many columns at least `min_column` pixels wide as fit |
 | `narrow`, `wide` | Styles laid over this one on screens narrower than the theme's `narrow` width (600) or at least its `wide` width (1,024) |
+| `shift_x`, `shift_y`, `scale`, `rotate` | The widget drawn moved by so many pixels, scaled (1.0 as it is) and turned by so many degrees clockwise around its middle, without changing the room it takes or moving the widgets around it |
+| `transition`, `appear`, `animation` | How it changes look, the look it starts from when it shows, and a look it goes to and back, over and over; see [Animations](#animations) |
 | `order`, `hidden` | Where the widget goes among its siblings (lowest first, 0 when not set, the order written among equals), and whether it is left out, taking no room. Set in `narrow` or `wide`, they move a widget or show it only at some widths: `Style(narrow = Style(order = 1))` puts it after the others on phones, `Style(hidden = true, narrow = Style(hidden = false))` shows it only there |
 
 The fields used most are also arguments of the widgets themselves (`column(gap = 12, padding = 24)`), laid over `style`. A look used in many places is a function, and `merge` or `with` change it:
@@ -298,6 +300,33 @@ print(card().with(padding = 4).padding ?? 0)
 ```
 
 Fields apply in one fixed order (margin, border, background, padding, content), so the order they are written in never changes the result. On the web each distinct style is one generated CSS class, written once in the page's stylesheet; `narrow` and `wide` are media queries, so a page rendered ahead is already right for the screen before its script runs.
+
+### Animations
+
+Widgets move as CSS moves elements: a style says how, and the view stays a plain function of the state.
+
+- **`transition = Transition(duration, ease, delay)`**: when the widget's look changes (the view gives it another style, or the pointer, a press or the keyboard's focus lays `hover`, `pressed` or `focused` over it), its colors, opacity, sizes, room, corners, shift, scale and turn go from the look it shows to the new one over `duration` milliseconds (200 by default) instead of at once. A change while one plays starts from where it is.
+- **`appear = Style(...)`**: the look the widget starts from when it shows (when the app opens, or when the view adds it), going to its own over its `transition`'s time (200 milliseconds without one). `appear = Style(opacity = 0.0, shift_y = 8)` fades it in from 8 pixels below.
+- **`animation = Animation(to, duration, ease, repeat, alternate, delay)`**: a look the widget goes to over `duration` milliseconds (1,000 by default) and back, over and over, for a pulse, a glow or a spinner. `repeat` is how many times it plays one way (there and back counts two), forever when none; with `alternate = false` each time starts again from the widget's own look.
+- **`Ease`** is how a change speeds up and slows down, as CSS's: `Ease.Linear`, `Ease.In`, `Ease.Out` (the default for transitions), `Ease.InOut` (for animations), or `Ease.Curve(x1, y1, x2, y2)`, a cubic Bézier curve.
+
+```destrier
+from ui import Style, Transition, Animation, Ease, theme
+
+// A button growing a little and lighting up under the pointer.
+grows = Style(transition = Transition(150), hover = Style(scale = 1.05, background = theme().accent))
+// A card sliding in from below as it shows.
+slides = Style(appear = Style(opacity = 0.0, shift_y = 16), transition = Transition(300))
+// A spinner: a whole turn a second, always the same way.
+spins = Style(animation = Animation(Style(rotate = 360.0), 1000, Ease.Linear, alternate = false))
+print((grows.transition ?? Transition()).duration)
+```
+
+```text output
+150
+```
+
+On the web they are CSS transitions and keyframe animations (`transition: all`, `@keyframes` from the `appear` look and to the `animation`'s), and `shift_x`, `scale` and `rotate` are CSS's `translate`, `scale` and `rotate`. In a window the renderer keeps the clock and draws a frame every 16 milliseconds while something moves, and none otherwise; a widget is known by its place in the tree (or its `id`), so one that moves to another place appears again. A widget leaving the view goes at once: there is no look to leave with. A window test's `wait(milliseconds)` moves the clock on and `moving()` says whether something still moves.
 
 A themed look, such as a board of dark wood with a stone texture, is written with the richer fields:
 
@@ -430,11 +459,15 @@ An app has routes, a head and commands exactly as a [page](browser.md) does: `@a
 
 ## On the desktop
 
-Natively, `app.start()` opens a window (960 by 720 logical pixels, titled with `head`'s title) and draws the widgets with the graphics engine. The tree is laid out as the web build's CSS lays it out: columns put their widgets one under the other and rows side by side, `grow` shares the room left, a row's widgets shrink when they do not fit, wrapping rows go on to more lines, `fill_width` takes the whole width, text wraps between words, and `scroll` areas cut off what does not fit and scroll with the mouse wheel or touchpad. The whole window scrolls when the widgets are taller than it. Buttons light up under the pointer and darken pressed; a style's `hover` and `pressed` parts are drawn too, but on the desktop they change how a widget is painted, not its size or place. `narrow` and `wide` follow the window's width.
+Natively, `app.start()` opens a window (960 by 720 logical pixels, titled with `head`'s title) and draws the widgets with the graphics engine. The tree is laid out as the web build's CSS lays it out: columns put their widgets one under the other and rows side by side, `grow` shares the room left, a row's widgets shrink when they do not fit, wrapping rows go on to more lines, `fill_width` takes the whole width, text wraps between words, and `scroll` areas cut off what does not fit and scroll with the mouse wheel or touchpad. The whole window scrolls when the widgets are taller than it. A scrolling area that holds more than shows (the window too) draws a thin bar at its right edge, its thumb as long as the share that shows: dragging the thumb scrolls the content as far, and pressing the bar above or below it moves by a page. Buttons light up under the pointer and darken pressed; a style's `hover` and `pressed` parts are drawn too, but on the desktop they change how a widget is painted, not its size or place. `narrow` and `wide` follow the window's width.
 
 Links to paths of the app (`/about`) change the app's URL as in a page: routes, `opened`, `go`, `replace` and `back` work the same. Links to other sites (and `go` to one) open in the system's browser, `mailto:` and `tel:` links in the system's app for them, and the window stays where it is; other kinds of URLs (files, other apps' schemes) are not followed. A window test lists what was opened in its `opened` field. The head's `title` is the window's title, and `title(...)` changes it. Its `icon` (`icon("/favicon.png")`, read through `server` like images, or an image inside its URL) becomes the window's icon on Linux; on macOS an app's icon is its bundle's (`dst bundle --icon`). Its `language`, and `language(...)` later, tell screen readers which language the window speaks. `status`, `set_meta`, other head tags, search engines and prerendering are about pages served on the web: in a window they do nothing.
 
 Italic text leans (the window's font has no italic face). A widget's `tooltip` shows in a small dark box under the pointer once it rests on the widget for 600 milliseconds, and goes when the pointer leaves. A `menu` among another menu's items shows as an item with an arrow and opens its list beside it, the outer one staying open; choosing an item closes both. Input methods for languages typed in several keystrokes (Chinese, Japanese, Korean) work in text fields: what one composes shows at the caret, underlined, until it is typed, and the window tells the system where the field is, so that the list of candidates shows by it. The window's own font covers Latin, Greek and Cyrillic: other scripts need their characters in a font of the app.
+
+### Pixel art
+
+`App(..., canvas = Size(180.0, 320.0))` lays the app out on a canvas of that many art pixels, as graphics apps do (see [Pixel art](graphics.md#pixel-art)): the window opens at the largest whole multiple of it that fits 960 by 720 and shows it scaled up by the largest whole number that fits (any scale with `canvas_whole = false`), in its middle, the rest in `canvas_border`; with `canvas_grow = true` the canvas grows to fill the window at that scale. Every size in the styles is in art pixels, the widgets' text is crisp (each letter at a whole size, without smoothing, on whole art pixels), and clicks land on the canvas. In a page, the app's root is as big as the canvas and the page's script scales it the same way, the page around it in `canvas_border`; the browser draws its text (smooth, at the scaled size), and `narrow` and `wide` still follow the browser's window.
 
 ### On phones
 
@@ -491,7 +524,7 @@ scene #ffffff
   text "Add 0" at 36,28 width 46.242 size 16 line height 1.5 color #ffffff
 ```
 
-`window(width, height)` goes further: it keeps what only the window knows (the focus, the caret, the selection, the scroll, open lists and menus, and the clipboard) from one step to the next. `tap(x, y)` (a drawing's `on_click` there first, as the window sends it), `drag(x, y, to_x, to_y)`, `press(key, shift, shortcut)`, `type_text(text)`, `compose(text)` (an input method's text, not typed yet), `hover(x, y)` (the pointer resting there, tooltips showing), `access(line)` (a screen reader asking, see [Screen readers](#screen-readers)) and `wheel(x, y, dy)` each give the window after them; `state()`, `text()`, `access_text()`, `url()` and `clipboard` show the result. `fetched()` lists the fetches waiting for an answer (`"GET https://example.com/api/items"`), and `answer(status, body)` answers the oldest:
+`window(width, height)` goes further: it keeps what only the window knows (the focus, the caret, the selection, the scroll, open lists and menus, transitions and animations, and the clipboard) from one step to the next; `send(message)` gives it a message, `wait(milliseconds)` moves its animations' clock on, `moving()` says whether something still moves, and `scrolled()` gives how far each scrolling area is scrolled, by path. `tap(x, y)` (a drawing's `on_click` there first, as the window sends it), `drag(x, y, to_x, to_y)`, `press(key, shift, shortcut)`, `type_text(text)`, `compose(text)` (an input method's text, not typed yet), `hover(x, y)` (the pointer resting there, tooltips showing), `access(line)` (a screen reader asking, see [Screen readers](#screen-readers)) and `wheel(x, y, dy)` each give the window after them; `state()`, `text()`, `access_text()`, `url()` and `clipboard` show the result. `fetched()` lists the fetches waiting for an answer (`"GET https://example.com/api/items"`), and `answer(status, body)` answers the oldest:
 
 ```destrier
 from ui import App, Ui, Step, Key, column, text_field
