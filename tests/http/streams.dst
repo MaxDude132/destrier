@@ -1,5 +1,6 @@
 // Run by tests/http.rs, which serves the base URL it writes to standard
-// input: `/events` sends its lines 100 ms apart, `/cut` stops in the middle.
+// input: `/events` sends its lines 100 ms apart and ends 2 s after the
+// last, `/cut` stops in the middle.
 from http import stream, download, Request, HttpError, Client
 from time import now
 
@@ -10,8 +11,8 @@ fun events(base: String) -> Unit ! HttpError {
     print("{answer.status} {answer.header("Content-Type") ?? "no type"}")
     start = now()
     for line in answer.lines() {
-        // Each line is read as it comes, before the body ends (300 ms on).
-        print("{line!} early: {now().since(start).whole_milliseconds() < 250}")
+        // Each line is read as it comes, before the body ends (2.3 s on).
+        print("{line!} early: {now().since(start).whole_milliseconds() < 900}")
     }
 }
 

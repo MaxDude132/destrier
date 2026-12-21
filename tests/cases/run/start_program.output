@@ -1,7 +1,7 @@
 sh has an id: true
-one, early: true
-two, early: false
-three, early: false
+one
+got two
+three
 unread errors: warning, output: []
 ["hello", "world"]
 cannot write to cat: its input is closed
