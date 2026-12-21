@@ -479,3 +479,141 @@ private fun add_header(headers: Map<String, String>, line: String) -> Map<String
     earlier = headers.get(name)
     headers.with(name, earlier ? "{earlier}, {value}" : value)
 }
+
+// ----- Websockets ----------------------------------------------------------------
+
+// A message a websocket received: text, or bytes.
+enum SocketMessage {
+    Text { text: String }
+    Binary { bytes: Bytes }
+
+    // The text of a text message; for bytes, how many.
+    fun to_string() -> String {
+        match self {
+            SocketMessage.Text { text } => text
+            SocketMessage.Binary { bytes } => "{bytes.length()} bytes"
+        }
+    }
+}
+
+// Why a websocket failed: it could not connect (the server refused, with
+// its status line in `message`), or the connection was lost. `code` is the
+// close code when the server ended it in a way that is not a plain close
+// (1002 for a protocol error, 1009 for a message over 16 MB...), 1006 when
+// the connection was lost.
+class SocketError {
+    url: String
+    code: Int
+    message: String
+
+    fun to_string() -> String {
+        "{self.url}: {self.message}"
+    }
+}
+
+// A websocket connection to a server, for a program (pages and apps open
+// theirs with the `open_socket` command instead). Open it in a `with`
+// block, which closes it at the end:
+//
+//     with chat = WebSocket.connect("wss://chat.example.com/rooms/1")! {
+//         chat.send("hello")!
+//         for message in chat.messages() {
+//             print(message)
+//         }
+//     }
+//
+// Messages sent keep their order, as do those received; a send does not
+// wait for a receive, nor a receive for a send.
+class WebSocket {
+    url: String
+    // The subprotocol the server chose among those asked for ("" when none).
+    protocol: String
+    // The runtime's number for the connection.
+    number: Int
+
+    // Connects to `url` (ws:// or wss://; http:// and https:// mean the
+    // same), sending `headers` with the handshake (`Authorization`,
+    // `Cookie`...) and asking for one of `protocols`. Fails when the server
+    // cannot be reached within `timeout`, or refuses.
+    fun connect(
+        url: String,
+        headers: Map<String, String> = Map(),
+        protocols: List<String> = [],
+        timeout: Duration = Duration.of_seconds(30),
+    ) -> WebSocket ! SocketError {
+        asked = if protocols.is_empty() {
+            headers
+        } else {
+            headers.with("Sec-WebSocket-Protocol", protocols.join(", "))
+        }
+        lines = header_text(asked)
+        answer = socket_run("open", "{milliseconds(timeout)}\n{url.replace("\n", "")}\n{lines}").lines()
+        if answer.first() ?? "" != "ok" {
+            fail SocketError(url, 1006, answer.skip(2).join("\n"))
+        }
+        WebSocket(url, answer.get(2) ?? "", (answer.get(1) ?? "").to_int() ?? 0)
+    }
+
+    // Sends a text message. Fails when the connection has ended.
+    fun send(text: String) -> Unit ! SocketError {
+        socket_sent(self.url, socket_run("send", "{self.number}\nt{text}"))
+    }
+
+    // Sends a binary message.
+    fun send_bytes(bytes: Bytes) -> Unit ! SocketError {
+        socket_sent(self.url, socket_run("send", "{self.number}\nb{bytes.to_base64()}"))
+    }
+
+    // The next message, waiting for it; none once the server closed the
+    // connection (or the program did). Fails when the connection was lost,
+    // or ended with a problem (see `SocketError`).
+    fun receive() -> SocketMessage? ! SocketError {
+        socket_message(self.url, socket_run("receive", "{self.number}"))
+    }
+
+    // The messages, as they come, until the connection ends: for a `for`.
+    // A connection lost ends them too; `receive()` after them says why.
+    fun messages() -> Generator<SocketMessage> {
+        fun each(answer: String) -> SocketMessage {
+            match socket_message(self.url, answer) {
+                Failure(_) => SocketMessage.Text("")
+                none => SocketMessage.Text("")
+                message => message
+            }
+        }
+        socket_messages("{self.number}").map(each)
+    }
+
+    // Closes the connection: tells the server (with `code` and `reason`),
+    // and waits a moment for its answer. Later receives give none.
+    fun close(code: Int = 1000, reason: String = "") -> Unit {
+        socket_run("close", "{self.number}\n{code}\n{reason}")
+    }
+}
+
+private fun socket_sent(url: String, answer: String) -> Unit ! SocketError {
+    if answer != "ok" {
+        fail SocketError(url, 1006, answer.lines().skip(2).join("\n"))
+    }
+}
+
+// What the runtime gives for a message: "t" and a text, "b" and base64, or
+// "c", the code, a line break and the reason (the end).
+private fun socket_message(url: String, answer: String) -> SocketMessage? ! SocketError {
+    kind = answer.slice(0, 1)
+    rest = answer.slice(1, answer.length())
+    if kind == "t" {
+        return SocketMessage.Text(rest)
+    }
+    if kind == "b" {
+        return SocketMessage.Binary(Bytes.from_base64(rest) ?? "".to_bytes())
+    }
+    lines = rest.lines()
+    code = (lines.first() ?? "").to_int() ?? 1006
+    reason = lines.skip(1).join("\n")
+    // A plain end: the server's close (or the program's).
+    if code == 1000 || code == 1001 || code == 1005 {
+        return none
+    }
+    fail SocketError(url, code, if reason.is_empty() { "closed with code {code}" } else { reason })
+}

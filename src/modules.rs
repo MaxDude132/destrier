@@ -105,6 +105,8 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 28] = [
             "http_head",
             "http_download",
             "piece_lines",
+            "socket_run",
+            "socket_messages",
         ],
         true,
     ),

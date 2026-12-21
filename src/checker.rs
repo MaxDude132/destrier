@@ -6238,7 +6238,11 @@ impl Checker {
                     Type::Unit,
                 )
             }
-            "server_state" | "security_run" | "mail_run" | "log_run" => (
+            "socket_messages" => (
+                vec![("arguments".to_string(), Type::String)],
+                Type::Generator(Box::new(Type::String)),
+            ),
+            "server_state" | "security_run" | "mail_run" | "log_run" | "socket_run" => (
                 vec![
                     ("operation".to_string(), Type::String),
                     ("arguments".to_string(), Type::String),
