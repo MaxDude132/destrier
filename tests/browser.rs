@@ -3219,3 +3219,60 @@ App(Art(), draw, update, canvas = Size(180.0, 320.0), on_resize = sized, on_poin
         emulated[0]
     );
 }
+
+#[test]
+fn a_graphics_app_canvas_that_grows_fills_a_tall_phone() {
+    // Issue #271: a canvas of at least 180 by 320 that grows, on a phone of
+    // 412 by 915 at 2.625 (1081 by 2401 device pixels): 6 times, grown to
+    // 180 by 400 (1080 by 2400 at 0,0). On a window of 400 by 760 at a
+    // ratio of 1, 2 times: 200 by 380.
+    if !tools() {
+        return;
+    }
+    let work = work("canvas-grow");
+    std::fs::write(
+        work.join("art.dst"),
+        r##"from graphics import App, Scene, Step, Color, Size, scene, rectangle, title
+
+fun draw(size: Size) -> Scene<Size> {
+    scene(background = Color.hex("#202020")) {
+        rectangle(size.width - 2.0, size.height - 2.0, 2.0, 2.0, fill = Color.hex("#ff0000"))
+    }
+}
+
+fun update(size: Size, message: Size) -> Step<Size, Size> {
+    Step(message, [title("{message.width}x{message.height}")])
+}
+
+fun sized(size: Size) -> Size {
+    size
+}
+
+App(Size(0.0, 0.0), draw, update, canvas = Size(180.0, 320.0), canvas_grow = true, on_resize = sized).start()
+"##,
+    )
+    .unwrap();
+    for drawer in ["webgpu", "webgl2"] {
+        let shown = app_run(
+            &work,
+            "art.dst",
+            "[]",
+            drawer,
+            "{}",
+            "",
+            "2.625 412 915 1081 2401",
+        );
+        assert!(
+            shown[0].starts_with("title 180.0x400.0 |"),
+            "{drawer}: {}",
+            shown[0]
+        );
+        if drawer == "webgpu" {
+            assert!(shown[0].contains("at 0,0,1080,2400"), "{}", shown[0]);
+        }
+    }
+    let steps = r#"[{"resize":[400,760]}]"#;
+    let shown = app_drawn_with(&work, "art.dst", steps, "webgpu");
+    assert!(shown[1].starts_with("title 200.0x380.0 |"), "{}", shown[1]);
+    assert!(shown[1].contains("at 0,0,400,760"), "{}", shown[1]);
+}
