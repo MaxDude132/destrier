@@ -33,9 +33,9 @@
 use crate::diagnostic::Diagnostic;
 use crate::parser;
 use crate::source::{SourceFile, SourceMap, Span};
+use crate::stable::HashMap;
 use crate::syntax::*;
 use crate::web::visit::{self, Visitor};
-use std::collections::HashMap;
 
 /// Where the generated code is shown to come from.
 pub const GENERATED_FILE: &str = "<redis>";
@@ -198,8 +198,8 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
     }
     names.insert("parse#".to_string(), "json.parse".to_string());
     names.insert("to_json#".to_string(), "json.to_json".to_string());
-    let mut types: HashMap<String, TypeExpression> = HashMap::new();
-    let mut locations: HashMap<String, Expression> = HashMap::new();
+    let mut types: HashMap<String, TypeExpression> = HashMap::default();
+    let mut locations: HashMap<String, Expression> = HashMap::default();
     let mut source = String::new();
     for (b, block) in blocks.iter().enumerate() {
         let class = format!("Block#{b}");
@@ -307,7 +307,7 @@ fun {function}#atomic(item: {value}) -> Unit ! {error_name} {{
     if !problems.is_empty() {
         return problems;
     }
-    crate::modules::rename_items(&mut generated.items, names, HashMap::new());
+    crate::modules::rename_items(&mut generated.items, names, HashMap::default());
     let mut substitute = Substitute { types, locations };
     for item in &mut generated.items {
         visit::walk_item(&mut substitute, item);

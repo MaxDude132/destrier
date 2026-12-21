@@ -49,6 +49,7 @@ pub mod types;
 
 use crate::checker::Checked;
 use crate::source::Span;
+use crate::stable::{HashMap, HashSet};
 use crate::syntax::*;
 use crate::types::{ClassId, Signature, Type, TypeParameter};
 use inkwell::AddressSpace;
@@ -62,7 +63,6 @@ use inkwell::types::{
 use inkwell::values::{
     BasicValueEnum, FunctionValue, GlobalValue, IntValue, PointerValue, StructValue,
 };
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use types::{CType, FunctionType, InstanceId};
 
@@ -402,7 +402,7 @@ pub struct Generator<'ctx, 'program> {
     plans: HashMap<Span, Rc<parallel::BlockPlan>>,
     /// Functions and methods (`Class.name`) whose effects are none: calling
     /// them on many values at once cannot change what the program does.
-    pure_functions: std::collections::HashSet<String>,
+    pure_functions: crate::stable::HashSet<String>,
     /// Every target each top-level function may act on, by name, for `map`
     /// with a function that has effects.
     function_effects: HashMap<String, crate::graph::Targets>,
@@ -440,9 +440,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         graph: crate::graph::ProgramGraph,
     ) -> Self {
         let mut function_items = Vec::new();
-        let mut function_names = HashMap::new();
+        let mut function_names = HashMap::default();
         let mut class_items = Vec::new();
-        let mut class_names = HashMap::new();
+        let mut class_names = HashMap::default();
         for item in &program.items {
             match item {
                 Item::Function(function) => {
@@ -530,34 +530,34 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             float_error,
             negative_exponent,
             instances: Vec::new(),
-            instance_keys: HashMap::new(),
-            default_instances: HashMap::new(),
-            generic_instances: HashMap::new(),
-            instance_arguments: HashMap::new(),
-            instance_classes: HashMap::new(),
-            function_instances: HashMap::new(),
+            instance_keys: HashMap::default(),
+            default_instances: HashMap::default(),
+            generic_instances: HashMap::default(),
+            instance_arguments: HashMap::default(),
+            instance_classes: HashMap::default(),
+            function_instances: HashMap::default(),
             pending: Vec::new(),
             source: None,
-            split_gates: HashMap::new(),
+            split_gates: HashMap::default(),
             web: false,
-            split_profiles: HashMap::new(),
+            split_profiles: HashMap::default(),
             plain_statements: false,
             type_arguments: Vec::new(),
             fixed_bindings: Vec::new(),
             result_hint: None,
             inferring: Vec::new(),
-            type_infos: HashMap::new(),
-            json_plans: HashMap::new(),
-            adapters: HashMap::new(),
-            equality_helpers: HashMap::new(),
-            compare_helpers: HashMap::new(),
-            class_find_helpers: HashMap::new(),
-            text_helpers: HashMap::new(),
-            static_closures: HashMap::new(),
-            bound_methods: HashMap::new(),
-            strings: HashMap::new(),
+            type_infos: HashMap::default(),
+            json_plans: HashMap::default(),
+            adapters: HashMap::default(),
+            equality_helpers: HashMap::default(),
+            compare_helpers: HashMap::default(),
+            class_find_helpers: HashMap::default(),
+            text_helpers: HashMap::default(),
+            static_closures: HashMap::default(),
+            bound_methods: HashMap::default(),
+            strings: HashMap::default(),
             states: Vec::new(),
-            last_uses: HashSet::new(),
+            last_uses: HashSet::default(),
             borrowing,
             borrowed_read: None,
             consumable_receiver: None,
@@ -570,13 +570,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             recursion: recursion::Recursion::new(program),
             exit_narrowing: None,
             dynamics: Vec::new(),
-            dynamic_keys: HashMap::new(),
-            dynamic_arguments: HashMap::new(),
-            dynamic_enums: HashMap::new(),
-            vtables: HashMap::new(),
-            dynamic_conversions: HashMap::new(),
-            layout_keys: HashMap::new(),
-            first_of_layout: HashMap::new(),
+            dynamic_keys: HashMap::default(),
+            dynamic_arguments: HashMap::default(),
+            dynamic_enums: HashMap::default(),
+            vtables: HashMap::default(),
+            dynamic_conversions: HashMap::default(),
+            layout_keys: HashMap::default(),
+            first_of_layout: HashMap::default(),
             probes: None,
         }
     }

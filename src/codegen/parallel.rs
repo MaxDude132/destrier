@@ -38,11 +38,12 @@ use crate::graph::{
     conflict, released_by_branch,
 };
 use crate::source::Span;
+use crate::stable::HashMap;
 use crate::syntax::*;
 use inkwell::IntPredicate;
 use inkwell::module::Linkage;
 use inkwell::values::{BasicValueEnum, PointerValue};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 /// The dependency graph of one block, as code generation needs it.
@@ -67,7 +68,7 @@ pub struct PlanNode {
 
 /// Collects the graph of every block, by the span of the block.
 pub fn plans(graph: &ProgramGraph) -> HashMap<Span, Rc<BlockPlan>> {
-    let mut plans = HashMap::new();
+    let mut plans = HashMap::default();
     for function in &graph.functions {
         let parameters = Rc::new(function.parameters.clone());
         collect(&function.body, &parameters, &mut plans);
@@ -368,7 +369,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // The names each statement reads, and which come from around the
         // block.
         let mut reads: Vec<Vec<String>> = Vec::new();
-        let mut bound_by: HashMap<String, usize> = HashMap::new();
+        let mut bound_by: HashMap<String, usize> = HashMap::default();
         let mut captures: Vec<(String, BasicValueEnum<'ctx>, CType)> = Vec::new();
         for (index, statement) in statements[..count].iter().enumerate() {
             let mut names = Vec::new();
@@ -810,7 +811,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         edges: &[(usize, usize, bool)],
         reasons: &[Vec<Reason>],
     ) -> HashMap<Span, Vec<(u32, u32)>> {
-        let mut drops = HashMap::new();
+        let mut drops = HashMap::default();
         let Some(branching) = &plan.nodes[index].branches else {
             return drops;
         };

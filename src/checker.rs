@@ -18,9 +18,9 @@
 
 use crate::diagnostic::Diagnostic;
 use crate::source::Span;
+use crate::stable::{HashMap, HashSet};
 use crate::syntax::*;
 use crate::types::*;
-use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::rc::Rc;
 
@@ -195,7 +195,7 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         batch_values: std::mem::take(&mut checker.batch_values),
         match_covers: std::mem::take(&mut checker.match_covers),
         asset_paths: std::mem::take(&mut checker.asset_paths),
-        assets: HashMap::new(),
+        assets: HashMap::default(),
     };
     (checked, checker.diagnostics)
 }
@@ -586,7 +586,7 @@ impl Checker {
     /// Records every top-level name, so that declarations can refer to each
     /// other in any order.
     fn declare(&mut self, program: &Program) {
-        let mut seen: HashMap<String, Span> = HashMap::new();
+        let mut seen: HashMap<String, Span> = HashMap::default();
         // The built-in declarations written in Destrier come last; a program
         // declaration with one of their names comes before.
         let last_class_named = |wanted: &str| {
@@ -1343,7 +1343,7 @@ impl Checker {
     ) {
         let mut fields: Vec<(String, Type)> = Vec::new();
         let mut exposed = Vec::new();
-        let mut names: HashMap<String, Span> = HashMap::new();
+        let mut names: HashMap<String, Span> = HashMap::default();
         for field in &class.fields {
             let ty = self.resolve_type(&field.type_expression, declarations);
             if let Some(previous) = names.insert(field.name.name.clone(), field.name.span) {
@@ -1546,7 +1546,7 @@ impl Checker {
     ) -> (Vec<(String, Type)>, bool) {
         let mut resolved: Vec<(String, Type)> = Vec::new();
         let mut has_self = false;
-        let mut names: HashMap<String, Span> = HashMap::new();
+        let mut names: HashMap<String, Span> = HashMap::default();
         for (index, parameter) in parameters.iter().enumerate() {
             match parameter {
                 Parameter::SelfParameter(span) => {
@@ -1612,7 +1612,7 @@ impl Checker {
             }
             TypeKind::Shape(members) => {
                 let mut shape = Shape::default();
-                let mut names: HashMap<String, Span> = HashMap::new();
+                let mut names: HashMap<String, Span> = HashMap::default();
                 for member in members {
                     match member {
                         ShapeMember::Field(field) => {
@@ -3175,7 +3175,7 @@ impl Checker {
                     self.presence_subject(&subject_type, subject.span, *test, *test_span, true);
                 let success_type = success.clone();
                 let before = self.consumed.clone();
-                let mut done = HashMap::new();
+                let mut done = HashMap::default();
                 self.push_scope();
                 let subject_key = self.path_key(subject);
                 if let Some(name) = &subject_key {
@@ -3218,7 +3218,7 @@ impl Checker {
                     self.narrow(&name, success);
                 }
                 let before = self.consumed.clone();
-                let mut done = HashMap::new();
+                let mut done = HashMap::default();
                 let present = self.expression(when_present, used);
                 self.pop_scope();
                 self.next_branch(&before, &mut done);
@@ -3269,7 +3269,7 @@ impl Checker {
                     self.narrow(name, ty.clone());
                 }
                 let before = self.consumed.clone();
-                let mut done = HashMap::new();
+                let mut done = HashMap::default();
                 let then_type = self.block(then_block, used);
                 self.pop_scope();
                 self.next_branch(&before, &mut done);
@@ -6947,7 +6947,7 @@ impl Checker {
         let mut result: Option<Type> = None;
         let mut reported_unreachable = false;
         let before = self.consumed.clone();
-        let mut consumed_in_arms = HashMap::new();
+        let mut consumed_in_arms = HashMap::default();
         for arm in arms {
             self.next_branch(&before, &mut consumed_in_arms);
             let done = covered.success

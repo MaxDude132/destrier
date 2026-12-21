@@ -25,8 +25,8 @@
 use crate::diagnostic::Diagnostic;
 use crate::lexer::{self, StringPiece, Token, TokenKind};
 use crate::source::Span;
+use crate::stable::HashMap;
 use crate::syntax::*;
-use std::collections::HashMap;
 
 /// Stop after this many errors: past this point they are mostly noise.
 const MAXIMUM_ERRORS: usize = 50;
@@ -3203,7 +3203,7 @@ fn check_c_name(name: &str, span: Span) -> Result<()> {
 /// Gives each handle named in the foreign blocks of a file its release
 /// function, and checks what a foreign function may take and give.
 fn resolve_handles(program: &mut Program, diagnostics: &mut Vec<Diagnostic>) {
-    let mut handles: HashMap<String, String> = HashMap::new();
+    let mut handles: HashMap<String, String> = HashMap::default();
     for item in &program.items {
         if let Item::Foreign(foreign) = item {
             for handle in &foreign.handles {

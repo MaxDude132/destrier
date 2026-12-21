@@ -1898,12 +1898,17 @@ fn build_cached(folder: &Path, file: &str, cache: &Path) -> String {
     printed
 }
 
-/// The cached files whose names start with `kind`.
+/// The cached files whose names start with `kind` (`program-` leaves out
+/// the entries kept by the code made, `program-optimized-`).
 fn cached(cache: &Path, kind: &str) -> usize {
     std::fs::read_dir(cache)
         .unwrap()
         .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(kind))
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with(kind)
+                && (kind != "program-" || !name.starts_with("program-optimized-"))
+        })
         .count()
 }
 
@@ -1922,6 +1927,9 @@ fn a_server_rebuilt_takes_what_did_not_change_from_the_cache() {
     let first = build_cached(&work, "notes.dst", &cache);
     assert!(first.contains("program: object file"), "{first}");
     assert_eq!(cached(&cache, "program-"), 2, "the object and its parts");
+    // Entries under the code made, for a `dst` built again: the server's
+    // and its page's renderer's.
+    assert_eq!(cached(&cache, "program-optimized-"), 4);
     // Nothing changed: nothing is compiled, but the runtime's link.
     let again = build_cached(&work, "notes.dst", &cache);
     assert!(again.contains("program: object from the cache"), "{again}");
@@ -1980,6 +1988,21 @@ fn a_server_rebuilt_takes_what_did_not_change_from_the_cache() {
         "{server_changed}"
     );
     assert_eq!(cached(&cache, "program-"), 4);
+    // `dst` built again (its entries, keyed by the executable, are gone):
+    // it generates the same code, so the objects come from the cache
+    // without optimizing it again.
+    for entry in std::fs::read_dir(&cache).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("program-") && !name.starts_with("program-optimized-") {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    let rebuilt = build_cached(&work, "notes.dst", &cache);
+    assert!(
+        rebuilt.contains("program: optimized object from the cache"),
+        "{rebuilt}"
+    );
+    assert!(!rebuilt.contains("optimization:"), "{rebuilt}");
 }
 
 #[test]

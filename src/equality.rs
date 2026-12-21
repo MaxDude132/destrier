@@ -11,9 +11,9 @@ use crate::checker::{self, Checked};
 use crate::diagnostic::Diagnostic;
 use crate::parser;
 use crate::source::{SourceFile, SourceMap};
+use crate::stable::HashMap;
 use crate::syntax::*;
 use crate::types::Types;
-use std::collections::HashMap;
 use std::fmt::Write;
 
 /// Where the generated methods are shown to come from.
@@ -27,7 +27,7 @@ pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, V
         return (checked, diagnostics);
     }
     let mut source = String::new();
-    let mut names = HashMap::new();
+    let mut names = HashMap::default();
     let mut methods = Vec::new();
     for &enumeration in &checked.equality_requests {
         let placeholder = format!("Name{}", names.len());
@@ -59,7 +59,7 @@ pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, V
             _ => None,
         })
         .collect();
-    crate::modules::rename_items(&mut items, names, HashMap::new());
+    crate::modules::rename_items(&mut items, names, HashMap::default());
     for item in &mut program.items {
         if let Item::Enum(enumeration) = item
             && methods

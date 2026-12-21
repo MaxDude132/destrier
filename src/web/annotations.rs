@@ -25,9 +25,9 @@
 use super::visit::{self, Visitor};
 use crate::diagnostic::Diagnostic;
 use crate::source::{SourceFile, SourceMap, Span};
+use crate::stable::{HashMap, HashSet};
 use crate::syntax::*;
 use crate::tree::type_text;
-use std::collections::{HashMap, HashSet};
 
 /// The route methods an app has, as annotations.
 pub const ROUTE_METHODS: [&str; 7] = ["get", "post", "put", "patch", "delete", "head", "options"];
@@ -131,7 +131,7 @@ pub fn expand(
         sources,
         apps,
         functions,
-        specialized: HashMap::new(),
+        specialized: HashMap::default(),
         new_items: Vec::new(),
         collected: Collected::default(),
         diagnostics: Vec::new(),
@@ -169,7 +169,7 @@ fn pack_names(function: &Function) -> Vec<String> {
             visit::walk_type_expression(self, type_expression);
         }
     }
-    let mut finder = Finder(HashSet::new());
+    let mut finder = Finder(HashSet::default());
     let mut copy = function.clone();
     finder.function(&mut copy);
     function
@@ -576,7 +576,7 @@ impl Expander<'_> {
             .iter()
             .map(|parameter| parameter.name.name.clone())
             .collect();
-        let mut bindings = HashMap::new();
+        let mut bindings = HashMap::default();
         if !unify(&wrapped_type, &actual, &variables, &mut bindings) {
             self.error(
                 Diagnostic::error(
@@ -744,7 +744,7 @@ impl Expander<'_> {
         let mut packer = Packer {
             pack: pack.to_string(),
             types: types.to_vec(),
-            rest: HashSet::new(),
+            rest: HashSet::default(),
         };
         packer.function(&mut copy);
         self.specialized.insert(key, copy.name.name.clone());

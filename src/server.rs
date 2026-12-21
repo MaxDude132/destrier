@@ -31,11 +31,11 @@ use crate::modules;
 use crate::parser;
 use crate::source::{SourceMap, Span};
 use crate::sql;
+use crate::stable::{HashMap, HashSet};
 use crate::syntax::*;
 use crate::types::Type;
 use lsp_server::{Connection, Message, Notification, Request, RequestId, Response};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 mod completion;
@@ -116,9 +116,9 @@ impl Server {
             .and_then(uri_to_path)
             .or_else(|| parameters["rootPath"].as_str().map(PathBuf::from));
         Server {
-            documents: HashMap::new(),
+            documents: HashMap::default(),
             root,
-            published: HashMap::new(),
+            published: HashMap::default(),
         }
     }
 
@@ -300,7 +300,7 @@ impl Server {
         let Some(analysis) = self.analyze(uri, true) else {
             return Vec::new();
         };
-        let mut by_file: HashMap<String, Vec<Value>> = HashMap::new();
+        let mut by_file: HashMap<String, Vec<Value>> = HashMap::default();
         by_file.insert(uri.to_string(), Vec::new());
         by_file.insert(analysis.entry_uri.clone(), Vec::new());
         for diagnostic in &analysis.diagnostics {
@@ -317,7 +317,7 @@ impl Server {
         }
         let mut notifications = Vec::new();
         let previous = self.published.remove(uri).unwrap_or_default();
-        let mut now = HashSet::new();
+        let mut now = HashSet::default();
         for (file_uri, diagnostics) in by_file {
             if file_uri != uri {
                 now.insert(file_uri.clone());

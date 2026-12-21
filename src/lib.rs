@@ -50,6 +50,7 @@ pub mod regex;
 pub mod server;
 pub mod source;
 pub mod sql;
+pub mod stable;
 pub mod stores;
 pub mod syntax;
 pub mod testing;

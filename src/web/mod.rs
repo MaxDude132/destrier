@@ -16,8 +16,8 @@ pub mod visit;
 
 use crate::diagnostic::Diagnostic;
 use crate::source::SourceMap;
+use crate::stable::HashSet;
 use crate::syntax::*;
-use std::collections::HashSet;
 
 /// Expands the program's annotations and apps.
 pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic> {

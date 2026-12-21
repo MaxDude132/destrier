@@ -36,6 +36,7 @@ pub mod schema;
 use crate::diagnostic::Diagnostic;
 use crate::parser;
 use crate::source::{SourceFile, SourceMap, Span};
+use crate::stable::{HashMap, HashSet};
 use crate::syntax::*;
 use analyze::{Column, Kind, Operation};
 use backend::{BACKENDS, Backend};
@@ -44,7 +45,6 @@ use query::{
     Value,
 };
 use schema::Schema;
-use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 /// Stands for the `sql` module in generated code (see
@@ -396,7 +396,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         historical,
         histories,
         source: String::new(),
-        names: HashMap::new(),
+        names: HashMap::default(),
         patches: Vec::new(),
         count: 0,
         raw: Vec::new(),
@@ -404,7 +404,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         backends,
         uses: vec![indexes::Uses::default(); schemas.len()],
         sites: 0,
-        batched: HashSet::new(),
+        batched: HashSet::default(),
         site_positions: sources.end() + 1,
     };
 
@@ -427,12 +427,12 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
     let mut rewriter = Rewriter {
         generator: &mut generator,
         scopes: Vec::new(),
-        functions: HashMap::new(),
+        functions: HashMap::default(),
         errors: Vec::new(),
         qualifier: None,
         joins: None,
-        chains: HashMap::new(),
-        function_chains: HashMap::new(),
+        chains: HashMap::default(),
+        function_chains: HashMap::default(),
         redis_keys,
     };
     for item in &program.items {
@@ -453,7 +453,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
     // A function's query counts through its calls, narrowed or sorted by
     // their callers; that of a function the program does not call counts
     // as it is.
-    let called: std::collections::HashSet<String> = rewriter
+    let called: crate::stable::HashSet<String> = rewriter
         .chains
         .values()
         .chain(rewriter.function_chains.values())
@@ -527,7 +527,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         return errors;
     }
     let names = generator.names.clone();
-    crate::modules::rename_items(&mut generated.items, names, HashMap::new());
+    crate::modules::rename_items(&mut generated.items, names, HashMap::default());
     // Put the expressions of the declarations (the location, defaults) in.
     let patches: HashMap<String, Expression> = generator.patches.drain(..).collect();
     for item in &mut generated.items {
@@ -2556,7 +2556,7 @@ struct Rewriter<'g, 'a> {
     joins: Option<Joins>,
     /// The classes of Redis keys (`value Greeting: String`), whose `get()`
     /// is their own.
-    redis_keys: std::collections::HashSet<String>,
+    redis_keys: crate::stable::HashSet<String>,
     /// The queries of the program built in one chain of calls
     /// (`Order.filter(...).order_by(...)`), by the span of the chain's last
     /// call so far: what the derived indexes are made for (see
@@ -2867,7 +2867,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             }
             Item::Statement(statement) => {
                 if self.scopes.is_empty() {
-                    self.scopes.push(HashMap::new());
+                    self.scopes.push(HashMap::default());
                 }
                 self.statement(statement);
             }
@@ -2901,7 +2901,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
     }
 
     fn function_in_scope(&mut self, function: &mut Function) {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         for parameter in &mut function.parameters {
             if let Parameter::Named {
                 name,
@@ -2921,7 +2921,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
     }
 
     fn block(&mut self, block: &mut Block) {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         for statement in &mut block.statements {
             self.statement(statement);
         }
@@ -3046,7 +3046,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             ExpressionKind::Match { subject, arms } => {
                 self.expression(subject);
                 for arm in arms {
-                    self.scopes.push(HashMap::new());
+                    self.scopes.push(HashMap::default());
                     if let Some(guard) = &mut arm.guard {
                         self.expression(guard);
                     }
@@ -3060,14 +3060,14 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 body,
             } => {
                 self.expression(iterable);
-                self.scopes.push(HashMap::new());
+                self.scopes.push(HashMap::default());
                 self.bind(&variable.name, None);
                 self.block(body);
                 self.scopes.pop();
             }
             ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => self.block(block),
             ExpressionKind::With { bindings, body } => {
-                self.scopes.push(HashMap::new());
+                self.scopes.push(HashMap::default());
                 for binding in bindings.iter_mut() {
                     self.expression(&mut binding.value);
                     self.bind(&binding.name.name, None);

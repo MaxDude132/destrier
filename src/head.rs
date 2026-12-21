@@ -15,11 +15,11 @@
 
 use crate::diagnostic::Diagnostic;
 use crate::source::Span;
+use crate::stable::HashMap;
 use crate::syntax::{
     Argument, BinaryOperator, Expression, ExpressionKind, Item, Program, Statement, StringPart,
 };
 use crate::web::visit::{self, Visitor};
-use std::collections::HashMap;
 
 /// A page's head, as the build writes it.
 #[derive(Clone, Debug, Default, PartialEq)]

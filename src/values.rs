@@ -13,9 +13,9 @@ use crate::checker::{self, Checked, ValueRequest};
 use crate::diagnostic::Diagnostic;
 use crate::parser;
 use crate::source::{SourceFile, SourceMap, Span};
+use crate::stable::HashMap;
 use crate::syntax::{Argument, Expression, ExpressionKind, Identifier, Program};
 use crate::types::{Shape, Type, Types};
-use std::collections::HashMap;
 use std::fmt::Write;
 
 /// Where the wrappers are shown to come from.
@@ -59,10 +59,10 @@ pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Di
     let mut writer = Writer {
         types: &checked.types,
         source: String::new(),
-        names: HashMap::new(),
-        written: HashMap::new(),
+        names: HashMap::default(),
+        written: HashMap::default(),
     };
-    let mut replacements = HashMap::new();
+    let mut replacements = HashMap::default();
     let mut problems = Vec::new();
     for request in &checked.value_requests {
         match writer.wrapper(request) {
@@ -96,7 +96,7 @@ pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Di
         return (checked, errors);
     }
     let names = writer.names.clone();
-    crate::modules::rename_items(&mut generated.items, names, HashMap::new());
+    crate::modules::rename_items(&mut generated.items, names, HashMap::default());
     crate::modules::replace_expressions(&mut program.items, &replacements);
     program.items.extend(generated.items);
     checker::check_program(program)

@@ -18,8 +18,8 @@
 //! (the runtime then ends with code 1), it did not fail (`!` ends the
 //! script with code 1) and did not panic.
 
+use crate::stable::HashSet;
 use crate::syntax::{Item, TypeKind};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -73,7 +73,7 @@ pub fn discover(path: &Path, filter: Option<&str>) -> Result<Found, String> {
     let mut tests = Vec::new();
     let mut skipped = Vec::new();
     let mut aliases: HashSet<String> =
-        HashSet::from(["arguments".to_string(), "which".to_string()]);
+        HashSet::from_iter(["arguments".to_string(), "which".to_string()]);
     for file in files {
         let Ok(text) = std::fs::read_to_string(&file) else {
             continue;

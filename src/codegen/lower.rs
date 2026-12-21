@@ -132,7 +132,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         };
         // The names each statement and those after it read: a binding of
         // this block is released right after the last statement reading it.
-        let mut read_from: Vec<std::collections::HashSet<String>> =
+        let mut read_from: Vec<crate::stable::HashSet<String>> =
             vec![Default::default(); count + 1];
         for index in (0..count).rev() {
             let mut names = Vec::new();
@@ -173,10 +173,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// Releases the values that bindings of the innermost scope own when
     /// no later statement of the block reads them (drop after last use).
     /// Names the compiler makes up start with a space and stay.
-    fn release_unused_locals(
-        &mut self,
-        read_later: &std::collections::HashSet<String>,
-    ) -> Result<()> {
+    fn release_unused_locals(&mut self, read_later: &crate::stable::HashSet<String>) -> Result<()> {
         // The debugger shows every binding in scope.
         if self.debugging() {
             return Ok(());
