@@ -1,6 +1,6 @@
 # System
 
-`from system import arguments, environment, exit, run, run_all, Command, Output, RunError`
+`from system import arguments, environment, exit, run, run_all, start, Command, Output, Process, RunError`
 
 | Function | Gives | Notes |
 | --- | --- | --- |
@@ -9,6 +9,7 @@
 | `exit(code)` | never returns | Stops the program with an exit code from 0 to 255 |
 | `run(program, arguments, ...)` | `Output ! RunError` | Runs another program and waits for it |
 | `run_all(commands)` | `List<Output> ! RunError` | Runs several programs at the same time and waits for all of them |
+| `start(program, arguments, ...)` | `Process ! RunError` | Starts a program and gives it still running, to read its output as it comes |
 
 `eprint(value)`, the error output's `print`, needs no import.
 
@@ -166,3 +167,51 @@ fun text(output: system.Output) -> String {
 ```
 
 Inside an `atomic` block a program runs at once, like a web request: the block cannot take back what it did.
+
+## Programs running alongside: `start`
+
+`run` waits for a program to end and gives its whole output then. `start` gives the program at once, still running, as a `Process`: read its output line by line as it writes it, write to its input while it runs, stop it, and `wait` for its end when you choose. It takes `run`'s `program`, `arguments`, `folder` and `environment`, and fails only when the program cannot start.
+
+```destrier
+from system import start
+
+counting = start("sh", ["-c", "echo one; sleep 0.2; echo two"])!
+for line in counting.lines() {
+    print("got {line}")
+}
+counting.wait()!
+```
+
+```text output
+got one
+got two
+```
+
+| `Process` | |
+| --- | --- |
+| `program`, `id` | Its name as given, and the system's process id |
+| `lines()` | `Generator<String>`: its standard output, a line at a time as it writes them, without line breaks; ends when the program does |
+| `error_lines()` | `Generator<String>`: its error output, the same way |
+| `write(text)` | `Unit ! RunError`: gives text to its standard input; fails once the input is closed or the program stopped reading |
+| `close_input()` | Closes its standard input, which a program reading it to the end takes as the end |
+| `wait()` | `Output ! RunError`, as `run` gives: waits for its end, with what `lines()` and `error_lines()` did not read; fails when it ended with a code other than 0 or was stopped by a signal |
+| `stop()`, `kill()` | Asks it to stop (SIGTERM) or ends it at once (SIGKILL); on Windows both end it at once |
+| `close()` | Stops it if it still runs and waits for its end, so a [`with` block](../tutorial.md#resources-with) ends it with the block |
+
+Threads of the runtime read both outputs as they come, so a program never blocks on a full pipe while the other one is read; what no loop reads waits in memory for `wait`. As with `run`, bytes that are not UTF-8 become U+FFFD. A program left running is not stopped when this one ends: `wait` for it, or open it in a `with` block.
+
+```destrier
+from system import start
+
+with sorter = start("sort")! {
+    sorter.write("pear\napple\n")!
+    sorter.close_input()
+    print(sorter.wait()!.output.lines())
+}
+```
+
+```text output
+["apple", "pear"]
+```
+
+`start`, each `Process` call, and starting to read `lines()` are barriers, like `run`: the program may act on any file or URL. Reading the lines themselves waits only for the program.

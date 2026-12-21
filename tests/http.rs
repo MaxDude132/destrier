@@ -61,9 +61,34 @@ fn answer(stream: TcpStream, log: &Mutex<Vec<String>>) {
     }
     let mut raw = vec![0; length];
     let _ = reader.read_exact(&mut raw);
+    let mut stream = stream;
+    if path == "/events" || path == "/cut" {
+        // Lines sent one at a time, 100 ms apart, in chunks; `/cut` stops
+        // in the middle of its body.
+        let head = if path == "/events" {
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        } else {
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"
+        };
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.flush();
+        for index in 0..3 {
+            let line = format!("data: {index}{}\r\n", if index == 1 { " é" } else { "" });
+            if path == "/events" {
+                let _ = write!(stream, "{:x}\r\n{line}\r\n", line.len());
+            } else {
+                let _ = stream.write_all(line.as_bytes());
+            }
+            let _ = stream.flush();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if path == "/events" {
+            let _ = stream.write_all(b"5\r\nlast!\r\n0\r\n\r\n");
+        }
+        return;
+    }
     if path == "/bytes" {
         // Bytes back as they came, after a 255: not text.
-        let mut stream = stream;
         let head = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             raw.len() + 1
@@ -96,7 +121,6 @@ fn answer(stream: TcpStream, log: &Mutex<Vec<String>>) {
         text.len(),
         if method == "HEAD" { "" } else { &text }
     );
-    let mut stream = stream;
     let _ = stream.write_all(response.as_bytes());
 }
 
@@ -146,6 +170,54 @@ fn requests() {
             assert!(output.status.success(), "with {threads} threads");
             assert_eq!(*server.log.lock().expect("the log"), ["1", "2", "3"]);
         }
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Streamed answers: lines and chunks read while the server still sends
+/// them, a body cut short, a failing status, a download into a file.
+#[test]
+fn streams() {
+    let server = serve();
+    let work = std::env::temp_dir().join(format!("destrier-http-streams-{}", std::process::id()));
+    std::fs::create_dir_all(&work).expect("a temporary directory");
+    let built = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .arg("build")
+        .arg(cases().join("streams.dst"))
+        .current_dir(&work)
+        .output()
+        .expect("the dst binary runs");
+    assert!(
+        built.status.success(),
+        "streams.dst does not compile:\n{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let expected = std::fs::read_to_string(cases().join("streams.output"))
+        .expect("streams.output")
+        .replace("BASE", &server.base);
+    for threads in [1, 4] {
+        let mut child = Command::new(work.join("streams"))
+            .current_dir(&work)
+            .env("DESTRIER_THREADS", threads.to_string())
+            .env("DESTRIER_CHECK_LEAKS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the program runs");
+        writeln!(child.stdin.take().expect("stdin"), "{}", server.base).expect("stdin");
+        let output = child.wait_with_output().expect("the program ends");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected,
+            "with {threads} threads; errors:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "with {threads} threads");
+        assert_eq!(
+            std::fs::read_to_string(work.join("hello.txt")).expect("the download"),
+            "GET /hello accept=*/*"
+        );
     }
     let _ = std::fs::remove_dir_all(&work);
 }

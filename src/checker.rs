@@ -6155,7 +6155,24 @@ impl Checker {
                     Type::String,
                 )
             }
-            "process_run" => (vec![("request".to_string(), Type::String)], Type::String),
+            "process_run" | "process_start" => {
+                (vec![("request".to_string(), Type::String)], Type::String)
+            }
+            "process_control" => (
+                vec![
+                    ("number".to_string(), Type::Int),
+                    ("operation".to_string(), Type::String),
+                    ("text".to_string(), Type::String),
+                ],
+                Type::String,
+            ),
+            "process_lines" => (
+                vec![
+                    ("number".to_string(), Type::Int),
+                    ("which".to_string(), Type::Int),
+                ],
+                Type::Generator(Box::new(Type::String)),
+            ),
             // The server's own fields hold any bytes (a request's body).
             "bytes_text" => (vec![("bytes".to_string(), Type::Bytes)], Type::String),
             "asset" => (vec![("path".to_string(), Type::String)], Type::Bytes),
@@ -6373,6 +6390,44 @@ impl Checker {
                 )
             }
             "http_open" => (Vec::new(), Type::Int),
+            "http_stream" => {
+                let text = |name: &str| (name.to_string(), Type::String);
+                (
+                    vec![
+                        text("method"),
+                        text("url"),
+                        text("headers"),
+                        ("body".to_string(), Type::Bytes),
+                        ("milliseconds".to_string(), Type::Int),
+                    ],
+                    Type::Generator(Box::new(Type::Bytes)),
+                )
+            }
+            "http_head" => (
+                vec![
+                    ("url".to_string(), Type::String),
+                    ("stream".to_string(), Type::Generator(Box::new(Type::Bytes))),
+                ],
+                fallible(Type::Bytes),
+            ),
+            "http_download" => {
+                let text = |name: &str| (name.to_string(), Type::String);
+                (
+                    vec![
+                        text("method"),
+                        text("url"),
+                        text("headers"),
+                        ("body".to_string(), Type::Bytes),
+                        ("milliseconds".to_string(), Type::Int),
+                        text("path"),
+                    ],
+                    fallible(Type::Bytes),
+                )
+            }
+            "piece_lines" => (
+                vec![("source".to_string(), Type::Generator(Box::new(Type::Bytes)))],
+                Type::Generator(Box::new(Type::Bytes)),
+            ),
             "http_close" => (vec![("client".to_string(), Type::Int)], Type::Unit),
             "client_read" | "client_write" => {
                 let text = |name: &str| (name.to_string(), Type::String);
