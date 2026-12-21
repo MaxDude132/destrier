@@ -3418,10 +3418,14 @@ static int graphics_sending = 0;
 // fits, unless the app asks for any scale) in the middle of the window, the
 // rest filled with the border color. Its events are told in art pixels:
 // the window's size is the canvas's, and points are moved and scaled back.
+// A canvas that grows (`canvas_grow`) is the app's size at least, grown at
+// its scale to fill as much of the window as whole art pixels can.
 static struct {
     bool on;
-    int32_t width, height;  // in art pixels
+    int32_t width, height;  // in art pixels, as shown now
+    int32_t least_width, least_height;  // the app's `canvas`
     bool whole;             // scaled by whole numbers only
+    bool grow;
     float border[4];
     // The window's size in device pixels (from the window, or the page) and
     // where the canvas goes in it: left, top, width, height, in device
@@ -3440,12 +3444,26 @@ static void graphics_canvas_place(double width, double height) {
     if (graphics_canvas.density <= 0) {
         graphics_canvas.density = 1.0;
     }
-    double scale = fmin(pixel_width / graphics_canvas.width, pixel_height / graphics_canvas.height);
+    double scale = fmin(pixel_width / graphics_canvas.least_width,
+                        pixel_height / graphics_canvas.least_height);
     if (graphics_canvas.whole && scale >= 1.0) {
         scale = floor(scale);
     }
     if (scale <= 0) {
         scale = 1.0;
+    }
+    graphics_canvas.width = graphics_canvas.least_width;
+    graphics_canvas.height = graphics_canvas.least_height;
+    if (graphics_canvas.grow) {
+        // A hair under whole art pixels counts as one (a scale that is not
+        // whole gives sizes like 239.99999).
+        double across = floor(pixel_width / scale + 1e-6), down = floor(pixel_height / scale + 1e-6);
+        if (across > graphics_canvas.width && across <= 16384) {
+            graphics_canvas.width = (int32_t)across;
+        }
+        if (down > graphics_canvas.height && down <= 16384) {
+            graphics_canvas.height = (int32_t)down;
+        }
     }
     double across = graphics_canvas.width * scale, down = graphics_canvas.height * scale;
     graphics_canvas.place[0] = floor(fmax(pixel_width - across, 0.0) / 2.0);
@@ -3630,6 +3648,8 @@ static GraphicsSettings graphics_settings_read(String *text) {
             graphics_canvas.whole = atoi(line) != 0;
         } else if (index >= 8 && index <= 10) {
             graphics_canvas.border[index - 8] = (float)strtod(line, NULL);
+        } else if (index == 11) {
+            graphics_canvas.grow = atoi(line) != 0;
         }
         index++;
         line = stop + 1;
@@ -3641,6 +3661,8 @@ static GraphicsSettings graphics_settings_read(String *text) {
         settings.height = 600;
     }
     graphics_canvas.on = graphics_canvas.width > 0 && graphics_canvas.height > 0;
+    graphics_canvas.least_width = graphics_canvas.width;
+    graphics_canvas.least_height = graphics_canvas.height;
     graphics_canvas.border[3] = 1.0f;
     if (graphics_canvas.on) {
         graphics_canvas_place(settings.width, settings.height);
@@ -3673,12 +3695,13 @@ destrier_graphics_settings(void) {
     if (!graphics_started) {
         return "";
     }
-    snprintf(text, sizeof text, "%s\n%d\n%d\n%d\n%d\n%d\n%d\n%d\n%.9g\n%.9g\n%.9g",
+    snprintf(text, sizeof text, "%s\n%d\n%d\n%d\n%d\n%d\n%d\n%d\n%.9g\n%.9g\n%.9g\n%d",
              graphics_web_settings.title, graphics_web_settings.width,
              graphics_web_settings.height, graphics_web_settings.frames,
              graphics_web_settings.back, graphics_canvas.on ? graphics_canvas.width : 0,
              graphics_canvas.on ? graphics_canvas.height : 0, graphics_canvas.whole ? 1 : 0,
-             graphics_canvas.border[0], graphics_canvas.border[1], graphics_canvas.border[2]);
+             graphics_canvas.border[0], graphics_canvas.border[1], graphics_canvas.border[2],
+             graphics_canvas.grow ? 1 : 0);
     return text;
 }
 
@@ -3691,10 +3714,14 @@ destrier_graphics_set_pixels(double width, double height) {
 }
 
 // Where the app's canvas of fixed size goes in the page's canvas: left,
-// top, width, height, in device pixels.
+// top, width, height, in device pixels; then its size now, in art pixels.
 __attribute__((export_name("destrier_graphics_canvas_place"))) double *
 destrier_graphics_canvas_place(void) {
-    return graphics_canvas.place;
+    static double place[6];
+    memcpy(place, graphics_canvas.place, sizeof graphics_canvas.place);
+    place[4] = graphics_canvas.width;
+    place[5] = graphics_canvas.height;
+    return place;
 }
 
 // Answers the event in `bytes` (from `destrier_page_buffer`, freed here), and
@@ -4143,7 +4170,9 @@ static struct {
     WGPUTexture art;
     WGPUTextureView art_view;
     WGPUTexture art_depth;
+    uint32_t art_width, art_height;  // the size the canvas's textures have
     WGPURenderPipeline blit;
+    WGPUBindGroupLayout blit_bindings;
     WGPUBindGroup blit_group;
 } gpu;
 
@@ -4346,10 +4375,17 @@ static WGPURenderPipeline graphics_pipeline(WGPUShaderModule shader, WGPUPipelin
     return wgpu.DeviceCreateRenderPipeline(gpu.device, &descriptor);
 }
 
-// The canvas of fixed size, its pipelines, and the pipeline showing it.
-static void graphics_start_art(WGPUShaderModule shader, WGPUPipelineLayout layout) {
-    gpu.flat_art = graphics_pipeline(shader, layout, false, 1);
-    gpu.deep_art = graphics_pipeline(shader, layout, true, 1);
+// The canvas of fixed size's textures, at its size now (again when a
+// canvas that grows changes size), and the bind group showing it.
+static void graphics_art_textures(void) {
+    if (gpu.art != NULL) {
+        wgpu.BindGroupRelease(gpu.blit_group);
+        wgpu.TextureViewRelease(gpu.art_view);
+        wgpu.TextureRelease(gpu.art);
+        wgpu.TextureRelease(gpu.art_depth);
+    }
+    gpu.art_width = (uint32_t)graphics_canvas.width;
+    gpu.art_height = (uint32_t)graphics_canvas.height;
     WGPUTextureDescriptor art = {
         .usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding,
         .dimension = WGPUTextureDimension_2D,
@@ -4364,6 +4400,16 @@ static void graphics_start_art(WGPUShaderModule shader, WGPUPipelineLayout layou
     depth.usage = WGPUTextureUsage_RenderAttachment;
     depth.format = WGPUTextureFormat_Depth24Plus;
     gpu.art_depth = wgpu.DeviceCreateTexture(gpu.device, &depth);
+    WGPUBindGroupEntry bound = {.binding = 0, .textureView = gpu.art_view};
+    WGPUBindGroupDescriptor group = {
+        .layout = gpu.blit_bindings, .entryCount = 1, .entries = &bound};
+    gpu.blit_group = wgpu.DeviceCreateBindGroup(gpu.device, &group);
+}
+
+// The canvas of fixed size, its pipelines, and the pipeline showing it.
+static void graphics_start_art(WGPUShaderModule shader, WGPUPipelineLayout layout) {
+    gpu.flat_art = graphics_pipeline(shader, layout, false, 1);
+    gpu.deep_art = graphics_pipeline(shader, layout, true, 1);
     WGPUBindGroupLayoutEntry entry = {
         .binding = 0,
         .visibility = WGPUShaderStage_Fragment,
@@ -4371,9 +4417,9 @@ static void graphics_start_art(WGPUShaderModule shader, WGPUPipelineLayout layou
                     .viewDimension = WGPUTextureViewDimension_2D},
     };
     WGPUBindGroupLayoutDescriptor bindings = {.entryCount = 1, .entries = &entry};
-    WGPUBindGroupLayout blit_bindings = wgpu.DeviceCreateBindGroupLayout(gpu.device, &bindings);
+    gpu.blit_bindings = wgpu.DeviceCreateBindGroupLayout(gpu.device, &bindings);
     WGPUPipelineLayoutDescriptor layout_descriptor = {.bindGroupLayoutCount = 1,
-                                                      .bindGroupLayouts = &blit_bindings};
+                                                      .bindGroupLayouts = &gpu.blit_bindings};
     WGPUPipelineLayout blit_layout = wgpu.DeviceCreatePipelineLayout(gpu.device, &layout_descriptor);
     WGPUShaderSourceWGSL source = {
         .chain = {.sType = WGPUSType_ShaderSourceWGSL},
@@ -4401,10 +4447,8 @@ static void graphics_start_art(WGPUShaderModule shader, WGPUPipelineLayout layou
         .fragment = &fragment,
     };
     gpu.blit = wgpu.DeviceCreateRenderPipeline(gpu.device, &descriptor);
-    WGPUBindGroupEntry bound = {.binding = 0, .textureView = gpu.art_view};
-    WGPUBindGroupDescriptor group = {.layout = blit_bindings, .entryCount = 1, .entries = &bound};
-    gpu.blit_group = wgpu.DeviceCreateBindGroup(gpu.device, &group);
     wgpu.ShaderModuleRelease(blit);
+    graphics_art_textures();
 }
 
 // The device, and the pipelines for `format`.
@@ -4625,6 +4669,10 @@ static void graphics_draw(WGPUTextureView view) {
     // With a canvas of fixed size, drawn on it (one sample: no smoothing),
     // then shown scaled in the window.
     bool art = graphics_canvas.on && gpu.art != NULL;
+    if (art && (gpu.art_width != (uint32_t)graphics_canvas.width ||
+                gpu.art_height != (uint32_t)graphics_canvas.height)) {
+        graphics_art_textures();
+    }
     WGPUTextureView color = wgpu.TextureCreateView(art ? gpu.art : gpu.color, NULL);
     WGPUTextureView depth = wgpu.TextureCreateView(art ? gpu.art_depth : gpu.depth, NULL);
     WGPUCommandEncoder encoder = wgpu.DeviceCreateCommandEncoder(gpu.device, NULL);

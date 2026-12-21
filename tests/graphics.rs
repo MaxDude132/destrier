@@ -1740,3 +1740,75 @@ App(Art(), draw, update, width = 200, height = 100, canvas = Size(40.0, 30.0), c
         2
     ));
 }
+
+#[test]
+fn a_canvas_that_grows_fills_the_window_at_its_scale() {
+    // Issue #271: a canvas of at least 40 by 30 art pixels that grows, in a
+    // window of 200 by 100: scaled 3 times, it grows to 66 by 33 (198 by 99
+    // pixels, at 1,0), which the app is told: a green square in the corner
+    // of the size it was told, red elsewhere, a border of one pixel.
+    let work = work("canvas-grow");
+    std::fs::write(
+        work.join("art.dst"),
+        r##"from graphics import App, Scene, Step, Color, Size, scene, rectangle
+
+class Art {
+    size: Size = Size(0.0, 0.0)
+}
+
+enum Msg {
+    Sized { size: Size }
+}
+
+fun draw(art: Art) -> Scene<Msg> {
+    scene(background = Color.hex("#ff0000")) {
+        rectangle(art.size.width - 2.0, art.size.height - 2.0, 2.0, 2.0, fill = Color.hex("#00ff00"))
+    }
+}
+
+fun update(art: Art, message: Msg) -> Step<Art, Msg> {
+    match message {
+        Msg.Sized { size } => Step(Art(size))
+    }
+}
+
+fun sized(size: Size) -> Msg {
+    Msg.Sized(size)
+}
+
+App(Art(), draw, update, width = 200, height = 100, canvas = Size(40.0, 30.0), canvas_grow = true, canvas_border = Color.hex("#0000ff"), on_resize = sized).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "art.dst", 1) else {
+        return;
+    };
+    for (x, y) in [(0, 50), (199, 50), (100, 99)] {
+        assert!(
+            near(shot.at(x, y), [0, 0, 255], 2),
+            "border at {x},{y}: {:?}",
+            shot.at(x, y)
+        );
+    }
+    for (x, y) in [
+        (1, 0),
+        (198, 0),
+        (1, 98),
+        (100, 50),
+        (1 + 63 * 3 + 1, 30 * 3 + 1),
+    ] {
+        assert!(
+            near(shot.at(x, y), [255, 0, 0], 2),
+            "canvas at {x},{y}: {:?}",
+            shot.at(x, y)
+        );
+    }
+    // The square in the corner of 66 by 33.
+    for (x, y) in [(1 + 64 * 3, 31 * 3), (1 + 65 * 3 + 2, 32 * 3 + 2)] {
+        assert!(
+            near(shot.at(x, y), [0, 255, 0], 2),
+            "corner at {x},{y}: {:?}",
+            shot.at(x, y)
+        );
+    }
+}

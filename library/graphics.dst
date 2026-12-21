@@ -1586,10 +1586,15 @@ class App<S, M> {
     // whole number that fits the window (any scale that fits when
     // `canvas_whole` is false), in its middle, the rest filled with
     // `canvas_border`. The app is told the canvas's size (`on_resize`,
-    // `on_frame`'s sizes) and points in art pixels.
+    // `on_frame`'s sizes) and points in art pixels. With `canvas_grow`,
+    // `canvas` is the least size: the canvas grows, at that scale, to fill
+    // as much of the window as whole art pixels can (a taller canvas on a
+    // tall phone, no border wider than an art pixel), told as the canvas's
+    // size again whenever the window changes.
     canvas: Size? = none
     canvas_whole: Bool = true
     canvas_border: Color = Color(0.0, 0.0, 0.0)
+    canvas_grow: Bool = false
 
     // Opens the window (or, in a page, fills the canvas) and runs the app
     // until it is closed or quits.
@@ -1606,7 +1611,8 @@ class App<S, M> {
         whole = if self.canvas_whole { "1" } else { "0" }
         border = self.canvas_border
         art_size = "{whole_pixels(art.width)}\n{whole_pixels(art.height)}"
-        drawn_on = "{art_size}\n{whole}\n{border.red}\n{border.green}\n{border.blue}"
+        grow = if self.canvas_grow { "1" } else { "0" }
+        drawn_on = "{art_size}\n{whole}\n{border.red}\n{border.green}\n{border.blue}\n{grow}"
         settings = "{self.title}\n{self.width}\n{self.height}\n{frames}\n{back}\n{drawn_on}"
         size = self.canvas ?? Size(self.width.to_float(), self.height.to_float())
         graphics_run(settings, app_handler(Running(self, self.state, size, self.run)))
@@ -1625,11 +1631,7 @@ class App<S, M> {
         safe_area: Insets = Insets(),
         notifications: Bool = false,
     ) -> AppTest<S, M> {
-        window = Size(self.width.to_float(), self.height.to_float(), safe_area)
-        size = match self.canvas {
-            none => window
-            art => Size(art.width.round(), art.height.round(), safe_area)
-        }
+        size = told_size(self, self.width.to_float(), self.height.to_float(), safe_area)
         first = self.run + start_messages(self, size)
         started = settle(self, Step(self.state, first))
         served(AppTest(self, started.state, size, started.run, storage, now, persistent = persistent, notifications = notifications))
@@ -1855,9 +1857,13 @@ class AppTest<S, M> {
 
     // The app after its window took a new size (and, on a phone, safe
     // area).
+    // With a canvas of fixed size, the app is told the canvas's size (grown
+    // for the window with `canvas_grow`), a test's window having one device
+    // pixel per logical pixel.
     fun resize(width: Float, height: Float, safe: Insets = Insets()) -> AppTest<S, M> {
-        tested = evented(self, "resize\n{width}\n{height}\n{safe.top}\n{safe.right}\n{safe.bottom}\n{safe.left}")
-        tested.with(size = Size(width, height, safe))
+        told = told_size(self.app, width, height, safe)
+        tested = evented(self, "resize\n{told.width}\n{told.height}\n{safe.top}\n{safe.right}\n{safe.bottom}\n{safe.left}")
+        tested.with(size = told)
     }
 
     // The draw list the runtime would get for this state.
@@ -1868,6 +1874,27 @@ class AppTest<S, M> {
     // The scene as text, one item a line (see `scene_text`).
     fun scene_text() -> String {
         scene_text(self.scene())
+    }
+}
+
+// The size `app` is told for a window of `width` by `height` (in a test,
+// one device pixel per logical pixel): the window's, or its canvas's (see
+// `graphics_canvas_place` in runtime/graphics.c, which does the same for a
+// running app).
+private fun told_size<S, M>(app: App<S, M>, width: Float, height: Float, safe: Insets) -> Size {
+    match app.canvas {
+        none => Size(width, height, safe)
+        art => {
+            across = art.width.round()
+            down = art.height.round()
+            fits = (width / across).minimum(height / down)
+            scale = if app.canvas_whole && fits >= 1.0 { fits.floor() } else { fits }
+            if app.canvas_grow && scale > 0.0 {
+                Size((width / scale).floor().maximum(across), (height / scale).floor().maximum(down), safe)
+            } else {
+                Size(across, down, safe)
+            }
+        }
     }
 }
 

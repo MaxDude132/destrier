@@ -840,12 +840,6 @@ async function webGpuDrawer(canvas, art = null) {
   const deep = pipeline(true);
   let shown = null;
   if (art) {
-    const size = [art.width, art.height];
-    const artTexture = device.createTexture({
-      size,
-      format,
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-    });
     const blitModule = device.createShaderModule({ code: GRAPHICS_BLIT_SHADER });
     const blitBindings = device.createBindGroupLayout({
       entries: [{ binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "unfilterable-float" } }],
@@ -853,19 +847,32 @@ async function webGpuDrawer(canvas, art = null) {
     shown = {
       flat: pipeline(false, 1),
       deep: pipeline(true, 1),
-      color: artTexture,
-      depth: device.createTexture({ size, format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT }),
+      size: [0, 0],
+      // The canvas's textures, at its size now (again when it grows).
+      sized(width, height) {
+        if (width === this.size[0] && height === this.size[1]) return;
+        this.size = [width, height];
+        this.color?.destroy();
+        this.depth?.destroy();
+        this.color = device.createTexture({
+          size: this.size,
+          format,
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+        });
+        this.depth = device.createTexture({ size: this.size, format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+        this.group = device.createBindGroup({
+          layout: blitBindings,
+          entries: [{ binding: 0, resource: this.color.createView() }],
+        });
+      },
       blit: device.createRenderPipeline({
         layout: device.createPipelineLayout({ bindGroupLayouts: [blitBindings] }),
         vertex: { module: blitModule, entryPoint: "blit_vertex" },
         fragment: { module: blitModule, entryPoint: "blit_fragment", targets: [{ format }] },
         primitive: { topology: "triangle-list" },
       }),
-      group: device.createBindGroup({
-        layout: blitBindings,
-        entries: [{ binding: 0, resource: artTexture.createView() }],
-      }),
     };
+    shown.sized(art.width, art.height);
   }
   let pixels = [1, 1];
   let color = null;
@@ -907,6 +914,7 @@ async function webGpuDrawer(canvas, art = null) {
   let uniforms = null;
   let group = null;
   const draw = ({ vertices: data, segments, segmentCount, clear, views, atlasTop, atlasRows, atlas: atlasPixels, place }) => {
+    if (shown && place[4] >= 1 && place[5] >= 1) shown.sized(place[4], place[5]);
     if (data.length > 0) {
       vertices = grown(vertices, data.byteLength, GPUBufferUsage.VERTEX);
       device.queue.writeBuffer(vertices, 0, data);
@@ -1131,26 +1139,39 @@ function webGl2Drawer(canvas, art = null) {
   // through a framebuffer, then shown by the blit program.
   let shown = null;
   if (art) {
-    const texture = gl.createTexture();
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, art.width, art.height);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.activeTexture(gl.TEXTURE0);
-    const depth = gl.createRenderbuffer();
-    gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
-    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, art.width, art.height);
     const framebuffer = gl.createFramebuffer();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     const blit = linked(GRAPHICS_GL_BLIT_VERTEX, GRAPHICS_GL_BLIT_FRAGMENT);
     gl.useProgram(blit);
     gl.uniform1i(gl.getUniformLocation(blit, "art"), 1);
     gl.useProgram(program);
-    shown = { framebuffer, blit };
+    shown = {
+      framebuffer,
+      blit,
+      size: [0, 0],
+      // The canvas's texture and depth, at its size now (again when it
+      // grows).
+      sized(width, height) {
+        if (width === this.size[0] && height === this.size[1]) return;
+        this.size = [width, height];
+        if (this.texture) gl.deleteTexture(this.texture);
+        if (this.depth) gl.deleteRenderbuffer(this.depth);
+        this.texture = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, this.texture);
+        gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, width, height);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.activeTexture(gl.TEXTURE0);
+        this.depth = gl.createRenderbuffer();
+        gl.bindRenderbuffer(gl.RENDERBUFFER, this.depth);
+        gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, width, height);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.texture, 0);
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, this.depth);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      },
+    };
+    shown.sized(art.width, art.height);
   }
   let pixels = [1, 1];
 
@@ -1164,8 +1185,9 @@ function webGl2Drawer(canvas, art = null) {
   };
   const draw = ({ vertices: data, segments, segmentCount, clear, views: blocks, atlasTop, atlasRows, atlas: atlasPixels, place }) => {
     if (shown) {
+      if (place[4] >= 1 && place[5] >= 1) shown.sized(place[4], place[5]);
       gl.bindFramebuffer(gl.FRAMEBUFFER, shown.framebuffer);
-      gl.viewport(0, 0, art.width, art.height);
+      gl.viewport(0, 0, shown.size[0], shown.size[1]);
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, vertices);
     if (data.length > 0) gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
@@ -1255,11 +1277,78 @@ function readFrame(exports, memory, segmentCount, copy) {
       ? view(Uint8Array, exports.destrier_graphics_atlas() + top * GRAPHICS_ATLAS * 4, rows * GRAPHICS_ATLAS * 4)
       : null,
     // Where an app's canvas of fixed size goes (left, top, width, height in
-    // device pixels).
+    // device pixels), then its size now in art pixels (it grows with
+    // `canvas_grow`).
     place: exports.destrier_graphics_canvas_place
-      ? Array.from(new Float64Array(buffer, exports.destrier_graphics_canvas_place(), 4))
-      : [0, 0, 0, 0],
+      ? Array.from(new Float64Array(buffer, exports.destrier_graphics_canvas_place(), 6))
+      : [0, 0, 0, 0, 0, 0],
   };
+}
+
+// ----- A canvas's device pixels --------------------------------------------------
+//
+// A canvas's backing store must be exactly the device pixels the page shows
+// it on, or the browser resamples (blurs) the whole canvas when it composites
+// the page: on a phone whose pixel ratio is not whole (2.625, 2.75), a canvas
+// 412 CSS pixels wide covers 1081.5 device pixels, which no rounding of
+// `412 * 2.625` matches (issue #270). Where the browser has it (Chrome,
+// Edge, Firefox), a ResizeObserver's `devicePixelContentBoxSize` tells the
+// device pixels it actually gives the canvas; elsewhere (Safari, whose
+// ratios are whole) the CSS size times the ratio, rounded.
+
+function canvasPixels(canvas) {
+  if (canvas.__devicePixels) return canvas.__devicePixels;
+  const ratio = window.devicePixelRatio || 1;
+  const box = canvas.getBoundingClientRect();
+  return [
+    Math.max(1, Math.round((box.width || canvas.clientWidth || 1) * ratio)),
+    Math.max(1, Math.round((box.height || canvas.clientHeight || 1) * ratio)),
+  ];
+}
+
+// Watches `canvas`'s device pixels, calling `changed` when they change after
+// the first time; resolves once they are known (or after a short wait, if the
+// browser does not tell them, as in a hidden tab).
+function watchPixels(canvas, changed) {
+  if (typeof ResizeObserver === "undefined") return Promise.resolve();
+  return new Promise((resolve) => {
+    let known = false;
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      const size = entry.devicePixelContentBoxSize?.[0];
+      const css = entry.contentBoxSize?.[0];
+      const ratio = window.devicePixelRatio || 1;
+      const before = canvas.__devicePixels;
+      // Taken when it agrees with the CSS size times the ratio, to within
+      // the rounding: a browser emulating a phone's ratio (Chrome's device
+      // mode) tells the device pixels of the screen it runs on instead.
+      const agrees = (pixels, length) => !length || Math.abs(pixels - length * ratio) < 2;
+      if (size && size.inlineSize > 0 && size.blockSize > 0 &&
+        agrees(size.inlineSize, css?.inlineSize) && agrees(size.blockSize, css?.blockSize)) {
+        canvas.__devicePixels = [size.inlineSize, size.blockSize];
+      } else {
+        delete canvas.__devicePixels;
+      }
+      if (!known) {
+        known = true;
+        resolve();
+      } else if (!before || before[0] !== canvas.__devicePixels?.[0] || before[1] !== canvas.__devicePixels?.[1]) {
+        changed();
+      }
+    });
+    try {
+      observer.observe(canvas, { box: "device-pixel-content-box" });
+    } catch {
+      // A browser without that box: rounded sizes, told by "resize".
+      observer.disconnect();
+      resolve();
+      return;
+    }
+    setTimeout(() => {
+      known = true;
+      resolve();
+    }, 100);
+  });
 }
 
 // ----- Drawings in pages -----------------------------------------------------
@@ -1288,6 +1377,7 @@ async function startDrawing(canvas, memory, exports) {
   }
   state.memory = memory;
   state.exports = exports;
+  watchPixels(canvas, () => showDrawing(canvas));
   showDrawing(canvas);
 }
 
@@ -1297,8 +1387,10 @@ function showDrawing(canvas) {
   const ratio = window.devicePixelRatio || 1;
   const width = Number(canvas.getAttribute("data-width")) || 300;
   const height = Number(canvas.getAttribute("data-height")) || 150;
-  const pixelWidth = Math.max(1, Math.round((canvas.clientWidth || width) * ratio));
-  const pixelHeight = Math.max(1, Math.round((canvas.clientHeight || height) * ratio));
+  const [pixelWidth, pixelHeight] = canvas.__devicePixels || [
+    Math.max(1, Math.round((canvas.clientWidth || width) * ratio)),
+    Math.max(1, Math.round((canvas.clientHeight || height) * ratio)),
+  ];
   if (`${pixelWidth}x${pixelHeight}` !== state.size) {
     state.size = `${pixelWidth}x${pixelHeight}`;
     canvas.width = pixelWidth;
@@ -1360,6 +1452,8 @@ async function runApp(instance, memory, root, settings) {
   canvas.style.width = "100vw";
   canvas.style.height = "100vh";
   canvas.style.touchAction = "none";
+  // Pixel art stays sharp should the browser still resample the canvas.
+  if (art) canvas.style.imageRendering = "pixelated";
   canvas.tabIndex = 0;
   root.appendChild(canvas);
   let drawer;
@@ -1374,13 +1468,15 @@ async function runApp(instance, memory, root, settings) {
     return;
   }
   let size = { width: 0, height: 0, pixelWidth: 0, pixelHeight: 0 };
+  // The canvas's size in CSS pixels, unrounded (points are read against
+  // it), and in device pixels.
   const resize = () => {
-    const width = canvas.clientWidth || 1;
-    const height = canvas.clientHeight || 1;
-    const ratio = window.devicePixelRatio || 1;
-    const pixelWidth = Math.max(1, Math.round(width * ratio));
-    const pixelHeight = Math.max(1, Math.round(height * ratio));
-    if (pixelWidth === size.pixelWidth && pixelHeight === size.pixelHeight) return false;
+    const box = canvas.getBoundingClientRect();
+    const width = box.width || canvas.clientWidth || 1;
+    const height = box.height || canvas.clientHeight || 1;
+    const [pixelWidth, pixelHeight] = canvasPixels(canvas);
+    if (pixelWidth === size.pixelWidth && pixelHeight === size.pixelHeight &&
+      width === size.width && height === size.height) return false;
     size = { width, height, pixelWidth, pixelHeight };
     canvas.width = pixelWidth;
     canvas.height = pixelHeight;
@@ -1390,6 +1486,13 @@ async function runApp(instance, memory, root, settings) {
     exports.destrier_graphics_set_pixels?.(pixelWidth, pixelHeight);
     return true;
   };
+  const resized = () => {
+    if (resize()) {
+      send(`resize\n${size.width}\n${size.height}${safeInsets()}`);
+      requestAnimationFrame(show);
+    }
+  };
+  await watchPixels(canvas, () => resized());
   resize();
   const draw = (segmentCount) => drawer.draw(readFrame(exports, memory, segmentCount, false));
 
@@ -1614,12 +1717,7 @@ async function runApp(instance, memory, root, settings) {
     send(`wheel\n${happened.deltaX * scale}\n${happened.deltaY * scale}\n${x}\n${y}`);
     requestAnimationFrame(show);
   }, { passive: false });
-  window.addEventListener("resize", () => {
-    if (resize()) {
-      send(`resize\n${size.width}\n${size.height}${safeInsets()}`);
-      requestAnimationFrame(show);
-    }
-  });
+  window.addEventListener("resize", () => resized());
   // Hidden: the tab left or the phone locked; shown again. Leaving the page
   // is hidden too (pagehide: the last moment to save on a phone).
   let hidden = false;

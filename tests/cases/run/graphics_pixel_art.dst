@@ -50,3 +50,19 @@ fun width_of(size: Size) -> Int {
 
 art = App(0, draw, told, width = 360, height = 640, canvas = Size(180.0, 320.0), on_resize = width_of).test()
 print(art.state)
+
+// A canvas that grows: at least 180 by 320, it fills a window of 390 by
+// 844 at twice its size (195 by 422), and again when the window changes.
+fun height_of(size: Size) -> Int {
+    match size.height.to_int() {
+        Failure(_) => -1
+        whole => whole
+    }
+}
+
+grows = App(0, draw, told, width = 390, height = 844, canvas = Size(180.0, 320.0), canvas_grow = true, on_resize = height_of).test()
+print("{grows.size.width}x{grows.size.height} {grows.state}")
+taller = grows.resize(412.0, 915.0)
+print("{taller.size.width}x{taller.size.height} {taller.state}")
+// Without growing, a resize tells the canvas's size too.
+print(art.resize(412.0, 915.0).state)
