@@ -1259,6 +1259,8 @@ typedef struct RowBatchSlot {
     void *object;
     // A thread is reading for it, so that others do not read it too.
     bool loading;
+    // That thread, while `loading`.
+    pthread_t loader;
 } RowBatchSlot;
 
 typedef struct RowBatch {
@@ -1341,8 +1343,12 @@ void *destrier_sql_batch_get(String *value, int64_t slot_word) {
 // Whether the caller is to read what `slot` holds: true, marking the slot
 // as read for, when it is empty and no other thread is reading for it. The
 // caller then puts what it read, or NULL when reading failed. When another
-// thread is reading for it, waits for that thread to put it (a second at
-// most, after which the caller reads its own row alone), and gives false.
+// thread is reading for it, waits for that thread to put it, and gives
+// false. The wait is as long as a writer's (WRITER_PATIENCE_SECONDS), after
+// which the caller reads its own row alone: a slow query (on a loaded
+// machine, over a slow network) is still read once for all rows, and a wait
+// that cannot end still ends. The thread reading for the slot, should it
+// reach the slot again meanwhile, does not wait for itself.
 bool destrier_sql_batch_claim(String *value, int64_t slot_word) {
     int64_t slot = batch_slot_of(slot_word);
     RowBatch *batch = (RowBatch *)value;
@@ -1354,10 +1360,10 @@ bool destrier_sql_batch_claim(String *value, int64_t slot_word) {
     bool claimed = batch->slots[slot].object == NULL && !batch->slots[slot].loading;
     if (claimed) {
         batch->slots[slot].loading = true;
-    } else if (batch->slots[slot].loading) {
-        struct timespec until;
-        clock_gettime(CLOCK_REALTIME, &until);
-        until.tv_sec += 1;
+        batch->slots[slot].loader = pthread_self();
+    } else if (batch->slots[slot].loading &&
+               !pthread_equal(batch->slots[slot].loader, pthread_self())) {
+        struct timespec until = patience_limit();
         while (batch->slots[slot].loading) {
             if (pthread_cond_timedwait(&batch->put, &batch->lock, &until) != 0) {
                 break;
