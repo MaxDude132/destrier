@@ -66,6 +66,7 @@ from browser import Step, Command, Fetched, FormProblem, PickedFile, url_for, ht
 from browser import on_drop as drop_attribute
 from browser import fetch, upload, after, save, load, remove, persist, persisted, title, language
 from browser import notify_at, cancel_notification, notifications_allowed, ask_notifications
+from browser import open_files, save_file
 from browser import go, replace, back
 from browser import set_meta, status, meta, meta_property, stylesheet, icon, script
 from browser import inline_script, inline_style, head_tag, locate
@@ -1775,6 +1776,34 @@ class AppTest<S, M> {
             none => self
             message => self.send(message)
         }
+    }
+
+    // The app after the person chose `files` in the dialog to open files
+    // the last update asked for (`open_files`; none: they cancelled).
+    // Unchanged when it asked for none.
+    fun choose_files(files: List<PickedFile>) -> AppTest<S, M> {
+        fun opening(command: Command<M>) -> M? {
+            match command {
+                Command.OpenFiles { done, .. } => done(files)
+                _ => none
+            }
+        }
+        found = self.run.map(opening).present().first()
+        found? { self.send(found) } else { self }
+    }
+
+    // The app after the file the last update asked to save (`save_file`)
+    // was saved (`saved`), or the person cancelled. Unchanged when it asked
+    // for none.
+    fun confirm_save(saved: Bool = true) -> AppTest<S, M> {
+        fun saving(command: Command<M>) -> M? {
+            match command {
+                Command.SaveFile { done, .. } => done(saved)
+                _ => none
+            }
+        }
+        found = self.run.map(saving).present().first()
+        found? { self.send(found) } else { self }
     }
 
     // The app after `files` were dropped on it (`on_drop`; unchanged
@@ -4570,6 +4599,8 @@ private fun obeyed<S, M>(
             Command.Notify { .. } => with(notice_order(app, command))
             Command.Unnotify { id } => with(Order.Unnotify(id))
             Command.Notifications { ask, done } => with(Order.Notifications(ask, felt_of_answer(done)))
+            Command.OpenFiles { kinds, many, done } => with(Order.OpenFiles(kinds, many, felt_of_files(done)))
+            Command.SaveFile { name, bytes, done } => with(Order.SaveFile(name, bytes, felt_of_answer(done)))
             Command.Title { text } => with(Order.Title(text))
             Command.Language { code } => sofar.with(state = sofar.state.with(language = code))
             Command.Sound { sound } => with(Order.Sound(sound))
@@ -4615,6 +4646,13 @@ private fun notice_order<S, M>(app: App<S, M>, command: Command<M>) -> Order<Fel
         Command.Notify { id, at, title, body } => Order.Notify(id, at, title, body)
         _ => Order.Unnotify("")
     }
+}
+
+private fun felt_of_files<M>(done: (List<PickedFile>) -> M) -> (List<PickedFile>) -> Felt<M> {
+    fun sent(files: List<PickedFile>) -> Felt<M> {
+        Felt.Message(done(files))
+    }
+    sent
 }
 
 private fun felt_of_answer<M>(done: (Bool) -> M) -> (Bool) -> Felt<M> {
