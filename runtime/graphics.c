@@ -115,6 +115,9 @@ enum {
     GRAPHICS_LAMP = 31,       // model color(3) intensity range
     GRAPHICS_QUIT = 100,
     GRAPHICS_TITLE = 101,     // count bytes(count)
+    GRAPHICS_WINDOW = 102,    // count bytes(count) count bytes(count) width height count
+                              // numbers(count): another window (id, title, size, draw
+                              // list), drawn apart (see `Other windows`)
 };
 
 // Floats per vertex: the position in clip space (x y z w), the color (r g b
@@ -3208,6 +3211,21 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
         case GRAPHICS_QUIT:
             frame->quit = 1;
             break;
+        case GRAPHICS_WINDOW: {
+            // Another window's part: not this frame's.
+            for (int text = 0; text < 2; text++) {
+                GRAPHICS_NEED(1);
+                int64_t count = (int64_t)list[at];
+                GRAPHICS_NEED(1 + count);
+                at += 1 + count;
+            }
+            GRAPHICS_NEED(3);
+            int64_t count = (int64_t)list[at + 2];
+            at += 3;
+            GRAPHICS_NEED(count);
+            at += count;
+            break;
+        }
         case GRAPHICS_TITLE: {
             GRAPHICS_NEED(1);
             int64_t count = (int64_t)list[at];
@@ -3936,6 +3954,7 @@ static struct {
     void (*DestroySurface)(void *surface);
     bool (*SetWindowIcon)(SDLWindow *window, void *surface);
     bool (*ShowWindow)(SDLWindow *window);
+    uint32_t (*GetWindowID)(SDLWindow *window);
     // On phones: the on-screen keyboard follows the focused text field, and
     // links open in the system's browser.
     bool (*StopTextInput)(SDLWindow *window);
@@ -4099,6 +4118,7 @@ static void graphics_load_sdl(void) {
     *(void **)&sdl.DestroySurface = dlsym(library, "SDL_DestroySurface");
     *(void **)&sdl.SetWindowIcon = dlsym(library, "SDL_SetWindowIcon");
     *(void **)&sdl.ShowWindow = dlsym(library, "SDL_ShowWindow");
+    *(void **)&sdl.GetWindowID = dlsym(library, "SDL_GetWindowID");
     *(void **)&sdl.StopTextInput = dlsym(library, "SDL_StopTextInput");
     *(void **)&sdl.OpenURL = dlsym(library, "SDL_OpenURL");
     *(void **)&sdl.GetWindowSafeArea = dlsym(library, "SDL_GetWindowSafeArea");
@@ -6698,6 +6718,281 @@ static WGPUSurface graphics_window_surface(SDLWindow *window) {
     return wgpu.InstanceCreateSurface(gpu.instance, &surface);
 }
 
+// ----- Other windows (`App.windows`) ------------------------------------------------
+//
+// On the desktop, the app's other windows are windows of their own. The
+// draw list starts with their parts (GRAPHICS_WINDOW): after each frame of
+// the main window, the windows listed are opened (once, by id), retitled,
+// drawn, and those no longer listed closed. Each has its own surface and
+// textures, swapped into `gpu` while it is drawn. Their pointer events go to
+// the app as "in_window id event", and their close buttons as
+// "window_closed id". Captured frames draw them off screen too, each saved
+// beside the main one as `<name>-<id>.png`.
+
+#define GRAPHICS_OTHERS 16
+
+typedef struct {
+    char id[128];
+    char title[256];
+    SDLWindow *window;  // NULL off screen
+    uint32_t number;    // SDL's id of the window
+    WGPUSurface surface;
+    WGPUTexture color, depth, target;
+    uint32_t pixel_width, pixel_height;
+    double width, height;  // in logical pixels
+    int64_t start, length;  // its draw list, in the main one
+    bool listed;
+} GraphicsOther;
+
+static GraphicsOther graphics_others[GRAPHICS_OTHERS];
+static size_t graphics_other_count = 0;
+
+// Puts `other`'s surface, size and textures in `gpu` (and back, called
+// again).
+static void graphics_other_swap(GraphicsOther *other) {
+#define GRAPHICS_SWAP(type, one, two) \
+    do {                              \
+        type kept = (one);            \
+        (one) = (two);                \
+        (two) = kept;                 \
+    } while (0)
+    GRAPHICS_SWAP(WGPUSurface, gpu.surface, other->surface);
+    GRAPHICS_SWAP(WGPUTexture, gpu.color, other->color);
+    GRAPHICS_SWAP(WGPUTexture, gpu.depth, other->depth);
+    GRAPHICS_SWAP(WGPUTexture, gpu.target, other->target);
+    GRAPHICS_SWAP(uint32_t, gpu.width, other->pixel_width);
+    GRAPHICS_SWAP(uint32_t, gpu.height, other->pixel_height);
+#undef GRAPHICS_SWAP
+}
+
+// The other window of SDL's id `number`, or NULL (the main window's).
+static GraphicsOther *graphics_other_of(uint32_t number) {
+    for (size_t index = 0; index < graphics_other_count; index++) {
+        if (graphics_others[index].window != NULL && graphics_others[index].number == number) {
+            return &graphics_others[index];
+        }
+    }
+    return NULL;
+}
+
+static void graphics_other_close(GraphicsOther *other) {
+    WGPUTexture textures[] = {other->color, other->depth, other->target};
+    for (size_t index = 0; index < 3; index++) {
+        if (textures[index] != NULL) {
+            wgpu.TextureRelease(textures[index]);
+        }
+    }
+    if (other->surface != NULL) {
+        wgpu.SurfaceRelease(other->surface);
+    }
+    if (other->window != NULL) {
+        sdl.DestroyWindow(other->window);
+    }
+    memset(other, 0, sizeof *other);
+}
+
+// The size of `other`'s window again, its textures made for it.
+static void graphics_other_sized(GraphicsOther *other) {
+    if (other->window != NULL) {
+        int pixel_width = 0, pixel_height = 0, width = 0, height = 0;
+        sdl.GetWindowSizeInPixels(other->window, &pixel_width, &pixel_height);
+        sdl.GetWindowSize(other->window, &width, &height);
+        other->pixel_width = (uint32_t)(pixel_width > 0 ? pixel_width : 0);
+        other->pixel_height = (uint32_t)(pixel_height > 0 ? pixel_height : 0);
+        other->width = width;
+        other->height = height;
+    }
+    if (other->pixel_width == 0 || other->pixel_height == 0) {
+        return;
+    }
+    graphics_other_swap(other);
+    graphics_size_textures();
+    graphics_other_swap(other);
+}
+
+// Reads a text of the draw list (a count, then its bytes) into `out`.
+static bool graphics_list_text(const double *list, int64_t length, int64_t *at, char *out,
+                               size_t room) {
+    if (*at >= length) {
+        return false;
+    }
+    int64_t count = (int64_t)list[*at];
+    if (count < 0 || *at + 1 + count > length) {
+        return false;
+    }
+    size_t kept = 0;
+    for (int64_t index = 0; index < count; index++) {
+        if (kept + 1 < room) {
+            out[kept++] = (char)(int)list[*at + 1 + index];
+        }
+    }
+    out[kept] = '\0';
+    *at += 1 + count;
+    return true;
+}
+
+// Opens, retitles and closes the other windows as the last draw list
+// lists them; `on_screen` false for captured frames.
+static void graphics_others_follow(bool on_screen) {
+    for (size_t index = 0; index < graphics_other_count; index++) {
+        graphics_others[index].listed = false;
+    }
+    const double *list = graphics_list != NULL ? (const double *)graphics_list->data : NULL;
+    int64_t length = graphics_list != NULL ? graphics_list->length : 0;
+    int64_t at = 0;
+    while (list != NULL && at < length && (int)list[at] == GRAPHICS_WINDOW) {
+        at++;
+        char id[128], title[256];
+        if (!graphics_list_text(list, length, &at, id, sizeof id) ||
+            !graphics_list_text(list, length, &at, title, sizeof title) || at + 3 > length) {
+            break;
+        }
+        double width = list[at], height = list[at + 1];
+        int64_t count = (int64_t)list[at + 2];
+        at += 3;
+        if (count < 0 || at + count > length) {
+            break;
+        }
+        GraphicsOther *other = NULL;
+        for (size_t index = 0; index < graphics_other_count; index++) {
+            if (strcmp(graphics_others[index].id, id) == 0) {
+                other = &graphics_others[index];
+            }
+        }
+        if (other == NULL && graphics_other_count < GRAPHICS_OTHERS) {
+            other = &graphics_others[graphics_other_count++];
+            memset(other, 0, sizeof *other);
+            snprintf(other->id, sizeof other->id, "%s", id);
+            snprintf(other->title, sizeof other->title, "%s", title);
+            int across = width >= 1 ? (int)width : 1, down = height >= 1 ? (int)height : 1;
+            if (on_screen) {
+                other->window = sdl.CreateWindow(
+                    title, across, down, SDL_WINDOW_RESIZABLE_FLAG | SDL_WINDOW_HIGH_PIXEL_DENSITY_FLAG);
+                if (other->window == NULL) {
+                    fprintf(stderr, "graphics: cannot open the window `%s`: %s\n", id,
+                            sdl.GetError());
+                    graphics_other_count--;
+                    other = NULL;
+                } else {
+                    if (!graphics_phone) {
+                        sdl.StartTextInput(other->window);
+                    }
+                    other->number = sdl.GetWindowID != NULL ? sdl.GetWindowID(other->window) : 0;
+                    other->surface = graphics_window_surface(other->window);
+                }
+            } else {
+                other->pixel_width = (uint32_t)across;
+                other->pixel_height = (uint32_t)down;
+                other->width = across;
+                other->height = down;
+            }
+            if (other != NULL) {
+                graphics_other_sized(other);
+            }
+        }
+        if (other != NULL) {
+            other->listed = true;
+            other->start = at;
+            other->length = count;
+            if (strcmp(other->title, title) != 0) {
+                snprintf(other->title, sizeof other->title, "%s", title);
+                if (other->window != NULL) {
+                    sdl.SetWindowTitle(other->window, title);
+                }
+            }
+        }
+        at += count;
+    }
+    size_t kept = 0;
+    for (size_t index = 0; index < graphics_other_count; index++) {
+        if (graphics_others[index].listed) {
+            graphics_others[kept++] = graphics_others[index];
+        } else {
+            graphics_other_close(&graphics_others[index]);
+        }
+    }
+    graphics_other_count = kept;
+}
+
+// Encodes `other`'s part of the last draw list as the frame to draw.
+static bool graphics_other_encode(GraphicsOther *other) {
+    if (graphics_list == NULL ||
+        other->start + other->length > (int64_t)graphics_list->length) {
+        return false;
+    }
+    graphics_encode(&graphics_frame, (const double *)graphics_list->data + other->start,
+                    other->length, other->width > 0 ? other->width : 1.0,
+                    other->height > 0 ? other->height : 1.0);
+    if (graphics_frame.problem != NULL) {
+        fprintf(stderr, "graphics: %s\n", graphics_frame.problem);
+        return false;
+    }
+    return true;
+}
+
+// Draws the other windows (after the main one, whose frame this replaces).
+static void graphics_others_draw(void) {
+    bool canvas = graphics_canvas.on;
+    graphics_canvas.on = false;
+    for (size_t index = 0; index < graphics_other_count; index++) {
+        GraphicsOther *other = &graphics_others[index];
+        if (other->surface == NULL || other->pixel_width == 0 || other->pixel_height == 0 ||
+            !graphics_other_encode(other)) {
+            continue;
+        }
+        graphics_other_swap(other);
+        WGPUSurfaceTexture next = {0};
+        wgpu.SurfaceGetCurrentTexture(gpu.surface, &next);
+        if (next.status == WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal ||
+            next.status == WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
+            WGPUTextureView view = wgpu.TextureCreateView(next.texture, NULL);
+            graphics_draw(view);
+            wgpu.SurfacePresent(gpu.surface);
+            wgpu.TextureViewRelease(view);
+        } else {
+            graphics_size_textures();
+        }
+        if (next.texture != NULL) {
+            wgpu.TextureRelease(next.texture);
+        }
+        graphics_other_swap(other);
+    }
+    graphics_canvas.on = canvas;
+}
+
+// Saves each other window's frame beside the main one's, captured at
+// `path` (`<name>-<id>.png`).
+static void graphics_capture(const char *path);
+static void graphics_others_capture(const char *path) {
+    graphics_others_follow(false);
+    bool canvas = graphics_canvas.on;
+    graphics_canvas.on = false;
+    size_t stem = strlen(path);
+    if (stem >= 4 && strcmp(path + stem - 4, ".png") == 0) {
+        stem -= 4;
+    }
+    for (size_t index = 0; index < graphics_other_count; index++) {
+        GraphicsOther *other = &graphics_others[index];
+        if (!graphics_other_encode(other)) {
+            exit(1);
+        }
+        char *named = malloc(stem + strlen(other->id) + 8);
+        sprintf(named, "%.*s-%s.png", (int)stem, path, other->id);
+        graphics_other_swap(other);
+        graphics_capture(named);
+        graphics_other_swap(other);
+        free(named);
+    }
+    graphics_canvas.on = canvas;
+}
+
+static void graphics_others_close(void) {
+    for (size_t index = 0; index < graphics_other_count; index++) {
+        graphics_other_close(&graphics_others[index]);
+    }
+    graphics_other_count = 0;
+}
+
 
 static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter);
 
@@ -6751,7 +7046,9 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
         graphics_start_pipelines();
         graphics_size_textures();
         graphics_captured_time = 0;
-        snprintf(event, sizeof event, "start\n%d\n%d", settings.width, settings.height);
+        // The other windows are windows of their own (drawn off screen).
+        snprintf(event, sizeof event, "start\n%d\n%d\n0\n0\n0\n0\n1", settings.width,
+                 settings.height);
         graphics_send(event);
         const char *count = getenv("DESTRIER_GRAPHICS_FRAMES");
         int frames = count != NULL ? atoi(count) : 0;
@@ -6776,6 +7073,8 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
             exit(1);
         }
         graphics_capture(capture);
+        graphics_others_capture(capture);
+        graphics_others_close();
         return;
     }
     graphics_load_sdl();
@@ -6843,7 +7142,10 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
     graphics_size_textures();
     char safe[96];
     graphics_safe_text(window, width, height, safe, sizeof safe);
-    snprintf(event, sizeof event, "start\n%d\n%d%s", width, height, safe);
+    // On the desktop, the other windows are windows of their own; on a
+    // phone, panels the app draws.
+    snprintf(event, sizeof event, "start\n%d\n%d%s%s", width, height, safe,
+             graphics_phone ? "" : "\n1");
     graphics_send(event);
     // A phone's app is told it goes away in an event watch, before the
     // system may stop it (graphics_watch).
@@ -6874,6 +7176,27 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
             waiting = false;
             char key[64];
             event[0] = '\0';
+            // Another window's events (`App.windows`).
+            GraphicsOther *other = NULL;
+            if ((happened.type >= 0x200 && happened.type < 0x300) ||
+                (happened.type >= SDL_EVENT_MOUSE_MOTION_TYPE &&
+                 happened.type <= SDL_EVENT_MOUSE_WHEEL_TYPE)) {
+                // (`window` is at the same place in each of these.)
+                other = graphics_other_of(happened.type < 0x300 ? happened.window.window
+                                                                : happened.motion.window);
+            }
+            if (other != NULL && happened.type >= 0x200 && happened.type < 0x300) {
+                if (happened.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED_TYPE) {
+                    snprintf(event, sizeof event, "window_closed\n%s", other->id);
+                    graphics_send(event);
+                    changed = true;
+                } else if (happened.type == SDL_EVENT_WINDOW_RESIZED_TYPE ||
+                           happened.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED_TYPE) {
+                    graphics_other_sized(other);
+                    changed = true;
+                }
+                continue;
+            }
             switch (happened.type) {
             case SDL_EVENT_QUIT_TYPE:
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED_TYPE:
@@ -7016,7 +7339,14 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
             default:
                 break;
             }
-            if (event[0] != '\0') {
+            if (event[0] != '\0' && other != NULL) {
+                // A pointer in another window: told as that window's.
+                char *told = malloc(strlen(event) + strlen(other->id) + 16);
+                sprintf(told, "in_window\n%s\n%s", other->id, event);
+                graphics_send(told);
+                free(told);
+                changed = true;
+            } else if (event[0] != '\0') {
                 graphics_send(event);
                 changed = true;
             }
@@ -7071,7 +7401,10 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
         wgpu.SurfacePresent(gpu.surface);
         wgpu.TextureViewRelease(view);
         wgpu.TextureRelease(next.texture);
+        graphics_others_follow(true);
+        graphics_others_draw();
     }
+    graphics_others_close();
     sdl.DestroyWindow(window);
     sdl.Quit();
 }

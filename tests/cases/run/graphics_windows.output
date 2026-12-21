@@ -1,0 +1,9 @@
+["log Log 200.0"]
+1
+0
+["open", "down 20.0 20.0", "clicked", "close"]
+1
+2
+0
+["open", "down 20.0 20.0", "clicked", "clicked", "close"]
+2
