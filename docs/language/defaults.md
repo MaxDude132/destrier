@@ -47,6 +47,25 @@ fun greet(greeting: String = "Hello", name: String) -> String {
 print(greet(name = "Ada"))
 ```
 
-Defaults belong to the declaration, not to its type. A function used as a value (`increment = add`) and anything called through a function type takes every argument. Shapes cannot declare defaults, and neither can a function declared inside another one yet. Reading a class from JSON (`parse<T>`) still needs every field in the text.
+Defaults belong to the declaration, not to its type. A function used as a value (`increment = add`) and anything called through a function type takes every argument. Shapes cannot declare defaults. Reading a class from JSON (`parse<T>`) still needs every field in the text.
+
+A function declared inside another one follows the same rules, and its defaults can use the names around it:
+
+```destrier
+fun report(unit: String) -> String {
+    fun show(value: Int, suffix: String = unit) -> String {
+        "{value} {suffix}"
+    }
+    "{show(3)}, {show(4, "m")}"
+}
+
+print(report("km"))
+```
+
+```text output
+3 km, 4 m
+```
+
+Such a function passes every argument when it calls itself: its defaults are worked out by a helper declared after it, which its own body cannot reach.
 
 Defaults are also how the web server's dependencies are declared (`user: User = depends(current_user)`): see [web servers](../library/server.md#dependencies).

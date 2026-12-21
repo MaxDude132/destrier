@@ -1,0 +1,17 @@
+protocol: chat.v2
+text: auth: Bearer ada
+text: héllo
+bytes: 0001ff
+long: 70000
+text: pong seen
+text: one two three
+for: auth: none
+for: one
+for: two
+failed (4000): done
+(closed)
+failed (1006): the websocket is closed
+failed (1006): the connection was lost
+failed (1006): the server answered 403 Forbidden
+1006
+failed (1006): `ftp://example.com` is not a ws://, wss://, http:// or https:// URL
