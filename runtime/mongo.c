@@ -725,6 +725,18 @@ typedef struct Mongo {
     size_t ids_count;
     // `mongo_writes` when the transaction began (see `mongo_vector_search`).
     int64_t writes_at_begin;
+    // Reading from a secondary (see `mongo_read_begin`): the URL's
+    // `read_from`, the connection to a secondary (made when first needed),
+    // whether a block that only reads is running on it, and the time of the
+    // snapshot its reads share once the first read gave it.
+    int read_from;
+    struct Mongo *reader;
+    bool reading;
+    bool snapshot_known;
+    unsigned char snapshot_time[8];
+    // When no secondary answered (milliseconds), so that blocks do not each
+    // look for one again: the next look is 30 seconds later.
+    int64_t reader_missed_at;
 } Mongo;
 
 // Inserts of one collection held back in a transaction, sent together.
@@ -762,6 +774,11 @@ typedef struct MongoAddress {
     bool tls;
     bool tls_insecure;
     char *tls_ca;
+    // `readPreference`: 0 the primary (the default and `primaryPreferred`),
+    // 1 a secondary only (`secondary`), 2 a secondary when one answers
+    // (`secondaryPreferred`, `nearest`). Only blocks that read nothing but
+    // reads go to a secondary (see `mongo_read_begin`).
+    int read_from;
 } MongoAddress;
 
 static void mongo_address_free(MongoAddress *address) {
@@ -777,17 +794,323 @@ static bool mongo_true(const char *value) {
     return strcmp(value, "true") == 0 || strcmp(value, "1") == 0 || strcmp(value, "yes") == 0;
 }
 
-// `mongodb://user:password@host:27017,host2:27017/name?authSource=admin&tls=true`.
+// ----- mongodb+srv:// ---------------------------------------------------------------------
+//
+// A `mongodb+srv://name.example.com/db` URL names a DNS name, not servers:
+// its SRV records (_mongodb._tcp.name.example.com) give the servers, each a
+// host and port, and its TXT record may add options (authSource,
+// replicaSet). TLS is on unless the URL says tls=false. Each server must be
+// in the name's own domain (what follows its first dot), so that a DNS
+// answer cannot send the program elsewhere. The answer is kept for a minute.
+
+#if defined(DESTRIER_WINDOWS)
+#include <windns.h>
+#elif !defined(DESTRIER_ANDROID) && !defined(DESTRIER_WEB)
+// Declared here rather than taken from <resolv.h>: its <arpa/nameser.h>
+// defines short names (S_UPDATE, QUERY...) that clash with this file's own.
+#if defined(__APPLE__)
+int res_9_query(const char *name, int class, int type, unsigned char *answer, int length);
+#define srv_res_query res_9_query
+#elif defined(__GLIBC__) && __GLIBC__ == 2 && __GLIBC_MINOR__ < 34
+int __res_query(const char *name, int class, int type, unsigned char *answer, int length);
+#define srv_res_query __res_query
+#else
+int res_query(const char *name, int class, int type, unsigned char *answer, int length);
+#define srv_res_query res_query
+#endif
+#endif
+
+// A DNS name at `at` of an answer (compressed names followed), into `out`;
+// the position after it, or 0 when the answer is broken.
+static size_t srv_dns_name(const unsigned char *answer, size_t length, size_t at, Text *out) {
+    size_t after = 0;
+    int jumps = 0;
+    while (at < length) {
+        unsigned char size = answer[at];
+        if (size == 0) {
+            return after != 0 ? after : at + 1;
+        }
+        if ((size & 0xC0) == 0xC0) {
+            if (at + 1 >= length || ++jumps > 16) {
+                return 0;
+            }
+            if (after == 0) {
+                after = at + 2;
+            }
+            at = ((size_t)(size & 0x3F) << 8) | answer[at + 1];
+            continue;
+        }
+        if (at + 1 + size > length) {
+            return 0;
+        }
+        if (out->length > 0) {
+            text_add(out, ".", 1);
+        }
+        text_add(out, (const char *)answer + at + 1, size);
+        at += 1 + (size_t)size;
+    }
+    return 0;
+}
+
+// Whether `host` ends with `domain` after a dot.
+static bool srv_in_domain(const char *host, const char *domain) {
+    size_t host_length = strlen(host);
+    size_t domain_length = strlen(domain);
+    while (host_length > 0 && host[host_length - 1] == '.') {
+        host_length--;
+    }
+    return host_length > domain_length + 1 &&
+           strncasecmp(host + host_length - domain_length, domain, domain_length) == 0 &&
+           host[host_length - domain_length - 1] == '.';
+}
+
+// The servers ("host:port,host:port") and the TXT options of `name`, or
+// why not.
+static char *srv_lookup(const char *name, char **hosts, char **options) {
+    *hosts = NULL;
+    *options = NULL;
+    const char *dot = strchr(name, '.');
+    if (dot == NULL || strchr(dot + 1, '.') == NULL) {
+        return text_format("mongodb+srv://%s: the name needs at least three parts "
+                           "(cluster0.example.com)", name);
+    }
+    const char *domain = dot + 1;
+#if defined(DESTRIER_WINDOWS)
+    char *query = text_format("_mongodb._tcp.%s", name);
+    PDNS_RECORD records = NULL;
+    DNS_STATUS status = DnsQuery_A(query, DNS_TYPE_SRV, DNS_QUERY_STANDARD, NULL, &records, NULL);
+    free(query);
+    if (status != 0 || records == NULL) {
+        return text_format("mongodb+srv://%s: no SRV records found (_mongodb._tcp.%s)", name, name);
+    }
+    Text found = {0};
+    char *failure = NULL;
+    for (PDNS_RECORD record = records; record != NULL; record = record->pNext) {
+        if (record->wType != DNS_TYPE_SRV) {
+            continue;
+        }
+        const char *target = record->Data.SRV.pNameTarget;
+        if (!srv_in_domain(target, domain) && failure == NULL) {
+            failure = text_format("mongodb+srv://%s: the server %s is not in %s", name, target,
+                                  domain);
+        }
+        char *entry = text_format("%s%s:%u", found.length > 0 ? "," : "", target,
+                                  (unsigned)record->Data.SRV.wPort);
+        text_add_c(&found, entry);
+        free(entry);
+    }
+    DnsRecordListFree(records, DnsFreeRecordList);
+    query = text_format("%s", name);
+    records = NULL;
+    if (DnsQuery_A(query, DNS_TYPE_TEXT, DNS_QUERY_STANDARD, NULL, &records, NULL) == 0) {
+        Text text = {0};
+        for (PDNS_RECORD record = records; record != NULL; record = record->pNext) {
+            if (record->wType == DNS_TYPE_TEXT) {
+                for (DWORD i = 0; i < record->Data.TXT.dwStringCount; i++) {
+                    text_add_c(&text, record->Data.TXT.pStringArray[i]);
+                }
+            }
+        }
+        DnsRecordListFree(records, DnsFreeRecordList);
+        *options = text.bytes;
+    }
+    free(query);
+#elif defined(DESTRIER_ANDROID) || defined(DESTRIER_WEB)
+    (void)domain;
+    return text_format("mongodb+srv:// URLs are not supported here: give the servers' "
+                       "addresses with mongodb://host1,host2/name?tls=true");
+#else
+    unsigned char answer[8192];
+    char *query = text_format("_mongodb._tcp.%s", name);
+    int length = srv_res_query(query, 1 /* IN */, 33 /* SRV */, answer, sizeof answer);
+    free(query);
+    if (length < 12) {
+        return text_format("mongodb+srv://%s: no SRV records found (_mongodb._tcp.%s)", name, name);
+    }
+    Text found = {0};
+    char *failure = NULL;
+    size_t at = 12;
+    int questions = (answer[4] << 8) | answer[5];
+    int answers = (answer[6] << 8) | answer[7];
+    for (int i = 0; i < questions && at != 0; i++) {
+        Text skipped = {0};
+        at = srv_dns_name(answer, (size_t)length, at, &skipped);
+        free(skipped.bytes);
+        at = at != 0 ? at + 4 : 0;
+    }
+    for (int i = 0; i < answers && at != 0 && at < (size_t)length; i++) {
+        Text owner = {0};
+        at = srv_dns_name(answer, (size_t)length, at, &owner);
+        free(owner.bytes);
+        if (at == 0 || at + 10 > (size_t)length) {
+            break;
+        }
+        int type = (answer[at] << 8) | answer[at + 1];
+        size_t data_length = ((size_t)answer[at + 8] << 8) | answer[at + 9];
+        size_t data = at + 10;
+        at = data + data_length;
+        if (type != 33 || data_length < 7 || at > (size_t)length) {
+            continue;
+        }
+        unsigned port = ((unsigned)answer[data + 4] << 8) | answer[data + 5];
+        Text target = {0};
+        if (srv_dns_name(answer, (size_t)length, data + 6, &target) == 0 || target.bytes == NULL) {
+            free(target.bytes);
+            continue;
+        }
+        if (!srv_in_domain(target.bytes, domain) && failure == NULL) {
+            failure = text_format("mongodb+srv://%s: the server %s is not in %s", name,
+                                  target.bytes, domain);
+        }
+        char *entry = text_format("%s%s:%u", found.length > 0 ? "," : "", target.bytes, port);
+        text_add_c(&found, entry);
+        free(entry);
+        free(target.bytes);
+    }
+    // The TXT record: options joined as one text.
+    length = srv_res_query(name, 1, 16 /* TXT */, answer, sizeof answer);
+    if (length >= 12) {
+        Text text = {0};
+        size_t place = 12;
+        int asked = (answer[4] << 8) | answer[5];
+        int given = (answer[6] << 8) | answer[7];
+        for (int i = 0; i < asked && place != 0; i++) {
+            Text skipped = {0};
+            place = srv_dns_name(answer, (size_t)length, place, &skipped);
+            free(skipped.bytes);
+            place = place != 0 ? place + 4 : 0;
+        }
+        for (int i = 0; i < given && place != 0 && place + 10 <= (size_t)length; i++) {
+            Text owner = {0};
+            place = srv_dns_name(answer, (size_t)length, place, &owner);
+            free(owner.bytes);
+            if (place == 0 || place + 10 > (size_t)length) {
+                break;
+            }
+            int type = (answer[place] << 8) | answer[place + 1];
+            size_t data_length = ((size_t)answer[place + 8] << 8) | answer[place + 9];
+            size_t data = place + 10;
+            place = data + data_length;
+            if (type != 16 || place > (size_t)length) {
+                continue;
+            }
+            for (size_t piece = data; piece < data + data_length;) {
+                size_t size = answer[piece];
+                if (piece + 1 + size > data + data_length) {
+                    break;
+                }
+                text_add(&text, (const char *)answer + piece + 1, size);
+                piece += 1 + size;
+            }
+        }
+        *options = text.bytes;
+    }
+#endif
+    if (found.bytes == NULL) {
+        free(failure);
+        free(*options);
+        *options = NULL;
+        return text_format("mongodb+srv://%s: no SRV records found (_mongodb._tcp.%s)", name, name);
+    }
+    if (failure != NULL) {
+        free(found.bytes);
+        free(*options);
+        *options = NULL;
+        return failure;
+    }
+    *hosts = found.bytes;
+    return NULL;
+}
+
+// The servers and options of `name`, looked up at most once a minute.
+typedef struct SrvKept {
+    char *name;
+    char *hosts;
+    char *options;
+    int64_t at;
+    struct SrvKept *next;
+} SrvKept;
+
+static pthread_mutex_t srv_lock = PTHREAD_MUTEX_INITIALIZER;
+static SrvKept *srv_kept = NULL;
+
+static int64_t milliseconds_now(void);
+
+static char *srv_servers(const char *name, char **hosts, char **options) {
+    int64_t now = milliseconds_now();
+    pthread_mutex_lock(&srv_lock);
+    for (SrvKept *kept = srv_kept; kept != NULL; kept = kept->next) {
+        if (strcmp(kept->name, name) == 0 && now - kept->at < 60000) {
+            *hosts = copy_text(kept->hosts);
+            *options = kept->options != NULL ? copy_text(kept->options) : NULL;
+            pthread_mutex_unlock(&srv_lock);
+            return NULL;
+        }
+    }
+    pthread_mutex_unlock(&srv_lock);
+    char *failure = srv_lookup(name, hosts, options);
+    if (failure != NULL) {
+        return failure;
+    }
+    SrvKept *kept = allocate_bytes(sizeof(SrvKept));
+    kept->name = copy_text(name);
+    kept->hosts = copy_text(*hosts);
+    kept->options = *options != NULL ? copy_text(*options) : NULL;
+    kept->at = now;
+    pthread_mutex_lock(&srv_lock);
+    kept->next = srv_kept;
+    srv_kept = kept;
+    pthread_mutex_unlock(&srv_lock);
+    return NULL;
+}
+
+// The options of a URL (`key=value&key=value`) into `address`.
+static void mongo_options_apply(const char *cursor, MongoAddress *address) {
+    while (*cursor != '\0') {
+        size_t length = strcspn(cursor, "&");
+        const char *equals = memchr(cursor, '=', length);
+        if (equals != NULL) {
+            size_t key_length = (size_t)(equals - cursor);
+            char *value = percent_decoded(equals + 1, length - key_length - 1);
+            if (my_key_is(cursor, key_length, "authSource")) {
+                address_set(&address->auth_source, value);
+            } else if (my_key_is(cursor, key_length, "tls") ||
+                       my_key_is(cursor, key_length, "ssl")) {
+                address->tls = mongo_true(value);
+                free(value);
+            } else if (my_key_is(cursor, key_length, "tlsCAFile")) {
+                address_set(&address->tls_ca, value);
+                address->tls = true;
+            } else if (my_key_is(cursor, key_length, "readPreference")) {
+                address->read_from = strcmp(value, "secondary") == 0            ? 1
+                                     : strcmp(value, "secondaryPreferred") == 0 ? 2
+                                     : strcmp(value, "nearest") == 0            ? 2
+                                                                                : 0;
+                free(value);
+            } else if (my_key_is(cursor, key_length, "tlsInsecure") ||
+                       my_key_is(cursor, key_length, "tlsAllowInvalidCertificates")) {
+                address->tls_insecure = mongo_true(value);
+                free(value);
+            } else {
+                free(value);  // replicaSet, timeouts and the like
+            }
+        }
+        cursor += length;
+        if (*cursor == '&') {
+            cursor++;
+        }
+    }
+}
+
+// `mongodb://user:password@host:27017,host2:27017/name?authSource=admin&tls=true`,
+// or `mongodb+srv://user:password@cluster.example.com/name`.
 static char *mongo_address_parse(const char *url, MongoAddress *address) {
     memset(address, 0, sizeof(MongoAddress));
-    if (strncmp(url, "mongodb+srv://", 14) == 0) {
-        return copy_text("mongodb+srv:// URLs are not supported: give the servers' addresses "
-                         "with mongodb://host1,host2/name?tls=true");
+    bool srv = strncmp(url, "mongodb+srv://", 14) == 0;
+    if (!srv && strncmp(url, "mongodb://", 10) != 0) {
+        return text_format("the URL %s does not start with mongodb:// or mongodb+srv://", url);
     }
-    if (strncmp(url, "mongodb://", 10) != 0) {
-        return text_format("the URL %s does not start with mongodb://", url);
-    }
-    const char *cursor = url + 10;
+    const char *cursor = url + (srv ? 14 : 10);
     const char *end = cursor + strcspn(cursor, "/?");
     const char *at = NULL;
     for (const char *scan = cursor; scan < end; scan++) {
@@ -806,7 +1129,26 @@ static char *mongo_address_parse(const char *url, MongoAddress *address) {
         cursor = at + 1;
     }
     address->hosts = percent_decoded(cursor, (size_t)(end - cursor));
-    if (address->hosts[0] == '\0') {
+    if (srv) {
+        if (address->hosts[0] == '\0' || strchr(address->hosts, ',') != NULL ||
+            strchr(address->hosts, ':') != NULL) {
+            return text_format("the URL %s gives one name and no port after mongodb+srv:// "
+                               "(the servers come from its DNS records)",
+                               url);
+        }
+        char *servers = NULL;
+        char *options = NULL;
+        char *failure = srv_servers(address->hosts, &servers, &options);
+        if (failure != NULL) {
+            return failure;
+        }
+        address_set(&address->hosts, servers);
+        address->tls = true;
+        if (options != NULL) {
+            mongo_options_apply(options, address);  // the URL's own options win
+            free(options);
+        }
+    } else if (address->hosts[0] == '\0') {
         address_set(&address->hosts, copy_text("127.0.0.1"));
     }
     cursor = end;
@@ -819,35 +1161,7 @@ static char *mongo_address_parse(const char *url, MongoAddress *address) {
         cursor += length;
     }
     if (*cursor == '?') {
-        cursor++;
-        while (*cursor != '\0') {
-            size_t length = strcspn(cursor, "&");
-            const char *equals = memchr(cursor, '=', length);
-            if (equals != NULL) {
-                size_t key_length = (size_t)(equals - cursor);
-                char *value = percent_decoded(equals + 1, length - key_length - 1);
-                if (my_key_is(cursor, key_length, "authSource")) {
-                    address_set(&address->auth_source, value);
-                } else if (my_key_is(cursor, key_length, "tls") ||
-                           my_key_is(cursor, key_length, "ssl")) {
-                    address->tls = mongo_true(value);
-                    free(value);
-                } else if (my_key_is(cursor, key_length, "tlsCAFile")) {
-                    address_set(&address->tls_ca, value);
-                    address->tls = true;
-                } else if (my_key_is(cursor, key_length, "tlsInsecure") ||
-                           my_key_is(cursor, key_length, "tlsAllowInvalidCertificates")) {
-                    address->tls_insecure = mongo_true(value);
-                    free(value);
-                } else {
-                    free(value);  // replicaSet, timeouts and the like
-                }
-            }
-            cursor += length;
-            if (*cursor == '&') {
-                cursor++;
-            }
-        }
+        mongo_options_apply(cursor + 1, address);
     }
     if (address->name == NULL) {
         return text_format("the URL %s names no database: mongodb://host/name", url);
@@ -1032,8 +1346,14 @@ static bool mongo_transaction_fields(Mongo *mongo, Bson *bson) {
 // stays in the connection until the next command.
 static int64_t milliseconds_now(void);
 
+static char *mongo_read_run(Mongo *mongo, Bson *command, const char *database,
+                            const unsigned char **reply, int *code);
+
 static char *mongo_run_on(Mongo *mongo, Bson *command, const char *database,
                           const unsigned char **reply, int *code, bool transactional) {
+    if (transactional && mongo->reading && mongo->reader != NULL) {
+        return mongo_read_run(mongo, command, database, reply, code);
+    }
     if (transactional && mongo->in_transaction && mongo->poisoned != NULL) {
         bson_free(command);
         return copy_text(mongo->poisoned);
@@ -1268,6 +1588,9 @@ done:
 }
 
 static void mongo_close(Mongo *mongo) {
+    if (mongo->reader != NULL) {
+        mongo_close(mongo->reader);
+    }
     destrier_tls_end(mongo->tls);
     if (mongo->socket >= 0) {
         socket_close(mongo->socket);
@@ -1352,27 +1675,46 @@ static char *mongo_open(Mongo *mongo, MongoAddress *address, const char *server,
     return mongo_run_on(mongo, &command, "admin", hello, NULL, false);
 }
 
-static char *mongo_connect(Database *database, Connection *connection) {
-    MongoAddress address;
-    char *failure = mongo_address_parse(database->address, &address);
-    if (failure != NULL) {
-        mongo_address_free(&address);
-        return failure;
+// Whether `list` (of `count`) names `server`.
+static bool mongo_server_listed(char **list, size_t count, const char *server) {
+    for (size_t index = 0; index < count; index++) {
+        if (strcasecmp(list[index], server) == 0) {
+            return true;
+        }
     }
+    return false;
+}
+
+// A connection to the replica set's primary, or with `secondary` to one of
+// its secondaries, signed in.
+static char *mongo_connect_to(Database *database, MongoAddress *address, bool secondary,
+                              Mongo **out) {
     Mongo *mongo = allocate_bytes(sizeof(Mongo));
     memset(mongo, 0, sizeof(Mongo));
     mongo->socket = -1;
-    mongo->database = copy_text(address.name);
+    mongo->database = copy_text(address->name);
     mongo->owner = database;
+    mongo->read_from = address->read_from;
     // The URL's servers, one after the other, until one answers; then the
-    // replica set's primary, which it names.
-    char *servers = copy_text(address.hosts);
+    // replica set's primary, which it names, or for a secondary the other
+    // members it lists.
+    char *servers = copy_text(address->hosts);
     char **list = NULL;
     size_t count = split_in_place(servers, ',', &list);
+    size_t listed = count;
+    char **found_hosts = NULL;
+    size_t found_count = 0;
     const unsigned char *hello = NULL;
     char *primary = NULL;
-    for (size_t index = 0; index < count + 1; index++) {
-        const char *server = index < count ? list[index] : primary;
+    char *failure = NULL;
+    bool found_one = false;
+    for (size_t index = 0;; index++) {
+        const char *server = index < count         ? list[index]
+                             : secondary            ? (index - count < found_count
+                                                           ? found_hosts[index - count]
+                                                           : NULL)
+                             : index == count       ? primary
+                                                    : NULL;
         if (server == NULL) {
             break;
         }
@@ -1383,7 +1725,7 @@ static char *mongo_connect(Database *database, Connection *connection) {
             mongo->socket = -1;
         }
         free(failure);
-        failure = mongo_open(mongo, &address, server, &hello);
+        failure = mongo_open(mongo, address, server, &hello);
         if (failure != NULL) {
             continue;
         }
@@ -1404,7 +1746,32 @@ static char *mongo_connect(Database *database, Connection *connection) {
                                   mongo->host);
             break;
         }
+        if (secondary) {
+            bool is_secondary = bson_find(hello, "secondary", &found) && found.type == 0x08 &&
+                                found.value[0] != 0;
+            if (is_secondary) {
+                found_one = true;
+                break;
+            }
+            // The members it lists, not tried yet, come next.
+            if (bson_find(hello, "hosts", &found) && found.type == 0x04) {
+                BsonIter member;
+                bson_iter_start(&member, found.value);
+                while (bson_next(&member)) {
+                    const char *text = bson_text(&member);
+                    if (text != NULL && !mongo_server_listed(list, listed, text) &&
+                        !mongo_server_listed(found_hosts, found_count, text)) {
+                        found_hosts = realloc(found_hosts, (found_count + 1) * sizeof(char *));
+                        found_hosts[found_count++] = copy_text(text);
+                    }
+                }
+            }
+            failure = text_format("no secondary of the replica set answers (tried %s)",
+                                  address->hosts);
+            continue;
+        }
         if (writable) {
+            found_one = true;
             break;
         }
         if (bson_find(hello, "primary", &found) && bson_text(&found) != NULL && primary == NULL) {
@@ -1416,11 +1783,19 @@ static char *mongo_connect(Database *database, Connection *connection) {
         failure = text_format("MongoDB at %s is not the replica set's primary, and names none",
                               mongo->host);
     }
+    if (failure == NULL && !found_one) {
+        failure = copy_text(secondary ? "no secondary of the replica set answers"
+                                      : "no server of the URL answers");
+    }
+    for (size_t index = 0; index < found_count; index++) {
+        free(found_hosts[index]);
+    }
+    free(found_hosts);
     free(list);
     free(servers);
     free(primary);
-    if (failure == NULL && address.user != NULL) {
-        failure = mongo_sign_in(mongo, &address);
+    if (failure == NULL && address->user != NULL) {
+        failure = mongo_sign_in(mongo, address);
     }
     if (failure == NULL && destrier_random_bytes(mongo->session, 16) != 0) {
         failure = copy_text("cannot make random bytes for a session");
@@ -1428,14 +1803,123 @@ static char *mongo_connect(Database *database, Connection *connection) {
     // A UUID of version 4.
     mongo->session[6] = (unsigned char)((mongo->session[6] & 0x0F) | 0x40);
     mongo->session[8] = (unsigned char)((mongo->session[8] & 0x3F) | 0x80);
+    if (failure != NULL) {
+        mongo_close(mongo);
+        return failure;
+    }
+    *out = mongo;
+    return NULL;
+}
+
+static char *mongo_connect(Database *database, Connection *connection) {
+    MongoAddress address;
+    char *failure = mongo_address_parse(database->address, &address);
+    Mongo *mongo = NULL;
+    if (failure == NULL) {
+        failure = mongo_connect_to(database, &address, false, &mongo);
+    }
     mongo_address_free(&address);
     if (failure != NULL) {
         char *message = text_format("cannot connect to MongoDB: %s", failure);
         free(failure);
-        mongo_close(mongo);
         return message;
     }
     connection->handle = mongo;
+    return NULL;
+}
+
+// ----- Blocks that only read, on a secondary ----------------------------------------------
+//
+// With `readPreference=secondary` (or `secondaryPreferred`, `nearest`) in
+// the URL, an atomic block that the compiler found only reads the database
+// runs on a secondary, so that reads spread over the replica set. MongoDB's
+// transactions run on the primary only, so such a block is no transaction:
+// each of its reads is a snapshot read (`readConcern: snapshot`), the first
+// at the secondary's latest time and the others at that same time
+// (`atClusterTime`), so the block still sees the database as one moment,
+// as it would alone. A secondary can be a little behind the primary: a block
+// may not see what another block just wrote. A block that writes, and every
+// statement outside atomic blocks, stays on the primary. With `secondary`
+// a block fails when no secondary answers; with the others it then runs on
+// the primary as before.
+
+// Begins a block that only reads: true when it runs on a secondary.
+static char *mongo_read_begin(Mongo *mongo, bool *on_secondary) {
+    *on_secondary = false;
+    if (mongo->read_from == 0) {
+        return NULL;
+    }
+    if (mongo->reader != NULL && mongo->reader->broken) {
+        mongo_close(mongo->reader);
+        mongo->reader = NULL;
+    }
+    if (mongo->reader == NULL && mongo->read_from == 2 && mongo->reader_missed_at != 0 &&
+        milliseconds_now() - mongo->reader_missed_at < 30000) {
+        return NULL;  // on the primary
+    }
+    if (mongo->reader == NULL) {
+        MongoAddress address;
+        char *failure = mongo_address_parse(mongo->owner->address, &address);
+        if (failure == NULL) {
+            failure = mongo_connect_to(mongo->owner, &address, true, &mongo->reader);
+        }
+        mongo_address_free(&address);
+        if (failure != NULL) {
+            if (mongo->read_from == 2) {
+                free(failure);
+                mongo->reader_missed_at = milliseconds_now();
+                return NULL;  // on the primary
+            }
+            char *message = text_format("cannot read from a MongoDB secondary: %s", failure);
+            free(failure);
+            return message;
+        }
+    }
+    mongo->reading = true;
+    mongo->snapshot_known = false;
+    *on_secondary = true;
+    return NULL;
+}
+
+// The name of a command (its first key).
+static const char *mongo_command_name(const Bson *command) {
+    return command->text.length > 5 ? (const char *)command->text.bytes + 5 : "";
+}
+
+// Runs a read of a block on the secondary, at the block's snapshot.
+static char *mongo_read_run(Mongo *mongo, Bson *command, const char *database,
+                            const unsigned char **reply, int *code) {
+    Mongo *reader = mongo->reader;
+    const char *name = mongo_command_name(command);
+    bool snapshot = strcmp(name, "find") == 0 || strcmp(name, "aggregate") == 0 ||
+                    strcmp(name, "distinct") == 0;
+    if (snapshot) {
+        bson_document(command, "readConcern");
+        bson_string(command, "level", "snapshot");
+        if (mongo->snapshot_known) {
+            bson_value(command, "atClusterTime", 0x11, mongo->snapshot_time, 8);
+        }
+        bson_close(command);
+    }
+    // A secondary answers only a command that allows it.
+    bson_document(command, "$readPreference");
+    bson_string(command, "mode", "secondaryPreferred");
+    bson_close(command);
+    char *failure = mongo_run_on(reader, command, database, reply, code, false);
+    if (failure != NULL) {
+        return failure;
+    }
+    if (snapshot && !mongo->snapshot_known) {
+        BsonIter found;
+        BsonIter time;
+        bool given = (bson_find(*reply, "cursor", &found) && found.type == 0x03 &&
+                      bson_find(found.value, "atClusterTime", &time)) ||
+                     bson_find(*reply, "atClusterTime", &time);
+        if (given && time.type == 0x11) {
+            memcpy(mongo->snapshot_time, time.value, 8);
+            mongo->snapshot_known = true;
+        }
+    }
     return NULL;
 }
 
@@ -2707,6 +3191,10 @@ static char *parse_statement(const char *text, Parsed *parsed) {
     } else if (take_word(&lexer, "BEGIN") || take_word(&lexer, "START")) {
         parsed->kind = S_TRANSACTION;
         parsed->action = 'B';
+        if (take_word(&lexer, "READ")) {
+            take_word(&lexer, "ONLY");
+            parsed->action = 'O';  // a block that only reads (`mongo_read_begin`)
+        }
         lexer.kind = 'e';
     } else if (take_word(&lexer, "COMMIT")) {
         parsed->kind = S_TRANSACTION;
@@ -6271,7 +6759,23 @@ static char *mongo_statement(Mongo *mongo, Parsed *parsed, List *parameters, Cel
 }
 
 static char *mongo_transaction_statement(Mongo *mongo, Parsed *parsed) {
-    switch (parsed->action) {
+    char action = parsed->action;
+    if (action == 'O') {
+        bool on_secondary = false;
+        char *failure = mongo_read_begin(mongo, &on_secondary);
+        if (failure != NULL || on_secondary) {
+            return failure;
+        }
+        action = 'B';  // on the primary, as any block
+    }
+    if (mongo->reading && (action == 'C' || action == 'R')) {
+        mongo->reading = false;
+        return NULL;
+    }
+    if (mongo->reading) {
+        return NULL;  // savepoints of blocks inside it: nothing to undo
+    }
+    switch (action) {
     case 'B': {
         char *failure = mongo_enter(mongo);
         if (failure != NULL) {
