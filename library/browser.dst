@@ -2471,8 +2471,8 @@ fun persisted<M>(done: (Bool) -> M) -> Command<M> {
 // Shows a notification with `title` and `body` at `at`, replacing the one
 // asked under `id`. In a page, it shows while the page is open, once the
 // person allowed notifications (`ask_notifications`); a widgets app
-// (`ui`) on a phone shows it while it is not running too (see `graphics`'s
-// `notify_at`).
+// (`ui`) in a window shows the system's own (see `graphics`'s
+// `notify_at`): on a phone, while it is not running too.
 fun notify_at<M>(id: String, at: Instant, title: String, body: String) -> Command<M> {
     Command.Notify(id, at, title.replace("\n", " "), body)
 }
