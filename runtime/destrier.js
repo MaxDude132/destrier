@@ -1262,6 +1262,72 @@ function readFrame(exports, memory, segmentCount, copy) {
   };
 }
 
+// ----- A canvas's device pixels --------------------------------------------------
+//
+// A canvas's backing store must be exactly the device pixels the page shows
+// it on, or the browser resamples (blurs) the whole canvas when it composites
+// the page: on a phone whose pixel ratio is not whole (2.625, 2.75), a canvas
+// 412 CSS pixels wide covers 1081.5 device pixels, which no rounding of
+// `412 * 2.625` matches (issue #270). Where the browser has it (Chrome,
+// Edge, Firefox), a ResizeObserver's `devicePixelContentBoxSize` tells the
+// device pixels it actually gives the canvas; elsewhere (Safari, whose
+// ratios are whole) the CSS size times the ratio, rounded.
+
+function canvasPixels(canvas) {
+  if (canvas.__devicePixels) return canvas.__devicePixels;
+  const ratio = window.devicePixelRatio || 1;
+  const box = canvas.getBoundingClientRect();
+  return [
+    Math.max(1, Math.round((box.width || canvas.clientWidth || 1) * ratio)),
+    Math.max(1, Math.round((box.height || canvas.clientHeight || 1) * ratio)),
+  ];
+}
+
+// Watches `canvas`'s device pixels, calling `changed` when they change after
+// the first time; resolves once they are known (or after a short wait, if the
+// browser does not tell them, as in a hidden tab).
+function watchPixels(canvas, changed) {
+  if (typeof ResizeObserver === "undefined") return Promise.resolve();
+  return new Promise((resolve) => {
+    let known = false;
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      const size = entry.devicePixelContentBoxSize?.[0];
+      const css = entry.contentBoxSize?.[0];
+      const ratio = window.devicePixelRatio || 1;
+      const before = canvas.__devicePixels;
+      // Taken when it agrees with the CSS size times the ratio, to within
+      // the rounding: a browser emulating a phone's ratio (Chrome's device
+      // mode) tells the device pixels of the screen it runs on instead.
+      const agrees = (pixels, length) => !length || Math.abs(pixels - length * ratio) < 2;
+      if (size && size.inlineSize > 0 && size.blockSize > 0 &&
+        agrees(size.inlineSize, css?.inlineSize) && agrees(size.blockSize, css?.blockSize)) {
+        canvas.__devicePixels = [size.inlineSize, size.blockSize];
+      } else {
+        delete canvas.__devicePixels;
+      }
+      if (!known) {
+        known = true;
+        resolve();
+      } else if (!before || before[0] !== canvas.__devicePixels?.[0] || before[1] !== canvas.__devicePixels?.[1]) {
+        changed();
+      }
+    });
+    try {
+      observer.observe(canvas, { box: "device-pixel-content-box" });
+    } catch {
+      // A browser without that box: rounded sizes, told by "resize".
+      observer.disconnect();
+      resolve();
+      return;
+    }
+    setTimeout(() => {
+      known = true;
+      resolve();
+    }, 100);
+  });
+}
+
 // ----- Drawings in pages -----------------------------------------------------
 //
 // A graphics `canvas` is an element with `on:draw`: after each view, the
@@ -1288,6 +1354,7 @@ async function startDrawing(canvas, memory, exports) {
   }
   state.memory = memory;
   state.exports = exports;
+  watchPixels(canvas, () => showDrawing(canvas));
   showDrawing(canvas);
 }
 
@@ -1297,8 +1364,10 @@ function showDrawing(canvas) {
   const ratio = window.devicePixelRatio || 1;
   const width = Number(canvas.getAttribute("data-width")) || 300;
   const height = Number(canvas.getAttribute("data-height")) || 150;
-  const pixelWidth = Math.max(1, Math.round((canvas.clientWidth || width) * ratio));
-  const pixelHeight = Math.max(1, Math.round((canvas.clientHeight || height) * ratio));
+  const [pixelWidth, pixelHeight] = canvas.__devicePixels || [
+    Math.max(1, Math.round((canvas.clientWidth || width) * ratio)),
+    Math.max(1, Math.round((canvas.clientHeight || height) * ratio)),
+  ];
   if (`${pixelWidth}x${pixelHeight}` !== state.size) {
     state.size = `${pixelWidth}x${pixelHeight}`;
     canvas.width = pixelWidth;
@@ -1360,6 +1429,8 @@ async function runApp(instance, memory, root, settings) {
   canvas.style.width = "100vw";
   canvas.style.height = "100vh";
   canvas.style.touchAction = "none";
+  // Pixel art stays sharp should the browser still resample the canvas.
+  if (art) canvas.style.imageRendering = "pixelated";
   canvas.tabIndex = 0;
   root.appendChild(canvas);
   let drawer;
@@ -1374,13 +1445,15 @@ async function runApp(instance, memory, root, settings) {
     return;
   }
   let size = { width: 0, height: 0, pixelWidth: 0, pixelHeight: 0 };
+  // The canvas's size in CSS pixels, unrounded (points are read against
+  // it), and in device pixels.
   const resize = () => {
-    const width = canvas.clientWidth || 1;
-    const height = canvas.clientHeight || 1;
-    const ratio = window.devicePixelRatio || 1;
-    const pixelWidth = Math.max(1, Math.round(width * ratio));
-    const pixelHeight = Math.max(1, Math.round(height * ratio));
-    if (pixelWidth === size.pixelWidth && pixelHeight === size.pixelHeight) return false;
+    const box = canvas.getBoundingClientRect();
+    const width = box.width || canvas.clientWidth || 1;
+    const height = box.height || canvas.clientHeight || 1;
+    const [pixelWidth, pixelHeight] = canvasPixels(canvas);
+    if (pixelWidth === size.pixelWidth && pixelHeight === size.pixelHeight &&
+      width === size.width && height === size.height) return false;
     size = { width, height, pixelWidth, pixelHeight };
     canvas.width = pixelWidth;
     canvas.height = pixelHeight;
@@ -1390,6 +1463,13 @@ async function runApp(instance, memory, root, settings) {
     exports.destrier_graphics_set_pixels?.(pixelWidth, pixelHeight);
     return true;
   };
+  const resized = () => {
+    if (resize()) {
+      send(`resize\n${size.width}\n${size.height}${safeInsets()}`);
+      requestAnimationFrame(show);
+    }
+  };
+  await watchPixels(canvas, () => resized());
   resize();
   const draw = (segmentCount) => drawer.draw(readFrame(exports, memory, segmentCount, false));
 
@@ -1614,12 +1694,7 @@ async function runApp(instance, memory, root, settings) {
     send(`wheel\n${happened.deltaX * scale}\n${happened.deltaY * scale}\n${x}\n${y}`);
     requestAnimationFrame(show);
   }, { passive: false });
-  window.addEventListener("resize", () => {
-    if (resize()) {
-      send(`resize\n${size.width}\n${size.height}${safeInsets()}`);
-      requestAnimationFrame(show);
-    }
-  });
+  window.addEventListener("resize", () => resized());
   // Hidden: the tab left or the phone locked; shown again. Leaving the page
   // is hidden too (pagehide: the last moment to save on a phone).
   let hidden = false;

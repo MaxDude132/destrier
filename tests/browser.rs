@@ -2176,11 +2176,13 @@ fn app_drawn_with(folder: &Path, file: &str, steps: &str, drawer: &str) -> Vec<S
 /// `app_drawn_with`, its local storage holding `storage` (a JSON object) at
 /// the start; the last line shows what it holds at the end.
 fn app_stored(folder: &Path, file: &str, steps: &str, drawer: &str, storage: &str) -> Vec<String> {
-    app_run(folder, file, steps, drawer, storage, "")
+    app_run(folder, file, steps, drawer, storage, "", "")
 }
 
 /// `app_stored`, the browser answering `persist` as `persist` says
-/// ("granted", "refused", or "" for a browser without the Storage API).
+/// ("granted", "refused", or "" for a browser without the Storage API), on
+/// a `screen` ("<ratio> <device width> <device height>", see app.mjs, or
+/// "" for a ratio of 1).
 fn app_run(
     folder: &Path,
     file: &str,
@@ -2188,6 +2190,7 @@ fn app_run(
     drawer: &str,
     storage: &str,
     persist: &str,
+    screen: &str,
 ) -> Vec<String> {
     let built = dst(folder, &["build", "--target", "web", file]);
     assert!(
@@ -2206,6 +2209,7 @@ fn app_run(
         .arg(drawer)
         .env("APP_STORAGE", storage)
         .env("APP_PERSIST", persist)
+        .env("APP_SCREEN", screen)
         .output()
         .expect("node runs");
     assert!(
@@ -2951,7 +2955,7 @@ App(0, draw, update, run = [persist(Msg.Asked)]).start()
     )
     .unwrap();
     for (persist, answer) in [("granted", "true"), ("refused", "false"), ("", "false")] {
-        let shown = app_run(&work, "kept.dst", "[]", "webgpu", "{}", persist);
+        let shown = app_run(&work, "kept.dst", "[]", "webgpu", "{}", persist, "");
         // (Only the last title is shown: `read` is asked for once `persist`
         // answered.)
         let titles: Vec<&String> = shown
@@ -3116,4 +3120,102 @@ App(Art(), draw, update, canvas = Size(100.0, 50.0), on_resize = sized, on_point
             );
         }
     }
+}
+
+#[test]
+fn a_graphics_app_canvas_is_sized_by_the_device_pixels_it_covers() {
+    // Issue #270: a phone of 412 by 915 CSS pixels at a ratio of 2.625 shows
+    // the page's canvas on 1081 by 2401 device pixels (the browser's
+    // ResizeObserver says so), not on 1082 by 2402 (412 * 2.625 rounded):
+    // the canvas is that size, so the browser does not resample it. Its
+    // canvas of 180 by 320 art pixels is 6 times, 240 pixels from the top,
+    // and a tap on the last art row is on it. A browser emulating the ratio
+    // (telling the CSS size as device pixels) is not believed.
+    if !tools() {
+        return;
+    }
+    let work = work("canvas-device-pixels");
+    std::fs::write(
+        work.join("art.dst"),
+        r##"from graphics import App, Scene, Step, Color, Size, Point, scene, rectangle, title
+
+class Art {
+    size: Size = Size(0.0, 0.0)
+}
+
+enum Msg {
+    Sized { size: Size }
+    Down { at: Point }
+}
+
+fun draw(art: Art) -> Scene<Msg> {
+    scene(background = Color.hex("#202020")) {
+        rectangle(10.0, 10.0, 20.0, 20.0, fill = Color.hex("#ff0000"))
+    }
+}
+
+fun update(art: Art, message: Msg) -> Step<Art, Msg> {
+    match message {
+        Msg.Sized { size } => Step(Art(size), [title("{size.width}x{size.height}")])
+        Msg.Down { at } => Step(art, [title("{at.y.floor()}")])
+    }
+}
+
+fun sized(size: Size) -> Msg {
+    Msg.Sized(size)
+}
+
+fun down(at: Point) -> Msg {
+    Msg.Down(at)
+}
+
+App(Art(), draw, update, canvas = Size(180.0, 320.0), on_resize = sized, on_pointer_down = down).start()
+"##,
+    )
+    .unwrap();
+    // The last art row is device rows 2154 to 2159: CSS 821.0 to 822.8.
+    let steps = r#"[{"click":[200,822.5]}]"#;
+    for drawer in ["webgpu", "webgl2"] {
+        let shown = app_run(
+            &work,
+            "art.dst",
+            steps,
+            drawer,
+            "{}",
+            "",
+            "2.625 412 915 1081 2401",
+        );
+        assert!(
+            shown[0].starts_with("title 180.0x320.0 |"),
+            "{drawer}: {}",
+            shown[0]
+        );
+        assert!(
+            shown[0].ends_with("| canvas 1081x2401"),
+            "{drawer}: {}",
+            shown[0]
+        );
+        assert!(
+            shown[1].starts_with("title 319.0 |"),
+            "{drawer}: {}",
+            shown[1]
+        );
+        if drawer == "webgpu" {
+            assert!(shown[0].contains("at 0,240,1080,1920"), "{}", shown[0]);
+        }
+    }
+    let emulated = app_run(
+        &work,
+        "art.dst",
+        "[]",
+        "webgpu",
+        "{}",
+        "",
+        "2.625 412 915 412 915",
+    );
+    assert!(
+        emulated[0].ends_with("| canvas 1082x2402"),
+        "{}",
+        emulated[0]
+    );
 }

@@ -4,6 +4,11 @@
 // JSON: `{"key": "ArrowLeft"}` (pressed and released), `{"click": [x, y]}`,
 // `{"drag": [x1, y1, x2, y2, steps]}`,
 // `{"frames": n}` (n animation frames, 1/60 s apart), `{"resize": [w, h]}`.
+// With APP_SCREEN ("<ratio> <width> <height> <device width> <device
+// height>"), the window is <width> by <height> CSS pixels with that pixel
+// ratio, and a ResizeObserver tells that the canvas covers <device width>
+// by <device height> device pixels; each line then ends with the canvas's
+// own size.
 // With `webgl2` after the steps, the browser has no WebGPU and a fake
 // WebGL2 records the draws instead (a pass for each draw call).
 // Prints what the last draw drew after the start and after each step:
@@ -45,12 +50,14 @@ let vertexData = null;
 let atlasRows = 0;
 const passes = [];
 
+let appCanvas = null;
 class Canvas {
   constructor() {
     this.style = {};
     this.width = 300;
     this.height = 150;
     this.addEventListener = listen("canvas");
+    appCanvas = this;
   }
   get clientWidth() {
     return width;
@@ -95,6 +102,23 @@ globalThis.document = {
   visibilityState: "visible",
 };
 globalThis.window = { addEventListener: listen("window"), devicePixelRatio: 1 };
+const screen = process.env.APP_SCREEN ? process.env.APP_SCREEN.split(" ").map(Number) : null;
+if (screen) {
+  window.devicePixelRatio = screen[0];
+  [width, height] = [screen[1], screen[2]];
+  globalThis.ResizeObserver = class {
+    constructor(told) {
+      this.told = told;
+    }
+    observe() {
+      setTimeout(() => this.told([{
+        contentBoxSize: [{ inlineSize: width, blockSize: height }],
+        devicePixelContentBoxSize: [{ inlineSize: screen[3], blockSize: screen[4] }],
+      }]), 0);
+    }
+    disconnect() {}
+  };
+}
 globalThis.location = { href: "http://localhost/", hash: "", pathname: "/", search: "" };
 globalThis.requestAnimationFrame = (callback) => frameQueue.push(callback);
 // Local storage, filled from APP_STORAGE (JSON) and shown at the end.
@@ -245,7 +269,8 @@ const shown = () => {
   for (let index = 0; index < vertices * 20; index += 20) {
     sum += (vertexData[index] + vertexData[index + 1] + vertexData[index + 2]) * (index / 20 + 1);
   }
-  return `title ${document.title} | ${vertices} vertices | ${last.passes.length} passes | draws ${draws.join(", ")} | atlas ${atlasRows} rows | sum ${sum.toFixed(2)}`;
+  const own = screen ? ` | canvas ${appCanvas.width}x${appCanvas.height}` : "";
+  return `title ${document.title} | ${vertices} vertices | ${last.passes.length} passes | draws ${draws.join(", ")} | atlas ${atlasRows} rows | sum ${sum.toFixed(2)}${own}`;
 };
 console.log(shown());
 for (const step of JSON.parse(stepsText)) {
