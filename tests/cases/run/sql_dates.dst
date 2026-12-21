@@ -64,7 +64,10 @@ fun run() -> Unit ! SqlError {
     print(titles(Post.filter(Post.edited < noon && Post.archived == none).all()!))
     leap = Post.get(Post.published == day(2024, 2, 29))!
     print("{leap.published} {leap.edited}")
-    print(if leap.created.is_before(start) { "created too early" } else { "created when made" })
+    // Kept to the microsecond (cut, not rounded): a post made in the same
+    // microsecond as `start` reads up to 999 ns before it.
+    latest = leap.created.plus(Duration.of_nanoseconds(1000))
+    print(if latest.is_before(start) { "created too early" } else { "created when made" })
 
     changed = Post.filter(Post.published < day(2000, 1, 1)).update(archived = day(2024, 12, 14))!
     print("archived {changed}")
