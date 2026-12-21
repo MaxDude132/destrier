@@ -436,6 +436,10 @@ Links to paths of the app (`/about`) change the app's URL as in a page: routes, 
 
 Italic text leans (the window's font has no italic face). A widget's `tooltip` shows in a small dark box under the pointer once it rests on the widget for 600 milliseconds, and goes when the pointer leaves. A `menu` among another menu's items shows as an item with an arrow and opens its list beside it, the outer one staying open; choosing an item closes both. Input methods for languages typed in several keystrokes (Chinese, Japanese, Korean) work in text fields: what one composes shows at the caret, underlined, until it is typed, and the window tells the system where the field is, so that the list of candidates shows by it. The window's own font covers Latin, Greek and Cyrillic: other scripts need their characters in a font of the app.
 
+### Dropped files
+
+`App(..., on_drop = Msg.Dropped)` takes files dropped on the app from a file manager or the desktop, in a window and in a page: the message gets a `List<PickedFile>`, each with its `name`, its `bytes` (read whole) and, in a window, its full `path` (`""` in a page, where the browser gives none). In a page the app's outermost element has the class `dragging` while files are dragged over it. An `AppTest`'s `drop(files)` sends it (`PickedFile("notes.txt", "hello".to_bytes())`). Phones send none.
+
 ### On phones
 
 Bundled for [Android or iOS](../tools/phones.md), the app fills the screen, and its widgets stay inside the screen's safe area (out of the status bar, the notch and the home indicator) while its background fills it all. `App(..., on_back = Msg.Back)` takes Android's back button: it sends that message instead of leaving the app (an `AppTest`'s `back()` sends it). `notify_at(id, at, title, body)`, `cancel_notification(id)`, `notifications_allowed(done)` and `ask_notifications(done)` schedule local notifications, shown while the app is not running too; in a page they show while it is open.
@@ -451,6 +455,8 @@ A window test shows the tree a screen reader gets with `access_text()`, a line a
 ### Fetching in a window
 
 `fetch` works in a window too: the request runs beside the app, which keeps drawing and taking clicks, and `done` gets the answer as in a page. A page's paths (`/api/items`) reach the server that serves it; a window has none, so `App(..., server = "https://example.com")` says where they go (`https://example.com/api/items`). Whole URLs go where they say. Without `server`, a path answers status 0 and says why. `upload` needs a file input of a page, so in a window it answers status 0 too.
+
+Websockets (`open_socket`, `send_socket`, `close_socket`, see [Websockets](browser.md#websockets)) work in a window the same way: a path such as `/chat` goes to `server` (`https://example.com/chat` opens `wss://example.com/chat`), and without `server` the socket closes at once with code 1006 and the reason. A window test lists what was asked in `sockets` and `socket_event(url, event)` gives the app what the server said.
 
 Videos and sounds (`video`, `audio`) play in a window too, with a bar of controls drawn by Destrier: a click plays or pauses, a click on the track moves there, and the time shows where it is. Their sources are found as fetches' are (paths through `server`). The window decodes them with the `ffmpeg` program, which plays what browsers play (MP4, WebM, MP3, Ogg...): it needs `ffmpeg` and `ffprobe` installed, or shipped inside the app (see [Shipping apps](graphics.md#shipping-apps)); without them the bar says so. A window test lists what was asked of the players in `players` (`"play https://example.com/intro.mp4"`, `"pause /intro.mp4"`, `"seek /intro.mp4 12.5"`), and `news(source, playing, position, duration)` gives the window a player's news, as the runtime does.
 

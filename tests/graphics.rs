@@ -11,6 +11,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "support/websocket.rs"]
+mod websocket;
+
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
@@ -672,6 +675,65 @@ App("", view, update, server = "http://127.0.0.1:{port}", run = [asked]).start()
             .contains("content-type: application/json")
     );
     assert!(requests[0].ends_with("{\"q\": 1}"), "{}", requests[0]);
+}
+
+/// A window's websocket (runtime/websocket.c through graphics.c): a path
+/// goes to `App(server = ...)`, a text sent before the socket opened goes
+/// out once it has, and every event reaches `update`. Off screen, each frame
+/// waits for the sockets until none is open.
+#[test]
+fn a_window_talks_on_a_websocket() {
+    let work = work("socket");
+    let base = websocket::serve().replace("ws://", "http://");
+    std::fs::write(
+        work.join("talk.dst"),
+        format!(
+            r##"from ui import App, Ui, Step, SocketEvent, column, text, save, open_socket, send_socket, close_socket
+
+enum Msg {{
+    Heard {{ event: SocketEvent }}
+}}
+
+fun view(heard: List<String>) -> Ui<Msg> {{
+    column {{
+        text(heard.join(", "))
+    }}
+}}
+
+fun update(heard: List<String>, message: Msg) -> Step<List<String>, Msg> {{
+    match message {{
+        Msg.Heard {{ event }} => match event {{
+            SocketEvent.Opened {{ protocol }} => Step(heard.append("opened {{protocol}}"))
+            SocketEvent.Received {{ text }} => if text == "hello" {{
+                Step(heard.append(text), [close_socket("/echo")])
+            }} else {{
+                Step(heard.append(text))
+            }}
+            SocketEvent.ReceivedBytes {{ bytes }} => Step(heard)
+            SocketEvent.Closed {{ code, reason }} => {{
+                all = heard.append("closed {{code}}")
+                Step(all, [save("heard", all.join(", "))])
+            }}
+        }}
+    }}
+}}
+
+opening = [open_socket("/echo", Msg.Heard, protocols = ["talk"]), send_socket("/echo", "hello")]
+nothing: List<String> = []
+App(nothing, view, update, server = "{base}", run = opening).start()
+"##
+        ),
+    )
+    .unwrap();
+    let data = work.join("data");
+    let variables = [("DESTRIER_APP_DATA", data.as_path())];
+    if capture_with(&work, "talk.dst", 1, &variables).is_none() {
+        return;
+    }
+    assert_eq!(
+        std::fs::read_to_string(data.join("heard")).unwrap(),
+        "opened talk, auth: none, hello, closed 1000"
+    );
 }
 
 /// A PNG of 40 by 20 red pixels.
@@ -1811,4 +1873,122 @@ App(Art(), draw, update, width = 200, height = 100, canvas = Size(40.0, 30.0), c
             shot.at(x, y)
         );
     }
+}
+
+#[test]
+fn files_dropped_on_a_window_are_read() {
+    let work = work("drop");
+    std::fs::write(work.join("notes.txt"), "first notes").unwrap();
+    std::fs::write(work.join("tab\tname.txt"), "x").unwrap();
+    std::fs::write(
+        work.join("dropped.dst"),
+        r##"from graphics import App, Scene, Step, Command, Dropped, scene, save
+from browser import PickedFile
+
+enum Msg {
+    Drop { dropped: Dropped }
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    scene()
+}
+
+fun shown(file: PickedFile) -> String {
+    "{file.name}|{file.path}|{file.bytes.length()}"
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Drop { dropped } => {
+            listed = dropped.files.map(shown).join("\n")
+            Step(state + 1, [save("dropped", "{dropped.at.x} {dropped.at.y}\n{listed}")])
+        }
+    }
+}
+
+fun dropped(given: Dropped) -> Msg {
+    Msg.Drop(given)
+}
+
+App(0, draw, update, width = 20, height = 20, on_drop = dropped).start()
+"##,
+    )
+    .unwrap();
+    let data = work.join("data");
+    let notes = work.join("notes.txt");
+    let tabbed = work.join("tab\tname.txt");
+    // A folder and a missing file are left out.
+    let dropping = format!(
+        "12;7;{};{};{};{}",
+        notes.display(),
+        work.display(),
+        work.join("missing").display(),
+        tabbed.display()
+    );
+    let variables = [
+        ("DESTRIER_APP_DATA", data.as_path()),
+        ("DESTRIER_DROP_CAPTURE", Path::new(&dropping)),
+    ];
+    if capture_with(&work, "dropped.dst", 1, &variables).is_none() {
+        return;
+    }
+    assert_eq!(
+        std::fs::read_to_string(data.join("dropped")).unwrap(),
+        format!(
+            "12.0 7.0\nnotes.txt|{}|11\ntab name.txt|{}|1",
+            notes.display(),
+            work.join("tab name.txt").display()
+        )
+    );
+}
+
+#[test]
+fn files_dropped_on_a_widgets_window_are_read() {
+    let work = work("drop-ui");
+    std::fs::write(work.join("notes.txt"), "first notes").unwrap();
+    std::fs::write(
+        work.join("dropped.dst"),
+        r##"from ui import App, Ui, Step, PickedFile, column, text, save
+
+enum Msg {
+    Dropped { files: List<PickedFile> }
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    column {
+        text("Drop here")
+    }
+}
+
+fun named(file: PickedFile) -> String {
+    "{file.name} {file.bytes.length()}"
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Dropped { files } => Step(state + 1, [save("dropped", files.map(named).join(","))])
+    }
+}
+
+fun dropped(files: List<PickedFile>) -> Msg {
+    Msg.Dropped(files)
+}
+
+App(0, view, update, on_drop = dropped).start()
+"##,
+    )
+    .unwrap();
+    let data = work.join("data");
+    let dropping = format!("5;5;{}", work.join("notes.txt").display());
+    let variables = [
+        ("DESTRIER_APP_DATA", data.as_path()),
+        ("DESTRIER_DROP_CAPTURE", Path::new(&dropping)),
+    ];
+    if capture_with(&work, "dropped.dst", 1, &variables).is_none() {
+        return;
+    }
+    assert_eq!(
+        std::fs::read_to_string(data.join("dropped")).unwrap(),
+        "notes.txt 11"
+    );
 }

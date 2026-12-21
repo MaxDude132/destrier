@@ -155,6 +155,7 @@ The browser module's HTML elements (`div`, `h1`, `p`, `button`, `a`, `input`...)
 | `set_meta(name, content)` | Sets the head's `<meta>` tag named `name` (`description`, or `og:image` and the other Open Graph properties), adding it if there is none |
 | `language(code)` | Sets the `lang` of the page's `<html>` (`"fr"`, `"pt-BR"`), for a site whose URLs name the language; the HTML rendered ahead (below) gets it too. Without it the page keeps its `Head`'s `language` |
 | `play(file)`, `stop(channel)`, `volume(level)` | Sounds, from the [sound](sound.md) module: played once the person has clicked or pressed a key |
+| `open_socket(url, on_event, protocols = [])`, `send_socket(url, text)`, `close_socket(url, code = 1000, reason = "")` | A websocket, named by its URL (`/chat` is the page's server, `ws://` and `wss://` URLs as they are): `on_event` gets each `SocketEvent`, `Opened { protocol }`, `Received { text }`, `ReceivedBytes { bytes }` and lastly `Closed { code, reason }` (1006 when the connection failed or was lost). Texts sent before it opened go out once it has; opening the same URL again replaces the socket. See [Websockets](#websockets) |
 | `status(code)` | The HTTP status of the page's HTML when a server or the build renders it ahead (`status(404)` for a post that does not exist); nothing in the browser. See [Status and redirects](#status-and-redirects) |
 
 `Fetched` has `ok()` (a 2xx status) and `json()` (the body as a `Json` value); to read the body into your own classes use `parse<T>(reply.body)` from the [json](json.md) module. A request that got no answer at all (no network) has status 0 and the reason in `problem`.
@@ -205,6 +206,51 @@ column
   text "Hello"
   button [clickable]
     text "Another"
+```
+
+### Websockets
+
+A websocket keeps a connection to the server open both ways: `open_socket` opens it and `on_event` turns what happens on it into messages, as `fetch`'s `done` does. A browser sends no headers of a program's own on a websocket, so a token goes in the URL's query. The server side is the [server](server.md)'s `@app.websocket` routes; a program outside a page uses [`http.WebSocket`](http.md#websocket-a-connection-both-ways).
+
+```destrier
+from ui import Step, SocketEvent, Ui, App, open_socket, send_socket, button, column
+
+enum Msg {
+    Join
+    Heard { event: SocketEvent }
+}
+
+fun view(shown: String) -> Ui<Msg> {
+    column {
+        shown
+        button("Join", on_click = Msg.Join)
+    }
+}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Join => Step("joining", [open_socket("/chat", Msg.Heard), send_socket("/chat", "hello")])
+        Msg.Heard { event } => match event {
+            SocketEvent.Opened { protocol } => Step("open")
+            SocketEvent.Received { text } => Step("heard {text}")
+            SocketEvent.ReceivedBytes { bytes } => Step("heard {bytes.length()} bytes")
+            SocketEvent.Closed { code, reason } => Step("closed {code}")
+        }
+    }
+}
+
+page = App("", view, update).test()
+joined = page.send(Msg.Join)
+print(joined.run.length())
+print(joined.send(Msg.Heard(SocketEvent.Received("hi"))).ui_text())
+```
+
+```text output
+2
+column
+  text "heard hi"
+  button [clickable]
+    text "Join"
 ```
 
 ## The page's head
@@ -346,6 +392,7 @@ fun update(blog: Blog, message: Msg) -> Step<Blog, Msg> {
 app.start()
 ```
 
+- **Values in the path** are read with the view's parameter types: `String`, `Int`, `Float`, `Bool` or `Uuid` (`@app.route("/orders/{id}")` with `id: Uuid`). A last part taken as `List<String>` gets **the rest of the path**, one part or more, each decoded: `@app.route("/docs/{page}")` with `page: List<String>` shows `/docs/guide/install` with `page` as `["guide", "install"]`, and `url_for(docs, page = ["guide", "install"])` gives that URL back. Only the last part can take a list; the route's `Location.route` shows it as `"/docs/\{page...}"`, and its `params` hold the rest as it is in the URL.
 - **The view of a URL** is its route's. When no route matches, or a value does not fit its type (`/archive/abc` for an `Int`), the page shows the `view` given to `App` (here `not_found`). A page without routes shows its `view` at every URL, as before.
 - **Links** are `link` widgets: a click on a link to one of the page's own URLs changes the page without loading it again, and so do the browser's Back and Forward buttons. Links to other URLs (the server's `/docs`, another site, `target="_blank"`, a click with Ctrl or ⌘) load as usual, and a link to a `#fragment` of the same page scrolls to it. After a change of page, the page scrolls to the top, or to the URL's fragment.
 - **`url_for(view, name = value)`** gives a route's URL from its values: `url_for(post, slug = "hello-world")` is `/blog/hello-world`, and values other than the path's go in the query. It is checked when the program is built: a function that is no route, a name the route does not have, or a `{name}` of the path left out is an error. Values are encoded for the URL (`a b` becomes `a%20b`).
@@ -539,7 +586,7 @@ Rendering ahead has limits worth knowing:
 
 A page runs in the browser's sandbox, on one thread, so:
 
-- The modules that need the computer the program runs on are **build-time errors** in a page: `files`, `system`, `sql`, `server`, `http`, `security`, `mail`, `storage`, `hashing` and `uuid`. Ask a server instead, with `fetch`. `regex` works in pages, to check what is typed as it is typed.
+- The modules that need the computer the program runs on are **build-time errors** in a page: `files`, `system`, `sql`, `server`, `http`, `security`, `mail`, `storage` and `hashing`. Ask a server instead, with `fetch`. `uuid` works in pages (`Uuid.random()` takes the browser's randomness). `regex` works in pages, to check what is typed as it is typed.
 - Everything else works: text, lists, maps and sets, `json`, `random` (seeded from the browser's random source), `path`, and `time` (`now()` reads the browser's clock; named time zones are not available, since they are read from the system's files).
 - `print` writes to the browser's console, and a panic shows its message at the bottom of the page and in the console; the page keeps its last state and keeps answering events.
 - Statements still run as soon as their inputs are ready, in the same order rules as anywhere else, but on one thread: there are no worker threads in a page.

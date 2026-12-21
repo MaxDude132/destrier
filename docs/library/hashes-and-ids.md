@@ -76,4 +76,4 @@ true
 not a UUID: "order 12"
 ```
 
-`Uuid` is not available in browser pages yet: a page reads a UUID from JSON as a `String`.
+`Uuid` works in browser pages too: `Uuid.random()` and `Uuid.time_ordered()` take the browser's randomness, a page reads a `Uuid` field from JSON as the server writes it, and a page route can take one from its path (`@app.route("/orders/{id}")` with `id: Uuid`, see [routes](browser.md#pages-and-links-routes)).

@@ -60,9 +60,11 @@ from graphics import Color,
     GradientShape,
     DropShadow
 from graphics import canvas as web_canvas
-from graphics import App as Window, Step as Moved, Command as Order, Align as Lined, Key, Every, KeyPress
+from graphics import App as Window, Step as Moved, Command as Order, Align as Lined, Key, Every, KeyPress, Dropped
 from browser import Html, Attribute, Handler, Page, PageRoute, PageTest, Location, Head, HeadTag
-from browser import Step, Command, Fetched, FormProblem, url_for, html_text
+from browser import Step, Command, Fetched, FormProblem, PickedFile, url_for, html_text
+from browser import on_drop as drop_attribute
+from browser import SocketEvent, open_socket, send_socket, close_socket
 from browser import fetch, upload, after, save, load, remove, persist, persisted, title, language
 from browser import notify_at, cancel_notification, notifications_allowed, ask_notifications
 from browser import go, replace, back
@@ -1707,6 +1709,11 @@ class App<S, M> {
     // Android's back button or gesture: with `on_back`, it sends this
     // message instead of leaving the app (see `graphics`'s `App.on_back`).
     on_back: M? = none
+    // Files dropped on the app from the system (a file manager, the
+    // desktop), read whole: their names, their paths (none in a page) and
+    // their bytes. In a page, the app's outermost element has the class
+    // `dragging` while files are dragged over it. Not on phones.
+    on_drop: ((List<PickedFile>) -> M)? = none
 
     // Shows the app and runs it until it is closed.
     fun start() -> () {
@@ -1725,12 +1732,12 @@ class App<S, M> {
     fun page() -> Page<S, M> {
         shown_app = self
         fun shown(state: S) -> Html<M> {
-            web_root(shown_app.view(state), shown_app.theme, shown_app.dark_theme)
+            dropped_on(web_root(shown_app.view(state), shown_app.theme, shown_app.dark_theme), shown_app.on_drop)
         }
         fun routed(route: Route<S, M>) -> PageRoute<S, M> {
             fun show(state: S, location: Location) -> Html<M>? {
                 found = route.show(state, location)
-                found? { web_root(found, shown_app.theme, shown_app.dark_theme) } else { none }
+                found? { dropped_on(web_root(found, shown_app.theme, shown_app.dark_theme), shown_app.on_drop) } else { none }
             }
             PageRoute(route.path, show)
         }
@@ -1768,6 +1775,15 @@ class AppTest<S, M> {
         match self.app.on_back {
             none => self
             message => self.send(message)
+        }
+    }
+
+    // The app after `files` were dropped on it (`on_drop`; unchanged
+    // without it).
+    fun drop(files: List<PickedFile>) -> AppTest<S, M> {
+        match self.app.on_drop {
+            none => self
+            make => self.send(make(files))
         }
     }
 
@@ -1926,6 +1942,27 @@ class WindowTest<S, M> {
     // What was asked of the video and sound players, in order: "play
     // https://...", "pause /intro.mp4", "seek /intro.mp4 12.5".
     players: List<String> = []
+    // What was asked of websockets, in order: "open wss://...", "send
+    // wss://... text", "close wss://..." (see `socket_event`).
+    sockets: List<String> = []
+    // The sockets open, by URL, for `socket_event`.
+    open_sockets: Map<String, Order<Felt<M>>> = Map()
+
+    // The window after the socket opened at `url` told `event` (as the
+    // runtime does when the server answers): `socket_event(url,
+    // SocketEvent.Received("hi"))`. Unchanged when no socket is open there.
+    fun socket_event(url: String, event: SocketEvent) -> WindowTest<S, M> {
+        match self.open_sockets.get(url) {
+            Order.OpenSocket { on_event, .. } => {
+                rest = match event {
+                    SocketEvent.Closed { .. } => self.open_sockets.without(url)
+                    _ => self.open_sockets
+                }
+                self.with(open_sockets = rest).felt(on_event(event))
+            }
+            _ => self
+        }
+    }
 
     // The window after the player of `source` told how it is doing (as
     // the runtime does a few times a second while it plays).
@@ -2066,6 +2103,12 @@ class WindowTest<S, M> {
                 Order.Fetch { .. } => sofar.with(fetches = sofar.fetches.append(order))
                 Order.Download { .. } => sofar.with(fetches = sofar.fetches.append(order))
                 Order.Open { url } => sofar.with(opened = sofar.opened.append(url))
+                Order.OpenSocket { url, .. } => sofar.with(
+                    sockets = sofar.sockets.append("open {url}"),
+                    open_sockets = sofar.open_sockets.with(url, order),
+                )
+                Order.SendSocket { url, text } => sofar.with(sockets = sofar.sockets.append("send {url} {text}"))
+                Order.CloseSocket { url, .. } => sofar.with(sockets = sofar.sockets.append("close {url}"))
                 Order.Media { action, id, url, seconds, .. } => {
                     asked = if action == "play" { "play {url}" } else if action == "seek" { "seek {id} {seconds}" } else { "{action} {id}" }
                     sofar.with(players = sofar.players.append(asked))
@@ -2371,6 +2414,17 @@ fun web_root<M>(ui: Ui<M>, theme: Theme, dark: Theme?) -> Html<M> {
     css = base_css(theme, dark) + rules.join("")
     sheet: Html<M> = Html.UnsafeHtml("style", [], css)
     Html.Element("div", [Attribute.Property("class", "ui-root")], [sheet, lowered.html])
+}
+
+// The app's outermost element, taking dropped files when the app does.
+private fun dropped_on<M>(html: Html<M>, make: ((List<PickedFile>) -> M)?) -> Html<M> {
+    match make {
+        none => html
+        given => match html {
+            Html.Element { tag, attributes, children } => Html.Element(tag, attributes.append(drop_attribute(given)), children)
+            _ => html
+        }
+    }
 }
 
 // A widget as a piece of a page that is not an app, such as a cell of the
@@ -3346,6 +3400,16 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
         none => none
         message => of_app(app, Felt.Message(message))
     }
+    fun dropped(given: Dropped) -> Felt<M> {
+        match app.on_drop {
+            none => Felt.Started
+            make => of_app(app, Felt.Message(make(given.files)))
+        }
+    }
+    dropping: ((Dropped) -> Felt<M>)? = match app.on_drop {
+        none => none
+        _ => dropped
+    }
     window = Window(
         first,
         draw,
@@ -3372,6 +3436,7 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
         on_composing = composing,
         on_access = accessed,
         on_back = backed,
+        on_drop = dropping,
     )
     window.start()
 }
@@ -4525,6 +4590,22 @@ private fun obeyed<S, M>(
             }
             Command.After { milliseconds, message } => with(
                 Order.After(milliseconds, Felt.Message(message), 0),
+            )
+            // A path reaches `App(server = ...)`, as a fetch does.
+            Command.OpenSocket { url, protocols, on_event } => {
+                fun heard(event: SocketEvent) -> Felt<M> {
+                    Felt.Message(on_event(event))
+                }
+                if url.starts_with("/") && app.server.is_empty() {
+                    problem = "`{url}` is a path: in a window, `App(server = ...)` says where paths go"
+                    with(Order.Send(heard(SocketEvent.Closed(1006, problem))))
+                } else {
+                    with(Order.OpenSocket(server_url(app.server, url), protocols, heard))
+                }
+            }
+            Command.SendSocket { url, text } => with(Order.SendSocket(server_url(app.server, url), text))
+            Command.CloseSocket { url, code, reason } => with(
+                Order.CloseSocket(server_url(app.server, url), code, reason),
             )
             Command.Save { key, value } => with(Order.Save(key, value))
             Command.Load { key, done } => with(Order.Load(key, felt_of(done)))

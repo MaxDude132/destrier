@@ -1,5 +1,7 @@
 // A page with routes, for tests/browser.rs: links, `go`, Back and Forward,
-// a deep link, `opened` and a URL no route matches.
+// a deep link, `opened`, a URL no route matches, a `{rest...}` route and
+// a Uuid in the path.
+from uuid import Uuid
 from ui import Step, Location, App, Ui, url_for, go, back, heading, paragraph, link, button, column
 
 enum Msg {
@@ -23,6 +25,7 @@ fun home(blog: Blog) -> Ui<Msg> {
         paragraph("visits {blog.visits} at {blog.route}")
         link("Hello", to = url_for(post, slug = "hello world"))
         link("2024", to = url_for(archive, year = 2024, page = 2))
+        link("Guide", to = url_for(docs, path = ["guide", "start here"]))
         link("Elsewhere", to = "/elsewhere")
         link("Outside", to = "https://example.com/")
         link("Notes", to = "#notes")
@@ -47,6 +50,19 @@ fun archive(blog: Blog, year: Int, page: Int = 1) -> Ui<Msg> {
         heading("Archive {year}, page {page}")
         link("Home", to = url_for(home))
     }
+}
+
+@app.route("/docs/{path}")
+fun docs(blog: Blog, path: List<String>) -> Ui<Msg> {
+    column {
+        heading("Docs: {path.join(" - ")}")
+        link("Home", to = url_for(home))
+    }
+}
+
+@app.route("/items/{id}")
+fun item(blog: Blog, id: Uuid) -> Ui<Msg> {
+    heading("Item v{id.version()}")
 }
 
 fun missing(blog: Blog) -> Ui<Msg> {
