@@ -436,6 +436,12 @@ Links to paths of the app (`/about`) change the app's URL as in a page: routes, 
 
 Italic text leans (the window's font has no italic face). A widget's `tooltip` shows in a small dark box under the pointer once it rests on the widget for 600 milliseconds, and goes when the pointer leaves. A `menu` among another menu's items shows as an item with an arrow and opens its list beside it, the outer one staying open; choosing an item closes both. Input methods for languages typed in several keystrokes (Chinese, Japanese, Korean) work in text fields: what one composes shows at the caret, underlined, until it is typed, and the window tells the system where the field is, so that the list of candidates shows by it. The window's own font covers Latin, Greek and Cyrillic: other scripts need their characters in a font of the app.
 
+### Files
+
+`open_files(Msg.Opened, kinds = ["csv"], many = false)` lets the person choose files to open: the system's dialog in a window, the browser's file picker in a page (browsers open it only right after a click or a key). The message gets a `List<PickedFile>`, empty when they cancelled. `save_file(name, bytes, Msg.Saved)` saves a file: in a window through the system's dialog to save (`false` when cancelled), in a page as a download named `name`. An `AppTest`'s `choose_files(files)` and `confirm_save(saved = true)` answer the dialog the last update asked for.
+
+`App(..., on_drop = Msg.Dropped)` takes files dropped on the app from a file manager or the desktop, in a window and in a page: the message gets a `List<PickedFile>`, each with its `name`, its `bytes` (read whole) and, in a window, its full `path` (`""` in a page, where the browser gives none). In a page the app's outermost element has the class `dragging` while files are dragged over it. An `AppTest`'s `drop(files)` sends it (`PickedFile("notes.txt", "hello".to_bytes())`). Phones send none.
+
 ### On phones
 
 Bundled for [Android or iOS](../tools/phones.md), the app fills the screen, and its widgets stay inside the screen's safe area (out of the status bar, the notch and the home indicator) while its background fills it all. `App(..., on_back = Msg.Back)` takes Android's back button: it sends that message instead of leaving the app (an `AppTest`'s `back()` sends it). `notify_at(id, at, title, body)`, `cancel_notification(id)`, `notifications_allowed(done)` and `ask_notifications(done)` schedule local notifications, shown while the app is not running too; in a page they show while it is open.

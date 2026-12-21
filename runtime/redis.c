@@ -785,6 +785,180 @@ static void rd_give_back(const char *url, Redis *redis, bool broken) {
     rd_close(redis);
 }
 
+// ----- Clusters ------------------------------------------------------------------------
+//
+// A Redis Cluster splits its keys into 16384 slots, each kept by one node,
+// and answers a command for a key it does not keep with "MOVED <slot>
+// <host>:<port>". The client starts from the URL it was given; the first
+// MOVED marks that URL as a cluster's, and from then on each slot learned
+// sends its keys straight to their node. A node's URL is the given URL with
+// its host and port changed, so the sign-in and options carry over. "ASK"
+// (a slot being moved) is followed once, after ASKING, without learning.
+
+typedef struct RdCluster {
+    char *url;
+    // The node URL of each slot learned, NULL when not known yet; the
+    // texts belong to `nodes`.
+    const char *slots[16384];
+    char **nodes;
+    size_t node_count;
+    struct RdCluster *next;
+} RdCluster;
+
+static pthread_mutex_t rd_clusters_lock = PTHREAD_MUTEX_INITIALIZER;
+static RdCluster *rd_clusters = NULL;
+
+static unsigned rd_crc16(const char *bytes, size_t length) {
+    unsigned crc = 0;
+    for (size_t i = 0; i < length; i++) {
+        crc ^= (unsigned)(unsigned char)bytes[i] << 8;
+        for (int bit = 0; bit < 8; bit++) {
+            crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) : (crc << 1);
+            crc &= 0xFFFF;
+        }
+    }
+    return crc;
+}
+
+// The slot of a key: of the text between its first { and the next } when
+// that is not empty (a hash tag: keys sharing it share a slot).
+static unsigned rd_slot(const char *key, size_t length) {
+    const char *open = memchr(key, '{', length);
+    if (open != NULL) {
+        size_t after = (size_t)(open - key) + 1;
+        const char *close = memchr(open + 1, '}', length - after);
+        if (close != NULL && close > open + 1) {
+            return rd_crc16(open + 1, (size_t)(close - open - 1)) % 16384;
+        }
+    }
+    return rd_crc16(key, length) % 16384;
+}
+
+// `url` with its host and port replaced by `node` ("host:port").
+static char *rd_node_url(const char *url, const char *node, size_t node_length) {
+    const char *rest = strstr(url, "://");
+    rest = rest != NULL ? rest + 3 : url;
+    const char *end = rest + strcspn(rest, "/?");
+    const char *host = rest;
+    for (const char *each = rest; each < end; each++) {
+        if (*each == '@') {
+            host = each + 1;
+        }
+    }
+    RdBytes out = {0};
+    rd_add(&out, url, (size_t)(host - url));
+    rd_add(&out, node, node_length);
+    rd_add(&out, end, strlen(end));
+    rd_add(&out, "", 1);
+    return out.bytes;
+}
+
+// The cluster `url` is the given URL of, or one of the nodes of.
+static RdCluster *rd_cluster_of(const char *url, bool make) {
+    for (RdCluster *cluster = rd_clusters; cluster != NULL; cluster = cluster->next) {
+        if (strcmp(cluster->url, url) == 0) {
+            return cluster;
+        }
+        for (size_t i = 0; i < cluster->node_count; i++) {
+            if (strcmp(cluster->nodes[i], url) == 0) {
+                return cluster;
+            }
+        }
+    }
+    if (!make) {
+        return NULL;
+    }
+    RdCluster *cluster = calloc(1, sizeof *cluster);
+    if (cluster == NULL) {
+        out_of_memory();
+    }
+    cluster->url = rd_copy(url, strlen(url));
+    cluster->next = rd_clusters;
+    rd_clusters = cluster;
+    return cluster;
+}
+
+// The URL to send a command on `key` to: its slot's node, once learned.
+// A copy, to free.
+static char *rd_route(const char *url, const char *key, size_t length) {
+    pthread_mutex_lock(&rd_clusters_lock);
+    RdCluster *cluster = rd_cluster_of(url, false);
+    const char *node = cluster != NULL ? cluster->slots[rd_slot(key, length)] : NULL;
+    char *routed = rd_copy(node != NULL ? node : url, strlen(node != NULL ? node : url));
+    pthread_mutex_unlock(&rd_clusters_lock);
+    return routed;
+}
+
+// Reads a "MOVED <slot> <host>:<port>" or "ASK ..." error: the node's URL
+// (a copy, to free), the slot learned when it moved; NULL for any other
+// reply.
+static char *rd_redirect(const char *url, RdReply *reply, bool *ask) {
+    if (reply == NULL || reply->kind != '-') {
+        return NULL;
+    }
+    const char *text = reply->text;
+    size_t skip;
+    if (strncmp(text, "MOVED ", 6) == 0) {
+        *ask = false;
+        skip = 6;
+    } else if (strncmp(text, "ASK ", 4) == 0) {
+        *ask = true;
+        skip = 4;
+    } else {
+        return NULL;
+    }
+    char *stop = NULL;
+    long slot = strtol(text + skip, &stop, 10);
+    if (stop == text + skip || *stop != ' ' || slot < 0 || slot >= 16384) {
+        return NULL;
+    }
+    const char *node = stop + 1;
+    size_t node_length = strcspn(node, " \r\n");
+    if (node_length == 0) {
+        return NULL;
+    }
+    // "host:port" may come as ":port" (the node does not know its address):
+    // the host of the URL then.
+    char *found;
+    if (node[0] == ':') {
+        RdAddress address;
+        char *invalid = rd_address_parse(url, &address);
+        char *full = rd_format("%s%.*s", invalid == NULL ? address.host : "localhost",
+                               (int)node_length, node);
+        free(invalid);
+        rd_address_free(&address);
+        found = rd_node_url(url, full, strlen(full));
+        free(full);
+    } else {
+        found = rd_node_url(url, node, node_length);
+    }
+    if (!*ask) {
+        pthread_mutex_lock(&rd_clusters_lock);
+        RdCluster *cluster = rd_cluster_of(url, true);
+        const char *kept = NULL;
+        for (size_t i = 0; i < cluster->node_count; i++) {
+            if (strcmp(cluster->nodes[i], found) == 0) {
+                kept = cluster->nodes[i];
+            }
+        }
+        if (kept == NULL) {
+            cluster->nodes = realloc(cluster->nodes, (cluster->node_count + 1) * sizeof(char *));
+            if (cluster->nodes == NULL) {
+                out_of_memory();
+            }
+            kept = cluster->nodes[cluster->node_count++] = rd_copy(found, strlen(found));
+        }
+        cluster->slots[slot] = kept;
+        pthread_mutex_unlock(&rd_clusters_lock);
+    }
+    return found;
+}
+
+// A clearer text for a cluster's refusal of keys in different slots.
+static const char *rd_cross_slot =
+    "the keys of one atomic block are kept by different nodes of the Redis Cluster: give "
+    "them a shared {tag} in their names (Cart:{5}, Seen:{5}) so they share a slot";
+
 // ----- Answers for Destrier ------------------------------------------------------------
 //
 // A command's answer is a list of texts: "ok" and the reply, "held" (a write
@@ -1056,8 +1230,14 @@ static bool redis_group_prepare(Group *group) {
                     sent = false;
                     break;
                 }
-                if (reply->kind == '-' && problem == NULL) {
-                    problem = rd_copy(reply->text, reply->length);
+                if (reply->kind == '-') {
+                    // Every slot a cluster says is elsewhere is learned
+                    // at once, so that one more run is enough.
+                    bool ask = false;
+                    free(rd_redirect(url, reply, &ask));
+                    if (problem == NULL) {
+                        problem = rd_copy(reply->text, reply->length);
+                    }
                 }
                 if (i == count + 1) {
                     exec = reply;
@@ -1072,12 +1252,19 @@ static bool redis_group_prepare(Group *group) {
                                       "group's writes were sent; they may not have been made",
                                       url));
             }
-            if (exec->kind == '_') {
+            bool moved = problem != NULL &&
+                         (strncmp(problem, "MOVED ", 6) == 0 || strncmp(problem, "ASK ", 4) == 0);
+            if (moved) {
+                // A cluster's slot is elsewhere: learned, and the group runs
+                // again (nothing of this transaction was made).
+                conflict = true;
+            } else if (exec->kind == '_') {
                 conflict = true;
             } else if (exec->kind == '-') {
+                bool cross = problem != NULL && strncmp(problem, "CROSSSLOT", 9) == 0;
                 char *message =
                     rd_format("redis: an atomic group's writes were refused: %s",
-                              problem != NULL ? problem : exec->text);
+                              cross ? rd_cross_slot : problem != NULL ? problem : exec->text);
                 rd_reply_free(exec);
                 free(problem);
                 raise_panic(message);
@@ -1131,21 +1318,60 @@ static void rd_reserved_end(bool broken) {
     rd_reserved_url = NULL;
 }
 
+// One command and its reply, on a connection of the pool, following a
+// cluster's redirects; `wait_ms`, when not 0, is how long to wait for the
+// reply (a waiting pop). NULL and `failure` set when it cannot.
+static RdReply *rd_exchange(const char *url, RdWords *words, int wait_ms, char **failure) {
+    char *target = rd_copy(url, strlen(url));
+    bool asking = false;
+    for (int hop = 0;; hop++) {
+        Redis *redis = rd_take(target, failure);
+        if (redis == NULL) {
+            free(target);
+            return NULL;
+        }
+        int timeout = redis->timeout_ms;
+        if (wait_ms > 0) {
+            redis->timeout_ms = wait_ms;
+        }
+        if (asking) {
+            rd_queue(redis, 1, (const char *const[]){"ASKING"}, NULL);
+        }
+        rd_queue(redis, words->count, words->words, words->lengths);
+        RdReply *asked = asking && rd_flush(redis) ? rd_read(redis) : NULL;
+        bool sent = asking ? asked != NULL : rd_flush(redis);
+        rd_reply_free(asked);
+        RdReply *reply = sent ? rd_read(redis) : NULL;
+        redis->timeout_ms = timeout;
+        if (reply == NULL) {
+            rd_give_back(target, redis, true);
+            free(target);
+            *failure = rd_copy("the connection to Redis broke", 29);
+            return NULL;
+        }
+        rd_give_back(target, redis, false);
+        bool ask = false;
+        char *node = hop < 5 ? rd_redirect(url, reply, &ask) : NULL;
+        if (node == NULL) {
+            free(target);
+            return reply;
+        }
+        rd_reply_free(reply);
+        free(target);
+        target = node;
+        asking = ask;
+    }
+}
+
 // One command on a connection of the pool.
 static List *rd_once(const char *url, RdWords *words, const TypeInfo *info) {
     char *failure = NULL;
-    Redis *redis = rd_take(url, &failure);
-    if (redis == NULL) {
+    RdReply *reply = rd_exchange(url, words, 0, &failure);
+    if (reply == NULL) {
         List *answer = rd_failure(info, failure);
         free(failure);
         return answer;
     }
-    RdReply *reply = rd_call(redis, words->count, words->words, words->lengths);
-    if (reply == NULL) {
-        rd_give_back(url, redis, true);
-        return rd_failure(info, "the connection to Redis broke");
-    }
-    rd_give_back(url, redis, false);
     List *answer = rd_answer(info, "ok", reply);
     rd_reply_free(reply);
     return answer;
@@ -1174,6 +1400,16 @@ static List *rd_watched_read(const char *url, RdWords *words, const TypeInfo *in
         watching->broken = true;
         return rd_failure(info, "the connection to Redis broke");
     }
+    bool ask = false;
+    char *node = rd_redirect(url, reply, &ask);
+    if (node != NULL && !ask) {
+        // The slot moved: read it, watched, where it is now.
+        rd_reply_free(reply);
+        List *answer = rd_watched_read(node, words, info);
+        free(node);
+        return answer;
+    }
+    free(node);
     List *answer = rd_answer(info, "ok", reply);
     rd_reply_free(reply);
     return answer;
@@ -1194,20 +1430,42 @@ List *destrier_redis_run(String *target, String *operation, String *url, List *w
     const char *op = operation->bytes;
     Group *group = current_group;
     List *answer;
+    // On a cluster, the node that keeps the key (its second word).
+    char *routed = command.count >= 2 && strcmp(op, "raw") != 0
+                       ? rd_route(url->bytes, command.words[1], command.lengths[1])
+                       : rd_copy(url->bytes, (size_t)url->length);
+    if (strcmp(op, "wait") == 0) {
+        // A waiting pop (BLPOP key seconds): at once, even inside a group,
+        // its reply awaited a little longer than the pop waits.
+        char *failure = NULL;
+        double seconds = command.count >= 3 ? strtod(command.words[command.count - 1], NULL) : 0;
+        int wait_ms = (int)(seconds * 1000) + 10000;
+        RdReply *reply = rd_exchange(routed, &command, wait_ms, &failure);
+        if (reply == NULL) {
+            answer = rd_failure(info, failure);
+            free(failure);
+        } else {
+            answer = rd_answer(info, "ok", reply);
+            rd_reply_free(reply);
+        }
+        free(routed);
+        rd_words_free(&command);
+        return answer;
+    }
     if (strcmp(op, "raw") == 0 || strcmp(op, "peek") == 0 ||
         (group == NULL && (strcmp(op, "read") == 0 || strcmp(op, "write") == 0))) {
-        answer = rd_once(url->bytes, &command, info);
+        answer = rd_once(routed, &command, info);
     } else if (group != NULL && (strcmp(op, "write") == 0 || strcmp(op, "swap") == 0)) {
-        rd_hold(group, url->bytes, &command);
+        rd_hold(group, routed, &command);
         answer = rd_answer(info, "held", NULL);
     } else if (group != NULL) {
         // "read" and "watch".
-        answer = command.count >= 2 ? rd_watched_read(url->bytes, &command, info)
-                                    : rd_once(url->bytes, &command, info);
+        answer = command.count >= 2 ? rd_watched_read(routed, &command, info)
+                                    : rd_once(routed, &command, info);
     } else if (strcmp(op, "watch") == 0) {
         rd_reserved_end(false);
         char *failure = NULL;
-        Redis *redis = rd_take(url->bytes, &failure);
+        Redis *redis = rd_take(routed, &failure);
         if (redis == NULL) {
             answer = rd_failure(info, failure);
             free(failure);
@@ -1219,29 +1477,30 @@ List *destrier_redis_run(String *target, String *operation, String *url, List *w
             RdReply *reply = watched != NULL ? rd_read(redis) : NULL;
             rd_reply_free(watched);
             if (reply == NULL) {
-                rd_give_back(url->bytes, redis, true);
+                rd_give_back(routed, redis, true);
                 answer = rd_failure(info, "the connection to Redis broke");
             } else {
                 rd_reserved = redis;
-                rd_reserved_url = rd_copy(url->bytes, (size_t)url->length);
+                rd_reserved_url = rd_copy(routed, strlen(routed));
                 answer = rd_answer(info, "ok", reply);
                 rd_reply_free(reply);
             }
         }
     } else if (strcmp(op, "swap") == 0) {
         Redis *redis = rd_reserved;
-        if (redis == NULL || strcmp(rd_reserved_url, url->bytes) != 0) {
+        if (redis == NULL || strcmp(rd_reserved_url, routed) != 0) {
             rd_reserved_end(false);
             char *failure = NULL;
-            redis = rd_take(url->bytes, &failure);
+            redis = rd_take(routed, &failure);
             if (redis == NULL) {
                 answer = rd_failure(info, failure);
                 free(failure);
                 rd_words_free(&command);
+                free(routed);
                 return answer;
             }
             rd_reserved = redis;
-            rd_reserved_url = rd_copy(url->bytes, (size_t)url->length);
+            rd_reserved_url = rd_copy(routed, strlen(routed));
         }
         rd_queue(redis, 1, (const char *const[]){"MULTI"}, NULL);
         rd_queue(redis, command.count, command.words, command.lengths);
@@ -1269,6 +1528,7 @@ List *destrier_redis_run(String *target, String *operation, String *url, List *w
         answer = rd_failure(info, "unknown operation");
     }
     rd_words_free(&command);
+    free(routed);
     return answer;
 }
 
@@ -1388,6 +1648,160 @@ Generator *destrier_redis_listen(String *target, String *url, String *key, const
     listen->url = rd_copy(url->bytes, (size_t)url->length);
     listen->key = rd_copy(key->bytes, (size_t)key->length);
     return &listen->generator;
+}
+
+// ----- Streams followed ----------------------------------------------------------------
+//
+// A stream's `follow`: a connection of its own waits (XREAD BLOCK) for the
+// entries after the last one given, and gives each as "<id>\n<value>". It
+// connects again, once a second, when it breaks, going on after the last
+// id it gave.
+
+typedef struct RdFollow {
+    Generator generator;
+    char *url;
+    char *key;
+    char *after;
+} RdFollow;
+
+typedef struct RdFollowIterator {
+    Iterator iterator;
+    char *url;
+    char *key;
+    char *last;
+    Redis *redis;
+    bool told;
+    RdReply *batch;  // the entries read, given one by one
+    size_t next;
+} RdFollowIterator;
+
+static void rd_follow_drop(Object *object) {
+    RdFollow *follow = (RdFollow *)object;
+    free(follow->url);
+    free(follow->key);
+    free(follow->after);
+}
+
+static void rd_follow_iterator_drop(Object *object) {
+    RdFollowIterator *iterator = (RdFollowIterator *)object;
+    rd_close(iterator->redis);
+    rd_reply_free(iterator->batch);
+    free(iterator->url);
+    free(iterator->key);
+    free(iterator->last);
+}
+
+static bool rd_follow_next(Iterator *iterator, void *out) {
+    RdFollowIterator *following = (RdFollowIterator *)iterator;
+    fflush(stdout);
+    for (;;) {
+        // The next entry of the batch: [id, [field, value, ...]].
+        while (following->batch != NULL && following->next < following->batch->count) {
+            RdReply *entry = following->batch->items[following->next++];
+            if (entry->kind != '*' || entry->count < 2 || entry->items[0]->text == NULL) {
+                continue;
+            }
+            free(following->last);
+            following->last = rd_copy(entry->items[0]->text, entry->items[0]->length);
+            RdReply *fields = entry->items[1];
+            const char *value = "";
+            size_t value_length = 0;
+            for (size_t i = 0; i + 1 < fields->count; i += 2) {
+                if (fields->items[i]->text != NULL && strcmp(fields->items[i]->text, "v") == 0 &&
+                    fields->items[i + 1]->text != NULL) {
+                    value = fields->items[i + 1]->text;
+                    value_length = fields->items[i + 1]->length;
+                }
+            }
+            RdBytes text = {0};
+            rd_add(&text, entry->items[0]->text, entry->items[0]->length);
+            rd_add(&text, "\n", 1);
+            rd_add(&text, value, value_length);
+            String *given = destrier_string_new(text.bytes != NULL ? text.bytes : "",
+                                                (int64_t)text.length);
+            free(text.bytes);
+            memcpy(out, &given, sizeof given);
+            return true;
+        }
+        rd_reply_free(following->batch);
+        following->batch = NULL;
+        following->next = 0;
+        if (following->redis == NULL) {
+            RdAddress address;
+            char *failure = rd_address_parse(following->url, &address);
+            Redis *redis = NULL;
+            if (failure == NULL) {
+                redis = rd_open(&address, &failure);
+            }
+            rd_address_free(&address);
+            if (redis == NULL) {
+                if (!following->told) {
+                    fprintf(stderr, "redis: following %s: %s; trying again every second\n",
+                            following->key, failure != NULL ? failure : "cannot connect");
+                    following->told = true;
+                }
+                free(failure);
+                sleep(1);
+                continue;
+            }
+            redis->timeout_ms = -1;
+            following->told = false;
+            following->redis = redis;
+        }
+        const char *words[8] = {"XREAD", "COUNT", "100", "BLOCK", "0", "STREAMS",
+                                following->key, following->last};
+        rd_queue(following->redis, 8, words, NULL);
+        // The reply: [[key, [entries]]], or nothing.
+        RdReply *reply = rd_flush(following->redis) ? rd_read(following->redis) : NULL;
+        if (reply == NULL) {
+            rd_close(following->redis);
+            following->redis = NULL;
+            continue;
+        }
+        if (reply->kind == '-') {
+            fprintf(stderr, "redis: following %s: %s\n", following->key, reply->text);
+            rd_reply_free(reply);
+            sleep(1);
+            continue;
+        }
+        if (reply->kind == '*' && reply->count >= 1 && reply->items[0]->kind == '*' &&
+            reply->items[0]->count >= 2) {
+            // "$" means "after what is there now": from here on, the ids read.
+            RdReply *entries = reply->items[0]->items[1];
+            reply->items[0]->items[1] = NULL;
+            reply->items[0]->count = 1;
+            following->batch = entries;
+        }
+        rd_reply_free(reply);
+    }
+}
+
+static Iterator *rd_follow_start(Generator *generator) {
+    RdFollow *follow = (RdFollow *)generator;
+    RdFollowIterator *iterator =
+        destrier_allocate(sizeof(RdFollowIterator), rd_follow_iterator_drop);
+    memset((char *)iterator + sizeof(Iterator), 0, sizeof *iterator - sizeof(Iterator));
+    iterator->iterator.next = rd_follow_next;
+    iterator->url = rd_copy(follow->url, strlen(follow->url));
+    iterator->key = rd_copy(follow->key, strlen(follow->key));
+    iterator->last = rd_copy(follow->after, strlen(follow->after));
+    return &iterator->iterator;
+}
+
+// A stream's entries after `after` ("$": those added from now on), for as
+// long as the program reads them.
+Generator *destrier_redis_follow(String *target, String *url, String *key, String *after,
+                                 const TypeInfo *info) {
+    (void)target;
+    RdFollow *follow = destrier_allocate(sizeof(RdFollow), rd_follow_drop);
+    follow->generator.start = rd_follow_start;
+    follow->generator.element = info;
+    follow->generator.pure = false;
+    char *routed = rd_route(url->bytes, key->bytes, (size_t)key->length);
+    follow->url = routed;
+    follow->key = rd_copy(key->bytes, (size_t)key->length);
+    follow->after = rd_copy(after->bytes, (size_t)after->length);
+    return &follow->generator;
 }
 
 // A channel's handler: a thread of its own subscribes and gives each

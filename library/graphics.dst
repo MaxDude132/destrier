@@ -22,7 +22,8 @@
 // elements: `canvas(scene, width, height)`, its clicks sent to the page's
 // `update`.
 
-from browser import Html, Attribute, Handler, Fetched, SocketEvent, socket_event
+from browser import Html, Attribute, Handler, Fetched, PickedFile, picked_files
+from browser import SocketEvent, socket_event
 from sound import SoundCommand, perform
 from time import Instant
 
@@ -1193,6 +1194,13 @@ class Insets {
     left: Float = 0.0
 }
 
+// Files dropped on the window or the page's canvas (see `App.on_drop`),
+// and where (the pointer's place as they were let go).
+class Dropped {
+    files: List<PickedFile>
+    at: Point
+}
+
 // A notification `notify_at` asked for (see `AppTest.scheduled`).
 class Notification {
     id: String
@@ -1261,6 +1269,10 @@ enum Command<M> {
     // Asks whether notifications may show (`ask`: asks the person when the
     // system wants it), and sends `done` of the answer.
     Notifications { ask: Bool, done: (Bool) -> M }
+    // Shows the system's dialog to open files (see `open_files`).
+    OpenFiles { kinds: List<String>, many: Bool, done: (List<PickedFile>) -> M }
+    // Shows the system's dialog to save a file (see `save_file`).
+    SaveFile { name: String, bytes: Bytes, done: (Bool) -> M }
     // Moves the scroll area `id` to `x` and `y` (each left as it is when
     // none; see `scroll_to`).
     ScrollTo { id: String, x: Float?, y: Float? }
@@ -1361,6 +1373,26 @@ fun notifications_allowed<M>(done: (Bool) -> M) -> Command<M> {
 // sends `done` of the answer. On the desktop the answer is `false`.
 fun ask_notifications<M>(done: (Bool) -> M) -> Command<M> {
     Command.Notifications(true, done)
+}
+
+// Shows the system's dialog to open a file (several with `many`), and
+// sends `done` of the files chosen, read whole (none when the person
+// cancelled). `kinds` lists the extensions offered (`["png", "jpg"]`);
+// empty, any file. In a page, the browser's file picker (asked right after
+// a click or a key, as browsers want: a page cannot open it by itself); its
+// files have no `path`. Not on phones (`done([])`).
+fun open_files<M>(done: (List<PickedFile>) -> M, kinds: List<String> = [], many: Bool = false) -> Command<M> {
+    Command.OpenFiles(kinds, many, done)
+}
+
+// Shows the system's dialog to save `bytes` as a file, `name` offered as
+// its name, writes it where the person chose, and sends `done(true)` once
+// it is written (`false` when they cancelled, or it could not be written).
+// In a page, the browser downloads it as `name` (to its downloads folder,
+// or where the person chooses, as the browser is set): `done(true)`. Not on
+// phones (`done(false)`).
+fun save_file<M>(name: String, bytes: Bytes, done: (Bool) -> M) -> Command<M> {
+    Command.SaveFile(name, bytes, done)
 }
 
 // Puts `text` on the system's clipboard (in a page, the browser's, when it
@@ -1639,6 +1671,10 @@ class App<S, M> {
     canvas_whole: Bool = true
     canvas_border: Color = Color(0.0, 0.0, 0.0)
     canvas_grow: Bool = false
+    // Files dropped on the window from the system (a file manager, the
+    // desktop), read whole: their names, their paths (none in a page) and
+    // their bytes, and where they were let go. Not on phones.
+    on_drop: ((Dropped) -> M)? = none
     // The app's other windows, read after each update: a window opens when
     // the state first lists it (by its id) and closes when it no longer
     // does. On the desktop each is a window of the system; in a page and on
@@ -1720,6 +1756,8 @@ class AppTest<S, M> {
     clipboard: String = ""
     // The fetches waiting for an answer (see `answer`), oldest first.
     fetches: List<Command<M>> = []
+    // The file dialogs open (see `choose_files` and `confirm_save`), oldest first.
+    dialogs: List<Command<M>> = []
     // What was asked of websockets, in order: "open wss://...", "send
     // wss://... text", "close wss://..." (see `socket_event`).
     sockets: List<String> = []
@@ -1731,6 +1769,44 @@ class AppTest<S, M> {
     scrolling: Scrolling = Scrolling()
     // How the other windows show: real windows, or panels (see `test`).
     windowing: Windowing = Windowing(real = true)
+
+    // The file dialogs open, oldest first: "open png,jpg", "open many *",
+    // "save notes.txt (12 bytes)".
+    fun dialogs_open() -> List<String> {
+        fun shown(command: Command<M>) -> String {
+            match command {
+                Command.OpenFiles { kinds, many, .. } => {
+                    listed = if kinds.is_empty() { "*" } else { kinds.join(",") }
+                    if many { "open many {listed}" } else { "open {listed}" }
+                }
+                Command.SaveFile { name, bytes, .. } => "save {name} ({bytes.length()} bytes)"
+                _ => ""
+            }
+        }
+        self.dialogs.map(shown)
+    }
+
+    // The app after the person chose `files` in the oldest open dialog to
+    // open files (none: they cancelled). Unchanged when none is open.
+    fun choose_files(files: List<PickedFile>) -> AppTest<S, M> {
+        at = dialog_at(self.dialogs, true)
+        rest = self.dialogs.slice(0, if at < 0 { 0 } else { at }) + self.dialogs.skip(at + 1)
+        match self.dialogs.get(at) {
+            Command.OpenFiles { done, .. } => self.with(dialogs = rest).send(done(files))
+            _ => self
+        }
+    }
+
+    // The app after the oldest open dialog to save a file was answered:
+    // saved (`saved`), or cancelled. Unchanged when none is open.
+    fun confirm_save(saved: Bool = true) -> AppTest<S, M> {
+        at = dialog_at(self.dialogs, false)
+        rest = self.dialogs.slice(0, if at < 0 { 0 } else { at }) + self.dialogs.skip(at + 1)
+        match self.dialogs.get(at) {
+            Command.SaveFile { done, .. } => self.with(dialogs = rest).send(done(saved))
+            _ => self
+        }
+    }
 
     // The URLs the waiting fetches and downloads ask, oldest first: "GET
     // https://...".
@@ -1805,6 +1881,15 @@ class AppTest<S, M> {
         match self.app.on_back {
             none => self
             backed => self.send(backed)
+        }
+    }
+
+    // The app after `files` were dropped on it at `x`, `y` (`on_drop`;
+    // unchanged without it).
+    fun drop(files: List<PickedFile>, x: Float = 0.0, y: Float = 0.0) -> AppTest<S, M> {
+        match self.app.on_drop {
+            none => self
+            make => self.send(make(Dropped(files, Point(x, y))))
         }
     }
 
@@ -2047,6 +2132,8 @@ private fun served<S, M>(test: AppTest<S, M>) -> AppTest<S, M> {
             }
             Command.Fetch { .. } => sofar.with(fetches = sofar.fetches.append(command))
             Command.Download { .. } => sofar.with(fetches = sofar.fetches.append(command))
+            Command.OpenFiles { .. } => sofar.with(dialogs = sofar.dialogs.append(command))
+            Command.SaveFile { .. } => sofar.with(dialogs = sofar.dialogs.append(command))
             Command.OpenSocket { url, .. } => sofar.with(
                 sockets = sofar.sockets.append("open {url}"),
                 open_sockets = sofar.open_sockets.with(url, command),
@@ -2060,6 +2147,23 @@ private fun served<S, M>(test: AppTest<S, M>) -> AppTest<S, M> {
     }
     none_yet: List<Command<M>> = []
     test.run.fold(test.with(run = none_yet), serve)
+}
+
+// Where the oldest dialog to open files (`opening`) or to save one is
+// among `dialogs`; -1 when none is.
+private fun dialog_at<M>(dialogs: List<Command<M>>, opening: Bool) -> Int {
+    fun found(sofar: Int, each: Pair<Int, Command<M>>) -> Int {
+        if sofar >= 0 {
+            return sofar
+        }
+        fits = match each.second {
+            Command.OpenFiles { .. } => opening
+            Command.SaveFile { .. } => !opening
+            _ => false
+        }
+        if fits { each.first } else { -1 }
+    }
+    dialogs.with_index().fold(-1, found)
 }
 
 // A timer of `after` in a test: when it is due (in the test's
@@ -2762,6 +2866,18 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
                 waiting = sofar.running.waiting.with(at, command)
                 Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("paste", at, "", ""))
             }
+            // "open_files number": the extensions, by ",", then "1" for many.
+            Command.OpenFiles { kinds, many, .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                asked = request("open_files", at, kinds.join(","), if many { "1" } else { "0" })
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + asked)
+            }
+            // "save_file number": the name, then the bytes in base64.
+            Command.SaveFile { name, bytes, .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                asked = request("save_file", at, name.replace("\n", " "), bytes.to_base64())
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + asked)
+            }
             Command.Load { key, .. } => {
                 waiting = sofar.running.waiting.with(at, command)
                 Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("load", at, key, ""))
@@ -3022,6 +3138,11 @@ private fun react_to<S, M>(running: Running<S, M>, event: String, elsewhere: Boo
         "shown" => app.on_show
         "hidden" => app.on_hide
         "back" => app.on_back
+        // "drop x y" then a line per file (see `picked_files`).
+        "drop" => match app.on_drop {
+            none => none
+            make => make(Dropped(picked_files(lines.skip(3).join("\n")), point))
+        }
         // "notifications number 0/1": what `notifications_allowed` or
         // `ask_notifications` asked for.
         "notifications" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
@@ -3064,6 +3185,16 @@ private fun react_to<S, M>(running: Running<S, M>, event: String, elsewhere: Boo
                 bytes: Bytes? = if status >= 200 && status < 300 { Bytes.from_base64(lines.get(3) ?? "") } else { none }
                 done(bytes)
             }
+            _ => none
+        }
+        // "opened_files number" then a line per file (see `picked_files`).
+        "opened_files" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.OpenFiles { done, .. } => done(picked_files(lines.skip(2).join("\n")))
+            _ => none
+        }
+        // "saved_file number 0/1".
+        "saved_file" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.SaveFile { done, .. } => done(lines.get(2) ?? "" == "1")
             _ => none
         }
         // "socket number event...": what a socket opened with
@@ -3193,7 +3324,7 @@ private fun react_to<S, M>(running: Running<S, M>, event: String, elsewhere: Boo
     step = settle(app, sent)
     // A socket waits for its events until it closes.
     socket_closed = kind == "socket" && lines.get(2) ?? "" == "closed"
-    answer = kind == "loaded" || kind == "clock" || kind == "timer" || kind == "persisted" || kind == "notifications" || socket_closed
+    answer = kind == "loaded" || kind == "clock" || kind == "timer" || kind == "persisted" || kind == "notifications" || kind == "opened_files" || kind == "saved_file" || socket_closed
     waiting = if answer { running.waiting.without((lines.get(1) ?? "").to_int() ?? -1) } else { running.waiting }
     Running(app, step.state, size, step.run, waiting, running.next_id, running.periods, news.pointing, running.shown, scroll_news.scrolling, windowing)
 }

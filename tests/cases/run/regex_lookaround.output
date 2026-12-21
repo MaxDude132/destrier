@@ -1,0 +1,13 @@
+\w+(?=!) on hi! there yes!: ["hi", "yes"]
+\b(?!the)\w+ on the cat then theory: ["cat"]
+(?<=\$)\d+ on cost $12 and 30 and $7: ["12", "7"]
+(?<!\$)\b\d+ on cost $12 and 30 and $7: ["30"]
+(?<=é)x on éx ax éx: ["x", "x"]
+(?=(\d{3})+$) on 1234567: ["", ""]
+^(?=.*\d)(?=.*[a-z]).{6,}$ on abc123: ["abc123"]
+^(?=.*\d)(?=.*[a-z]).{6,}$ on abcdef: []
+(?<=(?<!a)b)c on abc bc: ["c"]
+q(?=u(?=i)) on qui quo: ["q"]
+(?i)(?<=AB)c on abc: ["c"]
+xY zy
+["b", "an", "an", "a"]

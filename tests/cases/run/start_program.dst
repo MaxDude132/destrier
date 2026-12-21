@@ -1,0 +1,48 @@
+// system.start: a program running alongside this one, its output read line
+// by line as it writes it, input written to it, stopped, waited for.
+from system import start, RunError
+from time import now
+
+fun main() -> Unit ! RunError {
+    script = "echo one; echo warning >&2; sleep 1; echo two; printf 'three'"
+    talker = start("sh", ["-c", script])!
+    print("{talker.program} has an id: {talker.id > 0}")
+    began = now()
+    for line in talker.lines() {
+        // The first line comes before the program ends, a second later.
+        print("{line}, early: {now().since(began).whole_milliseconds() < 700}")
+    }
+    rest = talker.wait()!
+    print("unread errors: {rest.errors.trim_end()}, output: [{rest.output}]")
+
+    cat = start("cat")!
+    cat.write("hello\n")!
+    cat.write("world\n")!
+    cat.close_input()
+    print(cat.wait()!.output.lines())
+    match cat.write("late") {
+        Failure(error) => print(error)
+        _ => print("?")
+    }
+
+    sleeper = start("sleep", ["30"])!
+    sleeper.stop()
+    match sleeper.wait() {
+        Failure(error) => print("{error} {error.code ?? -1}")
+        _ => print("?")
+    }
+    match start("sh", ["-c", "echo bad >&2; exit 3"])!.wait() {
+        Failure(error) => print("{error} {error.code ?? -1} {error.errors.trim_end()}")
+        _ => print("?")
+    }
+    match start("surely-no-such-program") {
+        Failure(error) => print("{error} {error.code ?? -1}")
+        _ => print("?")
+    }
+    with long = start("sleep", ["30"])! {
+        print("running")
+    }
+    print("stopped at the end of the block")
+}
+
+main()!
