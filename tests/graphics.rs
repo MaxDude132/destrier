@@ -1942,6 +1942,64 @@ App(Art(), draw, update, width = 200, height = 100, canvas = Size(40.0, 30.0), c
 }
 
 #[test]
+fn other_windows_are_drawn_apart_from_the_main_one() {
+    let work = work("windows");
+    std::fs::write(
+        work.join("windows.dst"),
+        r##"from graphics import App, Scene, Step, Window, Color, scene, rectangle
+
+enum Msg {
+    Closed
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    scene(background = Color.hex("#000080"))
+}
+
+fun windows(state: Int) -> List<Window<Msg>> {
+    tools = scene(background = Color.hex("#ffffff")) {
+        rectangle(10.0, 10.0, 20.0, 20.0, fill = Color.hex("#ff0000"))
+    }
+    [Window("tools", "Tools", tools, Msg.Closed, width = 80.0, height = 60.0)]
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 64, height = 64, windows = windows).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "windows.dst", 1) else {
+        return;
+    };
+    // The main window has none of the other's drawings (no panel either).
+    assert!(
+        near(shot.at(20, 20), [0, 0, 128], 8),
+        "{:?}",
+        shot.at(20, 20)
+    );
+    assert!(
+        near(shot.at(40, 40), [0, 0, 128], 8),
+        "{:?}",
+        shot.at(40, 40)
+    );
+    let tools = read_png(&work.join("shot-tools.png"));
+    assert_eq!((tools.width, tools.height), (80, 60));
+    assert!(
+        near(tools.at(20, 20), [255, 0, 0], 8),
+        "{:?}",
+        tools.at(20, 20)
+    );
+    assert!(
+        near(tools.at(50, 40), [255, 255, 255], 8),
+        "{:?}",
+        tools.at(50, 40)
+    );
+}
+
+#[test]
 fn files_dropped_on_a_window_are_read() {
     let work = work("drop");
     std::fs::write(work.join("notes.txt"), "first notes").unwrap();
