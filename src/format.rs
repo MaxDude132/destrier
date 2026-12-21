@@ -1903,11 +1903,19 @@ impl Formatter<'_> {
                 if items.is_empty() {
                     return text(format!("{} {{}}", class.name));
                 }
-                concat(vec![
-                    text(format!("{} {{ ", class.name)),
-                    join(items, vec![text(", ")]),
-                    text(" }"),
-                ])
+                // One field per line when the pattern does not fit; `..`
+                // takes no trailing comma.
+                let trailing = if *has_rest { "" } else { "," };
+                group(concat(vec![
+                    text(format!("{} {{", class.name)),
+                    nest(concat(vec![
+                        Doc::Line,
+                        join(items, vec![text(","), Doc::Line]),
+                        Doc::IfBreak(trailing, ""),
+                    ])),
+                    Doc::Line,
+                    text("}"),
+                ]))
             }
         }
     }
