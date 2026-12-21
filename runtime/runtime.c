@@ -10458,6 +10458,24 @@ Map *destrier_map_from_list(Map *map, List *list, PairSplitter split) {
     return map;
 }
 
+// Adds `keys[i] -> values[i]` to `map` (owned) for each index; the lists
+// are borrowed. Used to copy a map into one whose values have another type
+// (a map of `Cat` joined with a map of `Dog`).
+Map *destrier_map_from_lists(Map *map, List *keys, List *values) {
+    for (int64_t index = 0; index < keys->length; index++) {
+        char key[map->key_type->size];
+        char value[map->value_type->size > 0 ? map->value_type->size : 1];
+        memcpy(key, element_at(keys, index), (size_t)map->key_type->size);
+        retain_element(map->key_type, key);
+        if (map->value_type->size > 0) {
+            memcpy(value, element_at(values, index), (size_t)map->value_type->size);
+            retain_element(map->value_type, value);
+        }
+        map = destrier_map_with_owned(map, key, value);
+    }
+    return map;
+}
+
 // Keys of a map: Bool compares false before true.
 int64_t destrier_compare_bool(void *left, void *right) {
     bool a = *(bool *)left;

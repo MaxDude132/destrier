@@ -28,6 +28,8 @@ An `if` condition must be a `Bool`, or a value with a `to_bool()` method. There 
 
 `==` works on basic types. Any other type opts in by defining `equals(other)`, which `==` calls (decided 2026-12-12). Comparing two objects field by field automatically would be wrong as often as right (two users with the same name are not always the same user), so the class says what equality means.
 
+A shape asks for equality with `Self`, the type of the value itself: `type Equatable = { fun equals(other: Self) -> Bool }` (decided 2026-12-21, [item 251](../spec-questions.md#item-251)). A shape could not name itself in its own members, so before `Self` a generic function could not use `==` at all. Values of different classes are never equal through such a shape, even when one's `equals` would accept the other. Rejected: a bound naming its own parameter (`<T: Equatable<T>>`, as in Rust and Java), which is longer to read and still left a plain shape-typed `a == b` out, and automatic field-by-field `==` and text for every class, which would undo the opt-in above.
+
 ## Compile-time copies and run-time tables
 
 V1 compiled every function once for each concrete class passed to a shape-typed parameter (monomorphization), so a field read or method call through a shape is a direct access with no lookup. The price was that a value had to have one known class: a list mixing a `User` and a `Dog` was a compile error.
