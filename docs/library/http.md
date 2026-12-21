@@ -149,6 +149,32 @@ with api = Client.open("https://api.example.com", headers = Map("Accept" -> "app
 
 `Client.open(base, headers, timeout)` takes, all optional: `base`, put before every URL that starts with `/` (a whole URL is used as it is); `headers` sent with every request (a request's own header of the same name wins); and the `timeout` of each request (30 seconds). The client has `get`, `head`, `post`, `put`, `patch`, `delete`, each with optional `headers`, and `send(request)`. Its requests are ordered like those of the functions (below); requests that run at the same time each use a connection of their own, kept for the requests after them.
 
+## `WebSocket`: a connection both ways
+
+A websocket stays open after it is made, and either side may send at any time: chat, live prices, a game's moves. `WebSocket.connect(url)` opens one (`ws://`, `wss://` with TLS, or `http://` and `https://`, which mean the same), and the socket sends texts and bytes and receives the server's messages one at a time. Open it in a [`with` block](../tutorial.md#resources-with), which closes it when the block ends:
+
+```destrier check
+from http import WebSocket, SocketMessage
+
+with socket = WebSocket.connect("wss://example.com/chat", headers = Map("Authorization" -> "Bearer ada"))! {
+    socket.send("hello")!
+    for message in socket.messages() {
+        match message {
+            SocketMessage.Text { text } => print("text: {text}")
+            SocketMessage.Binary { bytes } => print("{bytes.length()} bytes")
+        }
+    }
+}
+```
+
+- `connect(url, headers, protocols, timeout)` takes, all optional: `headers` sent with the opening request (a token, cookies); `protocols`, the subprotocols the program speaks, the server's choice of them in `socket.protocol` (it must choose one of them, or none); and the `timeout` to open it (30 seconds). It fails with a `SocketError` when the server cannot be reached, answers anything but a websocket (`the server answered 403 Forbidden`), or the URL is not a websocket's.
+- `send(text)` and `send_bytes(bytes)` send a message; they fail once the socket is closed.
+- `receive()` waits for the next message, a `SocketMessage` (`Text { text }` or `Binary { bytes }`). It gives none once the server closed the socket normally (codes 1000, 1001 and 1005), and fails with the code and reason otherwise (1006 when the connection was lost).
+- `messages()` gives the messages as they come, ending when the socket closes for any reason.
+- `close(code = 1000, reason = "")` tells the server and waits for its answer, two seconds at most.
+
+The socket answers the server's pings by itself, puts fragmented messages back together, and closes the connection (code 1009) on a message over 16 MB. `SocketError` has the `url`, the `code` and a `message`.
+
 ## Effects
 
 Each URL, exactly as written and query included, is a target:
@@ -156,6 +182,7 @@ Each URL, exactly as written and query included, is a target:
 - Requests to the same URL keep their source order. `GET` and `HEAD` are reads, so they may overlap one another; other methods are writes, and wait for every earlier request to that URL, like writes to a file.
 - Requests to different URLs run at the same time. Fetching ten pages one after the other in the source fetches them all at once.
 - `get`, `post`, `put` and `delete` with a literal URL, or a name bound to one, have their target known when compiling. `send(request)` learns its URL only when it runs, so it waits for earlier requests that might share it.
+- Websockets are ordered among themselves: what a program sends on its sockets goes in source order, and what it receives, from any of them, is read in source order too. Sending does not wait for receiving, so a loop over `messages()` and the sends after it run side by side; two sockets' receive loops run one after the other, not at the same time.
 - Inside an [`atomic` block](../tutorial.md#atomic-blocks), requests happen right away, and a failed block does not undo them: the server has already seen them.
 
 ```destrier check

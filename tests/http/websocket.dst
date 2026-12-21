@@ -1,0 +1,89 @@
+// Run by tests/websocket_client.rs, which serves the base URL it writes to
+// standard input (ws://127.0.0.1:port).
+from http import WebSocket, SocketMessage, SocketError
+
+base = read_line() ?? panic("no base URL")
+
+fun shown(message: SocketMessage?) -> String {
+    match message {
+        none => "(closed)"
+        SocketMessage.Text { text } => "text: {text}"
+        SocketMessage.Binary { bytes } => "bytes: {bytes.to_hex()}"
+    }
+}
+
+fun failed(error: SocketError) -> String {
+    "failed ({error.code}): {error.message}"
+}
+
+// Headers and protocols go with the handshake.
+with socket = WebSocket.connect(
+    "{base}/echo",
+    headers = Map("Authorization" -> "Bearer ada"),
+    protocols = ["chat.v2", "chat.v1"],
+)! {
+    print("protocol: {socket.protocol}")
+    print(shown(socket.receive()!))
+    socket.send("héllo")!
+    socket.send_bytes(Bytes.from_list([0, 1, 255]) ?? "".to_bytes())!
+    print(shown(socket.receive()!))
+    print(shown(socket.receive()!))
+    // Long messages take a longer length.
+    long = "x".repeat(70000)
+    socket.send(long)!
+    print("long: {(socket.receive()! ?? SocketMessage.Text("")).to_string().length()}")
+    socket.send("ping")!
+    print(shown(socket.receive()!))
+    socket.send("fragments")!
+    print(shown(socket.receive()!))
+}
+
+// A `for` over the messages ends with the connection.
+with listening = WebSocket.connect("http://{base.slice(5, base.length())}/echo")! {
+    listening.send("one")!
+    listening.send("two")!
+    listening.send("close")!
+    for message in listening.messages() {
+        print("for: {message}")
+    }
+    // Closed with a code that is not a plain close: a failure.
+    print(match listening.receive() {
+        Failure(error) => failed(error)
+        message => shown(message)
+    })
+}
+
+// The program closes: later receives give none.
+with closing = WebSocket.connect("{base}/echo")! {
+    closing.receive()!
+    closing.close()
+    print(shown(closing.receive()!))
+    print(match closing.send("late") {
+        Failure(error) => failed(error)
+        _ => "sent"
+    })
+}
+
+// A lost connection fails.
+with dropped = WebSocket.connect("{base}/echo")! {
+    dropped.receive()!
+    dropped.send("drop")!
+    print(match dropped.receive() {
+        Failure(error) => failed(error)
+        message => shown(message)
+    })
+}
+
+// Refused, and nobody there.
+print(match WebSocket.connect("{base}/refused") {
+    Failure(error) => failed(error)
+    _ => "connected"
+})
+print(match WebSocket.connect("ws://127.0.0.1:1/nobody") {
+    Failure(error) => error.code
+    _ => 0
+})
+print(match WebSocket.connect("ftp://example.com") {
+    Failure(error) => failed(error)
+    _ => "connected"
+})
