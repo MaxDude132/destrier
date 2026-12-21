@@ -3718,3 +3718,66 @@ App(0, draw, update, run = [save_secret("key", "k-9"), load_secret("key", Msg.Lo
         "{joined}"
     );
 }
+
+#[test]
+fn a_graphics_app_in_a_page_hears_gamepads() {
+    if !tools() {
+        return;
+    }
+    let work = work("pads");
+    std::fs::write(
+        work.join("pads.dst"),
+        r##"from graphics import App, Scene, Step, Gamepad, PadButton, scene, title, save, rumble
+
+enum Msg {
+    Pad { news: Gamepad }
+}
+
+fun draw(log: List<String>) -> Scene<Msg> {
+    scene()
+}
+
+fun told(news: Gamepad) -> String {
+    match news {
+        Gamepad.Connected { pad, name } => "{pad} on {name}"
+        Gamepad.Disconnected { pad } => "{pad} off"
+        Gamepad.Pressed { pad, button } => "{pad} down {button == PadButton.East}"
+        Gamepad.Released { pad, button } => "{pad} up"
+        Gamepad.Moved { pad, axis, value } => "{pad} axis {value}"
+    }
+}
+
+fun update(log: List<String>, message: Msg) -> Step<List<String>, Msg> {
+    match message {
+        Msg.Pad { news } => {
+            next = log.append(told(news))
+            Step(next, [title(told(news)), save("pads", next.join(";")), rumble(0, 1.0, 50)])
+        }
+    }
+}
+
+none_yet: List<String> = []
+App(none_yet, draw, update, width = 20, height = 20, on_gamepad = Msg.Pad).start()
+"##,
+    )
+    .unwrap();
+    let shown = app(
+        &work,
+        "pads.dst",
+        r#"[{"pad":{"id":"Pad X"}},{"pad":{"id":"Pad X","pressed":[1],"axes":[-0.5,0,0,0]}},{"pad":null}]"#,
+    );
+    let titles: Vec<&str> = shown
+        .iter()
+        .filter_map(|line| line.strip_prefix("title "))
+        .map(|line| line.split(" | ").next().unwrap())
+        .collect();
+    assert_eq!(titles[1], "0 on Pad X", "{shown:?}");
+    assert_eq!(titles[2], "0 axis -0.5", "{shown:?}");
+    assert_eq!(titles[3], "0 off", "{shown:?}");
+    assert!(
+        shown
+            .iter()
+            .any(|line| line.starts_with("rumbles dual-rumble 50 1")),
+        "{shown:?}"
+    );
+}

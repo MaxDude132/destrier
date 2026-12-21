@@ -3644,10 +3644,11 @@ typedef struct GraphicsSettings {
     int height;
     int frames;
     int back;
+    int gamepads;  // the app has `on_gamepad`
 } GraphicsSettings;
 
 static GraphicsSettings graphics_settings_read(String *text) {
-    GraphicsSettings settings = {"Destrier", 800, 600, 0, 0};
+    GraphicsSettings settings = {"Destrier", 800, 600, 0, 0, 0};
     const char *line = text->bytes;
     const char *end = text->bytes + text->length;
     int index = 0;
@@ -3681,6 +3682,8 @@ static GraphicsSettings graphics_settings_read(String *text) {
             graphics_canvas.border[index - 8] = (float)strtod(line, NULL);
         } else if (index == 11) {
             graphics_canvas.grow = atoi(line) != 0;
+        } else if (index == 12) {
+            settings.gamepads = atoi(line);
         }
         index++;
         line = stop + 1;
@@ -3718,7 +3721,7 @@ void destrier_graphics_run(String *settings, Closure *handler, Adapter1 adapter)
     destrier_graphics_next(handler, adapter);
 }
 
-// The app's settings as text (title, width, height, frames), or "" when the
+// The app's settings as text (the lines `start` gave), or "" when the
 // program started no app.
 __attribute__((export_name("destrier_graphics_settings"))) const char *
 destrier_graphics_settings(void) {
@@ -3726,13 +3729,13 @@ destrier_graphics_settings(void) {
     if (!graphics_started) {
         return "";
     }
-    snprintf(text, sizeof text, "%s\n%d\n%d\n%d\n%d\n%d\n%d\n%d\n%.9g\n%.9g\n%.9g\n%d",
+    snprintf(text, sizeof text, "%s\n%d\n%d\n%d\n%d\n%d\n%d\n%d\n%.9g\n%.9g\n%.9g\n%d\n%d",
              graphics_web_settings.title, graphics_web_settings.width,
              graphics_web_settings.height, graphics_web_settings.frames,
              graphics_web_settings.back, graphics_canvas.on ? graphics_canvas.width : 0,
              graphics_canvas.on ? graphics_canvas.height : 0, graphics_canvas.whole ? 1 : 0,
              graphics_canvas.border[0], graphics_canvas.border[1], graphics_canvas.border[2],
-             graphics_canvas.grow ? 1 : 0);
+             graphics_canvas.grow ? 1 : 0, graphics_web_settings.gamepads ? 1 : 0);
     return text;
 }
 
@@ -3904,6 +3907,26 @@ typedef union SDLEvent {
     struct {
         uint32_t type, reserved;
         uint64_t timestamp;
+        uint32_t which;
+        uint8_t axis, padding[3];
+        int16_t value;
+        uint16_t more_padding;
+    } pad_axis;
+    struct {
+        uint32_t type, reserved;
+        uint64_t timestamp;
+        uint32_t which;
+        uint8_t button;
+        bool down;
+    } pad_button;
+    struct {
+        uint32_t type, reserved;
+        uint64_t timestamp;
+        uint32_t which;
+    } pad_device;
+    struct {
+        uint32_t type, reserved;
+        uint64_t timestamp;
         uint32_t window;
         float x, y;
         const char *source, *data;
@@ -3939,6 +3962,11 @@ enum {
     SDL_EVENT_MOUSE_BUTTON_DOWN_TYPE = 0x401,
     SDL_EVENT_MOUSE_BUTTON_UP_TYPE = 0x402,
     SDL_EVENT_MOUSE_WHEEL_TYPE = 0x403,
+    SDL_EVENT_GAMEPAD_AXIS_MOTION_TYPE = 0x650,
+    SDL_EVENT_GAMEPAD_BUTTON_DOWN_TYPE = 0x651,
+    SDL_EVENT_GAMEPAD_BUTTON_UP_TYPE = 0x652,
+    SDL_EVENT_GAMEPAD_ADDED_TYPE = 0x653,
+    SDL_EVENT_GAMEPAD_REMOVED_TYPE = 0x654,
     // Files dropped on the window: a begin, a file each, then complete
     // (where they were let go).
     SDL_EVENT_DROP_FILE_TYPE = 0x1000,
@@ -3993,6 +4021,12 @@ static struct {
     // On Android: the activity, and the thread's JNI environment.
     void *(*GetAndroidJNIEnv)(void);
     void *(*GetAndroidActivity)(void);
+    // Gamepads (`on_gamepad`, `rumble`).
+    bool (*InitSubSystem)(uint32_t flags);
+    void *(*OpenGamepad)(uint32_t instance);
+    void (*CloseGamepad)(void *gamepad);
+    const char *(*GetGamepadName)(void *gamepad);
+    bool (*RumbleGamepad)(void *gamepad, uint16_t low, uint16_t high, uint32_t milliseconds);
     // The system's file dialogs (`open_files`, `save_file`): the callback
     // gets the paths chosen (none: cancelled; NULL: failed).
     void (*ShowOpenFileDialog)(void (*done)(void *data, const char *const *files, int filter),
@@ -4160,6 +4194,11 @@ static void graphics_load_sdl(void) {
     *(void **)&sdl.PushEvent = dlsym(library, "SDL_PushEvent");
     *(void **)&sdl.GetAndroidJNIEnv = dlsym(library, "SDL_GetAndroidJNIEnv");
     *(void **)&sdl.GetAndroidActivity = dlsym(library, "SDL_GetAndroidActivity");
+    *(void **)&sdl.InitSubSystem = dlsym(library, "SDL_InitSubSystem");
+    *(void **)&sdl.OpenGamepad = dlsym(library, "SDL_OpenGamepad");
+    *(void **)&sdl.CloseGamepad = dlsym(library, "SDL_CloseGamepad");
+    *(void **)&sdl.GetGamepadName = dlsym(library, "SDL_GetGamepadName");
+    *(void **)&sdl.RumbleGamepad = dlsym(library, "SDL_RumbleGamepad");
     *(void **)&sdl.ShowOpenFileDialog = dlsym(library, "SDL_ShowOpenFileDialog");
     *(void **)&sdl.ShowSaveFileDialog = dlsym(library, "SDL_ShowSaveFileDialog");
 }
@@ -7940,6 +7979,146 @@ static void graphics_remove_secret(const char *key, size_t key_length) {
 #endif
 }
 
+// ----- Gamepads (`on_gamepad`, `rumble`) -------------------------------------------
+//
+// Each gamepad SDL tells of is opened and given the smallest number free,
+// its "pad" events naming it by that number: "pad connected number name",
+// "pad disconnected number", "pad button number button 1/0" and "pad axis
+// number axis value" (SDL's numbers of buttons and axes; sticks from -1 to
+// 1, triggers from 0 to 1). DESTRIER_PAD_CAPTURE: "connected 0 Name;button
+// 0 0 1;...", events sent as a captured app starts (tests).
+
+#define GRAPHICS_PADS 16
+
+static struct {
+    uint32_t instance;
+    void *gamepad;
+} graphics_pads[GRAPHICS_PADS];
+
+static int graphics_pad_slot(uint32_t instance) {
+    for (int slot = 0; slot < GRAPHICS_PADS; slot++) {
+        if (graphics_pads[slot].gamepad != NULL && graphics_pads[slot].instance == instance) {
+            return slot;
+        }
+    }
+    return -1;
+}
+
+// Gives the news of an SDL gamepad event as a "pad" event (in `out`), or
+// false when it is none of the app's.
+static bool graphics_pad_event(const SDLEvent *happened, char *out, size_t room) {
+    switch (happened->type) {
+    case SDL_EVENT_GAMEPAD_ADDED_TYPE: {
+        if (graphics_pad_slot(happened->pad_device.which) >= 0 || sdl.OpenGamepad == NULL) {
+            return false;
+        }
+        int slot = 0;
+        while (slot < GRAPHICS_PADS && graphics_pads[slot].gamepad != NULL) {
+            slot++;
+        }
+        if (slot == GRAPHICS_PADS) {
+            return false;
+        }
+        void *gamepad = sdl.OpenGamepad(happened->pad_device.which);
+        if (gamepad == NULL) {
+            return false;
+        }
+        graphics_pads[slot].instance = happened->pad_device.which;
+        graphics_pads[slot].gamepad = gamepad;
+        const char *given = sdl.GetGamepadName != NULL ? sdl.GetGamepadName(gamepad) : NULL;
+        // Its name, on one line.
+        char name[256];
+        snprintf(name, sizeof name, "%s", given != NULL ? given : "Gamepad");
+        for (char *at = name; *at != '\0'; at++) {
+            if (*at == '\n' || *at == '\r') {
+                *at = ' ';
+            }
+        }
+        snprintf(out, room, "pad\nconnected\n%d\n%s", slot, name);
+        return true;
+    }
+    case SDL_EVENT_GAMEPAD_REMOVED_TYPE: {
+        int slot = graphics_pad_slot(happened->pad_device.which);
+        if (slot < 0) {
+            return false;
+        }
+        sdl.CloseGamepad(graphics_pads[slot].gamepad);
+        graphics_pads[slot].gamepad = NULL;
+        snprintf(out, room, "pad\ndisconnected\n%d", slot);
+        return true;
+    }
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN_TYPE:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP_TYPE: {
+        int slot = graphics_pad_slot(happened->pad_button.which);
+        if (slot < 0) {
+            return false;
+        }
+        snprintf(out, room, "pad\nbutton\n%d\n%d\n%d", slot, happened->pad_button.button,
+                 happened->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN_TYPE ? 1 : 0);
+        return true;
+    }
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION_TYPE: {
+        int slot = graphics_pad_slot(happened->pad_axis.which);
+        if (slot < 0) {
+            return false;
+        }
+        double value = happened->pad_axis.value / 32767.0;
+        value = value < -1 ? -1 : value > 1 ? 1 : value;
+        snprintf(out, room, "pad\naxis\n%d\n%d\n%.6g", slot, happened->pad_axis.axis, value);
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+// `rumble`: "pad strength milliseconds".
+static void graphics_rumble(const char *asked) {
+    int pad = 0, milliseconds = 0;
+    double strength = 0;
+    if (sscanf(asked, "%d %lf %d", &pad, &strength, &milliseconds) != 3 || pad < 0 ||
+        pad >= GRAPHICS_PADS || graphics_pads[pad].gamepad == NULL || sdl.RumbleGamepad == NULL) {
+        return;
+    }
+    strength = strength < 0 ? 0 : strength > 1 ? 1 : strength;
+    uint16_t level = (uint16_t)(strength * 65535.0);
+    sdl.RumbleGamepad(graphics_pads[pad].gamepad, level, level,
+                      milliseconds > 0 ? (uint32_t)milliseconds : 0);
+}
+
+// The events of DESTRIER_PAD_CAPTURE (tests).
+static void graphics_pad_capture(void) {
+    const char *given = getenv("DESTRIER_PAD_CAPTURE");
+    if (given == NULL || given[0] == '\0') {
+        return;
+    }
+    char *copied = strdup(given);
+    char *rest = copied;
+    char *item;
+    while ((item = strsep(&rest, ";")) != NULL) {
+        char event[512];
+        char kind[32] = "";
+        int used = 0;
+        if (sscanf(item, "%31s %n", kind, &used) < 1) {
+            continue;
+        }
+        if (strcmp(kind, "connected") == 0) {
+            int pad = 0, name_at = 0;
+            sscanf(item + used, "%d %n", &pad, &name_at);
+            snprintf(event, sizeof event, "pad\nconnected\n%d\n%s", pad, item + used + name_at);
+        } else {
+            snprintf(event, sizeof event, "pad\n%s\n%s", kind, item + used);
+            for (char *at = event + 5 + strlen(kind); *at != '\0'; at++) {
+                if (*at == ' ') {
+                    *at = '\n';
+                }
+            }
+        }
+        graphics_send(event);
+    }
+    free(copied);
+}
+
 // ----- File dialogs (`open_files`, `save_file`) -------------------------------------
 //
 // SDL's dialogs: the portal's or GTK's (zenity) on Linux, the system's on
@@ -8384,6 +8563,10 @@ static void graphics_serve(void) {
                 graphics_access_tell(key, (size_t)key_length);
             } else if (strcmp(kind, "icon") == 0) {
                 graphics_window_icon(key, (size_t)key_length);
+            } else if (strcmp(kind, "rumble") == 0) {
+                char asked[96];
+                snprintf(asked, sizeof asked, "%.*s", (int)(key_length < 95 ? key_length : 95), key);
+                graphics_rumble(asked);
             } else if (strcmp(kind, "copy") == 0) {
                 graphics_copy(key, (size_t)key_length);
             } else if (strcmp(kind, "paste") == 0) {
@@ -8833,6 +9016,7 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
         snprintf(event, sizeof event, "start\n%d\n%d\n0\n0\n0\n0\n1", settings.width,
                  settings.height);
         graphics_send(event);
+        graphics_pad_capture();
         // DESTRIER_DROP_CAPTURE: "x;y;path;path...", files dropped as the
         // app starts (tests).
         const char *dropping = getenv("DESTRIER_DROP_CAPTURE");
@@ -8910,6 +9094,11 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
     }
     graphics_window = window;
     graphics_window_open = true;
+    // Gamepads, for an app that wants them: those connected already come
+    // as events too.
+    if (settings.gamepads && sdl.InitSubSystem != NULL) {
+        sdl.InitSubSystem(0x2000u);  // SDL_INIT_GAMEPAD
+    }
     SDLPropertiesID properties = sdl.GetWindowProperties(window);
     // Screen readers: on macOS, through the window's own view.
 #ifdef DESTRIER_WINDOWS
@@ -9135,6 +9324,13 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
                          happened.type == SDL_EVENT_MOUSE_BUTTON_DOWN_TYPE ? "pointer_down"
                                                                            : "pointer_up",
                          happened.button.x, happened.button.y, happened.button.button);
+                break;
+            case SDL_EVENT_GAMEPAD_ADDED_TYPE:
+            case SDL_EVENT_GAMEPAD_REMOVED_TYPE:
+            case SDL_EVENT_GAMEPAD_BUTTON_DOWN_TYPE:
+            case SDL_EVENT_GAMEPAD_BUTTON_UP_TYPE:
+            case SDL_EVENT_GAMEPAD_AXIS_MOTION_TYPE:
+                graphics_pad_event(&happened, event, sizeof event);
                 break;
             case SDL_EVENT_DROP_BEGIN_TYPE:
                 free(graphics_dropped);
