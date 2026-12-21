@@ -1357,6 +1357,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ],
             "regex_error" | "regex_names" => vec!["pattern".into()],
             "hash_run" => vec!["algorithm".into(), "secret".into(), "data".into()],
+            "image_run" => vec!["request".into(), "image".into()],
             "server_state" | "security_run" | "mail_run" | "log_run" | "socket_run" => {
                 vec!["operation".into(), "arguments".into()]
             }
@@ -1715,6 +1716,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Value {
                     value: found,
                     ty: CType::List(Rc::new(CType::Int)),
+                }
+            }
+            "image_run" => {
+                let [request, image] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let answer =
+                    self.call_runtime_value("destrier_image_run", &[request.value, image.value])?;
+                self.release(request.value, &CType::String)?;
+                self.release(image.value, &CType::Bytes)?;
+                Value {
+                    value: answer,
+                    ty: CType::Bytes,
                 }
             }
             "hash_run" => {

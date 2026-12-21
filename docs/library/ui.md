@@ -469,7 +469,9 @@ Italic text leans (the window's font has no italic face). A widget's `tooltip` s
 
 `App(..., canvas = Size(180.0, 320.0))` lays the app out on a canvas of that many art pixels, as graphics apps do (see [Pixel art](graphics.md#pixel-art)): the window opens at the largest whole multiple of it that fits 960 by 720 and shows it scaled up by the largest whole number that fits (any scale with `canvas_whole = false`), in its middle, the rest in `canvas_border`; with `canvas_grow = true` the canvas grows to fill the window at that scale. Every size in the styles is in art pixels, the widgets' text is crisp (each letter at a whole size, without smoothing, on whole art pixels), and clicks land on the canvas. In a page, the app's root is as big as the canvas and the page's script scales it the same way, the page around it in `canvas_border`; the browser draws its text (smooth, at the scaled size), and `narrow` and `wide` still follow the browser's window.
 
-### Dropped files
+### Files
+
+`open_files(Msg.Opened, kinds = ["csv"], many = false)` lets the person choose files to open: the system's dialog in a window, the browser's file picker in a page (browsers open it only right after a click or a key). The message gets a `List<PickedFile>`, empty when they cancelled. `save_file(name, bytes, Msg.Saved)` saves a file: in a window through the system's dialog to save (`false` when cancelled), in a page as a download named `name`. An `AppTest`'s `choose_files(files)` and `confirm_save(saved = true)` answer the dialog the last update asked for.
 
 `App(..., on_drop = Msg.Dropped)` takes files dropped on the app from a file manager or the desktop, in a window and in a page: the message gets a `List<PickedFile>`, each with its `name`, its `bytes` (read whole) and, in a window, its full `path` (`""` in a page, where the browser gives none). In a page the app's outermost element has the class `dragging` while files are dragged over it. An `AppTest`'s `drop(files)` sends it (`PickedFile("notes.txt", "hello".to_bytes())`). Phones send none.
 

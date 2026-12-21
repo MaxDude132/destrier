@@ -314,6 +314,50 @@ async function filesText(files) {
   return lines.join("\n");
 }
 
+// The browser's file picker (`open_files`): the files chosen, as lines
+// ("" when none, or when the picker was closed). Browsers open it only
+// right after a click or a key.
+function pickFiles(kinds, many) {
+  return new Promise((done) => {
+    if (typeof document.createElement !== "function") {
+      done("");
+      return;
+    }
+    const input = document.createElement("input");
+    input.type = "file";
+    if (kinds.length > 0) input.accept = kinds.map((kind) => `.${kind}`).join(",");
+    input.multiple = many;
+    let answered = false;
+    const answer = (files) => {
+      if (answered) return;
+      answered = true;
+      filesText(files).then(done);
+    };
+    input.addEventListener("change", () => answer(Array.from(input.files || [])));
+    input.addEventListener("cancel", () => answer([]));
+    input.click();
+  });
+}
+
+// Saves `base64`'s bytes as a download named `name` (`save_file`); gives
+// whether the browser took it.
+function downloadFile(name, base64Bytes) {
+  try {
+    const text = atob(base64Bytes);
+    const bytes = new Uint8Array(text.length);
+    for (let index = 0; index < text.length; index++) bytes[index] = text.charCodeAt(index);
+    const url = URL.createObjectURL(new Blob([bytes]));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // The files of a drop (not text or links dragged in).
 function droppedFiles(happened) {
   const files = happened.dataTransfer ? Array.from(happened.dataTransfer.files || []) : [];
@@ -778,6 +822,14 @@ function perform(command, send, replay) {
         send(`persisted ${command.id}\n${kept ? 1 : 0}`),
       );
       break;
+    case "open_files":
+      pickFiles(command.kinds, command.many).then((lines) => send(`opened_files ${command.id}\n${lines}`));
+      break;
+    case "save_file": {
+      const saved = downloadFile(command.name, command.bytes);
+      queueMicrotask(() => send(`saved_file ${command.id}\n${saved ? 1 : 0}`));
+      break;
+    }
     case "notify":
       notice(command.key, command.at, command.title, command.body);
       break;
@@ -1837,6 +1889,18 @@ async function runApp(instance, memory, root, settings) {
         );
       } else if (kind === "copy") {
         navigator.clipboard?.writeText(key).catch(() => {});
+      } else if (kind === "open_files") {
+        // The extensions by ","; the value "1" for many.
+        pickFiles(key === "" ? [] : key.split(","), value === "1").then((lines) => {
+          send(`opened_files\n${number}\n${lines}`);
+          requestAnimationFrame(show);
+        });
+      } else if (kind === "save_file") {
+        const saved = downloadFile(key, value);
+        queueMicrotask(() => {
+          send(`saved_file\n${number}\n${saved ? 1 : 0}`);
+          requestAnimationFrame(show);
+        });
       } else if (kind === "paste") {
         const answer = (text) => {
           send(`pasted\n${number}\n${text}`);
