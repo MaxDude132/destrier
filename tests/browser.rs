@@ -2175,7 +2175,7 @@ app.serve(port = 0)!
     );
     let mut child = Command::new(work.join("site"))
         .current_dir(&work)
-        .env("DESTRIER_THREADS", "2")
+        .env("DESTRIER_THREADS", "8")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -2191,7 +2191,8 @@ app.serve(port = 0)!
     let (status, body) = get_html(port, "/words/hello/");
     assert!(status.contains("200"), "{status}");
     assert!(bare(&String::from_utf8_lossy(&body)).contains("<p>hello</p>"));
-    // Many requests at once share the renderers: at most one per thread.
+    // Many requests at once share the renderers: at most 4 (with 8
+    // threads), each running on one thread.
     let asking: Vec<_> = (0..24)
         .map(|index| {
             std::thread::spawn(move || {
@@ -2207,20 +2208,28 @@ app.serve(port = 0)!
     }
     #[cfg(target_os = "linux")]
     {
-        let renderers = std::fs::read_dir("/proc")
+        let renderers: Vec<_> = std::fs::read_dir("/proc")
             .unwrap()
             .flatten()
-            .filter_map(|entry| std::fs::read_to_string(entry.path().join("stat")).ok())
-            .filter(|stat| {
-                // The parent's id is the fourth field, after the name.
-                let after = stat.rsplit(')').next().unwrap_or("");
-                after.split_whitespace().nth(1) == Some(&child.id().to_string())
+            .filter(|entry| {
+                std::fs::read_to_string(entry.path().join("stat")).is_ok_and(|stat| {
+                    // The parent's id is the fourth field, after the name.
+                    let after = stat.rsplit(')').next().unwrap_or("");
+                    after.split_whitespace().nth(1) == Some(&child.id().to_string())
+                })
             })
-            .count();
+            .map(|entry| entry.path())
+            .collect();
         assert!(
-            (1..=2).contains(&renderers),
-            "{renderers} renderers for 2 threads"
+            (1..=4).contains(&renderers.len()),
+            "{} renderers for 8 threads",
+            renderers.len()
         );
+        for renderer in &renderers {
+            // Its own thread, and none of the pool's 8.
+            let threads = std::fs::read_dir(renderer.join("task")).unwrap().count();
+            assert!(threads < 4, "a renderer runs {threads} threads");
+        }
     }
     // A render that panics: the page as built, and why on the server's
     // standard error; the next render works.
