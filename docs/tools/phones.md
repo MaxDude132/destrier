@@ -49,6 +49,8 @@ From Android 15 the app draws edge to edge, under the status bar and the navigat
 
 `orientation = "portrait"` (or `"landscape"`) in `[bundle]`, or `--orientation portrait`, keeps the app upright (or on its side) when the phone turns; the default, `"any"`, turns with the phone. On iOS it also keeps iPads to those orientations (the app then takes the whole screen, without split view). Android 16 ignores it on tablets and foldables (screens 600 dp wide and more): an app there still gets a wide window, and should lay itself out for it.
 
+iPads limited to some orientations used to give the app the whole screen (`UIRequiresFullScreen`). That key is deprecated since iPadOS 26, and an app built with the iOS 27 SDK can be resized on iPads and iPhones anyway: when the person finishes resizing its window, the app gets `on_resize` with the new size, which may be any size, not one it planned for ([TN3192](https://developer.apple.com/documentation/technotes/tn3192-migrating-your-app-from-the-deprecated-uirequiresfullscreen-key)). Lay the app out from the size `on_resize` gives (as a [`ui`](../library/ui.md) app does on its own), or show a fixed `canvas` scaled into the window (`graphics`).
+
 ### Going to the background
 
 When the app is sent to the background, it gets `on_hide`, and `on_show` when it comes back. The system may end an app in the background without warning, so `on_hide` is the last moment to `save`: the app keeps running until `on_hide`'s update and its commands (`save`, `remove`) are done, for up to two seconds on Android (before the activity pauses) and some seconds on iOS (a background task). `save` writes a new file and renames it over the old one, so a save cut short leaves the last whole one.
@@ -158,6 +160,11 @@ in the app's `Frameworks` folder; they are downloaded once into dst's
 cache (`DESTRIER_IOS_LIBRARIES` names a folder holding them instead). The
 program's files, `save` and `load` included, go in the app's Documents
 folder. `--icon` (or `icon` in `[bundle]`) is compiled by Xcode's `actool`.
+
+The app uses UIKit's scene life cycle (SDL 3.4's scene delegate, with
+`UIApplicationSceneManifest` in its `Info.plist`), which apps built with
+the iOS 27 SDK must use, and has a launch screen (`UILaunchScreen`, the
+app's background color), which App Store Connect requires of them.
 
 Try a simulator app with:
 

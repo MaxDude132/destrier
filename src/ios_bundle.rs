@@ -300,11 +300,14 @@ pub struct Signing {
 }
 
 /// SDL3's macOS disk image, which holds `SDL3.xcframework` with the iOS
-/// device and simulator frameworks.
-const SDL_VERSION: &str = "3.2.28";
+/// device and simulator frameworks. SDL 3.4 or later: it starts the app
+/// with UIKit's scene life cycle, which apps built with the iOS 27 SDK
+/// must use (3.2 used the app delegate's alone, and such an app quits at
+/// launch).
+const SDL_VERSION: &str = "3.4.22";
 const SDL_URL: &str =
-    "https://github.com/libsdl-org/SDL/releases/download/release-3.2.28/SDL3-3.2.28.dmg";
-const SDL_SHA256: &str = "4040be448846cae5584613afe84070bde6e49dfdfca94b97be955ac89a0a386a";
+    "https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.dmg";
+const SDL_SHA256: &str = "9f5e89a9280b25ed82fc74f647d56fc75e5aac10da3e79851db43c9725365231";
 
 const WGPU_VERSION: &str = "29.0.1.1";
 fn wgpu_download(platform: Platform) -> (&'static str, &'static str) {
@@ -470,8 +473,9 @@ fn supported_platform(platform: Platform) -> &'static str {
 }
 
 /// The app's `Info.plist`: name, id, version and build, the program,
-/// iPhones and iPads in every orientation, full screen (a launch screen),
-/// iOS 15, the Xcode it is made with, the answer about encryption.
+/// iPhones and iPads in every orientation, one window scene (SDL's scene
+/// delegate gives its configuration), full screen (a launch screen), iOS
+/// 15, the Xcode it is made with, the answer about encryption.
 pub fn info_plist(request: &Request, toolchain: Option<&Toolchain>) -> String {
     let mut more = String::new();
     if let Some(toolchain) = toolchain {
@@ -498,6 +502,10 @@ pub fn info_plist(request: &Request, toolchain: Option<&Toolchain>) -> String {
     <key>LSRequiresIPhoneOS</key><true/>
     <key>MinimumOSVersion</key><string>{minimum}</string>
     <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+    <key>UIApplicationSceneManifest</key>
+    <dict>
+        <key>UIApplicationSupportsMultipleScenes</key><false/>
+    </dict>
     <key>UILaunchScreen</key><dict/>
     <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string><string>metal</string></array>
     <key>UIStatusBarHidden</key><false/>
@@ -517,7 +525,10 @@ pub fn info_plist(request: &Request, toolchain: Option<&Toolchain>) -> String {
 
 /// The orientations the app takes, on iPhones and on iPads. An iPad app
 /// limited to some must also ask for the whole screen (iPads otherwise
-/// require every orientation, for split view).
+/// require every orientation, for split view). `UIRequiresFullScreen` is
+/// deprecated since iPadOS 26 and ignored by apps built with the iOS 27
+/// SDK, whose windows iPads resize anyway (TN3192): the app then gets
+/// `on_resize` with the new size.
 fn orientations(orientation: Orientation) -> String {
     let list = |key: &str, names: &[&str]| -> String {
         let items: String = names
@@ -912,6 +923,10 @@ mod tests {
         assert!(plist.contains("<string>Spinning &lt;Cube&gt;</string>"));
         assert!(plist.contains("<string>iPhoneSimulator</string>"));
         assert!(plist.contains("<key>MinimumOSVersion</key><string>15.0</string>"));
+        // The scene life cycle (iOS 27 SDK) and a launch screen.
+        assert!(plist.contains("<key>UIApplicationSceneManifest</key>"));
+        assert!(plist.contains("<key>UIApplicationSupportsMultipleScenes</key><false/>"));
+        assert!(plist.contains("<key>UILaunchScreen</key><dict/>"));
         assert!(plist.contains("UIInterfaceOrientationLandscapeLeft"));
         assert!(!plist.contains("UIRequiresFullScreen"));
         assert!(plist.contains("<key>CFBundleVersion</key><string>1.2.0</string>"));
