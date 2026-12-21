@@ -10861,6 +10861,18 @@ void destrier_generator_fold(Generator *generator, void *total, Closure *functio
 // bytes of the body, 'e' for why the transfer broke) and then the bytes.
 // Dropping the generator, read or not, stops the transfer.
 
+// A piece: its tag, then its bytes.
+static String *http_piece(char tag, const char *bytes, size_t length) {
+    char *joined = allocate_bytes(length + 1);
+    joined[0] = tag;
+    if (length > 0) {
+        memcpy(joined + 1, bytes, length);
+    }
+    String *piece = destrier_string_new(joined, (int64_t)(length + 1));
+    free(joined);
+    return piece;
+}
+
 #ifndef DESTRIER_WEB
 
 enum {
@@ -11077,18 +11089,6 @@ static void http_stream_drop(Object *object) {
 
 static void http_stream_iterator_drop(Object *object) {
     destrier_release(((HttpStreamIterator *)object)->stream);
-}
-
-// A piece: its tag, then its bytes.
-static String *http_piece(char tag, const char *bytes, size_t length) {
-    char *joined = allocate_bytes(length + 1);
-    joined[0] = tag;
-    if (length > 0) {
-        memcpy(joined + 1, bytes, length);
-    }
-    String *piece = destrier_string_new(joined, (int64_t)(length + 1));
-    free(joined);
-    return piece;
 }
 
 static bool http_stream_next(Iterator *iterator, void *out) {
