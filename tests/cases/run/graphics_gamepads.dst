@@ -1,0 +1,44 @@
+// Gamepads (spec item 252): news as an app's messages, buttons and axes by
+// SDL's numbers, `rumble` as a command, as a test sees them.
+from graphics import Color, App, Scene, Step, Gamepad, PadButton, PadAxis, Command, rumble
+
+enum Msg {
+    Pad { news: Gamepad }
+}
+
+fun draw(log: List<String>) -> Scene<Msg> {
+    Scene(Color.hex("#000000"), [])
+}
+
+fun told(news: Gamepad) -> String {
+    match news {
+        Gamepad.Connected { pad, name } => "{pad} connected: {name}"
+        Gamepad.Disconnected { pad } => "{pad} gone"
+        Gamepad.Pressed { pad, button } => "{pad} pressed {button == PadButton.South}"
+        Gamepad.Released { pad, button } => "{pad} released"
+        Gamepad.Moved { pad, axis, value } => "{pad} moved {axis == PadAxis.LeftTrigger} {value}"
+    }
+}
+
+fun update(log: List<String>, message: Msg) -> Step<List<String>, Msg> {
+    match message {
+        Msg.Pad { news } => {
+            shake: List<Command<Msg>> = match news {
+                Gamepad.Pressed { pad, .. } => [rumble(pad, 0.5, 100)]
+                _ => []
+            }
+            Step(log.append(told(news)), shake)
+        }
+    }
+}
+
+none_yet: List<String> = []
+app = App(none_yet, draw, update, on_gamepad = Msg.Pad)
+tested = app.test()
+    .gamepad(Gamepad.Connected(0, "Xbox Controller"))
+    .gamepad(Gamepad.Pressed(0, PadButton.numbered(0)))
+print(tested.state)
+print(tested.run.length())
+print(tested.gamepad(Gamepad.Moved(0, PadAxis.numbered(4), 0.75)).gamepad(Gamepad.Disconnected(0)).state)
+print(PadButton.numbered(14) == PadButton.Right)
+print(PadButton.numbered(20) == PadButton.Other(20))

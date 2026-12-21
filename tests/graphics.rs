@@ -1812,3 +1812,57 @@ App(Art(), draw, update, width = 200, height = 100, canvas = Size(40.0, 30.0), c
         );
     }
 }
+
+#[test]
+fn a_window_hears_its_gamepads() {
+    let work = work("pads");
+    std::fs::write(
+        work.join("pads.dst"),
+        r##"from graphics import App, Scene, Step, Gamepad, PadButton, scene, title, save, rumble
+
+enum Msg {
+    Pad { news: Gamepad }
+}
+
+fun draw(log: List<String>) -> Scene<Msg> {
+    scene()
+}
+
+fun told(news: Gamepad) -> String {
+    match news {
+        Gamepad.Connected { pad, name } => "{pad} on {name}"
+        Gamepad.Disconnected { pad } => "{pad} off"
+        Gamepad.Pressed { pad, button } => "{pad} down {button == PadButton.East}"
+        Gamepad.Released { pad, button } => "{pad} up"
+        Gamepad.Moved { pad, axis, value } => "{pad} axis {value}"
+    }
+}
+
+fun update(log: List<String>, message: Msg) -> Step<List<String>, Msg> {
+    match message {
+        Msg.Pad { news } => {
+            next = log.append(told(news))
+            Step(next, [title(told(news)), save("pads", next.join(";")), rumble(0, 1.0, 50)])
+        }
+    }
+}
+
+none_yet: List<String> = []
+App(none_yet, draw, update, width = 20, height = 20, on_gamepad = Msg.Pad).start()
+"##,
+    )
+    .unwrap();
+    let data = work.join("data");
+    let news = "connected 0 Xbox Controller;button 0 1 1;axis 0 0 -0.5;button 0 1 0;disconnected 0";
+    let variables = [
+        ("DESTRIER_APP_DATA", data.as_path()),
+        ("DESTRIER_PAD_CAPTURE", Path::new(news)),
+    ];
+    if capture_with(&work, "pads.dst", 1, &variables).is_none() {
+        return;
+    }
+    assert_eq!(
+        std::fs::read_to_string(data.join("pads")).unwrap(),
+        "0 on Xbox Controller;0 down true;0 axis -0.5;0 up;0 off"
+    );
+}
