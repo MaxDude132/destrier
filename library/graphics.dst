@@ -22,7 +22,7 @@
 // elements: `canvas(scene, width, height)`, its clicks sent to the page's
 // `update`.
 
-from browser import Html, Attribute, Handler, Fetched
+from browser import Html, Attribute, Handler, Fetched, SocketEvent, socket_event
 from sound import SoundCommand, perform
 from time import Instant
 
@@ -1349,6 +1349,10 @@ enum Command<M> {
     // The runtime's own: the next step of a scroll area going on after it
     // was let go.
     Glide { ticket: Int }
+    // Opens a websocket, sends a text on it, closes it (see `open_socket`).
+    OpenSocket { url: String, protocols: List<String>, on_event: (SocketEvent) -> M }
+    SendSocket { url: String, text: String }
+    CloseSocket { url: String, code: Int, reason: String }
 
     // A sound command, as one of the app's: `[play(asset("ding.ogg"))]`.
     fun from(sound: SoundCommand) -> Command<M> {
@@ -1487,6 +1491,33 @@ fun fetch<M>(
 // not a success. It runs beside the app, as `fetch` does.
 fun download<M>(url: String, done: (Bytes?) -> M) -> Command<M> {
     Command.Download(url, done)
+}
+
+// Opens a websocket to `url` (`ws://` or `wss://`; in a page, a path such
+// as `/chat` reaches the page's own server), asking for one of
+// `protocols`. `on_event` gets what happens: `Opened`, each message
+// received, and at the end `Closed` (see `SocketEvent`). It runs beside the
+// app, as `fetch` does. The URL names the socket for `send_socket` and
+// `close_socket`; opening a URL already open closes the old socket first,
+// silently.
+fun open_socket<M>(
+    url: String,
+    on_event: (SocketEvent) -> M,
+    protocols: List<String> = [],
+) -> Command<M> {
+    Command.OpenSocket(url, protocols, on_event)
+}
+
+// Sends `text` on the socket opened at `url`. Texts sent before it opened
+// go out once it has; on a socket that is not open, nothing is sent.
+fun send_socket<M>(url: String, text: String) -> Command<M> {
+    Command.SendSocket(url, text)
+}
+
+// Closes the socket opened at `url` (with `code` and `reason` for the
+// server); its `Closed` event follows.
+fun close_socket<M>(url: String, code: Int = 1000, reason: String = "") -> Command<M> {
+    Command.CloseSocket(url, code, reason)
 }
 
 // Opens `url` with the system's own app for it: a web page (`https://...`)
@@ -1762,6 +1793,11 @@ class AppTest<S, M> {
     clipboard: String = ""
     // The fetches waiting for an answer (see `answer`), oldest first.
     fetches: List<Command<M>> = []
+    // What was asked of websockets, in order: "open wss://...", "send
+    // wss://... text", "close wss://..." (see `socket_event`).
+    sockets: List<String> = []
+    // The sockets open, by URL, for `socket_event`.
+    open_sockets: Map<String, Command<M>> = Map()
     // What the pointer is doing to the drawings (see `hover` and `hold`).
     pointing: Pointing<M> = Pointing()
     // Where the scroll areas are (see `drag` and `scroll_offset`).
@@ -1793,6 +1829,22 @@ class AppTest<S, M> {
             Command.Download { done, .. } => {
                 bytes: Bytes? = if status >= 200 && status < 300 { body.to_bytes() } else { none }
                 self.with(fetches = rest).send(done(bytes))
+            }
+            _ => self
+        }
+    }
+
+    // The app after the socket opened at `url` told `event` (as the runtime
+    // does when the server answers): `socket_event(url,
+    // SocketEvent.Received("hi"))`. Unchanged when no socket is open there.
+    fun socket_event(url: String, event: SocketEvent) -> AppTest<S, M> {
+        match self.open_sockets.get(url) {
+            Command.OpenSocket { on_event, .. } => {
+                rest = match event {
+                    SocketEvent.Closed { .. } => self.open_sockets.without(url)
+                    _ => self.open_sockets
+                }
+                self.with(open_sockets = rest).send(on_event(event))
             }
             _ => self
         }
@@ -2047,6 +2099,12 @@ private fun served<S, M>(test: AppTest<S, M>) -> AppTest<S, M> {
             }
             Command.Fetch { .. } => sofar.with(fetches = sofar.fetches.append(command))
             Command.Download { .. } => sofar.with(fetches = sofar.fetches.append(command))
+            Command.OpenSocket { url, .. } => sofar.with(
+                sockets = sofar.sockets.append("open {url}"),
+                open_sockets = sofar.open_sockets.with(url, command),
+            )
+            Command.SendSocket { url, text } => sofar.with(sockets = sofar.sockets.append("send {url} {text}"))
+            Command.CloseSocket { url, .. } => sofar.with(sockets = sofar.sockets.append("close {url}"))
             Command.ScrollTo { id, x, y } => sofar.with(scrolling = scrolled_to(sofar.scrolling, id, x, y))
             Command.Glide { ticket } => sofar.with(scrolling = glided(sofar.scrolling, ticket))
             _ => sofar.with(run = sofar.run.append(command))
@@ -2608,6 +2666,23 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
                 asked = "{method} {url}\n{fetch_headers(body, headers)}"
                 Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("fetch", at, asked, body))
             }
+            // "socket_open number": the URL as the key, the protocols a
+            // line each as the value. A socket opened again at the same
+            // URL replaces the old one, which the runtime closes silently.
+            Command.OpenSocket { url, protocols, .. } => {
+                fun same(entry: Pair<Int, Command<M>>) -> Bool {
+                    socket_url(entry.second) == url
+                }
+                fun forget(found: Map<Int, Command<M>>, entry: Pair<Int, Command<M>>) -> Map<Int, Command<M>> {
+                    found.without(entry.first)
+                }
+                old = sofar.running.waiting
+                waiting = old.entries().filter(same).fold(old, forget).with(at, command)
+                asked = request("socket_open", at, url, protocols.join("\n"))
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + asked)
+            }
+            Command.SendSocket { url, text } => sofar.with(text = sofar.text + request("socket_send", 0, url, text))
+            Command.CloseSocket { url, code, reason } => sofar.with(text = sofar.text + request("socket_close", 0, url, "{code}\n{reason}"))
             // "download number": "GET URL" as the key; the answer's body
             // comes back in base64.
             Command.Download { url, .. } => {
@@ -2855,6 +2930,12 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
             }
             _ => none
         }
+        // "socket number event...": what a socket opened with
+        // `open_socket` tells (see `socket_event`).
+        "socket" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.OpenSocket { on_event, .. } => on_event(socket_event(lines.skip(2)))
+            _ => none
+        }
         // "persisted number 0/1": what `persist` or `persisted` asked for.
         "persisted" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
             Command.Persist { done, .. } => done(lines.get(2) ?? "" == "1")
@@ -2928,7 +3009,9 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
         given => Step(running.state, running.run + started + clicks + [Command.Send(given)] + ticked + scroll_news.run)
     }
     step = settle(app, sent)
-    answer = kind == "loaded" || kind == "clock" || kind == "timer" || kind == "persisted" || kind == "notifications"
+    // A socket waits for its events until it closes.
+    socket_closed = kind == "socket" && lines.get(2) ?? "" == "closed"
+    answer = kind == "loaded" || kind == "clock" || kind == "timer" || kind == "persisted" || kind == "notifications" || socket_closed
     waiting = if answer { running.waiting.without((lines.get(1) ?? "").to_int() ?? -1) } else { running.waiting }
     Running(app, step.state, size, step.run, waiting, running.next_id, running.periods, news.pointing, running.shown, scroll_news.scrolling)
 }
@@ -3818,4 +3901,13 @@ private fun inside_polygon(points: List<Point>, point: Point) -> Bool {
     }
     crossings = for index in 0..count { crossing(index) }
     crossings.to_list().filter(crossed).length() % 2 == 1
+}
+
+// The URL of an `OpenSocket` command (a line break, never a URL's, for
+// others).
+private fun socket_url<M>(command: Command<M>) -> String {
+    match command {
+        Command.OpenSocket { url, .. } => url
+        _ => "\n"
+    }
 }
