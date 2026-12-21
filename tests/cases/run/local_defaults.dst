@@ -1,0 +1,31 @@
+// Default values on a function declared inside another one (spec item 251):
+// the same rules as at the top level, and they can use the names around it.
+fun outer(base: Int, greeting: String) -> String {
+    fun add(a: Int, b: Int = base, label: String = "sum") -> String {
+        "{label} {a + b}"
+    }
+    fun count(n: Int, step: Int = 1) -> Int {
+        if n <= 0 { 0 } else { 1 + count(n - step, step) }
+    }
+    first = if base > 0 {
+        fun hello(name: String, mark: String = "!", text: String = "{greeting}, {name}{mark}") -> String {
+            text
+        }
+        hello("Ada") + " " + hello("Bob", "?")
+    } else {
+        "-"
+    }
+    "{add(1)} / {add(1, 2)} / {add(1, label = "total")} / {count(5)} / {count(6, 2)} / {first}"
+}
+
+fun as_value() -> Int {
+    fun triple(x: Int = 3) -> Int {
+        x * 3
+    }
+    // A function used as a value takes every argument.
+    other = triple
+    other(4) + triple()
+}
+
+print(outer(10, "Hi"))
+print(as_value())
