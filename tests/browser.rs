@@ -2890,14 +2890,15 @@ fun update(ticks: Ticks, message: Msg) -> Step<Ticks, Msg> {
     Step(next, [title("ticks {next.count} done {next.done}")])
 }
 
-App(Ticks(), draw, update, every = timers, run = [after(300, Msg.Done)]).start()
+App(Ticks(), draw, update, every = timers, run = [after(1500, Msg.Done)]).start()
 "#,
     )
     .unwrap();
-    // Three ticks of 20 ms (well within 200 ms where timers are coarse,
-    // as on Windows), then none (the state stops asking); the
-    // `after` comes at 300 ms.
-    let shown = app(&work, "tick.dst", r#"[{"sleep": 200}, {"sleep": 300}]"#);
+    // Three ticks of 20 ms (well within 400 ms where timers are coarse,
+    // as on Windows), then none (the state stops asking); the `after` comes
+    // at 1.5 s, far enough past the first look that a busy runner starting
+    // the page late does not reach it first.
+    let shown = app(&work, "tick.dst", r#"[{"sleep": 400}, {"sleep": 1500}]"#);
     assert!(
         shown[1].starts_with("title ticks 3 done false |"),
         "{shown:?}"
@@ -3595,5 +3596,68 @@ App(start, view, update, on_drop = dropped).start()
         ) || shown[1].contains("Dropped: a.txt (5 bytes, path ''), b.png (7 bytes, path '')"),
         "{}",
         shown[1]
+    );
+}
+
+#[test]
+fn a_graphics_app_in_a_page_hears_gamepads() {
+    if !tools() {
+        return;
+    }
+    let work = work("pads");
+    std::fs::write(
+        work.join("pads.dst"),
+        r##"from graphics import App, Scene, Step, Gamepad, PadButton, scene, title, save, rumble
+
+enum Msg {
+    Pad { news: Gamepad }
+}
+
+fun draw(log: List<String>) -> Scene<Msg> {
+    scene()
+}
+
+fun told(news: Gamepad) -> String {
+    match news {
+        Gamepad.Connected { pad, name } => "{pad} on {name}"
+        Gamepad.Disconnected { pad } => "{pad} off"
+        Gamepad.Pressed { pad, button } => "{pad} down {button == PadButton.East}"
+        Gamepad.Released { pad, button } => "{pad} up"
+        Gamepad.Moved { pad, axis, value } => "{pad} axis {value}"
+    }
+}
+
+fun update(log: List<String>, message: Msg) -> Step<List<String>, Msg> {
+    match message {
+        Msg.Pad { news } => {
+            next = log.append(told(news))
+            Step(next, [title(told(news)), save("pads", next.join(";")), rumble(0, 1.0, 50)])
+        }
+    }
+}
+
+none_yet: List<String> = []
+App(none_yet, draw, update, width = 20, height = 20, on_gamepad = Msg.Pad).start()
+"##,
+    )
+    .unwrap();
+    let shown = app(
+        &work,
+        "pads.dst",
+        r#"[{"pad":{"id":"Pad X"}},{"pad":{"id":"Pad X","pressed":[1],"axes":[-0.5,0,0,0]}},{"pad":null}]"#,
+    );
+    let titles: Vec<&str> = shown
+        .iter()
+        .filter_map(|line| line.strip_prefix("title "))
+        .map(|line| line.split(" | ").next().unwrap())
+        .collect();
+    assert_eq!(titles[1], "0 on Pad X", "{shown:?}");
+    assert_eq!(titles[2], "0 axis -0.5", "{shown:?}");
+    assert_eq!(titles[3], "0 off", "{shown:?}");
+    assert!(
+        shown
+            .iter()
+            .any(|line| line.starts_with("rumbles dual-rumble 50 1")),
+        "{shown:?}"
     );
 }

@@ -74,6 +74,7 @@ scene #ffffff
     text "Row 1" at 20,296 width 560 size 16 line height 1.5 color #1d2030
     text "Row 2" at 20,316 width 560 size 16 line height 1.5 color #1d2030
     text "Row 3" at 20,336 width 560 size 16 line height 1.5 color #1d2030
+  rectangle 572,298 6x20 corners 3 fill #1d203059
   rectangle 0,0 600x500 fill #00000066
   shadow #0000001a 0,4 blur 10
     rectangle 60,167.6 480x164.8 corners 6 fill #00000000

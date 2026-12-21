@@ -110,7 +110,7 @@ enum {
     GRAPHICS_PLANE = 22,      // model material(9) width depth
     GRAPHICS_MESH = 23,       // model material(9) count points(3 * count) triangles indices(3 * triangles)
     GRAPHICS_MODEL = 24,      // model tint(4) file pick
-    GRAPHICS_LABEL = 25,      // model color(4) font size align line_height pick count bytes(count)
+    GRAPHICS_LABEL = 25,      // model color(4) font size align line_height crisp pick count bytes(count)
     GRAPHICS_SUN = 30,        // direction(3) color(3) intensity
     GRAPHICS_LAMP = 31,       // model color(3) intensity range
     GRAPHICS_QUIT = 100,
@@ -2459,6 +2459,10 @@ typedef struct GraphicsText3D {
     double center[3];
     const double *color;
     double box_width, box_height;
+    // Crisp: the center in clip space, and the box's top left corner and
+    // the surface's size, in its pixels.
+    double clip[4];
+    double left, top, surface_width, surface_height;
 } GraphicsText3D;
 
 // A glyph of a 3D label: facing the eye, the label's box centered on its
@@ -2493,6 +2497,80 @@ static void graphics_glyph_3d(void *context, const GraphicsGlyph *glyph, const d
             vertex.clip[row] = matrix[row] * world[0] + matrix[4 + row] * world[1] +
                                matrix[8 + row] * world[2] + matrix[12 + row] * world[3];
         }
+        graphics_vertex(at->frame, &vertex);
+    }
+}
+
+// A point of the world in clip space, through the camera.
+static void graphics_clip_of(const GraphicsCamera *camera, const double world[3], double clip[4]) {
+    const double *matrix = camera->view_projection;
+    for (int row = 0; row < 4; row++) {
+        clip[row] = matrix[row] * world[0] + matrix[4 + row] * world[1] +
+                    matrix[8 + row] * world[2] + matrix[12 + row];
+    }
+}
+
+// Readies a crisp 3D label: its size becomes the pixels to the em that its
+// metres cover at its center (as far from the eye as the center is), and
+// its box is placed around the center on whole pixels of the surface
+// (`width` by `height`). False when the center is behind the eye.
+static bool graphics_crisp_label(GraphicsText3D *at, GraphicsText *text, double width,
+                                 double height) {
+    graphics_clip_of(at->camera, at->center, at->clip);
+    if (at->clip[3] <= 1e-9) {
+        return false;
+    }
+    double above[3];
+    for (int axis = 0; axis < 3; axis++) {
+        above[axis] = at->center[axis] + at->camera->upward[axis] * text->size;
+    }
+    double raised[4];
+    graphics_clip_of(at->camera, above, raised);
+    double center_y = (1.0 - at->clip[1] / at->clip[3]) / 2.0 * height;
+    double raised_y = raised[3] > 1e-9 ? (1.0 - raised[1] / raised[3]) / 2.0 * height : center_y;
+    text->size = fabs(center_y - raised_y);
+    text->crisp = true;
+    graphics_text_walk(text, NULL, NULL, &at->box_width, &at->box_height);
+    double center_x = (at->clip[0] / at->clip[3] + 1.0) / 2.0 * width;
+    at->left = round(center_x - at->box_width / 2.0);
+    at->top = round(center_y - at->box_height / 2.0);
+    at->surface_width = width;
+    at->surface_height = height;
+    return true;
+}
+
+// A glyph of a crisp 3D label: a pixelated image on whole pixels of the
+// surface, as deep as the label's center (4: drawn as 3, its empty pixels
+// left out, so that they hide nothing behind them).
+static void graphics_glyph_crisp_3d(void *context, const GraphicsGlyph *glyph,
+                                    const double box[5]) {
+    GraphicsText3D *at = context;
+    double placed[4] = {at->left + box[0], at->top + box[1], box[2], box[3]};
+    double corners[4][4];
+    graphics_glyph_corners(glyph, placed, corners);
+    // Counterclockwise as the eye sees it (y up), as `graphics_glyph_3d`.
+    static const int order[6] = {0, 2, 1, 0, 3, 2};
+    double w = at->clip[3];
+    for (int index = 0; index < 6; index++) {
+        const double *corner = corners[order[index]];
+        GraphicsVertex vertex = {
+            .color = {at->color[0], at->color[1], at->color[2], at->color[3]},
+            .u = corner[2],
+            .v = corner[3],
+            .textured = 4.0,
+            .emissive = 1.0,
+            .shininess = 1.0,
+        };
+        for (int axis = 0; axis < 3; axis++) {
+            vertex.world[axis] = at->center[axis];
+        }
+        graphics_cross(at->camera->side, at->camera->upward, vertex.normal);
+        // Kept at the center's w: the same depth, and no perspective
+        // across the label.
+        vertex.clip[0] = (corner[0] / at->surface_width * 2.0 - 1.0) * w;
+        vertex.clip[1] = (1.0 - corner[1] / at->surface_height * 2.0) * w;
+        vertex.clip[2] = at->clip[2];
+        vertex.clip[3] = w;
         graphics_vertex(at->frame, &vertex);
     }
 }
@@ -3151,35 +3229,46 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             at += 22;
             break;
         case GRAPHICS_LABEL: {
-            GRAPHICS_NEED(26);
-            int64_t count = (int64_t)list[at + 25];
-            GRAPHICS_NEED(26 + count);
+            GRAPHICS_NEED(27);
+            int64_t count = (int64_t)list[at + 26];
+            GRAPHICS_NEED(27 + count);
             if (scene >= 0) {
                 const double *model = list + at;
                 double values[5] = {list[at + 20], list[at + 21], -1.0, list[at + 22],
                                     list[at + 23]};
                 char *kept = NULL;
-                GraphicsText text = graphics_text_read(values, count, list + at + 26, &kept);
-                frame->pick = (int32_t)list[at + 24];
+                GraphicsText text = graphics_text_read(values, count, list + at + 27, &kept);
+                frame->pick = (int32_t)list[at + 25];
                 GraphicsText3D drawn = {.frame = frame, .camera = &camera, .color = list + at + 16};
                 for (int axis = 0; axis < 3; axis++) {
                     drawn.center[axis] = model[12 + axis];
                 }
-                // Measured first: glyphs are placed around the box's center.
-                graphics_text_walk(&text, NULL, NULL, &drawn.box_width, &drawn.box_height);
-                if (frame->picking) {
+                GraphicsGlyphAt glyph_at = graphics_glyph_3d;
+                bool shown = true;
+                if (list[at + 24] != 0.0) {
+                    // Crisp: at the whole pixels to the em it covers where
+                    // it stands, placed on whole pixels of the surface.
+                    shown = graphics_crisp_label(&drawn, &text, width, height);
+                    glyph_at = graphics_glyph_crisp_3d;
+                } else {
+                    // Measured first: glyphs are placed around the box's
+                    // center.
+                    graphics_text_walk(&text, NULL, NULL, &drawn.box_width, &drawn.box_height);
+                }
+                if (!shown) {
+                    // Behind the eye: nothing to draw.
+                } else if (frame->picking) {
                     // A click anywhere on the label's box finds it.
                     static const GraphicsGlyph whole = {.width = 1, .height = 1};
                     double box[5] = {0, 0, drawn.box_width, drawn.box_height, 0};
-                    graphics_glyph_3d(&drawn, &whole, box);
+                    glyph_at(&drawn, &whole, box);
                 } else {
                     double ignored_width = 0, ignored_height = 0;
-                    graphics_text_walk(&text, graphics_glyph_3d, &drawn, &ignored_width,
-                                       &ignored_height);
+                    graphics_text_walk(&text, glyph_at, &drawn, &ignored_width, &ignored_height);
                 }
                 free(kept);
             }
-            at += 26 + count;
+            at += 27 + count;
             break;
         }
         case GRAPHICS_SUN:
@@ -3644,10 +3733,11 @@ typedef struct GraphicsSettings {
     int height;
     int frames;
     int back;
+    int gamepads;  // the app has `on_gamepad`
 } GraphicsSettings;
 
 static GraphicsSettings graphics_settings_read(String *text) {
-    GraphicsSettings settings = {"Destrier", 800, 600, 0, 0};
+    GraphicsSettings settings = {"Destrier", 800, 600, 0, 0, 0};
     const char *line = text->bytes;
     const char *end = text->bytes + text->length;
     int index = 0;
@@ -3681,6 +3771,8 @@ static GraphicsSettings graphics_settings_read(String *text) {
             graphics_canvas.border[index - 8] = (float)strtod(line, NULL);
         } else if (index == 11) {
             graphics_canvas.grow = atoi(line) != 0;
+        } else if (index == 12) {
+            settings.gamepads = atoi(line);
         }
         index++;
         line = stop + 1;
@@ -3718,7 +3810,7 @@ void destrier_graphics_run(String *settings, Closure *handler, Adapter1 adapter)
     destrier_graphics_next(handler, adapter);
 }
 
-// The app's settings as text (title, width, height, frames), or "" when the
+// The app's settings as text (the lines `start` gave), or "" when the
 // program started no app.
 __attribute__((export_name("destrier_graphics_settings"))) const char *
 destrier_graphics_settings(void) {
@@ -3726,13 +3818,13 @@ destrier_graphics_settings(void) {
     if (!graphics_started) {
         return "";
     }
-    snprintf(text, sizeof text, "%s\n%d\n%d\n%d\n%d\n%d\n%d\n%d\n%.9g\n%.9g\n%.9g\n%d",
+    snprintf(text, sizeof text, "%s\n%d\n%d\n%d\n%d\n%d\n%d\n%d\n%.9g\n%.9g\n%.9g\n%d\n%d",
              graphics_web_settings.title, graphics_web_settings.width,
              graphics_web_settings.height, graphics_web_settings.frames,
              graphics_web_settings.back, graphics_canvas.on ? graphics_canvas.width : 0,
              graphics_canvas.on ? graphics_canvas.height : 0, graphics_canvas.whole ? 1 : 0,
              graphics_canvas.border[0], graphics_canvas.border[1], graphics_canvas.border[2],
-             graphics_canvas.grow ? 1 : 0);
+             graphics_canvas.grow ? 1 : 0, graphics_web_settings.gamepads ? 1 : 0);
     return text;
 }
 
@@ -3904,6 +3996,26 @@ typedef union SDLEvent {
     struct {
         uint32_t type, reserved;
         uint64_t timestamp;
+        uint32_t which;
+        uint8_t axis, padding[3];
+        int16_t value;
+        uint16_t more_padding;
+    } pad_axis;
+    struct {
+        uint32_t type, reserved;
+        uint64_t timestamp;
+        uint32_t which;
+        uint8_t button;
+        bool down;
+    } pad_button;
+    struct {
+        uint32_t type, reserved;
+        uint64_t timestamp;
+        uint32_t which;
+    } pad_device;
+    struct {
+        uint32_t type, reserved;
+        uint64_t timestamp;
         uint32_t window;
         float x, y;
         const char *source, *data;
@@ -3939,6 +4051,11 @@ enum {
     SDL_EVENT_MOUSE_BUTTON_DOWN_TYPE = 0x401,
     SDL_EVENT_MOUSE_BUTTON_UP_TYPE = 0x402,
     SDL_EVENT_MOUSE_WHEEL_TYPE = 0x403,
+    SDL_EVENT_GAMEPAD_AXIS_MOTION_TYPE = 0x650,
+    SDL_EVENT_GAMEPAD_BUTTON_DOWN_TYPE = 0x651,
+    SDL_EVENT_GAMEPAD_BUTTON_UP_TYPE = 0x652,
+    SDL_EVENT_GAMEPAD_ADDED_TYPE = 0x653,
+    SDL_EVENT_GAMEPAD_REMOVED_TYPE = 0x654,
     // Files dropped on the window: a begin, a file each, then complete
     // (where they were let go).
     SDL_EVENT_DROP_FILE_TYPE = 0x1000,
@@ -3993,6 +4110,12 @@ static struct {
     // On Android: the activity, and the thread's JNI environment.
     void *(*GetAndroidJNIEnv)(void);
     void *(*GetAndroidActivity)(void);
+    // Gamepads (`on_gamepad`, `rumble`).
+    bool (*InitSubSystem)(uint32_t flags);
+    void *(*OpenGamepad)(uint32_t instance);
+    void (*CloseGamepad)(void *gamepad);
+    const char *(*GetGamepadName)(void *gamepad);
+    bool (*RumbleGamepad)(void *gamepad, uint16_t low, uint16_t high, uint32_t milliseconds);
     // The system's file dialogs (`open_files`, `save_file`): the callback
     // gets the paths chosen (none: cancelled; NULL: failed).
     void (*ShowOpenFileDialog)(void (*done)(void *data, const char *const *files, int filter),
@@ -4160,6 +4283,11 @@ static void graphics_load_sdl(void) {
     *(void **)&sdl.PushEvent = dlsym(library, "SDL_PushEvent");
     *(void **)&sdl.GetAndroidJNIEnv = dlsym(library, "SDL_GetAndroidJNIEnv");
     *(void **)&sdl.GetAndroidActivity = dlsym(library, "SDL_GetAndroidActivity");
+    *(void **)&sdl.InitSubSystem = dlsym(library, "SDL_InitSubSystem");
+    *(void **)&sdl.OpenGamepad = dlsym(library, "SDL_OpenGamepad");
+    *(void **)&sdl.CloseGamepad = dlsym(library, "SDL_CloseGamepad");
+    *(void **)&sdl.GetGamepadName = dlsym(library, "SDL_GetGamepadName");
+    *(void **)&sdl.RumbleGamepad = dlsym(library, "SDL_RumbleGamepad");
     *(void **)&sdl.ShowOpenFileDialog = dlsym(library, "SDL_ShowOpenFileDialog");
     *(void **)&sdl.ShowSaveFileDialog = dlsym(library, "SDL_ShowSaveFileDialog");
 }
@@ -4273,6 +4401,9 @@ static const char graphics_shader[] =
     "            discard;\n"
     "        }\n"
     "        base = vec4f(in.color.rgb, in.color.a * coverage);\n"
+    "    }\n"
+    "    if (in.surface.z > 3.5 && sampled.a < 0.5) {\n"
+    "        discard;\n"
     "    }\n"
     "    if (scene.eye.w < 0.5 || in.surface.w > 0.5) {\n"
     "        return base;\n"
@@ -7448,6 +7579,145 @@ static void graphics_notifications(long long number, bool ask) {
     graphics_send(event);
 }
 
+// ----- Gamepads (`on_gamepad`, `rumble`) -------------------------------------------
+//
+// Each gamepad SDL tells of is opened and given the smallest number free,
+// its "pad" events naming it by that number: "pad connected number name",
+// "pad disconnected number", "pad button number button 1/0" and "pad axis
+// number axis value" (SDL's numbers of buttons and axes; sticks from -1 to
+// 1, triggers from 0 to 1). DESTRIER_PAD_CAPTURE: "connected 0 Name;button
+// 0 0 1;...", events sent as a captured app starts (tests).
+
+#define GRAPHICS_PADS 16
+
+static struct {
+    uint32_t instance;
+    void *gamepad;
+} graphics_pads[GRAPHICS_PADS];
+
+static int graphics_pad_slot(uint32_t instance) {
+    for (int slot = 0; slot < GRAPHICS_PADS; slot++) {
+        if (graphics_pads[slot].gamepad != NULL && graphics_pads[slot].instance == instance) {
+            return slot;
+        }
+    }
+    return -1;
+}
+
+// Gives the news of an SDL gamepad event as a "pad" event (in `out`), or
+// false when it is none of the app's.
+static bool graphics_pad_event(const SDLEvent *happened, char *out, size_t room) {
+    switch (happened->type) {
+    case SDL_EVENT_GAMEPAD_ADDED_TYPE: {
+        if (graphics_pad_slot(happened->pad_device.which) >= 0 || sdl.OpenGamepad == NULL) {
+            return false;
+        }
+        int slot = 0;
+        while (slot < GRAPHICS_PADS && graphics_pads[slot].gamepad != NULL) {
+            slot++;
+        }
+        if (slot == GRAPHICS_PADS) {
+            return false;
+        }
+        void *gamepad = sdl.OpenGamepad(happened->pad_device.which);
+        if (gamepad == NULL) {
+            return false;
+        }
+        graphics_pads[slot].instance = happened->pad_device.which;
+        graphics_pads[slot].gamepad = gamepad;
+        const char *given = sdl.GetGamepadName != NULL ? sdl.GetGamepadName(gamepad) : NULL;
+        // Its name, on one line.
+        char name[256];
+        snprintf(name, sizeof name, "%s", given != NULL ? given : "Gamepad");
+        for (char *at = name; *at != '\0'; at++) {
+            if (*at == '\n' || *at == '\r') {
+                *at = ' ';
+            }
+        }
+        snprintf(out, room, "pad\nconnected\n%d\n%s", slot, name);
+        return true;
+    }
+    case SDL_EVENT_GAMEPAD_REMOVED_TYPE: {
+        int slot = graphics_pad_slot(happened->pad_device.which);
+        if (slot < 0) {
+            return false;
+        }
+        sdl.CloseGamepad(graphics_pads[slot].gamepad);
+        graphics_pads[slot].gamepad = NULL;
+        snprintf(out, room, "pad\ndisconnected\n%d", slot);
+        return true;
+    }
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN_TYPE:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP_TYPE: {
+        int slot = graphics_pad_slot(happened->pad_button.which);
+        if (slot < 0) {
+            return false;
+        }
+        snprintf(out, room, "pad\nbutton\n%d\n%d\n%d", slot, happened->pad_button.button,
+                 happened->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN_TYPE ? 1 : 0);
+        return true;
+    }
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION_TYPE: {
+        int slot = graphics_pad_slot(happened->pad_axis.which);
+        if (slot < 0) {
+            return false;
+        }
+        double value = happened->pad_axis.value / 32767.0;
+        value = value < -1 ? -1 : value > 1 ? 1 : value;
+        snprintf(out, room, "pad\naxis\n%d\n%d\n%.6g", slot, happened->pad_axis.axis, value);
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+// `rumble`: "pad strength milliseconds".
+static void graphics_rumble(const char *asked) {
+    int pad = 0, milliseconds = 0;
+    double strength = 0;
+    if (sscanf(asked, "%d %lf %d", &pad, &strength, &milliseconds) != 3 || pad < 0 ||
+        pad >= GRAPHICS_PADS || graphics_pads[pad].gamepad == NULL || sdl.RumbleGamepad == NULL) {
+        return;
+    }
+    strength = strength < 0 ? 0 : strength > 1 ? 1 : strength;
+    uint16_t level = (uint16_t)(strength * 65535.0);
+    sdl.RumbleGamepad(graphics_pads[pad].gamepad, level, level,
+                      milliseconds > 0 ? (uint32_t)milliseconds : 0);
+}
+
+// The events of DESTRIER_PAD_CAPTURE (tests).
+static void graphics_pad_capture(void) {
+    const char *given = getenv("DESTRIER_PAD_CAPTURE");
+    if (given == NULL || given[0] == '\0') {
+        return;
+    }
+    char *copied = strdup(given);
+    char *rest = copied;
+    char *item;
+    while ((item = strsep(&rest, ";")) != NULL) {
+        char event[512];
+        char kind[32] = "";
+        int used = 0;
+        if (sscanf(item, "%31s %n", kind, &used) < 1) {
+            continue;
+        }
+        if (strcmp(kind, "connected") == 0) {
+            int pad = 0, name_at = 0;
+            sscanf(item + used, "%d %n", &pad, &name_at);
+            snprintf(event, sizeof event, "pad\nconnected\n%d\n%s", pad, item + used + name_at);
+        } else {
+            snprintf(event, sizeof event, "pad\n%s\n%s", kind, item + used);
+            for (char *at = event + 5 + strlen(kind); *at != '\0'; at++) {
+                if (*at == ' ') {
+                    *at = '\n';
+                }
+            }
+        }
+        graphics_send(event);
+    }
+    free(copied);
+}
 // ----- File dialogs (`open_files`, `save_file`) -------------------------------------
 //
 // SDL's dialogs: the portal's or GTK's (zenity) on Linux, the system's on
@@ -7892,6 +8162,10 @@ static void graphics_serve(void) {
                 graphics_access_tell(key, (size_t)key_length);
             } else if (strcmp(kind, "icon") == 0) {
                 graphics_window_icon(key, (size_t)key_length);
+            } else if (strcmp(kind, "rumble") == 0) {
+                char asked[96];
+                snprintf(asked, sizeof asked, "%.*s", (int)(key_length < 95 ? key_length : 95), key);
+                graphics_rumble(asked);
             } else if (strcmp(kind, "copy") == 0) {
                 graphics_copy(key, (size_t)key_length);
             } else if (strcmp(kind, "paste") == 0) {
@@ -8319,6 +8593,7 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
         snprintf(event, sizeof event, "start\n%d\n%d\n0\n0\n0\n0\n1", settings.width,
                  settings.height);
         graphics_send(event);
+        graphics_pad_capture();
         // DESTRIER_DROP_CAPTURE: "x;y;path;path...", files dropped as the
         // app starts (tests).
         const char *dropping = getenv("DESTRIER_DROP_CAPTURE");
@@ -8396,6 +8671,11 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
     }
     graphics_window = window;
     graphics_window_open = true;
+    // Gamepads, for an app that wants them: those connected already come
+    // as events too.
+    if (settings.gamepads && sdl.InitSubSystem != NULL) {
+        sdl.InitSubSystem(0x2000u);  // SDL_INIT_GAMEPAD
+    }
     SDLPropertiesID properties = sdl.GetWindowProperties(window);
     // Screen readers: on macOS, through the window's own view.
 #ifdef DESTRIER_WINDOWS
@@ -8621,6 +8901,13 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
                          happened.type == SDL_EVENT_MOUSE_BUTTON_DOWN_TYPE ? "pointer_down"
                                                                            : "pointer_up",
                          happened.button.x, happened.button.y, happened.button.button);
+                break;
+            case SDL_EVENT_GAMEPAD_ADDED_TYPE:
+            case SDL_EVENT_GAMEPAD_REMOVED_TYPE:
+            case SDL_EVENT_GAMEPAD_BUTTON_DOWN_TYPE:
+            case SDL_EVENT_GAMEPAD_BUTTON_UP_TYPE:
+            case SDL_EVENT_GAMEPAD_AXIS_MOTION_TYPE:
+                graphics_pad_event(&happened, event, sizeof event);
                 break;
             case SDL_EVENT_DROP_BEGIN_TYPE:
                 free(graphics_dropped);

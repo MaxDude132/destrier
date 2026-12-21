@@ -1082,6 +1082,7 @@ static char *group_connection(Database *database, const char *schema, Connection
             database->driver == DRIVER_SQLITE ? (reads_only ? "BEGIN" : "BEGIN IMMEDIATE")
             : driver_is_mysql(database->driver)
                 ? "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; START TRANSACTION"
+                : database->driver == DRIVER_MONGO ? (reads_only ? "BEGIN READ ONLY" : "BEGIN")
                 : driver_is_document(database->driver) ? "BEGIN"
                 : (reads_only ? "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE"
                               : "BEGIN ISOLATION LEVEL SERIALIZABLE");

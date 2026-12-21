@@ -1,0 +1,9 @@
+scene #ffffff
+  text "Hi 0" at 4,4 width 16 size 8 line height 1.5 crisp color #1d2030
+  rectangle 4,18 15x16 corners 6 fill #3b5bdb
+  text "Go" at 6,20 width 11 size 8 line height 1.5 crisp color #ffffff
+  rectangle 32,2 6x20 corners 3 fill #1d203059
+
+<div class="ui-root" data-canvas="40 30 1 1"><style>html,body{margin:0;overflow:hidden;background:#0000ff}
+.ui-root[data-canvas]{position:fixed;left:0;top:0;width:40px;height:30px;min-height:0;overflow:auto;transform-origin:0 0}
+.ui-root[data-canvas] img{image-rendering:pixelated

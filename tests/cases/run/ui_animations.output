@@ -1,0 +1,41 @@
+at the start, fading in:
+      text "fades in" at 0,0 width 63.445 size 16 line height 1.5 color #1d203000
+true
+80 ms later:
+      text "fades in" at 0,0 width 63.445 size 16 line height 1.5 color #1d203080
+done:
+  text "fades in" at 0,0 width 63.445 size 16 line height 1.5 color #1d2030
+  rectangle 0,20 100x20 fill #0000ff
+toggled, 160 ms of 320:
+  rectangle 0,20 150x20 fill #800080
+toggled, done:
+  rectangle 0,20 200x20 fill #ff0000
+pulses at 0, 160, 320, 480, 640 and after:
+  text "pulses" at 0,40 width 51.258 size 16 line height 1.5 color #1d2030
+  text "pulses" at 0,40 width 51.258 size 16 line height 1.5 color #1d203080
+  text "pulses" at 0,40 width 51.258 size 16 line height 1.5 color #1d203000
+  text "pulses" at 0,40 width 51.258 size 16 line height 1.5 color #1d203080
+  text "pulses" at 0,40 width 51.258 size 16 line height 1.5 color #1d2030
+  text "pulses" at 0,40 width 51.258 size 16 line height 1.5 color #1d2030
+still moving after the pulses end: false
+the button, scaled and turned:
+  group at 31.723,20
+    group at -31.723,-10
+  group at 41.723,80 rotate 1.571 scale 2
+    group at -41.723,-80
+the pointer over a button, then 80 ms later, then done:
+      rectangle 0,60 83.445x40 corners 6 fill #3b5bdb
+  rectangle 40,140 79.711x40 corners 6 fill #000000
+      rectangle 0,60 83.445x40 corners 6 fill #3b5bdb
+  rectangle 40,140 79.711x40 corners 6 fill #8a8a8a
+      rectangle 0,60 83.445x40 corners 6 fill #3b5bdb
+  rectangle 40,140 79.711x40 corners 6 fill #ffffff
+in a page:
+.ui-switch::before{content:'';position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--ui-surface);transition:transform .15s}
+@keyframes ui-in-afba19f4c1b3{from{opacity:0.0;translate:0px 10px;}
+.s45f7e9ebe2b5{height:20px;transition:all 160ms linear 0ms;animation:ui-in-afba19f4c1b3 160ms linear 0ms both;}
+.scaae3dfcb820{width:100px;height:20px;background:#0000ff;transition:all 320ms linear 0ms;}
+@keyframes ui-loop-c1e9e6ea6faa{to{opacity:0.0;}
+.scd67d45f94d5{height:20px;animation:ui-loop-c1e9e6ea6faa 320ms linear 0ms 2 alternate both;}
+.sa80ab3d279e7{scale:2.0;rotate:90.0deg;}
+.s5bca3123b8aa{margin:40px;background:#000000;transition:all 160ms linear 0ms;

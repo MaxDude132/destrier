@@ -8,6 +8,7 @@ scene #ffffff
   gradient 226.667,24 103.333x32 radial at 0.5,0.25 colors #e6b14c #00000000 stops 0 0.5
   text "ᚱ" at 230.667,28 width 9.602 size 16 line height 1.5 color #0000ff
   gradient 0,56 330x400 angle 1.571 colors #0000008c #0000008c #fff0d612 stops 0 0.5 0.5
+  rectangle 322,2 6x83.719 corners 3 fill #1d203059
   clip 0,0 330x200
     group at 0,8
       rectangle 0,0 72.094x24 fill #ffffff
@@ -30,6 +31,7 @@ scene #ffffff
   gradient 226.667,-126 103.333x32 radial at 0.5,0.25 colors #e6b14c #00000000 stops 0 0.5
   text "ᚱ" at 230.667,-122 width 9.602 size 16 line height 1.5 color #0000ff
   gradient 0,-94 330x400 angle 1.571 colors #0000008c #0000008c #fff0d612 stops 0 0.5 0.5
+  rectangle 322,67.789 6x83.719 corners 3 fill #1d203059
   clip 0,0 330x200
     group at 0,158
       rectangle 0,-150 72.094x24 fill #ffffff
