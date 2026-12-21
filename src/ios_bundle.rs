@@ -698,7 +698,7 @@ fn entitlements(profile: &Path, id: &str, work: &Path) -> Result<PathBuf, String
 fn app_identifier(granted: &str, id: &str) -> Option<String> {
     let prefix = granted.strip_suffix('*')?;
     let (team, rest) = prefix.split_once('.')?;
-    Some(format!("{team}.{id}")).filter(|_| id.starts_with(rest))
+    id.starts_with(rest).then(|| format!("{team}.{id}"))
 }
 
 /// Signs `path` with `identity` (`-` signs ad hoc).
