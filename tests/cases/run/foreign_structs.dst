@@ -1,0 +1,75 @@
+// C structs by value, lists as C arrays, and Destrier functions as C
+// callbacks.
+foreign "./native/geometry.c" {
+    struct Point { x: Float, y: Float }
+    struct Pixel { red: UInt8, green: UInt8, blue: UInt8, weight: Int32, alpha: Float32, lit: Bool }
+    callback Each(number: Int32) -> Int64
+    callback Visit(number: Int32, half: Float)
+    callback Keep(number: Int32) -> Bool
+    pure fun distance(a: Point, b: Point) -> Float
+    pure fun middle(a: Point, b: Point) -> Point
+    pure fun brighter(pixel: Pixel) -> Pixel
+    pure fun total(values: List<Int32>, count: Size) -> Int64
+    pure fun average(values: List<Float32>, count: Size) -> Float
+    fun sum_with(count: Int32, each: Each) -> Int64
+    fun visit(count: Int32, each: Visit)
+    fun count_kept(count: Int32, keep: Keep) -> Int32
+}
+
+fun square(number: Int) -> Int {
+    number * number
+}
+
+fun too_big(number: Int) -> Int {
+    number * 10000000000000000000
+}
+
+fun show(number: Int, half: Float) {
+    print("visited {number} ({half})")
+}
+
+fun even(number: Int) -> Bool {
+    number % 2 == 0
+}
+
+// A callback that calls C again, with a callback of the same type.
+fun nested(number: Int) -> Int {
+    if number != 2 {
+        return number
+    }
+    match sum_with(3, square) {
+        Failure(_) => 0
+        value => value
+    }
+}
+
+a = Point(x = 0.0, y = 0.0)
+b = Point(x = 3.0, y = 4.0)
+print(distance(a, b)!)
+found = middle(a, b)!
+print("{found.x} {found.y}")
+
+pixel = brighter(Pixel(red = 250, green = 1, blue = 2, weight = -21, alpha = 0.5, lit = false))!
+print("{pixel.red} {pixel.green} {pixel.blue} {pixel.weight} {pixel.alpha} {pixel.lit}")
+match brighter(Pixel(red = 256, green = 0, blue = 0, weight = 0, alpha = 0.0, lit = true)) {
+    Failure(error) => print(error.message)
+    _ => print("fits?")
+}
+
+numbers = [1, 2, 3, 40]
+print(total(numbers, numbers.length())!)
+print(total([], 0)!)
+print(average([1.0, 2.0, 4.5], 3)!)
+match total([1, 3000000000], 2) {
+    Failure(error) => print(error.message)
+    _ => print("fits?")
+}
+
+print(sum_with(4, square)!)
+visit(2, show)!
+print(count_kept(7, even)!)
+print(sum_with(3, nested)!)
+match sum_with(3, too_big) {
+    Failure(error) => print(error.message)
+    _ => print("fits?")
+}

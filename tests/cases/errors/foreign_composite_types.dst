@@ -1,0 +1,9 @@
+foreign "./geometry.c" {
+    struct Named { name: String, size: Int32 }
+    struct Point { x: Float, y: Float }
+    callback Each(number: Int32, point: Point) -> String
+    fun copy(values: List<String>, count: Size)
+    fun made(count: Size) -> List<Int32>
+    fun maybe(point: Point?) -> Float
+    fun giver() -> Each
+}

@@ -1,0 +1,14 @@
+5.0
+1.5 2.0
+4 1 2 -42 0.25 true
+256 does not fit in a C UInt8
+46
+0
+2.5
+3000000000 does not fit in a C Int32
+30
+visited 0 (0.0)
+visited 1 (0.5)
+4
+18
+10000000000000000000 does not fit in a C Int64

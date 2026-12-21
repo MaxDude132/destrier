@@ -27,6 +27,7 @@ use crate::lexer::{self, StringPiece, Token, TokenKind};
 use crate::source::Span;
 use crate::stable::HashMap;
 use crate::syntax::*;
+use std::sync::Arc;
 
 /// Stop after this many errors: past this point they are mostly noise.
 const MAXIMUM_ERRORS: usize = 50;
@@ -508,7 +509,34 @@ impl Parser {
         self.skip_newlines();
         let mut functions = Vec::new();
         let mut handles = Vec::new();
+        let mut structs = Vec::new();
+        let mut callbacks = Vec::new();
         while !self.at(&TokenKind::RightBrace) && !self.at_end() {
+            let word = match self.peek_kind() {
+                TokenKind::Identifier(word) if self.nth_kind(1) != &TokenKind::LeftParenthesis => {
+                    Some(word.clone())
+                }
+                _ => None,
+            };
+            if word.as_deref() == Some("struct") || word.as_deref() == Some("callback") {
+                let parsed = if word.as_deref() == Some("struct") {
+                    self.foreign_struct()
+                        .map(|declared| structs.push(Arc::new(declared)))
+                } else {
+                    self.foreign_callback()
+                        .map(|declared| callbacks.push(Arc::new(declared)))
+                };
+                match parsed {
+                    Ok(()) => {
+                        if let Err(diagnostic) = self.end_of_statement("declaration") {
+                            self.recover(diagnostic);
+                        }
+                    }
+                    Err(diagnostic) => self.recover(diagnostic),
+                }
+                self.skip_newlines();
+                continue;
+            }
             if matches!(self.peek_kind(), TokenKind::Identifier(word) if word == "handle") {
                 match self.foreign_handle() {
                     Ok(handle) => {
@@ -537,6 +565,8 @@ impl Parser {
         Ok(Foreign {
             library,
             handles,
+            structs,
+            callbacks,
             functions,
             span: self.span_from(start),
         })
@@ -565,21 +595,70 @@ impl Parser {
         })
     }
 
-    /// `fun name(parameter: CType, ...) -> CType = "symbol"` in a foreign block.
-    fn foreign_function(&mut self) -> Result<ForeignFunction> {
-        let start = self.peek().span.start;
-        let pure = matches!(self.peek_kind(), TokenKind::Identifier(word) if word == "pure")
-            && self.nth_kind(1) == &TokenKind::Fun;
-        if pure {
-            self.advance();
+    /// `struct Name { field: CType, field: CType }` in a foreign block (the
+    /// fields apart by commas or new lines).
+    fn foreign_struct(&mut self) -> Result<ForeignStruct> {
+        let start = self.advance().span.start;
+        let name = self.identifier("the struct's name")?;
+        let open = self.peek().span;
+        self.expect(&TokenKind::LeftBrace, "`{` to start the struct's fields")?;
+        self.skip_newlines();
+        let mut fields = Vec::new();
+        while !self.at(&TokenKind::RightBrace) && !self.at_end() {
+            let field = self.identifier("a field name")?;
+            if !self.eat(&TokenKind::Colon) {
+                return Err(Diagnostic::error(
+                    format!("field `{}` needs a C type", field.name),
+                    field.span,
+                )
+                .with_label("missing type")
+                .with_help(format!("write `{}: Int32` or another C type", field.name)));
+            }
+            let ty = self.foreign_type()?;
+            fields.push((field, ty));
+            self.eat(&TokenKind::Comma);
+            self.skip_newlines();
         }
-        if !self.at(&TokenKind::Fun) {
-            return Err(self.expected("`fun` in the foreign block").with_help(
-                "a foreign block declares C functions: `fun cosine(x: Float) -> Float = \"cos\"`",
-            ));
+        self.expect_closing(
+            &TokenKind::RightBrace,
+            open,
+            "`}` to end the struct's fields",
+        )?;
+        if fields.is_empty() {
+            return Err(Diagnostic::error(
+                format!("struct `{}` has no fields", name.name),
+                name.span,
+            )
+            .with_label("C has no empty structs")
+            .with_help("list its fields: `struct Point { x: Float, y: Float }`"));
         }
-        self.advance();
-        let name = self.identifier("a function name")?;
+        Ok(ForeignStruct {
+            name,
+            fields,
+            span: self.span_from(start),
+        })
+    }
+
+    /// `callback Name(parameter: CType, ...) -> CType` in a foreign block.
+    fn foreign_callback(&mut self) -> Result<ForeignCallback> {
+        let start = self.advance().span.start;
+        let name = self.identifier("the callback's name")?;
+        let parameters = self.foreign_parameters()?;
+        let result = if self.eat(&TokenKind::Arrow) {
+            Some(self.foreign_type()?)
+        } else {
+            None
+        };
+        Ok(ForeignCallback {
+            name,
+            parameters,
+            result,
+            span: self.span_from(start),
+        })
+    }
+
+    /// `(name: CType, ...)` of a foreign function or callback.
+    fn foreign_parameters(&mut self) -> Result<Vec<(Identifier, ForeignTypeExpression)>> {
         self.expect(
             &TokenKind::LeftParenthesis,
             "`(` to start the parameter list",
@@ -609,6 +688,25 @@ impl Parser {
             &TokenKind::RightParenthesis,
             "`)` to end the parameter list",
         )?;
+        Ok(parameters)
+    }
+
+    /// `fun name(parameter: CType, ...) -> CType = "symbol"` in a foreign block.
+    fn foreign_function(&mut self) -> Result<ForeignFunction> {
+        let start = self.peek().span.start;
+        let pure = matches!(self.peek_kind(), TokenKind::Identifier(word) if word == "pure")
+            && self.nth_kind(1) == &TokenKind::Fun;
+        if pure {
+            self.advance();
+        }
+        if !self.at(&TokenKind::Fun) {
+            return Err(self.expected("`fun` in the foreign block").with_help(
+                "a foreign block declares C functions: `fun cosine(x: Float) -> Float = \"cos\"`",
+            ));
+        }
+        self.advance();
+        let name = self.identifier("a function name")?;
+        let parameters = self.foreign_parameters()?;
         let result = if self.eat(&TokenKind::Arrow) {
             Some(self.foreign_type()?)
         } else {
@@ -643,6 +741,16 @@ impl Parser {
     /// Handles are looked up once the file is read ([`resolve_handles`]).
     fn foreign_type(&mut self) -> Result<ForeignTypeExpression> {
         let name = self.identifier("a C type")?;
+        if name.name == "List" && self.at(&TokenKind::Less) {
+            // `List<Int32>`: a C array.
+            self.advance();
+            let element = self.foreign_type()?;
+            self.expect(&TokenKind::Greater, "`>` after the list's element type")?;
+            let mut ty = ForeignTypeExpression::plain(ForeignType::List, name.span);
+            ty.element = Some(Box::new(element));
+            ty.span = self.span_from(name.span.start);
+            return Ok(ty);
+        }
         let (ty, handle) = match ForeignType::from_name(&name.name) {
             Some(ty) => (ty, None),
             None => (
@@ -651,12 +759,11 @@ impl Parser {
             ),
         };
         let optional = self.eat(&TokenKind::Question);
-        Ok(ForeignTypeExpression {
-            ty,
-            handle,
-            optional,
-            span: self.span_from(name.span.start),
-        })
+        let mut written = ForeignTypeExpression::plain(ty, name.span);
+        written.handle = handle;
+        written.optional = optional;
+        written.span = self.span_from(name.span.start);
+        Ok(written)
     }
 
     /// A string without interpolation.
@@ -3214,23 +3321,85 @@ fn check_c_name(name: &str, span: Span) -> Result<()> {
     }
 }
 
-/// Gives each handle named in the foreign blocks of a file its release
-/// function, and checks what a foreign function may take and give.
+/// Gives each handle, struct and callback named in the foreign blocks of a
+/// file its declaration, and checks what a foreign function may take and
+/// give.
 fn resolve_handles(program: &mut Program, diagnostics: &mut Vec<Diagnostic>) {
     let mut handles: HashMap<String, String> = HashMap::default();
+    let mut structs: HashMap<String, Arc<ForeignStruct>> = HashMap::default();
+    let mut callbacks: HashMap<String, Arc<ForeignCallback>> = HashMap::default();
     for item in &program.items {
         if let Item::Foreign(foreign) = item {
-            for handle in &foreign.handles {
-                if ForeignType::from_name(&handle.name.name).is_some() {
+            let names = foreign
+                .handles
+                .iter()
+                .map(|handle| &handle.name)
+                .chain(foreign.structs.iter().map(|declared| &declared.name))
+                .chain(foreign.callbacks.iter().map(|declared| &declared.name));
+            for name in names {
+                if ForeignType::from_name(&name.name).is_some() || name.name == "List" {
                     diagnostics.push(
                         Diagnostic::error(
-                            format!("`{}` is a C type already", handle.name.name),
-                            handle.name.span,
+                            format!("`{}` is a C type already", name.name),
+                            name.span,
                         )
-                        .with_label("pick another name for the handle"),
+                        .with_label("pick another name"),
                     );
                 }
+            }
+            for handle in &foreign.handles {
                 handles.insert(handle.name.name.clone(), handle.release.clone());
+            }
+            for declared in &foreign.structs {
+                structs.insert(declared.name.name.clone(), declared.clone());
+                for (_, ty) in &declared.fields {
+                    if !(ty.ty.is_scalar() && ty.handle.is_none() && ty.element.is_none())
+                        || ty.optional
+                    {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                format!("a struct's field can't be a `{}`", ty.written()),
+                                ty.span,
+                            )
+                            .with_label("not a number, Bool or Pointer")
+                            .with_help(
+                                "a struct's fields are numbers (`Int32`, `Float`...), `Bool` or `Pointer`",
+                            ),
+                        );
+                    }
+                }
+            }
+            for declared in &foreign.callbacks {
+                callbacks.insert(declared.name.name.clone(), declared.clone());
+                for (_, ty) in &declared.parameters {
+                    if !((ty.ty.is_scalar() || ty.ty == ForeignType::String)
+                        && ty.handle.is_none()
+                        && ty.element.is_none())
+                    {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                format!("a callback can't take a `{}`", ty.written()),
+                                ty.span,
+                            )
+                            .with_label("not a number, Bool, String or Pointer")
+                            .with_help(
+                                "a callback takes numbers (`Int32`, `Float`...), `Bool`, `String` or `Pointer`",
+                            ),
+                        );
+                    }
+                }
+                if let Some(ty) = &declared.result
+                    && (!ty.ty.is_scalar() || ty.handle.is_some() || ty.optional)
+                {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            format!("a callback can't give a `{}`", ty.written()),
+                            ty.span,
+                        )
+                        .with_label("not a number, Bool or Pointer")
+                        .with_help("a callback gives a number (`Int32`, `Float`...), `Bool` or `Pointer`, or nothing"),
+                    );
+                }
             }
         }
     }
@@ -3239,32 +3408,74 @@ fn resolve_handles(program: &mut Program, diagnostics: &mut Vec<Diagnostic>) {
             continue;
         };
         for function in &mut foreign.functions {
+            let count = function.parameters.len();
             let types = function
                 .parameters
                 .iter_mut()
                 .map(|(_, ty)| ty)
-                .chain(function.result.iter_mut());
-            for ty in types {
+                .chain(function.result.iter_mut())
+                .enumerate();
+            for (index, ty) in types {
+                let is_result = index >= count;
+                if let Some(element) = &ty.element {
+                    if is_result {
+                        diagnostics.push(
+                            Diagnostic::error("a C function can't give a list", ty.span)
+                                .with_label("C gives no length with an array")
+                                .with_help("give a `Pointer` and read it with other C functions"),
+                        );
+                    }
+                    let fits = matches!(element.ty, ForeignType::Float32 | ForeignType::Float)
+                        || (element.ty.is_integer()
+                            && element.handle.is_none()
+                            && element.element.is_none());
+                    if !fits || element.optional {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                format!("a list of `{}` can't go to C", element.written()),
+                                element.span,
+                            )
+                            .with_label("not a number")
+                            .with_help(
+                                "a list's elements are numbers: `List<Int32>`, `List<Float>`...",
+                            ),
+                        );
+                    }
+                    continue;
+                }
                 if let Some((name, release)) = &mut ty.handle {
-                    match handles.get(name.as_str()) {
-                        Some(found) => *release = found.clone(),
-                        None => {
-                            let names: Vec<&str> =
-                                ForeignType::ALL.iter().map(|(name, _)| *name).collect();
+                    let name = name.clone();
+                    if let Some(found) = handles.get(name.as_str()) {
+                        *release = found.clone();
+                    } else if let Some(found) = structs.get(name.as_str()) {
+                        ty.structure = Some(found.clone());
+                        ty.ty = ForeignType::Struct;
+                        ty.handle = None;
+                    } else if let Some(found) = callbacks.get(name.as_str()) {
+                        if is_result {
                             diagnostics.push(
-                                Diagnostic::error(
-                                    format!(
-                                        "`{name}` is not a C type a foreign function can use"
-                                    ),
-                                    ty.span,
-                                )
-                                .with_label("unknown C type")
-                                .with_help(format!(
-                                    "use one of {}, or a handle declared in a foreign block of this file: `handle {name} = \"release_function\"`",
-                                    names.join(", ")
-                                )),
+                                Diagnostic::error("a C function can't give a callback", ty.span)
+                                    .with_label("only Destrier functions are callbacks")
+                                    .with_help("give a `Pointer`"),
                             );
                         }
+                        ty.callback = Some(found.clone());
+                        ty.ty = ForeignType::Callback;
+                        ty.handle = None;
+                    } else {
+                        let names: Vec<&str> =
+                            ForeignType::ALL.iter().map(|(name, _)| *name).collect();
+                        diagnostics.push(
+                        Diagnostic::error(
+                            format!("`{name}` is not a C type a foreign function can use"),
+                            ty.span,
+                        )
+                        .with_label("unknown C type")
+                        .with_help(format!(
+                            "use one of {}, `List<...>`, or a handle, struct or callback declared in a foreign block of this file: `handle {name} = \"release_function\"`",
+                            names.join(", ")
+                        )),
+                    );
                     }
                 }
                 if ty.optional
@@ -3275,7 +3486,10 @@ fn resolve_handles(program: &mut Program, diagnostics: &mut Vec<Diagnostic>) {
                 {
                     diagnostics.push(
                         Diagnostic::error(
-                            format!("a C `{}` can't be absent", ty.ty.name()),
+                            format!(
+                                "a C `{}` can't be absent",
+                                ty.written().trim_end_matches('?')
+                            ),
                             ty.span,
                         )
                         .with_label("only pointers can be null")

@@ -897,6 +897,29 @@ impl Formatter<'_> {
                 )
             })
             .collect();
+        for declared in &foreign.structs {
+            let fields: Vec<String> = declared
+                .fields
+                .iter()
+                .map(|(name, ty)| format!("{}: {}", name.name, ty.written()))
+                .collect();
+            entries.push((
+                declared.span,
+                format!("struct {} {{ {} }}", declared.name.name, fields.join(", ")),
+            ));
+        }
+        for declared in &foreign.callbacks {
+            let parameters: Vec<String> = declared
+                .parameters
+                .iter()
+                .map(|(name, ty)| format!("{}: {}", name.name, ty.written()))
+                .collect();
+            let mut line = format!("callback {}({})", declared.name.name, parameters.join(", "));
+            if let Some(result) = &declared.result {
+                line.push_str(&format!(" -> {}", result.written()));
+            }
+            entries.push((declared.span, line));
+        }
         for function in &foreign.functions {
             let parameters: Vec<String> = function
                 .parameters
