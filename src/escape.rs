@@ -38,11 +38,11 @@
 //! counting away, and often the whole object, its fields becoming plain
 //! values.
 
+use crate::stable::{HashMap, HashSet};
 use llvm_sys::LLVMCallConv;
 use llvm_sys::LLVMOpcode;
 use llvm_sys::core::*;
 use llvm_sys::prelude::*;
-use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 
 /// Added to the count of an object on the stack (runtime.c `STACK_OBJECT`).
@@ -111,7 +111,7 @@ pub unsafe fn stack_allocate(module: LLVMModuleRef) -> Report {
             }
             use_ = LLVMGetNextUse(use_);
         }
-        let mut used: HashMap<LLVMValueRef, u64> = HashMap::new();
+        let mut used: HashMap<LLVMValueRef, u64> = HashMap::default();
         for call in sites {
             let block = LLVMGetInstructionParent(call);
             let function = LLVMGetBasicBlockParent(block);
@@ -188,7 +188,7 @@ unsafe fn successors(block: LLVMBasicBlockRef) -> Vec<LLVMBasicBlockRef> {
 /// Whether the block can run again before the function returns.
 unsafe fn in_loop(block: LLVMBasicBlockRef) -> bool {
     unsafe {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut stack = successors(block);
         while let Some(next) = stack.pop() {
             if next == block {
@@ -226,7 +226,7 @@ struct Summaries {
 impl Summaries {
     unsafe fn compute(module: LLVMModuleRef) -> Summaries {
         let mut summaries = Summaries {
-            keeps: HashMap::new(),
+            keeps: HashMap::default(),
         };
         unsafe {
             let mut functions = Vec::new();
@@ -311,7 +311,7 @@ impl<'summaries> Walk<'summaries> {
         Walk {
             summaries,
             allocation,
-            seen: HashSet::new(),
+            seen: HashSet::default(),
             calls: Vec::new(),
             merged: false,
             local: true,

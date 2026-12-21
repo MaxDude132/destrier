@@ -232,7 +232,7 @@ impl Server {
                 items.push(item("translate", METHOD, None));
             }
         }
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         items.retain(|item| seen.insert(item["label"].as_str().unwrap_or_default().to_string()));
         items.retain(|item| {
             item["label"]
@@ -246,7 +246,7 @@ impl Server {
     /// functions.
     fn name_completion(&self, uri: &str, text: &str, at: usize) -> Vec<Value> {
         let mut items: Vec<Value> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: HashSet<String> = HashSet::default();
         let mut add = |items: &mut Vec<Value>, label: &str, kind: u32, detail: Option<String>| {
             if !label.is_empty() && !label.contains(['.', '#']) && seen.insert(label.to_string()) {
                 items.push(item(label, kind, detail));
@@ -315,7 +315,7 @@ impl Server {
     /// the file or imported into it that the database does not list yet.
     fn table_completion(&self, uri: &str, text: &str) -> Vec<Value> {
         let (written, _) = parser::parse_as_written(text);
-        let mut listed: HashSet<String> = HashSet::new();
+        let mut listed: HashSet<String> = HashSet::default();
         for item in &written.items {
             if let Item::Database(database) = item {
                 for member in &database.members {

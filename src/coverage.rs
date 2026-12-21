@@ -171,7 +171,7 @@ tr.run td.text{background:#dafbe1}tr.missed td.text{background:#ffebe9}tr.missed
 tr.run td.text{background:#12261e}tr.missed td.text{background:#2d1214}}</style>";
 
 fn file_page(file: &FileCoverage) -> String {
-    let counts: std::collections::HashMap<usize, u64> = file.lines.iter().copied().collect();
+    let counts: crate::stable::HashMap<usize, u64> = file.lines.iter().copied().collect();
     let mut rows = String::new();
     for (index, text) in file.text.lines().enumerate() {
         let line = index + 1;

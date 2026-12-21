@@ -26,9 +26,9 @@
 use crate::diagnostic::Diagnostic;
 use crate::parser;
 use crate::source::{SourceFile, SourceMap};
+use crate::stable::HashMap;
 use crate::syntax::*;
 use crate::web::visit::{self, Visitor};
-use std::collections::HashMap;
 
 /// Where the generated code is shown to come from.
 pub const GENERATED_FILE: &str = "<stores>";
@@ -108,12 +108,12 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
     }
 
     let mut source = String::new();
-    let mut names: HashMap<String, String> = HashMap::new();
+    let mut names: HashMap<String, String> = HashMap::default();
     names.insert("Duration#".to_string(), "time.Duration".to_string());
     for function in FUNCTIONS {
         names.insert(format!("{function}#"), format!("{MODULE}.{function}"));
     }
-    let mut locations: HashMap<String, Expression> = HashMap::new();
+    let mut locations: HashMap<String, Expression> = HashMap::default();
     for (index, store) in stores.iter().enumerate() {
         if let Some(location) = &store.location {
             source.push_str(&redis_store(index, store, &mut names));
@@ -173,7 +173,7 @@ class {entry} {{
     if !problems.is_empty() {
         return problems;
     }
-    crate::modules::rename_items(&mut generated.items, names, HashMap::new());
+    crate::modules::rename_items(&mut generated.items, names, HashMap::default());
     let mut substitute = Substitute {
         locations,
         types: stores

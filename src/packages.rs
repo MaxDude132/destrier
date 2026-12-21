@@ -32,8 +32,9 @@
 
 use crate::diagnostic::Diagnostic;
 use crate::source::{SourceFile, SourceMap, Span};
+use crate::stable::HashMap;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -544,7 +545,7 @@ impl Packages {
             units: vec![Unit {
                 prefix: String::new(),
                 root: root.to_path_buf(),
-                dependencies: HashMap::new(),
+                dependencies: HashMap::default(),
                 allow: None,
                 label: String::new(),
                 line: None,
@@ -937,7 +938,7 @@ pub fn resolve(root: &Path, sources: &mut SourceMap) -> Result<Packages, Vec<Dia
     // Minimal version selection: visit every version any requirement names,
     // and use, for each repository, the highest version asked for.
     let mut problems = Vec::new();
-    let mut nodes: HashMap<(Key, Option<Version>), Node> = HashMap::new();
+    let mut nodes: HashMap<(Key, Option<Version>), Node> = HashMap::default();
     let mut selected: BTreeMap<String, (Version, Span)> = BTreeMap::new();
     let mut queue: VecDeque<(PathBuf, bool, Requirement)> = project
         .requirements
@@ -1120,7 +1121,7 @@ pub fn resolve(root: &Path, sources: &mut SourceMap) -> Result<Packages, Vec<Dia
             ),
         }
     };
-    let mut index_of: HashMap<(Key, Option<Version>), usize> = HashMap::new();
+    let mut index_of: HashMap<(Key, Option<Version>), usize> = HashMap::default();
     let mut used: BTreeSet<String> = BTreeSet::new();
     // Breadth first from the project, so that its own names win.
     let mut order: VecDeque<(usize, PathBuf, Requirement)> = project
@@ -1149,7 +1150,7 @@ pub fn resolve(root: &Path, sources: &mut SourceMap) -> Result<Packages, Vec<Dia
                 packages.units.push(Unit {
                     prefix,
                     root: node.folder.clone(),
-                    dependencies: HashMap::new(),
+                    dependencies: HashMap::default(),
                     allow: Some(BTreeSet::new()),
                     label: format!("`{}` ({})", requirement.name, node.label),
                     line: None,

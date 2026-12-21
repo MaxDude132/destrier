@@ -3,10 +3,10 @@
 //! every class they use. The server gives it at `/openapi.json`.
 
 use super::generate::{Gathered, Source, string_literal};
+use crate::stable::HashMap;
 use crate::syntax::*;
 use crate::tree::type_text;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
 
 pub fn document(
     app: &App,

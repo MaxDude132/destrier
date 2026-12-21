@@ -9,9 +9,9 @@
 
 use crate::checker::Checked;
 use crate::source::Span;
+use crate::stable::{HashMap, HashSet};
 use crate::syntax::*;
 use crate::types::Signature;
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 pub fn lift(program: &mut Program, checked: &mut Checked) {
@@ -62,7 +62,7 @@ pub fn lift(program: &mut Program, checked: &mut Checked) {
             }
             Item::Statement(statement) => {
                 if lifter.scopes.is_empty() {
-                    lifter.scopes.push(HashMap::new());
+                    lifter.scopes.push(HashMap::default());
                 }
                 if let Statement::Function(function) = statement {
                     let function = (**function).clone();
@@ -138,7 +138,7 @@ impl Lifter<'_> {
     }
 
     fn block(&mut self, block: &mut Block, outer: &str) {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         let statements = std::mem::take(&mut block.statements);
         for mut statement in statements {
             if let Statement::Function(function) = statement {
@@ -177,7 +177,7 @@ impl Lifter<'_> {
             .expect("a scope")
             .insert(function.name.name.clone(), lifted);
         // The body may call the function itself, and declare its own.
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         self.block(&mut function.body, &name);
         self.scopes.pop();
 

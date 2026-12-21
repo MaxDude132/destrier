@@ -11,9 +11,9 @@ use crate::checker::Checked;
 use crate::diagnostic::Diagnostic;
 use crate::parser;
 use crate::source::{SourceFile, SourceMap, Span};
+use crate::stable::HashMap;
 use crate::syntax::Program;
 use crate::types::{Type, Types};
-use std::collections::HashMap;
 use std::fmt::Write;
 
 /// Where the generated functions are shown to come from.
@@ -37,12 +37,12 @@ fn check_json(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<D
     let mut generator = Generator {
         types: &checked.types,
         source: String::new(),
-        names: HashMap::new(),
-        readers: HashMap::new(),
-        writers: HashMap::new(),
+        names: HashMap::default(),
+        readers: HashMap::default(),
+        writers: HashMap::default(),
         count: 0,
     };
-    let mut calls = HashMap::new();
+    let mut calls = HashMap::default();
     for request in &checked.json_requests {
         let entry = if request.reads {
             generator.parse_entry(&request.ty)
@@ -60,8 +60,8 @@ fn check_json(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<D
         return (checked, errors);
     }
     let names = generator.names.clone();
-    crate::modules::rename_items(&mut generated.items, names, HashMap::new());
-    crate::modules::rename_items(&mut program.items, HashMap::new(), calls);
+    crate::modules::rename_items(&mut generated.items, names, HashMap::default());
+    crate::modules::rename_items(&mut program.items, HashMap::default(), calls);
     program.items.extend(generated.items);
     crate::enums::resolve(program);
     // A class read with fields left out calls its constructor without

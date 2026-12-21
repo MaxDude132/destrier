@@ -15,7 +15,7 @@
 //! static `from` (`Html.from(text)` for a string in a page), and checks the
 //! program again.
 
-use std::collections::HashMap;
+use crate::stable::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -45,7 +45,7 @@ static WRITTEN: Mutex<Option<HashMap<usize, Span>>> = Mutex::new(None);
 
 /// The spans of list items: the lines of list blocks and the items of list
 /// literals, which the list's item type may convert.
-static ITEMS: Mutex<Option<std::collections::HashSet<(usize, usize)>>> = Mutex::new(None);
+static ITEMS: Mutex<Option<crate::stable::HashSet<(usize, usize)>>> = Mutex::new(None);
 
 /// Marks `span` as the span of a list item.
 pub fn mark_item(span: Span) {
@@ -81,7 +81,7 @@ fn fresh(source: Span) -> Span {
     WRITTEN
         .lock()
         .unwrap()
-        .get_or_insert_with(HashMap::new)
+        .get_or_insert_with(HashMap::default)
         .insert(start, source);
     Span::new(start, start)
 }

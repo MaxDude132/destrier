@@ -728,7 +728,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .filter(|(_, shape)| *shape == source)
                 .map(|(instance, _)| *instance)
                 .collect();
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = crate::stable::HashSet::default();
             for held in instances {
                 let key = self.instance_key(held);
                 if !seen.insert(key) {

@@ -27,9 +27,9 @@ use super::visit::{self, Visitor};
 use crate::diagnostic::Diagnostic;
 use crate::parser;
 use crate::source::{SourceFile, SourceMap, Span};
+use crate::stable::{HashMap, HashSet};
 use crate::syntax::*;
 use crate::tree::type_text;
-use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 /// Where the generated code is shown to come from.
@@ -95,7 +95,7 @@ pub fn expand(
         .collect();
     let mut generator = Generator {
         source: String::new(),
-        names: HashMap::new(),
+        names: HashMap::default(),
         count: 0,
         defaults: Vec::new(),
         diagnostics: Vec::new(),
@@ -140,9 +140,9 @@ pub fn expand(
     }
 
     // Each page's routes.
-    let mut routes_of: HashMap<String, Vec<Written>> = HashMap::new();
-    let mut urls: HashMap<String, RouteUrl> = HashMap::new();
-    let mut seen: HashMap<(String, String), Span> = HashMap::new();
+    let mut routes_of: HashMap<String, Vec<Written>> = HashMap::default();
+    let mut urls: HashMap<String, RouteUrl> = HashMap::default();
+    let mut seen: HashMap<(String, String), Span> = HashMap::default();
     for route in page_routes
         .iter()
         .filter(|route| pages.contains(&route.app))
@@ -259,7 +259,7 @@ pub fn expand(
     crate::modules::rename_items(
         &mut generated.items,
         generator.names.clone(),
-        HashMap::new(),
+        HashMap::default(),
     );
     program.items.extend(generated.items);
     for function in generator.defaults.drain(..) {

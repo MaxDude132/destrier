@@ -15,8 +15,8 @@
 //! pause, stop on entry, the call stack, and the bindings of the innermost
 //! frame (as `print` shows them), also on hover.
 
+use crate::stable::HashMap;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(not(unix))]
 use std::net::{TcpListener as DebugListener, TcpStream as DebugStream};
@@ -530,7 +530,7 @@ fn launch(arguments: &Value, sender: &Sender) -> Result<Session, String> {
         child,
         socket,
         stop,
-        breakpoints: HashMap::new(),
+        breakpoints: HashMap::default(),
         _work: work,
     })
 }

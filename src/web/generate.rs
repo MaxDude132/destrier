@@ -14,9 +14,9 @@ use super::openapi;
 use crate::diagnostic::Diagnostic;
 use crate::parser;
 use crate::source::{SourceFile, SourceMap, Span};
+use crate::stable::{HashMap, HashSet};
 use crate::syntax::*;
 use crate::tree::type_text;
-use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 /// Where the generated code is shown to come from.
@@ -122,21 +122,21 @@ pub fn generate(
         return diagnostics;
     }
     let mut generator = Generator {
-        program_functions: HashMap::new(),
-        classes: HashMap::new(),
-        types: HashMap::new(),
-        enum_methods: HashSet::new(),
+        program_functions: HashMap::default(),
+        classes: HashMap::default(),
+        types: HashMap::default(),
+        enum_methods: HashSet::default(),
         source: String::new(),
-        names: HashMap::new(),
+        names: HashMap::default(),
         count: 0,
-        dependencies: HashMap::new(),
-        validators: HashMap::new(),
+        dependencies: HashMap::default(),
+        validators: HashMap::default(),
         diagnostics: Vec::new(),
         settings: Vec::new(),
         defaults: Vec::new(),
         documents: Vec::new(),
         classes_written: Vec::new(),
-        job_databases: HashMap::new(),
+        job_databases: HashMap::default(),
     };
     let mut table_problems = Vec::new();
     generator.job_databases = add_job_tables(program, &apps, &mut table_problems);
@@ -175,8 +175,8 @@ pub fn generate(
         .iter()
         .map(|app| (app.name.name.clone(), app.clone()))
         .collect();
-    let mut app_functions: HashMap<String, String> = HashMap::new();
-    let mut included: HashSet<String> = HashSet::new();
+    let mut app_functions: HashMap<String, String> = HashMap::default();
+    let mut included: HashSet<String> = HashSet::default();
     for app in &apps {
         for router in generator.routers_of(app) {
             included.insert(router);
@@ -261,7 +261,7 @@ pub fn generate(
     crate::modules::rename_items(
         &mut generated.items,
         generator.names.clone(),
-        HashMap::new(),
+        HashMap::default(),
     );
     program.items.extend(generated.items);
     // The functions written as syntax: settings and default values.
@@ -2421,8 +2421,8 @@ fn add_job_tables(
     apps: &[App],
     diagnostics: &mut Vec<Diagnostic>,
 ) -> HashMap<String, String> {
-    let mut found = HashMap::new();
-    let mut added: HashSet<String> = HashSet::new();
+    let mut found = HashMap::default();
+    let mut added: HashSet<String> = HashSet::default();
     for app in apps.iter().filter(|app| app.kind == AppKind::Server) {
         let Some((database, span)) = jobs_database(app) else {
             continue;

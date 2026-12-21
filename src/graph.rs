@@ -33,10 +33,11 @@
 
 use crate::checker::Checked;
 use crate::source::{SourceMap, Span};
+use crate::stable::{HashMap, HashSet};
 use crate::syntax::*;
 use crate::types::{ClassId, Type};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 /// What an effect acts on. Two effects on the same target run in source
@@ -511,7 +512,7 @@ fn settle(analyzer: &mut Analyzer) {
     let mut queued: HashSet<Instance> = queue.iter().cloned().collect();
     let mut known: Vec<Instance> = queue.iter().cloned().collect();
     // Who read each copy's summary: a copy, or `None` for the top level.
-    let mut readers: HashMap<Instance, HashSet<Option<Instance>>> = HashMap::new();
+    let mut readers: HashMap<Instance, HashSet<Option<Instance>>> = HashMap::default();
     let mut script_stale = true;
     let mut analyses = 0usize;
     loop {
@@ -879,21 +880,21 @@ impl<'a> Analyzer<'a> {
         let mut analyzer = Analyzer {
             checked,
             functions: Vec::new(),
-            function_names: HashMap::new(),
+            function_names: HashMap::default(),
             classes: Vec::new(),
-            class_names: HashMap::new(),
+            class_names: HashMap::default(),
             script: Vec::new(),
-            summaries: HashMap::new(),
-            wanted: RefCell::new(HashSet::new()),
-            reads: RefCell::new(HashSet::new()),
+            summaries: HashMap::default(),
+            wanted: RefCell::new(HashSet::default()),
+            reads: RefCell::new(HashSet::default()),
             applying: RefCell::new(Vec::new()),
             forget_returns: false,
             scopes: Vec::new(),
             returns: None,
             statements: Vec::new(),
-            calls: HashSet::new(),
-            acting_calls: HashSet::new(),
-            fitting: RefCell::new(HashMap::new()),
+            calls: HashSet::default(),
+            acting_calls: HashSet::default(),
+            fitting: RefCell::new(HashMap::default()),
             instances: {
                 let classes = &checked.types.classes;
                 let mut instances = vec![Vec::new(); classes.len()];
@@ -1000,7 +1001,7 @@ impl<'a> Analyzer<'a> {
 
     fn analyze(&mut self, instance: &Instance) -> (Summary, BlockGraph) {
         let function = self.function(&instance.key);
-        let mut parameters = HashMap::new();
+        let mut parameters = HashMap::default();
         for (index, name) in parameter_names(function).into_iter().enumerate() {
             let skeleton = instance.parameters.get(index).cloned().unwrap_or_default();
             let origin = Access {
@@ -1040,7 +1041,7 @@ impl<'a> Analyzer<'a> {
     }
 
     fn analyze_script(&mut self) -> BlockGraph {
-        self.scopes = vec![HashMap::new()];
+        self.scopes = vec![HashMap::default()];
         self.returns = None;
         let statements = self.script.clone();
         let (graph, _) = self.block_statements(&statements, false);
@@ -1053,7 +1054,7 @@ impl<'a> Analyzer<'a> {
     /// A nested block with its own scope. Bindings made inside are unknown
     /// outside it, so file targets named by them become `Computed`.
     fn block(&mut self, block: &Block, used: bool) -> (BlockGraph, Value) {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         let statements: Vec<&Statement> = block.statements.iter().collect();
         let (mut graph, value) = self.block_statements(&statements, used);
         graph.span = block.span;
@@ -1063,7 +1064,7 @@ impl<'a> Analyzer<'a> {
 
     fn block_statements(&mut self, statements: &[&Statement], used: bool) -> (BlockGraph, Value) {
         let mut nodes: Vec<Node> = Vec::new();
-        let mut bound: HashMap<String, usize> = HashMap::new();
+        let mut bound: HashMap<String, usize> = HashMap::default();
         let mut value = Value::default();
         let count = statements.len();
         for (index, statement) in statements.iter().enumerate() {
@@ -1529,7 +1530,7 @@ impl<'a> Analyzer<'a> {
                 };
                 let mut joined: Option<Abstract> = None;
                 for arm in arms {
-                    self.scopes.push(HashMap::new());
+                    self.scopes.push(HashMap::default());
                     self.declare_pattern(&arm.pattern, &matched.value);
                     if let Some(guard) = &arm.guard {
                         let result = self.expression(guard, true);
@@ -1568,7 +1569,7 @@ impl<'a> Analyzer<'a> {
             } => {
                 let iterated = self.expression(iterable, true);
                 value.effects = iterated.effects;
-                self.scopes.push(HashMap::new());
+                self.scopes.push(HashMap::default());
                 let element = match self.type_of(iterable) {
                     Some(Type::List(_)) => iterated.value.element(),
                     _ => Abstract::any(),
@@ -1601,7 +1602,7 @@ impl<'a> Analyzer<'a> {
                 value = result;
             }
             ExpressionKind::With { bindings, body } => {
-                self.scopes.push(HashMap::new());
+                self.scopes.push(HashMap::default());
                 for binding in bindings {
                     let opened = self.expression(&binding.value, true);
                     value.effects.extend(opened.effects);
@@ -1652,7 +1653,7 @@ impl<'a> Analyzer<'a> {
     ) -> Value {
         let mut value = Value::default();
         // The scope holds names bound by `if value is Failure(message)`.
-        self.scopes.push(HashMap::new());
+        self.scopes.push(HashMap::default());
         let tested = self.expression(condition, true);
         value.effects = tested.effects;
         value

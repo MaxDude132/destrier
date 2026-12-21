@@ -17,9 +17,9 @@
 use crate::checker::Checked;
 use crate::diagnostic::Diagnostic;
 use crate::source::{SourceFile, SourceMap, Span};
+use crate::stable::HashSet;
 use crate::syntax::*;
 use crate::types::Type;
-use std::collections::HashSet;
 
 /// Where the written code is shown to come from.
 pub const GENERATED_FILE: &str = "<sql fetch>";
@@ -247,7 +247,7 @@ impl Fetcher<'_> {
             variable: variable.name.clone(),
             class: class.clone(),
             fetched: Vec::new(),
-            tainted: HashSet::from([variable.name.clone()]),
+            tainted: HashSet::from_iter([variable.name.clone()]),
             rows,
         });
         self.block(body);

@@ -102,7 +102,7 @@ impl Server {
         let alias = target.written != target.name;
         let wanted = if alias { &target.written } else { &target.name };
         let mut places: Vec<FoundPlace> = Vec::new();
-        let mut seen: HashSet<(PathBuf, usize)> = HashSet::new();
+        let mut seen: HashSet<(PathBuf, usize)> = HashSet::default();
         let mut unchecked = Vec::new();
         let mut declaration = None;
         let mut collect = |analysis: &Analysis, only: Option<&Path>| {
@@ -144,7 +144,7 @@ impl Server {
             collect(&analysis, Some(&analysis.document));
         } else {
             collect(&analysis, None);
-            let mut done: HashSet<PathBuf> = HashSet::new();
+            let mut done: HashSet<PathBuf> = HashSet::default();
             done.insert(canonical(&analysis.document));
             if let Some(owner) = migration_owner(&analysis.document) {
                 done.insert(canonical(&owner));

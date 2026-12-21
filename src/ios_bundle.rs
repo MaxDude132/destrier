@@ -120,7 +120,7 @@ const REASON_APIS: &[ReasonApi] = &[
 /// `name`: an imported symbol (`_stat`), a class
 /// (`_OBJC_CLASS_$_NSUserDefaults`) or a selector or class looked up by
 /// name (`systemUptime`).
-fn names(strings: &std::collections::HashSet<&[u8]>, name: &str) -> bool {
+fn names(strings: &crate::stable::HashSet<&[u8]>, name: &str) -> bool {
     [
         name.to_string(),
         format!("_{name}"),
@@ -134,7 +134,7 @@ fn names(strings: &std::collections::HashSet<&[u8]>, name: &str) -> bool {
 /// no data collected, and a reason for each required-reason API group it
 /// calls, which App Store Connect requires since 2024-05-01 (ITMS-91053).
 pub fn privacy_manifest(binary: &[u8]) -> String {
-    let strings: std::collections::HashSet<&[u8]> = binary.split(|byte| *byte == 0).collect();
+    let strings: crate::stable::HashSet<&[u8]> = binary.split(|byte| *byte == 0).collect();
     let used: String = REASON_APIS
         .iter()
         .filter(|api| api.names.iter().any(|name| names(&strings, name)))

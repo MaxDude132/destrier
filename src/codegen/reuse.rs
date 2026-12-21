@@ -18,8 +18,8 @@
 //! simple and safe.
 
 use crate::source::Span;
+use crate::stable::HashSet;
 use crate::syntax::*;
-use std::collections::HashSet;
 
 /// Names that may be read after the code being looked at.
 #[derive(Clone, Default)]

@@ -11,9 +11,9 @@
 //! adds a function `Msg.Typed.make` taking the fields and giving the enum,
 //! and names it there.
 
+use crate::stable::{HashMap, HashSet};
 use crate::syntax::*;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 
 /// What a name inside an enum refers to.
 #[derive(Clone, Copy, PartialEq)]
@@ -29,7 +29,7 @@ enum Member {
 const MAKE: &str = "make";
 
 pub fn resolve(program: &mut Program) {
-    let mut members: HashMap<(String, String), Member> = HashMap::new();
+    let mut members: HashMap<(String, String), Member> = HashMap::default();
     let classes: HashMap<String, Class> = program
         .items
         .iter()
@@ -39,7 +39,7 @@ pub fn resolve(program: &mut Program) {
         })
         .collect();
     // Each variant's enum, for the constructor functions.
-    let mut owners: HashMap<String, Enum> = HashMap::new();
+    let mut owners: HashMap<String, Enum> = HashMap::default();
     for item in &program.items {
         if let Item::Enum(enumeration) = item {
             for variant in &enumeration.variants {
@@ -70,7 +70,7 @@ pub fn resolve(program: &mut Program) {
     }
     let resolver = Resolver {
         members,
-        constructors: RefCell::new(HashSet::new()),
+        constructors: RefCell::new(HashSet::default()),
     };
     for item in &mut program.items {
         match item {
