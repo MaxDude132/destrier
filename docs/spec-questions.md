@@ -1963,7 +1963,7 @@ Build step 5 (the thread pool) needed these.
     - **Pages:** `on_drop(make)` is an element's attribute, as `on_key` is: that element is a drop zone. Files cross from the runtime and the page's script as a line each, `name<TAB>path<TAB>base64` (`picked_files`); a tab or line break in a name or path becomes a space.
     - **Not on phones** (no system drops there). Tests: `DESTRIER_DROP_CAPTURE` ("x;y;path;...") drops files as a captured app starts (`tests/graphics.rs`, a scene app and a widgets app); `tests/browser.rs` drops two files on a widgets page.
 
-251. **Dialogs to open and save files.** Asked by Maxime on 2026-12-21. Built on 2026-12-21:
+252. **Dialogs to open and save files.** Asked by Maxime on 2026-12-21. Built on 2026-12-21:
     - **`open_files(done, kinds = [], many = false)`** and **`save_file(name, bytes, done)`**, in `graphics`, and in `browser` (passed on by `ui`, a window turning them into `graphics`'s). `done` gets the files chosen (`PickedFile`s read whole, none when cancelled), or whether the file was written.
     - **In a window:** SDL's dialogs (the desktop portal or zenity on Linux, the system's on macOS and Windows), on the window, with one filter of the extensions given. A save is written to a file beside the one chosen, then renamed over it: whole or not at all. The answer comes on SDL's thread and wakes the loop.
     - **In a page:** an `<input type="file">` clicked (browsers open it only during a click or a key, which is when an update's commands run), `cancel` answering none; a save is a download named `name` (`done(true)`: the browser gives no answer).
