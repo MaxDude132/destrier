@@ -35,6 +35,11 @@ pub struct Program {
     /// migrate`): not run, but the indexes derived from its queries are
     /// read from them too (spec item 158).
     pub set_aside: Vec<Item>,
+    /// The position just after the entry script: spans from there on are in
+    /// imported files (the project's other files, library modules and the
+    /// built-in declarations). Set by the loader; a program parsed alone is
+    /// all entry script.
+    pub entry_end: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]

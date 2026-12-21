@@ -1,4 +1,4 @@
-// A module passes on what it imports (spec item 249), unless the import is
+// A module passes on what it imports (spec item 250), unless the import is
 // written `private from`.
 from modules.passing.outer import Circle, circle_area, double
 from modules.passing.front import circle_area as area_again

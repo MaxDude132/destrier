@@ -1,5 +1,5 @@
 // Lists (and map values) of different classes join into one of what the
-// classes share (spec item 249).
+// classes share (spec item 250).
 class Cat {
     name: String
 

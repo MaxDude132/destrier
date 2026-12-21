@@ -550,7 +550,7 @@ pub struct Loaded {
     pub library_imports: Vec<(String, Span)>,
 }
 
-/// What a module imports and so passes on to its users (spec item 249):
+/// What a module imports and so passes on to its users (spec item 250):
 /// the module that declares the name, the name it declares, and where. A
 /// module passes on every name it imports, under the name it binds it to,
 /// except those of a `private from ... import`; a library module passes on
@@ -1246,6 +1246,7 @@ fn load_options(
         listed_tables,
         imported_names,
         set_aside: Vec::new(),
+        entry_end: sources.entry().end(),
     };
     // `Shape.Circle` where `Shape` was imported is resolved only now.
     crate::enums::resolve(&mut program);

@@ -1,5 +1,5 @@
 // The right side of `||` sees the left side false, that of `&&` sees it
-// true, and a match arm sees its guard true (spec item 249).
+// true, and a match arm sees its guard true (spec item 250).
 class Box {
     label: String?
 }

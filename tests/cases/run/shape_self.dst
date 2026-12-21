@@ -1,4 +1,4 @@
-// `Self` in a shape: the type of the value itself (spec item 249). A shape
+// `Self` in a shape: the type of the value itself (spec item 250). A shape
 // can ask for `==`, which compares values of one class with its `equals`;
 // values of different classes are never equal.
 type Equatable = {

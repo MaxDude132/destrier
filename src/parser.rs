@@ -395,6 +395,7 @@ impl Parser {
             listed_tables: Vec::new(),
             imported_names: Vec::new(),
             set_aside: Vec::new(),
+            entry_end: usize::MAX,
         };
         if self.resolve_enums {
             crate::enums::resolve(&mut program);

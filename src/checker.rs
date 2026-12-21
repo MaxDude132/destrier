@@ -172,7 +172,10 @@ pub struct JsonRequest {
 }
 
 pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
-    let mut checker = Checker::default();
+    let mut checker = Checker {
+        entry_end: program.entry_end,
+        ..Checker::default()
+    };
     checker.declare(program);
     checker.resolve_declarations(program);
     checker.check_bodies(program);
@@ -479,6 +482,11 @@ struct Checker {
     /// The type parameters in scope: a generic function's, and its class's
     /// for a method.
     type_parameters: Vec<Rc<TypeParameter>>,
+    /// Where the entry script ends (`Program::entry_end`). A type parameter
+    /// declared after it, in an imported file, cannot see the entry script's
+    /// declarations, so it does not hide them: the built-in `Pair<A, B>` and
+    /// `json`'s `parse<T>` stay valid when the program has a class `A` or `T`.
+    entry_end: usize,
     diagnostics: Vec<Diagnostic>,
     declarations: HashMap<String, Declaration>,
     /// Indexed like the program's type declarations.
@@ -1528,7 +1536,8 @@ impl Checker {
                 );
             }
             seen.push(&parameter.name.name);
-            if self.declarations.contains_key(&parameter.name.name)
+            let in_entry = parameter.name.span.start < self.entry_end;
+            if (in_entry && self.declarations.contains_key(&parameter.name.name))
                 || BUILT_IN_TYPES.contains(&parameter.name.name.as_str())
             {
                 self.error(
