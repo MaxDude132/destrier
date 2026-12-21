@@ -11,6 +11,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "support/websocket.rs"]
+mod websocket;
+
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
@@ -672,6 +675,65 @@ App("", view, update, server = "http://127.0.0.1:{port}", run = [asked]).start()
             .contains("content-type: application/json")
     );
     assert!(requests[0].ends_with("{\"q\": 1}"), "{}", requests[0]);
+}
+
+/// A window's websocket (runtime/websocket.c through graphics.c): a path
+/// goes to `App(server = ...)`, a text sent before the socket opened goes
+/// out once it has, and every event reaches `update`. Off screen, each frame
+/// waits for the sockets until none is open.
+#[test]
+fn a_window_talks_on_a_websocket() {
+    let work = work("socket");
+    let base = websocket::serve().replace("ws://", "http://");
+    std::fs::write(
+        work.join("talk.dst"),
+        format!(
+            r##"from ui import App, Ui, Step, SocketEvent, column, text, save, open_socket, send_socket, close_socket
+
+enum Msg {{
+    Heard {{ event: SocketEvent }}
+}}
+
+fun view(heard: List<String>) -> Ui<Msg> {{
+    column {{
+        text(heard.join(", "))
+    }}
+}}
+
+fun update(heard: List<String>, message: Msg) -> Step<List<String>, Msg> {{
+    match message {{
+        Msg.Heard {{ event }} => match event {{
+            SocketEvent.Opened {{ protocol }} => Step(heard.append("opened {{protocol}}"))
+            SocketEvent.Received {{ text }} => if text == "hello" {{
+                Step(heard.append(text), [close_socket("/echo")])
+            }} else {{
+                Step(heard.append(text))
+            }}
+            SocketEvent.ReceivedBytes {{ bytes }} => Step(heard)
+            SocketEvent.Closed {{ code, reason }} => {{
+                all = heard.append("closed {{code}}")
+                Step(all, [save("heard", all.join(", "))])
+            }}
+        }}
+    }}
+}}
+
+opening = [open_socket("/echo", Msg.Heard, protocols = ["talk"]), send_socket("/echo", "hello")]
+nothing: List<String> = []
+App(nothing, view, update, server = "{base}", run = opening).start()
+"##
+        ),
+    )
+    .unwrap();
+    let data = work.join("data");
+    let variables = [("DESTRIER_APP_DATA", data.as_path())];
+    if capture_with(&work, "talk.dst", 1, &variables).is_none() {
+        return;
+    }
+    assert_eq!(
+        std::fs::read_to_string(data.join("heard")).unwrap(),
+        "opened talk, auth: none, hello, closed 1000"
+    );
 }
 
 /// A PNG of 40 by 20 red pixels.

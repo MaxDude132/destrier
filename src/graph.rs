@@ -2057,6 +2057,32 @@ impl<'a> Analyzer<'a> {
                     ));
                     return value;
                 }
+                short @ ("socket_run" | "socket_messages") => {
+                    // A websocket's messages: those sent keep their order,
+                    // as do those received; a send does not wait for a
+                    // receive, nor a receive for a send. Opening and closing
+                    // act on both.
+                    let operation = if short == "socket_messages" {
+                        "receive".to_string()
+                    } else {
+                        arguments
+                            .first()
+                            .and_then(|argument| self.literal(&argument.value))
+                            .unwrap_or_default()
+                    };
+                    let sides: &[&str] = match operation.as_str() {
+                        "send" => &["#websocket sent"],
+                        "receive" => &["#websocket received"],
+                        _ => &["#websocket sent", "#websocket received"],
+                    };
+                    for side in sides {
+                        value.effects.insert(Target::Web(
+                            FilePath::Literal(side.to_string()),
+                            FileUse::Write,
+                        ));
+                    }
+                    return value;
+                }
                 "mail_run" => {
                     // Mail goes out in the order it is written.
                     value.effects.insert(Target::Web(
