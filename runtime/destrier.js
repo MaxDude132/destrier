@@ -746,9 +746,32 @@ function cText(memory, pointer) {
 // block of 128 floats (512 bytes), of which the shaders read the first 72.
 const GRAPHICS_ATLAS = 2048;
 
+// Shows an app's canvas of fixed size (pixel art, `App.canvas`) in the
+// viewport, each of its pixels a block: one triangle over the viewport. The
+// same as in graphics.c.
+const GRAPHICS_BLIT_SHADER = `
+@group(0) @binding(0) var art: texture_2d<f32>;
+struct Out { @builtin(position) position: vec4f, @location(0) place: vec2f }
+@vertex fn blit_vertex(@builtin(vertex_index) index: u32) -> Out {
+    let corner = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
+    var out: Out;
+    out.position = vec4f(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0);
+    out.place = corner;
+    return out;
+}
+@fragment fn blit_fragment(in: Out) -> @location(0) vec4f {
+    let size = vec2f(textureDimensions(art));
+    let texel = clamp(floor(in.place * size), vec2f(0.0), size - 1.0);
+    return vec4f(textureLoad(art, vec2i(texel), 0).rgb, 1.0);
+}
+`;
+
 // Draws with WebGPU, as wgpu-native draws on the desktop, with the same
-// shader; null when the browser has no WebGPU or it finds no GPU.
-async function webGpuDrawer(canvas) {
+// shader; null when the browser has no WebGPU or it finds no GPU. With
+// `art` (`{ width, height, border }`, an app's canvas of fixed size), each
+// frame is drawn on a texture of that size without smoothing, then shown
+// scaled where the frame's `place` says, the rest filled with the border.
+async function webGpuDrawer(canvas, art = null) {
   if (typeof navigator === "undefined" || !navigator.gpu) return null;
   let device;
   try {
@@ -779,7 +802,7 @@ async function webGpuDrawer(canvas) {
     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
   });
   const sampler = device.createSampler({ magFilter: "linear", minFilter: "linear" });
-  const pipeline = (depth) =>
+  const pipeline = (depth, samples = 4) =>
     device.createRenderPipeline({
       layout,
       vertex: {
@@ -811,13 +834,44 @@ async function webGpuDrawer(canvas) {
         depthWriteEnabled: depth,
         depthCompare: depth ? "less" : "always",
       },
-      multisample: { count: 4 },
+      multisample: { count: samples },
     });
   const flat = pipeline(false);
   const deep = pipeline(true);
+  let shown = null;
+  if (art) {
+    const size = [art.width, art.height];
+    const artTexture = device.createTexture({
+      size,
+      format,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    const blitModule = device.createShaderModule({ code: GRAPHICS_BLIT_SHADER });
+    const blitBindings = device.createBindGroupLayout({
+      entries: [{ binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "unfilterable-float" } }],
+    });
+    shown = {
+      flat: pipeline(false, 1),
+      deep: pipeline(true, 1),
+      color: artTexture,
+      depth: device.createTexture({ size, format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT }),
+      blit: device.createRenderPipeline({
+        layout: device.createPipelineLayout({ bindGroupLayouts: [blitBindings] }),
+        vertex: { module: blitModule, entryPoint: "blit_vertex" },
+        fragment: { module: blitModule, entryPoint: "blit_fragment", targets: [{ format }] },
+        primitive: { topology: "triangle-list" },
+      }),
+      group: device.createBindGroup({
+        layout: blitBindings,
+        entries: [{ binding: 0, resource: artTexture.createView() }],
+      }),
+    };
+  }
+  let pixels = [1, 1];
   let color = null;
   let depth = null;
   const resize = (pixelWidth, pixelHeight) => {
+    pixels = [pixelWidth, pixelHeight];
     context.configure({ device, format, alphaMode: "opaque" });
     if (color) color.destroy();
     if (depth) depth.destroy();
@@ -852,7 +906,7 @@ async function webGpuDrawer(canvas) {
   let vertices = null;
   let uniforms = null;
   let group = null;
-  const draw = ({ vertices: data, segments, segmentCount, clear, views, atlasTop, atlasRows, atlas: pixels }) => {
+  const draw = ({ vertices: data, segments, segmentCount, clear, views, atlasTop, atlasRows, atlas: atlasPixels, place }) => {
     if (data.length > 0) {
       vertices = grown(vertices, data.byteLength, GPUBufferUsage.VERTEX);
       device.queue.writeBuffer(vertices, 0, data);
@@ -872,7 +926,7 @@ async function webGpuDrawer(canvas) {
       }
       device.queue.writeBuffer(uniforms, 0, views);
     }
-    if (atlasRows > 0) upload(atlasTop, atlasRows, pixels);
+    if (atlasRows > 0) upload(atlasTop, atlasRows, atlasPixels);
     const commands = device.createCommandEncoder();
     const view = context.getCurrentTexture().createView();
     for (let index = 0; index < segmentCount; index++) {
@@ -880,24 +934,38 @@ async function webGpuDrawer(canvas) {
       if (index > 0 && count === 0 && !clearDepth) continue;
       const pass = commands.beginRenderPass({
         colorAttachments: [{
-          view: color.createView(),
-          resolveTarget: view,
+          view: shown ? shown.color.createView() : color.createView(),
+          resolveTarget: shown ? undefined : view,
           loadOp: index === 0 ? "clear" : "load",
           storeOp: "store",
           clearValue: { r: clear[0], g: clear[1], b: clear[2], a: clear[3] },
         }],
         depthStencilAttachment: {
-          view: depth.createView(),
+          view: shown ? shown.depth.createView() : depth.createView(),
           depthLoadOp: index === 0 || clearDepth ? "clear" : "load",
           depthStoreOp: "store",
           depthClearValue: 1,
         },
       });
       if (count > 0 && group) {
-        pass.setPipeline(deepSegment ? deep : flat);
+        pass.setPipeline(shown ? (deepSegment ? shown.deep : shown.flat) : deepSegment ? deep : flat);
         pass.setBindGroup(0, group, [segmentView * 512]);
         pass.setVertexBuffer(0, vertices);
         pass.draw(count, 1, first, 0);
+      }
+      pass.end();
+    }
+    if (shown) {
+      const [r, g, b] = art.border;
+      const pass = commands.beginRenderPass({
+        colorAttachments: [{ view, loadOp: "clear", storeOp: "store", clearValue: { r, g, b, a: 1 } }],
+      });
+      const [left, top, width, height] = place;
+      if (width >= 1 && height >= 1) {
+        pass.setViewport(left, top, Math.min(width, pixels[0] - left), Math.min(height, pixels[1] - top), 0, 1);
+        pass.setPipeline(shown.blit);
+        pass.setBindGroup(0, shown.group, []);
+        pass.draw(3, 1, 0, 0);
       }
       pass.end();
     }
@@ -984,9 +1052,34 @@ void main() {
 }
 `;
 
+// Shows an app's canvas of fixed size in WebGL2 (see GRAPHICS_BLIT_SHADER).
+const GRAPHICS_GL_BLIT_VERTEX = `#version 300 es
+out vec2 v_place;
+void main() {
+    vec2 corner = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    v_place = corner;
+    gl_Position = vec4(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0);
+}
+`;
+
+const GRAPHICS_GL_BLIT_FRAGMENT = `#version 300 es
+precision highp float;
+uniform sampler2D art;
+in vec2 v_place;
+out vec4 result;
+void main() {
+    vec2 size = vec2(textureSize(art, 0));
+    // WebGL's textures start at the bottom: the canvas was drawn upside down
+    // there, as it was drawn into from clip space.
+    vec2 texel = clamp(floor(vec2(v_place.x, 1.0 - v_place.y) * size), vec2(0.0), size - 1.0);
+    result = vec4(texelFetch(art, ivec2(texel), 0).rgb, 1.0);
+}
+`;
+
 // Draws with WebGL2 where the browser has no WebGPU: the same triangles,
-// lights and atlas, each segment one draw call. Null without WebGL2.
-function webGl2Drawer(canvas) {
+// lights and atlas, each segment one draw call. Null without WebGL2. With
+// `art`, as `webGpuDrawer`.
+function webGl2Drawer(canvas, art = null) {
   const gl = canvas.getContext("webgl2", { alpha: false, antialias: true, depth: true });
   if (!gl) return null;
   const shader = (kind, source) => {
@@ -996,11 +1089,15 @@ function webGl2Drawer(canvas) {
     if (!gl.getShaderParameter(made, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(made));
     return made;
   };
-  const program = gl.createProgram();
-  gl.attachShader(program, shader(gl.VERTEX_SHADER, GRAPHICS_GL_VERTEX));
-  gl.attachShader(program, shader(gl.FRAGMENT_SHADER, GRAPHICS_GL_FRAGMENT));
-  gl.linkProgram(program);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+  const linked = (vertex, fragment) => {
+    const made = gl.createProgram();
+    gl.attachShader(made, shader(gl.VERTEX_SHADER, vertex));
+    gl.attachShader(made, shader(gl.FRAGMENT_SHADER, fragment));
+    gl.linkProgram(made);
+    if (!gl.getProgramParameter(made, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(made));
+    return made;
+  };
+  const program = linked(GRAPHICS_GL_VERTEX, GRAPHICS_GL_FRAGMENT);
   gl.useProgram(program);
   gl.uniformBlockBinding(program, gl.getUniformBlockIndex(program, "View"), 0);
   gl.uniform1i(gl.getUniformLocation(program, "atlas"), 0);
@@ -1030,13 +1127,46 @@ function webGl2Drawer(canvas) {
   gl.enable(gl.DEPTH_TEST);
   gl.frontFace(gl.CCW);
   gl.cullFace(gl.BACK);
+  // A canvas of fixed size: a texture (on unit 1) and its depth, drawn into
+  // through a framebuffer, then shown by the blit program.
+  let shown = null;
+  if (art) {
+    const texture = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, art.width, art.height);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.activeTexture(gl.TEXTURE0);
+    const depth = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, art.width, art.height);
+    const framebuffer = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    const blit = linked(GRAPHICS_GL_BLIT_VERTEX, GRAPHICS_GL_BLIT_FRAGMENT);
+    gl.useProgram(blit);
+    gl.uniform1i(gl.getUniformLocation(blit, "art"), 1);
+    gl.useProgram(program);
+    shown = { framebuffer, blit };
+  }
+  let pixels = [1, 1];
 
-  const resize = (pixelWidth, pixelHeight) => gl.viewport(0, 0, pixelWidth, pixelHeight);
+  const resize = (pixelWidth, pixelHeight) => {
+    pixels = [pixelWidth, pixelHeight];
+    gl.viewport(0, 0, pixelWidth, pixelHeight);
+  };
   const upload = (top, rows, pixels) => {
     gl.bindTexture(gl.TEXTURE_2D, atlas);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, top, GRAPHICS_ATLAS, rows, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
   };
-  const draw = ({ vertices: data, segments, segmentCount, clear, views: blocks, atlasTop, atlasRows, atlas: pixels }) => {
+  const draw = ({ vertices: data, segments, segmentCount, clear, views: blocks, atlasTop, atlasRows, atlas: atlasPixels, place }) => {
+    if (shown) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, shown.framebuffer);
+      gl.viewport(0, 0, art.width, art.height);
+    }
     gl.bindBuffer(gl.ARRAY_BUFFER, vertices);
     if (data.length > 0) gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
     gl.bindBuffer(gl.UNIFORM_BUFFER, uniforms);
@@ -1045,7 +1175,7 @@ function webGl2Drawer(canvas) {
     } else {
       views = Float32Array.from(blocks);
     }
-    if (atlasRows > 0) upload(atlasTop, atlasRows, pixels);
+    if (atlasRows > 0) upload(atlasTop, atlasRows, atlasPixels);
     let shownView = -1;
     for (let index = 0; index < segmentCount; index++) {
       const [first, count, deepSegment, clearDepth, segmentView] = segments.subarray(index * 5, index * 5 + 5);
@@ -1077,6 +1207,24 @@ function webGl2Drawer(canvas) {
       }
       gl.drawArrays(gl.TRIANGLES, first, count);
     }
+    if (shown) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, pixels[0], pixels[1]);
+      gl.clearColor(art.border[0], art.border[1], art.border[2], 1);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      const [left, top, width, height] = place;
+      if (width >= 1 && height >= 1) {
+        // WebGL's viewport starts at the bottom.
+        gl.viewport(left, pixels[1] - top - height, width, height);
+        gl.disable(gl.CULL_FACE);
+        gl.depthFunc(gl.ALWAYS);
+        gl.depthMask(false);
+        gl.useProgram(shown.blit);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.useProgram(program);
+      }
+      gl.viewport(0, 0, pixels[0], pixels[1]);
+    }
   };
   return { resize, draw, upload };
 }
@@ -1106,6 +1254,11 @@ function readFrame(exports, memory, segmentCount, copy) {
     atlas: rows > 0
       ? view(Uint8Array, exports.destrier_graphics_atlas() + top * GRAPHICS_ATLAS * 4, rows * GRAPHICS_ATLAS * 4)
       : null,
+    // Where an app's canvas of fixed size goes (left, top, width, height in
+    // device pixels).
+    place: exports.destrier_graphics_canvas_place
+      ? Array.from(new Float64Array(buffer, exports.destrier_graphics_canvas_place(), 4))
+      : [0, 0, 0, 0],
   };
 }
 
@@ -1194,7 +1347,11 @@ function drawDrawings(exports, memory, ask) {
 
 async function runApp(instance, memory, root, settings) {
   const exports = instance.exports;
-  const [title, , , frames] = settings.split("\n");
+  const [title, , , frames, , artWidth, artHeight, , red, green, blue] = settings.split("\n");
+  // A canvas of fixed size (pixel art), or none.
+  const art = Number(artWidth) > 0 && Number(artHeight) > 0
+    ? { width: Number(artWidth), height: Number(artHeight), border: [Number(red), Number(green), Number(blue)] }
+    : null;
   const page = root.ownerDocument || document;
   if (title) page.title = title;
   page.body.style.margin = "0";
@@ -1207,7 +1364,7 @@ async function runApp(instance, memory, root, settings) {
   root.appendChild(canvas);
   let drawer;
   try {
-    drawer = (await webGpuDrawer(canvas)) || webGl2Drawer(canvas);
+    drawer = (await webGpuDrawer(canvas, art)) || webGl2Drawer(canvas, art);
   } catch (problem) {
     showProblem(root, `this browser cannot draw the app: ${problem.message || problem}`);
     return;
@@ -1228,6 +1385,9 @@ async function runApp(instance, memory, root, settings) {
     canvas.width = pixelWidth;
     canvas.height = pixelHeight;
     drawer.resize(pixelWidth, pixelHeight);
+    // Before the "start" or "resize" event: an app's canvas of fixed size
+    // is placed in these device pixels.
+    exports.destrier_graphics_set_pixels?.(pixelWidth, pixelHeight);
     return true;
   };
   resize();

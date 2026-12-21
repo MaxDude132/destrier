@@ -3410,10 +3410,137 @@ static void graphics_serve(void);
 // send while it is).
 static int graphics_sending = 0;
 
-static void graphics_send(const char *event) {
+// ----- A canvas of fixed size (pixel art) --------------------------------------
+//
+// An app with a canvas (`App.canvas`) draws at that size, in art pixels: its
+// frame is encoded for the canvas, drawn off screen at the canvas's size
+// without smoothing, then shown scaled up (by the largest whole number that
+// fits, unless the app asks for any scale) in the middle of the window, the
+// rest filled with the border color. Its events are told in art pixels:
+// the window's size is the canvas's, and points are moved and scaled back.
+static struct {
+    bool on;
+    int32_t width, height;  // in art pixels
+    bool whole;             // scaled by whole numbers only
+    float border[4];
+    // The window's size in device pixels (from the window, or the page) and
+    // where the canvas goes in it: left, top, width, height, in device
+    // pixels; and device pixels per logical pixel.
+    double pixel_width, pixel_height;
+    double place[4];
+    double density;
+} graphics_canvas = {.density = 1.0};
+
+// Places the canvas in a window of `width` by `height` logical pixels,
+// `graphics_canvas.pixel_width` by `pixel_height` device pixels.
+static void graphics_canvas_place(double width, double height) {
+    double pixel_width = graphics_canvas.pixel_width > 0 ? graphics_canvas.pixel_width : width;
+    double pixel_height = graphics_canvas.pixel_height > 0 ? graphics_canvas.pixel_height : height;
+    graphics_canvas.density = width > 0 ? pixel_width / width : 1.0;
+    if (graphics_canvas.density <= 0) {
+        graphics_canvas.density = 1.0;
+    }
+    double scale = fmin(pixel_width / graphics_canvas.width, pixel_height / graphics_canvas.height);
+    if (graphics_canvas.whole && scale >= 1.0) {
+        scale = floor(scale);
+    }
+    if (scale <= 0) {
+        scale = 1.0;
+    }
+    double across = graphics_canvas.width * scale, down = graphics_canvas.height * scale;
+    graphics_canvas.place[0] = floor(fmax(pixel_width - across, 0.0) / 2.0);
+    graphics_canvas.place[1] = floor(fmax(pixel_height - down, 0.0) / 2.0);
+    graphics_canvas.place[2] = across;
+    graphics_canvas.place[3] = down;
+}
+
+// A point of the window (logical pixels) on the canvas (art pixels).
+static void graphics_canvas_point(double *x, double *y) {
+    double scale = graphics_canvas.place[2] / graphics_canvas.width;
+    *x = (*x * graphics_canvas.density - graphics_canvas.place[0]) / scale;
+    *y = (*y * graphics_canvas.density - graphics_canvas.place[1]) / scale;
+}
+
+// `event` told in art pixels, written into `out` (of `room` bytes); gives
+// `event` itself when it holds no size or point.
+static const char *graphics_canvas_event(const char *event, char *out, size_t room) {
+    if (!graphics_canvas.on) {
+        return event;
+    }
+    const char *end = strchr(event, '\n');
+    if (end == NULL) {
+        return event;
+    }
+    size_t kind_length = (size_t)(end - event);
+    char kind[24];
+    if (kind_length >= sizeof kind) {
+        return event;
+    }
+    memcpy(kind, event, kind_length);
+    kind[kind_length] = '\0';
+    double values[8] = {0};
+    int count = 0;
+    const char *at = end + 1;
+    while (count < 8 && *at != '\0') {
+        char *after = NULL;
+        values[count++] = strtod(at, &after);
+        if (after == at) {
+            return event;
+        }
+        at = *after == '\n' ? after + 1 : after;
+    }
+    double scale = graphics_canvas.place[2] / graphics_canvas.width;
+    if ((strcmp(kind, "start") == 0 || strcmp(kind, "resize") == 0) && count >= 2) {
+        graphics_canvas_place(values[0], values[1]);
+        scale = graphics_canvas.place[2] / graphics_canvas.width;
+        // The safe area (top right bottom left, logical pixels): what of
+        // the canvas it covers.
+        double sides[4] = {0, 0, 0, 0};
+        if (count >= 6) {
+            double margins[4] = {
+                graphics_canvas.place[1],
+                graphics_canvas.pixel_width - graphics_canvas.place[0] - graphics_canvas.place[2],
+                graphics_canvas.pixel_height - graphics_canvas.place[1] - graphics_canvas.place[3],
+                graphics_canvas.place[0]};
+            for (int side = 0; side < 4; side++) {
+                double inside = values[2 + side] * graphics_canvas.density - margins[side];
+                sides[side] = inside > 0 ? ceil(inside / scale) : 0;
+            }
+        }
+        snprintf(out, room, "%s\n%d\n%d\n%.0f\n%.0f\n%.0f\n%.0f", kind, graphics_canvas.width,
+                 graphics_canvas.height, sides[0], sides[1], sides[2], sides[3]);
+        return out;
+    }
+    if (strcmp(kind, "frame") == 0 && count >= 3) {
+        snprintf(out, room, "frame\n%.17g\n%d\n%d", values[0], graphics_canvas.width,
+                 graphics_canvas.height);
+        return out;
+    }
+    if (strncmp(kind, "pointer_", 8) == 0 && count >= 2) {
+        graphics_canvas_point(&values[0], &values[1]);
+        if (count >= 3) {
+            snprintf(out, room, "%s\n%.9g\n%.9g\n%.0f", kind, values[0], values[1], values[2]);
+        } else {
+            snprintf(out, room, "%s\n%.9g\n%.9g", kind, values[0], values[1]);
+        }
+        return out;
+    }
+    if (strcmp(kind, "wheel") == 0 && count >= 4) {
+        graphics_canvas_point(&values[2], &values[3]);
+        double factor = graphics_canvas.density / scale;
+        snprintf(out, room, "wheel\n%.9g\n%.9g\n%.9g\n%.9g", values[0] * factor,
+                 values[1] * factor, values[2], values[3]);
+        return out;
+    }
+    return event;
+}
+
+static void graphics_send(const char *given) {
     if (graphics_handler == NULL) {
         return;
     }
+    char rewritten[256];
+    const char *event = graphics_canvas_event(given, rewritten, sizeof rewritten);
     graphics_sending++;
     String *argument = destrier_string_new(event, (int64_t)strlen(event));
     // The handler sets the next one while it runs: keep this one alive.
@@ -3441,6 +3568,10 @@ static void graphics_send(const char *event) {
 }
 
 static void graphics_encode_last(double width, double height) {
+    if (graphics_canvas.on) {
+        width = graphics_canvas.width;
+        height = graphics_canvas.height;
+    }
     if (graphics_list == NULL) {
         graphics_frame_reset(&graphics_frame);
         graphics_segment(&graphics_frame, 0, 0, graphics_view(&graphics_frame));
@@ -3454,8 +3585,10 @@ static void graphics_encode_last(double width, double height) {
 }
 
 // What `App.start()` gives: the window's title, its size in logical pixels,
-// whether the app wants an event every frame, and whether it takes the back
-// button (`on_back`), one per line.
+// whether the app wants an event every frame, whether it takes the back
+// button (`on_back`), and its canvas (width and height in art pixels, 0
+// for none; whole scales only, 1 or 0; the border's color, r g b), one per
+// line.
 typedef struct GraphicsSettings {
     char title[256];
     int width;
@@ -3489,6 +3622,14 @@ static GraphicsSettings graphics_settings_read(String *text) {
             settings.frames = atoi(line);
         } else if (index == 4) {
             settings.back = atoi(line);
+        } else if (index == 5) {
+            graphics_canvas.width = atoi(line);
+        } else if (index == 6) {
+            graphics_canvas.height = atoi(line);
+        } else if (index == 7) {
+            graphics_canvas.whole = atoi(line) != 0;
+        } else if (index >= 8 && index <= 10) {
+            graphics_canvas.border[index - 8] = (float)strtod(line, NULL);
         }
         index++;
         line = stop + 1;
@@ -3498,6 +3639,11 @@ static GraphicsSettings graphics_settings_read(String *text) {
     }
     if (settings.height <= 0) {
         settings.height = 600;
+    }
+    graphics_canvas.on = graphics_canvas.width > 0 && graphics_canvas.height > 0;
+    graphics_canvas.border[3] = 1.0f;
+    if (graphics_canvas.on) {
+        graphics_canvas_place(settings.width, settings.height);
     }
     return settings;
 }
@@ -3527,10 +3673,28 @@ destrier_graphics_settings(void) {
     if (!graphics_started) {
         return "";
     }
-    snprintf(text, sizeof text, "%s\n%d\n%d\n%d\n%d", graphics_web_settings.title,
-             graphics_web_settings.width, graphics_web_settings.height,
-             graphics_web_settings.frames, graphics_web_settings.back);
+    snprintf(text, sizeof text, "%s\n%d\n%d\n%d\n%d\n%d\n%d\n%d\n%.9g\n%.9g\n%.9g",
+             graphics_web_settings.title, graphics_web_settings.width,
+             graphics_web_settings.height, graphics_web_settings.frames,
+             graphics_web_settings.back, graphics_canvas.on ? graphics_canvas.width : 0,
+             graphics_canvas.on ? graphics_canvas.height : 0, graphics_canvas.whole ? 1 : 0,
+             graphics_canvas.border[0], graphics_canvas.border[1], graphics_canvas.border[2]);
     return text;
+}
+
+// The page's canvas is `width` by `height` device pixels (told before each
+// "start" or "resize" event, for an app with a canvas of fixed size).
+__attribute__((export_name("destrier_graphics_set_pixels"))) void
+destrier_graphics_set_pixels(double width, double height) {
+    graphics_canvas.pixel_width = width;
+    graphics_canvas.pixel_height = height;
+}
+
+// Where the app's canvas of fixed size goes in the page's canvas: left,
+// top, width, height, in device pixels.
+__attribute__((export_name("destrier_graphics_canvas_place"))) double *
+destrier_graphics_canvas_place(void) {
+    return graphics_canvas.place;
 }
 
 // Answers the event in `bytes` (from `destrier_page_buffer`, freed here), and
@@ -3815,6 +3979,7 @@ static SDLWindow *graphics_window = NULL;
     X(DeviceCreateSampler)                    \
     X(QueueWriteTexture)                      \
     X(RenderPassEncoderSetBindGroup)          \
+    X(RenderPassEncoderSetViewport)           \
     X(BindGroupRelease)
 
 static struct {
@@ -3971,6 +4136,15 @@ static struct {
     WGPUTexture color;       // multisampled
     WGPUTexture depth;
     WGPUTexture target;      // off screen only
+    // An app with a canvas of fixed size: its pipelines (one sample), the
+    // canvas and its depth, and what shows it scaled in the window.
+    WGPURenderPipeline flat_art;
+    WGPURenderPipeline deep_art;
+    WGPUTexture art;
+    WGPUTextureView art_view;
+    WGPUTexture art_depth;
+    WGPURenderPipeline blit;
+    WGPUBindGroup blit_group;
 } gpu;
 
 #define GRAPHICS_SAMPLES 4
@@ -4046,6 +4220,24 @@ static const char graphics_shader[] =
     "    return vec4f(lit, base.a);\n"
     "}\n";
 
+// Shows a canvas of fixed size in the viewport (the place of the canvas in
+// the window), each of its pixels a block: one triangle over the viewport.
+static const char graphics_blit_shader[] =
+    "@group(0) @binding(0) var art: texture_2d<f32>;\n"
+    "struct Out { @builtin(position) position: vec4f, @location(0) place: vec2f }\n"
+    "@vertex fn blit_vertex(@builtin(vertex_index) index: u32) -> Out {\n"
+    "    let corner = vec2f(f32((index << 1u) & 2u), f32(index & 2u));\n"
+    "    var out: Out;\n"
+    "    out.position = vec4f(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0);\n"
+    "    out.place = corner;\n"
+    "    return out;\n"
+    "}\n"
+    "@fragment fn blit_fragment(in: Out) -> @location(0) vec4f {\n"
+    "    let size = vec2f(textureDimensions(art));\n"
+    "    let texel = clamp(floor(in.place * size), vec2f(0.0), size - 1.0);\n"
+    "    return vec4f(textureLoad(art, vec2i(texel), 0).rgb, 1.0);\n"
+    "}\n";
+
 static void graphics_adapter_found(WGPURequestAdapterStatus status, WGPUAdapter adapter,
                                    WGPUStringView message, void *first, void *second) {
     (void)second;
@@ -4087,7 +4279,7 @@ static void graphics_uncaptured(WGPUDevice const *device, WGPUErrorType type,
 }
 
 static WGPURenderPipeline graphics_pipeline(WGPUShaderModule shader, WGPUPipelineLayout layout,
-                                            bool depth) {
+                                            bool depth, uint32_t samples) {
     WGPUVertexAttribute attributes[5];
     for (uint32_t index = 0; index < 5; index++) {
         attributes[index] = (WGPUVertexAttribute){
@@ -4148,10 +4340,71 @@ static WGPURenderPipeline graphics_pipeline(WGPUShaderModule shader, WGPUPipelin
                       .frontFace = WGPUFrontFace_CCW,
                       .cullMode = depth ? WGPUCullMode_Back : WGPUCullMode_None},
         .depthStencil = &stencil,
-        .multisample = {.count = GRAPHICS_SAMPLES, .mask = 0xFFFFFFFF},
+        .multisample = {.count = samples, .mask = 0xFFFFFFFF},
         .fragment = &fragment,
     };
     return wgpu.DeviceCreateRenderPipeline(gpu.device, &descriptor);
+}
+
+// The canvas of fixed size, its pipelines, and the pipeline showing it.
+static void graphics_start_art(WGPUShaderModule shader, WGPUPipelineLayout layout) {
+    gpu.flat_art = graphics_pipeline(shader, layout, false, 1);
+    gpu.deep_art = graphics_pipeline(shader, layout, true, 1);
+    WGPUTextureDescriptor art = {
+        .usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding,
+        .dimension = WGPUTextureDimension_2D,
+        .size = {(uint32_t)graphics_canvas.width, (uint32_t)graphics_canvas.height, 1},
+        .format = gpu.format,
+        .mipLevelCount = 1,
+        .sampleCount = 1,
+    };
+    gpu.art = wgpu.DeviceCreateTexture(gpu.device, &art);
+    gpu.art_view = wgpu.TextureCreateView(gpu.art, NULL);
+    WGPUTextureDescriptor depth = art;
+    depth.usage = WGPUTextureUsage_RenderAttachment;
+    depth.format = WGPUTextureFormat_Depth24Plus;
+    gpu.art_depth = wgpu.DeviceCreateTexture(gpu.device, &depth);
+    WGPUBindGroupLayoutEntry entry = {
+        .binding = 0,
+        .visibility = WGPUShaderStage_Fragment,
+        .texture = {.sampleType = WGPUTextureSampleType_UnfilterableFloat,
+                    .viewDimension = WGPUTextureViewDimension_2D},
+    };
+    WGPUBindGroupLayoutDescriptor bindings = {.entryCount = 1, .entries = &entry};
+    WGPUBindGroupLayout blit_bindings = wgpu.DeviceCreateBindGroupLayout(gpu.device, &bindings);
+    WGPUPipelineLayoutDescriptor layout_descriptor = {.bindGroupLayoutCount = 1,
+                                                      .bindGroupLayouts = &blit_bindings};
+    WGPUPipelineLayout blit_layout = wgpu.DeviceCreatePipelineLayout(gpu.device, &layout_descriptor);
+    WGPUShaderSourceWGSL source = {
+        .chain = {.sType = WGPUSType_ShaderSourceWGSL},
+        .code = graphics_text(graphics_blit_shader),
+    };
+    WGPUShaderModuleDescriptor module = {.nextInChain = &source.chain,
+                                         .label = graphics_text("destrier canvas")};
+    WGPUShaderModule blit = wgpu.DeviceCreateShaderModule(gpu.device, &module);
+    WGPUColorTargetState target = {.format = gpu.format, .writeMask = WGPUColorWriteMask_All};
+    WGPUFragmentState fragment = {
+        .module = blit,
+        .entryPoint = graphics_text("blit_fragment"),
+        .targetCount = 1,
+        .targets = &target,
+    };
+    WGPURenderPipelineDescriptor descriptor = {
+        .label = graphics_text("destrier canvas"),
+        .layout = blit_layout,
+        .vertex = {.module = blit, .entryPoint = graphics_text("blit_vertex")},
+        .primitive = {.topology = WGPUPrimitiveTopology_TriangleList,
+                      .stripIndexFormat = WGPUIndexFormat_Undefined,
+                      .frontFace = WGPUFrontFace_CCW,
+                      .cullMode = WGPUCullMode_None},
+        .multisample = {.count = 1, .mask = 0xFFFFFFFF},
+        .fragment = &fragment,
+    };
+    gpu.blit = wgpu.DeviceCreateRenderPipeline(gpu.device, &descriptor);
+    WGPUBindGroupEntry bound = {.binding = 0, .textureView = gpu.art_view};
+    WGPUBindGroupDescriptor group = {.layout = blit_bindings, .entryCount = 1, .entries = &bound};
+    gpu.blit_group = wgpu.DeviceCreateBindGroup(gpu.device, &group);
+    wgpu.ShaderModuleRelease(blit);
 }
 
 // The device, and the pipelines for `format`.
@@ -4248,8 +4501,11 @@ static void graphics_start_pipelines(void) {
     WGPUShaderModuleDescriptor descriptor = {.nextInChain = &source.chain,
                                              .label = graphics_text("destrier")};
     WGPUShaderModule shader = wgpu.DeviceCreateShaderModule(gpu.device, &descriptor);
-    gpu.flat = graphics_pipeline(shader, layout, false);
-    gpu.deep = graphics_pipeline(shader, layout, true);
+    gpu.flat = graphics_pipeline(shader, layout, false, GRAPHICS_SAMPLES);
+    gpu.deep = graphics_pipeline(shader, layout, true, GRAPHICS_SAMPLES);
+    if (graphics_canvas.on) {
+        graphics_start_art(shader, layout);
+    }
     wgpu.ShaderModuleRelease(shader);
 }
 
@@ -4366,8 +4622,11 @@ static void graphics_draw(WGPUTextureView view) {
     }
     wgpu.QueueWriteBuffer(gpu.queue, gpu.uniforms, 0, frame->views, uniforms);
     graphics_upload_atlas();
-    WGPUTextureView color = wgpu.TextureCreateView(gpu.color, NULL);
-    WGPUTextureView depth = wgpu.TextureCreateView(gpu.depth, NULL);
+    // With a canvas of fixed size, drawn on it (one sample: no smoothing),
+    // then shown scaled in the window.
+    bool art = graphics_canvas.on && gpu.art != NULL;
+    WGPUTextureView color = wgpu.TextureCreateView(art ? gpu.art : gpu.color, NULL);
+    WGPUTextureView depth = wgpu.TextureCreateView(art ? gpu.art_depth : gpu.depth, NULL);
     WGPUCommandEncoder encoder = wgpu.DeviceCreateCommandEncoder(gpu.device, NULL);
     for (size_t index = 0; index < frame->segment_count; index++) {
         GraphicsSegment *segment = &frame->segments[index];
@@ -4378,7 +4637,7 @@ static void graphics_draw(WGPUTextureView view) {
         WGPURenderPassColorAttachment attachment = {
             .view = color,
             .depthSlice = WGPU_DEPTH_SLICE_UNDEFINED,
-            .resolveTarget = view,
+            .resolveTarget = art ? NULL : view,
             .loadOp = first ? WGPULoadOp_Clear : WGPULoadOp_Load,
             .storeOp = WGPUStoreOp_Store,
             .clearValue = {frame->clear[0], frame->clear[1], frame->clear[2], frame->clear[3]},
@@ -4398,11 +4657,38 @@ static void graphics_draw(WGPUTextureView view) {
         };
         WGPURenderPassEncoder pass = wgpu.CommandEncoderBeginRenderPass(encoder, &descriptor);
         if (segment->count > 0) {
-            wgpu.RenderPassEncoderSetPipeline(pass, segment->depth ? gpu.deep : gpu.flat);
+            wgpu.RenderPassEncoderSetPipeline(pass, art ? (segment->depth ? gpu.deep_art : gpu.flat_art)
+                                                        : (segment->depth ? gpu.deep : gpu.flat));
             uint32_t offset = (uint32_t)(segment->view * GRAPHICS_VIEW_FLOATS * sizeof(float));
             wgpu.RenderPassEncoderSetBindGroup(pass, 0, gpu.group, 1, &offset);
             wgpu.RenderPassEncoderSetVertexBuffer(pass, 0, gpu.vertices, 0, gpu.vertex_size);
             wgpu.RenderPassEncoderDraw(pass, segment->count, 1, segment->first, 0);
+        }
+        wgpu.RenderPassEncoderEnd(pass);
+        wgpu.RenderPassEncoderRelease(pass);
+    }
+    if (art) {
+        WGPURenderPassColorAttachment attachment = {
+            .view = view,
+            .depthSlice = WGPU_DEPTH_SLICE_UNDEFINED,
+            .loadOp = WGPULoadOp_Clear,
+            .storeOp = WGPUStoreOp_Store,
+            .clearValue = {graphics_canvas.border[0], graphics_canvas.border[1],
+                           graphics_canvas.border[2], 1.0},
+        };
+        WGPURenderPassDescriptor descriptor = {.colorAttachmentCount = 1,
+                                               .colorAttachments = &attachment};
+        WGPURenderPassEncoder pass = wgpu.CommandEncoderBeginRenderPass(encoder, &descriptor);
+        const double *place = graphics_canvas.place;
+        if (place[2] >= 1.0 && place[3] >= 1.0 && place[0] + place[2] <= gpu.width + 0.5 &&
+            place[1] + place[3] <= gpu.height + 0.5) {
+            wgpu.RenderPassEncoderSetViewport(pass, (float)place[0], (float)place[1],
+                                              (float)fmin(place[2], gpu.width - place[0]),
+                                              (float)fmin(place[3], gpu.height - place[1]), 0.0f,
+                                              1.0f);
+            wgpu.RenderPassEncoderSetPipeline(pass, gpu.blit);
+            wgpu.RenderPassEncoderSetBindGroup(pass, 0, gpu.blit_group, 0, NULL);
+            wgpu.RenderPassEncoderDraw(pass, 3, 1, 0, 0);
         }
         wgpu.RenderPassEncoderEnd(pass);
         wgpu.RenderPassEncoderRelease(pass);
@@ -6411,6 +6697,8 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
         gpu.format = WGPUTextureFormat_RGBA8Unorm;
         gpu.width = (uint32_t)settings.width;
         gpu.height = (uint32_t)settings.height;
+        graphics_canvas.pixel_width = gpu.width;
+        graphics_canvas.pixel_height = gpu.height;
         graphics_start_gpu();
         graphics_start_pipelines();
         graphics_size_textures();
@@ -6502,6 +6790,8 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
     sdl.GetWindowSize(window, &width, &height);
     gpu.width = (uint32_t)pixel_width;
     gpu.height = (uint32_t)pixel_height;
+    graphics_canvas.pixel_width = gpu.width;
+    graphics_canvas.pixel_height = gpu.height;
     graphics_size_textures();
     char safe[96];
     graphics_safe_text(window, width, height, safe, sizeof safe);
@@ -6606,6 +6896,8 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
                         (uint32_t)pixel_width != gpu.width || (uint32_t)pixel_height != gpu.height;
                     gpu.width = (uint32_t)pixel_width;
                     gpu.height = (uint32_t)pixel_height;
+                    graphics_canvas.pixel_width = gpu.width;
+                    graphics_canvas.pixel_height = gpu.height;
                     if (sized && gpu.width > 0 && gpu.height > 0) {
                         graphics_size_textures();
                     }

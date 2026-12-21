@@ -1,6 +1,6 @@
 // Pixel art (issues #265-#268): pixelated sprites and textures, sprites
-// flipped and with colors swapped, crisp text.
-from graphics import Scene, Step, App, Color, ColorSwap, Area, Material, scene, sprite, scene3d, cube, label, text_size
+// flipped and with colors swapped, crisp text, a canvas of fixed size.
+from graphics import Scene, Step, App, Size, Color, ColorSwap, Area, Material, scene, sprite, scene3d, cube, label, text_size
 
 fun draw(state: Int) -> Scene<Int> {
     sheet = "not an image".to_bytes()
@@ -35,3 +35,18 @@ smooth = text_size("Scribe Illuminator", size = 7.4)
 print("{crisp.width == crisp.width.round()} {crisp.height == crisp.height.round()}")
 print("{crisp.height} {smooth.height}")
 print(test.scene_text().contains("crisp"))
+
+// A canvas of fixed size: the app is told its size, not the window's.
+fun told(state: Int, message: Int) -> Step<Int, Int> {
+    Step(message)
+}
+
+fun width_of(size: Size) -> Int {
+    match size.width.to_int() {
+        Failure(_) => -1
+        whole => whole
+    }
+}
+
+art = App(0, draw, told, width = 360, height = 640, canvas = Size(180.0, 320.0), on_resize = width_of).test()
+print(art.state)

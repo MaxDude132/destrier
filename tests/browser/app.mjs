@@ -104,7 +104,7 @@ globalThis.localStorage = {
   setItem: (key, value) => stored.set(key, String(value)),
   removeItem: (key) => stored.delete(key),
 };
-globalThis.GPUTextureUsage = { RENDER_ATTACHMENT: 16, COPY_SRC: 1 };
+globalThis.GPUTextureUsage = { RENDER_ATTACHMENT: 16, COPY_SRC: 1, TEXTURE_BINDING: 4 };
 globalThis.GPUBufferUsage = { VERTEX: 32, UNIFORM: 64, COPY_DST: 8 };
 globalThis.GPUShaderStage = { VERTEX: 1, FRAGMENT: 2 };
 globalThis.Response = undefined;
@@ -116,7 +116,7 @@ globalThis.fetch = async (url) => {
 // A WebGPU that keeps what it is asked to draw.
 const device = {
   createShaderModule: () => ({}),
-  createRenderPipeline: (description) => ({ deep: description.depthStencil.depthWriteEnabled }),
+  createRenderPipeline: (description) => ({ deep: description.depthStencil?.depthWriteEnabled ?? false }),
   createBindGroupLayout: () => ({}),
   createPipelineLayout: () => ({}),
   createBindGroup: () => ({}),
@@ -134,10 +134,14 @@ const device = {
             pass.deep = pipeline.deep;
           },
           setBindGroup: (index, group, offsets) => {
-            pass.view = offsets[0] / 512;
+            pass.view = (offsets?.[0] ?? 0) / 512;
+          },
+          setViewport: (...place) => {
+            pass.viewport = place;
           },
           setVertexBuffer: () => {},
-          draw: (count, instances, first) => pass.draws.push(`${first}+${count} view ${pass.view}`),
+          draw: (count, instances, first) =>
+            pass.draws.push(`${first}+${count} view ${pass.view}${pass.viewport ? ` at ${pass.viewport.slice(0, 4).join(",")}` : ""}`),
           end: () => {},
         };
       },

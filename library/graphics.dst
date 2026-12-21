@@ -606,6 +606,14 @@ private fun segment_points(from: Point, segment: Segment) -> List<Point> {
     }
 }
 
+// A size in whole pixels (0 for none, or one too big).
+private fun whole_pixels(length: Float) -> Int {
+    match length.round().maximum(0.0).minimum(16384.0).to_int() {
+        Failure(_) => 0
+        whole => whole
+    }
+}
+
 private fun curve_steps(length: Float) -> Int {
     match (length / 3.0).ceiling().maximum(2.0).minimum(128.0).to_int() {
         Failure(_) => 16
@@ -1573,6 +1581,15 @@ class App<S, M> {
     // `quit()`). Never sent on iOS (no back button), on the desktop, or in
     // a page.
     on_back: M? = none
+    // Pixel art: the app draws on a canvas of this size, in art pixels,
+    // without smoothing, which the runtime shows scaled up by the largest
+    // whole number that fits the window (any scale that fits when
+    // `canvas_whole` is false), in its middle, the rest filled with
+    // `canvas_border`. The app is told the canvas's size (`on_resize`,
+    // `on_frame`'s sizes) and points in art pixels.
+    canvas: Size? = none
+    canvas_whole: Bool = true
+    canvas_border: Color = Color(0.0, 0.0, 0.0)
 
     // Opens the window (or, in a page, fills the canvas) and runs the app
     // until it is closed or quits.
@@ -1585,8 +1602,13 @@ class App<S, M> {
             none => "0"
             _ => "1"
         }
-        settings = "{self.title}\n{self.width}\n{self.height}\n{frames}\n{back}"
-        size = Size(self.width.to_float(), self.height.to_float())
+        art = self.canvas ?? Size(0.0, 0.0)
+        whole = if self.canvas_whole { "1" } else { "0" }
+        border = self.canvas_border
+        art_size = "{whole_pixels(art.width)}\n{whole_pixels(art.height)}"
+        drawn_on = "{art_size}\n{whole}\n{border.red}\n{border.green}\n{border.blue}"
+        settings = "{self.title}\n{self.width}\n{self.height}\n{frames}\n{back}\n{drawn_on}"
+        size = self.canvas ?? Size(self.width.to_float(), self.height.to_float())
         graphics_run(settings, app_handler(Running(self, self.state, size, self.run)))
     }
 
@@ -1603,7 +1625,11 @@ class App<S, M> {
         safe_area: Insets = Insets(),
         notifications: Bool = false,
     ) -> AppTest<S, M> {
-        size = Size(self.width.to_float(), self.height.to_float(), safe_area)
+        window = Size(self.width.to_float(), self.height.to_float(), safe_area)
+        size = match self.canvas {
+            none => window
+            art => Size(art.width.round(), art.height.round(), safe_area)
+        }
         first = self.run + start_messages(self, size)
         started = settle(self, Step(self.state, first))
         served(AppTest(self, started.state, size, started.run, storage, now, persistent = persistent, notifications = notifications))
