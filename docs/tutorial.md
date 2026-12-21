@@ -422,6 +422,34 @@ true
 
 Lists, maps and sets compare with `==` item by item, when their items (a map's values) compare with `==`: `[Point(0, 0)] == [origin]` is `true`, and `Map("a" -> 1) == Map("a" -> 2)` is `false`.
 
+Inside a shape, `Self` is the type of the value itself. That is how a shape asks for `==`: `fun equals(other: Self) -> Bool` is met by a class whose `equals` takes its own class, and by `Int`, `Float`, `Bool`, `String` and `Bytes`. Two values of such a shape compare with their class's `equals`, and values of different classes are never equal:
+
+```destrier
+type Equatable = {
+    fun equals(other: Self) -> Bool
+}
+
+class Point {
+    x: Int
+    y: Int
+
+    fun equals(other: Point) -> Bool { self.x == other.x && self.y == other.y }
+}
+
+fun count<T: Equatable>(items: List<T>, wanted: T) -> Int {
+    fun matches(item: T) -> Bool { item == wanted }
+    items.filter(matches).length()
+}
+
+print(count([1, 2, 1], 1))
+print(count([Point(0, 0), Point(1, 0)], Point(0, 0)))
+```
+
+```text output
+2
+1
+```
+
 `expose` makes the fields and methods of a field part of the class itself, which gives composition the convenience of inheritance:
 
 ```destrier
@@ -601,7 +629,7 @@ false
 true
 ```
 
-The compiler narrows names: after `if user is none { return ... }`, `user` is a plain `User` for the rest of the block. The `else` branch of `if user is none` narrows it the same way, and tests combine: after `if first is none || second is none { return ... }`, and in its `else`, both are there; in the body of `if !(first is none) && !(second is none)`, too. Paths of fields narrow the same way, since nothing can change between two reads:
+The compiler narrows names: after `if user is none { return ... }`, `user` is a plain `User` for the rest of the block. The `else` branch of `if user is none` narrows it the same way, and tests combine: after `if first is none || second is none { return ... }`, and in its `else`, both are there; in the body of `if !(first is none) && !(second is none)`, too. The right side of `||` knows the left side was false, and that of `&&` knows it was true: `name is none || name.length() == 0` reads `name` as a `String` after `||`. A `match` arm's body knows its guard was true. Paths of fields narrow the same way, since nothing can change between two reads:
 
 ```destrier
 class Item {
@@ -1137,6 +1165,8 @@ print(area(Circle(radius = 2.0)))
 ```
 
 `as` imports a name under another one, for two modules that declare the same name: `from i18n import fill as fill_text`.
+
+A file passes on what it imports: with `from .shapes import Circle` in `geometry/index.dst`, other files can write `from geometry.index import Circle`, so a folder can offer one front file. An import written `private from .shapes import area` is for the file's own use and is not passed on.
 
 Only the entry script has statements that run; imported files only declare functions, classes, enums and types. Files may import each other in a cycle. The standard library's modules are imported the same way, by plain name: `from json import parse`. A file of your project with the same name as a library module (`json.dst`) makes that import an error until one of them is renamed. Code shared between projects comes in [packages](tools/packages.md): `dst add github.com/someone/markdown`, then `from markdown import render`.
 
