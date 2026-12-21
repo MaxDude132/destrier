@@ -172,7 +172,9 @@ fn target_machine(description: &Machine) -> Result<TargetMachine, String> {
             &triple,
             &description.cpu,
             &description.features,
-            if crate::driver::light_optimization() {
+            if std::env::var_os("DESTRIER_FAST_CODEGEN").is_some() {
+                OptimizationLevel::None
+            } else if crate::driver::light_optimization() {
                 OptimizationLevel::Less
             } else {
                 OptimizationLevel::Default

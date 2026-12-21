@@ -44,12 +44,134 @@ pub fn inline_counting(module: &Module<'_>) -> Result<(), BuilderError> {
         let Some(runtime) = module.get_function(name) else {
             continue;
         };
-        let copy = counting_function(module, runtime, release)?;
-        runtime.replace_all_uses_with(copy);
-        // SAFETY: nothing refers to the declaration any more.
-        unsafe { runtime.delete() };
+        if std::env::var_os("DESTRIER_FULL_COUNTING").is_some() {
+            let copy = counting_function(module, runtime, release)?;
+            runtime.replace_all_uses_with(copy);
+            // SAFETY: nothing refers to the declaration any more.
+            unsafe { runtime.delete() };
+        } else {
+            let (copy, slow) = short_counting_function(module, runtime, release)?;
+            runtime.replace_all_uses_with(copy);
+            // The copy's own call of the runtime, made a call of the copy
+            // by the line above, goes back to the runtime.
+            let callee = slow.get_num_operands() - 1;
+            slow.set_operand(callee, runtime.as_global_value().as_pointer_value());
+        }
     }
     Ok(())
+}
+
+/// The short copy: only the common case inline (one thread runs, the count
+/// is not the last one), every other case a call of the runtime's function,
+/// which does the whole check again. Returns the copy and that call.
+fn short_counting_function<'ctx>(
+    module: &Module<'ctx>,
+    runtime: FunctionValue<'ctx>,
+    release: bool,
+) -> Result<(FunctionValue<'ctx>, inkwell::values::InstructionValue<'ctx>), BuilderError> {
+    let context = module.get_context();
+    let name = if release {
+        "destrier.release"
+    } else {
+        "destrier.retain"
+    };
+    let function = module.add_function(name, runtime.get_type(), Some(Linkage::Private));
+    let inline = Attribute::get_named_enum_kind_id("alwaysinline");
+    function.add_attribute(
+        AttributeLoc::Function,
+        context.create_enum_attribute(inline, 0),
+    );
+    let i64_type = context.i64_type();
+    let i32_type = context.i32_type();
+    let builder = context.create_builder();
+    let entry = context.append_basic_block(function, "entry");
+    let counted = context.append_basic_block(function, "counted");
+    let fast = context.append_basic_block(function, "fast");
+    let slow = context.append_basic_block(function, "slow");
+    let done = context.append_basic_block(function, "done");
+    let object = function
+        .get_first_param()
+        .expect("the object")
+        .into_pointer_value();
+
+    builder.position_at_end(entry);
+    let null = builder.build_is_null(object, "")?;
+    builder.build_conditional_branch(null, done, counted)?;
+
+    builder.position_at_end(counted);
+    let sharing_global = module.get_global(SHARING).unwrap_or_else(|| {
+        let global = module.add_global(i32_type, None, SHARING);
+        global.set_linkage(Linkage::External);
+        global
+    });
+    let sharing = builder
+        .build_load(i32_type, sharing_global.as_pointer_value(), "sharing")?
+        .into_int_value();
+    let sharing_load = sharing.as_instruction().expect("a load is an instruction");
+    sharing_load
+        .set_atomic_ordering(AtomicOrdering::Acquire)
+        .expect("an atomic load");
+    sharing_load.set_alignment(4).expect("an aligned load");
+    let count = builder
+        .build_load(i64_type, object, "count")?
+        .into_int_value();
+    let load = count.as_instruction().expect("a load is an instruction");
+    load.set_atomic_ordering(AtomicOrdering::Monotonic)
+        .expect("an atomic load");
+    load.set_alignment(8).expect("an aligned load");
+    let alone = builder.build_int_compare(IntPredicate::EQ, sharing, i32_type.const_zero(), "")?;
+    let one = i64_type.const_int(1, false);
+    // Retain: any count from 0 up (a constant object's is negative).
+    // Release: above 1, and not a stack object's last count.
+    let plain = if release {
+        let above = builder.build_int_compare(IntPredicate::SGT, count, one, "")?;
+        let not_stack = builder.build_int_compare(
+            IntPredicate::NE,
+            count,
+            i64_type.const_int(STACK_OBJECT + 1, false),
+            "",
+        )?;
+        let both = builder.build_and(above, not_stack, "")?;
+        builder.build_and(alone, both, "")?
+    } else {
+        let counted = builder.build_int_compare(IntPredicate::SGE, count, i64_type.const_zero(), "")?;
+        builder.build_and(alone, counted, "")?
+    };
+    let branch = builder.build_conditional_branch(plain, fast, slow)?;
+    let weights = context.metadata_node(&[
+        context.metadata_string("branch_weights").into(),
+        i32_type.const_int(2000, false).into(),
+        i32_type.const_int(1, false).into(),
+    ]);
+    branch
+        .set_metadata(weights, context.get_kind_id("prof"))
+        .expect("branch weights");
+
+    builder.position_at_end(fast);
+    let changed = if release {
+        builder.build_int_sub(count, one, "")?
+    } else {
+        builder.build_int_add(count, one, "")?
+    };
+    let store = builder.build_store(object, changed)?;
+    store
+        .set_atomic_ordering(AtomicOrdering::Monotonic)
+        .expect("an atomic store");
+    store.set_alignment(8).expect("an aligned store");
+    builder.build_unconditional_branch(done)?;
+
+    builder.position_at_end(slow);
+    let call = builder.build_call(runtime, &[object.into()], "")?;
+    builder.build_unconditional_branch(done)?;
+
+    builder.position_at_end(done);
+    builder.build_return(None)?;
+    let call = {
+        use inkwell::values::AsValueRef;
+        // SAFETY: a call site is an instruction.
+        unsafe { inkwell::values::InstructionValue::new(call.as_value_ref()) }
+    };
+    Ok((function, call))
 }
 
 fn counting_function<'ctx>(

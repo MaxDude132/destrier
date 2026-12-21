@@ -301,7 +301,9 @@ fn ios_machine(platform: crate::ios::Platform) -> Result<TargetMachine, BuildErr
             &triple,
             platform.cpu(),
             "",
-            if light_optimization() {
+            if std::env::var_os("DESTRIER_FAST_CODEGEN").is_some() {
+                OptimizationLevel::None
+            } else if light_optimization() {
                 OptimizationLevel::Less
             } else {
                 OptimizationLevel::Default
@@ -331,7 +333,9 @@ fn android_machine(abi: crate::android::Abi) -> Result<TargetMachine, BuildError
             &triple,
             abi.cpu(),
             "",
-            if light_optimization() {
+            if std::env::var_os("DESTRIER_FAST_CODEGEN").is_some() {
+                OptimizationLevel::None
+            } else if light_optimization() {
                 OptimizationLevel::Less
             } else {
                 OptimizationLevel::Default
@@ -366,7 +370,9 @@ fn windows_machine() -> Result<TargetMachine, BuildError> {
             &triple,
             &cpu,
             &features,
-            if light_optimization() {
+            if std::env::var_os("DESTRIER_FAST_CODEGEN").is_some() {
+                OptimizationLevel::None
+            } else if light_optimization() {
                 OptimizationLevel::Less
             } else {
                 OptimizationLevel::Default
@@ -402,7 +408,9 @@ fn target_machine() -> Result<TargetMachine, BuildError> {
             TargetMachine::get_host_cpu_features()
                 .to_str()
                 .unwrap_or(""),
-            if light_optimization() {
+            if std::env::var_os("DESTRIER_FAST_CODEGEN").is_some() {
+                OptimizationLevel::None
+            } else if light_optimization() {
                 OptimizationLevel::Less
             } else {
                 OptimizationLevel::Default
@@ -2028,9 +2036,11 @@ pub fn build_web(
             call.symbol, call.library
         )));
     }
+    let started = std::time::Instant::now();
     let machine = web_machine()?;
     let context = Context::create();
     let module = optimized_module(&context, program, checked, None, &machine)?;
+    timed("page: WebAssembly code and optimization", started);
     // C's `main(argc, argv)` is `__main_argc_argv` on WebAssembly.
     if let Some(main) = module.get_function("main") {
         main.as_global_value().set_name("__main_argc_argv");
@@ -2042,6 +2052,7 @@ pub fn build_web(
         .map_err(|error| {
             BuildError::Tool(format!("LLVM could not write the object file: {error}"))
         })?;
+    timed("page: WebAssembly object file", started);
     let write_error =
         |error: std::io::Error| BuildError::Tool(format!("cannot write the runtime: {error}"));
     let runtime = work.path.join("runtime.c");
@@ -2099,6 +2110,7 @@ pub fn build_web(
         flags.push("-DDESTRIER_SOUND_PLAYER".into());
     }
     let runtime_object = compiled_runtime(&compiler, &flags, &source, &work.path, false)?;
+    timed("page: WebAssembly runtime", started);
     let mut command = Command::new(&compiler);
     command
         .arg("--target=wasm32-wasi")
