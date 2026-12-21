@@ -26,7 +26,7 @@ from browser import Html, Attribute, Handler, Fetched
 from sound import SoundCommand, perform
 from time import Instant
 from device import Haptic, SharedFile, Position, PositionError, Photo, PhotoError, DeviceProblem
-from device import located, photographed
+from device import Push, PushError, located, photographed, push_token, pushed
 
 // ----- Colors and points ---------------------------------------------------------
 
@@ -1277,6 +1277,9 @@ enum Command<M> {
     // Takes a photo (`camera`) or lets the person choose one, and sends
     // `done` of it (see `take_photo` and `pick_photo`).
     PickPhoto { camera: Bool, done: (Photo? ! PhotoError) -> M }
+    // Asks for the app's push token and sends `done` of it (see
+    // `ask_push`).
+    AskPush { done: (String ! PushError) -> M }
     // Moves the scroll area `id` to `x` and `y` (each left as it is when
     // none; see `scroll_to`).
     ScrollTo { id: String, x: Float?, y: Float? }
@@ -1443,6 +1446,19 @@ fun take_photo<M>(done: (Photo? ! PhotoError) -> M) -> Command<M> {
 // browser's file input for images; on the desktop, a file dialog.
 fun pick_photo<M>(done: (Photo? ! PhotoError) -> M) -> Command<M> {
     Command.PickPhoto(false, done)
+}
+
+// Asks for the token with which the app's server sends it notifications
+// (the server's `push` module), and sends `done` of it: a text to send to
+// the server, which keeps it with the person. Notifications that come then
+// go to `App.on_push`. The phone asks the person to allow notifications
+// the first time. On iOS through Apple's push service, which the app's
+// provisioning profile must allow (Push Notifications in its App ID); on
+// Android through Firebase Cloud Messaging, with `google_services` in
+// `[bundle.android]`. Elsewhere (the desktop, a page) `Unavailable`. Ask
+// each time the app starts: the token can change.
+fun ask_push<M>(done: (String ! PushError) -> M) -> Command<M> {
+    Command.AskPush(done)
 }
 
 // Puts `text` on the system's clipboard (in a page, the browser's, when it
@@ -1681,6 +1697,9 @@ class App<S, M> {
     canvas_whole: Bool = true
     canvas_border: Color = Color(0.0, 0.0, 0.0)
     canvas_grow: Bool = false
+    // A notification from the app's server came (see `ask_push`): while
+    // the app ran, or the person opened the app by tapping it.
+    on_push: ((Push) -> M)? = none
 
     // Opens the window (or, in a page, fills the canvas) and runs the app
     // until it is closed or quits.
@@ -1841,6 +1860,29 @@ class AppTest<S, M> {
         match self.run.filter(asked).first() {
             Command.Locate { done, .. } => self.send(done(answer))
             _ => self
+        }
+    }
+
+    // The app after the first `ask_push` of the last update got `answer`
+    // (unchanged when there is none).
+    fun push_token(answer: String ! PushError) -> AppTest<S, M> {
+        fun asked(command: Command<M>) -> Bool {
+            match command {
+                Command.AskPush { .. } => true
+                _ => false
+            }
+        }
+        match self.run.filter(asked).first() {
+            Command.AskPush { done } => self.send(done(answer))
+            _ => self
+        }
+    }
+
+    // The app after a notification came (`on_push`; unchanged without it).
+    fun push(push: Push) -> AppTest<S, M> {
+        match self.app.on_push {
+            none => self
+            make => self.send(make(push))
         }
     }
 
@@ -2611,6 +2653,10 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
                 asked = request("photo", at, if camera { "camera" } else { "library" }, "")
                 Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + asked)
             }
+            Command.AskPush { .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("ask_push", at, "", ""))
+            }
             Command.Notifications { ask, .. } => {
                 waiting = sofar.running.waiting.with(at, command)
                 asked = request(if ask { "ask_notifications" } else { "notifications" }, at, "", "")
@@ -2909,6 +2955,18 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
             Command.PickPhoto { done, .. } => done(photographed(lines.skip(2)))
             _ => none
         }
+        // "push_token number 1 token", or "push_token number 0 problem
+        // message": what `ask_push` asked for.
+        "push_token" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.AskPush { done } => done(push_token(lines.skip(2)))
+            _ => none
+        }
+        // "push 0 opened format json": a notification came (see `pushed`
+        // in device.dst).
+        "push" => match app.on_push {
+            none => none
+            make => make(pushed(lines.skip(2)))
+        }
         // "persisted number 0/1": what `persist` or `persisted` asked for.
         "persisted" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
             Command.Persist { done, .. } => done(lines.get(2) ?? "" == "1")
@@ -2984,7 +3042,7 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
         given => Step(running.state, running.run + started + clicks + [Command.Send(given)] + ticked + scroll_news.run)
     }
     step = settle(app, sent)
-    answer = kind == "loaded" || kind == "clock" || kind == "timer" || kind == "persisted" || kind == "notifications" || kind == "position" || kind == "photo"
+    answer = kind == "loaded" || kind == "clock" || kind == "timer" || kind == "persisted" || kind == "notifications" || kind == "position" || kind == "photo" || kind == "push_token"
     waiting = if answer { running.waiting.without((lines.get(1) ?? "").to_int() ?? -1) } else { running.waiting }
     Running(app, step.state, size, step.run, waiting, running.next_id, running.periods, news.pointing, running.shown, scroll_news.scrolling)
 }

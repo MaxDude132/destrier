@@ -552,6 +552,63 @@ App(Seen(), draw, update, width = 64, height = 64, run = [position(Msg.Located),
 }
 
 #[test]
+fn an_app_gets_its_push_token_and_notifications() {
+    // In a capture, DESTRIER_PUSH_TOKEN stands for the token the phone
+    // gives, and DESTRIER_PUSH_ARRIVES for a notification that comes then.
+    let work = work("push");
+    std::fs::write(
+        work.join("push.dst"),
+        r##"from graphics import App, Scene, Step, Color, scene, ask_push
+from device import Push, PushError
+
+enum Msg {
+    Token { token: String ! PushError }
+    Pushed { push: Push }
+}
+
+class Seen {
+    token: Bool = false
+    push: Bool = false
+}
+
+fun draw(seen: Seen) -> Scene<Msg> {
+    scene(background = if seen.token && seen.push { Color.hex("#00ff00") } else { Color.hex("#ff0000") }) {}
+}
+
+fun update(seen: Seen, message: Msg) -> Step<Seen, Msg> {
+    match message {
+        Msg.Token { token } => match token {
+            Failure(_) => Step(seen)
+            found => Step(seen.with(token = found == "apple:development:a1b2"))
+        }
+        Msg.Pushed { push } => {
+            room = push.data.get("room") ?? ""
+            Step(seen.with(push = push.title == "Ann" && push.body == "See you at 8\n" && room == "7" && !push.opened))
+        }
+    }
+}
+
+App(Seen(), draw, update, width = 64, height = 64, run = [ask_push(Msg.Token)], on_push = Msg.Pushed).start()
+"##,
+    )
+    .unwrap();
+    let asked = work.join("asked.txt");
+    let variables = [
+        ("DESTRIER_PHONE_CAPTURE", asked.as_path()),
+        ("DESTRIER_PUSH_TOKEN", Path::new("apple:development:a1b2")),
+        (
+            "DESTRIER_PUSH_ARRIVES",
+            Path::new(r#"{"title": "Ann", "body": "See you at 8\n", "data": {"room": "7"}}"#),
+        ),
+    ];
+    let Some(shot) = capture_with(&work, "push.dst", 3, &variables) else {
+        return;
+    };
+    assert!(near(shot.at(32, 32), [0, 0xff, 0], 2));
+    assert_eq!(std::fs::read_to_string(&asked).unwrap(), "ask_push\n");
+}
+
+#[test]
 fn an_app_reads_the_clock_as_it_is_shown() {
     let work = work("clock");
     std::fs::write(

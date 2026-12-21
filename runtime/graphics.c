@@ -6191,6 +6191,7 @@ static void graphics_hide(void) {
 // runtime, as messages.
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <dispatch/dispatch.h>
 
 void *objc_autoreleasePoolPush(void);
 void objc_autoreleasePoolPop(void *pool);
@@ -7406,6 +7407,269 @@ static void graphics_photo_chosen(void *data, const char *const *files, int filt
 }
 #endif
 
+// ----- The phone's features: push notifications -------------------------------------
+
+// Answers `ask_push` number `number` with `text`, the lines after its
+// number (see `push_token` in device.dst), from any thread.
+static void graphics_push_token_answer(long long number, const char *text) {
+    char *event = malloc(strlen(text) + 64);
+    sprintf(event, "push_token\n%lld\n%s", number, text);
+    graphics_device_answer(event);
+}
+
+// A notification came: `json` written as `format` ("apple" or "plain", see
+// `pushed` in device.dst); `opened` when the person tapped it. On a phone
+// it may come before the app runs (it was opened by the tap): it waits
+// for the app's loop.
+static void graphics_pushed(bool opened, const char *format, const char *json) {
+    char *event = malloc(strlen(json) + strlen(format) + 32);
+    sprintf(event, "push\n0\n%d\n%s\n%s", opened ? 1 : 0, format, json);
+    if (graphics_phone) {
+        graphics_answer_later(event);
+    } else {
+        graphics_device_answer(event);
+    }
+}
+
+#ifdef DESTRIER_IOS
+// The `ask_push` waiting for its token (-1: none).
+static long long graphics_ios_push_asked = -1;
+
+// A block as the runtime lays it out: its function comes after a pointer
+// and two ints.
+typedef struct {
+    void *isa;
+    int flags;
+    int reserved;
+    void (*invoke)(void *, ...);
+} GraphicsBlock;
+
+static void graphics_ios_push_answer(const char *text) {
+    if (graphics_ios_push_asked >= 0) {
+        graphics_push_token_answer(graphics_ios_push_asked, text);
+        graphics_ios_push_asked = -1;
+    }
+}
+
+// The app delegate's: the token came, as bytes, written in hex after the
+// service it belongs to (DestrierPushEnvironment, from the provisioning
+// profile's aps-environment).
+static void graphics_ios_push_registered(id self, SEL command, id application, id token) {
+    (void)self;
+    (void)command;
+    (void)application;
+    const unsigned char *bytes =
+        GRAPHICS_SEND(const void *(*)(id, SEL))(token, sel_registerName("bytes"));
+    unsigned long length = GRAPHICS_SEND(unsigned long (*)(id, SEL))(token, sel_registerName("length"));
+    id bundle = GRAPHICS_SEND(id (*)(id, SEL))(graphics_ios_class("NSBundle"),
+                                               sel_registerName("mainBundle"));
+    id kind = GRAPHICS_SEND(id (*)(id, SEL, id))(
+        bundle, sel_registerName("objectForInfoDictionaryKey:"),
+        graphics_ios_text("DestrierPushEnvironment", 23));
+    const char *environment = kind != NULL ? graphics_ios_utf8(kind) : "development";
+    char *text = malloc(2 * length + strlen(environment) + 16);
+    int at = sprintf(text, "1\napple:%s:", environment);
+    for (unsigned long index = 0; index < length; index++) {
+        at += sprintf(text + at, "%02x", bytes[index]);
+    }
+    graphics_ios_push_answer(text);
+    free(text);
+}
+
+static void graphics_ios_push_refused(id self, SEL command, id application, id problem) {
+    (void)self;
+    (void)command;
+    (void)application;
+    id described = GRAPHICS_SEND(id (*)(id, SEL))(problem, sel_registerName("localizedDescription"));
+    const char *message = graphics_ios_utf8(described);
+    // No aps-environment: the profile does not allow push notifications.
+    bool unallowed = strstr(message, "aps-environment") != NULL;
+    char *text = malloc(strlen(message) + 32);
+    sprintf(text, "0\n%s\n%s", unallowed ? "unavailable" : "failed", message);
+    graphics_ios_push_answer(text);
+    free(text);
+}
+
+// A notification's payload as JSON text (allocated).
+static char *graphics_ios_payload(id payload) {
+    id data = payload == NULL ? NULL
+                              : GRAPHICS_SEND(id (*)(id, SEL, id, unsigned long, id *))(
+                                    graphics_ios_class("NSJSONSerialization"),
+                                    sel_registerName("dataWithJSONObject:options:error:"), payload,
+                                    0, NULL);
+    if (data == NULL) {
+        return strdup("{}");
+    }
+    const char *bytes = GRAPHICS_SEND(const void *(*)(id, SEL))(data, sel_registerName("bytes"));
+    unsigned long length = GRAPHICS_SEND(unsigned long (*)(id, SEL))(data, sel_registerName("length"));
+    char *text = malloc(length + 1);
+    memcpy(text, bytes, length);
+    text[length] = '\0';
+    return text;
+}
+
+// The payload of a notification the center shows, when it came from the
+// app's server (not `notify_at`'s); NULL otherwise.
+static id graphics_ios_remote_payload(id notification) {
+    id request = GRAPHICS_SEND(id (*)(id, SEL))(notification, sel_registerName("request"));
+    id trigger = GRAPHICS_SEND(id (*)(id, SEL))(request, sel_registerName("trigger"));
+    id remote = graphics_ios_class("UNPushNotificationTrigger");
+    if (trigger == NULL || remote == NULL ||
+        !GRAPHICS_SEND(bool (*)(id, SEL, id))(trigger, sel_registerName("isKindOfClass:"), remote)) {
+        return NULL;
+    }
+    id content = GRAPHICS_SEND(id (*)(id, SEL))(request, sel_registerName("content"));
+    return GRAPHICS_SEND(id (*)(id, SEL))(content, sel_registerName("userInfo"));
+}
+
+// The center's delegate: a notification came while the app is in front
+// (shown as the app wants, by `on_push`: the phone shows nothing), or the
+// person tapped one.
+static void graphics_ios_will_present(id self, SEL command, id center, id notification,
+                                      void *done) {
+    (void)self;
+    (void)command;
+    (void)center;
+    id payload = graphics_ios_remote_payload(notification);
+    if (payload != NULL) {
+        char *json = graphics_ios_payload(payload);
+        graphics_pushed(false, "apple", json);
+        free(json);
+    }
+    GraphicsBlock *block = done;
+    ((void (*)(void *, unsigned long))block->invoke)(block, 0);
+}
+
+static void graphics_ios_tapped(id self, SEL command, id center, id response, void *done) {
+    (void)self;
+    (void)command;
+    (void)center;
+    id notification = GRAPHICS_SEND(id (*)(id, SEL))(response, sel_registerName("notification"));
+    id payload = graphics_ios_remote_payload(notification);
+    if (payload != NULL) {
+        char *json = graphics_ios_payload(payload);
+        graphics_pushed(true, "apple", json);
+        free(json);
+    }
+    GraphicsBlock *block = done;
+    ((void (*)(void *))block->invoke)(block);
+}
+
+// The app delegate's: a notification that shows nothing came (the app
+// running, or woken in the background for it).
+static void graphics_ios_push_data(id self, SEL command, id application, id payload, void *done) {
+    (void)self;
+    (void)command;
+    (void)application;
+    char *json = graphics_ios_payload(payload);
+    graphics_pushed(false, "apple", json);
+    free(json);
+    // UIBackgroundFetchResultNewData.
+    GraphicsBlock *block = done;
+    ((void (*)(void *, unsigned long))block->invoke)(block, 0);
+}
+
+// Before UIKit starts: the notification center's delegate, which must be
+// there before the app finishes launching to hear of the tap that opened
+// it, and the token's methods on SDL's app delegate.
+static void graphics_ios_early(void) {
+    graphics_ios_framework("UserNotifications");
+    Class application = objc_getClass("SDLUIKitDelegate");
+    if (application != NULL) {
+        class_addMethod(application,
+                        sel_registerName("application:didRegisterForRemoteNotificationsWithDeviceToken:"),
+                        (IMP)graphics_ios_push_registered, "v@:@@");
+        class_addMethod(application,
+                        sel_registerName("application:didFailToRegisterForRemoteNotificationsWithError:"),
+                        (IMP)graphics_ios_push_refused, "v@:@@");
+        class_addMethod(
+            application,
+            sel_registerName("application:didReceiveRemoteNotification:fetchCompletionHandler:"),
+            (IMP)graphics_ios_push_data, "v@:@@@?");
+    }
+    Class made = objc_allocateClassPair((Class)graphics_ios_class("NSObject"),
+                                        "DestrierNotificationDelegate", 0);
+    if (made == NULL) {
+        return;
+    }
+    class_addMethod(made,
+                    sel_registerName("userNotificationCenter:willPresentNotification:"
+                                     "withCompletionHandler:"),
+                    (IMP)graphics_ios_will_present, "v@:@@@?");
+    class_addMethod(made,
+                    sel_registerName("userNotificationCenter:didReceiveNotificationResponse:"
+                                     "withCompletionHandler:"),
+                    (IMP)graphics_ios_tapped, "v@:@@@?");
+    Protocol *protocol = objc_getProtocol("UNUserNotificationCenterDelegate");
+    if (protocol != NULL) {
+        class_addProtocol(made, protocol);
+    }
+    objc_registerClassPair(made);
+    id center = graphics_ios_notifications();
+    if (center != NULL) {
+        // The center keeps its delegate weakly: this one lives as long as
+        // the app.
+        id delegate = GRAPHICS_SEND(id (*)(id, SEL))((id)made, sel_registerName("new"));
+        GRAPHICS_SEND(void (*)(id, SEL, id))(center, sel_registerName("setDelegate:"), delegate);
+    }
+}
+#endif
+
+// `ask_push`: answers `number` with the app's push token.
+static void graphics_push(long long number) {
+    if (graphics_phone_captured("ask_push")) {
+        // DESTRIER_PUSH_TOKEN is the token, and DESTRIER_PUSH_ARRIVES a
+        // notification ("plain" JSON) that comes then, in tests.
+        const char *token = getenv("DESTRIER_PUSH_TOKEN");
+        if (token != NULL && token[0] != '\0') {
+            char *text = malloc(strlen(token) + 4);
+            sprintf(text, "1\n%s", token);
+            graphics_push_token_answer(number, text);
+            free(text);
+        } else {
+            graphics_push_token_answer(number, "0\nunavailable\nno push in a capture");
+        }
+        const char *arrives = getenv("DESTRIER_PUSH_ARRIVES");
+        if (arrives != NULL && arrives[0] != '\0') {
+            graphics_pushed(false, "plain", arrives);
+        }
+        return;
+    }
+#if defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)
+    graphics_android_call("askPush", "(I)V", (jint)number);
+#elif defined(DESTRIER_IOS)
+    if (graphics_ios_push_asked >= 0) {
+        graphics_push_token_answer(number, "0\nfailed\nthe token is being asked for already");
+        return;
+    }
+    graphics_ios_push_asked = number;
+    id center = graphics_ios_notifications();
+    void (^asked)(bool, id) = ^(bool granted, id problem) {
+        (void)granted;
+        (void)problem;
+        // The token comes whether or not notifications may show: those
+        // that show nothing still come.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            id application = GRAPHICS_SEND(id (*)(id, SEL))(graphics_ios_class("UIApplication"),
+                                                            sel_registerName("sharedApplication"));
+            GRAPHICS_SEND(void (*)(id, SEL))(application,
+                                             sel_registerName("registerForRemoteNotifications"));
+        });
+    };
+    if (center == NULL) {
+        graphics_ios_push_asked = -1;
+        graphics_push_token_answer(number, "0\nunavailable\nthis phone has no notifications");
+        return;
+    }
+    // Alerts, sounds and badges.
+    GRAPHICS_SEND(void (*)(id, SEL, unsigned long, void *))(
+        center, sel_registerName("requestAuthorizationWithOptions:completionHandler:"), 7,
+        (void *)asked);
+#else
+    graphics_push_token_answer(number, "0\nunavailable\npush notifications come to phone apps");
+#endif
+}
+
 // `position`: answers `number` with where the phone is (`precise`: as
 // precisely as it can).
 static void graphics_position(long long number, bool precise) {
@@ -7668,6 +7932,8 @@ static void graphics_serve(void) {
                 free(found);
                 graphics_send(event);
                 free(event);
+            } else if (strcmp(kind, "ask_push") == 0) {
+                graphics_push(number);
             } else if (strcmp(kind, "notifications") == 0 ||
                        strcmp(kind, "ask_notifications") == 0) {
                 graphics_notifications(number, strcmp(kind, "ask_notifications") == 0);

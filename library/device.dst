@@ -12,6 +12,7 @@
 // Each works on Android and iOS; in a page as far as the browser allows
 // (said for each); on the desktop as said for each.
 
+from json import Json, parse
 from time import Instant
 
 // A feeling of the phone's haptic engine (see `haptic`).
@@ -91,6 +92,29 @@ class PhotoError {
     }
 }
 
+// A notification the app's server sent through Apple's or Google's push
+// service (see `ask_push`, `App.on_push`, and the server's `push` module):
+// what it showed, and the data it carried. `opened` is true when the
+// person tapped it, which opened the app; false when it came while the app
+// was in front (then the phone shows nothing: the app shows it as it
+// wants), or when it showed nothing and the app was running.
+class Push {
+    title: String
+    body: String
+    data: Map<String, String>
+    opened: Bool
+}
+
+// Why `ask_push` gave no token: `problem`, and the system's words.
+class PushError {
+    problem: DeviceProblem
+    message: String
+
+    fun to_string() -> String {
+        self.message
+    }
+}
+
 // ----- The runtime's answers (for `graphics` and `browser`) ---------------------
 
 // A problem of the runtime's answers, by its name.
@@ -127,4 +151,50 @@ fun photographed(lines: List<String>) -> Photo? ! PhotoError {
         none => fail PhotoError(DeviceProblem.Failed, "the photo's bytes could not be read")
         found => Photo(found, lines.get(1) ?? "", lines.get(2) ?? "")
     }
+}
+
+// The token `ask_push` answers, from "1", then the token; or "0", the
+// problem's name, then the message.
+fun push_token(lines: List<String>) -> String ! PushError {
+    if lines.get(0) ?? "" != "1" {
+        fail PushError(device_problem(lines.get(1) ?? ""), lines.skip(2).join("\n"))
+    }
+    lines.get(1) ?? ""
+}
+
+// A notification as the runtime gives it: "1" when it was tapped (else
+// "0"), how it is written, then its JSON: "apple" for the payload Apple's
+// service brought (`aps` with what showed, the data beside it), "plain"
+// for `title`, `body` and `data` (texts by name).
+fun pushed(lines: List<String>) -> Push {
+    opened = lines.get(0) ?? "" == "1"
+    json = match parse(lines.skip(2).join("\n")) {
+        Failure(_) => Json.Null
+        found => found
+    }
+    fun entry(field: Pair<String, Json>) -> Pair<String, String> {
+        Pair(field.first, field.second.as_text() ?? field.second.to_string())
+    }
+    fun not_aps(field: Pair<String, Json>) -> Bool {
+        field.first != "aps"
+    }
+    empty: Map<String, String> = Map()
+    if lines.get(1) ?? "" == "apple" {
+        alert = json.get("aps").get("alert")
+        fields = (json.as_object() ?? []).filter(not_aps).map(entry)
+        title = alert.get("title").as_text() ?? ""
+        body = alert.get("body").as_text() ?? alert.as_text() ?? ""
+        return Push(title, body, fields.fold(empty, with_field), opened)
+    }
+    fields = (json.get("data").as_object() ?? []).map(entry)
+    Push(
+        json.get("title").as_text() ?? "",
+        json.get("body").as_text() ?? "",
+        fields.fold(empty, with_field),
+        opened,
+    )
+}
+
+private fun with_field(found: Map<String, String>, field: Pair<String, String>) -> Map<String, String> {
+    found.with(field.first, field.second)
 }

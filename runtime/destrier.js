@@ -208,6 +208,9 @@ function share(text, title, files) {
   }
 }
 
+// What `ask_push` answers in a page: pages get no push notifications.
+const NO_PUSH = "0\nunavailable\npush notifications come to apps, not pages";
+
 // `position`: the browser's geolocation, answered as the lines after a
 // "position" event's number: "1\nlatitude\nlongitude\naccuracy\naltitude
 // \nmilliseconds", or "0\nproblem\nmessage".
@@ -727,6 +730,9 @@ function perform(command, send, replay) {
       break;
     case "photo":
       choosePhoto(command.camera, (text) => send(`photo ${command.id}\n${text}`));
+      break;
+    case "ask_push":
+      queueMicrotask(() => send(`push_token ${command.id}\n${NO_PUSH}`));
       break;
     case "title":
       document.title = command.text;
@@ -1797,6 +1803,11 @@ async function runApp(instance, memory, root, settings) {
         };
         if (kind === "position") locate(key === "1", answer);
         else choosePhoto(key === "camera", answer);
+      } else if (kind === "ask_push") {
+        queueMicrotask(() => {
+          send(`push_token\n${number}\n${NO_PUSH}`);
+          requestAnimationFrame(show);
+        });
       } else if (kind === "load_secret") {
         const found = localStorage.getItem(SECRET + key);
         queueMicrotask(() => {

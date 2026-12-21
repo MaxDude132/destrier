@@ -1,9 +1,11 @@
 // The phone's features in a test: `haptic` and `share` left in `run`,
 // secrets kept in the test's `secrets` (`app.test(secrets = ...)`), and
-// `position` and the photos answered by `locate` and `photograph`.
+// `position` and the photos answered by `locate` and `photograph`, the
+// push token by `push_token`, and notifications brought by `push`.
 from graphics import App, Scene, Step, Color, haptic, share, save_secret, load_secret, remove_secret
-from graphics import position, take_photo, pick_photo
+from graphics import position, take_photo, pick_photo, ask_push
 from device import Haptic, SharedFile, Position, PositionError, Photo, PhotoError, DeviceProblem
+from device import Push, PushError, pushed
 
 enum Msg {
     Tap
@@ -11,6 +13,8 @@ enum Msg {
     Ask
     Located { found: Position ! PositionError }
     Shot { photo: Photo? ! PhotoError }
+    Token { token: String ! PushError }
+    Pushed { push: Push }
 }
 
 class Phone {
@@ -47,11 +51,23 @@ fun update(phone: Phone, message: Msg) -> Step<Phone, Msg> {
             none => Step(phone.with(log = phone.log.append("gave up")))
             taken => Step(phone.with(log = phone.log.append("{taken.name}: {taken.kind}, {taken.bytes.length()} bytes")))
         }
+        Msg.Token { token } => match token {
+            Failure(error) => Step(phone.with(log = phone.log.append("no token: {error.message}")))
+            found => Step(phone.with(log = phone.log.append("token {found}")))
+        }
+        Msg.Pushed { push } => {
+            room = push.data.get("room") ?? "-"
+            Step(phone.with(log = phone.log.append("{push.title}: {push.body} (room {room}, opened {push.opened})")))
+        }
     }
 }
 
 fun refused() -> Position ! PositionError {
     fail PositionError(DeviceProblem.Denied, "not allowed")
+}
+
+fun unpushed() -> String ! PushError {
+    fail PushError(DeviceProblem.Unavailable, "no push here")
 }
 
 fun broken() -> Photo? ! PhotoError {
@@ -70,3 +86,15 @@ print(asked.locate(refused()).state.log)
 print(asked.photograph(Photo("jpeg".to_bytes(), "image/jpeg", "receipt.jpg")).state.log)
 print(asked.photograph(none).state.log)
 print(asked.photograph(broken()).state.log)
+pushing = App(Phone(), draw, update, run = [ask_push(Msg.Token)], on_push = Msg.Pushed).test()
+print(pushing.push_token("apple:development:a1b2").state.log)
+print(pushing.push_token(unpushed()).state.log)
+print(pushing.push(Push("Ann", "See you at 8", Map("room" -> "7"), true)).state.log)
+print(App(Phone(), draw, update).test().push(Push("Ann", "", Map(), false)).state.log)
+// What the runtime gives: Apple's payload, or plain JSON.
+apple = pushed(["1", "apple", "\{\"aps\":\{\"alert\":\{\"title\":\"Ann\",\"body\":\"Hi\"},\"badge\":2},\"room\":\"7\",\"n\":3}"])
+print("{apple.title}|{apple.body}|{apple.data}|{apple.opened}")
+short = pushed(["0", "apple", "\{\"aps\":\{\"alert\":\"Just text\"}}"])
+print("{short.title}|{short.body}|{short.data}|{short.opened}")
+plain = pushed(["0", "plain", "\{\"title\":\"\",\"body\":\"\",\"data\":\{\"sync\":\"1\"}}"])
+print("{plain.title}|{plain.body}|{plain.data}|{plain.opened}")

@@ -33,8 +33,8 @@
 from json import Json, JsonError, parse, to_json
 from sound import SoundCommand, perform
 from time import Instant
-from device import Haptic, SharedFile, Position, PositionError, Photo, PhotoError
-from device import located, photographed
+from device import Haptic, SharedFile, Position, PositionError, Photo, PhotoError, PushError
+from device import located, photographed, push_token
 
 // ----- HTML ----------------------------------------------------------------
 
@@ -2322,6 +2322,8 @@ enum Command<M> {
     // (`take_photo`, `pick_photo`).
     Locate { precise: Bool, done: (Position ! PositionError) -> M }
     PickPhoto { camera: Bool, done: (Photo? ! PhotoError) -> M }
+    // Asks for a push token (see `ask_push`).
+    AskPush { done: (String ! PushError) -> M }
 
     // A sound command, as one of the page's: `[play(asset("ding.ogg"))]`.
     fun from(sound: SoundCommand) -> Command<M> {
@@ -2472,6 +2474,13 @@ fun take_photo<M>(done: (Photo? ! PhotoError) -> M) -> Command<M> {
 // tap.
 fun pick_photo<M>(done: (Photo? ! PhotoError) -> M) -> Command<M> {
     Command.PickPhoto(false, done)
+}
+
+// Asks for a push token (see `graphics`'s `ask_push`): in a page,
+// `Unavailable`, as pages get no push notifications. For widgets apps,
+// which run as apps on phones.
+fun ask_push<M>(done: (String ! PushError) -> M) -> Command<M> {
+    Command.AskPush(done)
 }
 
 // Sets the page's title.
@@ -3248,11 +3257,15 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
             Command.PickPhoto { done, .. } => done(photographed(rest))
             _ => none
         }
+        "push_token" => match running.waiting.get(number) {
+            Command.AskPush { done } => done(push_token(rest))
+            _ => none
+        }
         _ => none
     }
     // Only an answer to a command ends its wait: an event's number names a
     // handler, not a command (issue #205).
-    answered = kind == "fetched" || kind == "timer" || kind == "loaded" || kind == "persisted" || kind == "notifications" || kind == "position" || kind == "photo"
+    answered = kind == "fetched" || kind == "timer" || kind == "loaded" || kind == "persisted" || kind == "notifications" || kind == "position" || kind == "photo" || kind == "push_token"
     waiting = if answered { running.waiting.without(number) } else { running.waiting }
     match message {
         none => Reacted(running.with(waiting = waiting), "")
@@ -3515,6 +3528,7 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
         Command.PickPhoto { camera, .. } => object(
             ["do" -> text_json("photo"), "id" -> number, "camera" -> bool_json(camera)],
         )
+        Command.AskPush { .. } => object(["do" -> text_json("ask_push"), "id" -> number])
         Command.Title { text } => object(["do" -> text_json("title"), "text" -> text_json(text)])
         Command.Go { url } => object(["do" -> text_json("go"), "url" -> text_json(url)])
         Command.Replace { url } => object(["do" -> text_json("replace"), "url" -> text_json(url)])
