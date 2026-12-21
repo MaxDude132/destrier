@@ -24,11 +24,16 @@ on:
     - cron: "0 8 * * *"
   workflow_dispatch:
 
-# A new push to a pull request cancels the run of the push before it.
-# Every push to main gets a run of its own, never cancelled.
+# A new push to a pull request cancels the run of the push before it, and a
+# new push to main the main run still going: the newer run tests the same
+# commits and more. Pull requests merged a few minutes apart used to queue a
+# full set of macOS and Windows jobs each, and the free plan runs only five
+# macOS jobs at once: runs (and the Release build waiting for a macOS
+# runner) sat 25 to 40 minutes in the queue. Nightly and hand-started runs
+# are never cancelled.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 env:
   CARGO_TERM_COLOR: always
