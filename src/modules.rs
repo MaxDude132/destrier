@@ -1199,6 +1199,7 @@ fn load_options(
         listed_tables,
         imported_names,
         set_aside: Vec::new(),
+        entry_end: sources.entry().end(),
     };
     // `Shape.Circle` where `Shape` was imported is resolved only now.
     crate::enums::resolve(&mut program);
