@@ -10,8 +10,8 @@
 // Patterns use the syntax of RE2, Go and Rust, and matching always takes
 // time in proportion to the text, whatever the pattern and the text: a
 // pattern cannot hang a server on a crafted input. So there are no
-// backreferences (`\1`) and no lookaround (`(?=...)`), which would need
-// backtracking. A pattern written as a literal in `Regex(...)` is checked
+// backreferences (`\1`), which would need backtracking; lookaround
+// (`(?=...)`, `(?<=...)`) is worked out in a pass of its own over the text. A pattern written as a literal in `Regex(...)` is checked
 // when the program is compiled; `Regex.parse` checks one built while the
 // program runs.
 
