@@ -552,35 +552,45 @@ pub struct Loaded {
     pub library_imports: Vec<(String, Span)>,
 }
 
-/// One file of the program.
-/// What a library module imports from another library module and so
-/// passes on to its users: the module that declares `name`, and where.
+/// What a module imports and so passes on to its users (spec item 251):
+/// the module that declares the name, the name it declares, and where. A
+/// module passes on every name it imports, under the name it binds it to,
+/// except those of a `private from ... import`; a library module passes on
+/// only what it imports from other library modules. Followed through
+/// several modules; `seen` stops a cycle.
 fn passed_on<'a>(
     module: &'a Module,
     name: &str,
     modules: &'a [Module],
     index_of: &HashMap<String, usize>,
     packages: &crate::packages::Packages,
-) -> Option<(&'a Module, Span)> {
-    library_module(&module.name)?;
+    seen: &mut Vec<String>,
+) -> Option<(&'a Module, String, Span)> {
+    if seen.contains(&module.name) {
+        return None;
+    }
+    seen.push(module.name.clone());
+    let library = library_module(&module.name).is_some();
     module.program.items.iter().find_map(|item| {
         let Item::Import(import) = item else {
             return None;
         };
-        if !import
-            .names
-            .iter()
-            .any(|each| each.name == name && each.alias.is_none())
-        {
+        if import.private {
             return None;
         }
+        let imported = import.names.iter().find(|each| each.bound().0 == name)?;
         let target = module_name(&module.name, import, packages).ok()?;
-        library_module(&target)?;
-        let from = modules.get(*index_of.get(&target)?)?;
-        if from.private.contains(name) {
+        if library && library_module(&target).is_none() {
             return None;
         }
-        Some((from, *from.declared.get(name)?))
+        let from = modules.get(*index_of.get(&target)?)?;
+        if from.private.contains(&imported.name) {
+            return None;
+        }
+        match from.declared.get(&imported.name) {
+            Some(&declared) => Some((from, imported.name.clone(), declared)),
+            None => passed_on(from, &imported.name, modules, index_of, packages, seen),
+        }
     })
 }
 
@@ -991,14 +1001,42 @@ fn load_options(
                 continue; // not found, already reported
             };
             for name in &import.names {
-                // A library module passes on what it imports itself
-                // (`ui` gives `browser`'s `Step` and `fetch`): its own users
-                // need not know which module declares them.
-                let (target, declared) = match target.declared.get(&name.name) {
-                    Some(&declared) => (target, Some(declared)),
-                    None => match passed_on(target, &name.name, &modules, &index_of, &packages) {
-                        Some((from, declared)) => (from, Some(declared)),
-                        None => (target, None),
+                // A module passes on what it imports itself (`ui` gives
+                // `browser`'s `Step` and `fetch`): its own users need not
+                // know which module declares them.
+                let (target, declared_name, declared) = match target.declared.get(&name.name) {
+                    Some(&declared) => (target, name.name.clone(), Some(declared)),
+                    None => match passed_on(
+                        target,
+                        &name.name,
+                        &modules,
+                        &index_of,
+                        &packages,
+                        &mut Vec::new(),
+                    ) {
+                        Some((from, declared_name, declared)) => {
+                            // A library name reached through other files is
+                            // checked as if imported here.
+                            if library_module(&from.name).is_some() {
+                                if library_module(&module.name).is_none() {
+                                    library_imports.push((from.name.clone(), name.span));
+                                }
+                                let unit = packages.unit_of(&module.name).0;
+                                for &effect in
+                                    crate::packages::library_effects(&from.name, &declared_name)
+                                {
+                                    if let Some(problem) =
+                                        refused(&packages, unit, effect, name.span, || {
+                                            format!("`{}` comes from `{}`", name.name, from.name)
+                                        })
+                                    {
+                                        diagnostics.push(problem);
+                                    }
+                                }
+                            }
+                            (from, declared_name, Some(declared))
+                        }
+                        None => (target, name.name.clone(), None),
                     },
                 };
                 let Some(declared) = declared else {
@@ -1007,6 +1045,17 @@ fn load_options(
                         name.span,
                     )
                     .with_label("not declared there");
+                    let privately = target.program.items.iter().any(|item| {
+                        matches!(item, Item::Import(import)
+                            if import.private
+                                && import.names.iter().any(|each| each.bound().0 == name.name))
+                    });
+                    if privately {
+                        diagnostic = diagnostic.with_help(format!(
+                            "`{}` imports `{}` with `private from`, which keeps it to itself",
+                            target.name, name.name
+                        ));
+                    }
                     let mut public: Vec<&str> = target
                         .declared
                         .keys()
@@ -1028,7 +1077,7 @@ fn load_options(
                     diagnostics.push(diagnostic);
                     continue;
                 };
-                if target.private.contains(&name.name) && !(testing && module_index == 0) {
+                if target.private.contains(&declared_name) && !(testing && module_index == 0) {
                     diagnostics.push(
                         Diagnostic::error(
                             format!("`{}` is private to `{}`", name.name, target.name),
@@ -1042,7 +1091,7 @@ fn load_options(
                 // The web layer under widgets (spec item 203): a program
                 // writes widgets; library modules may still use it.
                 if library_module(&module.name).is_none()
-                    && crate::widgets_fix::is_web_layer(&target.name, &name.name)
+                    && crate::widgets_fix::is_web_layer(&target.name, &declared_name)
                     && !WEB_LAYER.with(std::cell::Cell::get)
                     && std::env::var_os("DESTRIER_WEB_LAYER").is_none()
                 {
@@ -1077,7 +1126,7 @@ fn load_options(
                     );
                     continue;
                 }
-                let full = target.full_name(&name.name);
+                let full = target.full_name(&declared_name);
                 if let Some(&earlier) = imported.get(bound) {
                     if names.get(bound) != Some(&full) {
                         diagnostics.push(
@@ -1146,6 +1195,7 @@ fn load_options(
             calls: HashMap::default(),
             replacements: HashMap::default(),
             free: Vec::new(),
+            local_helpers: HashMap::default(),
         };
         for mut item in module.program.items {
             if matches!(item, Item::Import(_)) {
@@ -1237,6 +1287,7 @@ impl Module {
             _ => None,
         }) {
             program.items.push(Item::Import(Import {
+                private: false,
                 level: 0,
                 path: vec![Identifier {
                     name: "time".to_string(),
@@ -1270,6 +1321,7 @@ impl Module {
         }) {
             for (module, name) in [("json", "Json"), ("redis", "RedisError")] {
                 program.items.push(Item::Import(Import {
+                    private: false,
                     level: 0,
                     path: vec![Identifier {
                         name: module.to_string(),
@@ -1958,6 +2010,10 @@ fn statement_span(statement: &Statement) -> Span {
 /// Rewrites one file's names to their full names, leaving local bindings
 /// and type parameters alone.
 struct Renamer {
+    /// Helpers of local functions that leave arguments out (see
+    /// [`crate::defaults`]), declared right after the function, by where
+    /// its name starts.
+    local_helpers: HashMap<usize, Vec<Function>>,
     /// Top-level name in this file -> full name.
     names: HashMap<String, String>,
     /// The local bindings in scope, innermost last.
@@ -1987,6 +2043,28 @@ pub fn rename_items(
         calls,
         replacements: HashMap::default(),
         free: Vec::new(),
+        local_helpers: HashMap::default(),
+    };
+    for item in items {
+        renamer.item(item);
+    }
+}
+
+/// Points the calls at `calls` (by span) to new functions, and declares the
+/// helpers of local functions beside them.
+pub fn rename_items_with_locals(
+    items: &mut [Item],
+    calls: HashMap<Span, String>,
+    local_helpers: HashMap<usize, Vec<Function>>,
+) {
+    let mut renamer = Renamer {
+        names: HashMap::default(),
+        locals: Vec::new(),
+        type_parameters: Vec::new(),
+        calls,
+        replacements: HashMap::default(),
+        free: Vec::new(),
+        local_helpers,
     };
     for item in items {
         renamer.item(item);
@@ -2005,6 +2083,7 @@ pub fn replace_expressions(
         calls: HashMap::default(),
         replacements: replacements.clone(),
         free: Vec::new(),
+        local_helpers: HashMap::default(),
     };
     for item in items {
         renamer.item(item);
@@ -2320,6 +2399,26 @@ impl Renamer {
     }
 
     fn block_statements(&mut self, block: &mut Block) {
+        if !self.local_helpers.is_empty() {
+            let mut statements = Vec::with_capacity(block.statements.len());
+            for statement in std::mem::take(&mut block.statements) {
+                let helpers = match &statement {
+                    Statement::Function(function) => {
+                        self.local_helpers.remove(&function.name.span.start)
+                    }
+                    _ => None,
+                };
+                statements.push(statement);
+                if let Some(helpers) = helpers {
+                    statements.extend(
+                        helpers
+                            .into_iter()
+                            .map(|helper| Statement::Function(Box::new(helper))),
+                    );
+                }
+            }
+            block.statements = statements;
+        }
         for statement in &mut block.statements {
             self.statement(statement);
         }

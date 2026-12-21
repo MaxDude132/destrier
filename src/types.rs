@@ -105,6 +105,9 @@ pub enum DefaultsOwner {
     EnumFunction { enumeration: String, method: String },
     /// A class's constructor, for its fields' default values.
     Constructor(String),
+    /// A function declared inside a body, by its name and where the name
+    /// starts in the source.
+    Local { name: String, at: usize },
     /// A library method built into the compiler, which fills in the values
     /// itself (`pad_start`'s `fill`): no helper is written.
     BuiltIn,
@@ -150,6 +153,83 @@ pub struct EnumInfo {
     /// For a generic enum filled in, such as `Tree<Int>`: the enum it comes
     /// from and its type arguments.
     pub instance_of: Option<(EnumId, Vec<Type>)>,
+}
+
+/// `Self` in a shape (`type Equatable = { fun equals(other: Self) -> Bool
+/// }`): the type of the value the shape describes. Kept in the shape as a
+/// type parameter of this name, and replaced by the value's own type
+/// wherever its members are read or a type is checked against the shape.
+pub const SELF_TYPE: &str = "Self";
+
+pub fn self_type() -> Type {
+    Type::Parameter(Rc::new(TypeParameter {
+        name: SELF_TYPE.to_string(),
+        bound: None,
+    }))
+}
+
+pub fn is_self_type(ty: &Type) -> bool {
+    matches!(ty, Type::Parameter(parameter) if parameter.name == SELF_TYPE && parameter.bound.is_none())
+}
+
+/// `ty` with `Self` replaced by `with`. A shape nested inside keeps its own
+/// `Self`.
+pub fn replace_self(ty: &Type, with: &Type) -> Type {
+    match ty {
+        _ if is_self_type(ty) => with.clone(),
+        Type::List(inner) => Type::List(Box::new(replace_self(inner, with))),
+        Type::Generator(inner) => Type::Generator(Box::new(replace_self(inner, with))),
+        Type::Set(inner) => Type::Set(Box::new(replace_self(inner, with))),
+        Type::Optional(inner) => Type::Optional(Box::new(replace_self(inner, with))),
+        Type::Map(key, value) => Type::Map(
+            Box::new(replace_self(key, with)),
+            Box::new(replace_self(value, with)),
+        ),
+        Type::Fallible(success, error) => Type::Fallible(
+            Box::new(replace_self(success, with)),
+            Box::new(replace_self(error, with)),
+        ),
+        Type::Function(signature) => {
+            Type::Function(Rc::new(replace_self_signature(signature, with)))
+        }
+        _ => ty.clone(),
+    }
+}
+
+fn replace_self_signature(signature: &Signature, with: &Type) -> Signature {
+    Signature {
+        defaults: signature.defaults.clone(),
+        name: signature.name.clone(),
+        parameters: signature
+            .parameters
+            .iter()
+            .map(|(name, ty)| (name.clone(), replace_self(ty, with)))
+            .collect(),
+        return_type: replace_self(&signature.return_type, with),
+    }
+}
+
+/// Whether a shape mentions `Self` in one of its own members.
+pub fn mentions_self(shape: &Shape) -> bool {
+    fn mentions(ty: &Type) -> bool {
+        match ty {
+            _ if is_self_type(ty) => true,
+            Type::List(inner)
+            | Type::Generator(inner)
+            | Type::Set(inner)
+            | Type::Optional(inner) => mentions(inner),
+            Type::Map(key, value) | Type::Fallible(key, value) => mentions(key) || mentions(value),
+            Type::Function(signature) => {
+                signature.parameters.iter().any(|(_, ty)| mentions(ty))
+                    || mentions(&signature.return_type)
+            }
+            _ => false,
+        }
+    }
+    shape.fields.iter().any(|(_, ty)| mentions(ty))
+        || shape.methods.iter().any(|method| {
+            method.parameters.iter().any(|(_, ty)| mentions(ty)) || mentions(&method.return_type)
+        })
 }
 
 /// The members a type offers: what a shape can ask of it.
@@ -604,17 +684,16 @@ impl Types {
                 }
                 return Some(members);
             }
+            // A shape's `Self` is the value's type: the shape itself here,
+            // or the type parameter it bounds.
             Type::Shape(shape) => {
-                return Some(Members {
-                    fields: shape.fields.clone(),
-                    methods: shape.methods.clone(),
-                });
+                return Some(shape_members(shape, ty));
             }
             Type::Parameter(parameter) => {
-                return parameter
-                    .bound
-                    .as_ref()
-                    .and_then(|bound| self.members(bound));
+                return parameter.bound.as_ref().and_then(|bound| match bound {
+                    Type::Shape(shape) => Some(shape_members(shape, ty)),
+                    _ => self.members(bound),
+                });
             }
             Type::Function(signature) => {
                 let mut call = (**signature).clone();
@@ -627,6 +706,28 @@ impl Types {
             fields: Vec::new(),
             methods,
         })
+    }
+
+    /// What `expected` asks of a value of type `actual`: its members, with a
+    /// shape's `Self` read as `actual`.
+    fn requirements_of(&self, actual: &Type, expected: &Type) -> Option<Members> {
+        match expected {
+            Type::Shape(shape) => Some(shape_members(shape, actual)),
+            _ => self.requirements(expected),
+        }
+    }
+
+    /// Whether `actual` meets a shape's `fun equals(other: Self) -> Bool`
+    /// without a method of its own: basic types compare with `==`.
+    fn equals_built_in(&self, actual: &Type, required: &Signature) -> bool {
+        required.name == "equals"
+            && required.parameters.len() == 1
+            && required.parameters[0].1 == *actual
+            && required.return_type == Type::Bool
+            && matches!(
+                actual,
+                Type::Int | Type::Float | Type::Bool | Type::String | Type::Bytes
+            )
     }
 
     /// The members of a variant without its enum's methods, as a shape: what
@@ -718,6 +819,13 @@ impl Types {
     pub fn fits(&self, actual: &Type, expected: &Type) -> bool {
         match (actual, expected) {
             (Type::Error, _) | (_, Type::Error) | (Type::Never, _) => true,
+            // A shape fits itself: also what stops `Self` from going round
+            // (`equals(other: Self)` read as the shape asks for the shape).
+            (Type::Shape(actual_shape), Type::Shape(expected_shape))
+                if Rc::ptr_eq(actual_shape, expected_shape) || actual_shape == expected_shape =>
+            {
+                true
+            }
             (_, Type::Optional(expected_inner)) => match actual {
                 Type::None => true,
                 Type::Optional(actual_inner) => self.fits(actual_inner, expected_inner),
@@ -804,20 +912,28 @@ impl Types {
         if let Type::Enum(_) = expected {
             return false;
         }
-        let Some(required) = self.requirements(expected) else {
+        let Some(required) = self.requirements_of(actual, expected) else {
             return true;
         };
         let Some(offered) = self.members(actual) else {
-            return false;
+            // Basic types meet `equals(other: Self)` and nothing else.
+            return required.fields.is_empty()
+                && required
+                    .methods
+                    .iter()
+                    .all(|method| self.equals_built_in(actual, method));
         };
         required.fields.iter().all(|(name, required_type)| {
             offered
                 .field(name)
                 .is_some_and(|offered_type| self.fits(offered_type, required_type))
         }) && required.methods.iter().all(|required_method| {
-            offered
-                .method(&required_method.name)
-                .is_some_and(|offered_method| self.signature_fits(offered_method, required_method))
+            self.equals_built_in(actual, required_method)
+                || offered
+                    .method(&required_method.name)
+                    .is_some_and(|offered_method| {
+                        self.signature_fits(offered_method, required_method)
+                    })
         })
     }
 
@@ -830,8 +946,16 @@ impl Types {
                 self.enums[*id].name
             ));
         }
-        let required = self.requirements(expected)?;
+        let required = self.requirements_of(actual, expected)?;
         let Some(offered) = self.members(actual) else {
+            if required.fields.is_empty()
+                && required
+                    .methods
+                    .iter()
+                    .all(|method| self.equals_built_in(actual, method))
+            {
+                return None;
+            }
             return Some(format!(
                 "`{}` has no fields or methods of its own",
                 self.display(actual)
@@ -852,6 +976,9 @@ impl Types {
             }
         }
         for required_method in &required.methods {
+            if self.equals_built_in(actual, required_method) {
+                continue;
+            }
             let name = &required_method.name;
             match offered.method(name) {
                 None => return Some(format!("`{actual_name}` has no method `{name}`")),
@@ -917,7 +1044,8 @@ impl Types {
     /// Whether a type mentions a type parameter.
     pub fn is_generic(&self, ty: &Type) -> bool {
         match ty {
-            Type::Parameter(_) => true,
+            // A shape's `Self` is filled in by each value, not by a call.
+            Type::Parameter(_) => !is_self_type(ty),
             Type::List(inner)
             | Type::Generator(inner)
             | Type::Optional(inner)
@@ -1686,6 +1814,28 @@ impl Types {
             write!(out, " -> {}", self.display(&signature.return_type)).unwrap();
         }
         out
+    }
+}
+
+/// A shape's members with its `Self` read as `value`.
+pub fn shape_members(shape: &Shape, value: &Type) -> Members {
+    if !mentions_self(shape) {
+        return Members {
+            fields: shape.fields.clone(),
+            methods: shape.methods.clone(),
+        };
+    }
+    Members {
+        fields: shape
+            .fields
+            .iter()
+            .map(|(name, ty)| (name.clone(), replace_self(ty, value)))
+            .collect(),
+        methods: shape
+            .methods
+            .iter()
+            .map(|method| replace_self_signature(method, value))
+            .collect(),
     }
 }
 

@@ -326,8 +326,16 @@ impl Parser {
                 && (matches!(
                     self.nth_kind(1),
                     TokenKind::Fun | TokenKind::Class | TokenKind::Type
-                ) || (matches!(self.nth_kind(1), TokenKind::Identifier(word) if word == "enum")
-                    && matches!(self.nth_kind(2), TokenKind::Identifier(_)))
+                ) || (matches!(self.nth_kind(1), TokenKind::Identifier(word) if word == "from")
+                    && matches!(
+                        self.nth_kind(2),
+                        TokenKind::Identifier(_)
+                            | TokenKind::Dot
+                            | TokenKind::DotDot
+                            | TokenKind::Ellipsis
+                    ))
+                    || (matches!(self.nth_kind(1), TokenKind::Identifier(word) if word == "enum")
+                        && matches!(self.nth_kind(2), TokenKind::Identifier(_)))
                     || (matches!(self.nth_kind(1), TokenKind::Identifier(word) if word == "store")
                         && matches!(self.nth_kind(2), TokenKind::Identifier(_))
                         && matches!(self.nth_kind(3), TokenKind::Colon))
@@ -338,6 +346,10 @@ impl Parser {
                 self.advance();
                 let first = items.len();
                 self.declaration_into(&mut items);
+                // `private from a import b`: not passed on.
+                if let Some(Item::Import(import)) = items.get_mut(first) {
+                    import.private = true;
+                }
                 if let Some(item) = items.get(first) {
                     let name = match item {
                         Item::Function(function) => Some(&function.name),
@@ -738,6 +750,7 @@ impl Parser {
             level,
             path,
             names,
+            private: false,
             span: self.span_from(start),
         })
     }

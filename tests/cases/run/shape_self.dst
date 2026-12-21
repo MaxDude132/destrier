@@ -1,0 +1,74 @@
+// `Self` in a shape: the type of the value itself (spec item 251). A shape
+// can ask for `==`, which compares values of one class with its `equals`;
+// values of different classes are never equal.
+type Equatable = {
+    fun equals(other: Self) -> Bool
+}
+
+type Named = {
+    name: String
+    fun equals(other: Self) -> Bool
+    fun to_string() -> String
+}
+
+type Chain = {
+    value: Int
+    next: Self?
+}
+
+class User {
+    name: String
+
+    fun equals(other: User) -> Bool {
+        self.name == other.name
+    }
+
+    fun to_string() -> String {
+        "user {self.name}"
+    }
+}
+
+class City {
+    name: String
+
+    fun equals(other: City) -> Bool {
+        self.name == other.name
+    }
+
+    fun to_string() -> String {
+        "city {self.name}"
+    }
+}
+
+class Node {
+    value: Int
+    next: Node?
+}
+
+fun count<T: Equatable>(items: List<T>, wanted: T) -> Int {
+    fun matches(item: T) -> Bool {
+        item == wanted
+    }
+    items.filter(matches).length()
+}
+
+fun same(a: Named, b: Named) -> String {
+    "{a} {if a == b { "==" } else { "!=" }} {b}"
+}
+
+fun second(chain: Chain) -> Int {
+    next = chain.next
+    next? { next.value } else { 0 }
+}
+
+print(count([1, 2, 1], 1))
+print(count(["a", "b"], "c"))
+print(count([User("x"), User("y"), User("x")], User("x")))
+print(same(User("a"), User("a")))
+print(same(User("a"), City("a")))
+print(same(City("b"), City("c")))
+places: List<Named> = [User("a"), City("a"), User("a")]
+print(places[0]! == places[1]!)
+print(places[0]! == places[2]!)
+print(places[0]! != places[1]!)
+print(second(Node(1, Node(2, none))))

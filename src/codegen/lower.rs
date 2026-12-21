@@ -1561,6 +1561,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         if matches!(left.ty, CType::Optional(_)) || matches!(right.ty, CType::Optional(_)) {
             return self.equal_optional(left, right, left_owned, right_owned, span);
         }
+        if self.checked.shape_equalities.contains(&span)
+            && let Some(result) = self.equal_shapes(left, right, left_owned, right_owned, span)?
+        {
+            return Ok(result);
+        }
         let result = match &left.ty {
             CType::Int => {
                 self.int_equal(left.value.into_int_value(), right.value.into_int_value())?
@@ -1843,7 +1848,19 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .build_conditional_branch(condition, merge, evaluate_right)?;
         }
         self.builder.position_at_end(evaluate_right);
-        let right_value = self.lower(right)?;
+        // What the left side's outcome tells of names, as the checker reads
+        // it: `x is none || x.length() == 0`.
+        let mut narrowed = Vec::new();
+        condition_names(left, operator == BinaryOperator::And, &mut narrowed);
+        let right_value = if narrowed.is_empty() {
+            self.lower(right)?
+        } else {
+            self.push_scope();
+            self.narrow_names(&narrowed)?;
+            let value = self.lower(right)?;
+            self.pop_scope()?;
+            value
+        };
         let right_end = self.current_block();
         let right_never = right_value.ty == CType::Never;
         if !right_never {

@@ -1,6 +1,0 @@
-fun outer() -> Int {
-    fun inner(value: Int = 1) -> Int {
-        value
-    }
-    inner(2)
-}

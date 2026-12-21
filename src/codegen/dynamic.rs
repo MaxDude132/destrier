@@ -81,6 +81,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let mut fields = Vec::new();
         let mut methods = Vec::new();
         let mut complete = true;
+        // `Self` is the shape value itself: `equals(other: Self)` takes a
+        // value of this shape, whose class is compared before the call.
+        let members = crate::types::shape_members(shape, &Type::Shape(shape.clone()));
+        let shape = &Shape {
+            name: shape.name.clone(),
+            fields: members.fields,
+            methods: members.methods,
+        };
         for (name, ty) in &shape.fields {
             match self.concretize(ty) {
                 Some(ty) => fields.push((name.clone(), ty)),
@@ -573,6 +581,92 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             value: result,
             ty: return_type,
         })
+    }
+
+    /// The number a shape value's table holds for its object's class.
+    fn dynamic_key(
+        &mut self,
+        value: BasicValueEnum<'ctx>,
+        shape: usize,
+    ) -> Result<inkwell::values::IntValue<'ctx>> {
+        let table_type = self.dynamics[shape].table;
+        let table = self.extract(value, 1)?.into_pointer_value();
+        let slot = self.builder.build_struct_gep(table_type, table, 0, "")?;
+        Ok(self
+            .builder
+            .build_load(self.context.i64_type(), slot, "")?
+            .into_int_value())
+    }
+
+    /// `==` on values typed by a shape (or a type parameter), as `Self`
+    /// reads it: values of different classes are never equal, and values
+    /// of one class compare with its `equals`. `None` when both are of one
+    /// known class: the usual `equals` call does. Takes the operands as
+    /// `equal` does.
+    pub(super) fn equal_shapes(
+        &mut self,
+        left: &Value<'ctx>,
+        right: &Value<'ctx>,
+        left_owned: bool,
+        right_owned: bool,
+        span: Span,
+    ) -> Result<Option<inkwell::values::IntValue<'ctx>>> {
+        let shape = match (&left.ty, &right.ty) {
+            (CType::Class(a), CType::Class(b)) => {
+                if self.class_of(*a) == self.class_of(*b) {
+                    return Ok(None);
+                }
+                self.done_with(left, left_owned)?;
+                self.done_with(right, right_owned)?;
+                return Ok(Some(self.context.bool_type().const_zero()));
+            }
+            (CType::Dynamic(shape), CType::Class(_) | CType::Dynamic(_))
+            | (CType::Class(_), CType::Dynamic(shape)) => *shape,
+            _ => return Ok(None),
+        };
+        if self.dynamic_method(shape, "equals").is_none() {
+            return Ok(None);
+        }
+        let left_value = self.own(left.clone(), left_owned)?;
+        let right_value = self.own(right.clone(), right_owned)?;
+        let left_value = Value {
+            value: self.convert(left_value, &CType::Dynamic(shape), span)?,
+            ty: CType::Dynamic(shape),
+        };
+        let right_value = Value {
+            value: self.convert(right_value, &CType::Dynamic(shape), span)?,
+            ty: CType::Dynamic(shape),
+        };
+        let left_key = self.dynamic_key(left_value.value, shape)?;
+        let right_key = self.dynamic_key(right_value.value, shape)?;
+        let same = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, left_key, right_key, "")?;
+        let call_block = self.append_block("equal.same_class");
+        let other_block = self.append_block("equal.other_class");
+        let merge = self.append_block("equal.end");
+        self.builder
+            .build_conditional_branch(same, call_block, other_block)?;
+        self.builder.position_at_end(call_block);
+        let result = self.call_dynamic_method(
+            left_value.clone(),
+            shape,
+            "equals",
+            vec![right_value.clone()],
+            span,
+        )?;
+        let call_end = self.current_block();
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(other_block);
+        self.release(left_value.value, &left_value.ty)?;
+        self.release(right_value.value, &right_value.ty)?;
+        let other_end = self.current_block();
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.context.bool_type(), "")?;
+        let no = self.context.bool_type().const_zero();
+        phi.add_incoming(&[(&result.value, call_end), (&no, other_end)]);
+        Ok(Some(phi.as_basic_value().into_int_value()))
     }
 
     /// Tests whether a shape value holds an object of this instance; the
