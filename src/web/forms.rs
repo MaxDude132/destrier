@@ -20,9 +20,9 @@ use crate::diagnostic::Diagnostic;
 use crate::parser;
 use crate::source::SourceMap;
 use crate::source::{SourceFile, Span};
+use crate::stable::HashMap;
 use crate::syntax::*;
 use crate::tree::type_text;
-use std::collections::HashMap;
 use std::fmt::Write;
 
 /// Where the generated code is shown to come from.
@@ -32,8 +32,8 @@ const CALLED: &str = "browser.on_submit_form";
 
 /// Rewrites each `on_submit_form(...)` call of the program.
 pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic> {
-    let mut classes: HashMap<String, Class> = HashMap::new();
-    let mut functions: HashMap<String, Function> = HashMap::new();
+    let mut classes: HashMap<String, Class> = HashMap::default();
+    let mut functions: HashMap<String, Function> = HashMap::default();
     // Enums whose variants carry nothing: a form gives them as text.
     let mut plain_enums: Vec<String> = Vec::new();
     for item in &program.items {
@@ -63,8 +63,8 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         classes,
         functions,
         plain_enums,
-        readers: HashMap::new(),
-        names: HashMap::new(),
+        readers: HashMap::default(),
+        names: HashMap::default(),
         source: String::new(),
         count: 0,
         diagnostics: Vec::new(),
@@ -91,7 +91,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         .map(|full| (placeholder(full), full.clone()))
         .collect();
     names.extend(rewriter.names.clone());
-    crate::modules::rename_items(&mut generated.items, names, HashMap::new());
+    crate::modules::rename_items(&mut generated.items, names, HashMap::default());
     program.items.extend(generated.items);
     diagnostics
 }

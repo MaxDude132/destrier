@@ -16,10 +16,10 @@
 use super::types::CType;
 use super::{Generator, Result};
 use crate::probes::{Lines, Mode};
+use crate::stable::HashSet;
 use inkwell::AddressSpace;
 use inkwell::values::{BasicValueEnum, GlobalValue, PointerValue};
 use inkwell::{AtomicOrdering, AtomicRMWBinOp, IntPredicate};
-use std::collections::HashSet;
 
 pub(super) struct Probes<'ctx> {
     mode: Mode,
@@ -171,7 +171,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.builder.position_at_end(stop);
         // The bindings in scope, the innermost of each name, in the order
         // they were made.
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut shown = Vec::new();
         for scope in self.state().scopes.iter().rev() {
             for local in scope.iter().rev() {

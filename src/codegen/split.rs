@@ -47,10 +47,10 @@
 use crate::checker::Checked;
 use crate::graph::ProgramGraph;
 use crate::source::Span;
+use crate::stable::{HashMap, HashSet};
 use crate::syntax::*;
 use crate::types::Type;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 
 /// The name of the condition of a split statement, which code generation
 /// turns into a call of `destrier_split_wanted`. Not a name a program can
@@ -79,8 +79,8 @@ pub fn split(program: &Program, checked: &Checked, graph: &ProgramGraph) -> Opti
     if std::env::var("DESTRIER_SPLIT").is_ok_and(|value| value == "0") {
         return None;
     }
-    let mut classes = HashSet::new();
-    let mut bodies = HashMap::new();
+    let mut classes = HashSet::default();
+    let mut bodies = HashMap::default();
     for item in &program.items {
         match item {
             Item::Class(class) => {
@@ -101,14 +101,14 @@ pub fn split(program: &Program, checked: &Checked, graph: &ProgramGraph) -> Opti
     let mut splitter = Splitter {
         pure: &graph.pure_calls,
         bodies,
-        sizes: RefCell::new(HashMap::new()),
+        sizes: RefCell::new(HashMap::default()),
         class_types: &checked.types,
-        types: HashMap::new(),
+        types: HashMap::default(),
         classes,
         next_span: 1 << 44,
         next_name: 0,
         changed: false,
-        gates: HashMap::new(),
+        gates: HashMap::default(),
         expression_types: &checked.expression_types,
     };
     let mut program = program.clone();

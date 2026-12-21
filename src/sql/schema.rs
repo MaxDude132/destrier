@@ -7,8 +7,9 @@ use super::analyze::{self, Catalog, Column, Kind, Operation, Relation};
 use super::backend::BACKENDS;
 use crate::diagnostic::Diagnostic;
 use crate::source::Span;
+use crate::stable::HashMap;
 use crate::syntax::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A declared database.
 #[derive(Clone, Debug)]
@@ -300,7 +301,7 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
     }
     // Relations, read once every table is known.
     let mut pending: Vec<(usize, &crate::syntax::Column, String)> = Vec::new();
-    let mut sql_names: HashMap<String, Span> = HashMap::new();
+    let mut sql_names: HashMap<String, Span> = HashMap::default();
     let mut claim = |name: &str, span: Span, errors: &mut Vec<Diagnostic>| {
         if let Some(earlier) = sql_names.get(name) {
             errors.push(
@@ -539,7 +540,7 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                 ),
             }
         }
-        let mut seen: HashMap<&str, ()> = HashMap::new();
+        let mut seen: HashMap<&str, ()> = HashMap::default();
         for column in columns.iter().chain(&translated) {
             if seen.insert(column.name.as_str(), ()).is_some() {
                 errors.push(
@@ -1102,7 +1103,7 @@ fn read_relation(
 /// A relation's names must not be taken by a column or another relation
 /// of the same table.
 fn check_relation_names(schema: &Schema, errors: &mut Vec<Diagnostic>) {
-    let mut names: HashMap<(usize, String), ()> = HashMap::new();
+    let mut names: HashMap<(usize, String), ()> = HashMap::default();
     for (table, found) in schema.tables.iter().enumerate() {
         for column in &found.columns {
             names.insert((table, column.name.clone()), ());

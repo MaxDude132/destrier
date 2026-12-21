@@ -18,7 +18,7 @@
 //! children written as a list literal becomes a block, its `text(x)` items
 //! plain `x`; children given any other way stay `children = ...`.
 
-use std::collections::{HashMap, HashSet};
+use crate::stable::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use crate::parser;
@@ -31,7 +31,7 @@ fn elements() -> &'static HashMap<String, Vec<String>> {
     ELEMENTS.get_or_init(|| {
         let source = crate::modules::library_module("browser").unwrap_or_default();
         let (program, _) = parser::parse_as_written(source);
-        let mut found = HashMap::new();
+        let mut found = HashMap::default();
         for item in &program.items {
             let Item::Function(function) = item else {
                 continue;
@@ -69,7 +69,7 @@ pub fn migrate(text: &str) -> Option<(String, usize)> {
     // The attribute helpers and `text` the rewrite took out are no longer
     // imported when nothing else uses them (a name used nowhere before
     // stays, as it was).
-    let mut used = Used(HashSet::new());
+    let mut used = Used(HashSet::default());
     for item in &mut program.items {
         crate::web::visit::walk_item(&mut used, item);
     }
@@ -108,7 +108,7 @@ fn rewritten(text: &str) -> Option<(Program, Rewriter, Used)> {
     if !diagnostics.is_empty() {
         return None;
     }
-    let mut names: HashMap<String, String> = HashMap::new();
+    let mut names: HashMap<String, String> = HashMap::default();
     let mut qualified = false;
     for item in &program.items {
         if let Item::Import(import) = item
@@ -132,7 +132,7 @@ fn rewritten(text: &str) -> Option<(Program, Rewriter, Used)> {
         count: 0,
         found: Vec::new(),
     };
-    let mut before = Used(HashSet::new());
+    let mut before = Used(HashSet::default());
     for item in &mut program.items {
         crate::web::visit::walk_item(&mut before, item);
     }
@@ -302,7 +302,7 @@ impl Rewriter {
             return vec![named("attributes", attributes.clone(), attributes.span)];
         };
         let mut given: Vec<Argument> = Vec::new();
-        let mut taken: HashSet<String> = HashSet::new();
+        let mut taken: HashSet<String> = HashSet::default();
         let mut maps: Vec<(String, Vec<Expression>, Span)> = Vec::new();
         let mut others: Vec<Expression> = Vec::new();
         for item in items {

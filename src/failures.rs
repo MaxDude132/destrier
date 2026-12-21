@@ -17,9 +17,9 @@ use crate::checker::{self, Checked, FailureRequest};
 use crate::diagnostic::Diagnostic;
 use crate::parser;
 use crate::source::{SourceFile, SourceMap, Span};
+use crate::stable::HashMap;
 use crate::syntax::*;
 use crate::values::Replacement;
-use std::collections::HashMap;
 
 /// Where the helper is shown to come from.
 pub const GENERATED_FILE: &str = "<failures>";
@@ -60,8 +60,8 @@ pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, V
         if !errors.is_empty() {
             return (checked, errors);
         }
-        let names = HashMap::from([("Helper".to_string(), HELPER.to_string())]);
-        crate::modules::rename_items(&mut generated.items, names, HashMap::new());
+        let names = HashMap::from_iter([("Helper".to_string(), HELPER.to_string())]);
+        crate::modules::rename_items(&mut generated.items, names, HashMap::default());
         program.items.extend(generated.items);
         next = sources.end() + 1;
     }
@@ -70,7 +70,7 @@ pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, V
         next += 1;
         Span::new(next - 1, next)
     };
-    let mut replacements = HashMap::new();
+    let mut replacements = HashMap::default();
     for request in &checked.failure_requests {
         match request {
             FailureRequest::Map(at) => {

@@ -14,11 +14,12 @@
 use crate::diagnostic::{Diagnostic, render_all};
 use crate::driver::{self, BuildError, NOT_IN_BROWSER};
 use crate::source::{SourceFile, SourceMap, Span};
+use crate::stable::{HashMap, HashSet};
 use crate::syntax::*;
 use crate::web::admin::{AdminSpec, TableSpec};
 use crate::web::visit::{self, Visitor};
 use crate::{head, json, lift, modules};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::path::Path;
 
@@ -138,7 +139,7 @@ fn build(
         .map_err(|(diagnostics, sources)| render_all(&diagnostics, &sources))?;
     let mut program = loaded.program;
     let mut sources = loaded.sources;
-    modules::rename_items(&mut program.items, names, HashMap::new());
+    modules::rename_items(&mut program.items, names, HashMap::default());
     let present: HashSet<String> = program.items.iter().filter_map(item_name).collect();
     // The copied items keep their place in the server's files, moved past
     // the page's own.
@@ -237,7 +238,7 @@ fn string_list(items: &[String]) -> String {
 /// The page program's entry file, and the placeholders it uses for full
 /// names.
 fn page_source(spec: &AdminSpec, copier: &Copier) -> (String, HashMap<String, String>) {
-    let mut names: HashMap<String, String> = HashMap::new();
+    let mut names: HashMap<String, String> = HashMap::default();
     let mut name = |full: &str| -> String {
         if let Some((placeholder, _)) = names.iter().find(|(_, found)| *found == full) {
             return placeholder.clone();
@@ -468,8 +469,8 @@ struct Copier<'a> {
 
 impl<'a> Copier<'a> {
     fn new(program: &'a Program) -> Self {
-        let mut by_name = HashMap::new();
-        let mut members: HashMap<String, Vec<&Item>> = HashMap::new();
+        let mut by_name = HashMap::default();
+        let mut members: HashMap<String, Vec<&Item>> = HashMap::default();
         let enums: HashSet<String> = program
             .items
             .iter()
@@ -498,9 +499,9 @@ impl<'a> Copier<'a> {
             by_name,
             members,
             items: Vec::new(),
-            copied: HashSet::new(),
+            copied: HashSet::default(),
             library: BTreeSet::new(),
-            tables: HashSet::new(),
+            tables: HashSet::default(),
         }
     }
 

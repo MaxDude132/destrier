@@ -21,8 +21,8 @@ use crate::diagnostic::Diagnostic;
 use crate::packages::Packages;
 use crate::parser;
 use crate::source::{SourceFile, SourceMap, Span};
+use crate::stable::{HashMap, HashSet};
 use crate::syntax::*;
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Declarations every program has, written in Destrier. They keep their
@@ -660,7 +660,7 @@ fn load_options(
         }
     };
     let mut modules = vec![Module::new(entry_name.clone(), program)];
-    let mut index_of: HashMap<String, usize> = HashMap::new();
+    let mut index_of: HashMap<String, usize> = HashMap::default();
     index_of.insert(entry_name, 0);
 
     // Read every imported file, breadth first, and the migrations of each
@@ -957,7 +957,7 @@ fn load_options(
                 diagnostics.push(problem);
             }
         }
-        let mut imported: HashMap<String, Span> = HashMap::new();
+        let mut imported: HashMap<String, Span> = HashMap::default();
         for item in &module.program.items {
             let Item::Import(import) = item else { continue };
             let Ok(target) = module_name(&module.name, import, &packages) else {
@@ -1141,8 +1141,8 @@ fn load_options(
             names,
             locals: Vec::new(),
             type_parameters: Vec::new(),
-            calls: HashMap::new(),
-            replacements: HashMap::new(),
+            calls: HashMap::default(),
+            replacements: HashMap::default(),
             free: Vec::new(),
         };
         for mut item in module.program.items {
@@ -1284,7 +1284,7 @@ impl Module {
                 }));
             }
         }
-        let mut declared = HashMap::new();
+        let mut declared = HashMap::default();
         for item in &program.items {
             let name = match item {
                 Item::App(app) => &app.name,
@@ -1549,7 +1549,7 @@ fn find_listings(
 ) -> (Vec<Listing>, Vec<Diagnostic>, Vec<(usize, usize)>) {
     let mut listings = Vec::new();
     let mut problems = Vec::new();
-    let mut claimed: HashMap<(usize, usize), Span> = HashMap::new();
+    let mut claimed: HashMap<(usize, usize), Span> = HashMap::default();
     for (module, file) in modules.iter().enumerate() {
         for item in &file.program.items {
             let Item::Database(database) = item else {
@@ -1740,7 +1740,7 @@ pub fn project_files(folder: &Path, depth: usize, files: &mut Vec<PathBuf>) {
 /// place of the `table User` line listing it (names are full by now).
 /// Gives those lines' names, for the language server.
 fn move_listed_tables(items: &mut Vec<Item>) -> Vec<Identifier> {
-    let mut tables: HashMap<String, Table> = HashMap::new();
+    let mut tables: HashMap<String, Table> = HashMap::default();
     items.retain(|item| match item {
         Item::Table(table) => {
             tables.insert(table.name.name.clone(), table.clone());
@@ -1982,7 +1982,7 @@ pub fn rename_items(
         locals: Vec::new(),
         type_parameters: Vec::new(),
         calls,
-        replacements: HashMap::new(),
+        replacements: HashMap::default(),
         free: Vec::new(),
     };
     for item in items {
@@ -1996,10 +1996,10 @@ pub fn replace_expressions(
     replacements: &HashMap<Span, crate::values::Replacement>,
 ) {
     let mut renamer = Renamer {
-        names: HashMap::new(),
+        names: HashMap::default(),
         locals: Vec::new(),
         type_parameters: Vec::new(),
-        calls: HashMap::new(),
+        calls: HashMap::default(),
         replacements: replacements.clone(),
         free: Vec::new(),
     };
@@ -2024,7 +2024,7 @@ impl Renamer {
                 self.type_expression(type_expression);
                 if let Some(default) = default {
                     let saved = std::mem::take(&mut self.locals);
-                    self.locals.push(HashSet::new());
+                    self.locals.push(HashSet::default());
                     self.expression(default);
                     self.locals = saved;
                 }
@@ -2085,7 +2085,7 @@ impl Renamer {
     }
 
     fn scoped(&mut self, run: impl FnOnce(&mut Self)) {
-        self.locals.push(HashSet::new());
+        self.locals.push(HashSet::default());
         run(self);
         self.locals.pop();
     }
@@ -2150,7 +2150,7 @@ impl Renamer {
                 // functions, so each statement is its own scope here; they
                 // stay in scope for the statements after them.
                 if self.locals.is_empty() {
-                    self.locals.push(HashSet::new());
+                    self.locals.push(HashSet::default());
                 }
                 self.statement(statement);
             }
@@ -2183,7 +2183,7 @@ impl Renamer {
                 self.type_expression(&mut store.value_type);
                 if let Some(location) = &mut store.location {
                     let saved = std::mem::take(&mut self.locals);
-                    self.locals.push(HashSet::new());
+                    self.locals.push(HashSet::default());
                     self.expression(location);
                     self.locals = saved;
                 }
@@ -2191,7 +2191,7 @@ impl Renamer {
             Item::Redis(block) => {
                 self.rename(&mut block.name);
                 let saved = std::mem::take(&mut self.locals);
-                self.locals.push(HashSet::new());
+                self.locals.push(HashSet::default());
                 self.expression(&mut block.location);
                 self.locals = saved;
                 for key in &mut block.keys {
@@ -2201,7 +2201,7 @@ impl Renamer {
             Item::Annotated(annotated) => {
                 for annotation in &mut annotated.annotations {
                     if self.locals.is_empty() {
-                        self.locals.push(HashSet::new());
+                        self.locals.push(HashSet::default());
                     }
                     let saved = std::mem::take(&mut self.locals);
                     self.expression(annotation);

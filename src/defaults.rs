@@ -26,9 +26,9 @@
 use crate::checker::{self, Checked, DefaultRequest};
 use crate::diagnostic::Diagnostic;
 use crate::source::{SourceFile, SourceMap, Span};
+use crate::stable::HashMap;
 use crate::syntax::*;
 use crate::types::DefaultsOwner;
-use std::collections::HashMap;
 
 /// Where the helpers are shown to come from.
 pub const GENERATED_FILE: &str = "<defaults>";
@@ -89,10 +89,10 @@ pub fn check_defaults(
     let base = sources.end() + 1;
     let mut writer = Writer {
         next: base,
-        helpers: HashMap::new(),
+        helpers: HashMap::default(),
         items: Vec::new(),
     };
-    let mut calls = HashMap::new();
+    let mut calls = HashMap::default();
     for request in &checked.default_requests {
         if let Some(callee) = writer.helper(program, request) {
             calls.insert(request.span, callee);
@@ -104,7 +104,7 @@ pub fn check_defaults(
         .files
         .push(SourceFile::new(GENERATED_FILE, " ".repeat(writer.next - base + 1)).at(base));
     program.items.append(&mut writer.items);
-    crate::modules::rename_items(&mut program.items, HashMap::new(), calls);
+    crate::modules::rename_items(&mut program.items, HashMap::default(), calls);
     checker::check_program(program)
 }
 

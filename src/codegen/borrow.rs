@@ -42,8 +42,8 @@
 //! parameters release those arguments after the call.
 
 use super::Callable;
+use crate::stable::{HashMap, HashSet};
 use crate::syntax::*;
-use std::collections::{HashMap, HashSet};
 
 /// For each callable, whether each of its parameters (`self` first for a
 /// method that has it) is borrowed.
@@ -76,7 +76,7 @@ pub fn infer(
 
     // Parameters a method reuses in place.
     for (callable, function) in callables {
-        let mut last = HashSet::new();
+        let mut last = HashSet::default();
         super::reuse::last_uses(&function.body, &mut last);
         let names = &parameters[callable];
         visit_block(&function.body, &mut |expression| {
@@ -103,7 +103,7 @@ pub fn infer(
     }
 
     // Methods and enum functions by name, for calls on a value.
-    let mut by_name: HashMap<&str, Vec<Callee>> = HashMap::new();
+    let mut by_name: HashMap<&str, Vec<Callee>> = HashMap::default();
     for (callable, function) in callables {
         let name = function.name.name.as_str();
         match callable {

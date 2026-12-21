@@ -9,8 +9,8 @@
 //! never generates) are listed too, as lines that never ran.
 
 use crate::source::SourceMap;
+use crate::stable::HashMap;
 use crate::syntax::*;
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 /// What the probes do.

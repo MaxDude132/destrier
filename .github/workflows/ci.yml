@@ -193,7 +193,39 @@ jobs:
             echo "DESTRIER_RUN_ON_ANDROID=x86_64"
             echo "DESTRIER_CASES_ANDROID=1"
           } >> "$GITHUB_ENV"
+      # dst's build cache (DESTRIER_CACHE) from the last run on main: the
+      # objects of every test program whose generated code did not change
+      # (src/driver.rs `optimized_key`, src/objects.rs `part_key`), and the
+      # runtime's. A ui or page program takes 6 to 18 s to build, about 2 s
+      # from the cache.
+      - name: Restore dst's build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/dst-cache
+          key: dst-${{ runner.os }}-${{ matrix.group }}-${{ github.sha }}
+          restore-keys: dst-${{ runner.os }}-${{ matrix.group }}-
+      - name: Use dst's build cache
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/dst-cache"
+          touch "$RUNNER_TEMP/dst-cache-start"
+          {
+            echo "DESTRIER_CACHE=$RUNNER_TEMP/dst-cache"
+            echo "DESTRIER_CACHE_FILES=4000"
+          } >> "$GITHUB_ENV"
       - run: cargo test --no-fail-fast ${{ matrix.tests }}
+      # Only what this run used is kept (dst marks each file it takes from
+      # the cache), so the cache does not grow from run to run.
+      - name: Drop what the tests did not use from dst's build cache
+        if: always() && github.ref == 'refs/heads/main'
+        shell: bash
+        run: find "$RUNNER_TEMP/dst-cache" -type f ! -newer "$RUNNER_TEMP/dst-cache-start" -delete
+      - name: Save dst's build cache
+        if: always() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/dst-cache
+          key: dst-${{ runner.os }}-${{ matrix.group }}-${{ github.sha }}
       - name: Doc tests
         if: matrix.group == 'runtime'
         run: cargo test --doc
@@ -349,7 +381,39 @@ jobs:
             echo "DESTRIER_IOS_SIMULATOR=$device"
             echo "DESTRIER_CASES_IOS=1"
           } >> "$GITHUB_ENV"
+      # dst's build cache (DESTRIER_CACHE) from the last run on main: the
+      # objects of every test program whose generated code did not change
+      # (src/driver.rs `optimized_key`, src/objects.rs `part_key`), and the
+      # runtime's. A ui or page program takes 6 to 18 s to build, about 2 s
+      # from the cache.
+      - name: Restore dst's build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/dst-cache
+          key: dst-${{ runner.os }}-${{ matrix.group }}-${{ github.sha }}
+          restore-keys: dst-${{ runner.os }}-${{ matrix.group }}-
+      - name: Use dst's build cache
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/dst-cache"
+          touch "$RUNNER_TEMP/dst-cache-start"
+          {
+            echo "DESTRIER_CACHE=$RUNNER_TEMP/dst-cache"
+            echo "DESTRIER_CACHE_FILES=4000"
+          } >> "$GITHUB_ENV"
       - run: cargo test --no-fail-fast ${{ matrix.tests }}
+      # Only what this run used is kept (dst marks each file it takes from
+      # the cache), so the cache does not grow from run to run.
+      - name: Drop what the tests did not use from dst's build cache
+        if: always() && github.ref == 'refs/heads/main'
+        shell: bash
+        run: find "$RUNNER_TEMP/dst-cache" -type f ! -newer "$RUNNER_TEMP/dst-cache-start" -delete
+      - name: Save dst's build cache
+        if: always() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/dst-cache
+          key: dst-${{ runner.os }}-${{ matrix.group }}-${{ github.sha }}
       # An app made with `dst bundle --target ios-simulator`, installed,
       # started and looked at (scripts/ios-simulator-app.sh).
       - name: The app in the iOS simulator
@@ -549,7 +613,39 @@ jobs:
         run: |
           mkdir -p "$(cygpath -u "$RUNNER_TEMP")/trails"
           echo "DESTRIER_EXCEPTIONS=$RUNNER_TEMP\trails" >> "$GITHUB_ENV"
+      # dst's build cache (DESTRIER_CACHE) from the last run on main: the
+      # objects of every test program whose generated code did not change
+      # (src/driver.rs `optimized_key`, src/objects.rs `part_key`), and the
+      # runtime's. A ui or page program takes 6 to 18 s to build, about 2 s
+      # from the cache.
+      - name: Restore dst's build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/dst-cache
+          key: dst-${{ runner.os }}-${{ matrix.group }}-${{ github.sha }}
+          restore-keys: dst-${{ runner.os }}-${{ matrix.group }}-
+      - name: Use dst's build cache
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/dst-cache"
+          touch "$RUNNER_TEMP/dst-cache-start"
+          {
+            echo "DESTRIER_CACHE=$RUNNER_TEMP/dst-cache"
+            echo "DESTRIER_CACHE_FILES=4000"
+          } >> "$GITHUB_ENV"
       - run: cargo test --no-fail-fast ${{ matrix.tests }}
+      # Only what this run used is kept (dst marks each file it takes from
+      # the cache), so the cache does not grow from run to run.
+      - name: Drop what the tests did not use from dst's build cache
+        if: always() && github.ref == 'refs/heads/main'
+        shell: bash
+        run: find "$RUNNER_TEMP/dst-cache" -type f ! -newer "$RUNNER_TEMP/dst-cache-start" -delete
+      - name: Save dst's build cache
+        if: always() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/dst-cache
+          key: dst-${{ runner.os }}-${{ matrix.group }}-${{ github.sha }}
       # Programs name each exception they meet, even one Windows could not
       # hand to a handler, with the functions on the stack then.
       - name: Exception trails

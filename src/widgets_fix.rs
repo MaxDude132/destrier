@@ -31,7 +31,7 @@
 //! a `Style`, written empty at the end of the file for the look to be
 //! filled in: classes have no meaning off the web.
 
-use std::collections::{HashMap, HashSet};
+use crate::stable::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -74,8 +74,8 @@ fn widgets() -> &'static Widgets {
             .iter()
             .map(|name| name.name.as_str())
             .collect();
-        let mut functions = HashMap::new();
-        let mut exported = HashSet::new();
+        let mut functions = HashMap::default();
+        let mut exported = HashSet::default();
         for item in &program.items {
             match item {
                 Item::Function(function) if !private.contains(function.name.name.as_str()) => {
@@ -114,7 +114,7 @@ pub fn is_web_layer(module: &str, name: &str) -> bool {
     static LAYER: OnceLock<HashSet<(String, String)>> = OnceLock::new();
     LAYER
         .get_or_init(|| {
-            let mut found = HashSet::new();
+            let mut found = HashSet::default();
             for module in ["browser", "graphics"] {
                 let source = crate::modules::library_module(module).unwrap_or_default();
                 let (program, _) = parser::parse_as_written(source);
@@ -164,7 +164,7 @@ pub fn migrate(text: &str, folder: &Path) -> Option<Migrated> {
     }
     let elements = elements();
     // Local name -> module name, for each module's imports.
-    let mut browser: HashMap<String, String> = HashMap::new();
+    let mut browser: HashMap<String, String> = HashMap::default();
     let mut canvas: Option<String> = None;
     for item in &program.items {
         let Item::Import(import) = item else {
@@ -199,7 +199,7 @@ pub fn migrate(text: &str, folder: &Path) -> Option<Migrated> {
         kept: Vec::new(),
         notes: Vec::new(),
         left: Vec::new(),
-        left_names: HashSet::new(),
+        left_names: HashSet::default(),
         source: text.to_string(),
         count: 0,
         loose: Vec::new(),
@@ -1464,7 +1464,7 @@ impl Rewriter {
                         let span = expression.span;
                         self.loose
                             .retain(|(inner, _)| inner.start < span.start || span.end < inner.end);
-                        let mut called = Called(self, HashSet::new());
+                        let mut called = Called(self, HashSet::default());
                         crate::web::visit::Visitor::expression(&mut called, expression);
                         let names = called.1;
                         self.left_names.extend(names);

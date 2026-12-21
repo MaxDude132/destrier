@@ -140,10 +140,7 @@ fn write_part(
     // SAFETY: the module is valid and only this thread uses it.
     unsafe { keep_part(module.as_mut_ptr(), part) };
     let code = module.write_bitcode_to_memory();
-    let name = format!(
-        "part-{:016x}.o",
-        crate::driver::cache_key(&[code.as_slice()])
-    );
+    let name = format!("part-{:016x}.o", part_key(code.as_slice(), description));
     let object = folder.join(format!("part{part}.o"));
     if let Some(found) = cached(&name)
         && std::fs::copy(&found, &object).is_ok()
@@ -162,6 +159,29 @@ fn write_part(
         object,
         cached: Some(name),
     })
+}
+
+/// The cache key of a part's object: what LLVM makes it from, and nothing
+/// of `dst` itself. LLVM writes the same machine code for the same code,
+/// version, target and optimization level, so a part is taken from the
+/// cache after `dst` is rebuilt or updated too, whenever the compiler gave
+/// it the same code (a CI run keeps the cache of the run before).
+fn part_key(code: &[u8], description: &Machine) -> u64 {
+    let mut key = crate::driver::Fnv::new();
+    let (mut major, mut minor, mut patch) = (0, 0, 0);
+    // SAFETY: LLVM writes the three numbers.
+    unsafe { llvm_sys::core::LLVMGetVersion(&mut major, &mut minor, &mut patch) };
+    key.add(format!("LLVM {major}.{minor}.{patch}").as_bytes());
+    key.add(description.triple.as_bytes());
+    key.add(description.cpu.as_bytes());
+    key.add(description.features.as_bytes());
+    key.add(if crate::driver::light_optimization() {
+        b"light"
+    } else {
+        b"full"
+    });
+    key.add(code);
+    key.finish()
 }
 
 fn target_machine(description: &Machine) -> Result<TargetMachine, String> {

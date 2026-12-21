@@ -24,8 +24,8 @@ use crate::parser;
 use crate::source::{SourceFile, SourceMap, Span};
 use crate::sql::analyze::Kind;
 use crate::sql::schema;
+use crate::stable::HashMap;
 use crate::syntax::*;
-use std::collections::HashMap;
 use std::fmt::Write;
 
 /// Where the generated code is shown to come from.
@@ -186,7 +186,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         spec: &spec,
         server,
         source: String::new(),
-        names: HashMap::new(),
+        names: HashMap::default(),
         defaults: Vec::new(),
     };
     writer.write();
@@ -198,7 +198,11 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
     if !problems.is_empty() {
         return problems;
     }
-    crate::modules::rename_items(&mut generated.items, writer.names.clone(), HashMap::new());
+    crate::modules::rename_items(
+        &mut generated.items,
+        writer.names.clone(),
+        HashMap::default(),
+    );
     program.items.extend(generated.items);
     for function in writer.defaults.drain(..) {
         program.items.push(Item::Function(function));
@@ -244,7 +248,7 @@ pub fn adding_account(program: &mut Program, sources: &mut SourceMap) -> Result<
     .into_iter()
     .map(|(placeholder, full)| (placeholder.to_string(), full.to_string()))
     .collect();
-    crate::modules::rename_items(&mut generated.items, names, HashMap::new());
+    crate::modules::rename_items(&mut generated.items, names, HashMap::default());
     program
         .items
         .retain(|item| !matches!(item, Item::Statement(_)));
@@ -430,7 +434,7 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
     }
 
     // The classes annotated with tables.
-    let mut annotated: HashMap<String, (Class, Span)> = HashMap::new();
+    let mut annotated: HashMap<String, (Class, Span)> = HashMap::default();
     for item in &mut program.items {
         let Item::Annotated(found) = item else {
             continue;
@@ -655,11 +659,11 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
             filters: Vec::new(),
             order: "-id".to_string(),
             admin_class: None,
-            methods: HashMap::new(),
+            methods: HashMap::default(),
             actions: Vec::new(),
             views: Vec::new(),
             computed: Vec::new(),
-            computed_labels: HashMap::new(),
+            computed_labels: HashMap::default(),
             editable: Vec::new(),
             many: schema
                 .relations

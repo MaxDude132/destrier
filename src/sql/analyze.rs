@@ -9,7 +9,7 @@
 //! aggregates), `INSERT`, `UPDATE` and `DELETE` with `RETURNING`. A
 //! statement outside that part is reported as one the compiler cannot read.
 
-use std::collections::HashMap;
+use crate::stable::HashMap;
 
 /// The type of a column or a value, as far as Destrier sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -175,7 +175,7 @@ fn run(text: &str, catalog: &Catalog, scopes: Vec<Vec<Source>>) -> Result<Analys
         analysis: Analysis::default(),
         scopes,
         ctes: Vec::new(),
-        unknown: HashMap::new(),
+        unknown: HashMap::default(),
         last_sources: Vec::new(),
     };
     let columns = parser.statement()?;

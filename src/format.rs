@@ -24,9 +24,9 @@ use crate::diagnostic::Diagnostic;
 use crate::lexer;
 use crate::parser;
 use crate::source::Span;
+use crate::stable::HashSet;
 use crate::syntax::*;
 use std::cell::Cell;
-use std::collections::HashSet;
 
 /// Marks where a comment after code starts, until `align_comments`.
 const COMMENT_MARKER: char = '\u{1}';

@@ -444,6 +444,19 @@ fn optimized_module<'ctx>(
     source: Option<&SourceMap>,
     machine: &TargetMachine,
 ) -> Result<Module<'ctx>, BuildError> {
+    let module = generated_module(context, program, checked, source, machine)?;
+    optimize_module(context, &module, machine)?;
+    Ok(module)
+}
+
+/// Generates the module for a program, not optimized yet.
+fn generated_module<'ctx>(
+    context: &'ctx Context,
+    program: &Program,
+    checked: &Checked,
+    source: Option<&SourceMap>,
+    machine: &TargetMachine,
+) -> Result<Module<'ctx>, BuildError> {
     configure_llvm();
     // The browser runs programs on one thread: no statement is split there.
     let threads = !machine
@@ -466,6 +479,18 @@ fn optimized_module<'ctx>(
     }
     module.set_triple(&machine.get_triple());
     module.set_data_layout(&machine.get_target_data().get_data_layout());
+    Ok(module)
+}
+
+/// Optimizes a generated module: LLVM's passes, objects on the stack
+/// (escape.rs) and counting inline. What it does depends only on the module,
+/// the target machine, LLVM, the settings read in [`optimized_key`] and the
+/// code of `dst` hashed in [`PIPELINE_SOURCES`].
+fn optimize_module<'ctx>(
+    context: &'ctx Context,
+    module: &Module<'ctx>,
+    machine: &TargetMachine,
+) -> Result<(), BuildError> {
     // The debugger's stack has a frame per call: nothing is inlined.
     if crate::probes::mode() == Some(crate::probes::Mode::Debug) {
         use inkwell::attributes::{Attribute, AttributeLoc};
@@ -515,7 +540,7 @@ fn optimized_module<'ctx>(
         }
     }
     // Counting references inline, once escape.rs has read the calls.
-    codegen::inline::inline_counting(&module)
+    codegen::inline::inline_counting(module)
         .map_err(|error| BuildError::Tool(format!("LLVM could not inline counting: {error}")))?;
     module
         .run_passes(
@@ -528,7 +553,57 @@ fn optimized_module<'ctx>(
     if let Ok(path) = std::env::var("DESTRIER_DUMP_IR") {
         let _ = module.print_to_file(path);
     }
-    Ok(module)
+    Ok(())
+}
+
+/// The code of `dst` that turns a generated module into object files: the
+/// optimization ([`optimize_module`], escape.rs, inline.rs) and the parts
+/// (objects.rs). It is part of [`optimized_key`], so that a change to any of
+/// it makes new objects.
+const PIPELINE_SOURCES: [&[u8]; 4] = [
+    include_bytes!("driver.rs"),
+    include_bytes!("escape.rs"),
+    include_bytes!("codegen/inline.rs"),
+    include_bytes!("objects.rs"),
+];
+
+/// The cache key of the objects made from a generated, not yet optimized
+/// module: its code, the target machine, LLVM's version, the settings the
+/// optimization reads and [`PIPELINE_SOURCES`], but not the rest of `dst`.
+/// When `dst` is rebuilt (each CI run) or updated but generates the same
+/// code for a program, the program's objects come from the cache without
+/// optimizing it again.
+fn optimized_key(module: &Module, machine: &TargetMachine) -> u64 {
+    let mut key = Fnv::new();
+    key.add(b"optimized");
+    for source in PIPELINE_SOURCES {
+        key.add(source);
+    }
+    let (mut major, mut minor, mut patch) = (0, 0, 0);
+    // SAFETY: LLVM writes the three numbers.
+    unsafe { llvm_sys::core::LLVMGetVersion(&mut major, &mut minor, &mut patch) };
+    key.add(format!("LLVM {major}.{minor}.{patch}").as_bytes());
+    key.add(machine.get_triple().as_str().to_bytes());
+    key.add(machine.get_cpu().to_bytes());
+    key.add(machine.get_feature_string().to_bytes());
+    key.add(crate::probes::mode_key());
+    key.add(if light_optimization() {
+        b"light"
+    } else {
+        b"full"
+    });
+    key.add(if keep_frame_pointers() {
+        b"frames"
+    } else {
+        b"no frames"
+    });
+    key.add(if std::env::var_os("DESTRIER_NO_STACK_OBJECTS").is_some() {
+        b"heap"
+    } else {
+        b"stack"
+    });
+    key.add(module.write_bitcode_to_memory().as_slice());
+    key.finish()
 }
 
 /// On Windows, MinGW's GCC keeps the runtime's thread-local variables its
@@ -895,24 +970,9 @@ pub fn compile_program(
         )
     });
     if let Some((parts_name, uses_name)) = &names
-        && let Some(uses) =
-            cached_file(uses_name).and_then(|file| std::fs::read_to_string(file).ok())
-        && let Some(parts) =
-            cached_file(parts_name).and_then(|file| std::fs::read_to_string(file).ok())
-        && let Some(objects) = parts
-            .lines()
-            .enumerate()
-            .map(|(index, name)| {
-                let object = work.path.join(format!("cached{index}.o"));
-                let found = cached_file(name)?;
-                std::fs::copy(&found, &object).ok()?;
-                Some(object)
-            })
-            .collect::<Option<Vec<_>>>()
-        && !objects.is_empty()
+        && let Some((objects, uses)) = cached_objects(parts_name, uses_name, &work)
     {
         timed("program: object from the cache", started);
-        let uses = Uses::read(&uses);
         let runtime = StartedRuntime::start(uses, frontend, &work);
         return Ok(ProgramObject {
             work,
@@ -924,7 +984,37 @@ pub fn compile_program(
     }
     let machine = target_machine()?;
     let context = Context::create();
-    let module = optimized_module(&context, program, checked, source, &machine)?;
+    let module = generated_module(&context, program, checked, source, &machine)?;
+    timed("program: LLVM code", started);
+    // The same code generated before (by this `dst` or another build of it)
+    // gives the same objects: they come from the cache, not optimized again.
+    let optimized_names = (cache_folder().is_some()
+        && std::env::var_os("DESTRIER_DUMP_IR").is_none())
+    .then(|| optimized_key(&module, &machine));
+    let optimized_names = optimized_names.map(|key| {
+        (
+            format!("program-optimized-{key:016x}.parts"),
+            format!("program-optimized-{key:016x}.uses"),
+            key,
+        )
+    });
+    if let Some((parts_name, uses_name, _)) = &optimized_names
+        && let Some((objects, uses)) = cached_objects(parts_name, uses_name, &work)
+    {
+        timed("program: optimized object from the cache", started);
+        if let Some((parts, uses_entry)) = &names {
+            keep_entry(&work, &objects_list(parts_name), &uses, parts, uses_entry);
+        }
+        let runtime = StartedRuntime::start(uses, frontend, &work);
+        return Ok(ProgramObject {
+            work,
+            objects,
+            uses,
+            foreign: Foreign::of(program),
+            runtime: std::sync::Mutex::new(runtime),
+        });
+    }
+    optimize_module(&context, &module, &machine)?;
     timed("program: LLVM code and optimization", started);
     if keep_frame_pointers() {
         keep_frames(&context, &module);
@@ -943,27 +1033,26 @@ pub fn compile_program(
         crate::objects::write(&module, &machine, &description, &work.path, &cached, &keep)
             .map_err(BuildError::Tool)?;
     timed("program: object file", started);
-    if let Some((parts_name, uses_name)) = &names {
-        // A program written in one piece keeps it as its only part.
+    if names.is_some() || optimized_names.is_some() {
+        // A program written in one piece keeps it as its only part, named
+        // after what it was made from.
+        let whole = key.or(optimized_names.as_ref().map(|(_, _, key)| *key));
         let mut listed = Vec::new();
         for (index, part) in written.iter().enumerate() {
             match &part.cached {
                 Some(name) => listed.push(name.clone()),
                 None => {
-                    let name = format!("part-{key:016x}-{index}.o", key = key.unwrap_or(0));
+                    let name = format!("part-{key:016x}-{index}.o", key = whole.unwrap_or(0));
                     keep_in_cache(&part.object, &name);
                     listed.push(name);
                 }
             }
         }
-        // The parts first: an entry is used only with them.
-        let parts = work.path.join("program.uses");
-        let list = work.path.join("program.parts");
-        if std::fs::write(&parts, uses.text()).is_ok()
-            && std::fs::write(&list, listed.join("\n")).is_ok()
-        {
-            keep_in_cache(&parts, uses_name);
-            keep_in_cache(&list, parts_name);
+        if let Some((parts_name, uses_name)) = &names {
+            keep_entry(&work, &listed, &uses, parts_name, uses_name);
+        }
+        if let Some((parts_name, uses_name, _)) = &optimized_names {
+            keep_entry(&work, &listed, &uses, parts_name, uses_name);
         }
     }
     Ok(ProgramObject {
@@ -973,6 +1062,60 @@ pub fn compile_program(
         foreign: Foreign::of(program),
         runtime: std::sync::Mutex::new(runtime),
     })
+}
+
+/// The objects of a program entry in the cache (`program-....parts`, listing
+/// its parts, and `.uses`), copied into `work`: none when the entry or one
+/// of its parts is missing.
+fn cached_objects(
+    parts_name: &str,
+    uses_name: &str,
+    work: &WorkDirectory,
+) -> Option<(Vec<PathBuf>, Uses)> {
+    let uses = cached_file(uses_name).and_then(|file| std::fs::read_to_string(file).ok())?;
+    let parts = cached_file(parts_name).and_then(|file| std::fs::read_to_string(file).ok())?;
+    let objects = parts
+        .lines()
+        .enumerate()
+        .map(|(index, name)| {
+            let object = work.path.join(format!("cached{index}.o"));
+            let found = cached_file(name)?;
+            std::fs::copy(&found, &object).ok()?;
+            Some(object)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!objects.is_empty()).then(|| (objects, Uses::read(&uses)))
+}
+
+/// The parts a program entry lists, read again from the cache.
+fn objects_list(parts_name: &str) -> Vec<String> {
+    cached_file(parts_name)
+        .and_then(|file| std::fs::read_to_string(file).ok())
+        .map(|text| text.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Keeps a program entry: the list of its parts (already in the cache) and
+/// what it uses of the runtime.
+fn keep_entry(
+    work: &WorkDirectory,
+    listed: &[String],
+    uses: &Uses,
+    parts_name: &str,
+    uses_name: &str,
+) {
+    if listed.is_empty() {
+        return;
+    }
+    // The parts first: an entry is used only with them.
+    let uses_file = work.path.join("entry.uses");
+    let list = work.path.join("entry.parts");
+    if std::fs::write(&uses_file, uses.text()).is_ok()
+        && std::fs::write(&list, listed.join("\n")).is_ok()
+    {
+        keep_in_cache(&uses_file, uses_name);
+        keep_in_cache(&list, parts_name);
+    }
 }
 
 /// The C compiler that compiles the runtime and links programs: `CC`, or
@@ -1754,7 +1897,15 @@ fn prune_cache(folder: &Path) {
         return;
     };
     let month = std::time::Duration::from_secs(30 * 24 * 60 * 60);
-    const KINDS: [&str; 5] = ["runtime-", "admin-", "page-", "program-", "part-"];
+    // `program-optimized-` before `program-`, which it starts with.
+    const KINDS: [&str; 6] = [
+        "runtime-",
+        "admin-",
+        "page-",
+        "program-optimized-",
+        "program-",
+        "part-",
+    ];
     // Per kind, the files left with when they were last used.
     let mut kept: Vec<Vec<(std::time::SystemTime, PathBuf)>> = vec![Vec::new(); KINDS.len()];
     for entry in entries.flatten() {
@@ -1777,17 +1928,30 @@ fn prune_cache(folder: &Path) {
     for (kind, mut files) in kept.into_iter().enumerate() {
         // A program's objects are many parts (objects.rs): a few edits'
         // worth of them.
-        let most = if KINDS[kind] == "part-" {
-            PART_FILES
-        } else {
-            CACHE_FILES
-        };
+        let most = cache_files(KINDS[kind] == "part-");
         if files.len() > most {
             files.sort_by_key(|file| std::cmp::Reverse(file.0));
             for (_, path) in &files[most..] {
                 let _ = std::fs::remove_file(path);
             }
         }
+    }
+}
+
+/// The most files of one kind the cache keeps ([`CACHE_FILES`], or
+/// [`PART_FILES`] for `parts`): `DESTRIER_CACHE_FILES` names another count
+/// of files per kind (parts: that many programs' worth), for a cache shared
+/// by many programs, like a test suite's.
+fn cache_files(parts: bool) -> usize {
+    let set = std::env::var("DESTRIER_CACHE_FILES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&count| count > 0);
+    match (set, parts) {
+        (Some(count), true) => count * (crate::objects::PARTS + 1),
+        (Some(count), false) => count,
+        (None, true) => PART_FILES,
+        (None, false) => CACHE_FILES,
     }
 }
 
@@ -1837,14 +2001,14 @@ pub fn user_cache_folder() -> Option<PathBuf> {
 
 /// The 64-bit FNV-1a hash: the same on every machine and Rust version, so
 /// cache names stay stable.
-struct Fnv(u64);
+pub(crate) struct Fnv(u64);
 
 impl Fnv {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Fnv(0xcbf2_9ce4_8422_2325)
     }
 
-    fn add(&mut self, bytes: &[u8]) {
+    pub(crate) fn add(&mut self, bytes: &[u8]) {
         for byte in bytes {
             self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
         }
@@ -1852,7 +2016,7 @@ impl Fnv {
         self.0 = (self.0 ^ 0xff).wrapping_mul(0x0100_0000_01b3);
     }
 
-    fn finish(&self) -> u64 {
+    pub(crate) fn finish(&self) -> u64 {
         self.0
     }
 }

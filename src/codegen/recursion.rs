@@ -21,8 +21,8 @@
 //! may stop early.
 
 use super::parallel::visit;
+use crate::stable::{HashMap, HashSet};
 use crate::syntax::*;
-use std::collections::{HashMap, HashSet};
 
 /// The call graph of a program, by name: functions are `name`, methods
 /// `Class.name`.
@@ -41,8 +41,8 @@ const UNKNOWN: &str = " value";
 impl Recursion {
     pub fn new(program: &Program) -> Recursion {
         let mut functions: Vec<(String, &Block)> = Vec::new();
-        let mut methods: HashMap<String, Vec<String>> = HashMap::new();
-        let mut function_names = HashSet::new();
+        let mut methods: HashMap<String, Vec<String>> = HashMap::default();
+        let mut function_names = HashSet::default();
         for item in &program.items {
             match item {
                 Item::Function(function) => {
@@ -81,10 +81,10 @@ impl Recursion {
             .collect();
 
         // Edges: every function a body names or calls.
-        let mut edges: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut used_as_values: HashSet<String> = HashSet::new();
+        let mut edges: HashMap<String, HashSet<String>> = HashMap::default();
+        let mut used_as_values: HashSet<String> = HashSet::default();
         for (name, body) in &functions {
-            let mut callees = HashSet::new();
+            let mut callees = HashSet::default();
             for statement in &body.statements {
                 callees_of(
                     statement,
@@ -230,7 +230,7 @@ fn callees_of(
         Statement::Function(_) => unreachable!("local functions are lifted out before this phase"),
     };
     // Names in call position are calls, not functions used as values.
-    let mut called_names = HashSet::new();
+    let mut called_names = HashSet::default();
     visit(expression, &mut |expression| {
         if let ExpressionKind::Call { callee, .. } = &expression.kind
             && matches!(callee.kind, ExpressionKind::Name(_))
