@@ -3,7 +3,9 @@
 // printed, which Android's log shows, and so is the back button, which then
 // does not leave the app (`on_back`). Each tap is felt (`haptic`) and kept
 // as a secret, which the app prints as it starts: the next start reads it
-// back (the Keystore on Android, the Keychain on iOS).
+// back (the Keystore on Android, the Keychain on iOS). It also writes it in
+// `secret.txt` in its folder, where the iOS simulator's test reads it.
+from files import write_file
 from ui import App, Ui, Step, column, button, haptic, save_secret, load_secret
 from device import Haptic
 
@@ -35,6 +37,10 @@ fun update(taps: Taps, message: Msg) -> Step<Taps, Msg> {
         }
         Msg.Kept { secret } => {
             print("kept secret {secret ?? "none"}")
+            match write_file("secret.txt", "kept secret {secret ?? "none"}\n") {
+                Failure(error) => print("cannot write secret.txt: {error}")
+                _ => {}
+            }
             Step(taps, [save_secret("taps", secret ?? "started")])
         }
     }

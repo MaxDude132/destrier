@@ -88,18 +88,23 @@ if [ "$colors" -lt 3 ]; then
         --predicate 'process == "tap"' | tail -40
     exit 1
 fi
-if ! grep -q "kept secret none" "$work/out.txt"; then
+# The app writes what it read of its secrets in its Documents folder.
+documents="$(xcrun simctl get_app_container "$device" org.destrier.tap data)/Documents"
+echo "== secret.txt"; cat "$documents/secret.txt" || true
+if ! grep -q "kept secret none" "$documents/secret.txt"; then
     echo "the app did not read its secrets as it started"
     exit 1
 fi
 xcrun simctl terminate "$device" org.destrier.tap || true
+rm -f "$documents/secret.txt"
 # Started again, it reads the secret it kept in the Keychain as it started.
-xcrun simctl launch --stdout="$work/again.txt" --stderr="$work/again-err.txt" "$device" org.destrier.tap
+xcrun simctl launch "$device" org.destrier.tap
 sleep 8
-echo "== output, started again"; cat "$work/again.txt" || true
-if ! grep -q "kept secret started" "$work/again.txt"; then
-    echo "the secret kept in the Keychain was not read again"
-    cat "$work/again-err.txt" || true
+echo "== secret.txt, started again"; cat "$documents/secret.txt" || true
+if ! grep -q "kept secret started" "$documents/secret.txt"; then
+    echo "the secret kept in the Keychain was not read again; the simulator's log:"
+    xcrun simctl spawn "$device" log show --last 1m --style compact \
+        --predicate 'process == "tap"' | tail -40
     exit 1
 fi
 xcrun simctl terminate "$device" org.destrier.tap || true
