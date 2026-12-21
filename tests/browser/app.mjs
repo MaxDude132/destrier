@@ -238,9 +238,14 @@ const storageApi = persist
       },
     }
   : {};
+// Gamepads, as a step sets them (`pad`).
+const gamepads = [];
+const rumbles = [];
+const padApi = { getGamepads: () => gamepads };
 Object.defineProperty(globalThis, "navigator", {
-  value: drawer === "webgl2" ? { ...storageApi } : {
+  value: drawer === "webgl2" ? { ...storageApi, ...padApi } : {
     ...storageApi,
+    ...padApi,
     gpu: {
       requestAdapter: async () => ({ requestDevice: async () => device }),
       getPreferredCanvasFormat: () => "bgra8unorm",
@@ -301,6 +306,25 @@ for (const step of JSON.parse(stepsText)) {
     document.visibilityState = step.hide !== undefined ? "hidden" : "visible";
     fire("document", "visibilitychange", {});
     flushFrames();
+  } else if (step.pad !== undefined) {
+    // Gamepad 0's state: pressed buttons by index, its four axes; null, gone.
+    const given = step.pad;
+    const connected = gamepads[0] && gamepads[0].connected;
+    gamepads[0] = given === null ? null : {
+      id: given.id ?? "Pad",
+      connected: true,
+      buttons: Array.from({ length: 17 }, (_, index) => ({
+        pressed: (given.pressed ?? []).includes(index),
+        value: (given.pressed ?? []).includes(index) ? 1 : 0,
+      })),
+      axes: given.axes ?? [0, 0, 0, 0],
+      vibrationActuator: {
+        playEffect: async (kind, effect) => rumbles.push(`${kind} ${effect.duration} ${effect.strongMagnitude}`),
+      },
+    };
+    if (given !== null && !connected) fire("window", "gamepadconnected", {});
+    flushFrames();
+    flushFrames();
   } else if (step.sleep !== undefined) {
     await new Promise((done) => setTimeout(done, step.sleep));
     flushFrames();
@@ -317,3 +341,4 @@ for (const step of JSON.parse(stepsText)) {
   console.log(shown());
 }
 if (stored.size > 0) console.log(`storage ${JSON.stringify(Object.fromEntries(stored))}`);
+if (rumbles.length > 0) console.log(`rumbles ${rumbles.join(", ")}`);
