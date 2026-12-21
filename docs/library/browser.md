@@ -158,6 +158,7 @@ The browser module's HTML elements (`div`, `h1`, `p`, `button`, `a`, `input`...)
 | `set_meta(name, content)` | Sets the head's `<meta>` tag named `name` (`description`, or `og:image` and the other Open Graph properties), adding it if there is none |
 | `language(code)` | Sets the `lang` of the page's `<html>` (`"fr"`, `"pt-BR"`), for a site whose URLs name the language; the HTML rendered ahead (below) gets it too. Without it the page keeps its `Head`'s `language` |
 | `play(file)`, `stop(channel)`, `volume(level)` | Sounds, from the [sound](sound.md) module: played once the person has clicked or pressed a key |
+| `open_socket(url, on_event, protocols = [])`, `send_socket(url, text)`, `close_socket(url, code = 1000, reason = "")` | A websocket, named by its URL (`/chat` is the page's server, `ws://` and `wss://` URLs as they are): `on_event` gets each `SocketEvent`, `Opened { protocol }`, `Received { text }`, `ReceivedBytes { bytes }` and lastly `Closed { code, reason }` (1006 when the connection failed or was lost). Texts sent before it opened go out once it has; opening the same URL again replaces the socket. See [Websockets](#websockets) |
 | `status(code)` | The HTTP status of the page's HTML when a server or the build renders it ahead (`status(404)` for a post that does not exist); nothing in the browser. See [Status and redirects](#status-and-redirects) |
 
 `Fetched` has `ok()` (a 2xx status) and `json()` (the body as a `Json` value); to read the body into your own classes use `parse<T>(reply.body)` from the [json](json.md) module. A request that got no answer at all (no network) has status 0 and the reason in `problem`.
@@ -208,6 +209,51 @@ column
   text "Hello"
   button [clickable]
     text "Another"
+```
+
+### Websockets
+
+A websocket keeps a connection to the server open both ways: `open_socket` opens it and `on_event` turns what happens on it into messages, as `fetch`'s `done` does. A browser sends no headers of a program's own on a websocket, so a token goes in the URL's query. The server side is the [server](server.md)'s `@app.websocket` routes; a program outside a page uses [`http.WebSocket`](http.md#websocket-a-connection-both-ways).
+
+```destrier
+from ui import Step, SocketEvent, Ui, App, open_socket, send_socket, button, column
+
+enum Msg {
+    Join
+    Heard { event: SocketEvent }
+}
+
+fun view(shown: String) -> Ui<Msg> {
+    column {
+        shown
+        button("Join", on_click = Msg.Join)
+    }
+}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Join => Step("joining", [open_socket("/chat", Msg.Heard), send_socket("/chat", "hello")])
+        Msg.Heard { event } => match event {
+            SocketEvent.Opened { protocol } => Step("open")
+            SocketEvent.Received { text } => Step("heard {text}")
+            SocketEvent.ReceivedBytes { bytes } => Step("heard {bytes.length()} bytes")
+            SocketEvent.Closed { code, reason } => Step("closed {code}")
+        }
+    }
+}
+
+page = App("", view, update).test()
+joined = page.send(Msg.Join)
+print(joined.run.length())
+print(joined.send(Msg.Heard(SocketEvent.Received("hi"))).ui_text())
+```
+
+```text output
+2
+column
+  text "heard hi"
+  button [clickable]
+    text "Join"
 ```
 
 ## The page's head

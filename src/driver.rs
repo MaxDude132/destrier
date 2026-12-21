@@ -60,6 +60,7 @@ const SECURITY_RUNTIME: &str = include_str!("../runtime/security.c");
 
 /// The runtime's mail part: an SMTP client.
 const MAIL_RUNTIME: &str = include_str!("../runtime/mail.c");
+const WEBSOCKET_RUNTIME: &str = include_str!("../runtime/websocket.c");
 /// The Redis client, for programs that declare Redis keys or keep a store
 /// in Redis.
 const REDIS_RUNTIME: &str = include_str!("../runtime/redis.c");
@@ -817,6 +818,9 @@ struct Uses {
     mail: bool,
     redis: bool,
     graphics: bool,
+    /// The websocket client: the `http` module's `WebSocket`, and every
+    /// app's window (an app may open sockets).
+    websocket: bool,
     /// Sound commands passed along (an app's or a page's).
     sound: bool,
     /// Sounds played: the mixer itself.
@@ -869,6 +873,13 @@ impl Uses {
             .iter()
             .any(|name| module.get_function(name).is_some())
                 || module.get_function("destrier_graphics_next").is_some(),
+            websocket: [
+                "destrier_socket_run",
+                "destrier_socket_messages",
+                "destrier_graphics_run",
+            ]
+            .iter()
+            .any(|name| module.get_function(name).is_some()),
             sound: sound_uses(module).0,
             sound_player: sound_uses(module).1,
         }
@@ -883,6 +894,7 @@ impl Uses {
             (self.mail, 'm'),
             (self.redis, 'r'),
             (self.graphics, 'g'),
+            (self.websocket, 'w'),
             (self.sound, 'a'),
             (self.sound_player, 'p'),
         ]
@@ -900,6 +912,7 @@ impl Uses {
             mail: text.contains('m'),
             redis: text.contains('r'),
             graphics: text.contains('g'),
+            websocket: text.contains('w'),
             sound: text.contains('a'),
             sound_player: text.contains('p'),
         }
@@ -1270,6 +1283,12 @@ impl RuntimeSource {
             ]);
             flags.push("-DDESTRIER_REDIS".into());
         }
+        // Before graphics.c, which opens an app's sockets with it.
+        if uses.websocket {
+            source.push_str("\n#include \"websocket.c\"\n");
+            parts.push(("websocket.c", WEBSOCKET_RUNTIME));
+            flags.push("-DDESTRIER_WEBSOCKET".into());
+        }
         if uses.graphics {
             source.push_str("\n#include \"graphics.c\"\n");
             flags.push("-DDESTRIER_GRAPHICS".into());
@@ -1393,7 +1412,14 @@ pub fn link_program(
     let ios = for_ios();
     let android_http = android.is_some_and(|abi| !android_library(abi).is_empty())
         || ios.is_some_and(|platform| !ios_library(platform).is_empty());
-    if uses.sql || uses.server || uses.security || uses.mail || uses.redis || android_http {
+    if uses.sql
+        || uses.server
+        || uses.security
+        || uses.mail
+        || uses.redis
+        || uses.websocket
+        || android_http
+    {
         let library = work.path.join("libdestrier_bundled.a");
         let bytes = match (android, ios) {
             (Some(abi), _) => android_library(abi),
@@ -1710,6 +1736,7 @@ fn compiled_runtime(
         SERVER_RUNTIME,
         SECURITY_RUNTIME,
         MAIL_RUNTIME,
+        WEBSOCKET_RUNTIME,
         REDIS_RUNTIME,
         REDIS_TABLES_RUNTIME,
         EMBEDDED_DECLARATIONS,
