@@ -96,6 +96,7 @@ built spinning_cube-web
 | `on_show`, `on_hide` | `M`: the app was shown (once as it starts, then each time it comes back) or hidden: the window minimized or restored, the page's tab left or opened again, the phone locked. The window closing and the page going away are hidden too: the last moment to `save`. Sounds wait while the app is hidden, and the first frame after it comes back gives a frame's seconds, not the time away. |
 | `on_back` | `M`: Android's back button or gesture, which then does not leave the app (it leaves with `quit()`). Without it, back leaves the app. Never sent on iOS, the desktop or in a page. |
 | `every` | `(S) -> List<Every<M>>`: the repeating timers the state wants, read after each update; `Every(1000, Msg.Tick)` sends `Msg.Tick` every second. A timer runs while the state asks for it, at a steady rate (each tick a period after the last was due), without `on_frame`, and with no burst of missed ticks after the app was hidden. Between ticks an app without `on_frame` uses no CPU. |
+| `windows` | `(S) -> List<Window<M>>`: the app's other windows, read after each update (see [Other windows](#other-windows)). |
 | `run` | Commands done as the app starts, as if `update` had given them (`run = [load("save", Msg.Loaded)]`). |
 | `on_drop` | `(Dropped) -> M`: files dropped on the window (or the page's canvas) from a file manager or the desktop: `files`, each a `PickedFile` (`name`, `bytes`, read whole, and `path`, the full path on the desktop, `""` in a page), and `at`, where they were let go. Not sent on phones. |
 | `canvas`, `canvas_whole`, `canvas_border`, `canvas_grow` | `Size?`: pixel art drawn on a canvas of this size (the least size with `canvas_grow`), shown scaled up by whole numbers; see [Pixel art](#pixel-art). |
@@ -147,6 +148,28 @@ A line `language <code>` after the first one (`language fr`) says which language
 `App(..., on_access = Msg.Asked)` gets what a screen reader asks for: `"0 on"` when one starts listening (until then, there is no need to tell the tree), `"<id> press"`, `"<id> focus"`, `"<id> up"`, `"<id> down"` and `"<id> set <text>"` (a field's new text).
 
 The window reaches the system's accessibility service (AT-SPI on Linux, NSAccessibility on macOS) through `libdestrier_access`, a library built with [AccessKit](https://accesskit.dev) and shipped beside `dst`, which `dst run` and `dst bundle` find there (or in the folders of `DESTRIER_GRAPHICS_LIBRARIES`). Without it, or in a page, nothing happens.
+
+### Other windows
+
+An app opens more windows by listing them in its state, as `every` lists timers: `App(..., windows = tools)`, where `tools(state)` gives a `Window` for each window to show. `Window(id, title, scene, on_close, width = 480.0, height = 360.0)` draws `scene` at `width` by `height` logical pixels. A window opens when the state first lists its `id`, follows its title and scene after each update, and closes when the state no longer lists it. Its close button sends `on_close`, and the window closes once `update` takes it off the list:
+
+```
+fun tools(state: Editor) -> List<Window<Msg>> {
+    if !state.palette_open {
+        return []
+    }
+    palette = scene(Color.hex("#f4f4f4")) {
+        rectangle(16.0, 16.0, 40.0, 40.0, fill = Color.hex("#d33"), on_click = Msg.Pick(red))
+    }
+    [Window("palette", "Colors", palette, Msg.ClosePalette, width = 240.0, height = 320.0)]
+}
+```
+
+The pointer acts on a window's drawings as on the main window's: `on_click`, hover, long presses and scroll areas (their ids shared by all windows). `on_pointer_down`, `on_pointer_move`, `on_pointer_up` and `on_wheel` hear only the main window. Keys and text go to `on_key`, `on_text` and the rest, whichever window they are typed in.
+
+On the desktop (Linux, macOS, Windows) each is a window of the system, which the user moves and resizes; its scene keeps to its top left corner. In a page and on a phone, which have one window, each is a panel drawn over the app: a title bar that moves it, with a close button that sends `on_close`, over its scene (cut to the panel, or the screen when that is smaller). A panel does not draw the scene's 3D views. Captured frames (`DESTRIER_GRAPHICS_CAPTURE=shot.png`) draw the other windows off screen as `shot-<id>.png`.
+
+In a test, `app.test()` opens real windows: `windows()` lists the ones open, `click_in(id, x, y)` and `tap_in(id, x, y)` click in one, and `close_window(id)` presses its close button. `app.test(panels = true)` draws them as panels instead, which `scene()` shows and `click(x, y)` reaches where they are.
 
 ### Keeping data between runs
 

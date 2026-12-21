@@ -284,7 +284,8 @@ typedef struct WsConnection {
     pthread_mutex_t lock;
     pthread_cond_t changed;
     bool open;          // the handshake succeeded
-    bool ended;         // WS_CLOSED was heard (or the connection never opened)
+    bool ending;        // WS_CLOSED is being told (claimed once)
+    bool ended;         // WS_CLOSED was told (or the connection never opened)
     bool closing;       // the program closed it: its close frame went out
     bool released;      // the program forgot it: the thread frees it at the end
     bool thread_done;
@@ -785,16 +786,21 @@ static char *ws_handshake(WsConnection *connection) {
     return NULL;
 }
 
-// Marks the end and tells the listener, once.
+// Tells the listener of the end, once, then marks it: a thread waiting for
+// the end finds the close (and its reason) queued when it wakes.
 static void ws_end(WsConnection *connection, int code, const char *reason) {
     pthread_mutex_lock(&connection->lock);
-    bool told = connection->ended;
+    bool told = connection->ending;
+    connection->ending = true;
+    pthread_mutex_unlock(&connection->lock);
+    if (told) {
+        return;
+    }
+    ws_tell(connection, WS_CLOSED, code, reason, strlen(reason));
+    pthread_mutex_lock(&connection->lock);
     connection->ended = true;
     pthread_cond_broadcast(&connection->changed);
     pthread_mutex_unlock(&connection->lock);
-    if (!told) {
-        ws_tell(connection, WS_CLOSED, code, reason, strlen(reason));
-    }
 }
 
 // Reads frames until the connection ends.
@@ -1061,7 +1067,7 @@ static bool ws_send(int64_t number, bool binary, const char *bytes, size_t lengt
         return false;
     }
     pthread_mutex_lock(&connection->lock);
-    if (connection->ended || connection->closing) {
+    if (connection->ending || connection->closing) {
         pthread_mutex_unlock(&connection->lock);
         *error = ws_format("the websocket is closed");
         return false;
@@ -1088,7 +1094,7 @@ static void ws_close(int64_t number, int code, const char *reason, bool forget) 
         return;
     }
     pthread_mutex_lock(&connection->lock);
-    bool send_close = connection->open && !connection->closing && !connection->ended;
+    bool send_close = connection->open && !connection->closing && !connection->ending;
     if (!connection->open && !connection->ended) {
         // Not open yet: nothing waiting goes out.
         connection->waiting.length = 0;
