@@ -22,7 +22,8 @@
 // elements: `canvas(scene, width, height)`, its clicks sent to the page's
 // `update`.
 
-from browser import Html, Attribute, Handler, Fetched, SocketEvent, socket_event
+from browser import Html, Attribute, Handler, Fetched, PickedFile, picked_files
+from browser import SocketEvent, socket_event
 from sound import SoundCommand, perform
 from time import Instant
 from device import Haptic, SharedFile
@@ -1194,6 +1195,13 @@ class Insets {
     left: Float = 0.0
 }
 
+// Files dropped on the window or the page's canvas (see `App.on_drop`),
+// and where (the pointer's place as they were let go).
+class Dropped {
+    files: List<PickedFile>
+    at: Point
+}
+
 // A notification `notify_at` asked for (see `AppTest.scheduled`).
 class Notification {
     id: String
@@ -1676,6 +1684,10 @@ class App<S, M> {
     canvas_whole: Bool = true
     canvas_border: Color = Color(0.0, 0.0, 0.0)
     canvas_grow: Bool = false
+    // Files dropped on the window from the system (a file manager, the
+    // desktop), read whole: their names, their paths (none in a page) and
+    // their bytes, and where they were let go. Not on phones.
+    on_drop: ((Dropped) -> M)? = none
 
     // Opens the window (or, in a page, fills the canvas) and runs the app
     // until it is closed or quits.
@@ -1834,6 +1846,15 @@ class AppTest<S, M> {
         match self.app.on_back {
             none => self
             backed => self.send(backed)
+        }
+    }
+
+    // The app after `files` were dropped on it at `x`, `y` (`on_drop`;
+    // unchanged without it).
+    fun drop(files: List<PickedFile>, x: Float = 0.0, y: Float = 0.0) -> AppTest<S, M> {
+        match self.app.on_drop {
+            none => self
+            make => self.send(make(Dropped(files, Point(x, y))))
         }
     }
 
@@ -2847,6 +2868,11 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
         "shown" => app.on_show
         "hidden" => app.on_hide
         "back" => app.on_back
+        // "drop x y" then a line per file (see `picked_files`).
+        "drop" => match app.on_drop {
+            none => none
+            make => make(Dropped(picked_files(lines.skip(3).join("\n")), point))
+        }
         // "notifications number 0/1": what `notifications_allowed` or
         // `ask_notifications` asked for.
         "notifications" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {

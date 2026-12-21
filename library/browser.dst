@@ -2082,6 +2082,41 @@ fun on_key<M>(make: (String) -> M) -> Attribute<M> {
     Attribute.Event("keydown", Handler.Value(make))
 }
 
+// Files dropped on the element from the system (a file manager, the
+// desktop): `make` gets them, read whole, in the order given. While files
+// are dragged over it, the element has the class `dragging` (for a drop
+// zone's look). In a page a file has no path: `path` is "".
+fun on_drop<M>(make: (List<PickedFile>) -> M) -> Attribute<M> {
+    fun read(text: String) -> M {
+        make(picked_files(text))
+    }
+    Attribute.Event("drop", Handler.Value(read))
+}
+
+// A file the person gave the app: dropped on it (`on_drop`) or chosen in
+// a file dialog. Its name, without its folder; its bytes; its full path
+// where the system gives one (a desktop app's files; "" in a page and on
+// phones).
+class PickedFile {
+    name: String
+    bytes: Bytes
+    path: String = ""
+}
+
+// Files as the runtime and the page's script give them: a line each,
+// "name<TAB>path<TAB>bytes in base64".
+fun picked_files(text: String) -> List<PickedFile> {
+    fun file(line: String) -> PickedFile? {
+        parts = line.split("\t")
+        bytes = Bytes.from_base64(parts.get(2) ?? "")
+        if parts.length() < 3 {
+            return none
+        }
+        bytes? { PickedFile(parts.get(0) ?? "", bytes, parts.get(1) ?? "") } else { none }
+    }
+    text.split("\n").map(file).present()
+}
+
 // Stops the browser's own action for these keys, pressed on the element or
 // in it (`prevent_keys(["Mod+k"])`: no address bar search), as `on_key`
 // names them.

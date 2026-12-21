@@ -3460,6 +3460,60 @@ App(Size(0.0, 0.0), draw, update, canvas = Size(180.0, 320.0), canvas_grow = tru
 }
 
 #[test]
+fn files_dropped_on_a_widgets_app_in_a_page_are_read() {
+    if !tools() {
+        return;
+    }
+    let work = work("dropped");
+    std::fs::write(
+        work.join("dropped.dst"),
+        r##"from ui import App, Ui, Step, PickedFile, column, text
+
+enum Msg {
+    Dropped { files: List<PickedFile> }
+}
+
+fun shown(file: PickedFile) -> String {
+    "{file.name} ({file.bytes.length()} bytes, path '{file.path}')"
+}
+
+fun view(state: List<String>) -> Ui<Msg> {
+    column {
+        text("Dropped: {state.join(", ")}")
+    }
+}
+
+fun update(state: List<String>, message: Msg) -> Step<List<String>, Msg> {
+    match message {
+        Msg.Dropped { files } => Step(state + files.map(shown))
+    }
+}
+
+fun dropped(files: List<PickedFile>) -> Msg {
+    Msg.Dropped(files)
+}
+
+start: List<String> = []
+App(start, view, update, on_drop = dropped).start()
+"##,
+    )
+    .unwrap();
+    let shown = page(
+        &work,
+        "dropped.dst",
+        r#"[{"drop":[["a.txt","hello"],["b.png","1234567"]]}]"#,
+    );
+    assert!(shown[0].contains("Dropped: <"), "{}", shown[0]);
+    assert!(
+        shown[1].contains(
+            "Dropped: a.txt (5 bytes, path &#39;&#39;), b.png (7 bytes, path &#39;&#39;)"
+        ) || shown[1].contains("Dropped: a.txt (5 bytes, path ''), b.png (7 bytes, path '')"),
+        "{}",
+        shown[1]
+    );
+}
+
+#[test]
 fn a_widgets_page_feels_shares_and_keeps_secrets() {
     // `haptic` vibrates where the browser can, `share` opens its share
     // sheet with the files, and secrets are kept in local storage.

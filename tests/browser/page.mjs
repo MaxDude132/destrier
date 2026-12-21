@@ -444,6 +444,26 @@ for (const step of JSON.parse(stepsText)) {
     for (const listener of canvas.listeners.pointerdown ?? []) {
       listener({ target: canvas, clientX: x, clientY: y, button: 0, preventDefault() {} });
     }
+  } else if (step.drop !== undefined) {
+    // Files ([name, text] each) dropped on the element with `on_drop`, the
+    // first found, depth first.
+    const files = step.drop.map(([name, text]) => ({
+      name,
+      arrayBuffer: async () => new TextEncoder().encode(text).buffer,
+    }));
+    const zones = (node) =>
+      node.childNodes.flatMap((child) =>
+        child instanceof Element ? [...(child.listeners.drop ? [child] : []), ...zones(child)] : [],
+      );
+    const zone = zones(root)[0];
+    for (const listener of zone.listeners.drop) {
+      listener({
+        target: zone,
+        dataTransfer: { types: ["Files"], files },
+        preventDefault() {},
+        stopPropagation() {},
+      });
+    }
   } else if (step.check !== undefined) {
     // A click on the input at that index: a checkbox flips, a radio button
     // is chosen.
