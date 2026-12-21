@@ -303,3 +303,4 @@ A new version is the new executable copied over the old one, then `sudo systemct
 - The server is process 1 in its container (exec-form `CMD`), with more than 10 seconds to stop.
 - Migrations run with `migrate on open` or a `dst migrate` step before the new version starts.
 - `API_DOCS=off`, or `Server(docs = false)`, if the API's documentation should not be public.
+- Memory: the program runs one thread per core it may use (its container's CPU limit counts on Linux), and each thread keeps some memory of its own. On a plan with many cores and little traffic, `DESTRIER_THREADS=2` (or 4) keeps the server small; a page's renderers (`frontend = ...`) are at most 4 programs of one thread each, `DESTRIER_PAGE_RENDERERS` and `DESTRIER_PAGE_THREADS` change that.
