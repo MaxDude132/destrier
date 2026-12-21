@@ -11334,6 +11334,66 @@ static void *worker_main(void *argument) {
     return NULL;
 }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <sched.h>
+// The processors a cgroup's CPU limit (cgroup v2 `cpu.max`, v1
+// `cpu.cfs_quota_us` / `cpu.cfs_period_us`) lets the program use, rounded
+// up, or 0 when there is no limit.
+static long cgroup_processors(void) {
+    long long quota = -1, period = 0;
+    FILE *file = fopen("/sys/fs/cgroup/cpu.max", "r");
+    if (file != NULL) {
+        char first[32] = {0};
+        if (fscanf(file, "%31s %lld", first, &period) == 2 && strcmp(first, "max") != 0) {
+            quota = strtoll(first, NULL, 10);
+        }
+        fclose(file);
+    } else {
+        file = fopen("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r");
+        if (file != NULL) {
+            if (fscanf(file, "%lld", &quota) != 1) {
+                quota = -1;
+            }
+            fclose(file);
+        }
+        file = fopen("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r");
+        if (file != NULL) {
+            if (fscanf(file, "%lld", &period) != 1) {
+                period = 0;
+            }
+            fclose(file);
+        }
+    }
+    if (quota <= 0 || period <= 0) {
+        return 0;
+    }
+    return (long)((quota + period - 1) / period);
+}
+#endif
+
+// How many threads the pool gets when DESTRIER_THREADS does not say: the
+// processors this program may run on. A container sees every processor of
+// its host in `sysconf`; the ones it may use (its affinity) and its CPU
+// limit can be far fewer, and each thread keeps memory of its own (its
+// allocator's pages), so threads past those cost memory for nothing.
+static long usable_processors(void) {
+    long count = sysconf(_SC_NPROCESSORS_ONLN);
+#if defined(__linux__) && !defined(__ANDROID__)
+    cpu_set_t set;
+    if (sched_getaffinity(0, sizeof set, &set) == 0) {
+        long allowed = CPU_COUNT(&set);
+        if (allowed > 0 && (count <= 0 || allowed < count)) {
+            count = allowed;
+        }
+    }
+    long limit = cgroup_processors();
+    if (limit > 0 && (count <= 0 || limit < count)) {
+        count = limit;
+    }
+#endif
+    return count;
+}
+
 static void start_pool(void) {
     statistics = getenv("DESTRIER_STATS") != NULL;
     long count = 0;
@@ -11342,7 +11402,7 @@ static void start_pool(void) {
         count = strtol(wanted, NULL, 10);
     }
     if (count <= 0) {
-        count = sysconf(_SC_NPROCESSORS_ONLN);
+        count = usable_processors();
     }
     if (count <= 0) {
         count = 1;
