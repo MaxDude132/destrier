@@ -62,6 +62,10 @@ const NOT_UNDER_WINE: &[(&str, &str)] = &[
         "starts POSIX programs (sh, echo, ls), which Wine has not",
     ),
     (
+        "run/start_program.dst",
+        "starts POSIX programs (sh, cat, sleep), which Wine has not",
+    ),
+    (
         "run/stack_overflow.dst",
         "Wine keeps no room on a thread's stack for the handler",
     ),
@@ -139,6 +143,10 @@ const NOT_ON_IOS: &[(&str, &str)] = &[
     (
         "run/run_program.dst",
         "starts programs (echo, sh), which iOS has not and apps may not start",
+    ),
+    (
+        "run/start_program.dst",
+        "starts programs (sh, cat), which iOS has not and apps may not start",
     ),
 ];
 

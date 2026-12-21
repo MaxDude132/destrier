@@ -1,0 +1,4 @@
+// `Self` is only known in a shape.
+fun first(value: Self) -> Int {
+    1
+}

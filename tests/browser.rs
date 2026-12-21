@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+#[path = "support/websocket.rs"]
+mod websocket;
+
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
@@ -251,6 +254,75 @@ fn the_notes_page_talks_to_its_server() {
         shown[7].contains("could not add: 422"),
         "refused: {}",
         shown[7]
+    );
+}
+
+/// A page's websocket (the browser's own, through runtime/destrier.js):
+/// texts sent before it opened go out once it has, every event reaches
+/// `update`, and a socket that cannot connect ends with `Closed`.
+#[test]
+fn a_page_talks_on_a_websocket() {
+    if !tools() {
+        return;
+    }
+    let work = work("socket");
+    let base = websocket::serve();
+    std::fs::write(
+        work.join("talk.dst"),
+        format!(
+            r##"from ui import App, Ui, Step, SocketEvent, column, button, text, open_socket, send_socket, close_socket
+
+enum Msg {{
+    Join
+    Fail
+    Heard {{ event: SocketEvent }}
+}}
+
+fun view(heard: List<String>) -> Ui<Msg> {{
+    column {{
+        button("Join", on_click = Msg.Join)
+        button("Fail", on_click = Msg.Fail)
+        text(heard.join(", "))
+    }}
+}}
+
+fun update(heard: List<String>, message: Msg) -> Step<List<String>, Msg> {{
+    match message {{
+        Msg.Join => Step(heard, [open_socket("{base}/echo", Msg.Heard, protocols = ["talk"]), send_socket("{base}/echo", "hello")])
+        Msg.Fail => Step(heard, [open_socket("ws://127.0.0.1:1/nobody", Msg.Heard)])
+        Msg.Heard {{ event }} => match event {{
+            SocketEvent.Opened {{ protocol }} => Step(heard.append("opened {{protocol}}"))
+            SocketEvent.Received {{ text }} => if text == "hello" {{
+                Step(heard.append(text), [close_socket("{base}/echo")])
+            }} else {{
+                Step(heard.append(text))
+            }}
+            SocketEvent.ReceivedBytes {{ bytes }} => Step(heard)
+            SocketEvent.Closed {{ code, reason }} => Step(heard.append("closed {{code}}"))
+        }}
+    }}
+}}
+
+nothing: List<String> = []
+App(nothing, view, update).start()
+"##
+        ),
+    )
+    .unwrap();
+    let shown = page(
+        &work,
+        "talk.dst",
+        r#"[{"click":"Join","wait":500},{"click":"Fail","wait":1500}]"#,
+    );
+    assert!(
+        shown[1].contains("opened talk, auth: none, hello, closed 1000"),
+        "{}",
+        shown[1]
+    );
+    assert!(
+        shown[2].contains("closed 1000, closed 1006"),
+        "{}",
+        shown[2]
     );
 }
 
@@ -2590,6 +2662,59 @@ Page(0, view, update, run = [after(300, Msg.Tick)]).start()
     assert!(shown[0].contains("Ticks: 0"), "{shown:?}");
     assert!(
         shown[1].contains("Ticks: 1") || shown[1].contains("Ticks: 2"),
+        "{shown:?}"
+    );
+}
+
+/// A graphics app's websocket in a page (the requests of graphics.c, done
+/// by runtime/destrier.js with the browser's WebSocket).
+#[test]
+fn an_app_in_a_page_talks_on_a_websocket() {
+    if !tools() {
+        return;
+    }
+    let work = work("socket-app");
+    let base = websocket::serve();
+    std::fs::write(
+        work.join("talk.dst"),
+        format!(
+            r#"from graphics import App, Scene, Step, SocketEvent, scene, title, open_socket, send_socket, close_socket
+
+enum Msg {{
+    Heard {{ event: SocketEvent }}
+}}
+
+fun draw(heard: String) -> Scene<Msg> {{
+    scene {{}}
+}}
+
+fun update(heard: String, message: Msg) -> Step<String, Msg> {{
+    match message {{
+        Msg.Heard {{ event }} => {{
+            next = match event {{
+                SocketEvent.Opened {{ protocol }} => "{{heard}} opened {{protocol}}"
+                SocketEvent.Received {{ text }} => "{{heard}} {{text}}"
+                SocketEvent.ReceivedBytes {{ bytes }} => heard
+                SocketEvent.Closed {{ code, reason }} => "{{heard}} closed {{code}}"
+            }}
+            closing = match event {{
+                SocketEvent.Received {{ text }} => text == "hello"
+                _ => false
+            }}
+            Step(next, if closing {{ [title(next), close_socket("{base}/echo")] }} else {{ [title(next)] }})
+        }}
+    }}
+}}
+
+opening = [open_socket("{base}/echo", Msg.Heard, protocols = ["talk"]), send_socket("{base}/echo", "hello")]
+App("heard:", draw, update, run = opening).start()
+"#
+        ),
+    )
+    .unwrap();
+    let shown = app(&work, "talk.dst", r#"[{"sleep": 500}]"#);
+    assert!(
+        shown[1].starts_with("title heard: opened talk auth: none hello closed 1000 |"),
         "{shown:?}"
     );
 }

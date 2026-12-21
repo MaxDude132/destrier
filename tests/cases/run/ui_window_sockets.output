@@ -1,0 +1,10 @@
+closed 1006 (`/chat` is a path: in a window, `App(server = ...)` says where paths go)
+joining
+["open https://example.com/chat", "send https://example.com/chat hello"]
+open (chat)
+heard hi there
+heard 3 bytes
+leaving
+closed 1000 ()
+["open https://example.com/chat", "send https://example.com/chat hello", "close https://example.com/chat"]
+closed 1000 ()
