@@ -197,6 +197,14 @@ profile, upload it with Apple's Transporter app (or `xcrun altool`); with a
 development or ad hoc profile, install it on the devices the profile lists.
 A simulator app needs no signing (it is signed ad hoc).
 
+A free Apple account works for your own devices: add it in Xcode (Settings,
+Accounts), and run any app on your iPhone once with its Personal Team.
+Xcode then makes the identity (`Apple Development: …`) and a wildcard
+profile, "iOS Team Provisioning Profile: *", in
+`~/Library/Developer/Xcode/UserData/Provisioning Profiles`. Such a profile
+grants `TEAMID.*`, and the app is signed with its own id in place of the
+`*`, as Xcode does. A free profile lasts 7 days.
+
 ### Uploading to App Store Connect
 
 App Store Connect checks a few more things on each upload, which
