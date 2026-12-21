@@ -1,0 +1,43 @@
+// Files given to an app (spec items 250, 251): dropped on it, chosen in a
+// dialog to open files, saved through one, as a test sees them.
+from graphics import Color, App, Scene, Step, Dropped, open_files, save_file
+from browser import PickedFile
+
+enum Msg {
+    Open
+    Opened { files: List<PickedFile> }
+    Saved { done: Bool }
+    Drop { dropped: Dropped }
+}
+
+fun draw(log: List<String>) -> Scene<Msg> {
+    Scene(Color.hex("#000000"), [])
+}
+
+fun named(file: PickedFile) -> String {
+    "{file.name} ({file.bytes.length()})"
+}
+
+fun update(log: List<String>, message: Msg) -> Step<List<String>, Msg> {
+    match message {
+        Msg.Open => Step(log, [open_files(Msg.Opened, kinds = ["txt", "md"], many = true)])
+        Msg.Opened { files } => {
+            saving = save_file("all.txt", "joined".to_bytes(), Msg.Saved)
+            Step(log.append("opened {files.map(named)}"), if files.is_empty() { [] } else { [saving] })
+        }
+        Msg.Saved { done } => Step(log.append("saved {done}"))
+        Msg.Drop { dropped } => Step(log.append("dropped {dropped.files.map(named)} at {dropped.at.x},{dropped.at.y}"))
+    }
+}
+
+none_yet: List<String> = []
+app = App(none_yet, draw, update, on_drop = Msg.Drop)
+asked = app.test().send(Msg.Open)
+print(asked.dialogs_open())
+chosen = asked.choose_files([PickedFile("a.txt", "hello".to_bytes()), PickedFile("b.md", "#".to_bytes(), path = "/home/b.md")])
+print(chosen.dialogs_open())
+print(chosen.confirm_save().state)
+print(chosen.confirm_save(false).dialogs_open())
+print(asked.choose_files([]).state)
+print(app.test().drop([PickedFile("c.png", "png".to_bytes())], 3.0, 4.0).state)
+print(app.test().choose_files([]).state)
