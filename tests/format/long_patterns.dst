@@ -1,0 +1,12 @@
+enum Drawing {
+    Sprite { image: Text, x: Float, y: Float, width: Float, height: Float, tint: Text, smooth: Bool, flip_x: Bool }
+    Dot { x: Float, y: Float }
+}
+
+fun describe(drawing: Drawing) -> Text {
+    match drawing {
+        Drawing.Sprite { image, x, y, width, height, tint, smooth, flip_x } => "{image} {x} {y} {width} {height} {tint}"
+        Drawing.Sprite { image, x, y, width, height, tint, smooth: true, flip_x: false, .. } => image
+        Drawing.Dot { x, y } => "{x} {y}"
+    }
+}
