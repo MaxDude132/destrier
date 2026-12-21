@@ -14063,6 +14063,9 @@ typedef struct BgProcess {
     HANDLE process;
     HANDLE input;
     HANDLE pipes[2];
+    // The signal a POSIX system would have sent for `stop` (15) or `kill`
+    // (9), so that `wait` tells a stopped program the same way; 0 if none.
+    int stopped_by;
 #else
     pid_t child;
     int input;
@@ -14813,8 +14816,10 @@ String *destrier_process_control(int64_t number_word, String *operation, String 
     }
     if (strcmp(what, "stop") == 0 || strcmp(what, "kill") == 0) {
         // Windows has no polite stop for a program without a window.
-        if (process->answer == NULL) {
-            TerminateProcess(process->process, 1);
+        if (process->answer == NULL &&
+            WaitForSingleObject(process->process, 0) == WAIT_TIMEOUT &&
+            TerminateProcess(process->process, 1)) {
+            process->stopped_by = strcmp(what, "stop") == 0 ? 15 : 9;
         }
         return string_from_c("");
     }
@@ -14836,12 +14841,18 @@ String *destrier_process_control(int64_t number_word, String *operation, String 
         GetExitCodeProcess(process->process, &code);
         CloseHandle(process->process);
         char message[320] = "";
-        if (code != 0) {
-            snprintf(message, sizeof message, "%.256s exited with code %d", process->program,
-                     (int)code);
-        }
         pthread_mutex_lock(&process->lock);
-        bg_answer(process, code == 0 ? "ok" : "exited", (int)code, message);
+        if (process->stopped_by != 0) {
+            snprintf(message, sizeof message, "%.256s was stopped by signal %d",
+                     process->program, process->stopped_by);
+            bg_answer(process, "signal", process->stopped_by, message);
+        } else {
+            if (code != 0) {
+                snprintf(message, sizeof message, "%.256s exited with code %d",
+                         process->program, (int)code);
+            }
+            bg_answer(process, code == 0 ? "ok" : "exited", (int)code, message);
+        }
         pthread_mutex_unlock(&process->lock);
     }
     return destrier_string_new(process->answer, (int64_t)process->answer_length);
