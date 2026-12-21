@@ -2830,10 +2830,18 @@ static const char *web_language_cookie(const char *cookies, size_t *length) {
 
 // Renderers kept running (DESTRIER_PAGE_RENDER=?serve, see runtime.c,
 // page_serve): each renders one request at a time, and a request waits for
-// one to be free. They start when pages are first asked for, up to one per
-// thread of the program (at least two): starting a program per request cost
-// more than the rendering itself (loading it, its HTTP library, a new
-// connection to this server), and as many programs as requests in progress.
+// one to be free. They start when pages are first asked for, up to
+// DESTRIER_PAGE_RENDERERS of them (by default one per thread of the
+// program, at least two and at most WEB_RENDERERS_MOST): starting a program
+// per request cost more than the rendering itself (loading it, its HTTP
+// library, a new connection to this server), and as many programs as
+// requests in progress.
+//
+// Each renderer runs on DESTRIER_PAGE_THREADS threads (1 by default): the
+// server already renders several pages at once with several renderers, one
+// thread renders a page fastest (no hand-offs), and every thread of a
+// program keeps memory of its own. A renderer with the server's thread
+// count took 23 MB on 32 threads and 28 MB on 128, against 12 MB on one.
 typedef struct {
     pid_t pid;  // 0 when there is none, -1 while it starts
     int to;     // its standard input
@@ -2845,6 +2853,19 @@ typedef struct {
 // A renderer left without a request for this long stops, so that a site
 // whose visitors went away gives the memory back.
 #define WEB_RENDERER_REST_SECONDS 60
+
+// The most renderers kept by default (DESTRIER_PAGE_RENDERERS sets another
+// number): past this, more renderers gain little (each renders a page in a
+// few milliseconds) and cost a program's memory each.
+#define WEB_RENDERERS_MOST 4
+
+// A positive whole number from the environment variable `name`, or
+// `otherwise`.
+static int web_setting(const char *name, int otherwise) {
+    const char *text = getenv(name);
+    long value = text != NULL ? strtol(text, NULL, 10) : 0;
+    return value > 0 && value < 4096 ? (int)value : otherwise;
+}
 
 static WebRenderer *web_renderers = NULL;
 static int web_renderer_most = 0;
@@ -2874,7 +2895,8 @@ static bool web_renderer_start(WebRenderer *renderer) {
     char *current = GetEnvironmentStringsA();
     WebText block = {0};
     for (char *entry = current; entry != NULL && *entry != '\0'; entry += strlen(entry) + 1) {
-        if (strncmp(entry, "DESTRIER_PAGE_", 14) != 0) {
+        if (strncmp(entry, "DESTRIER_PAGE_", 14) != 0 &&
+            strncmp(entry, "DESTRIER_THREADS=", 17) != 0) {
             web_add(&block, entry, strlen(entry) + 1);
         }
     }
@@ -2883,6 +2905,7 @@ static bool web_renderer_start(WebRenderer *renderer) {
     }
     web_add_format(&block, "DESTRIER_PAGE_RENDER=?serve%c", 0);
     web_add_format(&block, "DESTRIER_PAGE_BASE=%s%c", web_base, 0);
+    web_add_format(&block, "DESTRIER_THREADS=%d%c", web_setting("DESTRIER_PAGE_THREADS", 1), 0);
     web_add_format(&block, "DESTRIER_PAGE_ANSWERS=%llu%c",
                    (unsigned long long)(uintptr_t)out_write, 0);
     web_add(&block, "", 1);
@@ -2940,17 +2963,21 @@ static bool web_renderer_start(WebRenderer *renderer) {
     while (environ[count] != NULL) {
         count++;
     }
-    char **environment = calloc(count + 3, sizeof(char *));
+    char **environment = calloc(count + 4, sizeof(char *));
     size_t used = 0;
     for (size_t index = 0; index < count; index++) {
-        if (strncmp(environ[index], "DESTRIER_PAGE_", 14) != 0) {
+        if (strncmp(environ[index], "DESTRIER_PAGE_", 14) != 0 &&
+            strncmp(environ[index], "DESTRIER_THREADS=", 17) != 0) {
             environment[used++] = environ[index];
         }
     }
     char base[sizeof web_base + 32];
     snprintf(base, sizeof base, "DESTRIER_PAGE_BASE=%s", web_base);
+    char threads[48];
+    snprintf(threads, sizeof threads, "DESTRIER_THREADS=%d", web_setting("DESTRIER_PAGE_THREADS", 1));
     environment[used++] = "DESTRIER_PAGE_RENDER=?serve";
     environment[used++] = base;
+    environment[used++] = threads;
     environment[used] = NULL;
     int in[2], out[2];
     if (pipe(in) != 0) {
@@ -3016,7 +3043,8 @@ static void web_renderer_stop(WebRenderer *renderer) {
 static WebRenderer *web_renderer_take(void) {
     pthread_mutex_lock(&web_renderer_lock);
     if (web_renderers == NULL) {
-        web_renderer_most = thread_count > 2 ? thread_count : 2;
+        int most = thread_count < WEB_RENDERERS_MOST ? thread_count : WEB_RENDERERS_MOST;
+        web_renderer_most = web_setting("DESTRIER_PAGE_RENDERERS", most > 2 ? most : 2);
         web_renderers = calloc((size_t)web_renderer_most, sizeof(WebRenderer));
     }
     for (;;) {

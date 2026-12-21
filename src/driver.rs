@@ -867,6 +867,7 @@ impl Uses {
             redis: [
                 "destrier_redis_run",
                 "destrier_redis_listen",
+                "destrier_redis_follow",
                 "destrier_redis_subscribe",
             ]
             .iter()

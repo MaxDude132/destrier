@@ -115,6 +115,9 @@ enum {
     GRAPHICS_LAMP = 31,       // model color(3) intensity range
     GRAPHICS_QUIT = 100,
     GRAPHICS_TITLE = 101,     // count bytes(count)
+    GRAPHICS_WINDOW = 102,    // count bytes(count) count bytes(count) width height count
+                              // numbers(count): another window (id, title, size, draw
+                              // list), drawn apart (see `Other windows`)
 };
 
 // Floats per vertex: the position in clip space (x y z w), the color (r g b
@@ -3297,6 +3300,21 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
         case GRAPHICS_QUIT:
             frame->quit = 1;
             break;
+        case GRAPHICS_WINDOW: {
+            // Another window's part: not this frame's.
+            for (int text = 0; text < 2; text++) {
+                GRAPHICS_NEED(1);
+                int64_t count = (int64_t)list[at];
+                GRAPHICS_NEED(1 + count);
+                at += 1 + count;
+            }
+            GRAPHICS_NEED(3);
+            int64_t count = (int64_t)list[at + 2];
+            at += 3;
+            GRAPHICS_NEED(count);
+            at += count;
+            break;
+        }
         case GRAPHICS_TITLE: {
             GRAPHICS_NEED(1);
             int64_t count = (int64_t)list[at];
@@ -4051,6 +4069,7 @@ static struct {
     void (*DestroySurface)(void *surface);
     bool (*SetWindowIcon)(SDLWindow *window, void *surface);
     bool (*ShowWindow)(SDLWindow *window);
+    uint32_t (*GetWindowID)(SDLWindow *window);
     // On phones: the on-screen keyboard follows the focused text field, and
     // links open in the system's browser.
     bool (*StopTextInput)(SDLWindow *window);
@@ -4222,6 +4241,7 @@ static void graphics_load_sdl(void) {
     *(void **)&sdl.DestroySurface = dlsym(library, "SDL_DestroySurface");
     *(void **)&sdl.SetWindowIcon = dlsym(library, "SDL_SetWindowIcon");
     *(void **)&sdl.ShowWindow = dlsym(library, "SDL_ShowWindow");
+    *(void **)&sdl.GetWindowID = dlsym(library, "SDL_GetWindowID");
     *(void **)&sdl.StopTextInput = dlsym(library, "SDL_StopTextInput");
     *(void **)&sdl.OpenURL = dlsym(library, "SDL_OpenURL");
     *(void **)&sdl.GetWindowSafeArea = dlsym(library, "SDL_GetWindowSafeArea");
@@ -6620,8 +6640,762 @@ static bool graphics_android_call(const char *method, const char *signature, ...
 }
 #endif
 
+// ----- Desktop notifications (`notify_at`) -----------------------------------------
+//
+// On the desktop a notification is the system's own: a D-Bus
+// `org.freedesktop.Notifications` call on Linux (libdbus, loaded when first
+// needed), the notification area's balloon on Windows (shown as a toast on
+// Windows 10 and later), and on macOS the UserNotifications framework in a
+// bundled app (scheduled by the system: it shows when the app is closed
+// too), `osascript`'s `display notification` for a program run outside an
+// app bundle (`dst run`). Linux, Windows and a program outside a bundle keep
+// the notifications asked for here, and show each when due, while the app
+// runs. DESTRIER_NOTIFY_CAPTURE names a file that gets a line for each shown
+// ("shown id<TAB>title<TAB>body") and closed ("closed id") instead (tests).
+
+#if !defined(__ANDROID__) && !defined(DESTRIER_IOS) && !defined(DESTRIER_WEB)
+
+typedef struct GraphicsNotice {
+    char *id;
+    long long at;  // nanoseconds since 1970
+    char *title;
+    char *body;
+} GraphicsNotice;
+
+// Asked for and not shown yet.
+static GraphicsNotice *graphics_notices = NULL;
+static size_t graphics_notice_count = 0;
+// Shown: the id, and the system's number for it (to replace or close it).
+typedef struct GraphicsShownNotice {
+    char *id;
+    uint32_t handle;
+} GraphicsShownNotice;
+static GraphicsShownNotice *graphics_shown_notices = NULL;
+static size_t graphics_shown_notice_count = 0;
+// The app's title, as the notifications' sender.
+static char graphics_notice_app[256] = "Destrier";
+
+static long long graphics_wall_now(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    return (long long)now.tv_sec * 1000000000LL + (long long)now.tv_nsec;
+}
+
+static const char *graphics_notice_capture(void) {
+    const char *capture = getenv("DESTRIER_NOTIFY_CAPTURE");
+    return capture != NULL && capture[0] != '\0' ? capture : NULL;
+}
+
+#if !defined(__APPLE__) && !defined(DESTRIER_WINDOWS)
+// libdbus, by its stable C API (declared here: no headers needed).
+static struct {
+    bool tried;
+    void *connection;
+    void (*error_init)(void *error);
+    void (*error_free)(void *error);
+    void *(*bus_get)(int bus, void *error);
+    void *(*message_new_method_call)(const char *destination, const char *path,
+                                     const char *interface, const char *method);
+    void (*message_iter_init_append)(void *message, void *iter);
+    bool (*message_iter_append_basic)(void *iter, int type, const void *value);
+    bool (*message_iter_open_container)(void *iter, int type, const char *signature, void *sub);
+    bool (*message_iter_close_container)(void *iter, void *sub);
+    void *(*connection_send_with_reply_and_block)(void *connection, void *message, int timeout,
+                                                  void *error);
+    bool (*message_get_args)(void *message, void *error, int first_type, ...);
+    void (*message_unref)(void *message);
+} graphics_dbus;
+
+// The session bus, or NULL when there is none (no desktop session).
+static void *graphics_dbus_connection(void) {
+    if (graphics_dbus.tried) {
+        return graphics_dbus.connection;
+    }
+    graphics_dbus.tried = true;
+    void *library = dlopen("libdbus-1.so.3", RTLD_NOW | RTLD_LOCAL);
+    if (library == NULL) {
+        return NULL;
+    }
+#define GRAPHICS_DBUS(field, name)                                \
+    *(void **)&graphics_dbus.field = dlsym(library, "dbus_" name); \
+    if (graphics_dbus.field == NULL) {                            \
+        return NULL;                                              \
+    }
+    GRAPHICS_DBUS(error_init, "error_init")
+    GRAPHICS_DBUS(error_free, "error_free")
+    GRAPHICS_DBUS(bus_get, "bus_get")
+    GRAPHICS_DBUS(message_new_method_call, "message_new_method_call")
+    GRAPHICS_DBUS(message_iter_init_append, "message_iter_init_append")
+    GRAPHICS_DBUS(message_iter_append_basic, "message_iter_append_basic")
+    GRAPHICS_DBUS(message_iter_open_container, "message_iter_open_container")
+    GRAPHICS_DBUS(message_iter_close_container, "message_iter_close_container")
+    GRAPHICS_DBUS(connection_send_with_reply_and_block, "connection_send_with_reply_and_block")
+    GRAPHICS_DBUS(message_get_args, "message_get_args")
+    GRAPHICS_DBUS(message_unref, "message_unref")
+#undef GRAPHICS_DBUS
+    // DBusError is four words; DBusMessageIter some fourteen.
+    void *error[8] = {0};
+    graphics_dbus.error_init(error);
+    graphics_dbus.connection = graphics_dbus.bus_get(0, error);  // DBUS_BUS_SESSION
+    graphics_dbus.error_free(error);
+    return graphics_dbus.connection;
+}
+
+// Calls `method` of the notifications server, with `fill` adding the
+// arguments; gives the reply (unref it) or NULL.
+static void *graphics_dbus_call(const char *method, void (*fill)(void *iter, void *context),
+                                void *context) {
+    void *connection = graphics_dbus_connection();
+    if (connection == NULL) {
+        return NULL;
+    }
+    void *message = graphics_dbus.message_new_method_call(
+        "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications", method);
+    if (message == NULL) {
+        return NULL;
+    }
+    if (fill != NULL) {
+        void *iter[32] = {0};
+        graphics_dbus.message_iter_init_append(message, iter);
+        fill(iter, context);
+    }
+    void *error[8] = {0};
+    graphics_dbus.error_init(error);
+    void *reply =
+        graphics_dbus.connection_send_with_reply_and_block(connection, message, 2000, error);
+    graphics_dbus.error_free(error);
+    graphics_dbus.message_unref(message);
+    return reply;
+}
+
+typedef struct GraphicsDbusNotice {
+    const char *title;
+    const char *body;
+    uint32_t replaces;
+} GraphicsDbusNotice;
+
+// Notify(app_name s, replaces_id u, app_icon s, summary s, body s,
+// actions as, hints a{sv}, expire_timeout i).
+static void graphics_dbus_notify_arguments(void *iter, void *context) {
+    GraphicsDbusNotice *notice = context;
+    const char *app = graphics_notice_app;
+    const char *icon = "";
+    int32_t timeout = -1;
+    graphics_dbus.message_iter_append_basic(iter, 's', &app);
+    graphics_dbus.message_iter_append_basic(iter, 'u', &notice->replaces);
+    graphics_dbus.message_iter_append_basic(iter, 's', &icon);
+    graphics_dbus.message_iter_append_basic(iter, 's', &notice->title);
+    graphics_dbus.message_iter_append_basic(iter, 's', &notice->body);
+    void *actions[32] = {0};
+    graphics_dbus.message_iter_open_container(iter, 'a', "s", actions);
+    graphics_dbus.message_iter_close_container(iter, actions);
+    void *hints[32] = {0};
+    graphics_dbus.message_iter_open_container(iter, 'a', "{sv}", hints);
+    graphics_dbus.message_iter_close_container(iter, hints);
+    graphics_dbus.message_iter_append_basic(iter, 'i', &timeout);
+}
+
+static void graphics_dbus_close_arguments(void *iter, void *context) {
+    graphics_dbus.message_iter_append_basic(iter, 'u', context);
+}
+#endif
+
+#ifdef __APPLE__
+// macOS: the Objective-C runtime and UserNotifications, loaded when first
+// needed (programs are not linked with them).
+typedef void *GraphicsObject;
+static struct {
+    bool tried;
+    bool bundled;  // in an app bundle: UserNotifications works
+    GraphicsObject (*get_class)(const char *name);
+    void *(*selector)(const char *name);
+    void *send;  // objc_msgSend, cast per call
+    GraphicsObject (*allocate_class)(GraphicsObject super, const char *name, size_t extra);
+    bool (*add_method)(GraphicsObject cls, void *selector, void *implementation,
+                       const char *types);
+    void (*register_class)(GraphicsObject cls);
+    void *global_block;  // _NSConcreteGlobalBlock
+    GraphicsObject center;
+} graphics_objc;
+
+#define GRAPHICS_MSG(type) ((type)graphics_objc.send)
+
+static GraphicsObject graphics_objc_text(const char *text) {
+    return GRAPHICS_MSG(GraphicsObject (*)(GraphicsObject, void *, const char *))(
+        graphics_objc.get_class("NSString"), graphics_objc.selector("stringWithUTF8String:"), text);
+}
+
+// A block as clang lays one out: a global block (it keeps nothing), so the
+// runtime calls it as it is and copies it for nothing.
+typedef struct GraphicsBlock {
+    void *isa;
+    int flags;
+    int reserved;
+    void *invoke;
+    const struct GraphicsBlockDescriptor *descriptor;
+} GraphicsBlock;
+
+typedef struct GraphicsBlockDescriptor {
+    unsigned long reserved;
+    unsigned long size;
+} GraphicsBlockDescriptor;
+
+static const GraphicsBlockDescriptor graphics_block_descriptor = {0, sizeof(GraphicsBlock)};
+
+static GraphicsBlock graphics_block(void *invoke) {
+    // BLOCK_IS_GLOBAL.
+    return (GraphicsBlock){graphics_objc.global_block, 1 << 28, 0, invoke,
+                           &graphics_block_descriptor};
+}
+
+// The tickets of `notifications_allowed` and `ask_notifications` waiting
+// for the system's answer, oldest first (they are answered in order).
+static long long graphics_notice_tickets[64];
+static size_t graphics_notice_ticket_count = 0;
+static pthread_mutex_t graphics_notice_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void graphics_notice_answer(bool allowed) {
+    pthread_mutex_lock(&graphics_notice_lock);
+    if (graphics_notice_ticket_count == 0) {
+        pthread_mutex_unlock(&graphics_notice_lock);
+        return;
+    }
+    long long ticket = graphics_notice_tickets[0];
+    memmove(graphics_notice_tickets, graphics_notice_tickets + 1,
+            sizeof(long long) * --graphics_notice_ticket_count);
+    pthread_mutex_unlock(&graphics_notice_lock);
+    char *event = malloc(64);
+    snprintf(event, 64, "notifications\n%lld\n%d", ticket, allowed ? 1 : 0);
+    graphics_answer_later(event);
+}
+
+static void graphics_notice_granted(GraphicsBlock *block, bool granted, GraphicsObject problem) {
+    (void)block;
+    (void)problem;
+    graphics_notice_answer(granted);
+}
+
+static void graphics_notice_settings(GraphicsBlock *block, GraphicsObject settings) {
+    (void)block;
+    // Authorized, provisional or ephemeral.
+    long status = GRAPHICS_MSG(long (*)(GraphicsObject, void *))(
+        settings, graphics_objc.selector("authorizationStatus"));
+    graphics_notice_answer(status >= 2 && status <= 4);
+}
+
+static GraphicsBlock graphics_granted_block;
+static GraphicsBlock graphics_settings_block;
+
+// The center's delegate shows notifications while the app is in front too
+// (as a list entry, a banner and a sound); without it macOS keeps them
+// quiet then.
+static void graphics_notice_present(GraphicsObject self, void *selector, GraphicsObject center,
+                                    GraphicsObject notification, GraphicsBlock *done) {
+    (void)self;
+    (void)selector;
+    (void)center;
+    (void)notification;
+    ((void (*)(GraphicsBlock *, unsigned long))done->invoke)(done, 2 | 8 | 16);
+}
+
+static bool graphics_objc_load(void) {
+    if (graphics_objc.tried) {
+        return graphics_objc.center != NULL;
+    }
+    graphics_objc.tried = true;
+    void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW | RTLD_GLOBAL);
+    void *foundation = dlopen("/System/Library/Frameworks/Foundation.framework/Foundation",
+                              RTLD_NOW | RTLD_GLOBAL);
+    void *notifications = dlopen(
+        "/System/Library/Frameworks/UserNotifications.framework/UserNotifications",
+        RTLD_NOW | RTLD_GLOBAL);
+    if (objc == NULL || foundation == NULL) {
+        return false;
+    }
+    *(void **)&graphics_objc.get_class = dlsym(objc, "objc_getClass");
+    *(void **)&graphics_objc.selector = dlsym(objc, "sel_registerName");
+    graphics_objc.send = dlsym(objc, "objc_msgSend");
+    *(void **)&graphics_objc.allocate_class = dlsym(objc, "objc_allocateClassPair");
+    *(void **)&graphics_objc.add_method = dlsym(objc, "class_addMethod");
+    *(void **)&graphics_objc.register_class = dlsym(objc, "objc_registerClassPair");
+    graphics_objc.global_block = dlsym(RTLD_DEFAULT, "_NSConcreteGlobalBlock");
+    if (graphics_objc.get_class == NULL || graphics_objc.selector == NULL ||
+        graphics_objc.send == NULL || graphics_objc.allocate_class == NULL ||
+        graphics_objc.add_method == NULL || graphics_objc.register_class == NULL ||
+        graphics_objc.global_block == NULL) {
+        return false;
+    }
+    // Only an app bundle (with its identifier) may use UserNotifications:
+    // elsewhere its center throws.
+    GraphicsObject bundle = GRAPHICS_MSG(GraphicsObject (*)(GraphicsObject, void *))(
+        graphics_objc.get_class("NSBundle"), graphics_objc.selector("mainBundle"));
+    GraphicsObject identifier =
+        bundle == NULL ? NULL
+                       : GRAPHICS_MSG(GraphicsObject (*)(GraphicsObject, void *))(
+                             bundle, graphics_objc.selector("bundleIdentifier"));
+    GraphicsObject path =
+        bundle == NULL ? NULL
+                       : GRAPHICS_MSG(GraphicsObject (*)(GraphicsObject, void *))(
+                             bundle, graphics_objc.selector("bundlePath"));
+    bool app = path != NULL &&
+               GRAPHICS_MSG(bool (*)(GraphicsObject, void *, GraphicsObject))(
+                   path, graphics_objc.selector("hasSuffix:"), graphics_objc_text(".app"));
+    GraphicsObject center_class = graphics_objc.get_class("UNUserNotificationCenter");
+    if (notifications == NULL || identifier == NULL || !app || center_class == NULL) {
+        return false;
+    }
+    graphics_objc.bundled = true;
+    graphics_objc.center = GRAPHICS_MSG(GraphicsObject (*)(GraphicsObject, void *))(
+        center_class, graphics_objc.selector("currentNotificationCenter"));
+    graphics_granted_block = graphics_block((void *)graphics_notice_granted);
+    graphics_settings_block = graphics_block((void *)graphics_notice_settings);
+    GraphicsObject delegate_class = graphics_objc.allocate_class(
+        graphics_objc.get_class("NSObject"), "DestrierNotificationDelegate", 0);
+    if (delegate_class != NULL) {
+        graphics_objc.add_method(
+            delegate_class,
+            graphics_objc.selector(
+                "userNotificationCenter:willPresentNotification:withCompletionHandler:"),
+            (void *)graphics_notice_present, "v@:@@@?");
+        graphics_objc.register_class(delegate_class);
+        GraphicsObject delegate = GRAPHICS_MSG(GraphicsObject (*)(GraphicsObject, void *))(
+            delegate_class, graphics_objc.selector("new"));
+        // Kept for good: the center holds its delegate weakly.
+        GRAPHICS_MSG(void (*)(GraphicsObject, void *, GraphicsObject))(
+            graphics_objc.center, graphics_objc.selector("setDelegate:"), delegate);
+    }
+    return graphics_objc.center != NULL;
+}
+
+static GraphicsObject graphics_objc_pool(void) {
+    GraphicsObject pool = GRAPHICS_MSG(GraphicsObject (*)(GraphicsObject, void *))(
+        graphics_objc.get_class("NSAutoreleasePool"), graphics_objc.selector("new"));
+    return pool;
+}
+
+static void graphics_objc_drain(GraphicsObject pool) {
+    GRAPHICS_MSG(void (*)(GraphicsObject, void *))(pool, graphics_objc.selector("drain"));
+}
+
+// A bundled app's notification, scheduled by the system.
+static void graphics_bundled_notify(const char *id, long long at, const char *title,
+                                    const char *body) {
+    GraphicsObject pool = graphics_objc_pool();
+    GraphicsObject content = GRAPHICS_MSG(GraphicsObject (*)(GraphicsObject, void *))(
+        graphics_objc.get_class("UNMutableNotificationContent"), graphics_objc.selector("new"));
+    GRAPHICS_MSG(void (*)(GraphicsObject, void *, GraphicsObject))(
+        content, graphics_objc.selector("setTitle:"), graphics_objc_text(title));
+    GRAPHICS_MSG(void (*)(GraphicsObject, void *, GraphicsObject))(
+        content, graphics_objc.selector("setBody:"), graphics_objc_text(body));
+    GRAPHICS_MSG(void (*)(GraphicsObject, void *, GraphicsObject))(
+        content, graphics_objc.selector("setSound:"),
+        GRAPHICS_MSG(GraphicsObject (*)(GraphicsObject, void *))(
+            graphics_objc.get_class("UNNotificationSound"),
+            graphics_objc.selector("defaultSound")));
+    double seconds = (double)(at - graphics_wall_now()) / 1e9;
+    // Due already: shown now (no trigger).
+    GraphicsObject trigger =
+        seconds < 1 ? NULL
+                    : GRAPHICS_MSG(GraphicsObject (*)(GraphicsObject, void *, double, bool))(
+                          graphics_objc.get_class("UNTimeIntervalNotificationTrigger"),
+                          graphics_objc.selector("triggerWithTimeInterval:repeats:"), seconds,
+                          false);
+    GraphicsObject request =
+        GRAPHICS_MSG(GraphicsObject (*)(GraphicsObject, void *, GraphicsObject, GraphicsObject,
+                                        GraphicsObject))(
+            graphics_objc.get_class("UNNotificationRequest"),
+            graphics_objc.selector("requestWithIdentifier:content:trigger:"),
+            graphics_objc_text(id), content, trigger);
+    GRAPHICS_MSG(void (*)(GraphicsObject, void *, GraphicsObject, void *))(
+        graphics_objc.center, graphics_objc.selector("addNotificationRequest:withCompletionHandler:"),
+        request, NULL);
+    GRAPHICS_MSG(void (*)(GraphicsObject, void *))(content, graphics_objc.selector("release"));
+    graphics_objc_drain(pool);
+}
+
+static void graphics_bundled_unnotify(const char *id) {
+    GraphicsObject pool = graphics_objc_pool();
+    GraphicsObject ids = GRAPHICS_MSG(GraphicsObject (*)(GraphicsObject, void *, GraphicsObject))(
+        graphics_objc.get_class("NSArray"), graphics_objc.selector("arrayWithObject:"),
+        graphics_objc_text(id));
+    GRAPHICS_MSG(void (*)(GraphicsObject, void *, GraphicsObject))(
+        graphics_objc.center,
+        graphics_objc.selector("removePendingNotificationRequestsWithIdentifiers:"), ids);
+    GRAPHICS_MSG(void (*)(GraphicsObject, void *, GraphicsObject))(
+        graphics_objc.center,
+        graphics_objc.selector("removeDeliveredNotificationsWithIdentifiers:"), ids);
+    graphics_objc_drain(pool);
+}
+
+// AppleScript's quoted text: `"` and `\` escaped.
+static char *graphics_applescript_text(const char *text) {
+    size_t length = strlen(text);
+    char *quoted = malloc(length * 2 + 3);
+    size_t at = 0;
+    quoted[at++] = '"';
+    for (size_t index = 0; index < length; index++) {
+        if (text[index] == '"' || text[index] == '\\') {
+            quoted[at++] = '\\';
+        }
+        quoted[at++] = text[index];
+    }
+    quoted[at++] = '"';
+    quoted[at] = '\0';
+    return quoted;
+}
+#endif
+
+#ifdef DESTRIER_WINDOWS
+static wchar_t *graphics_wide(const char *text) {
+    int count = MultiByteToWideChar(CP_UTF8, 0, text, -1, NULL, 0);
+    wchar_t *wide = malloc(sizeof(wchar_t) * (size_t)(count > 0 ? count : 1));
+    if (count <= 0 || MultiByteToWideChar(CP_UTF8, 0, text, -1, wide, count) <= 0) {
+        wide[0] = 0;
+    }
+    return wide;
+}
+
+// The app's icon in the notification area, added with the first
+// notification (its balloon is the notification) and taken away as the app
+// ends.
+static bool graphics_tray_added = false;
+
+static void graphics_tray_icon(NOTIFYICONDATAW *data) {
+    memset(data, 0, sizeof *data);
+    data->cbSize = sizeof *data;
+    data->hWnd = graphics_window != NULL
+                     ? (HWND)sdl.GetPointerProperty(sdl.GetWindowProperties(graphics_window),
+                                                    "SDL.window.win32.hwnd", NULL)
+                     : NULL;
+    data->uID = 1;
+}
+
+static void graphics_tray_remove(void) {
+    if (graphics_tray_added) {
+        NOTIFYICONDATAW data;
+        graphics_tray_icon(&data);
+        Shell_NotifyIconW(NIM_DELETE, &data);
+        graphics_tray_added = false;
+    }
+}
+#endif
+
+// Shows a notification now; gives the system's number for it (0 when it
+// has none, or when it could not be shown).
+static uint32_t graphics_notice_show(const char *id, const char *title, const char *body,
+                                     uint32_t replaces) {
+    const char *capture = graphics_notice_capture();
+    if (capture != NULL) {
+        FILE *file = fopen(capture, "a");
+        if (file != NULL) {
+            fprintf(file, "shown %s\t%s\t%s\n", id, title, body);
+            fclose(file);
+        }
+        return 1;
+    }
+#if defined(__APPLE__)
+    (void)replaces;
+    (void)id;
+    char *quoted_body = graphics_applescript_text(body);
+    char *quoted_title = graphics_applescript_text(title);
+    char *script = malloc(strlen(quoted_body) + strlen(quoted_title) + 64);
+    sprintf(script, "display notification %s with title %s", quoted_body, quoted_title);
+    char *arguments[] = {"osascript", "-e", script, NULL};
+    extern char **environ;
+    pid_t child;
+    if (posix_spawnp(&child, arguments[0], NULL, NULL, arguments, environ) == 0) {
+        pthread_t reaper;
+        pid_t *kept = malloc(sizeof(pid_t));
+        *kept = child;
+        if (pthread_create(&reaper, NULL, graphics_reap, kept) == 0) {
+            pthread_detach(reaper);
+        } else {
+            free(kept);
+        }
+    }
+    free(script);
+    free(quoted_title);
+    free(quoted_body);
+    return 0;
+#elif defined(DESTRIER_WINDOWS)
+    (void)id;
+    (void)replaces;
+    NOTIFYICONDATAW data;
+    graphics_tray_icon(&data);
+    if (data.hWnd == NULL) {
+        return 0;
+    }
+    if (!graphics_tray_added) {
+        data.uFlags = NIF_ICON | NIF_TIP;
+        // The program's icon (resource 1, from `dst bundle`), else the
+        // system's for applications (IDI_APPLICATION, 32512). (user32's
+        // LoadIconW: windows.h leaves it out here, NOUSER.)
+        HICON(WINAPI * load_icon)(HINSTANCE, LPCWSTR) = (HICON(WINAPI *)(HINSTANCE, LPCWSTR))(
+            void *)GetProcAddress(LoadLibraryA("user32.dll"), "LoadIconW");
+        if (load_icon != NULL) {
+            data.hIcon = load_icon(GetModuleHandleW(NULL), (LPCWSTR)(uintptr_t)1);
+            if (data.hIcon == NULL) {
+                data.hIcon = load_icon(NULL, (LPCWSTR)(uintptr_t)32512);
+            }
+        }
+        wchar_t *tip = graphics_wide(graphics_notice_app);
+        wcsncpy(data.szTip, tip, sizeof data.szTip / sizeof(wchar_t) - 1);
+        free(tip);
+        graphics_tray_added = Shell_NotifyIconW(NIM_ADD, &data) != FALSE;
+        data.uFlags = 0;
+    }
+    data.uFlags = NIF_INFO;
+    wchar_t *wide_title = graphics_wide(title);
+    wchar_t *wide_body = graphics_wide(body);
+    wcsncpy(data.szInfoTitle, wide_title, sizeof data.szInfoTitle / sizeof(wchar_t) - 1);
+    wcsncpy(data.szInfo, wide_body[0] != 0 ? wide_body : L" ",
+            sizeof data.szInfo / sizeof(wchar_t) - 1);
+    data.dwInfoFlags = NIIF_INFO;
+    Shell_NotifyIconW(NIM_MODIFY, &data);
+    free(wide_title);
+    free(wide_body);
+    return 1;
+#else
+    (void)id;
+    GraphicsDbusNotice notice = {title, body, replaces};
+    void *reply = graphics_dbus_call("Notify", graphics_dbus_notify_arguments, &notice);
+    if (reply == NULL) {
+        return 0;
+    }
+    uint32_t handle = 0;
+    void *error[8] = {0};
+    graphics_dbus.error_init(error);
+    if (!graphics_dbus.message_get_args(reply, error, 'u', &handle, 0)) {
+        handle = 0;
+    }
+    graphics_dbus.error_free(error);
+    graphics_dbus.message_unref(reply);
+    return handle;
+#endif
+}
+
+// Takes a shown notification away.
+static void graphics_notice_close(const char *id, uint32_t handle) {
+    const char *capture = graphics_notice_capture();
+    if (capture != NULL) {
+        FILE *file = fopen(capture, "a");
+        if (file != NULL) {
+            fprintf(file, "closed %s\n", id);
+            fclose(file);
+        }
+        return;
+    }
+#if defined(__APPLE__)
+    // `osascript`'s notifications cannot be taken back.
+    (void)handle;
+#elif defined(DESTRIER_WINDOWS)
+    (void)handle;
+    // An empty balloon takes the shown one away.
+    NOTIFYICONDATAW data;
+    graphics_tray_icon(&data);
+    if (graphics_tray_added) {
+        data.uFlags = NIF_INFO;
+        Shell_NotifyIconW(NIM_MODIFY, &data);
+    }
+#else
+    if (handle != 0) {
+        void *reply = graphics_dbus_call("CloseNotification", graphics_dbus_close_arguments, &handle);
+        if (reply != NULL) {
+            graphics_dbus.message_unref(reply);
+        }
+    }
+#endif
+}
+
+// Forgets what is asked or shown under `id`: gives the system's number of
+// the one shown (0 when none is).
+static uint32_t graphics_notice_forget(const char *id, bool close) {
+    for (size_t index = 0; index < graphics_notice_count; index++) {
+        if (strcmp(graphics_notices[index].id, id) == 0) {
+            free(graphics_notices[index].id);
+            free(graphics_notices[index].title);
+            free(graphics_notices[index].body);
+            graphics_notices[index] = graphics_notices[--graphics_notice_count];
+            break;
+        }
+    }
+    uint32_t handle = 0;
+    for (size_t index = 0; index < graphics_shown_notice_count; index++) {
+        if (strcmp(graphics_shown_notices[index].id, id) == 0) {
+            handle = graphics_shown_notices[index].handle;
+            if (close) {
+                graphics_notice_close(id, handle);
+            }
+            free(graphics_shown_notices[index].id);
+            graphics_shown_notices[index] = graphics_shown_notices[--graphics_shown_notice_count];
+            break;
+        }
+    }
+    return handle;
+}
+
+// Shows the notifications due by now; gives whether any was.
+static bool graphics_fire_notices(void) {
+    bool fired = false;
+    long long now = graphics_wall_now();
+    for (size_t index = 0; index < graphics_notice_count;) {
+        GraphicsNotice notice = graphics_notices[index];
+        if (notice.at > now) {
+            index++;
+            continue;
+        }
+        graphics_notices[index] = graphics_notices[--graphics_notice_count];
+        // Shown again under its id: it replaces the one shown.
+        uint32_t replaces = 0;
+        for (size_t shown = 0; shown < graphics_shown_notice_count; shown++) {
+            if (strcmp(graphics_shown_notices[shown].id, notice.id) == 0) {
+                replaces = graphics_shown_notices[shown].handle;
+                free(graphics_shown_notices[shown].id);
+                graphics_shown_notices[shown] = graphics_shown_notices[--graphics_shown_notice_count];
+                break;
+            }
+        }
+        uint32_t handle = graphics_notice_show(notice.id, notice.title, notice.body, replaces);
+        graphics_shown_notices = realloc(graphics_shown_notices, sizeof(GraphicsShownNotice) *
+                                                                     (graphics_shown_notice_count + 1));
+        graphics_shown_notices[graphics_shown_notice_count++] = (GraphicsShownNotice){notice.id, handle};
+        free(notice.title);
+        free(notice.body);
+        fired = true;
+    }
+    return fired;
+}
+
+// Milliseconds until the next notification is due (at most a minute: the
+// clock may change meanwhile), or -1 when none waits.
+static int32_t graphics_notice_wait(void) {
+    if (graphics_notice_count == 0) {
+        return -1;
+    }
+    long long soonest = graphics_notices[0].at;
+    for (size_t index = 1; index < graphics_notice_count; index++) {
+        if (graphics_notices[index].at < soonest) {
+            soonest = graphics_notices[index].at;
+        }
+    }
+    long long left = (soonest - graphics_wall_now()) / 1000000LL + 1;
+    return left <= 0 ? 0 : left > 60000 ? 60000 : (int32_t)left;
+}
+
+static void graphics_desktop_notify(const char *id, long long at, const char *title,
+                                    const char *body) {
+#ifdef __APPLE__
+    if (graphics_notice_capture() == NULL && graphics_objc_load()) {
+        graphics_bundled_notify(id, at, title, body);
+        return;
+    }
+#endif
+    // A new one replaces what was asked under its id (and, when due, what
+    // shows under it).
+    for (size_t index = 0; index < graphics_notice_count; index++) {
+        if (strcmp(graphics_notices[index].id, id) == 0) {
+            free(graphics_notices[index].id);
+            free(graphics_notices[index].title);
+            free(graphics_notices[index].body);
+            graphics_notices[index] = graphics_notices[--graphics_notice_count];
+            break;
+        }
+    }
+    graphics_notices = realloc(graphics_notices, sizeof(GraphicsNotice) * (graphics_notice_count + 1));
+    graphics_notices[graphics_notice_count++] =
+        (GraphicsNotice){strdup(id), at, strdup(title), strdup(body)};
+}
+
+static void graphics_desktop_unnotify(const char *id) {
+#ifdef __APPLE__
+    if (graphics_notice_capture() == NULL && graphics_objc_load()) {
+        graphics_bundled_unnotify(id);
+        return;
+    }
+#endif
+    graphics_notice_forget(id, true);
+}
+
+// Whether notifications may show: on Linux, when a notifications server
+// answers; on Windows always; on macOS, what the person allowed (a bundled
+// app), always for a program outside a bundle. Gives -1 when the answer
+// comes later (graphics_answer_later).
+static int graphics_desktop_allowed(long long number, bool ask) {
+    if (graphics_notice_capture() != NULL) {
+        return 1;
+    }
+#if defined(__APPLE__)
+    if (!graphics_objc_load()) {
+        return 1;
+    }
+    pthread_mutex_lock(&graphics_notice_lock);
+    if (graphics_notice_ticket_count == sizeof graphics_notice_tickets / sizeof(long long)) {
+        pthread_mutex_unlock(&graphics_notice_lock);
+        return 0;
+    }
+    graphics_notice_tickets[graphics_notice_ticket_count++] = number;
+    pthread_mutex_unlock(&graphics_notice_lock);
+    if (ask) {
+        // Alerts, sounds and badges.
+        GRAPHICS_MSG(void (*)(GraphicsObject, void *, unsigned long, void *))(
+            graphics_objc.center,
+            graphics_objc.selector("requestAuthorizationWithOptions:completionHandler:"), 7,
+            &graphics_granted_block);
+    } else {
+        GRAPHICS_MSG(void (*)(GraphicsObject, void *, void *))(
+            graphics_objc.center,
+            graphics_objc.selector("getNotificationSettingsWithCompletionHandler:"),
+            &graphics_settings_block);
+    }
+    return -1;
+#elif defined(DESTRIER_WINDOWS)
+    (void)number;
+    (void)ask;
+    return 1;
+#else
+    (void)number;
+    (void)ask;
+    void *reply = graphics_dbus_call("GetServerInformation", NULL, NULL);
+    if (reply == NULL) {
+        return 0;
+    }
+    graphics_dbus.message_unref(reply);
+    return 1;
+#endif
+}
+
+#elif !defined(DESTRIER_WEB)
+// On phones the system schedules notifications (below).
+static char graphics_notice_app[256];
+static bool graphics_fire_notices(void) {
+    return false;
+}
+static int32_t graphics_notice_wait(void) {
+    return -1;
+}
+// (An Android program that is not an app has no notifications.)
+#if defined(__ANDROID__) && !defined(DESTRIER_ANDROID_APP)
+static void graphics_desktop_notify(const char *id, long long at, const char *title,
+                                    const char *body) {
+    (void)id;
+    (void)at;
+    (void)title;
+    (void)body;
+}
+static void graphics_desktop_unnotify(const char *id) {
+    (void)id;
+}
+static int graphics_desktop_allowed(long long number, bool ask) {
+    (void)number;
+    (void)ask;
+    return 0;
+}
+#endif
+#endif
+
 // `notify_at`: shows `title` and `body` at `at` (nanoseconds since 1970),
-// replacing what was asked before under `id`. Phones only.
+// replacing what was asked before under `id`.
 static void graphics_notify(const char *named_id, size_t id_length, long long at, const char *title,
                             size_t title_length, const char *body, size_t body_length) {
 #if defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)
@@ -6670,13 +7444,13 @@ static void graphics_notify(const char *named_id, size_t id_length, long long at
     GRAPHICS_SEND(void (*)(id, SEL))(content, sel_registerName("release"));
     objc_autoreleasePoolPop(pool);
 #else
-    (void)named_id;
-    (void)id_length;
-    (void)at;
-    (void)title;
-    (void)title_length;
-    (void)body;
-    (void)body_length;
+    char *id = strndup(named_id, id_length);
+    char *titled = strndup(title, title_length);
+    char *said = strndup(body, body_length);
+    graphics_desktop_notify(id, at, titled, said);
+    free(id);
+    free(titled);
+    free(said);
 #endif
 }
 
@@ -6706,14 +7480,15 @@ static void graphics_unnotify(const char *named_id, size_t id_length) {
         center, sel_registerName("removeDeliveredNotificationsWithIdentifiers:"), ids);
     objc_autoreleasePoolPop(pool);
 #else
-    (void)named_id;
-    (void)id_length;
+    char *id = strndup(named_id, id_length);
+    graphics_desktop_unnotify(id);
+    free(id);
 #endif
 }
 
 // `notifications_allowed` and `ask_notifications` (`ask`): answers
-// `number` with whether notifications may show. Off phones, never (and in
-// captures and tests, at once).
+// `number` with whether notifications may show (see
+// graphics_desktop_allowed for the desktop).
 static void graphics_notifications(long long number, bool ask) {
 #if defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)
     if (ask) {
@@ -6754,8 +7529,11 @@ static void graphics_notifications(long long number, bool ask) {
     }
     bool allowed = false;
 #else
-    (void)ask;
-    bool allowed = false;
+    int answer = graphics_desktop_allowed(number, ask);
+    if (answer < 0) {
+        return;
+    }
+    bool allowed = answer == 1;
 #endif
     char event[64];
     snprintf(event, sizeof event, "notifications\n%lld\n%d", number, allowed ? 1 : 0);
@@ -7300,6 +8078,281 @@ static WGPUSurface graphics_window_surface(SDLWindow *window) {
     return wgpu.InstanceCreateSurface(gpu.instance, &surface);
 }
 
+// ----- Other windows (`App.windows`) ------------------------------------------------
+//
+// On the desktop, the app's other windows are windows of their own. The
+// draw list starts with their parts (GRAPHICS_WINDOW): after each frame of
+// the main window, the windows listed are opened (once, by id), retitled,
+// drawn, and those no longer listed closed. Each has its own surface and
+// textures, swapped into `gpu` while it is drawn. Their pointer events go to
+// the app as "in_window id event", and their close buttons as
+// "window_closed id". Captured frames draw them off screen too, each saved
+// beside the main one as `<name>-<id>.png`.
+
+#define GRAPHICS_OTHERS 16
+
+typedef struct {
+    char id[128];
+    char title[256];
+    SDLWindow *window;  // NULL off screen
+    uint32_t number;    // SDL's id of the window
+    WGPUSurface surface;
+    WGPUTexture color, depth, target;
+    uint32_t pixel_width, pixel_height;
+    double width, height;  // in logical pixels
+    int64_t start, length;  // its draw list, in the main one
+    bool listed;
+} GraphicsOther;
+
+static GraphicsOther graphics_others[GRAPHICS_OTHERS];
+static size_t graphics_other_count = 0;
+
+// Puts `other`'s surface, size and textures in `gpu` (and back, called
+// again).
+static void graphics_other_swap(GraphicsOther *other) {
+#define GRAPHICS_SWAP(type, one, two) \
+    do {                              \
+        type kept = (one);            \
+        (one) = (two);                \
+        (two) = kept;                 \
+    } while (0)
+    GRAPHICS_SWAP(WGPUSurface, gpu.surface, other->surface);
+    GRAPHICS_SWAP(WGPUTexture, gpu.color, other->color);
+    GRAPHICS_SWAP(WGPUTexture, gpu.depth, other->depth);
+    GRAPHICS_SWAP(WGPUTexture, gpu.target, other->target);
+    GRAPHICS_SWAP(uint32_t, gpu.width, other->pixel_width);
+    GRAPHICS_SWAP(uint32_t, gpu.height, other->pixel_height);
+#undef GRAPHICS_SWAP
+}
+
+// The other window of SDL's id `number`, or NULL (the main window's).
+static GraphicsOther *graphics_other_of(uint32_t number) {
+    for (size_t index = 0; index < graphics_other_count; index++) {
+        if (graphics_others[index].window != NULL && graphics_others[index].number == number) {
+            return &graphics_others[index];
+        }
+    }
+    return NULL;
+}
+
+static void graphics_other_close(GraphicsOther *other) {
+    WGPUTexture textures[] = {other->color, other->depth, other->target};
+    for (size_t index = 0; index < 3; index++) {
+        if (textures[index] != NULL) {
+            wgpu.TextureRelease(textures[index]);
+        }
+    }
+    if (other->surface != NULL) {
+        wgpu.SurfaceRelease(other->surface);
+    }
+    if (other->window != NULL) {
+        sdl.DestroyWindow(other->window);
+    }
+    memset(other, 0, sizeof *other);
+}
+
+// The size of `other`'s window again, its textures made for it.
+static void graphics_other_sized(GraphicsOther *other) {
+    if (other->window != NULL) {
+        int pixel_width = 0, pixel_height = 0, width = 0, height = 0;
+        sdl.GetWindowSizeInPixels(other->window, &pixel_width, &pixel_height);
+        sdl.GetWindowSize(other->window, &width, &height);
+        other->pixel_width = (uint32_t)(pixel_width > 0 ? pixel_width : 0);
+        other->pixel_height = (uint32_t)(pixel_height > 0 ? pixel_height : 0);
+        other->width = width;
+        other->height = height;
+    }
+    if (other->pixel_width == 0 || other->pixel_height == 0) {
+        return;
+    }
+    graphics_other_swap(other);
+    graphics_size_textures();
+    graphics_other_swap(other);
+}
+
+// Reads a text of the draw list (a count, then its bytes) into `out`.
+static bool graphics_list_text(const double *list, int64_t length, int64_t *at, char *out,
+                               size_t room) {
+    if (*at >= length) {
+        return false;
+    }
+    int64_t count = (int64_t)list[*at];
+    if (count < 0 || *at + 1 + count > length) {
+        return false;
+    }
+    size_t kept = 0;
+    for (int64_t index = 0; index < count; index++) {
+        if (kept + 1 < room) {
+            out[kept++] = (char)(int)list[*at + 1 + index];
+        }
+    }
+    out[kept] = '\0';
+    *at += 1 + count;
+    return true;
+}
+
+// Opens, retitles and closes the other windows as the last draw list
+// lists them; `on_screen` false for captured frames.
+static void graphics_others_follow(bool on_screen) {
+    for (size_t index = 0; index < graphics_other_count; index++) {
+        graphics_others[index].listed = false;
+    }
+    const double *list = graphics_list != NULL ? (const double *)graphics_list->data : NULL;
+    int64_t length = graphics_list != NULL ? graphics_list->length : 0;
+    int64_t at = 0;
+    while (list != NULL && at < length && (int)list[at] == GRAPHICS_WINDOW) {
+        at++;
+        char id[128], title[256];
+        if (!graphics_list_text(list, length, &at, id, sizeof id) ||
+            !graphics_list_text(list, length, &at, title, sizeof title) || at + 3 > length) {
+            break;
+        }
+        double width = list[at], height = list[at + 1];
+        int64_t count = (int64_t)list[at + 2];
+        at += 3;
+        if (count < 0 || at + count > length) {
+            break;
+        }
+        GraphicsOther *other = NULL;
+        for (size_t index = 0; index < graphics_other_count; index++) {
+            if (strcmp(graphics_others[index].id, id) == 0) {
+                other = &graphics_others[index];
+            }
+        }
+        if (other == NULL && graphics_other_count < GRAPHICS_OTHERS) {
+            other = &graphics_others[graphics_other_count++];
+            memset(other, 0, sizeof *other);
+            snprintf(other->id, sizeof other->id, "%s", id);
+            snprintf(other->title, sizeof other->title, "%s", title);
+            int across = width >= 1 ? (int)width : 1, down = height >= 1 ? (int)height : 1;
+            if (on_screen) {
+                other->window = sdl.CreateWindow(
+                    title, across, down, SDL_WINDOW_RESIZABLE_FLAG | SDL_WINDOW_HIGH_PIXEL_DENSITY_FLAG);
+                if (other->window == NULL) {
+                    fprintf(stderr, "graphics: cannot open the window `%s`: %s\n", id,
+                            sdl.GetError());
+                    graphics_other_count--;
+                    other = NULL;
+                } else {
+                    if (!graphics_phone) {
+                        sdl.StartTextInput(other->window);
+                    }
+                    other->number = sdl.GetWindowID != NULL ? sdl.GetWindowID(other->window) : 0;
+                    other->surface = graphics_window_surface(other->window);
+                }
+            } else {
+                other->pixel_width = (uint32_t)across;
+                other->pixel_height = (uint32_t)down;
+                other->width = across;
+                other->height = down;
+            }
+            if (other != NULL) {
+                graphics_other_sized(other);
+            }
+        }
+        if (other != NULL) {
+            other->listed = true;
+            other->start = at;
+            other->length = count;
+            if (strcmp(other->title, title) != 0) {
+                snprintf(other->title, sizeof other->title, "%s", title);
+                if (other->window != NULL) {
+                    sdl.SetWindowTitle(other->window, title);
+                }
+            }
+        }
+        at += count;
+    }
+    size_t kept = 0;
+    for (size_t index = 0; index < graphics_other_count; index++) {
+        if (graphics_others[index].listed) {
+            graphics_others[kept++] = graphics_others[index];
+        } else {
+            graphics_other_close(&graphics_others[index]);
+        }
+    }
+    graphics_other_count = kept;
+}
+
+// Encodes `other`'s part of the last draw list as the frame to draw.
+static bool graphics_other_encode(GraphicsOther *other) {
+    if (graphics_list == NULL ||
+        other->start + other->length > (int64_t)graphics_list->length) {
+        return false;
+    }
+    graphics_encode(&graphics_frame, (const double *)graphics_list->data + other->start,
+                    other->length, other->width > 0 ? other->width : 1.0,
+                    other->height > 0 ? other->height : 1.0);
+    if (graphics_frame.problem != NULL) {
+        fprintf(stderr, "graphics: %s\n", graphics_frame.problem);
+        return false;
+    }
+    return true;
+}
+
+// Draws the other windows (after the main one, whose frame this replaces).
+static void graphics_others_draw(void) {
+    bool canvas = graphics_canvas.on;
+    graphics_canvas.on = false;
+    for (size_t index = 0; index < graphics_other_count; index++) {
+        GraphicsOther *other = &graphics_others[index];
+        if (other->surface == NULL || other->pixel_width == 0 || other->pixel_height == 0 ||
+            !graphics_other_encode(other)) {
+            continue;
+        }
+        graphics_other_swap(other);
+        WGPUSurfaceTexture next = {0};
+        wgpu.SurfaceGetCurrentTexture(gpu.surface, &next);
+        if (next.status == WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal ||
+            next.status == WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
+            WGPUTextureView view = wgpu.TextureCreateView(next.texture, NULL);
+            graphics_draw(view);
+            wgpu.SurfacePresent(gpu.surface);
+            wgpu.TextureViewRelease(view);
+        } else {
+            graphics_size_textures();
+        }
+        if (next.texture != NULL) {
+            wgpu.TextureRelease(next.texture);
+        }
+        graphics_other_swap(other);
+    }
+    graphics_canvas.on = canvas;
+}
+
+// Saves each other window's frame beside the main one's, captured at
+// `path` (`<name>-<id>.png`).
+static void graphics_capture(const char *path);
+static void graphics_others_capture(const char *path) {
+    graphics_others_follow(false);
+    bool canvas = graphics_canvas.on;
+    graphics_canvas.on = false;
+    size_t stem = strlen(path);
+    if (stem >= 4 && strcmp(path + stem - 4, ".png") == 0) {
+        stem -= 4;
+    }
+    for (size_t index = 0; index < graphics_other_count; index++) {
+        GraphicsOther *other = &graphics_others[index];
+        if (!graphics_other_encode(other)) {
+            exit(1);
+        }
+        char *named = malloc(stem + strlen(other->id) + 8);
+        sprintf(named, "%.*s-%s.png", (int)stem, path, other->id);
+        graphics_other_swap(other);
+        graphics_capture(named);
+        graphics_other_swap(other);
+        free(named);
+    }
+    graphics_canvas.on = canvas;
+}
+
+static void graphics_others_close(void) {
+    for (size_t index = 0; index < graphics_other_count; index++) {
+        graphics_other_close(&graphics_others[index]);
+    }
+    graphics_other_count = 0;
+}
+
 
 static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter);
 
@@ -7334,6 +8387,7 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
 static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) {
     GraphicsSettings settings = graphics_settings_read(text);
     graphics_find_data_folder(settings.title);
+    snprintf(graphics_notice_app, sizeof graphics_notice_app, "%s", settings.title);
     destrier_graphics_next(handler, adapter);
     const char *capture = getenv("DESTRIER_GRAPHICS_CAPTURE");
     graphics_load_wgpu();
@@ -7353,7 +8407,9 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
         graphics_start_pipelines();
         graphics_size_textures();
         graphics_captured_time = 0;
-        snprintf(event, sizeof event, "start\n%d\n%d", settings.width, settings.height);
+        // The other windows are windows of their own (drawn off screen).
+        snprintf(event, sizeof event, "start\n%d\n%d\n0\n0\n0\n0\n1", settings.width,
+                 settings.height);
         graphics_send(event);
         // DESTRIER_DROP_CAPTURE: "x;y;path;path...", files dropped as the
         // app starts (tests).
@@ -7378,6 +8434,7 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
             // Time moves on a frame at a time, and timers come when due.
             graphics_captured_time = (index + 1) * 1000.0 / 60.0;
             graphics_fire_timers();
+            graphics_fire_notices();
             graphics_media_tell();
             graphics_access_answer();
 #ifdef DESTRIER_WEBSOCKET
@@ -7398,6 +8455,8 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
             exit(1);
         }
         graphics_capture(capture);
+        graphics_others_capture(capture);
+        graphics_others_close();
         return;
     }
     graphics_load_sdl();
@@ -7465,7 +8524,10 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
     graphics_size_textures();
     char safe[96];
     graphics_safe_text(window, width, height, safe, sizeof safe);
-    snprintf(event, sizeof event, "start\n%d\n%d%s", width, height, safe);
+    // On the desktop, the other windows are windows of their own; on a
+    // phone, panels the app draws.
+    snprintf(event, sizeof event, "start\n%d\n%d%s%s", width, height, safe,
+             graphics_phone ? "" : "\n1");
     graphics_send(event);
     // A phone's app is told it goes away in an event watch, before the
     // system may stop it (graphics_watch).
@@ -7491,12 +8553,37 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
         // Without frames, it sleeps until something happens or a timer is
         // due.
         int32_t timer = graphics_timer_wait();
+        int32_t notice = graphics_notice_wait();
+        if (notice >= 0 && (timer < 0 || notice < timer)) {
+            timer = notice;
+        }
         while (waiting ? (timer < 0 ? sdl.WaitEvent(&happened)
                                     : sdl.WaitEventTimeout(&happened, timer))
                        : sdl.PollEvent(&happened)) {
             waiting = false;
             char key[64];
             event[0] = '\0';
+            // Another window's events (`App.windows`).
+            GraphicsOther *other = NULL;
+            if ((happened.type >= 0x200 && happened.type < 0x300) ||
+                (happened.type >= SDL_EVENT_MOUSE_MOTION_TYPE &&
+                 happened.type <= SDL_EVENT_MOUSE_WHEEL_TYPE)) {
+                // (`window` is at the same place in each of these.)
+                other = graphics_other_of(happened.type < 0x300 ? happened.window.window
+                                                                : happened.motion.window);
+            }
+            if (other != NULL && happened.type >= 0x200 && happened.type < 0x300) {
+                if (happened.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED_TYPE) {
+                    snprintf(event, sizeof event, "window_closed\n%s", other->id);
+                    graphics_send(event);
+                    changed = true;
+                } else if (happened.type == SDL_EVENT_WINDOW_RESIZED_TYPE ||
+                           happened.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED_TYPE) {
+                    graphics_other_sized(other);
+                    changed = true;
+                }
+                continue;
+            }
             switch (happened.type) {
             case SDL_EVENT_QUIT_TYPE:
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED_TYPE:
@@ -7663,7 +8750,14 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
             default:
                 break;
             }
-            if (event[0] != '\0') {
+            if (event[0] != '\0' && other != NULL) {
+                // A pointer in another window: told as that window's.
+                char *told = malloc(strlen(event) + strlen(other->id) + 16);
+                sprintf(told, "in_window\n%s\n%s", other->id, event);
+                graphics_send(told);
+                free(told);
+                changed = true;
+            } else if (event[0] != '\0') {
                 graphics_send(event);
                 changed = true;
             }
@@ -7674,6 +8768,7 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
         if (graphics_fire_timers()) {
             changed = true;
         }
+        graphics_fire_notices();
         if (graphics_send_answers()) {
             changed = true;
         }
@@ -7718,7 +8813,13 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
         wgpu.SurfacePresent(gpu.surface);
         wgpu.TextureViewRelease(view);
         wgpu.TextureRelease(next.texture);
+        graphics_others_follow(true);
+        graphics_others_draw();
     }
+#ifdef DESTRIER_WINDOWS
+    graphics_tray_remove();
+#endif
+    graphics_others_close();
     sdl.DestroyWindow(window);
     sdl.Quit();
 }

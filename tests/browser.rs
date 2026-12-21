@@ -2175,7 +2175,7 @@ app.serve(port = 0)!
     );
     let mut child = Command::new(work.join("site"))
         .current_dir(&work)
-        .env("DESTRIER_THREADS", "2")
+        .env("DESTRIER_THREADS", "8")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -2191,7 +2191,8 @@ app.serve(port = 0)!
     let (status, body) = get_html(port, "/words/hello/");
     assert!(status.contains("200"), "{status}");
     assert!(bare(&String::from_utf8_lossy(&body)).contains("<p>hello</p>"));
-    // Many requests at once share the renderers: at most one per thread.
+    // Many requests at once share the renderers: at most 4 (with 8
+    // threads), each running on one thread.
     let asking: Vec<_> = (0..24)
         .map(|index| {
             std::thread::spawn(move || {
@@ -2207,20 +2208,28 @@ app.serve(port = 0)!
     }
     #[cfg(target_os = "linux")]
     {
-        let renderers = std::fs::read_dir("/proc")
+        let renderers: Vec<_> = std::fs::read_dir("/proc")
             .unwrap()
             .flatten()
-            .filter_map(|entry| std::fs::read_to_string(entry.path().join("stat")).ok())
-            .filter(|stat| {
-                // The parent's id is the fourth field, after the name.
-                let after = stat.rsplit(')').next().unwrap_or("");
-                after.split_whitespace().nth(1) == Some(&child.id().to_string())
+            .filter(|entry| {
+                std::fs::read_to_string(entry.path().join("stat")).is_ok_and(|stat| {
+                    // The parent's id is the fourth field, after the name.
+                    let after = stat.rsplit(')').next().unwrap_or("");
+                    after.split_whitespace().nth(1) == Some(&child.id().to_string())
+                })
             })
-            .count();
+            .map(|entry| entry.path())
+            .collect();
         assert!(
-            (1..=2).contains(&renderers),
-            "{renderers} renderers for 2 threads"
+            (1..=4).contains(&renderers.len()),
+            "{} renderers for 8 threads",
+            renderers.len()
         );
+        for renderer in &renderers {
+            // Its own thread, and none of the pool's 8.
+            let threads = std::fs::read_dir(renderer.join("task")).unwrap().count();
+            assert!(threads < 4, "a renderer runs {threads} threads");
+        }
     }
     // A render that panics: the page as built, and why on the server's
     // standard error; the next render works.
@@ -3458,6 +3467,82 @@ App(Size(0.0, 0.0), draw, update, canvas = Size(180.0, 320.0), canvas_grow = tru
     let shown = app_drawn_with(&work, "art.dst", steps, "webgpu");
     assert!(shown[1].starts_with("title 200.0x380.0 |"), "{}", shown[1]);
     assert!(shown[1].contains("at 0,0,400,760"), "{}", shown[1]);
+}
+
+#[test]
+fn a_graphics_app_in_a_page_shows_its_other_windows_as_panels() {
+    if !tools() {
+        return;
+    }
+    let work = work("panels");
+    std::fs::write(
+        work.join("panels.dst"),
+        r##"from graphics import App, Scene, Step, Window, Color, scene, rectangle, title
+
+class State {
+    open: Bool
+    clicks: Int
+}
+
+enum Msg {
+    Open
+    Close
+    Clicked
+}
+
+fun draw(state: State) -> Scene<Msg> {
+    scene(Color(0.1, 0.1, 0.2)) {
+        rectangle(10.0, 10.0, 100.0, 40.0, fill = Color(0.2, 0.6, 0.3), on_click = Msg.Open)
+    }
+}
+
+fun windows(state: State) -> List<Window<Msg>> {
+    if !state.open {
+        return []
+    }
+    log = scene(Color(0.9, 0.9, 0.9)) {
+        rectangle(20.0, 20.0, 60.0, 30.0, fill = Color(0.8, 0.2, 0.2), on_click = Msg.Clicked)
+    }
+    [Window("log", "Log", log, Msg.Close, width = 200.0, height = 150.0)]
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    next = match message {
+        Msg.Open => state.with(open = true)
+        Msg.Close => state.with(open = false)
+        Msg.Clicked => state.with(clicks = state.clicks + 1)
+    }
+    Step(next, [title("{next.open} {next.clicks}")])
+}
+
+App(State(false, 0), draw, update, width = 400, height = 300, windows = windows).start()
+"##,
+    )
+    .unwrap();
+    // Opened; its content clicked (the panel at 24, 24, under a title bar
+    // 32 pixels high); moved by its title bar, clicked there; closed.
+    let shown = app(
+        &work,
+        "panels.dst",
+        r#"[{"click":[20,20]},{"click":[54,86]},{"drag":[60,30,160,130,4]},{"click":[154,186]},{"click":[308,140]}]"#,
+    );
+    let titles: Vec<&str> = shown
+        .iter()
+        .filter_map(|line| line.strip_prefix("title "))
+        .map(|line| line.split(" | ").next().unwrap())
+        .collect();
+    assert_eq!(titles[1], "true 0", "{shown:?}");
+    assert_eq!(titles[2], "true 1", "{shown:?}");
+    assert_eq!(titles[4], "true 2", "{shown:?}");
+    assert_eq!(titles[5], "false 2", "{shown:?}");
+    // The panel is drawn over the main scene: more to draw while open, and
+    // elsewhere once moved.
+    let vertices = |line: &str| line.split(" | ").nth(1).unwrap().to_string();
+    let sum = |line: &str| line.split(" | sum ").nth(1).unwrap().to_string();
+    assert_eq!(vertices(&shown[0]), "6 vertices", "{shown:?}");
+    assert_ne!(vertices(&shown[1]), "6 vertices", "{shown:?}");
+    assert_ne!(sum(&shown[2]), sum(&shown[3]), "{shown:?}");
+    assert_eq!(vertices(&shown[5]), "6 vertices", "{shown:?}");
 }
 
 #[test]
