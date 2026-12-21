@@ -15,6 +15,8 @@ The `http` module makes web requests. Every request gives `Response ! HttpError`
 | `put(url, body)` | `Response ! HttpError` |
 | `delete(url)` | `Response ! HttpError` |
 | `send(request)` | `Response ! HttpError`, for any method, headers and timeout |
+| `stream(request)` | `Streamed ! HttpError`, the body read as it comes (see [Streaming](#streaming-bodies-read-as-they-come)) |
+| `download(url, path)` | `Response ! HttpError`, the body written into a file |
 
 The plain functions take optional `headers` and a `timeout` (30 seconds by default). Use `send` with a `Request` for anything else.
 
@@ -132,6 +134,40 @@ print(match post("https://example.com/notes", "hello") {
     response => "saved: {response.text()!}"
 })
 ```
+
+## Streaming: bodies read as they come
+
+`get` and `send` give the response once its whole body has arrived. `stream(request)` gives it as soon as its status and headers arrive, with the body still coming: for server-sent events, APIs that send their answer bit by bit, or bodies too large to hold.
+
+```destrier check
+from http import stream, Request
+
+answer = stream(Request.get("https://example.com/events"))!
+print("{answer.status} {answer.header("content-type") ?? ""}")
+for line in answer.lines() {
+    print(line!)
+}
+```
+
+The answer, a `Streamed`, has `url`, `status`, `reason`, `headers` and `header(name)` like a `Response`, and gives its body one of two ways, as a lazy [generator](text-lists-numbers.md#generators) to read once:
+
+| Method | Gives | Each item |
+| --- | --- | --- |
+| `chunks()` | `Generator<Bytes ! HttpError>` | the bytes that arrived since the last item |
+| `lines()` | `Generator<String ! HttpError>` | a line, without its `\n` or `\r\n` |
+
+When the connection breaks before the end of the body, the last item is the failure, so `line!` in a `for` statement fails the function there; a line that is not UTF-8 is a failure too. `stream` itself fails like `send`: no answer, or a status of 400 or more, with the whole body in `HttpError.body`. The request's `timeout` is the longest wait for the connection, and then for each next piece of the body, so a stream may run for hours as long as something keeps coming. Leaving the body unread (the answer is dropped, or the loop returns early) stops the transfer. `Client` has `stream(request)` too, with its base and headers.
+
+`download(url, path)` writes a body straight into a file as it arrives, without holding it in memory, and gives the response with an empty body. It takes `headers` and `timeout` like `get` (the timeout counted as for `stream`):
+
+```destrier check
+from http import download
+
+saved = download("https://example.com/big.zip", "big.zip")!
+print(saved.header("content-length") ?? "unknown size")
+```
+
+A page in the browser cannot stream: there `stream` and `download` fail.
 
 ## `Client`: one connection for many requests
 

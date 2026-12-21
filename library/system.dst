@@ -74,6 +74,96 @@ fun run_all(commands: List<Command>) -> List<Output> ! RunError {
     results_of(commands, answers, 0, [])
 }
 
+// A program started with `start`, running alongside this one until it ends.
+// Read what it writes as it comes with `lines()` (its standard output) and
+// `error_lines()`, give it input with `write`, and `wait` for its end.
+// Opened in a `with` block, it is stopped and waited for when the block
+// ends.
+class Process {
+    program: String
+    // The system's process id.
+    id: Int
+    // The runtime's number for it.
+    number: Int
+
+    // Its standard output, line by line as it writes them, without line
+    // breaks; ends when the program closes its output (at its end).
+    // Bytes that are not UTF-8 become U+FFFD. Read it once.
+    fun lines() -> Generator<String> {
+        process_lines(self.number, 0)
+    }
+
+    // Its error output, the same way.
+    fun error_lines() -> Generator<String> {
+        process_lines(self.number, 1)
+    }
+
+    // Writes text to its standard input. Fails when the input was closed,
+    // or the program ended or stopped reading.
+    fun write(text: String) -> Unit ! RunError {
+        problem = process_control(self.number, "write", text)
+        if !problem.is_empty() {
+            fail RunError(self.program, "cannot write to {self.program}: {problem}")
+        }
+    }
+
+    // Closes its standard input: a program reading it to the end ends its
+    // reading there.
+    fun close_input() {
+        process_control(self.number, "close", "")
+    }
+
+    // Waits for it to end, and gives what it wrote that `lines()` and
+    // `error_lines()` did not read. Fails as `run` does: when it ends with
+    // a code other than 0, or is stopped by a signal (after `stop`, say).
+    fun wait() -> Output ! RunError {
+        result_of(Command(self.program), process_control(self.number, "wait", ""))
+    }
+
+    // Asks it to stop (SIGTERM; on Windows it ends at once). `wait` then
+    // gives how it ended.
+    fun stop() {
+        process_control(self.number, "stop", "")
+    }
+
+    // Ends it at once (SIGKILL).
+    fun kill() {
+        process_control(self.number, "kill", "")
+    }
+
+    // For a `with` block: stops it if it still runs, and waits for its end.
+    fun close() {
+        process_control(self.number, "stop", "")
+        process_control(self.number, "wait", "")
+    }
+}
+
+// Starts `program` and gives it at once, still running: like `run`, but
+// without waiting. Fails when the program cannot start. Takes `run`'s
+// parameters but `input` (give it with `write`) and `timeout` (`stop` it
+// yourself).
+//
+//     with server = start("python3", ["-m", "http.server", "8000"])! {
+//         for line in server.error_lines() {
+//             print(line)
+//         }
+//     }
+fun start(
+    program: String,
+    arguments: List<String> = [],
+    folder: String? = none,
+    environment: Map<String, String> = Map(),
+) -> Process ! RunError {
+    command = Command(program, arguments, "", folder, environment, none)
+    raw = process_start(request_of(command))
+    answer = fields(raw)
+    if (answer.get(0) ?? "") != "running" {
+        result_of(command, raw)!
+        fail RunError(program, "{program}: programs cannot run here")
+    }
+    Process(program, (answer.get(2) ?? "").to_int() ?? 0, (answer.get(1) ?? "").to_int() ?? 0)
+}
+
 // The outputs from `index` on, after `done`, or the first failure.
 private fun results_of(
     commands: List<Command>,
