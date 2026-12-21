@@ -1,0 +1,12 @@
+sh has an id: true
+one, early: true
+two, early: false
+three, early: false
+unread errors: warning, output: []
+["hello", "world"]
+cannot write to cat: its input is closed
+sleep was stopped by signal 15 -1
+sh exited with code 3 3 bad
+surely-no-such-program: program not found -1
+running
+stopped at the end of the block

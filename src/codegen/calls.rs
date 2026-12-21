@@ -1315,7 +1315,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "headers".into(),
                 "body".into(),
             ],
-            "process_run" => vec!["request".into()],
+            "process_run" | "process_start" => vec!["request".into()],
+            "process_control" => vec!["number".into(), "operation".into(), "text".into()],
+            "process_lines" => vec!["number".into(), "which".into()],
             "bytes_text" => vec!["bytes".into()],
             "asset" => vec!["path".into()],
             "graphics_images" => vec!["images".into()],
@@ -1356,9 +1358,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "regex_error" | "regex_names" => vec!["pattern".into()],
             "hash_run" => vec!["algorithm".into(), "secret".into(), "data".into()],
             "image_run" => vec!["request".into(), "image".into()],
-            "server_state" | "security_run" | "mail_run" | "log_run" => {
+            "server_state" | "security_run" | "mail_run" | "log_run" | "socket_run" => {
                 vec!["operation".into(), "arguments".into()]
             }
+            "socket_messages" => vec!["arguments".into()],
             "server_stream" => vec!["connection".into(), "text".into()],
             "redis_run" => vec![
                 "target".into(),
@@ -1408,13 +1411,23 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "body".into(),
                 "milliseconds".into(),
             ],
-            "http_read" | "http_write" | "browser_fetch" => vec![
+            "http_read" | "http_write" | "browser_fetch" | "http_stream" => vec![
                 "method".into(),
                 "url".into(),
                 "headers".into(),
                 "body".into(),
                 "milliseconds".into(),
             ],
+            "http_download" => vec![
+                "method".into(),
+                "url".into(),
+                "headers".into(),
+                "body".into(),
+                "milliseconds".into(),
+                "path".into(),
+            ],
+            "http_head" => vec!["url".into(), "stream".into()],
+            "piece_lines" => vec!["source".into()],
             "sql_batch_new" => vec!["class".into(), "rows".into(), "count".into()],
             "sql_batch_get" => vec!["class".into(), "batch".into(), "slot".into()],
             "sql_batch_put" => vec![
@@ -2094,13 +2107,27 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::List(Rc::new(CType::String)),
                 }
             }
-            short @ ("server_state" | "security_run" | "mail_run" | "log_run") => {
+            "socket_messages" => {
+                let [arguments] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
+                let info = self.type_info(&CType::String)?;
+                let result = self.call_runtime_value(
+                    "destrier_socket_messages",
+                    &[arguments.value, info.into()],
+                )?;
+                self.release(arguments.value, &CType::String)?;
+                Value {
+                    value: result,
+                    ty: CType::Generator(Rc::new(CType::String)),
+                }
+            }
+            short @ ("server_state" | "security_run" | "mail_run" | "log_run" | "socket_run") => {
                 let [operation, arguments] =
                     <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
                 let runtime = match short {
                     "server_state" => "destrier_server_state",
                     "security_run" => "destrier_security_run",
                     "log_run" => "destrier_log_run",
+                    "socket_run" => "destrier_socket_run",
                     _ => "destrier_mail_run",
                 };
                 let result =
@@ -2110,6 +2137,44 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Value {
                     value: result,
                     ty: CType::String,
+                }
+            }
+            "process_start" => {
+                let [request] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
+                let result = self.call_runtime_value("destrier_process_start", &[request.value])?;
+                self.release(request.value, &CType::String)?;
+                Value {
+                    value: result,
+                    ty: CType::String,
+                }
+            }
+            "process_control" => {
+                let [number, operation, text] =
+                    <[Value<'ctx>; 3]>::try_from(values).expect("three arguments");
+                let result = self.call_runtime_value(
+                    "destrier_process_control",
+                    &[number.value, operation.value, text.value],
+                )?;
+                self.release(number.value, &CType::Int)?;
+                self.release(operation.value, &CType::String)?;
+                self.release(text.value, &CType::String)?;
+                Value {
+                    value: result,
+                    ty: CType::String,
+                }
+            }
+            "process_lines" => {
+                let [number, which] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let info = self.type_info(&CType::String)?;
+                let result = self.call_runtime_value(
+                    "destrier_process_lines",
+                    &[number.value, which.value, info.into()],
+                )?;
+                self.release(number.value, &CType::Int)?;
+                self.release(which.value, &CType::Int)?;
+                Value {
+                    value: result,
+                    ty: CType::Generator(Rc::new(CType::String)),
                 }
             }
             "process_run" => {
@@ -2410,6 +2475,86 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Value {
                     value: number,
                     ty: CType::Int,
+                }
+            }
+            "http_stream" => {
+                let [method, url, headers, body, milliseconds] =
+                    <[Value<'ctx>; 5]>::try_from(values).expect("five arguments");
+                let info = self.type_info(&CType::Bytes)?;
+                let result = self.call_runtime_value(
+                    "destrier_http_stream",
+                    &[
+                        method.value,
+                        url.value,
+                        headers.value,
+                        body.value,
+                        milliseconds.value,
+                        info.into(),
+                    ],
+                )?;
+                for (value, ty) in [
+                    (method, CType::String),
+                    (url, CType::String),
+                    (headers, CType::String),
+                    (body, CType::String),
+                    (milliseconds, CType::Int),
+                ] {
+                    self.release(value.value, &ty)?;
+                }
+                Value {
+                    value: result,
+                    ty: CType::Generator(Rc::new(CType::Bytes)),
+                }
+            }
+            "http_head" => {
+                let [url, stream] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let slot = self.entry_alloca(&CType::String)?;
+                let answer = self
+                    .call_runtime_value("destrier_http_head", &[stream.value, slot.into()])?
+                    .into_pointer_value();
+                self.release(stream.value, &stream.ty)?;
+                let failed = self.builder.build_is_null(answer, "")?;
+                self.file_result(url, CType::Bytes, answer.into(), failed, slot, span)?
+            }
+            "http_download" => {
+                let [method, url, headers, body, milliseconds, path] =
+                    <[Value<'ctx>; 6]>::try_from(values).expect("six arguments");
+                let slot = self.entry_alloca(&CType::String)?;
+                let answer = self
+                    .call_runtime_value(
+                        "destrier_http_download",
+                        &[
+                            method.value,
+                            url.value,
+                            headers.value,
+                            body.value,
+                            milliseconds.value,
+                            path.value,
+                            slot.into(),
+                        ],
+                    )?
+                    .into_pointer_value();
+                for (value, ty) in [
+                    (method, CType::String),
+                    (headers, CType::String),
+                    (body, CType::String),
+                    (milliseconds, CType::Int),
+                    (path, CType::String),
+                ] {
+                    self.release(value.value, &ty)?;
+                }
+                let failed = self.builder.build_is_null(answer, "")?;
+                self.file_result(url, CType::Bytes, answer.into(), failed, slot, span)?
+            }
+            "piece_lines" => {
+                let source = values[0].clone();
+                let info = self.type_info(&CType::Bytes)?;
+                let result =
+                    self.call_runtime_value("destrier_piece_lines", &[source.value, info.into()])?;
+                self.release(source.value, &source.ty)?;
+                Value {
+                    value: result,
+                    ty: CType::Generator(Rc::new(CType::Bytes)),
                 }
             }
             "http_close" => {

@@ -1,0 +1,9 @@
+error: `modules.passing.front` has no `area`
+ --> check/errors/import_private_import.dst:2:35
+  |
+2 | from modules.passing.front import area
+  |                                   ^^^^ not declared there
+  = help: `modules.passing.front` imports `area` with `private from`, which keeps it to itself
+  = help: `modules.passing.front` declares `double`
+
+1 error found in check/errors/import_private_import.dst

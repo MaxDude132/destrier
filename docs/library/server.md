@@ -9,7 +9,8 @@
 The `server` module builds web APIs in the style of FastAPI: a handler is an ordinary function, annotated with its method and path; its parameters say what it reads from the request, and its return type says what it answers. The compiler gathers the routes, writes the code that reads and checks each request, and describes the API in an OpenAPI document. The server itself is native, built into `dst`: HTTP/1.1, HTTPS, static files, streamed answers and websockets.
 
 ```destrier
-from server import Server, Invalid
+from server import Server
+from validation import Invalid
 from http import Request
 
 app = Server(title = "Shop")
@@ -134,7 +135,7 @@ lamp on page 2
 
 Every problem of a JSON body is listed too, not only the first: `{"points": "many"}` for a class with `title: String` and `points: Int` gives one item for `title` and one for `points`.
 
-A body class may also check itself with `fun validate() -> Self ! Invalid`, run once the body is decoded (`Invalid(message, field = "...")`). Its failure is a 422 too.
+A body class may also check itself with `fun validate() -> Self ! Invalid`, run once the body is decoded (`Invalid(message, field = "...")`). Its failure is a 422 too. `Invalid` belongs to the [`validation`](validation.md) module, which pages can import as well, so a class shared with a page checks itself the same way in the browser; `server` passes it on, so `from server import Invalid` is the same class.
 
 A handler or a dependency may fail with `Invalid` as well, to refuse a value the types let through. It answers the same 422 list, placed where the parameter named by `field` is read from (or `location = "..."` says where; with no field, the location is `"request"`). A handler failing with a shape that `Invalid` fits, such as `type ApiError = { message: String  fun status() -> Int }`, answers an `Invalid` the same way:
 

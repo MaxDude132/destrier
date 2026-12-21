@@ -15,6 +15,8 @@ The `http` module makes web requests. Every request gives `Response ! HttpError`
 | `put(url, body)` | `Response ! HttpError` |
 | `delete(url)` | `Response ! HttpError` |
 | `send(request)` | `Response ! HttpError`, for any method, headers and timeout |
+| `stream(request)` | `Streamed ! HttpError`, the body read as it comes (see [Streaming](#streaming-bodies-read-as-they-come)) |
+| `download(url, path)` | `Response ! HttpError`, the body written into a file |
 
 The plain functions take optional `headers` and a `timeout` (30 seconds by default). Use `send` with a `Request` for anything else.
 
@@ -133,6 +135,40 @@ print(match post("https://example.com/notes", "hello") {
 })
 ```
 
+## Streaming: bodies read as they come
+
+`get` and `send` give the response once its whole body has arrived. `stream(request)` gives it as soon as its status and headers arrive, with the body still coming: for server-sent events, APIs that send their answer bit by bit, or bodies too large to hold.
+
+```destrier check
+from http import stream, Request
+
+answer = stream(Request.get("https://example.com/events"))!
+print("{answer.status} {answer.header("content-type") ?? ""}")
+for line in answer.lines() {
+    print(line!)
+}
+```
+
+The answer, a `Streamed`, has `url`, `status`, `reason`, `headers` and `header(name)` like a `Response`, and gives its body one of two ways, as a lazy [generator](text-lists-numbers.md#generators) to read once:
+
+| Method | Gives | Each item |
+| --- | --- | --- |
+| `chunks()` | `Generator<Bytes ! HttpError>` | the bytes that arrived since the last item |
+| `lines()` | `Generator<String ! HttpError>` | a line, without its `\n` or `\r\n` |
+
+When the connection breaks before the end of the body, the last item is the failure, so `line!` in a `for` statement fails the function there; a line that is not UTF-8 is a failure too. `stream` itself fails like `send`: no answer, or a status of 400 or more, with the whole body in `HttpError.body`. The request's `timeout` is the longest wait for the connection, and then for each next piece of the body, so a stream may run for hours as long as something keeps coming. Leaving the body unread (the answer is dropped, or the loop returns early) stops the transfer. `Client` has `stream(request)` too, with its base and headers.
+
+`download(url, path)` writes a body straight into a file as it arrives, without holding it in memory, and gives the response with an empty body. It takes `headers` and `timeout` like `get` (the timeout counted as for `stream`):
+
+```destrier check
+from http import download
+
+saved = download("https://example.com/big.zip", "big.zip")!
+print(saved.header("content-length") ?? "unknown size")
+```
+
+A page in the browser cannot stream: there `stream` and `download` fail.
+
 ## `Client`: one connection for many requests
 
 The functions above open a connection for each request and close it after. A `Client` keeps its connections open from one request to the next, so a program talking to one server many times does not connect, nor shake hands for TLS, every time. Open it in a [`with` block](../tutorial.md#resources-with), which closes its connections when the block ends:
@@ -149,6 +185,32 @@ with api = Client.open("https://api.example.com", headers = Map("Accept" -> "app
 
 `Client.open(base, headers, timeout)` takes, all optional: `base`, put before every URL that starts with `/` (a whole URL is used as it is); `headers` sent with every request (a request's own header of the same name wins); and the `timeout` of each request (30 seconds). The client has `get`, `head`, `post`, `put`, `patch`, `delete`, each with optional `headers`, and `send(request)`. Its requests are ordered like those of the functions (below); requests that run at the same time each use a connection of their own, kept for the requests after them.
 
+## `WebSocket`: a connection both ways
+
+A websocket stays open after it is made, and either side may send at any time: chat, live prices, a game's moves. `WebSocket.connect(url)` opens one (`ws://`, `wss://` with TLS, or `http://` and `https://`, which mean the same), and the socket sends texts and bytes and receives the server's messages one at a time. Open it in a [`with` block](../tutorial.md#resources-with), which closes it when the block ends:
+
+```destrier check
+from http import WebSocket, SocketMessage
+
+with socket = WebSocket.connect("wss://example.com/chat", headers = Map("Authorization" -> "Bearer ada"))! {
+    socket.send("hello")!
+    for message in socket.messages() {
+        match message {
+            SocketMessage.Text { text } => print("text: {text}")
+            SocketMessage.Binary { bytes } => print("{bytes.length()} bytes")
+        }
+    }
+}
+```
+
+- `connect(url, headers, protocols, timeout)` takes, all optional: `headers` sent with the opening request (a token, cookies); `protocols`, the subprotocols the program speaks, the server's choice of them in `socket.protocol` (it must choose one of them, or none); and the `timeout` to open it (30 seconds). It fails with a `SocketError` when the server cannot be reached, answers anything but a websocket (`the server answered 403 Forbidden`), or the URL is not a websocket's.
+- `send(text)` and `send_bytes(bytes)` send a message; they fail once the socket is closed.
+- `receive()` waits for the next message, a `SocketMessage` (`Text { text }` or `Binary { bytes }`). It gives none once the server closed the socket normally (codes 1000, 1001 and 1005), and fails with the code and reason otherwise (1006 when the connection was lost).
+- `messages()` gives the messages as they come, ending when the socket closes for any reason.
+- `close(code = 1000, reason = "")` tells the server and waits for its answer, two seconds at most.
+
+The socket answers the server's pings by itself, puts fragmented messages back together, and closes the connection (code 1009) on a message over 16 MB. `SocketError` has the `url`, the `code` and a `message`.
+
 ## Effects
 
 Each URL, exactly as written and query included, is a target:
@@ -156,6 +218,7 @@ Each URL, exactly as written and query included, is a target:
 - Requests to the same URL keep their source order. `GET` and `HEAD` are reads, so they may overlap one another; other methods are writes, and wait for every earlier request to that URL, like writes to a file.
 - Requests to different URLs run at the same time. Fetching ten pages one after the other in the source fetches them all at once.
 - `get`, `post`, `put` and `delete` with a literal URL, or a name bound to one, have their target known when compiling. `send(request)` learns its URL only when it runs, so it waits for earlier requests that might share it.
+- Websockets are ordered among themselves: what a program sends on its sockets goes in source order, and what it receives, from any of them, is read in source order too. Sending does not wait for receiving, so a loop over `messages()` and the sends after it run side by side; two sockets' receive loops run one after the other, not at the same time.
 - Inside an [`atomic` block](../tutorial.md#atomic-blocks), requests happen right away, and a failed block does not undo them: the server has already seen them.
 
 ```destrier check

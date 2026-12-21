@@ -195,6 +195,119 @@ fun send(request: Request) -> Response ! HttpError {
     }
 }
 
+// An answer whose body is read as it comes, from `stream`: its status and
+// headers are there at once, and `chunks()` or `lines()` give the body
+// while the server is still sending it. Read one of them once; leaving the
+// body unread (dropping the answer) stops the transfer.
+class Streamed {
+    url: String
+    status: Int
+    reason: String
+    headers: Map<String, String>
+    // The runtime's pieces of the body (see `piece_of`).
+    pieces: Generator<Bytes>
+
+    // The body's bytes in pieces as they arrive. When the connection breaks
+    // before the end, the last item is the failure.
+    fun chunks() -> Generator<Bytes ! HttpError> {
+        url = self.url
+        fun item(piece: Bytes) -> Bytes ! HttpError {
+            piece_of(url, piece)
+        }
+        self.pieces.map(item)
+    }
+
+    // The body's lines as they arrive, without their line breaks ("\n" or
+    // "\r\n"), for line-based streams such as server-sent events or JSON
+    // lines. When the connection breaks before the end, or a line is not
+    // UTF-8, that item is the failure.
+    fun lines() -> Generator<String ! HttpError> {
+        url = self.url
+        fun item(piece: Bytes) -> String ! HttpError {
+            line = piece_of(url, piece)!
+            match line.to_text() {
+                Failure(error) => fail HttpError(url, none, "a line is {error}", none)
+                text => text
+            }
+        }
+        piece_lines(self.pieces).map(item)
+    }
+
+    // The value of a header, by its name in any case.
+    fun header(name: String) -> String? {
+        self.headers.get(name.lowercase())
+    }
+}
+
+// Makes a request and gives its answer as soon as its head arrives, the body
+// to be read as it comes: for long downloads, server-sent events, or APIs
+// that send their answer bit by bit.
+//
+//     answer = stream(Request.get("https://example.com/events"))!
+//     for line in answer.lines() {
+//         print(line!)
+//     }
+//
+// It fails like `send` when no answer comes or its status is 400 or more
+// (`HttpError.body` then holds the whole body). The request's `timeout` is
+// the longest wait for the connection, and then for each next piece of the
+// body. Like `send`, GET and HEAD count as reads of the URL, every other
+// method as a write.
+fun stream(request: Request) -> Streamed ! HttpError {
+    url = request.url
+    pieces = http_stream(
+        request.method.uppercase(),
+        url,
+        header_text(request.headers),
+        request.body,
+        milliseconds(request.timeout),
+    )
+    // Held in the answer, which reads the head first, then the rest.
+    started = Streamed(url, 0, "", Map(), pieces)
+    head = match finish(url, http_head(url, started.pieces)) {
+        Failure(error) => {
+            // A status of 400 or more: the failure holds the whole body.
+            error.status? {
+                fun add(body: Bytes, piece: Bytes) -> Bytes {
+                    body + piece.slice(1, piece.length())
+                }
+                fail error.with(body = started.pieces.fold("".to_bytes(), add))
+            }
+            fail error
+        }
+        head => head
+    }
+    started.with(status = head.status, reason = head.reason, headers = head.headers)
+}
+
+// GET into a file: the body is written to `path` as it arrives, never held
+// whole in memory. Gives the answer with an empty body; fails like `get`
+// (the file may then hold part of the body).
+fun download(
+    url: String,
+    path: String,
+    headers: Map<String, String> = Map(),
+    timeout: Duration = Duration.of_seconds(30),
+) -> Response ! HttpError {
+    nothing = "".to_bytes()
+    answer = http_download("GET", url, header_text(headers), nothing, milliseconds(timeout), path)
+    finish(url, answer)
+}
+
+// A piece the runtime gives: "d" and bytes of the body, or "e" and why the
+// transfer broke.
+private fun piece_of(url: String, piece: Bytes) -> Bytes ! HttpError {
+    rest = piece.slice(1, piece.length())
+    if piece.slice(0, 1) == "e".to_bytes() {
+        message = match rest.to_text() {
+            Failure(_) => "the transfer broke"
+            text => text
+        }
+        fail HttpError(url, none, message, none)
+    }
+    rest
+}
+
 // A client for many requests: it keeps its connections open from one
 // request to the next, so requests to the same server do not connect (and
 // shake hands for TLS) again. Open it in a `with` block, which closes its
@@ -282,6 +395,13 @@ class Client {
         }
     }
 
+    // `stream`, with the client's base and headers (but a connection of
+    // its own).
+    fun stream(request: Request) -> Streamed ! HttpError {
+        merged = request.headers.entries().fold(self.headers, with_entry)
+        stream(request.with(url = self.full_url(request.url), headers = merged))
+    }
+
     // `base` and the URL, when it starts with `/`.
     fun full_url(url: String) -> String {
         if !url.starts_with("/") || self.base.is_empty() {
@@ -358,4 +478,142 @@ private fun add_header(headers: Map<String, String>, line: String) -> Map<String
     value = line.slice(colon + 1, line.length()).trim()
     earlier = headers.get(name)
     headers.with(name, earlier ? "{earlier}, {value}" : value)
+}
+
+// ----- Websockets ----------------------------------------------------------------
+
+// A message a websocket received: text, or bytes.
+enum SocketMessage {
+    Text { text: String }
+    Binary { bytes: Bytes }
+
+    // The text of a text message; for bytes, how many.
+    fun to_string() -> String {
+        match self {
+            SocketMessage.Text { text } => text
+            SocketMessage.Binary { bytes } => "{bytes.length()} bytes"
+        }
+    }
+}
+
+// Why a websocket failed: it could not connect (the server refused, with
+// its status line in `message`), or the connection was lost. `code` is the
+// close code when the server ended it in a way that is not a plain close
+// (1002 for a protocol error, 1009 for a message over 16 MB...), 1006 when
+// the connection was lost.
+class SocketError {
+    url: String
+    code: Int
+    message: String
+
+    fun to_string() -> String {
+        "{self.url}: {self.message}"
+    }
+}
+
+// A websocket connection to a server, for a program (pages and apps open
+// theirs with the `open_socket` command instead). Open it in a `with`
+// block, which closes it at the end:
+//
+//     with chat = WebSocket.connect("wss://chat.example.com/rooms/1")! {
+//         chat.send("hello")!
+//         for message in chat.messages() {
+//             print(message)
+//         }
+//     }
+//
+// Messages sent keep their order, as do those received; a send does not
+// wait for a receive, nor a receive for a send.
+class WebSocket {
+    url: String
+    // The subprotocol the server chose among those asked for ("" when none).
+    protocol: String
+    // The runtime's number for the connection.
+    number: Int
+
+    // Connects to `url` (ws:// or wss://; http:// and https:// mean the
+    // same), sending `headers` with the handshake (`Authorization`,
+    // `Cookie`...) and asking for one of `protocols`. Fails when the server
+    // cannot be reached within `timeout`, or refuses.
+    fun connect(
+        url: String,
+        headers: Map<String, String> = Map(),
+        protocols: List<String> = [],
+        timeout: Duration = Duration.of_seconds(30),
+    ) -> WebSocket ! SocketError {
+        asked = if protocols.is_empty() {
+            headers
+        } else {
+            headers.with("Sec-WebSocket-Protocol", protocols.join(", "))
+        }
+        lines = header_text(asked)
+        answer = socket_run("open", "{milliseconds(timeout)}\n{url.replace("\n", "")}\n{lines}").lines()
+        if answer.first() ?? "" != "ok" {
+            fail SocketError(url, 1006, answer.skip(2).join("\n"))
+        }
+        WebSocket(url, answer.get(2) ?? "", (answer.get(1) ?? "").to_int() ?? 0)
+    }
+
+    // Sends a text message. Fails when the connection has ended.
+    fun send(text: String) -> Unit ! SocketError {
+        socket_sent(self.url, socket_run("send", "{self.number}\nt{text}"))
+    }
+
+    // Sends a binary message.
+    fun send_bytes(bytes: Bytes) -> Unit ! SocketError {
+        socket_sent(self.url, socket_run("send", "{self.number}\nb{bytes.to_base64()}"))
+    }
+
+    // The next message, waiting for it; none once the server closed the
+    // connection (or the program did). Fails when the connection was lost,
+    // or ended with a problem (see `SocketError`).
+    fun receive() -> SocketMessage? ! SocketError {
+        socket_message(self.url, socket_run("receive", "{self.number}"))
+    }
+
+    // The messages, as they come, until the connection ends: for a `for`.
+    // A connection lost ends them too; `receive()` after them says why.
+    fun messages() -> Generator<SocketMessage> {
+        fun each(answer: String) -> SocketMessage {
+            match socket_message(self.url, answer) {
+                Failure(_) => SocketMessage.Text("")
+                none => SocketMessage.Text("")
+                message => message
+            }
+        }
+        socket_messages("{self.number}").map(each)
+    }
+
+    // Closes the connection: tells the server (with `code` and `reason`),
+    // and waits a moment for its answer. Later receives give none.
+    fun close(code: Int = 1000, reason: String = "") -> Unit {
+        socket_run("close", "{self.number}\n{code}\n{reason}")
+    }
+}
+
+private fun socket_sent(url: String, answer: String) -> Unit ! SocketError {
+    if answer != "ok" {
+        fail SocketError(url, 1006, answer.lines().skip(2).join("\n"))
+    }
+}
+
+// What the runtime gives for a message: "t" and a text, "b" and base64, or
+// "c", the code, a line break and the reason (the end).
+private fun socket_message(url: String, answer: String) -> SocketMessage? ! SocketError {
+    kind = answer.slice(0, 1)
+    rest = answer.slice(1, answer.length())
+    if kind == "t" {
+        return SocketMessage.Text(rest)
+    }
+    if kind == "b" {
+        return SocketMessage.Binary(Bytes.from_base64(rest) ?? "".to_bytes())
+    }
+    lines = rest.lines()
+    code = (lines.first() ?? "").to_int() ?? 1006
+    reason = lines.skip(1).join("\n")
+    // A plain end: the server's close (or the program's).
+    if code == 1000 || code == 1001 || code == 1005 {
+        return none
+    }
+    fail SocketError(url, code, if reason.is_empty() { "closed with code {code}" } else { reason })
 }

@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+#[path = "support/websocket.rs"]
+mod websocket;
+
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
@@ -251,6 +254,75 @@ fn the_notes_page_talks_to_its_server() {
         shown[7].contains("could not add: 422"),
         "refused: {}",
         shown[7]
+    );
+}
+
+/// A page's websocket (the browser's own, through runtime/destrier.js):
+/// texts sent before it opened go out once it has, every event reaches
+/// `update`, and a socket that cannot connect ends with `Closed`.
+#[test]
+fn a_page_talks_on_a_websocket() {
+    if !tools() {
+        return;
+    }
+    let work = work("socket");
+    let base = websocket::serve();
+    std::fs::write(
+        work.join("talk.dst"),
+        format!(
+            r##"from ui import App, Ui, Step, SocketEvent, column, button, text, open_socket, send_socket, close_socket
+
+enum Msg {{
+    Join
+    Fail
+    Heard {{ event: SocketEvent }}
+}}
+
+fun view(heard: List<String>) -> Ui<Msg> {{
+    column {{
+        button("Join", on_click = Msg.Join)
+        button("Fail", on_click = Msg.Fail)
+        text(heard.join(", "))
+    }}
+}}
+
+fun update(heard: List<String>, message: Msg) -> Step<List<String>, Msg> {{
+    match message {{
+        Msg.Join => Step(heard, [open_socket("{base}/echo", Msg.Heard, protocols = ["talk"]), send_socket("{base}/echo", "hello")])
+        Msg.Fail => Step(heard, [open_socket("ws://127.0.0.1:1/nobody", Msg.Heard)])
+        Msg.Heard {{ event }} => match event {{
+            SocketEvent.Opened {{ protocol }} => Step(heard.append("opened {{protocol}}"))
+            SocketEvent.Received {{ text }} => if text == "hello" {{
+                Step(heard.append(text), [close_socket("{base}/echo")])
+            }} else {{
+                Step(heard.append(text))
+            }}
+            SocketEvent.ReceivedBytes {{ bytes }} => Step(heard)
+            SocketEvent.Closed {{ code, reason }} => Step(heard.append("closed {{code}}"))
+        }}
+    }}
+}}
+
+nothing: List<String> = []
+App(nothing, view, update).start()
+"##
+        ),
+    )
+    .unwrap();
+    let shown = page(
+        &work,
+        "talk.dst",
+        r#"[{"click":"Join","wait":500},{"click":"Fail","wait":1500}]"#,
+    );
+    assert!(
+        shown[1].contains("opened talk, auth: none, hello, closed 1000"),
+        "{}",
+        shown[1]
+    );
+    assert!(
+        shown[2].contains("closed 1000, closed 1006"),
+        "{}",
+        shown[2]
     );
 }
 
@@ -1081,7 +1153,8 @@ fn links_and_back_change_the_page_without_loading_it() {
         &work,
         "routes.dst",
         r#"[{"link":"Hello"},{"link":"Home"},{"link":"2024"},{"back":true},{"back":true},{"forward":true},
-            {"click":"Open"},{"click":"Back"},{"link":"Notes"},{"link":"Elsewhere"},{"link":"Outside"}]"#,
+            {"click":"Open"},{"click":"Back"},{"link":"Notes"},{"link":"Guide"},{"link":"Home"},
+            {"link":"Elsewhere"},{"link":"Outside"}]"#,
     );
     let heading = |html: &String| {
         html.split("<h1>")
@@ -1112,6 +1185,11 @@ fn links_and_back_change_the_page_without_loading_it() {
             "Home",
             // A fragment of the same page: no new view, the browser scrolls.
             "at /#notes",
+            "Home",
+            // A `{path...}` route: the rest of the path, its `/` kept.
+            "at /docs/guide/start%20here",
+            "Docs: guide - start here",
+            "at /",
             "Home",
             // Not one of the page's URLs: the browser loads it.
             "load http://localhost:8000/elsewhere",
@@ -1163,6 +1241,23 @@ fn a_page_opened_at_a_deep_link_shows_that_route() {
     assert!(shown[0].contains("<h1>Post: a/b</h1>"), "{}", shown[0]);
     assert_eq!(shown[1], "at /");
     let shown = page_at(&work, "routes.dst", "[]", "/archive/abc");
+    assert_eq!(shown[0], "<div><h1>Not found</h1></div>");
+    // The rest of the path, each part decoded.
+    let shown = page_at(&work, "routes.dst", "[]", "/docs/a/b%20c/d%2Fe");
+    assert!(
+        shown[0].contains("<h1>Docs: a - b c - d/e</h1>"),
+        "{}",
+        shown[0]
+    );
+    // A Uuid part: a Uuid, or no match.
+    let shown = page_at(
+        &work,
+        "routes.dst",
+        "[]",
+        "/items/0190f5a8-7b3c-7d4e-8f00-123456789abc",
+    );
+    assert!(shown[0].contains("<h1>Item v7</h1>"), "{}", shown[0]);
+    let shown = page_at(&work, "routes.dst", "[]", "/items/not-a-uuid");
     assert_eq!(shown[0], "<div><h1>Not found</h1></div>");
 }
 
@@ -1490,7 +1585,13 @@ fn a_server_serves_a_page_with_routes_at_each_route() {
         .and_then(|port| port.parse().ok())
         .unwrap_or_else(|| panic!("no port in `{first}`"));
     // The page at its routes, a final `/` or not.
-    for path in ["/", "/blog/hello", "/blog/hello/", "/archive/2024?page=2"] {
+    for path in [
+        "/",
+        "/blog/hello",
+        "/blog/hello/",
+        "/archive/2024?page=2",
+        "/docs/a/b/c",
+    ] {
         let (status, body) = get_html(port, path);
         assert!(status.contains("200"), "{path}: {status}");
         assert!(
@@ -2561,6 +2662,59 @@ Page(0, view, update, run = [after(300, Msg.Tick)]).start()
     assert!(shown[0].contains("Ticks: 0"), "{shown:?}");
     assert!(
         shown[1].contains("Ticks: 1") || shown[1].contains("Ticks: 2"),
+        "{shown:?}"
+    );
+}
+
+/// A graphics app's websocket in a page (the requests of graphics.c, done
+/// by runtime/destrier.js with the browser's WebSocket).
+#[test]
+fn an_app_in_a_page_talks_on_a_websocket() {
+    if !tools() {
+        return;
+    }
+    let work = work("socket-app");
+    let base = websocket::serve();
+    std::fs::write(
+        work.join("talk.dst"),
+        format!(
+            r#"from graphics import App, Scene, Step, SocketEvent, scene, title, open_socket, send_socket, close_socket
+
+enum Msg {{
+    Heard {{ event: SocketEvent }}
+}}
+
+fun draw(heard: String) -> Scene<Msg> {{
+    scene {{}}
+}}
+
+fun update(heard: String, message: Msg) -> Step<String, Msg> {{
+    match message {{
+        Msg.Heard {{ event }} => {{
+            next = match event {{
+                SocketEvent.Opened {{ protocol }} => "{{heard}} opened {{protocol}}"
+                SocketEvent.Received {{ text }} => "{{heard}} {{text}}"
+                SocketEvent.ReceivedBytes {{ bytes }} => heard
+                SocketEvent.Closed {{ code, reason }} => "{{heard}} closed {{code}}"
+            }}
+            closing = match event {{
+                SocketEvent.Received {{ text }} => text == "hello"
+                _ => false
+            }}
+            Step(next, if closing {{ [title(next), close_socket("{base}/echo")] }} else {{ [title(next)] }})
+        }}
+    }}
+}}
+
+opening = [open_socket("{base}/echo", Msg.Heard, protocols = ["talk"]), send_socket("{base}/echo", "hello")]
+App("heard:", draw, update, run = opening).start()
+"#
+        ),
+    )
+    .unwrap();
+    let shown = app(&work, "talk.dst", r#"[{"sleep": 500}]"#);
+    assert!(
+        shown[1].starts_with("title heard: opened talk auth: none hello closed 1000 |"),
         "{shown:?}"
     );
 }

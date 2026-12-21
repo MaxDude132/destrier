@@ -43,5 +43,7 @@ mod tests {
             Some("a `(` is not closed by `)` (at character 1)")
         );
         assert!(pattern_error(r"(a)\1").unwrap().contains("backreferences"));
+        assert_eq!(pattern_error(r"(?<=\$)\d+(?!\.)"), None);
+        assert!(pattern_error(r"(?i=a)").unwrap().contains("lookaround"));
     }
 }

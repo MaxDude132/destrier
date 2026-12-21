@@ -1,0 +1,51 @@
+// Websockets in a window: paths go to `App(server = ...)`, and the test
+// tells what the server says.
+from ui import App, Ui, Step, SocketEvent, column, button, text, open_socket, send_socket, close_socket
+
+enum Msg {
+    Join
+    Heard { event: SocketEvent }
+}
+
+fun view(shown: String) -> Ui<Msg> {
+    column(padding = 0) {
+        button("Join", on_click = Msg.Join)
+        text(shown)
+    }
+}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        // A text sent before the socket opened goes out once it has.
+        Msg.Join => Step("joining", [open_socket("/chat", Msg.Heard, protocols = ["chat"]), send_socket("/chat", "hello")])
+        Msg.Heard { event } => match event {
+            SocketEvent.Opened { protocol } => Step("open ({protocol})")
+            SocketEvent.Received { text } => if text == "bye" {
+                Step("leaving", [close_socket("/chat")])
+            } else {
+                Step("heard {text}")
+            }
+            SocketEvent.ReceivedBytes { bytes } => Step("heard {bytes.length()} bytes")
+            SocketEvent.Closed { code, reason } => Step("closed {code} ({reason})")
+        }
+    }
+}
+
+lone = App("", view, update).test().window().tap(20.0, 15.0)
+print(lone.state())
+joined = App("", view, update, server = "https://example.com").test().window().tap(20.0, 15.0)
+print(joined.state())
+print(joined.sockets)
+url = "https://example.com/chat"
+opened = joined.socket_event(url, SocketEvent.Opened("chat"))
+print(opened.state())
+heard = opened.socket_event(url, SocketEvent.Received("hi there"))
+print(heard.state())
+print(heard.socket_event(url, SocketEvent.ReceivedBytes("abc".to_bytes())).state())
+leaving = heard.socket_event(url, SocketEvent.Received("bye"))
+print(leaving.state())
+closed = leaving.socket_event(url, SocketEvent.Closed(1000, ""))
+print(closed.state())
+print(closed.sockets)
+// Closed: nothing more comes.
+print(closed.socket_event(url, SocketEvent.Received("late")).state())
