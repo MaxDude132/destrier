@@ -1,0 +1,9 @@
+// A function declared inside a body passes every argument to itself.
+fun outer() -> Int {
+    fun count(n: Int, step: Int = 1) -> Int {
+        if n <= 0 { 0 } else { 1 + count(n - step) }
+    }
+    count(5)
+}
+
+print(outer())

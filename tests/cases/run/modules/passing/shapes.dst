@@ -1,0 +1,7 @@
+class Circle {
+    radius: Float
+}
+
+fun area(circle: Circle) -> Float {
+    circle.radius * circle.radius * 3.0
+}

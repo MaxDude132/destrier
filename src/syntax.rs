@@ -139,6 +139,10 @@ pub enum RedisKind {
     Set,
     /// Values by text field.
     Hash,
+    /// Items without repeats, each with a score, kept in score order.
+    Sorted,
+    /// Entries appended with an id, read back from any point.
+    Stream,
     /// Messages published to whoever listens; nothing is kept.
     Channel,
 }
@@ -152,6 +156,8 @@ impl RedisKind {
             RedisKind::List => "list",
             RedisKind::Set => "set",
             RedisKind::Hash => "hash",
+            RedisKind::Sorted => "sorted",
+            RedisKind::Stream => "stream",
             RedisKind::Channel => "channel",
         }
     }
@@ -163,6 +169,8 @@ impl RedisKind {
             RedisKind::List,
             RedisKind::Set,
             RedisKind::Hash,
+            RedisKind::Sorted,
+            RedisKind::Stream,
             RedisKind::Channel,
         ]
         .into_iter()
@@ -578,6 +586,9 @@ pub struct Import {
     pub path: Vec<Identifier>,
     /// The imported names, in order.
     pub names: Vec<ImportName>,
+    /// Written `private from ...`: the file uses the names but does not pass
+    /// them on to the files importing it.
+    pub private: bool,
     pub span: Span,
 }
 

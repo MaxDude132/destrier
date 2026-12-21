@@ -3862,6 +3862,10 @@ static bool web_path_fits(const char *pattern, const char *path) {
             if (close == NULL || *path == '/') {
                 return false;
             }
+            // `{name...}`, last: the rest of the path, slashes and all.
+            if (close - pattern >= 4 && strncmp(close - 3, "...", 3) == 0 && close[1] == '\0') {
+                return true;
+            }
             pattern = close + 1;
             while (*path != '\0' && *path != '/') {
                 path++;

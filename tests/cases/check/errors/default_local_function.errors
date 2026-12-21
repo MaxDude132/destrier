@@ -1,8 +1,0 @@
-error: a function inside a body cannot have default values yet
- --> check/errors/default_local_function.dst:2:28
-  |
-2 |     fun inner(value: Int = 1) -> Int {
-  |                            ^ default value
-  = help: move the function to the top level, or pass every argument
-
-1 error found in check/errors/default_local_function.dst

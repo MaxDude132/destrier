@@ -1,0 +1,20 @@
+// Lookahead and lookbehind (spec item 250), worked out in linear passes.
+from regex import Regex
+fun show(pattern: String, text: String) {
+    found = Regex(pattern).find_all(text).map(texts)
+    print("{pattern} on {text}: {found}")
+}
+fun texts(m: regex.Match) -> String { m.text() }
+show(r"\w+(?=!)", "hi! there yes!")
+show(r"\b(?!the)\w+", "the cat then theory")
+show(r"(?<=\$)\d+", "cost $12 and 30 and $7")
+show(r"(?<!\$)\b\d+", "cost $12 and 30 and $7")
+show(r"(?<=é)x", "éx ax éx")
+show(r"(?=(\d{3})+$)", "1234567")
+show(r"^(?=.*\d)(?=.*[a-z]).{6,}$", "abc123")
+show(r"^(?=.*\d)(?=.*[a-z]).{6,}$", "abcdef")
+show(r"(?<=(?<!a)b)c", "abc bc")
+show(r"q(?=u(?=i))", "qui quo")
+show(r"(?i)(?<=AB)c", "abc")
+print(Regex(r"(?<=x)y").replace("xy zy", "Y"))
+print(Regex(r"(?=a)").split("banana"))

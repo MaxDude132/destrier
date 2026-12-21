@@ -1121,8 +1121,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Ok(list.into())
             }
             (CType::List(element), CType::List(actual))
-                if matches!(**element, CType::Dynamic(_) | CType::Class(_))
-                    && matches!(**actual, CType::Dynamic(_) | CType::Class(_)) =>
+                if **actual != CType::Never && self.list_items_convert(actual, element) =>
             {
                 let (element, actual) = ((**element).clone(), (**actual).clone());
                 let list = value.value.into_pointer_value();
@@ -1132,6 +1131,34 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 if **key == CType::Never =>
             {
                 self.retype_empty_collection(value, target, span)
+            }
+            (CType::Map(key, element), CType::Map(actual_key, actual))
+                if key == actual_key && self.list_items_convert(actual, element) =>
+            {
+                // A copy with each value converted: its keys and values as
+                // lists, the values converted, put in a new map.
+                let (key, element, actual) =
+                    ((**key).clone(), (**element).clone(), (**actual).clone());
+                let keys = self.call_runtime_value(
+                    "destrier_map_list",
+                    &[
+                        value.value,
+                        self.context.i64_type().const_int(1, false).into(),
+                    ],
+                )?;
+                let values = self.call_runtime_value(
+                    "destrier_map_list",
+                    &[value.value, self.context.i64_type().const_zero().into()],
+                )?;
+                let values =
+                    self.convert_list(values.into_pointer_value(), &actual, &element, span)?;
+                let empty = self.new_map(&key, Some(&element), span)?;
+                let copy = self
+                    .call_runtime_value("destrier_map_from_lists", &[empty, keys, values.into()])?;
+                self.release(keys, &CType::List(Rc::new(key)))?;
+                self.release(values.into(), &CType::List(Rc::new(element)))?;
+                self.release(value.value, &value.ty)?;
+                Ok(copy)
             }
             (CType::Class(target_instance), CType::Class(actual_instance))
                 if self.instances[*target_instance].class
@@ -1167,6 +1194,25 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         }
     }
 
+    /// Whether a list's items can be copied into a list of `to` items:
+    /// objects to shape values, and the same inside `T?`, `T ! E` and
+    /// nested lists.
+    fn list_items_convert(&self, from: &CType, to: &CType) -> bool {
+        match (from, to) {
+            _ if from == to => true,
+            (CType::Dynamic(_) | CType::Class(_), CType::Dynamic(_) | CType::Class(_)) => true,
+            (CType::Optional(from), CType::Optional(to)) | (CType::List(from), CType::List(to)) => {
+                self.list_items_convert(from, to)
+            }
+            (CType::None, CType::Optional(_)) => true,
+            (inner, CType::Optional(to)) => self.list_items_convert(inner, to),
+            (CType::Fallible(from, from_error), CType::Fallible(to, to_error)) => {
+                self.list_items_convert(from, to) && self.list_items_convert(from_error, to_error)
+            }
+            _ => false,
+        }
+    }
+
     fn unsupported_conversion(&self, from: &CType, to: &CType, span: Span) -> CodegenError {
         let both_classes = matches!((from, to), (CType::Class(_), CType::Class(_)));
         let error = CodegenError::new(
@@ -1197,6 +1243,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .types
                 .display(&Type::Shape(self.dynamics[*id].shape.clone())),
             CType::List(element) => format!("List<{}>", self.describe(element)),
+            CType::Set(element) => format!("Set<{}>", self.describe(element)),
+            CType::Map(key, value) => {
+                format!("Map<{}, {}>", self.describe(key), self.describe(value))
+            }
             CType::Generator(element) => format!("Generator<{}>", self.describe(element)),
             CType::Optional(inner) => format!("{}?", self.describe(inner)),
             CType::Fallible(success, error) => {
@@ -1288,6 +1338,33 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             {
                 other.clone()
             }
+            // Lists of different classes (`if flag { cats } else { dogs }`)
+            // make a list of what their items share: lists never change, so
+            // each branch's list is copied into one of shape values.
+            (CType::List(a), CType::List(b))
+                if **a != CType::Never && **b != CType::Never =>
+            {
+                CType::List(Rc::new(self.join(a, b, span)?))
+            }
+            // The same for maps' values, under the same keys.
+            (CType::Map(key, a), CType::Map(other_key, b))
+                if key == other_key && **a != CType::Never && **b != CType::Never =>
+            {
+                CType::Map(key.clone(), Rc::new(self.join(a, b, span)?))
+            }
+            (CType::Set(_), CType::Set(_)) => {
+                return Err(CodegenError::new(
+                    format!(
+                        "a `{}` and a `{}` cannot be joined into one set",
+                        self.describe(first),
+                        self.describe(second)
+                    ),
+                    span,
+                )
+                .with_help(
+                    "the items of a set compare with one another, and items of different classes cannot; join them as lists (`.to_list()`)",
+                ));
+            }
             (CType::Fallible(success, error), CType::Fallible(other_success, other_error)) => {
                 let success = self.join(success, other_success, span)?;
                 let error = self.join(error, other_error, span)?;
@@ -1314,7 +1391,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     span,
                 )
                 .with_help(
-                    "V1 compiles one copy of the code per concrete class, so one value cannot hold different classes; runtime dispatch is planned after V1",
+                    "values of different classes join only as their shared shape: directly, in lists, as map values, or inside `T?` and `T ! E`",
                 ))
             }
         })
@@ -1454,7 +1531,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 bool_type.fn_type(&[pointer, pointer], false)
             }
             "destrier_read_line" => pointer_return.fn_type(&[], false),
-            "destrier_process_run" => pointer_return.fn_type(&[pointer], false),
+            "destrier_process_run" | "destrier_process_start" => {
+                pointer_return.fn_type(&[pointer], false)
+            }
+            "destrier_process_control" => {
+                pointer_return.fn_type(&[i64_type, pointer, pointer], false)
+            }
+            "destrier_process_lines" => {
+                pointer_return.fn_type(&[i64_type, i64_type, pointer], false)
+            }
             "destrier_exit" => void.fn_type(&[i64_type], false),
             "destrier_int_from_i64" | "destrier_int_negate" => {
                 self.context.i64_type().fn_type(&[i64_type], false)
@@ -1524,6 +1609,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             "destrier_regex_error" => pointer_return.fn_type(&[pointer], false),
             "destrier_hash_run" => pointer_return.fn_type(&[pointer; 3], false),
+            "destrier_image_run" => pointer_return.fn_type(&[pointer; 2], false),
             "destrier_regex_run" => {
                 pointer_return.fn_type(&[pointer, pointer, i64_type, i64_type, pointer], false)
             }
@@ -1547,6 +1633,19 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 false,
             ),
             "destrier_http_open" => self.context.i64_type().fn_type(&[], false),
+            "destrier_http_stream" => pointer_return.fn_type(
+                &[pointer, pointer, pointer, pointer, i64_type, pointer],
+                false,
+            ),
+            "destrier_http_head" | "destrier_piece_lines" => {
+                pointer_return.fn_type(&[pointer, pointer], false)
+            }
+            "destrier_http_download" => pointer_return.fn_type(
+                &[
+                    pointer, pointer, pointer, pointer, i64_type, pointer, pointer,
+                ],
+                false,
+            ),
             "destrier_http_close" => void.fn_type(&[i64_type], false),
             "destrier_store_get" => pointer_return.fn_type(&[pointer, i64_type, pointer], false),
             "destrier_store_put" => {
@@ -1635,11 +1734,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_server_fields" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_redis_run" => pointer_return.fn_type(&[pointer; 5], false),
             "destrier_redis_listen" => pointer_return.fn_type(&[pointer; 4], false),
+            "destrier_redis_follow" => pointer_return.fn_type(&[pointer; 5], false),
             "destrier_redis_subscribe" => void.fn_type(&[pointer; 5], false),
             "destrier_server_state"
             | "destrier_security_run"
             | "destrier_mail_run"
+            | "destrier_socket_run"
             | "destrier_log_run" => pointer_return.fn_type(&[pointer, pointer], false),
+            "destrier_socket_messages" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_server_stream" => bool_type.fn_type(&[i64_type, pointer], false),
             "destrier_list_new" => pointer_return.fn_type(&[pointer, i64_type], false),
             "destrier_list_map" | "destrier_generator_map" => {
@@ -1788,7 +1890,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_map_found" => {
                 pointer_return.fn_type(&[pointer, pointer, i64_type, bool_type.into()], false)
             }
-            "destrier_map_with" | "destrier_map_with_owned" | "destrier_map_from_list" => {
+            "destrier_map_with"
+            | "destrier_map_with_owned"
+            | "destrier_map_from_list"
+            | "destrier_map_from_lists" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer], false)
             }
             "destrier_map_list" => pointer_return.fn_type(&[pointer, i64_type], false),

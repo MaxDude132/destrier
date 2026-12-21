@@ -21,6 +21,8 @@ Destrier's standard library comes in two parts.
 - [Graphics: apps that draw](graphics.md): the `graphics` module (apps in a window or a page's canvas, Elm style: 2D shapes, lines and sprites and lit 3D solids and glTF models in one scene, text in 2D and 3D, clicks on all, images embedded with `asset`, drawn with the GPU through WebGPU, keys, pointer and clicks as messages, `app.test()`).
 - [Sound](sound.md): the `sound` module (WAV and Ogg Vorbis files played and mixed by the runtime, as commands of apps and pages or from a program of its own: `play`, `stop`, `volume`, channels, loops; SDL3 on the desktop, Web Audio in a browser).
 - [The admin](admin.md): the `admin` module (pages at `/admin` that list, search, filter, sort and edit every table of a database; accounts from `dst admin user add`; a class per table to change columns, checks, permissions, actions and views).
+- [Images](images.md): the `images` module (PNG and JPEG images resized for thumbnails: `fit`, `cover`, `resize`, `image_info`; phone photos turned upright).
+- [Validation](validation.md): the `validation` module (`Invalid`, what a class's `validate` fails with, in servers and pages alike).
 - [Security](security.md): the `security` module (password hashes with Argon2id, random tokens, sealed tokens, JSON Web Tokens, signatures).
 - [Signing in with Google, GitHub and others](oauth.md): the `oauth` module (a middleware for OAuth 2 and OpenID Connect sign-in, with state, PKCE and ID token checks; the app's handler links the identity to its users).
 - [Mail](mail.md): the `mail` module (email through an SMTP server, over TLS or STARTTLS, with sign-in; messages with text and HTML bodies; held until an atomic block succeeds).

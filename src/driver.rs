@@ -60,6 +60,7 @@ const SECURITY_RUNTIME: &str = include_str!("../runtime/security.c");
 
 /// The runtime's mail part: an SMTP client.
 const MAIL_RUNTIME: &str = include_str!("../runtime/mail.c");
+const WEBSOCKET_RUNTIME: &str = include_str!("../runtime/websocket.c");
 /// The Redis client, for programs that declare Redis keys or keep a store
 /// in Redis.
 const REDIS_RUNTIME: &str = include_str!("../runtime/redis.c");
@@ -70,6 +71,10 @@ const WGPU_HEADER: &str = include_str!("../runtime/webgpu/wgpu.h");
 /// stb_image, which decodes the PNG and JPEG images apps draw, and cgltf,
 /// which reads their glTF models.
 const STB_IMAGE_HEADER: &str = include_str!("../runtime/stb/stb_image.h");
+/// The `images` module: resizing, and stb_image_write, which writes PNG and
+/// JPEG.
+const IMAGES_RUNTIME: &str = include_str!("../runtime/images.c");
+const STB_IMAGE_WRITE_HEADER: &str = include_str!("../runtime/stb/stb_image_write.h");
 const CGLTF_HEADER: &str = include_str!("../runtime/stb/cgltf.h");
 const STB_TRUETYPE_HEADER: &str = include_str!("../runtime/stb/stb_truetype.h");
 /// The sound module's mixer, and stb_vorbis, which decodes its Ogg files.
@@ -816,7 +821,12 @@ struct Uses {
     security: bool,
     mail: bool,
     redis: bool,
+    /// Images resized (`images` module): images.c with stb.
+    images: bool,
     graphics: bool,
+    /// The websocket client: the `http` module's `WebSocket`, and every
+    /// app's window (an app may open sockets).
+    websocket: bool,
     /// Sound commands passed along (an app's or a page's).
     sound: bool,
     /// Sounds played: the mixer itself.
@@ -853,9 +863,11 @@ impl Uses {
                 .iter()
                 .any(|name| module.get_function(name).is_some()),
             mail: module.get_function("destrier_mail_run").is_some(),
+            images: module.get_function("destrier_image_run").is_some(),
             redis: [
                 "destrier_redis_run",
                 "destrier_redis_listen",
+                "destrier_redis_follow",
                 "destrier_redis_subscribe",
             ]
             .iter()
@@ -869,6 +881,13 @@ impl Uses {
             .iter()
             .any(|name| module.get_function(name).is_some())
                 || module.get_function("destrier_graphics_next").is_some(),
+            websocket: [
+                "destrier_socket_run",
+                "destrier_socket_messages",
+                "destrier_graphics_run",
+            ]
+            .iter()
+            .any(|name| module.get_function(name).is_some()),
             sound: sound_uses(module).0,
             sound_player: sound_uses(module).1,
         }
@@ -882,7 +901,9 @@ impl Uses {
             (self.security, 'c'),
             (self.mail, 'm'),
             (self.redis, 'r'),
+            (self.images, 'i'),
             (self.graphics, 'g'),
+            (self.websocket, 'w'),
             (self.sound, 'a'),
             (self.sound_player, 'p'),
         ]
@@ -899,7 +920,9 @@ impl Uses {
             security: text.contains('c'),
             mail: text.contains('m'),
             redis: text.contains('r'),
+            images: text.contains('i'),
             graphics: text.contains('g'),
+            websocket: text.contains('w'),
             sound: text.contains('a'),
             sound_player: text.contains('p'),
         }
@@ -1270,9 +1293,25 @@ impl RuntimeSource {
             ]);
             flags.push("-DDESTRIER_REDIS".into());
         }
+        // Before graphics.c, which opens an app's sockets with it.
+        if uses.websocket {
+            source.push_str("\n#include \"websocket.c\"\n");
+            parts.push(("websocket.c", WEBSOCKET_RUNTIME));
+            flags.push("-DDESTRIER_WEBSOCKET".into());
+        }
         if uses.graphics {
             source.push_str("\n#include \"graphics.c\"\n");
             flags.push("-DDESTRIER_GRAPHICS".into());
+        }
+        // After graphics.c, whose stb_image it then uses.
+        if uses.images {
+            source.push_str("\n#include \"images.c\"\n");
+            parts.extend([
+                ("images.c", IMAGES_RUNTIME),
+                ("stb_image.h", STB_IMAGE_HEADER),
+                ("stb_image_write.h", STB_IMAGE_WRITE_HEADER),
+            ]);
+            flags.push("-DDESTRIER_IMAGES".into());
         }
         // Last: it ends with stb_vorbis, whose macros nothing after sees.
         if uses.sound {
@@ -1393,7 +1432,14 @@ pub fn link_program(
     let ios = for_ios();
     let android_http = android.is_some_and(|abi| !android_library(abi).is_empty())
         || ios.is_some_and(|platform| !ios_library(platform).is_empty());
-    if uses.sql || uses.server || uses.security || uses.mail || uses.redis || android_http {
+    if uses.sql
+        || uses.server
+        || uses.security
+        || uses.mail
+        || uses.redis
+        || uses.websocket
+        || android_http
+    {
         let library = work.path.join("libdestrier_bundled.a");
         let bytes = match (android, ios) {
             (Some(abi), _) => android_library(abi),
@@ -1713,6 +1759,7 @@ fn compiled_runtime(
         SERVER_RUNTIME,
         SECURITY_RUNTIME,
         MAIL_RUNTIME,
+        WEBSOCKET_RUNTIME,
         REDIS_RUNTIME,
         REDIS_TABLES_RUNTIME,
         EMBEDDED_DECLARATIONS,
@@ -2066,7 +2113,7 @@ pub const PAGE_SCRIPT: &str = include_str!("../runtime/destrier.js");
 /// process (spec item: what runs in the browser).
 pub const NOT_IN_BROWSER: [&str; 12] = [
     "files", "system", "sql", "server", "http", "security", "mail", "storage", "oauth", "log",
-    "hashing", "uuid",
+    "hashing", "images",
 ];
 
 /// What a page's renderer gives for one path: the head's HTML (its title,
