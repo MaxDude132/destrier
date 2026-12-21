@@ -190,6 +190,31 @@ profile, upload it with Apple's Transporter app (or `xcrun altool`); with a
 development or ad hoc profile, install it on the devices the profile lists.
 A simulator app needs no signing (it is signed ad hoc).
 
+### Uploading to App Store Connect
+
+App Store Connect checks a few more things on each upload, which
+`[bundle.ios]` sets:
+
+```toml
+[bundle.ios]
+build = 42
+uses_encryption = false
+```
+
+| `[bundle.ios]` | Meaning |
+| --- | --- |
+| `identity` | Your signing identity, from your keychain. |
+| `profile` | Your provisioning profile (`~/` is your home folder). |
+| `build` | The build number (`CFBundleVersion`): a whole number, or up to three separated by dots (`"1.4.2"`). Each upload of a version needs a new one, so a fixed TestFlight build keeps its version. `--build 43` gives it on the command line. Default: the version. |
+| `uses_encryption` | The answer to App Store Connect's encryption question (`ITSAppUsesNonExemptEncryption`), so it is not asked on every build. An app whose only encryption is HTTPS can usually answer `false` under Apple's exemption, but the answer is yours: without the key, nothing is written and App Store Connect asks. |
+
+`dst bundle` also writes the keys Xcode puts in every app, naming the
+Xcode and iOS SDK it was made with (`DTPlatformName`, `DTSDKName`,
+`DTXcode`, `BuildMachineOSBuild` and the others), which App Store Connect
+requires (ITMS-90507, ITMS-90534) and reads to check that the app is
+built with a recent enough SDK. They come from `xcrun`, `xcodebuild` and
+`sw_vers`, so the Xcode `xcode-select` chooses is the one named.
+
 ### Testing on iOS
 
 `DESTRIER_CASES_IOS=1 cargo test --test cases` runs the `run/` cases in the

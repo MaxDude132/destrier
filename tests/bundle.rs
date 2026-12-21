@@ -290,3 +290,45 @@ App(0, view, update).start()
     assert_eq!(text(beside.join("ffmpeg")), "not really ffmpeg");
     assert_eq!(text(beside.join("ffprobe")), "not really ffprobe");
 }
+
+#[test]
+fn ios_build_numbers_and_the_encryption_answer_are_checked() {
+    let work = work("ios-settings");
+    let made = bundle(&work, "linux", &["--build", "7", "spinning_cube.dst"]);
+    assert!(!made.status.success());
+    let errors = String::from_utf8_lossy(&made.stderr);
+    assert!(
+        errors.contains("`--build` is for `--target ios`"),
+        "{errors}"
+    );
+    let made = bundle(
+        &work,
+        "linux",
+        &["--target", "ios", "--build", "1.x", "spinning_cube.dst"],
+    );
+    assert!(!made.status.success());
+    let errors = String::from_utf8_lossy(&made.stderr);
+    assert!(
+        errors.contains("`--build` is one to three whole numbers"),
+        "{errors}"
+    );
+    std::fs::write(
+        work.join("destrier.toml"),
+        "[bundle.ios]\nbuild = \"1.2.3.4\"\n",
+    )
+    .unwrap();
+    let made = bundle(&work, "linux", &["--target", "ios", "spinning_cube.dst"]);
+    let errors = String::from_utf8_lossy(&made.stderr);
+    assert!(errors.contains("`build` in `[bundle.ios]`"), "{errors}");
+    std::fs::write(
+        work.join("destrier.toml"),
+        "[bundle.ios]\nbuild = 42\nuses_encryption = \"no\"\n",
+    )
+    .unwrap();
+    let made = bundle(&work, "linux", &["--target", "ios", "spinning_cube.dst"]);
+    let errors = String::from_utf8_lossy(&made.stderr);
+    assert!(
+        errors.contains("`uses_encryption` in `[bundle.ios]` is true or false"),
+        "{errors}"
+    );
+}

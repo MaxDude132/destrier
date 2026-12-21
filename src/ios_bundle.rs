@@ -41,6 +41,124 @@ pub struct Request<'a> {
     pub signing: Option<Signing>,
     /// The orientations the app takes when the phone turns.
     pub orientation: Orientation,
+    /// The build number (`CFBundleVersion`), which App Store Connect wants
+    /// new for each upload of a version: `build` in `[bundle.ios]` or
+    /// `--build`. Default: the version.
+    pub build: Option<&'a str>,
+    /// `ITSAppUsesNonExemptEncryption`, so App Store Connect does not ask
+    /// on every build: `uses_encryption` in `[bundle.ios]`. Not written
+    /// when not given (the answer is the developer's).
+    pub uses_encryption: Option<bool>,
+}
+
+/// The Xcode and SDK the app is made with, written into its `Info.plist`
+/// as Xcode does (`DTPlatformName`, `DTSDKName`, `DTXcode`, ...): App Store
+/// Connect refuses an app without them (ITMS-90507, ITMS-90534) and reads
+/// the SDK's version from them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Toolchain {
+    /// `iphoneos` or `iphonesimulator`.
+    pub platform: String,
+    /// The SDK's version, such as `26.2`.
+    pub sdk_version: String,
+    /// The SDK's build, such as `23C53`.
+    pub sdk_build: String,
+    /// Xcode's version, such as `26.2`.
+    pub xcode_version: String,
+    /// Xcode's build, such as `17C52`.
+    pub xcode_build: String,
+    /// The Mac's system build, such as `25C56`.
+    pub machine_build: String,
+}
+
+impl Toolchain {
+    /// Asks Xcode (`xcrun`, `xcodebuild`) and the Mac (`sw_vers`).
+    fn find(platform: Platform) -> Result<Toolchain, String> {
+        let sdk = platform.sdk();
+        let output = |program: &str, arguments: &[&str]| -> Result<String, String> {
+            let output = Command::new(program)
+                .args(arguments)
+                .output()
+                .map_err(|error| format!("cannot run {program}: {error}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "`{program} {}` failed: {}",
+                    arguments.join(" "),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        };
+        let (xcode_version, xcode_build) = xcode_versions(&output("xcodebuild", &["-version"])?)
+            .ok_or("`xcodebuild -version` names no Xcode version and build")?;
+        Ok(Toolchain {
+            platform: sdk.to_string(),
+            sdk_version: output("xcrun", &["--sdk", sdk, "--show-sdk-version"])?,
+            sdk_build: output("xcrun", &["--sdk", sdk, "--show-sdk-build-version"])?,
+            xcode_version,
+            xcode_build,
+            machine_build: output("sw_vers", &["-buildVersion"])?,
+        })
+    }
+
+    /// The keys Xcode writes.
+    fn plist_keys(&self) -> String {
+        let key = |name: &str, value: &str| {
+            format!("    <key>{name}</key><string>{}</string>\n", escape(value))
+        };
+        [
+            key("BuildMachineOSBuild", &self.machine_build),
+            key("DTCompiler", "com.apple.compilers.llvm.clang.1_0"),
+            key("DTPlatformBuild", &self.sdk_build),
+            key("DTPlatformName", &self.platform),
+            key("DTPlatformVersion", &self.sdk_version),
+            key("DTSDKBuild", &self.sdk_build),
+            key(
+                "DTSDKName",
+                &format!("{}{}", self.platform, self.sdk_version),
+            ),
+            key("DTXcode", &xcode_number(&self.xcode_version)),
+            key("DTXcodeBuild", &self.xcode_build),
+        ]
+        .concat()
+    }
+}
+
+/// Xcode's version and build from `xcodebuild -version` (`Xcode 26.2`,
+/// `Build version 17C52`).
+pub fn xcode_versions(text: &str) -> Option<(String, String)> {
+    let mut version = None;
+    let mut build = None;
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Xcode ") {
+            version = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.trim().strip_prefix("Build version ") {
+            build = Some(rest.trim().to_string());
+        }
+    }
+    Some((version?, build?))
+}
+
+/// `DTXcode`: Xcode's version as four digits, `26.2` as `2620` and
+/// `16.4.1` as `1641`.
+pub fn xcode_number(version: &str) -> String {
+    let mut parts = version
+        .split('.')
+        .map(|part| part.parse::<u32>().unwrap_or(0));
+    let major = parts.next().unwrap_or(0);
+    let minor = parts.next().unwrap_or(0).min(9);
+    let patch = parts.next().unwrap_or(0).min(9);
+    format!("{:04}", major * 100 + minor * 10 + patch)
+}
+
+/// Whether `build` can be a build number: one to three whole numbers
+/// separated by dots (`42`, `1.4.2`), as `CFBundleVersion` must be.
+pub fn is_build_number(build: &str) -> bool {
+    let parts: Vec<&str> = build.split('.').collect();
+    parts.len() <= 3
+        && parts.iter().all(|part| {
+            !part.is_empty() && part.len() <= 9 && part.chars().all(|c| c.is_ascii_digit())
+        })
 }
 
 /// The developer's signing: an identity of their keychain (`Apple
@@ -125,8 +243,17 @@ fn bundle_in(request: &Request, work: &Path) -> Result<Vec<PathBuf>, String> {
         framework_plist("wgpu_native", "org.destrier.wgpu-native", request.platform),
     )
     .map_err(|error| error.to_string())?;
-    std::fs::write(app.join("Info.plist"), info_plist(request))
-        .map_err(|error| error.to_string())?;
+    let toolchain = match Toolchain::find(request.platform) {
+        Ok(toolchain) => Some(toolchain),
+        // App Store Connect needs them; a simulator app does without.
+        Err(error) if request.platform == Platform::Device => return Err(error),
+        Err(_) => None,
+    };
+    std::fs::write(
+        app.join("Info.plist"),
+        info_plist(request, toolchain.as_ref()),
+    )
+    .map_err(|error| error.to_string())?;
     if let Some(icon) = request.icon {
         compile_icon(icon, request.platform, &app, work)?;
     }
@@ -195,9 +322,17 @@ fn supported_platform(platform: Platform) -> &'static str {
     }
 }
 
-/// The app's `Info.plist`: name, id, version, the program, iPhones and
-/// iPads in every orientation, full screen (a launch screen), iOS 15.
-pub fn info_plist(request: &Request) -> String {
+/// The app's `Info.plist`: name, id, version and build, the program,
+/// iPhones and iPads in every orientation, full screen (a launch screen),
+/// iOS 15, the Xcode it is made with, the answer about encryption.
+pub fn info_plist(request: &Request, toolchain: Option<&Toolchain>) -> String {
+    let mut more = String::new();
+    if let Some(toolchain) = toolchain {
+        more += &toolchain.plist_keys();
+    }
+    if let Some(uses) = request.uses_encryption {
+        more += &format!("    <key>ITSAppUsesNonExemptEncryption</key><{uses}/>\n");
+    }
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -211,7 +346,7 @@ pub fn info_plist(request: &Request) -> String {
     <key>CFBundleName</key><string>{name}</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>{version}</string>
-    <key>CFBundleVersion</key><string>{version}</string>
+    <key>CFBundleVersion</key><string>{build}</string>
     <key>CFBundleSupportedPlatforms</key><array><string>{platform}</string></array>
     <key>LSRequiresIPhoneOS</key><true/>
     <key>MinimumOSVersion</key><string>{minimum}</string>
@@ -219,13 +354,14 @@ pub fn info_plist(request: &Request) -> String {
     <key>UILaunchScreen</key><dict/>
     <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string><string>metal</string></array>
     <key>UIStatusBarHidden</key><false/>
-{orientations}</dict>
+{orientations}{more}</dict>
 </plist>
 "#,
         name = escape(request.name),
         stem = escape(request.stem),
         id = escape(request.id),
         version = escape(request.version),
+        build = escape(request.build.unwrap_or(request.version)),
         platform = supported_platform(request.platform),
         minimum = MINIMUM_VERSION,
         orientations = orientations(request.orientation),
@@ -620,14 +756,81 @@ mod tests {
             platform: Platform::Simulator,
             signing: None,
             orientation: Orientation::Any,
+            build: None,
+            uses_encryption: None,
         };
-        let plist = info_plist(&request);
+        let plist = info_plist(&request, None);
         assert!(plist.contains("<key>CFBundleExecutable</key><string>cube</string>"));
         assert!(plist.contains("<string>Spinning &lt;Cube&gt;</string>"));
         assert!(plist.contains("<string>iPhoneSimulator</string>"));
         assert!(plist.contains("<key>MinimumOSVersion</key><string>15.0</string>"));
         assert!(plist.contains("UIInterfaceOrientationLandscapeLeft"));
         assert!(!plist.contains("UIRequiresFullScreen"));
+        assert!(plist.contains("<key>CFBundleVersion</key><string>1.2.0</string>"));
+        assert!(!plist.contains("ITSAppUsesNonExemptEncryption"));
+        assert!(!plist.contains("DTXcode"));
+    }
+
+    #[test]
+    fn an_app_store_upload_has_a_build_number_xcode_keys_and_an_encryption_answer() {
+        let request = Request {
+            source: Path::new("book.dst"),
+            folder: Path::new("."),
+            stem: "book",
+            name: "Book",
+            id: "org.destrier.book",
+            version: "1.4.0",
+            icon: None,
+            platform: Platform::Device,
+            signing: None,
+            orientation: Orientation::Any,
+            build: Some("42"),
+            uses_encryption: Some(false),
+        };
+        let toolchain = Toolchain {
+            platform: "iphoneos".to_string(),
+            sdk_version: "26.2".to_string(),
+            sdk_build: "23C53".to_string(),
+            xcode_version: "26.2".to_string(),
+            xcode_build: "17C52".to_string(),
+            machine_build: "25C56".to_string(),
+        };
+        let plist = info_plist(&request, Some(&toolchain));
+        assert!(plist.contains("<key>CFBundleShortVersionString</key><string>1.4.0</string>"));
+        assert!(plist.contains("<key>CFBundleVersion</key><string>42</string>"));
+        assert!(plist.contains("<key>ITSAppUsesNonExemptEncryption</key><false/>"));
+        assert!(plist.contains("<key>DTPlatformName</key><string>iphoneos</string>"));
+        assert!(plist.contains("<key>DTPlatformVersion</key><string>26.2</string>"));
+        assert!(plist.contains("<key>DTPlatformBuild</key><string>23C53</string>"));
+        assert!(plist.contains("<key>DTSDKName</key><string>iphoneos26.2</string>"));
+        assert!(plist.contains("<key>DTSDKBuild</key><string>23C53</string>"));
+        assert!(plist.contains("<key>DTXcode</key><string>2620</string>"));
+        assert!(plist.contains("<key>DTXcodeBuild</key><string>17C52</string>"));
+        assert!(plist.contains("<key>BuildMachineOSBuild</key><string>25C56</string>"));
+        assert!(
+            plist.contains(
+                "<key>DTCompiler</key><string>com.apple.compilers.llvm.clang.1_0</string>"
+            )
+        );
+    }
+
+    #[test]
+    fn xcode_versions_and_build_numbers() {
+        assert_eq!(
+            xcode_versions("Xcode 26.2\nBuild version 17C52\n"),
+            Some(("26.2".to_string(), "17C52".to_string()))
+        );
+        assert_eq!(xcode_versions("nothing"), None);
+        assert_eq!(xcode_number("26.2"), "2620");
+        assert_eq!(xcode_number("16.4.1"), "1641");
+        assert_eq!(xcode_number("26"), "2600");
+        assert_eq!(xcode_number("9.4"), "0940");
+        assert!(is_build_number("42"));
+        assert!(is_build_number("1.4.2"));
+        assert!(!is_build_number("1.4.2.7"));
+        assert!(!is_build_number("1.x"));
+        assert!(!is_build_number(""));
+        assert!(!is_build_number("1..2"));
     }
 
     #[test]
@@ -643,8 +846,10 @@ mod tests {
             platform: Platform::Device,
             signing: None,
             orientation: Orientation::Portrait,
+            build: None,
+            uses_encryption: None,
         };
-        let plist = info_plist(&request);
+        let plist = info_plist(&request, None);
         assert!(plist.contains("<string>UIInterfaceOrientationPortrait</string>"));
         assert!(!plist.contains("Landscape"));
         assert!(plist.contains("<key>UIRequiresFullScreen</key><true/>"));

@@ -13,7 +13,17 @@ set -eu
 device=${1:-${DESTRIER_IOS_SIMULATOR:-booted}}
 work=$(mktemp -d)
 cp tests/android/tap.dst "$work/"
-target/debug/dst bundle --target ios-simulator --id org.destrier.tap "$work/tap.dst"
+target/debug/dst bundle --target ios-simulator --id org.destrier.tap --build 7 "$work/tap.dst"
+# The keys App Store Connect reads (issue #273).
+plist="$work/Tap.app/Info.plist"
+build=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$plist")
+platform=$(/usr/libexec/PlistBuddy -c "Print :DTPlatformName" "$plist")
+xcode=$(/usr/libexec/PlistBuddy -c "Print :DTXcode" "$plist")
+echo "build $build, platform $platform, Xcode $xcode"
+if [ "$build" != 7 ] || [ "$platform" != iphonesimulator ] || [ -z "$xcode" ]; then
+    echo "the app's Info.plist lacks its build number or Xcode's keys"
+    exit 1
+fi
 xcrun simctl install "$device" "$work/Tap.app"
 xcrun simctl launch --stdout="$work/out.txt" --stderr="$work/err.txt" "$device" org.destrier.tap
 sleep 10
