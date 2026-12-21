@@ -22,6 +22,7 @@
 #endif
 #include <unistd.h>
 
+#include "mbedtls/asn1.h"
 #include "mbedtls/base64.h"
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
@@ -32,6 +33,7 @@
 #include "mbedtls/net_sockets.h"
 #include "mbedtls/pk.h"
 #include "mbedtls/pkcs5.h"
+#include "mbedtls/platform_util.h"
 #include "mbedtls/rsa.h"
 #include "mbedtls/sha1.h"
 #include "mbedtls/sha256.h"
@@ -235,6 +237,77 @@ long destrier_rsa_oaep_encrypt(const char *pem, const unsigned char *input, size
         }
     }
     mbedtls_pk_free(&key);
+    return written;
+}
+
+// The signature of `length` bytes of `input` with the private key `pem`
+// (PEM, PKCS#8 or the key's own form) and SHA-256, as JSON Web Tokens make
+// them: RS256 (RSA PKCS#1 v1.5) for an RSA key, ES256 (ECDSA, r and s each
+// as many bytes as the curve, one after the other) for an EC key. Gives the
+// length written into `out` (room for `room` bytes), or -1 with the reason
+// in `problem`.
+long destrier_key_sign(const char *pem, size_t pem_length, const unsigned char *input,
+                       size_t length, unsigned char *out, size_t room, const char **problem) {
+    pthread_once(&random_once, random_start);
+    if (random_ready != 0) {
+        *problem = "no random bytes";
+        return -1;
+    }
+    unsigned char digest[32];
+    destrier_sha256(input, length, digest);
+    // mbedtls asks for the PEM text with its ending NUL.
+    char *text = malloc(pem_length + 1);
+    if (text == NULL) {
+        *problem = "out of memory";
+        return -1;
+    }
+    memcpy(text, pem, pem_length);
+    text[pem_length] = '\0';
+    mbedtls_pk_context key;
+    mbedtls_pk_init(&key);
+    long written = -1;
+    unsigned char signature[MBEDTLS_PK_SIGNATURE_MAX_SIZE];
+    size_t size = 0;
+    if (mbedtls_pk_parse_key(&key, (const unsigned char *)text, pem_length + 1, NULL, 0,
+                             random_bytes, NULL) != 0) {
+        *problem = "not a private key in PEM";
+    } else if (mbedtls_pk_sign(&key, MBEDTLS_MD_SHA256, digest, sizeof digest, signature,
+                               sizeof signature, &size, random_bytes, NULL) != 0) {
+        *problem = "the key cannot sign";
+    } else if (mbedtls_pk_get_type(&key) == MBEDTLS_PK_RSA) {
+        if (size <= room) {
+            memcpy(out, signature, size);
+            written = (long)size;
+        } else {
+            *problem = "the key is too long";
+        }
+    } else if (mbedtls_pk_can_do(&key, MBEDTLS_PK_ECDSA)) {
+        // ECDSA signs as DER: SEQUENCE { INTEGER r, INTEGER s }.
+        size_t half = (mbedtls_pk_get_bitlen(&key) + 7) / 8;
+        unsigned char *at = signature;
+        const unsigned char *end = signature + size;
+        size_t sequence = 0;
+        mbedtls_mpi r, s;
+        mbedtls_mpi_init(&r);
+        mbedtls_mpi_init(&s);
+        if (2 * half <= room &&
+            mbedtls_asn1_get_tag(&at, end, &sequence,
+                                 MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE) == 0 &&
+            mbedtls_asn1_get_mpi(&at, end, &r) == 0 && mbedtls_asn1_get_mpi(&at, end, &s) == 0 &&
+            mbedtls_mpi_write_binary(&r, out, half) == 0 &&
+            mbedtls_mpi_write_binary(&s, out + half, half) == 0) {
+            written = (long)(2 * half);
+        } else {
+            *problem = "the key cannot sign";
+        }
+        mbedtls_mpi_free(&r);
+        mbedtls_mpi_free(&s);
+    } else {
+        *problem = "only RSA and EC keys sign";
+    }
+    mbedtls_pk_free(&key);
+    mbedtls_platform_zeroize(text, pem_length);
+    free(text);
     return written;
 }
 

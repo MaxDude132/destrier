@@ -13,6 +13,8 @@ size_t destrier_digest(const char *name, const unsigned char *key, size_t key_le
                        const unsigned char *input, size_t length, unsigned char out[64]);
 void destrier_hmac_sha256(const unsigned char *key, size_t key_length, const unsigned char *input,
                         size_t length, unsigned char out[32]);
+long destrier_key_sign(const char *pem, size_t pem_length, const unsigned char *input,
+                       size_t length, unsigned char *out, size_t room, const char **problem);
 int destrier_aes_gcm_seal(const unsigned char key[32], const unsigned char nonce[12],
                         const unsigned char *input, size_t length, unsigned char *out);
 int destrier_aes_gcm_open(const unsigned char key[32], const unsigned char nonce[12],
@@ -336,6 +338,74 @@ String *destrier_hash_run(String *algorithm, String *secret, String *data) {
     return destrier_string_new(hex, (int64_t)size * 2);
 }
 
+// Texts kept for a while under a name, by `keep` and `kept`: the tokens
+// the `push` module makes or gets, which servers want used again for their
+// lifetime rather than made for every message.
+typedef struct {
+    char *name;
+    char *text;
+    size_t length;
+    time_t until;
+} SecurityKept;
+
+static pthread_mutex_t security_kept_lock = PTHREAD_MUTEX_INITIALIZER;
+static SecurityKept *security_kept = NULL;
+static size_t security_kept_count = 0;
+
+static char *security_copy(const char *start, size_t length) {
+    char *copy = malloc(length + 1);
+    if (copy != NULL) {
+        memcpy(copy, start, length);
+        copy[length] = '\0';
+    }
+    return copy;
+}
+
+static void security_keep(const char *name, size_t name_length, const char *text,
+                          size_t length, long seconds) {
+    pthread_mutex_lock(&security_kept_lock);
+    SecurityKept *slot = NULL;
+    for (size_t index = 0; index < security_kept_count && slot == NULL; index++) {
+        if (strlen(security_kept[index].name) == name_length &&
+            memcmp(security_kept[index].name, name, name_length) == 0) {
+            slot = &security_kept[index];
+            free(slot->text);
+        }
+    }
+    if (slot == NULL) {
+        SecurityKept *grown =
+            realloc(security_kept, (security_kept_count + 1) * sizeof(SecurityKept));
+        if (grown != NULL) {
+            security_kept = grown;
+            slot = &security_kept[security_kept_count++];
+            slot->name = security_copy(name, name_length);
+        }
+    }
+    if (slot != NULL) {
+        slot->text = security_copy(text, length);
+        slot->length = slot->text == NULL ? 0 : length;
+        slot->until = time(NULL) + seconds;
+    }
+    pthread_mutex_unlock(&security_kept_lock);
+}
+
+// The text kept under `name`, while it lasts, into `out`; false when none.
+static bool security_kept_text(const char *name, size_t name_length, SecurityText *out) {
+    bool found = false;
+    pthread_mutex_lock(&security_kept_lock);
+    for (size_t index = 0; index < security_kept_count && !found; index++) {
+        SecurityKept *slot = &security_kept[index];
+        if (strlen(slot->name) == name_length && memcmp(slot->name, name, name_length) == 0 &&
+            slot->text != NULL && time(NULL) < slot->until) {
+            security_field_c(out, "ok");
+            security_field(out, slot->text, slot->length);
+            found = true;
+        }
+    }
+    pthread_mutex_unlock(&security_kept_lock);
+    return found;
+}
+
 String *destrier_security_run(String *operation, String *arguments) {
     const char *starts[5] = {0};
     size_t lengths[5] = {0};
@@ -520,6 +590,34 @@ String *destrier_security_run(String *operation, String *arguments) {
         security_field_c(&out, "ok");
         security_field(&out, text.bytes, text.length);
         free(text.bytes);
+    } else if (strcmp(name, "key_sign") == 0) {
+        // The signature of the second field with the private key in the
+        // first, RS256 or ES256 by the key, in base64url: JSON Web Tokens
+        // for Apple's and Google's push services.
+        unsigned char signature[1024];
+        const char *problem = "the key cannot sign";
+        long size = destrier_key_sign(starts[0], lengths[0], (const unsigned char *)starts[1],
+                                      lengths[1], signature, sizeof signature, &problem);
+        if (size < 0) {
+            security_field_c(&out, "error");
+            security_field_c(&out, problem);
+        } else {
+            SecurityText text = {0};
+            security_base64(&text, signature, (size_t)size, true);
+            security_field_c(&out, "ok");
+            security_field(&out, text.bytes, text.length);
+            free(text.bytes);
+        }
+    } else if (strcmp(name, "keep") == 0) {
+        // Keeps the second field under the name in the first for the
+        // number of seconds in the third.
+        security_keep(starts[0], lengths[0], starts[1], lengths[1], strtol(starts[2], NULL, 10));
+        security_field_c(&out, "ok");
+    } else if (strcmp(name, "kept") == 0) {
+        if (!security_kept_text(starts[0], lengths[0], &out)) {
+            security_field_c(&out, "error");
+            security_field_c(&out, "nothing kept");
+        }
     } else if (strcmp(name, "uri_encode") == 0) {
         // Every byte but letters, digits and `-._~` as %XX (uppercase), as
         // signature version 4 asks; `/` kept when the second field is "1".
