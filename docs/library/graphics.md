@@ -97,6 +97,7 @@ built spinning_cube-web
 | `on_back` | `M`: Android's back button or gesture, which then does not leave the app (it leaves with `quit()`). Without it, back leaves the app. Never sent on iOS, the desktop or in a page. |
 | `every` | `(S) -> List<Every<M>>`: the repeating timers the state wants, read after each update; `Every(1000, Msg.Tick)` sends `Msg.Tick` every second. A timer runs while the state asks for it, at a steady rate (each tick a period after the last was due), without `on_frame`, and with no burst of missed ticks after the app was hidden. Between ticks an app without `on_frame` uses no CPU. |
 | `run` | Commands done as the app starts, as if `update` had given them (`run = [load("save", Msg.Loaded)]`). |
+| `canvas`, `canvas_whole`, `canvas_border` | `Size?`: pixel art drawn on a canvas of this size, shown scaled up by whole numbers; see [Pixel art](#pixel-art). |
 
 `.start()` opens the window and runs the app until the window is closed or `update` gives `quit()`.
 
@@ -193,7 +194,7 @@ In a page, the browser may clear local storage on its own: Safari deletes what a
 | `polygon(points, fill)` | A polygon through a list of `Point`s, convex or not (its sides should not cross). |
 | `line(points, width, color, closed, dash)` | A line `width` pixels wide through the points, with round joins; back to the first point when `closed`. `dash` makes it dashed or dotted (below). |
 | `path(start, segments, fill)`, `curve(start, segments, width, color)` | A shape, or a line, with curved sides (see [Curves](#curves)). |
-| `sprite(image, x, y, width, height, part, tint)` | An image, from its top left corner (see [Images](#images)). |
+| `sprite(image, x, y, width, height, part, tint, smooth, flip_x, flip_y, swap)` | An image, from its top left corner (see [Images](#images) and [Pixel art](#pixel-art)). |
 | `label(text, x, y, size, color)`, `paragraph(text, x, y, width, ...)` | Text (see [Text](#text)). |
 | `group(x, y, rotate, scale) { ... }` | Its items, scaled, turned by `rotate` radians (clockwise) and moved by (`x`, `y`), as one. Groups nest. |
 
@@ -315,6 +316,45 @@ scene #000000
 
 The runtime packs the images a frame draws into one texture (an atlas of 2048 by 2048 pixels) the first time they are drawn, so that a scene of many sprites is drawn in one go; images are told apart by their bytes, so the same image drawn many times is copied once.
 
+### Pixel art
+
+Images are drawn smoothly: scaled up, their pixels blend into each other. Art drawn small to be shown big (a 12 by 16 monk at four times its size) wants each of its pixels a sharp square instead. `smooth = false` on a `sprite` draws it so: each pixel of the image a block of one color (nearest-neighbour sampling), never a pixel from beside its `part` (the next frame of the sheet does not bleed into it), and its edges moved to whole pixels of the window, so that every block is as big as the next. `Material(texture = ..., smooth = false)` does the same for a 3D solid's texture. `scene_text` shows such a sprite or material as `pixelated`.
+
+`flip_x = true` mirrors a sprite left to right in its box (a monk walking the other way), `flip_y = true` top to bottom. `swap = [ColorSwap(from, to), ...]` replaces colors of the image: each pixel exactly `from` (its red, green, blue and alpha as bytes) becomes `to`, so that one sheet serves every rank of monk, each in its own robe, where `tint` could only darken them all. The runtime keeps a recolored copy of the image for each list of swaps it is drawn with.
+
+Text is drawn from its font's outlines, smoothed: the edges of its letters blend into what is behind them, which a pixel font made on a grid of 5 or 7 pixels does not want. `crisp = true` on `label`, `paragraph` and `text_size` (or `TextStyle.crisp`) sets text for such a font: at a whole size (`size` rounded, and `spacing` and the line height), each letter drawn at that size without smoothing (each of its pixels fully the color or not at all) and on whole pixels, its advances rounded so that `text_size` and wrapping measure it as drawn. Give it the size the font was made for (or a whole multiple of it), as a TrueType or OpenType file: a pixel font is usually one, and an image of letters can be turned into one with a tool such as BitFontMaker. 3D labels stay smooth.
+
+A whole game in pixel art draws on a small **canvas of fixed size**: `App(..., canvas = Size(180.0, 320.0))`. The app draws at that size, in art pixels, and the runtime draws its frame on a hidden picture of exactly that many pixels, without smoothing (a circle or a slanted line has hard steps, as hand-made pixel art does), then shows it scaled up by the largest whole number that fits the window, measured in the screen's own pixels: 180 by 320 on a phone of 1080 by 1920 device pixels is shown 6 times as big, each art pixel a square of 6 by 6, none bigger than the next. The canvas sits in the middle of the window, the rest filled with `canvas_border` (black by default). With `canvas_whole = false` it is scaled as much as fits instead, by any amount (blocks of unequal size, no border on one side). Everything the app is told is in art pixels: `on_resize` and `on_frame`'s window size give the canvas's size (and the safe area, the part of the canvas it covers), and pointer, click, hover and wheel positions are moved and scaled back onto the canvas (outside it, they fall below 0 or past its size). `app.test()` starts at the canvas's size. Sprites drawn with `smooth = false` and crisp text then line up with the art pixels.
+
+```destrier
+from graphics import Scene, Color, ColorSwap, Area, scene, sprite, asset, scene_text
+
+fun monks() -> Bytes {
+    asset("images/blobs.png")
+}
+
+fun draw(facing_left: Bool) -> Scene<Int> {
+    brown = Color.hex("#7a4b2a")
+    blue = Color.hex("#2a4b7a")
+    frame = Area(0.0, 0.0, 32.0, 32.0)
+    scene {
+        // A novice, four times as big, each pixel a sharp block.
+        sprite(monks(), x = 10.0, y = 10.0, part = frame, width = 128.0, height = 128.0, smooth = false)
+        // A scribe: the same sprite in blue, facing the other way.
+        sprite(monks(), x = 150.0, y = 10.0, part = frame, width = 128.0, height = 128.0, smooth = false, flip_x = facing_left, swap = [ColorSwap(brown, blue)])
+    }
+}
+
+print(scene_text(draw(true)))
+```
+
+```text output
+scene #000000
+  sprite image 128x32 at 10,10 width 128 height 128 part 0,0 32x32 pixelated
+  sprite image 128x32 at 150,10 width 128 height 128 part 0,0 32x32 pixelated flip_x swap #7a4b2a->#2a4b7a
+
+```
+
 ### Clips
 
 `gradient(x, y, width, height, colors, angle, corner_radius, stops, radial, center_x, center_y)` fills a rectangle with `colors` blending into each other, spread evenly along `angle` (radians: 0, the default, from left to right; pi / 2 from top to bottom) as far as its corners, as CSS's `linear-gradient` does: a sky behind hills, light falling on a wall. It takes no clicks. `stops` places the colors (0.0 the start, 1.0 the end, one for each color; one with none goes halfway between its neighbours), and two colors at the same stop meet in a hard line. `radial = true` spreads them in circles from a center (`center_x` and `center_y`, parts of the width and height, 0.5 by default) out to the farthest corner, as CSS's `radial-gradient(circle farthest-corner ...)`.
@@ -425,7 +465,7 @@ In a 3D scene, the click goes to the solid drawn **nearest** at the pointer, as 
 
 ### Text
 
-`label(text, x, y, size, color)` draws text from its top left corner, a line for each `"\n"`; `paragraph(text, x, y, width, size, color)` also wraps it to lines at most `width` pixels wide, broken between words (a word wider than a line is broken where it does not fit). Both take `font`, `align` (`Align.Left`, `Align.Center` or `Align.Right`: how the lines sit in the text's box) `line_height` (how far apart lines are, times the size; 1.25 by default) `slant` (letters leaning right by that much of their height, 0.2 for italic, as the default font has no italic face) and `spacing` (pixels added after each letter). `size` is pixels to the em, as in CSS (16 by default). `text_size(text, size, font, width, line_height, spacing)` measures text as they draw it: the width of its widest line and the height of its lines, so that `draw` can center a label or fit a box around it.
+`label(text, x, y, size, color)` draws text from its top left corner, a line for each `"\n"`; `paragraph(text, x, y, width, size, color)` also wraps it to lines at most `width` pixels wide, broken between words (a word wider than a line is broken where it does not fit). Both take `font`, `align` (`Align.Left`, `Align.Center` or `Align.Right`: how the lines sit in the text's box) `line_height` (how far apart lines are, times the size; 1.25 by default) `slant` (letters leaning right by that much of their height, 0.2 for italic, as the default font has no italic face) `spacing` (pixels added after each letter) and `crisp` (see [Pixel art](#pixel-art)). `size` is pixels to the em, as in CSS (16 by default). `text_size(text, size, font, width, line_height, spacing, crisp)` measures text as they draw it: the width of its widest line and the height of its lines, so that `draw` can center a label or fit a box around it.
 
 ```destrier
 from graphics import Scene, Color, Drawing, scene, group, rectangle, label, paragraph, text_size, scene_text

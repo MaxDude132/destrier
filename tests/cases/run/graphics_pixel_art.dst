@@ -1,0 +1,52 @@
+// Pixel art (issues #265-#268): pixelated sprites and textures, sprites
+// flipped and with colors swapped, crisp text, a canvas of fixed size.
+from graphics import Scene, Step, App, Size, Color, ColorSwap, Area, Material, scene, sprite, scene3d, cube, label, text_size
+
+fun draw(state: Int) -> Scene<Int> {
+    sheet = "not an image".to_bytes()
+    scene {
+        sprite(sheet, 10.0, 20.0, width = 48.0, part = Area(12.0, 0.0, 12.0, 16.0), smooth = false)
+        sprite(sheet, 0.0, 0.0)
+        brown = Color.hex("#7a4b2a")
+        blue = Color.hex("#2a4b7a")
+        sprite(sheet, 4.0, 4.0, flip_x = true, swap = [ColorSwap(brown, blue)])
+        label("Novice", 3.3, 40.6, size = 7.4, crisp = true)
+        scene3d {
+            cube(size = 1.0, material = Material(texture = sheet, smooth = false))
+        }
+    }
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(state)
+}
+
+test = App(0, draw, update).test()
+print(test.scene_text())
+// A sprite: its op, transform, tint, image, place, part, then smooth (0),
+// flip_x, flip_y and its swaps (none).
+print(test.draw_list().slice(5, 29))
+// Flipped left to right, with one swap: smooth, flip_x, flip_y, the
+// count, then a color and its new color.
+print(test.draw_list().slice(73, 85))
+// Crisp text is set at a whole size: its size in whole pixels.
+crisp = text_size("Scribe Illuminator", size = 7.4, crisp = true)
+smooth = text_size("Scribe Illuminator", size = 7.4)
+print("{crisp.width == crisp.width.round()} {crisp.height == crisp.height.round()}")
+print("{crisp.height} {smooth.height}")
+print(test.scene_text().contains("crisp"))
+
+// A canvas of fixed size: the app is told its size, not the window's.
+fun told(state: Int, message: Int) -> Step<Int, Int> {
+    Step(message)
+}
+
+fun width_of(size: Size) -> Int {
+    match size.width.to_int() {
+        Failure(_) => -1
+        whole => whole
+    }
+}
+
+art = App(0, draw, told, width = 360, height = 640, canvas = Size(180.0, 320.0), on_resize = width_of).test()
+print(art.state)

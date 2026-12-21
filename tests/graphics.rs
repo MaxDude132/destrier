@@ -1401,3 +1401,342 @@ App(0, draw, update, width = 64, height = 64, run = [scroll_to("rows", y = 8.0)]
         shot.at(32, 44)
     );
 }
+
+/// Writes `pixels` (RGBA, `width` by `height`) as a PNG: one IDAT chunk of
+/// stored deflate blocks, no filters (what the tests' pixel art is drawn
+/// from).
+fn write_png(path: &Path, width: u32, height: u32, pixels: &[u8]) {
+    fn crc(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    0xEDB8_8320 ^ (crc >> 1)
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8], body: &[u8]) {
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        let mut typed = kind.to_vec();
+        typed.extend_from_slice(body);
+        out.extend_from_slice(&typed);
+        out.extend_from_slice(&crc(&typed).to_be_bytes());
+    }
+    let mut raw = Vec::new();
+    for row in pixels.chunks(width as usize * 4) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for byte in &raw {
+        a = (a + u32::from(*byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    let mut data = vec![0x78, 0x01];
+    let pieces: Vec<&[u8]> = raw.chunks(65535).collect();
+    for (index, piece) in pieces.iter().enumerate() {
+        data.push(u8::from(index + 1 == pieces.len()));
+        data.extend_from_slice(&(piece.len() as u16).to_le_bytes());
+        data.extend_from_slice(&(!(piece.len() as u16)).to_le_bytes());
+        data.extend_from_slice(piece);
+    }
+    data.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut header = Vec::new();
+    header.extend_from_slice(&width.to_be_bytes());
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut out, b"IHDR", &header);
+    chunk(&mut out, b"IDAT", &data);
+    chunk(&mut out, b"IEND", &[]);
+    std::fs::write(path, out).unwrap();
+}
+
+/// A sprite sheet of two frames of 2 by 1 pixels: red and green, then blue
+/// and white.
+fn write_sheet(work: &Path) {
+    let pixels = [
+        255, 0, 0, 255, 0, 255, 0, 255, // frame 1
+        0, 0, 255, 255, 255, 255, 255, 255, // frame 2
+    ];
+    write_png(&work.join("sheet.png"), 4, 1, &pixels);
+}
+
+#[test]
+fn pixelated_sprites_show_sharp_blocks_and_keep_to_their_frame() {
+    // Issue #265: the first frame of a sheet (red, green) scaled 32 times,
+    // pixelated on the top half and smooth on the bottom half; and a
+    // pixelated textured cube.
+    let work = work("pixelated");
+    write_sheet(&work);
+    std::fs::write(
+        work.join("pixels.dst"),
+        r##"from graphics import App, Scene, Step, Color, Area, scene, sprite, asset
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    sheet = asset("sheet.png")
+    frame = Area(0.0, 0.0, 2.0, 1.0)
+    scene(background = Color.hex("#000000")) {
+        sprite(sheet, 0.3, 0.0, width = 64.0, height = 32.0, part = frame, smooth = false)
+        sprite(sheet, 0.0, 32.0, width = 64.0, height = 32.0, part = frame)
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 64, height = 64).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "pixels.dst", 1) else {
+        return;
+    };
+    // Pixelated, moved to whole pixels: red up to 32, green from there to
+    // the edge, with no blue from the next frame.
+    for x in [0, 16, 31] {
+        assert!(
+            near(shot.at(x, 16), [255, 0, 0], 2),
+            "red at {x}: {:?}",
+            shot.at(x, 16)
+        );
+    }
+    for x in [32, 48, 63] {
+        assert!(
+            near(shot.at(x, 16), [0, 255, 0], 2),
+            "green at {x}: {:?}",
+            shot.at(x, 16)
+        );
+    }
+    // Smooth: the two colors blend in the middle.
+    let middle = shot.at(32, 48);
+    assert!(
+        middle[0] > 60 && middle[1] > 60,
+        "a smooth sprite blends its pixels {middle:?}"
+    );
+}
+
+#[test]
+fn sprites_flip_and_swap_their_colors() {
+    // Issue #268: the first frame (red, green) as is on the top row,
+    // flipped left to right on the second, its red swapped for yellow on
+    // the third, and flipped top to bottom with both colors swapped on the
+    // last.
+    let work = work("flip-swap");
+    write_sheet(&work);
+    std::fs::write(
+        work.join("flips.dst"),
+        r##"from graphics import App, Scene, Step, Color, ColorSwap, Area, scene, sprite, asset
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    sheet = asset("sheet.png")
+    frame = Area(0.0, 0.0, 2.0, 1.0)
+    red = Color.hex("#ff0000")
+    green = Color.hex("#00ff00")
+    yellow = Color.hex("#ffff00")
+    purple = Color.hex("#800080")
+    scene(background = Color.hex("#000000")) {
+        sprite(sheet, 0.0, 0.0, width = 64.0, height = 16.0, part = frame, smooth = false)
+        sprite(sheet, 0.0, 16.0, width = 64.0, height = 16.0, part = frame, smooth = false, flip_x = true)
+        sprite(sheet, 0.0, 32.0, width = 64.0, height = 16.0, part = frame, smooth = false, swap = [ColorSwap(red, yellow)])
+        sprite(sheet, 0.0, 48.0, width = 64.0, height = 16.0, part = frame, smooth = false, flip_y = true, swap = [ColorSwap(red, purple), ColorSwap(green, red)])
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 64, height = 64).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "flips.dst", 1) else {
+        return;
+    };
+    let rows: [(usize, [u8; 3], [u8; 3]); 4] = [
+        (8, [255, 0, 0], [0, 255, 0]),
+        (24, [0, 255, 0], [255, 0, 0]),
+        (40, [255, 255, 0], [0, 255, 0]),
+        (56, [128, 0, 128], [255, 0, 0]),
+    ];
+    for (y, left, right) in rows {
+        assert!(
+            near(shot.at(16, y), left, 2),
+            "left of row {y}: {:?}",
+            shot.at(16, y)
+        );
+        assert!(
+            near(shot.at(48, y), right, 2),
+            "right of row {y}: {:?}",
+            shot.at(48, y)
+        );
+    }
+}
+
+#[test]
+fn crisp_text_has_no_soft_edges() {
+    // Issue #267: white text on black, crisp on the top half (at a size and
+    // place between whole pixels) and smooth on the bottom half.
+    let work = work("crisp-text");
+    std::fs::write(
+        work.join("crisp.dst"),
+        r##"from graphics import App, Scene, Step, Color, scene, label
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    white = Color.hex("#ffffff")
+    scene(background = Color.hex("#000000")) {
+        label("Scriptorium", 2.4, 3.7, size = 11.6, color = white, crisp = true)
+        label("Scriptorium", 2.4, 35.7, size = 11.6, color = white)
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 96, height = 64).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "crisp.dst", 1) else {
+        return;
+    };
+    let count = |top: usize, bottom: usize| {
+        let mut lit = 0;
+        let mut between = 0;
+        for y in top..bottom {
+            for x in 0..96 {
+                let red = shot.at(x, y)[0];
+                if red >= 250 {
+                    lit += 1;
+                } else if red > 5 {
+                    between += 1;
+                }
+            }
+        }
+        (lit, between)
+    };
+    let (lit, between) = count(0, 32);
+    assert!(lit > 60, "crisp text drew {lit} white pixels");
+    assert_eq!(between, 0, "crisp text has {between} soft pixels");
+    let (_, soft) = count(32, 64);
+    assert!(soft > 20, "smooth text has soft edges ({soft})");
+}
+
+#[test]
+fn a_canvas_of_fixed_size_is_scaled_by_whole_numbers() {
+    // Issue #266: a canvas of 40 by 30 art pixels in a window of 200 by 100:
+    // scaled 3 times (120 by 90), in the middle, the rest blue. A white
+    // circle on red, drawn without smoothing; a green square in the corner
+    // the app was told is its size's.
+    let work = work("canvas-fixed");
+    std::fs::write(
+        work.join("art.dst"),
+        r##"from graphics import App, Scene, Step, Color, Size, scene, circle, rectangle
+
+class Art {
+    size: Size = Size(0.0, 0.0)
+}
+
+enum Msg {
+    Sized { size: Size }
+}
+
+fun draw(art: Art) -> Scene<Msg> {
+    scene(background = Color.hex("#ff0000")) {
+        circle(20.0, 15.0, 10.0, fill = Color.hex("#ffffff"))
+        rectangle(art.size.width - 2.0, art.size.height - 2.0, 2.0, 2.0, fill = Color.hex("#00ff00"))
+    }
+}
+
+fun update(art: Art, message: Msg) -> Step<Art, Msg> {
+    match message {
+        Msg.Sized { size } => Step(Art(size))
+    }
+}
+
+fun sized(size: Size) -> Msg {
+    Msg.Sized(size)
+}
+
+App(Art(), draw, update, width = 200, height = 100, canvas = Size(40.0, 30.0), canvas_border = Color.hex("#0000ff"), on_resize = sized).start()
+"##,
+    )
+    .unwrap();
+    let Some(shot) = capture(&work, "art.dst", 1) else {
+        return;
+    };
+    for (x, y) in [
+        (10, 50),
+        (39, 50),
+        (160, 50),
+        (199, 50),
+        (100, 2),
+        (100, 4),
+        (100, 95),
+        (100, 99),
+    ] {
+        assert!(
+            near(shot.at(x, y), [0, 0, 255], 2),
+            "border at {x},{y}: {:?}",
+            shot.at(x, y)
+        );
+    }
+    // Every pixel of the canvas is red, white or green, the same in each
+    // block of 3 by 3.
+    for art_y in 0..30 {
+        for art_x in 0..40 {
+            let first = shot.at(40 + art_x * 3, 5 + art_y * 3);
+            assert!(
+                [[255, 0, 0], [255, 255, 255], [0, 255, 0]]
+                    .iter()
+                    .any(|color| near(first, *color, 2)),
+                "art pixel {art_x},{art_y} is {first:?}"
+            );
+            for dy in 0..3 {
+                for dx in 0..3 {
+                    let pixel = shot.at(40 + art_x * 3 + dx, 5 + art_y * 3 + dy);
+                    assert!(
+                        near(pixel, [first[0], first[1], first[2]], 2),
+                        "block {art_x},{art_y}"
+                    );
+                }
+            }
+        }
+    }
+    // The circle, and the square in the corner of a canvas of 40 by 30.
+    assert!(near(
+        shot.at(40 + 20 * 3 + 1, 5 + 15 * 3 + 1),
+        [255, 255, 255],
+        2
+    ));
+    assert!(near(
+        shot.at(40 + 39 * 3 + 1, 5 + 29 * 3 + 1),
+        [0, 255, 0],
+        2
+    ));
+    assert!(near(
+        shot.at(40 + 37 * 3 + 1, 5 + 27 * 3 + 1),
+        [255, 0, 0],
+        2
+    ));
+}

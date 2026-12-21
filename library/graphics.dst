@@ -130,6 +130,14 @@ enum Drawing<M> {
         part: Area?
         tint: Color
         clicked: List<Click<M>>
+        // Drawn smoothly (filtered) or, when false, as sharp blocks, one per
+        // pixel of the image (see `sprite`).
+        smooth: Bool = true
+        // Mirrored left to right, top to bottom.
+        flip_x: Bool = false
+        flip_y: Bool = false
+        // Colors of the image replaced by others (see `ColorSwap`).
+        swap: List<ColorSwap> = []
     }
     Text {
         text: String
@@ -191,6 +199,10 @@ class TextStyle {
     // Room added after each letter, in pixels (or metres in 3D). Drawn
     // in 2D only.
     spacing: Float = 0.0
+    // Crisp text, for pixel fonts: set at a whole size (and letter
+    // spacing), each letter drawn without smoothing (each of its pixels
+    // fully the color or not at all) and on whole pixels. Drawn in 2D only.
+    crisp: Bool = false
 }
 
 // How the lines of a text are aligned in its box.
@@ -220,6 +232,15 @@ class DropShadow {
     x: Float = 0.0
     y: Float = 4.0
     blur: Float = 8.0
+}
+
+// A color of an image replaced by another where a `sprite` draws it: each
+// pixel exactly `from` (red, green, blue and alpha, as bytes from 0 to 255)
+// becomes `to`, so that one sprite sheet serves in other colors (a palette
+// swap).
+class ColorSwap {
+    from: Color
+    to: Color
 }
 
 // A rectangle of pixels in an image, from its top left corner.
@@ -585,6 +606,14 @@ private fun segment_points(from: Point, segment: Segment) -> List<Point> {
     }
 }
 
+// A size in whole pixels (0 for none, or one too big).
+private fun whole_pixels(length: Float) -> Int {
+    match length.round().maximum(0.0).minimum(16384.0).to_int() {
+        Failure(_) => 0
+        whole => whole
+    }
+}
+
 private fun curve_steps(length: Float) -> Int {
     match (length / 3.0).ceiling().maximum(2.0).minimum(128.0).to_int() {
         Failure(_) => 16
@@ -605,7 +634,13 @@ private fun near_point(one: Point, other: Point) -> Bool {
 // An image (a PNG or JPEG file's bytes, usually from `asset`) with its top
 // left corner at (`x`, `y`), at its own size in pixels unless `width` or
 // `height` is given; only the `part` of it when one is given (a sprite
-// sheet's frame); its colors multiplied by `tint`.
+// sheet's frame); its colors multiplied by `tint`. It is drawn smoothly
+// (its pixels blended where it is scaled), or, with `smooth = false`, as
+// pixel art: each of its pixels a sharp block of one color (nearest
+// neighbour), never a pixel from outside its `part`, and its edges moved to
+// whole pixels of the window. `flip_x` mirrors it left to right (a monk
+// facing the other way), `flip_y` top to bottom, in its box; `swap`
+// replaces exact colors of the image by others (see `ColorSwap`).
 fun sprite<M>(
     image: Bytes,
     x: Float = 0.0,
@@ -618,8 +653,13 @@ fun sprite<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
+    smooth: Bool = true,
+    flip_x: Bool = false,
+    flip_y: Bool = false,
+    swap: List<ColorSwap> = [],
 ) -> Drawing<M> {
-    Drawing.Sprite(image, x, y, width, height, part, tint, gestured(on_click, on_enter, on_leave, on_hold))
+    clicks = gestured(on_click, on_enter, on_leave, on_hold)
+    Drawing.Sprite(image, x, y, width, height, part, tint, clicks, smooth, flip_x, flip_y, swap)
 }
 
 // Text with its top left corner at (`x`, `y`), a line for each "\n" (see
@@ -641,8 +681,10 @@ fun label<M>(
     slant: Float = 0.0,
     spacing: Float = 0.0,
     shadow: DropShadow? = none,
+    crisp: Bool = false,
 ) -> Drawing<M> {
-    shadowed(shadow, Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant, spacing), none, color, gestured(on_click, on_enter, on_leave, on_hold)))
+    style = TextStyle(size, font, align, line_height, slant, spacing, crisp)
+    shadowed(shadow, Drawing.Text(text, x, y, style, none, color, gestured(on_click, on_enter, on_leave, on_hold)))
 }
 
 // Text wrapped to lines at most `width` pixels wide, broken between words
@@ -666,8 +708,10 @@ fun paragraph<M>(
     slant: Float = 0.0,
     spacing: Float = 0.0,
     shadow: DropShadow? = none,
+    crisp: Bool = false,
 ) -> Drawing<M> {
-    shadowed(shadow, Drawing.Text(text, x, y, TextStyle(size, font, align, line_height, slant, spacing), width, color, gestured(on_click, on_enter, on_leave, on_hold)))
+    style = TextStyle(size, font, align, line_height, slant, spacing, crisp)
+    shadowed(shadow, Drawing.Text(text, x, y, style, width, color, gestured(on_click, on_enter, on_leave, on_hold)))
 }
 
 // The size of `text` as `label` (or, given a `width`, `paragraph`) draws
@@ -680,17 +724,21 @@ fun text_size(
     width: Float? = none,
     line_height: Float = 1.25,
     spacing: Float = 0.0,
+    crisp: Bool = false,
 ) -> Size {
-    style = TextStyle(size, font, Align.Left, line_height, spacing = spacing)
+    style = TextStyle(size, font, Align.Left, line_height, spacing = spacing, crisp = crisp)
     measured(text, style, width)
 }
 
 private fun measured(text: String, style: TextStyle, width: Float?) -> Size {
     font = style.font ?? "".to_bytes()
     wrap = width ?? -1.0
+    // Parts 2 and 3: the width and height of crisp text.
+    across = if style.crisp { 2 } else { 0 }
+    down = if style.crisp { 3 } else { 1 }
     Size(
-        graphics_measure(text, font, style.size, wrap, style.line_height, style.spacing, 0),
-        graphics_measure(text, font, style.size, wrap, style.line_height, style.spacing, 1),
+        graphics_measure(text, font, style.size, wrap, style.line_height, style.spacing, across),
+        graphics_measure(text, font, style.size, wrap, style.line_height, style.spacing, down),
     )
 }
 
@@ -749,8 +797,10 @@ private fun mapped_drawing<M, N>(item: Drawing<M>, change: (M) -> N) -> Drawing<
         Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } =>
             Drawing.Ellipse(x, y, radius_x, radius_y, fill, stroke, mapped_clicks(clicked, change))
         Drawing.Line { points, width, color, closed, dash } => Drawing.Line(points, width, color, closed, dash)
-        Drawing.Sprite { image, x, y, width, height, part, tint, clicked } =>
-            Drawing.Sprite(image, x, y, width, height, part, tint, mapped_clicks(clicked, change))
+        Drawing.Sprite { image, x, y, width, height, part, tint, clicked, smooth, flip_x, flip_y, swap } => {
+            moved = mapped_clicks(clicked, change)
+            Drawing.Sprite(image, x, y, width, height, part, tint, moved, smooth, flip_x, flip_y, swap)
+        }
         Drawing.Text { text, x, y, style, width, color, clicked } =>
             Drawing.Text(text, x, y, style, width, color, mapped_clicks(clicked, change))
         Drawing.View { camera, light, solids } => {
@@ -876,6 +926,9 @@ class Material {
     shininess: Float = 32.0
     emissive: Bool = false
     texture: Bytes? = none
+    // The texture drawn smoothly or, when false, as sharp blocks, one per
+    // pixel of the image (pixel art; see `sprite`).
+    smooth: Bool = true
 }
 
 // Something in a 3D scene: a solid, a group of them, or a light.
@@ -1528,6 +1581,15 @@ class App<S, M> {
     // `quit()`). Never sent on iOS (no back button), on the desktop, or in
     // a page.
     on_back: M? = none
+    // Pixel art: the app draws on a canvas of this size, in art pixels,
+    // without smoothing, which the runtime shows scaled up by the largest
+    // whole number that fits the window (any scale that fits when
+    // `canvas_whole` is false), in its middle, the rest filled with
+    // `canvas_border`. The app is told the canvas's size (`on_resize`,
+    // `on_frame`'s sizes) and points in art pixels.
+    canvas: Size? = none
+    canvas_whole: Bool = true
+    canvas_border: Color = Color(0.0, 0.0, 0.0)
 
     // Opens the window (or, in a page, fills the canvas) and runs the app
     // until it is closed or quits.
@@ -1540,8 +1602,13 @@ class App<S, M> {
             none => "0"
             _ => "1"
         }
-        settings = "{self.title}\n{self.width}\n{self.height}\n{frames}\n{back}"
-        size = Size(self.width.to_float(), self.height.to_float())
+        art = self.canvas ?? Size(0.0, 0.0)
+        whole = if self.canvas_whole { "1" } else { "0" }
+        border = self.canvas_border
+        art_size = "{whole_pixels(art.width)}\n{whole_pixels(art.height)}"
+        drawn_on = "{art_size}\n{whole}\n{border.red}\n{border.green}\n{border.blue}"
+        settings = "{self.title}\n{self.width}\n{self.height}\n{frames}\n{back}\n{drawn_on}"
+        size = self.canvas ?? Size(self.width.to_float(), self.height.to_float())
         graphics_run(settings, app_handler(Running(self, self.state, size, self.run)))
     }
 
@@ -1558,7 +1625,11 @@ class App<S, M> {
         safe_area: Insets = Insets(),
         notifications: Bool = false,
     ) -> AppTest<S, M> {
-        size = Size(self.width.to_float(), self.height.to_float(), safe_area)
+        window = Size(self.width.to_float(), self.height.to_float(), safe_area)
+        size = match self.canvas {
+            none => window
+            art => Size(art.width.round(), art.height.round(), safe_area)
+        }
         first = self.run + start_messages(self, size)
         started = settle(self, Step(self.state, first))
         served(AppTest(self, started.state, size, started.run, storage, now, persistent = persistent, notifications = notifications))
@@ -2716,10 +2787,12 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
 //     10 polygon: transform(6) fill(4) stroke(5) count points(2 * count) dash
 //     11 rectangle: transform(6) fill(4) stroke(5) x y width height corner_radius dash
 //     12 ellipse: transform(6) fill(4) stroke(5) x y radius_x radius_y dash
-//     13 sprite: transform(6) tint(4) image x y width height part(4)
+//     13 sprite: transform(6) tint(4) image x y width height part(4) smooth flip_x flip_y
+//        (each 1 or 0) count swaps(8 * count: a color, then its new color)
 //     14 line: transform(6) color(4) width closed count points(2 * count) dash
 //        (a dash: count lengths(count))
-//     15 text: transform(6) color(4) font size width align line_height slant spacing x y count bytes(count)
+//     15 text: transform(6) color(4) font size width align line_height slant spacing crisp (1 or 0)
+//        x y count bytes(count)
 //     16 clip: transform(6) x y width height corner_radius (until 17)
 //     17 end of a clip
 //     18 gradient: transform(6) x y width height corner_radius angle radial center_x center_y
@@ -2739,7 +2812,7 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
 //
 // A 2D transform (a b c d e f) takes (x, y) to (a x + c y + e, b x + d y + f).
 // A stroke is a color and a width (0 for none); a material is a color,
-// specular, shininess, emissive (1 or 0), an image (-1 for none) and a pick;
+// specular, shininess, emissive (1 or 0, plus 2 for a pixelated image), an image (-1 for none) and a pick;
 // a missing width or height is -1; a font is a file's index, or -1 for the
 // default font; an alignment is 0 (left), 1 (center) or 2 (right). A pick numbers the 3D scene's solids
 // that take clicks, in order from 0 (-1 for one that takes none): a click
@@ -2796,6 +2869,11 @@ private fun placed(place: Place) -> Affine {
     cosine = place.rotate.cosine() * place.scale
     sine = place.rotate.sine() * place.scale
     Affine(cosine, sine, 0.0 - sine, cosine, place.x, place.y)
+}
+
+// 1 for true, 0 for false.
+private fun flag(value: Bool) -> Float {
+    if value { 1.0 } else { 0.0 }
 }
 
 private fun color_numbers(color: Color) -> List<Float> {
@@ -2886,17 +2964,22 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             shape = [width, closing, points.length().to_float()] + point_numbers(points)
             plain([14.0] + head + color_numbers(color) + shape + dash_numbers(dash))
         }
-        Drawing.Sprite { image, x, y, width, height, part, tint, clicked } => {
+        Drawing.Sprite { image, x, y, width, height, part, tint, clicked, smooth, flip_x, flip_y, swap } => {
             area = part ?? Area(0.0, 0.0, -1.0, -1.0)
             placing = [first.to_float(), x, y, width ?? -1.0, height ?? -1.0, area.x, area.y, area.width, area.height]
-            numbers = [13.0] + head + color_numbers(tint) + placing
+            look = [flag(smooth), flag(flip_x), flag(flip_y), swap.length().to_float()]
+            fun add(done: List<Float>, each: ColorSwap) -> List<Float> {
+                done + color_numbers(each.from) + color_numbers(each.to)
+            }
+            numbers = swap.fold([13.0] + head + color_numbers(tint) + placing + look, add)
             Encoded(numbers, [image])
         }
         Drawing.Text { text, x, y, style, width, color, clicked } => {
             fonts = style_fonts(style)
             font_number = if fonts.is_empty() { -1.0 } else { first.to_float() }
             numbers = [15.0] + head + color_numbers(color) + [font_number, style.size, width ?? -1.0]
-            Encoded(numbers + style_numbers(style) + [style.slant, style.spacing, x, y] + text_numbers(text), fonts)
+            looks = [style.slant, style.spacing, flag(style.crisp), x, y]
+            Encoded(numbers + style_numbers(style) + looks + text_numbers(text), fonts)
         }
         Drawing.Gradient { x, y, width, height, corner_radius, angle, colors, shape } => {
             fun add(done: List<Float>, color: Color) -> List<Float> {
@@ -2965,7 +3048,8 @@ private fun posed(pose: Pose) -> List<Float> {
 // A material's numbers; its texture, if any, is the frame's image `first`;
 // the solid is pick number `pick` when it takes clicks.
 private fun material_list<M>(color: Color, material: Material, first: Int, pick: Int, clicked: List<Click<M>>) -> Encoded {
-    emissive = if material.emissive { 1.0 } else { 0.0 }
+    // 1 for emissive, plus 2 for a texture drawn pixelated.
+    emissive = (if material.emissive { 1.0 } else { 0.0 }) + (if material.smooth { 0.0 } else { 2.0 })
     base = color_numbers(color) + [material.specular, material.shininess, emissive]
     picked = picked_list(pick, clicked)
     match material.texture {
@@ -3209,7 +3293,8 @@ private fun shown_material(color: Color, material: Material) -> String {
         }
     }
     emissive = if material.emissive { " emissive" } else { "" }
-    " color {color.to_hex()}{emissive}{texture}"
+    pixelated = if material.smooth { "" } else { " pixelated" }
+    " color {color.to_hex()}{emissive}{texture}{pixelated}"
 }
 
 // Text in quotes, its line breaks as "\n".
@@ -3232,7 +3317,8 @@ private fun shown_style(style: TextStyle) -> String {
     spacing = if style.line_height != 1.25 { " line height {shown(style.line_height)}" } else { "" }
     slant = if style.slant != 0.0 { " slant {shown(style.slant)}" } else { "" }
     letters = if style.spacing != 0.0 { " letter spacing {shown(style.spacing)}" } else { "" }
-    " size {shown(style.size)}{font}{align}{spacing}{slant}{letters}"
+    crisp = if style.crisp { " crisp" } else { "" }
+    " size {shown(style.size)}{font}{align}{spacing}{slant}{letters}{crisp}"
 }
 
 private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {
@@ -3298,7 +3384,7 @@ private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {
             placed = if shape.stops.is_empty() { "" } else { " stops {stops.map(number).join(" ")}" }
             "{indent}gradient {shown(x)},{shown(y)} {shown(width)}x{shown(height)}{corners}{spread} colors {colors.map(hex).join(" ")}{placed}\n"
         }
-        Drawing.Sprite { image, x, y, width, height, part, tint, clicked } => {
+        Drawing.Sprite { image, x, y, width, height, part, tint, clicked, smooth, flip_x, flip_y, swap } => {
             size = match image_size(image) {
                 none => "image"
                 found => "image {shown(found.width)}x{shown(found.height)}"
@@ -3317,7 +3403,14 @@ private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {
             }
             white = tint.red == 1.0 && tint.green == 1.0 && tint.blue == 1.0 && tint.alpha == 1.0
             shown_tint = if white { "" } else { " tint {tint.to_hex()}" }
-            "{indent}sprite {size} at {shown(x)},{shown(y)}{shown_width}{shown_height}{shown_part}{shown_tint}{shown_click(clicked)}\n"
+            pixelated = if smooth { "" } else { " pixelated" }
+            flips = (if flip_x { " flip_x" } else { "" }) + (if flip_y { " flip_y" } else { "" })
+            fun swapped(each: ColorSwap) -> String {
+                " {each.from.to_hex()}->{each.to.to_hex()}"
+            }
+            swaps = if swap.is_empty() { "" } else { " swap" + swap.map(swapped).join("") }
+            looks = pixelated + flips + swaps
+            "{indent}sprite {size} at {shown(x)},{shown(y)}{shown_width}{shown_height}{shown_part}{shown_tint}{looks}{shown_click(clicked)}\n"
         }
         Drawing.Text { text, x, y, style, width, color, clicked } => {
             wrapped = match width {
@@ -3464,7 +3557,7 @@ private fun item_found_at<M>(
             dy = (at.y - y) / radius_y
             if kept.length() > 0 && dx * dx + dy * dy <= 1.0 { Found(path, kept) } else { unfound }
         }
-        Drawing.Sprite { image, x, y, width, height, part, tint, clicked } => {
+        Drawing.Sprite { image, x, y, width, height, part, tint, clicked, .. } => {
             kept = wanted_clicks(clicked, wanted)
             if kept.length() == 0 {
                 return unfound

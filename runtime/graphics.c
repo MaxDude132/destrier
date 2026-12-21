@@ -82,8 +82,8 @@ static pthread_mutex_t graphics_shared_lock = PTHREAD_MUTEX_INITIALIZER;
 // What each item of a draw list starts with. A 2D transform is 6 numbers
 // (a b c d e f: x' = a x + c y + e, y' = b x + d y + f, in logical pixels); a
 // stroke is a color (4) and a width, drawn when the width is above 0; a
-// material is a color (4), specular, shininess, emissive (0 or 1), an
-// image's index (-1 for none) and the solid's number for clicks (-1 when it
+// material is a color (4), specular, shininess, emissive (0 or 1, plus 2
+// when its image is drawn pixelated), an image's index (-1 for none) and the solid's number for clicks (-1 when it
 // takes none); a model is 16 numbers, a 4 by 4 matrix by columns.
 enum {
     GRAPHICS_CLEAR = 1,       // r g b a
@@ -94,9 +94,11 @@ enum {
     GRAPHICS_POLYGON = 10,    // transform fill(4) stroke(5) count points(2 * count) dash
     GRAPHICS_RECTANGLE = 11,  // transform fill(4) stroke(5) x y width height radius dash
     GRAPHICS_ELLIPSE = 12,    // transform fill(4) stroke(5) x y radius_x radius_y dash
-    GRAPHICS_SPRITE = 13,     // transform tint(4) image x y width height part(4)
+    GRAPHICS_SPRITE = 13,     // transform tint(4) image x y width height part(4) smooth flip_x flip_y
+                              // count swaps(8 * count: a color, then its new color)
     GRAPHICS_LINE = 14,       // transform color(4) width closed count points(2 * count) dash
-    GRAPHICS_TEXT = 15,       // transform color(4) font size width align line_height slant spacing x y count bytes(count)
+    GRAPHICS_TEXT = 15,       // transform color(4) font size width align line_height slant spacing crisp x y
+                              // count bytes(count)
     GRAPHICS_CLIP = 16,       // transform x y width height radius: 2D items until UNCLIP drawn only inside
     GRAPHICS_UNCLIP = 17,
     GRAPHICS_GRADIENT = 18,   // transform x y width height radius angle radial cx cy count
@@ -194,6 +196,7 @@ typedef struct GraphicsImage {
     const String *bytes;
     int64_t length;
     uint64_t sample;
+    uint64_t swapped;             // a hash of the colors swapped in it; 0 for none
     int32_t x, y, width, height;  // in the atlas; width 0 when it cannot be read
 } GraphicsImage;
 
@@ -624,9 +627,30 @@ static void graphics_atlas_copy(const unsigned char *pixels, int32_t width, int3
 static const GraphicsImage *graphics_media_image(const char *id, size_t length);
 #endif
 
-// The image `bytes` in the atlas, decoded and packed the first time. Bytes
-// of "\0media:" and a player's id stand for that player's picture.
-static const GraphicsImage *graphics_atlas_image(const String *bytes) {
+// A color of a swap (0.0 to 1.0) as a byte.
+static unsigned char graphics_byte(double value) {
+    return (unsigned char)lround((value < 0.0 ? 0.0 : value > 1.0 ? 1.0 : value) * 255.0);
+}
+
+// A hash of `count` color swaps (8 numbers each: from, then to), never 0;
+// 0 for none.
+static uint64_t graphics_swaps_hash(const double *swaps, int64_t count) {
+    if (count <= 0) {
+        return 0;
+    }
+    uint64_t hash = 1469598103934665603ull;
+    for (int64_t index = 0; index < count * 8; index++) {
+        hash = (hash ^ graphics_byte(swaps[index])) * 1099511628211ull;
+    }
+    return hash == 0 ? 1 : hash;
+}
+
+// The image `bytes` in the atlas, decoded and packed the first time, with
+// `count` color swaps (8 numbers each: a color, then the color its pixels
+// become; a copy of its own per list of swaps). Bytes of "\0media:" and a
+// player's id stand for that player's picture.
+static const GraphicsImage *graphics_atlas_image_swapped(const String *bytes, const double *swaps,
+                                                         int64_t swap_count) {
     static const GraphicsImage nothing = {0};
     if (bytes->length >= 7 && memcmp(bytes->bytes, "\0media:", 7) == 0) {
 #ifndef DESTRIER_WEB
@@ -638,9 +662,11 @@ static const GraphicsImage *graphics_atlas_image(const String *bytes) {
 #endif
     }
     uint64_t sample = graphics_sample(bytes);
+    uint64_t swapped = graphics_swaps_hash(swaps, swap_count);
     for (size_t index = 0; index < graphics_atlas.count; index++) {
         GraphicsImage *image = &graphics_atlas.images[index];
         if (image->length == bytes->length && image->sample == sample &&
+            image->swapped == swapped &&
             (image->bytes == bytes ||
              memcmp(image->bytes->bytes, bytes->bytes, (size_t)bytes->length) == 0)) {
             return image;
@@ -654,6 +680,21 @@ static const GraphicsImage *graphics_atlas_image(const String *bytes) {
     if (bytes->length > 0 && bytes->length < INT32_MAX) {
         pixels = stbi_load_from_memory((const unsigned char *)bytes->bytes, (int)bytes->length,
                                        &width, &height, &channels, 4);
+    }
+    if (pixels != NULL && swap_count > 0) {
+        for (int64_t at = 0; at < (int64_t)width * height; at++) {
+            unsigned char *pixel = pixels + at * 4;
+            for (int64_t index = 0; index < swap_count; index++) {
+                const double *swap = swaps + index * 8;
+                if (pixel[0] == graphics_byte(swap[0]) && pixel[1] == graphics_byte(swap[1]) &&
+                    pixel[2] == graphics_byte(swap[2]) && pixel[3] == graphics_byte(swap[3])) {
+                    for (int channel = 0; channel < 4; channel++) {
+                        pixel[channel] = graphics_byte(swap[4 + channel]);
+                    }
+                    break;
+                }
+            }
+        }
     }
     int32_t x = 0, y = 0;
     bool placed = pixels != NULL && graphics_atlas_place(width, height, &x, &y);
@@ -683,6 +724,7 @@ static const GraphicsImage *graphics_atlas_image(const String *bytes) {
         .bytes = bytes,
         .length = bytes->length,
         .sample = sample,
+        .swapped = swapped,
         .x = x,
         .y = y,
         .width = placed ? width : 0,
@@ -691,15 +733,25 @@ static const GraphicsImage *graphics_atlas_image(const String *bytes) {
     return image;
 }
 
-// The frame's image at `index` (a number of the draw list), or NULL.
-static const GraphicsImage *graphics_frame_image(double index) {
+static const GraphicsImage *graphics_atlas_image(const String *bytes) {
+    return graphics_atlas_image_swapped(bytes, NULL, 0);
+}
+
+// The frame's image at `index` (a number of the draw list), with `count`
+// color swaps, or NULL.
+static const GraphicsImage *graphics_frame_image_swapped(double index, const double *swaps,
+                                                         int64_t count) {
     if (graphics_no_images || graphics_images_list == NULL || index < 0 ||
         index >= (double)graphics_images_list->length) {
         return NULL;
     }
     String **items = (String **)graphics_images_list->data;
-    const GraphicsImage *image = graphics_atlas_image(items[(int64_t)index]);
+    const GraphicsImage *image = graphics_atlas_image_swapped(items[(int64_t)index], swaps, count);
     return image->width > 0 ? image : NULL;
+}
+
+static const GraphicsImage *graphics_frame_image(double index) {
+    return graphics_frame_image_swapped(index, NULL, 0);
 }
 
 // ----- 2D --------------------------------------------------------------------------
@@ -1202,12 +1254,31 @@ static void graphics_gradient(GraphicsFrame *frame, const double *transform, con
     free(points);
 }
 
+// Moves and stretches the box x y w h (in a 2D item's own space) so that
+// its edges, once through `transform`, fall on whole pixels of the frame,
+// when the transform neither turns nor slants it.
+static void graphics_snap(const double *transform, double *x, double *y, double *w, double *h) {
+    if (transform[1] != 0.0 || transform[2] != 0.0 || transform[0] == 0.0 || transform[3] == 0.0) {
+        return;
+    }
+    double left = round(transform[0] * *x + transform[4]);
+    double right = round(transform[0] * (*x + *w) + transform[4]);
+    double top = round(transform[3] * *y + transform[5]);
+    double bottom = round(transform[3] * (*y + *h) + transform[5]);
+    *x = (left - transform[4]) / transform[0];
+    *w = (right - left) / transform[0];
+    *y = (top - transform[5]) / transform[3];
+    *h = (bottom - top) / transform[3];
+}
+
 // An image (or the `part` of it: x y width height in its pixels, width
 // below 0 for all of it) in the rectangle x y width height (a width below 0
-// for the part's own size), tinted by `tint`.
+// for the part's own size), tinted by `tint`. Unless `smooth`, each of its
+// pixels shows as a sharp block (nearest-neighbour sampling, never a
+// neighbour's pixel), its edges on whole pixels of the frame.
 static void graphics_sprite(GraphicsFrame *frame, const double *transform, const double tint[4],
                             const GraphicsImage *image, const double *place, const double *part,
-                            double width, double height) {
+                            bool smooth, bool flip_x, bool flip_y, double width, double height) {
     double px = 0, py = 0, pw = image->width, ph = image->height;
     if (part[2] >= 0.0) {
         px = part[0], py = part[1], pw = part[2], ph = part[3];
@@ -1215,8 +1286,21 @@ static void graphics_sprite(GraphicsFrame *frame, const double *transform, const
     double x = place[0], y = place[1];
     double w = place[2] >= 0.0 ? place[2] : pw;
     double h = place[3] >= 0.0 ? place[3] : ph;
+    if (!smooth) {
+        graphics_snap(transform, &x, &y, &w, &h);
+    }
     double u0 = (image->x + px) / GRAPHICS_ATLAS, v0 = (image->y + py) / GRAPHICS_ATLAS;
     double u1 = (image->x + px + pw) / GRAPHICS_ATLAS, v1 = (image->y + py + ph) / GRAPHICS_ATLAS;
+    if (flip_x) {
+        double kept = u0;
+        u0 = u1;
+        u1 = kept;
+    }
+    if (flip_y) {
+        double kept = v0;
+        v0 = v1;
+        v1 = kept;
+    }
     const double corners[4][4] = {
         {x, y, u0, v0},
         {x + w, y, u1, v0},
@@ -1227,7 +1311,7 @@ static void graphics_sprite(GraphicsFrame *frame, const double *transform, const
     for (int index = 0; index < 6; index++) {
         const double *corner = corners[order[index]];
         graphics_point_2d(frame, transform, corner[0], corner[1], tint, width, height, corner[2],
-                          corner[3], 1.0);
+                          corner[3], smooth ? 1.0 : 3.0);
     }
 }
 
@@ -1301,6 +1385,7 @@ typedef struct GraphicsMaterial {
     double color[4];
     double specular, shininess, emissive;
     const GraphicsImage *image;  // NULL for none
+    bool smooth;                 // the image sampled smoothly, not pixelated
 } GraphicsMaterial;
 
 static GraphicsMaterial graphics_material(GraphicsFrame *frame, const double *values) {
@@ -1309,8 +1394,10 @@ static GraphicsMaterial graphics_material(GraphicsFrame *frame, const double *va
         .color = {values[0], values[1], values[2], values[3]},
         .specular = values[4],
         .shininess = values[5] > 1.0 ? values[5] : 1.0,
-        .emissive = values[6] != 0.0 ? 1.0 : 0.0,
+        // 1 for emissive, plus 2 for an image drawn pixelated.
+        .emissive = fmod(values[6], 2.0) != 0.0 ? 1.0 : 0.0,
         .image = graphics_frame_image(values[7]),
+        .smooth = values[6] < 2.0,
     };
     return material;
 }
@@ -1356,7 +1443,7 @@ static void graphics_triangle_3d(GraphicsFrame *frame, const GraphicsCamera *cam
             const GraphicsImage *image = material->image;
             vertex.u = (image->x + from->u * image->width) / GRAPHICS_ATLAS;
             vertex.v = (image->y + from->v * image->height) / GRAPHICS_ATLAS;
-            vertex.textured = 1.0;
+            vertex.textured = material->smooth ? 1.0 : 3.0;
         }
         graphics_vertex(frame, &vertex);
     }
@@ -2006,6 +2093,67 @@ static const GraphicsGlyph *graphics_glyph(GraphicsFont *font, int32_t number, i
     return slot;
 }
 
+// How much of a pixel a crisp glyph must cover to fill it (of 255): under
+// half, so that strokes thinner than a pixel, in a font not made for its
+// size, still show.
+#define GRAPHICS_CRISP_CUT 64
+
+// The glyph `glyph` of the font numbered `number` for crisp text, drawn at
+// `pixels` pixels to the em without smoothing (each pixel of it fully
+// covered or not at all), white with the coverage as alpha; its box in
+// whole pixels from the pen. Kept beside the distance fields, under a key
+// of its own for each size. NULL when it shows nothing.
+static const GraphicsGlyph *graphics_crisp_glyph(GraphicsFont *font, int32_t number,
+                                                 int32_t glyph, int32_t pixels_to_em) {
+    // Fonts are numbered from 0, sizes kept below 2^18: the key stays
+    // positive and apart from a distance field's (its number alone).
+    int32_t key = number + 4096 * (pixels_to_em < 262143 ? pixels_to_em : 262143) + 4096;
+    GraphicsGlyph *slot = graphics_glyph_slot(key, glyph);
+    if (slot->font >= 0 && slot->generation == graphics_atlas.generation) {
+        return slot->width > 0 ? slot : NULL;
+    }
+    if (slot->font < 0) {
+        graphics_glyphs.count++;
+    }
+    *slot = (GraphicsGlyph){.font = key, .glyph = glyph, .generation = graphics_atlas.generation};
+    float scale = stbtt_ScaleForMappingEmToPixels(&font->info, (float)pixels_to_em);
+    int left = 0, top = 0, right = 0, bottom = 0;
+    stbtt_GetGlyphBitmapBox(&font->info, glyph, scale, scale, &left, &top, &right, &bottom);
+    int width = right - left, height = bottom - top;
+    if (width <= 0 || height <= 0) {
+        return NULL;
+    }
+    unsigned char *coverage = malloc((size_t)width * height);
+    stbtt_MakeGlyphBitmap(&font->info, coverage, width, height, width, scale, scale, glyph);
+    if (graphics_atlas.pixels == NULL) {
+        graphics_atlas.pixels = calloc((size_t)GRAPHICS_ATLAS * GRAPHICS_ATLAS, 4);
+    }
+    int32_t x = 0, y = 0;
+    if (!graphics_atlas_place(width, height, &x, &y)) {
+        graphics_atlas_clear();
+        slot->generation = graphics_atlas.generation;
+        if (!graphics_atlas_place(width, height, &x, &y)) {
+            free(coverage);
+            return NULL;
+        }
+    }
+    unsigned char *pixels = malloc((size_t)width * height * 4);
+    for (int at = 0; at < width * height; at++) {
+        pixels[at * 4] = pixels[at * 4 + 1] = pixels[at * 4 + 2] = 255;
+        pixels[at * 4 + 3] = coverage[at] >= GRAPHICS_CRISP_CUT ? 255 : 0;
+    }
+    graphics_atlas_copy(pixels, width, height, x, y);
+    free(pixels);
+    free(coverage);
+    slot->x = x;
+    slot->y = y;
+    slot->width = width;
+    slot->height = height;
+    slot->left = left;
+    slot->top = top;
+    return slot;
+}
+
 // The next character of UTF-8 `text` at `*at` (moved past it); U+FFFD for
 // a malformed byte.
 static int32_t graphics_next_character(const char *text, int64_t length, int64_t *at) {
@@ -2034,17 +2182,21 @@ static int32_t graphics_next_character(const char *text, int64_t length, int64_t
 }
 
 // How far `glyph` moves the pen after the glyph `before` (0 for none), in
-// font units, kerning included.
-static double graphics_advance(GraphicsFont *font, int32_t before, int32_t glyph) {
+// font units, kerning included; for crisp text (`crisp`, its pixels per
+// font unit, above 0), rounded to whole pixels.
+static double graphics_advance(GraphicsFont *font, int32_t before, int32_t glyph, double crisp) {
     int advance = 0, bearing = 0;
     stbtt_GetGlyphHMetrics(&font->info, glyph, &advance, &bearing);
     double kern = before > 0 ? stbtt_GetGlyphKernAdvance(&font->info, before, glyph) : 0;
+    if (crisp > 0) {
+        return round((advance + kern) * crisp) / crisp;
+    }
     return advance + kern;
 }
 
 // The width of text[start, end) in font units, trailing spaces left out.
 static double graphics_run_width(GraphicsFont *font, const char *text, int64_t start,
-                                 int64_t end, double spacing) {
+                                 int64_t end, double spacing, double crisp) {
     while (end > start && text[end - 1] == ' ') {
         end--;
     }
@@ -2052,7 +2204,7 @@ static double graphics_run_width(GraphicsFont *font, const char *text, int64_t s
     int32_t before = 0;
     for (int64_t at = start; at < end;) {
         int32_t glyph = stbtt_FindGlyphIndex(&font->info, graphics_next_character(text, end, &at));
-        width += graphics_advance(font, before, glyph) + spacing;
+        width += graphics_advance(font, before, glyph, crisp) + spacing;
         before = glyph;
     }
     return width;
@@ -2067,10 +2219,11 @@ typedef struct GraphicsLine {
 // Cuts `text` into lines, at "\n" and, when `wrap` (font units) is above 0,
 // after the last space that keeps a line within it (or, for a word wider
 // than a line, before the character that does not fit), with `spacing`
-// (font units) after each letter. The lines go in `*lines` (to free);
-// gives their number.
+// (font units) after each letter, advances rounded to whole pixels for
+// crisp text (`crisp` pixels per font unit, 0 for none). The lines go in
+// `*lines` (to free); gives their number.
 static size_t graphics_layout(GraphicsFont *font, const char *text, int64_t length, double wrap,
-                              double spacing, GraphicsLine **lines) {
+                              double spacing, double crisp, GraphicsLine **lines) {
     size_t count = 0, capacity = 4;
     *lines = malloc(capacity * sizeof **lines);
 #define GRAPHICS_LINE_ADD(from, to)                                                    \
@@ -2080,7 +2233,7 @@ static size_t graphics_layout(GraphicsFont *font, const char *text, int64_t leng
             *lines = realloc(*lines, capacity * sizeof **lines);                       \
         }                                                                              \
         (*lines)[count++] = (GraphicsLine){(from), (to),                               \
-                                           graphics_run_width(font, text, (from), (to), spacing)}; \
+                                           graphics_run_width(font, text, (from), (to), spacing, crisp)}; \
     } while (0)
     int64_t start = 0;
     while (true) {
@@ -2102,7 +2255,7 @@ static size_t graphics_layout(GraphicsFont *font, const char *text, int64_t leng
                 int64_t here = at;
                 int32_t character = graphics_next_character(text, end, &at);
                 int32_t glyph = stbtt_FindGlyphIndex(&font->info, character);
-                width += graphics_advance(font, before, glyph) + spacing;
+                width += graphics_advance(font, before, glyph, crisp) + spacing;
                 before = glyph;
                 if (character == ' ') {
                     space = at;
@@ -2135,13 +2288,15 @@ static size_t graphics_layout(GraphicsFont *font, const char *text, int64_t leng
 // Text as the draw list gives it: its font, size (pixels or metres to the
 // em), width to wrap at (-1 for none), alignment (0 left, 1 center, 2
 // right), line height (times the size) and the room after each letter (in
-// the units of its size).
+// the units of its size). Crisp text is set at a whole size, its glyphs
+// drawn without smoothing at that size, each on whole pixels.
 typedef struct GraphicsText {
     GraphicsFont *font;
     int32_t font_number;
     double size, wrap, align, line_height, spacing;
     const char *text;
     int64_t length;
+    bool crisp;
 } GraphicsText;
 
 // Calls `glyph_at` for each glyph of `text`, with its box (left, top,
@@ -2150,14 +2305,21 @@ typedef struct GraphicsText {
 // text's width and height.
 typedef void (*GraphicsGlyphAt)(void *context, const GraphicsGlyph *glyph, const double box[5]);
 
-static void graphics_text_walk(const GraphicsText *text, GraphicsGlyphAt glyph_at, void *context,
+static void graphics_text_walk(const GraphicsText *given, GraphicsGlyphAt glyph_at, void *context,
                                double *width, double *height) {
+    GraphicsText crisp_text = *given;
+    if (given->crisp) {
+        crisp_text.size = fmax(round(given->size), 1.0);
+        crisp_text.spacing = round(given->spacing);
+    }
+    const GraphicsText *text = given->crisp ? &crisp_text : given;
     GraphicsFont *font = text->font;
     double unit = text->size / font->units_per_em;
+    double crisp = text->crisp ? unit : 0.0;
     GraphicsLine *lines = NULL;
     size_t count = graphics_layout(font, text->text, text->length,
                                    text->wrap > 0 ? text->wrap / unit : 0,
-                                   unit > 0 ? text->spacing / unit : 0, &lines);
+                                   unit > 0 ? text->spacing / unit : 0, crisp, &lines);
     double widest = 0;
     for (size_t index = 0; index < count; index++) {
         if (lines[index].width * unit > widest) {
@@ -2166,6 +2328,9 @@ static void graphics_text_walk(const GraphicsText *text, GraphicsGlyphAt glyph_a
     }
     double box = text->wrap > 0 ? text->wrap : widest;
     double line_height = text->size * text->line_height;
+    if (text->crisp) {
+        line_height = fmax(round(line_height), 1.0);
+    }
     *width = widest;
     *height = line_height * (double)count;
     if (glyph_at != NULL) {
@@ -2180,10 +2345,28 @@ static void graphics_text_walk(const GraphicsText *text, GraphicsGlyphAt glyph_a
                        : text->align == 2 ? box - line->width * unit
                                           : 0.0;
             double y = line_height * (double)index + baseline;
+            if (text->crisp) {
+                pen = floor(pen);
+                y = round(y);
+            }
             int32_t before = 0;
             for (int64_t at = line->start; at < line->end;) {
                 int32_t glyph = stbtt_FindGlyphIndex(
                     &font->info, graphics_next_character(text->text, line->end, &at));
+                if (text->crisp) {
+                    const GraphicsGlyph *placed =
+                        graphics_no_images ? NULL
+                                           : graphics_crisp_glyph(font, text->font_number, glyph,
+                                                                  (int32_t)text->size);
+                    if (placed != NULL) {
+                        double box_at[5] = {pen + placed->left, y + placed->top, placed->width,
+                                            placed->height, y};
+                        glyph_at(context, placed, box_at);
+                    }
+                    pen += graphics_advance(font, before, glyph, crisp) * unit + text->spacing;
+                    before = glyph;
+                    continue;
+                }
                 int advance = 0, bearing = 0;
                 stbtt_GetGlyphHMetrics(&font->info, glyph, &advance, &bearing);
                 if (before > 0) {
@@ -2245,18 +2428,25 @@ typedef struct GraphicsText2D {
     // Leaning to the right: x moves by this much of the height above the
     // baseline.
     double slant;
+    // Crisp: each glyph an image drawn pixelated, on whole pixels.
+    bool crisp;
 } GraphicsText2D;
 
 static void graphics_glyph_2d(void *context, const GraphicsGlyph *glyph, const double box[5]) {
     GraphicsText2D *at = context;
+    // The glyph's box and baseline in the item's space.
+    double placed[5] = {at->x + box[0], at->y + box[1], box[2], box[3], at->y + box[4]};
+    if (at->crisp) {
+        graphics_snap(at->transform, &placed[0], &placed[1], &placed[2], &placed[3]);
+    }
     double corners[4][4];
-    graphics_glyph_corners(glyph, box, corners);
+    graphics_glyph_corners(glyph, placed, corners);
     static const int order[6] = {0, 1, 2, 0, 2, 3};
     for (int index = 0; index < 6; index++) {
         const double *corner = corners[order[index]];
-        double leaned = at->slant * (box[4] - corner[1]);
-        graphics_point_2d(at->frame, at->transform, at->x + corner[0] + leaned, at->y + corner[1],
-                          at->color, at->width, at->height, corner[2], corner[3], 2.0);
+        double leaned = at->slant * (placed[4] - corner[1]);
+        graphics_point_2d(at->frame, at->transform, corner[0] + leaned, corner[1], at->color,
+                          at->width, at->height, corner[2], corner[3], at->crisp ? 3.0 : 2.0);
     }
 }
 
@@ -2306,7 +2496,8 @@ static void graphics_glyph_3d(void *context, const GraphicsGlyph *glyph, const d
 
 // The size of text (`graphics_measure` in Destrier): its width (`part` 0,
 // a small Int) or height (1), in the units of `size`, with `font` (empty for the
-// default font), wrapped at `width` when it is above 0.
+// default font), wrapped at `width` when it is above 0; `part` 2 and 3 for
+// the same of crisp text.
 double destrier_graphics_measure(String *text, String *font_bytes, double size, double width,
                                  double line_height, double spacing, int64_t part_word) {
     int64_t part = small_value(part_word);
@@ -2322,11 +2513,12 @@ double destrier_graphics_measure(String *text, String *font_bytes, double size, 
         .spacing = spacing,
         .text = text->bytes,
         .length = text->length,
+        .crisp = part >= 2,
     };
     double measured_width = 0, measured_height = 0;
     graphics_text_walk(&text_of, NULL, NULL, &measured_width, &measured_height);
     GRAPHICS_SHARED_UNLOCK();
-    return part == 0 ? measured_width : measured_height;
+    return part % 2 == 0 ? measured_width : measured_height;
 }
 
 // ----- Soft shadows ----------------------------------------------------------------
@@ -2584,7 +2776,8 @@ static void graphics_shadow_draw(GraphicsFrame *frame, const double *transform,
         .x = mask->x, .y = mask->y, .width = mask->width, .height = mask->height};
     double place[4] = {mask->left + shadow[4], mask->top + shadow[5], mask->across, mask->down};
     static const double whole[4] = {0, 0, -1, -1};
-    graphics_sprite(frame, transform, shadow, &image, place, whole, width, height);
+    graphics_sprite(frame, transform, shadow, &image, place, whole, true, false, false, width,
+                    height);
 }
 
 // The shadow `shadow` (color(4) x y blur) of a polygon.
@@ -2660,7 +2853,7 @@ static void graphics_shadow_text(GraphicsFrame *frame, const double *transform,
     uint64_t key = 7809847782465536322ull;
     double header[10] = {blur,       scale,       x,          y,           slant,
                          text->size, text->wrap,  text->align, text->line_height,
-                         text->spacing + text->font_number * 1000.0};
+                         text->spacing + text->font_number * 1000.0 + (text->crisp ? 0.5 : 0.0)};
     key = graphics_shadow_hash(key, header, 10);
     for (int64_t index = 0; index < text->length; index++) {
         key = (key ^ (unsigned char)text->text[index]) * 1099511628211ull;
@@ -2827,15 +3020,19 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             break;
         }
         case GRAPHICS_SPRITE: {
-            GRAPHICS_NEED(19);
+            GRAPHICS_NEED(23);
+            int64_t swaps = (int64_t)list[at + 22];
+            GRAPHICS_NEED(23 + 8 * swaps);
             if (scene < 0) {
-                const GraphicsImage *image = graphics_frame_image(list[at + 10]);
+                const GraphicsImage *image =
+                    graphics_frame_image_swapped(list[at + 10], list + at + 23, swaps);
                 if (image != NULL) {
                     graphics_sprite(frame, list + at, list + at + 6, image, list + at + 11,
-                                    list + at + 15, width, height);
+                                    list + at + 15, list[at + 19] != 0.0, list[at + 20] != 0.0,
+                                    list[at + 21] != 0.0, width, height);
                 }
             }
-            at += 19;
+            at += 23 + 8 * swaps;
             break;
         }
         case GRAPHICS_LINE: {
@@ -2865,25 +3062,26 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             }
             break;
         case GRAPHICS_TEXT: {
-            GRAPHICS_NEED(20);
-            int64_t count = (int64_t)list[at + 19];
-            GRAPHICS_NEED(20 + count);
+            GRAPHICS_NEED(21);
+            int64_t count = (int64_t)list[at + 20];
+            GRAPHICS_NEED(21 + count);
             if (scene < 0 && !graphics_no_images) {
                 char *kept = NULL;
-                GraphicsText text = graphics_text_read(list + at + 10, count, list + at + 20, &kept);
+                GraphicsText text = graphics_text_read(list + at + 10, count, list + at + 21, &kept);
                 text.spacing = list[at + 16];
+                text.crisp = list[at + 17] != 0.0;
                 if (shadow != NULL) {
-                    graphics_shadow_text(frame, list + at, &text, list[at + 17], list[at + 18],
+                    graphics_shadow_text(frame, list + at, &text, list[at + 18], list[at + 19],
                                          list[at + 15], shadow, width, height);
                 }
-                GraphicsText2D drawn = {frame,         list + at, list + at + 6,
-                                        list[at + 17], list[at + 18], width,
-                                        height,        list[at + 15]};
+                GraphicsText2D drawn = {frame,         list + at,     list + at + 6,
+                                        list[at + 18], list[at + 19], width,
+                                        height,        list[at + 15], text.crisp};
                 double text_width = 0, text_height = 0;
                 graphics_text_walk(&text, graphics_glyph_2d, &drawn, &text_width, &text_height);
                 free(kept);
             }
-            at += 20 + count;
+            at += 21 + count;
             break;
         }
         case GRAPHICS_GRADIENT: {
@@ -3212,10 +3410,137 @@ static void graphics_serve(void);
 // send while it is).
 static int graphics_sending = 0;
 
-static void graphics_send(const char *event) {
+// ----- A canvas of fixed size (pixel art) --------------------------------------
+//
+// An app with a canvas (`App.canvas`) draws at that size, in art pixels: its
+// frame is encoded for the canvas, drawn off screen at the canvas's size
+// without smoothing, then shown scaled up (by the largest whole number that
+// fits, unless the app asks for any scale) in the middle of the window, the
+// rest filled with the border color. Its events are told in art pixels:
+// the window's size is the canvas's, and points are moved and scaled back.
+static struct {
+    bool on;
+    int32_t width, height;  // in art pixels
+    bool whole;             // scaled by whole numbers only
+    float border[4];
+    // The window's size in device pixels (from the window, or the page) and
+    // where the canvas goes in it: left, top, width, height, in device
+    // pixels; and device pixels per logical pixel.
+    double pixel_width, pixel_height;
+    double place[4];
+    double density;
+} graphics_canvas = {.density = 1.0};
+
+// Places the canvas in a window of `width` by `height` logical pixels,
+// `graphics_canvas.pixel_width` by `pixel_height` device pixels.
+static void graphics_canvas_place(double width, double height) {
+    double pixel_width = graphics_canvas.pixel_width > 0 ? graphics_canvas.pixel_width : width;
+    double pixel_height = graphics_canvas.pixel_height > 0 ? graphics_canvas.pixel_height : height;
+    graphics_canvas.density = width > 0 ? pixel_width / width : 1.0;
+    if (graphics_canvas.density <= 0) {
+        graphics_canvas.density = 1.0;
+    }
+    double scale = fmin(pixel_width / graphics_canvas.width, pixel_height / graphics_canvas.height);
+    if (graphics_canvas.whole && scale >= 1.0) {
+        scale = floor(scale);
+    }
+    if (scale <= 0) {
+        scale = 1.0;
+    }
+    double across = graphics_canvas.width * scale, down = graphics_canvas.height * scale;
+    graphics_canvas.place[0] = floor(fmax(pixel_width - across, 0.0) / 2.0);
+    graphics_canvas.place[1] = floor(fmax(pixel_height - down, 0.0) / 2.0);
+    graphics_canvas.place[2] = across;
+    graphics_canvas.place[3] = down;
+}
+
+// A point of the window (logical pixels) on the canvas (art pixels).
+static void graphics_canvas_point(double *x, double *y) {
+    double scale = graphics_canvas.place[2] / graphics_canvas.width;
+    *x = (*x * graphics_canvas.density - graphics_canvas.place[0]) / scale;
+    *y = (*y * graphics_canvas.density - graphics_canvas.place[1]) / scale;
+}
+
+// `event` told in art pixels, written into `out` (of `room` bytes); gives
+// `event` itself when it holds no size or point.
+static const char *graphics_canvas_event(const char *event, char *out, size_t room) {
+    if (!graphics_canvas.on) {
+        return event;
+    }
+    const char *end = strchr(event, '\n');
+    if (end == NULL) {
+        return event;
+    }
+    size_t kind_length = (size_t)(end - event);
+    char kind[24];
+    if (kind_length >= sizeof kind) {
+        return event;
+    }
+    memcpy(kind, event, kind_length);
+    kind[kind_length] = '\0';
+    double values[8] = {0};
+    int count = 0;
+    const char *at = end + 1;
+    while (count < 8 && *at != '\0') {
+        char *after = NULL;
+        values[count++] = strtod(at, &after);
+        if (after == at) {
+            return event;
+        }
+        at = *after == '\n' ? after + 1 : after;
+    }
+    double scale = graphics_canvas.place[2] / graphics_canvas.width;
+    if ((strcmp(kind, "start") == 0 || strcmp(kind, "resize") == 0) && count >= 2) {
+        graphics_canvas_place(values[0], values[1]);
+        scale = graphics_canvas.place[2] / graphics_canvas.width;
+        // The safe area (top right bottom left, logical pixels): what of
+        // the canvas it covers.
+        double sides[4] = {0, 0, 0, 0};
+        if (count >= 6) {
+            double margins[4] = {
+                graphics_canvas.place[1],
+                graphics_canvas.pixel_width - graphics_canvas.place[0] - graphics_canvas.place[2],
+                graphics_canvas.pixel_height - graphics_canvas.place[1] - graphics_canvas.place[3],
+                graphics_canvas.place[0]};
+            for (int side = 0; side < 4; side++) {
+                double inside = values[2 + side] * graphics_canvas.density - margins[side];
+                sides[side] = inside > 0 ? ceil(inside / scale) : 0;
+            }
+        }
+        snprintf(out, room, "%s\n%d\n%d\n%.0f\n%.0f\n%.0f\n%.0f", kind, graphics_canvas.width,
+                 graphics_canvas.height, sides[0], sides[1], sides[2], sides[3]);
+        return out;
+    }
+    if (strcmp(kind, "frame") == 0 && count >= 3) {
+        snprintf(out, room, "frame\n%.17g\n%d\n%d", values[0], graphics_canvas.width,
+                 graphics_canvas.height);
+        return out;
+    }
+    if (strncmp(kind, "pointer_", 8) == 0 && count >= 2) {
+        graphics_canvas_point(&values[0], &values[1]);
+        if (count >= 3) {
+            snprintf(out, room, "%s\n%.9g\n%.9g\n%.0f", kind, values[0], values[1], values[2]);
+        } else {
+            snprintf(out, room, "%s\n%.9g\n%.9g", kind, values[0], values[1]);
+        }
+        return out;
+    }
+    if (strcmp(kind, "wheel") == 0 && count >= 4) {
+        graphics_canvas_point(&values[2], &values[3]);
+        double factor = graphics_canvas.density / scale;
+        snprintf(out, room, "wheel\n%.9g\n%.9g\n%.9g\n%.9g", values[0] * factor,
+                 values[1] * factor, values[2], values[3]);
+        return out;
+    }
+    return event;
+}
+
+static void graphics_send(const char *given) {
     if (graphics_handler == NULL) {
         return;
     }
+    char rewritten[256];
+    const char *event = graphics_canvas_event(given, rewritten, sizeof rewritten);
     graphics_sending++;
     String *argument = destrier_string_new(event, (int64_t)strlen(event));
     // The handler sets the next one while it runs: keep this one alive.
@@ -3243,6 +3568,10 @@ static void graphics_send(const char *event) {
 }
 
 static void graphics_encode_last(double width, double height) {
+    if (graphics_canvas.on) {
+        width = graphics_canvas.width;
+        height = graphics_canvas.height;
+    }
     if (graphics_list == NULL) {
         graphics_frame_reset(&graphics_frame);
         graphics_segment(&graphics_frame, 0, 0, graphics_view(&graphics_frame));
@@ -3256,8 +3585,10 @@ static void graphics_encode_last(double width, double height) {
 }
 
 // What `App.start()` gives: the window's title, its size in logical pixels,
-// whether the app wants an event every frame, and whether it takes the back
-// button (`on_back`), one per line.
+// whether the app wants an event every frame, whether it takes the back
+// button (`on_back`), and its canvas (width and height in art pixels, 0
+// for none; whole scales only, 1 or 0; the border's color, r g b), one per
+// line.
 typedef struct GraphicsSettings {
     char title[256];
     int width;
@@ -3291,6 +3622,14 @@ static GraphicsSettings graphics_settings_read(String *text) {
             settings.frames = atoi(line);
         } else if (index == 4) {
             settings.back = atoi(line);
+        } else if (index == 5) {
+            graphics_canvas.width = atoi(line);
+        } else if (index == 6) {
+            graphics_canvas.height = atoi(line);
+        } else if (index == 7) {
+            graphics_canvas.whole = atoi(line) != 0;
+        } else if (index >= 8 && index <= 10) {
+            graphics_canvas.border[index - 8] = (float)strtod(line, NULL);
         }
         index++;
         line = stop + 1;
@@ -3300,6 +3639,11 @@ static GraphicsSettings graphics_settings_read(String *text) {
     }
     if (settings.height <= 0) {
         settings.height = 600;
+    }
+    graphics_canvas.on = graphics_canvas.width > 0 && graphics_canvas.height > 0;
+    graphics_canvas.border[3] = 1.0f;
+    if (graphics_canvas.on) {
+        graphics_canvas_place(settings.width, settings.height);
     }
     return settings;
 }
@@ -3329,10 +3673,28 @@ destrier_graphics_settings(void) {
     if (!graphics_started) {
         return "";
     }
-    snprintf(text, sizeof text, "%s\n%d\n%d\n%d\n%d", graphics_web_settings.title,
-             graphics_web_settings.width, graphics_web_settings.height,
-             graphics_web_settings.frames, graphics_web_settings.back);
+    snprintf(text, sizeof text, "%s\n%d\n%d\n%d\n%d\n%d\n%d\n%d\n%.9g\n%.9g\n%.9g",
+             graphics_web_settings.title, graphics_web_settings.width,
+             graphics_web_settings.height, graphics_web_settings.frames,
+             graphics_web_settings.back, graphics_canvas.on ? graphics_canvas.width : 0,
+             graphics_canvas.on ? graphics_canvas.height : 0, graphics_canvas.whole ? 1 : 0,
+             graphics_canvas.border[0], graphics_canvas.border[1], graphics_canvas.border[2]);
     return text;
+}
+
+// The page's canvas is `width` by `height` device pixels (told before each
+// "start" or "resize" event, for an app with a canvas of fixed size).
+__attribute__((export_name("destrier_graphics_set_pixels"))) void
+destrier_graphics_set_pixels(double width, double height) {
+    graphics_canvas.pixel_width = width;
+    graphics_canvas.pixel_height = height;
+}
+
+// Where the app's canvas of fixed size goes in the page's canvas: left,
+// top, width, height, in device pixels.
+__attribute__((export_name("destrier_graphics_canvas_place"))) double *
+destrier_graphics_canvas_place(void) {
+    return graphics_canvas.place;
 }
 
 // Answers the event in `bytes` (from `destrier_page_buffer`, freed here), and
@@ -3617,6 +3979,7 @@ static SDLWindow *graphics_window = NULL;
     X(DeviceCreateSampler)                    \
     X(QueueWriteTexture)                      \
     X(RenderPassEncoderSetBindGroup)          \
+    X(RenderPassEncoderSetViewport)           \
     X(BindGroupRelease)
 
 static struct {
@@ -3773,6 +4136,15 @@ static struct {
     WGPUTexture color;       // multisampled
     WGPUTexture depth;
     WGPUTexture target;      // off screen only
+    // An app with a canvas of fixed size: its pipelines (one sample), the
+    // canvas and its depth, and what shows it scaled in the window.
+    WGPURenderPipeline flat_art;
+    WGPURenderPipeline deep_art;
+    WGPUTexture art;
+    WGPUTextureView art_view;
+    WGPUTexture art_depth;
+    WGPURenderPipeline blit;
+    WGPUBindGroup blit_group;
 } gpu;
 
 #define GRAPHICS_SAMPLES 4
@@ -3804,10 +4176,13 @@ static const char graphics_shader[] =
     "    return out;\n"
     "}\n"
     "@fragment fn fragment_main(in: Out) -> @location(0) vec4f {\n"
-    "    let sampled = textureSample(atlas, atlas_sampler, in.surface.xy);\n"
-    "    let edge = max(fwidth(sampled.a), 0.0001) * 0.75;\n"
+    "    let filtered = textureSample(atlas, atlas_sampler, in.surface.xy);\n"
+    "    let texel = vec2i(floor(in.surface.xy * 2048.0));\n"
+    "    let blocky = textureLoad(atlas, clamp(texel, vec2i(0), vec2i(2047)), 0);\n"
+    "    let sampled = select(filtered, blocky, in.surface.z > 2.5);\n"
+    "    let edge = max(fwidth(filtered.a), 0.0001) * 0.75;\n"
     "    var base = in.color * mix(vec4f(1.0), sampled, min(in.surface.z, 1.0));\n"
-    "    if (in.surface.z > 1.5) {\n"
+    "    if (in.surface.z > 1.5 && in.surface.z < 2.5) {\n"
     "        let coverage = smoothstep(0.5 - edge, 0.5 + edge, sampled.a);\n"
     "        if (coverage < 0.004) {\n"
     "            discard;\n"
@@ -3843,6 +4218,24 @@ static const char graphics_shader[] =
     "        lit += (base.rgb * diffuse + vec3f(shine)) * light.color.rgb * strength;\n"
     "    }\n"
     "    return vec4f(lit, base.a);\n"
+    "}\n";
+
+// Shows a canvas of fixed size in the viewport (the place of the canvas in
+// the window), each of its pixels a block: one triangle over the viewport.
+static const char graphics_blit_shader[] =
+    "@group(0) @binding(0) var art: texture_2d<f32>;\n"
+    "struct Out { @builtin(position) position: vec4f, @location(0) place: vec2f }\n"
+    "@vertex fn blit_vertex(@builtin(vertex_index) index: u32) -> Out {\n"
+    "    let corner = vec2f(f32((index << 1u) & 2u), f32(index & 2u));\n"
+    "    var out: Out;\n"
+    "    out.position = vec4f(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0);\n"
+    "    out.place = corner;\n"
+    "    return out;\n"
+    "}\n"
+    "@fragment fn blit_fragment(in: Out) -> @location(0) vec4f {\n"
+    "    let size = vec2f(textureDimensions(art));\n"
+    "    let texel = clamp(floor(in.place * size), vec2f(0.0), size - 1.0);\n"
+    "    return vec4f(textureLoad(art, vec2i(texel), 0).rgb, 1.0);\n"
     "}\n";
 
 static void graphics_adapter_found(WGPURequestAdapterStatus status, WGPUAdapter adapter,
@@ -3886,7 +4279,7 @@ static void graphics_uncaptured(WGPUDevice const *device, WGPUErrorType type,
 }
 
 static WGPURenderPipeline graphics_pipeline(WGPUShaderModule shader, WGPUPipelineLayout layout,
-                                            bool depth) {
+                                            bool depth, uint32_t samples) {
     WGPUVertexAttribute attributes[5];
     for (uint32_t index = 0; index < 5; index++) {
         attributes[index] = (WGPUVertexAttribute){
@@ -3947,10 +4340,71 @@ static WGPURenderPipeline graphics_pipeline(WGPUShaderModule shader, WGPUPipelin
                       .frontFace = WGPUFrontFace_CCW,
                       .cullMode = depth ? WGPUCullMode_Back : WGPUCullMode_None},
         .depthStencil = &stencil,
-        .multisample = {.count = GRAPHICS_SAMPLES, .mask = 0xFFFFFFFF},
+        .multisample = {.count = samples, .mask = 0xFFFFFFFF},
         .fragment = &fragment,
     };
     return wgpu.DeviceCreateRenderPipeline(gpu.device, &descriptor);
+}
+
+// The canvas of fixed size, its pipelines, and the pipeline showing it.
+static void graphics_start_art(WGPUShaderModule shader, WGPUPipelineLayout layout) {
+    gpu.flat_art = graphics_pipeline(shader, layout, false, 1);
+    gpu.deep_art = graphics_pipeline(shader, layout, true, 1);
+    WGPUTextureDescriptor art = {
+        .usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding,
+        .dimension = WGPUTextureDimension_2D,
+        .size = {(uint32_t)graphics_canvas.width, (uint32_t)graphics_canvas.height, 1},
+        .format = gpu.format,
+        .mipLevelCount = 1,
+        .sampleCount = 1,
+    };
+    gpu.art = wgpu.DeviceCreateTexture(gpu.device, &art);
+    gpu.art_view = wgpu.TextureCreateView(gpu.art, NULL);
+    WGPUTextureDescriptor depth = art;
+    depth.usage = WGPUTextureUsage_RenderAttachment;
+    depth.format = WGPUTextureFormat_Depth24Plus;
+    gpu.art_depth = wgpu.DeviceCreateTexture(gpu.device, &depth);
+    WGPUBindGroupLayoutEntry entry = {
+        .binding = 0,
+        .visibility = WGPUShaderStage_Fragment,
+        .texture = {.sampleType = WGPUTextureSampleType_UnfilterableFloat,
+                    .viewDimension = WGPUTextureViewDimension_2D},
+    };
+    WGPUBindGroupLayoutDescriptor bindings = {.entryCount = 1, .entries = &entry};
+    WGPUBindGroupLayout blit_bindings = wgpu.DeviceCreateBindGroupLayout(gpu.device, &bindings);
+    WGPUPipelineLayoutDescriptor layout_descriptor = {.bindGroupLayoutCount = 1,
+                                                      .bindGroupLayouts = &blit_bindings};
+    WGPUPipelineLayout blit_layout = wgpu.DeviceCreatePipelineLayout(gpu.device, &layout_descriptor);
+    WGPUShaderSourceWGSL source = {
+        .chain = {.sType = WGPUSType_ShaderSourceWGSL},
+        .code = graphics_text(graphics_blit_shader),
+    };
+    WGPUShaderModuleDescriptor module = {.nextInChain = &source.chain,
+                                         .label = graphics_text("destrier canvas")};
+    WGPUShaderModule blit = wgpu.DeviceCreateShaderModule(gpu.device, &module);
+    WGPUColorTargetState target = {.format = gpu.format, .writeMask = WGPUColorWriteMask_All};
+    WGPUFragmentState fragment = {
+        .module = blit,
+        .entryPoint = graphics_text("blit_fragment"),
+        .targetCount = 1,
+        .targets = &target,
+    };
+    WGPURenderPipelineDescriptor descriptor = {
+        .label = graphics_text("destrier canvas"),
+        .layout = blit_layout,
+        .vertex = {.module = blit, .entryPoint = graphics_text("blit_vertex")},
+        .primitive = {.topology = WGPUPrimitiveTopology_TriangleList,
+                      .stripIndexFormat = WGPUIndexFormat_Undefined,
+                      .frontFace = WGPUFrontFace_CCW,
+                      .cullMode = WGPUCullMode_None},
+        .multisample = {.count = 1, .mask = 0xFFFFFFFF},
+        .fragment = &fragment,
+    };
+    gpu.blit = wgpu.DeviceCreateRenderPipeline(gpu.device, &descriptor);
+    WGPUBindGroupEntry bound = {.binding = 0, .textureView = gpu.art_view};
+    WGPUBindGroupDescriptor group = {.layout = blit_bindings, .entryCount = 1, .entries = &bound};
+    gpu.blit_group = wgpu.DeviceCreateBindGroup(gpu.device, &group);
+    wgpu.ShaderModuleRelease(blit);
 }
 
 // The device, and the pipelines for `format`.
@@ -4047,8 +4501,11 @@ static void graphics_start_pipelines(void) {
     WGPUShaderModuleDescriptor descriptor = {.nextInChain = &source.chain,
                                              .label = graphics_text("destrier")};
     WGPUShaderModule shader = wgpu.DeviceCreateShaderModule(gpu.device, &descriptor);
-    gpu.flat = graphics_pipeline(shader, layout, false);
-    gpu.deep = graphics_pipeline(shader, layout, true);
+    gpu.flat = graphics_pipeline(shader, layout, false, GRAPHICS_SAMPLES);
+    gpu.deep = graphics_pipeline(shader, layout, true, GRAPHICS_SAMPLES);
+    if (graphics_canvas.on) {
+        graphics_start_art(shader, layout);
+    }
     wgpu.ShaderModuleRelease(shader);
 }
 
@@ -4165,8 +4622,11 @@ static void graphics_draw(WGPUTextureView view) {
     }
     wgpu.QueueWriteBuffer(gpu.queue, gpu.uniforms, 0, frame->views, uniforms);
     graphics_upload_atlas();
-    WGPUTextureView color = wgpu.TextureCreateView(gpu.color, NULL);
-    WGPUTextureView depth = wgpu.TextureCreateView(gpu.depth, NULL);
+    // With a canvas of fixed size, drawn on it (one sample: no smoothing),
+    // then shown scaled in the window.
+    bool art = graphics_canvas.on && gpu.art != NULL;
+    WGPUTextureView color = wgpu.TextureCreateView(art ? gpu.art : gpu.color, NULL);
+    WGPUTextureView depth = wgpu.TextureCreateView(art ? gpu.art_depth : gpu.depth, NULL);
     WGPUCommandEncoder encoder = wgpu.DeviceCreateCommandEncoder(gpu.device, NULL);
     for (size_t index = 0; index < frame->segment_count; index++) {
         GraphicsSegment *segment = &frame->segments[index];
@@ -4177,7 +4637,7 @@ static void graphics_draw(WGPUTextureView view) {
         WGPURenderPassColorAttachment attachment = {
             .view = color,
             .depthSlice = WGPU_DEPTH_SLICE_UNDEFINED,
-            .resolveTarget = view,
+            .resolveTarget = art ? NULL : view,
             .loadOp = first ? WGPULoadOp_Clear : WGPULoadOp_Load,
             .storeOp = WGPUStoreOp_Store,
             .clearValue = {frame->clear[0], frame->clear[1], frame->clear[2], frame->clear[3]},
@@ -4197,11 +4657,38 @@ static void graphics_draw(WGPUTextureView view) {
         };
         WGPURenderPassEncoder pass = wgpu.CommandEncoderBeginRenderPass(encoder, &descriptor);
         if (segment->count > 0) {
-            wgpu.RenderPassEncoderSetPipeline(pass, segment->depth ? gpu.deep : gpu.flat);
+            wgpu.RenderPassEncoderSetPipeline(pass, art ? (segment->depth ? gpu.deep_art : gpu.flat_art)
+                                                        : (segment->depth ? gpu.deep : gpu.flat));
             uint32_t offset = (uint32_t)(segment->view * GRAPHICS_VIEW_FLOATS * sizeof(float));
             wgpu.RenderPassEncoderSetBindGroup(pass, 0, gpu.group, 1, &offset);
             wgpu.RenderPassEncoderSetVertexBuffer(pass, 0, gpu.vertices, 0, gpu.vertex_size);
             wgpu.RenderPassEncoderDraw(pass, segment->count, 1, segment->first, 0);
+        }
+        wgpu.RenderPassEncoderEnd(pass);
+        wgpu.RenderPassEncoderRelease(pass);
+    }
+    if (art) {
+        WGPURenderPassColorAttachment attachment = {
+            .view = view,
+            .depthSlice = WGPU_DEPTH_SLICE_UNDEFINED,
+            .loadOp = WGPULoadOp_Clear,
+            .storeOp = WGPUStoreOp_Store,
+            .clearValue = {graphics_canvas.border[0], graphics_canvas.border[1],
+                           graphics_canvas.border[2], 1.0},
+        };
+        WGPURenderPassDescriptor descriptor = {.colorAttachmentCount = 1,
+                                               .colorAttachments = &attachment};
+        WGPURenderPassEncoder pass = wgpu.CommandEncoderBeginRenderPass(encoder, &descriptor);
+        const double *place = graphics_canvas.place;
+        if (place[2] >= 1.0 && place[3] >= 1.0 && place[0] + place[2] <= gpu.width + 0.5 &&
+            place[1] + place[3] <= gpu.height + 0.5) {
+            wgpu.RenderPassEncoderSetViewport(pass, (float)place[0], (float)place[1],
+                                              (float)fmin(place[2], gpu.width - place[0]),
+                                              (float)fmin(place[3], gpu.height - place[1]), 0.0f,
+                                              1.0f);
+            wgpu.RenderPassEncoderSetPipeline(pass, gpu.blit);
+            wgpu.RenderPassEncoderSetBindGroup(pass, 0, gpu.blit_group, 0, NULL);
+            wgpu.RenderPassEncoderDraw(pass, 3, 1, 0, 0);
         }
         wgpu.RenderPassEncoderEnd(pass);
         wgpu.RenderPassEncoderRelease(pass);
@@ -6210,6 +6697,8 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
         gpu.format = WGPUTextureFormat_RGBA8Unorm;
         gpu.width = (uint32_t)settings.width;
         gpu.height = (uint32_t)settings.height;
+        graphics_canvas.pixel_width = gpu.width;
+        graphics_canvas.pixel_height = gpu.height;
         graphics_start_gpu();
         graphics_start_pipelines();
         graphics_size_textures();
@@ -6301,6 +6790,8 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
     sdl.GetWindowSize(window, &width, &height);
     gpu.width = (uint32_t)pixel_width;
     gpu.height = (uint32_t)pixel_height;
+    graphics_canvas.pixel_width = gpu.width;
+    graphics_canvas.pixel_height = gpu.height;
     graphics_size_textures();
     char safe[96];
     graphics_safe_text(window, width, height, safe, sizeof safe);
@@ -6405,6 +6896,8 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
                         (uint32_t)pixel_width != gpu.width || (uint32_t)pixel_height != gpu.height;
                     gpu.width = (uint32_t)pixel_width;
                     gpu.height = (uint32_t)pixel_height;
+                    graphics_canvas.pixel_width = gpu.width;
+                    graphics_canvas.pixel_height = gpu.height;
                     if (sized && gpu.width > 0 && gpu.height > 0) {
                         graphics_size_textures();
                     }

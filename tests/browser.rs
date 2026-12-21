@@ -3046,3 +3046,74 @@ App(0, draw, update, title = "shop").start()
     assert!(shown[4].starts_with("title shop | "), "{}", shown[4]);
     assert!(shown[5].starts_with("title bought 16 | "), "{}", shown[5]);
 }
+
+#[test]
+fn a_graphics_app_with_a_canvas_of_fixed_size_is_told_art_pixels() {
+    // Issue #266: a canvas of 100 by 50 art pixels in a page of 800 by 600:
+    // scaled 8 times, 100 pixels from the top. The app is told the canvas's
+    // size, and a click at (404, 300) of the page is at (50.5, 25) on it.
+    if !tools() {
+        return;
+    }
+    let work = work("canvas-fixed");
+    std::fs::write(
+        work.join("art.dst"),
+        r##"from graphics import App, Scene, Step, Color, Size, Point, scene, rectangle, title
+
+class Art {
+    size: Size = Size(0.0, 0.0)
+}
+
+enum Msg {
+    Sized { size: Size }
+    Down { at: Point }
+}
+
+fun draw(art: Art) -> Scene<Msg> {
+    scene(background = Color.hex("#202020")) {
+        rectangle(10.0, 10.0, 20.0, 20.0, fill = Color.hex("#ff0000"))
+    }
+}
+
+fun update(art: Art, message: Msg) -> Step<Art, Msg> {
+    match message {
+        Msg.Sized { size } => Step(Art(size), [title("{size.width}x{size.height}")])
+        Msg.Down { at } => Step(art, [title("{at.x},{at.y} on {art.size.width}x{art.size.height}")])
+    }
+}
+
+fun sized(size: Size) -> Msg {
+    Msg.Sized(size)
+}
+
+fun down(at: Point) -> Msg {
+    Msg.Down(at)
+}
+
+App(Art(), draw, update, canvas = Size(100.0, 50.0), on_resize = sized, on_pointer_down = down).start()
+"##,
+    )
+    .unwrap();
+    let steps = r#"[{"click":[404,300]}]"#;
+    for drawer in ["webgpu", "webgl2"] {
+        let shown = app_drawn_with(&work, "art.dst", steps, drawer);
+        assert!(
+            shown[0].starts_with("title 100.0x50.0 |"),
+            "{drawer}: {}",
+            shown[0]
+        );
+        assert!(
+            shown[1].starts_with("title 50.5,25.0 on 100.0x50.0 |"),
+            "{drawer}: {}",
+            shown[1]
+        );
+        if drawer == "webgpu" {
+            // The frame's pass, then the canvas shown scaled, in the middle.
+            assert!(
+                shown[0].contains("0+3 view 0 at 0,100,800,400"),
+                "{}",
+                shown[0]
+            );
+        }
+    }
+}
