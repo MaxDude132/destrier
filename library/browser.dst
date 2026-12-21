@@ -33,6 +33,7 @@
 from json import Json, JsonError, parse, to_json
 from sound import SoundCommand, perform
 from time import Instant
+from device import Haptic, SharedFile
 
 // ----- HTML ----------------------------------------------------------------
 
@@ -2308,6 +2309,14 @@ enum Command<M> {
     Notify { id: String, at: Instant, title: String, body: String }
     Unnotify { id: String }
     Notifications { ask: Bool, done: (Bool) -> M }
+    // A feeling of the phone's haptic engine (see `haptic`).
+    Feel { haptic: Haptic }
+    // Opens the share sheet (see `share`).
+    Share { text: String, title: String, files: List<SharedFile> }
+    // Keeps, reads or forgets a secret (see `save_secret`).
+    SaveSecret { key: String, value: String }
+    LoadSecret { key: String, done: (String?) -> M }
+    RemoveSecret { key: String }
 
     // A sound command, as one of the page's: `[play(asset("ding.ogg"))]`.
     fun from(sound: SoundCommand) -> Command<M> {
@@ -2403,6 +2412,40 @@ fun notifications_allowed<M>(done: (Bool) -> M) -> Command<M> {
 // them), and sends `done` of the answer.
 fun ask_notifications<M>(done: (Bool) -> M) -> Command<M> {
     Command.Notifications(true, done)
+}
+
+// A feeling of the phone's haptic engine (see `graphics`'s `haptic`). In a
+// page, a short vibration where the browser has them (Chrome on Android;
+// Safari has none); a widgets app (`ui`) on a phone uses its haptic engine.
+fun haptic<M>(feel: Haptic) -> Command<M> {
+    Command.Feel(feel)
+}
+
+// Opens the share sheet with `text`, `title` and `files` (see `graphics`'s
+// `share`): the browser's where it has one (`navigator.share`: Safari,
+// Chrome on Android and Windows), in answer to a click or a tap; else
+// `text` is copied to the clipboard.
+fun share<M>(text: String = "", title: String = "", files: List<SharedFile> = []) -> Command<M> {
+    Command.Share(text, title, files)
+}
+
+// Keeps `value` as a secret under `key` (see `graphics`'s `save_secret`).
+// In a page, it is kept in local storage as `save` keeps values, not
+// encrypted: a page's sign-in belongs in a cookie the server sets
+// (`HttpOnly`), out of the page's reach. A widgets app (`ui`) on a phone
+// keeps it in the Keychain (iOS) or encrypted by the Android Keystore.
+fun save_secret<M>(key: String, value: String) -> Command<M> {
+    Command.SaveSecret(key, value)
+}
+
+// The secret kept under `key`, or none.
+fun load_secret<M>(key: String, done: (String?) -> M) -> Command<M> {
+    Command.LoadSecret(key, done)
+}
+
+// Forgets the secret kept under `key`.
+fun remove_secret<M>(key: String) -> Command<M> {
+    Command.RemoveSecret(key)
 }
 
 // Sets the page's title.
@@ -3154,13 +3197,14 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
             Command.After { milliseconds, message } => message
             _ => none
         }
-        "loaded" => match running.waiting.get(number) {
-            Command.Load { key, done } => {
-                found = rest.get(0) ?? "" == "1"
-                value: String? = if found { rest.skip(1).join("\n") } else { none }
-                done(value)
+        "loaded" => {
+            found = rest.get(0) ?? "" == "1"
+            value: String? = if found { rest.skip(1).join("\n") } else { none }
+            match running.waiting.get(number) {
+                Command.Load { key, done } => done(value)
+                Command.LoadSecret { key, done } => done(value)
+                _ => none
             }
-            _ => none
         }
         "persisted" => match running.waiting.get(number) {
             Command.Persist { done, .. } => done(rest.get(0) ?? "" == "1")
@@ -3333,6 +3377,19 @@ private fun handlers_in<M>(attributes: List<Attribute<M>>) -> List<Handler<M>> {
     attributes.map(own).present()
 }
 
+// The name of a feeling of `haptic`, as the page's script knows it.
+private fun haptic_name(feel: Haptic) -> String {
+    match feel {
+        Haptic.Selection => "selection"
+        Haptic.Light => "light"
+        Haptic.Medium => "medium"
+        Haptic.Heavy => "heavy"
+        Haptic.Success => "success"
+        Haptic.Warning => "warning"
+        Haptic.Failure => "failure"
+    }
+}
+
 // A `notify` or `unnotify` command for the page's script; `at` in
 // milliseconds since 1970.
 private fun notice_json<M>(command: Command<M>) -> Json {
@@ -3391,6 +3448,33 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
         Command.Notifications { ask, .. } => object(
             ["do" -> text_json(if ask { "ask_notifications" } else { "notifications" }), "id" -> number],
         )
+        Command.Feel { haptic } => object(["do" -> text_json("haptic"), "feel" -> text_json(haptic_name(haptic))])
+        Command.Share { text, title, files } => {
+            fun file_json(each: SharedFile) -> Json {
+                object(
+                    [
+                        "name" -> text_json(each.name),
+                        "kind" -> text_json(each.kind),
+                        "bytes" -> text_json(each.bytes.to_base64()),
+                    ],
+                )
+            }
+            object(
+                [
+                    "do" -> text_json("share"),
+                    "text" -> text_json(text),
+                    "title" -> text_json(title),
+                    "files" -> array_json(files.map(file_json)),
+                ],
+            )
+        }
+        Command.SaveSecret { key, value } => object(
+            ["do" -> text_json("save_secret"), "key" -> text_json(key), "value" -> text_json(value)],
+        )
+        Command.LoadSecret { key, done } => object(
+            ["do" -> text_json("load_secret"), "id" -> number, "key" -> text_json(key)],
+        )
+        Command.RemoveSecret { key } => object(["do" -> text_json("remove_secret"), "key" -> text_json(key)])
         Command.Title { text } => object(["do" -> text_json("title"), "text" -> text_json(text)])
         Command.Go { url } => object(["do" -> text_json("go"), "url" -> text_json(url)])
         Command.Replace { url } => object(["do" -> text_json("replace"), "url" -> text_json(url)])

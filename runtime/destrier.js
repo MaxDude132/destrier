@@ -167,6 +167,52 @@ function notice(id, at, title, body) {
   }, wait));
 }
 
+// `haptic`: a short vibration where the browser has them (Chrome on
+// Android; not Safari), in milliseconds (or a pattern) by feeling.
+const HAPTICS = {
+  selection: 5,
+  light: 10,
+  medium: 20,
+  heavy: 35,
+  success: [15, 60, 15],
+  warning: [30, 60, 30],
+  failure: [40, 50, 40, 50, 40],
+};
+function haptic(feel) {
+  try {
+    globalThis.navigator?.vibrate?.(HAPTICS[feel] ?? 10);
+  } catch {
+    // Not allowed before the person touched the page.
+  }
+}
+
+// `share`: the browser's share sheet (navigator.share) with the text, the
+// title and the files ({name, kind, bytes} in base64), the files left out
+// when it cannot share them; without a share sheet, the text is copied.
+function share(text, title, files) {
+  const nav = globalThis.navigator;
+  const made = (files ?? []).map(({ name, kind, bytes }) => {
+    const binary = atob(bytes);
+    const array = new Uint8Array(binary.length);
+    for (let at = 0; at < binary.length; at++) array[at] = binary.charCodeAt(at);
+    return new File([array], name, { type: kind });
+  });
+  const data = {};
+  if (text !== "") data.text = text;
+  if (title !== "") data.title = title;
+  if (made.length > 0 && nav?.canShare?.({ files: made })) data.files = made;
+  if (nav?.share && (!nav.canShare || nav.canShare(data))) {
+    nav.share(data).catch(() => {});
+  } else if (text !== "") {
+    nav?.clipboard?.writeText(text).catch(() => {});
+  }
+}
+
+// Secrets (`save_secret`): in a page, kept in local storage beside what
+// `save` keeps, under their own prefix (not encrypted: there is nothing in
+// a page to hide them from its own scripts).
+const SECRET = "destrier-secret:";
+
 // The safe area of a page filling the screen, as the end of a "start" or
 // "resize" event: how far in from the top, right, bottom and left a phone
 // draws over it (with `viewport-fit=cover`), in CSS pixels.
@@ -591,6 +637,25 @@ function perform(command, send, replay) {
       noticesAllowed(command.do === "ask_notifications").then((allowed) =>
         send(`notifications ${command.id}\n${allowed ? 1 : 0}`),
       );
+      break;
+    case "haptic":
+      haptic(command.feel);
+      break;
+    case "share":
+      share(command.text, command.title, command.files);
+      break;
+    case "save_secret":
+      localStorage.setItem(SECRET + command.key, command.value);
+      break;
+    case "load_secret": {
+      const value = localStorage.getItem(SECRET + command.key);
+      queueMicrotask(() =>
+        send(value === null ? `loaded ${command.id}\n0` : `loaded ${command.id}\n1\n${value}`),
+      );
+      break;
+    }
+    case "remove_secret":
+      localStorage.removeItem(SECRET + command.key);
       break;
     case "title":
       document.title = command.text;
@@ -1498,6 +1563,8 @@ async function runApp(instance, memory, root, settings) {
 
   let stopped = false;
   let pending = false;
+  // The files of the next "share" request.
+  let sharing = [];
   const send = (event) => {
     if (stopped) return;
     const data = encoder.encode(event);
@@ -1639,6 +1706,25 @@ async function runApp(instance, memory, root, settings) {
         notice(key, Number(BigInt(nanoseconds) / 1000000n), title, body.join("\n"));
       } else if (kind === "unnotify") {
         unnotice(key);
+      } else if (kind === "haptic") {
+        haptic(key);
+      } else if (kind === "share_file") {
+        // "name\nkind", the bytes in base64: shared by the next "share".
+        const [name, type] = key.split("\n");
+        sharing.push({ name, kind: type, bytes: value });
+      } else if (kind === "share") {
+        share(value, key, sharing);
+        sharing = [];
+      } else if (kind === "save_secret") {
+        localStorage.setItem(SECRET + key, value);
+      } else if (kind === "remove_secret") {
+        localStorage.removeItem(SECRET + key);
+      } else if (kind === "load_secret") {
+        const found = localStorage.getItem(SECRET + key);
+        queueMicrotask(() => {
+          send(found === null ? `loaded\n${number}\n0` : `loaded\n${number}\n1\n${found}`);
+          requestAnimationFrame(show);
+        });
       } else if (kind === "notifications" || kind === "ask_notifications") {
         noticesAllowed(kind === "ask_notifications").then((allowed) => {
           send(`notifications\n${number}\n${allowed ? 1 : 0}`);

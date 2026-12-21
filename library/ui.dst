@@ -65,6 +65,8 @@ from browser import Html, Attribute, Handler, Page, PageRoute, PageTest, Locatio
 from browser import Step, Command, Fetched, FormProblem, url_for, html_text
 from browser import fetch, upload, after, save, load, remove, persist, persisted, title, language
 from browser import notify_at, cancel_notification, notifications_allowed, ask_notifications
+from browser import haptic, share, save_secret, load_secret, remove_secret
+from device import Haptic, SharedFile
 from browser import go, replace, back
 from browser import set_meta, status, meta, meta_property, stylesheet, icon, script
 from browser import inline_script, inline_style, head_tag, locate
@@ -4533,6 +4535,11 @@ private fun obeyed<S, M>(
             Command.Notify { .. } => with(notice_order(app, command))
             Command.Unnotify { id } => with(Order.Unnotify(id))
             Command.Notifications { ask, done } => with(Order.Notifications(ask, felt_of_answer(done)))
+            Command.Feel { haptic } => with(Order.Feel(haptic))
+            Command.Share { text, title, files } => with(Order.Share(text, title, files))
+            Command.SaveSecret { key, value } => with(Order.SaveSecret(key, value))
+            Command.LoadSecret { key, done } => with(Order.LoadSecret(key, felt_of(done)))
+            Command.RemoveSecret { key } => with(Order.RemoveSecret(key))
             Command.Title { text } => with(Order.Title(text))
             Command.Language { code } => sofar.with(state = sofar.state.with(language = code))
             Command.Sound { sound } => with(Order.Sound(sound))

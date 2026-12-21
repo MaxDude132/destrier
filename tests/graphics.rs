@@ -427,6 +427,72 @@ App(0, draw, update, width = 64, height = 64, on_frame = Msg.Tick, run = [load("
 }
 
 #[test]
+fn an_app_feels_shares_and_keeps_secrets() {
+    let work = work("phone");
+    std::fs::write(
+        work.join("phone.dst"),
+        r##"from graphics import App, Scene, Step, Color, scene, haptic, share, save_secret, load_secret, remove_secret
+from device import Haptic, SharedFile
+
+enum Msg {
+    Loaded { secret: String? }
+    Tick { seconds: Float }
+}
+
+fun draw(count: Int) -> Scene<Msg> {
+    scene(background = if count >= 1 { Color.hex("#00ff00") } else { Color.hex("#ff0000") }) {}
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Loaded { secret } => Step((secret ?? "0").to_int() ?? 0)
+        Msg.Tick { seconds } => {
+            note = SharedFile("note.txt", "hello".to_bytes(), "text/plain")
+            run = [
+                haptic(Haptic.Success),
+                share(text = "https://example.com/{count}", title = "A link", files = [note]),
+                save_secret("token", "{count + 1}"),
+                remove_secret("gone"),
+            ]
+            Step(count, run)
+        }
+    }
+}
+
+App(0, draw, update, width = 64, height = 64, on_frame = Msg.Tick, run = [load_secret("token", Msg.Loaded)]).start()
+"##,
+    )
+    .unwrap();
+    let data = work.join("data");
+    let asked = work.join("asked.txt");
+    let variables = [
+        ("DESTRIER_APP_DATA", data.as_path()),
+        ("DESTRIER_PHONE_CAPTURE", asked.as_path()),
+    ];
+    // The first run finds no secret (red) and keeps 1; the second reads it
+    // (green).
+    let Some(first) = capture_with(&work, "phone.dst", 1, &variables) else {
+        return;
+    };
+    assert!(near(first.at(32, 32), [0xff, 0, 0], 2));
+    let second = capture_with(&work, "phone.dst", 1, &variables).unwrap();
+    assert!(near(second.at(32, 32), [0, 0xff, 0], 2));
+    let secret = data.join("secrets").join("token");
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "2");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&secret).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    assert_eq!(
+        std::fs::read_to_string(&asked).unwrap(),
+        "haptic success\nshare A link|https://example.com/0|note.txt text/plain 5\n\
+         haptic success\nshare A link|https://example.com/1|note.txt text/plain 5\n"
+    );
+}
+
+#[test]
 fn an_app_reads_the_clock_as_it_is_shown() {
     let work = work("clock");
     std::fs::write(

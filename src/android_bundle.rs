@@ -121,9 +121,10 @@ const BUNDLETOOL_SHA256: &str = "675786493983787ffa11550bdb7c0715679a44e1643f3ff
 /// The Android an app needs and the one it is made for.
 const TARGET_SDK: u32 = 36;
 
-/// Destrier's own activity and the receiver of its notifications' alarms,
-/// compiled with SDL's classes (runtime/android).
-const JAVA_SOURCES: [(&str, &str); 2] = [
+/// Destrier's own activity, the receiver of its notifications' alarms, the
+/// provider of the files it shares and its secrets, compiled with SDL's
+/// classes (runtime/android).
+const JAVA_SOURCES: [(&str, &str); 4] = [
     (
         "DestrierActivity.java",
         include_str!("../runtime/android/DestrierActivity.java"),
@@ -131,6 +132,14 @@ const JAVA_SOURCES: [(&str, &str); 2] = [
     (
         "DestrierAlarms.java",
         include_str!("../runtime/android/DestrierAlarms.java"),
+    ),
+    (
+        "DestrierFiles.java",
+        include_str!("../runtime/android/DestrierFiles.java"),
+    ),
+    (
+        "DestrierSecrets.java",
+        include_str!("../runtime/android/DestrierSecrets.java"),
     ),
 ];
 
@@ -296,6 +305,11 @@ pub fn manifest_text(request: &Request) -> String {
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+        <provider
+            android:name="org.destrier.app.DestrierFiles"
+            android:authorities="{id}.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>
 "#,
@@ -1151,6 +1165,7 @@ mod tests {
         assert!(manifest.contains("android:screenOrientation=\"portrait\""));
         assert!(manifest.contains("org.destrier.app.DestrierActivity"));
         assert!(manifest.contains("android.permission.POST_NOTIFICATIONS"));
+        assert!(manifest.contains("android:authorities=\"org.destrier.book.files\""));
         let free = manifest_text(&Request {
             orientation: Orientation::Any,
             ..request

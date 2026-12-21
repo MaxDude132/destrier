@@ -65,6 +65,10 @@ On Android the back button (or the back gesture) leaves the app, unless the app 
 
 On Android the notification comes from an alarm, which Android may bring a few minutes late to save the battery, and which is set again when the phone restarts. On the desktop nothing shows (the answer is `false`); in a page it shows while the page is open, through the browser's notifications.
 
+### Haptics, sharing and secrets
+
+`haptic`, `share` and `save_secret` reach the phone's haptic engine, its share sheet and its Keychain (iOS) or Keystore (Android): see [The phone's features](../library/device.md). They need no permission.
+
 ## Signing
 
 Android installs only signed apps. Without a key of yours, `dst bundle` signs the APK with the Android SDK's debug key (`~/.android/debug.keystore`, made the first time, as Android Studio makes it). It installs on any phone and emulator, but Google Play refuses it.

@@ -3304,3 +3304,124 @@ App(Size(0.0, 0.0), draw, update, canvas = Size(180.0, 320.0), canvas_grow = tru
     assert!(shown[1].starts_with("title 200.0x380.0 |"), "{}", shown[1]);
     assert!(shown[1].contains("at 0,0,400,760"), "{}", shown[1]);
 }
+
+#[test]
+fn a_widgets_page_feels_shares_and_keeps_secrets() {
+    // `haptic` vibrates where the browser can, `share` opens its share
+    // sheet with the files, and secrets are kept in local storage.
+    if !tools() {
+        return;
+    }
+    let work = work("phone-page");
+    std::fs::write(
+        work.join("phone.dst"),
+        r#"from ui import App, Ui, Step, column, text, button, haptic, share, save_secret, load_secret, remove_secret
+from device import Haptic, SharedFile
+
+enum Msg {
+    Keep
+    Read
+    Loaded { secret: String? }
+    Forget
+}
+
+fun view(shown: String) -> Ui<Msg> {
+    column {
+        text("secret: {shown}")
+        button("Keep", on_click = Msg.Keep)
+        button("Read", on_click = Msg.Read)
+        button("Forget", on_click = Msg.Forget)
+    }
+}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Keep => {
+            note = SharedFile("note.txt", "hello".to_bytes(), "text/plain")
+            Step(shown, [save_secret("token", "t-1"), haptic(Haptic.Success), share(text = "a link", title = "Look", files = [note])])
+        }
+        Msg.Read => Step(shown, [load_secret("token", Msg.Loaded)])
+        Msg.Loaded { secret } => Step(secret ?? "none")
+        Msg.Forget => Step(shown, [remove_secret("token"), load_secret("token", Msg.Loaded), haptic(Haptic.Light)])
+    }
+}
+
+App("not read", view, update).start()
+"#,
+    )
+    .unwrap();
+    let shown = page(
+        &work,
+        "phone.dst",
+        r#"[{"click":"Read"},{"click":"Keep"},{"click":"Read"},{"click":"Forget"}]"#,
+    );
+    let joined = shown.join("\n");
+    let read: Vec<&str> = shown
+        .iter()
+        .filter_map(|line| line.split("secret: ").nth(1))
+        .map(|rest| rest.split('<').next().unwrap())
+        .collect();
+    assert_eq!(
+        read,
+        ["not read", "none", "none", "t-1", "none"],
+        "{joined}"
+    );
+    let asked: Vec<&String> = shown
+        .iter()
+        .filter(|line| line.starts_with("phone: "))
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            "phone: vibrate [15,60,15]",
+            "phone: share Look|a link|note.txt text/plain 5",
+            "phone: vibrate 10",
+        ],
+        "{joined}"
+    );
+}
+
+#[test]
+fn a_graphics_app_in_a_page_feels_and_shares() {
+    if !tools() {
+        return;
+    }
+    let work = work("phone-app");
+    std::fs::write(
+        work.join("phone.dst"),
+        r#"from graphics import App, Scene, Step, scene, title, haptic, share, save_secret, load_secret
+from device import Haptic, SharedFile
+
+enum Msg {
+    Loaded { secret: String? }
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    scene {}
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Loaded { secret } => {
+            note = SharedFile("a.png", "png".to_bytes(), "image/png")
+            Step(state, [title("secret {secret ?? "none"}"), haptic(Haptic.Heavy), share(text = "hi", files = [note])])
+        }
+    }
+}
+
+App(0, draw, update, run = [save_secret("key", "k-9"), load_secret("key", Msg.Loaded)]).start()
+"#,
+    )
+    .unwrap();
+    let shown = app(&work, "phone.dst", "[]");
+    let joined = shown.join("\n");
+    assert!(shown[0].starts_with("title secret k-9 |"), "{joined}");
+    assert!(
+        joined.contains("phone: vibrate 35\nphone: share |hi|a.png image/png 3"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains(r#""destrier-secret:key":"k-9""#),
+        "{joined}"
+    );
+}

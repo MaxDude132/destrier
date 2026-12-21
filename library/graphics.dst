@@ -25,6 +25,7 @@
 from browser import Html, Attribute, Handler, Fetched
 from sound import SoundCommand, perform
 from time import Instant
+from device import Haptic, SharedFile
 
 // ----- Colors and points ---------------------------------------------------------
 
@@ -1261,6 +1262,15 @@ enum Command<M> {
     // Asks whether notifications may show (`ask`: asks the person when the
     // system wants it), and sends `done` of the answer.
     Notifications { ask: Bool, done: (Bool) -> M }
+    // A feeling of the phone's haptic engine (see `haptic`).
+    Feel { haptic: Haptic }
+    // Opens the system's share sheet (see `share`).
+    Share { text: String, title: String, files: List<SharedFile> }
+    // Keeps `value` as a secret under `key`, reads one and sends `done` of
+    // it, or forgets one (see `save_secret`).
+    SaveSecret { key: String, value: String }
+    LoadSecret { key: String, done: (String?) -> M }
+    RemoveSecret { key: String }
     // Moves the scroll area `id` to `x` and `y` (each left as it is when
     // none; see `scroll_to`).
     ScrollTo { id: String, x: Float?, y: Float? }
@@ -1357,6 +1367,46 @@ fun notifications_allowed<M>(done: (Bool) -> M) -> Command<M> {
 // sends `done` of the answer. On the desktop the answer is `false`.
 fun ask_notifications<M>(done: (Bool) -> M) -> Command<M> {
     Command.Notifications(true, done)
+}
+
+// Makes the phone's haptic engine give `feel`: a light tap as a button is
+// pressed, a success as a task ends. On Android, a vibration close to it;
+// in a page, a short vibration where the browser has them (Chrome on
+// Android; Safari has none); on the desktop, nothing.
+fun haptic<M>(feel: Haptic) -> Command<M> {
+    Command.Feel(feel)
+}
+
+// Opens the system's share sheet with `text` (a link is shared as text),
+// `title` (a subject, where the app shared to takes one) and `files`, for
+// the person to send them to another app or person. On the desktop it
+// copies `text` to the clipboard instead; in a page it uses the browser's
+// share sheet where there is one (`navigator.share`: Safari, Chrome on
+// Android and Windows), else it copies `text`. Browsers open it only in
+// answer to a click or a tap.
+fun share<M>(text: String = "", title: String = "", files: List<SharedFile> = []) -> Command<M> {
+    Command.Share(text, title, files)
+}
+
+// Keeps `value` as a secret under `key` between runs: a sign-in token, a
+// key. On iOS it goes in the Keychain; on Android it is encrypted with a
+// key of the Android Keystore that never leaves the phone. On the desktop
+// it is a file of the app's data folder that only its user can read, and
+// in a page the browser's local storage, as `save` keeps values: neither
+// is encrypted.
+fun save_secret<M>(key: String, value: String) -> Command<M> {
+    Command.SaveSecret(key, value)
+}
+
+// Reads the secret kept under `key` and sends `done` of it (`none` when
+// there is none).
+fun load_secret<M>(key: String, done: (String?) -> M) -> Command<M> {
+    Command.LoadSecret(key, done)
+}
+
+// Forgets the secret kept under `key`.
+fun remove_secret<M>(key: String) -> Command<M> {
+    Command.RemoveSecret(key)
 }
 
 // Puts `text` on the system's clipboard (in a page, the browser's, when it
@@ -1622,19 +1672,22 @@ class App<S, M> {
     // and look at its state and scene. It starts as the app does (its `run`
     // commands done, then `on_show`), with `storage` as what `save` kept
     // before, its clock at `now`, `persistent` as what `persist` and
-    // `persisted` answer, `safe_area` as its window's (a phone's), and
-    // `notifications` as whether notifications are allowed.
+    // `persisted` answer, `safe_area` as its window's (a phone's),
+    // `notifications` as whether notifications are allowed, and `secrets`
+    // as what `save_secret` kept before.
     fun test(
         storage: Map<String, String> = Map(),
         now: Instant = Instant(0),
         persistent: Bool = false,
         safe_area: Insets = Insets(),
         notifications: Bool = false,
+        secrets: Map<String, String> = Map(),
     ) -> AppTest<S, M> {
         size = told_size(self, self.width.to_float(), self.height.to_float(), safe_area)
         first = self.run + start_messages(self, size)
         started = settle(self, Step(self.state, first))
-        served(AppTest(self, started.state, size, started.run, storage, now, persistent = persistent, notifications = notifications))
+        tested = AppTest(self, started.state, size, started.run, storage, now, persistent = persistent, notifications = notifications, secrets = secrets)
+        served(tested)
     }
 }
 
@@ -1657,6 +1710,8 @@ class AppTest<S, M> {
     // and not cancelled, by id.
     notifications: Bool = false
     scheduled: Map<String, Notification> = Map()
+    // What `save_secret` kept, by key.
+    secrets: Map<String, String> = Map()
     // The milliseconds `wait` went through, and the timers of `after`
     // waiting then.
     waited: Int = 0
@@ -1922,6 +1977,12 @@ private fun served<S, M>(test: AppTest<S, M>) -> AppTest<S, M> {
             }
             Command.Notify { id, at, title, body } => sofar.with(scheduled = sofar.scheduled.with(id, Notification(id, at, title, body)))
             Command.Unnotify { id } => sofar.with(scheduled = sofar.scheduled.without(id))
+            Command.SaveSecret { key, value } => sofar.with(secrets = sofar.secrets.with(key, value))
+            Command.RemoveSecret { key } => sofar.with(secrets = sofar.secrets.without(key))
+            Command.LoadSecret { key, done } => {
+                step = settle(sofar.app, Step(sofar.state, [Command.Send(done(sofar.secrets.get(key)))]))
+                served(sofar.with(state = step.state, run = sofar.run + step.run))
+            }
             Command.Load { key, done } => {
                 step = settle(sofar.app, Step(sofar.state, [Command.Send(done(sofar.storage.get(key)))]))
                 served(sofar.with(state = step.state, run = sofar.run + step.run))
@@ -2453,6 +2514,24 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
             // "notify": the id; "nanoseconds\ntitle\nbody".
             Command.Notify { id, .. } => sofar.with(text = sofar.text + request("notify", 0, id, notify_value(command)))
             Command.Unnotify { id } => sofar.with(text = sofar.text + request("unnotify", 0, id, ""))
+            // "haptic": the feeling's name, lowercase.
+            Command.Feel { haptic } => sofar.with(text = sofar.text + request("haptic", 0, haptic_name(haptic), ""))
+            // "share_file" for each file ("name\nkind" and its bytes in
+            // base64), then "share": the title and the text.
+            Command.Share { text, title, files } => {
+                fun file_request(each: SharedFile) -> String {
+                    named = "{each.name.replace("\n", " ")}\n{each.kind.replace("\n", " ")}"
+                    request("share_file", 0, named, each.bytes.to_base64())
+                }
+                shared = files.map(file_request).join("") + request("share", 0, title.replace("\n", " "), text)
+                sofar.with(text = sofar.text + shared)
+            }
+            Command.SaveSecret { key, value } => sofar.with(text = sofar.text + request("save_secret", 0, key, value))
+            Command.RemoveSecret { key } => sofar.with(text = sofar.text + request("remove_secret", 0, key, ""))
+            Command.LoadSecret { key, .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("load_secret", at, key, ""))
+            }
             Command.Notifications { ask, .. } => {
                 waiting = sofar.running.waiting.with(at, command)
                 asked = request(if ask { "ask_notifications" } else { "notifications" }, at, "", "")
@@ -2521,6 +2600,19 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
         }
         text = asked.text + request("every", 0, wanted.map(shown_period).join(","), "")
         Requests(asked.running.with(periods = wanted), text)
+    }
+}
+
+// The name of a feeling of `haptic`, as the runtime knows it.
+private fun haptic_name(feel: Haptic) -> String {
+    match feel {
+        Haptic.Selection => "selection"
+        Haptic.Light => "light"
+        Haptic.Medium => "medium"
+        Haptic.Heavy => "heavy"
+        Haptic.Success => "success"
+        Haptic.Warning => "warning"
+        Haptic.Failure => "failure"
     }
 }
 
@@ -2729,14 +2821,16 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Running<S, 
             Command.Persist { done, .. } => done(lines.get(2) ?? "" == "1")
             _ => none
         }
-        // "loaded number found value": what `load` asked for.
-        "loaded" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
-            Command.Load { key, done } => {
-                found = lines.get(2) ?? "" == "1"
-                value: String? = if found { lines.skip(3).join("\n") } else { none }
-                done(value)
+        // "loaded number found value": what `load` (or `load_secret`)
+        // asked for.
+        "loaded" => {
+            found = lines.get(2) ?? "" == "1"
+            value: String? = if found { lines.skip(3).join("\n") } else { none }
+            match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+                Command.Load { key, done } => done(value)
+                Command.LoadSecret { key, done } => done(value)
+                _ => none
             }
-            _ => none
         }
         _ => none
     }

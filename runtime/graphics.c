@@ -6527,6 +6527,498 @@ static void graphics_notifications(long long number, bool ask) {
     graphics_send(event);
 }
 
+// ----- The phone's features: haptics, the share sheet, secrets ----------------------
+
+// DESTRIER_PHONE_CAPTURE names a file that gets, a line each, what the app
+// asked of the phone (`haptic light`, `share <title> <text> <files>`),
+// instead of the phone doing it (tests).
+static bool graphics_phone_captured(const char *line) {
+    const char *capture = getenv("DESTRIER_PHONE_CAPTURE");
+    if (capture == NULL || capture[0] == '\0') {
+        return false;
+    }
+    FILE *file = fopen(capture, "a");
+    if (file != NULL) {
+        fprintf(file, "%s\n", line);
+        fclose(file);
+    }
+    return true;
+}
+
+#if defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)
+// A Java string's text as UTF-8, to free.
+static char *graphics_java_utf8(JNIEnv *env, jstring text) {
+    jsize count = (*env)->GetStringLength(env, text);
+    const jchar *units = (*env)->GetStringChars(env, text, NULL);
+    char *out = malloc((size_t)count * 3 + 1);
+    size_t length = 0;
+    for (jsize at = 0; at < count; at++) {
+        uint32_t code = units[at];
+        if (code >= 0xD800 && code < 0xDC00 && at + 1 < count && units[at + 1] >= 0xDC00 &&
+            units[at + 1] < 0xE000) {
+            code = 0x10000 + ((code - 0xD800) << 10) + (units[at + 1] - 0xDC00);
+            at++;
+        }
+        if (code < 0x80) {
+            out[length++] = (char)code;
+        } else if (code < 0x800) {
+            out[length++] = (char)(0xC0 | (code >> 6));
+            out[length++] = (char)(0x80 | (code & 0x3F));
+        } else if (code < 0x10000) {
+            out[length++] = (char)(0xE0 | (code >> 12));
+            out[length++] = (char)(0x80 | ((code >> 6) & 0x3F));
+            out[length++] = (char)(0x80 | (code & 0x3F));
+        } else {
+            out[length++] = (char)(0xF0 | (code >> 18));
+            out[length++] = (char)(0x80 | ((code >> 12) & 0x3F));
+            out[length++] = (char)(0x80 | ((code >> 6) & 0x3F));
+            out[length++] = (char)(0x80 | (code & 0x3F));
+        }
+    }
+    out[length] = '\0';
+    (*env)->ReleaseStringChars(env, text, units);
+    return out;
+}
+
+// Calls the activity's `method`, which takes a string and gives one: its
+// answer as UTF-8 to free, or NULL.
+static char *graphics_android_text(const char *method, const char *given, size_t length) {
+    if (sdl.GetAndroidJNIEnv == NULL || sdl.GetAndroidActivity == NULL) {
+        return NULL;
+    }
+    JNIEnv *env = sdl.GetAndroidJNIEnv();
+    jobject activity = sdl.GetAndroidActivity();
+    if (env == NULL || activity == NULL) {
+        return NULL;
+    }
+    jclass class = (*env)->GetObjectClass(env, activity);
+    jmethodID found =
+        (*env)->GetMethodID(env, class, method, "(Ljava/lang/String;)Ljava/lang/String;");
+    char *answer = NULL;
+    if (found != NULL) {
+        jstring argument = graphics_java_text(env, given, length);
+        jstring text = (*env)->CallObjectMethod(env, activity, found, argument);
+        if (!(*env)->ExceptionCheck(env) && text != NULL) {
+            answer = graphics_java_utf8(env, text);
+            (*env)->DeleteLocalRef(env, text);
+        }
+        (*env)->DeleteLocalRef(env, argument);
+    }
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+    }
+    (*env)->DeleteLocalRef(env, class);
+    (*env)->DeleteLocalRef(env, activity);
+    return answer;
+}
+#endif
+
+#ifdef DESTRIER_IOS
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CGGeometry.h>
+#include <Security/Security.h>
+
+// The view controller at the top of the window, to present a sheet from.
+static id graphics_ios_presenter(void) {
+    if (graphics_window == NULL) {
+        return NULL;
+    }
+    id window = sdl.GetPointerProperty(sdl.GetWindowProperties(graphics_window),
+                                       "SDL.window.uikit.window", NULL);
+    id controller = window != NULL ? GRAPHICS_SEND(id (*)(id, SEL))(
+                                         window, sel_registerName("rootViewController"))
+                                   : NULL;
+    while (controller != NULL) {
+        id above =
+            GRAPHICS_SEND(id (*)(id, SEL))(controller, sel_registerName("presentedViewController"));
+        if (above == NULL) {
+            break;
+        }
+        controller = above;
+    }
+    return controller;
+}
+
+// The Keychain's query for the secret `key` of this app.
+static CFMutableDictionaryRef graphics_ios_secret_query(const char *key, size_t length) {
+    CFMutableDictionaryRef query = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFStringRef account =
+        CFStringCreateWithBytes(NULL, (const UInt8 *)key, (CFIndex)length, kCFStringEncodingUTF8, false);
+    CFDictionarySetValue(query, kSecClass, kSecClassGenericPassword);
+    CFDictionarySetValue(query, kSecAttrService, CFSTR("destrier.secrets"));
+    CFDictionarySetValue(query, kSecAttrAccount, account != NULL ? account : CFSTR(""));
+    if (account != NULL) {
+        CFRelease(account);
+    }
+    return query;
+}
+#endif
+
+// `haptic`: the phone's haptic engine gives `feel` ("light", "success"...).
+static void graphics_haptic(const char *feel, size_t length) {
+    char named[32];
+    snprintf(named, sizeof named, "%.*s", (int)(length < 31 ? length : 31), feel);
+    char line[64];
+    snprintf(line, sizeof line, "haptic %s", named);
+    if (graphics_phone_captured(line)) {
+        return;
+    }
+#if defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)
+    JNIEnv *env = sdl.GetAndroidJNIEnv != NULL ? sdl.GetAndroidJNIEnv() : NULL;
+    if (env == NULL) {
+        return;
+    }
+    jstring java_feel = graphics_java_text(env, named, strlen(named));
+    graphics_android_call("haptic", "(Ljava/lang/String;)V", java_feel);
+    (*env)->DeleteLocalRef(env, java_feel);
+#elif defined(DESTRIER_IOS)
+    void *pool = objc_autoreleasePoolPush();
+    id generator = NULL;
+    if (strcmp(named, "selection") == 0) {
+        generator = GRAPHICS_SEND(id (*)(id, SEL))(graphics_ios_class("UISelectionFeedbackGenerator"),
+                                                   sel_registerName("new"));
+        GRAPHICS_SEND(void (*)(id, SEL))(generator, sel_registerName("selectionChanged"));
+    } else if (strcmp(named, "success") == 0 || strcmp(named, "warning") == 0 ||
+               strcmp(named, "failure") == 0) {
+        // UINotificationFeedbackType: success, warning, error.
+        long type = named[0] == 's' ? 0 : named[0] == 'w' ? 1 : 2;
+        generator = GRAPHICS_SEND(id (*)(id, SEL))(
+            graphics_ios_class("UINotificationFeedbackGenerator"), sel_registerName("new"));
+        GRAPHICS_SEND(void (*)(id, SEL, long))(generator, sel_registerName("notificationOccurred:"),
+                                               type);
+    } else {
+        // UIImpactFeedbackStyle: light, medium, heavy.
+        long style = strcmp(named, "heavy") == 0 ? 2 : strcmp(named, "medium") == 0 ? 1 : 0;
+        generator = GRAPHICS_SEND(id (*)(id, SEL))(graphics_ios_class("UIImpactFeedbackGenerator"),
+                                                   sel_registerName("alloc"));
+        generator = GRAPHICS_SEND(id (*)(id, SEL, long))(generator,
+                                                         sel_registerName("initWithStyle:"), style);
+        GRAPHICS_SEND(void (*)(id, SEL))(generator, sel_registerName("impactOccurred"));
+    }
+    if (generator != NULL) {
+        GRAPHICS_SEND(void (*)(id, SEL))(generator, sel_registerName("release"));
+    }
+    objc_autoreleasePoolPop(pool);
+#endif
+}
+
+// The files of the next `share` ("share_file" requests): names, kinds and
+// bytes.
+typedef struct {
+    char *name;
+    char *kind;
+    String *bytes;
+} GraphicsSharedFile;
+
+static GraphicsSharedFile *graphics_shared_files = NULL;
+static size_t graphics_shared_count = 0;
+
+// A "share_file" request: "name\nkind", and the bytes in base64.
+static void graphics_share_file(const char *key, size_t key_length, const char *value,
+                                size_t value_length) {
+    const char *line = memchr(key, '\n', key_length);
+    String *encoded = destrier_string_new(value, (int64_t)value_length);
+    String *bytes = destrier_bytes_from_base64(encoded);
+    destrier_release(encoded);
+    if (line == NULL || bytes == NULL) {
+        if (bytes != NULL) {
+            destrier_release(bytes);
+        }
+        return;
+    }
+    // Only the file's own name: never a folder.
+    char *name = strndup(key, (size_t)(line - key));
+    for (char *at = name; *at != '\0'; at++) {
+        if (*at == '/' || *at == '\\') {
+            *at = '_';
+        }
+    }
+    if (name[0] == '\0' || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        free(name);
+        name = strdup("file");
+    }
+    graphics_shared_files = realloc(graphics_shared_files,
+                                    sizeof(GraphicsSharedFile) * (graphics_shared_count + 1));
+    graphics_shared_files[graphics_shared_count++] = (GraphicsSharedFile){
+        name, strndup(line + 1, (size_t)(key + key_length - line - 1)), bytes};
+}
+
+static void graphics_shared_forget(void) {
+    for (size_t index = 0; index < graphics_shared_count; index++) {
+        free(graphics_shared_files[index].name);
+        free(graphics_shared_files[index].kind);
+        destrier_release(graphics_shared_files[index].bytes);
+    }
+    free(graphics_shared_files);
+    graphics_shared_files = NULL;
+    graphics_shared_count = 0;
+}
+
+#ifdef DESTRIER_IOS
+// Writes the shared files into the app's temporary folder, under a folder
+// of their own: their URLs, to release (NULL when one cannot be written).
+static id graphics_ios_shared_urls(void) {
+    const char *temporary = getenv("TMPDIR");
+    char folder[PATH_MAX];
+    snprintf(folder, sizeof folder, "%s/destrier-shared", temporary != NULL ? temporary : "/tmp");
+    mkdir(folder, 0700);
+    id urls = GRAPHICS_SEND(id (*)(id, SEL))(graphics_ios_class("NSMutableArray"),
+                                              sel_registerName("new"));
+    for (size_t index = 0; index < graphics_shared_count; index++) {
+        GraphicsSharedFile *file = &graphics_shared_files[index];
+        char path[PATH_MAX];
+        snprintf(path, sizeof path, "%s/%s", folder, file->name);
+        FILE *written = fopen(path, "wb");
+        if (written == NULL) {
+            continue;
+        }
+        fwrite(file->bytes->bytes, 1, (size_t)file->bytes->length, written);
+        fclose(written);
+        id url = GRAPHICS_SEND(id (*)(id, SEL, id))(graphics_ios_class("NSURL"),
+                                                     sel_registerName("fileURLWithPath:"),
+                                                     graphics_ios_text(path, strlen(path)));
+        GRAPHICS_SEND(void (*)(id, SEL, id))(urls, sel_registerName("addObject:"), url);
+    }
+    return urls;
+}
+#endif
+
+// `share`: the system's share sheet with `text`, `title` and the files of
+// the "share_file" requests before it. On the desktop, `text` is copied.
+static void graphics_share(const char *title, size_t title_length, const char *text,
+                           size_t text_length) {
+    const char *capture = getenv("DESTRIER_PHONE_CAPTURE");
+    if (capture != NULL && capture[0] != '\0') {
+        size_t room = title_length + text_length + 64;
+        for (size_t index = 0; index < graphics_shared_count; index++) {
+            room += strlen(graphics_shared_files[index].name) +
+                    strlen(graphics_shared_files[index].kind) + 32;
+        }
+        char *line = malloc(room);
+        size_t at = (size_t)snprintf(line, room, "share %.*s|%.*s|", (int)title_length, title,
+                                     (int)text_length, text);
+        for (size_t index = 0; index < graphics_shared_count; index++) {
+            GraphicsSharedFile *file = &graphics_shared_files[index];
+            at += (size_t)snprintf(line + at, room - at, "%s%s %s %lld", index > 0 ? "," : "",
+                                   file->name, file->kind, (long long)file->bytes->length);
+        }
+        graphics_phone_captured(line);
+        free(line);
+        graphics_shared_forget();
+        return;
+    }
+#if defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)
+    JNIEnv *env = sdl.GetAndroidJNIEnv != NULL ? sdl.GetAndroidJNIEnv() : NULL;
+    if (env != NULL) {
+        jclass text_class = (*env)->FindClass(env, "java/lang/String");
+        jclass bytes_class = (*env)->FindClass(env, "[B");
+        jobjectArray names =
+            (*env)->NewObjectArray(env, (jsize)graphics_shared_count, text_class, NULL);
+        jobjectArray kinds =
+            (*env)->NewObjectArray(env, (jsize)graphics_shared_count, text_class, NULL);
+        jobjectArray contents =
+            (*env)->NewObjectArray(env, (jsize)graphics_shared_count, bytes_class, NULL);
+        for (size_t index = 0; index < graphics_shared_count; index++) {
+            GraphicsSharedFile *file = &graphics_shared_files[index];
+            jstring name = graphics_java_text(env, file->name, strlen(file->name));
+            jstring kind = graphics_java_text(env, file->kind, strlen(file->kind));
+            jbyteArray bytes = (*env)->NewByteArray(env, (jsize)file->bytes->length);
+            (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)file->bytes->length,
+                                       (const jbyte *)file->bytes->bytes);
+            (*env)->SetObjectArrayElement(env, names, (jsize)index, name);
+            (*env)->SetObjectArrayElement(env, kinds, (jsize)index, kind);
+            (*env)->SetObjectArrayElement(env, contents, (jsize)index, bytes);
+            (*env)->DeleteLocalRef(env, name);
+            (*env)->DeleteLocalRef(env, kind);
+            (*env)->DeleteLocalRef(env, bytes);
+        }
+        jstring java_title = graphics_java_text(env, title, title_length);
+        jstring java_text = graphics_java_text(env, text, text_length);
+        graphics_android_call(
+            "share",
+            "(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[[B)V",
+            java_title, java_text, names, kinds, contents);
+        (*env)->DeleteLocalRef(env, java_title);
+        (*env)->DeleteLocalRef(env, java_text);
+        (*env)->DeleteLocalRef(env, names);
+        (*env)->DeleteLocalRef(env, kinds);
+        (*env)->DeleteLocalRef(env, contents);
+        (*env)->DeleteLocalRef(env, text_class);
+        (*env)->DeleteLocalRef(env, bytes_class);
+    }
+#elif defined(DESTRIER_IOS)
+    id presenter = graphics_ios_presenter();
+    if (presenter != NULL) {
+        void *pool = objc_autoreleasePoolPush();
+        id items = graphics_ios_shared_urls();
+        if (text_length > 0) {
+            GRAPHICS_SEND(void (*)(id, SEL, id, unsigned long))(
+                items, sel_registerName("insertObject:atIndex:"), graphics_ios_text(text, text_length),
+                0);
+        }
+        id sheet = GRAPHICS_SEND(id (*)(id, SEL))(graphics_ios_class("UIActivityViewController"),
+                                                  sel_registerName("alloc"));
+        sheet = GRAPHICS_SEND(id (*)(id, SEL, id, id))(
+            sheet, sel_registerName("initWithActivityItems:applicationActivities:"), items, NULL);
+        if (title_length > 0) {
+            // The subject of a mail.
+            GRAPHICS_SEND(void (*)(id, SEL, id, id))(
+                sheet, sel_registerName("setValue:forKey:"), graphics_ios_text(title, title_length),
+                graphics_ios_text("subject", 7));
+        }
+        // On an iPad the sheet is a popover, which needs a place to point
+        // at: the middle of the screen, without an arrow.
+        id popover = GRAPHICS_SEND(id (*)(id, SEL))(sheet,
+                                                    sel_registerName("popoverPresentationController"));
+        if (popover != NULL) {
+            id view = GRAPHICS_SEND(id (*)(id, SEL))(presenter, sel_registerName("view"));
+            int width = 0, height = 0;
+            sdl.GetWindowSize(graphics_window, &width, &height);
+            GRAPHICS_SEND(void (*)(id, SEL, id))(popover, sel_registerName("setSourceView:"), view);
+            CGRect middle = {{width / 2.0, height / 2.0}, {1, 1}};
+            GRAPHICS_SEND(void (*)(id, SEL, CGRect))(popover, sel_registerName("setSourceRect:"),
+                                                     middle);
+            GRAPHICS_SEND(void (*)(id, SEL, unsigned long))(
+                popover, sel_registerName("setPermittedArrowDirections:"), 0);
+        }
+        GRAPHICS_SEND(void (*)(id, SEL, id, bool, void *))(
+            presenter, sel_registerName("presentViewController:animated:completion:"), sheet, true,
+            NULL);
+        GRAPHICS_SEND(void (*)(id, SEL))(sheet, sel_registerName("release"));
+        GRAPHICS_SEND(void (*)(id, SEL))(items, sel_registerName("release"));
+        objc_autoreleasePoolPop(pool);
+    }
+#else
+    graphics_copy(text, text_length);
+#endif
+    graphics_shared_forget();
+}
+
+// Secrets kept off phones: files of the app's data folder's `secrets`
+// folder, which only the user can read.
+static void graphics_secret_path(char *out, size_t room, const char *key, size_t length) {
+    char folder[PATH_MAX];
+    snprintf(folder, sizeof folder, "%s", graphics_data_folder);
+    size_t used = strlen(graphics_data_folder);
+    snprintf(graphics_data_folder + used, sizeof graphics_data_folder - used, "/secrets");
+    graphics_data_path(out, room, key, (int64_t)length);
+    snprintf(graphics_data_folder, sizeof graphics_data_folder, "%s", folder);
+}
+
+// `save_secret`: keeps `value` under `key`.
+static void graphics_save_secret(const char *key, size_t key_length, const char *value,
+                                 size_t value_length) {
+#if defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)
+    JNIEnv *env = sdl.GetAndroidJNIEnv != NULL ? sdl.GetAndroidJNIEnv() : NULL;
+    if (env == NULL) {
+        return;
+    }
+    jstring java_key = graphics_java_text(env, key, key_length);
+    jstring java_value = graphics_java_text(env, value, value_length);
+    graphics_android_call("saveSecret", "(Ljava/lang/String;Ljava/lang/String;)V", java_key,
+                          java_value);
+    (*env)->DeleteLocalRef(env, java_key);
+    (*env)->DeleteLocalRef(env, java_value);
+#elif defined(DESTRIER_IOS)
+    CFMutableDictionaryRef query = graphics_ios_secret_query(key, key_length);
+    SecItemDelete(query);
+    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)value, (CFIndex)value_length);
+    CFDictionarySetValue(query, kSecValueData, data);
+    // Readable once the phone was unlocked after it started (so in the
+    // background too), on this phone only: never in a backup elsewhere.
+    CFDictionarySetValue(query, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
+    OSStatus status = SecItemAdd(query, NULL);
+    if (status != errSecSuccess) {
+        fprintf(stderr, "graphics: cannot keep a secret in the Keychain (%d)\n", (int)status);
+    }
+    CFRelease(data);
+    CFRelease(query);
+#else
+    char path[PATH_MAX], temporary[PATH_MAX + 32], folder[PATH_MAX];
+    graphics_make_folder(graphics_data_folder);
+    snprintf(folder, sizeof folder, "%s/secrets", graphics_data_folder);
+    mkdir(folder, 0700);
+    graphics_secret_path(path, sizeof path, key, key_length);
+    snprintf(temporary, sizeof temporary, "%s.%d.new", path, (int)getpid());
+    FILE *file = fopen(temporary, "wb");
+    if (file == NULL) {
+        fprintf(stderr, "graphics: cannot keep a secret in %s: %s\n", folder, strerror(errno));
+        return;
+    }
+    chmod(temporary, 0600);
+    bool written = fwrite(value, 1, value_length, file) == value_length;
+    written = fflush(file) == 0 && written;
+    written = fclose(file) == 0 && written;
+    if (!written || rename(temporary, path) != 0) {
+        fprintf(stderr, "graphics: cannot keep a secret in %s: %s\n", folder, strerror(errno));
+        unlink(temporary);
+    }
+#endif
+}
+
+// `load_secret`: the secret kept under `key` as UTF-8 to free, or NULL.
+static char *graphics_load_secret(const char *key, size_t key_length, size_t *length) {
+#if defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)
+    char *found = graphics_android_text("loadSecret", key, key_length);
+    *length = found != NULL ? strlen(found) : 0;
+    return found;
+#elif defined(DESTRIER_IOS)
+    CFMutableDictionaryRef query = graphics_ios_secret_query(key, key_length);
+    CFDictionarySetValue(query, kSecReturnData, kCFBooleanTrue);
+    CFDictionarySetValue(query, kSecMatchLimit, kSecMatchLimitOne);
+    CFTypeRef data = NULL;
+    OSStatus status = SecItemCopyMatching(query, &data);
+    CFRelease(query);
+    if (status != errSecSuccess || data == NULL) {
+        return NULL;
+    }
+    *length = (size_t)CFDataGetLength(data);
+    char *found = malloc(*length + 1);
+    memcpy(found, CFDataGetBytePtr(data), *length);
+    found[*length] = '\0';
+    CFRelease(data);
+    return found;
+#else
+    char path[PATH_MAX];
+    graphics_secret_path(path, sizeof path, key, key_length);
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) {
+        return NULL;
+    }
+    fseek(file, 0, SEEK_END);
+    long size = ftell(file);
+    fseek(file, 0, SEEK_SET);
+    char *found = malloc((size_t)(size > 0 ? size : 0) + 1);
+    *length = size > 0 ? fread(found, 1, (size_t)size, file) : 0;
+    found[*length] = '\0';
+    fclose(file);
+    return found;
+#endif
+}
+
+// `remove_secret`: forgets the secret kept under `key`.
+static void graphics_remove_secret(const char *key, size_t key_length) {
+#if defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)
+    JNIEnv *env = sdl.GetAndroidJNIEnv != NULL ? sdl.GetAndroidJNIEnv() : NULL;
+    if (env == NULL) {
+        return;
+    }
+    jstring java_key = graphics_java_text(env, key, key_length);
+    graphics_android_call("removeSecret", "(Ljava/lang/String;)V", java_key);
+    (*env)->DeleteLocalRef(env, java_key);
+#elif defined(DESTRIER_IOS)
+    CFMutableDictionaryRef query = graphics_ios_secret_query(key, key_length);
+    SecItemDelete(query);
+    CFRelease(query);
+#else
+    char path[PATH_MAX];
+    graphics_secret_path(path, sizeof path, key, key_length);
+    unlink(path);
+#endif
+}
+
 static void graphics_serve(void) {
     while (graphics_requests_length > 0) {
         char *text = graphics_requests_text;
@@ -6626,6 +7118,28 @@ static void graphics_serve(void) {
                 }
             } else if (strcmp(kind, "unnotify") == 0) {
                 graphics_unnotify(key, (size_t)key_length);
+            } else if (strcmp(kind, "haptic") == 0) {
+                graphics_haptic(key, (size_t)key_length);
+            } else if (strcmp(kind, "share_file") == 0) {
+                graphics_share_file(key, (size_t)key_length, value, (size_t)value_length);
+            } else if (strcmp(kind, "share") == 0) {
+                graphics_share(key, (size_t)key_length, value, (size_t)value_length);
+            } else if (strcmp(kind, "save_secret") == 0) {
+                graphics_save_secret(key, (size_t)key_length, value, (size_t)value_length);
+            } else if (strcmp(kind, "remove_secret") == 0) {
+                graphics_remove_secret(key, (size_t)key_length);
+            } else if (strcmp(kind, "load_secret") == 0) {
+                size_t found_length = 0;
+                char *found = graphics_load_secret(key, (size_t)key_length, &found_length);
+                char *event = malloc(found_length + 64);
+                int head = snprintf(event, 64, "loaded\n%lld\n%d\n", number, found != NULL ? 1 : 0);
+                if (found != NULL) {
+                    memcpy(event + head, found, found_length);
+                }
+                event[head + (int)found_length] = '\0';
+                free(found);
+                graphics_send(event);
+                free(event);
             } else if (strcmp(kind, "notifications") == 0 ||
                        strcmp(kind, "ask_notifications") == 0) {
                 graphics_notifications(number, strcmp(kind, "ask_notifications") == 0);

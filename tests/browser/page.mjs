@@ -346,6 +346,21 @@ globalThis.localStorage = {
   removeItem: (key) => storage.delete(key),
 };
 
+// A phone's browser: what `haptic` and `share` asked of it, shown at the
+// end.
+const phoneAsked = [];
+Object.defineProperty(globalThis, "navigator", {
+  value: {
+    vibrate: (pattern) => phoneAsked.push(`vibrate ${JSON.stringify(pattern)}`),
+    canShare: () => true,
+    share: async ({ text, title, files }) => {
+      const names = (files ?? []).map((file) => `${file.name} ${file.type} ${file.size}`);
+      phoneAsked.push(`share ${title ?? ""}|${text ?? ""}|${names.join(",")}`);
+    },
+  },
+  configurable: true,
+});
+
 const [folder, name, stepsText, replayText] = process.argv.slice(2);
 const notes = [];
 let network = 0;
@@ -465,6 +480,7 @@ for (const step of JSON.parse(stepsText)) {
 const problems = document.body.childNodes.filter((child) => child !== root);
 for (const problem of problems) console.log(`problem: ${problem.textContent}`);
 console.log(`network: ${network}`);
+for (const asked of phoneAsked) console.log(`phone: ${asked}`);
 if (sounds.pieces > 0) console.log(`sound: ${sounds.peak.toFixed(2)} at most`);
 // Sound's timer would keep the script going.
 process.exit(0);

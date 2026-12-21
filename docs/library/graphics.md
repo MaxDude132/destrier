@@ -117,6 +117,7 @@ built spinning_cube-web
 - `window_icon(image)`: sets the window's icon (in its title bar and the task bar) from an image's `Bytes`, such as `asset("icon.png")`; nothing in a page, nor on macOS, where an app's icon is its bundle's;
 - `access_tree(tree)`: tells screen readers what the window shows (see below); `App.on_access` gets what they ask for;
 - `notify_at(id, at, title, body)`, `cancel_notification(id)`, `notifications_allowed(done)` and `ask_notifications(done)`: local notifications on phones, shown at `at` while the app is not running too (see [Phones](../tools/phones.md#notifications)); in a page, while it is open; on the desktop, none;
+- `haptic(feel)`, `share(text, title, files)`, `save_secret(key, value)`, `load_secret(key, done)` and `remove_secret(key)`: the phone's haptic engine, its share sheet, and secrets kept in the Keychain or encrypted by the Android Keystore (see [The phone's features](device.md)); `app.test(secrets = ...)` and the test's `secrets` field keep them in memory;
 - `clock(done)`: reads the wall clock and sends `done(time)`, an `Instant` of the [time](random-and-time.md) module. With `on_show`, it is how an idle game counts the time it was away: `Msg.Shown => Step(game, [clock(Msg.Now)])`.
 
 ### Video and sound files

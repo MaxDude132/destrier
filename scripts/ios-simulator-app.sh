@@ -88,5 +88,19 @@ if [ "$colors" -lt 3 ]; then
         --predicate 'process == "tap"' | tail -40
     exit 1
 fi
+if ! grep -q "kept secret none" "$work/out.txt"; then
+    echo "the app did not read its secrets as it started"
+    exit 1
+fi
 xcrun simctl terminate "$device" org.destrier.tap || true
-echo "the app runs in the iOS simulator and draws"
+# Started again, it reads the secret it kept in the Keychain as it started.
+xcrun simctl launch --stdout="$work/again.txt" --stderr="$work/again-err.txt" "$device" org.destrier.tap
+sleep 8
+echo "== output, started again"; cat "$work/again.txt" || true
+if ! grep -q "kept secret started" "$work/again.txt"; then
+    echo "the secret kept in the Keychain was not read again"
+    cat "$work/again-err.txt" || true
+    exit 1
+fi
+xcrun simctl terminate "$device" org.destrier.tap || true
+echo "the app runs in the iOS simulator, draws, and keeps secrets"
