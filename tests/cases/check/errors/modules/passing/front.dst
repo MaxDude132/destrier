@@ -1,0 +1,8 @@
+// Passes on `Circle` and `area` (as `circle_area`); `area` under its own
+// name is private.
+from .shapes import Circle, area as circle_area
+private from .shapes import area
+
+fun double(circle: Circle) -> Float {
+    area(circle) * 2.0
+}

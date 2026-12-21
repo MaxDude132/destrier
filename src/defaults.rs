@@ -92,10 +92,18 @@ pub fn check_defaults(
         next: base,
         helpers: HashMap::default(),
         items: Vec::new(),
+        local_helpers: HashMap::default(),
     };
     let mut calls = HashMap::default();
     for request in &checked.default_requests {
-        if let Some(callee) = writer.helper(program, request) {
+        let callee = match &request.defaults.owner {
+            DefaultsOwner::Local { at, .. } => checked
+                .local_defaults
+                .get(at)
+                .map(|function| writer.local_helper(function, request)),
+            _ => writer.helper(program, request),
+        };
+        if let Some(callee) = callee {
             calls.insert(request.span, callee);
         }
     }
@@ -105,7 +113,11 @@ pub fn check_defaults(
         .files
         .push(SourceFile::new(GENERATED_FILE, " ".repeat(writer.next - base + 1)).at(base));
     program.items.append(&mut writer.items);
-    crate::modules::rename_items(&mut program.items, HashMap::default(), calls);
+    crate::modules::rename_items_with_locals(
+        &mut program.items,
+        calls,
+        std::mem::take(&mut writer.local_helpers),
+    );
     checker::check_program(program)
 }
 
@@ -116,6 +128,9 @@ struct Writer {
     helpers: HashMap<(DefaultsOwner, Vec<bool>), String>,
     /// New top-level items.
     items: Vec<Item>,
+    /// Helpers of local functions, by where the function's name starts:
+    /// they are declared right after it.
+    local_helpers: HashMap<usize, Vec<Function>>,
 }
 
 impl Writer {
@@ -153,6 +168,8 @@ impl Writer {
         let callee = match &request.defaults.owner {
             // Never recorded: the compiler fills these in itself.
             DefaultsOwner::BuiltIn => return None,
+            // Written by `local_helper`.
+            DefaultsOwner::Local { .. } => return None,
             DefaultsOwner::Function(name) => {
                 let function = find_function(program, name)?.clone();
                 let helper_name = format!("{name}#{mask}");
@@ -252,6 +269,28 @@ impl Writer {
         };
         self.helpers.insert(key, callee.clone());
         Some(callee)
+    }
+
+    /// The helper of a function declared inside a body: a local function
+    /// declared right after it, so that it sees the same bindings. (The
+    /// function's own body passes every argument: the checker says so.)
+    fn local_helper(&mut self, function: &Function, request: &DefaultRequest) -> String {
+        let mask: String = request
+            .given
+            .iter()
+            .map(|given| if *given { '1' } else { '0' })
+            .collect();
+        let name = format!("{}#{mask}", function.name.name);
+        let at = function.name.span.start;
+        if let Some(helpers) = self.local_helpers.get(&at)
+            && helpers.iter().any(|helper| helper.name.name == name)
+        {
+            return name;
+        }
+        let callee = self.expression(ExpressionKind::Name(function.name.name.clone()));
+        let helper = self.function_helper(function, &name, &request.given, 0, callee);
+        self.local_helpers.entry(at).or_default().push(helper);
+        name
     }
 
     /// A helper for `function` taking the given parameters. `skipped`
