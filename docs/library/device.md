@@ -135,3 +135,69 @@ found = asked.locate(Position(59.91, 10.75, 20.0))
 nowhere = asked.locate(refused())
 picked = asked.photograph(Photo(bytes, "image/jpeg", "receipt.jpg"))
 
+
+## Push notifications
+
+A push notification comes from the app's own server, through Apple's push service (iPhones and iPads) or Firebase Cloud Messaging (Android): a new message, an order shipped. The app asks for its token with `ask_push(done)`, which sends `done` of a `String ! PushError`, and gives that text to its server (a `fetch` to the server, which keeps it with the person signed in). The server sends with the [`push`](push.md) module. Ask each time the app starts: a token can change, and a reinstalled app gets a new one.
+
+Notifications that come then go to the app's `on_push` (in `App`, for `ui` and `graphics`), as a `Push`: its `title`, `body`, `data` (the texts by name the server gave), and `opened`, true when the person tapped it and that opened the app.
+
+```destrier check
+from ui import App, Ui, Step, column, text, fetch, ask_push, go, Fetched
+from device import Push, PushError
+
+enum Msg {
+    Token { token: String ! PushError }
+    Kept { answer: Fetched }
+    Pushed { push: Push }
+}
+
+class Chat {
+    note: String = ""
+}
+
+fun view(chat: Chat) -> Ui<Msg> {
+    column {
+        text(chat.note)
+    }
+}
+
+fun update(chat: Chat, message: Msg) -> Step<Chat, Msg> {
+    match message {
+        Msg.Token { token } => match token {
+            Failure(error) => Step(chat.with(note = "No notifications: {error.message}"))
+            found => Step(chat, [fetch("/api/push-token", Msg.Kept, method = "PUT", body = found)])
+        }
+        Msg.Kept { answer } => Step(chat)
+        // In front, the phone shows nothing: the app tells it its own way.
+        Msg.Pushed { push } => if push.opened {
+            Step(chat, [go("/rooms/{push.data.get("room") ?? ""}")])
+        } else {
+            Step(chat.with(note = "{push.title}: {push.body}"))
+        }
+    }
+}
+
+App(Chat(), view, update, run = [ask_push(Msg.Token)], on_push = Msg.Pushed).start()
+```
+
+When the app is in front, the phone shows nothing and `on_push` gets the notification (`opened` false): the app shows it as it wants. Elsewhere, the phone shows it, and a tap opens the app, which gets it (`opened` true). A notification with no title and no body shows nothing: it reaches `on_push` while the app runs (on iOS, also in the background for a few seconds).
+
+The phone asks the person whether the app may show notifications the first time; the token comes whatever they answer.
+
+| Where | How |
+| --- | --- |
+| iOS | Apple's push service. The app's provisioning profile must allow push notifications (Push Notifications in its App ID): `dst bundle` then marks the app for them, and its tokens say which of Apple's servers (development or production) reaches it. Without it (an app signed ad hoc, the simulator) `ask_push` fails with `Unavailable`. |
+| Android | Firebase Cloud Messaging: the app's Firebase file in `destrier.toml` (below), and Google Play services on the phone. Without the file, or without Google Play services, `ask_push` fails with `Unavailable`. |
+| A page, the desktop | `Unavailable` |
+
+For Android, add the app to a Firebase project (with its application id), download its `google-services.json`, and name it in the project's `destrier.toml`:
+
+```toml
+[bundle.android]
+google_services = "google-services.json"
+```
+
+`dst bundle --target android` then puts Firebase Cloud Messaging's libraries in the app (downloaded once into the cache, about 10 MB, checked against their SHA-256), and the app's Firebase settings.
+
+In a `graphics` test, `test.push_token(answer)` answers the first `ask_push` the last update gave, and `test.push(push)` brings a notification to `on_push`; in a `ui` test, `test.push(push)`.

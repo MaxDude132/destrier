@@ -67,7 +67,7 @@ On Android the notification comes from an alarm, which Android may bring a few m
 
 ### The phone's features
 
-`haptic`, `share`, `save_secret`, `position`, `take_photo` and `pick_photo` reach the phone's haptic engine, its share sheet, its Keychain (iOS) or Keystore (Android), where it is and its camera: see [The phone's features](../library/device.md). Where the phone is and the camera (on iOS) need the person's leave, and the app says why in `[bundle]`: `location_reason` and `camera_reason`, the sentences iOS shows as it asks. Without one, the app does not declare that permission, and asking fails without bothering the person.
+`haptic`, `share`, `save_secret`, `position`, `take_photo`, `pick_photo` and `ask_push` reach the phone's haptic engine, its share sheet, its Keychain (iOS) or Keystore (Android), where it is, its camera and push notifications from the app's server: see [The phone's features](../library/device.md). For push notifications, an iOS app's provisioning profile allows them, and an Android app names its Firebase file in `[bundle.android]` (`google_services = "google-services.json"`), which puts Firebase Cloud Messaging's libraries in it. Where the phone is and the camera (on iOS) need the person's leave, and the app says why in `[bundle]`: `location_reason` and `camera_reason`, the sentences iOS shows as it asks. Without one, the app does not declare that permission, and asking fails without bothering the person.
 
 ## Signing
 

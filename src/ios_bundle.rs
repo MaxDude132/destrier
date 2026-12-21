@@ -427,6 +427,7 @@ fn bundle_in(request: &Request, work: &Path) -> Result<Vec<PathBuf>, String> {
                 },
             )?;
             let entitlements = entitlements(&signing.profile, request.id, work)?;
+            allow_push(&entitlements, &app.join("Info.plist"))?;
             for framework in ["SDL3.framework", "wgpu_native.framework"] {
                 codesign(&frameworks.join(framework), &signing.identity, None)?;
             }
@@ -706,6 +707,38 @@ fn entitlements(profile: &Path, id: &str, work: &Path) -> Result<PathBuf, String
         )?;
     }
     Ok(file)
+}
+
+/// When the profile allows push notifications (its `aps-environment`,
+/// `development` or `production`): the environment in Info.plist as
+/// DestrierPushEnvironment, which the runtime puts in the app's tokens (so
+/// the `push` module picks Apple's server for it), and the background mode
+/// of notifications that show nothing (`remote-notification`), which wake
+/// the app for `on_push`.
+fn allow_push(entitlements: &Path, info: &Path) -> Result<(), String> {
+    let granted = Command::new("/usr/libexec/PlistBuddy")
+        .args(["-c", "Print :aps-environment"])
+        .arg(entitlements)
+        .output()
+        .map_err(|error| format!("cannot run PlistBuddy: {error}"))?;
+    let environment = String::from_utf8_lossy(&granted.stdout).trim().to_string();
+    if !granted.status.success() || environment.is_empty() {
+        return Ok(());
+    }
+    for command in [
+        format!("Add :DestrierPushEnvironment string {environment}"),
+        "Add :UIBackgroundModes array".to_string(),
+        "Add :UIBackgroundModes:0 string remote-notification".to_string(),
+    ] {
+        run(
+            Command::new("/usr/libexec/PlistBuddy")
+                .arg("-c")
+                .arg(command)
+                .arg(info),
+            "PlistBuddy",
+        )?;
+    }
+    Ok(())
 }
 
 /// The app's `application-identifier` when the profile grants a wildcard

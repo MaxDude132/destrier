@@ -1,0 +1,8 @@
+{
+  "project_info": {"project_number": "123456789012", "project_id": "destrier-test", "storage_bucket": "destrier-test.appspot.com"},
+  "client": [
+    {"client_info": {"mobilesdk_app_id": "1:123456789012:android:0123456789abcdef", "android_client_info": {"package_name": "org.destrier.tap"}},
+     "api_key": [{"current_key": "AIzaSyA-not-a-real-key-000000000000000"}]}
+  ],
+  "configuration_version": "1"
+}

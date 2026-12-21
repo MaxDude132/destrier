@@ -17,7 +17,9 @@
 //!
 //! The name, id, version and icon may also be written in the project's
 //! `destrier.toml`, under `[bundle]`, and the developer's signing key under
-//! `[bundle.android]` (`keystore`, `key_alias`, `version_code`) and
+//! `[bundle.android]` (`keystore`, `key_alias`, `version_code`, and
+//! `google_services`, the Firebase file that gives the app push
+//! notifications) and
 //! `[bundle.ios]` (`identity`, `profile`, `build`, `uses_encryption`,
 //! `privacy_manifest`); phone apps also take an
 //! `orientation` (`any`, `portrait`, `landscape`) in `[bundle]`, and the
@@ -64,6 +66,9 @@ struct Settings {
     icon_background: Option<String>,
     icon_foreground: Option<String>,
     icon_monochrome: Option<String>,
+    /// `[bundle.android]`'s `google_services`: Firebase's
+    /// `google-services.json`, for push notifications.
+    google_services: Option<String>,
     /// For iOS (`--target ios` or `ios-simulator`).
     ios: Option<destrier::ios::Platform>,
     /// The developer's Apple signing identity and provisioning profile.
@@ -103,6 +108,7 @@ pub fn run(arguments: &[String]) -> ExitCode {
         icon_background: None,
         icon_foreground: None,
         icon_monochrome: None,
+        google_services: None,
         ios: None,
         identity: None,
         profile: None,
@@ -375,6 +381,7 @@ fn read_project(settings: &mut Settings) -> Result<(), String> {
         });
         settings.icon_foreground = text_of(android, "icon_foreground")?.map(path_of);
         settings.icon_monochrome = text_of(android, "icon_monochrome")?.map(path_of);
+        settings.google_services = text_of(android, "google_services")?.map(path_of);
         if let Some(code) = android.get("version_code") {
             let code = code
                 .as_integer()
@@ -541,6 +548,18 @@ fn android_bundle(settings: &Settings) -> Result<Vec<PathBuf>, String> {
             destrier::source::shown_path(&signing.keystore)
         ));
     }
+    let firebase = match &settings.google_services {
+        Some(path) => {
+            let shown = destrier::source::shown_path(Path::new(path));
+            let text = std::fs::read_to_string(path)
+                .map_err(|error| format!("cannot read `google_services` {shown}: {error}"))?;
+            Some(
+                destrier::android_bundle::firebase_of(&text, &id)
+                    .map_err(|problem| format!("{shown}: {problem}"))?,
+            )
+        }
+        None => None,
+    };
     let folder = source
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -563,6 +582,7 @@ fn android_bundle(settings: &Settings) -> Result<Vec<PathBuf>, String> {
         signing,
         orientation: settings.orientation.unwrap_or_default(),
         reasons: settings.reasons.clone(),
+        firebase,
     })
 }
 

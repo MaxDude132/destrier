@@ -47,6 +47,7 @@ public class DestrierActivity extends SDLActivity {
     private static final int NOTIFICATIONS_ASKED = 0x5e57;
     private static final int LOCATION_ASKED = 0x5e58;
     private static final int PHOTO_CHOSEN = 0x5e59;
+    private static final int PUSH_ASKED = 0x5e5a;
 
     // The program's side (runtime/graphics.c).
     static native void nativeBack();
@@ -55,6 +56,16 @@ public class DestrierActivity extends SDLActivity {
     static native void nativeNotificationsAnswer(int ticket, boolean allowed);
     static native void nativePosition(int ticket, String text);
     static native void nativePhoto(int ticket, String head, byte[] bytes);
+    static native void nativePushToken(int ticket, String text);
+    static native void nativePush(boolean opened, String json);
+
+    // Whether the program runs (its library loaded, the activity there),
+    // and whether the app is in front: notifications from the app's server
+    // go to it then (DestrierPush), or show.
+    static volatile boolean running = false;
+    static volatile boolean inFront = false;
+    // The extra of the intent a notification's tap opens the app with.
+    static final String PUSHED = "org.destrier.app.PUSHED";
 
     private volatile boolean backWanted = false;
     private Object backCallback = null;
@@ -109,7 +120,49 @@ public class DestrierActivity extends SDLActivity {
     }
 
     @Override
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        try {
+            nativeHiddenTicket();
+            running = true;
+        } catch (UnsatisfiedLinkError error) {
+            // The program did not load.
+        }
+        opened(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        opened(intent);
+    }
+
+    // A notification from the app's server, tapped, opened the app: the
+    // program hears of it (once).
+    private void opened(Intent intent) {
+        String json = intent != null ? intent.getStringExtra(PUSHED) : null;
+        if (json != null && running) {
+            intent.removeExtra(PUSHED);
+            nativePush(true, json);
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        inFront = true;
+    }
+
+    @Override
+    protected void onDestroy() {
+        running = false;
+        super.onDestroy();
+    }
+
+    @Override
     protected void onPause() {
+        inFront = false;
         long ticket = -1;
         try {
             ticket = nativeHiddenTicket();
@@ -157,6 +210,37 @@ public class DestrierActivity extends SDLActivity {
                 askedTicket = ticket;
                 requestPermissions(
                     new String[] {Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATIONS_ASKED);
+            }
+        });
+    }
+
+    // ----- Push notifications (called by the program's thread) ---
+
+    // `ask_push`: the token of Firebase Cloud Messaging, from DestrierPush,
+    // which the app has when it was bundled with `google_services`. Android
+    // 13 and later ask the person to allow notifications first; the token
+    // comes either way (notifications that show nothing still come).
+    public void askPush(final int ticket) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED
+                    && askedTicket < 0) {
+                    requestPermissions(
+                        new String[] {Manifest.permission.POST_NOTIFICATIONS}, PUSH_ASKED);
+                }
+                try {
+                    Class.forName("org.destrier.app.DestrierPush")
+                        .getMethod("token", int.class)
+                        .invoke(null, ticket);
+                } catch (ClassNotFoundException error) {
+                    nativePushToken(ticket, "0\nunavailable\nthe app was bundled without "
+                        + "Firebase: add google_services to [bundle.android]");
+                } catch (ReflectiveOperationException error) {
+                    nativePushToken(ticket, "0\nfailed\n" + error.getCause());
+                }
             }
         });
     }
@@ -550,6 +634,9 @@ public class DestrierActivity extends SDLActivity {
                         + "know where the phone is");
                 }
             }
+            return;
+        }
+        if (code == PUSH_ASKED) {
             return;
         }
         if (code != NOTIFICATIONS_ASKED) {

@@ -6191,7 +6191,6 @@ static void graphics_hide(void) {
 // runtime, as messages.
 #include <objc/message.h>
 #include <objc/runtime.h>
-#include <dispatch/dispatch.h>
 
 void *objc_autoreleasePoolPush(void);
 void objc_autoreleasePoolPop(void *pool);
@@ -7615,6 +7614,27 @@ static void graphics_ios_early(void) {
 }
 #endif
 
+#if defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)
+__attribute__((visibility("default"))) JNIEXPORT void JNICALL
+Java_org_destrier_app_DestrierActivity_nativePushToken(JNIEnv *env, jclass class, jint ticket,
+                                                       jstring text) {
+    (void)class;
+    char *answer = graphics_java_utf8(env, text);
+    graphics_push_token_answer((long long)ticket, answer);
+    free(answer);
+}
+
+// A notification (DestrierPush): its title, body and data as "plain" JSON.
+__attribute__((visibility("default"))) JNIEXPORT void JNICALL
+Java_org_destrier_app_DestrierActivity_nativePush(JNIEnv *env, jclass class, jboolean opened,
+                                                  jstring json) {
+    (void)class;
+    char *text = graphics_java_utf8(env, json);
+    graphics_pushed(opened, "plain", text);
+    free(text);
+}
+#endif
+
 // `ask_push`: answers `number` with the app's push token.
 static void graphics_push(long long number) {
     if (graphics_phone_captured("ask_push")) {
@@ -7643,28 +7663,23 @@ static void graphics_push(long long number) {
         return;
     }
     graphics_ios_push_asked = number;
+    // The token comes whether or not the person allows notifications to
+    // show (those that show nothing still come): it is asked for at once,
+    // beside the question.
+    id application = GRAPHICS_SEND(id (*)(id, SEL))(graphics_ios_class("UIApplication"),
+                                                    sel_registerName("sharedApplication"));
+    GRAPHICS_SEND(void (*)(id, SEL))(application, sel_registerName("registerForRemoteNotifications"));
     id center = graphics_ios_notifications();
-    void (^asked)(bool, id) = ^(bool granted, id problem) {
-        (void)granted;
-        (void)problem;
-        // The token comes whether or not notifications may show: those
-        // that show nothing still come.
-        dispatch_async(dispatch_get_main_queue(), ^{
-            id application = GRAPHICS_SEND(id (*)(id, SEL))(graphics_ios_class("UIApplication"),
-                                                            sel_registerName("sharedApplication"));
-            GRAPHICS_SEND(void (*)(id, SEL))(application,
-                                             sel_registerName("registerForRemoteNotifications"));
-        });
-    };
-    if (center == NULL) {
-        graphics_ios_push_asked = -1;
-        graphics_push_token_answer(number, "0\nunavailable\nthis phone has no notifications");
-        return;
+    if (center != NULL) {
+        void (^asked)(bool, id) = ^(bool granted, id problem) {
+            (void)granted;
+            (void)problem;
+        };
+        // Alerts, sounds and badges.
+        GRAPHICS_SEND(void (*)(id, SEL, unsigned long, void *))(
+            center, sel_registerName("requestAuthorizationWithOptions:completionHandler:"), 7,
+            (void *)asked);
     }
-    // Alerts, sounds and badges.
-    GRAPHICS_SEND(void (*)(id, SEL, unsigned long, void *))(
-        center, sel_registerName("requestAuthorizationWithOptions:completionHandler:"), 7,
-        (void *)asked);
 #else
     graphics_push_token_answer(number, "0\nunavailable\npush notifications come to phone apps");
 #endif

@@ -24,7 +24,10 @@ DESTRIER_CASES_ANDROID=adb DESTRIER_ANDROID_TARGET=$target cargo test --test cas
 
 # The app: built, installed and started.
 work=$(mktemp -d)
-cp tests/android/tap.dst "$work/"
+cp tests/android/tap.dst tests/android/google-services.json "$work/"
+# With a Firebase project's file (not a real project's: its token is
+# refused, but Firebase's libraries are in the app and start).
+printf '[bundle.android]\ngoogle_services = "google-services.json"\n' > "$work/destrier.toml"
 case "$abi" in
     x86_64) only=x86_64 ;;
     *) only=arm64 ;;
@@ -70,9 +73,32 @@ if ! grep -q "kept secret none" "$work/log.txt"; then
     adb logcat -d | grep -iE "destrier|SDL|AndroidRuntime" | tail -80
     exit 1
 fi
+# Firebase answers `ask_push` over the network: within half a minute.
+for _ in $(seq 30); do
+    adb logcat -d -s destrier:* | grep -q "push token" && break
+    sleep 1
+done
+adb logcat -d -s destrier:* | grep "push token" || true
+if ! adb logcat -d -s destrier:* | grep -q "push token"; then
+    echo "the app's ask_push got no answer"
+    adb logcat -d | grep -iE "destrier|Firebase|FCM|AndroidRuntime" | tail -80
+    exit 1
+fi
 if adb logcat -d | grep -q "FATAL EXCEPTION\|Fatal signal"; then
     echo "the app crashed:"
     adb logcat -d | tail -150
+    exit 1
+fi
+# A notification's tap opens the app with it (DestrierPush's intent).
+adb logcat -c
+adb shell am start -n org.destrier.tap/org.destrier.app.DestrierActivity \
+    --es org.destrier.app.PUSHED "'{\"title\":\"Ann\",\"body\":\"Hi\",\"data\":{\"room\":\"7\"}}'"
+sleep 3
+adb logcat -d -s destrier:* > "$work/pushed.txt" || true
+cat "$work/pushed.txt"
+if ! grep -q "pushed Ann|Hi|7|true" "$work/pushed.txt"; then
+    echo "the tapped notification did not reach the app"
+    adb logcat -d | grep -iE "destrier|AndroidRuntime" | tail -80
     exit 1
 fi
 # Started again, it reads the secret its taps kept (`save_secret`,
@@ -88,4 +114,4 @@ if ! grep -q "kept secret 2" "$work/again.txt"; then
     adb logcat -d | grep -iE "destrier|SDL|AndroidRuntime|Keystore" | tail -80
     exit 1
 fi
-echo "the app runs on Android, taps and the back button reach it, and it keeps secrets"
+echo "the app runs on Android, taps and the back button reach it, it keeps secrets, and gets push notifications"

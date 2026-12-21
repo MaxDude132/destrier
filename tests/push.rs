@@ -132,7 +132,10 @@ fn answer(mut stream: TcpStream, log: &Log) {
         reader.read_exact(&mut body).unwrap();
         let body = String::from_utf8(body).unwrap();
         let (status, reply) = if path == "/token" {
-            (200, r#"{"access_token":"ya29.stand-in","expires_in":3599,"token_type":"Bearer"}"#)
+            (
+                200,
+                r#"{"access_token":"ya29.stand-in","expires_in":3599,"token_type":"Bearer"}"#,
+            )
         } else if path.ends_with("/gone") {
             (410, r#"{"reason":"Unregistered"}"#)
         } else if path.starts_with("/google") && body.contains("\"gone\"") {
@@ -145,7 +148,11 @@ fn answer(mut stream: TcpStream, log: &Log) {
         } else {
             (200, "")
         };
-        log.lock().unwrap().push(Received { path, headers, body });
+        log.lock().unwrap().push(Received {
+            path,
+            headers,
+            body,
+        });
         let response = format!(
             "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{reply}",
             reply.len()
@@ -157,7 +164,11 @@ fn answer(mut stream: TcpStream, log: &Log) {
 }
 
 fn openssl(arguments: &[&str], work: &Path) -> Option<Vec<u8>> {
-    let output = Command::new("openssl").args(arguments).current_dir(work).output().ok()?;
+    let output = Command::new("openssl")
+        .args(arguments)
+        .current_dir(work)
+        .output()
+        .ok()?;
     output.status.success().then_some(output.stdout)
 }
 
@@ -180,7 +191,11 @@ fn unbase64url(text: &str) -> Vec<u8> {
 
 /// A DER INTEGER of a big-endian unsigned number.
 fn der_integer(bytes: &[u8]) -> Vec<u8> {
-    let mut number: Vec<u8> = bytes.iter().copied().skip_while(|&byte| byte == 0).collect();
+    let mut number: Vec<u8> = bytes
+        .iter()
+        .copied()
+        .skip_while(|&byte| byte == 0)
+        .collect();
     if number.first().is_none_or(|&byte| byte >= 0x80) {
         number.insert(0, 0);
     }
@@ -203,11 +218,23 @@ fn check_token(token: &str, public: &Path, ecdsa: bool, work: &Path) -> (String,
         signature = vec![0x30, both.len() as u8];
         signature.extend(both);
     }
-    std::fs::write(work.join("signed.txt"), format!("{}.{}", parts[0], parts[1])).unwrap();
+    std::fs::write(
+        work.join("signed.txt"),
+        format!("{}.{}", parts[0], parts[1]),
+    )
+    .unwrap();
     std::fs::write(work.join("signature.bin"), signature).unwrap();
     let public = public.to_str().unwrap();
     let checked = openssl(
-        &["dgst", "-sha256", "-verify", public, "-signature", "signature.bin", "signed.txt"],
+        &[
+            "dgst",
+            "-sha256",
+            "-verify",
+            public,
+            "-signature",
+            "signature.bin",
+            "signed.txt",
+        ],
         work,
     );
     assert!(checked.is_some(), "the signature of {token} is right");
@@ -236,17 +263,43 @@ fn notifications_go_to_apple_and_google() {
     let work: PathBuf = std::env::temp_dir().join(format!("destrier-push-{}", std::process::id()));
     std::fs::create_dir_all(&work).unwrap();
     let made = openssl(
-        &["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", "AuthKey.p8"],
+        &[
+            "genpkey",
+            "-algorithm",
+            "EC",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-out",
+            "AuthKey.p8",
+        ],
         &work,
     )
     .and_then(|_| {
         openssl(
-            &["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", "google.pem"],
+            &[
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+                "-out",
+                "google.pem",
+            ],
             &work,
         )
     })
-    .and_then(|_| openssl(&["pkey", "-in", "AuthKey.p8", "-pubout", "-out", "apple.pub"], &work))
-    .and_then(|_| openssl(&["pkey", "-in", "google.pem", "-pubout", "-out", "google.pub"], &work));
+    .and_then(|_| {
+        openssl(
+            &["pkey", "-in", "AuthKey.p8", "-pubout", "-out", "apple.pub"],
+            &work,
+        )
+    })
+    .and_then(|_| {
+        openssl(
+            &["pkey", "-in", "google.pem", "-pubout", "-out", "google.pub"],
+            &work,
+        )
+    });
     if made.is_none() {
         eprintln!("skipped: no openssl command to make keys with");
         return;
@@ -292,11 +345,20 @@ fn notifications_go_to_apple_and_google() {
         ]
     );
     let alert = &received[0];
-    let bearer = alert.header("authorization").strip_prefix("bearer ").unwrap();
+    let bearer = alert
+        .header("authorization")
+        .strip_prefix("bearer ")
+        .unwrap();
     let (header, claims) = check_token(bearer, &work.join("apple.pub"), true, &work);
     assert_eq!(header, r#"{"alg":"ES256","kid":"KEY1234567"}"#);
-    assert!(claims.starts_with(r#"{"iss":"TEAM123456","iat":"#), "{claims}");
-    assert_eq!(received[1].header("authorization"), alert.header("authorization"));
+    assert!(
+        claims.starts_with(r#"{"iss":"TEAM123456","iat":"#),
+        "{claims}"
+    );
+    assert_eq!(
+        received[1].header("authorization"),
+        alert.header("authorization")
+    );
     assert_eq!(alert.header("apns-topic"), "org.example.app");
     assert_eq!(alert.header("apns-push-type"), "alert");
     assert_eq!(alert.header("apns-priority"), "10");
@@ -306,11 +368,17 @@ fn notifications_go_to_apple_and_google() {
     );
     assert_eq!(received[1].header("apns-push-type"), "background");
     assert_eq!(received[1].header("apns-priority"), "5");
-    assert_eq!(received[1].body, r#"{"aps":{"content-available":1},"sync":"1"}"#);
+    assert_eq!(
+        received[1].body,
+        r#"{"aps":{"content-available":1},"sync":"1"}"#
+    );
     assert_eq!(received[2].header("apns-collapse-id"), "chat");
 
     let token = &received[3];
-    assert_eq!(token.header("content-type"), "application/x-www-form-urlencoded");
+    assert_eq!(
+        token.header("content-type"),
+        "application/x-www-form-urlencoded"
+    );
     let assertion = token
         .body
         .strip_prefix("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=")
@@ -328,7 +396,7 @@ fn notifications_go_to_apple_and_google() {
     }
     assert_eq!(
         received[4].body,
-        r#"{"message":{"token":"tok-1","notification":{"title":"Ann","body":"See you at 8"},"data":{"room":"7"},"android":{"priority":"high","notification":{"sound":"default"}}}}"#
+        r#"{"message":{"token":"tok-1","data":{"destrier_body":"See you at 8","destrier_title":"Ann","room":"7"},"android":{"priority":"high"}}}"#
     );
     assert_eq!(
         received[5].body,

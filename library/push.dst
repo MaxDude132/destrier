@@ -233,37 +233,37 @@ private fun error_code(detail: Json) -> String {
     detail.get("errorCode").as_text() ?? ""
 }
 
-// The JSON Firebase takes for one phone.
+// The JSON Firebase takes for one phone: a data message, with what shows
+// among the data (`destrier_title`, `destrier_body`...), which the app's
+// Firebase service shows itself (runtime/android/DestrierPush.java): so
+// the app hears of every message, and of the title and body of one tapped.
 fun google_payload(device: String, notification: Notification) -> String {
     shows = !notification.title.is_empty() || !notification.body.is_empty()
     shown = if shows {
-        ",\"notification\":\{\"title\":{to_json(notification.title)},\"body\":{to_json(notification.body)}}"
+        Map("destrier_title" -> notification.title, "destrier_body" -> notification.body)
     } else {
-        ""
+        Map()
     }
-    sound = if shows && notification.sound { "\"sound\":\"default\"" } else { "" }
-    badge = match notification.badge {
-        none => ""
-        count => "\"notification_count\":{count}"
+    grouped = match notification.group {
+        none => shown
+        group => shown.with("destrier_group", group)
     }
-    parts = [sound, badge].filter(is_some_text)
-    android_notification = if shows && !parts.is_empty() {
-        ",\"notification\":\{{parts.join(",")}}"
-    } else {
-        ""
+    counted = match notification.badge {
+        none => grouped
+        count => grouped.with("destrier_badge", "{count}")
     }
+    data = notification.data.entries().fold(counted, with_data)
     collapse = match notification.group {
         none => ""
         group => ",\"collapse_key\":{to_json(group)}"
     }
     priority = if shows { "high" } else { "normal" }
-    android = ",\"android\":\{\"priority\":\"{priority}\"{collapse}{android_notification}}"
-    data = ",\"data\":{to_json(notification.data)}"
-    "\{\"message\":\{\"token\":{to_json(device)}{shown}{data}{android}}}"
+    android = ",\"android\":\{\"priority\":\"{priority}\"{collapse}}"
+    "\{\"message\":\{\"token\":{to_json(device)},\"data\":{to_json(data)}{android}}}"
 }
 
-private fun is_some_text(text: String) -> Bool {
-    !text.is_empty()
+private fun with_data(data: Map<String, String>, entry: Pair<String, String>) -> Map<String, String> {
+    data.with(entry.first, entry.second)
 }
 
 // An OAuth access token for the service account, from a JSON Web Token
