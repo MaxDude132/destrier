@@ -53,14 +53,45 @@ Every function can fail with a `RedisError` (no connection, a refused sign-in, a
 | --- | --- | --- |
 | `value Key: T` | one value | `get() -> T?`, `put(value, expires: Duration? = none)` |
 | `counter Key` | an `Int`, changed in place | `get() -> Int` (0 when absent), `add(step = 1) -> Int` (the new count), `put(value, expires: Duration? = none)` |
-| `list Key: T` | items in order | `push(item)` at the end, `push_front(item)`, `pop() -> T?` from the front, `pop_back() -> T?`, `items() -> List<T>`, `take(count) -> List<T>` from the front, `size() -> Int` |
+| `list Key: T` | items in order | `push(item)` at the end, `push_front(item)`, `pop() -> T?` from the front, `pop_back() -> T?`, `wait_pop(timeout: Duration) -> T?` (waits for an item, up to `timeout`), `items() -> List<T>`, `take(count) -> List<T>` from the front, `size() -> Int` |
 | `set Key: T` | items without repeats | `add(item)`, `remove(item)`, `has(item) -> Bool`, `items() -> List<T>`, `size() -> Int` |
 | `hash Key: T` | values by text field | `get(field) -> T?`, `put(field, value)`, `remove(field)`, `has(field) -> Bool`, `all() -> Map<String, T>`, `fields() -> List<String>`, `size() -> Int` |
+| `sorted Key: T` | items without repeats, each with a `Float` score, in score order | `add(item, score)`, `increase(item, by) -> Float` (the new score), `score(item) -> Float?`, `rank(item) -> Int?` (0 for the lowest score), `lowest(count)`, `highest(count)` (`List<Pair<T, Float>>`), `between(low, high) -> List<T>` (scores from `low` to `high`), `remove(item)`, `size() -> Int` |
+| `stream Key: T` | entries appended in order, each with an id | `add(item)`, `read(after = "0", count = 100) -> List<Pair<String, T>>` (the entries after the id `after`, with their ids), `follow(after = "$") -> Generator<Pair<String, T>>` (waits for each new entry), `read_group(group, consumer, count = 10, wait: Duration? = none)`, `acknowledge(group, id)`, `size() -> Int` (see [streams](#streams)) |
 | `channel Key: T` | nothing: messages pass through | `publish(item)`, `listen() -> Generator<T>`, and [handlers](#channels) |
 
 Every kind but `channel` also has `forget()` (deletes the key), `expire(after: Duration)` (the key is gone once that much time has passed) and `exists() -> Bool`. Each class has `redis_key()`, the key's name in Redis.
 
-A `list` with `push` and `pop` is a queue: one process pushes jobs, others pop them.
+A `list` with `push` and `pop` is a queue: one process pushes jobs, others pop them. A worker waits for the next job with `wait_pop(timeout)`, which gives `none` when nothing came in time; it runs at once even inside an atomic block, like `run`.
+
+A `sorted` key is a leaderboard or a schedule: `Leaders.increase("ana", 10.0)!` adds to a player's score, `Leaders.highest(10)!` gives the top ten with their scores.
+
+### Streams
+
+A `stream` keeps every entry added, in order, each under an id Redis gives (`"1700000000000-0"`, its time and a count). Unlike a channel's messages, entries wait for their readers: `read(after = id)` gives those after an entry already seen, and `follow()` waits for new ones, for as long as the program reads them, like a channel's `listen` (`follow(after = "0")` starts from the first entry).
+
+Several workers share a stream's entries with a **consumer group**: `read_group("mailers", "worker-1")` gives each entry to one worker of the group only (the group is made on first use), and `acknowledge("mailers", id)` says an entry was handled. With `wait`, `read_group` waits up to that long for an entry when there is none.
+
+```destrier check
+from redis import redis, RedisError
+from time import Duration
+
+class Order {
+    item: String
+    count: Int
+}
+
+database Cache on redis("redis://localhost:6379") {
+    stream Orders: Order
+}
+
+fun work() -> Unit ! RedisError {
+    for order in Orders.read_group("kitchen", "cook-1", wait = Duration.of_seconds(5))! {
+        print("{order.second.count} × {order.second.item}")
+        Orders.acknowledge("kitchen", order.first)!
+    }
+}
+```
 
 ## Tables on Redis
 
@@ -193,6 +224,14 @@ fun memory() -> String ! RedisError {
 ## Effects
 
 Each declared key (a whole family for keys with parameters) is a target of its own, `redis Inbox` in `dst graph` (see [effects](../language/effects.md)): reads of a key may run together, and a write waits for the reads and writes of that key written before it. A block's `run` is a target of its own, `redis Cache`.
+
+## Redis Cluster
+
+A Redis Cluster splits its keys between its nodes. Give `redis(url)` the URL of any node: when a node answers that a key is kept elsewhere, the command goes there, and the program remembers which node keeps that part of the keys, so later commands go straight to it. A node's URL is the one given with its host and port changed, so a password and options apply to every node.
+
+- An [atomic block](#in-atomic-blocks-and-server-handlers) sends its writes in one transaction per node. Writes on keys of different nodes are each made together on their node, but not all at once: give keys that must change together a shared `{tag}` in their names (`Cart("\{5}")` and `Seen("\{5}")` are kept by one node, as Redis hashes only the text between braces).
+- `run(words)` sends a command without a key (`INFO`, `FLUSHDB`) to the node of the URL given.
+- [Tables on Redis](#tables-on-redis) use commands over many keys at once, so they need a single Redis server, not a cluster.
 
 ## Connections
 

@@ -1287,7 +1287,7 @@ impl Parser {
         };
         let Some(kind) = kind else {
             return Err(self.expected(
-                "a Redis key: `value`, `counter`, `list`, `set`, `hash` or `channel`, then its name",
+                "a Redis key: `value`, `counter`, `list`, `set`, `hash`, `sorted`, `stream` or `channel`, then its name",
             ));
         };
         let start = self.advance().span.start;

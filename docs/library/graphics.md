@@ -97,7 +97,9 @@ built spinning_cube-web
 | `on_back` | `M`: Android's back button or gesture, which then does not leave the app (it leaves with `quit()`). Without it, back leaves the app. Never sent on iOS, the desktop or in a page. |
 | `on_gamepad` | `(Gamepad) -> M`: what the gamepads do, numbered from 0 as they connect: `Gamepad.Connected(pad, name)` (those already there as the app starts too), `Disconnected(pad)`, `Pressed(pad, button)` and `Released(pad, button)`, and `Moved(pad, axis, value)` for a stick (-1 to 1, left and up negative) or a trigger (0 to 1). A `PadButton` is named by where it is, whatever its label (`South`, `East`, `West`, `North`, `Start`, `LeftShoulder`, `Up`...), and a `PadAxis` is `LeftX`, `LeftY`, `RightX`, `RightY`, `LeftTrigger` or `RightTrigger`. In a window on the desktop and on phones (SDL's gamepad mappings: Xbox, PlayStation, Switch and most others), and in a page through the browser's Gamepad API, which tells of a pad only once a button is pressed. |
 | `every` | `(S) -> List<Every<M>>`: the repeating timers the state wants, read after each update; `Every(1000, Msg.Tick)` sends `Msg.Tick` every second. A timer runs while the state asks for it, at a steady rate (each tick a period after the last was due), without `on_frame`, and with no burst of missed ticks after the app was hidden. Between ticks an app without `on_frame` uses no CPU. |
+| `windows` | `(S) -> List<Window<M>>`: the app's other windows, read after each update (see [Other windows](#other-windows)). |
 | `run` | Commands done as the app starts, as if `update` had given them (`run = [load("save", Msg.Loaded)]`). |
+| `on_drop` | `(Dropped) -> M`: files dropped on the window (or the page's canvas) from a file manager or the desktop: `files`, each a `PickedFile` (`name`, `bytes`, read whole, and `path`, the full path on the desktop, `""` in a page), and `at`, where they were let go. Not sent on phones. |
 | `canvas`, `canvas_whole`, `canvas_border`, `canvas_grow` | `Size?`: pixel art drawn on a canvas of this size (the least size with `canvas_grow`), shown scaled up by whole numbers; see [Pixel art](#pixel-art). |
 
 `.start()` opens the window and runs the app until the window is closed or `update` gives `quit()`.
@@ -110,6 +112,7 @@ built spinning_cube-web
 - `play(file)`, `stop(channel)` and `volume(level)` of the [sound](sound.md) module: sounds and music;
 - `save(key, value)`, `load(key, done)` and `remove(key)`: data kept between runs (see below), and `persist(done)` and `persisted(done)` to keep it for good in a browser;
 - `after(milliseconds, message)`: sends `message` once, later (the same as a page's `after`);
+- `open_files(done, kinds = ["png", "jpg"], many = false)` and `save_file(name, bytes, done)`: the system's dialogs to open files and to save one (on Linux the desktop's portal, or zenity's GTK dialog). `done` gets the files chosen, each a `PickedFile` read whole (none when the person cancelled), or whether the file was written. In a page, the browser's file picker, which browsers open only right after a click or a key, and a download named `name` (`done(true)`). Not on phones (none chosen, nothing saved). An `AppTest` keeps the dialogs open in `dialogs` (`dialogs_open()` lists them as text); `choose_files(files)` and `confirm_save(saved = true)` answer the oldest;
 - `copy(text)` and `paste(done)`: put text on the system's clipboard, and read it (`done` gets `""` when it holds none, or when a page is not allowed to read it);
 - `fetch(url, done, method, body, headers)`: an HTTP request, as a page's `fetch`: `done` gets a `Fetched` (its `status` and `body`, or status 0 and the `problem`). It runs beside the app, which keeps drawing meanwhile. In a page the browser sends it; in a window the URL needs its server (`https://...`). A test lists the waiting fetches with `fetched()` and answers the oldest with `answer(status, body)`;
 - `open_socket(url, on_event, protocols)`, `send_socket(url, text)` and `close_socket(url, code, reason)`: a websocket, as a page's (see [Websockets](browser.md#websockets)): `on_event` gets each `SocketEvent` (`Opened`, `Received`, `ReceivedBytes`, `Closed`). In a window the socket runs beside the app; texts sent before it opened go out once it has. A test lists what was asked in `sockets` (`"open wss://example.com/chat"`, `"send wss://example.com/chat hello"`, `"close wss://example.com/chat"`) and `socket_event(url, event)` gives the app an event from the server;
@@ -147,6 +150,28 @@ A line `language <code>` after the first one (`language fr`) says which language
 `App(..., on_access = Msg.Asked)` gets what a screen reader asks for: `"0 on"` when one starts listening (until then, there is no need to tell the tree), `"<id> press"`, `"<id> focus"`, `"<id> up"`, `"<id> down"` and `"<id> set <text>"` (a field's new text).
 
 The window reaches the system's accessibility service (AT-SPI on Linux, NSAccessibility on macOS) through `libdestrier_access`, a library built with [AccessKit](https://accesskit.dev) and shipped beside `dst`, which `dst run` and `dst bundle` find there (or in the folders of `DESTRIER_GRAPHICS_LIBRARIES`). Without it, or in a page, nothing happens.
+
+### Other windows
+
+An app opens more windows by listing them in its state, as `every` lists timers: `App(..., windows = tools)`, where `tools(state)` gives a `Window` for each window to show. `Window(id, title, scene, on_close, width = 480.0, height = 360.0)` draws `scene` at `width` by `height` logical pixels. A window opens when the state first lists its `id`, follows its title and scene after each update, and closes when the state no longer lists it. Its close button sends `on_close`, and the window closes once `update` takes it off the list:
+
+```
+fun tools(state: Editor) -> List<Window<Msg>> {
+    if !state.palette_open {
+        return []
+    }
+    palette = scene(Color.hex("#f4f4f4")) {
+        rectangle(16.0, 16.0, 40.0, 40.0, fill = Color.hex("#d33"), on_click = Msg.Pick(red))
+    }
+    [Window("palette", "Colors", palette, Msg.ClosePalette, width = 240.0, height = 320.0)]
+}
+```
+
+The pointer acts on a window's drawings as on the main window's: `on_click`, hover, long presses and scroll areas (their ids shared by all windows). `on_pointer_down`, `on_pointer_move`, `on_pointer_up` and `on_wheel` hear only the main window. Keys and text go to `on_key`, `on_text` and the rest, whichever window they are typed in.
+
+On the desktop (Linux, macOS, Windows) each is a window of the system, which the user moves and resizes; its scene keeps to its top left corner. In a page and on a phone, which have one window, each is a panel drawn over the app: a title bar that moves it, with a close button that sends `on_close`, over its scene (cut to the panel, or the screen when that is smaller). A panel does not draw the scene's 3D views. Captured frames (`DESTRIER_GRAPHICS_CAPTURE=shot.png`) draw the other windows off screen as `shot-<id>.png`.
+
+In a test, `app.test()` opens real windows: `windows()` lists the ones open, `click_in(id, x, y)` and `tap_in(id, x, y)` click in one, and `close_window(id)` presses its close button. `app.test(panels = true)` draws them as panels instead, which `scene()` shows and `click(x, y)` reaches where they are.
 
 ### Keeping data between runs
 
@@ -699,7 +724,7 @@ print(app.test().frames(60).send(Msg.Clicked).state.clicks)
 1
 ```
 
-`app.test(storage = ..., now = ..., safe_area = Insets(top = 47.0), notifications = true)` starts the test as the app starts, its `run` commands done and `on_show` sent, with `storage` (a `Map<String, String>`) as what `save` kept before and its clock at `now` (an `Instant`); the test keeps storage in memory, in its `storage` field, and the clipboard in its `clipboard` field. `clock(now)` sets the time `clock` gives, and `hide()` and `show()` send `on_hide` and `on_show`, so that a test checks time away without waiting, and `back()` sends `on_back`. `gamepad(news)` sends `on_gamepad` (`app.gamepad(Gamepad.Pressed(0, PadButton.South))`). `notifications` is what `notifications_allowed` and `ask_notifications` answer (`false` by default), and `scheduled` holds the notifications `notify_at` asked for and not cancelled, by id (each a `Notification`: `id`, `at`, `title`, `body`). `wait(milliseconds)` moves the test's time on: the timers of `after` and `every` due by then send their messages in the order they come, and its clock moves on as much. `send(message)`, `frames(count, seconds = 1/60)`, `key_down(key)`, `key_up(key)`, `press(key_press)` (`on_key`), `type_text(text)` (`on_text`), `click(x, y)`, `tap(x, y)` (down, then up), `hover(x, y)`, `hold(x, y)` (a long press), `pointer_move(x, y)`, `pointer_up(x, y)`, `wheel(x, y, dx, dy)` and `resize(width, height, safe = Insets())` each give the test after it; `state` is the state, `scene()` the scene `draw` gives, `scene_text()` that scene as text, and `draw_list()` the numbers the GPU is sent (see below).
+`app.test(storage = ..., now = ..., safe_area = Insets(top = 47.0), notifications = true)` starts the test as the app starts, its `run` commands done and `on_show` sent, with `storage` (a `Map<String, String>`) as what `save` kept before and its clock at `now` (an `Instant`); the test keeps storage in memory, in its `storage` field, and the clipboard in its `clipboard` field. `clock(now)` sets the time `clock` gives, and `hide()` and `show()` send `on_hide` and `on_show`, so that a test checks time away without waiting, `back()` sends `on_back`, and `drop(files, x, y)` sends `on_drop` (files made with `PickedFile(name, bytes)`). `gamepad(news)` sends `on_gamepad` (`app.gamepad(Gamepad.Pressed(0, PadButton.South))`). `notifications` is what `notifications_allowed` and `ask_notifications` answer (`false` by default), and `scheduled` holds the notifications `notify_at` asked for and not cancelled, by id (each a `Notification`: `id`, `at`, `title`, `body`). `wait(milliseconds)` moves the test's time on: the timers of `after` and `every` due by then send their messages in the order they come, and its clock moves on as much. `send(message)`, `frames(count, seconds = 1/60)`, `key_down(key)`, `key_up(key)`, `press(key_press)` (`on_key`), `type_text(text)` (`on_text`), `click(x, y)`, `tap(x, y)` (down, then up), `hover(x, y)`, `hold(x, y)` (a long press), `pointer_move(x, y)`, `pointer_up(x, y)`, `wheel(x, y, dx, dy)` and `resize(width, height, safe = Insets())` each give the test after it; `state` is the state, `scene()` the scene `draw` gives, `scene_text()` that scene as text, and `draw_list()` the numbers the GPU is sent (see below).
 
 `scene_text` (also a function: `scene_text(scene)`) writes one item a line, a group's items indented under it, colors in hex, numbers without trailing zeros and images by their size, so that a test can compare a whole scene at once:
 

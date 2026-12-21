@@ -30,10 +30,30 @@ pub const TAILWIND: &str = "https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"
 const NAME: &str = "admin";
 
 /// The library modules (their full names start with one of these).
-const LIBRARY: [&str; 21] = [
-    "admin", "bignum", "browser", "files", "hashing", "http", "i18n", "json", "log", "mail",
-    "oauth", "path", "random", "regex", "security", "server", "sql", "storage", "system", "time",
+const LIBRARY: [&str; 23] = [
+    "admin",
+    "bignum",
+    "browser",
+    "files",
+    "hashing",
+    "http",
+    "i18n",
+    "images",
+    "json",
+    "log",
+    "mail",
+    "oauth",
+    "path",
+    "random",
+    "regex",
+    "security",
+    "server",
+    "sql",
+    "storage",
+    "system",
+    "time",
     "uuid",
+    "validation",
 ];
 
 /// Whether [`embedded_files`] builds a page for `program`: it has an admin

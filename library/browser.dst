@@ -2081,6 +2081,41 @@ fun on_key<M>(make: (String) -> M) -> Attribute<M> {
     Attribute.Event("keydown", Handler.Value(make))
 }
 
+// Files dropped on the element from the system (a file manager, the
+// desktop): `make` gets them, read whole, in the order given. While files
+// are dragged over it, the element has the class `dragging` (for a drop
+// zone's look). In a page a file has no path: `path` is "".
+fun on_drop<M>(make: (List<PickedFile>) -> M) -> Attribute<M> {
+    fun read(text: String) -> M {
+        make(picked_files(text))
+    }
+    Attribute.Event("drop", Handler.Value(read))
+}
+
+// A file the person gave the app: dropped on it (`on_drop`) or chosen in
+// a file dialog. Its name, without its folder; its bytes; its full path
+// where the system gives one (a desktop app's files; "" in a page and on
+// phones).
+class PickedFile {
+    name: String
+    bytes: Bytes
+    path: String = ""
+}
+
+// Files as the runtime and the page's script give them: a line each,
+// "name<TAB>path<TAB>bytes in base64".
+fun picked_files(text: String) -> List<PickedFile> {
+    fun file(line: String) -> PickedFile? {
+        parts = line.split("\t")
+        bytes = Bytes.from_base64(parts.get(2) ?? "")
+        if parts.length() < 3 {
+            return none
+        }
+        bytes? { PickedFile(parts.get(0) ?? "", bytes, parts.get(1) ?? "") } else { none }
+    }
+    text.split("\n").map(file).present()
+}
+
 // Stops the browser's own action for these keys, pressed on the element or
 // in it (`prevent_keys(["Mod+k"])`: no address bar search), as `on_key`
 // names them.
@@ -2308,6 +2343,10 @@ enum Command<M> {
     // Asks the browser to keep the site's data for good (`ask`), or reads
     // whether it does, and sends `done` of the answer.
     Persist { ask: Bool, done: (Bool) -> M }
+    // The browser's file picker (see `open_files`).
+    OpenFiles { kinds: List<String>, many: Bool, done: (List<PickedFile>) -> M }
+    // A file saved as a download (see `save_file`).
+    SaveFile { name: String, bytes: Bytes, done: (Bool) -> M }
     Title { text: String }
     Go { url: String }
     Replace { url: String }
@@ -2446,6 +2485,25 @@ fun cancel_notification<M>(id: String) -> Command<M> {
 // Sends `done(true)` when notifications may show, without asking.
 fun notifications_allowed<M>(done: (Bool) -> M) -> Command<M> {
     Command.Notifications(false, done)
+}
+
+// Lets the person choose a file to open (several with `many`), and sends
+// `done` of the files chosen, read whole (none when they cancelled).
+// `kinds` lists the extensions offered (`["png", "jpg"]`); empty, any file.
+// In a page, the browser's file picker, which browsers open only right
+// after a click or a key; its files have no `path`. A widgets app (`ui`) in
+// a window shows the system's dialog (see `graphics`'s `open_files`).
+fun open_files<M>(done: (List<PickedFile>) -> M, kinds: List<String> = [], many: Bool = false) -> Command<M> {
+    Command.OpenFiles(kinds, many, done)
+}
+
+// Saves `bytes` as a file named `name`, and sends `done(true)` once it is
+// saved. In a page, the browser downloads it (to its downloads folder, or
+// where the person chooses, as the browser is set). A widgets app (`ui`)
+// in a window shows the system's dialog to save it (see `graphics`'s
+// `save_file`): `done(false)` when the person cancelled.
+fun save_file<M>(name: String, bytes: Bytes, done: (Bool) -> M) -> Command<M> {
+    Command.SaveFile(name, bytes, done)
 }
 
 // Asks the person to allow notifications (the browser or the phone asks
@@ -2658,10 +2716,22 @@ fun location_of(url: String) -> Location {
 
 // The `{name}` values of a URL's path (percent-encoded, as in a URL) that
 // fits a route's path, decoded; none when it does not fit. Empty segments
-// (`//`, a final `/`) are ignored.
+// (`//`, a final `/`) are ignored. A last part `{name...}` (a view's
+// `List<String>`) takes the rest of the path, one segment or more, joined by
+// `/` and left encoded, so an encoded `/` stays inside its part.
 fun route_params(route: String, path: String) -> Map<String, String>? {
     wanted = route.split("/").filter(has_text)
     given = path.split("/").filter(has_text)
+    last = wanted.last() ?? ""
+    if last.starts_with("\{") && last.ends_with("...}") {
+        fixed = wanted.length() - 1
+        if given.length() <= fixed {
+            return none
+        }
+        found = fill_params(wanted.take(fixed), given.take(fixed), 0, Map())?
+        rest = given.skip(fixed).join("/")
+        return found.with(last.slice(1, last.length() - 4), rest)
+    }
     if wanted.length() != given.length() {
         return none
     }
@@ -3219,6 +3289,15 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
             Command.Notifications { done, .. } => done(rest.get(0) ?? "" == "1")
             _ => none
         }
+        // "opened_files number" then a line per file.
+        "opened_files" => match running.waiting.get(number) {
+            Command.OpenFiles { done, .. } => done(picked_files(rest.join("\n")))
+            _ => none
+        }
+        "saved_file" => match running.waiting.get(number) {
+            Command.SaveFile { done, .. } => done(rest.get(0) ?? "" == "1")
+            _ => none
+        }
         // "socket id", then "opened" and the protocol, "text" and the
         // text, "bytes" and base64, or "closed", the code and the reason.
         "socket" => match running.waiting.get(number) {
@@ -3230,7 +3309,7 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
     // Only an answer to a command ends its wait: an event's number names a
     // handler, not a command (issue #205). A socket waits until it closes.
     socket_closed = kind == "socket" && rest.get(0) ?? "" == "closed"
-    answered = kind == "fetched" || kind == "timer" || kind == "loaded" || kind == "persisted" || kind == "notifications" || socket_closed
+    answered = kind == "fetched" || kind == "timer" || kind == "loaded" || kind == "persisted" || kind == "notifications" || kind == "opened_files" || kind == "saved_file" || socket_closed
     waiting = if answered { running.waiting.without(number) } else { running.waiting }
     match message {
         none => Reacted(running.with(waiting = waiting), "")
@@ -3454,6 +3533,22 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
         Command.Unnotify { .. } => notice_json(command)
         Command.Notifications { ask, .. } => object(
             ["do" -> text_json(if ask { "ask_notifications" } else { "notifications" }), "id" -> number],
+        )
+        Command.OpenFiles { kinds, many, .. } => object(
+            [
+                "do" -> text_json("open_files"),
+                "id" -> number,
+                "kinds" -> array_json(kinds.map(text_json)),
+                "many" -> bool_json(many),
+            ],
+        )
+        Command.SaveFile { name, bytes, .. } => object(
+            [
+                "do" -> text_json("save_file"),
+                "id" -> number,
+                "name" -> text_json(name),
+                "bytes" -> text_json(bytes.to_base64()),
+            ],
         )
         Command.Title { text } => object(["do" -> text_json("title"), "text" -> text_json(text)])
         Command.Go { url } => object(["do" -> text_json("go"), "url" -> text_json(url)])

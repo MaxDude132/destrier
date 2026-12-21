@@ -1,0 +1,83 @@
+// Other windows (`App.windows`): real ones (the desktop) and panels (a page, a phone).
+from graphics import App, Scene, Step, Window, Point, scene, rectangle, label, Color
+
+class State {
+    log_open: Bool
+    clicks: Int
+    heard: List<String>
+}
+
+enum Msg {
+    Open
+    Close
+    Clicked
+    Down { at: Point }
+}
+
+fun draw(state: State) -> Scene<Msg> {
+    scene(Color(0.1, 0.1, 0.2)) {
+        rectangle(10.0, 10.0, 100.0, 40.0, fill = Color(0.2, 0.6, 0.3), on_click = Msg.Open)
+    }
+}
+
+fun windows(state: State) -> List<Window<Msg>> {
+    if !state.log_open {
+        return []
+    }
+    log = scene(Color(0.9, 0.9, 0.9)) {
+        rectangle(20.0, 20.0, 60.0, 30.0, fill = Color(0.8, 0.2, 0.2), on_click = Msg.Clicked)
+        label("{state.clicks} clicks", 20.0, 80.0, color = Color(0.0, 0.0, 0.0))
+    }
+    [Window("log", "Log", log, Msg.Close, width = 200.0, height = 150.0)]
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    heard = state.heard.append(match message {
+        Msg.Open => "open"
+        Msg.Close => "close"
+        Msg.Clicked => "clicked"
+        Msg.Down { at } => "down {at.x} {at.y}"
+    })
+    next = match message {
+        Msg.Open => state.with(log_open = true)
+        Msg.Close => state.with(log_open = false)
+        Msg.Clicked => state.with(clicks = state.clicks + 1)
+        _ => state
+    }
+    Step(next.with(heard = heard), [])
+}
+
+app = App(State(false, 0, []), draw, update, width = 400, height = 300, on_pointer_down = Msg.Down, windows = windows)
+
+fun real(app: App<State, Msg>) {
+    opened = app.test().click(20.0, 20.0)
+    fun told(w: Window<Msg>) -> String {
+        "{w.id} {w.title} {w.width}"
+    }
+    print(opened.windows().map(told))
+    clicked = opened.click_in("log", 30.0, 30.0).click_in("log", 5.0, 5.0)
+    print(clicked.state.clicks)
+    closed = clicked.close_window("log")
+    print(closed.windows().length())
+    print(closed.state.heard)
+}
+
+fun panelled(app: App<State, Msg>) {
+    opened = app.test(panels = true).click(20.0, 20.0)
+    // The panel at 24, 24: its content from y 56.
+    clicked = opened.click(24.0 + 30.0, 56.0 + 30.0)
+    print(clicked.state.clicks)
+    // Moved by its title bar.
+    moved = clicked.click(60.0, 30.0).pointer_move(160.0, 130.0).pointer_up(160.0, 130.0)
+    again = moved.click(124.0 + 30.0, 156.0 + 30.0)
+    print(again.state.clicks)
+    // Its close button.
+    closed = again.click(124.0 + 200.0 - 16.0, 140.0)
+    print(closed.windows().length())
+    print(closed.state.heard)
+    // The panel's frame and title over the main scene.
+    print(again.scene().items.length())
+}
+
+real(app)
+panelled(app)

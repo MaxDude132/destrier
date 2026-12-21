@@ -195,6 +195,119 @@ fun send(request: Request) -> Response ! HttpError {
     }
 }
 
+// An answer whose body is read as it comes, from `stream`: its status and
+// headers are there at once, and `chunks()` or `lines()` give the body
+// while the server is still sending it. Read one of them once; leaving the
+// body unread (dropping the answer) stops the transfer.
+class Streamed {
+    url: String
+    status: Int
+    reason: String
+    headers: Map<String, String>
+    // The runtime's pieces of the body (see `piece_of`).
+    pieces: Generator<Bytes>
+
+    // The body's bytes in pieces as they arrive. When the connection breaks
+    // before the end, the last item is the failure.
+    fun chunks() -> Generator<Bytes ! HttpError> {
+        url = self.url
+        fun item(piece: Bytes) -> Bytes ! HttpError {
+            piece_of(url, piece)
+        }
+        self.pieces.map(item)
+    }
+
+    // The body's lines as they arrive, without their line breaks ("\n" or
+    // "\r\n"), for line-based streams such as server-sent events or JSON
+    // lines. When the connection breaks before the end, or a line is not
+    // UTF-8, that item is the failure.
+    fun lines() -> Generator<String ! HttpError> {
+        url = self.url
+        fun item(piece: Bytes) -> String ! HttpError {
+            line = piece_of(url, piece)!
+            match line.to_text() {
+                Failure(error) => fail HttpError(url, none, "a line is {error}", none)
+                text => text
+            }
+        }
+        piece_lines(self.pieces).map(item)
+    }
+
+    // The value of a header, by its name in any case.
+    fun header(name: String) -> String? {
+        self.headers.get(name.lowercase())
+    }
+}
+
+// Makes a request and gives its answer as soon as its head arrives, the body
+// to be read as it comes: for long downloads, server-sent events, or APIs
+// that send their answer bit by bit.
+//
+//     answer = stream(Request.get("https://example.com/events"))!
+//     for line in answer.lines() {
+//         print(line!)
+//     }
+//
+// It fails like `send` when no answer comes or its status is 400 or more
+// (`HttpError.body` then holds the whole body). The request's `timeout` is
+// the longest wait for the connection, and then for each next piece of the
+// body. Like `send`, GET and HEAD count as reads of the URL, every other
+// method as a write.
+fun stream(request: Request) -> Streamed ! HttpError {
+    url = request.url
+    pieces = http_stream(
+        request.method.uppercase(),
+        url,
+        header_text(request.headers),
+        request.body,
+        milliseconds(request.timeout),
+    )
+    // Held in the answer, which reads the head first, then the rest.
+    started = Streamed(url, 0, "", Map(), pieces)
+    head = match finish(url, http_head(url, started.pieces)) {
+        Failure(error) => {
+            // A status of 400 or more: the failure holds the whole body.
+            error.status? {
+                fun add(body: Bytes, piece: Bytes) -> Bytes {
+                    body + piece.slice(1, piece.length())
+                }
+                fail error.with(body = started.pieces.fold("".to_bytes(), add))
+            }
+            fail error
+        }
+        head => head
+    }
+    started.with(status = head.status, reason = head.reason, headers = head.headers)
+}
+
+// GET into a file: the body is written to `path` as it arrives, never held
+// whole in memory. Gives the answer with an empty body; fails like `get`
+// (the file may then hold part of the body).
+fun download(
+    url: String,
+    path: String,
+    headers: Map<String, String> = Map(),
+    timeout: Duration = Duration.of_seconds(30),
+) -> Response ! HttpError {
+    nothing = "".to_bytes()
+    answer = http_download("GET", url, header_text(headers), nothing, milliseconds(timeout), path)
+    finish(url, answer)
+}
+
+// A piece the runtime gives: "d" and bytes of the body, or "e" and why the
+// transfer broke.
+private fun piece_of(url: String, piece: Bytes) -> Bytes ! HttpError {
+    rest = piece.slice(1, piece.length())
+    if piece.slice(0, 1) == "e".to_bytes() {
+        message = match rest.to_text() {
+            Failure(_) => "the transfer broke"
+            text => text
+        }
+        fail HttpError(url, none, message, none)
+    }
+    rest
+}
+
 // A client for many requests: it keeps its connections open from one
 // request to the next, so requests to the same server do not connect (and
 // shake hands for TLS) again. Open it in a `with` block, which closes its
@@ -280,6 +393,13 @@ class Client {
         } else {
             finish(url, client_write(self.number, method, url, headers, request.body, waited))
         }
+    }
+
+    // `stream`, with the client's base and headers (but a connection of
+    // its own).
+    fun stream(request: Request) -> Streamed ! HttpError {
+        merged = request.headers.entries().fold(self.headers, with_entry)
+        stream(request.with(url = self.full_url(request.url), headers = merged))
     }
 
     // `base` and the URL, when it starts with `/`.

@@ -1,0 +1,39 @@
+// Checking values, the same way in a server and in a page.
+//
+//     from validation import Invalid
+//
+//     class Signup {
+//         name: String
+//         age: Int
+//
+//         fun validate() -> Signup ! Invalid {
+//             if self.age < 13 {
+//                 fail Invalid("you must be 13 or older", field = "age")
+//             }
+//             self
+//         }
+//     }
+//
+// A server runs a body's `validate` before its handler and answers its
+// `Invalid` as a 422 list; a page calls it on what was typed, before it
+// sends anything. `server` passes `Invalid` on, so `from server import
+// Invalid` is the same class.
+
+// What a class's `fun validate() -> Self ! Invalid` fails with, when a
+// request body is well formed but not acceptable.
+//
+// A handler or dependency may fail with it too, for any of its parameters:
+// the answer is the same 422 list a body's problems get.
+class Invalid {
+    message: String
+    // The field or parameter at fault, if one is.
+    field: String = ""
+    // "path", "query", "header", "cookie" or "body"; left empty, it is
+    // where the parameter named by `field` is read from: "body" for any
+    // other field, "request" when no field is named.
+    location: String = ""
+
+    fun status() -> Int {
+        422
+    }
+}

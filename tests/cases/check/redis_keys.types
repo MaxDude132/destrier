@@ -50,6 +50,8 @@ class Inbox
   fun items() -> List<Message> ! redis.RedisError
   fun take(count: Int) -> List<Message> ! redis.RedisError
   fun size() -> Int ! redis.RedisError
+  fun wait_pop(timeout: time.Duration) -> Message? ! redis.RedisError
+    found: String
   fun forget() -> Unit ! redis.RedisError
   fun expire(after: time.Duration) -> Unit ! redis.RedisError
   fun exists() -> Bool ! redis.RedisError
