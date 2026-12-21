@@ -7119,6 +7119,24 @@ static bool graphics_fire_notices(void) {
 static int32_t graphics_notice_wait(void) {
     return -1;
 }
+// (An Android program that is not an app has no notifications.)
+#if defined(__ANDROID__) && !defined(DESTRIER_ANDROID_APP)
+static void graphics_desktop_notify(const char *id, long long at, const char *title,
+                                    const char *body) {
+    (void)id;
+    (void)at;
+    (void)title;
+    (void)body;
+}
+static void graphics_desktop_unnotify(const char *id) {
+    (void)id;
+}
+static int graphics_desktop_allowed(long long number, bool ask) {
+    (void)number;
+    (void)ask;
+    return 0;
+}
+#endif
 #endif
 
 // `notify_at`: shows `title` and `body` at `at` (nanoseconds since 1970),
