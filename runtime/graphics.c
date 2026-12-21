@@ -3559,6 +3559,18 @@ static void graphics_send(const char *given) {
     }
     char rewritten[256];
     const char *event = graphics_canvas_event(given, rewritten, sizeof rewritten);
+    // A drop ("drop x y" then its files): its place in art pixels.
+    char *dropped = NULL;
+    if (graphics_canvas.on && strncmp(given, "drop\n", 5) == 0) {
+        char *after = NULL;
+        double x = strtod(given + 5, &after);
+        double y = after != NULL && *after == '\n' ? strtod(after + 1, &after) : 0;
+        const char *files = after != NULL && *after == '\n' ? after + 1 : "";
+        graphics_canvas_point(&x, &y);
+        dropped = malloc(strlen(files) + 96);
+        sprintf(dropped, "drop\n%.9g\n%.9g\n%s", x, y, files);
+        event = dropped;
+    }
     graphics_sending++;
     String *argument = destrier_string_new(event, (int64_t)strlen(event));
     // The handler sets the next one while it runs: keep this one alive.
@@ -3583,6 +3595,7 @@ static void graphics_send(const char *given) {
     graphics_serve();
 #endif
     graphics_sending--;
+    free(dropped);
 }
 
 static void graphics_encode_last(double width, double height) {
@@ -3870,6 +3883,13 @@ typedef union SDLEvent {
         uint32_t window;
         int32_t first, second;
     } window;
+    struct {
+        uint32_t type, reserved;
+        uint64_t timestamp;
+        uint32_t window;
+        float x, y;
+        const char *source, *data;
+    } drop;
     uint8_t padding[128];
 } SDLEvent;
 
@@ -3901,6 +3921,12 @@ enum {
     SDL_EVENT_MOUSE_BUTTON_DOWN_TYPE = 0x401,
     SDL_EVENT_MOUSE_BUTTON_UP_TYPE = 0x402,
     SDL_EVENT_MOUSE_WHEEL_TYPE = 0x403,
+    // Files dropped on the window: a begin, a file each, then complete
+    // (where they were let go).
+    SDL_EVENT_DROP_FILE_TYPE = 0x1000,
+    SDL_EVENT_DROP_BEGIN_TYPE = 0x1002,
+    SDL_EVENT_DROP_COMPLETE_TYPE = 0x1003,
+    SDL_EVENT_DROP_POSITION_TYPE = 0x1004,
     // Pushed by the runtime itself to wake the loop: answers from other
     // threads wait (graphics_answer_later).
     SDL_EVENT_USER_TYPE = 0x8000,
@@ -5014,6 +5040,113 @@ static void graphics_store(const char *key, int64_t key_length, const char *valu
         fprintf(stderr, "graphics: cannot save in %s: %s\n", graphics_data_folder, strerror(errno));
         unlink(temporary);
     }
+}
+
+// ----- Files given to the app (`on_drop`, file dialogs) --------------------------------
+
+// The file at `path` as the program reads given files (`picked_files`):
+// "name<TAB>path<TAB>base64" (tabs and line breaks in the name and path made
+// spaces). NULL when it cannot be read (a folder, a missing file).
+static char *graphics_file_line(const char *path) {
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) {
+        return NULL;
+    }
+    struct stat about;
+    if (fstat(fileno(file), &about) != 0 || !S_ISREG(about.st_mode)) {
+        fclose(file);
+        return NULL;
+    }
+    char chunk[65536];
+    size_t read;
+    char *gathered = NULL;
+    size_t length = 0;
+    while ((read = fread(chunk, 1, sizeof chunk, file)) > 0) {
+        gathered = realloc(gathered, length + read);
+        memcpy(gathered + length, chunk, read);
+        length += read;
+    }
+    fclose(file);
+    String *bytes = destrier_string_new(gathered != NULL ? gathered : "", (int64_t)length);
+    free(gathered);
+    String *encoded = destrier_bytes_to_base64(bytes, 0);
+    destrier_release(bytes);
+    const char *name = path;
+    for (const char *at = path; *at != '\0'; at++) {
+#ifdef DESTRIER_WINDOWS
+        if (*at == '/' || *at == '\\') {
+#else
+        if (*at == '/') {
+#endif
+            name = at + 1;
+        }
+    }
+    size_t path_length = strlen(path);
+    char *line = malloc(path_length * 2 + (size_t)encoded->length + 4);
+    size_t at = 0;
+    for (const char *from = name; *from != '\0'; from++) {
+        line[at++] = *from == '\t' || *from == '\n' || *from == '\r' ? ' ' : *from;
+    }
+    line[at++] = '\t';
+    for (const char *from = path; *from != '\0'; from++) {
+        line[at++] = *from == '\t' || *from == '\n' || *from == '\r' ? ' ' : *from;
+    }
+    line[at++] = '\t';
+    memcpy(line + at, encoded->bytes, (size_t)encoded->length);
+    at += (size_t)encoded->length;
+    line[at] = '\0';
+    destrier_release(encoded);
+    return line;
+}
+
+// The files of a drop, gathered until it is complete (paths, `\n` after
+// each).
+static char *graphics_dropped = NULL;
+static size_t graphics_dropped_length = 0;
+
+static void graphics_drop_add(const char *path) {
+    size_t length = strlen(path);
+    graphics_dropped = realloc(graphics_dropped, graphics_dropped_length + length + 2);
+    memcpy(graphics_dropped + graphics_dropped_length, path, length);
+    graphics_dropped_length += length;
+    graphics_dropped[graphics_dropped_length++] = '\n';
+    graphics_dropped[graphics_dropped_length] = '\0';
+}
+
+// Sends the drop of the files gathered, let go at `x`, `y` (logical
+// pixels): "drop x y", then a line per file that could be read.
+static void graphics_drop_send(double x, double y) {
+    if (graphics_dropped == NULL) {
+        return;
+    }
+    size_t room = 96;
+    char *event = malloc(room);
+    size_t length = (size_t)snprintf(event, room, "drop\n%.9g\n%.9g\n", x, y);
+    char *path = graphics_dropped;
+    bool first = true;
+    while (*path != '\0') {
+        char *end = strchr(path, '\n');
+        *end = '\0';
+        char *line = graphics_file_line(path);
+        if (line != NULL) {
+            size_t line_length = strlen(line);
+            event = realloc(event, length + line_length + 2);
+            if (!first) {
+                event[length++] = '\n';
+            }
+            memcpy(event + length, line, line_length);
+            length += line_length;
+            event[length] = '\0';
+            first = false;
+            free(line);
+        }
+        path = end + 1;
+    }
+    free(graphics_dropped);
+    graphics_dropped = NULL;
+    graphics_dropped_length = 0;
+    graphics_send(event);
+    free(event);
 }
 
 // ----- Timers (`after`, `App.every`) ------------------------------------------------
@@ -6956,6 +7089,23 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
         graphics_captured_time = 0;
         snprintf(event, sizeof event, "start\n%d\n%d", settings.width, settings.height);
         graphics_send(event);
+        // DESTRIER_DROP_CAPTURE: "x;y;path;path...", files dropped as the
+        // app starts (tests).
+        const char *dropping = getenv("DESTRIER_DROP_CAPTURE");
+        if (dropping != NULL && dropping[0] != '\0') {
+            char *copied = strdup(dropping);
+            char *rest = copied;
+            double drop_x = strtod(strsep(&rest, ";"), NULL);
+            double drop_y = rest != NULL ? strtod(strsep(&rest, ";"), NULL) : 0;
+            char *path;
+            while (rest != NULL && (path = strsep(&rest, ";")) != NULL) {
+                if (path[0] != '\0') {
+                    graphics_drop_add(path);
+                }
+            }
+            graphics_drop_send(drop_x, drop_y);
+            free(copied);
+        }
         const char *count = getenv("DESTRIER_GRAPHICS_FRAMES");
         int frames = count != NULL ? atoi(count) : 0;
         for (int index = 0; index < frames; index++) {
@@ -7065,6 +7215,7 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
     }
 #endif
     uint64_t last = sdl.GetTicksNS();
+    double drop_x = 0, drop_y = 0;
     bool running = true;
     bool changed = true;
     while (running) {
@@ -7209,6 +7360,30 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
                          happened.type == SDL_EVENT_MOUSE_BUTTON_DOWN_TYPE ? "pointer_down"
                                                                            : "pointer_up",
                          happened.button.x, happened.button.y, happened.button.button);
+                break;
+            case SDL_EVENT_DROP_BEGIN_TYPE:
+                free(graphics_dropped);
+                graphics_dropped = NULL;
+                graphics_dropped_length = 0;
+                break;
+            case SDL_EVENT_DROP_POSITION_TYPE:
+                drop_x = happened.drop.x;
+                drop_y = happened.drop.y;
+                break;
+            case SDL_EVENT_DROP_FILE_TYPE:
+                if (happened.drop.data != NULL) {
+                    graphics_drop_add(happened.drop.data);
+                }
+                break;
+            case SDL_EVENT_DROP_COMPLETE_TYPE:
+                // Where it was let go: the complete event's place, else the
+                // last seen while dragging.
+                if (happened.drop.x != 0 || happened.drop.y != 0) {
+                    drop_x = happened.drop.x;
+                    drop_y = happened.drop.y;
+                }
+                graphics_drop_send(drop_x, drop_y);
+                changed = true;
                 break;
             case SDL_EVENT_MOUSE_WHEEL_TYPE: {
                 // In pixels, as a browser gives them: positive `y` scrolls
