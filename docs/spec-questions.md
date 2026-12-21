@@ -2000,3 +2000,10 @@ Build step 5 (the thread pool) needed these.
     - **Runtime:** `runtime/images.c`, compiled into a program only when it calls `image_run` (it reuses graphics.c's stb_image when both are in). Not in pages.
     - **My readings, not asked:** a module of its own rather than methods on `server.Image` (any program can resize, and a server doesn't compile the image code unless it resizes); the names `fit`, `cover`, `resize`, `image_info`; `ImageError.status()` is 422.
     - **Test:** `tests/cases/run/images_resize.dst` (a sideways JPEG and a transparent PNG in base64; pixels checked by hand with Pillow).
+
+252. **Dialogs to open and save files.** Asked by Maxime on 2026-12-21. Built on 2026-12-21:
+    - **`open_files(done, kinds = [], many = false)`** and **`save_file(name, bytes, done)`**, in `graphics`, and in `browser` (passed on by `ui`, a window turning them into `graphics`'s). `done` gets the files chosen (`PickedFile`s read whole, none when cancelled), or whether the file was written.
+    - **In a window:** SDL's dialogs (the desktop portal or zenity on Linux, the system's on macOS and Windows), on the window, with one filter of the extensions given. A save is written to a file beside the one chosen, then renamed over it: whole or not at all. The answer comes on SDL's thread and wakes the loop.
+    - **In a page:** an `<input type="file">` clicked (browsers open it only during a click or a key, which is when an update's commands run), `cancel` answering none; a save is a download named `name` (`done(true)`: the browser gives no answer).
+    - **Not on phones:** none chosen, nothing saved, at once (Android's dialog gives `content://` addresses, not files; iOS has none in SDL).
+    - **Tests:** `AppTest.dialogs` (`dialogs_open()`), `choose_files(files)`, `confirm_save(saved)` (graphics; ui's answer the last update's), `tests/cases/run/graphics_files.dst`; `DESTRIER_OPEN_DIALOG` and `DESTRIER_SAVE_DIALOG` answer a captured app's dialogs (`tests/graphics.rs`). Checked in a real window on Linux (Xvfb), through SDL's zenity dialog with a stand-in zenity giving the paths.
