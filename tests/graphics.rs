@@ -2058,3 +2058,77 @@ App(0, view, update, on_drop = dropped).start()
         "notes.txt 11"
     );
 }
+
+#[test]
+fn a_window_opens_and_saves_files_through_dialogs() {
+    let work = work("dialogs");
+    std::fs::write(work.join("in.txt"), "hello").unwrap();
+    std::fs::write(
+        work.join("dialogs.dst"),
+        r##"from graphics import App, Scene, Step, scene, open_files, save_file, save
+from browser import PickedFile
+
+enum Msg {
+    Opened { files: List<PickedFile> }
+    Saved { done: Bool }
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    scene()
+}
+
+fun named(file: PickedFile) -> String {
+    "{file.name} {file.bytes.length()}"
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.Opened { files } => {
+            kept = save("opened", files.map(named).join(","))
+            Step(state + 1, [kept, save_file("out.txt", "saved text".to_bytes(), Msg.Saved)])
+        }
+        Msg.Saved { done } => Step(state + 1, [save("saved", if done { "yes" } else { "no" })])
+    }
+}
+
+fun opened(files: List<PickedFile>) -> Msg {
+    Msg.Opened(files)
+}
+
+App(0, draw, update, width = 20, height = 20, run = [open_files(opened, kinds = ["txt"], many = true)]).start()
+"##,
+    )
+    .unwrap();
+    let data = work.join("data");
+    let chosen = format!(
+        "{};{}",
+        work.join("in.txt").display(),
+        work.join("dialogs.dst").display()
+    );
+    let target = work.join("out.txt");
+    let variables = [
+        ("DESTRIER_APP_DATA", data.as_path()),
+        ("DESTRIER_OPEN_DIALOG", Path::new(&chosen)),
+        ("DESTRIER_SAVE_DIALOG", target.as_path()),
+    ];
+    if capture_with(&work, "dialogs.dst", 1, &variables).is_none() {
+        return;
+    }
+    let source = std::fs::read(work.join("dialogs.dst")).unwrap().len();
+    assert_eq!(
+        std::fs::read_to_string(data.join("opened")).unwrap(),
+        format!("in.txt 5,dialogs.dst {source}")
+    );
+    assert_eq!(std::fs::read_to_string(data.join("saved")).unwrap(), "yes");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "saved text");
+    // Cancelled: nothing chosen, nothing saved.
+    std::fs::remove_dir_all(&data).unwrap();
+    let empty = Path::new("");
+    let variables = [
+        ("DESTRIER_APP_DATA", data.as_path()),
+        ("DESTRIER_OPEN_DIALOG", empty),
+    ];
+    capture_with(&work, "dialogs.dst", 1, &variables).unwrap();
+    assert_eq!(std::fs::read_to_string(data.join("opened")).unwrap(), "");
+    assert_eq!(std::fs::read_to_string(data.join("saved")).unwrap(), "no");
+}

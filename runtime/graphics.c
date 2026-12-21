@@ -3974,6 +3974,14 @@ static struct {
     // On Android: the activity, and the thread's JNI environment.
     void *(*GetAndroidJNIEnv)(void);
     void *(*GetAndroidActivity)(void);
+    // The system's file dialogs (`open_files`, `save_file`): the callback
+    // gets the paths chosen (none: cancelled; NULL: failed).
+    void (*ShowOpenFileDialog)(void (*done)(void *data, const char *const *files, int filter),
+                               void *data, SDLWindow *window, const void *filters, int count,
+                               const char *start, bool many);
+    void (*ShowSaveFileDialog)(void (*done)(void *data, const char *const *files, int filter),
+                               void *data, SDLWindow *window, const void *filters, int count,
+                               const char *start);
 } sdl;
 
 // Whether the app runs on a phone (Android, iOS): one full-screen window,
@@ -4132,6 +4140,8 @@ static void graphics_load_sdl(void) {
     *(void **)&sdl.PushEvent = dlsym(library, "SDL_PushEvent");
     *(void **)&sdl.GetAndroidJNIEnv = dlsym(library, "SDL_GetAndroidJNIEnv");
     *(void **)&sdl.GetAndroidActivity = dlsym(library, "SDL_GetAndroidActivity");
+    *(void **)&sdl.ShowOpenFileDialog = dlsym(library, "SDL_ShowOpenFileDialog");
+    *(void **)&sdl.ShowSaveFileDialog = dlsym(library, "SDL_ShowSaveFileDialog");
 }
 
 static void graphics_load_wgpu(void) {
@@ -7152,6 +7162,167 @@ static void graphics_remove_secret(const char *key, size_t key_length) {
 #endif
 }
 
+// ----- File dialogs (`open_files`, `save_file`) -------------------------------------
+//
+// SDL's dialogs: the portal's or GTK's (zenity) on Linux, the system's on
+// macOS and Windows. The answer comes later, maybe from another thread, as an
+// "opened_files number" event with a line per file read (see
+// graphics_file_line), or "saved_file number 0/1". With DESTRIER_OPEN_DIALOG
+// or DESTRIER_SAVE_DIALOG set, they answer instead (tests): the paths chosen
+// to open ("path;path..."), the path to save to; unset or empty, cancelled.
+
+typedef struct GraphicsDialog {
+    long long number;
+    bool saving;
+    // What to save (a copy: the answer may come on another thread).
+    char *bytes;
+    size_t length;
+} GraphicsDialog;
+
+// The answer to an open dialog from its paths (NULL or none: cancelled).
+static char *graphics_opened_event(long long number, const char *const *files) {
+    size_t length = 0;
+    char *event = malloc(64);
+    length = (size_t)snprintf(event, 64, "opened_files\n%lld\n", number);
+    bool first = true;
+    for (size_t index = 0; files != NULL && files[index] != NULL; index++) {
+        char *line = graphics_file_line(files[index]);
+        if (line == NULL) {
+            continue;
+        }
+        size_t line_length = strlen(line);
+        event = realloc(event, length + line_length + 2);
+        if (!first) {
+            event[length++] = '\n';
+        }
+        memcpy(event + length, line, line_length);
+        length += line_length;
+        event[length] = '\0';
+        first = false;
+        free(line);
+    }
+    return event;
+}
+
+// Writes the dialog's bytes to `path`, whole or not at all; gives whether
+// it did.
+static bool graphics_save_bytes(const GraphicsDialog *dialog, const char *path) {
+    char temporary[PATH_MAX];
+    snprintf(temporary, sizeof temporary, "%s.saving", path);
+    FILE *file = fopen(temporary, "wb");
+    if (file == NULL) {
+        return false;
+    }
+    bool written = fwrite(dialog->bytes, 1, dialog->length, file) == dialog->length;
+    written = fclose(file) == 0 && written;
+#ifdef DESTRIER_WINDOWS
+    // rename does not replace a file on Windows.
+    if (written) {
+        unlink(path);
+    }
+#endif
+    if (!written || rename(temporary, path) != 0) {
+        unlink(temporary);
+        return false;
+    }
+    return true;
+}
+
+static char *graphics_dialog_event(GraphicsDialog *dialog, const char *const *files) {
+    if (!dialog->saving) {
+        return graphics_opened_event(dialog->number, files);
+    }
+    bool saved = files != NULL && files[0] != NULL && graphics_save_bytes(dialog, files[0]);
+    char *event = malloc(64);
+    snprintf(event, 64, "saved_file\n%lld\n%d", dialog->number, saved ? 1 : 0);
+    return event;
+}
+
+static void graphics_dialog_done(void *data, const char *const *files, int filter) {
+    (void)filter;
+    GraphicsDialog *dialog = data;
+    char *event = graphics_dialog_event(dialog, files);
+    free(dialog->bytes);
+    free(dialog);
+    graphics_answer_later(event);
+}
+
+// Shows a dialog: to open files (`kinds`, extensions by ","; `many`), or
+// to save `bytes` (as `name`).
+static void graphics_dialog(long long number, bool saving, const char *given, size_t given_length,
+                            const char *value, size_t value_length) {
+    GraphicsDialog *dialog = malloc(sizeof(GraphicsDialog));
+    dialog->number = number;
+    dialog->saving = saving;
+    dialog->bytes = NULL;
+    dialog->length = 0;
+    char *text = strndup(given, given_length);
+    bool many = false;
+    if (saving) {
+        String *encoded = destrier_string_new(value, (int64_t)value_length);
+        String *bytes = destrier_bytes_from_base64(encoded);
+        destrier_release(encoded);
+        if (bytes != NULL) {
+            dialog->length = (size_t)bytes->length;
+            dialog->bytes = malloc(dialog->length + 1);
+            memcpy(dialog->bytes, bytes->bytes, dialog->length);
+            destrier_release(bytes);
+        }
+    } else {
+        many = value_length > 0 && value[0] == '1';
+    }
+    const char *opens = getenv("DESTRIER_OPEN_DIALOG");
+    const char *saves = getenv("DESTRIER_SAVE_DIALOG");
+    const char *answers = opens == NULL && saves == NULL ? NULL : saving ? saves : opens;
+    bool tested = opens != NULL || saves != NULL;
+    bool can = !graphics_phone && graphics_window != NULL && sdl.ShowOpenFileDialog != NULL &&
+               sdl.ShowSaveFileDialog != NULL;
+    if (tested || !can) {
+        // Tests, and where there is no dialog: answered at once.
+        char *copied = strdup(answers != NULL ? answers : "");
+        const char *files[64];
+        size_t count = 0;
+        char *rest = copied;
+        char *path;
+        while (rest != NULL && count < 63 && (path = strsep(&rest, ";")) != NULL) {
+            if (path[0] != '\0') {
+                files[count++] = path;
+            }
+        }
+        files[count] = NULL;
+        char *event = graphics_dialog_event(dialog, files);
+        free(dialog->bytes);
+        free(dialog);
+        free(copied);
+        free(text);
+        if (graphics_window_open) {
+            graphics_answer_later(event);
+        } else {
+            graphics_send(event);
+            free(event);
+        }
+        return;
+    }
+    if (saving) {
+        sdl.ShowSaveFileDialog(graphics_dialog_done, dialog, graphics_window, NULL, 0, text);
+    } else {
+        // One filter of the extensions given ("png;jpg"); none: any file.
+        struct {
+            const char *name, *pattern;
+        } filter = {"Files", text};
+        for (char *at = text; *at != '\0'; at++) {
+            if (*at == ',') {
+                *at = ';';
+            }
+        }
+        sdl.ShowOpenFileDialog(graphics_dialog_done, dialog, graphics_window,
+                               text[0] != '\0' ? &filter : NULL, text[0] != '\0' ? 1 : 0, NULL,
+                               many);
+    }
+    // SDL copies the filters and the start before the dialog returns.
+    free(text);
+}
+
 // ----- Websockets (`open_socket`) ----------------------------------------------------
 //
 // An app's sockets go through the runtime's websocket client
@@ -7426,6 +7597,9 @@ static void graphics_serve(void) {
                     int rect[4] = {(int)area[0], (int)area[1], (int)area[2], (int)area[3]};
                     sdl.SetTextInputArea(graphics_window, rect, (int)area[4]);
                 }
+            } else if (strcmp(kind, "open_files") == 0 || strcmp(kind, "save_file") == 0) {
+                graphics_dialog(number, strcmp(kind, "save_file") == 0, key, (size_t)key_length,
+                                value, (size_t)value_length);
             } else if (strcmp(kind, "open") == 0) {
                 graphics_open_url(key, (size_t)key_length);
             } else if (strcmp(kind, "access") == 0) {
