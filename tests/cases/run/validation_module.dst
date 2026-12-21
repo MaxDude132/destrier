@@ -1,0 +1,29 @@
+// `Invalid` comes from `validation`; `server` passes on the same class.
+from validation import Invalid
+from server import Invalid as ServerInvalid
+
+class Signup {
+    age: Int
+
+    fun validate() -> Signup ! Invalid {
+        if self.age < 13 {
+            fail Invalid("too young", field = "age")
+        }
+        self
+    }
+}
+
+fun check(age: Int) -> String {
+    match Signup(age).validate() {
+        Failure(problem) => "{problem.field}: {problem.message} ({problem.status()})"
+        good => "ok {good.age}"
+    }
+}
+
+fun same() -> ServerInvalid {
+    Invalid("same class")
+}
+
+print(check(20))
+print(check(9))
+print(same().message)
