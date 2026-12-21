@@ -820,6 +820,7 @@ int res_query(const char *name, int class, int type, unsigned char *answer, int 
 #endif
 #endif
 
+#if !defined(DESTRIER_ANDROID) && !defined(DESTRIER_WEB)
 // A DNS name at `at` of an answer (compressed names followed), into `out`;
 // the position after it, or 0 when the answer is broken.
 static size_t srv_dns_name(const unsigned char *answer, size_t length, size_t at, Text *out) {
@@ -863,6 +864,7 @@ static bool srv_in_domain(const char *host, const char *domain) {
            strncasecmp(host + host_length - domain_length, domain, domain_length) == 0 &&
            host[host_length - domain_length - 1] == '.';
 }
+#endif
 
 // The servers ("host:port,host:port") and the TXT options of `name`, or
 // why not.
@@ -875,6 +877,12 @@ static char *srv_lookup(const char *name, char **hosts, char **options) {
                            "(cluster0.example.com)", name);
     }
     const char *domain = dot + 1;
+#if defined(DESTRIER_ANDROID) || defined(DESTRIER_WEB)
+    // No DNS resolver to ask for SRV records here.
+    (void)domain;
+    return text_format("mongodb+srv:// URLs are not supported here: give the servers' "
+                       "addresses with mongodb://host1,host2/name?tls=true");
+#else
 #if defined(DESTRIER_WINDOWS)
     char *query = text_format("_mongodb._tcp.%s", name);
     PDNS_RECORD records = NULL;
@@ -915,10 +923,6 @@ static char *srv_lookup(const char *name, char **hosts, char **options) {
         *options = text.bytes;
     }
     free(query);
-#elif defined(DESTRIER_ANDROID) || defined(DESTRIER_WEB)
-    (void)domain;
-    return text_format("mongodb+srv:// URLs are not supported here: give the servers' "
-                       "addresses with mongodb://host1,host2/name?tls=true");
 #else
     unsigned char answer[8192];
     char *query = text_format("_mongodb._tcp.%s", name);
@@ -1020,6 +1024,7 @@ static char *srv_lookup(const char *name, char **hosts, char **options) {
     }
     *hosts = found.bytes;
     return NULL;
+#endif
 }
 
 // The servers and options of `name`, looked up at most once a minute.
