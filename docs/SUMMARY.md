@@ -25,6 +25,7 @@
   - [Files and paths](library/files-and-paths.md)
   - [Random numbers and time](library/random-and-time.md)
   - [JSON](library/json.md)
+  - [Validation](library/validation.md)
   - [HTTP requests](library/http.md)
   - [System](library/system.md)
   - [Logging](library/log.md)

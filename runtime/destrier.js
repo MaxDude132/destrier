@@ -541,10 +541,17 @@ function programUrl(url) {
   return path + query + fragment;
 }
 
-// Whether a route's path (`/blog/{slug}`) matches a URL's path.
+// Whether a route's path (`/blog/{slug}`) matches a URL's path. A last
+// `{name...}` takes the rest of the path, one part or more.
 function fits(route, pathname) {
-  const wanted = route.split("/").filter((piece) => piece !== "");
-  const given = pathname.split("/").filter((piece) => piece !== "");
+  let wanted = route.split("/").filter((piece) => piece !== "");
+  let given = pathname.split("/").filter((piece) => piece !== "");
+  const last = wanted[wanted.length - 1];
+  if (last !== undefined && last.startsWith("{") && last.endsWith("...}")) {
+    if (given.length < wanted.length) return false;
+    given = given.slice(0, wanted.length - 1);
+    wanted = wanted.slice(0, -1);
+  }
   if (wanted.length !== given.length) return false;
   return wanted.every(
     (piece, index) => (piece.startsWith("{") && piece.endsWith("}")) || piece === decoded(given[index]),

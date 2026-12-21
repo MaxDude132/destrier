@@ -153,7 +153,7 @@ pub fn document(
             answer["content"] = content;
         }
         responses.insert(status.to_string(), answer);
-        // `server.Invalid` is answered as the 422 list, like the request's
+        // `validation.Invalid` is answered as the 422 list, like the request's
         // own problems.
         let fails_invalid = placed
             .dependency_errors
@@ -317,7 +317,7 @@ pub fn document(
     document.to_string()
 }
 
-const INVALID: &str = "server.Invalid";
+const INVALID: &str = "validation.Invalid";
 
 fn short(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)

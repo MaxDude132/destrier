@@ -41,7 +41,7 @@ pub const BUILT_IN_NAMES: [&str; 4] = ["Pair", "Pointer", "ForeignError", "TextE
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 25] = [
+const LIBRARY: [(&str, &str); 26] = [
     ("admin", include_str!("../library/admin.dst")),
     ("bignum", include_str!("../library/bignum.dst")),
     ("browser", include_str!("../library/browser.dst")),
@@ -67,6 +67,7 @@ const LIBRARY: [(&str, &str); 25] = [
     ("time", include_str!("../library/time.dst")),
     ("ui", include_str!("../library/ui.dst")),
     ("uuid", include_str!("../library/uuid.dst")),
+    ("validation", include_str!("../library/validation.dst")),
 ];
 
 /// Functions of library modules that the compiler provides itself, by
@@ -101,6 +102,10 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 28] = [
             "http_close",
             "client_read",
             "client_write",
+            "http_stream",
+            "http_head",
+            "http_download",
+            "piece_lines",
             "socket_run",
             "socket_messages",
         ],
@@ -145,7 +150,16 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 28] = [
     ("files", &FILE_FUNCTIONS, false),
     ("files", &["temporary_folder_path"], true),
     ("system", &SYSTEM_FUNCTIONS, false),
-    ("system", &["process_run"], true),
+    (
+        "system",
+        &[
+            "process_run",
+            "process_start",
+            "process_control",
+            "process_lines",
+        ],
+        true,
+    ),
     ("random", &["system_seed"], true),
     ("regex", &["regex_run", "regex_error", "regex_names"], true),
     ("security", &["security_run"], true),
