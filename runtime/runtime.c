@@ -15447,6 +15447,44 @@ String *destrier_process_control(int64_t number_word, String *operation, String 
 }
 #endif
 
+#ifdef DESTRIER_WEB
+// The one part of `security` a page has: `uuid.Uuid`'s random and
+// time-ordered UUIDs, from the browser's random bytes (WASI `random_get`,
+// crypto.getRandomValues), answered as runtime/security.c answers them.
+String *destrier_security_run(String *operation, String *arguments) {
+    if (strcmp(operation->bytes, "uuid") != 0) {
+        return string_from_c("5:error36:not available in the browser: security");
+    }
+    unsigned char bytes[16];
+    if (getentropy(bytes, sizeof bytes) != 0) {
+        return string_from_c("5:error15:no random bytes");
+    }
+    bool time_ordered = arguments->length == 3 && arguments->bytes[2] == '7';
+    if (time_ordered) {
+        struct timespec now;
+        clock_gettime(CLOCK_REALTIME, &now);
+        uint64_t milliseconds = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+        for (int index = 0; index < 6; index++) {
+            bytes[index] = (unsigned char)(milliseconds >> (40 - 8 * index));
+        }
+    }
+    bytes[6] = (unsigned char)((bytes[6] & 0x0F) | (time_ordered ? 0x70 : 0x40));
+    bytes[8] = (unsigned char)((bytes[8] & 0x3F) | 0x80);
+    static const char digits[] = "0123456789abcdef";
+    char answer[8 + 36 + 1] = "2:ok36:";
+    int to = 7;
+    for (int from = 0; from < 16; from++) {
+        if (from == 4 || from == 6 || from == 8 || from == 10) {
+            answer[to++] = '-';
+        }
+        answer[to++] = digits[bytes[from] >> 4];
+        answer[to++] = digits[bytes[from] & 15];
+    }
+    answer[to] = '\0';
+    return string_from_c(answer);
+}
+#endif
+
 // A program with an admin: the script adding an account, run instead of the
 // program for `./app admin user add <name>`.
 static void (*admin_script)(void);

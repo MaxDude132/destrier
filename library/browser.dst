@@ -2736,10 +2736,22 @@ fun location_of(url: String) -> Location {
 
 // The `{name}` values of a URL's path (percent-encoded, as in a URL) that
 // fits a route's path, decoded; none when it does not fit. Empty segments
-// (`//`, a final `/`) are ignored.
+// (`//`, a final `/`) are ignored. A last part `{name...}` (a view's
+// `List<String>`) takes the rest of the path, one segment or more, joined by
+// `/` and left encoded, so an encoded `/` stays inside its part.
 fun route_params(route: String, path: String) -> Map<String, String>? {
     wanted = route.split("/").filter(has_text)
     given = path.split("/").filter(has_text)
+    last = wanted.last() ?? ""
+    if last.starts_with("\{") && last.ends_with("...}") {
+        fixed = wanted.length() - 1
+        if given.length() <= fixed {
+            return none
+        }
+        found = fill_params(wanted.take(fixed), given.take(fixed), 0, Map())?
+        rest = given.skip(fixed).join("/")
+        return found.with(last.slice(1, last.length() - 4), rest)
+    }
     if wanted.length() != given.length() {
         return none
     }

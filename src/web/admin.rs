@@ -1465,7 +1465,7 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
     fn table(&mut self, table: &TableSpec) {
         let server = self.n(&self.server.clone());
         let signed_in = self.n("server.SignedIn");
-        let invalid = self.n("server.Invalid");
+        let invalid = self.n("validation.Invalid");
         let sql_error = self.n("sql.SqlError");
         let administrator = self.n("admin.Administrator");
         let class = self.n(&table.class);

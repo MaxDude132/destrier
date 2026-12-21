@@ -69,6 +69,7 @@ const LIBRARY: [(&str, &str); 27] = [
     ("time", include_str!("../library/time.dst")),
     ("ui", include_str!("../library/ui.dst")),
     ("uuid", include_str!("../library/uuid.dst")),
+    ("validation", include_str!("../library/validation.dst")),
 ];
 
 /// Functions of library modules that the compiler provides itself, by
