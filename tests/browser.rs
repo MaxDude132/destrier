@@ -2554,10 +2554,15 @@ Page(0, view, update, run = [after(300, Msg.Tick)]).start()
     )
     .unwrap();
     // The first timer is command 0, and the first button is handler 0
-    // (issue #205): the click must not drop the timer.
+    // (issue #205): the click must not drop the timer. The second look is
+    // some 470 ms after the start, the second tick due at 600 ms: on a busy
+    // runner both may have come, so it only checks the timer kept ticking.
     let shown = page(&work, "ticks.dst", r#"[{"click": "0", "wait": 450}]"#);
     assert!(shown[0].contains("Ticks: 0"), "{shown:?}");
-    assert!(shown[1].contains("Ticks: 1"), "{shown:?}");
+    assert!(
+        shown[1].contains("Ticks: 1") || shown[1].contains("Ticks: 2"),
+        "{shown:?}"
+    );
 }
 
 #[test]
