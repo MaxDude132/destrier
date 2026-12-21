@@ -174,6 +174,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | A window takes its icon and language from the head; status and meta stay web-only | 2026-12-19 | [item 212](spec-questions.md#item-212) |
 | `dst` on Windows: MinGW-w64's GCC for programs, Windows releases and `install.ps1`; `--target windows` cross-builds; no databases or servers there yet | 2026-12-19 | [item 213](spec-questions.md#item-213) |
 | A type parameter hides only the types of its own file: classes named `A`, `B`, `T` no longer clash with `Pair` or library generics | 2026-12-21 | [item 249](spec-questions.md#item-249) |
-| Defaults on inner functions; the right sides of `\|\|` and `&&` and match guards narrow; lists and map values of different classes join; `Self` in shapes (`==` through shapes, different classes never equal); files pass on imports unless `private from` | 2026-12-21 | [item 250](spec-questions.md#item-250) |
+| Websocket client: `http.WebSocket`, and `open_socket`/`send_socket`/`close_socket` commands in pages and apps, sockets named by URL | 2026-12-21 | [item 250](spec-questions.md#item-250) |
+| Defaults on inner functions; the right sides of `\|\|` and `&&` and match guards narrow; lists and map values of different classes join; `Self` in shapes (`==` through shapes, different classes never equal); files pass on imports unless `private from` | 2026-12-21 | [item 251](spec-questions.md#item-251) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

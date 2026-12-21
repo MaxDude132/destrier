@@ -101,6 +101,8 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 28] = [
             "http_close",
             "client_read",
             "client_write",
+            "socket_run",
+            "socket_messages",
         ],
         true,
     ),
@@ -550,7 +552,7 @@ pub struct Loaded {
     pub library_imports: Vec<(String, Span)>,
 }
 
-/// What a module imports and so passes on to its users (spec item 250):
+/// What a module imports and so passes on to its users (spec item 251):
 /// the module that declares the name, the name it declares, and where. A
 /// module passes on every name it imports, under the name it binds it to,
 /// except those of a `private from ... import`; a library module passes on

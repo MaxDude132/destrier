@@ -1,4 +1,4 @@
-// Default values on a function declared inside another one (spec item 250):
+// Default values on a function declared inside another one (spec item 251):
 // the same rules as at the top level, and they can use the names around it.
 fun outer(base: Int, greeting: String) -> String {
     fun add(a: Int, b: Int = base, label: String = "sum") -> String {
