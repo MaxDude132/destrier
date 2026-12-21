@@ -1081,7 +1081,8 @@ fn links_and_back_change_the_page_without_loading_it() {
         &work,
         "routes.dst",
         r#"[{"link":"Hello"},{"link":"Home"},{"link":"2024"},{"back":true},{"back":true},{"forward":true},
-            {"click":"Open"},{"click":"Back"},{"link":"Notes"},{"link":"Elsewhere"},{"link":"Outside"}]"#,
+            {"click":"Open"},{"click":"Back"},{"link":"Notes"},{"link":"Guide"},{"link":"Home"},
+            {"link":"Elsewhere"},{"link":"Outside"}]"#,
     );
     let heading = |html: &String| {
         html.split("<h1>")
@@ -1112,6 +1113,11 @@ fn links_and_back_change_the_page_without_loading_it() {
             "Home",
             // A fragment of the same page: no new view, the browser scrolls.
             "at /#notes",
+            "Home",
+            // A `{path...}` route: the rest of the path, its `/` kept.
+            "at /docs/guide/start%20here",
+            "Docs: guide - start here",
+            "at /",
             "Home",
             // Not one of the page's URLs: the browser loads it.
             "load http://localhost:8000/elsewhere",
@@ -1163,6 +1169,23 @@ fn a_page_opened_at_a_deep_link_shows_that_route() {
     assert!(shown[0].contains("<h1>Post: a/b</h1>"), "{}", shown[0]);
     assert_eq!(shown[1], "at /");
     let shown = page_at(&work, "routes.dst", "[]", "/archive/abc");
+    assert_eq!(shown[0], "<div><h1>Not found</h1></div>");
+    // The rest of the path, each part decoded.
+    let shown = page_at(&work, "routes.dst", "[]", "/docs/a/b%20c/d%2Fe");
+    assert!(
+        shown[0].contains("<h1>Docs: a - b c - d/e</h1>"),
+        "{}",
+        shown[0]
+    );
+    // A Uuid part: a Uuid, or no match.
+    let shown = page_at(
+        &work,
+        "routes.dst",
+        "[]",
+        "/items/0190f5a8-7b3c-7d4e-8f00-123456789abc",
+    );
+    assert!(shown[0].contains("<h1>Item v7</h1>"), "{}", shown[0]);
+    let shown = page_at(&work, "routes.dst", "[]", "/items/not-a-uuid");
     assert_eq!(shown[0], "<div><h1>Not found</h1></div>");
 }
 
@@ -1490,7 +1513,13 @@ fn a_server_serves_a_page_with_routes_at_each_route() {
         .and_then(|port| port.parse().ok())
         .unwrap_or_else(|| panic!("no port in `{first}`"));
     // The page at its routes, a final `/` or not.
-    for path in ["/", "/blog/hello", "/blog/hello/", "/archive/2024?page=2"] {
+    for path in [
+        "/",
+        "/blog/hello",
+        "/blog/hello/",
+        "/archive/2024?page=2",
+        "/docs/a/b/c",
+    ] {
         let (status, body) = get_html(port, path);
         assert!(status.contains("200"), "{path}: {status}");
         assert!(
