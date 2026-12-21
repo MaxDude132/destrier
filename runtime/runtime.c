@@ -10960,6 +10960,12 @@ typedef struct Parker {
 } Parker;
 
 static int thread_count = 1;
+// The pool's queues and parkers: one per worker, the first for the script's
+// thread, and one more for Apple's main thread (`pool_main_slot`),
+// which runs the graphics module's window and its splits (issue #277). A
+// thread with a slot of its own is woken alone: two threads that shared one
+// parker took each other's wake-ups and slept for good.
+static int slot_count = 1;
 static Queue *queues;
 static Parker *parkers;
 static _Alignas(CACHE_LINE) _Atomic int64_t queued;
@@ -11043,8 +11049,8 @@ static void wake_one(void) {
     if (atomic_load(&sleepers) == 0) {
         return;
     }
-    for (int offset = 1; offset <= thread_count; offset++) {
-        Parker *parker = &parkers[(thread_index + offset) % thread_count];
+    for (int offset = 1; offset <= slot_count; offset++) {
+        Parker *parker = &parkers[(thread_index + offset) % slot_count];
         int32_t expected = 1;
         if (atomic_load(&parker->sleeping) == 1 &&
             atomic_compare_exchange_strong(&parker->sleeping, &expected, 0)) {
@@ -11117,8 +11123,8 @@ static void push_task(Block *block, int32_t node, bool eager) {
 // Tasks of blocks shallower than `least` (see `stack_depth`) are left
 // alone; INT64_MIN takes any.
 static bool find_task(Task *out, int64_t least) {
-    for (int offset = 0; offset < thread_count; offset++) {
-        int index = (thread_index + offset) % thread_count;
+    for (int offset = 0; offset < slot_count; offset++) {
+        int index = (thread_index + offset) % slot_count;
         Queue *queue = &queues[index];
         if (atomic_load_explicit(&queue->count, memory_order_relaxed) == 0) {
             continue;
@@ -11341,22 +11347,25 @@ static void start_pool(void) {
     if (count <= 0) {
         count = 1;
     }
-    if (count > MAXIMUM_THREADS) {
-        count = MAXIMUM_THREADS;
+    // One slot is kept for the main thread.
+    if (count > MAXIMUM_THREADS - 1) {
+        count = MAXIMUM_THREADS - 1;
     }
-    queues = aligned_alloc(CACHE_LINE, (size_t)count * sizeof(Queue));
-    parkers = aligned_alloc(CACHE_LINE, (size_t)count * sizeof(Parker));
+    long slots = count + 1;
+    queues = aligned_alloc(CACHE_LINE, (size_t)slots * sizeof(Queue));
+    parkers = aligned_alloc(CACHE_LINE, (size_t)slots * sizeof(Parker));
     if (queues == NULL || parkers == NULL) {
         out_of_memory();
     }
-    memset(queues, 0, (size_t)count * sizeof(Queue));
-    memset(parkers, 0, (size_t)count * sizeof(Parker));
-    for (long index = 0; index < count; index++) {
+    memset(queues, 0, (size_t)slots * sizeof(Queue));
+    memset(parkers, 0, (size_t)slots * sizeof(Parker));
+    for (long index = 0; index < slots; index++) {
         pthread_mutex_init(&queues[index].lock, NULL);
         pthread_mutex_init(&parkers[index].lock, NULL);
         pthread_cond_init(&parkers[index].condition, NULL);
     }
     thread_count = (int)count;
+    slot_count = (int)slots;
     // Every worker starts idle (and counted).
     atomic_store(&destrier_idle_threads, (int32_t)count - 1);
     pthread_attr_t attributes;
@@ -11382,6 +11391,16 @@ static inline void ensure_pool(void) {
         pthread_once(&pool_once, start_pool);
     }
 }
+
+#if defined(__APPLE__) && !defined(DESTRIER_WEB)
+// Gives the calling thread (Apple's main thread, which runs the jobs the
+// script hands it) the pool's last slot, apart from the script's thread,
+// whose slot it shared before.
+static void pool_main_slot(void) {
+    ensure_pool();
+    thread_index = slot_count - 1;
+}
+#endif
 
 // Below this many nanoseconds of work that could overlap, handing nodes to
 // other threads costs more than it gains.
@@ -13000,6 +13019,8 @@ static void serve_main_jobs(void) {
             void (*job)(void *) = main_job;
             void *data = main_job_data;
             pthread_mutex_unlock(&main_jobs_lock);
+            // The job may split its work on the pool (a window's layout).
+            pool_main_slot();
             job(data);
             pthread_mutex_lock(&main_jobs_lock);
             main_job_done = true;

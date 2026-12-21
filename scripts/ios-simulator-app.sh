@@ -36,7 +36,11 @@ if ! grep -q NSPrivacyAccessedAPICategoryFileTimestamp "$work/Tap.app/PrivacyInf
     exit 1
 fi
 xcrun simctl install "$device" "$work/Tap.app"
-xcrun simctl launch --stdout="$work/out.txt" --stderr="$work/err.txt" "$device" org.destrier.tap
+# Twelve pool threads, whatever the machine's cores: the window's layout
+# then splits across them, as on a Mac with many cores (issue #277: the main
+# thread slept for good, and the screen stayed black).
+SIMCTL_CHILD_DESTRIER_THREADS=12 \
+    xcrun simctl launch --stdout="$work/out.txt" --stderr="$work/err.txt" "$device" org.destrier.tap
 sleep 10
 mkdir -p target
 xcrun simctl io "$device" screenshot target/ios-app.png
@@ -52,23 +56,36 @@ if grep -q "graphics:" "$work/err.txt"; then
     echo "the app could not draw"
     exit 1
 fi
-# How many colors the screen shows, from a BMP copy (sips) read here.
+# How many colors the app's part of the screen shows, below the status bar
+# (whose clock and icons have colors of their own even on a black screen),
+# from a BMP copy (sips) read here.
 sips -s format bmp target/ios-app.png --out "$work/screen.bmp" > /dev/null
 colors=$(python3 - "$work/screen.bmp" <<'PYTHON'
 import struct, sys
 data = open(sys.argv[1], "rb").read()
 start = struct.unpack_from("<I", data, 10)[0]
+width, height = struct.unpack_from("<ii", data, 18)
 bits = struct.unpack_from("<H", data, 28)[0] // 8
-pixels = data[start:]
+stride = (width * bits + 3) // 4 * 4
+rows = abs(height)
 seen = set()
-for at in range(0, len(pixels) - bits, bits * 97):
-    seen.add(pixels[at:at + 3])
+# Rows from a twelfth of the way down (below the status bar, above the
+# first widgets) to near the bottom, top first.
+for row in range(rows // 12, rows * 19 // 20, 7):
+    stored = row if height < 0 else rows - 1 - row
+    line = start + stored * stride
+    for column in range(0, width, 7):
+        at = line + column * bits
+        seen.add(data[at:at + 3])
 print(len(seen))
 PYTHON
 )
-echo "colors on the screen: $colors"
+echo "colors below the status bar: $colors"
 if [ "$colors" -lt 3 ]; then
     echo "the app's screen is blank"
+    echo "the simulator's log:"
+    xcrun simctl spawn "$device" log show --last 1m --style compact \
+        --predicate 'process == "tap"' | tail -40
     exit 1
 fi
 xcrun simctl terminate "$device" org.destrier.tap || true
