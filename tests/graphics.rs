@@ -2003,7 +2003,11 @@ App(0, draw, update, width = 64, height = 64, windows = windows).start()
 fn files_dropped_on_a_window_are_read() {
     let work = work("drop");
     std::fs::write(work.join("notes.txt"), "first notes").unwrap();
-    std::fs::write(work.join("tab\tname.txt"), "x").unwrap();
+    // Windows allows no tab in a name: the tab case is left to the others.
+    let tabs = !cfg!(windows);
+    if tabs {
+        std::fs::write(work.join("tab\tname.txt"), "x").unwrap();
+    }
     std::fs::write(
         work.join("dropped.dst"),
         r##"from graphics import App, Scene, Step, Command, Dropped, scene, save
@@ -2042,13 +2046,15 @@ App(0, draw, update, width = 20, height = 20, on_drop = dropped).start()
     let notes = work.join("notes.txt");
     let tabbed = work.join("tab\tname.txt");
     // A folder and a missing file are left out.
-    let dropping = format!(
-        "12;7;{};{};{};{}",
+    let mut dropping = format!(
+        "12;7;{};{};{}",
         notes.display(),
         work.display(),
-        work.join("missing").display(),
-        tabbed.display()
+        work.join("missing").display()
     );
+    if tabs {
+        dropping.push_str(&format!(";{}", tabbed.display()));
+    }
     let variables = [
         ("DESTRIER_APP_DATA", data.as_path()),
         ("DESTRIER_DROP_CAPTURE", Path::new(&dropping)),
@@ -2056,13 +2062,17 @@ App(0, draw, update, width = 20, height = 20, on_drop = dropped).start()
     if capture_with(&work, "dropped.dst", 1, &variables).is_none() {
         return;
     }
+    let mut expected = format!("12.0 7.0\nnotes.txt|{}|11", notes.display());
+    if tabs {
+        // A tab in a name or path comes as a space (one line per file).
+        expected.push_str(&format!(
+            "\ntab name.txt|{}|1",
+            work.join("tab name.txt").display()
+        ));
+    }
     assert_eq!(
         std::fs::read_to_string(data.join("dropped")).unwrap(),
-        format!(
-            "12.0 7.0\nnotes.txt|{}|11\ntab name.txt|{}|1",
-            notes.display(),
-            work.join("tab name.txt").display()
-        )
+        expected
     );
 }
 
