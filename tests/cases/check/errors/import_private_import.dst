@@ -1,0 +1,4 @@
+// `private from` keeps an import to its file.
+from modules.passing.front import area
+
+print(area)

@@ -1,0 +1,8 @@
+error: `Self` is only known inside a shape
+ --> check/errors/self_outside_shape.dst:2:18
+  |
+2 | fun first(value: Self) -> Int {
+  |                  ^^^^ not in a shape
+  = help: `Self` stands for the value's own type in a shape: `type Equatable = { fun equals(other: Self) -> Bool }`; elsewhere, name the type
+
+1 error found in check/errors/self_outside_shape.dst
