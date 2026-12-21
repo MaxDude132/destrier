@@ -1,0 +1,8 @@
+error: `count` must be given every argument when it calls itself
+ --> check/errors/local_default_itself.dst:4:36
+  |
+4 |         if n <= 0 { 0 } else { 1 + count(n - step) }
+  |                                    ^^^^^^^^^^^^^^^ arguments left out
+  = help: a function declared inside a body cannot use its default values in its own body; pass them, or move `count` to the top level
+
+1 error found in check/errors/local_default_itself.dst
