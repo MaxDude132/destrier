@@ -1,0 +1,32 @@
+// A program's classes may take the names of the type parameters of the
+// built-in `Pair<A, B>` and of library generics (`json`'s `parse<T>`, the
+// `M` of ui): those parameters are declared in other files, so they hide
+// nothing here (spec item 249).
+from json import parse
+
+class A {
+    x: Int
+}
+
+class B {
+    y: Int
+}
+
+class T {
+    x: Int
+}
+
+class M {
+    y: Int
+}
+
+fun second_of<F>(pair: Pair<F, A>) -> A {
+    pair.second
+}
+
+pair = Pair(first = B(y = 2), second = A(x = 1))
+print(second_of(pair).x)
+print(pair.first.y)
+read = parse<T>("\{\"x\": 4}")!
+print(read.x)
+print(M(y = 5).y)
