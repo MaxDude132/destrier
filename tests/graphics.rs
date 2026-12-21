@@ -1741,7 +1741,10 @@ App(0, view, update, canvas = Size(40.0, 30.0)).start()
             white += usize::from(near(first, [255, 255, 255], 2));
             for (dx, dy) in [(23, 0), (0, 23), (23, 23), (11, 13)] {
                 let pixel = shot.at(art_x * 24 + dx, art_y * 24 + dy);
-                assert!(near(pixel, [first[0], first[1], first[2]], 2), "block {art_x},{art_y}");
+                assert!(
+                    near(pixel, [first[0], first[1], first[2]], 2),
+                    "block {art_x},{art_y}"
+                );
             }
         }
     }
