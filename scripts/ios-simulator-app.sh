@@ -69,8 +69,9 @@ bits = struct.unpack_from("<H", data, 28)[0] // 8
 stride = (width * bits + 3) // 4 * 4
 rows = abs(height)
 seen = set()
-# Rows from a sixth of the way down to near the bottom, top first.
-for row in range(rows // 6, rows * 19 // 20, 7):
+# Rows from a twelfth of the way down (below the status bar, above the
+# first widgets) to near the bottom, top first.
+for row in range(rows // 12, rows * 19 // 20, 7):
     stored = row if height < 0 else rows - 1 - row
     line = start + stored * stride
     for column in range(0, width, 7):
