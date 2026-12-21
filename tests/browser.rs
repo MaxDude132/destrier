@@ -2881,14 +2881,15 @@ fun update(ticks: Ticks, message: Msg) -> Step<Ticks, Msg> {
     Step(next, [title("ticks {next.count} done {next.done}")])
 }
 
-App(Ticks(), draw, update, every = timers, run = [after(300, Msg.Done)]).start()
+App(Ticks(), draw, update, every = timers, run = [after(1500, Msg.Done)]).start()
 "#,
     )
     .unwrap();
-    // Three ticks of 20 ms (well within 200 ms where timers are coarse,
-    // as on Windows), then none (the state stops asking); the
-    // `after` comes at 300 ms.
-    let shown = app(&work, "tick.dst", r#"[{"sleep": 200}, {"sleep": 300}]"#);
+    // Three ticks of 20 ms (well within 400 ms where timers are coarse,
+    // as on Windows), then none (the state stops asking); the `after` comes
+    // at 1.5 s, far enough past the first look that a busy runner starting
+    // the page late does not reach it first.
+    let shown = app(&work, "tick.dst", r#"[{"sleep": 400}, {"sleep": 1500}]"#);
     assert!(
         shown[1].starts_with("title ticks 3 done false |"),
         "{shown:?}"
