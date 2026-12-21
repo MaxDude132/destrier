@@ -635,7 +635,8 @@ impl Formatter<'_> {
                 let path: Vec<&str> = import.path.iter().map(|part| part.name.as_str()).collect();
                 group(concat(vec![
                     text(format!(
-                        "from {}{} import ",
+                        "{}from {}{} import ",
+                        if import.private { "private " } else { "" },
                         ".".repeat(import.level),
                         path.join(".")
                     )),
