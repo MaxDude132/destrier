@@ -352,6 +352,8 @@ gif, 2336 × 2336
 {"detail":[{"location":"body","field":"photo","message":"expected an image (PNG, JPEG, GIF, WebP or AVIF), found svg"}]}
 ```
 
+To keep a smaller copy, such as a thumbnail, read the upload's bytes and give them to the [`images`](images.md) module: `cover(read_bytes(form.photo.path)!, 200, 200)!` is a 200 × 200 picture of its middle, `fit(..., 1600, 1600)!` one no larger than 1600 pixels a side. PNG and JPEG uploads can be resized; `form.photo.only(["png", "jpeg"])!` refuses the others first.
+
 ### Limits
 
 Every file of a form is checked before the handler runs, against two settings of the server:

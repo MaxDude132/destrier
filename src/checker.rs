@@ -6180,6 +6180,13 @@ impl Checker {
                 ],
                 Type::String,
             ),
+            "image_run" => (
+                vec![
+                    ("request".to_string(), Type::String),
+                    ("image".to_string(), Type::Bytes),
+                ],
+                Type::Bytes,
+            ),
             "regex_names" => (
                 vec![("pattern".to_string(), Type::String)],
                 Type::List(Box::new(Type::String)),

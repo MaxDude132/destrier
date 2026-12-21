@@ -70,6 +70,10 @@ const WGPU_HEADER: &str = include_str!("../runtime/webgpu/wgpu.h");
 /// stb_image, which decodes the PNG and JPEG images apps draw, and cgltf,
 /// which reads their glTF models.
 const STB_IMAGE_HEADER: &str = include_str!("../runtime/stb/stb_image.h");
+/// The `images` module: resizing, and stb_image_write, which writes PNG and
+/// JPEG.
+const IMAGES_RUNTIME: &str = include_str!("../runtime/images.c");
+const STB_IMAGE_WRITE_HEADER: &str = include_str!("../runtime/stb/stb_image_write.h");
 const CGLTF_HEADER: &str = include_str!("../runtime/stb/cgltf.h");
 const STB_TRUETYPE_HEADER: &str = include_str!("../runtime/stb/stb_truetype.h");
 /// The sound module's mixer, and stb_vorbis, which decodes its Ogg files.
@@ -816,6 +820,8 @@ struct Uses {
     security: bool,
     mail: bool,
     redis: bool,
+    /// Images resized (`images` module): images.c with stb.
+    images: bool,
     graphics: bool,
     /// Sound commands passed along (an app's or a page's).
     sound: bool,
@@ -853,6 +859,7 @@ impl Uses {
                 .iter()
                 .any(|name| module.get_function(name).is_some()),
             mail: module.get_function("destrier_mail_run").is_some(),
+            images: module.get_function("destrier_image_run").is_some(),
             redis: [
                 "destrier_redis_run",
                 "destrier_redis_listen",
@@ -882,6 +889,7 @@ impl Uses {
             (self.security, 'c'),
             (self.mail, 'm'),
             (self.redis, 'r'),
+            (self.images, 'i'),
             (self.graphics, 'g'),
             (self.sound, 'a'),
             (self.sound_player, 'p'),
@@ -899,6 +907,7 @@ impl Uses {
             security: text.contains('c'),
             mail: text.contains('m'),
             redis: text.contains('r'),
+            images: text.contains('i'),
             graphics: text.contains('g'),
             sound: text.contains('a'),
             sound_player: text.contains('p'),
@@ -1273,6 +1282,16 @@ impl RuntimeSource {
         if uses.graphics {
             source.push_str("\n#include \"graphics.c\"\n");
             flags.push("-DDESTRIER_GRAPHICS".into());
+        }
+        // After graphics.c, whose stb_image it then uses.
+        if uses.images {
+            source.push_str("\n#include \"images.c\"\n");
+            parts.extend([
+                ("images.c", IMAGES_RUNTIME),
+                ("stb_image.h", STB_IMAGE_HEADER),
+                ("stb_image_write.h", STB_IMAGE_WRITE_HEADER),
+            ]);
+            flags.push("-DDESTRIER_IMAGES".into());
         }
         // Last: it ends with stb_vorbis, whose macros nothing after sees.
         if uses.sound {
@@ -2061,9 +2080,9 @@ pub const PAGE_SCRIPT: &str = include_str!("../runtime/destrier.js");
 
 /// The modules a page cannot use: they need files, a network server or the
 /// process (spec item: what runs in the browser).
-pub const NOT_IN_BROWSER: [&str; 12] = [
+pub const NOT_IN_BROWSER: [&str; 13] = [
     "files", "system", "sql", "server", "http", "security", "mail", "storage", "oauth", "log",
-    "hashing", "uuid",
+    "hashing", "uuid", "images",
 ];
 
 /// What a page's renderer gives for one path: the head's HTML (its title,

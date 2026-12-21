@@ -1524,6 +1524,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             "destrier_regex_error" => pointer_return.fn_type(&[pointer], false),
             "destrier_hash_run" => pointer_return.fn_type(&[pointer; 3], false),
+            "destrier_image_run" => pointer_return.fn_type(&[pointer; 2], false),
             "destrier_regex_run" => {
                 pointer_return.fn_type(&[pointer, pointer, i64_type, i64_type, pointer], false)
             }
