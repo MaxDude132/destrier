@@ -406,7 +406,7 @@ impl Generator {
                     )
                     .with_label("not a parameter")
                     .with_help(format!(
-                        "add `{name}: String` (or `Int`, `Float`, `Bool`) to the view's parameters"
+                        "add `{name}: String` (or `Int`, `Float`, `Bool`, `Uuid`) to the view's parameters"
                     )),
                 );
                 return None;
@@ -430,22 +430,67 @@ impl Generator {
         let mut url_query = Vec::new();
         let mut parameter_names = Vec::new();
         let mut good = true;
+        // A last part `{name}` taken as `List<String>`: the rest of the path,
+        // one part or more. Kept as `{name...}` in the path the browser and
+        // the server match.
+        let last_name = path
+            .split('/')
+            .rfind(|segment| !segment.is_empty())
+            .and_then(|last| last.strip_prefix('{'))
+            .and_then(|rest| rest.strip_suffix('}'));
+        let mut rest_part = None;
+        for (parameter, type_expression, _) in rest {
+            let name = short(&parameter.name);
+            if let Some((kind, optional, true)) = basic_kind(type_expression)
+                && names.iter().any(|part| part == name)
+            {
+                if Some(name) == last_name && kind == "string" && !optional {
+                    rest_part = Some(name.to_string());
+                } else {
+                    self.error(
+                            Diagnostic::error(
+                                format!("the path's `{{{name}}}` is one part"),
+                                type_expression.span,
+                            )
+                            .with_label("a list")
+                            .with_help("only the path's last part takes the rest of the path, as `List<String>`"),
+                        );
+                    return None;
+                }
+            }
+        }
+        let matched_path = match &rest_part {
+            Some(name) => format!(
+                "{}{{{name}...}}",
+                &path[..path.rfind(&format!("{{{name}}}")).unwrap_or(path.len())]
+            ),
+            None => path.clone(),
+        };
         for (parameter, type_expression, default) in rest {
             let name = short(&parameter.name).to_string();
             parameter_names.push(name.clone());
-            let Some((kind, optional, list)) =
-                basic_kind(type_expression).filter(|(kind, _, _)| *kind != "uuid")
-            else {
+            let Some((kind, optional, list)) = basic_kind(type_expression) else {
                 self.error(
                     Diagnostic::error(format!("a route's `{name}` is read from the URL"), type_expression.span)
                         .with_label("not a text, number or Bool")
-                        .with_help("a view's values are `String`, `Int`, `Float` or `Bool` (optional in the query); keep anything else in the page's state"),
+                        .with_help("a view's values are `String`, `Int`, `Float`, `Bool` or `Uuid` (optional in the query); keep anything else in the page's state"),
                 );
                 good = false;
                 continue;
             };
             let type_shown = type_text(type_expression);
             let in_path = names.contains(&name);
+            if rest_part.as_deref() == Some(name.as_str()) {
+                let decode = self.name("browser.url_decode");
+                let _ = writeln!(
+                    reads,
+                    "    {name} = (location.params.get(\"{}\") ?? \"\").split(\"/\").map({decode})",
+                    escape(&name)
+                );
+                url_parameters.push(format!("{name}: {type_shown}"));
+                call_arguments.push(format!("{name} = {name}"));
+                continue;
+            }
             if list || (in_path && (optional || default.is_some())) {
                 self.error(
                     Diagnostic::error(
@@ -458,7 +503,7 @@ impl Generator {
                     )
                     .with_label(if list { "a list" } else { "optional" })
                     .with_help(if list {
-                        "a route's values are one `String`, `Int`, `Float` or `Bool` each"
+                        "a route's values are one `String`, `Int`, `Float`, `Bool` or `Uuid` each; only the path's last part takes the rest of the path, as `List<String>`"
                     } else {
                         "a path part is one plain value; values that may be left out go in the query"
                     }),
@@ -466,9 +511,14 @@ impl Generator {
                 good = false;
                 continue;
             }
+            let uuid = if kind == "uuid" {
+                self.name("uuid.Uuid")
+            } else {
+                String::new()
+            };
             if in_path {
                 let given = format!("(location.params.get(\"{}\") ?? \"\")", escape(&name));
-                let _ = writeln!(reads, "    {name} = {}", convert(kind, &given));
+                let _ = writeln!(reads, "    {name} = {}", convert(kind, &given, &uuid));
                 url_parameters.push(format!("{name}: {type_shown}"));
             } else {
                 let absent = if optional {
@@ -500,7 +550,7 @@ impl Generator {
                     reads,
                     "    {name}: {type_shown} = match location.query.get(\"{}\") {{\n        none => {absent}\n        given => {}\n    }}",
                     escape(&name),
-                    convert(kind, "given"),
+                    convert(kind, "given", &uuid),
                 );
                 // In the URL: left out when none.
                 if optional || default.is_some() {
@@ -541,6 +591,10 @@ impl Generator {
                 .strip_prefix('{')
                 .and_then(|rest| rest.strip_suffix('}'))
             {
+                Some(name) if rest_part.as_deref() == Some(name) => {
+                    // Each part encoded, joined by `/`.
+                    let _ = write!(url_text, "{{{name}.map({part}).join(\"/\")}}");
+                }
                 Some(name) => {
                     let _ = write!(url_text, "{{{part}(\"{{{name}}}\")}}");
                 }
@@ -582,7 +636,7 @@ impl Generator {
         };
         Some((
             Written {
-                path: path.clone(),
+                path: matched_path,
                 function: wrapper_full,
                 state: state_shown,
                 message,
@@ -599,8 +653,11 @@ impl Generator {
 
 /// A text (`given`) read as a value of `kind`; `return none` when it is
 /// not one.
-fn convert(kind: &str, given: &str) -> String {
+fn convert(kind: &str, given: &str, uuid: &str) -> String {
     match kind {
+        "uuid" => format!(
+            "match {uuid}.parse({given}) {{\n        Failure(_) => return none\n        found => found\n    }}"
+        ),
         "int" => format!(
             "match {given}.to_int() {{\n        none => return none\n        found => found\n    }}"
         ),

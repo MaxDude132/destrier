@@ -19,6 +19,7 @@ from json import to_json, JsonError
 from time import Duration, now, Instant, Zone, Time, TimeError, Date, Weekday
 from files import read_bytes, write_file, create_folder
 from security import seal, unseal, random_token
+from validation import Invalid
 from i18n import best_language, language_code, Translations, Catalog
 from storage import Bucket, Folder, Media
 from uuid import Uuid
@@ -322,25 +323,6 @@ class SessionStore {
 // way, and passes what it gives; its failure is the response.
 fun depends<F>(dependency: F) -> F {
     dependency
-}
-
-// What a class's `fun validate(self) -> Self ! Invalid` fails with, when a
-// request body is well formed but not acceptable.
-//
-// A handler or dependency may fail with it too, for any of its parameters:
-// the answer is the same 422 list a body's problems get.
-class Invalid {
-    message: String
-    // The field or parameter at fault, if one is.
-    field: String = ""
-    // "path", "query", "header", "cookie" or "body"; left empty, it is
-    // where the parameter named by `field` is read from: "body" for any
-    // other field, "request" when no field is named.
-    location: String = ""
-
-    fun status() -> Int {
-        422
-    }
 }
 
 // One problem with a request, in the 422 answer's list.
