@@ -1194,6 +1194,86 @@ class Insets {
     left: Float = 0.0
 }
 
+// What a gamepad did (see `App.on_gamepad`). Gamepads are numbered from
+// 0 as they connect (a number freed when one leaves goes to the next).
+enum Gamepad {
+    // A gamepad connected (or was there as the app started), with its name.
+    Connected { pad: Int, name: String }
+    Disconnected { pad: Int }
+    Pressed { pad: Int, button: PadButton }
+    Released { pad: Int, button: PadButton }
+    // A stick or trigger moved: sticks from -1 to 1 (left and up are
+    // negative), triggers from 0 to 1.
+    Moved { pad: Int, axis: PadAxis, value: Float }
+}
+
+// A gamepad's button, by where it is on the pad, whatever its label: the
+// four on the right are `South` (A on an Xbox pad, the cross on a
+// PlayStation one, B on a Nintendo one), `East`, `West` and `North`.
+enum PadButton {
+    South
+    East
+    West
+    North
+    Back
+    Guide
+    Start
+    LeftStick
+    RightStick
+    LeftShoulder
+    RightShoulder
+    Up
+    Down
+    Left
+    Right
+    // Another button (share, paddles, a touchpad), by the system's number.
+    Other { number: Int }
+
+    // The button of the system's number (SDL's order).
+    fun numbered(number: Int) -> PadButton {
+        match number {
+            0 => PadButton.South
+            1 => PadButton.East
+            2 => PadButton.West
+            3 => PadButton.North
+            4 => PadButton.Back
+            5 => PadButton.Guide
+            6 => PadButton.Start
+            7 => PadButton.LeftStick
+            8 => PadButton.RightStick
+            9 => PadButton.LeftShoulder
+            10 => PadButton.RightShoulder
+            11 => PadButton.Up
+            12 => PadButton.Down
+            13 => PadButton.Left
+            14 => PadButton.Right
+            _ => PadButton.Other(number)
+        }
+    }
+}
+
+// A gamepad's stick (each across, `X`, and down, `Y`) or trigger.
+enum PadAxis {
+    LeftX
+    LeftY
+    RightX
+    RightY
+    LeftTrigger
+    RightTrigger
+
+    // The axis of the system's number (SDL's order).
+    fun numbered(number: Int) -> PadAxis {
+        match number {
+            0 => PadAxis.LeftX
+            1 => PadAxis.LeftY
+            2 => PadAxis.RightX
+            3 => PadAxis.RightY
+            4 => PadAxis.LeftTrigger
+            _ => PadAxis.RightTrigger
+        }
+    }
+}
+
 // Files dropped on the window or the page's canvas (see `App.on_drop`),
 // and where (the pointer's place as they were let go).
 class Dropped {
@@ -1269,6 +1349,8 @@ enum Command<M> {
     // Asks whether notifications may show (`ask`: asks the person when the
     // system wants it), and sends `done` of the answer.
     Notifications { ask: Bool, done: (Bool) -> M }
+    // Shakes gamepad `pad` (see `rumble`).
+    Rumble { pad: Int, strength: Float, milliseconds: Int }
     // Shows the system's dialog to open files (see `open_files`).
     OpenFiles { kinds: List<String>, many: Bool, done: (List<PickedFile>) -> M }
     // Shows the system's dialog to save a file (see `save_file`).
@@ -1378,6 +1460,13 @@ fun notifications_allowed<M>(done: (Bool) -> M) -> Command<M> {
 // program outside a Mac app bundle, `true`.
 fun ask_notifications<M>(done: (Bool) -> M) -> Command<M> {
     Command.Notifications(true, done)
+}
+
+// Shakes gamepad `pad` for `milliseconds`, at `strength` from 0 to 1 (its
+// heavy and light motors alike), when it can. Nothing for a pad without
+// motors, or in a browser that cannot (Firefox, Safari).
+fun rumble<M>(pad: Int, strength: Float = 1.0, milliseconds: Int = 200) -> Command<M> {
+    Command.Rumble(pad, strength, milliseconds)
 }
 
 // Shows the system's dialog to open a file (several with `many`), and
@@ -1689,6 +1778,10 @@ class App<S, M> {
     // keys and text go to the app's `on_key` and the rest wherever they
     // are typed.
     windows: ((S) -> List<Window<M>>)? = none
+    // Gamepads: connected, buttons pressed and released, sticks and
+    // triggers moved (see `Gamepad`). In a page, the browser tells of a
+    // gamepad once one of its buttons was pressed.
+    on_gamepad: ((Gamepad) -> M)? = none
 
     // Opens the window (or, in a page, fills the canvas) and runs the app
     // until it is closed or quits.
@@ -1707,7 +1800,11 @@ class App<S, M> {
         art_size = "{whole_pixels(art.width)}\n{whole_pixels(art.height)}"
         grow = if self.canvas_grow { "1" } else { "0" }
         drawn_on = "{art_size}\n{whole}\n{border.red}\n{border.green}\n{border.blue}\n{grow}"
-        settings = "{self.title}\n{self.width}\n{self.height}\n{frames}\n{back}\n{drawn_on}"
+        pads = match self.on_gamepad {
+            none => "0"
+            _ => "1"
+        }
+        settings = "{self.title}\n{self.width}\n{self.height}\n{frames}\n{back}\n{drawn_on}\n{pads}"
         size = self.canvas ?? Size(self.width.to_float(), self.height.to_float())
         graphics_run(settings, app_handler(Running(self, self.state, size, self.run)))
     }
@@ -1886,6 +1983,15 @@ class AppTest<S, M> {
         match self.app.on_back {
             none => self
             backed => self.send(backed)
+        }
+    }
+
+    // The app after a gamepad's `news` (`on_gamepad`; unchanged without
+    // it).
+    fun gamepad(news: Gamepad) -> AppTest<S, M> {
+        match self.app.on_gamepad {
+            none => self
+            make => self.send(make(news))
         }
     }
 
@@ -2838,6 +2944,8 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
             Command.Save { key, value } => sofar.with(text = sofar.text + request("save", 0, key, value))
             Command.Remove { key } => sofar.with(text = sofar.text + request("remove", 0, key, ""))
             Command.Copy { text } => sofar.with(text = sofar.text + request("copy", 0, text, ""))
+            // "rumble": "pad strength milliseconds".
+            Command.Rumble { pad, strength, milliseconds } => sofar.with(text = sofar.text + request("rumble", 0, "{pad} {strength} {milliseconds}", ""))
             Command.Media { action, id, url, video, seconds } => {
                 flag = if video { "1" } else { "0" }
                 sofar.with(text = sofar.text + request(action, 0, "{id}\n{url}\n{flag}", "{seconds}"))
@@ -2945,6 +3053,24 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
         }
         text = asked.text + request("every", 0, wanted.map(shown_period).join(","), "")
         Requests(asked.running.with(periods = wanted), text)
+    }
+}
+
+// A gamepad's news from its event: "pad connected number name", "pad
+// disconnected number", "pad button number button 1/0", "pad axis number
+// axis value".
+private fun pad_news(lines: List<String>) -> Gamepad {
+    pad = (lines.get(2) ?? "").to_int() ?? 0
+    which = (lines.get(3) ?? "").to_int() ?? 0
+    match lines.get(1) ?? "" {
+        "connected" => Gamepad.Connected(pad, lines.skip(3).join("\n"))
+        "button" => if lines.get(4) ?? "" == "1" {
+            Gamepad.Pressed(pad, PadButton.numbered(which))
+        } else {
+            Gamepad.Released(pad, PadButton.numbered(which))
+        }
+        "axis" => Gamepad.Moved(pad, PadAxis.numbered(which), number(lines, 4))
+        _ => Gamepad.Disconnected(pad)
     }
 }
 
@@ -3143,6 +3269,11 @@ private fun react_to<S, M>(running: Running<S, M>, event: String, elsewhere: Boo
         "shown" => app.on_show
         "hidden" => app.on_hide
         "back" => app.on_back
+        // "pad what number ...": a gamepad's news (see runtime/graphics.c).
+        "pad" => match app.on_gamepad {
+            none => none
+            make => make(pad_news(lines))
+        }
         // "drop x y" then a line per file (see `picked_files`).
         "drop" => match app.on_drop {
             none => none
