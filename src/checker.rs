@@ -6203,6 +6203,13 @@ impl Checker {
                     Type::Generator(Box::new(Type::String)),
                 )
             }
+            "redis_follow" => {
+                let text = |name: &str| (name.to_string(), Type::String);
+                (
+                    vec![text("target"), text("url"), text("key"), text("after")],
+                    Type::Generator(Box::new(Type::String)),
+                )
+            }
             "redis_subscribe" => {
                 let text = |name: &str| (name.to_string(), Type::String);
                 let handler = Type::Function(Rc::new(Signature {

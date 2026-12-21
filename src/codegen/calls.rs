@@ -1366,6 +1366,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "words".into(),
             ],
             "redis_listen" => vec!["target".into(), "url".into(), "key".into()],
+            "redis_follow" => vec!["target".into(), "url".into(), "key".into(), "after".into()],
             "redis_subscribe" => vec![
                 "target".into(),
                 "url".into(),
@@ -1956,6 +1957,22 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     &[target.value, url.value, key.value, info.into()],
                 )?;
                 for text in [target, url, key] {
+                    self.release(text.value, &CType::String)?;
+                }
+                Value {
+                    value: result,
+                    ty: CType::Generator(Rc::new(CType::String)),
+                }
+            }
+            "redis_follow" => {
+                let [target, url, key, after] =
+                    <[Value<'ctx>; 4]>::try_from(values).expect("four arguments");
+                let info = self.type_info(&CType::String)?;
+                let result = self.call_runtime_value(
+                    "destrier_redis_follow",
+                    &[target.value, url.value, key.value, after.value, info.into()],
+                )?;
+                for text in [target, url, key, after] {
                     self.release(text.value, &CType::String)?;
                 }
                 Value {
