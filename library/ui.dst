@@ -66,7 +66,8 @@ from browser import Step, Command, Fetched, FormProblem, url_for, html_text
 from browser import fetch, upload, after, save, load, remove, persist, persisted, title, language
 from browser import notify_at, cancel_notification, notifications_allowed, ask_notifications
 from browser import haptic, share, save_secret, load_secret, remove_secret
-from device import Haptic, SharedFile
+from browser import position, take_photo, pick_photo
+from device import Haptic, SharedFile, Position, PositionError, Photo, PhotoError, DeviceProblem
 from browser import go, replace, back
 from browser import set_meta, status, meta, meta_property, stylesheet, icon, script
 from browser import inline_script, inline_style, head_tag, locate
@@ -4540,6 +4541,8 @@ private fun obeyed<S, M>(
             Command.SaveSecret { key, value } => with(Order.SaveSecret(key, value))
             Command.LoadSecret { key, done } => with(Order.LoadSecret(key, felt_of(done)))
             Command.RemoveSecret { key } => with(Order.RemoveSecret(key))
+            Command.Locate { precise, done } => with(Order.Locate(precise, felt_of_position(done)))
+            Command.PickPhoto { camera, done } => with(Order.PickPhoto(camera, felt_of_photo(done)))
             Command.Title { text } => with(Order.Title(text))
             Command.Language { code } => sofar.with(state = sofar.state.with(language = code))
             Command.Sound { sound } => with(Order.Sound(sound))
@@ -4585,6 +4588,20 @@ private fun notice_order<S, M>(app: App<S, M>, command: Command<M>) -> Order<Fel
         Command.Notify { id, at, title, body } => Order.Notify(id, at, title, body)
         _ => Order.Unnotify("")
     }
+}
+
+private fun felt_of_position<M>(done: (Position ! PositionError) -> M) -> (Position ! PositionError) -> Felt<M> {
+    fun sent(value: Position ! PositionError) -> Felt<M> {
+        Felt.Message(done(value))
+    }
+    sent
+}
+
+private fun felt_of_photo<M>(done: (Photo? ! PhotoError) -> M) -> (Photo? ! PhotoError) -> Felt<M> {
+    fun sent(value: Photo? ! PhotoError) -> Felt<M> {
+        Felt.Message(done(value))
+    }
+    sent
 }
 
 private fun felt_of_answer<M>(done: (Bool) -> M) -> (Bool) -> Felt<M> {

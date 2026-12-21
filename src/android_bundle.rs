@@ -55,6 +55,8 @@ pub struct Request<'a> {
     pub signing: Option<Signing>,
     /// The orientations the app takes when the phone turns.
     pub orientation: Orientation,
+    /// Why it asks for the phone's features (`location_reason`...).
+    pub reasons: crate::phone::Reasons,
 }
 
 /// An adaptive launcher icon (Android 8 and later): a foreground over a
@@ -267,6 +269,15 @@ pub fn manifest_text(request: &Request) -> String {
         Orientation::Portrait => "\n            android:screenOrientation=\"portrait\"",
         Orientation::Landscape => "\n            android:screenOrientation=\"sensorLandscape\"",
     };
+    // Location only when the app says why it wants it (Google Play asks
+    // apps declaring it to explain): coarse and fine, so the person may
+    // allow either.
+    let location = if request.reasons.location.is_some() {
+        "\n    <uses-permission android:name=\"android.permission.ACCESS_COARSE_LOCATION\" />\n    \
+         <uses-permission android:name=\"android.permission.ACCESS_FINE_LOCATION\" />"
+    } else {
+        ""
+    };
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -279,7 +290,12 @@ pub fn manifest_text(request: &Request) -> String {
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />{location}
+    <queries>
+        <intent>
+            <action android:name="android.media.action.IMAGE_CAPTURE" />
+        </intent>
+    </queries>
     <application
         android:label="{name}"{icon}
         android:hasCode="true"
@@ -1159,6 +1175,7 @@ mod tests {
             app_bundle: false,
             signing: None,
             orientation: Orientation::Portrait,
+            reasons: crate::phone::Reasons::default(),
         };
         let manifest = manifest_text(&request);
         assert!(manifest.contains("android:targetSdkVersion=\"36\""));
@@ -1166,11 +1183,24 @@ mod tests {
         assert!(manifest.contains("org.destrier.app.DestrierActivity"));
         assert!(manifest.contains("android.permission.POST_NOTIFICATIONS"));
         assert!(manifest.contains("android:authorities=\"org.destrier.book.files\""));
-        let free = manifest_text(&Request {
+        let any = Request {
             orientation: Orientation::Any,
             ..request
-        });
+        };
+        let free = manifest_text(&any);
         assert!(!free.contains("screenOrientation"));
+        assert!(!free.contains("LOCATION"));
+        assert!(free.contains("android.media.action.IMAGE_CAPTURE"));
+        let located = manifest_text(&Request {
+            reasons: crate::phone::Reasons {
+                location: Some("Shows shops near you".to_string()),
+                camera: None,
+            },
+            ..any
+        });
+        assert!(located.contains("android.permission.ACCESS_COARSE_LOCATION"));
+        assert!(located.contains("android.permission.ACCESS_FINE_LOCATION"));
+        assert!(!located.contains("android.permission.CAMERA"));
     }
 
     #[test]

@@ -65,9 +65,9 @@ On Android the back button (or the back gesture) leaves the app, unless the app 
 
 On Android the notification comes from an alarm, which Android may bring a few minutes late to save the battery, and which is set again when the phone restarts. On the desktop nothing shows (the answer is `false`); in a page it shows while the page is open, through the browser's notifications.
 
-### Haptics, sharing and secrets
+### The phone's features
 
-`haptic`, `share` and `save_secret` reach the phone's haptic engine, its share sheet and its Keychain (iOS) or Keystore (Android): see [The phone's features](../library/device.md). They need no permission.
+`haptic`, `share`, `save_secret`, `position`, `take_photo` and `pick_photo` reach the phone's haptic engine, its share sheet, its Keychain (iOS) or Keystore (Android), where it is and its camera: see [The phone's features](../library/device.md). Where the phone is and the camera (on iOS) need the person's leave, and the app says why in `[bundle]`: `location_reason` and `camera_reason`, the sentences iOS shows as it asks. Without one, the app does not declare that permission, and asking fails without bothering the person.
 
 ## Signing
 

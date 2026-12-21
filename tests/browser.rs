@@ -3425,3 +3425,96 @@ App(0, draw, update, run = [save_secret("key", "k-9"), load_secret("key", Msg.Lo
         "{joined}"
     );
 }
+
+#[test]
+fn a_widgets_page_finds_where_it_is_and_takes_photos() {
+    // `position` asks the browser's geolocation (the test's answers a
+    // precise ask and refuses the other); `take_photo` and `pick_photo`
+    // open a file input for images, for the camera or not.
+    if !tools() {
+        return;
+    }
+    let work = work("phone-position");
+    std::fs::write(
+        work.join("where.dst"),
+        r#"from ui import App, Ui, Step, column, text, button, position, take_photo, pick_photo
+from device import Position, PositionError, Photo, PhotoError, DeviceProblem
+
+enum Msg {
+    Precise
+    Rough
+    Located { found: Position ! PositionError }
+    Take
+    Pick
+    Shot { photo: Photo? ! PhotoError }
+}
+
+fun view(shown: String) -> Ui<Msg> {
+    column {
+        text("seen: {shown}")
+        button("Precise", on_click = Msg.Precise)
+        button("Rough", on_click = Msg.Rough)
+        button("Take", on_click = Msg.Take)
+        button("Pick", on_click = Msg.Pick)
+    }
+}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Precise => Step(shown, [position(Msg.Located)])
+        Msg.Rough => Step(shown, [position(Msg.Located, precise = false)])
+        Msg.Located { found } => match found {
+            Failure(error) => Step("{error.problem == DeviceProblem.Denied} {error.message}")
+            spot => Step("{spot.latitude} {spot.longitude} {spot.accuracy} {spot.altitude ?? -1.0} {spot.at.nanoseconds}")
+        }
+        Msg.Take => Step(shown, [take_photo(Msg.Shot)])
+        Msg.Pick => Step(shown, [pick_photo(Msg.Shot)])
+        Msg.Shot { photo } => match photo {
+            Failure(error) => Step("failed {error.message}")
+            none => Step("gave up")
+            found => Step("{found.name} {found.kind} {found.bytes.length()}")
+        }
+    }
+}
+
+App("nothing", view, update).start()
+"#,
+    )
+    .unwrap();
+    let shown = page(
+        &work,
+        "where.dst",
+        r#"[{"click":"Precise"},{"click":"Rough"},{"click":"Take"},{"click":"Pick"}]"#,
+    );
+    let joined = shown.join("\n");
+    let seen: Vec<&str> = shown
+        .iter()
+        .filter_map(|line| line.split("seen: ").nth(1))
+        .map(|rest| rest.split('<').next().unwrap())
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            "nothing",
+            "59.91 10.75 20.0 -1.0 1700000000000000000",
+            "true User denied Geolocation",
+            "shot.jpg image/jpeg 4",
+            "shot.jpg image/jpeg 4",
+        ],
+        "{joined}"
+    );
+    let asked: Vec<&String> = shown
+        .iter()
+        .filter(|line| line.starts_with("phone: "))
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            "phone: position high accuracy true",
+            "phone: position high accuracy false",
+            "phone: photo image/* capture environment",
+            "phone: photo image/* capture none",
+        ],
+        "{joined}"
+    );
+}

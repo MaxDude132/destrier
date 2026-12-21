@@ -79,3 +79,59 @@ There is no answer: the system does not tell apps whether something was shared.
 | The desktop | A file of the app's data folder (`secrets/`), which only the user can read (mode 600), not encrypted |
 
 In a test, `app.test(secrets = ...)` starts with secrets kept before, and the test's `secrets` field holds what is kept (a `graphics` app's `AppTest`); a `ui` app's test leaves the commands in `run`.
+
+## Where the phone is
+
+`position(done, precise = true)` reads where the phone is, once, and sends `done` of a `Position ! PositionError`. A `Position` has `latitude` and `longitude` (degrees, WGS 84), `accuracy` (meters: the radius the phone is in, 68% of the time), `altitude` (meters above sea level, `none` when unknown) and `at` (when it was measured, an `Instant`). A `PositionError` has a `problem` and the system's `message`: `DeviceProblem.Denied` (the person refused, or the app gives no reason, below), `Unavailable` (location is turned off, or there is none: the desktop) or `Failed` (no position found in 30 seconds).
+
+`precise = false` asks for the city block only: faster, and easier on the battery. The person may also allow only that (iOS's "Precise" switch, Android's "Approximate"), and then a precise ask gives a rough position: `accuracy` says how rough.
+
+The first time, the system asks the person whether the app may know where the phone is while it is in use. The app must say why, in its project's `destrier.toml`: iOS shows that sentence when it asks.
+
+```toml
+[bundle]
+location_reason = "Shows the walks that start near you."
+```
+
+Without it, the app declares no location permission (Android) and no usage text (iOS), and `position` fails with `Denied` without asking: iOS would end an app that asks without a reason, and Google Play asks apps that declare a location permission to explain it.
+
+| Where | How |
+| --- | --- |
+| iOS | `CLLocationManager`: when-in-use authorization, then one `requestLocation` (best accuracy, or a hundred meters when not precise) |
+| Android | `ACCESS_FINE_LOCATION` and `ACCESS_COARSE_LOCATION` asked together, then the location manager's current location (GPS when precise and allowed, else the network's), or a location of the last minute |
+| A page | The browser's geolocation (`navigator.geolocation`, HTTPS only), which asks the person itself |
+| The desktop | `Unavailable` |
+
+The app is told where the phone is only while it runs in the foreground: there is no tracking in the background.
+
+## Photos
+
+`take_photo(done)` opens the camera, and `pick_photo(done)` the system's photo picker, for the person to take or choose one photo. `done` gets a `Photo? ! PhotoError`: the `Photo` (its `bytes`, their MIME type as `kind`, such as `"image/jpeg"`, and a file `name`), `none` when the person gave up, or a `PhotoError` (`problem` and `message`, as for a position: `Unavailable` when there is no camera).
+
+The photo picker needs no permission: the app sees only the photo chosen, not the person's library. The camera needs one on iOS, with its reason in `destrier.toml` (without it `take_photo` fails with `Denied`); Android's camera app takes the photo for the app, so it needs none.
+
+```toml
+[bundle]
+camera_reason = "Takes a photo of the receipt to attach."
+```
+
+| Where | `take_photo` | `pick_photo` |
+| --- | --- | --- |
+| iOS | `UIImagePickerController`'s camera, saved as a JPEG | `PHPickerViewController`, the photo given as a JPEG (a HEIC photo is converted) |
+| Android | The camera app (`ACTION_IMAGE_CAPTURE`), writing a JPEG into the app's cache through the app's own provider | The system's photo picker (Android 11 and later with its updates, `ACTION_PICK_IMAGES`), else the file chooser for images; the file as it was kept |
+| A page | A file input for the camera (`capture`): phones open the camera, computers choose a file | A file input for images |
+| The desktop | `Unavailable` | The system's file dialog, for image files |
+
+In a page, both open only in answer to a click or a tap. Photos are given as the camera made them, often several megabytes: send them to a server with a `fetch` of their bytes, or show them with `sprite` (`graphics`) or `image` (`ui`).
+
+In a `graphics` test, `test.locate(answer)` and `test.photograph(answer)` answer the first `position` or photo the last update asked for:
+
+```text
+fun refused() -> Position ! PositionError {
+    fail PositionError(DeviceProblem.Denied, "not allowed")
+}
+
+found = asked.locate(Position(59.91, 10.75, 20.0))
+nowhere = asked.locate(refused())
+picked = asked.photograph(Photo(bytes, "image/jpeg", "receipt.jpg"))
+

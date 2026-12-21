@@ -1,5 +1,6 @@
 //! What phone apps (`dst bundle --target android|ios`) share: the
-//! orientations an app may be turned to.
+//! orientations an app may be turned to, and the reasons it gives for the
+//! phone's features it asks the person to allow.
 
 /// The orientations an app takes when the phone turns (`orientation` in
 /// `[bundle]`, or `--orientation`).
@@ -23,4 +24,16 @@ impl Orientation {
             _ => None,
         }
     }
+}
+
+/// Why the app asks for the phone's features that need the person's leave
+/// (`location_reason` and `camera_reason` in `[bundle]`): the sentence iOS
+/// shows when it asks. A feature without a reason is not declared (no
+/// Android permission, no iOS usage key), and asking for it is refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reasons {
+    /// `position`: the location while the app is in use.
+    pub location: Option<String>,
+    /// `take_photo`: the camera.
+    pub camera: Option<String>,
 }

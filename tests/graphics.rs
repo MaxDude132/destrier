@@ -493,6 +493,65 @@ App(0, draw, update, width = 64, height = 64, on_frame = Msg.Tick, run = [load_s
 }
 
 #[test]
+fn an_app_asks_where_it_is_and_for_a_photo() {
+    // On the desktop there is no position, and a photo is chosen in a file
+    // dialog: DESTRIER_PHOTO_CAPTURE stands for the file chosen.
+    let work = work("photo");
+    write_png(&work.join("chosen.png"), 2, 2, &[0x80; 16]);
+    std::fs::write(
+        work.join("photo.dst"),
+        r##"from graphics import App, Scene, Step, Color, scene, position, pick_photo
+from device import Position, PositionError, Photo, PhotoError, DeviceProblem
+
+enum Msg {
+    Located { found: Position ! PositionError }
+    Picked { photo: Photo? ! PhotoError }
+}
+
+class Seen {
+    nowhere: Bool = false
+    photo: Bool = false
+}
+
+fun draw(seen: Seen) -> Scene<Msg> {
+    scene(background = if seen.nowhere && seen.photo { Color.hex("#00ff00") } else { Color.hex("#ff0000") }) {}
+}
+
+fun update(seen: Seen, message: Msg) -> Step<Seen, Msg> {
+    match message {
+        Msg.Located { found } => match found {
+            Failure(error) => Step(seen.with(nowhere = error.problem == DeviceProblem.Unavailable))
+            _ => Step(seen)
+        }
+        Msg.Picked { photo } => match photo {
+            Failure(_) => Step(seen)
+            none => Step(seen)
+            found => Step(seen.with(photo = found.kind == "image/png" && found.name == "chosen.png" && found.bytes.length() > 8))
+        }
+    }
+}
+
+App(Seen(), draw, update, width = 64, height = 64, run = [position(Msg.Located), pick_photo(Msg.Picked)]).start()
+"##,
+    )
+    .unwrap();
+    let asked = work.join("asked.txt");
+    let chosen = work.join("chosen.png");
+    let variables = [
+        ("DESTRIER_PHONE_CAPTURE", asked.as_path()),
+        ("DESTRIER_PHOTO_CAPTURE", chosen.as_path()),
+    ];
+    let Some(shot) = capture_with(&work, "photo.dst", 3, &variables) else {
+        return;
+    };
+    assert!(near(shot.at(32, 32), [0, 0xff, 0], 2));
+    assert_eq!(
+        std::fs::read_to_string(&asked).unwrap(),
+        "position precise\nphoto library\n"
+    );
+}
+
+#[test]
 fn an_app_reads_the_clock_as_it_is_shown() {
     let work = work("clock");
     std::fs::write(

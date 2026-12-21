@@ -20,8 +20,9 @@
 //! `[bundle.android]` (`keystore`, `key_alias`, `version_code`) and
 //! `[bundle.ios]` (`identity`, `profile`, `build`, `uses_encryption`,
 //! `privacy_manifest`); phone apps also take an
-//! `orientation` (`any`, `portrait`, `landscape`) in `[bundle]`; options
-//! given to `dst bundle` win.
+//! `orientation` (`any`, `portrait`, `landscape`) in `[bundle]`, and the
+//! reasons for the features the person must allow (`location_reason`,
+//! `camera_reason`); options given to `dst bundle` win.
 //!
 //! The program's images, models, fonts and sounds are in it already
 //! (`asset`). The libraries are the ones the program loads (graphics.c and
@@ -77,6 +78,8 @@ struct Settings {
     /// The orientations a phone app takes (`--orientation`, `orientation`
     /// in `[bundle]`).
     orientation: Option<destrier::phone::Orientation>,
+    /// `location_reason` and `camera_reason` in `[bundle]`.
+    reasons: destrier::phone::Reasons,
 }
 
 pub fn run(arguments: &[String]) -> ExitCode {
@@ -107,6 +110,7 @@ pub fn run(arguments: &[String]) -> ExitCode {
         uses_encryption: None,
         privacy_manifest: None,
         orientation: None,
+        reasons: destrier::phone::Reasons::default(),
     };
     let mut index = 0;
     while index < arguments.len() {
@@ -353,6 +357,8 @@ fn read_project(settings: &mut Settings) -> Result<(), String> {
                 )
             })?);
     }
+    settings.reasons.location = text_of(bundle, "location_reason")?;
+    settings.reasons.camera = text_of(bundle, "camera_reason")?;
     if let Some(android) = bundle.get("android").and_then(|item| item.as_table_like()) {
         if settings.keystore.is_none() {
             settings.keystore = text_of(android, "keystore")?.map(path_of);
@@ -482,6 +488,7 @@ fn ios_bundle(settings: &Settings) -> Result<Vec<PathBuf>, String> {
         platform,
         signing,
         orientation: settings.orientation.unwrap_or_default(),
+        reasons: settings.reasons.clone(),
         build: settings.build.as_deref(),
         uses_encryption: settings.uses_encryption,
         privacy_manifest: settings.privacy_manifest.as_deref().map(Path::new),
@@ -555,6 +562,7 @@ fn android_bundle(settings: &Settings) -> Result<Vec<PathBuf>, String> {
         app_bundle: settings.app_bundle,
         signing,
         orientation: settings.orientation.unwrap_or_default(),
+        reasons: settings.reasons.clone(),
     })
 }
 

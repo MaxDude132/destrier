@@ -1,11 +1,16 @@
 // The phone's features in a test: `haptic` and `share` left in `run`,
-// secrets kept in the test's `secrets` (`app.test(secrets = ...)`).
+// secrets kept in the test's `secrets` (`app.test(secrets = ...)`), and
+// `position` and the photos answered by `locate` and `photograph`.
 from graphics import App, Scene, Step, Color, haptic, share, save_secret, load_secret, remove_secret
-from device import Haptic, SharedFile
+from graphics import position, take_photo, pick_photo
+from device import Haptic, SharedFile, Position, PositionError, Photo, PhotoError, DeviceProblem
 
 enum Msg {
     Tap
     Loaded { value: String? }
+    Ask
+    Located { found: Position ! PositionError }
+    Shot { photo: Photo? ! PhotoError }
 }
 
 class Phone {
@@ -32,7 +37,25 @@ fun update(phone: Phone, message: Msg) -> Step<Phone, Msg> {
             Step(phone, asked)
         }
         Msg.Loaded { value } => Step(phone.with(log = phone.log.append(value ?? "none")))
+        Msg.Ask => Step(phone, [position(Msg.Located, precise = false), take_photo(Msg.Shot)])
+        Msg.Located { found } => match found {
+            Failure(error) => Step(phone.with(log = phone.log.append("nowhere: {error.message}")))
+            spot => Step(phone.with(log = phone.log.append("at {spot.latitude}, {spot.longitude} ({spot.accuracy} m)")))
+        }
+        Msg.Shot { photo } => match photo {
+            Failure(error) => Step(phone.with(log = phone.log.append("no photo: {error.message}")))
+            none => Step(phone.with(log = phone.log.append("gave up")))
+            taken => Step(phone.with(log = phone.log.append("{taken.name}: {taken.kind}, {taken.bytes.length()} bytes")))
+        }
     }
+}
+
+fun refused() -> Position ! PositionError {
+    fail PositionError(DeviceProblem.Denied, "not allowed")
+}
+
+fun broken() -> Photo? ! PhotoError {
+    fail PhotoError(DeviceProblem.Unavailable, "no camera")
 }
 
 none_kept: Map<String, String> = Map()
@@ -40,3 +63,10 @@ tapped = App(Phone(), draw, update).test(secrets = none_kept.with("old", "t-1"))
 print(tapped.state.log)
 print(tapped.secrets)
 print(tapped.run.length())
+asked = App(Phone(), draw, update).test().send(Msg.Ask)
+print(asked.run.length())
+print(asked.locate(Position(59.91, 10.75, 20.0)).state.log)
+print(asked.locate(refused()).state.log)
+print(asked.photograph(Photo("jpeg".to_bytes(), "image/jpeg", "receipt.jpg")).state.log)
+print(asked.photograph(none).state.log)
+print(asked.photograph(broken()).state.log)

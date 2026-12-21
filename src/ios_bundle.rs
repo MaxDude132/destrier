@@ -41,6 +41,8 @@ pub struct Request<'a> {
     pub signing: Option<Signing>,
     /// The orientations the app takes when the phone turns.
     pub orientation: Orientation,
+    /// Why it asks for the phone's features (`location_reason`...).
+    pub reasons: crate::phone::Reasons,
     /// The build number (`CFBundleVersion`), which App Store Connect wants
     /// new for each upload of a version: `build` in `[bundle.ios]` or
     /// `--build`. Default: the version.
@@ -483,6 +485,20 @@ pub fn info_plist(request: &Request, toolchain: Option<&Toolchain>) -> String {
     }
     if let Some(uses) = request.uses_encryption {
         more += &format!("    <key>ITSAppUsesNonExemptEncryption</key><{uses}/>\n");
+    }
+    // The sentences iOS shows as it asks the person (`position`,
+    // `take_photo`): without one, the runtime refuses to ask.
+    if let Some(reason) = &request.reasons.location {
+        more += &format!(
+            "    <key>NSLocationWhenInUseUsageDescription</key><string>{}</string>\n",
+            escape(reason)
+        );
+    }
+    if let Some(reason) = &request.reasons.camera {
+        more += &format!(
+            "    <key>NSCameraUsageDescription</key><string>{}</string>\n",
+            escape(reason)
+        );
     }
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -963,6 +979,7 @@ mod tests {
             build: None,
             uses_encryption: None,
             privacy_manifest: None,
+            reasons: crate::phone::Reasons::default(),
         };
         let plist = info_plist(&request, None);
         assert!(plist.contains("<key>CFBundleExecutable</key><string>cube</string>"));
@@ -996,6 +1013,7 @@ mod tests {
             build: Some("42"),
             uses_encryption: Some(false),
             privacy_manifest: None,
+            reasons: crate::phone::Reasons::default(),
         };
         let toolchain = Toolchain {
             platform: "iphoneos".to_string(),
@@ -1081,10 +1099,28 @@ mod tests {
             build: None,
             uses_encryption: None,
             privacy_manifest: None,
+            reasons: crate::phone::Reasons::default(),
         };
         let plist = info_plist(&request, None);
         assert!(plist.contains("<string>UIInterfaceOrientationPortrait</string>"));
         assert!(!plist.contains("Landscape"));
         assert!(plist.contains("<key>UIRequiresFullScreen</key><true/>"));
+        assert!(!plist.contains("UsageDescription"));
+        let asking = info_plist(
+            &Request {
+                reasons: crate::phone::Reasons {
+                    location: Some("Shows shops near you".to_string()),
+                    camera: Some("Photos of your <receipts>".to_string()),
+                },
+                ..request
+            },
+            None,
+        );
+        assert!(asking.contains(
+            "<key>NSLocationWhenInUseUsageDescription</key><string>Shows shops near you</string>"
+        ));
+        assert!(asking.contains(
+            "<key>NSCameraUsageDescription</key><string>Photos of your &lt;receipts&gt;</string>"
+        ));
     }
 }

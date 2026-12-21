@@ -33,7 +33,8 @@
 from json import Json, JsonError, parse, to_json
 from sound import SoundCommand, perform
 from time import Instant
-from device import Haptic, SharedFile
+from device import Haptic, SharedFile, Position, PositionError, Photo, PhotoError
+from device import located, photographed
 
 // ----- HTML ----------------------------------------------------------------
 
@@ -2317,6 +2318,10 @@ enum Command<M> {
     SaveSecret { key: String, value: String }
     LoadSecret { key: String, done: (String?) -> M }
     RemoveSecret { key: String }
+    // Reads where the phone is (see `position`), or takes or picks a photo
+    // (`take_photo`, `pick_photo`).
+    Locate { precise: Bool, done: (Position ! PositionError) -> M }
+    PickPhoto { camera: Bool, done: (Photo? ! PhotoError) -> M }
 
     // A sound command, as one of the page's: `[play(asset("ding.ogg"))]`.
     fun from(sound: SoundCommand) -> Command<M> {
@@ -2446,6 +2451,27 @@ fun load_secret<M>(key: String, done: (String?) -> M) -> Command<M> {
 // Forgets the secret kept under `key`.
 fun remove_secret<M>(key: String) -> Command<M> {
     Command.RemoveSecret(key)
+}
+
+// Where the phone is, once (see `graphics`'s `position`): in a page, the
+// browser's geolocation, which asks the person and needs HTTPS; in a
+// widgets app (`ui`) on a phone, the phone's.
+fun position<M>(done: (Position ! PositionError) -> M, precise: Bool = true) -> Command<M> {
+    Command.Locate(precise, done)
+}
+
+// A photo taken with the camera (see `graphics`'s `take_photo`): in a
+// page, the browser's file input for the camera, opened in answer to a
+// click or a tap (phones open the camera; computers choose a file).
+fun take_photo<M>(done: (Photo? ! PhotoError) -> M) -> Command<M> {
+    Command.PickPhoto(true, done)
+}
+
+// A photo the person chooses (see `graphics`'s `pick_photo`): in a page,
+// the browser's file input for images, opened in answer to a click or a
+// tap.
+fun pick_photo<M>(done: (Photo? ! PhotoError) -> M) -> Command<M> {
+    Command.PickPhoto(false, done)
 }
 
 // Sets the page's title.
@@ -3214,11 +3240,19 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
             Command.Notifications { done, .. } => done(rest.get(0) ?? "" == "1")
             _ => none
         }
+        "position" => match running.waiting.get(number) {
+            Command.Locate { done, .. } => done(located(rest))
+            _ => none
+        }
+        "photo" => match running.waiting.get(number) {
+            Command.PickPhoto { done, .. } => done(photographed(rest))
+            _ => none
+        }
         _ => none
     }
     // Only an answer to a command ends its wait: an event's number names a
     // handler, not a command (issue #205).
-    answered = kind == "fetched" || kind == "timer" || kind == "loaded" || kind == "persisted" || kind == "notifications"
+    answered = kind == "fetched" || kind == "timer" || kind == "loaded" || kind == "persisted" || kind == "notifications" || kind == "position" || kind == "photo"
     waiting = if answered { running.waiting.without(number) } else { running.waiting }
     match message {
         none => Reacted(running.with(waiting = waiting), "")
@@ -3475,6 +3509,12 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
             ["do" -> text_json("load_secret"), "id" -> number, "key" -> text_json(key)],
         )
         Command.RemoveSecret { key } => object(["do" -> text_json("remove_secret"), "key" -> text_json(key)])
+        Command.Locate { precise, .. } => object(
+            ["do" -> text_json("position"), "id" -> number, "precise" -> bool_json(precise)],
+        )
+        Command.PickPhoto { camera, .. } => object(
+            ["do" -> text_json("photo"), "id" -> number, "camera" -> bool_json(camera)],
+        )
         Command.Title { text } => object(["do" -> text_json("title"), "text" -> text_json(text)])
         Command.Go { url } => object(["do" -> text_json("go"), "url" -> text_json(url)])
         Command.Replace { url } => object(["do" -> text_json("replace"), "url" -> text_json(url)])
