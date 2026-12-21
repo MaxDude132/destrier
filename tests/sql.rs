@@ -2164,10 +2164,15 @@ fn redis_vector_index_is_built_at_launch() {
 
 /// A `mongodb+srv://` URL takes one name and no port, and a name with no
 /// SRV records fails, saying so (finding real records needs a DNS server
-/// of the test's own: checked by hand).
+/// of the test's own: checked by hand). Android has no SRV lookup.
 #[test]
 fn mongo_srv_addresses_are_checked() {
     let work = work("mongo_srv");
+    let missing = if std::env::var_os("DESTRIER_RUN_ON_ANDROID").is_some() {
+        "mongodb+srv:// URLs are not supported here"
+    } else {
+        "no SRV records found (_mongodb._tcp.cluster0.destrier.invalid)"
+    };
     for (name, url, expected) in [
         (
             "port",
@@ -2177,7 +2182,7 @@ fn mongo_srv_addresses_are_checked() {
         (
             "missing",
             "mongodb+srv://cluster0.destrier.invalid/shop",
-            "no SRV records found (_mongodb._tcp.cluster0.destrier.invalid)",
+            missing,
         ),
     ] {
         let program = build(
