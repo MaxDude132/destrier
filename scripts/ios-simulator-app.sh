@@ -13,7 +13,28 @@ set -eu
 device=${1:-${DESTRIER_IOS_SIMULATOR:-booted}}
 work=$(mktemp -d)
 cp tests/android/tap.dst "$work/"
-target/debug/dst bundle --target ios-simulator --id org.destrier.tap "$work/tap.dst"
+target/debug/dst bundle --target ios-simulator --id org.destrier.tap --build 7 "$work/tap.dst"
+# The keys App Store Connect reads (issue #273).
+plist="$work/Tap.app/Info.plist"
+build=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$plist")
+platform=$(/usr/libexec/PlistBuddy -c "Print :DTPlatformName" "$plist")
+xcode=$(/usr/libexec/PlistBuddy -c "Print :DTXcode" "$plist")
+echo "build $build, platform $platform, Xcode $xcode"
+if [ "$build" != 7 ] || [ "$platform" != iphonesimulator ] || [ -z "$xcode" ]; then
+    echo "the app's Info.plist lacks its build number or Xcode's keys"
+    exit 1
+fi
+# Privacy manifests for the app and its frameworks (issue #274).
+for manifest in "$work/Tap.app/PrivacyInfo.xcprivacy" \
+    "$work/Tap.app/Frameworks/SDL3.framework/PrivacyInfo.xcprivacy" \
+    "$work/Tap.app/Frameworks/wgpu_native.framework/PrivacyInfo.xcprivacy"; do
+    plutil -lint "$manifest"
+done
+if ! grep -q NSPrivacyAccessedAPICategoryFileTimestamp "$work/Tap.app/PrivacyInfo.xcprivacy"; then
+    echo "the app's privacy manifest gives no reason for file timestamps"
+    cat "$work/Tap.app/PrivacyInfo.xcprivacy"
+    exit 1
+fi
 xcrun simctl install "$device" "$work/Tap.app"
 xcrun simctl launch --stdout="$work/out.txt" --stderr="$work/err.txt" "$device" org.destrier.tap
 sleep 10

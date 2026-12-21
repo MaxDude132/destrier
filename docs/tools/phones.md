@@ -49,6 +49,8 @@ From Android 15 the app draws edge to edge, under the status bar and the navigat
 
 `orientation = "portrait"` (or `"landscape"`) in `[bundle]`, or `--orientation portrait`, keeps the app upright (or on its side) when the phone turns; the default, `"any"`, turns with the phone. On iOS it also keeps iPads to those orientations (the app then takes the whole screen, without split view). Android 16 ignores it on tablets and foldables (screens 600 dp wide and more): an app there still gets a wide window, and should lay itself out for it.
 
+iPads limited to some orientations used to give the app the whole screen (`UIRequiresFullScreen`). That key is deprecated since iPadOS 26, and an app built with the iOS 27 SDK can be resized on iPads and iPhones anyway: when the person finishes resizing its window, the app gets `on_resize` with the new size, which may be any size, not one it planned for ([TN3192](https://developer.apple.com/documentation/technotes/tn3192-migrating-your-app-from-the-deprecated-uirequiresfullscreen-key)). Lay the app out from the size `on_resize` gives (as a [`ui`](../library/ui.md) app does on its own), or show a fixed `canvas` scaled into the window (`graphics`).
+
 ### Going to the background
 
 When the app is sent to the background, it gets `on_hide`, and `on_show` when it comes back. The system may end an app in the background without warning, so `on_hide` is the last moment to `save`: the app keeps running until `on_hide`'s update and its commands (`save`, `remove`) are done, for up to two seconds on Android (before the activity pauses) and some seconds on iOS (a background task). `save` writes a new file and renames it over the old one, so a save cut short leaves the last whole one.
@@ -159,6 +161,11 @@ cache (`DESTRIER_IOS_LIBRARIES` names a folder holding them instead). The
 program's files, `save` and `load` included, go in the app's Documents
 folder. `--icon` (or `icon` in `[bundle]`) is compiled by Xcode's `actool`.
 
+The app uses UIKit's scene life cycle (SDL 3.4's scene delegate, with
+`UIApplicationSceneManifest` in its `Info.plist`), which apps built with
+the iOS 27 SDK must use, and has a launch screen (`UILaunchScreen`, the
+app's background color), which App Store Connect requires of them.
+
 Try a simulator app with:
 
 ```sh
@@ -189,6 +196,45 @@ entitlements of the profile, and packed as `Cube.ipa`: with an App Store
 profile, upload it with Apple's Transporter app (or `xcrun altool`); with a
 development or ad hoc profile, install it on the devices the profile lists.
 A simulator app needs no signing (it is signed ad hoc).
+
+### Uploading to App Store Connect
+
+App Store Connect checks a few more things on each upload, which
+`[bundle.ios]` sets:
+
+```toml
+[bundle.ios]
+build = 42
+uses_encryption = false
+```
+
+| `[bundle.ios]` | Meaning |
+| --- | --- |
+| `identity` | Your signing identity, from your keychain. |
+| `profile` | Your provisioning profile (`~/` is your home folder). |
+| `build` | The build number (`CFBundleVersion`): a whole number, or up to three separated by dots (`"1.4.2"`). Each upload of a version needs a new one, so a fixed TestFlight build keeps its version. `--build 43` gives it on the command line. Default: the version. |
+| `uses_encryption` | The answer to App Store Connect's encryption question (`ITSAppUsesNonExemptEncryption`), so it is not asked on every build. An app whose only encryption is HTTPS can usually answer `false` under Apple's exemption, but the answer is yours: without the key, nothing is written and App Store Connect asks. |
+| `privacy_manifest` | Your own privacy manifest (`PrivacyInfo.xcprivacy`), instead of the one `dst bundle` makes. An app that collects data, or tracks, declares it there. |
+
+`dst bundle` also writes the keys Xcode puts in every app, naming the
+Xcode and iOS SDK it was made with (`DTPlatformName`, `DTSDKName`,
+`DTXcode`, `BuildMachineOSBuild` and the others), which App Store Connect
+requires (ITMS-90507, ITMS-90534) and reads to check that the app is
+built with a recent enough SDK. They come from `xcrun`, `xcodebuild` and
+`sw_vers`, so the Xcode `xcode-select` chooses is the one named.
+
+Each app also carries a privacy manifest (`PrivacyInfo.xcprivacy`), which
+App Store Connect requires of apps that call Apple's "required reason"
+APIs (ITMS-91053). `dst bundle` writes one for the program, and one for
+SDL3 and wgpu-native (which come without), saying that the app tracks no
+one and collects no data, and giving a reason for each group of those APIs
+the binary calls, found from the names it imports: file times of the
+app's own files (`C617.1`, as `stat` reads them), elapsed time (`35F9.1`,
+`mach_absolute_time`), free space before writing (`E174.1`, `statfs`,
+which SQLite calls) and the app's own defaults (`CA92.1`). An app that
+collects data, such as an account's email, gives its own manifest with
+`privacy_manifest`; check what App Store Connect's privacy report shows
+before submitting.
 
 ### Testing on iOS
 

@@ -41,6 +41,253 @@ pub struct Request<'a> {
     pub signing: Option<Signing>,
     /// The orientations the app takes when the phone turns.
     pub orientation: Orientation,
+    /// The build number (`CFBundleVersion`), which App Store Connect wants
+    /// new for each upload of a version: `build` in `[bundle.ios]` or
+    /// `--build`. Default: the version.
+    pub build: Option<&'a str>,
+    /// `ITSAppUsesNonExemptEncryption`, so App Store Connect does not ask
+    /// on every build: `uses_encryption` in `[bundle.ios]`. Not written
+    /// when not given (the answer is the developer's).
+    pub uses_encryption: Option<bool>,
+    /// The app's own privacy manifest (`privacy_manifest` in
+    /// `[bundle.ios]`), instead of the one made from what the program
+    /// calls: an app that collects data declares it there.
+    pub privacy_manifest: Option<&'a Path>,
+}
+
+/// One of Apple's "required reason" API groups: the names that show a
+/// binary uses it (C functions, Objective-C classes, selectors and
+/// constants), and the reason given for it in the privacy manifest.
+struct ReasonApi {
+    category: &'static str,
+    reason: &'static str,
+    names: &'static [&'static str],
+}
+
+/// The groups the runtime, SQLite, SDL and wgpu-native may call, each with
+/// the reason that fits Destrier's use: file times of the app's own files
+/// (`C617.1`), elapsed time (`35F9.1`), free space before writing
+/// (`E174.1`), the app's own defaults (`CA92.1`).
+const REASON_APIS: &[ReasonApi] = &[
+    ReasonApi {
+        category: "NSPrivacyAccessedAPICategoryFileTimestamp",
+        reason: "C617.1",
+        names: &[
+            "stat",
+            "fstat",
+            "lstat",
+            "fstatat",
+            "getattrlist",
+            "fgetattrlist",
+            "getattrlistat",
+            "getattrlistbulk",
+            "creationDate",
+            "modificationDate",
+            "fileModificationDate",
+            "NSURLContentModificationDateKey",
+            "NSURLCreationDateKey",
+        ],
+    },
+    ReasonApi {
+        category: "NSPrivacyAccessedAPICategorySystemBootTime",
+        reason: "35F9.1",
+        names: &["mach_absolute_time", "systemUptime"],
+    },
+    ReasonApi {
+        category: "NSPrivacyAccessedAPICategoryDiskSpace",
+        reason: "E174.1",
+        names: &[
+            "statfs",
+            "fstatfs",
+            "statvfs",
+            "fstatvfs",
+            "NSFileSystemFreeSize",
+            "NSFileSystemSize",
+            "NSURLVolumeAvailableCapacityKey",
+            "NSURLVolumeAvailableCapacityForImportantUsageKey",
+            "NSURLVolumeAvailableCapacityForOpportunisticUsageKey",
+            "NSURLVolumeTotalCapacityKey",
+        ],
+    },
+    ReasonApi {
+        category: "NSPrivacyAccessedAPICategoryUserDefaults",
+        reason: "CA92.1",
+        names: &["NSUserDefaults"],
+    },
+];
+
+/// Whether the strings of a Mach-O file (its NUL-separated tables) name
+/// `name`: an imported symbol (`_stat`), a class
+/// (`_OBJC_CLASS_$_NSUserDefaults`) or a selector or class looked up by
+/// name (`systemUptime`).
+fn names(strings: &std::collections::HashSet<&[u8]>, name: &str) -> bool {
+    [
+        name.to_string(),
+        format!("_{name}"),
+        format!("_OBJC_CLASS_$_{name}"),
+    ]
+    .iter()
+    .any(|candidate| strings.contains(candidate.as_bytes()))
+}
+
+/// A privacy manifest (`PrivacyInfo.xcprivacy`) for `binary`: no tracking,
+/// no data collected, and a reason for each required-reason API group it
+/// calls, which App Store Connect requires since 2024-05-01 (ITMS-91053).
+pub fn privacy_manifest(binary: &[u8]) -> String {
+    let strings: std::collections::HashSet<&[u8]> = binary.split(|byte| *byte == 0).collect();
+    let used: String = REASON_APIS
+        .iter()
+        .filter(|api| api.names.iter().any(|name| names(&strings, name)))
+        .map(|api| {
+            format!(
+                "        <dict>
+            <key>NSPrivacyAccessedAPIType</key>
+            <string>{}</string>
+            <key>NSPrivacyAccessedAPITypeReasons</key>
+            <array><string>{}</string></array>
+        </dict>
+",
+                api.category, api.reason
+            )
+        })
+        .collect();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSPrivacyTracking</key><false/>
+    <key>NSPrivacyTrackingDomains</key><array/>
+    <key>NSPrivacyCollectedDataTypes</key><array/>
+    <key>NSPrivacyAccessedAPITypes</key>
+    <array>
+{used}    </array>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// Writes `folder/PrivacyInfo.xcprivacy` for the binary `binary`, unless
+/// the folder (a framework as it comes) has one.
+fn write_privacy_manifest(folder: &Path, binary: &Path) -> Result<(), String> {
+    let manifest = folder.join("PrivacyInfo.xcprivacy");
+    if manifest.exists() {
+        return Ok(());
+    }
+    let bytes = std::fs::read(binary)
+        .map_err(|error| format!("cannot read {}: {error}", binary.display()))?;
+    std::fs::write(&manifest, privacy_manifest(&bytes)).map_err(|error| error.to_string())
+}
+
+/// The Xcode and SDK the app is made with, written into its `Info.plist`
+/// as Xcode does (`DTPlatformName`, `DTSDKName`, `DTXcode`, ...): App Store
+/// Connect refuses an app without them (ITMS-90507, ITMS-90534) and reads
+/// the SDK's version from them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Toolchain {
+    /// `iphoneos` or `iphonesimulator`.
+    pub platform: String,
+    /// The SDK's version, such as `26.2`.
+    pub sdk_version: String,
+    /// The SDK's build, such as `23C53`.
+    pub sdk_build: String,
+    /// Xcode's version, such as `26.2`.
+    pub xcode_version: String,
+    /// Xcode's build, such as `17C52`.
+    pub xcode_build: String,
+    /// The Mac's system build, such as `25C56`.
+    pub machine_build: String,
+}
+
+impl Toolchain {
+    /// Asks Xcode (`xcrun`, `xcodebuild`) and the Mac (`sw_vers`).
+    fn find(platform: Platform) -> Result<Toolchain, String> {
+        let sdk = platform.sdk();
+        let output = |program: &str, arguments: &[&str]| -> Result<String, String> {
+            let output = Command::new(program)
+                .args(arguments)
+                .output()
+                .map_err(|error| format!("cannot run {program}: {error}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "`{program} {}` failed: {}",
+                    arguments.join(" "),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        };
+        let (xcode_version, xcode_build) = xcode_versions(&output("xcodebuild", &["-version"])?)
+            .ok_or("`xcodebuild -version` names no Xcode version and build")?;
+        Ok(Toolchain {
+            platform: sdk.to_string(),
+            sdk_version: output("xcrun", &["--sdk", sdk, "--show-sdk-version"])?,
+            sdk_build: output("xcrun", &["--sdk", sdk, "--show-sdk-build-version"])?,
+            xcode_version,
+            xcode_build,
+            machine_build: output("sw_vers", &["-buildVersion"])?,
+        })
+    }
+
+    /// The keys Xcode writes.
+    fn plist_keys(&self) -> String {
+        let key = |name: &str, value: &str| {
+            format!("    <key>{name}</key><string>{}</string>\n", escape(value))
+        };
+        [
+            key("BuildMachineOSBuild", &self.machine_build),
+            key("DTCompiler", "com.apple.compilers.llvm.clang.1_0"),
+            key("DTPlatformBuild", &self.sdk_build),
+            key("DTPlatformName", &self.platform),
+            key("DTPlatformVersion", &self.sdk_version),
+            key("DTSDKBuild", &self.sdk_build),
+            key(
+                "DTSDKName",
+                &format!("{}{}", self.platform, self.sdk_version),
+            ),
+            key("DTXcode", &xcode_number(&self.xcode_version)),
+            key("DTXcodeBuild", &self.xcode_build),
+        ]
+        .concat()
+    }
+}
+
+/// Xcode's version and build from `xcodebuild -version` (`Xcode 26.2`,
+/// `Build version 17C52`).
+pub fn xcode_versions(text: &str) -> Option<(String, String)> {
+    let mut version = None;
+    let mut build = None;
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Xcode ") {
+            version = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.trim().strip_prefix("Build version ") {
+            build = Some(rest.trim().to_string());
+        }
+    }
+    Some((version?, build?))
+}
+
+/// `DTXcode`: Xcode's version as four digits, `26.2` as `2620` and
+/// `16.4.1` as `1641`.
+pub fn xcode_number(version: &str) -> String {
+    let mut parts = version
+        .split('.')
+        .map(|part| part.parse::<u32>().unwrap_or(0));
+    let major = parts.next().unwrap_or(0);
+    let minor = parts.next().unwrap_or(0).min(9);
+    let patch = parts.next().unwrap_or(0).min(9);
+    format!("{:04}", major * 100 + minor * 10 + patch)
+}
+
+/// Whether `build` can be a build number: one to three whole numbers
+/// separated by dots (`42`, `1.4.2`), as `CFBundleVersion` must be.
+pub fn is_build_number(build: &str) -> bool {
+    let parts: Vec<&str> = build.split('.').collect();
+    parts.len() <= 3
+        && parts.iter().all(|part| {
+            !part.is_empty() && part.len() <= 9 && part.chars().all(|c| c.is_ascii_digit())
+        })
 }
 
 /// The developer's signing: an identity of their keychain (`Apple
@@ -53,11 +300,14 @@ pub struct Signing {
 }
 
 /// SDL3's macOS disk image, which holds `SDL3.xcframework` with the iOS
-/// device and simulator frameworks.
-const SDL_VERSION: &str = "3.2.28";
+/// device and simulator frameworks. SDL 3.4 or later: it starts the app
+/// with UIKit's scene life cycle, which apps built with the iOS 27 SDK
+/// must use (3.2 used the app delegate's alone, and such an app quits at
+/// launch).
+const SDL_VERSION: &str = "3.4.22";
 const SDL_URL: &str =
-    "https://github.com/libsdl-org/SDL/releases/download/release-3.2.28/SDL3-3.2.28.dmg";
-const SDL_SHA256: &str = "4040be448846cae5584613afe84070bde6e49dfdfca94b97be955ac89a0a386a";
+    "https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.dmg";
+const SDL_SHA256: &str = "9f5e89a9280b25ed82fc74f647d56fc75e5aac10da3e79851db43c9725365231";
 
 const WGPU_VERSION: &str = "29.0.1.1";
 fn wgpu_download(platform: Platform) -> (&'static str, &'static str) {
@@ -125,11 +375,38 @@ fn bundle_in(request: &Request, work: &Path) -> Result<Vec<PathBuf>, String> {
         framework_plist("wgpu_native", "org.destrier.wgpu-native", request.platform),
     )
     .map_err(|error| error.to_string())?;
-    std::fs::write(app.join("Info.plist"), info_plist(request))
-        .map_err(|error| error.to_string())?;
+    let toolchain = match Toolchain::find(request.platform) {
+        Ok(toolchain) => Some(toolchain),
+        // App Store Connect needs them; a simulator app does without.
+        Err(error) if request.platform == Platform::Device => return Err(error),
+        Err(_) => None,
+    };
+    std::fs::write(
+        app.join("Info.plist"),
+        info_plist(request, toolchain.as_ref()),
+    )
+    .map_err(|error| error.to_string())?;
     if let Some(icon) = request.icon {
         compile_icon(icon, request.platform, &app, work)?;
     }
+    // Privacy manifests: the app's own, or one made from what the program
+    // calls; each framework's from what it calls, unless it has one.
+    match request.privacy_manifest {
+        Some(own) => {
+            std::fs::copy(own, app.join("PrivacyInfo.xcprivacy")).map_err(|error| {
+                format!(
+                    "cannot read the privacy manifest {}: {error}",
+                    own.display()
+                )
+            })?;
+        }
+        None => write_privacy_manifest(&app, &app.join(request.stem))?,
+    }
+    write_privacy_manifest(
+        &frameworks.join("SDL3.framework"),
+        &frameworks.join("SDL3.framework").join("SDL3"),
+    )?;
+    write_privacy_manifest(&wgpu, &wgpu.join("wgpu_native"))?;
     let mut made = vec![app.clone()];
     match &request.signing {
         None => {
@@ -195,9 +472,18 @@ fn supported_platform(platform: Platform) -> &'static str {
     }
 }
 
-/// The app's `Info.plist`: name, id, version, the program, iPhones and
-/// iPads in every orientation, full screen (a launch screen), iOS 15.
-pub fn info_plist(request: &Request) -> String {
+/// The app's `Info.plist`: name, id, version and build, the program,
+/// iPhones and iPads in every orientation, one window scene (SDL's scene
+/// delegate gives its configuration), full screen (a launch screen), iOS
+/// 15, the Xcode it is made with, the answer about encryption.
+pub fn info_plist(request: &Request, toolchain: Option<&Toolchain>) -> String {
+    let mut more = String::new();
+    if let Some(toolchain) = toolchain {
+        more += &toolchain.plist_keys();
+    }
+    if let Some(uses) = request.uses_encryption {
+        more += &format!("    <key>ITSAppUsesNonExemptEncryption</key><{uses}/>\n");
+    }
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -211,21 +497,26 @@ pub fn info_plist(request: &Request) -> String {
     <key>CFBundleName</key><string>{name}</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>{version}</string>
-    <key>CFBundleVersion</key><string>{version}</string>
+    <key>CFBundleVersion</key><string>{build}</string>
     <key>CFBundleSupportedPlatforms</key><array><string>{platform}</string></array>
     <key>LSRequiresIPhoneOS</key><true/>
     <key>MinimumOSVersion</key><string>{minimum}</string>
     <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+    <key>UIApplicationSceneManifest</key>
+    <dict>
+        <key>UIApplicationSupportsMultipleScenes</key><false/>
+    </dict>
     <key>UILaunchScreen</key><dict/>
     <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string><string>metal</string></array>
     <key>UIStatusBarHidden</key><false/>
-{orientations}</dict>
+{orientations}{more}</dict>
 </plist>
 "#,
         name = escape(request.name),
         stem = escape(request.stem),
         id = escape(request.id),
         version = escape(request.version),
+        build = escape(request.build.unwrap_or(request.version)),
         platform = supported_platform(request.platform),
         minimum = MINIMUM_VERSION,
         orientations = orientations(request.orientation),
@@ -234,7 +525,10 @@ pub fn info_plist(request: &Request) -> String {
 
 /// The orientations the app takes, on iPhones and on iPads. An iPad app
 /// limited to some must also ask for the whole screen (iPads otherwise
-/// require every orientation, for split view).
+/// require every orientation, for split view). `UIRequiresFullScreen` is
+/// deprecated since iPadOS 26 and ignored by apps built with the iOS 27
+/// SDK, whose windows iPads resize anyway (TN3192): the app then gets
+/// `on_resize` with the new size.
 fn orientations(orientation: Orientation) -> String {
     let list = |key: &str, names: &[&str]| -> String {
         let items: String = names
@@ -620,14 +914,109 @@ mod tests {
             platform: Platform::Simulator,
             signing: None,
             orientation: Orientation::Any,
+            build: None,
+            uses_encryption: None,
+            privacy_manifest: None,
         };
-        let plist = info_plist(&request);
+        let plist = info_plist(&request, None);
         assert!(plist.contains("<key>CFBundleExecutable</key><string>cube</string>"));
         assert!(plist.contains("<string>Spinning &lt;Cube&gt;</string>"));
         assert!(plist.contains("<string>iPhoneSimulator</string>"));
         assert!(plist.contains("<key>MinimumOSVersion</key><string>15.0</string>"));
+        // The scene life cycle (iOS 27 SDK) and a launch screen.
+        assert!(plist.contains("<key>UIApplicationSceneManifest</key>"));
+        assert!(plist.contains("<key>UIApplicationSupportsMultipleScenes</key><false/>"));
+        assert!(plist.contains("<key>UILaunchScreen</key><dict/>"));
         assert!(plist.contains("UIInterfaceOrientationLandscapeLeft"));
         assert!(!plist.contains("UIRequiresFullScreen"));
+        assert!(plist.contains("<key>CFBundleVersion</key><string>1.2.0</string>"));
+        assert!(!plist.contains("ITSAppUsesNonExemptEncryption"));
+        assert!(!plist.contains("DTXcode"));
+    }
+
+    #[test]
+    fn an_app_store_upload_has_a_build_number_xcode_keys_and_an_encryption_answer() {
+        let request = Request {
+            source: Path::new("book.dst"),
+            folder: Path::new("."),
+            stem: "book",
+            name: "Book",
+            id: "org.destrier.book",
+            version: "1.4.0",
+            icon: None,
+            platform: Platform::Device,
+            signing: None,
+            orientation: Orientation::Any,
+            build: Some("42"),
+            uses_encryption: Some(false),
+            privacy_manifest: None,
+        };
+        let toolchain = Toolchain {
+            platform: "iphoneos".to_string(),
+            sdk_version: "26.2".to_string(),
+            sdk_build: "23C53".to_string(),
+            xcode_version: "26.2".to_string(),
+            xcode_build: "17C52".to_string(),
+            machine_build: "25C56".to_string(),
+        };
+        let plist = info_plist(&request, Some(&toolchain));
+        assert!(plist.contains("<key>CFBundleShortVersionString</key><string>1.4.0</string>"));
+        assert!(plist.contains("<key>CFBundleVersion</key><string>42</string>"));
+        assert!(plist.contains("<key>ITSAppUsesNonExemptEncryption</key><false/>"));
+        assert!(plist.contains("<key>DTPlatformName</key><string>iphoneos</string>"));
+        assert!(plist.contains("<key>DTPlatformVersion</key><string>26.2</string>"));
+        assert!(plist.contains("<key>DTPlatformBuild</key><string>23C53</string>"));
+        assert!(plist.contains("<key>DTSDKName</key><string>iphoneos26.2</string>"));
+        assert!(plist.contains("<key>DTSDKBuild</key><string>23C53</string>"));
+        assert!(plist.contains("<key>DTXcode</key><string>2620</string>"));
+        assert!(plist.contains("<key>DTXcodeBuild</key><string>17C52</string>"));
+        assert!(plist.contains("<key>BuildMachineOSBuild</key><string>25C56</string>"));
+        assert!(
+            plist.contains(
+                "<key>DTCompiler</key><string>com.apple.compilers.llvm.clang.1_0</string>"
+            )
+        );
+    }
+
+    #[test]
+    fn the_privacy_manifest_gives_a_reason_for_each_api_the_binary_calls() {
+        // What a Mach-O string table holds: imported symbols, NUL-separated.
+        let binary =
+            b"\xcf\xfa\xed\xfe\0_fstat\0_mach_absolute_time\0_OBJC_CLASS_$_NSUserDefaults\0";
+        let manifest = privacy_manifest(binary);
+        assert!(manifest.contains("<key>NSPrivacyTracking</key><false/>"));
+        assert!(manifest.contains("<key>NSPrivacyCollectedDataTypes</key><array/>"));
+        assert!(manifest.contains("NSPrivacyAccessedAPICategoryFileTimestamp"));
+        assert!(manifest.contains("<string>C617.1</string>"));
+        assert!(manifest.contains("NSPrivacyAccessedAPICategorySystemBootTime"));
+        assert!(manifest.contains("<string>35F9.1</string>"));
+        assert!(manifest.contains("NSPrivacyAccessedAPICategoryUserDefaults"));
+        assert!(!manifest.contains("DiskSpace"));
+        // A longer name holding a shorter one is not that one.
+        let manifest = privacy_manifest(b"\0_fstatfs\0_my_stat\0");
+        assert!(manifest.contains("NSPrivacyAccessedAPICategoryDiskSpace"));
+        assert!(!manifest.contains("FileTimestamp"));
+        let manifest = privacy_manifest(b"\0_open\0");
+        assert!(!manifest.contains("NSPrivacyAccessedAPIType<"));
+    }
+
+    #[test]
+    fn xcode_versions_and_build_numbers() {
+        assert_eq!(
+            xcode_versions("Xcode 26.2\nBuild version 17C52\n"),
+            Some(("26.2".to_string(), "17C52".to_string()))
+        );
+        assert_eq!(xcode_versions("nothing"), None);
+        assert_eq!(xcode_number("26.2"), "2620");
+        assert_eq!(xcode_number("16.4.1"), "1641");
+        assert_eq!(xcode_number("26"), "2600");
+        assert_eq!(xcode_number("9.4"), "0940");
+        assert!(is_build_number("42"));
+        assert!(is_build_number("1.4.2"));
+        assert!(!is_build_number("1.4.2.7"));
+        assert!(!is_build_number("1.x"));
+        assert!(!is_build_number(""));
+        assert!(!is_build_number("1..2"));
     }
 
     #[test]
@@ -643,8 +1032,11 @@ mod tests {
             platform: Platform::Device,
             signing: None,
             orientation: Orientation::Portrait,
+            build: None,
+            uses_encryption: None,
+            privacy_manifest: None,
         };
-        let plist = info_plist(&request);
+        let plist = info_plist(&request, None);
         assert!(plist.contains("<string>UIInterfaceOrientationPortrait</string>"));
         assert!(!plist.contains("Landscape"));
         assert!(plist.contains("<key>UIRequiresFullScreen</key><true/>"));

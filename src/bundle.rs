@@ -18,7 +18,8 @@
 //! The name, id, version and icon may also be written in the project's
 //! `destrier.toml`, under `[bundle]`, and the developer's signing key under
 //! `[bundle.android]` (`keystore`, `key_alias`, `version_code`) and
-//! `[bundle.ios]` (`identity`, `profile`); phone apps also take an
+//! `[bundle.ios]` (`identity`, `profile`, `build`, `uses_encryption`,
+//! `privacy_manifest`); phone apps also take an
 //! `orientation` (`any`, `portrait`, `landscape`) in `[bundle]`; options
 //! given to `dst bundle` win.
 //!
@@ -36,7 +37,8 @@ const USAGE: &str = "usage: dst bundle [--name <name>] [--icon <icon.png>] [--id
                      [--version <1.0.0>] [--target windows|android|ios|ios-simulator] \
                      [--orientation any|portrait|landscape] \
                      [--abi arm64|x86_64] [--aab] [--keystore <file> --key-alias <alias>] \
-                     [--identity <identity> --profile <file.mobileprovision>] <app.dst>";
+                     [--identity <identity> --profile <file.mobileprovision>] \
+                     [--build <42>] <app.dst>";
 
 struct Settings {
     path: String,
@@ -66,6 +68,12 @@ struct Settings {
     /// The developer's Apple signing identity and provisioning profile.
     identity: Option<String>,
     profile: Option<String>,
+    /// The iOS build number (`--build`, `build` in `[bundle.ios]`).
+    build: Option<String>,
+    /// `uses_encryption` in `[bundle.ios]`.
+    uses_encryption: Option<bool>,
+    /// `privacy_manifest` in `[bundle.ios]`: the app's own.
+    privacy_manifest: Option<String>,
     /// The orientations a phone app takes (`--orientation`, `orientation`
     /// in `[bundle]`).
     orientation: Option<destrier::phone::Orientation>,
@@ -95,6 +103,9 @@ pub fn run(arguments: &[String]) -> ExitCode {
         ios: None,
         identity: None,
         profile: None,
+        build: None,
+        uses_encryption: None,
+        privacy_manifest: None,
         orientation: None,
     };
     let mut index = 0;
@@ -148,6 +159,18 @@ pub fn run(arguments: &[String]) -> ExitCode {
                 index += 1;
             }
             "--aab" => settings.app_bundle = true,
+            "--build" => {
+                let Some(build) =
+                    value.filter(|build| destrier::ios_bundle::is_build_number(build))
+                else {
+                    eprintln!(
+                        "error: `--build` is one to three whole numbers (`42`, `1.4.2`)\n{USAGE}"
+                    );
+                    return ExitCode::from(2);
+                };
+                settings.build = Some(build);
+                index += 1;
+            }
             "--orientation" => {
                 let Some(orientation) = value
                     .as_deref()
@@ -202,6 +225,10 @@ pub fn run(arguments: &[String]) -> ExitCode {
     }
     if settings.orientation.is_some() && !settings.android && settings.ios.is_none() {
         eprintln!("error: `--orientation` is for `--target android` and `ios`\n{USAGE}");
+        return ExitCode::from(2);
+    }
+    if settings.build.is_some() && settings.ios.is_none() {
+        eprintln!("error: `--build` is for `--target ios`\n{USAGE}");
         return ExitCode::from(2);
     }
     if (settings.abi.is_some() || settings.app_bundle) && !settings.android {
@@ -359,6 +386,28 @@ fn read_project(settings: &mut Settings) -> Result<(), String> {
         if settings.profile.is_none() {
             settings.profile = text_of(ios, "profile")?.map(path_of);
         }
+        if settings.build.is_none()
+            && let Some(build) = ios.get("build")
+        {
+            let build = match (build.as_integer(), build.as_str()) {
+                (Some(number), _) if number > 0 => number.to_string(),
+                (_, Some(text)) => text.to_string(),
+                _ => String::new(),
+            };
+            if !destrier::ios_bundle::is_build_number(&build) {
+                return Err(format!(
+                    "{shown}: `build` in `[bundle.ios]` is a whole number above 0, or up to three \
+                     separated by dots (\"1.4.2\")"
+                ));
+            }
+            settings.build = Some(build);
+        }
+        settings.privacy_manifest = text_of(ios, "privacy_manifest")?.map(path_of);
+        if let Some(uses) = ios.get("uses_encryption") {
+            settings.uses_encryption = Some(uses.as_bool().ok_or_else(|| {
+                format!("{shown}: `uses_encryption` in `[bundle.ios]` is true or false")
+            })?);
+        }
     }
     Ok(())
 }
@@ -410,6 +459,14 @@ fn ios_bundle(settings: &Settings) -> Result<Vec<PathBuf>, String> {
             destrier::source::shown_path(&signing.profile)
         ));
     }
+    if let Some(manifest) = &settings.privacy_manifest
+        && !Path::new(manifest).is_file()
+    {
+        return Err(format!(
+            "the privacy manifest {} does not exist",
+            destrier::source::shown_path(Path::new(manifest))
+        ));
+    }
     let folder = source
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -425,6 +482,9 @@ fn ios_bundle(settings: &Settings) -> Result<Vec<PathBuf>, String> {
         platform,
         signing,
         orientation: settings.orientation.unwrap_or_default(),
+        build: settings.build.as_deref(),
+        uses_encryption: settings.uses_encryption,
+        privacy_manifest: settings.privacy_manifest.as_deref().map(Path::new),
     })
 }
 
