@@ -1,0 +1,7 @@
+["open many txt,md"]
+["save all.txt (6 bytes)"]
+["opened [\"a.txt (5)\", \"b.md (1)\"]", "saved true"]
+[]
+["opened []"]
+["dropped [\"c.png (3)\"] at 3.0,4.0"]
+[]

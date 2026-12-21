@@ -186,3 +186,16 @@ fun reply_set(key: String, value: String, expires: Duration?, keep: Bool) -> Lis
         }
     }
 }
+
+// A waiting pop's timeout, in seconds (BLPOP): at least a millisecond, as
+// 0 would wait for ever.
+fun reply_seconds(after: Duration) -> String {
+    "{(after.nanoseconds / 1000000).maximum(1).to_float() / 1000.0}"
+}
+
+// A stream's consumer group made (XGROUP CREATE), or there already.
+fun reply_group_made(tokens: List<String>) -> Unit ! RedisError {
+    if (tokens.get(0) ?? "") == "error" && !(tokens.get(1) ?? "").starts_with("BUSYGROUP") {
+        fail RedisError(tokens.get(1) ?? "unknown error")
+    }
+}

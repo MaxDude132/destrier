@@ -1947,6 +1947,7 @@ impl<'a> Analyzer<'a> {
                 | "regex_error"
                 | "regex_names"
                 | "hash_run"
+                | "image_run"
                 // The rows read together: a cache of what the program reads,
                 // whose reads count as the table reads that fill it.
                 | "sql_batch_new"
@@ -1993,7 +1994,7 @@ impl<'a> Analyzer<'a> {
                     }
                     return value;
                 }
-                "process_run" => {
+                "process_run" | "process_start" | "process_control" | "process_lines" => {
                     // Another program may act on any file, URL or table: a
                     // barrier, like `sleep`.
                     value.effects.insert(Target::Pause);
@@ -2037,7 +2038,7 @@ impl<'a> Analyzer<'a> {
                     value.effects.insert(Target::Console);
                     return value;
                 }
-                "redis_run" | "redis_listen" | "redis_subscribe" => {
+                "redis_run" | "redis_listen" | "redis_follow" | "redis_subscribe" => {
                     // Each declared key is a target: reads of it may
                     // overlap, writes wait for what came before. A block's
                     // `run` (any command) is a target of its own.
@@ -2164,6 +2165,38 @@ impl<'a> Analyzer<'a> {
                         FileUse::Write
                     };
                     value.effects.insert(Target::Web(url, web_use));
+                    return value;
+                }
+                "http_stream" | "http_head" | "piece_lines" => {
+                    // A streamed answer: the request starts at once, and
+                    // its body is read where the program loops over it.
+                    let url = match arguments.get(1).filter(|_| short == "http_stream") {
+                        Some(argument) => self.url_of(&argument.value),
+                        None => FilePath::Computed,
+                    };
+                    value.effects.insert(Target::Web(url, FileUse::Read));
+                    return value;
+                }
+                "http_download" => {
+                    let parameters = [
+                        "method".to_string(),
+                        "url".to_string(),
+                        "headers".to_string(),
+                        "body".to_string(),
+                        "milliseconds".to_string(),
+                        "path".to_string(),
+                    ];
+                    let lined = line_up(&parameters, arguments);
+                    let url = match lined[1] {
+                        Some(index) => self.url_of(&arguments[index].value),
+                        None => FilePath::Computed,
+                    };
+                    let path = match lined[5] {
+                        Some(index) => self.path_of(&arguments[index].value),
+                        None => FilePath::Computed,
+                    };
+                    value.effects.insert(Target::Web(url, FileUse::Read));
+                    value.effects.insert(Target::File(path, FileUse::Write));
                     return value;
                 }
                 short @ ("http_read" | "http_write" | "browser_fetch") => {

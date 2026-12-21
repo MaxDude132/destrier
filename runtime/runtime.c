@@ -8130,10 +8130,10 @@ String *destrier_http_client(int64_t number_word, String *method, String *url, S
     return answer;
 }
 
-static String *http_exchange(Curl *handle, String *method, String *url, String *headers,
-                             String *body, int64_t timeout_word, String **error) {
-    char problem[256] = "";
-    Buffer received = {0}, head = {0};
+// Sets the options of one request on `handle` but those for its body and
+// headers; gives the list of header lines to free after the request.
+static CurlList *http_setup(Curl *handle, String *method, String *url, String *headers,
+                            String *body, char *problem) {
     CurlList *list = NULL;
     const char *line = headers->bytes;
     while (*line != '\0') {
@@ -8182,20 +8182,12 @@ static String *http_exchange(Curl *handle, String *method, String *url, String *
             at += length + (end == NULL ? 0 : 1);
         }
     }
-    int64_t milliseconds = is_small(timeout_word) ? timeout_word >> 1 : 0;
     curl.easy_setopt(handle, CURL_URL, url->bytes);
     curl.easy_setopt(handle, CURL_NOSIGNAL, 1L);
     curl.easy_setopt(handle, CURL_FOLLOWLOCATION, 1L);
     curl.easy_setopt(handle, CURL_ACCEPT_ENCODING, "");
     curl.easy_setopt(handle, CURL_ERRORBUFFER, problem);
     curl.easy_setopt(handle, CURL_HTTPHEADER, list);
-    curl.easy_setopt(handle, CURL_WRITEFUNCTION, http_body);
-    curl.easy_setopt(handle, CURL_WRITEDATA, &received);
-    curl.easy_setopt(handle, CURL_HEADERFUNCTION, http_header);
-    curl.easy_setopt(handle, CURL_HEADERDATA, &head);
-    if (milliseconds > 0) {
-        curl.easy_setopt(handle, CURL_TIMEOUT_MS, (long)milliseconds);
-    }
     // A page rendered by its own server asks that server over loopback
     // (DESTRIER_PAGE_BASE, https://127.0.0.1:<port> when it serves HTTPS),
     // where its certificate names another host: that server is trusted.
@@ -8211,6 +8203,22 @@ static String *http_exchange(Curl *handle, String *method, String *url, String *
         curl.easy_setopt(handle, CURL_CUSTOMREQUEST, method->bytes);
         curl.easy_setopt(handle, CURL_POSTFIELDSIZE_LARGE, (long long)body->length);
         curl.easy_setopt(handle, CURL_POSTFIELDS, body->bytes);
+    }
+    return list;
+}
+
+static String *http_exchange(Curl *handle, String *method, String *url, String *headers,
+                             String *body, int64_t timeout_word, String **error) {
+    char problem[256] = "";
+    Buffer received = {0}, head = {0};
+    CurlList *list = http_setup(handle, method, url, headers, body, problem);
+    int64_t milliseconds = is_small(timeout_word) ? timeout_word >> 1 : 0;
+    curl.easy_setopt(handle, CURL_WRITEFUNCTION, http_body);
+    curl.easy_setopt(handle, CURL_WRITEDATA, &received);
+    curl.easy_setopt(handle, CURL_HEADERFUNCTION, http_header);
+    curl.easy_setopt(handle, CURL_HEADERDATA, &head);
+    if (milliseconds > 0) {
+        curl.easy_setopt(handle, CURL_TIMEOUT_MS, (long)milliseconds);
     }
     int code = curl.easy_perform(handle);
     long status = 0;
@@ -10911,6 +10919,553 @@ void destrier_generator_fold(Generator *generator, void *total, Closure *functio
     destrier_release(iterator);
 }
 
+// ----- Library: streamed HTTP answers ----------------------------------------
+
+// `http.stream`: the request runs on a thread of its own, which hands the
+// body over as it comes. The generator it gives holds the transfer: its
+// items are the body's pieces, each one byte telling what it is ('d' for
+// bytes of the body, 'e' for why the transfer broke) and then the bytes.
+// Dropping the generator, read or not, stops the transfer.
+
+// A piece: its tag, then its bytes.
+static String *http_piece(char tag, const char *bytes, size_t length) {
+    char *joined = allocate_bytes(length + 1);
+    joined[0] = tag;
+    if (length > 0) {
+        memcpy(joined + 1, bytes, length);
+    }
+    String *piece = destrier_string_new(joined, (int64_t)(length + 1));
+    free(joined);
+    return piece;
+}
+
+#ifndef DESTRIER_WEB
+
+enum {
+    CURL_NOPROGRESS = 43,
+    CURL_LOW_SPEED_LIMIT = 19,
+    CURL_LOW_SPEED_TIME = 20,
+    CURL_CONNECTTIMEOUT_MS = 156,
+    CURL_XFERINFOFUNCTION = 20219,
+    CURL_XFERINFODATA = 10057,
+};
+
+// How much of the body may wait for the program before the transfer waits.
+#define HTTP_STREAM_AHEAD (1 << 20)
+
+typedef struct HttpShared {
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    // The thread and the generator: the last one to let go frees it.
+    int users;
+    Buffer head;
+    bool head_done;
+    long status;
+    Buffer data;
+    bool finished;
+    bool cancelled;
+    bool failure_told;
+    int code;
+    char problem[256];
+    // The request, as plain copies: the thread makes its own strings.
+    char *method, *url, *headers, *body;
+    int64_t body_length;
+    int64_t milliseconds;
+} HttpShared;
+
+typedef struct HttpStream {
+    Generator generator;
+    HttpShared *shared;
+    bool started;
+} HttpStream;
+
+typedef struct HttpStreamIterator {
+    Iterator iterator;
+    HttpStream *stream;
+} HttpStreamIterator;
+
+static void http_shared_leave(HttpShared *shared) {
+    pthread_mutex_lock(&shared->lock);
+    int left = --shared->users;
+    pthread_mutex_unlock(&shared->lock);
+    if (left > 0) {
+        return;
+    }
+    free(shared->head.bytes);
+    free(shared->data.bytes);
+    free(shared->method);
+    free(shared->url);
+    free(shared->headers);
+    free(shared->body);
+    pthread_mutex_destroy(&shared->lock);
+    pthread_cond_destroy(&shared->changed);
+    free(shared);
+}
+
+// A header line of the answer. The empty line after the last header of the
+// final answer (not one followed to another URL, nor 100 Continue) makes
+// the head known.
+static size_t http_stream_header(char *bytes, size_t size, size_t count, void *data) {
+    HttpShared *shared = data;
+    size_t length = size * count;
+    size_t kept = length;
+    while (kept > 0 && (bytes[kept - 1] == '\n' || bytes[kept - 1] == '\r')) {
+        kept--;
+    }
+    pthread_mutex_lock(&shared->lock);
+    if (length >= 5 && memcmp(bytes, "HTTP/", 5) == 0) {
+        shared->head.length = 0;
+        long status = 0;
+        const char *space = memchr(bytes, ' ', length);
+        if (space != NULL) {
+            status = strtol(space + 1, NULL, 10);
+        }
+        shared->status = status;
+    }
+    if (kept > 0) {
+        buffer_add(&shared->head, bytes, kept);
+        buffer_add(&shared->head, "\n", 1);
+    } else if (shared->status >= 200) {
+        bool moved = false;
+        if (shared->status >= 300 && shared->status < 400 && shared->head.bytes != NULL) {
+            for (const char *at = shared->head.bytes; *at != '\0';) {
+                if (strncasecmp(at, "location:", 9) == 0) {
+                    moved = true;
+                }
+                const char *next = strchr(at, '\n');
+                if (next == NULL) {
+                    break;
+                }
+                at = next + 1;
+            }
+        }
+        if (!moved) {
+            shared->head_done = true;
+            pthread_cond_broadcast(&shared->changed);
+        }
+    }
+    pthread_mutex_unlock(&shared->lock);
+    return length;
+}
+
+static size_t http_stream_body(char *bytes, size_t size, size_t count, void *data) {
+    HttpShared *shared = data;
+    size_t length = size * count;
+    pthread_mutex_lock(&shared->lock);
+    shared->head_done = true;
+    while (!shared->cancelled && shared->data.length > HTTP_STREAM_AHEAD) {
+        pthread_cond_wait(&shared->changed, &shared->lock);
+    }
+    if (shared->cancelled) {
+        pthread_mutex_unlock(&shared->lock);
+        return 0;
+    }
+    buffer_add(&shared->data, bytes, length);
+    pthread_cond_broadcast(&shared->changed);
+    pthread_mutex_unlock(&shared->lock);
+    return length;
+}
+
+// Called by curl about once a second, also while nothing comes: stops a
+// transfer whose generator is gone.
+static int http_stream_progress(void *data, long long a, long long b, long long c,
+                                long long d) {
+    (void)a, (void)b, (void)c, (void)d;
+    HttpShared *shared = data;
+    pthread_mutex_lock(&shared->lock);
+    bool cancelled = shared->cancelled;
+    pthread_mutex_unlock(&shared->lock);
+    return cancelled ? 1 : 0;
+}
+
+static void *http_stream_thread(void *argument) {
+    HttpShared *shared = argument;
+    Curl *handle = curl.easy_init();
+    int code = -1;
+    char problem[256] = "";
+    if (handle == NULL) {
+        snprintf(problem, sizeof problem, "cannot start an HTTP request");
+    } else {
+        String *method = string_from_c(shared->method);
+        String *url = string_from_c(shared->url);
+        String *headers = string_from_c(shared->headers);
+        String *body = destrier_string_new(shared->body, shared->body_length);
+        CurlList *list = http_setup(handle, method, url, headers, body, problem);
+        // The strings go at once (a leak check at the end of the program
+        // must not find them while a stopped transfer winds down): curl
+        // copied all but the body, which it reads from the plain copy.
+        if (strcmp(shared->method, "GET") != 0 && strcmp(shared->method, "HEAD") != 0) {
+            curl.easy_setopt(handle, CURL_POSTFIELDS, shared->body);
+        }
+        destrier_release(method);
+        destrier_release(url);
+        destrier_release(headers);
+        destrier_release(body);
+        curl.easy_setopt(handle, CURL_WRITEFUNCTION, http_stream_body);
+        curl.easy_setopt(handle, CURL_WRITEDATA, shared);
+        curl.easy_setopt(handle, CURL_HEADERFUNCTION, http_stream_header);
+        curl.easy_setopt(handle, CURL_HEADERDATA, shared);
+        curl.easy_setopt(handle, CURL_NOPROGRESS, 0L);
+        curl.easy_setopt(handle, CURL_XFERINFOFUNCTION, http_stream_progress);
+        curl.easy_setopt(handle, CURL_XFERINFODATA, shared);
+        if (shared->milliseconds > 0) {
+            // The timeout is the longest wait for the connection, and then
+            // for each next piece of the body.
+            long seconds = (long)((shared->milliseconds + 999) / 1000);
+            curl.easy_setopt(handle, CURL_CONNECTTIMEOUT_MS, (long)shared->milliseconds);
+            curl.easy_setopt(handle, CURL_LOW_SPEED_LIMIT, 1L);
+            curl.easy_setopt(handle, CURL_LOW_SPEED_TIME, seconds);
+#ifdef DESTRIER_HTTP_NATIVE
+            curl.easy_setopt(handle, CURL_TIMEOUT_MS, (long)shared->milliseconds);
+#endif
+        }
+        code = curl.easy_perform(handle);
+        long status = 0;
+        curl.easy_getinfo(handle, CURL_RESPONSE_CODE, &status);
+        curl.slist_free_all(list);
+        pthread_mutex_lock(&shared->lock);
+        if (status > 0) {
+            shared->status = status;
+        }
+        pthread_mutex_unlock(&shared->lock);
+        if (code != 0 && problem[0] == '\0') {
+            snprintf(problem, sizeof problem, "%s", curl.easy_strerror(code));
+        }
+        curl.easy_cleanup(handle);
+    }
+    pthread_mutex_lock(&shared->lock);
+    shared->code = code;
+    memcpy(shared->problem, problem, sizeof problem);
+    shared->finished = true;
+    shared->head_done = true;
+    pthread_cond_broadcast(&shared->changed);
+    pthread_mutex_unlock(&shared->lock);
+    http_shared_leave(shared);
+    return NULL;
+}
+
+static void http_stream_drop(Object *object) {
+    HttpShared *shared = ((HttpStream *)object)->shared;
+    pthread_mutex_lock(&shared->lock);
+    shared->cancelled = true;
+    pthread_cond_broadcast(&shared->changed);
+    pthread_mutex_unlock(&shared->lock);
+    http_shared_leave(shared);
+}
+
+static void http_stream_iterator_drop(Object *object) {
+    destrier_release(((HttpStreamIterator *)object)->stream);
+}
+
+static bool http_stream_next(Iterator *iterator, void *out) {
+    HttpShared *shared = ((HttpStreamIterator *)iterator)->stream->shared;
+    // What the program printed shows before it waits, which can be long.
+    fflush(stdout);
+    pthread_mutex_lock(&shared->lock);
+    while (shared->data.length == 0 && !shared->finished) {
+        pthread_cond_wait(&shared->changed, &shared->lock);
+    }
+    String *piece = NULL;
+    if (shared->data.length > 0) {
+        piece = http_piece('d', shared->data.bytes, shared->data.length);
+        shared->data.length = 0;
+        pthread_cond_broadcast(&shared->changed);
+    } else if (shared->code != 0 && !shared->failure_told) {
+        shared->failure_told = true;
+        piece = http_piece('e', shared->problem, strlen(shared->problem));
+    }
+    pthread_mutex_unlock(&shared->lock);
+    if (piece == NULL) {
+        return false;
+    }
+    memcpy(out, &piece, sizeof piece);
+    return true;
+}
+
+static Iterator *http_stream_start(Generator *generator) {
+    HttpStream *stream = (HttpStream *)generator;
+    HttpStreamIterator *iterator =
+        destrier_allocate(sizeof(HttpStreamIterator), http_stream_iterator_drop);
+    iterator->iterator.next = http_stream_next;
+    destrier_retain(stream);
+    iterator->stream = stream;
+    // A generator is read once: a second loop over it gets nothing more
+    // than what the first one left.
+    stream->started = true;
+    return &iterator->iterator;
+}
+
+// Starts a request whose body is read as it comes.
+Generator *destrier_http_stream(String *method, String *url, String *headers, String *body,
+                                int64_t timeout_word, const TypeInfo *info) {
+    pthread_once(&curl_once, load_curl);
+    HttpShared *shared = calloc(1, sizeof *shared);
+    if (shared == NULL) {
+        out_of_memory();
+    }
+    pthread_mutex_init(&shared->lock, NULL);
+    pthread_cond_init(&shared->changed, NULL);
+    shared->users = 1;
+    shared->method = copy_text(method->bytes);
+    shared->url = copy_text(url->bytes);
+    shared->headers = copy_text(headers->bytes);
+    shared->body = allocate_bytes((size_t)body->length + 1);
+    memcpy(shared->body, body->bytes, (size_t)body->length);
+    shared->body_length = body->length;
+    shared->milliseconds = is_small(timeout_word) ? timeout_word >> 1 : 0;
+    HttpStream *stream = destrier_allocate(sizeof(HttpStream), http_stream_drop);
+    stream->generator.start = http_stream_start;
+    stream->generator.element = info;
+    stream->generator.pure = false;
+    stream->shared = shared;
+    pthread_t thread;
+    if (curl.problem != NULL) {
+        snprintf(shared->problem, sizeof shared->problem, "%s", curl.problem);
+        shared->code = -1;
+        shared->finished = shared->head_done = true;
+    } else {
+        shared->users = 2;
+        if (pthread_create(&thread, NULL, http_stream_thread, shared) != 0) {
+            shared->users = 1;
+            snprintf(shared->problem, sizeof shared->problem, "cannot start a thread");
+            shared->code = -1;
+            shared->finished = shared->head_done = true;
+        } else {
+            pthread_detach(thread);
+        }
+    }
+    return &stream->generator;
+}
+
+// Waits for the head of a streamed answer: as `destrier_http` gives it,
+// with an empty body; or NULL, with why in `error`, when no answer came.
+String *destrier_http_head(Generator *generator, String **error) {
+    HttpShared *shared = ((HttpStream *)generator)->shared;
+    fflush(stdout);
+    pthread_mutex_lock(&shared->lock);
+    while (!shared->head_done) {
+        pthread_cond_wait(&shared->changed, &shared->lock);
+    }
+    String *answer = NULL;
+    if (shared->finished && shared->code != 0 && shared->status == 0) {
+        shared->failure_told = true;
+        *error = string_from_c(shared->problem);
+    } else {
+        Buffer result = {0};
+        char number[32];
+        int written = snprintf(number, sizeof number, "%ld\n", shared->status);
+        buffer_add(&result, number, (size_t)written);
+        buffer_add(&result, shared->head.bytes == NULL ? "" : shared->head.bytes,
+                   shared->head.length);
+        buffer_add(&result, "\n", 1);
+        answer = destrier_string_new(result.bytes, (int64_t)result.length);
+        free(result.bytes);
+    }
+    pthread_mutex_unlock(&shared->lock);
+    return answer;
+}
+
+// Writes the body of an answer into a file as it comes, and gives the rest
+// as `destrier_http` does, with an empty body.
+static size_t http_file_body(char *bytes, size_t size, size_t count, void *data) {
+    return fwrite(bytes, size, count, data) * size;
+}
+
+String *destrier_http_download(String *method, String *url, String *headers, String *body,
+                               int64_t timeout_word, String *path, String **error) {
+    pthread_once(&curl_once, load_curl);
+    if (curl.problem != NULL) {
+        *error = string_from_c(curl.problem);
+        return NULL;
+    }
+    FILE *file = fopen(path->bytes, "wb");
+    if (file == NULL) {
+        char message[600];
+        snprintf(message, sizeof message, "cannot write %.256s: %s", path->bytes,
+                 strerror(errno));
+        *error = string_from_c(message);
+        return NULL;
+    }
+    Curl *handle = curl.easy_init();
+    if (handle == NULL) {
+        fclose(file);
+        *error = string_from_c("cannot start an HTTP request");
+        return NULL;
+    }
+    char problem[256] = "";
+    Buffer head = {0};
+    CurlList *list = http_setup(handle, method, url, headers, body, problem);
+    int64_t milliseconds = is_small(timeout_word) ? timeout_word >> 1 : 0;
+    curl.easy_setopt(handle, CURL_WRITEFUNCTION, http_file_body);
+    curl.easy_setopt(handle, CURL_WRITEDATA, file);
+    curl.easy_setopt(handle, CURL_HEADERFUNCTION, http_header);
+    curl.easy_setopt(handle, CURL_HEADERDATA, &head);
+    if (milliseconds > 0) {
+        long seconds = (long)((milliseconds + 999) / 1000);
+        curl.easy_setopt(handle, CURL_CONNECTTIMEOUT_MS, (long)milliseconds);
+        curl.easy_setopt(handle, CURL_LOW_SPEED_LIMIT, 1L);
+        curl.easy_setopt(handle, CURL_LOW_SPEED_TIME, seconds);
+#ifdef DESTRIER_HTTP_NATIVE
+        curl.easy_setopt(handle, CURL_TIMEOUT_MS, (long)milliseconds);
+#endif
+    }
+    int code = curl.easy_perform(handle);
+    long status = 0;
+    curl.easy_getinfo(handle, CURL_RESPONSE_CODE, &status);
+    curl.slist_free_all(list);
+    curl.easy_cleanup(handle);
+    bool written = fclose(file) == 0;
+    if (code != 0 || !written) {
+        *error = string_from_c(code != 0 ? (problem[0] != '\0' ? problem : curl.easy_strerror(code))
+                                         : strerror(errno));
+        free(head.bytes);
+        return NULL;
+    }
+    Buffer result = {0};
+    char number[32];
+    int length = snprintf(number, sizeof number, "%ld\n", status);
+    buffer_add(&result, number, (size_t)length);
+    buffer_add(&result, head.bytes == NULL ? "" : head.bytes, head.length);
+    buffer_add(&result, "\n", 1);
+    String *text = destrier_string_new(result.bytes, (int64_t)result.length);
+    free(result.bytes);
+    free(head.bytes);
+    return text;
+}
+
+#else
+
+// A page makes its requests with `fetch`: no streams there.
+typedef struct HttpStream {
+    Generator generator;
+} HttpStream;
+
+static bool http_stream_next(Iterator *iterator, void *out) {
+    (void)iterator, (void)out;
+    return false;
+}
+
+static Iterator *http_stream_start(Generator *generator) {
+    (void)generator;
+    Iterator *iterator = destrier_allocate(sizeof(Iterator), NULL);
+    iterator->next = http_stream_next;
+    return iterator;
+}
+
+Generator *destrier_http_stream(String *method, String *url, String *headers, String *body,
+                                int64_t timeout_word, const TypeInfo *info) {
+    (void)method, (void)url, (void)headers, (void)body, (void)timeout_word;
+    HttpStream *stream = destrier_allocate(sizeof(HttpStream), NULL);
+    stream->generator.start = http_stream_start;
+    stream->generator.element = info;
+    stream->generator.pure = false;
+    return &stream->generator;
+}
+
+String *destrier_http_head(Generator *generator, String **error) {
+    (void)generator;
+    *error = string_from_c("a page cannot stream HTTP answers");
+    return NULL;
+}
+
+String *destrier_http_download(String *method, String *url, String *headers, String *body,
+                               int64_t timeout_word, String *path, String **error) {
+    (void)method, (void)url, (void)headers, (void)body, (void)timeout_word, (void)path;
+    *error = string_from_c("a page cannot download into files");
+    return NULL;
+}
+
+#endif
+
+// The lines of tagged pieces (see above), each tagged the same way: a
+// line ends at "\n" (a "\r" before it goes too); the last one may end
+// without. A piece telling a failure comes after the lines before it.
+typedef struct PieceLines {
+    Generator generator;
+    Generator *source;
+} PieceLines;
+
+typedef struct PieceLinesIterator {
+    Iterator iterator;
+    Iterator *source;
+    Buffer partial;
+    String *failure;
+    bool ended;
+} PieceLinesIterator;
+
+static void piece_lines_drop(Object *object) {
+    destrier_release(((PieceLines *)object)->source);
+}
+
+static void piece_lines_iterator_drop(Object *object) {
+    PieceLinesIterator *lines = (PieceLinesIterator *)object;
+    destrier_release(lines->source);
+    destrier_release(lines->failure);
+    free(lines->partial.bytes);
+}
+
+static bool piece_lines_next(Iterator *iterator, void *out) {
+    PieceLinesIterator *lines = (PieceLinesIterator *)iterator;
+    for (;;) {
+        char *bytes = lines->partial.bytes;
+        char *end = bytes == NULL ? NULL : memchr(bytes, '\n', lines->partial.length);
+        if (end != NULL || (lines->ended && lines->partial.length > 0)) {
+            size_t taken = end != NULL ? (size_t)(end - bytes) + 1 : lines->partial.length;
+            size_t kept = end != NULL ? (size_t)(end - bytes) : taken;
+            if (kept > 0 && bytes[kept - 1] == '\r') {
+                kept--;
+            }
+            String *line = http_piece('d', bytes, kept);
+            memmove(bytes, bytes + taken, lines->partial.length - taken);
+            lines->partial.length -= taken;
+            memcpy(out, &line, sizeof line);
+            return true;
+        }
+        if (lines->ended) {
+            if (lines->failure != NULL) {
+                String *failure = lines->failure;
+                lines->failure = NULL;
+                memcpy(out, &failure, sizeof failure);
+                return true;
+            }
+            return false;
+        }
+        String *piece = NULL;
+        if (!destrier_iterator_next(lines->source, &piece)) {
+            lines->ended = true;
+            continue;
+        }
+        if (piece->length > 0 && piece->bytes[0] == 'd') {
+            buffer_add(&lines->partial, piece->bytes + 1, (size_t)piece->length - 1);
+            destrier_release(piece);
+        } else {
+            destrier_release(lines->failure);
+            lines->failure = piece;
+            lines->ended = true;
+        }
+    }
+}
+
+static Iterator *piece_lines_start(Generator *generator) {
+    PieceLines *lines = (PieceLines *)generator;
+    PieceLinesIterator *iterator =
+        destrier_allocate(sizeof(PieceLinesIterator), piece_lines_iterator_drop);
+    memset((char *)iterator + sizeof(Object), 0, sizeof *iterator - sizeof(Object));
+    iterator->iterator.next = piece_lines_next;
+    iterator->source = destrier_generator_start(lines->source);
+    return &iterator->iterator;
+}
+
+Generator *destrier_piece_lines(Generator *source, const TypeInfo *info) {
+    PieceLines *lines = destrier_allocate(sizeof(PieceLines), piece_lines_drop);
+    lines->generator.start = piece_lines_start;
+    lines->generator.element = info;
+    lines->generator.pure = false;
+    destrier_retain(source);
+    lines->source = source;
+    return &lines->generator;
+}
+
 // ----- The thread pool -------------------------------------------------------
 //
 // The compiler turns a block whose statements can overlap into a *block*:
@@ -13531,12 +14086,248 @@ static size_t process_fields(const char *bytes, size_t length, char ***fields) {
     return count;
 }
 
+#ifndef DESTRIER_WEB
+// ----- Programs running alongside this one (`system.start`) ------------------
+
+// A program started by `system.start`. Threads of its own read its output
+// and its errors as they come, so that neither pipe fills up while the
+// program reads the other; `lines` gives what they read, line by line, and
+// `wait` what is left.
+typedef struct BgProcess {
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    char *program;
+    // Standard output (0) and errors (1): what came, how much the lines
+    // read took, and whether the pipe ended.
+    ProcessText texts[2];
+    size_t taken[2];
+    bool ended[2];
+    pthread_t readers[2];
+    bool reading[2];
+    // `wait`'s answer, once the program ended (kept for a second `wait`).
+    char *answer;
+    size_t answer_length;
+#ifdef DESTRIER_WINDOWS
+    HANDLE process;
+    HANDLE input;
+    HANDLE pipes[2];
+#else
+    pid_t child;
+    int input;
+    int pipes[2];
+#endif
+} BgProcess;
+
+static pthread_mutex_t bg_lock = PTHREAD_MUTEX_INITIALIZER;
+static BgProcess **bg_processes = NULL;
+static size_t bg_count = 0;
+
+static BgProcess *bg_find(int64_t number_word) {
+    int64_t number = is_small(number_word) ? small_value(number_word) : 0;
+    BgProcess *found = NULL;
+    pthread_mutex_lock(&bg_lock);
+    if (number >= 1 && (size_t)number <= bg_count) {
+        found = bg_processes[number - 1];
+    }
+    pthread_mutex_unlock(&bg_lock);
+    return found;
+}
+
+static int64_t bg_add(BgProcess *process) {
+    pthread_mutex_lock(&bg_lock);
+    bg_processes = realloc(bg_processes, (bg_count + 1) * sizeof(BgProcess *));
+    if (bg_processes == NULL) {
+        out_of_memory();
+    }
+    bg_processes[bg_count++] = process;
+    int64_t number = (int64_t)bg_count;
+    pthread_mutex_unlock(&bg_lock);
+    return number;
+}
+
+static void bg_received(BgProcess *process, int which, const char *bytes, size_t length) {
+    pthread_mutex_lock(&process->lock);
+    if (length == 0) {
+        process->ended[which] = true;
+    } else {
+        process_add(&process->texts[which], bytes, length);
+    }
+    pthread_cond_broadcast(&process->changed);
+    pthread_mutex_unlock(&process->lock);
+}
+
+// Text for Destrier: each byte that is not part of well-formed UTF-8
+// becomes U+FFFD, as in `run`'s outputs.
+static String *bg_text(const char *bytes, size_t length) {
+    const unsigned char *at = (const unsigned char *)bytes;
+    ProcessText clean = {0};
+    process_add(&clean, "", 0);
+    size_t index = 0;
+    while (index < length) {
+        size_t sequence = at[index] < 0x80 ? 1 : process_utf8_sequence(at + index, length - index);
+        if (sequence == 0) {
+            process_add(&clean, "\xEF\xBF\xBD", 3);
+            index++;
+        } else {
+            process_add(&clean, bytes + index, sequence);
+            index += sequence;
+        }
+    }
+    String *text = destrier_string_new(clean.bytes, (int64_t)clean.length);
+    free(clean.bytes);
+    return text;
+}
+
+typedef struct BgLines {
+    Generator generator;
+    BgProcess *process;
+    int which;
+} BgLines;
+
+typedef struct BgLinesIterator {
+    Iterator iterator;
+    BgProcess *process;
+    int which;
+} BgLinesIterator;
+
+static bool bg_lines_next(Iterator *iterator, void *out) {
+    BgLinesIterator *lines = (BgLinesIterator *)iterator;
+    BgProcess *process = lines->process;
+    int which = lines->which;
+    if (process == NULL) {
+        return false;
+    }
+    fflush(stdout);
+    pthread_mutex_lock(&process->lock);
+    for (;;) {
+        ProcessText *text = &process->texts[which];
+        size_t taken = process->taken[which];
+        const char *start = text->bytes == NULL ? NULL : text->bytes + taken;
+        const char *end = start == NULL ? NULL : memchr(start, '\n', text->length - taken);
+        if (end != NULL || (process->ended[which] && taken < text->length)) {
+            size_t length = end != NULL ? (size_t)(end - start) : text->length - taken;
+            size_t kept = length;
+            if (kept > 0 && start[kept - 1] == '\r') {
+                kept--;
+            }
+            String *line = bg_text(start, kept);
+            process->taken[which] = taken + length + (end != NULL ? 1 : 0);
+            // What the lines took is let go once it is half the text.
+            if (process->taken[which] * 2 > text->length) {
+                memmove(text->bytes, text->bytes + process->taken[which],
+                        text->length - process->taken[which] + 1);
+                text->length -= process->taken[which];
+                process->taken[which] = 0;
+            }
+            pthread_mutex_unlock(&process->lock);
+            memcpy(out, &line, sizeof line);
+            return true;
+        }
+        if (process->ended[which]) {
+            pthread_mutex_unlock(&process->lock);
+            return false;
+        }
+        pthread_cond_wait(&process->changed, &process->lock);
+    }
+}
+
+static Iterator *bg_lines_start(Generator *generator) {
+    BgLines *lines = (BgLines *)generator;
+    BgLinesIterator *iterator = destrier_allocate(sizeof(BgLinesIterator), NULL);
+    iterator->iterator.next = bg_lines_next;
+    iterator->process = lines->process;
+    iterator->which = lines->which;
+    return &iterator->iterator;
+}
+
+// The lines of a started program's output (`which` 0) or errors (1), as
+// they come.
+Generator *destrier_process_lines(int64_t number_word, int64_t which_word,
+                                  const TypeInfo *info) {
+    BgLines *lines = destrier_allocate(sizeof(BgLines), NULL);
+    lines->generator.start = bg_lines_start;
+    lines->generator.element = info;
+    lines->generator.pure = false;
+    lines->process = bg_find(number_word);
+    lines->which = is_small(which_word) && small_value(which_word) == 1 ? 1 : 0;
+    return &lines->generator;
+}
+
+// `wait`'s answer from the program's end: as `process_job_answer` writes
+// it, with what the lines did not read.
+static void bg_answer(BgProcess *process, const char *status, int code,
+                      const char *message) {
+    ProcessText answer = {0};
+    process_add(&answer, "", 0);
+    char number[32];
+    snprintf(number, sizeof number, "%d", code);
+    process_field_c(&answer, status);
+    process_field_c(&answer, number);
+    for (int which = 0; which < 2; which++) {
+        ProcessText *text = &process->texts[which];
+        process_field(&answer, text->bytes == NULL ? "" : text->bytes + process->taken[which],
+                      text->length - process->taken[which]);
+        free(text->bytes);
+        *text = (ProcessText){0};
+        process->taken[which] = 0;
+    }
+    process_field_c(&answer, message);
+    process->answer = answer.bytes;
+    process->answer_length = answer.length;
+}
+
+static BgProcess *bg_new(const char *program) {
+    BgProcess *process = calloc(1, sizeof *process);
+    if (process == NULL) {
+        out_of_memory();
+    }
+    pthread_mutex_init(&process->lock, NULL);
+    pthread_cond_init(&process->changed, NULL);
+    process->program = copy_text(program);
+    return process;
+}
+
+#endif
+
 #ifdef DESTRIER_WEB
 // A page cannot run programs: no answers, which `system.dst` reads as
 // failures to start.
 String *destrier_process_run(String *request) {
     (void)request;
     return destrier_string_new("", 0);
+}
+
+// A page cannot run programs.
+String *destrier_process_start(String *request) {
+    (void)request;
+    return destrier_string_new("", 0);
+}
+
+String *destrier_process_control(int64_t number_word, String *operation, String *text) {
+    (void)number_word, (void)operation, (void)text;
+    return string_from_c("programs cannot run here");
+}
+
+static bool bg_nothing_next(Iterator *iterator, void *out) {
+    (void)iterator, (void)out;
+    return false;
+}
+
+static Iterator *bg_nothing_start(Generator *generator) {
+    (void)generator;
+    Iterator *iterator = destrier_allocate(sizeof(Iterator), NULL);
+    iterator->next = bg_nothing_next;
+    return iterator;
+}
+
+Generator *destrier_process_lines(int64_t number_word, int64_t which_word,
+                                  const TypeInfo *info) {
+    (void)number_word, (void)which_word;
+    Generator *lines = destrier_allocate(sizeof(Generator), NULL);
+    lines->start = bg_nothing_start;
+    lines->element = info;
+    lines->pure = false;
+    return lines;
 }
 #elif defined(DESTRIER_WINDOWS)
 // On Windows: each program is started with CreateProcess, its input fed
@@ -13861,6 +14652,249 @@ String *destrier_process_run(String *request) {
     free(answer.bytes);
     return string;
 }
+
+typedef struct BgReader {
+    BgProcess *process;
+    int which;
+} BgReader;
+
+static void *bg_read(void *argument) {
+    BgReader *reader = argument;
+    BgProcess *process = reader->process;
+    int which = reader->which;
+    free(reader);
+    char buffer[16384];
+    DWORD got;
+    while (ReadFile(process->pipes[which], buffer, sizeof buffer, &got, NULL) && got > 0) {
+        bg_received(process, which, buffer, got);
+    }
+    bg_received(process, which, NULL, 0);
+    return NULL;
+}
+
+static String *bg_start_failed(const char *message) {
+    ProcessText answer = {0};
+    process_add(&answer, "", 0);
+    process_field_c(&answer, "start");
+    process_field_c(&answer, "0");
+    process_field_c(&answer, "");
+    process_field_c(&answer, "");
+    process_field_c(&answer, message);
+    String *result = destrier_string_new(answer.bytes, (int64_t)answer.length);
+    free(answer.bytes);
+    return result;
+}
+
+// As the POSIX version below: starts a program with CreateProcess.
+String *destrier_process_start(String *request) {
+    char **fields;
+    size_t count = process_fields(request->bytes, (size_t)request->length, &fields);
+    size_t argument_count = count >= 5 ? (size_t)strtoull(fields[4], NULL, 10) : 0;
+    String *result = NULL;
+    char message[640] = "";
+    if (count < 5 || 5 + argument_count > count || (count - 5 - argument_count) % 2 != 0) {
+        result = bg_start_failed("malformed request");
+        goto done;
+    }
+    const char *program = fields[0];
+    const char *folder = fields[1];
+    size_t given = (count - 5 - argument_count) / 2;
+    ProcessText environment = {0};
+    process_add(&environment, "", 0);
+    char *path = NULL;
+    char *inherited = GetEnvironmentStringsA();
+    for (char *entry = inherited; entry != NULL && *entry != '\0'; entry += strlen(entry) + 1) {
+        const char *equals = strchr(entry + 1, '=');
+        size_t name_length = equals == NULL ? strlen(entry) : (size_t)(equals - entry);
+        bool replaced = false;
+        for (size_t pair = 0; pair < given; pair++) {
+            const char *name = fields[5 + argument_count + pair];
+            if (strlen(name) == name_length && _strnicmp(name, entry, name_length) == 0) {
+                replaced = true;
+            }
+        }
+        if (!replaced) {
+            process_add(&environment, entry, strlen(entry) + 1);
+            if (name_length == 4 && _strnicmp(entry, "PATH", 4) == 0 && equals != NULL) {
+                free(path);
+                path = copy_text(equals + 1);
+            }
+        }
+    }
+    if (inherited != NULL) {
+        FreeEnvironmentStringsA(inherited);
+    }
+    for (size_t pair = 0; pair < given; pair++) {
+        const char *name = fields[5 + argument_count + pair];
+        const char *value = fields[5 + argument_count + given + pair];
+        process_add(&environment, name, strlen(name));
+        process_add(&environment, "=", 1);
+        process_add(&environment, value, strlen(value) + 1);
+        if (_stricmp(name, "PATH") == 0) {
+            free(path);
+            path = copy_text(value);
+        }
+    }
+    process_add(&environment, "\0", 1);
+    char *found = process_win_find(program, path);
+    free(path);
+    if (found == NULL) {
+        snprintf(message, sizeof message, "%.256s: program not found", program);
+    } else if (folder[0] != '\0' &&
+               (GetFileAttributesA(folder) == INVALID_FILE_ATTRIBUTES ||
+                (GetFileAttributesA(folder) & FILE_ATTRIBUTE_DIRECTORY) == 0)) {
+        snprintf(message, sizeof message, "cannot run %.256s in %.256s: %s", program, folder,
+                 strerror(ENOENT));
+    }
+    if (message[0] != '\0') {
+        free(found);
+        free(environment.bytes);
+        result = bg_start_failed(message);
+        goto done;
+    }
+    ProcessText line = {0};
+    process_add(&line, "", 0);
+    line.length = 0;
+    process_win_quote(&line, program);
+    for (size_t argument = 0; argument < argument_count; argument++) {
+        process_win_quote(&line, fields[5 + argument]);
+    }
+    SECURITY_ATTRIBUTES inherit = {sizeof inherit, NULL, TRUE};
+    HANDLE ends[3][2];
+    for (int end = 0; end < 3; end++) {
+        CreatePipe(&ends[end][0], &ends[end][1], &inherit, 0);
+    }
+    SetHandleInformation(ends[0][1], HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(ends[1][0], HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(ends[2][0], HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOA start;
+    memset(&start, 0, sizeof start);
+    start.cb = sizeof start;
+    start.dwFlags = STARTF_USESTDHANDLES;
+    start.hStdInput = ends[0][0];
+    start.hStdOutput = ends[1][1];
+    start.hStdError = ends[2][1];
+    PROCESS_INFORMATION made;
+    fflush(stdout);
+    fflush(stderr);
+    BOOL ran = CreateProcessA(found, line.bytes, NULL, NULL, TRUE, CREATE_NO_WINDOW,
+                              environment.bytes, folder[0] != '\0' ? folder : NULL, &start, &made);
+    free(line.bytes);
+    free(environment.bytes);
+    free(found);
+    CloseHandle(ends[0][0]);
+    CloseHandle(ends[1][1]);
+    CloseHandle(ends[2][1]);
+    if (!ran) {
+        CloseHandle(ends[0][1]);
+        CloseHandle(ends[1][0]);
+        CloseHandle(ends[2][0]);
+        snprintf(message, sizeof message, "cannot run %.256s: error %lu", program,
+                 (unsigned long)GetLastError());
+        result = bg_start_failed(message);
+        goto done;
+    }
+    CloseHandle(made.hThread);
+    BgProcess *process = bg_new(program);
+    process->process = made.hProcess;
+    process->input = ends[0][1];
+    process->pipes[0] = ends[1][0];
+    process->pipes[1] = ends[2][0];
+    for (int which = 0; which < 2; which++) {
+        BgReader *reader = allocate_bytes(sizeof *reader);
+        reader->process = process;
+        reader->which = which;
+        process->reading[which] =
+            pthread_create(&process->readers[which], NULL, bg_read, reader) == 0;
+        if (!process->reading[which]) {
+            free(reader);
+            process->ended[which] = true;
+        }
+    }
+    int64_t number = bg_add(process);
+    ProcessText answer = {0};
+    process_add(&answer, "", 0);
+    char text[32];
+    process_field_c(&answer, "running");
+    snprintf(text, sizeof text, "%" PRId64, number);
+    process_field_c(&answer, text);
+    snprintf(text, sizeof text, "%lu", (unsigned long)made.dwProcessId);
+    process_field_c(&answer, text);
+    result = destrier_string_new(answer.bytes, (int64_t)answer.length);
+    free(answer.bytes);
+done:
+    for (size_t field = 0; field < count; field++) {
+        free(fields[field]);
+    }
+    free(fields);
+    return result;
+}
+
+String *destrier_process_control(int64_t number_word, String *operation, String *text) {
+    BgProcess *process = bg_find(number_word);
+    const char *what = operation->bytes;
+    if (process == NULL) {
+        return string_from_c(strcmp(what, "wait") == 0 ? "" : "no such program");
+    }
+    if (strcmp(what, "write") == 0) {
+        if (process->answer != NULL || process->input == NULL) {
+            return string_from_c("its input is closed");
+        }
+        size_t done = 0;
+        while (done < (size_t)text->length) {
+            DWORD put;
+            DWORD size = (DWORD)((size_t)text->length - done > 65536 ? 65536
+                                                                     : (size_t)text->length - done);
+            if (!WriteFile(process->input, text->bytes + done, size, &put, NULL)) {
+                return string_from_c("it stopped reading its input");
+            }
+            done += put;
+        }
+        return string_from_c("");
+    }
+    if (strcmp(what, "close") == 0) {
+        if (process->input != NULL) {
+            CloseHandle(process->input);
+            process->input = NULL;
+        }
+        return string_from_c("");
+    }
+    if (strcmp(what, "stop") == 0 || strcmp(what, "kill") == 0) {
+        // Windows has no polite stop for a program without a window.
+        if (process->answer == NULL) {
+            TerminateProcess(process->process, 1);
+        }
+        return string_from_c("");
+    }
+    if (process->answer == NULL) {
+        fflush(stdout);
+        if (process->input != NULL) {
+            CloseHandle(process->input);
+            process->input = NULL;
+        }
+        WaitForSingleObject(process->process, INFINITE);
+        for (int which = 0; which < 2; which++) {
+            if (process->reading[which]) {
+                pthread_join(process->readers[which], NULL);
+                process->reading[which] = false;
+            }
+            CloseHandle(process->pipes[which]);
+        }
+        DWORD code = 0;
+        GetExitCodeProcess(process->process, &code);
+        CloseHandle(process->process);
+        char message[320] = "";
+        if (code != 0) {
+            snprintf(message, sizeof message, "%.256s exited with code %d", process->program,
+                     (int)code);
+        }
+        pthread_mutex_lock(&process->lock);
+        bg_answer(process, code == 0 ? "ok" : "exited", (int)code, message);
+        pthread_mutex_unlock(&process->lock);
+    }
+    return destrier_string_new(process->answer, (int64_t)process->answer_length);
+}
+
 #else
 #include <poll.h>
 #include <sys/wait.h>
@@ -13920,6 +14954,8 @@ static int64_t process_now_ms(void) {
 
 // One program of a `process_run` request, from its start to its answer.
 typedef struct ProcessJob {
+    // Started by `system.start`: its input stays open for `write`.
+    bool keep_input;
     char **fields;
     size_t count;
     const char *program;
@@ -14114,7 +15150,7 @@ static void process_start(ProcessJob *job, const char *request, size_t request_l
     fcntl(job->input, F_SETNOSIGPIPE, 1);
 #endif
     fcntl(job->input, F_SETFL, fcntl(job->input, F_GETFL) | O_NONBLOCK);
-    if (job->input_length == 0) {
+    if (job->input_length == 0 && !job->keep_input) {
         process_close(&job->input);
     }
     job->deadline = job->limit < 0 ? -1 : process_now_ms() + job->limit;
@@ -14288,6 +15324,212 @@ String *destrier_process_run(String *request) {
     String *string = destrier_string_new(answer.bytes, (int64_t)answer.length);
     free(answer.bytes);
     return string;
+}
+
+static void *bg_read(void *argument);
+
+typedef struct BgReader {
+    BgProcess *process;
+    int which;
+} BgReader;
+
+static void *bg_read(void *argument) {
+    BgReader *reader = argument;
+    BgProcess *process = reader->process;
+    int which = reader->which;
+    free(reader);
+    char buffer[16384];
+    for (;;) {
+        ssize_t got = read(process->pipes[which], buffer, sizeof buffer);
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        if (got <= 0) {
+            break;
+        }
+        bg_received(process, which, buffer, (size_t)got);
+    }
+    bg_received(process, which, NULL, 0);
+    return NULL;
+}
+
+// Starts a program alongside this one: the request is one of `run`'s. The
+// answer's fields: "running", its number and its process id; or `run`'s
+// answer for a program that could not start.
+String *destrier_process_start(String *request) {
+    ProcessJob job;
+    memset(&job, 0, sizeof job);
+    job.keep_input = true;
+    process_start(&job, request->bytes, (size_t)request->length);
+    String *result;
+    if (!job.running) {
+        result = destrier_string_new(job.answer.bytes, (int64_t)job.answer.length);
+    } else {
+        BgProcess *process = bg_new(job.program);
+        process->child = job.child;
+        process->input = job.input;
+        if (process->input >= 0) {
+            fcntl(process->input, F_SETFL, fcntl(process->input, F_GETFL) & ~O_NONBLOCK);
+        }
+        process->pipes[0] = job.output_pipe;
+        process->pipes[1] = job.errors_pipe;
+        for (int which = 0; which < 2; which++) {
+            BgReader *reader = allocate_bytes(sizeof *reader);
+            reader->process = process;
+            reader->which = which;
+            process->reading[which] =
+                pthread_create(&process->readers[which], NULL, bg_read, reader) == 0;
+            if (!process->reading[which]) {
+                free(reader);
+                process->ended[which] = true;
+            }
+        }
+        int64_t number = bg_add(process);
+        ProcessText answer = {0};
+        process_add(&answer, "", 0);
+        char text[32];
+        process_field_c(&answer, "running");
+        snprintf(text, sizeof text, "%" PRId64, number);
+        process_field_c(&answer, text);
+        snprintf(text, sizeof text, "%ld", (long)job.child);
+        process_field_c(&answer, text);
+        result = destrier_string_new(answer.bytes, (int64_t)answer.length);
+        free(answer.bytes);
+    }
+    free(job.answer.bytes);
+    for (size_t field = 0; field < job.count; field++) {
+        free(job.fields[field]);
+    }
+    free(job.fields);
+    return result;
+}
+
+// What `system.Process` asks of a started program: "write" `text` to its
+// input, "close" its input, "stop" (SIGTERM) or "kill" (SIGKILL) it, or
+// "wait" for its end. Gives why it failed ("" when it did not), or for
+// "wait" `run`'s answer.
+String *destrier_process_control(int64_t number_word, String *operation, String *text) {
+    BgProcess *process = bg_find(number_word);
+    const char *what = operation->bytes;
+    if (process == NULL) {
+        return string_from_c(strcmp(what, "wait") == 0 ? "" : "no such program");
+    }
+    if (strcmp(what, "write") == 0) {
+        if (process->answer != NULL || process->input < 0) {
+            return string_from_c("its input is closed");
+        }
+        sigset_t pipe_signal, previous;
+        sigemptyset(&pipe_signal);
+        sigaddset(&pipe_signal, SIGPIPE);
+        pthread_sigmask(SIG_BLOCK, &pipe_signal, &previous);
+        size_t done = 0;
+        int failure = 0;
+        while (done < (size_t)text->length) {
+            ssize_t put = write(process->input, text->bytes + done, (size_t)text->length - done);
+            if (put < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                failure = errno;
+                break;
+            }
+            done += (size_t)put;
+        }
+        sigset_t pending;
+        sigpending(&pending);
+        if (sigismember(&pending, SIGPIPE)) {
+            int taken;
+            sigwait(&pipe_signal, &taken);
+        }
+        pthread_sigmask(SIG_SETMASK, &previous, NULL);
+        if (failure != 0) {
+            return string_from_c(failure == EPIPE ? "it stopped reading its input"
+                                                  : strerror(failure));
+        }
+        return string_from_c("");
+    }
+    if (strcmp(what, "close") == 0) {
+        process_close(&process->input);
+        return string_from_c("");
+    }
+    if (strcmp(what, "stop") == 0 || strcmp(what, "kill") == 0) {
+        if (process->answer == NULL) {
+            kill(process->child, strcmp(what, "stop") == 0 ? SIGTERM : SIGKILL);
+        }
+        return string_from_c("");
+    }
+    // "wait"
+    if (process->answer == NULL) {
+        fflush(stdout);
+        process_close(&process->input);
+        int status = 0;
+        while (waitpid(process->child, &status, 0) < 0 && errno == EINTR) {
+        }
+        // A program it started may still hold the pipes: their ends are
+        // read until then, which `run` does not wait for either.
+        for (int which = 0; which < 2; which++) {
+            if (process->reading[which]) {
+                pthread_join(process->readers[which], NULL);
+                process->reading[which] = false;
+            }
+            process_close(&process->pipes[which]);
+        }
+        char message[320] = "";
+        pthread_mutex_lock(&process->lock);
+        if (WIFEXITED(status)) {
+            int code = WEXITSTATUS(status);
+            if (code != 0) {
+                snprintf(message, sizeof message, "%.256s exited with code %d",
+                         process->program, code);
+            }
+            bg_answer(process, code == 0 ? "ok" : "exited", code, message);
+        } else {
+            int signal_number = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+            snprintf(message, sizeof message, "%.256s was stopped by signal %d",
+                     process->program, signal_number);
+            bg_answer(process, "signal", signal_number, message);
+        }
+        pthread_mutex_unlock(&process->lock);
+    }
+    return destrier_string_new(process->answer, (int64_t)process->answer_length);
+}
+#endif
+
+#ifdef DESTRIER_WEB
+// The one part of `security` a page has: `uuid.Uuid`'s random and
+// time-ordered UUIDs, from the browser's random bytes (WASI `random_get`,
+// crypto.getRandomValues), answered as runtime/security.c answers them.
+String *destrier_security_run(String *operation, String *arguments) {
+    if (strcmp(operation->bytes, "uuid") != 0) {
+        return string_from_c("5:error36:not available in the browser: security");
+    }
+    unsigned char bytes[16];
+    if (getentropy(bytes, sizeof bytes) != 0) {
+        return string_from_c("5:error15:no random bytes");
+    }
+    bool time_ordered = arguments->length == 3 && arguments->bytes[2] == '7';
+    if (time_ordered) {
+        struct timespec now;
+        clock_gettime(CLOCK_REALTIME, &now);
+        uint64_t milliseconds = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+        for (int index = 0; index < 6; index++) {
+            bytes[index] = (unsigned char)(milliseconds >> (40 - 8 * index));
+        }
+    }
+    bytes[6] = (unsigned char)((bytes[6] & 0x0F) | (time_ordered ? 0x70 : 0x40));
+    bytes[8] = (unsigned char)((bytes[8] & 0x3F) | 0x80);
+    static const char digits[] = "0123456789abcdef";
+    char answer[8 + 36 + 1] = "2:ok36:";
+    int to = 7;
+    for (int from = 0; from < 16; from++) {
+        if (from == 4 || from == 6 || from == 8 || from == 10) {
+            answer[to++] = '-';
+        }
+        answer[to++] = digits[bytes[from] >> 4];
+        answer[to++] = digits[bytes[from] & 15];
+    }
+    answer[to] = '\0';
+    return string_from_c(answer);
 }
 #endif
 
