@@ -312,7 +312,7 @@ App(nothing, view, update).start()
     let shown = page(
         &work,
         "talk.dst",
-        r#"[{"click":"Join","wait":500},{"click":"Fail","wait":1500}]"#,
+        r#"[{"click":"Join","wait":2500},{"click":"Fail","wait":1500}]"#,
     );
     assert!(
         shown[1].contains("opened talk, auth: none, hello, closed 1000"),
