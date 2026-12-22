@@ -1,5 +1,5 @@
 // Functions given to `fold`, `map` and `filter` borrow the items the list
-// holds (spec item 290): kept, returned, replaced or thrown away, each item
+// holds (spec item 291): kept, returned, replaced or thrown away, each item
 // is counted right (a leak or an item freed too early fails this case).
 class Entry {
     name: String

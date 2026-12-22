@@ -1,0 +1,52 @@
+// Functions of the program named like the C library's: the runtime and the
+// memory allocator linked into the program keep calling C's own. The
+// library modules make the program large enough to be written in parts,
+// where the linker sees every function's name.
+from cli import parse_arguments
+from json import parse
+from system import run
+
+class Settings {
+    name: String = "none"
+}
+
+fun read(number: Int) -> Int {
+    if number < 2 { return 1 }
+    read(number - 1) + read(number - 2)
+}
+
+fun write(number: Int) -> Int {
+    if number < 2 { return 1 }
+    write(number - 1) * 3 + write(number - 2)
+}
+
+fun open(number: Int) -> Int {
+    if number < 2 { return 1 }
+    open(number - 1) * 5 + open(number - 2)
+}
+
+fun close(number: Int) -> Int {
+    if number < 2 { return 1 }
+    close(number - 1) * 7 + close(number - 2)
+}
+
+fun malloc(number: Int) -> Int {
+    if number < 2 { return 1 }
+    malloc(number - 1) * 11 + malloc(number - 2)
+}
+
+fun free(number: Int) -> Int {
+    if number < 2 { return 1 }
+    free(number - 1) * 13 + free(number - 2)
+}
+
+fun memcpy(number: Int) -> Int {
+    if number < 2 { return 1 }
+    memcpy(number - 1) * 17 + memcpy(number - 2)
+}
+
+print("{read(12)} {write(12)} {open(12)} {close(12)}")
+print("{malloc(12)} {free(12)} {memcpy(12)}")
+print(parse_arguments<Settings>(["--name", "drums"])!.name)
+print(parse<Settings>("\{\"name\": \"bass\"}")!.name)
+print(run("echo", ["from another program"])!.output)

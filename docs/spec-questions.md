@@ -2187,7 +2187,11 @@ Build step 5 (the thread pool) needed these.
     - **Measured** (4 cores): a cold build of `counter.dst` 25.4 s to 14.2 s, its program 5.1 MB to 3.1 MB, the compiler's peak memory 818 MB to 287 MB; `benchmarks/ui_frames.dst` 0.82 s to 0.53 s on 1 thread.
     - **Tests:** the existing ones (`tests/cases/run/ui_*.dst`, `tests/parallel.rs`), and `benchmarks/ui_frames.dst` for the time.
 
-290. **Loops over lists cost less, and more sums run on all cores.** The second of the five rounds of item 289. No program behaves differently. My calls:
+290. **A program's function can have the name of one of C's.** Found on 2026-12-22 by `tests/cases/run/cli_options.dst` crashing on Android: its function `read` was called by the memory allocator in place of the C library's `read`. It could happen on any platform, in a program large enough for its object code to be written in parts (item 172, `src/objects.rs`), since the linker then sees the name of every function.
+    - **How:** when the code is written in parts, a function with no `.` in its name (those of the program's main file) gets one at the end, which no C name has. Pages already did this, with the `.` at the start; they now share the same code. A profiler shows `read.` for `read` in such a program.
+    - **Tests:** `tests/cases/run/c_names.dst`, with functions named `read`, `write`, `open`, `close`, `malloc`, `free` and `memcpy`.
+
+291. **Loops over lists cost less, and more sums run on all cores.** The second of the five rounds of item 289. No program behaves differently. My calls:
     - **`fold`, `map` and `filter` lend each item** to a function that only reads it, instead of counting it once more before the call and once less after it: the list holds its items during the loop. On several cores those counts were the whole cost, as every core changed the same ones.
     - **The function given to a loop is called directly when it is a local one too** (it was only for a function of the file's top level), so that LLVM can inline it in the loop.
     - **Sums cut into parts** (item 169) now cover a total with several terms (`total + a - b`), and an `if` or `match` whose branches each add to the total or give it back as it is.

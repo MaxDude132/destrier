@@ -1,6 +1,6 @@
 # Profiling a program
 
-Programs built by `dst` can be profiled as they are, with the system's sampling profiler: no special build, no debug information. Every function has a symbol, and the program keeps frame pointers, so the profiler can walk the stack from any sample and show who called what, across the threads of the pool.
+Programs built by `dst` can be profiled as they are, with the system's sampling profiler: no special build, no debug information. Every function has a symbol (in a large program, `read.` for your own function `read`, so that it is not taken for one of C's), and the program keeps frame pointers, so the profiler can walk the stack from any sample and show who called what, across the threads of the pool.
 
 ## With perf on Linux
 
