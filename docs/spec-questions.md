@@ -2186,3 +2186,12 @@ Build step 5 (the thread pool) needed these.
     - **Styles are merged only when there is something to merge**, and how a widget shares its parent's room is read from its own style.
     - **Measured** (4 cores): a cold build of `counter.dst` 25.4 s to 14.2 s, its program 5.1 MB to 3.1 MB, the compiler's peak memory 818 MB to 287 MB; `benchmarks/ui_frames.dst` 0.82 s to 0.53 s on 1 thread.
     - **Tests:** the existing ones (`tests/cases/run/ui_*.dst`, `tests/parallel.rs`), and `benchmarks/ui_frames.dst` for the time.
+
+290. **Loops over lists cost less, and more sums run on all cores.** The second of the five rounds of item 289. No program behaves differently. My calls:
+    - **`fold`, `map` and `filter` lend each item** to a function that only reads it, instead of counting it once more before the call and once less after it: the list holds its items during the loop. On several cores those counts were the whole cost, as every core changed the same ones.
+    - **The function given to a loop is called directly when it is a local one too** (it was only for a function of the file's top level), so that LLVM can inline it in the loop.
+    - **Sums cut into parts** (item 169) now cover a total with several terms (`total + a - b`), and an `if` or `match` whose branches each add to the total or give it back as it is.
+    - **Tried and dropped:** picking a map's branch by arithmetic rather than by a jump. Scattered lookups in a big map were 12% faster, but counting words was 30% slower.
+    - **The tests:** the programs of the documentation run on one worker per core, and a stress test's program that waits runs with its four thread counts side by side.
+    - **Measured** (4 cores): `benchmarks/list_loops.dst` 0.79 s to 0.39 s on 1 thread and 3.17 s to 0.45 s on 4; `map_small_unshared` 0.35 s to 0.12 s on 4 threads.
+    - **Tests:** `tests/cases/run/parallel_fold.dst`, `tests/cases/run/lent_items.dst`.
