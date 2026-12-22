@@ -41,7 +41,7 @@ pub const BUILT_IN_NAMES: [&str; 4] = ["Pair", "Pointer", "ForeignError", "TextE
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 28] = [
+const LIBRARY: [(&str, &str); 29] = [
     ("admin", include_str!("../library/admin.dst")),
     ("bignum", include_str!("../library/bignum.dst")),
     ("browser", include_str!("../library/browser.dst")),
@@ -57,6 +57,7 @@ const LIBRARY: [(&str, &str); 28] = [
     ("mail", include_str!("../library/mail.dst")),
     ("oauth", include_str!("../library/oauth.dst")),
     ("path", include_str!("../library/path.dst")),
+    ("push", include_str!("../library/push.dst")),
     ("random", include_str!("../library/random.dst")),
     ("redis", include_str!("../library/redis.dst")),
     ("regex", include_str!("../library/regex.dst")),
@@ -75,7 +76,7 @@ const LIBRARY: [(&str, &str); 28] = [
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Destrier
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 29] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 30] = [
     (crate::stores::MODULE, &crate::stores::FUNCTIONS, true),
     (crate::redis::MODULE, &crate::redis::FUNCTIONS, true),
     ("browser", &["browser_next", "browser_fetch"], true),
@@ -167,6 +168,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 29] = [
     ("security", &["security_run"], true),
     ("storage", &["security_run", "bytes_text"], true),
     ("oauth", &["security_run"], true),
+    ("push", &["security_run"], true),
     ("hashing", &["hash_run"], true),
     ("images", &["image_run"], true),
     ("uuid", &["security_run"], true),

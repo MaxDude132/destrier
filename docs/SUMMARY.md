@@ -46,6 +46,7 @@
 - [The admin](library/admin.md)
 - [Security](library/security.md)
 - [Signing in with Google, GitHub and others](library/oauth.md)
+- [Push notifications from a server](library/push.md)
 - [Sending email](library/mail.md)
 - [Buckets](library/storage.md)
 - [Deploying a web app](deployment.md)

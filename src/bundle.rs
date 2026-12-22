@@ -17,11 +17,14 @@
 //!
 //! The name, id, version and icon may also be written in the project's
 //! `destrier.toml`, under `[bundle]`, and the developer's signing key under
-//! `[bundle.android]` (`keystore`, `key_alias`, `version_code`) and
+//! `[bundle.android]` (`keystore`, `key_alias`, `version_code`, and
+//! `google_services`, the Firebase file that gives the app push
+//! notifications) and
 //! `[bundle.ios]` (`identity`, `profile`, `build`, `uses_encryption`,
 //! `privacy_manifest`); phone apps also take an
-//! `orientation` (`any`, `portrait`, `landscape`) in `[bundle]`; options
-//! given to `dst bundle` win.
+//! `orientation` (`any`, `portrait`, `landscape`) in `[bundle]`, and the
+//! reasons for the features the person must allow (`location_reason`,
+//! `camera_reason`); options given to `dst bundle` win.
 //!
 //! The program's images, models, fonts and sounds are in it already
 //! (`asset`). The libraries are the ones the program loads (graphics.c and
@@ -63,6 +66,9 @@ struct Settings {
     icon_background: Option<String>,
     icon_foreground: Option<String>,
     icon_monochrome: Option<String>,
+    /// `[bundle.android]`'s `google_services`: Firebase's
+    /// `google-services.json`, for push notifications.
+    google_services: Option<String>,
     /// For iOS (`--target ios` or `ios-simulator`).
     ios: Option<destrier::ios::Platform>,
     /// The developer's Apple signing identity and provisioning profile.
@@ -77,6 +83,8 @@ struct Settings {
     /// The orientations a phone app takes (`--orientation`, `orientation`
     /// in `[bundle]`).
     orientation: Option<destrier::phone::Orientation>,
+    /// `location_reason` and `camera_reason` in `[bundle]`.
+    reasons: destrier::phone::Reasons,
 }
 
 pub fn run(arguments: &[String]) -> ExitCode {
@@ -100,6 +108,7 @@ pub fn run(arguments: &[String]) -> ExitCode {
         icon_background: None,
         icon_foreground: None,
         icon_monochrome: None,
+        google_services: None,
         ios: None,
         identity: None,
         profile: None,
@@ -107,6 +116,7 @@ pub fn run(arguments: &[String]) -> ExitCode {
         uses_encryption: None,
         privacy_manifest: None,
         orientation: None,
+        reasons: destrier::phone::Reasons::default(),
     };
     let mut index = 0;
     while index < arguments.len() {
@@ -353,6 +363,8 @@ fn read_project(settings: &mut Settings) -> Result<(), String> {
                 )
             })?);
     }
+    settings.reasons.location = text_of(bundle, "location_reason")?;
+    settings.reasons.camera = text_of(bundle, "camera_reason")?;
     if let Some(android) = bundle.get("android").and_then(|item| item.as_table_like()) {
         if settings.keystore.is_none() {
             settings.keystore = text_of(android, "keystore")?.map(path_of);
@@ -369,6 +381,7 @@ fn read_project(settings: &mut Settings) -> Result<(), String> {
         });
         settings.icon_foreground = text_of(android, "icon_foreground")?.map(path_of);
         settings.icon_monochrome = text_of(android, "icon_monochrome")?.map(path_of);
+        settings.google_services = text_of(android, "google_services")?.map(path_of);
         if let Some(code) = android.get("version_code") {
             let code = code
                 .as_integer()
@@ -482,6 +495,7 @@ fn ios_bundle(settings: &Settings) -> Result<Vec<PathBuf>, String> {
         platform,
         signing,
         orientation: settings.orientation.unwrap_or_default(),
+        reasons: settings.reasons.clone(),
         build: settings.build.as_deref(),
         uses_encryption: settings.uses_encryption,
         privacy_manifest: settings.privacy_manifest.as_deref().map(Path::new),
@@ -534,6 +548,18 @@ fn android_bundle(settings: &Settings) -> Result<Vec<PathBuf>, String> {
             destrier::source::shown_path(&signing.keystore)
         ));
     }
+    let firebase = match &settings.google_services {
+        Some(path) => {
+            let shown = destrier::source::shown_path(Path::new(path));
+            let text = std::fs::read_to_string(path)
+                .map_err(|error| format!("cannot read `google_services` {shown}: {error}"))?;
+            Some(
+                destrier::android_bundle::firebase_of(&text, &id)
+                    .map_err(|problem| format!("{shown}: {problem}"))?,
+            )
+        }
+        None => None,
+    };
     let folder = source
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -555,6 +581,8 @@ fn android_bundle(settings: &Settings) -> Result<Vec<PathBuf>, String> {
         app_bundle: settings.app_bundle,
         signing,
         orientation: settings.orientation.unwrap_or_default(),
+        reasons: settings.reasons.clone(),
+        firebase,
     })
 }
 

@@ -16262,6 +16262,10 @@ __attribute__((constructor)) static void ios_start_folder(void) {
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 
+#ifdef DESTRIER_GRAPHICS
+static void graphics_ios_early(void);
+#endif
+
 static int ios_program_main(int count, char **arguments) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     const char *home = getenv("HOME");
@@ -16300,6 +16304,10 @@ __attribute__((visibility("default"), used)) int destrier_ios_start(int count,
         fprintf(stderr, "cannot load SDL3 from %s: %s\n", path, dlerror());
         return 1;
     }
+#ifdef DESTRIER_GRAPHICS
+    // Push notifications' delegates, before UIKit starts (graphics.c).
+    graphics_ios_early();
+#endif
     return run(count, arguments, ios_program_main, NULL);
 }
 #endif

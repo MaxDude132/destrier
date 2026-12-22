@@ -180,9 +180,9 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Widget apps take a fixed `canvas` as graphics apps do: crisp text in a window, the root scaled by the page's script on the web | 2026-12-21 | [item 253](spec-questions.md#item-253) |
 | Scroll bars in windows: a thin bar on every area holding more than shows, its thumb dragged, the bar pressed to move a page | 2026-12-21 | [item 254](spec-questions.md#item-254) |
 | `label3d(crisp = true)`: whole pixels to the em where the label stands, letters on whole pixels | 2026-12-21 | [item 255](spec-questions.md#item-255) |
-| A dialog in a page takes the keyboard's focus when shown, keeps Tab in it, and gives the focus back when it closes | 2026-12-22 | [item 272](spec-questions.md#item-272) |
-| A `menu`'s `style` is its button's on every target; `content`, `list_style`, `align`, and `menu_item(style)` | 2026-12-22 | [item 273](spec-questions.md#item-273) |
-| A page's browser build is written in cached parts, unchanged code comes whole from the cache, and its renderer leaves the desktop half of `ui` out | 2026-12-22 | [item 274](spec-questions.md#item-274) |
-| A page's routes answer every client that does not refuse HTML (`*/*`, no `Accept`); unknown paths give the page only to clients naming `text/html` | 2026-12-22 | [item 275](spec-questions.md#item-275) |
+| A dialog in a page takes the keyboard's focus when shown, keeps Tab in it, and gives the focus back when it closes | 2026-12-22 | [item 276](spec-questions.md#item-276) |
+| A `menu`'s `style` is its button's on every target; `content`, `list_style`, `align`, and `menu_item(style)` | 2026-12-22 | [item 277](spec-questions.md#item-277) |
+| A page's browser build is written in cached parts, unchanged code comes whole from the cache, and its renderer leaves the desktop half of `ui` out | 2026-12-22 | [item 278](spec-questions.md#item-278) |
+| A page's routes answer every client that does not refuse HTML (`*/*`, no `Accept`); unknown paths give the page only to clients naming `text/html` | 2026-12-22 | [item 279](spec-questions.md#item-279) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

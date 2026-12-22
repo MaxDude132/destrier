@@ -55,6 +55,57 @@ pub struct Request<'a> {
     pub signing: Option<Signing>,
     /// The orientations the app takes when the phone turns.
     pub orientation: Orientation,
+    /// Why it asks for the phone's features (`location_reason`...).
+    pub reasons: crate::phone::Reasons,
+    /// The app's Firebase project (`google_services` in
+    /// `[bundle.android]`): with it, the app gets push notifications through
+    /// Firebase Cloud Messaging, and Firebase's libraries are in it.
+    pub firebase: Option<Firebase>,
+}
+
+/// What the app's Firebase library reads to start: the values of its
+/// `google-services.json` for the app's id, which Google's Gradle plugin
+/// gives Android apps as string resources.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Firebase {
+    /// `mobilesdk_app_id`: `1:<number>:android:<hex>`.
+    pub app_id: String,
+    /// `project_number`, the sender of the app's messages.
+    pub sender: String,
+    pub api_key: String,
+    pub project_id: String,
+    pub storage_bucket: Option<String>,
+}
+
+/// The Firebase settings of `google-services.json` (its text) for the app
+/// whose id is `id`.
+pub fn firebase_of(json: &str, id: &str) -> Result<Firebase, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|error| format!("not JSON: {error}"))?;
+    let info = &value["project_info"];
+    let text = |value: &serde_json::Value| value.as_str().map(str::to_string);
+    let clients = value["client"].as_array().cloned().unwrap_or_default();
+    let client = clients
+        .iter()
+        .find(|client| client["client_info"]["android_client_info"]["package_name"] == id)
+        .ok_or_else(|| {
+            format!(
+                "it has no Android app `{id}`: add the app to the Firebase project with this                  package name, and download the file again"
+            )
+        })?;
+    let missing = |what: &str| format!("it has no {what}");
+    Ok(Firebase {
+        app_id: text(&client["client_info"]["mobilesdk_app_id"])
+            .ok_or_else(|| missing("mobilesdk_app_id"))?,
+        sender: text(&info["project_number"]).ok_or_else(|| missing("project_number"))?,
+        api_key: client["api_key"]
+            .as_array()
+            .and_then(|keys| keys.first())
+            .and_then(|key| text(&key["current_key"]))
+            .ok_or_else(|| missing("api_key"))?,
+        project_id: text(&info["project_id"]).ok_or_else(|| missing("project_id"))?,
+        storage_bucket: text(&info["storage_bucket"]),
+    })
 }
 
 /// An adaptive launcher icon (Android 8 and later): a foreground over a
@@ -121,6 +172,272 @@ const BUNDLETOOL_SHA256: &str = "675786493983787ffa11550bdb7c0715679a44e1643f3ff
 /// The Android an app needs and the one it is made for.
 const TARGET_SDK: u32 = 36;
 
+/// Firebase Cloud Messaging for Android and the libraries it needs, as
+/// Gradle would resolve them, with their SHA-256: downloaded into the cache
+/// for apps with push notifications.
+const FIREBASE_VERSION: &str = "26.0.3";
+const FIREBASE_LIBRARIES: [(&str, &str); 63] = [
+    (
+        "https://dl.google.com/android/maven2/androidx/activity/activity/1.0.0/activity-1.0.0.aar",
+        "d1bc9842455c2e534415d88c44df4d52413b478db9093a1ba36324f705f44c3d",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/annotation/annotation-experimental/1.3.0/annotation-experimental-1.3.0.aar",
+        "abfd29c8556e5bd0325a9f769ab9e9d154ff4a5515c476cdd5a2a8285b1b19dc",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/annotation/annotation-jvm/1.8.1/annotation-jvm-1.8.1.jar",
+        "9aab326d9492800991854360ac248f493ce7f7c3183519309b78ace9e240f6f6",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/arch/core/core-common/2.1.0/core-common-2.1.0.jar",
+        "fe1237bf029d063e7f29fe39aeaf73ef74c8b0a3658486fc29d3c54326653889",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/arch/core/core-runtime/2.1.0/core-runtime-2.1.0.aar",
+        "dd77615bd3dd275afb11b62df25bae46b10b4a117cd37943af45bdcbf8755852",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/collection/collection/1.1.0/collection-1.1.0.jar",
+        "632a0e5407461de774409352940e292a291037724207a787820c77daf7d33b72",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/concurrent/concurrent-futures/1.1.0/concurrent-futures-1.1.0.jar",
+        "0ce067c514a0d1049d1bebdf709e344ed3266fe9744275682937cdcb13334e9e",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/core/core/1.9.0/core-1.9.0.aar",
+        "8bda3ee3a88887d54f6679fb6b6cd788629f73234ac91c8bbed924e721ec85b8",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/customview/customview/1.0.0/customview-1.0.0.aar",
+        "20e5b8f6526a34595a604f56718da81167c0b40a7a94a57daa355663f2594df2",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/datastore/datastore-android/1.1.7/datastore-android-1.1.7.aar",
+        "26c12c6417e7e4cfd36386aa8cc2b9839fe87a6792f820805827bde4d27f9e6e",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/datastore/datastore-core-android/1.1.7/datastore-core-android-1.1.7.aar",
+        "adca1d7cde73406fcca2a0eeabac63459adc9d1fe201b79ba08711fa2e331984",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/datastore/datastore-core-okio-jvm/1.1.7/datastore-core-okio-jvm-1.1.7.jar",
+        "291506b4fce398249793e327207635bd4df25181d9539808d7181a4abd0875f5",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/datastore/datastore-preferences-android/1.1.7/datastore-preferences-android-1.1.7.aar",
+        "1b3d703abc765b60517334b04c5b520e6e25168a2f2d73d5b0cd975d20054f8d",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/datastore/datastore-preferences-core-jvm/1.1.7/datastore-preferences-core-jvm-1.1.7.jar",
+        "8817e03c8856d8cb530723abaaf3a588c18e7a12af8fb7a393fceef06e026d53",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/datastore/datastore-preferences-external-protobuf/1.1.7/datastore-preferences-external-protobuf-1.1.7.jar",
+        "fcb3f373cf743426c85ebb0d3cc644aefaf26f39b7fa55bb90238d41b689eca7",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/datastore/datastore-preferences-proto/1.1.7/datastore-preferences-proto-1.1.7.jar",
+        "63686a612f39b8ca603bebe3376d55fb6c9ee28a4a5173efa49c89cbcca8a127",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/documentfile/documentfile/1.0.0/documentfile-1.0.0.aar",
+        "865a061ef2fad16522f8433536b8d47208c46ff7c7745197dfa1eeb481869487",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/fragment/fragment/1.1.0/fragment-1.1.0.aar",
+        "a14c8b8f2153f128e800fbd266a6beab1c283982a29ec570d2cc05d307d81496",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/legacy/legacy-support-core-utils/1.0.0/legacy-support-core-utils-1.0.0.aar",
+        "a7edcf01d5b52b3034073027bc4775b78a4764bb6202bb91d61c829add8dd1c7",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/lifecycle/lifecycle-common/2.3.1/lifecycle-common-2.3.1.jar",
+        "15848fb56db32f4c7cdc72b324003183d52a4884d6bf09be708ac7f587d139b5",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/lifecycle/lifecycle-livedata/2.0.0/lifecycle-livedata-2.0.0.aar",
+        "c82609ced8c498f0a701a30fb6771bb7480860daee84d82e0a81ee86edf7ba39",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/lifecycle/lifecycle-livedata-core/2.0.0/lifecycle-livedata-core-2.0.0.aar",
+        "fde334ec7e22744c0f5bfe7caf1a84c9d717327044400577bdf9bd921ec4f7bc",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/lifecycle/lifecycle-runtime/2.3.1/lifecycle-runtime-2.3.1.aar",
+        "dd294f4a689c71ff877fd41f3b67a3a62f7760d44ce420e6130f1fc3569d8f00",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/lifecycle/lifecycle-viewmodel/2.1.0/lifecycle-viewmodel-2.1.0.aar",
+        "ba55fb7ac1b2828d5327cda8acf7085d990b2b4c43ef336caa67686249b8523d",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/loader/loader/1.0.0/loader-1.0.0.aar",
+        "11f735cb3b55c458d470bed9e25254375b518b4b1bad6926783a7026db0f5025",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/localbroadcastmanager/localbroadcastmanager/1.0.0/localbroadcastmanager-1.0.0.aar",
+        "e71c328ceef5c4a7d76f2d86df1b65d65fe2acf868b1a4efd84a3f34336186d8",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/print/print/1.0.0/print-1.0.0.aar",
+        "1d5c7f3135a1bba661fc373fd72e11eb0a4adbb3396787826dd8e4190d5d9edd",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/savedstate/savedstate/1.0.0/savedstate-1.0.0.aar",
+        "2510a5619c37579c9ce1a04574faaf323cd0ffe2fc4e20fa8f8f01e5bb402e83",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/versionedparcelable/versionedparcelable/1.1.1/versionedparcelable-1.1.1.aar",
+        "57e8d93260d18d5b9007c9eed3c64ad159de90c8609ebfc74a347cbd514535a4",
+    ),
+    (
+        "https://dl.google.com/android/maven2/androidx/viewpager/viewpager/1.0.0/viewpager-1.0.0.aar",
+        "147af4e14a1984010d8f155e5e19d781f03c1d70dfed02a8e0d18428b8fc8682",
+    ),
+    (
+        "https://dl.google.com/android/maven2/com/google/android/datatransport/transport-api/5.0.0/transport-api-5.0.0.aar",
+        "a42703ad653154bbf365731b91bce5e9313d75ebdc626f1f33d5be0393cf4124",
+    ),
+    (
+        "https://dl.google.com/android/maven2/com/google/android/datatransport/transport-backend-cct/5.0.0/transport-backend-cct-5.0.0.aar",
+        "0213d2ad87cc1e3b717f6502681fe9c43273a5d9bb5353a5a21c8df404e32d37",
+    ),
+    (
+        "https://dl.google.com/android/maven2/com/google/android/datatransport/transport-runtime/5.0.0/transport-runtime-5.0.0.aar",
+        "88f7db549974ddb062d039c909d60955ae8f39c3b54d0fa97021274a948dad1c",
+    ),
+    (
+        "https://dl.google.com/android/maven2/com/google/android/gms/play-services-base/18.9.0/play-services-base-18.9.0.aar",
+        "a071d2f2b09a81182db7b10fe62f5ce24ec8646529400ff1423f9be1178c2cb5",
+    ),
+    (
+        "https://dl.google.com/android/maven2/com/google/android/gms/play-services-basement/18.10.0/play-services-basement-18.10.0.aar",
+        "859963500c141053043e6b02ff3065609184078d8c72799f4d162058be52fff8",
+    ),
+    (
+        "https://dl.google.com/android/maven2/com/google/android/gms/play-services-cloud-messaging/17.4.0/play-services-cloud-messaging-17.4.0.aar",
+        "c525314ab50fb6bb915da1dab99ea71b45fdb2aeb5ea6b857e7b9562ebbb8c85",
+    ),
+    (
+        "https://dl.google.com/android/maven2/com/google/android/gms/play-services-stats/17.0.2/play-services-stats-17.0.2.aar",
+        "dd4314a53f49a378ec146103d36232b96c75454d29526336ccbdf132941764d3",
+    ),
+    (
+        "https://dl.google.com/android/maven2/com/google/android/gms/play-services-tasks/18.4.1/play-services-tasks-18.4.1.aar",
+        "e8e3a012e50209f80ce2d988ad3b31927d20fee155d0b6538859bc0d903673d2",
+    ),
+    (
+        "https://repo1.maven.org/maven2/com/google/errorprone/error_prone_annotations/2.26.0/error_prone_annotations-2.26.0.jar",
+        "53cdfc0beb2d766fe03b78f0b11d020554cd419879d20380c38fa1dcf2ba1b50",
+    ),
+    (
+        "https://dl.google.com/android/maven2/com/google/firebase/firebase-annotations/18.0.0/firebase-annotations-18.0.0.jar",
+        "cdb20e14f4f77463f6bb6d339cf95efe132a4196eb9592bf3c4dc83856e2670d",
+    ),
+    (
+        "https://dl.google.com/android/maven2/com/google/firebase/firebase-common/23.0.0/firebase-common-23.0.0.aar",
+        "f8595dd404aa37bb4a92824ffd7b0325428432079ce4908ea3f97af1c6b33f0f",
+    ),
+    (
+        "https://dl.google.com/android/maven2/com/google/firebase/firebase-components/20.0.0/firebase-components-20.0.0.aar",
+        "1a39e0a88fe34ee4c911cb10da88488c487714692cbdfacac6015ddeffa0029b",
+    ),
+    (
+        "https://dl.google.com/android/maven2/com/google/firebase/firebase-datatransport/21.0.0/firebase-datatransport-21.0.0.aar",
+        "72b3a3265676439b21331477653023274bce4f3fb94d8b32b6d1cb0ad335b2eb",
+    ),
+    (
+        "https://dl.google.com/android/maven2/com/google/firebase/firebase-encoders/18.0.0/firebase-encoders-18.0.0.jar",
+        "2f2badbf47d46a3812084f535ad6df378392c6320376bcb846b98a8351ec0f48",
+    ),
+    (
+        "https://dl.google.com/android/maven2/com/google/firebase/firebase-encoders-json/19.0.0/firebase-encoders-json-19.0.0.aar",
+        "f72d65dfd4a6f3850ac93cacf720433adbe932179884455fa7c5dd5db5a475c4",
+    ),
+    (
+        "https://dl.google.com/android/maven2/com/google/firebase/firebase-encoders-proto/17.0.0/firebase-encoders-proto-17.0.0.jar",
+        "0ca5fbf8ecd57fca9bd31c652e0c308c708bfa7ed5abb5f13ea55f1a23ac426d",
+    ),
+    (
+        "https://dl.google.com/android/maven2/com/google/firebase/firebase-iid-interop/17.1.0/firebase-iid-interop-17.1.0.aar",
+        "0b7c3721c84b62e70415307239ed4a7f998989084bf2833f90b9f5bea3095a05",
+    ),
+    (
+        "https://dl.google.com/android/maven2/com/google/firebase/firebase-installations/20.0.0/firebase-installations-20.0.0.aar",
+        "30b9c50a81e706bbe7fcac0f112a11cb151afd74f339b522631b8fd2b485e82e",
+    ),
+    (
+        "https://dl.google.com/android/maven2/com/google/firebase/firebase-installations-interop/18.0.0/firebase-installations-interop-18.0.0.aar",
+        "fab7f3633204dd1c889a2ea419bfc1937e0e3766aae236a4b9d3c665d59765eb",
+    ),
+    (
+        "https://dl.google.com/android/maven2/com/google/firebase/firebase-measurement-connector/19.0.0/firebase-measurement-connector-19.0.0.aar",
+        "dba74d6bf94647ee397bf7afb2ab07f6fe8d13157e56785fa540a2a13ed82c99",
+    ),
+    (
+        "https://dl.google.com/android/maven2/com/google/firebase/firebase-messaging/26.0.3/firebase-messaging-26.0.3.aar",
+        "ba602eaf3086ec20423470d32936899e00ce18ef981bf64c658c7a6c0869a886",
+    ),
+    (
+        "https://repo1.maven.org/maven2/com/google/guava/listenablefuture/1.0/listenablefuture-1.0.jar",
+        "e4ad7607e5c0477c6f890ef26a49cb8d1bb4dffb650bab4502afee64644e3069",
+    ),
+    (
+        "https://repo1.maven.org/maven2/com/squareup/okio/okio-jvm/3.4.0/okio-jvm-3.4.0.jar",
+        "0139ec7a506dbbd54cad62291b019cb850534be097c8c66c1000d5fbe8edef3e",
+    ),
+    (
+        "https://repo1.maven.org/maven2/javax/inject/javax.inject/1/javax.inject-1.jar",
+        "91c77044a50c481636c32d916fd89c9118a72195390452c81065080f957de7ff",
+    ),
+    (
+        "https://repo1.maven.org/maven2/org/jetbrains/annotations/23.0.0/annotations-23.0.0.jar",
+        "7b0f19724082cbfcbc66e5abea2b9bc92cf08a1ea11e191933ed43801eb3cd05",
+    ),
+    (
+        "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-android-extensions-runtime/1.9.22/kotlin-android-extensions-runtime-1.9.22.jar",
+        "f00537c7023e604933f6a9563b1bb3b83e61fbfd2cc3d0e9900d616bab6862a4",
+    ),
+    (
+        "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-parcelize-runtime/1.9.22/kotlin-parcelize-runtime-1.9.22.jar",
+        "f0077f35ec828e148ac92d0c6aa141a732b5eb7a4a391679aeefa59fa9a1a5cc",
+    ),
+    (
+        "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/2.1.21/kotlin-stdlib-2.1.21.jar",
+        "263bdc679e1f62012db7b091796279b6d71cf36f4797a98ff1ace05835f201c8",
+    ),
+    (
+        "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/atomicfu-jvm/0.17.0/atomicfu-jvm-0.17.0.jar",
+        "adb64a642b142157227b5f5cdb6d1e004d73216df32acba1c6836134835a4b1f",
+    ),
+    (
+        "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.10.2/kotlinx-coroutines-core-jvm-1.10.2.jar",
+        "5ca175b38df331fd64155b35cd8cae1251fa9ee369709b36d42e0a288ccce3fd",
+    ),
+    (
+        "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-play-services/1.10.2/kotlinx-coroutines-play-services-1.10.2.jar",
+        "a84469d683cffc4427270b7144c62047d2a71ece703e063a4880c8dcc42caf72",
+    ),
+    (
+        "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-serialization-core-jvm/1.6.3/kotlinx-serialization-core-jvm-1.6.3.jar",
+        "29c821a8d4e25cbfe4f2ce96cdd4526f61f8f4e69a135f9612a34a81d93b65f1",
+    ),
+    (
+        "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-serialization-protobuf-jvm/1.6.3/kotlinx-serialization-protobuf-jvm-1.6.3.jar",
+        "94c6ecb14ef5503db65807caa3cb35bbfa175d1ca83c8ffaba32219f3b992597",
+    ),
+];
+
+/// Firebase's service for the app's messages (runtime/android), compiled
+/// only with Firebase's libraries.
+const FIREBASE_SOURCE: (&str, &str) = (
+    "DestrierPush.java",
+    include_str!("../runtime/android/DestrierPush.java"),
+);
+
 /// Destrier's own activity, the receiver of its notifications' alarms, the
 /// provider of the files it shares and its secrets, compiled with SDL's
 /// classes (runtime/android).
@@ -167,19 +484,35 @@ fn bundle_in(request: &Request, sdk: &Sdk, work: &Path) -> Result<Vec<PathBuf>, 
         copy(&libraries.sdl(*abi), &folder.join("libSDL3.so"))?;
         copy(&libraries.wgpu(*abi)?, &folder.join("libwgpu_native.so"))?;
     }
-    // The activity, Destrier's over SDL's, as Android's code (`classes.dex`).
-    let dex = libraries.dex(sdk)?;
-    copy(&dex, &files.join("classes.dex"))?;
-    // The manifest and the icon, as Android's resources.
+    // The manifest and the icon, as Android's resources (with Firebase's
+    // libraries', whose code reads them through the `R` classes made here).
     let resources = work.join("resources");
     std::fs::create_dir_all(&resources).map_err(|error| format!("cannot write {error}"))?;
     let manifest = work.join("AndroidManifest.xml");
     std::fs::write(&manifest, manifest_text(request)).map_err(|error| error.to_string())?;
     let compiled = compile_resources(sdk, request, work)?;
+    let firebase = match request.firebase {
+        Some(_) => Some(libraries.firebase(sdk)?),
+        None => None,
+    };
     let mut made = Vec::new();
     let apk = request.folder.join(format!("{}.apk", request.stem));
     let linked = work.join("linked");
-    link_resources(sdk, &manifest, &compiled, &linked, false)?;
+    link_resources(
+        sdk,
+        &manifest,
+        &compiled,
+        &linked,
+        false,
+        firebase.as_ref(),
+        work,
+    )?;
+    // The activity, Destrier's over SDL's, as Android's code (`classes.dex`,
+    // more files of it with Firebase).
+    match &firebase {
+        Some(parts) => libraries.dex_with_firebase(sdk, parts, work, &files)?,
+        None => copy(&libraries.dex(sdk)?, &files.join("classes.dex"))?,
+    }
     let unsigned = work.join("unsigned.apk");
     write_zip(&unsigned, &apk_entries(&linked, &files)?)?;
     let aligned = work.join("aligned.apk");
@@ -206,7 +539,15 @@ fn bundle_in(request: &Request, sdk: &Sdk, work: &Path) -> Result<Vec<PathBuf>, 
             );
         };
         let linked = work.join("linked-proto");
-        link_resources(sdk, &manifest, &compiled, &linked, true)?;
+        link_resources(
+            sdk,
+            &manifest,
+            &compiled,
+            &linked,
+            true,
+            firebase.as_ref(),
+            work,
+        )?;
         let module = work.join("base.zip");
         write_zip(&module, &module_entries(&linked, &files)?)?;
         let bundletool = libraries.bundletool()?;
@@ -267,6 +608,92 @@ pub fn manifest_text(request: &Request) -> String {
         Orientation::Portrait => "\n            android:screenOrientation=\"portrait\"",
         Orientation::Landscape => "\n            android:screenOrientation=\"sensorLandscape\"",
     };
+    // Location only when the app says why it wants it (Google Play asks
+    // apps declaring it to explain): coarse and fine, so the person may
+    // allow either.
+    // Firebase Cloud Messaging: the permissions, services and receivers its
+    // libraries declare (as Gradle would merge their manifests), and the
+    // app's own service for its messages (DestrierPush).
+    let (push_permissions, push_components) = match request.firebase {
+        Some(_) => (
+            format!(
+                r#"
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="com.google.android.c2dm.permission.RECEIVE" />
+    <permission android:name="{id}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="{id}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION" />"#,
+                id = request.id
+            ),
+            format!(
+                r#"
+        <service android:name="org.destrier.app.DestrierPush" android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+        <receiver android:name="com.google.firebase.iid.FirebaseInstanceIdReceiver"
+            android:exported="true" android:permission="com.google.android.c2dm.permission.SEND">
+            <intent-filter>
+                <action android:name="com.google.android.c2dm.intent.RECEIVE" />
+            </intent-filter>
+            <meta-data android:name="com.google.android.gms.cloudmessaging.FINISHED_AFTER_HANDLED"
+                android:value="true" />
+        </receiver>
+        <service android:name="com.google.firebase.messaging.FirebaseMessagingService"
+            android:directBootAware="true" android:exported="false">
+            <intent-filter android:priority="-500">
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+        <provider android:name="com.google.firebase.provider.FirebaseInitProvider"
+            android:authorities="{id}.firebaseinitprovider" android:directBootAware="true"
+            android:exported="false" android:initOrder="100" />
+        <service android:name="com.google.firebase.components.ComponentDiscoveryService"
+            android:directBootAware="true" android:exported="false">
+            <meta-data
+                android:name="com.google.firebase.components:com.google.firebase.messaging.FirebaseMessagingRegistrar"
+                android:value="com.google.firebase.components.ComponentRegistrar" />
+            <meta-data
+                android:name="com.google.firebase.components:com.google.firebase.installations.FirebaseInstallationsKtxRegistrar"
+                android:value="com.google.firebase.components.ComponentRegistrar" />
+            <meta-data
+                android:name="com.google.firebase.components:com.google.firebase.installations.FirebaseInstallationsRegistrar"
+                android:value="com.google.firebase.components.ComponentRegistrar" />
+            <meta-data
+                android:name="com.google.firebase.components:com.google.firebase.datatransport.TransportRegistrar"
+                android:value="com.google.firebase.components.ComponentRegistrar" />
+            <meta-data
+                android:name="com.google.firebase.components:com.google.firebase.FirebaseCommonKtxRegistrar"
+                android:value="com.google.firebase.components.ComponentRegistrar" />
+        </service>
+        <service android:name="com.google.android.datatransport.runtime.backends.TransportBackendDiscovery"
+            android:exported="false">
+            <meta-data android:name="backend:com.google.android.datatransport.cct.CctBackendFactory"
+                android:value="cct" />
+        </service>
+        <service
+            android:name="com.google.android.datatransport.runtime.scheduling.jobscheduling.JobInfoSchedulerService"
+            android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
+        <receiver
+            android:name="com.google.android.datatransport.runtime.scheduling.jobscheduling.AlarmManagerSchedulerBroadcastReceiver"
+            android:exported="false" />
+        <activity android:name="com.google.android.gms.common.api.GoogleApiActivity"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" android:exported="false" />
+        <meta-data android:name="com.google.android.gms.version"
+            android:value="@integer/google_play_services_version" />"#,
+                id = request.id
+            ),
+        ),
+        None => (String::new(), String::new()),
+    };
+    let location = if request.reasons.location.is_some() {
+        "\n    <uses-permission android:name=\"android.permission.ACCESS_COARSE_LOCATION\" />\n    \
+         <uses-permission android:name=\"android.permission.ACCESS_FINE_LOCATION\" />"
+    } else {
+        ""
+    };
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -279,7 +706,12 @@ pub fn manifest_text(request: &Request) -> String {
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />{location}{push_permissions}
+    <queries>
+        <intent>
+            <action android:name="android.media.action.IMAGE_CAPTURE" />
+        </intent>
+    </queries>
     <application
         android:label="{name}"{icon}
         android:hasCode="true"
@@ -309,7 +741,7 @@ pub fn manifest_text(request: &Request) -> String {
             android:name="org.destrier.app.DestrierFiles"
             android:authorities="{id}.files"
             android:exported="false"
-            android:grantUriPermissions="true" />
+            android:grantUriPermissions="true" />{push_components}
     </application>
 </manifest>
 "#,
@@ -371,6 +803,13 @@ fn compile_resources(sdk: &Sdk, request: &Request, work: &Path) -> Result<PathBu
     let values = res.join("values");
     std::fs::create_dir_all(&values).map_err(|error| format!("cannot write {error}"))?;
     std::fs::write(values.join("styles.xml"), STYLES).map_err(|error| error.to_string())?;
+    if let Some(firebase) = &request.firebase {
+        std::fs::write(
+            values.join("google_services.xml"),
+            firebase_values(firebase),
+        )
+        .map_err(|error| error.to_string())?;
+    }
     for (name, bytes) in icon_files(request.icon, request.adaptive.as_ref()) {
         let file = res.join(name);
         if let Some(folder) = file.parent() {
@@ -389,6 +828,30 @@ fn compile_resources(sdk: &Sdk, request: &Request, work: &Path) -> Result<PathBu
         "aapt2 compile",
     )?;
     Ok(compiled)
+}
+
+/// The string resources Firebase starts from (FirebaseOptions.fromResource).
+pub fn firebase_values(firebase: &Firebase) -> String {
+    let mut values = vec![
+        ("google_app_id", &firebase.app_id),
+        ("gcm_defaultSenderId", &firebase.sender),
+        ("google_api_key", &firebase.api_key),
+        ("google_crash_reporting_api_key", &firebase.api_key),
+        ("project_id", &firebase.project_id),
+    ];
+    if let Some(bucket) = &firebase.storage_bucket {
+        values.push(("google_storage_bucket", bucket));
+    }
+    let lines: String = values
+        .iter()
+        .map(|(name, value)| {
+            format!(
+                "    <string name=\"{name}\" translatable=\"false\">{}</string>\n",
+                escape(value)
+            )
+        })
+        .collect();
+    format!("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n{lines}</resources>\n")
 }
 
 /// The icon's resources, by their path under `res/`: the square icon as the
@@ -536,6 +999,8 @@ fn link_resources(
     compiled: &Path,
     into: &Path,
     proto: bool,
+    firebase: Option<&FirebaseParts>,
+    work: &Path,
 ) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(into);
     std::fs::create_dir_all(into).map_err(|error| format!("cannot write {error}"))?;
@@ -550,6 +1015,29 @@ fn link_resources(
         .arg(into);
     if proto {
         link.arg("--proto-format");
+    }
+    if let Some(parts) = firebase {
+        // The libraries' resources, under the app's, and an `R` class for
+        // each library's package (in `r-java/`), which its code reads; the
+        // App Bundle's link keeps the same ids (`ids.txt`).
+        link.arg("--auto-add-overlay");
+        for resources in &parts.resources {
+            link.arg("-R").arg(resources);
+        }
+        let ids = work.join("ids.txt");
+        if proto {
+            link.arg("--stable-ids").arg(&ids);
+        } else {
+            let java = work.join("r-java");
+            let _ = std::fs::remove_dir_all(&java);
+            std::fs::create_dir_all(&java).map_err(|error| format!("cannot write {error}"))?;
+            link.arg("--emit-ids")
+                .arg(&ids)
+                .arg("--java")
+                .arg(&java)
+                .arg("--extra-packages")
+                .arg(parts.packages.join(":"));
+        }
     }
     link.arg(compiled);
     run(&mut link, "aapt2 link")
@@ -594,8 +1082,8 @@ fn module_entries(linked: &Path, files: &Path) -> Result<Vec<Entry>, String> {
         entries.push(entry(&name, &path)?);
     }
     for (name, path) in walk(files)? {
-        let name = if name == "classes.dex" {
-            "dex/classes.dex".to_string()
+        let name = if name.starts_with("classes") && name.ends_with(".dex") {
+            format!("dex/{name}")
         } else {
             name
         };
@@ -915,6 +1403,19 @@ fn newest(folder: &Path, fits: impl Fn(&Path) -> bool) -> Option<PathBuf> {
         .max_by_key(|path| version(path))
 }
 
+/// Firebase's libraries, ready to build an app with (see
+/// `Libraries::firebase`).
+struct FirebaseParts {
+    /// Their Java code, to compile against.
+    jars: Vec<PathBuf>,
+    /// Their resources, compiled by aapt2.
+    resources: Vec<PathBuf>,
+    /// Their Java packages, which get an `R` class each.
+    packages: Vec<String>,
+    /// Their code made by d8 (intermediate).
+    dex: PathBuf,
+}
+
 /// SDL3, wgpu-native and bundletool for Android: in the folder
 /// DESTRIER_ANDROID_LIBRARIES names, else downloaded into the cache.
 struct Libraries {
@@ -1062,6 +1563,188 @@ impl Libraries {
         Ok(folder.join("classes.dex"))
     }
 
+    /// Firebase's libraries, downloaded once into `firebase-<version>/`:
+    /// each unpacked, their resources compiled by aapt2, and their code
+    /// made by d8 into one archive, which each bundle's d8 merges with the
+    /// app's own.
+    fn firebase(&self, sdk: &Sdk) -> Result<FirebaseParts, String> {
+        let folder = self.folder.join(format!("firebase-{FIREBASE_VERSION}"));
+        let ready = folder.join("ready.txt");
+        if !ready.is_file() {
+            if self.given {
+                return Err(format!(
+                    "{} has no firebase-{FIREBASE_VERSION}/ (made by `dst bundle` for an app with \
+                     `google_services`, without DESTRIER_ANDROID_LIBRARIES)",
+                    self.folder.display()
+                ));
+            }
+            self.download_firebase(sdk, &folder)?;
+        }
+        let text = std::fs::read_to_string(&ready).map_err(|error| error.to_string())?;
+        let mut parts = FirebaseParts {
+            jars: Vec::new(),
+            resources: Vec::new(),
+            packages: Vec::new(),
+            dex: folder.join("libraries-dex.zip"),
+        };
+        // A line per library: what it gives ("jar", "resources", "package")
+        // and its path or name.
+        for line in text.lines() {
+            match line.split_once(' ') {
+                Some(("jar", path)) => parts.jars.push(folder.join(path)),
+                Some(("resources", path)) => parts.resources.push(folder.join(path)),
+                Some(("package", name)) => parts.packages.push(name.to_string()),
+                _ => {}
+            }
+        }
+        Ok(parts)
+    }
+
+    fn download_firebase(&self, sdk: &Sdk, folder: &Path) -> Result<(), String> {
+        let _ = std::fs::remove_dir_all(folder);
+        std::fs::create_dir_all(folder).map_err(|error| format!("cannot write {error}"))?;
+        let mut ready = String::new();
+        eprintln!(
+            "downloading Firebase Cloud Messaging {FIREBASE_VERSION} for Android ({} libraries, \
+             from Google's Maven repository and Maven Central)",
+            FIREBASE_LIBRARIES.len()
+        );
+        for (index, (url, sha256)) in FIREBASE_LIBRARIES.iter().enumerate() {
+            let file_name = url.rsplit('/').next().unwrap_or("library");
+            let downloaded = self.download_quietly(url, sha256, file_name)?;
+            let name = format!("{index:02}-{file_name}");
+            if let Some(stem) = name.strip_suffix(".jar") {
+                let jar = format!("{stem}.jar");
+                std::fs::rename(&downloaded, folder.join(&jar))
+                    .map_err(|error| error.to_string())?;
+                ready.push_str(&format!("jar {jar}\n"));
+                continue;
+            }
+            let unpacked_name = name.trim_end_matches(".aar").to_string();
+            let unpacked = folder.join(&unpacked_name);
+            unzip(&downloaded, &unpacked)?;
+            let _ = std::fs::remove_file(&downloaded);
+            if unpacked.join("classes.jar").is_file() {
+                ready.push_str(&format!("jar {unpacked_name}/classes.jar\n"));
+            }
+            if let Ok(entries) = std::fs::read_dir(unpacked.join("libs")) {
+                let mut jars: Vec<String> = entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|file| file.ends_with(".jar"))
+                    .collect();
+                jars.sort();
+                for jar in jars {
+                    ready.push_str(&format!("jar {unpacked_name}/libs/{jar}\n"));
+                }
+            }
+            let manifest =
+                std::fs::read_to_string(unpacked.join("AndroidManifest.xml")).unwrap_or_default();
+            if let Some(package) = manifest
+                .split("package=\"")
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+            {
+                ready.push_str(&format!("package {package}\n"));
+            }
+            let res = unpacked.join("res");
+            let has_resources = std::fs::read_dir(&res)
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false);
+            if has_resources {
+                let compiled = format!("{unpacked_name}-res.zip");
+                run(
+                    Command::new(sdk.tool("aapt2"))
+                        .arg("compile")
+                        .arg("--dir")
+                        .arg(&res)
+                        .arg("-o")
+                        .arg(folder.join(&compiled)),
+                    "aapt2 compile",
+                )?;
+                ready.push_str(&format!("resources {compiled}\n"));
+            }
+        }
+        // The libraries' code, once: d8's intermediate form, merged into
+        // each app's.
+        let mut d8 = Command::new(sdk.tool("d8"));
+        d8.args(["--intermediate", "--min-api"])
+            .arg(crate::android::API_LEVEL.to_string())
+            .arg("--lib")
+            .arg(&sdk.platform)
+            .arg("--output")
+            .arg(folder.join("libraries-dex.zip"));
+        for line in ready.lines() {
+            if let Some(path) = line.strip_prefix("jar ") {
+                d8.arg(folder.join(path));
+            }
+        }
+        run(&mut d8, "d8 (Firebase's libraries)")?;
+        std::fs::write(folder.join("ready.txt"), ready).map_err(|error| error.to_string())
+    }
+
+    /// The app's code with Firebase: Destrier's classes and its Firebase
+    /// service, and the `R` classes of the libraries' packages (made by
+    /// aapt2 for this app, in `work/r-java`), compiled against SDL's and
+    /// Firebase's, then merged by d8 with SDL's and Firebase's into
+    /// `classes.dex` (and more, if it grows past one file's limit) in
+    /// `files`.
+    fn dex_with_firebase(
+        &self,
+        sdk: &Sdk,
+        parts: &FirebaseParts,
+        work: &Path,
+        files: &Path,
+    ) -> Result<(), String> {
+        let sources = work.join("java");
+        let classes = work.join("classes");
+        std::fs::create_dir_all(&sources).map_err(|error| format!("cannot write {error}"))?;
+        std::fs::create_dir_all(&classes).map_err(|error| format!("cannot write {error}"))?;
+        let sdl_classes = self.sdl_aar()?.join("classes.jar");
+        let mut path = vec![sdk.platform.clone(), sdl_classes.clone()];
+        path.extend(parts.jars.iter().cloned());
+        let mut javac = Command::new(java_tool("javac"));
+        javac
+            .args([
+                "-source",
+                "11",
+                "-target",
+                "11",
+                "-Xlint:-options",
+                "-nowarn",
+                "-encoding",
+                "UTF-8",
+            ])
+            .arg("-classpath")
+            .arg(std::env::join_paths(&path).map_err(|error| error.to_string())?)
+            .arg("-d")
+            .arg(&classes);
+        for (name, text) in JAVA_SOURCES.iter().chain([&FIREBASE_SOURCE]) {
+            let file = sources.join(name);
+            std::fs::write(&file, text).map_err(|error| error.to_string())?;
+            javac.arg(file);
+        }
+        for (name, file) in walk(&work.join("r-java"))? {
+            if name.ends_with(".java") {
+                javac.arg(file);
+            }
+        }
+        run(&mut javac, "javac (the JDK's; set JAVA_HOME to it)")?;
+        let mut d8 = Command::new(sdk.tool("d8"));
+        d8.args(["--release", "--min-api"])
+            .arg(crate::android::API_LEVEL.to_string())
+            .arg("--lib")
+            .arg(&sdk.platform)
+            .arg("--output")
+            .arg(files)
+            .arg(&sdl_classes)
+            .arg(&parts.dex);
+        for class in walk(&classes)? {
+            d8.arg(class.1);
+        }
+        run(&mut d8, "d8")
+    }
+
     fn bundletool(&self) -> Result<PathBuf, String> {
         let jar = self.folder.join("bundletool.jar");
         if jar.is_file() {
@@ -1077,8 +1760,13 @@ impl Libraries {
 
     /// Downloads `url` with curl into the folder, checked against `sha256`.
     fn download(&self, url: &str, sha256: &str, what: &str) -> Result<PathBuf, String> {
-        use sha2::Digest;
         eprintln!("downloading {what} ({url})");
+        self.download_quietly(url, sha256, what)
+    }
+
+    /// [`Libraries::download`], without telling.
+    fn download_quietly(&self, url: &str, sha256: &str, what: &str) -> Result<PathBuf, String> {
+        use sha2::Digest;
         let file = self.folder.join(format!("download-{}", std::process::id()));
         run(
             Command::new("curl")
@@ -1159,6 +1847,8 @@ mod tests {
             app_bundle: false,
             signing: None,
             orientation: Orientation::Portrait,
+            reasons: crate::phone::Reasons::default(),
+            firebase: None,
         };
         let manifest = manifest_text(&request);
         assert!(manifest.contains("android:targetSdkVersion=\"36\""));
@@ -1166,11 +1856,80 @@ mod tests {
         assert!(manifest.contains("org.destrier.app.DestrierActivity"));
         assert!(manifest.contains("android.permission.POST_NOTIFICATIONS"));
         assert!(manifest.contains("android:authorities=\"org.destrier.book.files\""));
-        let free = manifest_text(&Request {
+        let any = Request {
             orientation: Orientation::Any,
             ..request
-        });
+        };
+        let free = manifest_text(&any);
         assert!(!free.contains("screenOrientation"));
+        assert!(!free.contains("LOCATION"));
+        assert!(free.contains("android.media.action.IMAGE_CAPTURE"));
+        let located_request = Request {
+            reasons: crate::phone::Reasons {
+                location: Some("Shows shops near you".to_string()),
+                camera: None,
+            },
+            ..any
+        };
+        let located = manifest_text(&located_request);
+        assert!(located.contains("android.permission.ACCESS_COARSE_LOCATION"));
+        assert!(located.contains("android.permission.ACCESS_FINE_LOCATION"));
+        assert!(!located.contains("android.permission.CAMERA"));
+        assert!(!located.contains("firebase"));
+        let firebase = Firebase {
+            app_id: "1:42:android:ab".to_string(),
+            sender: "42".to_string(),
+            api_key: "key".to_string(),
+            project_id: "p-1".to_string(),
+            storage_bucket: None,
+        };
+        let pushed = manifest_text(&Request {
+            firebase: Some(firebase.clone()),
+            ..located_request
+        });
+        assert!(pushed.contains("org.destrier.app.DestrierPush"));
+        assert!(pushed.contains("android:authorities=\"org.destrier.book.firebaseinitprovider\""));
+        assert!(pushed.contains("org.destrier.book.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"));
+        assert!(pushed.contains("@integer/google_play_services_version"));
+        let values = firebase_values(&firebase);
+        assert!(values.contains(
+            "<string name=\"google_app_id\" translatable=\"false\">1:42:android:ab</string>"
+        ));
+        assert!(
+            values.contains(
+                "<string name=\"gcm_defaultSenderId\" translatable=\"false\">42</string>"
+            )
+        );
+        assert!(!values.contains("google_storage_bucket"));
+    }
+
+    #[test]
+    fn firebase_settings_are_read_for_the_app() {
+        let json = r#"{
+            "project_info": {"project_number": "42", "project_id": "p-1", "storage_bucket": "p-1.appspot.com"},
+            "client": [
+                {"client_info": {"mobilesdk_app_id": "1:42:android:aa", "android_client_info": {"package_name": "org.example.other"}},
+                 "api_key": [{"current_key": "other"}]},
+                {"client_info": {"mobilesdk_app_id": "1:42:android:bb", "android_client_info": {"package_name": "org.example.app"}},
+                 "api_key": [{"current_key": "mine"}]}
+            ]
+        }"#;
+        assert_eq!(
+            firebase_of(json, "org.example.app"),
+            Ok(Firebase {
+                app_id: "1:42:android:bb".to_string(),
+                sender: "42".to_string(),
+                api_key: "mine".to_string(),
+                project_id: "p-1".to_string(),
+                storage_bucket: Some("p-1.appspot.com".to_string()),
+            })
+        );
+        let missing = firebase_of(json, "org.example.third").unwrap_err();
+        assert!(
+            missing.contains("no Android app `org.example.third`"),
+            "{missing}"
+        );
+        assert!(firebase_of("{", "org.example.app").is_err());
     }
 
     #[test]

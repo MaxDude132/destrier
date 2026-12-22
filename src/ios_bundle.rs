@@ -41,6 +41,8 @@ pub struct Request<'a> {
     pub signing: Option<Signing>,
     /// The orientations the app takes when the phone turns.
     pub orientation: Orientation,
+    /// Why it asks for the phone's features (`location_reason`...).
+    pub reasons: crate::phone::Reasons,
     /// The build number (`CFBundleVersion`), which App Store Connect wants
     /// new for each upload of a version: `build` in `[bundle.ios]` or
     /// `--build`. Default: the version.
@@ -443,6 +445,7 @@ fn bundle_in(request: &Request, work: &Path) -> Result<Vec<PathBuf>, String> {
                 },
             )?;
             let entitlements = entitlements(&signing.profile, request.id, work)?;
+            allow_push(&entitlements, &app.join("Info.plist"))?;
             for framework in ["SDL3.framework", "wgpu_native.framework"] {
                 codesign(&frameworks.join(framework), &signing.identity, None)?;
             }
@@ -526,6 +529,20 @@ pub fn info_plist(request: &Request, toolchain: Option<&Toolchain>) -> String {
     }
     if let Some(uses) = request.uses_encryption {
         more += &format!("    <key>ITSAppUsesNonExemptEncryption</key><{uses}/>\n");
+    }
+    // The sentences iOS shows as it asks the person (`position`,
+    // `take_photo`): without one, the runtime refuses to ask.
+    if let Some(reason) = &request.reasons.location {
+        more += &format!(
+            "    <key>NSLocationWhenInUseUsageDescription</key><string>{}</string>\n",
+            escape(reason)
+        );
+    }
+    if let Some(reason) = &request.reasons.camera {
+        more += &format!(
+            "    <key>NSCameraUsageDescription</key><string>{}</string>\n",
+            escape(reason)
+        );
     }
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -733,6 +750,38 @@ fn entitlements(profile: &Path, id: &str, work: &Path) -> Result<PathBuf, String
         )?;
     }
     Ok(file)
+}
+
+/// When the profile allows push notifications (its `aps-environment`,
+/// `development` or `production`): the environment in Info.plist as
+/// DestrierPushEnvironment, which the runtime puts in the app's tokens (so
+/// the `push` module picks Apple's server for it), and the background mode
+/// of notifications that show nothing (`remote-notification`), which wake
+/// the app for `on_push`.
+fn allow_push(entitlements: &Path, info: &Path) -> Result<(), String> {
+    let granted = Command::new("/usr/libexec/PlistBuddy")
+        .args(["-c", "Print :aps-environment"])
+        .arg(entitlements)
+        .output()
+        .map_err(|error| format!("cannot run PlistBuddy: {error}"))?;
+    let environment = String::from_utf8_lossy(&granted.stdout).trim().to_string();
+    if !granted.status.success() || environment.is_empty() {
+        return Ok(());
+    }
+    for command in [
+        format!("Add :DestrierPushEnvironment string {environment}"),
+        "Add :UIBackgroundModes array".to_string(),
+        "Add :UIBackgroundModes:0 string remote-notification".to_string(),
+    ] {
+        run(
+            Command::new("/usr/libexec/PlistBuddy")
+                .arg("-c")
+                .arg(command)
+                .arg(info),
+            "PlistBuddy",
+        )?;
+    }
+    Ok(())
 }
 
 /// The app's `application-identifier` when the profile grants a wildcard
@@ -1006,6 +1055,7 @@ mod tests {
             build: None,
             uses_encryption: None,
             privacy_manifest: None,
+            reasons: crate::phone::Reasons::default(),
         };
         let plist = info_plist(&request, None);
         assert!(plist.contains("<key>CFBundleExecutable</key><string>cube</string>"));
@@ -1039,6 +1089,7 @@ mod tests {
             build: Some("42"),
             uses_encryption: Some(false),
             privacy_manifest: None,
+            reasons: crate::phone::Reasons::default(),
         };
         let toolchain = Toolchain {
             platform: "iphoneos".to_string(),
@@ -1135,10 +1186,28 @@ mod tests {
             build: None,
             uses_encryption: None,
             privacy_manifest: None,
+            reasons: crate::phone::Reasons::default(),
         };
         let plist = info_plist(&request, None);
         assert!(plist.contains("<string>UIInterfaceOrientationPortrait</string>"));
         assert!(!plist.contains("Landscape"));
         assert!(plist.contains("<key>UIRequiresFullScreen</key><true/>"));
+        assert!(!plist.contains("UsageDescription"));
+        let asking = info_plist(
+            &Request {
+                reasons: crate::phone::Reasons {
+                    location: Some("Shows shops near you".to_string()),
+                    camera: Some("Photos of your <receipts>".to_string()),
+                },
+                ..request
+            },
+            None,
+        );
+        assert!(asking.contains(
+            "<key>NSLocationWhenInUseUsageDescription</key><string>Shows shops near you</string>"
+        ));
+        assert!(asking.contains(
+            "<key>NSCameraUsageDescription</key><string>Photos of your &lt;receipts&gt;</string>"
+        ));
     }
 }

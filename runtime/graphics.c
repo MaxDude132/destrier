@@ -7948,6 +7948,7 @@ static void graphics_share(const char *title, size_t title_length, const char *t
     graphics_shared_forget();
 }
 
+#if !(defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)) && !defined(DESTRIER_IOS)
 // Secrets kept off phones: files of the app's data folder's `secrets`
 // folder, which only the user can read.
 static void graphics_secret_path(char *out, size_t room, const char *key, size_t length) {
@@ -7958,6 +7959,7 @@ static void graphics_secret_path(char *out, size_t room, const char *key, size_t
     graphics_data_path(out, room, key, (int64_t)length);
     snprintf(graphics_data_folder, sizeof graphics_data_folder, "%s", folder);
 }
+#endif
 
 // `save_secret`: keeps `value` under `key`.
 static void graphics_save_secret(const char *key, size_t key_length, const char *value,
@@ -8068,6 +8070,802 @@ static void graphics_remove_secret(const char *key, size_t key_length) {
     char path[PATH_MAX];
     graphics_secret_path(path, sizeof path, key, key_length);
     unlink(path);
+#endif
+}
+
+// ----- The phone's features: where it is, photos --------------------------------------
+
+// Hands `event` (allocated) to the app: later, from the loop, while a
+// window is open (the answer may come from another thread); at once off
+// screen (captures, tests), where it comes before the next frame.
+static void graphics_device_answer(char *event) {
+    if (graphics_window_open) {
+        graphics_answer_later(event);
+    } else {
+        graphics_send(event);
+        free(event);
+    }
+}
+
+// Answers `position` number `number` with `text`, the lines after its
+// number (see `located` in device.dst), from any thread.
+static void graphics_position_answer(long long number, const char *text) {
+    char *event = malloc(strlen(text) + 64);
+    sprintf(event, "position\n%lld\n%s", number, text);
+    graphics_device_answer(event);
+}
+
+// The MIME type of an image's bytes, from their first bytes.
+static const char *graphics_image_kind(const unsigned char *bytes, size_t length) {
+    if (length >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF) {
+        return "image/jpeg";
+    }
+    if (length >= 8 && memcmp(bytes, "\x89PNG", 4) == 0) {
+        return "image/png";
+    }
+    if (length >= 6 && memcmp(bytes, "GIF8", 4) == 0) {
+        return "image/gif";
+    }
+    if (length >= 12 && memcmp(bytes, "RIFF", 4) == 0 && memcmp(bytes + 8, "WEBP", 4) == 0) {
+        return "image/webp";
+    }
+    if (length >= 12 && memcmp(bytes + 4, "ftyp", 4) == 0) {
+        return memcmp(bytes + 8, "avif", 4) == 0 ? "image/avif" : "image/heic";
+    }
+    return "application/octet-stream";
+}
+
+// Answers `take_photo` or `pick_photo` number `number` with a photo's
+// bytes (`kind` NULL: found from the bytes), from any thread.
+static void graphics_photo_bytes(long long number, const char *kind, const char *name,
+                                 const char *bytes, size_t length) {
+    String *raw = destrier_string_new(bytes, (int64_t)length);
+    String *encoded = destrier_bytes_to_base64(raw, 0);
+    destrier_release(raw);
+    if (kind == NULL || kind[0] == '\0') {
+        kind = graphics_image_kind((const unsigned char *)bytes, length);
+    }
+    size_t room = (size_t)encoded->length + strlen(kind) + strlen(name) + 64;
+    char *event = malloc(room);
+    int head = snprintf(event, room, "photo\n%lld\n1\n%s\n", number, kind);
+    // The name on one line.
+    size_t at = (size_t)head;
+    for (const char *each = name; *each != '\0'; each++) {
+        event[at++] = *each == '\n' ? ' ' : *each;
+    }
+    event[at++] = '\n';
+    memcpy(event + at, encoded->bytes, (size_t)encoded->length);
+    event[at + (size_t)encoded->length] = '\0';
+    destrier_release(encoded);
+    graphics_device_answer(event);
+}
+
+// Answers `take_photo` or `pick_photo` number `number` with `text`, the
+// lines after its number ("2" given up, "0\nproblem\nmessage").
+static void graphics_photo_answer(long long number, const char *text) {
+    char *event = malloc(strlen(text) + 64);
+    sprintf(event, "photo\n%lld\n%s", number, text);
+    graphics_device_answer(event);
+}
+
+// Reads the image file at `path` as the photo of `number`.
+static void graphics_photo_file(long long number, const char *path) {
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) {
+        char text[PATH_MAX + 64];
+        snprintf(text, sizeof text, "0\nfailed\ncannot read %s: %s", path, strerror(errno));
+        graphics_photo_answer(number, text);
+        return;
+    }
+    fseek(file, 0, SEEK_END);
+    long size = ftell(file);
+    fseek(file, 0, SEEK_SET);
+    char *bytes = malloc((size_t)(size > 0 ? size : 0) + 1);
+    size_t read = size > 0 ? fread(bytes, 1, (size_t)size, file) : 0;
+    fclose(file);
+    const char *name = strrchr(path, '/');
+    const char *other = strrchr(path, '\\');
+    name = other != NULL && (name == NULL || other > name) ? other : name;
+    graphics_photo_bytes(number, NULL, name != NULL ? name + 1 : path, bytes, read);
+    free(bytes);
+}
+
+#if defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)
+__attribute__((visibility("default"))) JNIEXPORT void JNICALL
+Java_org_destrier_app_DestrierActivity_nativePosition(JNIEnv *env, jclass class, jint ticket,
+                                                      jstring text) {
+    (void)class;
+    char *answer = graphics_java_utf8(env, text);
+    graphics_position_answer((long long)ticket, answer);
+    free(answer);
+}
+
+// A photo's answer: `head` is "1\nkind\nname" with `bytes`, or "2" or
+// "0\nproblem\nmessage" without.
+__attribute__((visibility("default"))) JNIEXPORT void JNICALL
+Java_org_destrier_app_DestrierActivity_nativePhoto(JNIEnv *env, jclass class, jint ticket,
+                                                   jstring head, jbyteArray bytes) {
+    (void)class;
+    char *answer = graphics_java_utf8(env, head);
+    if (bytes != NULL && answer[0] == '1' && answer[1] == '\n') {
+        char *kind = answer + 2;
+        char *line = strchr(kind, '\n');
+        const char *name = "photo";
+        if (line != NULL) {
+            *line = '\0';
+            name = line + 1;
+        }
+        jsize length = (*env)->GetArrayLength(env, bytes);
+        jbyte *held = (*env)->GetByteArrayElements(env, bytes, NULL);
+        graphics_photo_bytes((long long)ticket, kind, name, (const char *)held, (size_t)length);
+        (*env)->ReleaseByteArrayElements(env, bytes, held, JNI_ABORT);
+    } else {
+        graphics_photo_answer((long long)ticket, answer);
+    }
+    free(answer);
+}
+#endif
+
+#ifdef DESTRIER_IOS
+// The frameworks the phone's features need, loaded when first used (not
+// linked: App Store checks ask apps linking CoreLocation for a reason even
+// when they never ask where the phone is).
+static void graphics_ios_framework(const char *name) {
+    char path[256];
+    snprintf(path, sizeof path, "/System/Library/Frameworks/%s.framework/%s", name, name);
+    dlopen(path, RTLD_NOW | RTLD_GLOBAL);
+}
+
+// Whether the app's Info.plist has `key` (a reason the system shows).
+static bool graphics_ios_declares(const char *key) {
+    id bundle = GRAPHICS_SEND(id (*)(id, SEL))(graphics_ios_class("NSBundle"),
+                                               sel_registerName("mainBundle"));
+    id value = GRAPHICS_SEND(id (*)(id, SEL, id))(
+        bundle, sel_registerName("objectForInfoDictionaryKey:"), graphics_ios_text(key, strlen(key)));
+    return value != NULL;
+}
+
+// An NSString's text (borrowed).
+static const char *graphics_ios_utf8(id text) {
+    const char *found =
+        text != NULL ? GRAPHICS_SEND(const char *(*)(id, SEL))(text, sel_registerName("UTF8String"))
+                     : NULL;
+    return found != NULL ? found : "";
+}
+
+// The `position` asks waiting for an answer, and the location manager.
+static long long graphics_ios_positions[64];
+static size_t graphics_ios_position_count = 0;
+static id graphics_ios_locations = NULL;
+// The photo asked for (-1: none), and the delegate of the system's
+// controllers.
+static long long graphics_ios_photo = -1;
+static id graphics_ios_delegate = NULL;
+
+static void graphics_ios_positions_answer(const char *text) {
+    for (size_t index = 0; index < graphics_ios_position_count; index++) {
+        graphics_position_answer(graphics_ios_positions[index], text);
+    }
+    graphics_ios_position_count = 0;
+}
+
+typedef struct {
+    double latitude;
+    double longitude;
+} GraphicsCoordinate;
+
+// CLLocationManagerDelegate.
+static void graphics_ios_located(id self, SEL command, id manager, id locations) {
+    (void)self;
+    (void)command;
+    (void)manager;
+    id location = GRAPHICS_SEND(id (*)(id, SEL))(locations, sel_registerName("lastObject"));
+    if (location == NULL) {
+        return;
+    }
+    GraphicsCoordinate where = GRAPHICS_SEND(GraphicsCoordinate (*)(id, SEL))(
+        location, sel_registerName("coordinate"));
+    double accuracy =
+        GRAPHICS_SEND(double (*)(id, SEL))(location, sel_registerName("horizontalAccuracy"));
+    double altitude = GRAPHICS_SEND(double (*)(id, SEL))(location, sel_registerName("altitude"));
+    double vertical =
+        GRAPHICS_SEND(double (*)(id, SEL))(location, sel_registerName("verticalAccuracy"));
+    id stamp = GRAPHICS_SEND(id (*)(id, SEL))(location, sel_registerName("timestamp"));
+    double seconds =
+        GRAPHICS_SEND(double (*)(id, SEL))(stamp, sel_registerName("timeIntervalSince1970"));
+    char text[256], height[64] = "";
+    if (vertical > 0) {
+        snprintf(height, sizeof height, "%.17g", altitude);
+    }
+    snprintf(text, sizeof text, "1\n%.17g\n%.17g\n%.17g\n%s\n%lld", where.latitude, where.longitude,
+             accuracy, height, (long long)(seconds * 1000.0));
+    graphics_ios_positions_answer(text);
+}
+
+static void graphics_ios_location_failed(id self, SEL command, id manager, id error) {
+    (void)self;
+    (void)command;
+    (void)manager;
+    // kCLErrorDenied is 1; kCLErrorLocationUnknown 0.
+    long code = GRAPHICS_SEND(long (*)(id, SEL))(error, sel_registerName("code"));
+    id said = GRAPHICS_SEND(id (*)(id, SEL))(error, sel_registerName("localizedDescription"));
+    char text[512];
+    snprintf(text, sizeof text, "0\n%s\n%s", code == 1 ? "denied" : "failed",
+             graphics_ios_utf8(said));
+    graphics_ios_positions_answer(text);
+}
+
+// The person answered (or the app started with an answer): asks for the
+// position once allowed.
+static void graphics_ios_location_allowed(id self, SEL command, id manager) {
+    (void)self;
+    (void)command;
+    if (graphics_ios_position_count == 0) {
+        return;
+    }
+    // Not determined (0), restricted (1), denied (2), allowed (3, 4).
+    int status = GRAPHICS_SEND(int (*)(id, SEL))(manager, sel_registerName("authorizationStatus"));
+    if (status == 1 || status == 2) {
+        graphics_ios_positions_answer("0\ndenied\nthe app is not allowed to know where the phone is");
+    } else if (status >= 3) {
+        GRAPHICS_SEND(void (*)(id, SEL))(manager, sel_registerName("requestLocation"));
+    }
+}
+
+// The photo's bytes, once the picker's item gave them.
+static void graphics_ios_photo_data(long long ticket, id data, id error, const char *name) {
+    if (data == NULL) {
+        char text[512];
+        snprintf(text, sizeof text, "0\nfailed\n%s",
+                 graphics_ios_utf8(GRAPHICS_SEND(id (*)(id, SEL))(
+                     error, sel_registerName("localizedDescription"))));
+        graphics_photo_answer(ticket, text);
+        return;
+    }
+    const void *bytes = GRAPHICS_SEND(const void *(*)(id, SEL))(data, sel_registerName("bytes"));
+    unsigned long length = GRAPHICS_SEND(unsigned long (*)(id, SEL))(data, sel_registerName("length"));
+    graphics_photo_bytes(ticket, NULL, name, bytes, (size_t)length);
+}
+
+static void graphics_ios_dismiss(id controller) {
+    GRAPHICS_SEND(void (*)(id, SEL, bool, void *))(
+        controller, sel_registerName("dismissViewControllerAnimated:completion:"), true, NULL);
+}
+
+// PHPickerViewControllerDelegate: the photo chosen, or none.
+static void graphics_ios_picked(id self, SEL command, id picker, id results) {
+    (void)self;
+    (void)command;
+    graphics_ios_dismiss(picker);
+    long long ticket = graphics_ios_photo;
+    graphics_ios_photo = -1;
+    if (ticket < 0) {
+        return;
+    }
+    unsigned long count = GRAPHICS_SEND(unsigned long (*)(id, SEL))(results, sel_registerName("count"));
+    if (count == 0) {
+        graphics_photo_answer(ticket, "2");
+        return;
+    }
+    id first = GRAPHICS_SEND(id (*)(id, SEL))(results, sel_registerName("firstObject"));
+    id provider = GRAPHICS_SEND(id (*)(id, SEL))(first, sel_registerName("itemProvider"));
+    const char *suggested = graphics_ios_utf8(
+        GRAPHICS_SEND(id (*)(id, SEL))(provider, sel_registerName("suggestedName")));
+    // A JPEG (the picker gives one, the configuration asking for the most
+    // compatible form), else the image as it was kept.
+    id jpeg = graphics_ios_text("public.jpeg", 11);
+    bool has_jpeg = GRAPHICS_SEND(bool (*)(id, SEL, id))(
+        provider, sel_registerName("hasItemConformingToTypeIdentifier:"), jpeg);
+    char *name = malloc(strlen(suggested) + 16);
+    sprintf(name, "%s%s", suggested[0] != '\0' ? suggested : "photo", has_jpeg ? ".jpg" : "");
+    void (^loaded)(id, id) = ^(id data, id error) {
+        graphics_ios_photo_data(ticket, data, error, name);
+        free(name);
+    };
+    GRAPHICS_SEND(id (*)(id, SEL, id, void *))(
+        provider, sel_registerName("loadDataRepresentationForTypeIdentifier:completionHandler:"),
+        has_jpeg ? jpeg : graphics_ios_text("public.image", 12), (void *)loaded);
+}
+
+id UIImageJPEGRepresentation(id image, double quality);
+
+// UIImagePickerControllerDelegate: the photo taken.
+static void graphics_ios_taken(id self, SEL command, id picker, id info) {
+    (void)self;
+    (void)command;
+    graphics_ios_dismiss(picker);
+    long long ticket = graphics_ios_photo;
+    graphics_ios_photo = -1;
+    if (ticket < 0) {
+        return;
+    }
+    id image = GRAPHICS_SEND(id (*)(id, SEL, id))(
+        info, sel_registerName("objectForKey:"),
+        graphics_ios_text("UIImagePickerControllerOriginalImage", 36));
+    id data = image != NULL ? UIImageJPEGRepresentation(image, 0.9) : NULL;
+    if (data == NULL) {
+        graphics_photo_answer(ticket, "0\nfailed\nthe camera gave no picture");
+        return;
+    }
+    graphics_ios_photo_data(ticket, data, NULL, "photo.jpg");
+}
+
+static void graphics_ios_untaken(id self, SEL command, id picker) {
+    (void)self;
+    (void)command;
+    graphics_ios_dismiss(picker);
+    if (graphics_ios_photo >= 0) {
+        graphics_photo_answer(graphics_ios_photo, "2");
+    }
+    graphics_ios_photo = -1;
+}
+
+// The one delegate of the location manager and the photo controllers.
+static id graphics_ios_device_delegate(void) {
+    if (graphics_ios_delegate != NULL) {
+        return graphics_ios_delegate;
+    }
+    Class made = objc_allocateClassPair((Class)graphics_ios_class("NSObject"),
+                                        "DestrierDeviceDelegate", 0);
+    if (made != NULL) {
+        class_addMethod(made, sel_registerName("locationManager:didUpdateLocations:"),
+                        (IMP)graphics_ios_located, "v@:@@");
+        class_addMethod(made, sel_registerName("locationManager:didFailWithError:"),
+                        (IMP)graphics_ios_location_failed, "v@:@@");
+        class_addMethod(made, sel_registerName("locationManagerDidChangeAuthorization:"),
+                        (IMP)graphics_ios_location_allowed, "v@:@");
+        class_addMethod(made, sel_registerName("picker:didFinishPicking:"),
+                        (IMP)graphics_ios_picked, "v@:@@");
+        class_addMethod(made, sel_registerName("imagePickerController:didFinishPickingMediaWithInfo:"),
+                        (IMP)graphics_ios_taken, "v@:@@");
+        class_addMethod(made, sel_registerName("imagePickerControllerDidCancel:"),
+                        (IMP)graphics_ios_untaken, "v@:@");
+        const char *protocols[] = {"CLLocationManagerDelegate", "PHPickerViewControllerDelegate",
+                                   "UIImagePickerControllerDelegate",
+                                   "UINavigationControllerDelegate"};
+        for (size_t index = 0; index < sizeof protocols / sizeof *protocols; index++) {
+            Protocol *protocol = objc_getProtocol(protocols[index]);
+            if (protocol != NULL) {
+                class_addProtocol(made, protocol);
+            }
+        }
+        objc_registerClassPair(made);
+    } else {
+        made = objc_getClass("DestrierDeviceDelegate");
+    }
+    graphics_ios_delegate = GRAPHICS_SEND(id (*)(id, SEL))((id)made, sel_registerName("new"));
+    return graphics_ios_delegate;
+}
+#endif
+
+#if !(defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)) && !defined(DESTRIER_IOS)
+// The desktop's file dialog's answer (`pick_photo`), on any thread.
+static void graphics_photo_chosen(void *data, const char *const *files, int filter) {
+    (void)filter;
+    long long number = (long long)(intptr_t)data;
+    if (files == NULL) {
+        graphics_photo_answer(number, "0\nfailed\nthe file dialog could not open");
+    } else if (files[0] == NULL) {
+        graphics_photo_answer(number, "2");
+    } else {
+        graphics_photo_file(number, files[0]);
+    }
+}
+#endif
+
+// ----- The phone's features: push notifications -------------------------------------
+
+// Answers `ask_push` number `number` with `text`, the lines after its
+// number (see `push_token` in device.dst), from any thread.
+static void graphics_push_token_answer(long long number, const char *text) {
+    char *event = malloc(strlen(text) + 64);
+    sprintf(event, "push_token\n%lld\n%s", number, text);
+    graphics_device_answer(event);
+}
+
+// A notification came: `json` written as `format` ("apple" or "plain", see
+// `pushed` in device.dst); `opened` when the person tapped it. On a phone
+// it may come before the app runs (it was opened by the tap): it waits
+// for the app's loop.
+static void graphics_pushed(bool opened, const char *format, const char *json) {
+    char *event = malloc(strlen(json) + strlen(format) + 32);
+    sprintf(event, "push\n0\n%d\n%s\n%s", opened ? 1 : 0, format, json);
+    if (graphics_phone) {
+        graphics_answer_later(event);
+    } else {
+        graphics_device_answer(event);
+    }
+}
+
+#ifdef DESTRIER_IOS
+// The `ask_push` waiting for its token (-1: none).
+static long long graphics_ios_push_asked = -1;
+
+// A block as the runtime lays it out: its function comes after a pointer
+// and two ints.
+typedef struct {
+    void *isa;
+    int flags;
+    int reserved;
+    void (*invoke)(void *, ...);
+} GraphicsBlock;
+
+static void graphics_ios_push_answer(const char *text) {
+    if (graphics_ios_push_asked >= 0) {
+        graphics_push_token_answer(graphics_ios_push_asked, text);
+        graphics_ios_push_asked = -1;
+    }
+}
+
+// The app delegate's: the token came, as bytes, written in hex after the
+// service it belongs to (DestrierPushEnvironment, from the provisioning
+// profile's aps-environment).
+static void graphics_ios_push_registered(id self, SEL command, id application, id token) {
+    (void)self;
+    (void)command;
+    (void)application;
+    const unsigned char *bytes =
+        GRAPHICS_SEND(const void *(*)(id, SEL))(token, sel_registerName("bytes"));
+    unsigned long length = GRAPHICS_SEND(unsigned long (*)(id, SEL))(token, sel_registerName("length"));
+    id bundle = GRAPHICS_SEND(id (*)(id, SEL))(graphics_ios_class("NSBundle"),
+                                               sel_registerName("mainBundle"));
+    id kind = GRAPHICS_SEND(id (*)(id, SEL, id))(
+        bundle, sel_registerName("objectForInfoDictionaryKey:"),
+        graphics_ios_text("DestrierPushEnvironment", 23));
+    const char *environment = kind != NULL ? graphics_ios_utf8(kind) : "development";
+    char *text = malloc(2 * length + strlen(environment) + 16);
+    int at = sprintf(text, "1\napple:%s:", environment);
+    for (unsigned long index = 0; index < length; index++) {
+        at += sprintf(text + at, "%02x", bytes[index]);
+    }
+    graphics_ios_push_answer(text);
+    free(text);
+}
+
+static void graphics_ios_push_refused(id self, SEL command, id application, id problem) {
+    (void)self;
+    (void)command;
+    (void)application;
+    id described = GRAPHICS_SEND(id (*)(id, SEL))(problem, sel_registerName("localizedDescription"));
+    const char *message = graphics_ios_utf8(described);
+    // No aps-environment: the profile does not allow push notifications.
+    bool unallowed = strstr(message, "aps-environment") != NULL;
+    char *text = malloc(strlen(message) + 32);
+    sprintf(text, "0\n%s\n%s", unallowed ? "unavailable" : "failed", message);
+    graphics_ios_push_answer(text);
+    free(text);
+}
+
+// A notification's payload as JSON text (allocated).
+static char *graphics_ios_payload(id payload) {
+    id data = payload == NULL ? NULL
+                              : GRAPHICS_SEND(id (*)(id, SEL, id, unsigned long, id *))(
+                                    graphics_ios_class("NSJSONSerialization"),
+                                    sel_registerName("dataWithJSONObject:options:error:"), payload,
+                                    0, NULL);
+    if (data == NULL) {
+        return strdup("{}");
+    }
+    const char *bytes = GRAPHICS_SEND(const void *(*)(id, SEL))(data, sel_registerName("bytes"));
+    unsigned long length = GRAPHICS_SEND(unsigned long (*)(id, SEL))(data, sel_registerName("length"));
+    char *text = malloc(length + 1);
+    memcpy(text, bytes, length);
+    text[length] = '\0';
+    return text;
+}
+
+// The payload of a notification the center shows, when it came from the
+// app's server (not `notify_at`'s); NULL otherwise.
+static id graphics_ios_remote_payload(id notification) {
+    id request = GRAPHICS_SEND(id (*)(id, SEL))(notification, sel_registerName("request"));
+    id trigger = GRAPHICS_SEND(id (*)(id, SEL))(request, sel_registerName("trigger"));
+    id remote = graphics_ios_class("UNPushNotificationTrigger");
+    if (trigger == NULL || remote == NULL ||
+        !GRAPHICS_SEND(bool (*)(id, SEL, id))(trigger, sel_registerName("isKindOfClass:"), remote)) {
+        return NULL;
+    }
+    id content = GRAPHICS_SEND(id (*)(id, SEL))(request, sel_registerName("content"));
+    return GRAPHICS_SEND(id (*)(id, SEL))(content, sel_registerName("userInfo"));
+}
+
+// The center's delegate: a notification came while the app is in front
+// (shown as the app wants, by `on_push`: the phone shows nothing), or the
+// person tapped one.
+static void graphics_ios_will_present(id self, SEL command, id center, id notification,
+                                      void *done) {
+    (void)self;
+    (void)command;
+    (void)center;
+    id payload = graphics_ios_remote_payload(notification);
+    if (payload != NULL) {
+        char *json = graphics_ios_payload(payload);
+        graphics_pushed(false, "apple", json);
+        free(json);
+    }
+    GraphicsBlock *block = done;
+    ((void (*)(void *, unsigned long))block->invoke)(block, 0);
+}
+
+static void graphics_ios_tapped(id self, SEL command, id center, id response, void *done) {
+    (void)self;
+    (void)command;
+    (void)center;
+    id notification = GRAPHICS_SEND(id (*)(id, SEL))(response, sel_registerName("notification"));
+    id payload = graphics_ios_remote_payload(notification);
+    if (payload != NULL) {
+        char *json = graphics_ios_payload(payload);
+        graphics_pushed(true, "apple", json);
+        free(json);
+    }
+    GraphicsBlock *block = done;
+    ((void (*)(void *))block->invoke)(block);
+}
+
+// The app delegate's: a notification that shows nothing came (the app
+// running, or woken in the background for it).
+static void graphics_ios_push_data(id self, SEL command, id application, id payload, void *done) {
+    (void)self;
+    (void)command;
+    (void)application;
+    char *json = graphics_ios_payload(payload);
+    graphics_pushed(false, "apple", json);
+    free(json);
+    // UIBackgroundFetchResultNewData.
+    GraphicsBlock *block = done;
+    ((void (*)(void *, unsigned long))block->invoke)(block, 0);
+}
+
+// Before UIKit starts: the notification center's delegate, which must be
+// there before the app finishes launching to hear of the tap that opened
+// it, and the token's methods on SDL's app delegate.
+static void graphics_ios_early(void) {
+    graphics_ios_framework("UserNotifications");
+    Class application = objc_getClass("SDLUIKitDelegate");
+    if (application != NULL) {
+        class_addMethod(application,
+                        sel_registerName("application:didRegisterForRemoteNotificationsWithDeviceToken:"),
+                        (IMP)graphics_ios_push_registered, "v@:@@");
+        class_addMethod(application,
+                        sel_registerName("application:didFailToRegisterForRemoteNotificationsWithError:"),
+                        (IMP)graphics_ios_push_refused, "v@:@@");
+        class_addMethod(
+            application,
+            sel_registerName("application:didReceiveRemoteNotification:fetchCompletionHandler:"),
+            (IMP)graphics_ios_push_data, "v@:@@@?");
+    }
+    Class made = objc_allocateClassPair((Class)graphics_ios_class("NSObject"),
+                                        "DestrierNotificationDelegate", 0);
+    if (made == NULL) {
+        return;
+    }
+    class_addMethod(made,
+                    sel_registerName("userNotificationCenter:willPresentNotification:"
+                                     "withCompletionHandler:"),
+                    (IMP)graphics_ios_will_present, "v@:@@@?");
+    class_addMethod(made,
+                    sel_registerName("userNotificationCenter:didReceiveNotificationResponse:"
+                                     "withCompletionHandler:"),
+                    (IMP)graphics_ios_tapped, "v@:@@@?");
+    Protocol *protocol = objc_getProtocol("UNUserNotificationCenterDelegate");
+    if (protocol != NULL) {
+        class_addProtocol(made, protocol);
+    }
+    objc_registerClassPair(made);
+    id center = graphics_ios_notifications();
+    if (center != NULL) {
+        // The center keeps its delegate weakly: this one lives as long as
+        // the app.
+        id delegate = GRAPHICS_SEND(id (*)(id, SEL))((id)made, sel_registerName("new"));
+        GRAPHICS_SEND(void (*)(id, SEL, id))(center, sel_registerName("setDelegate:"), delegate);
+    }
+}
+#endif
+
+#if defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)
+__attribute__((visibility("default"))) JNIEXPORT void JNICALL
+Java_org_destrier_app_DestrierActivity_nativePushToken(JNIEnv *env, jclass class, jint ticket,
+                                                       jstring text) {
+    (void)class;
+    char *answer = graphics_java_utf8(env, text);
+    graphics_push_token_answer((long long)ticket, answer);
+    free(answer);
+}
+
+// A notification (DestrierPush): its title, body and data as "plain" JSON.
+__attribute__((visibility("default"))) JNIEXPORT void JNICALL
+Java_org_destrier_app_DestrierActivity_nativePush(JNIEnv *env, jclass class, jboolean opened,
+                                                  jstring json) {
+    (void)class;
+    char *text = graphics_java_utf8(env, json);
+    graphics_pushed(opened, "plain", text);
+    free(text);
+}
+#endif
+
+// `ask_push`: answers `number` with the app's push token.
+static void graphics_push(long long number) {
+    if (graphics_phone_captured("ask_push")) {
+        // DESTRIER_PUSH_TOKEN is the token, and DESTRIER_PUSH_ARRIVES a
+        // notification ("plain" JSON) that comes then, in tests.
+        const char *token = getenv("DESTRIER_PUSH_TOKEN");
+        if (token != NULL && token[0] != '\0') {
+            char *text = malloc(strlen(token) + 4);
+            sprintf(text, "1\n%s", token);
+            graphics_push_token_answer(number, text);
+            free(text);
+        } else {
+            graphics_push_token_answer(number, "0\nunavailable\nno push in a capture");
+        }
+        const char *arrives = getenv("DESTRIER_PUSH_ARRIVES");
+        if (arrives != NULL && arrives[0] != '\0') {
+            graphics_pushed(false, "plain", arrives);
+        }
+        return;
+    }
+#if defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)
+    graphics_android_call("askPush", "(I)V", (jint)number);
+#elif defined(DESTRIER_IOS)
+    if (graphics_ios_push_asked >= 0) {
+        graphics_push_token_answer(number, "0\nfailed\nthe token is being asked for already");
+        return;
+    }
+    graphics_ios_push_asked = number;
+    // The token comes whether or not the person allows notifications to
+    // show (those that show nothing still come): it is asked for at once,
+    // beside the question.
+    id application = GRAPHICS_SEND(id (*)(id, SEL))(graphics_ios_class("UIApplication"),
+                                                    sel_registerName("sharedApplication"));
+    GRAPHICS_SEND(void (*)(id, SEL))(application, sel_registerName("registerForRemoteNotifications"));
+    id center = graphics_ios_notifications();
+    if (center != NULL) {
+        void (^asked)(bool, id) = ^(bool granted, id problem) {
+            (void)granted;
+            (void)problem;
+        };
+        // Alerts, sounds and badges.
+        GRAPHICS_SEND(void (*)(id, SEL, unsigned long, void *))(
+            center, sel_registerName("requestAuthorizationWithOptions:completionHandler:"), 7,
+            (void *)asked);
+    }
+#else
+    graphics_push_token_answer(number, "0\nunavailable\npush notifications come to phone apps");
+#endif
+}
+
+// `position`: answers `number` with where the phone is (`precise`: as
+// precisely as it can).
+static void graphics_position(long long number, bool precise) {
+    char line[64];
+    snprintf(line, sizeof line, "position %s", precise ? "precise" : "rough");
+    if (graphics_phone_captured(line)) {
+        graphics_position_answer(number, "0\nunavailable\nno location in a capture");
+        return;
+    }
+#if defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)
+    graphics_android_call("requestPosition", "(IZ)V", (jint)number, (jboolean)precise);
+#elif defined(DESTRIER_IOS)
+    if (!graphics_ios_declares("NSLocationWhenInUseUsageDescription")) {
+        graphics_position_answer(number, "0\ndenied\nthe app gives no reason to know where the "
+                                         "phone is: add `location_reason` to `[bundle]`");
+        return;
+    }
+    if (graphics_ios_position_count == sizeof graphics_ios_positions / sizeof *graphics_ios_positions) {
+        graphics_position_answer(number, "0\nfailed\ntoo many positions asked at once");
+        return;
+    }
+    graphics_ios_framework("CoreLocation");
+    if (graphics_ios_locations == NULL) {
+        graphics_ios_locations = GRAPHICS_SEND(id (*)(id, SEL))(
+            graphics_ios_class("CLLocationManager"), sel_registerName("new"));
+        if (graphics_ios_locations == NULL) {
+            graphics_position_answer(number, "0\nunavailable\nthis phone cannot tell where it is");
+            return;
+        }
+        GRAPHICS_SEND(void (*)(id, SEL, id))(graphics_ios_locations, sel_registerName("setDelegate:"),
+                                             graphics_ios_device_delegate());
+    }
+    // kCLLocationAccuracyBest, or a hundred meters.
+    GRAPHICS_SEND(void (*)(id, SEL, double))(
+        graphics_ios_locations, sel_registerName("setDesiredAccuracy:"), precise ? -1.0 : 100.0);
+    graphics_ios_positions[graphics_ios_position_count++] = number;
+    int status = GRAPHICS_SEND(int (*)(id, SEL))(graphics_ios_locations,
+                                                 sel_registerName("authorizationStatus"));
+    if (status == 0) {
+        GRAPHICS_SEND(void (*)(id, SEL))(graphics_ios_locations,
+                                         sel_registerName("requestWhenInUseAuthorization"));
+    } else {
+        graphics_ios_location_allowed(NULL, NULL, graphics_ios_locations);
+    }
+#else
+    (void)precise;
+    graphics_position_answer(number, "0\nunavailable\nthere is no location on the desktop");
+#endif
+}
+
+// `take_photo` (`camera`) and `pick_photo`: answers `number` with a photo.
+static void graphics_photo(long long number, bool camera) {
+    char line[64];
+    snprintf(line, sizeof line, "photo %s", camera ? "camera" : "library");
+    if (graphics_phone_captured(line)) {
+        // DESTRIER_PHOTO_CAPTURE names the file chosen, in tests.
+        const char *chosen = getenv("DESTRIER_PHOTO_CAPTURE");
+        if (chosen != NULL && chosen[0] != '\0' && !camera) {
+            graphics_photo_file(number, chosen);
+        } else {
+            graphics_photo_answer(number, camera ? "0\nunavailable\nno camera in a capture" : "2");
+        }
+        return;
+    }
+#if defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)
+    graphics_android_call("choosePhoto", "(IZ)V", (jint)number, (jboolean)camera);
+#elif defined(DESTRIER_IOS)
+    id presenter = graphics_ios_presenter();
+    if (graphics_ios_photo >= 0 || presenter == NULL) {
+        graphics_photo_answer(number, "0\nfailed\na photo is being chosen already");
+        return;
+    }
+    void *pool = objc_autoreleasePoolPush();
+    id controller = NULL;
+    if (camera) {
+        // UIImagePickerControllerSourceTypeCamera.
+        bool has = GRAPHICS_SEND(bool (*)(id, SEL, long))(
+            graphics_ios_class("UIImagePickerController"),
+            sel_registerName("isSourceTypeAvailable:"), 1);
+        if (!has) {
+            graphics_photo_answer(number, "0\nunavailable\nthis phone has no camera");
+        } else if (!graphics_ios_declares("NSCameraUsageDescription")) {
+            graphics_photo_answer(number, "0\ndenied\nthe app gives no reason to use the camera: "
+                                          "add `camera_reason` to `[bundle]`");
+        } else {
+            controller = GRAPHICS_SEND(id (*)(id, SEL))(graphics_ios_class("UIImagePickerController"),
+                                                        sel_registerName("new"));
+            GRAPHICS_SEND(void (*)(id, SEL, long))(controller, sel_registerName("setSourceType:"), 1);
+        }
+    } else {
+        graphics_ios_framework("PhotosUI");
+        id configuration = GRAPHICS_SEND(id (*)(id, SEL))(
+            graphics_ios_class("PHPickerConfiguration"), sel_registerName("new"));
+        if (configuration == NULL) {
+            graphics_photo_answer(number, "0\nunavailable\nthis phone has no photo picker");
+        } else {
+            id images = GRAPHICS_SEND(id (*)(id, SEL))(graphics_ios_class("PHPickerFilter"),
+                                                       sel_registerName("imagesFilter"));
+            GRAPHICS_SEND(void (*)(id, SEL, id))(configuration, sel_registerName("setFilter:"), images);
+            GRAPHICS_SEND(void (*)(id, SEL, long))(configuration,
+                                                   sel_registerName("setSelectionLimit:"), 1);
+            // PHPickerConfigurationAssetRepresentationModeCompatible.
+            GRAPHICS_SEND(void (*)(id, SEL, long))(
+                configuration, sel_registerName("setPreferredAssetRepresentationMode:"), 2);
+            controller = GRAPHICS_SEND(id (*)(id, SEL))(graphics_ios_class("PHPickerViewController"),
+                                                        sel_registerName("alloc"));
+            controller = GRAPHICS_SEND(id (*)(id, SEL, id))(
+                controller, sel_registerName("initWithConfiguration:"), configuration);
+            GRAPHICS_SEND(void (*)(id, SEL))(configuration, sel_registerName("release"));
+        }
+    }
+    if (controller != NULL) {
+        graphics_ios_photo = number;
+        GRAPHICS_SEND(void (*)(id, SEL, id))(controller, sel_registerName("setDelegate:"),
+                                             graphics_ios_device_delegate());
+        GRAPHICS_SEND(void (*)(id, SEL, id, bool, void *))(
+            presenter, sel_registerName("presentViewController:animated:completion:"), controller,
+            true, NULL);
+        GRAPHICS_SEND(void (*)(id, SEL))(controller, sel_registerName("release"));
+    }
+    objc_autoreleasePoolPop(pool);
+#else
+    if (camera) {
+        graphics_photo_answer(number, "0\nunavailable\nthere is no camera on the desktop");
+    } else if (sdl.ShowOpenFileDialog == NULL || !graphics_window_open) {
+        graphics_photo_answer(number, "0\nunavailable\nthere is no file dialog here");
+    } else {
+        static const struct {
+            const char *name;
+            const char *pattern;
+        } images[] = {{"Images", "jpg;jpeg;png;gif;webp;heic;avif"}};
+        sdl.ShowOpenFileDialog(graphics_photo_chosen, (void *)(intptr_t)number, graphics_window,
+                               images, 1, NULL, false);
+    }
 #endif
 }
 
@@ -8691,6 +9489,10 @@ static void graphics_serve(void) {
                 graphics_save_secret(key, (size_t)key_length, value, (size_t)value_length);
             } else if (strcmp(kind, "remove_secret") == 0) {
                 graphics_remove_secret(key, (size_t)key_length);
+            } else if (strcmp(kind, "position") == 0) {
+                graphics_position(number, key_length > 0 && key[0] == '1');
+            } else if (strcmp(kind, "photo") == 0) {
+                graphics_photo(number, key_length > 0 && key[0] == 'c');
             } else if (strcmp(kind, "load_secret") == 0) {
                 size_t found_length = 0;
                 char *found = graphics_load_secret(key, (size_t)key_length, &found_length);
@@ -8703,6 +9505,8 @@ static void graphics_serve(void) {
                 free(found);
                 graphics_send(event);
                 free(event);
+            } else if (strcmp(kind, "ask_push") == 0) {
+                graphics_push(number);
             } else if (strcmp(kind, "notifications") == 0 ||
                        strcmp(kind, "ask_notifications") == 0) {
                 graphics_notifications(number, strcmp(kind, "ask_notifications") == 0);

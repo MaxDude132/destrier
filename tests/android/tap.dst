@@ -4,15 +4,19 @@
 // does not leave the app (`on_back`). Each tap is felt (`haptic`) and kept
 // as a secret, which the app prints as it starts: the next start reads it
 // back (the Keystore on Android, the Keychain on iOS). It also writes it in
-// `secret.txt` in its folder, where the iOS simulator's test reads it.
-from files import write_file
-from ui import App, Ui, Step, column, button, haptic, save_secret, load_secret
-from device import Haptic
+// `secret.txt` in its folder, where the iOS simulator's test reads it. It
+// asks for a push token, and prints what it got, and each notification
+// that comes (also in `push.txt`).
+from files import write_file, append_file
+from ui import App, Ui, Step, column, button, haptic, save_secret, load_secret, ask_push
+from device import Haptic, Push, PushError
 
 enum Msg {
     Tapped
     Back
     Kept { secret: String? }
+    Token { token: String ! PushError }
+    Pushed { push: Push }
 }
 
 class Taps {
@@ -29,7 +33,10 @@ fun update(taps: Taps, message: Msg) -> Step<Taps, Msg> {
     match message {
         Msg.Tapped => {
             print("tapped {taps.count + 1}")
-            Step(taps.with(count = taps.count + 1), [haptic(Haptic.Light), save_secret("taps", "{taps.count + 1}")])
+            Step(
+                taps.with(count = taps.count + 1),
+                [haptic(Haptic.Light), save_secret("taps", "{taps.count + 1}")],
+            )
         }
         Msg.Back => {
             print("back after {taps.count} taps")
@@ -43,7 +50,35 @@ fun update(taps: Taps, message: Msg) -> Step<Taps, Msg> {
             }
             Step(taps, [save_secret("taps", secret ?? "started")])
         }
+        Msg.Token { token } => {
+            line = match token {
+                Failure(error) => "push token problem: {error.message}"
+                found => "push token {found}"
+            }
+            Step(tell(taps, line))
+        }
+        Msg.Pushed { push } => {
+            room = push.data.get("room") ?? "-"
+            Step(tell(taps, "pushed {push.title}|{push.body}|{room}|{push.opened}"))
+        }
     }
 }
 
-App(Taps(), view, update, on_back = Msg.Back, run = [load_secret("taps", Msg.Kept)]).start()
+// Prints `line`, and adds it to push.txt.
+fun tell(taps: Taps, line: String) -> Taps {
+    print(line)
+    match append_file("push.txt", "{line}\n") {
+        Failure(error) => print("cannot write push.txt: {error}")
+        _ => {}
+    }
+    taps
+}
+
+App(
+    Taps(),
+    view,
+    update,
+    on_back = Msg.Back,
+    on_push = Msg.Pushed,
+    run = [load_secret("taps", Msg.Kept), ask_push(Msg.Token)],
+).start()

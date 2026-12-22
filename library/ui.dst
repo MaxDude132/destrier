@@ -68,7 +68,9 @@ from browser import SocketEvent, open_socket, send_socket, close_socket
 from browser import fetch, upload, after, save, load, remove, persist, persisted, title, language
 from browser import notify_at, cancel_notification, notifications_allowed, ask_notifications
 from browser import haptic, share, save_secret, load_secret, remove_secret
-from device import Haptic, SharedFile
+from browser import position, take_photo, pick_photo, ask_push
+from device import Haptic, SharedFile, Position, PositionError, Photo, PhotoError, DeviceProblem
+from device import Push, PushError
 from browser import open_files, save_file
 from browser import go, replace, back
 from browser import set_meta, status, meta, meta_property, stylesheet, icon, script
@@ -1821,6 +1823,9 @@ class App<S, M> {
     // their bytes. In a page, the app's outermost element has the class
     // `dragging` while files are dragged over it. Not on phones.
     on_drop: ((List<PickedFile>) -> M)? = none
+    // A notification from the app's server came (see `ask_push` and
+    // `graphics`'s `App.on_push`). Never in a page.
+    on_push: ((Push) -> M)? = none
 
     // Shows the app and runs it until it is closed.
     fun start() -> () {
@@ -1882,6 +1887,15 @@ class AppTest<S, M> {
         match self.app.on_back {
             none => self
             message => self.send(message)
+        }
+    }
+
+    // The app after a notification came (`on_push`; unchanged without
+    // it).
+    fun push(push: Push) -> AppTest<S, M> {
+        match self.app.on_push {
+            none => self
+            make => self.send(make(push))
         }
     }
 
@@ -3782,6 +3796,10 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
         none => none
         message => of_app(app, Felt.Message(message))
     }
+    pushed: ((Push) -> Felt<M>)? = match app.on_push {
+        none => none
+        make => felt_of_pushed(make)
+    }
     fun dropped(given: Dropped) -> Felt<M> {
         match app.on_drop {
             none => Felt.Started
@@ -3823,8 +3841,16 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
         canvas_border = app.canvas_border,
         canvas_grow = app.canvas_grow,
         on_drop = dropping,
+        on_push = pushed,
     )
     window.start()
+}
+
+private fun felt_of_pushed<M>(make: (Push) -> M) -> (Push) -> Felt<M> {
+    fun sent(push: Push) -> Felt<M> {
+        Felt.Message(make(push))
+    }
+    sent
 }
 
 private fun of_app<S, M>(app: App<S, M>, felt: Felt<M>) -> Felt<M> {
@@ -5354,6 +5380,9 @@ private fun obeyed<S, M>(
             Command.SaveSecret { key, value } => with(Order.SaveSecret(key, value))
             Command.LoadSecret { key, done } => with(Order.LoadSecret(key, felt_of(done)))
             Command.RemoveSecret { key } => with(Order.RemoveSecret(key))
+            Command.Locate { precise, done } => with(Order.Locate(precise, felt_of_position(done)))
+            Command.PickPhoto { camera, done } => with(Order.PickPhoto(camera, felt_of_photo(done)))
+            Command.AskPush { done } => with(Order.AskPush(felt_of_push(done)))
             Command.OpenFiles { kinds, many, done } => with(Order.OpenFiles(kinds, many, felt_of_files(done)))
             Command.SaveFile { name, bytes, done } => with(Order.SaveFile(name, bytes, felt_of_answer(done)))
             Command.Title { text } => with(Order.Title(text))
@@ -5401,6 +5430,27 @@ private fun notice_order<S, M>(app: App<S, M>, command: Command<M>) -> Order<Fel
         Command.Notify { id, at, title, body } => Order.Notify(id, at, title, body)
         _ => Order.Unnotify("")
     }
+}
+
+private fun felt_of_position<M>(done: (Position ! PositionError) -> M) -> (Position ! PositionError) -> Felt<M> {
+    fun sent(value: Position ! PositionError) -> Felt<M> {
+        Felt.Message(done(value))
+    }
+    sent
+}
+
+private fun felt_of_photo<M>(done: (Photo? ! PhotoError) -> M) -> (Photo? ! PhotoError) -> Felt<M> {
+    fun sent(value: Photo? ! PhotoError) -> Felt<M> {
+        Felt.Message(done(value))
+    }
+    sent
+}
+
+private fun felt_of_push<M>(done: (String ! PushError) -> M) -> (String ! PushError) -> Felt<M> {
+    fun sent(value: String ! PushError) -> Felt<M> {
+        Felt.Message(done(value))
+    }
+    sent
 }
 
 private fun felt_of_files<M>(done: (List<PickedFile>) -> M) -> (List<PickedFile>) -> Felt<M> {
