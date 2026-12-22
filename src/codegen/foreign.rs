@@ -310,7 +310,22 @@ impl<'ctx> Generator<'ctx, '_> {
                             ty: function_type.return_type.clone(),
                         };
                         let given = this.foreign_argument(&value, ty.ty)?;
-                        this.release(value.value, &value.ty)?;
+                        // An integer or an address is given as an `Int`'s
+                        // word, which the C side reads after this returns
+                        // and then releases: a big number must outlive the
+                        // value it came from.
+                        let word = !matches!(
+                            ty.ty,
+                            ForeignType::Bool | ForeignType::Float | ForeignType::Float32
+                        );
+                        if word && value.ty == CType::Int {
+                            // The result itself: it moves to the C side.
+                        } else {
+                            if word {
+                                this.count_int(given.into_int_value(), false)?;
+                            }
+                            this.release(value.value, &value.ty)?;
+                        }
                         this.builder.build_return(Some(&given))?;
                     }
                     None => {
