@@ -1,0 +1,35 @@
+error: `Float` has no field or method `bit_and`
+ --> check/bit_operators.dst:1:11
+  |
+1 | print(1.5 & 2)
+  |           ^ not found
+  = help: `&` calls the method `bit_and` of its left side; `Int` has it, and a class may write its own
+
+error: `String` has no field or method `shift_left`
+ --> check/bit_operators.dst:2:11
+  |
+2 | print("a" << 1)
+  |           ^^ not found
+  = help: `<<` calls the method `shift_left` of its left side; `Int` has it, and a class may write its own
+
+error: expected `Int`, found `String`
+ --> check/bit_operators.dst:3:11
+  |
+3 | print(1 | "b")
+  |           ^^^ argument `other`
+
+error: 300 is not a byte
+ --> check/bit_operators.dst:4:16
+  |
+4 | print(Bytes.of(300).length())
+  |                ^^^ a byte is from 0 to 255
+
+error: `.length` on a value that may be absent
+ --> check/bit_operators.dst:4:21
+  |
+4 | print(Bytes.of(300).length())
+  |                     ^^^^^^ the value is `Bytes?`
+  |       ^^^^^^^^^^^^^ may be `none`
+  = help: check presence first: `value? { value.field }`, `value ? value.field : fallback`, or use `value?`
+
+5 errors found in check/bit_operators.dst

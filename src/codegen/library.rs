@@ -77,7 +77,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             (CType::Int, "bit_and" | "bit_or" | "bit_xor" | "shift_left" | "shift_right") => {
                 let shift = name.starts_with("shift");
                 let parameter = if shift { "count" } else { "other" };
-                let Some(values) = self.arguments_of(&[parameter], &[CType::Int], arguments, span)?
+                let Some(values) =
+                    self.arguments_of(&[parameter], &[CType::Int], arguments, span)?
                 else {
                     return Ok(Some(self.never_value()));
                 };
@@ -251,7 +252,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     "destrier_string_to_int_in",
                     &[string, base.into(), slot.into()],
                 )?;
-                let parsed = self.builder.build_load(self.llvm_type(&CType::Int), slot, "")?;
+                let parsed = self
+                    .builder
+                    .build_load(self.llvm_type(&CType::Int), slot, "")?;
                 // Absent values must be zero.
                 let zero = self.zero(&CType::Int);
                 let parsed =
@@ -479,7 +482,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // `Bytes.of(77, 84)`: `Bytes.from_list([77, 84])`, and never absent
         // when every byte is written as a number from 0 to 255.
         if name == "of" {
-            let known = arguments.iter().all(|argument| argument.value.is_byte_literal());
+            let known = arguments
+                .iter()
+                .all(|argument| argument.value.is_byte_literal());
             let items = Expression {
                 kind: ExpressionKind::List(
                     arguments
@@ -824,6 +829,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
             }
             "append_all" => {
+                // As `append`: the items are added in place when the
+                // receiver is given up and nothing else holds it.
+                let consumed = self.consumable_receiver.take();
                 let Some(values) = self.arguments_of(
                     &["items"],
                     std::slice::from_ref(&list_type),
@@ -834,7 +842,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     return Ok(Some(self.never_value()));
                 };
                 let other = self.list_like(values[0].clone(), &list_type, span)?;
-                let joined = self.call_runtime_value("destrier_list_append_all", &[list, other])?;
+                let function = if consumed.is_some() {
+                    "destrier_list_append_all_owned"
+                } else {
+                    "destrier_list_append_all"
+                };
+                let joined = self.call_runtime_value(function, &[list, other])?;
+                self.receiver_taken(consumed);
                 self.release(other, &list_type)?;
                 Value {
                     value: joined,
@@ -1429,7 +1443,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     .get_nth_param(index)
                     .expect("two values")
                     .into_pointer_value();
-                sides.push(this.builder.build_load(pointer, slot, "")?.into_pointer_value());
+                sides.push(
+                    this.builder
+                        .build_load(pointer, slot, "")?
+                        .into_pointer_value(),
+                );
             }
             let (left, right) = (sides[0], sides[1]);
             match &ty {
@@ -1473,7 +1491,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                             )?;
                             let decided = this.append_block("compare.decided");
                             let next = this.append_block("compare.next");
-                            this.builder.build_conditional_branch(differs, decided, next)?;
+                            this.builder
+                                .build_conditional_branch(differs, decided, next)?;
                             this.builder.position_at_end(decided);
                             this.builder.build_return(Some(&order))?;
                             this.builder.position_at_end(next);

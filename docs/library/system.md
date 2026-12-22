@@ -13,7 +13,7 @@
 
 `eprint(value)`, the error output's `print`, needs no import.
 
-`dst run file.dst a b` passes `a` and `b` to the program, and a program built with `dst build` gets its arguments as usual: `./program a b`.
+`dst run file.dst a b` passes `a` and `b` to the program, and a program built with `dst build` gets its arguments as usual: `./program a b`. To read options (`--name value`) into a class, use [`cli`](cli.md).
 
 Neither changes while the program runs, so reading them acts on no target: they are like pure values and never wait for anything.
 

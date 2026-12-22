@@ -2353,8 +2353,14 @@ impl<'a> Analyzer<'a> {
                 }
                 (
                     Some(Type::List(_)),
-                    "find" | "any" | "all" | "count" | "sorted_by" | "sorted_by_descending"
-                    | "minimum_by" | "maximum_by",
+                    "find"
+                    | "any"
+                    | "all"
+                    | "count"
+                    | "sorted_by"
+                    | "sorted_by_descending"
+                    | "minimum_by"
+                    | "maximum_by",
                 ) => {
                     if let Some(function) = argument_values.last() {
                         value

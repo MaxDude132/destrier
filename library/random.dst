@@ -41,7 +41,7 @@ class Random {
     // seed's melody when the rhythm stage starts drawing more numbers.
     fun stream(name: String) -> Random {
         fun mixed(state: Int, byte: Int) -> Int {
-            ((state ^ byte) * 0x100000001b3) & 0xffffffffffffffff
+            (state ^ byte) * 0x100000001b3 & 0xffffffffffffffff
         }
         named = name.to_bytes().to_list().fold(self.state ^ 0xcbf29ce484222325, mixed)
         Random(state = scrambled(named) >> 16)
@@ -139,10 +139,10 @@ class Random {
 // A number's 64 low bits, mixed until each depends on all of them (the
 // finalizer of SplitMix64): numbers one apart come out unrelated.
 private fun scrambled(value: Int) -> Int {
-    first = (value + 0x9e3779b97f4a7c15) & 0xffffffffffffffff
-    second = ((first ^ (first >> 30)) * 0xbf58476d1ce4e5b9) & 0xffffffffffffffff
-    third = ((second ^ (second >> 27)) * 0x94d049bb133111eb) & 0xffffffffffffffff
-    third ^ (third >> 31)
+    first = value + 0x9e3779b97f4a7c15 & 0xffffffffffffffff
+    second = (first ^ first >> 30) * 0xbf58476d1ce4e5b9 & 0xffffffffffffffff
+    third = (second ^ second >> 27) * 0x94d049bb133111eb & 0xffffffffffffffff
+    third ^ third >> 31
 }
 
 // Random bits, 32 per step, until they can stand for `limit` values.

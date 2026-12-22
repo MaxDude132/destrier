@@ -50,7 +50,7 @@ use crate::syntax::*;
 pub type Borrowing = HashMap<Callable, Vec<bool>>;
 
 /// Methods that may take their receiver's reference to reuse it in place.
-const REUSING_METHODS: [&str; 3] = ["append", "with", "without"];
+const REUSING_METHODS: [&str; 4] = ["append", "append_all", "with", "without"];
 
 struct Callee {
     callable: Callable,

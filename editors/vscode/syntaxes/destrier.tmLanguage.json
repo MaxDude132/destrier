@@ -167,6 +167,7 @@
     "numbers": {
       "patterns": [
         { "name": "constant.numeric.float.destrier", "match": "\\b[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)\\b|\\b[0-9]+\\.[0-9]+\\b" },
+        { "name": "constant.numeric.integer.destrier", "match": "\\b0x[0-9a-fA-F]+\\b|\\b0b[01]+\\b|\\b0o[0-7]+\\b" },
         { "name": "constant.numeric.integer.destrier", "match": "\\b[0-9]+\\b" }
       ]
     },
@@ -181,7 +182,7 @@
     "operators": {
       "patterns": [
         { "name": "keyword.operator.arrow.destrier", "match": "->|=>" },
-        { "name": "keyword.operator.destrier", "match": "\\?\\?|\\.\\.=|\\.\\.|==|!=|<=|>=|&&|\\|\\||[-+*/%<>!?&=]" }
+        { "name": "keyword.operator.destrier", "match": "\\?\\?|\\.\\.=|\\.\\.|==|!=|<=|>=|&&|\\|\\||[-+*/%<>!?&|^=]" }
       ]
     }
   }

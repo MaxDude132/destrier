@@ -137,16 +137,12 @@ impl Settling<'_> {
                 [StringPart::Text(text)] => Known::Text(text.clone()),
                 _ => return None,
             },
-            ExpressionKind::Unary { operator, operand } => {
-                match (operator, self.fold(operand)?) {
-                    (UnaryOperator::Negate, Known::Int(value)) => {
-                        Known::Int(value.checked_neg()?)
-                    }
-                    (UnaryOperator::Negate, Known::Float(value)) => Known::Float(-value),
-                    (UnaryOperator::Not, Known::Bool(value)) => Known::Bool(!value),
-                    _ => return None,
-                }
-            }
+            ExpressionKind::Unary { operator, operand } => match (operator, self.fold(operand)?) {
+                (UnaryOperator::Negate, Known::Int(value)) => Known::Int(value.checked_neg()?),
+                (UnaryOperator::Negate, Known::Float(value)) => Known::Float(-value),
+                (UnaryOperator::Not, Known::Bool(value)) => Known::Bool(!value),
+                _ => return None,
+            },
             ExpressionKind::Binary {
                 operator,
                 left,
@@ -203,7 +199,6 @@ impl Settling<'_> {
             _ => return None,
         })
     }
-
 }
 
 /// Writes each call of a function that is one plain value as that value.

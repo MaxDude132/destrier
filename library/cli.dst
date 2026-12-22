@@ -1,0 +1,378 @@
+// Command-line options read into a class.
+//
+//     from cli import parse_arguments
+//     from system import arguments, exit
+//
+//     class Options {
+//         // The key of the piece.
+//         key: String = "C"
+//         // Beats per minute.
+//         tempo: Int = 120
+//         verbose: Bool = false
+//         // The file to write.
+//         output: String?
+//     }
+//
+//     options = parse_arguments<Options>(arguments()) ! problem : {
+//         print(problem)
+//         exit(problem.help ? 0 : 2)
+//     }
+//
+// Each field is an option named after it: `tempo` is `--tempo 90` or
+// `--tempo=90`, `output_file` is `--output-file`. The first letter is its
+// short name (`-t 90`) when no other field starts with it. The field's type
+// says what the option takes: text, an `Int`, a `Float`, an enum without
+// fields by a variant's name, a `Bool` (`--verbose`, `--no-verbose`), a list
+// of them for an option given several times. A field with a default value,
+// an optional one, a `Bool` or a list may be left out. A field
+// `arguments: List<String>` takes the arguments that are not options. The
+// comment lines above a field describe it in the help that `--help` and `-h`
+// ask for.
+
+from json import to_json, JsonError
+
+// Why the arguments do not fill the class, or that they ask for help.
+class ArgumentError {
+    // What is wrong, naming the option: "`--tempo` takes a whole number, not
+    // `fast`". Empty when help was asked for.
+    message: String
+    // The options with what they take, their descriptions and defaults: the
+    // text `--help` shows.
+    usage: String
+    // Whether the arguments held `--help` or `-h`: nothing is wrong, the
+    // program prints `usage` and stops.
+    help: Bool
+
+    // The help when it was asked for; the message, then the help, otherwise.
+    fun to_string() -> String {
+        if self.help {
+            self.usage
+        } else {
+            "{self.message}\n\n{self.usage}"
+        }
+    }
+}
+
+// One field of the class `parse_arguments` fills. The compiler writes them
+// from the class.
+class ArgumentOption {
+    field: String
+    // "string", "int", "float", "bool" or "enum".
+    kind: String
+    // A list: given several times.
+    many: Bool
+    // May be left out.
+    optional: Bool
+    // An enum's variants, each as `Name=shown-name`.
+    variants: List<String>
+    // The default as written in the class, "" when it has none to show.
+    preset: String
+    about: String
+    // The one-letter name, "" without one.
+    short: String
+
+    fun long() -> String {
+        "--{self.field.replace("_", "-")}"
+    }
+
+    fun positional() -> Bool {
+        self.field == "arguments"
+    }
+}
+
+// The options of a class from what the compiler writes of each field:
+// `field:kind:flags:variants` (flags: `m` for a list, `o` when it may be
+// left out), its default and its comment.
+fun argument_options(
+    kinds: List<String>,
+    presets: List<String>,
+    about: List<String>,
+) -> List<ArgumentOption> {
+    fun field_of(kind: String) -> String {
+        kind.split(":").first() ?? ""
+    }
+    fields = kinds.map(field_of)
+    fun made(each: Pair<Int, String>) -> ArgumentOption {
+        parts = each.second.split(":")
+        field = parts.get(0) ?? ""
+        flags = parts.get(2) ?? ""
+        variants = parts.get(3) ?? ""
+        letter = field.slice(0, 1)
+        fun same(other: String) -> Bool {
+            other != "arguments" && other.slice(0, 1) == letter
+        }
+        short = if letter == "h" || field == "arguments" || fields.count(same) > 1 {
+            ""
+        } else {
+            letter
+        }
+        no_variants: List<String> = []
+        ArgumentOption(
+            field,
+            parts.get(1) ?? "string",
+            flags.contains("m"),
+            flags.contains("o"),
+            if variants.is_empty() { no_variants } else { variants.split("|") },
+            presets.get(each.first) ?? "",
+            about.get(each.first) ?? "",
+            short,
+        )
+    }
+    kinds.with_index().map(made)
+}
+
+private fun shown_variant(variant: String) -> String {
+    parts = variant.split("=")
+    parts.get(1) ?? variant
+}
+
+private fun variant_name(variant: String) -> String {
+    variant.split("=").first() ?? variant
+}
+
+// What `--help` shows.
+private fun usage_of(options: List<ArgumentOption>) -> String {
+    fun named(option: ArgumentOption) -> Bool {
+        !option.positional()
+    }
+    fun left(option: ArgumentOption) -> String {
+        short = if option.short.is_empty() { "    " } else { "-{option.short}, " }
+        value = if option.kind == "bool" {
+            ""
+        } else if option.kind == "enum" {
+            " <{option.variants.map(shown_variant).join("|")}>"
+        } else if option.kind == "string" {
+            " <text>"
+        } else {
+            " <number>"
+        }
+        "  {short}{option.long()}{value}"
+    }
+    fun right(option: ArgumentOption) -> String {
+        note = if option.many {
+            "(may be given several times)"
+        } else if !option.preset.is_empty() {
+            "(default: {option.preset})"
+        } else if !option.optional && option.kind != "bool" {
+            "(required)"
+        } else {
+            ""
+        }
+        "{option.about} {note}".trim()
+    }
+    shown = options.filter(named)
+    lefts = shown.map(left).append("  -h, --help")
+    rights = shown.map(right).append("Shows this help")
+    fun length_of(text: String) -> Int {
+        text.length()
+    }
+    width = lefts.map(length_of).maximum() ?? 0
+    fun line(each: Pair<Int, String>) -> String {
+        "{each.second.pad_end(width + 2)}{rights.get(each.first) ?? ""}".trim_end()
+    }
+    fun positional(option: ArgumentOption) -> Bool {
+        option.positional()
+    }
+    rest = options.find(positional)
+    after = rest? {
+        "\n\nArguments:\n{"  <arguments...>".pad_end(width + 2)}{rest.about}".trim_end()
+    } else {
+        ""
+    }
+    "Options:\n{lefts.with_index().map(line).join("\n")}{after}"
+}
+
+private class Reading {
+    // Field and the text given for it, in the order given.
+    given: List<Pair<String, String>>
+    // The arguments that are not options.
+    rest: List<String>
+}
+
+private fun plain_name(text: String) -> String {
+    text.lowercase().replace("-", "").replace("_", "")
+}
+
+// The JSON of the class the options describe, from the arguments: what
+// `parse<Options>` then reads.
+fun arguments_json(
+    arguments: List<String>,
+    options: List<ArgumentOption>,
+) -> String ! ArgumentError {
+    usage = usage_of(options)
+    fun wrong(message: String) -> ArgumentError {
+        ArgumentError(message, usage, false)
+    }
+    fun step(left: List<String>, reading: Reading, open: Bool) -> Reading ! ArgumentError {
+        word = left.first() ?? return reading
+        after = left.skip(1)
+        number = word.to_float()
+        if !open || !word.starts_with("-") || word == "-" || !(number is none) {
+            return step(after, Reading(reading.given, reading.rest.append(word)), open)!
+        }
+        if word == "--" {
+            return step(after, reading, false)!
+        }
+        if word == "--help" || word == "-h" {
+            fail ArgumentError("", usage, true)
+        }
+        equals = word.index_of("=")
+        name = equals? { word.slice(0, equals) } else { word }
+        fun matches(option: ArgumentOption) -> Bool {
+            !option.positional() &&
+                (name == option.long() || !option.short.is_empty() && name == "-{option.short}")
+        }
+        fun negated(option: ArgumentOption) -> Bool {
+            option.kind == "bool" && name == "--no-{option.long().slice(2, option.long().length())}"
+        }
+        found = options.find(matches)
+        found? {
+            equals? {
+                value = word.slice(equals + 1, word.length())
+                return step(
+                    after,
+                    Reading(reading.given.append(found.field -> value), reading.rest),
+                    true,
+                )!
+            }
+            if found.kind == "bool" {
+                return step(
+                    after,
+                    Reading(reading.given.append(found.field -> "true"), reading.rest),
+                    true,
+                )!
+            }
+            value = after.first() ?? fail wrong("`{name}` needs a value")
+            return step(
+                after.skip(1),
+                Reading(reading.given.append(found.field -> value), reading.rest),
+                true,
+            )!
+        }
+        turned_off = options.find(negated)
+        turned_off? {
+            equals? {
+                fail wrong("`{name}` takes no value")
+            }
+            return step(
+                after,
+                Reading(reading.given.append(turned_off.field -> "false"), reading.rest),
+                true,
+            )!
+        }
+        fail wrong("unknown option `{name}`")
+    }
+    nothing: List<Pair<String, String>> = []
+    no_rest: List<String> = []
+    reading = step(arguments, Reading(nothing, no_rest), true)!
+    fun positional(option: ArgumentOption) -> Bool {
+        option.positional()
+    }
+    extra = reading.rest.first()
+    extra? {
+        if !options.any(positional) {
+            fail wrong("unexpected argument `{extra}`")
+        }
+    }
+    fun written(option: ArgumentOption, text: String) -> String ! ArgumentError {
+        if option.kind == "string" {
+            return to_json(text)
+        }
+        if option.kind == "int" {
+            whole = text.to_int() ??
+                fail wrong("`{option.long()}` takes a whole number, not `{text}`")
+            return "{whole}"
+        }
+        if option.kind == "float" {
+            number = text.to_float() ?? fail wrong("`{option.long()}` takes a number, not `{text}`")
+            if number != number || number - number != 0.0 {
+                fail wrong("`{option.long()}` takes a number, not `{text}`")
+            }
+            return "{number}"
+        }
+        if option.kind == "bool" {
+            lower = text.lowercase()
+            if lower == "true" || lower == "yes" || lower == "on" || lower == "1" {
+                return "true"
+            }
+            if lower == "false" || lower == "no" || lower == "off" || lower == "0" {
+                return "false"
+            }
+            fail wrong("`{option.long()}` is true or false, not `{text}`")
+        }
+        fun named(variant: String) -> Bool {
+            plain_name(shown_variant(variant)) == plain_name(text)
+        }
+        variant = option.variants.find(named) ??
+            fail wrong(
+                "`{option.long()}` is one of {option.variants.map(shown_variant).join(", ")}, not `{text}`",
+            )
+        to_json(variant_name(variant))
+    }
+    fun entry(option: ArgumentOption) -> String ! ArgumentError {
+        key = to_json(option.field)
+        if option.positional() {
+            fun quoted(text: String) -> String {
+                to_json(text)
+            }
+            return "{key}:[{reading.rest.map(quoted).join(",")}]"
+        }
+        fun for_it(each: Pair<String, String>) -> Bool {
+            each.first == option.field
+        }
+        fun text_of(each: Pair<String, String>) -> String {
+            each.second
+        }
+        fun one(text: String) -> String ! ArgumentError {
+            written(option, text)
+        }
+        values = reading.given.filter(for_it).map(text_of)
+        if option.many {
+            if values.is_empty() && option.optional {
+                return ""
+            }
+            items = values.map(one).all_or_failure()!
+            return "{key}:[{items.join(",")}]"
+        }
+        last = values.last()
+        last? {
+            value = written(option, last)!
+            return "{key}:{value}"
+        }
+        if option.optional {
+            return ""
+        }
+        if option.kind == "bool" {
+            return "{key}:false"
+        }
+        fail wrong("`{option.long()}` is required")
+    }
+    fun not_empty(text: String) -> Bool {
+        !text.is_empty()
+    }
+    entries = options.map(entry).all_or_failure()!
+    "\{{entries.filter(not_empty).join(",")}}"
+}
+
+// The class read from the JSON `arguments_json` made.
+fun arguments_read<T>(value: T ! JsonError, options: List<ArgumentOption>) -> T ! ArgumentError {
+    match value {
+        Failure(error) => fail ArgumentError(
+            "{error.path}: {error.message}",
+            usage_of(options),
+            false,
+        )
+        found => found
+    }
+}
+
+// `parse_arguments<Options>(arguments())`: the class `Options` filled from
+// the arguments, or why they do not fill it. The compiler writes the
+// reading from the fields of the class.
+fun parse_arguments(arguments: List<String>) -> ArgumentError {
+    ArgumentError(
+        "`parse_arguments` takes the class to fill: `parse_arguments<Options>(arguments())`",
+        "",
+        false,
+    )
+}

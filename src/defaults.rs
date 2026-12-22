@@ -50,6 +50,9 @@ pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Di
     if problems.is_empty() {
         problems = crate::sql::expand(program, sources);
     }
+    if problems.is_empty() {
+        problems = crate::arguments::expand(program, sources);
+    }
     if !problems.is_empty() {
         let empty = Program {
             items: Vec::new(),

@@ -1,0 +1,26 @@
+// A function that takes nothing and comes down to a literal is that literal
+// where it is called: dividing by it, or raising to it, cannot fail.
+from modules.constants.music import steps_per_bar, ticks_per_bar, title, swing, loud, mask
+from modules.constants.music import bar_of, nothing
+
+fun double() -> Int { steps_per_bar() * 2 }
+fun negative() -> Int { -steps_per_bar() }
+
+fun position(tick: Int) -> Int {
+    tick % ticks_per_bar() / double()
+}
+
+// A local function of the same name is not the constant.
+fun shadowed() -> Int {
+    fun steps_per_bar() -> Int { 4 }
+    100 / steps_per_bar() ! 0 : -1
+}
+
+print(bar_of(17))
+print(position(1000))
+print("{title()} {steps_per_bar()} {double()} {swing()} {loud()} {mask()}")
+print(2.power(steps_per_bar()))
+print(100 / negative())
+print(shadowed())
+// Zero is a literal too, and dividing by it still fails.
+print(1 / nothing() ! 0 : -7)

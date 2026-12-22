@@ -1,0 +1,46 @@
+Binding a
+  Call
+    Field .bit_or
+      Call
+        Field .bit_xor
+          Call
+            Field .bit_and
+              Call
+                Field .shift_left
+                  Binary +
+                    Integer 1
+                    Integer 2
+                Argument
+                  Integer 3
+            Argument
+              Integer 4
+        Argument
+          Integer 5
+    Argument
+      Integer 6
+Binding b
+  Binary &&
+    Binary ==
+      Call
+        Field .bit_or
+          Integer 1
+        Argument
+          Integer 2
+      Integer 3
+    Binary >
+      Call
+        Field .shift_right
+          Integer 4
+        Argument
+          Integer 1
+      Integer 0
+Binding c: List<List<Int>>
+  List
+    List
+      Call
+        Field .shift_right
+          Integer 255
+        Argument
+          Integer 4
+      Integer 3
+      Integer 7

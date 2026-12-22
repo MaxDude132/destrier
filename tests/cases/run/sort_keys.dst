@@ -1,0 +1,52 @@
+// `sorted_by` with keys of several parts (pairs, lists), and `minimum_by`
+// and `maximum_by`.
+class Event {
+    tick: Int
+    starts: Bool
+    pitch: Int
+    name: String
+
+}
+
+fun order(event: Event) -> Pair<Pair<Int, Int>, Int> {
+    (event.tick -> (if event.starts { 1 } else { 0 })) -> event.pitch
+}
+
+fun parts(event: Event) -> List<Int> {
+    [event.tick, event.pitch]
+}
+
+fun by_name(event: Event) -> Pair<String, Float> {
+    event.name -> event.pitch.to_float()
+}
+
+fun show(event: Event) -> String {
+    "{event.tick}/{event.starts}/{event.pitch}/{event.name}"
+}
+
+events = [
+    Event(10, true, 64, "b"),
+    Event(0, true, 60, "a"),
+    Event(10, false, 60, "a"),
+    Event(10, true, 60, "c"),
+    Event(0, true, 55, "a"),
+]
+print(events.sorted_by(order).map(show))
+print(events.sorted_by_descending(order).map(show))
+print(events.sorted_by(parts).map(show))
+print(events.sorted_by(by_name).map(show))
+first = events.minimum_by(order)
+print(first ? show(first) : "none")
+last = events.maximum_by(parts)
+print(last ? show(last) : "none")
+fun distance(pitch: Int) -> Int {
+    (pitch - 63).absolute()
+}
+print([60, 62, 64, 65, 67].minimum_by(distance) ?? 0)
+print([60, 62, 64, 65, 67].maximum_by(distance) ?? 0)
+nobody: List<Event> = []
+print(nobody.minimum_by(order) is none)
+fun lengths(word: String) -> List<String> {
+    word.characters().reversed()
+}
+print(["ab", "b", "cab", ""].sorted_by(lengths))

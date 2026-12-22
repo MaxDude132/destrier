@@ -1,0 +1,112 @@
+# Command-line options
+
+`from cli import parse_arguments, ArgumentError`
+
+`parse_arguments<Options>(arguments())` fills a class of yours from the command line, the way `parse<User>(text)` of [`json`](json.md) fills one from JSON. It gives `Options ! ArgumentError`. The fields are the options, their types say what each takes, their defaults are the defaults, and the comments above them are the help.
+
+```destrier
+from cli import parse_arguments
+
+enum Mode {
+    Major
+    Minor
+}
+
+class Options {
+    // How many bars to write.
+    bars: Int
+    // The file to write.
+    output: String?
+    // Major or minor.
+    mode: Mode = Mode.Major
+    // Beats per minute.
+    tempo: Int = 120
+    verbose: Bool = false
+}
+
+fun shown(arguments: List<String>) -> String {
+    match parse_arguments<Options>(arguments) {
+        Failure(problem) => problem.message
+        options => "{options.bars} bars at {options.tempo}, to {options.output ?? "nowhere"}"
+    }
+}
+
+print(shown(["--bars", "16", "--tempo=90", "-o", "song.mid"]))
+print(shown(["--bars", "many"]))
+print(shown(["--bras", "16"]))
+
+match parse_arguments<Options>(["--help"]) {
+    Failure(problem) => print(problem.usage)
+    options => print("no help")
+}
+```
+
+```text output
+16 bars at 90, to song.mid
+`--bars` takes a whole number, not `many`
+unknown option `--bras`
+Options:
+  -b, --bars <number>       How many bars to write. (required)
+  -o, --output <text>       The file to write.
+  -m, --mode <major|minor>  Major or minor. (default: major)
+  -t, --tempo <number>      Beats per minute. (default: 120)
+  -v, --verbose
+  -h, --help                Shows this help
+```
+
+## A program's start
+
+The program decides what a mistake does. This prints the help when it was asked for, or the mistake followed by the help, and stops:
+
+```destrier
+from cli import parse_arguments
+from system import arguments, exit
+
+class Options {
+    // Who to greet.
+    name: String = "world"
+}
+
+match parse_arguments<Options>(arguments()) {
+    Failure(problem) => {
+        if problem.help {
+            print(problem)
+            exit(0)
+        }
+        eprint(problem)
+        exit(2)
+    }
+    options => print("Hello, {options.name}")
+}
+```
+
+```text output
+Hello, world
+```
+
+## Fields
+
+| Field | On the command line |
+| --- | --- |
+| `tempo: Int` | `--tempo 90` or `--tempo=90`; required |
+| `output_file: String` | `--output-file song.mid` |
+| `swing: Float = 0.0` | `--swing 0.25`; may be left out, as any field with a default |
+| `output: String?` | May be left out: `none` |
+| `mode: Mode` | An enum whose variants hold nothing, by a variant's name: `--mode harmonic-minor` for `HarmonicMinor` (any case, with or without the dash) |
+| `verbose: Bool` | `--verbose`, `--no-verbose` or `--verbose=false`; false when left out |
+| `track: List<String>` | Given several times: `--track piano --track bass`; also lists of `Int`, `Float` and enums |
+| `arguments: List<String>` | The arguments that are not options, and all of those after `--` |
+
+- The first letter of a field is its short name (`-t 90`) when no other field starts with it. `-h` is always the help.
+- When an option is given twice, the last one counts.
+- A class without a field `arguments` refuses arguments that are not options.
+- A negative number is a value, not an option: `--shift -3`.
+
+## `ArgumentError`
+
+| Member | Type | |
+| --- | --- | --- |
+| `message` | `String` | What is wrong, naming the option; empty when help was asked for |
+| `usage` | `String` | The options with what they take, their descriptions and defaults |
+| `help` | `Bool` | Whether the arguments held `--help` or `-h` |
+| `to_string()` | `String` | The help when it was asked for; the message and the help otherwise |

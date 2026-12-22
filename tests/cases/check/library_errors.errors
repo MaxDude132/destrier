@@ -31,7 +31,7 @@ error: `.sorted_by` cannot use `(String) -> Bool` here
    |
 18 | print(points.sorted_by(is_short).length())
    |                        ^^^^^^^^ incompatible function
-   = help: the function should look like `fun key(item: Point) -> Int` (or `Float`, `String`)
+   = help: the function should look like `fun key(item: Point) -> Int` (or `Float`, `String`, or a pair or a list of these for several keys in turn)
 
 error: `.any` cannot use `(Point) -> Int` here
   --> check/library_errors.dst:19:18

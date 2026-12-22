@@ -1813,6 +1813,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "destrier_list_append"
             | "destrier_list_append_owned"
             | "destrier_list_append_all"
+            | "destrier_list_append_all_owned"
             | "destrier_list_join" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_string_trim"
             | "destrier_string_case"
@@ -1835,10 +1836,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .context
                 .i64_type()
                 .fn_type(&[pointer, pointer, pointer], false),
-            "destrier_list_extreme_by" => self
-                .context
-                .i64_type()
-                .fn_type(&[pointer, pointer, pointer, pointer, pointer, i64_type], false),
+            "destrier_list_extreme_by" => self.context.i64_type().fn_type(
+                &[pointer, pointer, pointer, pointer, pointer, i64_type],
+                false,
+            ),
             "destrier_int_bits" | "destrier_int_shift" => self
                 .context
                 .i64_type()

@@ -1,0 +1,24 @@
+// `append_all` grows a list in place when nothing else holds it, and never
+// where another name could see the change.
+fun words(index: Int) -> List<String> {
+    ["a{index}", "b{index}"]
+}
+
+fun add(all: List<String>, index: Int) -> List<String> {
+    all.append_all(words(index))
+}
+
+nothing: List<String> = []
+all = (0..20000).to_list().fold(nothing, add)
+print(all.length())
+print(all.get(39999) ?? "none")
+
+start = ["x{all.length()}"]
+one = start.append_all(["y"])
+two = start.append_all(["z"])
+print(start)
+print(one)
+print(two)
+print(one.append_all(one))
+print(one.append_all([]))
+print(nothing.append_all(two).append_all(start))

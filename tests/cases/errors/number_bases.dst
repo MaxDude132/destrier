@@ -1,0 +1,3 @@
+print(0xZZ)
+print(0b)
+print(0o8)

@@ -29,6 +29,7 @@
   - [Validation](library/validation.md)
   - [HTTP requests](library/http.md)
   - [System](library/system.md)
+  - [Command-line options](library/cli.md)
   - [Logging](library/log.md)
   - [Translations and dates in other languages](library/i18n.md)
 
@@ -42,6 +43,7 @@
 - [Pages in the browser](library/browser.md)
 - [Graphics: apps that draw](library/graphics.md)
 - [Sound](library/sound.md)
+- [MIDI files](library/midi.md)
 - [The phone's features](library/device.md)
 - [The admin](library/admin.md)
 - [Security](library/security.md)

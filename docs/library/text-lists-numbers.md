@@ -115,19 +115,19 @@ fun number(value: Int, size: Int) -> Bytes ! String {
 
 header = Bytes.join(["MThd".to_bytes(), number(6, 4)!, number(1, 2)!, number(480, 2)!])
 print(header.to_hex())
-print(header.slice(12, 14).to_int())
+print(header.slice(10, 12).to_int())
 print(Bytes.of(0xe0, 0x01).to_int_little())
 print(Bytes.from_int(70000, 2) is none)
 ```
 
 ```text output
-4d546864000000060001 01e0
+4d54686400000006000101e0
 480
 480
 true
 ```
 
-Bytes They have no `to_string`: show them with `to_hex()`, or read them as text with `to_text()`, so that a body is never printed as text by accident.
+They have no `to_string`: show them with `to_hex()`, or read them as text with `to_text()`, so that a body is never printed as text by accident.
 
 ```destrier
 data = "héllo".to_bytes()

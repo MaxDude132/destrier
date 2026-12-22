@@ -1,0 +1,92 @@
+// MIDI files are written from events and read back into them.
+from midi import MidiFile, Event, note
+
+fun shown(event: Event) -> String {
+    match event {
+        Event.Note { at, length, pitch, velocity, channel } => "note {at}+{length} {pitch} v{velocity} c{channel}"
+        Event.Tempo { at, beats_per_minute } => "tempo {at} {beats_per_minute}"
+        Event.TimeSignature { at, beats, unit } => "time {at} {beats}/{unit}"
+        Event.Instrument { at, program, channel } => "instrument {at} {program} c{channel}"
+        Event.Control { at, controller, value, channel } => "control {at} {controller}={value} c{channel}"
+        Event.PitchBend { at, value, channel } => "bend {at} {value} c{channel}"
+        Event.Name { at, text } => "name {at} {text}"
+        Event.Meta { at, kind, data } => "meta {at} {kind} {data.to_hex()}"
+    }
+}
+
+fun all_shown(track: List<Event>) -> List<String> {
+    track.map(shown)
+}
+
+// One note, byte for byte.
+one = MidiFile([[note(0, 480, 60)]]).to_bytes()
+print(one.to_hex())
+
+lead = [
+    Event.Name(0, "Lead"),
+    Event.Tempo(0, 96.0),
+    Event.TimeSignature(0, 6, 8),
+    Event.Instrument(0, 73, 0),
+    // Given out of order, and two notes of the same pitch back to back.
+    note(960, 200, 67),
+    note(0, 480, 60),
+    note(480, 480, 60, velocity = 100),
+    Event.Control(100, 7, 90, 0),
+    Event.PitchBend(1000, -2000, 0),
+    Event.Meta(1200, 6, "end".to_bytes()),
+]
+drums = [note(0, 120, 36, channel = 9), note(240, 120, 38, channel = 9), note(240, 60, 42, 60, 9)]
+file = MidiFile([lead, drums], ticks_per_beat = 240)
+bytes = file.to_bytes()
+print(bytes.length())
+print(bytes.slice(0, 14).to_hex())
+
+read = MidiFile.read(bytes)
+match read {
+    Failure(problem) => print(problem)
+    found => {
+        print("{found.tracks.length()} tracks, {found.ticks_per_beat} ticks")
+        for track in found.tracks {
+            print(track.map(shown))
+        }
+        // Written again, the file is the same.
+        print(found.to_bytes() == bytes)
+    }
+}
+
+// Long waits take several bytes; a note still sounding at the end of a
+// track ends there; running status and notes ended by velocity 0 are read.
+late = MidiFile([[note(100000, 300000, 127, 127, 15)]]).to_bytes()
+print(late.slice(22, late.length()).to_hex())
+by_hand = Bytes.from_hex("4d54686400000006000000010060" + "4d54726b00000011" + "00903c40" + "104050" + "303c00" + "00c105" + "00ff2f00")
+by_hand? {
+    match MidiFile.read(by_hand) {
+        Failure(problem) => print(problem)
+        found => print(found.tracks.map(all_shown))
+    }
+}
+
+// What is not a MIDI file says why.
+fun problem_of(data: Bytes) -> String {
+    match MidiFile.read(data) {
+        Failure(problem) => problem.message
+        found => "read"
+    }
+}
+
+print(problem_of("RIFF....WAVE....".to_bytes()))
+print(problem_of(Bytes.from_hex("4d54686400000006000100 01e728".replace(" ", "")) ?? "".to_bytes()))
+print(problem_of(Bytes.from_hex("4d546864000000060002000101e0") ?? "".to_bytes()))
+print(problem_of(Bytes.from_hex("4d546864000000060000000101e0" + "4d54726b00000003" + "003c40") ?? "".to_bytes()))
+print(problem_of(Bytes.from_hex("4d546864000000060000000101e0" + "4d54726b00000002" + "0090") ?? "".to_bytes()))
+
+// A long track is written and read in linear time.
+fun made(index: Int) -> Event {
+    note(index * 120, 240, 40 + index % 40, 60 + index % 60, index % 4)
+}
+
+long = MidiFile([(0..20000).map(made).to_list()]).to_bytes()
+match MidiFile.read(long) {
+    Failure(problem) => print(problem)
+    found => print(found.to_bytes() == long)
+}

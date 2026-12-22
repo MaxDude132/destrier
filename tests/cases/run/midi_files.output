@@ -1,0 +1,15 @@
+4d546864000000060000000101e04d54726b0000000d00903c508360803c0000ff2f00
+130
+4d546864000000060001000200f0
+2 tracks, 240 ticks
+["name 0 Lead", "tempo 0 96.0", "time 0 6/8", "instrument 0 73 c0", "note 0+480 60 v80 c0", "control 100 7=90 c0", "note 480+480 60 v100 c0", "note 960+200 67 v80 c0", "bend 1000 -2000 c0", "meta 1200 6 656e64"]
+["note 0+120 36 v80 c9", "note 240+120 38 v80 c9", "note 240+60 42 v60 c9"]
+true
+868d209f7f7f92a7608f7f0000ff2f00
+[["note 0+64 60 v64 c0", "note 16+48 64 v80 c0", "instrument 64 5 c1"]]
+not a MIDI file: it does not start with a `MThd` header
+the file is timed in frames per second (SMPTE), which is not read
+the file is of format 2 (separate songs), which is not read
+track 1: its first event has no status byte
+track 1: it ends in the middle of an event
+true

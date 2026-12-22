@@ -1,0 +1,62 @@
+// Operators on the bits of an `Int`, each the call of a method of its left
+// side, numbers written in other bases, and texts read in them.
+print(1 << 3)
+print(6 & 3)
+print(6 | 3)
+print(6 ^ 3)
+print(-5 >> 1)
+print(1 << 100)
+print((1 << 100) >> 98)
+print(-1 & 255)
+print((1 << 70) ^ -1)
+print(-(1 << 70) >> 3)
+print(-(1 << 70) | 5)
+print(-(1 << 70) & (1 << 71) - 1)
+print(5.shift_left(-1))
+print(5.shift_right(-2))
+print(1 >> 1000)
+print(-1 >> 1000)
+print(1 + 2 << 3 & 0xff | 1)
+print(1 | 2 == 3)
+print(6.bit_and(3) + 6.bit_or(3) + 6.bit_xor(3))
+
+print("ff".to_int(16) ?? 0)
+print("FF".to_int(16) ?? 0)
+print("-zz".to_int(36) ?? 0)
+print("12".to_int() ?? 0)
+print("12".to_int(base = 2) ?? -1)
+print("" .to_int(16) ?? -1)
+print("ffffffffffffffffffffffff".to_int(16) ?? 0)
+print(255.to_string_in(2))
+print((-(1 << 80)).to_string_in(16))
+print(0.to_string_in(7))
+print(35.to_string_in(36))
+print(0b1010 + 0o17 + 0xFF)
+print(0xffffffffffffffffffff)
+
+// A class with the methods takes the operators.
+class Flags {
+    bits: Int
+
+    fun bit_or(other: Flags) -> Flags {
+        Flags(bits = self.bits | other.bits)
+    }
+
+    fun bit_and(other: Flags) -> Bool {
+        self.bits & other.bits != 0
+    }
+
+    fun shift_left(count: Int) -> Flags {
+        Flags(bits = self.bits << count)
+    }
+}
+
+read = Flags(1)
+write = Flags(2)
+both = read | write
+print(both.bits)
+print(both & write)
+print(read & write)
+print((read << 4).bits)
+nested: List<List<Int>> = [[8 >> 1]]
+print(nested)

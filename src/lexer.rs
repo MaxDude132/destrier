@@ -467,8 +467,9 @@ impl<'a> Lexer<'a> {
                 _ => "binary digits (0 and 1)",
             };
             self.error(
-                Diagnostic::error("invalid number", Span::new(start, self.position))
-                    .with_label(format!("`{}` is followed by {name}", &self.text[start..digits_at])),
+                Diagnostic::error("invalid number", Span::new(start, self.position)).with_label(
+                    format!("`{}` is followed by {name}", &self.text[start..digits_at]),
+                ),
             );
             self.push(TokenKind::Integer(0), start);
             return;

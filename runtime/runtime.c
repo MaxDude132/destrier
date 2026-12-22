@@ -8664,6 +8664,37 @@ List *destrier_list_append_all(List *list, List *other) {
     return joined;
 }
 
+// Like `destrier_list_append_all`, but `list` is owned and given up, as in
+// `destrier_list_append_owned`: the items of `other` (borrowed) are added in
+// place when nothing else holds the list.
+List *destrier_list_append_all_owned(List *list, List *other) {
+    if (other->length == 0) {
+        return list;
+    }
+    if (atomic_load_explicit(&list->header.count, memory_order_acquire) != 1 ||
+        list->length == 0) {
+        List *joined = destrier_list_append_all(list, other);
+        destrier_release(list);
+        return joined;
+    }
+    int64_t size = list->element->size;
+    int64_t length = list->length + other->length;
+    size_t needed = sizeof(List) + (size_t)(length * size);
+    if (usable_bytes(list) < needed) {
+        size_t grown = sizeof(List) + (size_t)(list->length * 2 * size);
+        if (grown < needed) {
+            grown = needed;
+        }
+        list = object_resize(list, grown);
+    }
+    memcpy(list->data + list->length * size, other->data, (size_t)(other->length * size));
+    for (int64_t index = list->length; index < length; index++) {
+        retain_element(list->element, list->data + index * size);
+    }
+    list->length = length;
+    return list;
+}
+
 // The position of the first element equal to `item` (borrowed), or -1.
 int64_t destrier_list_index_of(List *list, void *item, EqualFunction equal) {
     for (int64_t index = 0; index < list->length; index++) {

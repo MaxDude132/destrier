@@ -5132,8 +5132,11 @@ impl Checker {
                     for argument in arguments {
                         if let Some(name) = &argument.name {
                             self.error(
-                                Diagnostic::error("`Bytes.of` takes bytes without names", name.span)
-                                    .with_label("a named argument"),
+                                Diagnostic::error(
+                                    "`Bytes.of` takes bytes without names",
+                                    name.span,
+                                )
+                                .with_label("a named argument"),
                             );
                         }
                         known = known && argument.value.is_byte_literal();
@@ -6843,8 +6846,14 @@ impl Checker {
             }
             (
                 Type::List(element),
-                "find" | "any" | "all" | "count" | "sorted_by" | "sorted_by_descending"
-                | "minimum_by" | "maximum_by",
+                "find"
+                | "any"
+                | "all"
+                | "count"
+                | "sorted_by"
+                | "sorted_by_descending"
+                | "minimum_by"
+                | "maximum_by",
             ) => Some(self.list_test_method(element, field, arguments, span)),
             (Type::List(element), "with_index") => {
                 let signature = Signature {

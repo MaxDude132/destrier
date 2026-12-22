@@ -1,0 +1,4 @@
+print(1.5 & 2)
+print("a" << 1)
+print(1 | "b")
+print(Bytes.of(300).length())

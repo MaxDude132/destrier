@@ -2125,3 +2125,52 @@ Build step 5 (the thread pool) needed these.
     - **A path of no route** keeps the server's JSON 404 unless the request names `text/html` (a browser's), which gets the page's view for unknown URLs with a 404.
     - **`vary: accept`** on the page's answer at a route and on the JSON 404 of a server whose page has routes.
     - **Tests:** `tests/browser.rs` `a_server_serves_a_page_with_routes_at_each_route`.
+280. **Operators on bits, and numbers in other bases (issues #318, #321).** Reported on 2026-12-22 from the music generator: MIDI's variable-length numbers had to be written with `/ 128` and `% 128`, and a hexadecimal digest read digit by digit. Decided by Maxime on 2026-12-22, on a card: **both methods and operators, the operator calling the method**, so that other classes can implement them (the card offered methods only, operators only, or both). Built on 2026-12-22:
+    - **Methods of `Int`:** `bit_and(other)`, `bit_or(other)`, `bit_xor(other)`, `shift_left(count)`, `shift_right(count)`. An `Int` has no size, so a negative number counts as its two's complement with ones without end on its left (`-1 & 0xff` is 255); a shift to the right rounds down (`-5 >> 1` is -3).
+    - **Operators:** `a & b`, `a | b`, `a ^ b`, `a << n`, `a >> n` are `a.bit_and(b)` and so on: the parser writes the call, so any class with the method takes the operator, and nothing after the parser knows the operators (the formatter keeps them as written). They bind tighter than comparisons and `??`, looser than `+ -`: shifts, then `&`, then `^`, then `|` (Python's and Rust's order, not C's, so `flags & mask == 0` means what it reads). `<<` and `>>` are two signs with nothing between them, found by the parser, so `List<List<Int>>` still closes two lists. `|` alone was an error pointing at `||`.
+    - **Bases:** `text.to_int(base)` (2 to 36, letters in either case; `to_int()` stays decimal), `number.to_string_in(base)`, and the literals `0xff`, `0b1010`, `0o17`.
+    - **My readings, not asked:** no `bit_not` (it needs a width; `value ^ 0xff` says it); a negative count shifts the other way rather than failing; a base outside 2 to 36 is a panic, as a mistake of the program; no `_` in numbers; `&` on a type without `bit_and` is the usual "no method" error, with a line saying what the operator calls.
+    - **Tests:** `tests/cases/run/bits.dst`, `errors/bit_operators.dst`, `errors/number_bases.dst`, `parse/bit_operators.dst`.
+
+281. **`Bytes` built piece by piece (issue #320).** Reported on 2026-12-22: a binary file was a `List<Int>` joined with `+` in folds, then `Bytes.from_list(...) ?? fail`. Built on 2026-12-22:
+    - **`Bytes.of(77, 84, 104, 100)`:** any count of bytes; plain `Bytes` when every byte is a number written from 0 to 255 (the rule of the literal divisor), `Bytes?` otherwise.
+    - **`Bytes.from_int(value, size)`** (big-endian) and **`Bytes.from_int_little(value, size)`** give `Bytes?`: `none` for a negative number or one that needs more bytes. **`bytes.to_int()`** and **`to_int_little()`** read them back, never negative.
+    - **`Bytes.join(pieces)`** copies a `List<Bytes>` once.
+    - **My readings, not asked:** `from_int` gives an optional rather than cutting the number, since a value that does not fit is a mistake worth seeing; no signed reading (`to_int` of `ff` is 255).
+    - **Tests:** `tests/cases/run/bytes_pieces.dst`.
+
+282. **Random: seeds, streams and weights (issues #313, #314, #317).** Reported on 2026-12-22: `Random.seeded(1)` to `seeded(6)` gave nearly the same first draws (the seed went into the state as it was); one generator passed through every stage of a program tied each stage's draws to the count of the ones before; no weighted choice. Built on 2026-12-22, in `library/random.dst`:
+    - **`Random.seeded(seed)` scrambles the seed** (SplitMix64's finalizer, written with the new operators). **This changes what every seed gives**: a line for the release notes.
+    - **`random.stream(name)`**: a generator of its own that depends on the generator and the name only; **`random.split()`**: a `Draw<Random>` of a new generator and the one to go on with.
+    - **`random.pick_weighted(items, weights)`** gives a `Draw<T?>` with `Int` weights (exact, the same everywhere); **`random.chance(probability)`** a `Draw<Bool>`.
+    - **My readings, not asked:** both `stream` and `split` (the issue offered either); `stream` is a method rather than a parameter of `seeded`, so it works after `from_system()` too; a weight of 0 or less, or missing, means never; no `Float` weights.
+    - **Tests:** `tests/cases/run/random_streams.dst`.
+
+283. **Sorting by several keys, `minimum_by` and `maximum_by` (issue #322).** Reported on 2026-12-22: three keys had to be packed into one `Int`. Built on 2026-12-22:
+    - **The key of `sorted_by`** (and `sorted_by_descending`) may be a `Pair` of keys, compared part by part (`(time -> stops) -> pitch` for three), or a `List` of keys, compared item by item, a list that is the start of another first. The parts are `Int`, `Float`, `String`, or pairs and lists of them.
+    - **`minimum_by(key)` and `maximum_by(key)`** give a `T?`, the first of equal items; each key is computed once and nothing is sorted.
+    - **Not done:** `Bool` as a part of a key (`<` does not order `Bool`s).
+    - **Tests:** `tests/cases/run/sort_keys.dst`.
+
+284. **Functions that are constants (issue #315).** Reported on 2026-12-22: an imported file cannot bind a name, so a shared constant is a function without parameters, and dividing by it could fail since only a literal divisor is known not to be zero. Decided by Maxime on 2026-12-22, in words, after a card that offered a `const` declaration (my recommendation, built and then removed), plain top-level bindings, or this: **"Keep the current syntax, but make it so anything that returns a literal value or a value that can be simplified to a literal is handled as such by the compiler."** Built on 2026-12-22 (`src/constants.rs`):
+    - **A call without arguments of a top-level function that takes nothing, whose body is one expression that comes down to a number, a text, `true` or `false`, is that literal**, in every file. What is simplified: literals, `-` and `!`, `+ - *` on `Int`s and `Float`s, `/` and `%` by an `Int` that is not zero, `/` on `Float`s, the operators on bits, and calls of other such functions. So `step / steps_per_bar()` is an `Int`, and `2.power(octaves())` too; a function that gives 0 is the literal 0, and dividing by it still can fail.
+    - **How:** the module loader notes, while it renames a file, the calls whose name is a top-level function and not a local one; after the files are merged the values are worked out and written in place of the calls, before type checking.
+    - **Not done:** methods and static methods (`Config.steps()`); functions that work their value out in several statements; values of more than 62 bits.
+    - **Tests:** `tests/cases/run/constant_functions.dst` (with `modules/constants/music.dst`).
+
+285. **`dst build --output`, and `--help` after a command (issue #323).** Reported on 2026-12-22: the program was always written next to the script under its name, and `dst build --help` tried to read a file named `--help`. Built on 2026-12-22:
+    - **`dst build --output <path>`** (or `-o`), for every target; the folder is made when missing; with `--target web` the path is the page's folder.
+    - **`dst <command> --help`**, `-h` and `dst help <command>` print the command's usage lines and its entry of `dst --help`. After `dst run file.dst`, `--help` goes to the program.
+    - **Tests:** `tests/commands.rs`.
+
+286. **Command-line options: the `cli` module (issue #319).** Reported on 2026-12-22: reading `--key A --mode=minor --bars 16 --help` took about 80 lines by hand. Decided by Maxime on 2026-12-22, by card (my recommendation): **a class filled from the arguments**, `parse_arguments<Options>(arguments())` giving `Options ! ArgumentError`, rather than a list of declared options or a parser built step by step. Built on 2026-12-22 (`library/cli.dst`, `src/arguments.rs`):
+    - **How:** before type checking, each class named in a call gets a reading function written from its fields, which turns the arguments into the class's JSON and reads that with `json.parse`, as forms in pages do.
+    - **My calls:** the first letter of a field is its short name when no other field starts with it; the comment lines above a field are its help; a field `arguments: List<String>` takes what is not an option; `--help` is a failure whose `help` is true, so that the program decides what to print and how to stop; a required option is one without a default that is not optional, a `Bool` or a list. A list (`names: List<String>`) left out is empty.
+    - **Not done:** subcommands (`tool build ...`), grouped short flags (`-xvf`), short names chosen by hand, a line saying what the program does.
+    - **Tests:** `tests/cases/run/cli_options.dst`, `tests/cases/check/cli_errors.dst`.
+
+287. **MIDI files: the `midi` module (issue #316).** Reported on 2026-12-22: writing a MIDI file took about 120 lines by hand. Decided by Maxime on 2026-12-22, by card (my recommendation): **a module of the library**, rather than a package or a part of `sound`. Built on 2026-12-22 (`library/midi.dst`, with the operators on bits and `Bytes.join`):
+    - **A track is a list of `Event`s that each say their tick**, not the time since the one before, and a note holds its length. The files were checked by reading them with Python's `mido`.
+    - **`append_all` now grows a list in place**, like `append`, when nothing else holds it: flattening lists with a `fold` copied everything at each step (30,000 steps took 4 s, now 14 ms).
+    - **Not done:** format 2, SMPTE timing, system exclusive messages, playing a file.
+    - **Tests:** `tests/cases/run/midi_files.dst`, `tests/cases/run/append_all_reuse.dst`.
