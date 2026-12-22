@@ -3109,10 +3109,15 @@ static void *with_watch_main(void *argument) {
     }
     prepare_thread_stack();
     with_leave(NULL);
-    // Unless a thread is stuck writing.
-    if (ftrylockfile(stdout) == 0) {
-        fflush(stdout);
-        funlockfile(stdout);
+    // Unless a thread is stuck writing: another may only be at it now.
+    for (int tried = 0; tried < 100; tried++) {
+        if (ftrylockfile(stdout) == 0) {
+            fflush(stdout);
+            funlockfile(stdout);
+            break;
+        }
+        struct timespec moment = {0, 10000000};
+        nanosleep(&moment, NULL);
     }
     remove_temporaries();
     kill(getpid(), signal);

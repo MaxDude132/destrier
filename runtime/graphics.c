@@ -3289,7 +3289,7 @@ static void graphics_text_walk(const GraphicsText *given, GraphicsGlyphAt glyph_
             int32_t before = 0;
             for (int64_t at = line->start; at < line->end;) {
                 int32_t glyph = graphics_glyph_of(
-                    &font->info, graphics_next_character(text->text, line->end, &at));
+                    font, graphics_next_character(text->text, line->end, &at));
                 if (text->crisp) {
                     const GraphicsGlyph *placed =
                         graphics_no_images ? NULL
