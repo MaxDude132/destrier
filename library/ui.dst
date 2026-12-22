@@ -150,7 +150,9 @@ enum Ui<M> {
     Lazy { count: Int, row_height: Int, build: (Int) -> Ui<M>, look: Look<M> }
     // Widgets over the page: a dialog, a toast, a menu's items. `closed` is
     // sent when the person dismisses it.
-    Layer { kind: Layer, items: List<Ui<M>>, closed: List<Tap<M>>, look: Look<M> }
+    // `face` is what a menu's button shows in place of its label (one
+    // widget, or none).
+    Layer { kind: Layer, items: List<Ui<M>>, closed: List<Tap<M>>, look: Look<M>, face: List<Ui<M>> }
     // Text in pieces of different looks (bold, italic, code, links).
     Rich { spans: List<Span>, role: Role, look: Look<M> }
     // A graphics scene `width` by `height` pixels, its clicks sending their
@@ -190,8 +192,9 @@ enum Layer {
     Dialog
     // At the bottom of the window; the page under it still works.
     Toast
-    // A button showing `label` that opens a list of items under it.
-    Menu { label: String }
+    // A button showing `label` that opens a list of items under it: the
+    // list in the style `list`, its side `align`ed with the button's.
+    Menu { label: String, align: Align, list: Style }
 }
 
 // What a widget is, beyond how it looks: the web build writes the matching
@@ -1692,7 +1695,8 @@ fun dialog<M>(
     heading_of: List<Ui<M>> = if title != "" { [Ui.Words(title, Role.Heading(2), Look())] } else { [] }
     given = Style(width = width, gap = gap)
     named = if label != "" { label } else { title }
-    Ui.Layer(Layer.Dialog, heading_of + items, listed(on_close), Look(style.merge(given), id, "", false, named, []))
+    no_face: List<Ui<M>> = []
+    Ui.Layer(Layer.Dialog, heading_of + items, listed(on_close), Look(style.merge(given), id, "", false, named, []), no_face)
 }
 
 // A short note at the bottom of the window (`toast { "Saved" }`), shown
@@ -1704,25 +1708,45 @@ fun toast<M>(
     id: String = "",
     items: List<Ui<M>> = [],
 ) -> Ui<M> {
-    Ui.Layer(Layer.Toast, items, listed(on_close), Look(style, id))
+    no_face: List<Ui<M>> = []
+    Ui.Layer(Layer.Toast, items, listed(on_close), Look(style, id), no_face)
 }
 
 // A button showing `label` that opens its items (`menu_item`s) under it;
-// choosing one, a click elsewhere or Escape closes it.
+// choosing one, a click elsewhere or Escape closes it. `style` is the
+// button's, as `button`'s is (over the theme's button look); `content` is a
+// widget the button shows in place of its label (an icon, a row), the label
+// then naming it for screen readers. The list of items takes `list_style`,
+// and opens with its `align` side at the button's: `Align.Start` its left
+// edges (the default), `Align.End` its right edges (for a menu at the right
+// of the window), `Align.Center` their middles, `Align.Stretch` both (as
+// wide as the button).
 fun menu<M>(
     label: String,
     style: Style = Style(),
     id: String = "",
     tooltip: String = "",
     hidden: Bool = false,
+    content: Ui<M>? = none,
+    list_style: Style = Style(),
+    align: Align = Align.Start,
     items: List<Ui<M>> = [],
 ) -> Ui<M> {
     none_sent: List<Tap<M>> = []
-    Ui.Layer(Layer.Menu(label), items, none_sent, Look(style, id, tooltip, hidden))
+    no_face: List<Ui<M>> = []
+    face = content? { [content] } else { no_face }
+    Ui.Layer(Layer.Menu(label, align, list_style), items, none_sent, Look(style, id, tooltip, hidden), face)
 }
 
-// An item of a `menu`: a line of text sending `on_click`.
-fun menu_item<M>(value: String, on_click: M? = none, enabled: Bool = true, id: String = "") -> Ui<M> {
+// An item of a `menu`: a line of text sending `on_click`, in `style` over
+// its plain look.
+fun menu_item<M>(
+    value: String,
+    on_click: M? = none,
+    enabled: Bool = true,
+    id: String = "",
+    style: Style = Style(),
+) -> Ui<M> {
     plain: Ui<M> = Ui.Words(value, Role.Plain, Look())
     clicked = if enabled { listed(on_click) } else { [] }
     look = Style(
@@ -1735,7 +1759,7 @@ fun menu_item<M>(value: String, on_click: M? = none, enabled: Bool = true, id: S
         padding_y = 8,
         hover = Style(background = theme().outline),
     )
-    Ui.Press([plain], enabled, Look(look, id, "", false, "", clicked))
+    Ui.Press([plain], enabled, Look(look.merge(style), id, "", false, "", clicked))
 }
 
 // ----- Apps --------------------------------------------------------------------------
@@ -2364,8 +2388,8 @@ private fun words_of<M>(ui: Ui<M>) -> String {
         Ui.Slider { label, .. } => label
         Ui.Rich { spans, .. } => spans.map(span_text).join("")
         Ui.Media { description, .. } => description
-        Ui.Layer { kind, items, .. } => match kind {
-            Layer.Menu { label } => label
+        Ui.Layer { kind, items, face, .. } => match kind {
+            Layer.Menu { label, .. } => if label == "" { face.map(words_of).join(" ") } else { label }
             _ => items.map(words_of).join(" ")
         }
         _ => children_of(ui).map(words_of).join(" ")
@@ -2454,11 +2478,11 @@ private fun outline<M>(ui: Ui<M>, indent: String) -> List<String> {
             ["{indent}lazy_list {count} rows of {row_height}px{look_text(look)}"],
             inner,
         )
-        Ui.Layer { kind, items, closed, look } => {
+        Ui.Layer { kind, items, closed, look, .. } => {
             name = match kind {
                 Layer.Dialog => "dialog"
                 Layer.Toast => "toast"
-                Layer.Menu { label } => "menu \"{label}\""
+                Layer.Menu { label, .. } => "menu \"{label}\""
             }
             closing = if closed.is_empty() { "" } else { " [closable]" }
             items.fold(["{indent}{name}{closing}{look_text(look)}"], inner)
@@ -2859,7 +2883,7 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
             )
         }
         Ui.Target { web, .. } => Lowered(web.html, if web.css == "" { [] } else { [web.css] })
-        Ui.Layer { kind, items, closed, look } => match kind {
+        Ui.Layer { kind, items, closed, look, face } => match kind {
             Layer.Dialog => {
                 fun clicked(tap: Tap<M>) -> Attribute<M> {
                     Attribute.Event("click", Handler.Message(tap.message))
@@ -2895,14 +2919,75 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                 [Attribute.Property("role", "status"), Attribute.Property("aria-live", "polite")],
                 all(items),
             )
-            Layer.Menu { label } => {
+            Layer.Menu { label, align, list: list_style } => {
+                // The style is the button's (the `summary`); what places
+                // the menu among its neighbours goes to the `details`
+                // around it, which the button fills.
                 words: Html<M> = Html.Text(label)
-                summary: Html<M> = Html.Element("summary", [Attribute.Property("class", "ui-button")], [words])
-                list = element("div", "menu-items", Look(), [Attribute.Property("role", "menu")], all(items))
-                element("details", "menu", look, [], [Lowered(summary, []), list])
+                shown = if face.is_empty() { [Lowered(words, [])] } else { all(face) }
+                named: List<Attribute<M>> = if face.is_empty() || label == "" {
+                    []
+                } else {
+                    [Attribute.Property("aria-label", label)]
+                }
+                summary = element("summary", "button", Look(menu_face(look.style)), named, shown)
+                side: List<Attribute<M>> = match align {
+                    Align.Start => []
+                    Align.Center => [Attribute.Property("data-align", "center")]
+                    Align.End => [Attribute.Property("data-align", "end")]
+                    Align.Stretch => [Attribute.Property("data-align", "stretch")]
+                }
+                list = element(
+                    "div",
+                    "menu-items",
+                    Look(list_style),
+                    [Attribute.Property("role", "menu")] + side,
+                    all(items),
+                )
+                element("details", "menu", look.with(style = menu_place(look.style)), [], [summary, list])
             }
         }
     }
+}
+
+// The part of a menu's style that places it among its neighbours (its
+// margin, growing, filling, order, hiding and sticking), at every width:
+// on the web it goes to the element around the menu's button.
+private fun menu_place(style: Style) -> Style {
+    fun place(of: Style) -> Style {
+        Style(
+            margin = of.margin,
+            grow = of.grow,
+            fill_width = of.fill_width,
+            fill_height = of.fill_height,
+            order = of.order,
+            hidden = of.hidden,
+            sticky = of.sticky,
+        )
+    }
+    fun part(of: Style?) -> Style? {
+        of? { place(of) } else { none }
+    }
+    place(style).with(narrow = part(style.narrow), wide = part(style.wide))
+}
+
+// The rest of a menu's style: its button's look.
+private fun menu_face(style: Style) -> Style {
+    fun face(of: Style) -> Style {
+        of.with(
+            margin = none,
+            grow = none,
+            fill_width = none,
+            fill_height = none,
+            order = none,
+            hidden = none,
+            sticky = none,
+        )
+    }
+    fun part(of: Style?) -> Style? {
+        of? { face(of) } else { none }
+    }
+    face(style).with(narrow = part(style.narrow), wide = part(style.wide))
 }
 
 // A span as HTML: its text in `code`, `strong`, `em`, `s` and `a` as it
@@ -3445,15 +3530,19 @@ private fun base_rules(theme: Theme, dark: Theme?) -> String {
         ".ui-dialog\{display:flex;flex-direction:column;align-items:flex-start;gap:12px;" +
         "background:var(--ui-surface);color:var(--ui-on-surface);border-radius:var(--ui-corner);padding:24px;" +
         "width:480px;max-width:100%;max-height:100%;overflow:auto;box-shadow:{shadow_css(3)}}" +
+        ".ui-dialog:focus\{outline:none}" +
         ".ui-toast\{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);display:flex;" +
         "align-items:center;gap:8px;background:var(--ui-on-surface);color:var(--ui-surface);" +
         "border-radius:var(--ui-corner);padding:12px 16px;max-width:calc(100% - 32px);z-index:110;" +
         "box-shadow:{shadow_css(2)}}" +
-        ".ui-menu\{position:relative;display:inline-block}.ui-menu>summary\{list-style:none}" +
+        ".ui-menu\{position:relative;display:inline-flex;flex-direction:column}.ui-menu>summary\{list-style:none}" +
         ".ui-menu>summary::-webkit-details-marker\{display:none}" +
         ".ui-menu-items\{position:absolute;top:calc(100% + 4px);left:0;min-width:200px;display:flex;" +
         "flex-direction:column;background:var(--ui-surface);border:1px solid var(--ui-outline);" +
         "border-radius:var(--ui-corner);padding:4px 0;z-index:50;box-shadow:{shadow_css(2)}}" +
+        ".ui-menu-items[data-align=end]\{left:auto;right:0}" +
+        ".ui-menu-items[data-align=center]\{left:50%;transform:translateX(-50%)}" +
+        ".ui-menu-items[data-align=stretch]\{right:0;min-width:0}" +
         ".ui-code,.ui-pre\{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.9em}" +
         ".ui-code\{background:var(--ui-outline);padding:.1em .3em;border-radius:4px}" +
         ".ui-pre\{margin:0;padding:12px 16px;background:var(--ui-outline);border-radius:var(--ui-corner);" +
@@ -5976,8 +6065,11 @@ private fun layers_in<M>(ui: Ui<M>, path: String) -> List<Pair<String, Ui<M>>> {
 // A menu's button: its label as a button's text.
 private fun menu_button<M>(ui: Ui<M>) -> Ui<M> {
     match ui {
-        Ui.Layer { kind, items, closed, look } => match kind {
-            Layer.Menu { label } => Ui.Press([Ui.Words(label, Role.Plain, Look())], true, look.with(clicked = closed))
+        Ui.Layer { kind, items, closed, look, face } => match kind {
+            Layer.Menu { label, .. } => {
+                shown = if face.is_empty() { [Ui.Words(label, Role.Plain, Look())] } else { face }
+                Ui.Press(shown, true, look.with(clicked = closed, label = label))
+            }
             _ => ui
         }
         _ => ui
@@ -7456,7 +7548,15 @@ private fun chevron<M>(x: Float, y: Float, color: Color) -> Drawing<Felt<M>> {
 }
 
 // A box over the page: a shadow, its background and a thin border.
-private fun panel_drawings<M>(x: Float, y: Float, width: Float, height: Float, theme: Theme, opacity: Float) -> List<Drawing<Felt<M>>> {
+private fun panel_drawings<M>(
+    x: Float,
+    y: Float,
+    width: Float,
+    height: Float,
+    theme: Theme,
+    opacity: Float,
+    fill: Color? = none,
+) -> List<Drawing<Felt<M>>> {
     no_clicks: List<Click<Felt<M>>> = []
     corner = theme.corner.to_float()
     shadow_drawings(2, x, y, width, height, corner, opacity) + [
@@ -7466,7 +7566,7 @@ private fun panel_drawings<M>(x: Float, y: Float, width: Float, height: Float, t
             width,
             height,
             corner,
-            painted(theme.surface, theme, opacity),
+            painted(fill ?? theme.surface, theme, opacity),
             Stroke(painted(theme.outline, theme, opacity), 1.0),
             no_clicks,
         ),
@@ -7553,8 +7653,16 @@ private fun menu_laid<M>(
     // Inside an open menu, a menu shows as one of its items, with an arrow.
     among = scope.opened != "" && path.starts_with(scope.opened + "/")
     label = match ui {
-        Ui.Layer { kind: Layer.Menu { label }, .. } => label
+        Ui.Layer { kind: Layer.Menu { label, .. }, .. } => label
         _ => ""
+    }
+    list_style = match ui {
+        Ui.Layer { kind: Layer.Menu { list, .. }, .. } => list
+        _ => Style()
+    }
+    side = match ui {
+        Ui.Layer { kind: Layer.Menu { align, .. }, .. } => align
+        _ => Align.Start
     }
     shown: Ui<M> = if among { menu_item("{label}  ›") } else { menu_button(ui) }
     button = place(shown, pen, scope, path, x, y, width, height)
@@ -7570,7 +7678,11 @@ private fun menu_laid<M>(
     beside = scope.opened != path
     theme = scope.theme
     entries = shown_items(ui, path, scope)
-    across = width.maximum(200.0)
+    stretched = match side {
+        Align.Stretch => !beside
+        _ => false
+    }
+    across = if stretched { width } else { floated(list_style.width) ?? width.maximum(200.0) }
     fun each(entry: Pair<String, Ui<M>>) -> Float {
         measure(entry.second, pen, scope, entry.first, across).height
     }
@@ -7579,18 +7691,26 @@ private fun menu_laid<M>(
     }
     inner = entries.map(each).fold(0.0, sum)
     top = if beside { y - 4.0 } else { y + height + 4.0 }
-    left = if beside { x + width + 4.0 } else { x }
+    left = if beside {
+        x + width + 4.0
+    } else {
+        match side {
+            Align.End => x + width - across
+            Align.Center => x + (width - across) / 2.0
+            _ => x
+        }
+    }
     stretch: Align = Align.Stretch
     start: Justify = Justify.Start
     laid = column_items(entries, pen, scope, left, top + 4.0, across, inner, 0.0, stretch, start, 0)
-    panel = panel_drawings(left, top, across, inner + 8.0, theme, pen.opacity)
+    panel = panel_drawings(left, top, across, inner + 8.0, theme, pen.opacity, list_style.background)
     own.then(Laid([], [], panel + laid.drawings + laid.over, laid.hits + laid.over_hits, boxes = laid.boxes, looks = laid.looks))
 }
 
 // A dialog or a toast, over the window.
 private fun layer_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String) -> Laid<M> {
     match ui {
-        Ui.Layer { kind, items, closed, look } => {
+        Ui.Layer { kind, items, closed, look, .. } => {
             theme = scope.theme
             window = scope.window
             no_taps: List<Tap<M>> = []

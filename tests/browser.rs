@@ -2103,8 +2103,10 @@ fn a_server_rebuilt_takes_what_did_not_change_from_the_cache() {
         "{page_changed}"
     );
     assert_eq!(cached(&cache, "program-"), 2);
+    // (And each WebAssembly once more, under the code it was made from.)
+    assert_eq!(cached(&cache, "page-code-"), 2);
     assert_eq!(
-        cached(&cache, "page-"),
+        cached(&cache, "page-") - cached(&cache, "page-code-"),
         4,
         "two WebAssembly and two renderers"
     );
@@ -3013,6 +3015,148 @@ App(Count(), view, update).start()
         assert!(html.contains(r#"<h1 class="ui-h1">Count</h1>"#), "{html}");
         assert!(!html.contains("<div>"), "{html}");
     }
+}
+
+#[test]
+fn a_widget_page_rebuilt_takes_what_did_not_change_from_the_cache() {
+    if !tools() {
+        return;
+    }
+    let work = work("widget-cache");
+    // (A function of the page named like one of C's: written in parts,
+    // the page's functions are symbols the linker sees.)
+    let page = |label: &str, note: &str| {
+        format!(
+            r#"{note}from ui import App, Ui, Step, column, heading, button
+
+enum Msg {{
+    Add
+}}
+
+fun open(count: Int) -> String {{
+    "Count: {{count}}"
+}}
+
+fun view(count: Int) -> Ui<Msg> {{
+    column {{
+        heading(open(count))
+        button("{label}", on_click = Msg.Add)
+    }}
+}}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {{
+    Step(count + 1)
+}}
+
+App(0, view, update).start()
+"#
+        )
+    };
+    let cache = work.join("cache");
+    let build = || {
+        let built = Command::new(env!("CARGO_BIN_EXE_dst"))
+            .args(["build", "--target", "web", "count.dst"])
+            .current_dir(&work)
+            .env("DESTRIER_CACHE", &cache)
+            .env("DESTRIER_BUILD_TIMES", "1")
+            .output()
+            .expect("dst runs");
+        let printed = String::from_utf8_lossy(&built.stderr).into_owned();
+        assert!(built.status.success(), "{printed}");
+        printed
+    };
+    std::fs::write(work.join("count.dst"), page("Add", "")).unwrap();
+    let first = build();
+    assert!(first.contains("page: WebAssembly: optimized"), "{first}");
+    let wasm = std::fs::read(work.join("count-web/count.wasm")).unwrap();
+    let parts = cached(&cache, "part-");
+    assert!(parts > 17, "{parts} parts: the page's and its renderer's");
+    let shown = page_raw(&work, "count.dst", r#"[{"click":"Add"}]"#);
+    assert!(shown[1].contains("Count: 1"), "{shown:?}");
+    // A comment at the top moves every line and changes no code: neither
+    // the page nor its renderer is optimized or written again.
+    std::fs::write(work.join("count.dst"), page("Add", "// A counter.\n")).unwrap();
+    let again = build();
+    assert!(
+        again.contains("page: WebAssembly: from the cache"),
+        "{again}"
+    );
+    assert!(
+        again.contains("program: optimized object from the cache"),
+        "{again}"
+    );
+    assert!(!again.contains("page: WebAssembly: optimized"), "{again}");
+    assert_eq!(cached(&cache, "part-"), parts);
+    assert_eq!(
+        std::fs::read(work.join("count-web/count.wasm")).unwrap(),
+        wasm
+    );
+    // A real edit optimizes the page again, and writes few of its parts.
+    std::fs::write(work.join("count.dst"), page("Add one", "")).unwrap();
+    let edited = build();
+    assert!(edited.contains("page: WebAssembly: optimized"), "{edited}");
+    let written = cached(&cache, "part-") - parts;
+    assert!(
+        (1..=12).contains(&written),
+        "{written} parts written again for one text changed"
+    );
+    let html = std::fs::read_to_string(work.join("count-web/index.html")).unwrap();
+    assert!(html.contains("Add one"), "{html}");
+}
+
+#[test]
+fn a_dialog_takes_the_focus_so_escape_closes_it() {
+    if !tools() {
+        return;
+    }
+    let work = work("widget-dialog");
+    std::fs::write(
+        work.join("dialog.dst"),
+        r#"from ui import App, Ui, Step, column, button, text, dialog
+
+enum Msg {
+    Open
+    Close
+}
+
+fun view(open: Bool) -> Ui<Msg> {
+    column(padding = 24, gap = 12) {
+        button("Open", on_click = Msg.Open, id = "open")
+        if open {
+            dialog(on_close = Msg.Close, title = "Hello") {
+                text("Press Escape")
+            }
+        }
+    }
+}
+
+fun update(open: Bool, message: Msg) -> Step<Bool, Msg> {
+    match message {
+        Msg.Open => Step(true)
+        Msg.Close => Step(false)
+    }
+}
+
+App(false, view, update).start()
+"#,
+    )
+    .unwrap();
+    // (The click's step leaves the focus where a browser's click would: on
+    // the button.)
+    let shown = page_raw(
+        &work,
+        "dialog.dst",
+        r#"[{"click":"Open"},{"focus":1},{"key":"Escape"},{"focus":1}]"#,
+    );
+    assert_eq!(shown.len(), 5, "{shown:?}");
+    assert!(!shown[0].contains(r#"role="dialog""#), "{}", shown[0]);
+    assert!(shown[1].contains(r#"role="dialog""#), "{}", shown[1]);
+    // The dialog has the focus as soon as it is shown...
+    assert!(shown[2].starts_with("focus: ui-dialog"), "{}", shown[2]);
+    // ...so Escape reaches it and closes it, and the focus goes back to
+    // what opened it.
+    assert!(!shown[3].contains(r#"role="dialog""#), "{}", shown[3]);
+    assert_eq!(shown[4], "focus: open");
 }
 
 #[test]

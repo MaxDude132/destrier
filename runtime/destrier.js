@@ -661,6 +661,65 @@ function closeMenus(root) {
   });
 }
 
+// A widget dialog (`.ui-backdrop > [role=dialog]`, the last one when
+// several are open) takes the keyboard's focus when it is shown, so that
+// Escape reaches it and Tab stays in it; what had the focus gets it back
+// when the dialog goes. A field with `autofocus` in the dialog keeps it.
+function openDialog(root) {
+  const found = root.querySelectorAll?.(".ui-backdrop > [role=dialog]") ?? [];
+  return found.length > 0 ? found[found.length - 1] : null;
+}
+
+function focusDialog(root) {
+  if (typeof document === "undefined" || typeof root.querySelectorAll !== "function") return;
+  const dialog = openDialog(root);
+  const active = document.activeElement;
+  if (dialog) {
+    if (active && dialog.contains(active)) return;
+    if (root.__destrierOpener === undefined) root.__destrierOpener = active ?? null;
+    if (typeof dialog.focus === "function") dialog.focus({ preventScroll: true });
+    return;
+  }
+  const opener = root.__destrierOpener;
+  if (opener === undefined) return;
+  delete root.__destrierOpener;
+  const lost =
+    !active || active === document.body || active === document.documentElement || active.isConnected === false;
+  if (opener && lost && opener.isConnected && typeof opener.focus === "function") {
+    opener.focus({ preventScroll: true });
+  }
+}
+
+// What Tab reaches in a dialog, in order.
+function tabStops(dialog) {
+  const reached =
+    "a[href],button:not([disabled]),input:not([disabled]):not([type=hidden]),select:not([disabled])," +
+    "textarea:not([disabled]),summary,audio[controls],video[controls],[tabindex]:not([tabindex^='-'])";
+  return Array.from(dialog.querySelectorAll(reached)).filter(
+    (each) => each.getClientRects === undefined || each.getClientRects().length > 0,
+  );
+}
+
+function keepTabInDialogs(root) {
+  document.addEventListener("keydown", (happened) => {
+    if (happened.key !== "Tab") return;
+    const dialog = openDialog(root);
+    if (!dialog) return;
+    const stops = tabStops(dialog);
+    const active = document.activeElement;
+    const inside = active && dialog.contains(active);
+    const first = stops[0] ?? dialog;
+    const last = stops[stops.length - 1] ?? dialog;
+    let next = null;
+    if (!inside || stops.length === 0) next = happened.shiftKey ? last : first;
+    else if (happened.shiftKey && (active === first || active === dialog)) next = last;
+    else if (!happened.shiftKey && active === last) next = first;
+    if (!next) return;
+    happened.preventDefault();
+    next.focus();
+  });
+}
+
 // Link clicks inside the page: those to the page's own URLs change the page
 // without loading it, as `go` does.
 // An app with a canvas (`data-canvas`: its width and height in art
@@ -2460,6 +2519,7 @@ export async function run(url, root) {
     patch(root, root.firstChild, shown, reply.view, send);
     shown = reply.view;
     fitCanvas(root);
+    focusDialog(root);
     if (drawings.size > 0) {
       try {
         drawDrawings(instance.exports, memory, ask);
@@ -2497,7 +2557,10 @@ export async function run(url, root) {
     return send;
   }
   followLinks(root, send);
-  if (typeof document.addEventListener === "function") closeMenus(root);
+  if (typeof document.addEventListener === "function") {
+    closeMenus(root);
+    keepTabInDialogs(root);
+  }
   // Files dropped beside the page's drop zones (`on_drop`) are not opened
   // by the browser in place of the page: they go to the view's outermost
   // element when it takes them (a widgets app's `on_drop`), as keys do.
