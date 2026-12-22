@@ -91,6 +91,9 @@ built spinning_cube-web
 | `on_key` | `(KeyPress) -> M`: every key press, repeats included, with the keys held: `KeyPress(key, shift, control, alt, meta, repeat)`; `press.shortcut()` is Control, or Command on a Mac. For text editing and shortcuts. |
 | `on_text` | `(String) -> M`: text typed, as the system's keyboard layout makes it (accents and capitals included); not sent for shortcuts. |
 | `on_pointer_down`, `on_pointer_up`, `on_pointer_move` | `(Point) -> M`: the mouse or a finger, in logical pixels from the top left. |
+| `on_pointer` | `(Pointer) -> M`: the same with who points and how, after them: `Pointer(id, at, change, kind, button, moved)`. Two fingers have two `id`s, kept from the press to its end; `change` is `Down`, `Moved` or `Up` (a `PointerChange`), `kind` is `Mouse`, `Touch` or `Pen` (a `PointerKind`), `button` 1, 2 or 3 (left, middle, right; 0 for a move), and `moved` how far it went since its last event, which is all that changes while the pointer is locked. |
+| `on_fullscreen`, `on_pointer_lock` | `(Bool) -> M`: the app came to fill the screen or stopped, and the pointer was locked or let go, whether the app asked or the person did (Escape ends both in a browser). |
+| `on_preferences` | `(Preferences) -> M`: the device's preferences changed while the app runs (see `preferences` below). |
 | `on_resize` | `(Size) -> M`: the window or page's size, once as the app starts (before `on_show`, and before the first frame), then each time it or its safe area changes. `size.safe` (`Insets`: `top`, `right`, `bottom`, `left`) is how far in from each side a phone draws over the app (its status bar, notch, rounded corners, home indicator or gesture bar): keep buttons and text inside, and let backgrounds fill the window. All 0 on the desktop; in a page, the browser's `env(safe-area-inset-*)`. |
 | `on_wheel` | `(Point) -> M`: the mouse wheel or a touchpad turned, by so many pixels: a positive `y` asks to scroll down, a positive `x` to the right (a wheel's notch is about 50 pixels on the desktop; a page gives the browser's). `on_wheel_at` takes `(Point, Point) -> M`, with where the pointer is first. |
 | `on_show`, `on_hide` | `M`: the app was shown (once as it starts, then each time it comes back) or hidden: the window minimized or restored, the page's tab left or opened again, the phone locked. The window closing and the page going away are hidden too: the last moment to `save`. Sounds wait while the app is hidden, and the first frame after it comes back gives a frame's seconds, not the time away. |
@@ -126,6 +129,9 @@ built spinning_cube-web
 - `haptic(feel)`, `share(text, title, files)`, `save_secret(key, value)`, `load_secret(key, done)` and `remove_secret(key)`: the phone's haptic engine, its share sheet, and secrets kept in the Keychain or encrypted by the Android Keystore (see [The phone's features](device.md)); `app.test(secrets = ...)` and the test's `secrets` field keep them in memory;
 - `position(done, precise)`, `take_photo(done)` and `pick_photo(done)`: where the phone is, and a photo taken or chosen (see [The phone's features](device.md)); a test answers them with `locate(answer)` and `photograph(answer)`;
 - `rumble(pad, strength = 1.0, milliseconds = 200)`: shakes a gamepad, when it has motors (in a page, in browsers that can: Chrome and Edge);
+- `fullscreen(on, done)`: fills the screen with the app, or gives the screen back; `done` gets whether it worked. Browsers do it only right after a click or a key;
+- `pointer_lock(on, done)`: hides the pointer and keeps it in the app, for looking around with the mouse: `on_pointer` then gives only how far it `moved`, and `at` stays. Browsers do it only right after a click or a key, and a phone has no pointer to lock (`done(false)`);
+- `preferences(done)`: reads the device's `Preferences`: `touch`, whether it is used mostly by touch (so that a game shows its buttons on the screen), and `reduced_motion`, whether the person asked the system for fewer movements;
 - `clock(done)`: reads the wall clock and sends `done(time)`, an `Instant` of the [time](random-and-time.md) module. With `on_show`, it is how an idle game counts the time it was away: `Msg.Shown => Step(game, [clock(Msg.Now)])`.
 
 ### Video and sound files
@@ -454,7 +460,7 @@ Each 2D shape takes `on_click = message`, and so does each 3D solid and model. A
 
 ### Hover and long press
 
-The 2D shapes, `label`, `paragraph` and `sprite` also take `on_enter` and `on_leave`, sent when the pointer comes over the drawing and when it goes, and `on_hold`, sent when the drawing is pressed for half a second without the pointer moving more than 10 pixels: the long press a touch screen uses to show a tooltip. Each goes to the topmost drawing under the pointer that has it, found as clicks are (inside groups, turned and scaled), so a game does not repeat those hit tests in `on_pointer_move`. A drawing is known from one frame to the next by its place in the scene, so the pointer resting on it while it is drawn again sends nothing new. A drawing with `on_hold` sends its `on_click` when the press ends instead of when it starts, and only when it was no long press and the pointer did not move away, so a button can do one thing on a tap and show a note on a long press.
+The 2D shapes, `label`, `paragraph` and `sprite` also take `on_enter` and `on_leave`, sent when the pointer comes over the drawing and when it goes, and `on_hold`, sent when the drawing is pressed for half a second without the pointer moving more than 10 pixels: the long press a touch screen uses to show a tooltip. Each goes to the topmost drawing under the pointer that has it, found as clicks are (inside groups, turned and scaled), so a game does not repeat those hit tests in `on_pointer_move`. A drawing is known from one frame to the next by its place in the scene, so the pointer resting on it while it is drawn again sends nothing new. A drawing with `on_hold` sends its `on_click` when the press ends instead of when it starts, and only when it was no long press and the pointer did not move away, so a button can do one thing on a tap and show a note on a long press. The solids of a 3D scene take the three as well (`box(..., on_enter = Msg.Over(3))`), found under the pointer as their clicks are.
 
 ```destrier
 from graphics import App, Scene, Step, Color, scene, rectangle, label
@@ -675,7 +681,66 @@ column
   paragraph "Picked: green"
 ```
 
-In a page, the scene is drawn again each time the view changes, with WebGPU or WebGL2 like a graphics app; an app may hold several drawings. The scene is a plain value of the view, so it changes with the state, as the rest of the app does. A drawing has no `on_frame` or keys of its own: the app's commands (timers) and events are used for that. `click_drawing(x, y)` on an `AppTest` clicks the app's first drawing at a point of its scene. `examples/seat_picker.dst` picks seats in a drawing and lists them beside it.
+In a page, the scene is drawn again each time the view changes, with WebGPU or WebGL2 like a graphics app; an app may hold several drawings. The scene is a plain value of the view, so it changes with the state, as the rest of the app does. When only the drawing changed, the page draws its canvas again and leaves the rest as it is.
+
+A drawing hears what a graphics app hears, with the same names and meanings: `on_frame`, `on_key_down`, `on_key_up`, `on_pointer_down`, `on_pointer_up`, `on_pointer_move` and `on_pointer`, with points in the scene's own pixels. So a page holds a game, or a pad to draw on, beside its text and inputs:
+
+```destrier
+from ui import App, Ui, Step, column, text_field, drawing
+from graphics import Key, Point, Pointer, PointerChange, Vector, scene, line, scene3d, box
+
+class State {
+    name: String = ""
+    stroke: List<Point> = []
+    right: Bool = false
+    x: Float = 0.0
+}
+
+enum Msg {
+    Named { name: String }
+    Pen { pointer: Pointer }
+    Down { key: Key }
+    Up { key: Key }
+    Frame { seconds: Float }
+}
+
+fun view(state: State) -> Ui<Msg> {
+    column {
+        text_field(state.name, label = "Name", on_change = Msg.Named)
+        drawing(scene { line(state.stroke, width = 3.0) }, id = "pad", on_pointer = Msg.Pen)
+        drawing(scene { scene3d { box(at = Vector(state.x, 0.0, 0.0)) } }, id = "cube", on_frame = Msg.Frame, on_key_down = Msg.Down, on_key_up = Msg.Up)
+    }
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    match message {
+        Msg.Named { name } => Step(state.with(name = name))
+        Msg.Pen { pointer } => match pointer.change {
+            PointerChange.Down => Step(state.with(stroke = [pointer.at]))
+            _ => Step(state.with(stroke = state.stroke.append(pointer.at)))
+        }
+        Msg.Down { key } => Step(state.with(right = key == Key.Right))
+        Msg.Up { key } => Step(state.with(right = false))
+        Msg.Frame { seconds } => Step(if state.right { state.with(x = state.x + seconds) } else { state })
+    }
+}
+
+app = App(State(), view, update).test()
+drawn = app.pointer(Pointer(1, Point(10.0, 10.0), PointerChange.Down)).pointer(Pointer(1, Point(40.0, 30.0)))
+print(drawn.state.stroke.length())
+print(app.key_down(Key.Right).frame(0.5).key_up(Key.Right).frame(0.5).state.x)
+```
+
+```text output
+2
+0.5
+```
+
+- A press keeps its pointer: a drag goes on outside the drawing until it is let go.
+- A drawing with key events takes the focus, by a click or Tab, and hears the keys while it has it. While nothing in the app has the focus, the first drawing with key events hears them. A key held when the focus goes elsewhere is let go: `on_key_up` is sent.
+- Frames come only while the drawing is in sight and its window or tab is shown.
+
+`click_drawing(x, y)` on an `AppTest` clicks the app's first drawing at a point of its scene. `examples/seat_picker.dst` picks seats in a drawing and lists them beside it.
 
 ## Testing an app
 
@@ -727,7 +792,7 @@ print(app.test().frames(60).send(Msg.Clicked).state.clicks)
 1
 ```
 
-`app.test(storage = ..., now = ..., safe_area = Insets(top = 47.0), notifications = true)` starts the test as the app starts, its `run` commands done and `on_show` sent, with `storage` (a `Map<String, String>`) as what `save` kept before and its clock at `now` (an `Instant`); the test keeps storage in memory, in its `storage` field, and the clipboard in its `clipboard` field. `clock(now)` sets the time `clock` gives, and `hide()` and `show()` send `on_hide` and `on_show`, so that a test checks time away without waiting, `back()` sends `on_back`, and `drop(files, x, y)` sends `on_drop` (files made with `PickedFile(name, bytes)`). `gamepad(news)` sends `on_gamepad` (`app.gamepad(Gamepad.Pressed(0, PadButton.South))`). `notifications` is what `notifications_allowed` and `ask_notifications` answer (`false` by default), and `scheduled` holds the notifications `notify_at` asked for and not cancelled, by id (each a `Notification`: `id`, `at`, `title`, `body`). `wait(milliseconds)` moves the test's time on: the timers of `after` and `every` due by then send their messages in the order they come, and its clock moves on as much. `send(message)`, `frames(count, seconds = 1/60)`, `key_down(key)`, `key_up(key)`, `press(key_press)` (`on_key`), `type_text(text)` (`on_text`), `click(x, y)`, `tap(x, y)` (down, then up), `hover(x, y)`, `hold(x, y)` (a long press), `pointer_move(x, y)`, `pointer_up(x, y)`, `wheel(x, y, dx, dy)` and `resize(width, height, safe = Insets())` each give the test after it; `state` is the state, `scene()` the scene `draw` gives, `scene_text()` that scene as text, and `draw_list()` the numbers the GPU is sent (see below).
+`app.test(storage = ..., now = ..., safe_area = Insets(top = 47.0), notifications = true)` starts the test as the app starts, its `run` commands done and `on_show` sent, with `storage` (a `Map<String, String>`) as what `save` kept before and its clock at `now` (an `Instant`); the test keeps storage in memory, in its `storage` field, and the clipboard in its `clipboard` field. `clock(now)` sets the time `clock` gives, and `hide()` and `show()` send `on_hide` and `on_show`, so that a test checks time away without waiting, `back()` sends `on_back`, and `leave_fullscreen()` and `leave_pointer_lock()` do what Escape does (the fields `fullscreen` and `pointer_locked` say how it is), `prefer(preferences)` changes what `preferences` gives, and `drop(files, x, y)` sends `on_drop` (files made with `PickedFile(name, bytes)`). `gamepad(news)` sends `on_gamepad` (`app.gamepad(Gamepad.Pressed(0, PadButton.South))`). `notifications` is what `notifications_allowed` and `ask_notifications` answer (`false` by default), and `scheduled` holds the notifications `notify_at` asked for and not cancelled, by id (each a `Notification`: `id`, `at`, `title`, `body`). `wait(milliseconds)` moves the test's time on: the timers of `after` and `every` due by then send their messages in the order they come, and its clock moves on as much. `send(message)`, `frames(count, seconds = 1/60)`, `key_down(key)`, `key_up(key)`, `press(key_press)` (`on_key`), `type_text(text)` (`on_text`), `click(x, y)`, `tap(x, y)` (down, then up), `hover(x, y)`, `hold(x, y)` (a long press), `pointer_move(x, y)`, `pointer_up(x, y)`, `pointer(pointer)` (`on_pointer`, and the events above it brings), `wheel(x, y, dx, dy)` and `resize(width, height, safe = Insets())` each give the test after it; `state` is the state, `scene()` the scene `draw` gives, `scene_text()` that scene as text, and `draw_list()` the numbers the GPU is sent (see below).
 
 `scene_text` (also a function: `scene_text(scene)`) writes one item a line, a group's items indented under it, colors in hex, numbers without trailing zeros and images by their size, so that a test can compare a whole scene at once:
 

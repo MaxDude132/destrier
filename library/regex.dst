@@ -234,8 +234,10 @@ private fun expand(replacement: String, found: Match) -> String {
         character >= "0" && character <= "9"
     }
     fun is_name(character: String) -> Bool {
-        is_digit(character) || character == "_" || (character >= "a" && character <= "z") ||
-            (character >= "A" && character <= "Z")
+        is_digit(character) ||
+            character == "_" ||
+            character >= "a" && character <= "z" ||
+            character >= "A" && character <= "Z"
     }
     // The text of a group given by number or by name.
     fun value_of(key: String) -> String {
@@ -262,7 +264,7 @@ private fun expand(replacement: String, found: Match) -> String {
         }
         if next == "\{" {
             close = run_end(at + 2, is_name)
-            if (characters.get(close) ?? "") == "}" && close > at + 2 {
+            if characters.get(close) ?? "" == "}" && close > at + 2 {
                 key = characters.slice(at + 2, close).join("")
                 return from(close + 1, written.append(value_of(key)))
             }

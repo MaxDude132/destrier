@@ -3,7 +3,7 @@
 // JSON: `{"click": "button text"}`, `{"type": ["input index", "text"]}`,
 // `{"fill": ["field name", "text"]}` (an input or textarea; for a select,
 // the value or list of values to choose), `{"tick": "field name"}` (a
-// checkbox), `{"check": input index}` (a checkbox or radio button by index), `{"point": [x, y]}` (a click at that point of the first
+// checkbox), `{"check": input index}` (a checkbox or radio button by index), `{"point": [x, y]}` (a press at that point of the first
 // canvas, in its own pixels), `{"submit": form index}`, `{"wait": milliseconds}`, `{"head": 1}` (prints
 // the title and the tags added to the head instead), `{"key": "Escape"}` (a
 // key pressed where the focus is), `{"focus": 1}` (prints what has the
@@ -230,6 +230,8 @@ class Element extends Node {
       top: 0,
       width: Number(this.getAttribute("data-width") ?? 0),
       height: Number(this.getAttribute("data-height") ?? 0),
+      right: Number(this.getAttribute("data-width") ?? 0),
+      bottom: Number(this.getAttribute("data-height") ?? 0),
     };
   }
   get isConnected() {
@@ -492,6 +494,14 @@ for (const step of JSON.parse(stepsText)) {
     const canvas = all(root, "canvas")[0];
     for (const listener of canvas.listeners.pointerdown ?? []) {
       listener({ target: canvas, clientX: x, clientY: y, button: 0, preventDefault() {} });
+    }
+  } else if (step.pointer !== undefined) {
+    // `["down" | "move" | "up", x, y, id, kind]` over the first canvas.
+    const [change, x, y, id = 1, kind = "mouse"] = step.pointer;
+    const canvas = all(root, "canvas")[0];
+    const button = change === "move" ? -1 : 0;
+    for (const listener of canvas.listeners[`pointer${change}`] ?? []) {
+      listener({ target: canvas, clientX: x, clientY: y, button, pointerId: id, pointerType: kind, preventDefault() {} });
     }
   } else if (step.drop !== undefined) {
     // Files ([name, text] each) dropped on the element with `on_drop`, the

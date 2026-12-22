@@ -46,7 +46,9 @@ class Uuid {
     // 4, 4 and 12 joined by `-`, in either case, of any version. Braces and
     // `urn:uuid:` around it are not read.
     fun parse(text: String) -> Uuid ! UuidError {
-        if !Regex(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}").matches(text) {
+        if !Regex(
+            r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+        ).matches(text) {
             fail UuidError("not a UUID: \"{text}\"")
         }
         Uuid(text.lowercase())

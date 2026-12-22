@@ -512,7 +512,8 @@ class App {
         empty: Map<String, String> = Map()
         headers = request.headers.entries().fold(empty, lower)
         client = if request.client.is_empty() { "127.0.0.1" } else { request.client }
-        attributes = request.attributes
+        attributes = request
+            .attributes
             .with("scheme", request.attributes.get("scheme") ?? "http")
             .with("query", query_fields(query_of(query)))
         media_type = headers.get("content-type") ?? ""
@@ -529,7 +530,11 @@ class App {
         )
         response = self.handle(Context(0, given, path, Map(), query_of(query)))
         // Over the network, the runtime leaves out the body of a HEAD answer.
-        if request.method.uppercase() == "HEAD" { response.with(body = "".to_bytes()) } else { response }
+        if request.method.uppercase() == "HEAD" {
+            response.with(body = "".to_bytes())
+        } else {
+            response
+        }
     }
 
     // The request through the middleware, then the route.
@@ -554,7 +559,11 @@ class App {
     }
 
     fun too_large() -> Response {
-        problem(413, "Content Too Large", "the body is larger than {self.settings.body_limit} bytes")
+        problem(
+            413,
+            "Content Too Large",
+            "the body is larger than {self.settings.body_limit} bytes",
+        )
     }
 
     // The "languages" attribute: `languages()` with no list speaks the
@@ -737,13 +746,11 @@ class App {
             -1
         }
         if !failure.is_empty() {
-            job_log(
-                if again < 0 {
-                    "job {taken.name} failed, run {runs} of {retries + 1}, kept as failed: {failure}"
-                } else {
-                    "job {taken.name} failed, run {runs} of {retries + 1}, runs again later: {failure}"
-                },
-            )
+            job_log(if again < 0 {
+                "job {taken.name} failed, run {runs} of {retries + 1}, kept as failed: {failure}"
+            } else {
+                "job {taken.name} failed, run {runs} of {retries + 1}, runs again later: {failure}"
+            })
         }
         self.store.finish(taken, failure, again)
         -1
@@ -838,7 +845,12 @@ class App {
         )
         fun opened(request: Request) -> Response {
             step = socket.handle(event.with(context = inner.with(request = request)))
-            Response.of(101, "Switching Protocols", Map("x-destrier-socket" -> "1"), encode_step(step))
+            Response.of(
+                101,
+                "Switching Protocols",
+                Map("x-destrier-socket" -> "1"),
+                encode_step(step),
+            )
         }
         response = self.layered(self.layers(), 0, given, opened)
         if response.headers.contains_key("x-destrier-socket") {
@@ -910,7 +922,8 @@ class Every {
     seconds: Int = 0
 
     fun period() -> Duration {
-        Duration.of_days(self.days)
+        Duration
+            .of_days(self.days)
             .plus(Duration.of_hours(self.hours))
             .plus(Duration.of_minutes(self.minutes))
             .plus(Duration.of_seconds(self.seconds))
@@ -954,7 +967,11 @@ class Weekly {
         today = after.in_zone(zone).date()
         ahead = (weekday_number(self.day) - weekday_number(today.weekday()) + 7) % 7
         first = today.plus_days(ahead).at(time).in_zone(zone)
-        if first.is_after(after) { first } else { today.plus_days(ahead + 7).at(time).in_zone(zone) }
+        if first.is_after(after) {
+            first
+        } else {
+            today.plus_days(ahead + 7).at(time).in_zone(zone)
+        }
     }
 }
 
@@ -1093,7 +1110,10 @@ fun memory_jobs() -> JobStore {
         if !failure.is_empty() && again >= 0 {
             server_state(
                 "job_push",
-                field(taken.name) + field(taken.arguments) + field("{again}") + field("{taken.attempts + 1}"),
+                field(taken.name) +
+                    field(taken.arguments) +
+                    field("{again}") +
+                    field("{taken.attempts + 1}"),
             )
         } else if !failure.is_empty() {
             server_state("job_failed", field(taken.name) + field(taken.arguments) + field(failure))
@@ -1105,9 +1125,13 @@ fun memory_jobs() -> JobStore {
     fun failed() -> List<FailedJob> {
         given = fields(server_state("job_failures", ""))
         fun job(index: Int) -> FailedJob {
-            FailedJob(given.get(index * 3) ?? "", given.get(index * 3 + 1) ?? "", given.get(index * 3 + 2) ?? "")
+            FailedJob(
+                given.get(index * 3) ?? "",
+                given.get(index * 3 + 1) ?? "",
+                given.get(index * 3 + 2) ?? "",
+            )
         }
-        for index in 0..(given.length() / 3) { job(index) }.to_list()
+        (for index in 0..(given.length() / 3) { job(index) }).to_list()
     }
     JobStore(take, finish, claim, failed)
 }
@@ -1180,7 +1204,9 @@ fun invalid(problems: List<Problem>) -> Failed {
         to_json(shown)
     }
     body = "\{\"detail\":[{problems.map(item).join(",")}]}"
-    Failed(Response.of(422, "Unprocessable Content", Map("content-type" -> "application/json"), body))
+    Failed(
+        Response.of(422, "Unprocessable Content", Map("content-type" -> "application/json"), body),
+    )
 }
 
 // A handler's `Invalid` as the 422 answer; `places` says where each of its
@@ -1209,7 +1235,12 @@ fun json_response(status: Int, body: String) -> Response {
 }
 
 fun text_response(status: Int, body: String) -> Response {
-    Response.of(status, reason_for(status), Map("content-type" -> "text/plain; charset=utf-8"), body)
+    Response.of(
+        status,
+        reason_for(status),
+        Map("content-type" -> "text/plain; charset=utf-8"),
+        body,
+    )
 }
 
 fun typed_response(status: Int, media_type: String, body: Body) -> Response {
@@ -1468,7 +1499,9 @@ fun sessions(
         token = from_header ?? from_cookie
         value = token? { session_value(token, secret, store) } else { none }
         by_cookie = from_header is none && !(value is none)
-        if by_cookie && (!is_safe(request.method) || is_upgrade(request)) && is_cross_site(request) {
+        if by_cookie &&
+            (!is_safe(request.method) || is_upgrade(request)) &&
+            is_cross_site(request) {
             return problem(403, "Forbidden", "a request from another site cannot use this session")
         }
         inner = value? {
@@ -1491,7 +1524,10 @@ fun sessions(
                 seal(signed, secret, expires_in = max_age)
             }
             wants_token = response.headers.get("x-destrier-sign-in-token") ?? "" == "1"
-            headers = response.headers.without("x-destrier-sign-in").without("x-destrier-sign-in-token")
+            headers = response
+                .headers
+                .without("x-destrier-sign-in")
+                .without("x-destrier-sign-in-token")
             answered = if wants_token && response.status == 204 {
                 body = "\{\"access_token\":{to_json(new_token)},\"token_type\":\"bearer\",\"expires_in\":{seconds}}"
                 Response.of(200, "OK", headers.with("content-type", "application/json"), body)
@@ -2175,7 +2211,10 @@ fun sign_in_response(redirect: String, token: Bool, value: String) -> Response {
     base = sign_answer(redirect)
     flag = if token { "1" } else { "" }
     base.with(
-        headers = base.headers.with("x-destrier-sign-in", value).with("x-destrier-sign-in-token", flag),
+        headers = base
+            .headers
+            .with("x-destrier-sign-in", value)
+            .with("x-destrier-sign-in-token", flag),
     )
 }
 

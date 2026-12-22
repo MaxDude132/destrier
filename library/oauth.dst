@@ -280,12 +280,9 @@ private fun start(
     location = "{endpoints.authorize}{joiner}{form(all)}"
     sealed = seal(to_json(pending), secret, expires_in = Duration.of_minutes(10))
     https = request.attributes.get("scheme") ?? "http" == "https"
-    Response.of(
-        303,
-        "See Other",
-        Map("location" -> location, "cache-control" -> "no-store"),
-        "",
-    ).with_cookie(cookie, sealed, max_age = Duration.of_minutes(10), path = path, secure = https)
+    Response
+        .of(303, "See Other", Map("location" -> location, "cache-control" -> "no-store"), "")
+        .with_cookie(cookie, sealed, max_age = Duration.of_minutes(10), path = path, secure = https)
 }
 
 // ----- Finishing -------------------------------------------------------------

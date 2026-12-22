@@ -89,6 +89,7 @@ enum {
     GRAPHICS_CLEAR = 1,       // r g b a
     GRAPHICS_BEGIN_3D = 2,    // eye(3) target(3) up(3) fov near far ambient(3)
     GRAPHICS_END_3D = 3,
+    GRAPHICS_AREA_3D = 5,     // left top width height: the part of the surface the next 3D scene fills
     // A stroke is color(4) width; a dash is count lengths(count), on and
     // off in turn (none: solid).
     GRAPHICS_POLYGON = 10,    // transform fill(4) stroke(5) count points(2 * count) dash
@@ -147,6 +148,8 @@ typedef struct GraphicsSegment {
     int32_t depth;        // drawn with depth (a 3D scene)
     int32_t clear_depth;  // starts a 3D scene: its depth starts empty
     int32_t view;         // its block of uniforms
+    int32_t cut;          // only `box` of the surface is drawn on
+    float box[4];         // left bottom right top, in clip space
 } GraphicsSegment;
 
 // The most corners a round clip's outline keeps (its 36, and room for
@@ -261,7 +264,50 @@ static void graphics_segment(GraphicsFrame *frame, int depth, int clear_depth, i
         .depth = depth,
         .clear_depth = clear_depth,
         .view = view,
+        .cut = 0,
     };
+}
+
+// The 3D scene just begun keeps to `within` (left, top, width, height) of the
+// surface's `width` by `height`, and to the clip around it.
+static void graphics_cut_scene(GraphicsFrame *frame, const double within[4], double width,
+                               double height) {
+    double box[4] = {
+        2.0 * within[0] / width - 1.0,
+        1.0 - 2.0 * (within[1] + within[3]) / height,
+        2.0 * (within[0] + within[2]) / width - 1.0,
+        1.0 - 2.0 * within[1] / height,
+    };
+    if (frame->clip_depth > 0) {
+        const double *outer = frame->clips[(frame->clip_depth < 32 ? frame->clip_depth : 32) - 1];
+        box[0] = fmax(box[0], outer[0]);
+        box[1] = fmax(box[1], outer[1]);
+        box[2] = fmin(box[2], outer[2]);
+        box[3] = fmin(box[3], outer[3]);
+    }
+    GraphicsSegment *segment = &frame->segments[frame->segment_count - 1];
+    segment->cut = 1;
+    for (int index = 0; index < 4; index++) {
+        segment->box[index] = (float)fmin(fmax(box[index], -1.0), 1.0);
+    }
+}
+
+// A segment's box in the pixels of a target of `width` by `height`: left, top,
+// width and height. False when nothing of it is there.
+static bool graphics_cut_pixels(const GraphicsSegment *segment, uint32_t width, uint32_t height,
+                                uint32_t out[4]) {
+    double left = round((segment->box[0] + 1.0) / 2.0 * width);
+    double right = round((segment->box[2] + 1.0) / 2.0 * width);
+    double top = round((1.0 - segment->box[3]) / 2.0 * height);
+    double bottom = round((1.0 - segment->box[1]) / 2.0 * height);
+    if (right <= left || bottom <= top) {
+        return false;
+    }
+    out[0] = (uint32_t)left;
+    out[1] = (uint32_t)top;
+    out[2] = (uint32_t)(right - left);
+    out[3] = (uint32_t)(bottom - top);
+    return true;
 }
 
 // A vertex, all of it: see GRAPHICS_VERTEX_FLOATS.
@@ -1351,7 +1397,11 @@ static void graphics_cross(const double a[3], const double b[3], double out[3]) 
 
 // A camera at `eye` looking at `target`: a right-handed view with y up, and a
 // perspective projection to WebGPU's clip space (z from 0 to 1).
-static void graphics_camera(GraphicsCamera *camera, const double *values, double aspect) {
+// It fills `within` (left, top, width, height) of the surface's `width` by
+// `height`.
+static void graphics_camera(GraphicsCamera *camera, const double *values, const double within[4],
+                            double width, double height) {
+    double aspect = within[2] / within[3];
     const double *eye = values, *target = values + 3, *up = values + 6;
     double fov = values[9] * 3.14159265358979323846 / 180.0;
     double near = values[10], far = values[11];
@@ -1379,6 +1429,18 @@ static void graphics_camera(GraphicsCamera *camera, const double *values, double
         0.0, 0.0, near * far / (near - far), 0.0,
     };
     graphics_multiply(projection, view, camera->view_projection);
+    // Scaled and moved in clip space to its part of the surface.
+    double *matrix = camera->view_projection;
+    double across = within[2] / width, down = within[3] / height;
+    double middle = 2.0 * (within[0] + within[2] / 2.0) / width - 1.0;
+    double center = 1.0 - 2.0 * (within[1] + within[3] / 2.0) / height;
+    if (across != 1.0 || down != 1.0 || middle != 0.0 || center != 0.0) {
+        for (int column = 0; column < 4; column++) {
+            double w = matrix[column * 4 + 3];
+            matrix[column * 4] = matrix[column * 4] * across + w * middle;
+            matrix[column * 4 + 1] = matrix[column * 4 + 1] * down + w * center;
+        }
+    }
     memcpy(camera->side, side, sizeof side);
     memcpy(camera->upward, upward, sizeof upward);
 }
@@ -2997,6 +3059,9 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
     // A shadow waiting for the item after it.
     double shadow_numbers[7];
     bool shadow_waiting = false;
+    // The part of the surface the next 3D scene fills.
+    double area_numbers[4];
+    bool area_waiting = false;
     while (at < length) {
         int operation = (int)list[at++];
         const double *shadow = shadow_waiting && scene < 0 ? shadow_numbers : NULL;
@@ -3015,9 +3080,18 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             }
             at += 4;
             break;
+        case GRAPHICS_AREA_3D:
+            GRAPHICS_NEED(4);
+            memcpy(area_numbers, list + at, sizeof area_numbers);
+            area_waiting = true;
+            at += 4;
+            break;
         case GRAPHICS_BEGIN_3D: {
             GRAPHICS_NEED(15);
-            graphics_camera(&camera, list + at, width / height);
+            double whole[4] = {0.0, 0.0, width, height};
+            bool part = area_waiting && area_numbers[2] > 0.0 && area_numbers[3] > 0.0;
+            graphics_camera(&camera, list + at, part ? area_numbers : whole, width, height);
+            area_waiting = false;
             scene = graphics_view(frame);
             float *block = frame->views + (size_t)scene * GRAPHICS_VIEW_FLOATS;
             block[0] = (float)list[at];
@@ -3029,6 +3103,9 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             block[6] = (float)list[at + 14];
             at += 15;
             graphics_segment(frame, 1, 1, scene);
+            if (part) {
+                graphics_cut_scene(frame, area_numbers, width, height);
+            }
             break;
         }
         case GRAPHICS_END_3D:
@@ -3610,6 +3687,10 @@ static const char *graphics_canvas_event(const char *event, char *out, size_t ro
         char *after = NULL;
         values[count++] = strtod(at, &after);
         if (after == at) {
+            if (count == 5 && strncmp(kind, "pointer_", 8) == 0) {
+                count--;
+                break;
+            }
             return event;
         }
         at = *after == '\n' ? after + 1 : after;
@@ -3643,7 +3724,19 @@ static const char *graphics_canvas_event(const char *event, char *out, size_t ro
     }
     if (strncmp(kind, "pointer_", 8) == 0 && count >= 2) {
         graphics_canvas_point(&values[0], &values[1]);
-        if (count >= 3) {
+        // "x y button id kind dx dy": the distance in art pixels too. (The
+        // kind is a word: the numbers read stop at it.)
+        const char *what = at;
+        const char *after_kind = strchr(at, '\n');
+        if (count == 4 && after_kind != NULL) {
+            char *next = NULL;
+            double factor = graphics_canvas.density / scale;
+            double across = strtod(after_kind + 1, &next);
+            double down = *next == '\n' ? strtod(next + 1, NULL) : 0.0;
+            snprintf(out, room, "%s\n%.9g\n%.9g\n%.0f\n%.0f\n%.*s\n%.9g\n%.9g", kind, values[0],
+                     values[1], values[2], values[3], (int)(after_kind - what), what,
+                     across * factor, down * factor);
+        } else if (count >= 3) {
             snprintf(out, room, "%s\n%.9g\n%.9g\n%.0f", kind, values[0], values[1], values[2]);
         } else {
             snprintf(out, room, "%s\n%.9g\n%.9g", kind, values[0], values[1]);
@@ -3724,9 +3817,10 @@ static void graphics_encode_last(double width, double height) {
 
 // What `App.start()` gives: the window's title, its size in logical pixels,
 // whether the app wants an event every frame, whether it takes the back
-// button (`on_back`), and its canvas (width and height in art pixels, 0
-// for none; whole scales only, 1 or 0; the border's color, r g b), one per
-// line.
+// button (`on_back`), its canvas (width and height in art pixels, 0 for
+// none; whole scales only, 1 or 0; the border's color, r g b; grown or
+// not), whether it wants gamepads, and changes of the device's preferences,
+// one per line.
 typedef struct GraphicsSettings {
     char title[256];
     int width;
@@ -3734,10 +3828,11 @@ typedef struct GraphicsSettings {
     int frames;
     int back;
     int gamepads;  // the app has `on_gamepad`
+    int preferences;  // the app has `on_preferences`
 } GraphicsSettings;
 
 static GraphicsSettings graphics_settings_read(String *text) {
-    GraphicsSettings settings = {"Destrier", 800, 600, 0, 0, 0};
+    GraphicsSettings settings = {"Destrier", 800, 600, 0, 0, 0, 0};
     const char *line = text->bytes;
     const char *end = text->bytes + text->length;
     int index = 0;
@@ -3773,6 +3868,8 @@ static GraphicsSettings graphics_settings_read(String *text) {
             graphics_canvas.grow = atoi(line) != 0;
         } else if (index == 12) {
             settings.gamepads = atoi(line);
+        } else if (index == 13) {
+            settings.preferences = atoi(line);
         }
         index++;
         line = stop + 1;
@@ -3969,6 +4066,13 @@ typedef union SDLEvent {
     struct {
         uint32_t type, reserved;
         uint64_t timestamp;
+        uint64_t touch, finger;
+        float x, y, moved_x, moved_y, pressure;
+        uint32_t window;
+    } finger;
+    struct {
+        uint32_t type, reserved;
+        uint64_t timestamp;
         uint32_t window;
         const char *text;
     } text;
@@ -4043,6 +4147,8 @@ enum {
     SDL_EVENT_WINDOW_CLOSE_REQUESTED_TYPE = 0x210,
     // The part of the window the system does not draw over changed.
     SDL_EVENT_WINDOW_SAFE_AREA_CHANGED_TYPE = 0x215,
+    SDL_EVENT_WINDOW_ENTER_FULLSCREEN_TYPE = 0x217,
+    SDL_EVENT_WINDOW_LEAVE_FULLSCREEN_TYPE = 0x218,
     SDL_EVENT_KEY_DOWN_TYPE = 0x300,
     SDL_EVENT_KEY_UP_TYPE = 0x301,
     SDL_EVENT_TEXT_EDITING_TYPE = 0x302,
@@ -4051,6 +4157,11 @@ enum {
     SDL_EVENT_MOUSE_BUTTON_DOWN_TYPE = 0x401,
     SDL_EVENT_MOUSE_BUTTON_UP_TYPE = 0x402,
     SDL_EVENT_MOUSE_WHEEL_TYPE = 0x403,
+    // A finger on a touch screen (`x` and `y` from 0 to 1 of the window).
+    SDL_EVENT_FINGER_DOWN_TYPE = 0x700,
+    SDL_EVENT_FINGER_UP_TYPE = 0x701,
+    SDL_EVENT_FINGER_MOTION_TYPE = 0x702,
+    SDL_EVENT_FINGER_CANCELED_TYPE = 0x703,
     SDL_EVENT_GAMEPAD_AXIS_MOTION_TYPE = 0x650,
     SDL_EVENT_GAMEPAD_BUTTON_DOWN_TYPE = 0x651,
     SDL_EVENT_GAMEPAD_BUTTON_UP_TYPE = 0x652,
@@ -4102,6 +4213,9 @@ static struct {
     // links open in the system's browser.
     bool (*StopTextInput)(SDLWindow *window);
     bool (*OpenURL)(const char *url);
+    int (*GetTouchDeviceType)(uint64_t touch);
+    bool (*SetWindowFullscreen)(SDLWindow *window, bool on);
+    bool (*SetWindowRelativeMouseMode)(SDLWindow *window, bool on);
     // The part of the window the system leaves free (a phone's notch, its
     // bars): x, y, width, height.
     bool (*GetWindowSafeArea)(SDLWindow *window, int *rect);
@@ -4182,6 +4296,7 @@ static SDLWindow *graphics_window = NULL;
     X(DeviceCreateSampler)                    \
     X(QueueWriteTexture)                      \
     X(RenderPassEncoderSetBindGroup)          \
+    X(RenderPassEncoderSetScissorRect)        \
     X(RenderPassEncoderSetViewport)           \
     X(BindGroupRelease)
 
@@ -4278,6 +4393,10 @@ static void graphics_load_sdl(void) {
     *(void **)&sdl.GetWindowID = dlsym(library, "SDL_GetWindowID");
     *(void **)&sdl.StopTextInput = dlsym(library, "SDL_StopTextInput");
     *(void **)&sdl.OpenURL = dlsym(library, "SDL_OpenURL");
+    *(void **)&sdl.GetTouchDeviceType = dlsym(library, "SDL_GetTouchDeviceType");
+    *(void **)&sdl.SetWindowFullscreen = dlsym(library, "SDL_SetWindowFullscreen");
+    *(void **)&sdl.SetWindowRelativeMouseMode =
+        dlsym(library, "SDL_SetWindowRelativeMouseMode");
     *(void **)&sdl.GetWindowSafeArea = dlsym(library, "SDL_GetWindowSafeArea");
     *(void **)&sdl.AddEventWatch = dlsym(library, "SDL_AddEventWatch");
     *(void **)&sdl.PushEvent = dlsym(library, "SDL_PushEvent");
@@ -4891,7 +5010,14 @@ static void graphics_draw(WGPUTextureView view) {
             .depthStencilAttachment = &depth_attachment,
         };
         WGPURenderPassEncoder pass = wgpu.CommandEncoderBeginRenderPass(encoder, &descriptor);
-        if (segment->count > 0) {
+        uint32_t cut[4];
+        bool shown = !segment->cut ||
+                     graphics_cut_pixels(segment, art ? gpu.art_width : gpu.width,
+                                         art ? gpu.art_height : gpu.height, cut);
+        if (segment->count > 0 && shown) {
+            if (segment->cut) {
+                wgpu.RenderPassEncoderSetScissorRect(pass, cut[0], cut[1], cut[2], cut[3]);
+            }
             wgpu.RenderPassEncoderSetPipeline(pass, art ? (segment->depth ? gpu.deep_art : gpu.flat_art)
                                                         : (segment->depth ? gpu.deep : gpu.flat));
             uint32_t offset = (uint32_t)(segment->view * GRAPHICS_VIEW_FLOATS * sizeof(float));
@@ -9447,6 +9573,88 @@ static void graphics_capture_sockets(void) {
 }
 #endif
 
+// ----- The screen, the pointer and the device's preferences -----------------------
+
+// Whether the app wants an event every frame, once it said so ("frames"); -1
+// until then.
+static int graphics_asked_frames = -1;
+
+static bool graphics_fill_screen(bool on) {
+    return graphics_window != NULL && sdl.SetWindowFullscreen != NULL &&
+           sdl.SetWindowFullscreen(graphics_window, on);
+}
+
+// The mouse is held (`pointer_lock`): only its movement counts, told as
+// moves at the place it had.
+static bool graphics_locked = false;
+static double graphics_mouse_x = 0, graphics_mouse_y = 0;
+
+static bool graphics_lock_pointer(bool on) {
+    if (graphics_window == NULL || graphics_phone || sdl.SetWindowRelativeMouseMode == NULL ||
+        !sdl.SetWindowRelativeMouseMode(graphics_window, on)) {
+        return false;
+    }
+    if (graphics_locked != on) {
+        graphics_locked = on;
+        graphics_answer_later(strdup(on ? "lock_changed\n1" : "lock_changed\n0"));
+    }
+    return true;
+}
+
+// Whether the person asked the system for less motion.
+static bool graphics_reduced_motion(void) {
+    // (Never for captured frames, which are the same everywhere.)
+    if (graphics_captured_time >= 0) {
+        return false;
+    }
+#if defined(DESTRIER_WINDOWS)
+    // SPI_GETCLIENTAREAANIMATION.
+    BOOL animated = TRUE;
+    HMODULE user = LoadLibraryA("user32.dll");
+    BOOL(WINAPI * read)(UINT, UINT, void *, UINT) =
+        user != NULL ? (void *)GetProcAddress(user, "SystemParametersInfoW") : NULL;
+    return read != NULL && read(0x1042, 0, &animated, 0) && !animated;
+#elif defined(__APPLE__) && defined(DESTRIER_IOS)
+    bool (*read)(void) = (bool (*)(void))dlsym(RTLD_DEFAULT, "UIAccessibilityIsReduceMotionEnabled");
+    return read != NULL && read();
+#elif defined(__APPLE__)
+    void *(*get_class)(const char *) = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "objc_getClass");
+    void *(*selector)(const char *) =
+        (void *(*)(const char *))dlsym(RTLD_DEFAULT, "sel_registerName");
+    void *send = dlsym(RTLD_DEFAULT, "objc_msgSend");
+    void *workspaces = get_class != NULL ? get_class("NSWorkspace") : NULL;
+    if (workspaces == NULL || selector == NULL || send == NULL) {
+        return false;
+    }
+    void *workspace = ((void *(*)(void *, void *))send)(workspaces, selector("sharedWorkspace"));
+    return workspace != NULL &&
+           ((bool (*)(void *, void *))send)(workspace,
+                                            selector("accessibilityDisplayShouldReduceMotion"));
+#elif defined(__ANDROID__)
+    // "Remove animations" sets the scale of animations to 0.
+    char scale[32] = "";
+    FILE *read = popen("settings get global animator_duration_scale 2>/dev/null", "r");
+    if (read != NULL) {
+        if (fgets(scale, sizeof scale, read) == NULL) {
+            scale[0] = '\0';
+        }
+        pclose(read);
+    }
+    return scale[0] == '0' && strtod(scale, NULL) == 0.0;
+#else
+    // GNOME's setting, which GTK's desktops share.
+    char enabled[32] = "";
+    FILE *read = popen("gsettings get org.gnome.desktop.interface enable-animations 2>/dev/null", "r");
+    if (read != NULL) {
+        if (fgets(enabled, sizeof enabled, read) == NULL) {
+            enabled[0] = '\0';
+        }
+        pclose(read);
+    }
+    return strncmp(enabled, "false", 5) == 0;
+#endif
+}
+
 static void graphics_serve(void) {
     while (graphics_requests_length > 0) {
         char *text = graphics_requests_text;
@@ -9600,6 +9808,19 @@ static void graphics_serve(void) {
                 graphics_asked_title = strndup(key, (size_t)key_length);
             } else if (strcmp(kind, "work") == 0) {
                 graphics_work_start(number);
+            } else if (strcmp(kind, "frames") == 0) {
+                graphics_asked_frames = key[0] == '1';
+            } else if (strcmp(kind, "fullscreen") == 0 || strcmp(kind, "pointer_lock") == 0) {
+                bool did = strcmp(kind, "fullscreen") == 0 ? graphics_fill_screen(key[0] == '1')
+                                                           : graphics_lock_pointer(key[0] == '1');
+                char event[64];
+                snprintf(event, sizeof event, "%s\n%lld\n%d", kind, number, did ? 1 : 0);
+                graphics_send(event);
+            } else if (strcmp(kind, "preferences") == 0) {
+                char event[64];
+                snprintf(event, sizeof event, "preferences\n%lld\n%d\n%d", number,
+                         graphics_phone ? 1 : 0, graphics_reduced_motion() ? 1 : 0);
+                graphics_send(event);
             } else if (strcmp(kind, "persist") == 0 || strcmp(kind, "persisted") == 0) {
                 // Saved data is files of the app's data folder: kept already.
                 char event[64];
@@ -9975,6 +10196,64 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
     graphics_run_here(text, handler, adapter);
 }
 
+// The fingers on the screen, by the system's number: told as 2, 3... (the
+// mouse is 1).
+static uint64_t graphics_fingers[16];
+static double graphics_finger_places[16][2];
+
+static void graphics_pointer_text(char *event, size_t room, const char *kind, double x, double y,
+                                  int button, int id, const char *what, double across,
+                                  double down) {
+    snprintf(event, room, "%s\n%.9g\n%.9g\n%d\n%d\n%s\n%.9g\n%.9g", kind, x, y, button, id, what,
+             across, down);
+}
+
+// A finger's event as a pointer's, in a window of `width` by `height`.
+// (Nothing for a touchpad's fingers, nor for a mouse's played as one.)
+static void graphics_finger_event(const SDLEvent *happened, double width, double height,
+                                  char *event, size_t room) {
+    if (sdl.GetTouchDeviceType == NULL || happened->finger.touch == ~0ull ||
+        sdl.GetTouchDeviceType(happened->finger.touch) != 0) {
+        return;
+    }
+    bool down = happened->type == SDL_EVENT_FINGER_DOWN_TYPE;
+    bool moving = happened->type == SDL_EVENT_FINGER_MOTION_TYPE;
+    uint64_t finger = happened->finger.finger + 1;
+    int slot = -1;
+    for (int index = 15; index >= 0; index--) {
+        if (graphics_fingers[index] == finger) {
+            slot = index;
+            break;
+        }
+        if (down && graphics_fingers[index] == 0) {
+            slot = index;
+        }
+    }
+    if (slot < 0) {
+        return;
+    }
+    double x = happened->finger.x * width, y = happened->finger.y * height;
+    double *last = graphics_finger_places[slot];
+    double across = down ? 0.0 : x - last[0], along = down ? 0.0 : y - last[1];
+    last[0] = x;
+    last[1] = y;
+    graphics_fingers[slot] = down || moving ? finger : 0;
+    graphics_pointer_text(event, room,
+                          down ? "pointer_down" : moving ? "pointer_move" : "pointer_up", x, y,
+                          moving ? 0 : 1, slot + 2, "touch", moving ? across : 0.0,
+                          moving ? along : 0.0);
+}
+
+// What a mouse event comes from: a finger's are told as the finger's own
+// when they can be.
+static const char *graphics_mouse_kind(uint32_t which) {
+    return which == 0xFFFFFFFFu ? "touch" : which == 0xFFFFFFFEu ? "pen" : "mouse";
+}
+
+static bool graphics_finger_mouse(uint32_t which) {
+    return which == 0xFFFFFFFFu && sdl.GetTouchDeviceType != NULL;
+}
+
 static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) {
     GraphicsSettings settings = graphics_settings_read(text);
     graphics_find_data_folder(settings.title);
@@ -10023,6 +10302,9 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
         const char *count = getenv("DESTRIER_GRAPHICS_FRAMES");
         int frames = count != NULL ? atoi(count) : 0;
         for (int index = 0; index < frames; index++) {
+            if (graphics_asked_frames >= 0) {
+                settings.frames = graphics_asked_frames;
+            }
             // Time moves on a frame at a time, and timers come when due.
             graphics_captured_time = (index + 1) * 1000.0 / 60.0;
             graphics_fire_timers();
@@ -10141,10 +10423,14 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
 #endif
     uint64_t last = sdl.GetTicksNS();
     double drop_x = 0, drop_y = 0;
+    bool reduced_motion = settings.preferences && graphics_reduced_motion();
     bool running = true;
     bool changed = true;
     while (running) {
         SDLEvent happened;
+        if (graphics_asked_frames >= 0) {
+            settings.frames = graphics_asked_frames;
+        }
         // An app without frame events sleeps until something happens.
         bool waiting = !settings.frames && !changed;
         // Without frames, it sleeps until something happens or a timer is
@@ -10168,6 +10454,9 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
                 // (`window` is at the same place in each of these.)
                 other = graphics_other_of(happened.type < 0x300 ? happened.window.window
                                                                 : happened.motion.window);
+            } else if (happened.type >= SDL_EVENT_FINGER_DOWN_TYPE &&
+                       happened.type <= SDL_EVENT_FINGER_CANCELED_TYPE) {
+                other = graphics_other_of(happened.finger.window);
             }
             if (other != NULL && happened.type >= 0x200 && happened.type < 0x300) {
                 if (happened.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED_TYPE) {
@@ -10239,6 +10528,20 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
                 if (graphics_reader.running) {
                     graphics_reader.focus(happened.type == SDL_EVENT_WINDOW_FOCUS_GAINED_TYPE);
                 }
+                // The person may have changed the system's settings meanwhile.
+                if (settings.preferences && happened.type == SDL_EVENT_WINDOW_FOCUS_GAINED_TYPE) {
+                    bool reduced = graphics_reduced_motion();
+                    if (reduced != reduced_motion) {
+                        reduced_motion = reduced;
+                        snprintf(event, sizeof event, "preferences_changed\n%d\n%d",
+                                 graphics_phone ? 1 : 0, reduced ? 1 : 0);
+                    }
+                }
+                break;
+            case SDL_EVENT_WINDOW_ENTER_FULLSCREEN_TYPE:
+            case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN_TYPE:
+                snprintf(event, sizeof event, "fullscreen_changed\n%d",
+                         happened.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN_TYPE ? 1 : 0);
                 break;
             case SDL_EVENT_WINDOW_RESIZED_TYPE:
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED_TYPE:
@@ -10301,15 +10604,37 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
                 }
                 break;
             case SDL_EVENT_MOUSE_MOTION_TYPE:
-                snprintf(event, sizeof event, "pointer_move\n%.9g\n%.9g", happened.motion.x,
-                         happened.motion.y);
+                if (graphics_finger_mouse(happened.motion.which)) {
+                    break;
+                }
+                if (!graphics_locked) {
+                    graphics_mouse_x = happened.motion.x;
+                    graphics_mouse_y = happened.motion.y;
+                }
+                graphics_pointer_text(event, sizeof event, "pointer_move", graphics_mouse_x,
+                                      graphics_mouse_y, 0, 1,
+                                      graphics_mouse_kind(happened.motion.which),
+                                      happened.motion.moved_x, happened.motion.moved_y);
+                break;
+            case SDL_EVENT_FINGER_DOWN_TYPE:
+            case SDL_EVENT_FINGER_UP_TYPE:
+            case SDL_EVENT_FINGER_MOTION_TYPE:
+            case SDL_EVENT_FINGER_CANCELED_TYPE:
+                graphics_finger_event(&happened, other != NULL ? other->width : width,
+                                      other != NULL ? other->height : height, event, sizeof event);
                 break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN_TYPE:
             case SDL_EVENT_MOUSE_BUTTON_UP_TYPE:
-                snprintf(event, sizeof event, "%s\n%.9g\n%.9g\n%d",
-                         happened.type == SDL_EVENT_MOUSE_BUTTON_DOWN_TYPE ? "pointer_down"
-                                                                           : "pointer_up",
-                         happened.button.x, happened.button.y, happened.button.button);
+                if (graphics_finger_mouse(happened.button.which)) {
+                    break;
+                }
+                graphics_pointer_text(
+                    event, sizeof event,
+                    happened.type == SDL_EVENT_MOUSE_BUTTON_DOWN_TYPE ? "pointer_down"
+                                                                      : "pointer_up",
+                    graphics_locked ? graphics_mouse_x : happened.button.x,
+                    graphics_locked ? graphics_mouse_y : happened.button.y,
+                    happened.button.button, 1, graphics_mouse_kind(happened.button.which), 0, 0);
                 break;
             case SDL_EVENT_GAMEPAD_ADDED_TYPE:
             case SDL_EVENT_GAMEPAD_REMOVED_TYPE:

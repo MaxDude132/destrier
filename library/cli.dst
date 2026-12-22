@@ -106,8 +106,10 @@ fun argument_options(
         letter = field.slice(0, 1)
         // An earlier field that takes its first letter, the same as this one.
         fun taken(other: Pair<Int, String>) -> Bool {
-            other.first < each.first && other.second != "arguments" &&
-                other.second.slice(0, 1) == letter && (chosen.get(other.first) ?? "") == ""
+            other.first < each.first &&
+                other.second != "arguments" &&
+                other.second.slice(0, 1) == letter &&
+                chosen.get(other.first) ?? "" == ""
         }
         own = chosen.get(each.first) ?? ""
         short = if own == "-" || field == "arguments" {

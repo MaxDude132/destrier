@@ -54,7 +54,18 @@ enum SoundCommand {
             if seconds > 0.0 { " fade {seconds}" } else { "" }
         }
         match self {
-            SoundCommand.Play { file, format, volume, loop, channel, pitch, pan, fade, after, queued } => {
+            SoundCommand.Play {
+                file,
+                format,
+                volume,
+                loop,
+                channel,
+                pitch,
+                pan,
+                fade,
+                after,
+                queued,
+            } => {
                 started = after? { " after {after}" } else { if queued { " queued" } else { "" } }
                 shown = if format.is_empty() { "unknown" } else { format }
                 looped = if loop { " looped" } else { "" }
@@ -162,7 +173,18 @@ fun perform(commands: List<SoundCommand>) -> () {
     names: List<String> = []
     fun add(done: Encoded, command: SoundCommand) -> Encoded {
         match command {
-            SoundCommand.Play { file, format, volume, loop, channel, pitch, pan, fade, after, queued } => Encoded(
+            SoundCommand.Play {
+                file,
+                format,
+                volume,
+                loop,
+                channel,
+                pitch,
+                pan,
+                fade,
+                after,
+                queued,
+            } => Encoded(
                 done.numbers +
                     [
                         1.0,
@@ -180,12 +202,14 @@ fun perform(commands: List<SoundCommand>) -> () {
                 done.names.append(channel),
             )
             SoundCommand.Stop { channel, fade } => Encoded(
-                done.numbers + [2.0, 0.0, done.names.length().to_float(), 0.0, 0.0, 1.0, 0.0, fade, 0.0, 0.0],
+                done.numbers +
+                    [2.0, 0.0, done.names.length().to_float(), 0.0, 0.0, 1.0, 0.0, fade, 0.0, 0.0],
                 done.files,
                 done.names.append(channel),
             )
             SoundCommand.Volume { channel, level } => Encoded(
-                done.numbers + [3.0, 0.0, done.names.length().to_float(), level, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                done.numbers +
+                    [3.0, 0.0, done.names.length().to_float(), level, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
                 done.files,
                 done.names.append(channel),
             )
@@ -322,9 +346,9 @@ private fun wave_at(wave: Wave, turns: Float) -> Float {
         // Another height 32 times a turn, the same for the same place.
         Wave.Noise => {
             step = whole((turns * 32.0).floor())
-            mixed = (step * 1103515245 + 12345) & 0x7fffffff
-            again = ((mixed ^ (mixed >> 15)) * 48271 + step) & 0x7fffffff
-            stirred = again ^ (again >> 13)
+            mixed = step * 1103515245 + 12345 & 0x7fffffff
+            again = (mixed ^ mixed >> 15) * 48271 + step & 0x7fffffff
+            stirred = again ^ again >> 13
             (stirred & 0xffff).to_float() / 32767.5 - 1.0
         }
     }

@@ -152,6 +152,7 @@ The browser module's HTML elements (`div`, `h1`, `p`, `button`, `a`, `input`...)
 | `work(compute, done)` | Works `compute()` out beside the page and sends `done` of its value (see [Long work](#long-work)) |
 | `save(key, value)`, `load(key, done)`, `remove(key)` | The browser's local storage; `done(value)` gets a `String?` |
 | `persist(done)`, `persisted(done)` | Ask the browser to keep local storage for good, or read whether it does; `done` gets a `Bool` (see [Graphics](graphics.md)) |
+| `fullscreen(on, done)`, `pointer_lock(on, done)`, `preferences(done)` | Fill the screen, hold the pointer in the drawing pressed last, and read whether the device is used by touch and whether the person asked for fewer movements (see [ui](ui.md#keys-the-screen-and-the-pointer)) |
 | `haptic(feel)`, `share(text, title, files)` | A short vibration where the browser has them, and the browser's share sheet (see [The phone's features](device.md)) |
 | `position(done, precise = true)`, `take_photo(done)`, `pick_photo(done)` | The browser's geolocation, and a file input for images (for the camera with `take_photo`); see [The phone's features](device.md) |
 | `save_secret(key, value)`, `load_secret(key, done)`, `remove_secret(key)` | In a page, local storage as `save` (see [The phone's features](device.md#secrets)) |
@@ -278,7 +279,8 @@ enum Msg {
 
 fun is_prime(number: Int) -> Bool {
     fun divides(by: Int) -> Bool {
-        (number % by ?? 1) == 0
+        rest = number % by
+        rest! { rest == 0 } else { false }
     }
     number > 1 && !(2..number).to_list().any(divides)
 }

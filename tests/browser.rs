@@ -2698,7 +2698,7 @@ fn a_page_shows_a_drawing_and_sends_its_clicks() {
     );
     let shown: Vec<String> = shown.iter().map(|html| bare(html)).collect();
     assert!(
-        shown[0].contains(r#"<canvas data-width="400" data-height="320" style="display:block;width:400px;height:320px;touch-action:none"></canvas>"#),
+        shown[0].contains(r#"<canvas data-width="400" data-height="320" style="display:block;width:400px;height:320px;touch-action:none" data-hears="pointer"></canvas>"#),
         "{}",
         shown[0]
     );
@@ -2720,6 +2720,41 @@ fn a_page_shows_a_drawing_and_sends_its_clicks() {
         shown[4]
     );
     assert!(shown[5].contains("No seat picked yet."), "{}", shown[5]);
+}
+
+#[test]
+fn a_page_drawing_hears_pointers() {
+    if !tools() {
+        return;
+    }
+    let work = work("drawing_pointers");
+    copy(
+        &root().join("tests/cases/run/ui_drawing_events.dst"),
+        &work.join("pad.dst"),
+    );
+    let source = std::fs::read_to_string(work.join("pad.dst")).unwrap();
+    let app = source.find("app = App(").expect("the app");
+    std::fs::write(
+        work.join("pad.dst"),
+        format!("{}App(State(), view, update).start()\n", &source[..app]),
+    )
+    .unwrap();
+    let shown = page(
+        &work,
+        "pad.dst",
+        r#"[{"pointer":["down",100,50]},{"pointer":["move",120,50]},{"pointer":["up",120,60]},{"pointer":["down",5,100,2,"touch"]},{"pointer":["down",90,100,3,"touch"]},{"pointer":["up",90,100,3,"touch"]},{"pointer":["move",20,20]}]"#,
+    );
+    let shown: Vec<String> = shown.iter().map(|html| bare(html)).collect();
+    let says = |step: usize, text: &str| {
+        assert!(shown[step].contains(text), "step {step}: {}", shown[step]);
+    };
+    says(0, " 0 right false x 0.0 fingers 0 lit false");
+    says(1, " 1 right false x 0.0 fingers 1 lit false");
+    says(2, " 2 right false x 0.0 fingers 1 lit false");
+    says(3, " 2 right false x 0.0 fingers 0 lit false");
+    says(5, "fingers 2 lit false");
+    says(6, "fingers 1 lit false");
+    says(7, "fingers 1 lit true");
 }
 
 #[test]

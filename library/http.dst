@@ -360,11 +360,7 @@ class Client {
     }
 
     // PUT: stores the body at the URL.
-    fun put(
-        url: String,
-        body: Body,
-        headers: Map<String, String> = Map(),
-    ) -> Response ! HttpError {
+    fun put(url: String, body: Body, headers: Map<String, String> = Map()) -> Response ! HttpError {
         self.send(Request("PUT", url, headers, body.to_bytes(), self.timeout))
     }
 
@@ -547,7 +543,10 @@ class WebSocket {
             headers.with("Sec-WebSocket-Protocol", protocols.join(", "))
         }
         lines = header_text(asked)
-        answer = socket_run("open", "{milliseconds(timeout)}\n{url.replace("\n", "")}\n{lines}").lines()
+        answer = socket_run(
+            "open",
+            "{milliseconds(timeout)}\n{url.replace("\n", "")}\n{lines}",
+        ).lines()
         if answer.first() ?? "" != "ok" {
             fail SocketError(url, 1006, answer.skip(2).join("\n"))
         }

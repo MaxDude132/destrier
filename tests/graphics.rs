@@ -2225,6 +2225,64 @@ App(0, draw, update, width = 64, height = 64, windows = windows).start()
 }
 
 #[test]
+fn a_3d_drawing_among_widgets_keeps_to_its_box() {
+    let work = work("drawing_3d");
+    std::fs::write(
+        work.join("board.dst"),
+        r##"from ui import App, Ui, Step, column, row, drawing
+from graphics import Color, Camera, Vector, scene, scene3d, box
+
+enum Msg {
+    Frame { seconds: Float }
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    column(padding = 20) {
+        row(gap = 100) {
+            for index in 0..2 {
+                drawing(scene(background = Color.hex("#dddddd")) {
+                    scene3d(camera = Camera(eye = Vector(0.0, 0.0, 5.0))) {
+                        box(color = Color.hex("#0000ff"))
+                        box(at = Vector(9.0, 0.0, 0.0), width = 8.0, height = 0.4, depth = 0.4, color = Color.hex("#ff0000"))
+                    }
+                }, width = 200.0, height = 100.0, on_frame = Msg.Frame)
+            }
+        }
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state + 1)
+}
+
+App(0, view, update).start()
+"##,
+    )
+    .unwrap();
+    let Some(image) = capture(&work, "board.dst", 2) else {
+        return;
+    };
+    let blue = |x, y| {
+        let [r, g, b, _] = image.at(x, y);
+        assert!(b > 100 && r < 60 && g < 60, "{x},{y}: {r} {g} {b}");
+    };
+    // A box in the middle of each drawing.
+    blue(120, 70);
+    blue(420, 70);
+    for (x, y) in [(30, 30), (30, 110), (330, 30)] {
+        assert!(near(image.at(x, y), [0xdd, 0xdd, 0xdd], 3), "{x},{y}");
+    }
+    // What goes past a drawing's side is cut off there.
+    for x in [230, 270, 310, 530, 600] {
+        assert!(
+            near(image.at(x, 70), [0xff, 0xff, 0xff], 3),
+            "{x}: {:?}",
+            image.at(x, 70)
+        );
+    }
+}
+
+#[test]
 fn files_dropped_on_a_window_are_read() {
     let work = work("drop");
     std::fs::write(work.join("notes.txt"), "first notes").unwrap();

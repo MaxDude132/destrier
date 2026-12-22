@@ -127,7 +127,12 @@ class Logger {
 
     fun write(level: Level, message: String, fields: List<Pair<String, String>> = []) -> Unit {
         if self.writes(level) {
-            written = log_run("write", (self.settings(level) + [message] + flat(self.fields.append_all(fields))).map(field).join(""))
+            written = log_run(
+                "write",
+                (self.settings(level) + [message] + flat(self.fields.append_all(fields)))
+                    .map(field)
+                    .join(""),
+            )
         }
     }
 

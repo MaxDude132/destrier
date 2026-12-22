@@ -116,7 +116,8 @@ class Pusher {
             server = if development { self.servers.apple_development } else { self.servers.apple }
             send_apple(apple, server, parts.get(2) ?? "", notification)!
         } else if token.starts_with("google:") {
-            google = self.google ?? fail SendError("a Google token, and no service account", none, false)
+            google = self.google ??
+                fail SendError("a Google token, and no service account", none, false)
             send_google(google, self.servers, token.slice(7, token.length()), notification)!
         } else {
             fail SendError("not a push token", none, true)
@@ -136,8 +137,8 @@ private fun send_apple(
     headers = Map(
         "authorization" -> "bearer {apple_token(apple)!}",
         "apns-topic" -> apple.topic,
-        "apns-push-type" -> if shows { "alert" } else { "background" },
-        "apns-priority" -> if shows { "10" } else { "5" },
+        "apns-push-type" -> (if shows { "alert" } else { "background" }),
+        "apns-priority" -> (if shows { "10" } else { "5" }),
         "content-type" -> "application/json",
     )
     grouped = match notification.group {
@@ -149,7 +150,9 @@ private fun send_apple(
         Failure(error) => {
             reason = json_of(error.body)
             why = reason.get("reason").as_text() ?? error.message
-            gone = error.status == 410 || why == "BadDeviceToken" || why == "Unregistered" ||
+            gone = error.status == 410 ||
+                why == "BadDeviceToken" ||
+                why == "Unregistered" ||
                 why == "DeviceTokenNotForTopic"
             fail SendError("Apple: {why}", error.status, gone)
         }
@@ -211,10 +214,7 @@ private fun send_google(
     notification: Notification,
 ) -> Unit ! SendError {
     access = google_access(google, servers)!
-    headers = Map(
-        "authorization" -> "Bearer {access}",
-        "content-type" -> "application/json",
-    )
+    headers = Map("authorization" -> "Bearer {access}", "content-type" -> "application/json")
     url = "{servers.google}/v1/projects/{google.project}/messages:send"
     match post(url, google_payload(device, notification), headers = headers) {
         Failure(error) => {
@@ -262,7 +262,10 @@ fun google_payload(device: String, notification: Notification) -> String {
     "\{\"message\":\{\"token\":{to_json(device)},\"data\":{to_json(data)}{android}}}"
 }
 
-private fun with_data(data: Map<String, String>, entry: Pair<String, String>) -> Map<String, String> {
+private fun with_data(
+    data: Map<String, String>,
+    entry: Pair<String, String>,
+) -> Map<String, String> {
     data.with(entry.first, entry.second)
 }
 
@@ -277,10 +280,10 @@ private fun google_access(google: Google, servers: PushServers) -> String ! Send
     time = now().unix_seconds()
     header = base64url("\{\"alg\":\"RS256\",\"typ\":\"JWT\"}")
     claims = base64url(
-        "\{\"iss\":{to_json(google.email)},"
-            + "\"scope\":\"https://www.googleapis.com/auth/firebase.messaging\","
-            + "\"aud\":{to_json(servers.google_token)},"
-            + "\"iat\":{time},\"exp\":{time + 3600}}",
+        "\{\"iss\":{to_json(google.email)}," +
+            "\"scope\":\"https://www.googleapis.com/auth/firebase.messaging\"," +
+            "\"aud\":{to_json(servers.google_token)}," +
+            "\"iat\":{time},\"exp\":{time + 3600}}",
     )
     signature = match run("key_sign", [google.key, "{header}.{claims}"]) {
         Failure(message) => fail SendError("Google key: {message}", none, false)
@@ -298,11 +301,8 @@ private fun google_access(google: Google, servers: PushServers) -> String ! Send
         answered => answered
     }
     answer = json_of(answered.body)
-    access = answer.get("access_token").as_text() ?? fail SendError(
-        "Google sign-in: no access token",
-        answered.status,
-        false,
-    )
+    access = answer.get("access_token").as_text() ??
+        fail SendError("Google sign-in: no access token", answered.status, false)
     lasts = answer.get("expires_in").as_int() ?? 3600
     keep(name, access, lasts - 300)
     access

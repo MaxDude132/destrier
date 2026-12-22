@@ -200,5 +200,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | `play(..., after = seconds)` and `queue` join sounds to the sample | 2026-12-22 | [item 310](spec-questions.md#item-310) |
 | `tune` changes a sound while it plays; `tone` makes one | 2026-12-22 | [item 311](spec-questions.md#item-311) |
 | Long work runs beside the app with `work(compute, done)`: a thread in a window, a copy of the program in a Web Worker in a page; the sound is mixed in an AudioWorklet | 2026-12-22 | [item 312](spec-questions.md#item-312) |
+| A drawing among widgets takes the events of a graphics app, `on_pointer` tells fingers apart by an id, and `ui.App(on_key)` hears the keys no widget uses | 2026-12-22 | [item 313](spec-questions.md#item-313) |
+| `fullscreen`, `pointer_lock` and `preferences` are commands, with an event each for what the person changes | 2026-12-22 | [item 314](spec-questions.md#item-314) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

@@ -1,0 +1,216 @@
+// Events of a drawing among widgets: pointers, keys and frames.
+from ui import App,
+    Ui,
+    Step,
+    Style,
+    column,
+    text,
+    text_field,
+    drawing,
+    fullscreen,
+    pointer_lock,
+    preferences,
+    Command
+from ui import Preferences
+from graphics import Key,
+    Point,
+    Pointer,
+    PointerKind,
+    PointerChange,
+    Scene,
+    Drawing,
+    Color,
+    Vector,
+    scene,
+    line,
+    circle,
+    rectangle,
+    scene3d,
+    box,
+    Camera
+
+class State {
+    name: String = ""
+    points: List<Point> = []
+    drawing: Bool = false
+    right: Bool = false
+    x: Float = 0.0
+    fingers: Map<Int, Point> = Map()
+    lit: Bool = false
+    log: List<String> = []
+}
+
+enum Msg {
+    Named { name: String }
+    Down { at: Point }
+    Move { at: Point }
+    Up { at: Point }
+    Frame { seconds: Float }
+    KeyDown { key: Key }
+    KeyUp { key: Key }
+    Finger { pointer: Pointer }
+    Lit { on: Bool }
+    Full { on: Bool }
+    Told { what: String }
+    Prefers { given: Preferences }
+}
+
+fun log(state: State, text: String) -> State {
+    state.with(log = state.log.append(text))
+}
+
+fun update(state: State, msg: Msg) -> Step<State, Msg> {
+    fun fulled(did: Bool) -> Msg {
+        Msg.Told("full {did}")
+    }
+    fun locked(did: Bool) -> Msg {
+        Msg.Told("locked {did}")
+    }
+    match msg {
+        Msg.Named { name } => Step(state.with(name = name))
+        Msg.Down { at } => Step(state.with(drawing = true, points = [at]))
+        Msg.Move { at } => Step(if state.drawing {
+            state.with(points = state.points.append(at))
+        } else {
+            state
+        })
+        Msg.Up { at } => Step(state.with(drawing = false))
+        Msg.Frame { seconds } => Step(if state.right {
+            state.with(x = state.x + seconds)
+        } else {
+            state
+        })
+        Msg.KeyDown { key } => match key {
+            Key.Right => Step(state.with(right = true))
+            Key.Letter { letter } => match letter {
+                "f" => Step(state, [fullscreen(true, fulled)])
+                "g" => Step(state, [fullscreen(false, fulled)])
+                "l" => Step(state, [pointer_lock(true, locked)])
+                "k" => Step(state, [pointer_lock(false, locked)])
+                "p" => Step(state, [preferences(Msg.Prefers)])
+                _ => Step(state)
+            }
+            _ => Step(state)
+        }
+        Msg.KeyUp { key } => Step(if key == Key.Right {
+            state.with(right = false)
+        } else {
+            log(state, "up {key}")
+        })
+        Msg.Finger { pointer } => Step(match pointer.change {
+            PointerChange.Up => state.with(fingers = state.fingers.without(pointer.id))
+            PointerChange.Down => state.with(fingers = state.fingers.with(pointer.id, pointer.at))
+            PointerChange.Moved => if pointer.moved.x != 0.0 {
+                log(state, "moved {pointer.id} {pointer.moved.x} {pointer.moved.y}")
+            } else {
+                state
+            }
+        })
+        Msg.Lit { on } => Step(state.with(lit = on))
+        Msg.Full { on } => Step(log(state, "screen {on}"))
+        Msg.Told { what } => Step(log(state, what))
+        Msg.Prefers { given } => Step(
+            log(state, "touch {given.touch} reduced {given.reduced_motion}"),
+        )
+    }
+}
+
+fun view(state: State) -> Ui<Msg> {
+    color = if state.lit { Color.hex("#ff0000") } else { Color.hex("#0000ff") }
+    column(gap = 10, padding = 20) {
+        text_field(state.name, label = "Name", on_change = Msg.Named)
+        text(
+            "{state.name} {state.points.length()} right {state.right} x {(state.x * 10.0).round()} fingers {state.fingers.keys().length()} lit {state.lit}",
+        )
+        drawing(
+            scene(background = Color.hex("#eeeeee")) {
+                line(state.points, color = Color.hex("#000000"), width = 3.0)
+                rectangle(
+                    x = 10.0,
+                    y = 10.0,
+                    width = 40.0,
+                    height = 20.0,
+                    fill = color,
+                    on_enter = Msg.Lit(true),
+                    on_leave = Msg.Lit(false),
+                )
+            },
+            width = 300.0,
+            height = 150.0,
+            id = "pad",
+            on_pointer_down = Msg.Down,
+            on_pointer_move = Msg.Move,
+            on_pointer_up = Msg.Up,
+            on_pointer = Msg.Finger,
+        )
+        drawing(
+            scene(background = Color.hex("#dddddd")) {
+                scene3d(camera = Camera(eye = Vector(0.0, 0.0, 5.0))) {
+                    box(
+                        at = Vector(state.x, 0.0, 0.0),
+                        color = color,
+                        on_enter = Msg.Lit(true),
+                        on_leave = Msg.Lit(false),
+                    )
+                }
+            },
+            width = 300.0,
+            height = 150.0,
+            id = "cube",
+            on_frame = Msg.Frame,
+            on_key_down = Msg.KeyDown,
+            on_key_up = Msg.KeyUp,
+        )
+        text(
+            state.log.slice((state.log.length() - 6).maximum(0), state.log.length()).join(", "),
+            id = "log",
+        )
+    }
+}
+
+fun shown(state: State) -> String {
+    "{state.name} {state.points.length()} points, right {state.right}, x {state.x}, fingers {state.fingers.keys().length()}, lit {state.lit}"
+}
+
+app = App(State(), view, update, on_fullscreen = Msg.Full).test()
+
+// In a page: typing, a line drawn, a cube moved while a key is held, two
+// fingers at once, and the pointer over a shape and over a solid.
+drawn = app
+    .type_into("Name", "Ada")
+    .pointer(Pointer(1, Point(100.0, 50.0), PointerChange.Down))
+    .pointer(Pointer(1, Point(120.0, 50.0)))
+    .pointer(Pointer(1, Point(120.0, 60.0), PointerChange.Up))
+print(shown(drawn.state))
+held = drawn.key_down(Key.Right).frame(0.5).frame(0.25).key_up(Key.Right).frame(0.5)
+print(shown(held.state))
+two = held
+    .pointer(Pointer(2, Point(1.0, 1.0), PointerChange.Down, PointerKind.Touch))
+    .pointer(Pointer(3, Point(100.0, 1.0), PointerChange.Down, PointerKind.Touch))
+print(shown(two.state))
+print(shown(two.pointer(Pointer(3, Point(100.0, 1.0), PointerChange.Up, PointerKind.Touch)).state))
+over = two.pointer(Pointer(1, Point(20.0, 20.0)))
+print(over.state.lit)
+print(over.pointer_out().state.lit)
+print(app.pointer(Pointer(1, Point(150.0, 75.0)), drawing = "cube").state.lit)
+print(app.pointer(Pointer(1, Point(10.0, 75.0)), drawing = "cube").state.lit)
+print(app.fullscreen_changed(true).state.log.join(", "))
+
+// The same in a window.
+window = app.window()
+print(window.framing())
+line_drawn = window
+    .pointer(Pointer(1, Point(120.0, 215.0), PointerChange.Down))
+    .pointer(Pointer(1, Point(150.0, 230.0)))
+    .pointer(Pointer(1, Point(900.0, 230.0)))
+    .pointer(Pointer(1, Point(900.0, 230.0), PointerChange.Up))
+print(shown(line_drawn.state()))
+moved = line_drawn.press(Key.Right).frame(0.5).release(Key.Right).frame(0.5)
+print(shown(moved.state()))
+// The field takes the focus: the key held is let go.
+typed = moved.press(Key.Right).tap(100.0, 70.0).type_text("Ada")
+print(shown(typed.state()))
+full = moved.press(Key.Letter("f"))
+print("{full.fullscreen} {full.state().log.join(", ")}")
+locked = moved.press(Key.Letter("l"))
+print("{locked.pointer_locked} {locked.press(Key.Letter("k")).pointer_locked}")

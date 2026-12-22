@@ -43,6 +43,10 @@ first = Post("A walk by the lake", "https://example.com/lake")
 App(first, view, update, run = [load_secret("token", Msg.Loaded)]).start()
 ```
 
+## What the person prefers
+
+`preferences(done)` reads a `Preferences`: `touch`, whether the device is used mostly by touch (always on a phone; in a page, the browser's `pointer: coarse`; false on the desktop), and `reduced_motion`, whether the person asked the system for fewer movements (iOS's and macOS's Reduce Motion, Android's Remove animations, Windows' Animation effects, GNOME's Reduced animation; in a page, `prefers-reduced-motion`). `App(..., on_preferences = Msg.Prefers)` hears it change.
+
 ## Haptics
 
 `haptic(feel)` makes the phone's haptic engine give a `Haptic`: `Selection` (a choice changed: a picker's wheel, a toggle), `Light`, `Medium` and `Heavy` (something touched or fell into place), and `Success`, `Warning` and `Failure` (a task ended).

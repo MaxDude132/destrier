@@ -2292,3 +2292,19 @@ Build step 5 (the thread pool) needed these.
     - **Checked in Chromium:** an `update` of 5 seconds with a tone playing left no silence.
     - **Found on the way:** `quit()` and `title(...)` given by an answer (a fetch, a timer) were lost in an app with `on_frame`, whose next frame replaced them before they were read. They are requests now.
     - **Tests:** `work_runs_in_a_copy_of_the_page` in `tests/browser.rs`, `tests/cases/run/work_beside.dst`.
+
+313. **A drawing among widgets hears what a graphics app hears, and boards of buttons hear keys (issue #335).** Built on 2026-12-22, as the issue suggests:
+    - **`drawing(...)`** takes `on_frame`, `on_key_down`, `on_key_up`, `on_pointer_down`, `on_pointer_up`, `on_pointer_move` and `on_pointer`, with the names and meanings of `graphics.App`, in a page and in a window. Points are in the scene's own pixels.
+    - **`Pointer`** says who points: its `id` (two fingers, two ids), the point, down, moved or up, mouse, touch or pen, the button, and how far it moved. `graphics.App` takes `on_pointer` too. The `Point` events stay.
+    - **The focus:** a drawing with key events takes it; while nothing has it, the first such drawing hears the keys. A key held when the focus leaves is let go there.
+    - **Frames** come only while the drawing is in sight. When an event changes nothing but drawings, the page draws their canvases and leaves the rest alone.
+    - **Solids** take `on_enter`, `on_leave` and `on_hold`, as the 2D shapes do.
+    - **`ui.App(on_key = ...)`** hears each key press that nothing with the focus uses, for boards made of buttons. The issue left key events of widgets such as `column` open; one listener for the app covers those games with one rule about who gets a key.
+    - **Found on the way:** a 3D scene in a drawing was drawn over the whole window, not in its drawing. It keeps to its box now.
+    - **Tests:** `tests/cases/run/ui_drawing_events.dst` and `ui_keys.dst`, `a_page_drawing_hears_pointers` in `tests/browser.rs`, `a_3d_drawing_among_widgets_keeps_to_its_box` in `tests/graphics.rs`.
+
+314. **Filling the screen, locking the pointer, and what the person prefers (issue #336).** Built on 2026-12-22, for `graphics`, `browser` and `ui`:
+    - **Commands** `fullscreen(on, done)` and `pointer_lock(on, done)`, where `done` gets whether it worked, and `preferences(done)`, which gives `Preferences(touch, reduced_motion)`.
+    - **Events** `on_fullscreen`, `on_pointer_lock` and `on_preferences`, since Escape ends the first two and the system's settings change the third.
+    - **While the pointer is locked**, `on_pointer` gives how far it `moved`; its point stays.
+    - **In a window**, SDL does the first two, and each system is asked for its own setting of reduced motion.

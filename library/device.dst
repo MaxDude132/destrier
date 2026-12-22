@@ -15,6 +15,21 @@
 from json import Json, parse
 from time import Instant
 
+// How the person uses the device and wants it to behave (see
+// `preferences`).
+class Preferences {
+    // Its main pointer is a finger: a phone or a tablet.
+    touch: Bool = false
+    // The person asked the system for less motion: keep animations that
+    // tell something, and make the others small or none.
+    reduced_motion: Bool = false
+}
+
+// The preferences of an answer's lines: "1" or "0" for each.
+fun preferences_read(lines: List<String>) -> Preferences {
+    Preferences(lines.get(0) ?? "" == "1", lines.get(1) ?? "" == "1")
+}
+
 // A feeling of the phone's haptic engine (see `haptic`).
 enum Haptic {
     // A choice changed (a picker's wheel, a toggle).
@@ -134,7 +149,13 @@ fun located(lines: List<String>) -> Position ! PositionError {
     altitude: Float? = (lines.get(4) ?? "").to_float()
     milliseconds = (lines.get(5) ?? "").to_int() ?? 0
     at = Instant(milliseconds * 1000000)
-    Position((lines.get(1) ?? "").to_float() ?? 0.0, (lines.get(2) ?? "").to_float() ?? 0.0, (lines.get(3) ?? "").to_float() ?? 0.0, altitude, at)
+    Position(
+        (lines.get(1) ?? "").to_float() ?? 0.0,
+        (lines.get(2) ?? "").to_float() ?? 0.0,
+        (lines.get(3) ?? "").to_float() ?? 0.0,
+        altitude,
+        at,
+    )
 }
 
 // The photo of a "photo" answer's lines (after its number).
@@ -195,7 +216,10 @@ fun pushed(lines: List<String>) -> Push {
     )
 }
 
-private fun with_field(found: Map<String, String>, field: Pair<String, String>) -> Map<String, String> {
+private fun with_field(
+    found: Map<String, String>,
+    field: Pair<String, String>,
+) -> Map<String, String> {
     found.with(field.first, field.second)
 }
 

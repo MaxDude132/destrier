@@ -412,6 +412,27 @@ function keysStopped(element, key) {
   return keys ? keys.split(" ").includes(key) : false;
 }
 
+// A key pressed in a widgets app that hears them (`App.on_key`): sent unless
+// what has the focus uses it (a field, a slider, a list, a drawing with keys
+// of its own), though shortcuts always are. The arrows would scroll the page.
+function pressForApp(element, happened, send) {
+  const shortcut = happened.ctrlKey || happened.metaKey;
+  const target = happened.target;
+  const uses =
+    ["INPUT", "TEXTAREA", "SELECT"].includes(String(target.tagName).toUpperCase()) &&
+    !["checkbox", "button", "submit"].includes(target.type);
+  if (!shortcut && (uses || drawingForKeys(target))) return;
+  const key = graphicsKey(happened);
+  if (!uses && !shortcut && ["Left", "Right", "Up", "Down"].includes(key)) happened.preventDefault();
+  send(`event ${element.__destrier.keydown}\n${pressLines(happened)}`);
+}
+
+// A key press as the programs read it (`key_press_of`).
+function pressLines(happened) {
+  const held = `${happened.shiftKey ? "s" : ""}${happened.ctrlKey ? "c" : ""}${happened.altKey ? "a" : ""}${happened.metaKey ? "m" : ""}`;
+  return `${graphicsKey(happened)}\n${held}\n${happened.repeat ? 1 : 0}`;
+}
+
 // The bytes of a file in base64.
 function base64(bytes) {
   let text = "";
@@ -524,6 +545,10 @@ function setAttributes(element, old, attributes, send) {
       // A drawing (graphics `canvas`): drawn after the view is patched.
       element.__destrier.draw = value;
       drawings.add(element);
+    } else if (name === "on:hear") {
+      // What happens to a drawing: its pointers, keys and frames.
+      if (element.__destrier.hear === undefined) listenToDrawing(element, send);
+      element.__destrier.hear = value;
     } else if (name.startsWith("on:")) {
       const event = name.slice(3);
       if (!(event in element.__destrier)) {
@@ -540,19 +565,14 @@ function setAttributes(element, old, attributes, send) {
             return;
           }
           if (event === "submit") happened.preventDefault();
-          if (element.__destrier.draw !== undefined && event.startsWith("pointer")) {
-            // A drawing's point, in the scene's own pixels.
-            const box = element.getBoundingClientRect();
-            const width = Number(element.getAttribute("data-width")) || box.width;
-            const height = Number(element.getAttribute("data-height")) || box.height;
-            const x = ((happened.clientX - box.left) * width) / (box.width || 1);
-            const y = ((happened.clientY - box.top) * height) / (box.height || 1);
-            send(`event ${id}\n${x}\n${y}`);
-            return;
-          }
           const target = happened.target;
           // A dialog's backdrop hears clicks beside the dialog, not in it.
           if (event === "click" && element.classList?.contains("ui-backdrop") && target !== element) return;
+          if (event === "keydown" && element.hasAttribute("data-key-presses")) {
+            // (Keys while nothing has the focus come from the document.)
+            pressForApp(element, happened, send);
+            return;
+          }
           if (event === "keydown" || event === "keyup") {
             const key = keyName(happened);
             if (keysStopped(element, key)) happened.preventDefault();
@@ -580,6 +600,237 @@ function setAttributes(element, old, attributes, send) {
       element.setAttribute(name, value);
     }
   }
+}
+
+// ----- The screen, the pointer and the device's preferences ------------------------------
+//
+// `fullscreen`, `pointer_lock` and `preferences`: each promises its answer.
+// Browsers allow the first two only right after a click or a key.
+
+async function fillScreen(on) {
+  try {
+    if (on) await document.documentElement.requestFullscreen();
+    else if (document.fullscreenElement) await document.exitFullscreen();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Locks the pointer to `element`. (Older browsers give no promise: an event
+// tells whether it is.)
+function lockPointer(element, on) {
+  return new Promise((done) => {
+    if (!on) {
+      document.exitPointerLock?.();
+      done(true);
+      return;
+    }
+    if (!element || typeof element.requestPointerLock !== "function") {
+      done(false);
+      return;
+    }
+    const answer = (locked) => {
+      document.removeEventListener("pointerlockchange", changed);
+      document.removeEventListener("pointerlockerror", failed);
+      done(locked);
+    };
+    const changed = () => answer(document.pointerLockElement === element);
+    const failed = () => answer(false);
+    document.addEventListener("pointerlockchange", changed);
+    document.addEventListener("pointerlockerror", failed);
+    try {
+      element.requestPointerLock()?.catch?.(failed);
+    } catch {
+      failed();
+    }
+  });
+}
+
+const PREFERENCES = ["(pointer: coarse)", "(prefers-reduced-motion: reduce)"];
+
+// "1" or "0" for each, a line each.
+function preferencesText() {
+  return PREFERENCES.map((query) =>
+    typeof matchMedia === "function" && matchMedia(query).matches ? 1 : 0,
+  ).join("\n");
+}
+
+// Tells of changes: those the person makes, and the program's own.
+function watchScreen(tell) {
+  if (typeof document.addEventListener === "function") {
+    document.addEventListener("fullscreenchange", () =>
+      tell(`fullscreen_changed\n${document.fullscreenElement ? 1 : 0}`),
+    );
+    document.addEventListener("pointerlockchange", () =>
+      tell(`lock_changed\n${document.pointerLockElement ? 1 : 0}`),
+    );
+  }
+  if (typeof matchMedia !== "function") return;
+  for (const query of PREFERENCES) {
+    matchMedia(query).addEventListener?.("change", () => tell(`preferences_changed\n${preferencesText()}`));
+  }
+}
+
+// ----- What drawings hear --------------------------------------------------------------
+//
+// A graphics `canvas` is told of its pointers, its keys and its frames
+// (`data-hears`: which of them it wants) with "hear" events: its handler,
+// the drawing's number (the program keeps what the pointer does to each
+// drawing), then the event's lines, as `runApp` sends them to an app.
+
+let drawingsHeard = 0;
+
+// Tells the drawing `element` of `lines`.
+function tellDrawing(element, lines, send) {
+  const heard = element.__destrier;
+  if (heard.hear === undefined) return;
+  if (heard.number === undefined) heard.number = ++drawingsHeard;
+  send(`hear ${heard.hear} ${heard.number}\n${lines}`);
+}
+
+function hears(element, kind) {
+  return (element.getAttribute("data-hears") || "").split(" ").includes(kind);
+}
+
+// A pointer event's lines: its kind, where it is (in `width` by `height`
+// pixels of `box`), the button, which pointer it is, what it is, and how
+// far it moved since it was last told (kept in `last`, by pointer).
+function pointerLines(kind, happened, box, width, height, last) {
+  const across = width / (box.width || 1);
+  const down = height / (box.height || 1);
+  const x = (happened.clientX - box.left) * across;
+  const y = (happened.clientY - box.top) * down;
+  const id = happened.pointerId ?? 1;
+  let moved = [0, 0];
+  if (typeof document !== "undefined" && document.pointerLockElement) {
+    // Locked (`pointer_lock`): the pointer stays, only its movement counts.
+    if (kind === "pointer_move") moved = [happened.movementX * across, happened.movementY * down];
+  } else if (kind === "pointer_move" && last.has(id)) {
+    const [from, to] = last.get(id);
+    moved = [x - from, y - to];
+  }
+  if (kind === "pointer_up" && happened.pointerType === "touch") last.delete(id);
+  else last.set(id, [x, y]);
+  const what = happened.pointerType === "touch" || happened.pointerType === "pen" ? happened.pointerType : "mouse";
+  const button = kind === "pointer_move" ? 0 : (happened.button ?? 0) + 1;
+  return `${kind}\n${x}\n${y}\n${button}\n${id}\n${what}\n${moved[0]}\n${moved[1]}`;
+}
+
+function listenToDrawing(element, send) {
+  const last = new Map();
+  let holding = 0;
+  const pointer = (kind) => (happened) => {
+    const box = element.getBoundingClientRect();
+    const width = Number(element.getAttribute("data-width")) || box.width;
+    const height = Number(element.getAttribute("data-height")) || box.height;
+    tellDrawing(element, pointerLines(kind, happened, box, width, height, last), send);
+  };
+  const down = pointer("pointer_down");
+  const up = pointer("pointer_up");
+  element.addEventListener("pointerdown", (happened) => {
+    // A drag goes on outside the drawing until it is let go.
+    if (happened.pointerId !== undefined && !document.pointerLockElement) {
+      try {
+        element.setPointerCapture?.(happened.pointerId);
+      } catch {
+        // The pointer is already gone.
+      }
+    }
+    lastPressed = element;
+    down(happened);
+    // A long press (`on_hold`), if it is still there then.
+    clearTimeout(holding);
+    holding = setTimeout(() => tellDrawing(element, "held", send), 500);
+  });
+  const ended = (happened) => {
+    clearTimeout(holding);
+    up(happened);
+  };
+  element.addEventListener("pointerup", ended);
+  element.addEventListener("pointercancel", ended);
+  element.addEventListener("pointermove", pointer("pointer_move"));
+  element.addEventListener("pointerleave", () => tellDrawing(element, "pointer_out", send));
+}
+
+// The drawing last pressed (`pointer_lock` locks the pointer to it).
+let lastPressed = null;
+
+// Keys go to the drawing with the focus, or, when nothing has it, to the
+// first drawing that wants them; a key goes up where it went down, and all
+// go up when the drawing or the window loses the focus.
+// (`drawingForKeys`: the drawing that hears a key pressed at `target`.)
+function drawingForKeys(target) {
+  const focused = target && target.getAttribute ? target : null;
+  if (focused && focused.__destrier && focused.__destrier.hear !== undefined) {
+    return hears(focused, "keys") ? focused : null;
+  }
+  if (target !== document.body && target !== document.documentElement) return null;
+  for (const element of drawings) if (element.isConnected && hears(element, "keys")) return element;
+  return null;
+}
+
+function listenForDrawingKeys(root, send) {
+  const held = new Map();
+  document.addEventListener("keydown", (happened) => {
+    const element = drawingForKeys(happened.target);
+    if (!element) return;
+    const key = graphicsKey(happened);
+    // Those would scroll the page.
+    if (["Left", "Right", "Up", "Down", "Space"].includes(key)) happened.preventDefault();
+    if (happened.repeat) return;
+    held.set(key, element);
+    tellDrawing(element, `key_down\n${key}`, send);
+  });
+  const letGo = (key) => {
+    const element = held.get(key);
+    if (!element) return;
+    held.delete(key);
+    tellDrawing(element, `key_up\n${key}`, send);
+  };
+  document.addEventListener("keyup", (happened) => letGo(graphicsKey(happened)));
+  const letAllGo = () => {
+    for (const key of [...held.keys()]) letGo(key);
+  };
+  document.addEventListener("focusin", letAllGo);
+  document.addEventListener("focusout", letAllGo);
+  window.addEventListener("blur", letAllGo);
+}
+
+// The frames of the drawings that want them (`on_frame`): each display
+// frame while they are in sight and the page is shown (the browser stops
+// the frames of a hidden page), with the seconds since the last one.
+let framing = false;
+
+function frameDrawings(send) {
+  if (framing || typeof requestAnimationFrame !== "function") return;
+  const wanting = () => [...drawings].filter((element) => element.isConnected && hears(element, "frame"));
+  if (wanting().length === 0) return;
+  framing = true;
+  const frame = (now) => {
+    const elements = wanting();
+    if (elements.length === 0) {
+      framing = false;
+      return;
+    }
+    requestAnimationFrame(frame);
+    for (const element of elements) {
+      const state = element.__destrier;
+      const box = element.getBoundingClientRect();
+      const seen = box.width > 0 && box.height > 0 && box.bottom > 0 && box.right > 0 &&
+        box.top < (window.innerHeight ?? Infinity) && box.left < (window.innerWidth ?? Infinity);
+      if (!seen) {
+        // Its next frame's seconds start when it is seen again.
+        state.framed = undefined;
+        continue;
+      }
+      // (A page hidden meanwhile had no frames: at most a tenth of a second.)
+      const seconds = state.framed === undefined ? 0 : Math.min(0.1, (now - state.framed) / 1000);
+      state.framed = now;
+      if (seconds > 0) tellDrawing(element, `frame\n${seconds}`, send);
+    }
+  };
+  requestAnimationFrame(frame);
 }
 
 function patch(parent, element, old, node, send) {
@@ -995,6 +1246,17 @@ function perform(command, send, replay, program) {
     }
     case "remove":
       localStorage.removeItem(command.key);
+      break;
+    case "fullscreen":
+      fillScreen(command.on).then((done) => send(`fullscreen ${command.id}\n${done ? 1 : 0}`));
+      break;
+    case "pointer_lock": {
+      const element = lastPressed && lastPressed.isConnected ? lastPressed : [...drawings][0];
+      lockPointer(element, command.on).then((done) => send(`pointer_lock ${command.id}\n${done ? 1 : 0}`));
+      break;
+    }
+    case "preferences":
+      queueMicrotask(() => send(`preferences ${command.id}\n${preferencesText()}`));
       break;
     case "persist":
     case "persisted":
@@ -1881,6 +2143,7 @@ function drawDrawings(exports, memory, ask) {
   for (const canvas of [...drawings]) {
     if (!canvas.isConnected) {
       drawings.delete(canvas);
+      if (canvas.__destrier && canvas.__destrier.number) ask(`hear -1 ${canvas.__destrier.number}\ngone`);
       continue;
     }
     const id = canvas.__destrier && canvas.__destrier.draw;
@@ -2211,6 +2474,17 @@ async function runApp(program, memory, root, settings) {
           send(`worked\n${number}`);
           requestAnimationFrame(show);
         });
+      } else if (kind === "fullscreen" || kind === "pointer_lock") {
+        const asked = kind === "fullscreen" ? fillScreen(key === "1") : lockPointer(canvas, key === "1");
+        asked.then((done) => {
+          send(`${kind}\n${number}\n${done ? 1 : 0}`);
+          requestAnimationFrame(show);
+        });
+      } else if (kind === "preferences") {
+        queueMicrotask(() => {
+          send(`preferences\n${number}\n${preferencesText()}`);
+          requestAnimationFrame(show);
+        });
       } else if (kind === "persist" || kind === "persisted") {
         storageKept(kind === "persist").then((kept) => {
           send(`persisted\n${number}\n${kept ? 1 : 0}`);
@@ -2284,9 +2558,7 @@ async function runApp(program, memory, root, settings) {
   show();
   window.addEventListener("keydown", (happened) => {
     // Every press, repeats too, with the keys held; then the text it types.
-    const held = (happened.shiftKey ? "s" : "") + (happened.ctrlKey ? "c" : "") +
-      (happened.altKey ? "a" : "") + (happened.metaKey ? "m" : "");
-    send(`key_press\n${graphicsKey(happened)}\n${held}\n${happened.repeat ? 1 : 0}`);
+    send(`key_press\n${pressLines(happened)}`);
     if (happened.key.length === 1 && !happened.ctrlKey && !happened.metaKey) {
       send(`text\n${happened.key}`);
     }
@@ -2304,11 +2576,10 @@ async function runApp(program, memory, root, settings) {
     send(`key_up\n${graphicsKey(happened)}`);
     requestAnimationFrame(show);
   });
+  const lastPointers = new Map();
   const pointer = (kind) => (happened) => {
     const box = canvas.getBoundingClientRect();
-    const x = happened.clientX - box.left;
-    const y = happened.clientY - box.top;
-    send(kind === "pointer_move" ? `${kind}\n${x}\n${y}` : `${kind}\n${x}\n${y}\n${happened.button + 1}`);
+    send(pointerLines(kind, happened, box, box.width || 1, box.height || 1, lastPointers));
     requestAnimationFrame(show);
   };
   const pressed = pointer("pointer_down");
@@ -2331,6 +2602,10 @@ async function runApp(program, memory, root, settings) {
     send(`wheel\n${happened.deltaX * scale}\n${happened.deltaY * scale}\n${x}\n${y}`);
     requestAnimationFrame(show);
   }, { passive: false });
+  watchScreen((event) => {
+    send(event);
+    requestAnimationFrame(show);
+  });
   if (pads === "1") watchGamepads(send, () => requestAnimationFrame(show));
   // Files dropped on the canvas (`on_drop`): "drop x y", then a line each.
   const carriesFiles = (happened) =>
@@ -2826,10 +3101,13 @@ export async function run(url, root) {
       pages.routes = reply.routes;
       pages.every = reply.every === true;
     }
-    patch(root, root.firstChild, shown, reply.view, send);
-    shown = reply.view;
-    fitCanvas(root);
-    focusDialog(root);
+    // (No view: it is the one shown, only its drawings are drawn again.)
+    if (reply.view !== null) {
+      patch(root, root.firstChild, shown, reply.view, send);
+      shown = reply.view;
+      fitCanvas(root);
+      focusDialog(root);
+    }
     if (drawings.size > 0) {
       try {
         drawDrawings(instance.exports, memory, ask);
@@ -2838,6 +3116,7 @@ export async function run(url, root) {
         console.error(message);
         showProblem(root, message);
       }
+      frameDrawings(send);
     }
     for (const command of reply.run) perform(command, send, replay, program);
   };
@@ -2867,9 +3146,11 @@ export async function run(url, root) {
     return send;
   }
   followLinks(root, send);
+  watchScreen(send);
   if (typeof document.addEventListener === "function") {
     closeMenus(root);
     keepTabInDialogs(root);
+    listenForDrawingKeys(root, send);
   }
   // Files dropped beside the page's drop zones (`on_drop`) are not opened
   // by the browser in place of the page: they go to the view's outermost
@@ -2892,6 +3173,10 @@ export async function run(url, root) {
     if (happened.target !== document.body && happened.target !== document.documentElement) return;
     const first = root.firstElementChild;
     if (!first || !first.__destrier || first.__destrier.keydown === undefined) return;
+    if (first.hasAttribute("data-key-presses")) {
+      pressForApp(first, happened, send);
+      return;
+    }
     const key = keyName(happened);
     if (keysStopped(first, key)) happened.preventDefault();
     send(`event ${first.__destrier.keydown}\n${key}`);
