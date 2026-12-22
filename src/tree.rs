@@ -246,6 +246,35 @@ impl Printer {
                             handle.name.name, handle.release
                         ));
                     }
+                    for declared in &foreign.structs {
+                        let fields: Vec<String> = declared
+                            .fields
+                            .iter()
+                            .map(|(name, ty)| format!("{}: {}", name.name, ty.written()))
+                            .collect();
+                        printer.line(format!(
+                            "Struct {} {{ {} }}",
+                            declared.name.name,
+                            fields.join(", ")
+                        ));
+                    }
+                    for declared in &foreign.callbacks {
+                        let parameters: Vec<String> = declared
+                            .parameters
+                            .iter()
+                            .map(|(name, ty)| format!("{}: {}", name.name, ty.written()))
+                            .collect();
+                        let result = declared
+                            .result
+                            .as_ref()
+                            .map(|ty| format!(" -> {}", ty.written()))
+                            .unwrap_or_default();
+                        printer.line(format!(
+                            "Callback {}({}){result}",
+                            declared.name.name,
+                            parameters.join(", ")
+                        ));
+                    }
                     for function in &foreign.functions {
                         let parameters: Vec<String> = function
                             .parameters

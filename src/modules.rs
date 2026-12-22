@@ -279,6 +279,9 @@ fn expand_foreign(program: &mut Program) {
                 .items
                 .push(Item::Class(handle_class(&foreign.library, handle)));
         }
+        for declared in &foreign.structs {
+            program.items.push(Item::Class(struct_class(declared)));
+        }
         for function in foreign.functions {
             program
                 .items
@@ -338,8 +341,67 @@ fn resolve_foreign_paths(items: &mut [Item], sources: &SourceMap) {
     }
 }
 
+/// `class Name { field: Type ... }` for a struct: its fields, of the
+/// Destrier types of their C types.
+fn struct_class(declared: &ForeignStruct) -> Class {
+    Class {
+        name: declared.name.clone(),
+        type_parameters: Vec::new(),
+        fields: declared
+            .fields
+            .iter()
+            .map(|(name, ty)| Field {
+                name: name.clone(),
+                type_expression: foreign_type_expression(ty),
+                exposed: false,
+                default: None,
+            })
+            .collect(),
+        methods: Vec::new(),
+        span: declared.span,
+    }
+}
+
 /// The Destrier type a C type is seen as.
 pub fn foreign_type_expression(ty: &ForeignTypeExpression) -> TypeExpression {
+    if let Some(element) = &ty.element {
+        return TypeExpression {
+            kind: TypeKind::Named {
+                name: Identifier {
+                    name: "List".to_string(),
+                    span: ty.span,
+                },
+                arguments: vec![foreign_type_expression(element)],
+            },
+            span: ty.span,
+        };
+    }
+    if let Some(structure) = &ty.structure {
+        return named_type(&structure.name.name, ty.span);
+    }
+    if let Some(callback) = &ty.callback {
+        // A function of the Destrier types of its C types.
+        return TypeExpression {
+            kind: TypeKind::Function {
+                parameters: callback
+                    .parameters
+                    .iter()
+                    .map(|(_, parameter)| FunctionTypeParameter {
+                        name: None,
+                        type_expression: foreign_type_expression(parameter),
+                    })
+                    .collect(),
+                return_type: Box::new(match &callback.result {
+                    Some(result) => foreign_type_expression(result),
+                    None => TypeExpression {
+                        kind: TypeKind::Unit,
+                        span: ty.span,
+                    },
+                }),
+            },
+            span: ty.span,
+        };
+    }
     let name = match (ty.ty, &ty.handle) {
         (ForeignType::Handle, Some((name, _))) => name.as_str(),
         (ForeignType::Float32 | ForeignType::Float, _) => "Float",
@@ -362,12 +424,8 @@ pub fn foreign_type_expression(ty: &ForeignTypeExpression) -> TypeExpression {
 /// `class Name { #resource: String; fun close() { release } }` for a handle.
 fn handle_class(library: &str, handle: &ForeignHandle) -> Class {
     let span = handle.span;
-    let ty = ForeignTypeExpression {
-        ty: ForeignType::Handle,
-        handle: Some((handle.name.name.clone(), handle.release.clone())),
-        optional: false,
-        span,
-    };
+    let mut ty = ForeignTypeExpression::plain(ForeignType::Handle, span);
+    ty.handle = Some((handle.name.name.clone(), handle.release.clone()));
     let call = ForeignCall {
         library: library.to_string(),
         symbol: handle.release.clone(),

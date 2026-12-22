@@ -1,0 +1,50 @@
+error: a struct's field can't be a `String`
+ --> errors/foreign_composite_types.dst:2:26
+  |
+2 |     struct Named { name: String, size: Int32 }
+  |                          ^^^^^^ not a number, Bool or Pointer
+  = help: a struct's fields are numbers (`Int32`, `Float`...), `Bool` or `Pointer`
+
+error: a callback can't take a `Point`
+ --> errors/foreign_composite_types.dst:4:41
+  |
+4 |     callback Each(number: Int32, point: Point) -> String
+  |                                         ^^^^^ not a number, Bool, String or Pointer
+  = help: a callback takes numbers (`Int32`, `Float`...), `Bool`, `String` or `Pointer`
+
+error: a callback can't give a `String`
+ --> errors/foreign_composite_types.dst:4:51
+  |
+4 |     callback Each(number: Int32, point: Point) -> String
+  |                                                   ^^^^^^ not a number, Bool or Pointer
+  = help: a callback gives a number (`Int32`, `Float`...), `Bool` or `Pointer`, or nothing
+
+error: a list of `String` can't go to C
+ --> errors/foreign_composite_types.dst:5:27
+  |
+5 |     fun copy(values: List<String>, count: Size)
+  |                           ^^^^^^ not a number
+  = help: a list's elements are numbers: `List<Int32>`, `List<Float>`...
+
+error: a C function can't give a list
+ --> errors/foreign_composite_types.dst:6:30
+  |
+6 |     fun made(count: Size) -> List<Int32>
+  |                              ^^^^^^^^^^^ C gives no length with an array
+  = help: give a `Pointer` and read it with other C functions
+
+error: a C `Point` can't be absent
+ --> errors/foreign_composite_types.dst:7:22
+  |
+7 |     fun maybe(point: Point?) -> Float
+  |                      ^^^^^^ only pointers can be null
+  = help: `?` goes after String, Pointer or a handle
+
+error: a C function can't give a callback
+ --> errors/foreign_composite_types.dst:8:20
+  |
+8 |     fun giver() -> Each
+  |                    ^^^^ only Destrier functions are callbacks
+  = help: give a `Pointer`
+
+7 errors found in errors/foreign_composite_types.dst

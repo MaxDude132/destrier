@@ -11,7 +11,7 @@ use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, PointerValue};
 
 use super::types::CType;
 use super::{CodegenError, Generator, Result, Value};
-use crate::foreign::{Passed, passed, shim_name};
+use crate::foreign::{Passed, argument_passing, result_passing, shim_name};
 use crate::source::Span;
 use crate::syntax::{ForeignCall, ForeignType, ForeignTypeExpression};
 
@@ -29,11 +29,58 @@ impl<'ctx> Generator<'ctx, '_> {
         };
         let mut owned = Vec::new();
         let mut arguments: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
-        for (argument, ty) in call.arguments.iter().zip(&call.parameters) {
+        for (index, (argument, ty)) in call.arguments.iter().zip(&call.parameters).enumerate() {
             let value = self.lower(argument)?;
-            arguments.push(self.foreign_argument(&value, ty.ty)?.into());
+            if let Some(structure) = &ty.structure {
+                // Each field, as its C type takes it.
+                let CType::Class(instance) = value.ty.clone() else {
+                    return Err(foreign_type_error(span));
+                };
+                let layout = self.instances[instance].llvm;
+                let field_types = self.instances[instance].fields.clone();
+                for (field, ((_, field_ty), field_type)) in
+                    structure.fields.iter().zip(field_types).enumerate()
+                {
+                    let loaded = self.load_field(
+                        layout,
+                        value.value.into_pointer_value(),
+                        2 + field as u32,
+                    )?;
+                    let field_value = Value {
+                        value: loaded,
+                        ty: field_type,
+                    };
+                    arguments.push(self.foreign_argument(&field_value, field_ty.ty)?.into());
+                }
+            } else if let Some(callback) = &ty.callback {
+                // The function value, and the function C's calls go through.
+                let CType::Function(function_type) = value.ty.clone() else {
+                    return Err(foreign_type_error(span));
+                };
+                let invoker = self.invoker(call, index, callback, &function_type, span)?;
+                arguments.push(value.value.into());
+                arguments.push(invoker.as_global_value().as_pointer_value().into());
+            } else if ty.element.is_some() {
+                // The list's object: the C side copies it.
+                arguments.push(value.value.into());
+            } else {
+                arguments.push(self.foreign_argument(&value, ty.ty)?.into());
+            }
             owned.push(value);
         }
+        // Where a struct result's fields go, one 8-byte slot each.
+        let fields_slot = match call.result.as_ref().and_then(|ty| ty.structure.clone()) {
+            Some(structure) if !call.closes => {
+                let slots = self
+                    .context
+                    .i64_type()
+                    .array_type(structure.fields.len() as u32);
+                let slot = self.builder.build_alloca(slots, "fields")?;
+                arguments.push(slot.into());
+                Some((slot, structure))
+            }
+            _ => None,
+        };
         // Where the C side puts a failure's message and `errno`.
         let slots = if call.closes {
             None
@@ -81,8 +128,13 @@ impl<'ctx> Generator<'ctx, '_> {
         self.builder.build_conditional_branch(failed, bad, good)?;
 
         self.builder.position_at_end(good);
-        let success = match (&call.result, returned) {
-            (Some(ty), Some(returned)) => self.foreign_result(returned, ty, &success_type, span)?,
+        let success = match (&call.result, returned, &fields_slot) {
+            (Some(_), _, Some((slot, structure))) => {
+                self.foreign_struct(*slot, structure, &success_type, span)?
+            }
+            (Some(ty), Some(returned), _) => {
+                self.foreign_result(returned, ty, &success_type, span)?
+            }
             _ => self.unit_value(),
         };
         let good_value = self.success(success, &result_type)?;
@@ -157,6 +209,121 @@ impl<'ctx> Generator<'ctx, '_> {
         })
     }
 
+    /// The struct whose fields the C side wrote into `slot`.
+    fn foreign_struct(
+        &mut self,
+        slot: PointerValue<'ctx>,
+        structure: &crate::syntax::ForeignStruct,
+        success_type: &CType,
+        span: Span,
+    ) -> Result<BasicValueEnum<'ctx>> {
+        let CType::Class(instance) = success_type.clone() else {
+            return Err(foreign_type_error(span));
+        };
+        let field_types = self.instances[instance].fields.clone();
+        let i64_type = self.context.i64_type();
+        let mut fields = Vec::new();
+        for (index, ((_, field_ty), field_type)) in
+            structure.fields.iter().zip(field_types).enumerate()
+        {
+            let pointer = unsafe {
+                self.builder.build_in_bounds_gep(
+                    i64_type,
+                    slot,
+                    &[i64_type.const_int(index as u64, false)],
+                    "",
+                )?
+            };
+            let stored: BasicTypeEnum<'ctx> = match crate::foreign::passed(field_ty.ty) {
+                Passed::Double => self.context.f64_type().into(),
+                _ => i64_type.into(),
+            };
+            let loaded = self.builder.build_load(stored, pointer, "")?;
+            let value = self.foreign_result(loaded, field_ty, &field_type, span)?;
+            fields.push(Value {
+                value,
+                ty: field_type,
+            });
+        }
+        Ok(self.build_object(instance, fields, span)?.value)
+    }
+
+    /// The function a callback's C function calls (`src/foreign.rs`,
+    /// `write_trampoline`): it takes the closure and the arguments as
+    /// passed, calls the closure with them as Destrier values, and gives
+    /// its result as passed.
+    fn invoker(
+        &mut self,
+        call: &ForeignCall,
+        index: usize,
+        callback: &crate::syntax::ForeignCallback,
+        function_type: &std::rc::Rc<super::types::FunctionType>,
+        span: Span,
+    ) -> Result<inkwell::values::FunctionValue<'ctx>> {
+        let name = format!("{}_invoker{index}", shim_name(call));
+        if let Some(function) = self.module.get_function(&name) {
+            return Ok(function);
+        }
+        let kind = |this: &Self, passed: Passed| -> BasicTypeEnum<'ctx> {
+            match passed {
+                Passed::Word => this.context.i64_type().into(),
+                Passed::Double => this.context.f64_type().into(),
+                Passed::Object => this.pointer_type().into(),
+            }
+        };
+        let mut parameters: Vec<BasicMetadataTypeEnum<'ctx>> = vec![self.pointer_type().into()];
+        for (_, ty) in &callback.parameters {
+            parameters.push(kind(self, crate::foreign::passed(ty.ty)).into());
+        }
+        let invoker_type = match &callback.result {
+            Some(ty) => kind(self, crate::foreign::passed(ty.ty)).fn_type(&parameters, false),
+            None => self.context.void_type().fn_type(&parameters, false),
+        };
+        let invoker = self
+            .module
+            .add_function(&name, invoker_type, Some(Linkage::Private));
+        let function_type = function_type.clone();
+        let callback = callback.clone();
+        self.with_function(
+            invoker,
+            super::Returns::Known(CType::Unit),
+            |this| -> Result<()> {
+                let closure = invoker
+                    .get_nth_param(0)
+                    .expect("closure")
+                    .into_pointer_value();
+                let mut arguments = Vec::new();
+                for (number, ((_, ty), parameter_type)) in callback
+                    .parameters
+                    .iter()
+                    .zip(&function_type.parameters)
+                    .enumerate()
+                {
+                    let passed = invoker.get_nth_param(number as u32 + 1).expect("argument");
+                    arguments.push(this.foreign_result(passed, ty, parameter_type, span)?);
+                }
+                let result = this.call_closure(closure, &function_type, &arguments)?;
+                match &callback.result {
+                    Some(ty) => {
+                        let value = Value {
+                            value: result,
+                            ty: function_type.return_type.clone(),
+                        };
+                        let given = this.foreign_argument(&value, ty.ty)?;
+                        this.release(value.value, &value.ty)?;
+                        this.builder.build_return(Some(&given))?;
+                    }
+                    None => {
+                        this.release(result, &function_type.return_type)?;
+                        this.builder.build_return(None)?;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        Ok(invoker)
+    }
+
     /// The C function written for `call`, declared in the module.
     fn shim(&mut self, call: &ForeignCall) -> inkwell::values::FunctionValue<'ctx> {
         let name = shim_name(call);
@@ -173,15 +340,25 @@ impl<'ctx> Generator<'ctx, '_> {
         let mut parameters: Vec<BasicMetadataTypeEnum<'ctx>> = call
             .parameters
             .iter()
-            .map(|ty| kind(passed(ty.ty)).into())
+            .flat_map(argument_passing)
+            .map(|passed| kind(passed).into())
             .collect();
+        if call
+            .result
+            .as_ref()
+            .is_some_and(|ty| ty.structure.is_some())
+            && !call.closes
+        {
+            // Where the struct's fields go.
+            parameters.push(self.pointer_type().into());
+        }
         if !call.closes {
             // Where to put a failure's message and `errno`.
             parameters.push(self.pointer_type().into());
             parameters.push(self.pointer_type().into());
         }
-        let function_type = match &call.result {
-            Some(ty) => kind(passed(ty.ty)).fn_type(&parameters, false),
+        let function_type = match call.result.as_ref().and_then(result_passing) {
+            Some(passed) => kind(passed).fn_type(&parameters, false),
             None => self.context.void_type().fn_type(&parameters, false),
         };
         self.module

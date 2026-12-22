@@ -41,6 +41,9 @@ machine. The program passes and receives Destrier values:
 | `String` | `const char *` | `String` |
 | `Pointer` | `void *` | `Pointer` |
 | a handle's name | `void *` | the handle |
+| a struct's name | the struct, by value | the struct's class |
+| `List<Int32>`, `List<Float>`... | a pointer to an array | `List<Int>`, `List<Float>` |
+| a callback's name | a function pointer | a function |
 
 Use `Int32` for C's `int` and `Int64` for `long` on 64-bit Linux and macOS. A
 `String` is given to C as UTF-8 text ending with a NUL byte, and text C gives
@@ -151,6 +154,86 @@ A handle can't be made with its class's name, only received from a foreign
 function. Copies of it (`counter.with()`) share the pointer, which is freed
 once all of them are done.
 
+## Structs, lists and callbacks
+
+`struct Name { field: CType, ... }` declares a C struct, passed and given by
+value. The program sees a class with those fields, of the Destrier types of
+their C types: `Point(x = 1.0, y = 2.0)`, `point.x`. A field is a number,
+`Bool` or `Pointer`; a number C's field can't hold fails the call, as an
+argument would.
+
+`List<Int32>` (or any other number type) takes a list, copied into a C array
+for the call and freed after it; what C writes into the array is not copied
+back. C gets no length with an array: pass it as another argument. A C
+function can't give a list.
+
+`callback Name(parameter: CType, ...) -> CType` declares the type of a C
+function pointer. A parameter of that type takes a Destrier function of the
+matching types, by name: C calls it while the foreign call runs, on the same
+thread, and the function's effects count as the call's. A callback takes
+numbers, `Bool`, `String` (copied, `""` for a null pointer) or `Pointer`, and
+gives a number, `Bool` or `Pointer`, or nothing. When it gives a number C's
+type can't hold, C gets 0 for it and every later call of it, and the foreign
+call fails saying why. A callback may call foreign functions itself.
+
+```destrier file=native/geometry.c
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct Point { double x; double y; } Point;
+
+Point middle(Point a, Point b) {
+    Point found = {(a.x + b.x) / 2, (a.y + b.y) / 2};
+    return found;
+}
+
+int64_t total(const int32_t *values, size_t count) {
+    int64_t sum = 0;
+    for (size_t index = 0; index < count; index++) {
+        sum += values[index];
+    }
+    return sum;
+}
+
+int64_t sum_with(int32_t count, int64_t (*each)(int32_t)) {
+    int64_t sum = 0;
+    for (int32_t number = 1; number <= count; number++) {
+        sum += each(number);
+    }
+    return sum;
+}
+```
+
+```destrier
+foreign "./native/geometry.c" {
+    struct Point { x: Float, y: Float }
+    callback Each(number: Int32) -> Int64
+    pure fun middle(a: Point, b: Point) -> Point
+    pure fun total(values: List<Int32>, count: Size) -> Int64
+    fun sum_with(count: Int32, each: Each) -> Int64
+}
+
+fun square(number: Int) -> Int {
+    number * number
+}
+
+found = middle(Point(x = 0.0, y = 0.0), Point(x = 3.0, y = 4.0))!
+print("{found.x} {found.y}")
+numbers = [1, 2, 3, 40]
+print(total(numbers, numbers.length())!)
+print(sum_with(4, square)!)
+```
+
+```text output
+1.5 2.0
+46
+30
+```
+
+C's own `qsort` takes a callback with `Pointer`s to the elements:
+`callback Compare(a: Pointer, b: Pointer) -> Int32` and `fun sort(base:
+Pointer, count: Size, width: Size, compare: Compare) = "qsort"`.
+
 ## Order and threads
 
 Destrier runs code as soon as its inputs are ready. Calls into one library
@@ -164,6 +247,12 @@ soon as their arguments exist, on any thread, in any order. Declare a function
 `pure` only when it neither changes nor reads anything another call can change.
 A function that reads memory through a pointer is not pure, since a later
 call may free it.
+
+Calls into two different blocks are not ordered with each other. Declare the
+functions that share memory in one block: `malloc` and `free` from C's library
+declared beside the functions that read the memory (any block may name a
+function of the C library), so that a `free` never runs before a read written
+above it.
 
 A handle's release function runs when the handle is no longer used, wherever
 that is: it is not ordered with the library's other calls.

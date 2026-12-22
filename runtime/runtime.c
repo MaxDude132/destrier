@@ -4292,6 +4292,54 @@ typedef struct List {
     _Alignas(8) char data[];  // at byte 32 on 32- and 64-bit targets alike
 } List;
 
+// A C array copied from a list of numbers (`List<Int32>` in a declaration):
+// of C integers of type `kind`, or of `float` (9) or `double` (10), in
+// memory the caller frees after the call. A number the type cannot hold
+// fails the call.
+bool destrier_foreign_array(List *list, int64_t kind, void **out, String **failure) {
+    int64_t length = list != NULL ? list->length : 0;
+    static const size_t sizes[] = {1, 2, 4, 8, 1, 2, 4, 8, sizeof(size_t), sizeof(float), 8};
+    size_t size = sizes[kind];
+    char *array = malloc(length > 0 ? (size_t)length * size : 1);
+    if (array == NULL) {
+        *failure = string_from_c("out of memory for the C array");
+        return false;
+    }
+    for (int64_t index = 0; index < length; index++) {
+        char *element = list->data + index * 8;
+        char *slot = array + index * (int64_t)size;
+        if (kind >= 9) {
+            double value;
+            memcpy(&value, element, 8);
+            if (kind == 9) {
+                float single = (float)value;
+                memcpy(slot, &single, sizeof single);
+            } else {
+                memcpy(slot, &value, 8);
+            }
+            continue;
+        }
+        int64_t word;
+        memcpy(&word, element, 8);
+        uint64_t bits;
+        if (!destrier_foreign_integer(word, kind, &bits, failure)) {
+            free(array);
+            return false;
+        }
+        // The low bytes, on the little-endian targets the runtime builds for.
+        memcpy(slot, &bits, size);
+    }
+    *out = array;
+    return true;
+}
+
+// Frees a C array made by `destrier_foreign_array` (its program may have
+// a C function of its own named `free`).
+void destrier_foreign_array_free(void *array) {
+    free(array);
+}
+
+
 // Retains the value in `slot` (of the type `info` describes), without a
 // call for the types the runtime knows.
 static inline void slot_retain(const TypeInfo *info, void *slot) {
