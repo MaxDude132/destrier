@@ -170,6 +170,7 @@ pub fn generate_for<'ctx, 'program>(
     let mut generator = Generator::new(context, program, checked, graph);
     generator.source = source;
     generator.windowless = windowless;
+    generator.threads = threads;
     if let Some(split) = &split {
         generator.split_gates = split.gates.clone();
     }
@@ -284,6 +285,16 @@ enum Counted<'ctx> {
     Int(IntValue<'ctx>),
 }
 
+/// A resource of a `with` block being compiled.
+struct Closing<'ctx> {
+    /// The call of its `close()`.
+    close: crate::syntax::Expression,
+    /// The atomic blocks open around it.
+    depth: usize,
+    /// What the runtime knows it by (`destrier_with_open`).
+    opened: Option<BasicValueEnum<'ctx>>,
+}
+
 struct FunctionState<'ctx> {
     function: FunctionValue<'ctx>,
     scopes: Vec<Vec<Local<'ctx>>>,
@@ -312,7 +323,7 @@ struct FunctionState<'ctx> {
     /// The `close()` calls of the `with` blocks open at this point, the
     /// outermost first, each with the number of `atomic` blocks around it in
     /// this function: an early exit runs them before leaving.
-    closing: Vec<(crate::syntax::Expression, usize)>,
+    closing: Vec<Closing<'ctx>>,
 }
 
 pub struct Generator<'ctx, 'program> {
@@ -330,6 +341,8 @@ pub struct Generator<'ctx, 'program> {
     /// Compiling for the browser or a page's renderer: `ui`'s desktop part
     /// is left out.
     windowless: bool,
+    /// Whether the program has threads and gets signals: not a page.
+    threads: bool,
     split_profiles: HashMap<Span, PointerValue<'ctx>>,
     /// Set while compiling the copy of a function where split statements
     /// run as written: their condition is `false`.
@@ -560,6 +573,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             source: None,
             split_gates: HashMap::default(),
             windowless: false,
+            threads: true,
             split_profiles: HashMap::default(),
             plain_statements: false,
             type_arguments: Vec::new(),
@@ -1619,6 +1633,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .context
                 .i64_type()
                 .fn_type(&[i64_type, i64_type], false),
+            "destrier_with_open" => pointer_return.fn_type(&[pointer, pointer, i64_type], false),
+            "destrier_with_closing" | "destrier_with_closed" => void.fn_type(&[pointer], false),
             "destrier_run_block" => self.context.i32_type().fn_type(&[pointer, pointer], false),
             "destrier_split_wanted" => self.context.i32_type().fn_type(&[pointer], false),
             "destrier_release_edges" => void.fn_type(

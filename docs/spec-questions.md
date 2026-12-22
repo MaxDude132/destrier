@@ -2258,3 +2258,10 @@ Build step 5 (the thread pool) needed these.
     - **Tests:** `widget_routes_are_rendered_ahead` in `tests/browser.rs`.
 
 305. **`dst` finds a clang that can link a page (issue #356).** On Ubuntu 26.04 `clang` is version 21, and the documented `libclang-rt-18-dev-wasm32` serves only clang 18: `dst` took the first and its link failed. Built on 2026-12-22: `dst` takes the first of `clang`, `clang-24` ... `clang-17` that has the WebAssembly runtime library; the documentation and the error name packages of one version; and a link that fails for that library names the package of that clang. CI builds a page with only the documented packages.
+
+306. **`with` blocks close when the program is stopped (issue #355).** Ctrl-C and SIGTERM ended the program without closing anything, so a `temporary_folder()` stayed on the disk; and so did `exit` and a panic. Built on 2026-12-22 (`destrier_with_open` in runtime.c):
+    - **A signal** (Ctrl-C, SIGTERM, SIGHUP; Ctrl-C, Ctrl-Break and the console closing on Windows) closes every open resource, the last opened first, then ends the program as stopped by that signal (a shell sees 130, 143 or 129). A second one ends it at once. Closes already running have 10 seconds to finish. The other threads go on meanwhile, up to the end of their `with`. A signal the program ignores, or that `Server.serve` handles, is left alone. The handlers are only there in a program that opened a resource.
+    - **`exit` and a panic** close too, on the thread that leaves, before the program ends (or before the server answers 500). A failure or a panic of `close()` is dropped there, and an atomic block being left does not hold back what `close()` does.
+    - **`dst run`** waits for the program it runs on Ctrl-C, and ends with 130.
+    - **Not done:** a way for a program to ask whether it was interrupted (the issue's second idea): nothing needs it once the blocks close.
+    - **Tests:** `exit_and_panic_close_what_with_opened` and `a_signal_closes_what_with_opened` in `tests/commands.rs`.

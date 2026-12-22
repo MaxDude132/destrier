@@ -194,5 +194,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | `dst format` keeps comments between the items of a list or a call | 2026-12-22 | [item 303](spec-questions.md#item-303) |
 | A page of widgets is rendered ahead whatever it imports from `ui` | 2026-12-22 | [item 304](spec-questions.md#item-304) |
 | `dst` takes a clang that has the WebAssembly runtime library | 2026-12-22 | [item 305](spec-questions.md#item-305) |
+| Ctrl-C, SIGTERM, `exit` and a panic close what `with` blocks opened | 2026-12-22 | [item 306](spec-questions.md#item-306) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

@@ -247,6 +247,20 @@ fn coverage_command(arguments: &[String]) -> ExitCode {
     run_with(std::iter::once("run".to_string()).chain(rest).collect())
 }
 
+/// Whether Ctrl-C (SIGINT) ended the program.
+fn interrupted(status: &std::process::ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal() == Some(2)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        false
+    }
+}
+
 /// Makes `dst` ignore Ctrl-C (SIGINT) while `child` runs, and the child
 /// take it as usual.
 #[cfg(not(unix))]
@@ -266,7 +280,9 @@ fn ignore_interrupts(child: &mut std::process::Command) {
     // SAFETY: `signal` with the default and ignore dispositions; in the
     // child, between fork and exec, it is async-signal-safe.
     unsafe {
-        signal(SIGINT, IGNORE);
+        if signal(SIGINT, IGNORE) == IGNORE {
+            return; // started to run in the background: so is the program
+        }
         child.pre_exec(|| {
             signal(SIGINT, DEFAULT);
             Ok(())
@@ -929,10 +945,10 @@ fn run_with(mut arguments: Vec<String>) -> ExitCode {
             let covering = destrier::probes::mode() == Some(destrier::probes::Mode::Coverage);
             if covering {
                 child.env("DESTRIER_COVERAGE_FILE", &counts);
-                // Ctrl-C stops the program (a server ends and writes its
-                // counters), not `dst`, which then reports them.
-                ignore_interrupts(&mut child);
             }
+            // Ctrl-C stops the program, not `dst`: a server ends, `with`
+            // blocks close, counters are written. `dst` then reports them.
+            ignore_interrupts(&mut child);
             let status = child.status();
             if covering
                 && status.is_ok()
@@ -953,6 +969,7 @@ fn run_with(mut arguments: Vec<String>) -> ExitCode {
                         ExitCode::FAILURE
                     }
                     Some(code) => ExitCode::from(code as u8),
+                    None if interrupted(&status) => ExitCode::from(130),
                     None => {
                         eprintln!("error: the program was stopped by a signal");
                         ExitCode::FAILURE

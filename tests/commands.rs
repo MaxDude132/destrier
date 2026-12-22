@@ -94,3 +94,94 @@ fn each_command_prints_its_own_help() {
     assert!(text(&unknown.stderr).contains("unknown command `frobnicate`"));
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// A door and a temporary folder, open in `with` blocks while `then` runs.
+fn with_program(then: &str) -> String {
+    format!(
+        r#"from files import temporary_folder, write_file
+from system import exit
+from time import sleep, Duration
+
+class Door {{
+    name: String
+
+    fun close() -> Unit {{ print("closed {{self.name}}") }}
+}}
+
+fun leave(code: Int) -> Unit {{ exit(code) }}
+
+fun work() -> Unit ! FileError {{
+    with first = Door("first"), second = Door("second") {{
+        with folder = temporary_folder()! {{
+            write_file(folder.file("a.txt"), "x")!
+            print(folder.path)
+            {then}
+        }}!
+    }}
+}}
+work()!
+"#
+    )
+}
+
+/// What the program printed: its folder is gone, and both doors closed.
+fn closed_everything(printed: &str) {
+    let lines: Vec<&str> = printed.lines().collect();
+    assert_eq!(lines[1..], ["closed second", "closed first"], "{printed}");
+    assert!(!Path::new(lines[0]).exists(), "{} is left", lines[0]);
+}
+
+#[test]
+fn exit_and_panic_close_what_with_opened() {
+    let work = project("with-exit");
+    for (then, code) in [("leave(3)", 3), ("panic(\"boom\")", 101)] {
+        std::fs::write(work.join("w.dst"), with_program(then)).unwrap();
+        let ran = dst(&work, &["run", "w.dst"]);
+        assert_eq!(ran.status.code(), Some(code), "{}", text(&ran.stderr));
+        closed_everything(&text(&ran.stdout));
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_signal_closes_what_with_opened() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::os::unix::process::ExitStatusExt;
+    let work = project("with-signal");
+    std::fs::write(
+        work.join("w.dst"),
+        // `print` to a pipe is held back; `eprint` is not.
+        with_program("eprint(\"ready\")\n            sleep(Duration.of_seconds(60))"),
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "w.dst"]);
+    assert!(built.status.success(), "{}", text(&built.stderr));
+    for (name, number) in [("TERM", 15), ("HUP", 1)] {
+        let mut program = Command::new(work.join("w"))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("the program runs");
+        let mut ready = String::new();
+        BufReader::new(program.stderr.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready.trim(), "ready");
+        let sent = Command::new("kill")
+            .args(["-s", name, &program.id().to_string()])
+            .status()
+            .expect("kill runs");
+        assert!(sent.success());
+        let mut printed = String::new();
+        program
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut printed)
+            .unwrap();
+        assert_eq!(program.wait().unwrap().signal(), Some(number));
+        closed_everything(&printed);
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}

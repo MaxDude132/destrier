@@ -1,10 +1,13 @@
 //! Statements and expressions.
 
 use super::types::CType;
-use super::{CodegenError, Generator, Result, Returns, Value};
+use super::{Closing, CodegenError, Generator, Result, Returns, Value};
 use crate::source::Span;
 use crate::syntax::*;
+use inkwell::AddressSpace;
 use inkwell::basic_block::BasicBlock;
+use inkwell::module::Linkage;
+use inkwell::types::BasicType;
 use inkwell::values::{BasicValueEnum, IntValue, PointerValue};
 use inkwell::{FloatPredicate, IntPredicate};
 use std::rc::Rc;
@@ -2303,11 +2306,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let closing = std::mem::take(&mut self.state().closing);
         let mut closed = 0;
         let result = (|| {
-            for (close, depth) in closing.iter().rev() {
-                if !which(*depth) {
+            for resource in closing.iter().rev() {
+                if !which(resource.depth) {
                     continue;
                 }
-                let value = self.lower(close)?;
+                let value = self.close_resource(resource)?;
                 self.discard(value)?;
                 closed += 1;
             }
@@ -2315,6 +2318,67 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         })();
         self.state().closing = closing;
         result.map(|_| closed)
+    }
+
+    /// Runs the `close()` of one resource, which the runtime no longer has to
+    /// do.
+    fn close_resource(&mut self, resource: &Closing<'ctx>) -> Result<Value<'ctx>> {
+        let Some(opened) = resource.opened else {
+            return self.lower(&resource.close);
+        };
+        self.call_runtime("destrier_with_closing", &[opened])?;
+        let value = self.lower(&resource.close)?;
+        self.call_runtime("destrier_with_closed", &[opened])?;
+        Ok(value)
+    }
+
+    /// Tells the runtime about an open resource, bound to `name`, with a
+    /// function that closes it: for a panic, `exit` or a signal, which leave
+    /// the block without its code (runtime.c). Gives what the runtime calls
+    /// it by, or `None` in a page, which nothing stops that way.
+    fn watch_resource(
+        &mut self,
+        name: &str,
+        value: BasicValueEnum<'ctx>,
+        ty: &CType,
+        close: &Expression,
+    ) -> Result<Option<BasicValueEnum<'ctx>>> {
+        if !self.threads {
+            return Ok(None);
+        }
+        let pointer = self.context.ptr_type(AddressSpace::default());
+        let function_name = self.fresh("with.close");
+        let function = self.module.add_function(
+            &function_name,
+            self.context.void_type().fn_type(&[pointer.into()], false),
+            Some(Linkage::Internal),
+        );
+        let llvm_type = self.llvm_type(ty);
+        let returns = Returns::Known(CType::Unit);
+        self.with_function(function, returns, |this| {
+            let slot = function.get_nth_param(0).expect("the value");
+            let held = this
+                .builder
+                .build_load(llvm_type, slot.into_pointer_value(), name)?;
+            this.push_scope();
+            this.bind(name, held, ty.clone(), false);
+            let closed = this.lower(close)?;
+            this.discard(closed)?;
+            this.pop_scope()?;
+            this.builder.build_return(None)?;
+            Ok(())
+        })?;
+        let slot = self.entry_alloca(ty)?;
+        self.builder.build_store(slot, value)?;
+        let size = llvm_type.size_of().expect("sized type");
+        self.call_runtime(
+            "destrier_with_open",
+            &[
+                function.as_global_value().as_pointer_value().into(),
+                slot.into(),
+                size.into(),
+            ],
+        )
     }
 
     /// `with name = value, ... { body }`: binds each resource, runs the block
@@ -2338,9 +2402,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             if value.ty == CType::Never {
                 break;
             }
-            self.bind(&binding.name.name, value.value, value.ty, true);
+            self.bind(&binding.name.name, value.value, value.ty.clone(), true);
+            let opened_as =
+                self.watch_resource(&binding.name.name, value.value, &value.ty, &binding.close)?;
             let depth = self.state().atomic_depth;
-            self.state().closing.push((binding.close.clone(), depth));
+            self.state().closing.push(Closing {
+                close: binding.close.clone(),
+                depth,
+                opened: opened_as,
+            });
             opened += 1;
         }
         if opened < bindings.len() {
@@ -2355,15 +2425,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // The resources are closed after the block's last call.
         self.state().tail = false;
         let value = self.lower_block(body, used);
-        self.state().closing.truncate(open);
+        let resources = self.state().closing.split_off(open);
         let value = value?;
         if value.ty == CType::Never {
             self.pop_scope()?;
             return Ok(value);
         }
         let mut closes = Vec::new();
-        for binding in bindings.iter().rev() {
-            closes.push(self.lower(&binding.close)?);
+        for resource in resources.iter().rev() {
+            closes.push(self.close_resource(resource)?);
         }
         self.pop_scope()?;
         let failing: Vec<CType> = closes

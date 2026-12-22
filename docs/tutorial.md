@@ -1100,6 +1100,7 @@ Any value with a `close()` method can be used, as with every shape in Destrier; 
 
 - **Close waits for the block, nothing else does.** The lines of the block still run as soon as their inputs exist, in parallel when they can. Only `close()` waits, until every line of the block is done.
 - **Early exits close too.** When a `!`, `?`, `return` or `fail` leaves the function from inside the block, the resources are closed first, then the function leaves.
+- **So do a panic, `exit` and Ctrl-C.** What the block opened is closed before the program ends, the last opened first. A program stopped with Ctrl-C, `kill` (SIGTERM) or by its terminal closing still ends as stopped by that signal, once everything is closed; a second Ctrl-C ends it at once. In a server, a request that panics closes what it opened.
 - **A resource that fails to open never enters the block.** Open it with `!` (or `?`): `with connection = connect(server)!`. A value that may be absent or a failure is refused, so the block never sees a half-open resource.
 - **Several resources** are written `with a = open_a()!, b = open_b(a)! { ... }`. They open left to right and close in the reverse order. When `b` fails to open, `a` is still closed.
 - **When closing can fail**, `close()` returns `Unit ! E` and the `with` gives `T ! E`: pass it up with `!` (`with c = connect()! { ... }!`) or match it. When the block itself fails, its failure is the one you get. (On an early exit the exit wins, and a failure of `close()` is dropped.)

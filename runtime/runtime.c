@@ -465,7 +465,10 @@ __attribute__((unused)) static void program_library_folders(char *folders, size_
 }
 #endif
 
+static void with_close_all(void);
+
 int32_t destrier_finish(void) {
+    with_close_all();
     fflush(stdout);
     print_statistics();
     // What stores hold lives until the end, and is not a leak.
@@ -531,11 +534,20 @@ static bool is_exit(const char *message) {
     return message != NULL && strncmp(message, EXIT_MARK, strlen(EXIT_MARK)) == 0;
 }
 
+#ifndef DESTRIER_WEB
+static void with_abandon(char *above);
+static void with_close_all(void);
+#else
+// A page opens nothing that outlives it.
+static void with_close_all(void) {}
+#endif
+
 // Stops the program with the code an `exit` message carries. Open atomic
 // groups are dropped: their held output is never written, staged files are
 // removed at exit, and their transactions end with the connections.
 static _Noreturn void finish_exit(const char *message) {
     int code = atoi(message + strlen(EXIT_MARK));
+    with_close_all();
     fflush(stdout);
     fflush(stderr);
     print_statistics();
@@ -556,6 +568,9 @@ static _Noreturn void raise_panic(char *message) {
     destrier_web_panic(message, (int32_t)strlen(message));
 #endif
     if (boundary != NULL) {
+#ifndef DESTRIER_WEB
+        with_abandon((char *)boundary);
+#endif
         panic_message = message;
         stays_here = boundary->stays;
         siglongjmp(boundary->jump, 1);
@@ -563,6 +578,7 @@ static _Noreturn void raise_panic(char *message) {
     if (is_exit(message)) {
         finish_exit(message);
     }
+    with_close_all();
     fflush(stdout);
     fprintf(stderr, "panic: %s\n", message);
     print_statistics();
@@ -599,6 +615,7 @@ String *destrier_string_new(const char *bytes, int64_t length);
 
 // A failure passed up at the top level of the script: print it and stop.
 _Noreturn void destrier_script_failed(String *message) {
+    with_close_all();
     fflush(stdout);
     fprintf(stderr, "error: %s\n", message->bytes);
     print_statistics();
@@ -2874,6 +2891,298 @@ static void remove_temporaries(void) {
     temporary_count = 0;
     pthread_mutex_unlock(&temporaries_lock);
 }
+
+#ifndef DESTRIER_WEB
+// ----- Resources open in `with` blocks -----------------------------------------------
+//
+// The code of a `with` closes its resources when the block ends or is left.
+// They are also kept in a list here, for the ways out that skip that code
+// (spec item 306): a panic, `exit`, and a signal that stops the program
+// (Ctrl-C, SIGTERM, a terminal that closes). Whoever takes a resource from
+// the list closes it, once.
+//
+// A signal wakes a thread that waits for one from the first `with` on: it
+// closes what is open, the last opened first, and lets the signal end the
+// program as it would have. The other threads go on meanwhile, but one that
+// comes to the end of a `with`, or of the program, waits there for the end.
+
+typedef struct With {
+    struct With *outer;  // opened before
+    pthread_t thread;
+    char *frame;  // about where the `with` is on its thread's stack
+    void (*close)(void *value);
+    bool closing;  // by the code of the `with` itself
+    _Alignas(16) char value[];
+} With;
+
+// How long the end of the program waits for the closes already running.
+#define WITH_CLOSE_SECONDS 10
+
+static void prepare_thread_stack(void);
+
+static pthread_mutex_t with_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t with_changed = PTHREAD_COND_INITIALIZER;
+static With *with_last = NULL;
+static _Atomic bool with_leaving;
+static bool with_watching = false;
+// The thread that closes everything runs `close` functions, which may hold
+// `with` blocks of their own.
+static _Thread_local bool with_leaver;
+
+static _Noreturn void with_wait_for_end(void) {
+    for (;;) {
+        sleep(1000);
+    }
+}
+
+// Called with the lock.
+static void with_unlink(With *entry) {
+    With **place = &with_last;
+    while (*place != entry) {
+        place = &(*place)->outer;
+    }
+    *place = entry->outer;
+}
+
+// Closes a resource taken from the list. What was going on is over: its
+// atomic group does not hold the effects of `close`, and a panic in it
+// changes nothing.
+static void with_run_close(With *entry) {
+    Group *group = current_group;
+    Boundary here;
+    here.outer = boundary;
+    here.stays = stays_here;
+    current_group = NULL;
+    if (sigsetjmp(here.jump, 0) == 0) {
+        boundary = &here;
+        entry->close(entry->value);
+    } else {
+        free(panic_message);
+        panic_message = NULL;
+    }
+    boundary = here.outer;
+    current_group = group;
+    free(entry);
+}
+
+// A panic leaves the frames of this thread below `above`: closes what their
+// `with` blocks opened, before their values are gone.
+static void with_abandon(char *above) {
+    for (;;) {
+        pthread_mutex_lock(&with_lock);
+        With *entry = with_last;
+        while (entry != NULL &&
+               !(pthread_equal(entry->thread, pthread_self()) && entry->frame < above)) {
+            entry = entry->outer;
+        }
+        if (entry == NULL) {
+            pthread_mutex_unlock(&with_lock);
+            return;
+        }
+        if (atomic_load(&with_leaving) && !with_leaver) {
+            pthread_mutex_unlock(&with_lock);
+            with_wait_for_end();
+        }
+        with_unlink(entry);
+        pthread_mutex_unlock(&with_lock);
+        if (entry->closing) {
+            free(entry);
+        } else {
+            with_run_close(entry);
+        }
+    }
+}
+
+// The program ends: closes everything still open. A thread that comes here
+// while another one does it waits for the end.
+static void with_close_all(void) {
+    if (with_leaver) {
+        return;
+    }
+    if (atomic_exchange(&with_leaving, true)) {
+        with_wait_for_end();
+    }
+    with_leaver = true;
+    struct timespec limit;
+    clock_gettime(CLOCK_REALTIME, &limit);
+    limit.tv_sec += WITH_CLOSE_SECONDS;
+    pthread_mutex_lock(&with_lock);
+    for (;;) {
+        With *entry = with_last;
+        while (entry != NULL && entry->closing) {
+            entry = entry->outer;
+        }
+        if (entry != NULL) {
+            with_unlink(entry);
+            pthread_mutex_unlock(&with_lock);
+            with_run_close(entry);
+            pthread_mutex_lock(&with_lock);
+            continue;
+        }
+        // Closes that other threads are in the middle of.
+        entry = with_last;
+        while (entry != NULL && pthread_equal(entry->thread, pthread_self())) {
+            entry = entry->outer;
+        }
+        if (entry == NULL || pthread_cond_timedwait(&with_changed, &with_lock, &limit) != 0) {
+            break;
+        }
+    }
+    pthread_mutex_unlock(&with_lock);
+}
+
+static void *with_leave(void *signalled) {
+    (void)signalled;
+    // This thread counts references while others may be counting them
+    // without atomic steps: they stop doing so, and what they had begun is
+    // done a moment later.
+    destrier_sharing_forever();
+    struct timespec moment = {0, 2000000};
+    nanosleep(&moment, NULL);
+    serial_thread = true;
+    with_close_all();
+    return NULL;
+}
+
+#ifdef DESTRIER_WINDOWS
+static BOOL WINAPI with_console(DWORD event) {
+    (void)event;
+    static _Atomic bool once;
+    if (!atomic_exchange(&once, true) && !atomic_load(&with_leaving)) {
+        // Windows calls this on a small thread of its own.
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, with_leave, NULL) == 0) {
+            pthread_join(thread, NULL);
+        }
+        remove_temporaries();
+    }
+    return FALSE;  // and so the program ends
+}
+
+static void with_watch(void) {
+    SetConsoleCtrlHandler(with_console, TRUE);
+}
+#else
+static const int with_signals[] = {SIGINT, SIGTERM, SIGHUP};
+#define WITH_SIGNALS (sizeof with_signals / sizeof with_signals[0])
+static int with_pipe[2] = {-1, -1};
+
+static void with_signal(int signal) {
+    int problem = errno;
+    // A second one ends the program at once.
+    struct sigaction usual;
+    memset(&usual, 0, sizeof usual);
+    usual.sa_handler = SIG_DFL;
+    for (size_t index = 0; index < WITH_SIGNALS; index++) {
+        sigaction(with_signals[index], &usual, NULL);
+    }
+    unsigned char byte = (unsigned char)signal;
+    ssize_t written = write(with_pipe[1], &byte, 1);
+    (void)written;
+    errno = problem;
+}
+
+static void *with_watch_main(void *argument) {
+    (void)argument;
+    sigset_t all;
+    sigfillset(&all);
+    sigdelset(&all, SIGSEGV);
+    sigdelset(&all, SIGBUS);
+    pthread_sigmask(SIG_BLOCK, &all, NULL);
+    unsigned char signal = 0;
+    while (read(with_pipe[0], &signal, 1) != 1) {
+        if (errno != EINTR) {
+            return NULL;
+        }
+    }
+    prepare_thread_stack();
+    with_leave(NULL);
+    // Unless a thread is stuck writing.
+    if (ftrylockfile(stdout) == 0) {
+        fflush(stdout);
+        funlockfile(stdout);
+    }
+    remove_temporaries();
+    kill(getpid(), signal);
+    sleep(1);
+    _exit(128 + signal);
+}
+
+// Called with the lock, by the first `with`. A signal the program ignores
+// or handles already (a server, an app's window) is left alone.
+static void with_watch(void) {
+    if (pipe(with_pipe) != 0) {
+        return;
+    }
+    fcntl(with_pipe[0], F_SETFD, FD_CLOEXEC);
+    fcntl(with_pipe[1], F_SETFD, FD_CLOEXEC);
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attributes, (size_t)8 * 1024 * 1024);
+    pthread_t thread;
+    int failed = pthread_create(&thread, &attributes, with_watch_main, NULL);
+    pthread_attr_destroy(&attributes);
+    if (failed != 0) {
+        return;
+    }
+    for (size_t index = 0; index < WITH_SIGNALS; index++) {
+        struct sigaction action;
+        if (sigaction(with_signals[index], NULL, &action) == 0 &&
+            (action.sa_flags & SA_SIGINFO) == 0 && action.sa_handler == SIG_DFL) {
+            memset(&action, 0, sizeof action);
+            action.sa_handler = with_signal;
+            action.sa_flags = SA_RESTART;
+            sigemptyset(&action.sa_mask);
+            sigaction(with_signals[index], &action, NULL);
+        }
+    }
+}
+#endif
+
+// A `with` opened a resource: `close` closes the value of `size` bytes at
+// `value`, which the block holds until it is closed.
+void *destrier_with_open(void (*close)(void *), const void *value, int64_t size) {
+    With *entry = allocate_bytes(sizeof(With) + (size_t)size);
+    entry->thread = pthread_self();
+    entry->frame = (char *)__builtin_frame_address(0);
+    entry->close = close;
+    entry->closing = false;
+    memcpy(entry->value, value, (size_t)size);
+    pthread_mutex_lock(&with_lock);
+    if (!with_watching) {
+        with_watching = true;
+        with_watch();
+    }
+    entry->outer = with_last;
+    with_last = entry;
+    pthread_mutex_unlock(&with_lock);
+    return entry;
+}
+
+// The `with` is about to close the resource itself.
+void destrier_with_closing(void *opened) {
+    With *entry = opened;
+    pthread_mutex_lock(&with_lock);
+    bool taken = atomic_load(&with_leaving) && !with_leaver;
+    if (!taken) {
+        entry->closing = true;
+    }
+    pthread_mutex_unlock(&with_lock);
+    if (taken) {
+        with_wait_for_end();
+    }
+}
+
+void destrier_with_closed(void *opened) {
+    With *entry = opened;
+    pthread_mutex_lock(&with_lock);
+    with_unlink(entry);
+    pthread_cond_broadcast(&with_changed);
+    pthread_mutex_unlock(&with_lock);
+    free(entry);
+}
+#endif
 
 static Staged *find_staged(Group *group, const char *normalized) {
     for (; group != NULL; group = group->parent) {
