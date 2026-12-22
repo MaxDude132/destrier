@@ -36,7 +36,9 @@ from time import Instant
 from device import Preferences,
     preferences_read,
     Haptic,
+    Shared,
     SharedFile,
+    shared_as,
     Position,
     PositionError,
     Photo,
@@ -2824,7 +2826,11 @@ enum Command<M> {
     // Adds a font to the page, from its file's bytes (a `ui` theme's).
     Font { family: String, source: Bytes, weight: Int, italic: Bool }
     // Opens the share sheet (see `share`).
-    Share { text: String, title: String, files: List<SharedFile> }
+    Share { text: String, title: String, files: List<SharedFile>, done: ((Shared) -> M)? }
+    // Whether the share sheet takes files (see `can_share_files`).
+    ShareFiles { done: (Bool) -> M }
+    // Puts text on the clipboard (see `copy_text`).
+    CopyText { text: String, done: ((Bool) -> M)? }
     // Keeps, reads or forgets a secret (see `save_secret`).
     SaveSecret { key: String, value: String }
     LoadSecret { key: String, done: (String?) -> M }
@@ -3041,9 +3047,29 @@ fun haptic<M>(feel: Haptic) -> Command<M> {
 // Opens the share sheet with `text`, `title` and `files` (see `graphics`'s
 // `share`): the browser's where it has one (`navigator.share`: Safari,
 // Chrome on Android and Windows), in answer to a click or a tap; else
-// `text` is copied to the clipboard.
-fun share<M>(text: String = "", title: String = "", files: List<SharedFile> = []) -> Command<M> {
-    Command.Share(text, title, files)
+// `text` is copied to the clipboard. `done` is sent which of these it did
+// (see `device`'s `Shared`): a page can then say "Link copied".
+fun share<M>(
+    text: String = "",
+    title: String = "",
+    files: List<SharedFile> = [],
+    done: ((Shared) -> M)? = none,
+) -> Command<M> {
+    Command.Share(text, title, files, done)
+}
+
+// Whether `share` can send files here: `done(true)` on phones and in
+// browsers whose share sheet takes them. Ask before showing a button that
+// shares a file; `save_file` works where this is false.
+fun can_share_files<M>(done: (Bool) -> M) -> Command<M> {
+    Command.ShareFiles(done)
+}
+
+// Puts `text` on the clipboard: `done(true)`, or `done(false)` when the
+// browser refuses (it allows it in answer to a click or a tap, on a page
+// served over HTTPS).
+fun copy_text<M>(text: String, done: ((Bool) -> M)? = none) -> Command<M> {
+    Command.CopyText(text, done)
 }
 
 // Keeps `value` as a secret under `key` (see `graphics`'s `save_secret`).
@@ -3224,6 +3250,10 @@ class Location {
     route: String = ""
     // The route's `{name}` values: `"slug" -> "hello"`.
     params: Map<String, String> = Map()
+    // The page's own address, without a path: `https://example.com`, so
+    // that `location.origin + location.url()` is a link to give away.
+    // Empty in a window, and while a page is rendered ahead.
+    origin: String = ""
 
     // The location as a URL: `/blog/hello?tab=2#top`.
     fun url() -> String {
@@ -3848,7 +3878,9 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
     if kind == "start" || kind == "url" {
         // The page's URL, as the script gives it (a new one: a link,
         // `go`, Back or Forward).
-        at = locate(running.page.routes, rest.get(0) ?? "/")
+        at = locate(running.page.routes, rest.get(0) ?? "/").with(
+            origin = rest.get(1) ?? running.location.origin,
+        )
         moved = running.with(location = at)
         first = if kind == "start" { running.page.run } else { [] }
         return match running.page.opened {
@@ -3996,6 +4028,18 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
             Command.Notifications { done, .. } => done(rest.get(0) ?? "" == "1")
             _ => none
         }
+        "shared" => match running.waiting.get(number) {
+            Command.Share { done, .. } => done? { done(shared_as(rest.get(0) ?? "")) } else { none }
+            _ => none
+        }
+        "share_files" => match running.waiting.get(number) {
+            Command.ShareFiles { done } => done(rest.get(0) ?? "" == "1")
+            _ => none
+        }
+        "copied" => match running.waiting.get(number) {
+            Command.CopyText { done, .. } => done? { done(rest.get(0) ?? "" == "1") } else { none }
+            _ => none
+        }
         "position" => match running.waiting.get(number) {
             Command.Locate { done, .. } => done(located(rest))
             _ => none
@@ -4037,6 +4081,9 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
         kind == "pointer_lock" ||
         kind == "preferences" ||
         kind == "notifications" ||
+        kind == "shared" ||
+        kind == "share_files" ||
+        kind == "copied" ||
         kind == "opened_files" ||
         kind == "saved_file" ||
         kind == "position" ||
@@ -4319,7 +4366,11 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
         Command.Feel { haptic } => object(
             ["do" -> text_json("haptic"), "feel" -> text_json(haptic_name(haptic))],
         )
-        Command.Share { text, title, files } => {
+        Command.ShareFiles => object(["do" -> text_json("share_files"), "id" -> number])
+        Command.CopyText { text, .. } => object(
+            ["do" -> text_json("copy_text"), "id" -> number, "text" -> text_json(text)],
+        )
+        Command.Share { text, title, files, .. } => {
             fun file_json(each: SharedFile) -> Json {
                 object(
                     [
@@ -4332,6 +4383,7 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
             object(
                 [
                     "do" -> text_json("share"),
+                    "id" -> number,
                     "text" -> text_json(text),
                     "title" -> text_json(title),
                     "files" -> array_json(files.map(file_json)),

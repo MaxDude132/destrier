@@ -19,6 +19,16 @@
 // page make sound only after the person clicks or presses a key: sounds
 // started before that wait for it.
 
+// What sound is to an app (see `sound_role`).
+enum SoundRole {
+    // It goes with the rest, as in most games: an iPhone whose ring switch
+    // is on silent mutes it, and it mixes with the music of other apps.
+    Ambient
+    // It is what the person came for, as in a music player: the ring switch
+    // does not mute it.
+    Playback
+}
+
 // What `update` can ask of the speakers.
 enum SoundCommand {
     // Plays `file`. On a named channel it replaces what plays there; on
@@ -45,6 +55,8 @@ enum SoundCommand {
     Stop { channel: String, fade: Float }
     // Sets the volume of `channel` (`""`: of everything), 0 to 1.
     Volume { channel: String, level: Float }
+    // What sound is to the app (see `sound_role`).
+    Role { role: SoundRole }
 
     fun to_string() -> String {
         fun named(channel: String) -> String {
@@ -84,6 +96,10 @@ enum SoundCommand {
                 "stop all{faded(fade)}"
             } else {
                 "stop{named(channel)}{faded(fade)}"
+            }
+            SoundCommand.Role { role } => match role {
+                SoundRole.Ambient => "role ambient"
+                SoundRole.Playback => "role playback"
             }
             SoundCommand.Volume { channel, level } => if channel.is_empty() {
                 "volume {level}"
@@ -165,6 +181,18 @@ fun volume(level: Float, channel: String = "") -> SoundCommand {
     SoundCommand.Volume(channel, level)
 }
 
+// Says what sound is to the app, for a phone to treat it so. An iPhone or
+// an iPad whose ring switch is on silent mutes an app's sounds, and a
+// page's, unless they are `SoundRole.Playback`. Give it among the app's
+// first commands, before a sound plays:
+//
+//     App(player, view, update, run = [sound_role(SoundRole.Playback)])
+//
+// Elsewhere nothing mutes sounds that way, and it does nothing.
+fun sound_role(role: SoundRole) -> SoundCommand {
+    SoundCommand.Role(role)
+}
+
 // Does `commands` at once, in a program of its own (apps and pages do
 // their `update`'s commands themselves).
 fun perform(commands: List<SoundCommand>) -> () {
@@ -213,6 +241,29 @@ fun perform(commands: List<SoundCommand>) -> () {
                 done.files,
                 done.names.append(channel),
             )
+            SoundCommand.Role { role } => {
+                which = match role {
+                    SoundRole.Ambient => 0.0
+                    SoundRole.Playback => 1.0
+                }
+                Encoded(
+                    done.numbers +
+                        [
+                            5.0,
+                            0.0,
+                            done.names.length().to_float(),
+                            which,
+                            0.0,
+                            1.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                        ],
+                    done.files,
+                    done.names.append(""),
+                )
+            }
             // -1, and 2 for the pan: what stays.
             SoundCommand.Tune { channel, pitch, volume, pan, glide } => Encoded(
                 done.numbers +

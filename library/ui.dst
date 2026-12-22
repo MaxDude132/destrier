@@ -97,12 +97,15 @@ from browser import fullscreen,
     preferences,
     haptic,
     share,
+    can_share_files,
+    copy_text,
     save_secret,
     load_secret,
     remove_secret
 from browser import position, take_photo, pick_photo, ask_push
 from device import Preferences,
     Haptic,
+    Shared,
     SharedFile,
     Position,
     PositionError,
@@ -2739,7 +2742,16 @@ class WindowTest<S, M> {
         fun follow(sofar: WindowTest<S, M>, order: Order<Felt<M>>) -> WindowTest<S, M> {
             match order {
                 Order.Send { message } => sofar.felt(message)
-                Order.Copy { text } => sofar.with(clipboard = text)
+                Order.Copy { text, done } => {
+                    copied = sofar.with(clipboard = text)
+                    done? { copied.felt(done(true)) } else { copied }
+                }
+                Order.Share { text, done, .. } => {
+                    copied = if text == "" { sofar } else { sofar.with(clipboard = text) }
+                    what = if text == "" { Shared.Unavailable } else { Shared.Copied }
+                    done? { copied.felt(done(what)) } else { copied }
+                }
+                Order.ShareFiles { done } => sofar.felt(done(false))
                 Order.Paste { done } => sofar.felt(done(sofar.clipboard))
                 Order.Fullscreen { on, done } => sofar.with(fullscreen = on).felt(done(true))
                 Order.LockPointer { on, done } => sofar.with(pointer_locked = on).felt(done(true))
@@ -6447,10 +6459,10 @@ private fun field_key<S, M>(
             } else if letter == "a" {
                 stay(app, desk.with(caret = length, anchor = 0))
             } else if letter == "c" {
-                copied: Order<Felt<M>> = Order.Copy(value.slice(ends.first, ends.second))
+                copied: Order<Felt<M>> = clip_order(value.slice(ends.first, ends.second))
                 Moved(desk, [copied])
             } else if letter == "x" {
-                copied: Order<Felt<M>> = Order.Copy(value.slice(ends.first, ends.second))
+                copied: Order<Felt<M>> = clip_order(value.slice(ends.first, ends.second))
                 cut = edited(app, desk, hit, cut_out)
                 cut.with(run = [copied] + cut.run)
             } else if letter == "v" {
@@ -6577,7 +6589,13 @@ private fun obeyed<S, M>(
                 Order.Notifications(ask, felt_of_answer(done)),
             )
             Command.Feel { haptic } => with(Order.Feel(haptic))
-            Command.Share { text, title, files } => with(Order.Share(text, title, files))
+            Command.Share { text, title, files, done } => with(
+                Order.Share(text, title, files, done? { felt_of_shared(done) } else { none }),
+            )
+            Command.ShareFiles { done } => with(Order.ShareFiles(felt_of_answer(done)))
+            Command.CopyText { text, done } => with(
+                Order.Copy(text, done? { felt_of_answer(done) } else { none }),
+            )
             Command.SaveSecret { key, value } => with(Order.SaveSecret(key, value))
             Command.LoadSecret { key, done } => with(Order.LoadSecret(key, felt_of(done)))
             Command.RemoveSecret { key } => with(Order.RemoveSecret(key))
@@ -6670,6 +6688,19 @@ private fun felt_of_files<M>(done: (List<PickedFile>) -> M) -> (List<PickedFile>
 private fun felt_of_preferences<M>(done: (Preferences) -> M) -> (Preferences) -> Felt<M> {
     fun sent(value: Preferences) -> Felt<M> {
         Felt.Message(done(value))
+    }
+    sent
+}
+
+// Puts `text` on the clipboard, with nothing to tell the app.
+private fun clip_order<M>(text: String) -> Order<Felt<M>> {
+    unheard: ((Bool) -> Felt<M>)? = none
+    Order.Copy(text, unheard)
+}
+
+private fun felt_of_shared<M>(done: (Shared) -> M) -> (Shared) -> Felt<M> {
+    fun sent(what: Shared) -> Felt<M> {
+        Felt.Message(done(what))
     }
     sent
 }

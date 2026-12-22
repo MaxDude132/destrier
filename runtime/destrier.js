@@ -211,17 +211,41 @@ function addFont({ family, source, weight, italic }) {
 // `share`: the browser's share sheet (navigator.share) with the text, the
 // title and the files ({name, kind, bytes} in base64), the files left out
 // when it cannot share them; without a share sheet, the text is copied.
-function share(text, title, files) {
+// Resolves to what it did, as `shared_as` in library/device.dst reads it.
+async function share(text, title, files) {
   const nav = globalThis.navigator;
   const made = (files ?? []).map(({ name, kind, bytes }) => new File([bytesOf(bytes)], name, { type: kind }));
   const data = {};
   if (text !== "") data.text = text;
   if (title !== "") data.title = title;
   if (made.length > 0 && nav?.canShare?.({ files: made })) data.files = made;
-  if (nav?.share && (!nav.canShare || nav.canShare(data))) {
-    nav.share(data).catch(() => {});
-  } else if (text !== "") {
-    nav?.clipboard?.writeText(text).catch(() => {});
+  const some = data.text !== undefined || data.files !== undefined;
+  if (some && nav?.share && (!nav.canShare || nav.canShare(data))) {
+    try {
+      await nav.share(data);
+    } catch (problem) {
+      // (Closed without sharing: it did open.)
+      if (problem?.name !== "AbortError") return "unavailable";
+    }
+    return made.length > 0 && !data.files ? "text" : "opened";
+  }
+  return text !== "" && (await copyText(text)) ? "copied" : "unavailable";
+}
+
+// `can_share_files`: whether the share sheet takes files.
+function sharesFiles() {
+  const nav = globalThis.navigator;
+  if (!nav?.share || !nav.canShare || typeof File === "undefined") return false;
+  return nav.canShare({ files: [new File(["text"], "text.txt", { type: "text/plain" })] });
+}
+
+// `copy_text`: whether the browser let the text on the clipboard.
+async function copyText(text) {
+  try {
+    await globalThis.navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -1311,7 +1335,13 @@ function perform(command, send, replay, program) {
       addFont(command);
       break;
     case "share":
-      share(command.text, command.title, command.files);
+      share(command.text, command.title, command.files).then((what) => send(`shared ${command.id}\n${what}`));
+      break;
+    case "share_files":
+      queueMicrotask(() => send(`share_files ${command.id}\n${sharesFiles() ? 1 : 0}`));
+      break;
+    case "copy_text":
+      copyText(command.text).then((copied) => send(`copied ${command.id}\n${copied ? 1 : 0}`));
       break;
     case "save_secret":
       localStorage.setItem(SECRET + command.key, command.value);
@@ -2914,7 +2944,11 @@ async function runApp(program, memory, root, settings) {
         const [slot, strength, milliseconds] = key.split(" ").map(Number);
         gamepadState.rumble?.(slot, Math.min(1, Math.max(0, strength)), milliseconds);
       } else if (kind === "copy") {
-        navigator.clipboard?.writeText(key).catch(() => {});
+        copyText(key).then((copied) => {
+          if (number === 0) return;
+          send(`copied\n${number}\n${copied ? 1 : 0}`);
+          requestAnimationFrame(show);
+        });
       } else if (kind === "open_files") {
         // The extensions by ","; the value "1" for many.
         pickFiles(key === "" ? [] : key.split(","), value === "1").then((lines) => {
@@ -2969,8 +3003,17 @@ async function runApp(program, memory, root, settings) {
         const [name, type] = key.split("\n");
         sharing.push({ name, kind: type, bytes: value });
       } else if (kind === "share") {
-        share(value, key, sharing);
+        share(value, key, sharing).then((what) => {
+          if (number === 0) return;
+          send(`shared\n${number}\n${what}`);
+          requestAnimationFrame(show);
+        });
         sharing = [];
+      } else if (kind === "share_files") {
+        queueMicrotask(() => {
+          send(`share_files\n${number}\n${sharesFiles() ? 1 : 0}`);
+          requestAnimationFrame(show);
+        });
       } else if (kind === "save_secret") {
         localStorage.setItem(SECRET + key, value);
       } else if (kind === "remove_secret") {
@@ -3172,6 +3215,14 @@ function startSound(program, memory, page, sound) {
     }
   };
   sound.given = (numbers, file, fileLength, name, nameLength) => {
+    const asked = new DataView(memory().buffer, numbers, 80);
+    if (asked.getFloat64(0, true) === 5) {
+      // `sound_role`: Safari on an iPhone mutes a page's sounds with the
+      // ring switch, unless it says that they are what the page is for.
+      const session = globalThis.navigator?.audioSession;
+      if (session) session.type = asked.getFloat64(24, true) === 1 ? "playback" : "ambient";
+      return 1;
+    }
     if (!worklet) {
       if (context && context.state === "running") catchUp();
       return 0;
@@ -3647,7 +3698,9 @@ export async function run(url, root) {
     if (keysStopped(first, key)) happened.preventDefault();
     send(`event ${first.__destrier.keydown}\n${key}`);
   });
-  send(`start\n${programUrl(new URL(location.href))}`);
+  // (The origin of a file's page is "null".)
+  const origin = location.origin === "null" ? "" : location.origin ?? "";
+  send(`start\n${programUrl(new URL(location.href))}\n${origin}`);
   if (location.hash.length > 1) scrollFor(new URL(location.href));
   // The replayed answers arrive as microtasks of this task; after them,
   // fetches go to the network.

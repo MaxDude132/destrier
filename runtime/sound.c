@@ -651,7 +651,12 @@ static struct {
                                    void (*callback)(void *, void *, int, int), void *data);
     bool (*PutAudioStreamData)(void *stream, const void *buffer, int length);
     bool (*ResumeAudioStreamDevice)(void *stream);
+    bool (*SetHint)(const char *name, const char *value);  // NULL when missing
 } sound_sdl;
+
+// What sound is to the app (`sound_role`), as SDL's hint for iOS says it:
+// read as the speakers open, and again each time SDL's devices change.
+static const char *sound_category = NULL;
 
 // SDL asks for `wanted` more bytes, on its own thread.
 static void sound_feed(void *data, void *stream, int wanted, int total) {
@@ -729,7 +734,7 @@ static void sound_fails(const char *format, const char *detail) {
 static int sound_load_sdl(void) {
     void *library = sound_open_sdl();
     if (library == NULL) {
-        sound_fails("cannot load SDL3 (libSDL3): install it, or set "
+        sound_fails("cannot load SDL3 (libSDL3): install it" DESTRIER_BREW("sdl3") ", or set "
                     "DESTRIER_GRAPHICS_LIBRARIES to the folder that holds it%s", "");
         return 0;
     }
@@ -743,6 +748,10 @@ static int sound_load_sdl(void) {
         sound_sdl.ResumeAudioStreamDevice == NULL) {
         sound_fails("this SDL3 lacks its audio functions%s", "");
         return 0;
+    }
+    *(void **)&sound_sdl.SetHint = dlsym(library, "SDL_SetHint");
+    if (sound_category != NULL && sound_sdl.SetHint != NULL) {
+        sound_sdl.SetHint("SDL_AUDIO_CATEGORY", sound_category);
     }
     if (!sound_sdl.InitSubSystem(0x10u /* SDL_INIT_AUDIO */)) {
         sound_fails("cannot use the speakers: %s", sound_sdl.GetError());
@@ -918,6 +927,14 @@ static void sound_do(const double *at, String *file, String *channel_name) {
                 sound_channels[channel].volume = level;
             }
         }
+    } else if (what == 5) {
+#ifndef DESTRIER_WEB
+        // (In a page, `destrier.js` takes this one.)
+        sound_category = at[3] == 1 ? "playback" : "ambient";
+        if (sound_sdl.SetHint != NULL) {
+            sound_sdl.SetHint("SDL_AUDIO_CATEGORY", sound_category);
+        }
+#endif
     } else if (what == 4) {
         int channel = sound_channel(channel_name, 0);
         if (channel >= 0 || channel_name->length == 0) {

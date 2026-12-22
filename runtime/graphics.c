@@ -5618,7 +5618,7 @@ static void graphics_load_sdl(void) {
                                         "libSDL3.dylib", "SDL3.dll", "SDL3.framework/SDL3", NULL};
     void *library = graphics_open(names);
     if (library == NULL) {
-        sdl.problem = "graphics: cannot load SDL3 (libSDL3): install it, or set "
+        sdl.problem = "graphics: cannot load SDL3 (libSDL3): install it" DESTRIER_BREW("sdl3") ", or set "
                       "DESTRIER_GRAPHICS_LIBRARIES to the folder that holds it";
         return;
     }
@@ -5685,7 +5685,8 @@ static void graphics_load_wgpu(void) {
                                         NULL};
     void *library = graphics_open(names);
     if (library == NULL) {
-        wgpu.problem = "graphics: cannot load wgpu-native (libwgpu_native): install it, or set "
+        wgpu.problem = "graphics: cannot load wgpu-native (libwgpu_native): install it"
+                       DESTRIER_BREW("wgpu-native") ", or set "
                        "DESTRIER_GRAPHICS_LIBRARIES to the folder that holds it";
         return;
     }
@@ -8116,17 +8117,19 @@ static int32_t graphics_timer_wait(void) {
 // (off screen, in tests).
 static char *graphics_clipboard;
 
-static void graphics_copy(const char *text, size_t length) {
+// Puts `text` on the clipboard: whether the system took it.
+static bool graphics_copy(const char *text, size_t length) {
     char *copied = malloc(length + 1);
     memcpy(copied, text, length);
     copied[length] = '\0';
     if (sdl.SetClipboardText != NULL && sdl.problem == NULL && graphics_window_open) {
-        sdl.SetClipboardText(copied);
+        bool taken = sdl.SetClipboardText(copied);
         free(copied);
-    } else {
-        free(graphics_clipboard);
-        graphics_clipboard = copied;
+        return taken;
     }
+    free(graphics_clipboard);
+    graphics_clipboard = copied;
+    return true;
 }
 
 // What the clipboard holds, as text to free.
@@ -9569,7 +9572,8 @@ static id graphics_ios_shared_urls(void) {
 
 // `share`: the system's share sheet with `text`, `title` and the files of
 // the "share_file" requests before it. On the desktop, `text` is copied.
-static void graphics_share(const char *title, size_t title_length, const char *text,
+// Gives what it did, as `shared_as` in library/device.dst reads it.
+static const char *graphics_share(const char *title, size_t title_length, const char *text,
                            size_t text_length) {
     const char *capture = getenv("DESTRIER_PHONE_CAPTURE");
     if (capture != NULL && capture[0] != '\0') {
@@ -9589,11 +9593,13 @@ static void graphics_share(const char *title, size_t title_length, const char *t
         graphics_phone_captured(line);
         free(line);
         graphics_shared_forget();
-        return;
+        return "opened";
     }
+    const char *done = "unavailable";
 #if defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)
     JNIEnv *env = sdl.GetAndroidJNIEnv != NULL ? sdl.GetAndroidJNIEnv() : NULL;
     if (env != NULL) {
+        done = "opened";
         jclass text_class = (*env)->FindClass(env, "java/lang/String");
         jclass bytes_class = (*env)->FindClass(env, "[B");
         jobjectArray names =
@@ -9633,6 +9639,7 @@ static void graphics_share(const char *title, size_t title_length, const char *t
 #elif defined(DESTRIER_IOS)
     id presenter = graphics_ios_presenter();
     if (presenter != NULL) {
+        done = "opened";
         void *pool = objc_autoreleasePoolPush();
         id items = graphics_ios_shared_urls();
         if (text_length > 0) {
@@ -9673,9 +9680,12 @@ static void graphics_share(const char *title, size_t title_length, const char *t
         objc_autoreleasePoolPop(pool);
     }
 #else
-    graphics_copy(text, text_length);
+    if (text_length > 0) {
+        done = graphics_copy(text, text_length) ? "copied" : "unavailable";
+    }
 #endif
     graphics_shared_forget();
+    return done;
 }
 
 #if !(defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)) && !defined(DESTRIER_IOS)
@@ -11271,7 +11281,12 @@ static void graphics_serve(void) {
                 snprintf(asked, sizeof asked, "%.*s", (int)(key_length < 95 ? key_length : 95), key);
                 graphics_rumble(asked);
             } else if (strcmp(kind, "copy") == 0) {
-                graphics_copy(key, (size_t)key_length);
+                bool copied = graphics_copy(key, (size_t)key_length);
+                if (number != 0) {
+                    char event[64];
+                    snprintf(event, sizeof event, "copied\n%lld\n%d", number, copied ? 1 : 0);
+                    graphics_send(event);
+                }
             } else if (strcmp(kind, "paste") == 0) {
                 char *pasted = graphics_pasted();
                 char *event = malloc(strlen(pasted) + 64);
@@ -11297,7 +11312,22 @@ static void graphics_serve(void) {
             } else if (strcmp(kind, "share_file") == 0) {
                 graphics_share_file(key, (size_t)key_length, value, (size_t)value_length);
             } else if (strcmp(kind, "share") == 0) {
-                graphics_share(key, (size_t)key_length, value, (size_t)value_length);
+                const char *done =
+                    graphics_share(key, (size_t)key_length, value, (size_t)value_length);
+                if (number != 0) {
+                    char event[64];
+                    snprintf(event, sizeof event, "shared\n%lld\n%s", number, done);
+                    graphics_send(event);
+                }
+            } else if (strcmp(kind, "share_files") == 0) {
+#if defined(__ANDROID__) || defined(DESTRIER_IOS)
+                bool takes = true;
+#else
+                bool takes = getenv("DESTRIER_PHONE_CAPTURE") != NULL;
+#endif
+                char event[64];
+                snprintf(event, sizeof event, "share_files\n%lld\n%d", number, takes ? 1 : 0);
+                graphics_send(event);
             } else if (strcmp(kind, "save_secret") == 0) {
                 graphics_save_secret(key, (size_t)key_length, value, (size_t)value_length);
             } else if (strcmp(kind, "remove_secret") == 0) {

@@ -425,9 +425,16 @@ static atomic_int_fast64_t expect_failures;
 #else
 #define DESTRIER_LIST_SEPARATOR ":"
 #endif
+// How to install a library, in the message that says it is missing.
+#if defined(__APPLE__) && !defined(DESTRIER_IOS)
+#define DESTRIER_BREW(name) " (`brew install " name "`)"
+#else
+#define DESTRIER_BREW(name) ""
+#endif
 // The folders beside the program where the libraries it loads may be (the
 // graphics and sound parts), separated by `:`, appended to `folders`: its
-// own folder, and on macOS also the `Frameworks` folder of its app bundle.
+// own folder, and on macOS also the `Frameworks` folder of its app bundle,
+// then Homebrew's.
 __attribute__((unused)) static void program_library_folders(char *folders, size_t size) {
     char own[4096] = "";
 #if defined(DESTRIER_WINDOWS)
@@ -461,6 +468,11 @@ __attribute__((unused)) static void program_library_folders(char *folders, size_
     used = strlen(folders);
     // A macOS app's Contents/Frameworks; an iOS app's own Frameworks.
     snprintf(folders + used, size - used, ":%s/../Frameworks:%s/Frameworks", own, own);
+#ifndef DESTRIER_IOS
+    // Then where Homebrew installs, where macOS does not look by itself.
+    used = strlen(folders);
+    snprintf(folders + used, size - used, ":/opt/homebrew/lib:/usr/local/lib");
+#endif
 #endif
 }
 #endif

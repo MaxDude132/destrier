@@ -1,0 +1,55 @@
+// What `share`, `can_share_files` and `copy_text` did comes back.
+from ui import App, Ui, Step, column, text, button, share, copy_text, can_share_files
+from ui import Location
+from device import Shared, SharedFile
+
+enum Msg {
+    Link
+    File
+    Copy
+    Asked { yes: Bool }
+    Shared { what: Shared }
+    Copied { done: Bool }
+}
+
+fun view(news: List<String>) -> Ui<Msg> {
+    column {
+        text(news.join(", "))
+        button("Link", on_click = Msg.Link)
+        button("File", on_click = Msg.File)
+        button("Copy", on_click = Msg.Copy)
+    }
+}
+
+fun said(what: Shared) -> String {
+    match what {
+        Shared.Opened => "opened"
+        Shared.TextOnly => "opened without the file"
+        Shared.Copied => "link copied"
+        Shared.Unavailable => "cannot share"
+    }
+}
+
+fun update(news: List<String>, msg: Msg) -> Step<List<String>, Msg> {
+    match msg {
+        Msg.Link => Step(news, [share(text = "https://example.com", done = Msg.Shared)])
+        Msg.File => Step(
+            news,
+            [
+                share(
+                    files = [SharedFile("a.txt", "a".to_bytes(), "text/plain")],
+                    done = Msg.Shared,
+                ),
+                can_share_files(Msg.Asked),
+            ],
+        )
+        Msg.Copy => Step(news, [copy_text("text", Msg.Copied), copy_text("again")])
+        Msg.Asked { yes } => Step(news.append("files: {yes}"))
+        Msg.Shared { what } => Step(news.append(said(what)))
+        Msg.Copied { done } => Step(news.append("copied: {done}"))
+    }
+}
+
+window = App(["start"], view, update).test().window(900.0, 300.0)
+print(window.tap(20.0, 40.0).tap(20.0, 80.0).tap(20.0, 120.0).state())
+print(Location("/a", origin = "https://example.com").url())

@@ -912,9 +912,9 @@ scene #102030
 On the desktop, apps need two libraries at run time, loaded when the app starts (so programs that do not draw need nothing):
 
 - **SDL3** (`libSDL3`), for the window, keys and pointer: `brew install sdl3` on macOS; on Linux, your distribution's `libsdl3` package where it has one, or SDL's release built from source.
-- **wgpu-native** (`libwgpu_native`), for the GPU: download the release for your platform from [its releases](https://github.com/gfx-rs/wgpu-native/releases) and put `libwgpu_native.so` (`.dylib` on macOS) next to your program, or in a folder named by `DESTRIER_GRAPHICS_LIBRARIES`.
+- **wgpu-native** (`libwgpu_native`), for the GPU: `brew install wgpu-native` on macOS; elsewhere, download the release for your platform from [its releases](https://github.com/gfx-rs/wgpu-native/releases) and put `libwgpu_native.so` next to your program, or in a folder named by `DESTRIER_GRAPHICS_LIBRARIES`.
 
-`DESTRIER_GRAPHICS_LIBRARIES` is a list of folders separated by `:` where the libraries are looked for first; then the program's own folder, then the system's. wgpu-native draws with Vulkan on Linux and Metal on macOS. A Linux machine without a GPU can draw with Mesa's software Vulkan (`apt install mesa-vulkan-drivers`).
+`DESTRIER_GRAPHICS_LIBRARIES` is a list of folders separated by `:` where the libraries are looked for first; then the program's own folder, then the system's (on macOS, Homebrew's before it). wgpu-native draws with Vulkan on Linux and Metal on macOS. A Linux machine without a GPU can draw with Mesa's software Vulkan (`apt install mesa-vulkan-drivers`).
 
 In a browser, apps draw with WebGPU, which current versions of Chrome, Edge, Safari and Firefox have (on some systems, not yet on Linux, or behind a setting). A browser without it draws the app with WebGL2 instead, which every current browser has: the same triangles, lights, images and clicks, so the picture is the same and the program does not change (it cannot tell which one draws). A browser with neither shows a message in the page.
 
