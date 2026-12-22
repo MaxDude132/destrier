@@ -49,6 +49,9 @@ pub struct Machine {
     pub triple: String,
     pub cpu: String,
     pub features: String,
+    /// Whether the code can be loaded anywhere (a native program's), or
+    /// is linked at fixed addresses (WebAssembly's).
+    pub position_independent: bool,
 }
 
 /// Writes the object code of `module` into `folder`: one object file, or
@@ -175,6 +178,9 @@ fn part_key(code: &[u8], description: &Machine) -> u64 {
     key.add(description.triple.as_bytes());
     key.add(description.cpu.as_bytes());
     key.add(description.features.as_bytes());
+    if !description.position_independent {
+        key.add(b"static");
+    }
     key.add(if crate::driver::light_optimization() {
         b"light"
     } else {
@@ -197,7 +203,11 @@ fn target_machine(description: &Machine) -> Result<TargetMachine, String> {
             } else {
                 OptimizationLevel::Default
             },
-            RelocMode::PIC,
+            if description.position_independent {
+                RelocMode::PIC
+            } else {
+                RelocMode::Static
+            },
             CodeModel::Default,
         )
         .ok_or_else(|| "LLVM cannot create a target machine for this computer".to_string())
@@ -301,6 +311,31 @@ unsafe fn keep_part(module: LLVMModuleRef, part: usize) {
             } else {
                 declare_global(module, global);
             }
+        }
+        // What the part does not use is not declared in it: a part's code
+        // (and so its place in the cache) does not change with a function
+        // or a text elsewhere that it never names.
+        let mut unused = Vec::new();
+        let mut function = LLVMGetFirstFunction(module);
+        while !function.is_null() {
+            if LLVMCountBasicBlocks(function) == 0 && LLVMGetFirstUse(function).is_null() {
+                unused.push(function);
+            }
+            function = LLVMGetNextFunction(function);
+        }
+        for function in unused {
+            LLVMDeleteFunction(function);
+        }
+        let mut unused = Vec::new();
+        let mut global = LLVMGetFirstGlobal(module);
+        while !global.is_null() {
+            if LLVMGetInitializer(global).is_null() && LLVMGetFirstUse(global).is_null() {
+                unused.push(global);
+            }
+            global = LLVMGetNextGlobal(global);
+        }
+        for global in unused {
+            LLVMDeleteGlobal(global);
         }
     }
 }

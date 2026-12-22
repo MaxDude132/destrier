@@ -130,17 +130,20 @@ pub fn generate_with_lines<'ctx, 'program>(
     checked: &'program Checked,
     source: Option<&'program crate::source::SourceMap>,
 ) -> Result<Module<'ctx>> {
-    generate_for(context, program, checked, source, true)
+    generate_for(context, program, checked, source, true, false)
 }
 
 /// Like [`generate_with_lines`]; `threads` is false for targets without a
-/// thread pool (the browser), where statements are not split.
+/// thread pool (the browser), where statements are not split; `windowless`
+/// for programs that never show a window (the browser's, and a page's
+/// renderer), where `ui`'s desktop part is left out.
 pub fn generate_for<'ctx, 'program>(
     context: &'ctx Context,
     program: &'program Program,
     checked: &'program Checked,
     source: Option<&'program crate::source::SourceMap>,
     threads: bool,
+    windowless: bool,
 ) -> Result<Module<'ctx>> {
     let graph = crate::graph::build_or_kept(program, checked);
     let mode = crate::probes::mode().filter(|_| source.is_some() && threads);
@@ -166,7 +169,7 @@ pub fn generate_for<'ctx, 'program>(
     };
     let mut generator = Generator::new(context, program, checked, graph);
     generator.source = source;
-    generator.web = !threads;
+    generator.windowless = windowless;
     if let Some(split) = &split {
         generator.split_gates = split.gates.clone();
     }
@@ -316,8 +319,9 @@ pub struct Generator<'ctx, 'program> {
     /// and that of the block of parts it guards, and the profile the gate
     /// made for that block.
     split_gates: HashMap<Span, Span>,
-    /// Compiling for the browser: `ui`'s desktop part is left out.
-    web: bool,
+    /// Compiling for the browser or a page's renderer: `ui`'s desktop part
+    /// is left out.
+    windowless: bool,
     split_profiles: HashMap<Span, PointerValue<'ctx>>,
     /// Set while compiling the copy of a function where split statements
     /// run as written: their condition is `false`.
@@ -406,7 +410,7 @@ pub struct Generator<'ctx, 'program> {
     /// Every target each top-level function may act on, by name, for `map`
     /// with a function that has effects.
     function_effects: HashMap<String, crate::graph::Targets>,
-    counter: usize,
+    counters: HashMap<String, usize>,
     /// Which code may call a recursive function.
     recursion: recursion::Recursion,
     exit_narrowing: Option<lower::ExitNarrowing>,
@@ -539,7 +543,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             pending: Vec::new(),
             source: None,
             split_gates: HashMap::default(),
-            web: false,
+            windowless: false,
             split_profiles: HashMap::default(),
             plain_statements: false,
             type_arguments: Vec::new(),
@@ -566,7 +570,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             plans,
             pure_functions,
             function_effects,
-            counter: 0,
+            counters: HashMap::default(),
             recursion: recursion::Recursion::new(program),
             exit_narrowing: None,
             dynamics: Vec::new(),
@@ -582,8 +586,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 
     fn fresh(&mut self, prefix: &str) -> String {
-        self.counter += 1;
-        format!("{prefix}.{}", self.counter)
+        let counter = self.counters.entry(prefix.to_string()).or_insert(0);
+        *counter += 1;
+        format!("{prefix}.{counter}")
     }
 
     /// `line17` for a statement on line 17 of the entry file, `shapes.dst.line4`

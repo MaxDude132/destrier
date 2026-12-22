@@ -2723,9 +2723,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         tail: bool,
     ) -> Result<Value<'ctx>> {
         // `if ui_target() == 0 { desktop } else { page }` in `ui`: the
-        // browser build never runs the desktop part, so it is not compiled
-        // (nor the graphics engine it would bring in).
-        if self.web
+        // browser build and a page's renderer never run the desktop part,
+        // so it is not compiled (nor the graphics engine it would bring in).
+        if self.windowless
             && is_desktop_test(condition)
             && let Some(branch) = else_branch
         {

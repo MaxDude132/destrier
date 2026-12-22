@@ -5,7 +5,9 @@
 // the value or list of values to choose), `{"tick": "field name"}` (a
 // checkbox), `{"check": input index}` (a checkbox or radio button by index), `{"point": [x, y]}` (a click at that point of the first
 // canvas, in its own pixels), `{"submit": form index}`, `{"wait": milliseconds}`, `{"head": 1}` (prints
-// the title and the tags added to the head instead), `{"link": "link text"}`
+// the title and the tags added to the head instead), `{"key": "Escape"}` (a
+// key pressed where the focus is), `{"focus": 1}` (prints what has the
+// focus instead), `{"link": "link text"}`
 // (a click on an `a`), `{"back": true}`, `{"forward": true}`. Prints the
 // page's text (`#app`'s HTML) after the start and after each step; after a
 // link, Back or Forward, the URL first (`at /blog/hello`, or `load <url>`
@@ -168,6 +170,29 @@ class Element extends Node {
     for (let node = other; node; node = node.parentNode) if (node === this) return true;
     return false;
   }
+  focus() {
+    document.activeElement = this;
+  }
+  // Only `.class > [name=value]`: the elements with that attribute whose
+  // parent has that class.
+  querySelectorAll(selector) {
+    const found = /^\.([\w-]+) > \[([\w-]+)=([\w-]+)\]$/.exec(selector);
+    if (!found) return [];
+    const [, parentClass, name, value] = found;
+    const inside = (node) =>
+      node.childNodes.flatMap((child) =>
+        child instanceof Element
+          ? [
+              ...(child.getAttribute(name) === value &&
+              (node.getAttribute?.("class") ?? "").split(" ").includes(parentClass)
+                ? [child]
+                : []),
+              ...inside(child),
+            ]
+          : [],
+      );
+    return inside(this);
+  }
   // A click, bubbling up from here; whether a listener prevented it. On
   // a file input (`take_photo`, `pick_photo`), a photo is chosen at once.
   click() {
@@ -254,6 +279,8 @@ globalThis.document = {
     return find(document.body);
   },
   body: null,
+  // What has the keyboard's focus (`focus()` gives it).
+  activeElement: null,
   head: null,
   title: "",
   // `<html>`, for its `lang`.
@@ -437,6 +464,7 @@ for (const step of JSON.parse(stepsText)) {
   if (step.click !== undefined) {
     for (const listener of windowListeners.pointerdown ?? []) listener({});
     const button = all(root, "button").find((each) => each.textContent === step.click);
+    button.focus();
     button.dispatch("click");
   } else if (step.type !== undefined) {
     const [index, text] = step.type;
@@ -502,6 +530,19 @@ for (const step of JSON.parse(stepsText)) {
   } else if (step.link !== undefined) {
     const link = all(root, "a").find((each) => each.textContent === step.link);
     if (!link.click()) loaded = new URL(link.getAttribute("href"), location.href).href;
+  } else if (step.key !== undefined) {
+    // A key pressed where the focus is, bubbling up.
+    const target = document.activeElement;
+    const event = { target, key: step.key, preventDefault() {} };
+    for (let node = target; node instanceof Element && target.isConnected; node = node.parentNode) {
+      for (const listener of node.listeners.keydown ?? []) listener(event);
+    }
+  } else if (step.focus !== undefined) {
+    // What has the focus, instead of the page: its id, else its class.
+    const active = document.activeElement;
+    const name = active && active.isConnected ? active.getAttribute("id") ?? active.getAttribute("class") : "nothing";
+    console.log(`focus: ${name}`);
+    continue;
   } else if (step.back !== undefined) {
     history.back();
   } else if (step.forward !== undefined) {

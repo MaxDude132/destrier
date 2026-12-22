@@ -1,0 +1,52 @@
+// A menu's `style` is its button's, on the web as in a window; `content`
+// is a widget the button shows in place of its label; the list takes
+// `list_style` and opens with its `align` side at the button's.
+from ui import App, Ui, Step, Style, Color, Align, column, row, text, menu, menu_item
+
+enum Msg {
+    English
+}
+
+fun view(chosen: String) -> Ui<Msg> {
+    column(padding = 0, gap = 8, style = Style(align = Align.End)) {
+        menu(
+            "Language",
+            id = "languages",
+            style = Style(background = Color.hex("#ff0000"), padding = 4, margin = 2),
+            content = row(gap = 6) {
+                text("@")
+                text("EN")
+            },
+            list_style = Style(background = Color.hex("#1a1a24"), width = 160),
+            align = Align.End,
+        ) {
+            menu_item(
+                "English",
+                on_click = Msg.English,
+                style = Style(background = Color.hex("#1a1a24"), color = Color.hex("#ffffff")),
+            )
+        }
+        text("Chose: {chosen}")
+    }
+}
+
+fun update(chosen: String, message: Msg) -> Step<String, Msg> {
+    Step("english")
+}
+
+test = App("", view, update).test()
+html = test.html()
+body = html.split("</style>").get(1) ?? ""
+// The button has the style (and names itself by the label); the element
+// around it only what places the menu.
+menu_html = "<details" + (body.split("<details").get(1) ?? "")
+print(menu_html.split("</summary>").get(0) ?? "")
+print(body.contains("role=\"menu\" data-align=\"end\""))
+print(html.contains("\{padding:4px;background:#ff0000;}"))
+print(html.contains("\{margin:2px;}"))
+// In a window: the button shows the widget, and the list's right edge is
+// at the button's.
+window = test.window(300.0, 200.0)
+opened = window.tap(280.0, 15.0)
+print(opened.text())
+print(opened.tap(200.0, 60.0).state())
