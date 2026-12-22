@@ -1000,10 +1000,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
     // ----- Lists -------------------------------------------------------------
 
-    /// A list of `length` elements, to be filled by the caller.
+    /// A list of `length` elements, to be filled by the caller. An empty one
+    /// is a constant: nothing adds to a list in place unless its count is one.
     pub(super) fn new_list(&mut self, element: &CType, length: u64) -> Result<PointerValue<'ctx>> {
         let info = self.type_info(element)?;
         let length = self.context.i64_type().const_int(length, false);
+        if length.is_null() {
+            let layout = self.list_struct();
+            return Ok(self.constant_object(layout, &[length.into(), info.into()]));
+        }
         Ok(self
             .call_runtime_value("destrier_list_new", &[info.into(), length.into()])?
             .into_pointer_value())

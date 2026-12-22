@@ -1,0 +1,71 @@
+// Objects whose fields are all constants, and empty lists, are made once
+// and shared (src/codegen/mod.rs, `constant_object`): what changes an
+// object in place must leave them alone.
+class Point {
+    x: Int = 0
+    y: Int = 0
+}
+
+class Shape {
+    name: String = "shape"
+    at: Point = Point()
+    tags: List<String> = []
+    scale: Float? = none
+}
+
+fun origin() -> Shape {
+    Shape()
+}
+
+fun moved(shape: Shape, by: Int) -> Shape {
+    shape.with(at = shape.at.with(x = shape.at.x + by), tags = shape.tags.append("moved {by}"))
+}
+
+fun shown(shape: Shape) -> String {
+    "{shape.name} {shape.at.x},{shape.at.y} {shape.tags} {shape.scale ?? 1.0}"
+}
+
+print(shown(moved(origin(), 3)))
+print(shown(moved(moved(origin(), 1), 2)))
+print(shown(origin()))
+print(shown(Shape(name = "other", at = Point(1, 2))))
+print(shown(Shape(scale = 2.5)))
+
+// Folds starting from a constant, more than once.
+fun gathered(count: Int) -> Pair<Int, List<Int>> {
+    none_yet: List<Int> = []
+    fun add(found: Pair<Int, List<Int>>, each: Int) -> Pair<Int, List<Int>> {
+        Pair(found.first + each, found.second.append(each))
+    }
+    (0..count).fold(Pair(0, none_yet), add)
+}
+print(gathered(4))
+print(gathered(2))
+print(gathered(0))
+
+fun empty() -> List<Int> {
+    []
+}
+print(empty().append(1).append(2))
+print(empty().append_all([3, 4]).sorted())
+print(empty() + [5])
+print(empty())
+print(empty().length())
+
+// From many threads at once.
+fun far(index: Int) -> Int {
+    moved(origin(), index).at.x + origin().at.x + empty().append(index).length()
+}
+fun plus(total: Int, each: Int) -> Int {
+    total + each
+}
+print((0..100000).to_list().map(far).fold(0, plus))
+print(shown(origin()))
+
+// Kept in a map and a list, and dropped with them.
+kept = Map("a" -> Point(), "b" -> Point(0, 0)).with("a", Point(5, 5))
+print("{(kept.get("a") ?? Point()).x} {(kept.get("b") ?? Point(9, 9)).x}")
+fun across(point: Point) -> Int {
+    point.x
+}
+print([Point(), Point(7, 7), Point()].map(across))

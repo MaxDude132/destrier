@@ -2345,3 +2345,11 @@ Build step 5 (the thread pool) needed these.
     - **Measured** on a cloud machine with 4 cores, for the counter of the issue: `.wasm` from 874 KB to 393 KB (130 KB compressed; 378 KB as elements on 1.1.0), first build from 11.9 s to 6.9 s (7.1 s), an edit 2.2 s. The site of the issue was not measured.
     - **Not done:** a page that draws still gets the whole engine.
     - **Tests:** `tests/cases/run/unmade_variants.dst`, `a_page_without_drawings_leaves_the_engine_out` in `tests/browser.rs`.
+
+320. **Lighter and faster widget pages.** Built on 2026-12-22, after a rerun of the benchmarks: since pages are written with `ui` widgets only ([item 204](#item-204)), a rendered page had 6 to 8 KB more HTML and took more time than the same page written as HTML elements.
+    - **A page gets the base rules of the widgets it shows**, not of every kind (5.7 KB). The kinds are read from the view's own HTML, so no widget can be forgotten; the sheet is part of the view, so a kind shown later brings its rules with it. The admin, which adds widgets after its page is made, still gets every rule.
+    - **A widget with no style skips the work of writing one.** It built some fifty empty pieces of CSS.
+    - **An object whose fields are all constants is made once** (`constant_object` in `src/codegen/mod.rs`), as a string literal is, and so is an empty list: `Style()` was 58 fields allocated, filled and freed several times a widget. It holds for every class, in every program. Nothing can tell: values never change, and what changes an object in place first checks that nothing else holds it.
+    - **Tried and dropped:** writing a view's HTML onto one text instead of joining each element's children. A parameter is not known to be held by nothing else, so each addition copied the whole text.
+    - **Not done:** the first build of a page, most of which is compiling the C runtime for WebAssembly, kept in the cache afterwards.
+    - **Tests:** `tests/cases/run/ui_page_css.dst`, `tests/cases/run/constant_objects.dst`.

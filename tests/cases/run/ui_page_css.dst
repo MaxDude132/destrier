@@ -1,0 +1,114 @@
+// The CSS a page gets: the base rules of the kinds of widgets it shows, and
+// a rule for every field of `Style`, given on its own.
+from ui import App, Ui, Step, Style, Gradient, Texture, Shadow, Outline, TextCase, Color, Border
+from ui import Align, Justify, TextAlign, Transition, Animation
+from ui import column, text, button, switch, text_field
+
+fun update(state: Bool, message: Bool) -> Step<Bool, Bool> {
+    Step(message)
+}
+
+// Each kind's rules come with its widgets, and those shown later too.
+fun view(more: Bool) -> Ui<Bool> {
+    column {
+        button("More", on_click = true)
+        if more {
+            switch(true, label = "Sound")
+            text_field("", label = "Name", error = "Needed")
+        }
+    }
+}
+
+fun rules(html: String) -> List<Bool> {
+    fun has(selector: String) -> Bool {
+        html.contains("{selector}\{")
+    }
+    [
+        ".ui-column,.ui-scroll",
+        ".ui-button",
+        ".ui-text",
+        ".ui-switch",
+        ".ui-switch::before",
+        ".ui-field-label",
+        ".ui-field-error",
+        ".ui-input",
+        ".ui-dialog",
+        ".ui-menu",
+    ].map(has)
+}
+page = App(false, view, update).test()
+print(rules(page.html()))
+print(rules(page.click("More").html()))
+
+// A field that the test for an empty style forgets would give no CSS.
+styles = [
+    "padding" -> Style(padding = 3),
+    "padding_x" -> Style(padding_x = 3),
+    "padding_y" -> Style(padding_y = 3),
+    "margin" -> Style(margin = 3),
+    "gap" -> Style(gap = 3),
+    "width" -> Style(width = 3),
+    "height" -> Style(height = 3),
+    "min_width" -> Style(min_width = 3),
+    "max_width" -> Style(max_width = 3),
+    "min_height" -> Style(min_height = 3),
+    "max_height" -> Style(max_height = 3),
+    "fill_width" -> Style(fill_width = true),
+    "fill_height" -> Style(fill_height = true),
+    "grow" -> Style(grow = 3),
+    "align" -> Style(align = Align.Center),
+    "justify" -> Style(justify = Justify.Center),
+    "wrap" -> Style(wrap = true),
+    "background" -> Style(background = Color.hex("#102030")),
+    "color" -> Style(color = Color.hex("#102030")),
+    "border" -> Style(border = Border()),
+    "corner" -> Style(corner = 3),
+    "shadow" -> Style(shadow = 3),
+    "opacity" -> Style(opacity = 0.5),
+    "size" -> Style(size = 3),
+    "bold" -> Style(bold = true),
+    "italic" -> Style(italic = true),
+    "underline" -> Style(underline = true),
+    "strike" -> Style(strike = true),
+    "font" -> Style(font = "serif"),
+    "line_height" -> Style(line_height = 0.5),
+    "text_align" -> Style(text_align = TextAlign.Center),
+    "hover" -> Style(hover = Style(bold = true)),
+    "pressed" -> Style(pressed = Style(bold = true)),
+    "focused" -> Style(focused = Style(bold = true)),
+    "disabled" -> Style(disabled = Style(bold = true)),
+    "narrow" -> Style(narrow = Style(bold = true)),
+    "wide" -> Style(wide = Style(bold = true)),
+    "columns" -> Style(columns = 3),
+    "gradient" -> Style(gradient = Gradient([Color.hex("#102030"), Color.hex("#405060")])),
+    "texture" -> Style(texture = Texture("/t.png")),
+    "shadows" -> Style(shadows = [Shadow()]),
+    "outline" -> Style(outline = Outline()),
+    "letter_spacing" -> Style(letter_spacing = 0.5),
+    "text_case" -> Style(text_case = TextCase.Upper),
+    "sticky" -> Style(sticky = 3),
+    "min_column" -> Style(min_column = 3),
+    "text_shadows" -> Style(text_shadows = [Shadow()]),
+    "saturation" -> Style(saturation = 0.5),
+    "accent" -> Style(accent = Color.hex("#102030")),
+    "order" -> Style(order = 3),
+    "hidden" -> Style(hidden = true),
+    "shift_x" -> Style(shift_x = 3),
+    "shift_y" -> Style(shift_y = 3),
+    "scale" -> Style(scale = 0.5),
+    "rotate" -> Style(rotate = 0.5),
+    "transition" -> Style(transition = Transition()),
+    "appear" -> Style(appear = Style(bold = true)),
+    "animation" -> Style(animation = Animation(Style(opacity = 0.5))),
+]
+fun unseen(each: Pair<String, Style>) -> Bool {
+    fun styled(state: Bool) -> Ui<Bool> {
+        text("x", style = each.second)
+    }
+    !App(false, styled, update).test().html().contains("ui-text s")
+}
+fun name_of(each: Pair<String, Style>) -> String {
+    each.first
+}
+print(styles.length())
+print(styles.filter(unseen).map(name_of))

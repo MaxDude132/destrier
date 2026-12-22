@@ -476,6 +476,9 @@ class Style {
 
     // This style with `other` laid over it: what `other` sets wins.
     fun merge(other: Style) -> Style {
+        if is_plain(other) {
+            return self
+        }
         Style(
             other.padding ?? self.padding,
             other.padding_x ?? self.padding_x,
@@ -537,6 +540,70 @@ class Style {
             other.animation ?? self.animation,
         )
     }
+}
+
+// Whether a style sets nothing, as most widgets' do: no CSS to write for it.
+// (A field added to `Style` goes here too; tests/cases/run/ui_page_css.dst
+// checks each.)
+private fun is_plain(style: Style) -> Bool {
+    is_none(style.padding) &&
+        is_none(style.padding_x) &&
+        is_none(style.padding_y) &&
+        is_none(style.margin) &&
+        is_none(style.gap) &&
+        is_none(style.width) &&
+        is_none(style.height) &&
+        is_none(style.min_width) &&
+        is_none(style.max_width) &&
+        is_none(style.min_height) &&
+        is_none(style.max_height) &&
+        is_none(style.fill_width) &&
+        is_none(style.fill_height) &&
+        is_none(style.grow) &&
+        is_none(style.align) &&
+        is_none(style.justify) &&
+        is_none(style.wrap) &&
+        is_none(style.background) &&
+        is_none(style.color) &&
+        is_none(style.border) &&
+        is_none(style.corner) &&
+        is_none(style.shadow) &&
+        is_none(style.opacity) &&
+        is_none(style.size) &&
+        is_none(style.bold) &&
+        is_none(style.italic) &&
+        is_none(style.underline) &&
+        is_none(style.strike) &&
+        is_none(style.font) &&
+        is_none(style.line_height) &&
+        is_none(style.text_align) &&
+        is_none(style.hover) &&
+        is_none(style.pressed) &&
+        is_none(style.focused) &&
+        is_none(style.disabled) &&
+        is_none(style.narrow) &&
+        is_none(style.wide) &&
+        is_none(style.columns) &&
+        is_none(style.gradient) &&
+        is_none(style.texture) &&
+        is_none(style.shadows) &&
+        is_none(style.outline) &&
+        is_none(style.letter_spacing) &&
+        is_none(style.text_case) &&
+        is_none(style.sticky) &&
+        is_none(style.min_column) &&
+        is_none(style.text_shadows) &&
+        is_none(style.saturation) &&
+        is_none(style.accent) &&
+        is_none(style.order) &&
+        is_none(style.hidden) &&
+        is_none(style.shift_x) &&
+        is_none(style.shift_y) &&
+        is_none(style.scale) &&
+        is_none(style.rotate) &&
+        is_none(style.transition) &&
+        is_none(style.appear) &&
+        is_none(style.animation)
 }
 
 private fun merged(under: Style?, over: Style?) -> Style? {
@@ -2951,7 +3018,8 @@ private fun look_text<M>(look: Look<M>) -> String {
 // ----- On the web ----------------------------------------------------------------------
 //
 // Widgets become HTML elements, each with the class of its kind
-// (`ui-column`, `ui-button`) from a fixed stylesheet, and one generated
+// (`ui-column`, `ui-button`) from a fixed stylesheet, of which the page
+// gets the rules of the kinds it shows, and one generated
 // class for its style: `s` and the first digits of the SHA-256 of its CSS,
 // so that one look is one rule however many widgets share it. The view's
 // rules go in a `style` element at its top.
@@ -2980,7 +3048,7 @@ fun web_root<M>(ui: Ui<M>, theme: Theme, dark: Theme?) -> Html<M> {
     empty: Set<String> = Set()
     none_yet: List<String> = []
     rules = lowered.rules.fold(Pair(empty, none_yet), kept).second
-    css = base_css(theme, dark) + rules.join("")
+    css = base_css(theme, dark, kinds_in(lowered.html)) + rules.join("")
     sheet: Html<M> = Html.UnsafeHtml("style", [], css)
     Html.Element("div", [Attribute.Property("class", "ui-root")], [sheet, lowered.html])
 }
@@ -3620,6 +3688,9 @@ private fun look_attributes<M>(look: Look<M>) -> List<Attribute<M>> {
 // screen width it sets, each as `{selector}{rule}` waiting for the class
 // name (`&` stands for it).
 private fun style_css(style: Style, theme: Theme) -> List<String> {
+    if is_plain(style) {
+        return []
+    }
     fun nested(part: Style?, opening: String, closing: String) -> String? {
         part? {
             // A `min_width` set under it still holds against `grow`.
@@ -3644,6 +3715,10 @@ private fun style_css(style: Style, theme: Theme) -> List<String> {
             nested(style.wide, "@media (min-width: {theme.wide}px)\{&", "}"),
         ]
     parts.present()
+}
+
+private fun is_none<T>(value: T?) -> Bool {
+    value? { false } else { true }
 }
 
 private fun is_set<T>(value: T?) -> Bool {
@@ -4005,92 +4080,255 @@ private fun color_css(color: Color) -> String {
     }
 }
 
+// A rule of the base sheet, and the kinds of widgets it dresses (the names
+// after `ui-` in its selector; none for a rule every page needs).
+private class BaseRule {
+    kinds: List<String>
+    css: String
+}
+
 // The theme's variables, and the look every widget starts from, in a
 // cascade layer of its own (`ui`): rules outside any layer win over it
 // whatever their selectors, so a page's own style sheet (`Head`) and the
-// widgets' styles always override it.
-private fun base_css(theme: Theme, dark: Theme?) -> String {
-    "@layer ui\{" + base_rules(theme, dark) + "}"
-}
-
-private fun base_rules(theme: Theme, dark: Theme?) -> String {
+// widgets' styles always override it. With the rules of the `shown` kinds
+// of widgets only; of every kind when not given.
+private fun base_css(theme: Theme, dark: Theme?, shown: Set<String>? = none) -> String {
     dark_part = dark? {
         "@media (prefers-color-scheme: dark)\{:root\{{theme_variables(dark)}}}"
     } else {
         ""
     }
-    "body\{margin:0}:root\{{theme_variables(theme)}}" +
-        dark_part +
-        ".ui-root\{font-family:var(--ui-font);font-size:var(--ui-size);line-height:1.5;color:var(--ui-on-surface);background:var(--ui-surface);min-height:100vh}" +
-        ".ui-root *,.ui-root *::before,.ui-root *::after\{box-sizing:border-box}" +
-        ".ui-column,.ui-scroll\{display:flex;flex-direction:column;align-items:flex-start;min-width:0;margin:0;padding:0}" +
-        ".ui-row\{display:flex;flex-direction:row;align-items:center;min-width:0;margin:0;padding:0}" +
-        ".ui-stack\{display:grid;margin:0}.ui-stack>*\{grid-area:1/1}" +
-        ".ui-scroll\{overflow:auto}" +
-        "ul.ui-column,ol.ui-column\{padding-left:1.5em}li.ui-column\{display:list-item}" +
-        ".ui-text\{white-space:pre-wrap}" +
-        ".ui-paragraph\{margin:0;white-space:pre-wrap}" +
-        ".ui-h1,.ui-h2,.ui-h3,.ui-h4,.ui-h5,.ui-h6\{margin:0;line-height:1.2;font-weight:700}" +
-        ".ui-h1\{font-size:2em}.ui-h2\{font-size:1.5em}.ui-h3\{font-size:1.25em}.ui-h4\{font-size:1.1em}.ui-h5,.ui-h6\{font-size:1em}" +
-        ".ui-button\{font:inherit;display:inline-flex;align-items:center;justify-content:center;gap:.5em;border:none;border-radius:var(--ui-corner);padding:.5em 1em;background:var(--ui-primary);color:var(--ui-on-primary);cursor:pointer}" +
-        ".ui-button:hover\{filter:brightness(1.08)}.ui-button:active\{filter:brightness(.95)}" +
-        ".ui-button:focus-visible,.ui-link:focus-visible\{outline:2px solid var(--ui-primary);outline-offset:2px}" +
-        ".ui-button:disabled\{opacity:.5;cursor:default;filter:none}" +
-        ".ui-link\{color:var(--ui-primary)}" +
-        ".ui-divider\{border:none;border-top:1px solid var(--ui-outline);margin:0;align-self:stretch}" +
-        ".ui-image\{max-width:100%;display:block}" +
-        ".ui-spacer\{flex-shrink:0}" +
-        ".ui-field\{display:flex;flex-direction:column;gap:4px;width:240px;max-width:100%}" +
-        ".ui-field-label\{font-size:.875em;color:var(--ui-muted);padding:0}" +
-        ".ui-field-error\{font-size:.875em;color:var(--ui-error)}" +
-        ".ui-input\{font:inherit;color:inherit;background:var(--ui-surface);border:1px solid var(--ui-outline);border-radius:var(--ui-corner);padding:.5em .75em;width:100%;resize:vertical}" +
-        ".ui-input:focus\{outline:none;border-color:var(--ui-primary);box-shadow:0 0 0 1px var(--ui-primary)}" +
-        ".ui-input[aria-invalid]\{border-color:var(--ui-error)}" +
-        ".ui-input:disabled,.ui-check:has(:disabled),.ui-choice:disabled,.ui-slider:disabled\{opacity:.5}" +
-        ".ui-check,.ui-option\{display:inline-flex;align-items:center;gap:8px;cursor:pointer}" +
-        ".ui-box,.ui-radio,.ui-slider\{accent-color:var(--ui-primary);margin:0}.ui-box,.ui-radio\{width:18px;height:18px}" +
-        ".ui-choice\{display:flex;flex-direction:column;align-items:flex-start;gap:4px;border:none;margin:0;padding:0;min-width:0}" +
-        ".ui-slider\{width:100%}" +
-        "select.ui-input\{appearance:auto}" +
-        ".ui-switch\{appearance:none;width:36px;height:20px;border-radius:10px;background:var(--ui-outline);" +
-        "position:relative;margin:0;cursor:pointer;flex-shrink:0}" +
-        ".ui-switch::before\{content:'';position:absolute;top:2px;left:2px;width:16px;height:16px;" +
-        "border-radius:50%;background:var(--ui-surface);transition:transform .15s}" +
-        ".ui-switch:checked\{background:var(--ui-primary)}.ui-switch:checked::before\{transform:translateX(16px)}" +
-        ".ui-switch:disabled\{opacity:.5}" +
-        ".ui-grid\{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;" +
-        "min-width:0;margin:0;padding:0}" +
-        ".ui-table\{border-collapse:collapse;margin:0}td.ui-column\{display:table-cell}" +
-        ".ui-table th,.ui-table td\{padding:.5em .75em;text-align:left;vertical-align:top;" +
-        "border-bottom:1px solid var(--ui-outline)}" +
-        ".ui-table th\{font-size:.875em;font-weight:700;color:var(--ui-muted)}" +
-        ".ui-lazy\{display:flex;flex-direction:column;overflow:auto;min-width:0}" +
-        ".ui-lazy-row\{display:flex;align-items:center;flex-shrink:0;content-visibility:auto}" +
-        ".ui-backdrop\{position:fixed;inset:0;background:rgba(0,0,0,.4);display:flex;align-items:center;" +
-        "justify-content:center;padding:16px;z-index:100}" +
-        ".ui-dialog\{display:flex;flex-direction:column;align-items:flex-start;gap:12px;" +
-        "background:var(--ui-surface);color:var(--ui-on-surface);border-radius:var(--ui-corner);padding:24px;" +
-        "width:480px;max-width:100%;max-height:100%;overflow:auto;box-shadow:{shadow_css(3)}}" +
-        ".ui-dialog:focus\{outline:none}" +
-        ".ui-toast\{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);display:flex;" +
-        "align-items:center;gap:8px;background:var(--ui-on-surface);color:var(--ui-surface);" +
-        "border-radius:var(--ui-corner);padding:12px 16px;max-width:calc(100% - 32px);z-index:110;" +
-        "box-shadow:{shadow_css(2)}}" +
-        ".ui-menu\{position:relative;display:inline-flex;flex-direction:column}.ui-menu>summary\{list-style:none}" +
-        ".ui-menu>summary::-webkit-details-marker\{display:none}" +
-        ".ui-menu-items\{position:absolute;top:calc(100% + 4px);left:0;min-width:200px;display:flex;" +
-        "flex-direction:column;background:var(--ui-surface);border:1px solid var(--ui-outline);" +
-        "border-radius:var(--ui-corner);padding:4px 0;z-index:50;box-shadow:{shadow_css(2)}}" +
-        ".ui-menu-items[data-align=end]\{left:auto;right:0}" +
-        ".ui-menu-items[data-align=center]\{left:50%;transform:translateX(-50%)}" +
-        ".ui-menu-items[data-align=stretch]\{right:0;min-width:0}" +
-        ".ui-code,.ui-pre\{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.9em}" +
-        ".ui-code\{background:var(--ui-outline);padding:.1em .3em;border-radius:4px}" +
-        ".ui-pre\{margin:0;padding:12px 16px;background:var(--ui-outline);border-radius:var(--ui-corner);" +
-        "overflow:auto;white-space:pre;align-self:stretch}" +
-        ".ui-quote\{margin:0;padding-left:16px;border-left:3px solid var(--ui-outline);color:var(--ui-muted);" +
-        "display:flex;flex-direction:column;gap:8px}" +
-        ".ui-drawing\{max-width:100%}.ui-video\{max-width:100%;display:block}"
+    fun needed(rule: BaseRule) -> Bool {
+        fun is_shown(kind: String) -> Bool {
+            shown? { shown.contains(kind) } else { true }
+        }
+        rule.kinds.is_empty() || rule.kinds.any(is_shown)
+    }
+    fun css_of(rule: BaseRule) -> String {
+        rule.css
+    }
+    rules = base_rules().filter(needed).map(css_of).join("")
+    "@layer ui\{body\{margin:0}:root\{{theme_variables(theme)}}{dark_part}{rules}}"
+}
+
+// The kinds of widgets in a view's HTML, from its elements' classes: what
+// is there is what needs its rules, whichever code wrote it.
+private fun kinds_in<M>(html: Html<M>) -> Set<String> {
+    fun kind_of(value: String) -> String {
+        name = value.split(" ").first() ?? ""
+        if name.starts_with("ui-") { name.slice(3, name.length()) } else { "" }
+    }
+    none_found: Set<String> = Set()
+    classes_in(none_found, html).to_list().map(kind_of).to_set()
+}
+
+// The `class` attributes in a view's HTML, each value once.
+private fun classes_in<M>(found: Set<String>, html: Html<M>) -> Set<String> {
+    fun class_of(sofar: Set<String>, attribute: Attribute<M>) -> Set<String> {
+        match attribute {
+            Attribute.Property { name, value } => if name == "class" && !sofar.contains(value) {
+                sofar.with(value)
+            } else {
+                sofar
+            }
+            _ => sofar
+        }
+    }
+    match html {
+        Html.Element { attributes, children, .. } => {
+            children.fold(attributes.fold(found, class_of), classes_in)
+        }
+        Html.UnsafeHtml { attributes, .. } => attributes.fold(found, class_of)
+        _ => found
+    }
+}
+
+private fun base_rules() -> List<BaseRule> {
+    [
+        BaseRule(
+            [],
+            ".ui-root\{font-family:var(--ui-font);font-size:var(--ui-size);line-height:1.5;" +
+                "color:var(--ui-on-surface);background:var(--ui-surface);min-height:100vh}" +
+                ".ui-root *,.ui-root *::before,.ui-root *::after\{box-sizing:border-box}",
+        ),
+        BaseRule(
+            ["column", "scroll"],
+            ".ui-column,.ui-scroll\{display:flex;flex-direction:column;align-items:flex-start;" +
+                "min-width:0;margin:0;padding:0}",
+        ),
+        BaseRule(
+            ["row"],
+            ".ui-row\{display:flex;flex-direction:row;align-items:center;min-width:0;margin:0;" +
+                "padding:0}",
+        ),
+        BaseRule(["stack"], ".ui-stack\{display:grid;margin:0}.ui-stack>*\{grid-area:1/1}"),
+        BaseRule(["scroll"], ".ui-scroll\{overflow:auto}"),
+        BaseRule(
+            ["column"],
+            "ul.ui-column,ol.ui-column\{padding-left:1.5em}li.ui-column\{display:list-item}",
+        ),
+        BaseRule(["text"], ".ui-text\{white-space:pre-wrap}"),
+        BaseRule(["paragraph"], ".ui-paragraph\{margin:0;white-space:pre-wrap}"),
+        BaseRule(
+            ["h1", "h2", "h3", "h4", "h5", "h6"],
+            ".ui-h1,.ui-h2,.ui-h3,.ui-h4,.ui-h5,.ui-h6\{margin:0;line-height:1.2;font-weight:700}",
+        ),
+        BaseRule(["h1"], ".ui-h1\{font-size:2em}"),
+        BaseRule(["h2"], ".ui-h2\{font-size:1.5em}"),
+        BaseRule(["h3"], ".ui-h3\{font-size:1.25em}"),
+        BaseRule(["h4"], ".ui-h4\{font-size:1.1em}"),
+        BaseRule(["h5", "h6"], ".ui-h5,.ui-h6\{font-size:1em}"),
+        BaseRule(
+            ["button"],
+            ".ui-button\{font:inherit;display:inline-flex;align-items:center;" +
+                "justify-content:center;gap:.5em;border:none;border-radius:var(--ui-corner);" +
+                "padding:.5em 1em;background:var(--ui-primary);color:var(--ui-on-primary);" +
+                "cursor:pointer}.ui-button:hover\{filter:brightness(1.08)}" +
+                ".ui-button:active\{filter:brightness(.95)}",
+        ),
+        BaseRule(
+            ["button", "link"],
+            ".ui-button:focus-visible," +
+                ".ui-link:focus-visible\{outline:2px solid var(--ui-primary);outline-offset:2px}",
+        ),
+        BaseRule(["button"], ".ui-button:disabled\{opacity:.5;cursor:default;filter:none}"),
+        BaseRule(["link"], ".ui-link\{color:var(--ui-primary)}"),
+        BaseRule(
+            ["divider"],
+            ".ui-divider\{border:none;border-top:1px solid var(--ui-outline);margin:0;" +
+                "align-self:stretch}",
+        ),
+        BaseRule(["image"], ".ui-image\{max-width:100%;display:block}"),
+        BaseRule(["spacer"], ".ui-spacer\{flex-shrink:0}"),
+        BaseRule(
+            ["field"],
+            ".ui-field\{display:flex;flex-direction:column;gap:4px;width:240px;max-width:100%}",
+        ),
+        BaseRule(
+            ["field-label"],
+            ".ui-field-label\{font-size:.875em;color:var(--ui-muted);padding:0}",
+        ),
+        BaseRule(["field-error"], ".ui-field-error\{font-size:.875em;color:var(--ui-error)}"),
+        BaseRule(
+            ["input"],
+            ".ui-input\{font:inherit;color:inherit;background:var(--ui-surface);" +
+                "border:1px solid var(--ui-outline);border-radius:var(--ui-corner);" +
+                "padding:.5em .75em;width:100%;resize:vertical}" +
+                ".ui-input:focus\{outline:none;border-color:var(--ui-primary);" +
+                "box-shadow:0 0 0 1px var(--ui-primary)}" +
+                ".ui-input[aria-invalid]\{border-color:var(--ui-error)}",
+        ),
+        BaseRule(
+            ["input", "check", "choice", "slider"],
+            ".ui-input:disabled,.ui-check:has(:disabled),.ui-choice:disabled," +
+                ".ui-slider:disabled\{opacity:.5}",
+        ),
+        BaseRule(
+            ["check", "option"],
+            ".ui-check,.ui-option\{display:inline-flex;align-items:center;gap:8px;cursor:pointer}",
+        ),
+        BaseRule(
+            ["box", "radio", "slider"],
+            ".ui-box,.ui-radio,.ui-slider\{accent-color:var(--ui-primary);margin:0}",
+        ),
+        BaseRule(["box", "radio"], ".ui-box,.ui-radio\{width:18px;height:18px}"),
+        BaseRule(
+            ["choice"],
+            ".ui-choice\{display:flex;flex-direction:column;align-items:flex-start;gap:4px;" +
+                "border:none;margin:0;padding:0;min-width:0}",
+        ),
+        BaseRule(["slider"], ".ui-slider\{width:100%}"),
+        BaseRule(["input"], "select.ui-input\{appearance:auto}"),
+        BaseRule(
+            ["switch"],
+            ".ui-switch\{appearance:none;width:36px;height:20px;border-radius:10px;" +
+                "background:var(--ui-outline);position:relative;margin:0;cursor:pointer;" +
+                "flex-shrink:0}" +
+                ".ui-switch::before\{content:'';position:absolute;top:2px;left:2px;width:16px;" +
+                "height:16px;border-radius:50%;background:var(--ui-surface);" +
+                "transition:transform .15s}.ui-switch:checked\{background:var(--ui-primary)}" +
+                ".ui-switch:checked::before\{transform:translateX(16px)}" +
+                ".ui-switch:disabled\{opacity:.5}",
+        ),
+        BaseRule(
+            ["grid"],
+            ".ui-grid\{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));" +
+                "align-items:start;min-width:0;margin:0;padding:0}",
+        ),
+        BaseRule(["table"], ".ui-table\{border-collapse:collapse;margin:0}"),
+        BaseRule(["column"], "td.ui-column\{display:table-cell}"),
+        BaseRule(
+            ["table"],
+            ".ui-table th,.ui-table td\{padding:.5em .75em;text-align:left;vertical-align:top;" +
+                "border-bottom:1px solid var(--ui-outline)}" +
+                ".ui-table th\{font-size:.875em;font-weight:700;color:var(--ui-muted)}",
+        ),
+        BaseRule(
+            ["lazy"],
+            ".ui-lazy\{display:flex;flex-direction:column;overflow:auto;min-width:0}",
+        ),
+        BaseRule(
+            ["lazy-row"],
+            ".ui-lazy-row\{display:flex;align-items:center;flex-shrink:0;content-visibility:auto}",
+        ),
+        BaseRule(
+            ["backdrop"],
+            ".ui-backdrop\{position:fixed;inset:0;background:rgba(0,0,0,.4);display:flex;" +
+                "align-items:center;justify-content:center;padding:16px;z-index:100}",
+        ),
+        BaseRule(
+            ["dialog"],
+            ".ui-dialog\{display:flex;flex-direction:column;align-items:flex-start;gap:12px;" +
+                "background:var(--ui-surface);color:var(--ui-on-surface);" +
+                "border-radius:var(--ui-corner);padding:24px;width:480px;max-width:100%;" +
+                "max-height:100%;overflow:auto;box-shadow:{shadow_css(3)}}" +
+                ".ui-dialog:focus\{outline:none}",
+        ),
+        BaseRule(
+            ["toast"],
+            ".ui-toast\{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);" +
+                "display:flex;align-items:center;gap:8px;background:var(--ui-on-surface);" +
+                "color:var(--ui-surface);border-radius:var(--ui-corner);padding:12px 16px;" +
+                "max-width:calc(100% - 32px);z-index:110;box-shadow:{shadow_css(2)}}",
+        ),
+        BaseRule(
+            ["menu"],
+            ".ui-menu\{position:relative;display:inline-flex;flex-direction:column}" +
+                ".ui-menu>summary\{list-style:none}" +
+                ".ui-menu>summary::-webkit-details-marker\{display:none}",
+        ),
+        BaseRule(
+            ["menu-items"],
+            ".ui-menu-items\{position:absolute;top:calc(100% + 4px);left:0;min-width:200px;" +
+                "display:flex;flex-direction:column;background:var(--ui-surface);" +
+                "border:1px solid var(--ui-outline);border-radius:var(--ui-corner);padding:4px 0;" +
+                "z-index:50;box-shadow:{shadow_css(2)}}" +
+                ".ui-menu-items[data-align=end]\{left:auto;right:0}" +
+                ".ui-menu-items[data-align=center]\{left:50%;transform:translateX(-50%)}" +
+                ".ui-menu-items[data-align=stretch]\{right:0;min-width:0}",
+        ),
+        BaseRule(
+            ["code", "pre"],
+            ".ui-code,.ui-pre\{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;" +
+                "font-size:.9em}",
+        ),
+        BaseRule(
+            ["code"],
+            ".ui-code\{background:var(--ui-outline);padding:.1em .3em;border-radius:4px}",
+        ),
+        BaseRule(
+            ["pre"],
+            ".ui-pre\{margin:0;padding:12px 16px;background:var(--ui-outline);" +
+                "border-radius:var(--ui-corner);overflow:auto;white-space:pre;align-self:stretch}",
+        ),
+        BaseRule(
+            ["quote"],
+            ".ui-quote\{margin:0;padding-left:16px;border-left:3px solid var(--ui-outline);" +
+                "color:var(--ui-muted);display:flex;flex-direction:column;gap:8px}",
+        ),
+        BaseRule(["drawing"], ".ui-drawing\{max-width:100%}"),
+        BaseRule(["video"], ".ui-video\{max-width:100%;display:block}"),
+    ]
 }
 
 private fun theme_variables(theme: Theme) -> String {
