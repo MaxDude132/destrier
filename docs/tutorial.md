@@ -511,6 +511,22 @@ A `match` on a `Shape` must cover every variant; leaving one out is a compile er
 
 `==` compares two values of an enum: they are equal when they are the same variant with equal fields. `Shape.Empty == Shape.Empty` is `true`, and `Shape.Circle(radius = 1.0) == Shape.Circle(radius = 2.0)` is `false`. This needs every field of every variant to compare with `==` itself; an enum with an `equals` method of its own uses that instead.
 
+An enum whose variants all hold nothing can list them, in the order they are declared:
+
+```destrier
+enum Mood {
+    Calm
+    Upbeat
+    Driving
+}
+
+print(Mood.variants().length())
+```
+
+```text output
+3
+```
+
 Enums are JSON (see the [json module](library/json.md)) and database columns (see [sql](library/sql.md)): a variant is written as its name, `"Open"`, when no variant of the enum has fields, and otherwise as an object naming it under `"type"`, `{"type": "Circle", "radius": 1.0}`.
 
 ## Match

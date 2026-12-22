@@ -187,6 +187,7 @@ A list whose items can be printed prints the way it is written: `print([1, 2])` 
 | `sorted_by(key)` | `List<T>` | `key: (T) -> K` with `K` an `Int`, `Float` or `String`, or [several of them](#sorting-by-several-keys) as a pair or a list; stable |
 | `sorted_by_descending(key)` | `List<T>` | The same, largest key first; still stable |
 | `minimum_by(key)`, `maximum_by(key)` | `T?` | The item with the smallest or the largest key, the first of equal ones; `none` for an empty list. Each key is worked out once, and nothing is sorted |
+| `flat_map(transform)` | `List<U>` | `transform: (T) -> List<U>`; the lists it gives, joined |
 | `with_index()` | `List<Pair<Int, T>>` | Each item with its position from 0 as `first` |
 
 Two lists are `==` when they have the same length and their items are `==` in order; this needs items `==` works on, as `contains` does.
@@ -195,17 +196,33 @@ Some methods only exist for some items:
 
 | Method | Items | Gives |
 | --- | --- | --- |
-| `contains(item)`, `index_of(item)` | Anything `==` works on (basic types, classes with `equals`, enums, lists and maps of these) | `Bool`, `Int?` |
-| `sorted()` | `Int`, `Float` or `String`, or a class with `equals` and `compare` ([classes as keys](maps-sets-pairs.md#classes-as-keys)) | `List<T>`, stable |
+| `contains(item)`, `index_of(item)` | Anything `==` works on (basic types, classes with `equals`, enums, pairs, lists and maps of these) | `Bool`, `Int?` |
+| `sorted()` | `Int`, `Float` or `String`, or a class with `equals` and `compare` ([classes as keys](maps-sets-pairs.md#classes-as-keys)), or pairs or lists of these | `List<T>`, stable |
 | `minimum()`, `maximum()` | The same as `sorted()` | `T?`, the first of equal items |
 | `sum()` | `Int` or `Float` | `T` (0 for an empty list) |
 | `join(separator)` | `String` | `String` |
+| `flatten()` | `List<U>` | `List<U>`: the items of every list |
 | `to_set()` | Valid set items (see [maps and sets](maps-sets-pairs.md)), classes with `equals` and `compare` included | `Set<T>` |
 | `to_map()` | `Pair<K, V>` | `Map<K, V>`, later pairs win |
 | `present()` | `T?` | `List<T>`: the items that are there |
 | `all_or_failure()` | `T ! E` | `List<T> ! E`: every item, or the first failure |
 
-Methods taking a function take a named function or a local function; there are no anonymous lambdas.
+Methods taking a function take a named function or a local function; there are no anonymous lambdas. A method of a value is a function too: `parts.filter(form.contains)` keeps the parts that `form` holds.
+
+```destrier
+fun twice(number: Int) -> List<Int> { [number, number] }
+
+kept = [1, 3]
+print([1, 2, 3].filter(kept.contains))
+print([1, 2].flat_map(twice))
+print([[1], [2, 3]].flatten())
+```
+
+```text output
+[1, 3]
+[1, 1, 2, 2]
+[1, 2, 3]
+```
 
 ```destrier
 class Person {
@@ -261,7 +278,7 @@ print(adult ? adult.name : "nobody")` line works because the top level of a scri
 
 ### Generators
 
-A range (`1..10`, `1..=10`) and a `for` used as a value are lazy `Generator<T>`s: nothing runs until they are consumed. Generators have `map`, `filter` (both stay lazy), `fold` and `to_list()`. A generator can be consumed only once; call `to_list()` to keep the items.
+A range (`1..10`, `1..=10`) and a `for` used as a value are lazy `Generator<T>`s: nothing runs until they are consumed. Generators have `map`, `filter` (both stay lazy), `fold`, `any`, `all`, `find`, `count` and `to_list()`. `any`, `all` and `find` stop at the item that gives the answer: the ones after it are never computed. A generator can be consumed only once; call `to_list()` to keep the items.
 
 ```destrier
 fun text(number: Int) -> String { "{number}" }
@@ -270,11 +287,14 @@ fun add(total: Int, number: Int) -> Int { total + number }
 squares = for n in 1..=5 { n * n }
 print(squares.to_list().map(text).join(" "))
 print((1..=100).fold(0, add))
+fun is_beat(step: Int) -> Bool { match step % 4 { 0 => true, _ => false } }
+print((5..9).any(is_beat))
 ```
 
 ```text output
 1 4 9 16 25
 5050
+true
 ```
 
 ### Sorting by several keys

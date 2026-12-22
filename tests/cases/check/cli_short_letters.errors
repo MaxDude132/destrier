@@ -1,0 +1,15 @@
+error: a short name is one letter or digit
+ --> check/cli_short_letters.dst:4:38
+  |
+4 |     tempo: Int = option(120, short = "bpm")
+  |                                      ^^^^^ not a short name
+  = help: write it as text, `short = "o"`; `short = ""` gives the option none, and `h` is always the help
+
+error: a short name is one letter or digit
+ --> check/cli_short_letters.dst:5:35
+  |
+5 |     bars: Int = option(4, short = "h")
+  |                                   ^^^ not a short name
+  = help: write it as text, `short = "o"`; `short = ""` gives the option none, and `h` is always the help
+
+2 errors found in check/cli_short_letters.dst

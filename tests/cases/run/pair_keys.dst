@@ -1,0 +1,28 @@
+// Pairs and lists as set items, map keys and items to sort (item 297).
+class Name {
+    text: String
+    fun equals(other: Name) -> Bool { self.text == other.text }
+    fun compare(other: Name) -> Int {
+        if self.text < other.text { -1 } else if self.text == other.text { 0 } else { 1 }
+    }
+}
+
+fun first_of(pair: Pair<Name, Int>) -> String { "{pair.first.text}/{pair.second}" }
+
+places = [0 -> 42, 0 -> 36, 0 -> 42]
+print(places.to_set())
+print(places.sorted())
+print([places.minimum()])
+print([[2, 1], [1, 5], [2, 1], [1]].to_set())
+drums = Map((0 -> 36) -> "kick", (0 -> 42) -> "hat")
+print([drums.get(0 -> 42)])
+print(match drums[1 -> 1] {
+    Failure(e) => e.to_string()
+    v => v
+})
+print(drums.with(0 -> 42, "open")[0 -> 42]!)
+print(Set(true -> "a", false -> "b", true -> "a"))
+named = Set(Name("b") -> 1, Name("a") -> 2, Name("b") -> 1)
+print(named.to_list().map(first_of))
+print(named.contains(Name("a") -> 2))
+print([[1.5] -> 2].to_map())

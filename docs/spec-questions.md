@@ -2224,3 +2224,29 @@ Build step 5 (the thread pool) needed these.
     - **Rust 1.89 or newer** is needed to build `dst`, for locking files.
     - **Measured** (4 cores): `counter.dst` builds again after an edit in 2.6 s instead of 3.1 s; four apps built at the same time from an empty cache take 22 s instead of 33; the first build of a page takes 12.6 s instead of 16.2.
     - **Tests:** `builds_started_together_compile_the_runtime_once` (`tests/browser.rs`); every program of the tests gives the same graph and code as before.
+
+295. **List methods that need something of their items are values too (issue #351).** `words.filter(known.contains)` was "not found", while `kept.take` worked: methods that only exist for some items were looked up for calls only. Built on 2026-12-22: `contains`, `index_of`, `join`, `sorted`, `minimum`, `maximum`, `sum`, `to_set`, `to_map`, `present`, `all_or_failure`, `with_index`, `flatten` and a map's `entries` can be taken as functions, and give the error a call gives when the items do not allow them.
+    - **Tests:** `tests/cases/run/list_methods_as_values.dst`.
+
+296. **`==` compares two pairs (issue #349).** They are equal when both parts are, for every part `==` works on, inside lists, maps, enums and other pairs too. Built on 2026-12-22.
+    - **Tests:** `tests/cases/run/pair_equality.dst`, `tests/cases/check/pair_problems.dst`.
+
+297. **Pairs and lists as set items and map keys (issue #345).** Allowed when each of their parts can be one (basic values, classes with `equals` and `compare`, pairs and lists of these), in the order `sorted_by` already gave them: the first parts that differ decide, and a list that starts another comes first. Built on 2026-12-22. My call: `sorted()`, `minimum()` and `maximum()` take them too, as they take anything that can be a key (except `Bool`).
+    - **Tests:** `tests/cases/run/pair_keys.dst`.
+
+298. **`any`, `all`, `find` and `count` on generators (issue #347).** They consume the generator, as `fold` does. The first three take its items one at a time and stop at the answer, so nothing after it is computed. Built on 2026-12-22.
+    - **Tests:** `tests/cases/run/generator_answers.dst`.
+
+299. **`flat_map` and `flatten` on lists (issue #344).** `items.flat_map(transform)` joins the lists `transform` gives; `lists.flatten()` joins a list of lists, one level. Built on 2026-12-22. `transform` runs as `map`'s does, on several cores when it is pure. **Not done:** the two on generators, where `to_list()` comes first.
+    - **Tests:** `tests/cases/run/flat_map.dst`.
+
+300. **`Mood.variants()` lists an enum's variants (issue #343).** A `List<Mood>` in the order they are declared, for enums whose variants all hold nothing; for another enum, an error names the variant that needs a value. An enum with a variant or a function of its own named `variants` keeps it. Built on 2026-12-22 (`src/variants.rs`: the function is written as the program would write it, only for enums that are asked).
+    - **Tests:** `tests/cases/run/enum_variants.dst`, `tests/cases/check/enum_variants_with_fields.dst`.
+
+301. **A field gives its option's short name, and the first one keeps its letter (issue #342).** Adding `mood` to a class that had `mode` took `-m` away from `--mode`: both lost it. Decided by Maxime on 2026-12-22 (rather than a mark after the field's name, a parameter of `parse_arguments`, or only the new rule): **an explicit parameter in the class**. Built on 2026-12-22 as `mood: Mood? = option(none, short = "o")`, my reading of it, which needs no syntax:
+    - **`option(default, short)`** is a function of `cli` written as the field's default. The compiler reads it and leaves the default alone, so the class is built elsewhere as before. Without a default the option is required, or `none` when it is optional. `short = ""` gives no short name; `h` stays the help.
+    - **My call:** a field that says nothing still gets its first letter, and the first field declared with a letter keeps it unless another one chose it.
+    - **Tests:** `tests/cases/run/cli_help.dst`, `tests/cases/check/cli_short_names.dst`.
+
+302. **The help of `cli` stays readable (issues #348 and #332).** An option wider than 32 characters, such as an enum with seven names, has its description on the next line instead of pushing all of them to the right; and a default written `none` is not shown. Built on 2026-12-22.
+    - **Tests:** `tests/cases/run/cli_help.dst`.

@@ -972,6 +972,20 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     },
                 }
             }
+            "flatten" => self.flattened(list, element)?,
+            "flat_map" => {
+                let Some(mapped) =
+                    self.sequence_method(list, element, false, "map", arguments, span)?
+                else {
+                    return Ok(Some(self.never_value()));
+                };
+                let CType::List(inner) = mapped.ty.clone() else {
+                    unreachable!("`map` gives a list");
+                };
+                let joined = self.flattened(mapped.value, &inner)?;
+                self.release(mapped.value, &mapped.ty)?;
+                joined
+            }
             "sorted" => {
                 // A receiver given up (a temporary, or a binding read for
                 // the last time) is sorted in place when nothing else holds
@@ -1207,6 +1221,107 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         Ok(Some(value))
     }
 
+    /// `any`, `all`, `find` and `count` of a generator, which stop as soon as
+    /// the answer is known (`count` never does).
+    pub(super) fn generator_search(
+        &mut self,
+        generator: BasicValueEnum<'ctx>,
+        element: &CType,
+        name: &str,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Result<Option<Value<'ctx>>> {
+        let Some(function) = self.test_function(element, arguments, span)? else {
+            return Ok(None);
+        };
+        let CType::Function(function_type) = function.ty.clone() else {
+            return Err(CodegenError::new(
+                "internal error: a test is a function",
+                span,
+            ));
+        };
+        let adapter = self.adapter(&function_type)?;
+        let mode = match name {
+            "find" => 0,
+            "any" => 1,
+            "all" => 2,
+            _ => 3,
+        };
+        let i64_type = self.context.i64_type();
+        // Where the runtime writes the item `find` stops at.
+        let slot = self.entry_alloca(element)?;
+        let found = self
+            .call_runtime_value(
+                "destrier_generator_search",
+                &[
+                    generator,
+                    function.value,
+                    adapter.as_global_value().as_pointer_value().into(),
+                    i64_type.const_int(mode, false).into(),
+                    slot.into(),
+                ],
+            )?
+            .into_int_value();
+        self.release(function.value, &function.ty)?;
+        if name == "count" {
+            return Ok(Some(Value {
+                value: self.int_from_count(found)?.into(),
+                ty: CType::Int,
+            }));
+        }
+        if name != "find" {
+            return Ok(Some(self.is_position(found, IntPredicate::SGT)?));
+        }
+        let ty = CType::optional(element.clone());
+        let present =
+            self.builder
+                .build_int_compare(IntPredicate::SGT, found, i64_type.const_zero(), "")?;
+        let present_block = self.append_block("find.present");
+        let absent_block = self.append_block("find.absent");
+        let merge = self.append_block("find.end");
+        self.builder
+            .build_conditional_branch(present, present_block, absent_block)?;
+        self.builder.position_at_end(present_block);
+        let item = self.builder.build_load(self.llvm_type(element), slot, "")?;
+        let present_value = self.convert(
+            Value {
+                value: item,
+                ty: element.clone(),
+            },
+            &ty,
+            span,
+        )?;
+        let present_end = self.current_block();
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(absent_block);
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.llvm_type(&ty), "")?;
+        let absent_value = self.none_of(&ty);
+        phi.add_incoming(&[(&present_value, present_end), (&absent_value, absent_block)]);
+        Ok(Some(Value {
+            value: phi.as_basic_value(),
+            ty,
+        }))
+    }
+
+    /// The items of the lists `lists` (borrowed) holds, as one list.
+    fn flattened(&mut self, lists: BasicValueEnum<'ctx>, inner: &CType) -> Result<Value<'ctx>> {
+        let ty = match inner {
+            CType::List(_) => inner.clone(),
+            // An empty literal.
+            _ => CType::List(Rc::new(CType::Never)),
+        };
+        let CType::List(element) = &ty else {
+            unreachable!("a list above");
+        };
+        let info = self.type_info(element)?;
+        Ok(Value {
+            value: self.call_runtime_value("destrier_list_flatten", &[lists, info.into()])?,
+            ty,
+        })
+    }
+
     // ----- Helpers -----------------------------------------------------------
 
     /// Evaluates a library method's arguments, in parameter order. `None`
@@ -1424,13 +1539,16 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // The parts' own comparisons, made before this function's body.
         let parts: Vec<(CType, BasicValueEnum<'ctx>)> = match ty {
             CType::List(element) => {
-                vec![((**element).clone(), self.compare_function(element, span)?)]
+                vec![(
+                    (**element).clone(),
+                    self.key_compare_function(element, span)?,
+                )]
             }
             CType::Class(instance) => {
                 let fields = self.instances[*instance].fields.clone();
                 let mut parts = Vec::new();
                 for field in fields {
-                    let compare = self.compare_function(&field, span)?;
+                    let compare = self.key_compare_function(&field, span)?;
                     parts.push((field, compare));
                 }
                 parts
@@ -1731,7 +1849,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         if let Some(function) = self.class_find_helpers.get(&(ty.clone(), tracked)) {
             return Ok(*function);
         }
-        let compare = self.class_compare_function(ty, span)?;
+        let compare = match ty {
+            CType::Class(instance) if self.is_pair_instance(*instance) => {
+                self.parts_compare_function(ty, span)?
+            }
+            _ => self.class_compare_function(ty, span)?,
+        };
         let inline = Attribute::get_named_enum_kind_id("alwaysinline");
         let inline = self.context.create_enum_attribute(inline, 0);
         compare.add_attribute(AttributeLoc::Function, inline);

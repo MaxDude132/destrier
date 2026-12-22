@@ -12,7 +12,8 @@
 //! }
 //! ```
 //!
-//! and the call becomes `cli#read1(arguments())`.
+//! and the call becomes `cli#read1(arguments())`. A field's default written
+//! `option(120, short = "t")` is read here, and becomes `120`.
 
 use crate::diagnostic::Diagnostic;
 use crate::parser;
@@ -27,9 +28,105 @@ use std::fmt::Write;
 pub const GENERATED_FILE: &str = "<cli>";
 
 const CALLED: &str = "cli.parse_arguments";
+const OPTION: &str = "cli.option";
+
+/// The short name a field chose with `option(..., short = "o")`: the letter
+/// and where, or `-` for none.
+type Shorts = HashMap<(String, String), (String, Span)>;
+
+/// Takes `option(...)` off the defaults of every class's fields, leaving the
+/// value it holds: `none` for an optional field without one, and no default
+/// for another.
+fn take_options(program: &mut Program, diagnostics: &mut Vec<Diagnostic>) -> Shorts {
+    let mut shorts = Shorts::default();
+    for item in &mut program.items {
+        let Item::Class(class) = item else {
+            continue;
+        };
+        for field in &mut class.fields {
+            let Some(default) = &mut field.default else {
+                continue;
+            };
+            let ExpressionKind::Call { callee, arguments } = &mut default.kind else {
+                continue;
+            };
+            if !matches!(&callee.kind, ExpressionKind::Name(name) if name == OPTION) {
+                continue;
+            }
+            let mut value = None;
+            let mut short = None;
+            for (index, argument) in std::mem::take(arguments).into_iter().enumerate() {
+                match argument.name.as_ref().map(|name| name.name.as_str()) {
+                    Some("default") => value = Some(argument.value),
+                    Some("short") => short = Some(argument.value),
+                    None if index == 0 => value = Some(argument.value),
+                    None if index == 1 => short = Some(argument.value),
+                    _ => diagnostics.push(
+                        Diagnostic::error(
+                            "`option` takes a default and `short`",
+                            argument.value.span,
+                        )
+                        .with_label("not one of them")
+                        .with_help("write `option(none, short = \"o\")`"),
+                    ),
+                }
+            }
+            if let Some(short) = short {
+                match letter(&short) {
+                    Some(letter) => {
+                        shorts.insert(
+                            (class.name.name.clone(), field.name.name.clone()),
+                            (letter, short.span),
+                        );
+                    }
+                    None => diagnostics.push(
+                        Diagnostic::error("a short name is one letter or digit", short.span)
+                            .with_label("not a short name")
+                            .with_help(
+                                "write it as text, `short = \"o\"`; `short = \"\"` gives the \
+                                 option none, and `h` is always the help",
+                            ),
+                    ),
+                }
+            }
+            let span = default.span;
+            let optional = matches!(field.type_expression.kind, TypeKind::Optional(_));
+            field.default = value.or_else(|| {
+                optional.then_some(Expression {
+                    kind: ExpressionKind::None,
+                    span,
+                })
+            });
+        }
+    }
+    shorts
+}
+
+/// The letter a `short = "o"` gives, `-` for an empty text.
+fn letter(expression: &Expression) -> Option<String> {
+    let ExpressionKind::String(parts) = &expression.kind else {
+        return None;
+    };
+    let text = match parts.as_slice() {
+        [] => "",
+        [StringPart::Text(text)] => text,
+        _ => return None,
+    };
+    let mut characters = text.chars();
+    match (characters.next(), characters.next()) {
+        (None, _) => Some("-".to_string()),
+        (Some(only), None) if only.is_ascii_alphanumeric() && only != 'h' => Some(only.to_string()),
+        _ => None,
+    }
+}
 
 /// Rewrites each `parse_arguments<T>(...)` call of the program.
 pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic> {
+    let mut problems = Vec::new();
+    let shorts = take_options(program, &mut problems);
+    if !problems.is_empty() {
+        return problems;
+    }
     let mut classes: HashMap<String, Class> = HashMap::default();
     for item in &program.items {
         if let Item::Class(class) = item {
@@ -60,6 +157,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
     let mut rewriter = Rewriter {
         classes,
         plain_enums,
+        shorts,
         sources,
         readers: HashMap::default(),
         names: HashMap::default(),
@@ -109,6 +207,7 @@ struct Rewriter<'a> {
     classes: HashMap<String, Class>,
     /// Enum -> its variants' names.
     plain_enums: HashMap<String, Vec<String>>,
+    shorts: Shorts,
     sources: &'a SourceMap,
     /// Reading function by class.
     readers: HashMap<String, String>,
@@ -164,6 +263,11 @@ impl Rewriter<'_> {
             return String::new();
         };
         let file = self.sources.file(default.span.start);
+        // `none` says nothing to whoever runs the program: the option is
+        // left out like any other.
+        if default.kind == ExpressionKind::None {
+            return String::new();
+        }
         let written = file.slice(default.span).trim();
         let inner = written
             .strip_prefix('"')
@@ -189,6 +293,7 @@ impl Rewriter<'_> {
         let mut kinds = Vec::new();
         let mut presets = Vec::new();
         let mut about = Vec::new();
+        let mut chosen: HashMap<String, Span> = HashMap::default();
         for field in declaration
             .fields
             .iter()
@@ -255,9 +360,24 @@ impl Rewriter<'_> {
                 if many { "m" } else { "" },
                 if may_be_left_out { "o" } else { "" }
             );
+            let short = self
+                .shorts
+                .get(&(class.to_string(), field.name.name.clone()));
+            if let Some((short, span)) = short
+                && short != "-"
+                && let Some(before) = chosen.insert(short.clone(), *span)
+            {
+                self.diagnostics.push(
+                    Diagnostic::error(format!("two options are named `-{short}`"), *span)
+                        .with_label("already taken")
+                        .with_related(before, "by this field"),
+                );
+                return None;
+            }
             kinds.push(literal(&format!(
-                "{}:{kind}:{flags}:{variants}",
-                field.name.name
+                "{}:{kind}:{flags}:{variants}:{}",
+                field.name.name,
+                short.map_or("", |(short, _)| short)
             )));
             // A flag's default goes without saying.
             let preset = if kind == "bool" {

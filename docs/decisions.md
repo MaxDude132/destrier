@@ -184,5 +184,12 @@ Every design decision, newest areas last, with the date it was made and a link t
 | A `menu`'s `style` is its button's on every target; `content`, `list_style`, `align`, and `menu_item(style)` | 2026-12-22 | [item 277](spec-questions.md#item-277) |
 | A page's browser build is written in cached parts, unchanged code comes whole from the cache, and its renderer leaves the desktop half of `ui` out | 2026-12-22 | [item 278](spec-questions.md#item-278) |
 | A page's routes answer every client that does not refuse HTML (`*/*`, no `Accept`); unknown paths give the page only to clients naming `text/html` | 2026-12-22 | [item 279](spec-questions.md#item-279) |
+| Methods that only exist for some lists (`contains`, `sorted`, `join`...) can be taken as functions | 2026-12-22 | [item 295](spec-questions.md#item-295) |
+| `==` compares two pairs part by part | 2026-12-22 | [item 296](spec-questions.md#item-296) |
+| Pairs and lists of keys are keys: map keys, set items, `sorted()` | 2026-12-22 | [item 297](spec-questions.md#item-297) |
+| Generators have `any`, `all`, `find` and `count` | 2026-12-22 | [item 298](spec-questions.md#item-298) |
+| Lists have `flat_map` and `flatten` | 2026-12-22 | [item 299](spec-questions.md#item-299) |
+| `Mood.variants()` lists the variants of an enum without fields | 2026-12-22 | [item 300](spec-questions.md#item-300) |
+| A command-line field gives its short name in the class, `mood: Mood? = option(none, short = "o")`; the first field with a letter keeps it | 2026-12-22 | [item 301](spec-questions.md#item-301) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

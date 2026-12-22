@@ -1,0 +1,8 @@
+from cli import parse_arguments, option
+
+class Long {
+    tempo: Int = option(120, short = "bpm")
+    bars: Int = option(4, short = "h")
+}
+
+print(parse_arguments<Long>([]) is Failure(_))

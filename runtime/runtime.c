@@ -8808,6 +8808,27 @@ int64_t destrier_list_search(List *list, Closure *function, Adapter1 adapter, in
     return mode == 2 ? count : -1;
 }
 
+// The items of a list of lists, in one list.
+List *destrier_list_flatten(List *lists, const TypeInfo *element) {
+    int64_t length = 0;
+    for (int64_t index = 0; index < lists->length; index++) {
+        length += (*(List **)element_at(lists, index))->length;
+    }
+    List *joined = destrier_list_new(element, length);
+    char *next = joined->data;
+    for (int64_t index = 0; index < lists->length; index++) {
+        List *list = *(List **)element_at(lists, index);
+        size_t size = (size_t)(list->length * element->size);
+        memcpy(next, list->data, size);
+        for (int64_t item = 0; item < list->length; item++) {
+            retain_element(element, element_at(list, item));
+        }
+        next += size;
+    }
+    joined->length = length;
+    return joined;
+}
+
 // Sorting (spec-questions item 167). `sorted` sorts the elements
 // themselves, not their positions: a copy of the list (or the list itself,
 // when the caller gives up the only reference to it) is merge sorted in
@@ -11349,6 +11370,44 @@ void destrier_generator_fold(Generator *generator, void *total, Closure *functio
         memcpy(total, next, (size_t)total_type->size);
     }
     destrier_release(iterator);
+}
+
+// `any`, `all`, `find` and `count` of a generator. Mode 0 (`find`) moves the
+// first item that passes to `found` and gives 1, or 0 without one; 1 (`any`)
+// and 2 (`all`) give the answer; 3 counts. The first three take the items one
+// at a time, so that none after the answer is computed.
+int64_t destrier_generator_search(Generator *generator, Closure *function, Adapter1 adapter,
+                                  int64_t mode, void *found) {
+    const TypeInfo *element = generator->element;
+    Iterator *iterator =
+        mode == 3 ? generator->start(generator) : destrier_generator_start_in_order(generator);
+    int64_t result = mode == 2;
+    char item[element->size], argument[element->size];
+    while (iterator->next(iterator, item)) {
+        memcpy(argument, item, (size_t)element->size);
+        if (mode == 0) {
+            retain_element(element, argument);
+        }
+        bool passed = false;
+        adapter(function, argument, &passed);
+        if (mode == 3) {
+            result += passed;
+        } else if (mode == 0) {
+            if (passed) {
+                memcpy(found, item, (size_t)element->size);
+                result = 1;
+                break;
+            }
+            if (element->release != NULL) {
+                element->release(item);
+            }
+        } else if (passed == (mode == 1)) {
+            result = mode == 1;
+            break;
+        }
+    }
+    destrier_release(iterator);
+    return result;
 }
 
 // ----- Library: streamed HTTP answers ----------------------------------------

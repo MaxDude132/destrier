@@ -1618,6 +1618,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             CType::List(_) | CType::Map(..) | CType::Set(_) => {
                 return self.equal_collections(left, right, left_owned, right_owned, span);
             }
+            CType::Class(instance) if self.is_pair_instance(*instance) => {
+                return self.equal_pairs(left, right, left_owned, right_owned, span);
+            }
             CType::Class(_) | CType::Dynamic(_)
                 if self.enum_method(&left.ty, "equals").is_some() =>
             {
@@ -1675,6 +1678,73 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         }
         let copy = self.own(value.clone(), false)?;
         Ok((self.convert(copy, list_type, span)?, true))
+    }
+
+    /// `==` on two pairs: their first parts are equal, then their second.
+    fn equal_pairs(
+        &mut self,
+        left: &Value<'ctx>,
+        right: &Value<'ctx>,
+        left_owned: bool,
+        right_owned: bool,
+        span: Span,
+    ) -> Result<IntValue<'ctx>> {
+        if left.ty != right.ty {
+            // Both are converted to the one the checker compares them as.
+            let target = match self.checked.comparison_types.get(&span) {
+                Some(false) => right.ty.clone(),
+                _ => left.ty.clone(),
+            };
+            let mut converted = Vec::new();
+            for (side, owned) in [(left, left_owned), (right, right_owned)] {
+                let value = self.own(side.clone(), owned)?;
+                let value = if side.ty == target {
+                    value
+                } else {
+                    Value {
+                        value: self.convert(value, &target, span)?,
+                        ty: target.clone(),
+                    }
+                };
+                converted.push(value);
+            }
+            return self.equal_pairs(&converted[0], &converted[1], true, true, span);
+        }
+        let CType::Class(instance) = left.ty else {
+            unreachable!("a pair is a class");
+        };
+        let layout = self.instances[instance].llvm;
+        let fields = self.instances[instance].fields.clone();
+        let mut sides = Vec::new();
+        for index in 0..2 {
+            let mut parts = Vec::new();
+            for pair in [left, right] {
+                parts.push(Value {
+                    value: self.load_field(
+                        layout,
+                        pair.value.into_pointer_value(),
+                        index as u32 + 2,
+                    )?,
+                    ty: fields[index].clone(),
+                });
+            }
+            sides.push(parts);
+        }
+        let first = self.equal(&sides[0][0], &sides[0][1], false, false, span)?;
+        let first_end = self.current_block();
+        let next = self.append_block("equal.second");
+        let merge = self.append_block("equal.pair");
+        self.builder.build_conditional_branch(first, next, merge)?;
+        self.builder.position_at_end(next);
+        let second = self.equal(&sides[1][0], &sides[1][1], false, false, span)?;
+        let second_end = self.current_block();
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.context.bool_type(), "")?;
+        phi.add_incoming(&[(&first, first_end), (&second, second_end)]);
+        self.done_with(left, left_owned)?;
+        self.done_with(right, right_owned)?;
+        Ok(phi.as_basic_value().into_int_value())
     }
 
     /// `==` on two lists, maps or sets: the same length and equal items (or

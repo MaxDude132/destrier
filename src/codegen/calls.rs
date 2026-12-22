@@ -3064,6 +3064,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 };
                 value
             }
+            (CType::Generator(element), "find" | "any" | "all" | "count") => {
+                let element = (**element).clone();
+                match self.generator_search(receiver.value, &element, name, arguments, span)? {
+                    Some(value) => value,
+                    None => return Ok(Some(self.never())),
+                }
+            }
             (CType::Generator(element), "to_list") => Value {
                 value: self.call_runtime_value("destrier_generator_to_list", &[receiver.value])?,
                 ty: CType::List(element.clone()),
@@ -3087,7 +3094,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
     /// `map`, `filter` and `fold` on lists (eager) and generators (lazy,
     /// except `fold`).
-    fn sequence_method(
+    pub(super) fn sequence_method(
         &mut self,
         sequence: BasicValueEnum<'ctx>,
         element: &CType,

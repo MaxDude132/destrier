@@ -1,0 +1,8 @@
+error: the variants of `Shape` cannot be listed
+  --> check/enum_variants_with_fields.dst:14:7
+   |
+14 | print(Shape.variants().length())
+   |       ^^^^^^^^^^^^^^ `Shape.Circle` needs a value for `radius`
+   = help: `variants()` is for enums whose variants all hold nothing
+
+1 error found in check/enum_variants_with_fields.dst

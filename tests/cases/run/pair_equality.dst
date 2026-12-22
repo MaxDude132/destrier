@@ -1,0 +1,26 @@
+// `==` on two pairs (item 296).
+enum Mood {
+    Calm
+    Upbeat
+    Driving
+}
+
+class Name {
+    text: String
+    fun equals(other: Name) -> Bool { self.text == other.text }
+    fun compare(other: Name) -> Int {
+        if self.text < other.text { -1 } else if self.text == other.text { 0 } else { 1 }
+    }
+}
+
+print((1 -> 2) == (1 -> 2))
+print((1 -> 2) != (1 -> 2))
+print(("a" -> [1]) == ("a" -> [1, 2]))
+maybe: Int? = 2
+print(("a" -> maybe) == ("a" -> maybe))
+print((Name("a") -> 1) == (Name("a") -> 1))
+print([1 -> "a", 2 -> "b"] == [1 -> "a", 2 -> "b"])
+print([1 -> "a", 2 -> "b"].contains(2 -> "b"))
+print(((1 -> 2) -> 3) == ((1 -> 2) -> 4))
+print((Mood.Calm -> 1) == (Mood.Calm -> 1))
+print(("a" -> []) == ("a" -> ["x"]))

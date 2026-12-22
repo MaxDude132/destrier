@@ -1,0 +1,9 @@
+error: two options are named `-b`
+ --> check/cli_short_names.dst:5:35
+  |
+5 |     bars: Int = option(4, short = "b")
+  |                                   ^^^ already taken
+4 |     tempo: Int = option(120, short = "b")
+  |                                      ^^^ by this field
+
+1 error found in check/cli_short_names.dst

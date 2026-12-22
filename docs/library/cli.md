@@ -1,6 +1,6 @@
 # Command-line options
 
-`from cli import parse_arguments, ArgumentError`
+`from cli import parse_arguments, option, ArgumentError`
 
 `parse_arguments<Options>(arguments())` fills a class of yours from the command line, the way `parse<User>(text)` of [`json`](json.md) fills one from JSON. It gives `Options ! ArgumentError`. The fields are the options, their types say what each takes, their defaults are the defaults, and the comments above them are the help.
 
@@ -97,10 +97,48 @@ Hello, world
 | `track: List<String>` | Given several times: `--track piano --track bass`; also lists of `Int`, `Float` and enums |
 | `arguments: List<String>` | The arguments that are not options, and all of those after `--` |
 
-- The first letter of a field is its short name (`-t 90`) when no other field starts with it. `-h` is always the help.
+- The first letter of a field is its short name (`-t 90`). When several fields start with it, the first one declared keeps it, so an option added at the end never takes a short name away. `-h` is always the help.
+- A field gives its own short name with `option`, below.
 - When an option is given twice, the last one counts.
 - A class without a field `arguments` refuses arguments that are not options.
 - A negative number is a value, not an option: `--shift -3`.
+
+## Choosing a short name
+
+`option(default, short)`, written as a field's default value, gives the option's default and its short name: a letter or a digit, or `""` for none. A required option leaves the default out: `bars: Int = option(short = "n")`.
+
+```destrier
+from cli import parse_arguments, option
+
+enum Mood {
+    Calm
+    Upbeat
+}
+
+class Options {
+    // Beats per minute.
+    tempo: Int = option(120, short = "b")
+    // How the piece feels.
+    mood: Mood? = option(none, short = "o")
+}
+
+match parse_arguments<Options>(["-b", "90"]) {
+    Failure(problem) => print(problem)
+    options => print(options.tempo)
+}
+match parse_arguments<Options>(["--help"]) {
+    Failure(problem) => print(problem)
+    options => print("no help")
+}
+```
+
+```text output
+90
+Options:
+  -b, --tempo <number>      Beats per minute. (default: 120)
+  -o, --mood <calm|upbeat>  How the piece feels.
+  -h, --help                Shows this help
+```
 
 ## `ArgumentError`
 

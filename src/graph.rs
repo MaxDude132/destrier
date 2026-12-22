@@ -2589,6 +2589,24 @@ impl<'a> Analyzer<'a> {
                 (Some(Type::Generator(_)), "to_list") => {
                     value.effects.extend(receiver.deferred);
                 }
+                (Some(Type::Generator(_)), "find" | "any" | "all" | "count") => {
+                    value.effects.extend(receiver.deferred);
+                    if let Some(function) = argument_values.last() {
+                        value
+                            .effects
+                            .extend(self.callable(function, CallSite { slots: Vec::new() }));
+                    }
+                    value.value = self.unknown(call);
+                }
+                (Some(Type::List(_)), "flat_map") => {
+                    if let Some(function) = argument_values.last() {
+                        value
+                            .effects
+                            .extend(self.callable(function, CallSite { slots: Vec::new() }));
+                    }
+                    value.value = self.unknown(call);
+                }
+                (Some(Type::List(_)), "flatten") => value.value = self.unknown(call),
                 (
                     Some(Type::List(_)),
                     "find"
@@ -2613,7 +2631,9 @@ impl<'a> Analyzer<'a> {
                 }
                 (Some(Type::List(element)), "contains" | "index_of") => {
                     // Items are compared with their `equals` method.
-                    if is_object(element)
+                    if self.is_pair(element) {
+                        value.effects.extend(self.part_effects(element, "equals"));
+                    } else if is_object(element)
                         && let Some(item) = argument_values.first()
                     {
                         let slots = vec![
@@ -2818,8 +2838,23 @@ impl<'a> Analyzer<'a> {
     /// What a class's `compare` method acts on, when maps, sets and sorting
     /// order its values with it; nothing for other types.
     fn compare_effects(&self, ty: &Type) -> Targets {
-        let Type::Class(class) = ty else {
-            return Targets::new();
+        self.part_effects(ty, "compare")
+    }
+
+    /// What `method` (`compare` or `equals`) of the classes a type is made
+    /// of acts on: a pair's parts and a list's items use theirs.
+    fn part_effects(&self, ty: &Type, method: &str) -> Targets {
+        let class = match ty {
+            Type::List(item) | Type::Optional(item) => return self.part_effects(item, method),
+            Type::Class(class) if self.checked.types.is_pair(*class) => {
+                return self.checked.types.classes[*class]
+                    .fields
+                    .iter()
+                    .flat_map(|(_, part)| self.part_effects(part, method))
+                    .collect();
+            }
+            Type::Class(class) => class,
+            _ => return Targets::new(),
         };
         let receiver = Abstract {
             class: Some(*class),
@@ -2835,7 +2870,7 @@ impl<'a> Analyzer<'a> {
                 expression: None,
             }),
         ];
-        self.method_effects(&receiver, Some(ty), "compare", CallSite { slots }, None)
+        self.method_effects(&receiver, Some(ty), method, CallSite { slots }, None)
             .0
     }
 
@@ -3118,6 +3153,12 @@ impl<'a> Analyzer<'a> {
             // `to_string`, which may have effects (item 38).
             return self.items_text_effects(receiver_value, ty);
         }
+        if method == "equals"
+            && let Some(ty) = ty
+            && self.is_pair(ty)
+        {
+            return self.part_effects(ty, method);
+        }
         if ty.is_some_and(|ty| !is_object(ty)) {
             return Targets::new();
         }
@@ -3133,6 +3174,14 @@ impl<'a> Analyzer<'a> {
         }
         self.method_effects(receiver_value, ty, method, CallSite { slots }, None)
             .0
+    }
+
+    fn is_pair(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Class(class) => self.checked.types.is_pair(*class),
+            Type::Optional(inner) => self.is_pair(inner),
+            _ => false,
+        }
     }
 
     /// The effects of showing the items of a list, map or set as text.

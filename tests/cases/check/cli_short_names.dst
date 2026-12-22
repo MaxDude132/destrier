@@ -1,0 +1,8 @@
+from cli import parse_arguments, option
+
+class Twice {
+    tempo: Int = option(120, short = "b")
+    bars: Int = option(4, short = "b")
+}
+
+print(parse_arguments<Twice>([]) is Failure(_))

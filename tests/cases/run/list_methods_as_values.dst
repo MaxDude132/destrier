@@ -1,0 +1,15 @@
+// Methods that only exist for some lists, taken as functions (item 295).
+kept = [1, 3]
+print([1, 2, 3].filter(kept.contains))
+print([3, 1, 9].map(kept.index_of))
+print([", ", "-"].map(["a", "b"].join))
+order = [3, 1, 2].sorted
+print(order())
+total = [3, 1, 2].sum
+print(total())
+sets = ["b", "a", "b"].to_set
+print(sets())
+flat = [[1], [2, 3]].flatten
+print(flat())
+present = [1, none, 3].present
+print(present())
