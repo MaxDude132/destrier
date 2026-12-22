@@ -187,7 +187,7 @@ The phone asks the person whether the app may show notifications the first time;
 
 | Where | How |
 | --- | --- |
-| iOS | Apple's push service. The app's provisioning profile must allow push notifications (Push Notifications in its App ID): `dst bundle` then marks the app for them, and its tokens say which of Apple's servers (development or production) reaches it. Without it (an app signed ad hoc, the simulator) `ask_push` fails with `Unavailable`. |
+| iOS | Apple's push service. The app's provisioning profile must allow push notifications (Push Notifications in its App ID): `dst bundle` then marks the app for them, and its tokens say which of Apple's servers (development or production) reaches it. Without it (an app signed ad hoc, the simulator) `ask_push` fails with `Unavailable`. iOS answers once it reached Apple's service: with no network, the answer waits for one. |
 | Android | Firebase Cloud Messaging: the app's Firebase file in `destrier.toml` (below), and Google Play services on the phone. Without the file, or without Google Play services, `ask_push` fails with `Unavailable`. |
 | A page, the desktop | `Unavailable` |
 
