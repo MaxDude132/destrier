@@ -185,7 +185,8 @@ private fun usage_of(options: List<ArgumentOption>) -> String {
     fun starts(each: Pair<Int, ArgumentOption>) -> Bool {
         each.first > 0 && !each.second.heading.is_empty()
     }
-    help_at = shown.with_index().find(starts)?.first ?? shown.length()
+    second_group = shown.with_index().find(starts)
+    help_at = second_group? { second_group.first } else { shown.length() }
     lefts = shown.take(help_at).map(left) + ["  -h, --help"] + shown.skip(help_at).map(left)
     rights = shown.take(help_at).map(right) + ["Shows this help"] + shown.skip(help_at).map(right)
     fun heading_of(option: ArgumentOption) -> String {

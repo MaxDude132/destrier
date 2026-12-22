@@ -2814,6 +2814,8 @@ enum Command<M> {
     Prefer { done: (Preferences) -> M }
     // A feeling of the phone's haptic engine (see `haptic`).
     Feel { haptic: Haptic }
+    // Adds a font to the page, from its file's bytes (a `ui` theme's).
+    Font { family: String, source: Bytes, weight: Int, italic: Bool }
     // Opens the share sheet (see `share`).
     Share { text: String, title: String, files: List<SharedFile> }
     // Keeps, reads or forgets a secret (see `save_secret`).
@@ -4293,6 +4295,15 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
             [
                 "do" -> text_json(if ask { "ask_notifications" } else { "notifications" }),
                 "id" -> number,
+            ],
+        )
+        Command.Font { family, source, weight, italic } => object(
+            [
+                "do" -> text_json("font"),
+                "family" -> text_json(family),
+                "source" -> text_json(source.to_base64()),
+                "weight" -> number_json(weight.to_float()),
+                "italic" -> bool_json(italic),
             ],
         )
         Command.Feel { haptic } => object(

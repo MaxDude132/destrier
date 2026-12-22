@@ -171,6 +171,7 @@ enum Ui<M> {
         enabled: Bool
         changed: List<Edit<M>>
         popup: Bool
+        faces: Faces
         look: Look<M>
     }
     // A number between `minimum` and `maximum`, in steps of `step`, set
@@ -473,6 +474,12 @@ class Style {
     appear: Style? = none
     // A look the widget goes to and back, over and over (see `Animation`).
     animation: Animation? = none
+    // As tall as this share of the window: 1.0 is all of it, whatever the
+    // widget holds (on a phone, what the browser's bars leave of it).
+    window_height: Float? = none
+    // A style laid over this one, and over `narrow` and `wide`, in short
+    // windows (under the theme's `short` height): a phone held sideways.
+    short: Style? = none
 
     // This style with `other` laid over it: what `other` sets wins.
     fun merge(other: Style) -> Style {
@@ -535,6 +542,8 @@ class Style {
             other.transition ?? self.transition,
             merged(self.appear, other.appear),
             other.animation ?? self.animation,
+            other.window_height ?? self.window_height,
+            merged(self.short, other.short),
         )
     }
 }
@@ -687,6 +696,22 @@ enum TextAlign {
     Justify
 }
 
+// A font the app brings (a theme's `fonts`), drawn from its file's bytes:
+//
+//     font = Font("Familjen Grotesk", asset("fonts/familjen.ttf"))
+//     App(state, view, update, theme = Theme(font = "Familjen Grotesk", fonts = [font]))
+//
+// `weight` is how bold its letters are (400 for plain, 700 for bold), for a
+// family given as several files; a face it has no file for is drawn from the
+// nearest. TrueType and OpenType files (`.ttf`, `.otf`) work everywhere; a
+// page takes `.woff2` too, which a window can't read.
+class Font {
+    family: String
+    source: Bytes
+    weight: Int = 400
+    italic: Bool = false
+}
+
 // ----- Themes -------------------------------------------------------------------
 
 // The colors, text and shapes every widget starts from. Give one to the
@@ -717,6 +742,10 @@ class Theme {
     // at least `wide` wide its `wide` part.
     narrow: Int = 600
     wide: Int = 1024
+    // Windows less tall than this take a style's `short` part.
+    short: Int = 500
+    // Fonts of the app's own, for `font` and a style's `font` to name.
+    fonts: List<Font> = []
 
     fun light() -> Theme {
         Theme()
@@ -1237,9 +1266,27 @@ fun checkbox<M>(
     Ui.Check(checked, label, enabled, toggled, false, Look(style, id, tooltip, hidden))
 }
 
+// How `choice` shows its options: round buttons one under the other, or a
+// row of buttons (going on to a next line when they do not fit), the chosen
+// one filled in.
+enum ChoiceLook {
+    Radios
+    Buttons
+}
+
+// How a choice's options look: as buttons or not, a button's style, and the
+// style laid over it for the option chosen.
+class Faces {
+    buttons: Bool = false
+    option: Style = Style()
+    chosen: Style = Style()
+}
+
 // One of `options`, `selected` the one chosen, shown as a group of round
-// buttons; `names` gives the text shown for an option (the option itself
-// when it has none). `on_change` gets the option chosen.
+// buttons, or as a row of buttons with `look = ChoiceLook.Buttons`; `names`
+// gives the text shown for an option (the option itself when it has none).
+// `on_change` gets the option chosen. `option_style` changes the buttons of a
+// row, and `chosen_style` the chosen one's besides.
 fun choice<M>(
     selected: String,
     options: List<String>,
@@ -1251,6 +1298,9 @@ fun choice<M>(
     id: String = "",
     tooltip: String = "",
     hidden: Bool = false,
+    look: ChoiceLook = ChoiceLook.Radios,
+    option_style: Style = Style(),
+    chosen_style: Style = Style(),
 ) -> Ui<M> {
     fun named(option: String) -> Pair<String, String> {
         option -> names.get(option) ?? option
@@ -1263,6 +1313,7 @@ fun choice<M>(
         enabled,
         changed,
         false,
+        Faces(look == ChoiceLook.Buttons, option_style, chosen_style),
         Look(style, id, tooltip, hidden),
     )
 }
@@ -1351,6 +1402,7 @@ fun select<M>(
         enabled,
         changed,
         true,
+        Faces(),
         Look(style.merge(given), id, tooltip, hidden),
     )
 }
@@ -1740,11 +1792,11 @@ private fun marked(text: String, look: Span) -> List<Span> {
 
 // ----- Collections and overlays ------------------------------------------------
 
-// Widgets in `columns` equal columns, row after row; or, given
+// Widgets in `columns` equal columns (its style's, or 2), row after row; or, given
 // `min_column`, across the whole width in as many columns at least that
 // wide as fit.
 fun grid<M>(
-    columns: Int = 2,
+    columns: Int? = none,
     min_column: Int? = none,
     style: Style = Style(),
     gap: Int? = none,
@@ -1761,7 +1813,7 @@ fun grid<M>(
         padding = padding,
         align = align,
         fill_width = fill_width ?? (min_column? { true } else { none }),
-        columns = columns.maximum(1),
+        columns = (columns ?? style.columns ?? 2).maximum(1),
         min_column = min_column,
     )
     Ui.Layout(Kind.Grid, Role.Plain, Look(style.merge(given), id, "", hidden, label, []), items)
@@ -2011,7 +2063,17 @@ class App<S, M> {
     fun start() -> () {
         // In a window natively; in the page on the web, and when rendered
         // ahead.
-        if ui_target() == 0 { desktop(self) } else { self.page().start() }
+        if ui_target() == 0 {
+            desktop(self)
+        } else {
+            no_fonts: List<Font> = []
+            dark = self.dark_theme? { self.dark_theme.fonts } else { no_fonts }
+            fun loading(font: Font) -> Command<M> {
+                Command.Font(font.family, font.source, font.weight, font.italic)
+            }
+            fonts = (self.theme.fonts + dark).map(loading)
+            self.page().with(run = fonts + self.run).start()
+        }
     }
 
     // The app without a screen, for tests: send it messages, click its
@@ -3230,7 +3292,7 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
             text: Html<M> = Html.Element("span", [], [words])
             element("label", "check", look, [], [Lowered(box, []), Lowered(text, [])])
         }
-        Ui.Choice { selected, options, label, enabled, changed, popup, look } => {
+        Ui.Choice { selected, options, label, enabled, changed, popup, faces, look } => {
             group = if look.id != "" {
                 look.id
             } else {
@@ -3278,6 +3340,18 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                 )
                 words: Html<M> = Html.Text(each.second)
                 text: Html<M> = Html.Element("span", [], [words])
+                if faces.buttons {
+                    // The round button is there, unseen, for the keyboard and
+                    // screen readers.
+                    face: Look<M> = Look(face_of(faces, each.first == selected))
+                    return element(
+                        "label",
+                        "pick",
+                        face,
+                        [],
+                        [Lowered(button, []), Lowered(text, [])],
+                    )
+                }
                 Lowered(
                     Html.Element(
                         "label",
@@ -3302,7 +3376,8 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
             } else {
                 []
             }
-            element("fieldset", "choice", look, [], legend + options.map(option))
+            kind = if faces.buttons { "choice ui-picks" } else { "choice" }
+            element("fieldset", kind, look, [], legend + options.map(option))
         }
         Ui.Slider { value, minimum, maximum, step, label, enabled, moved, look } => {
             fun slid(slide: Slide<M>) -> Attribute<M> {
@@ -3460,7 +3535,11 @@ private fun menu_place(style: Style) -> Style {
     fun part(of: Style?) -> Style? {
         of? { place(of) } else { none }
     }
-    place(style).with(narrow = part(style.narrow), wide = part(style.wide))
+    place(style).with(
+        narrow = part(style.narrow),
+        wide = part(style.wide),
+        short = part(style.short),
+    )
 }
 
 // The rest of a menu's style: its button's look.
@@ -3479,7 +3558,11 @@ private fun menu_face(style: Style) -> Style {
     fun part(of: Style?) -> Style? {
         of? { face(of) } else { none }
     }
-    face(style).with(narrow = part(style.narrow), wide = part(style.wide))
+    face(style).with(
+        narrow = part(style.narrow),
+        wide = part(style.wide),
+        short = part(style.short),
+    )
 }
 
 // A span as HTML: its text in `code`, `strong`, `em`, `s` and `a` as it
@@ -3642,6 +3725,7 @@ private fun style_css(style: Style, theme: Theme) -> List<String> {
             nested(style.disabled, "&:disabled", ""),
             nested(style.narrow, "@media (max-width: {theme.narrow - 1}px)\{&", "}"),
             nested(style.wide, "@media (min-width: {theme.wide}px)\{&", "}"),
+            nested(style.short, "@media (max-height: {theme.short - 1}px)\{&", "}"),
         ]
     parts.present()
 }
@@ -3718,6 +3802,12 @@ private fun declarations(style: Style, held_width: Bool = false) -> String {
         pixels("gap", style.gap) +
         pixels("width", style.width) +
         pixels("height", style.height) +
+        (style.window_height? {
+            share = style.window_height * 100.0
+            "height:{share}vh;height:{share}dvh;"
+        } else {
+            ""
+        }) +
         pixels("min-width", style.min_width) +
         pixels("max-width", style.max_width) +
         pixels("min-height", style.min_height) +
@@ -4050,6 +4140,12 @@ private fun base_rules(theme: Theme, dark: Theme?) -> String {
         ".ui-check,.ui-option\{display:inline-flex;align-items:center;gap:8px;cursor:pointer}" +
         ".ui-box,.ui-radio,.ui-slider\{accent-color:var(--ui-primary);margin:0}.ui-box,.ui-radio\{width:18px;height:18px}" +
         ".ui-choice\{display:flex;flex-direction:column;align-items:flex-start;gap:4px;border:none;margin:0;padding:0;min-width:0}" +
+        ".ui-picks\{flex-direction:row;flex-wrap:wrap;gap:8px}" +
+        ".ui-pick\{position:relative;display:inline-flex;align-items:center;justify-content:center;border-radius:var(--ui-corner);padding:.5em 1em;cursor:pointer}" +
+        ".ui-pick .ui-radio\{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:inherit}" +
+        ".ui-pick:hover\{filter:brightness(1.08)}.ui-pick:active\{filter:brightness(.95)}" +
+        ".ui-pick:has(:focus-visible)\{outline:2px solid var(--ui-primary);outline-offset:2px}" +
+        ".ui-pick:has(:disabled)\{cursor:default;filter:none}" +
         ".ui-slider\{width:100%}" +
         "select.ui-input\{appearance:auto}" +
         ".ui-switch\{appearance:none;width:36px;height:20px;border-radius:10px;background:var(--ui-outline);" +
@@ -5322,7 +5418,7 @@ private fun area_told<S, M>(
                 row = before.split("\n").last() ?? ""
                 cursor = found.text_x -
                     found.x +
-                    text_size(row, size = found.size, crisp = found.crisp).width
+                    text_size(row, size = found.size, font = found.face, crisp = found.crisp).width
                 "{found.x} {found.y} {found.width} {found.height} {cursor}"
             }
             _ => ""
@@ -5978,7 +6074,9 @@ private fun caret_at<M>(hit: Hit<M>, text: String, lines: Int, point: Point) -> 
     }
     start = rows.slice(0, index).fold(0, before)
     fun nearest(found: Pair<Int, Float>, column: Int) -> Pair<Int, Float> {
-        x = hit.text_x + text_size(line.slice(0, column), size = hit.size, crisp = hit.crisp).width
+        written = line.slice(0, column)
+        wide = text_size(written, size = hit.size, font = hit.face, crisp = hit.crisp).width
+        x = hit.text_x + wide
         away = (x - point.x).absolute()
         if away < found.second { column -> away } else { found }
     }
@@ -6526,6 +6624,8 @@ private class Hit<M> {
     option: Int = -1
     // Its text is crisp (an app with a `canvas`).
     crisp: Bool = false
+    // The font of its text.
+    face: Bytes? = none
     // How much bigger it shows (its style's `scale`, and those around it).
     scale: Float = 1.0
 
@@ -6738,7 +6838,7 @@ private class Pen {
     line_height: Float
     align: TextAlign
     opacity: Float
-    // Drawn leaning (the window's font has no italic face).
+    // In the font's italic face, or drawn leaning when it has none.
     italic: Bool = false
     // Room after each letter, in pixels.
     spacing: Float = 0.0
@@ -6748,6 +6848,43 @@ private class Pen {
     // Crisp text, for an app with a `canvas` (see `graphics`'s
     // `TextStyle.crisp`).
     crisp: Bool = false
+    // The font families asked for, best first, and the theme's fonts.
+    family: String = ""
+    fonts: List<Font> = []
+
+    // The theme's font to write with: the first of the families it has, in
+    // the face nearest to the pen's.
+    fun face() -> Face {
+        if self.fonts.is_empty() {
+            return Face(none, self.bold, self.italic)
+        }
+        fun plain_family(family: String) -> String {
+            family.trim().replace("'", "").replace("\"", "").lowercase()
+        }
+        wanted = if self.bold { 700 } else { 400 }
+        fun far(font: Font) -> Int {
+            (font.weight - wanted).absolute() + (if font.italic == self.italic { 0 } else { 1000 })
+        }
+        fun face_in(found: Font?, family: String) -> Font? {
+            fun in_it(font: Font) -> Bool {
+                plain_family(font.family) == plain_family(family)
+            }
+            found ?? self.fonts.filter(in_it).minimum_by(far)
+        }
+        nothing: Font? = none
+        match self.family.split(",").fold(nothing, face_in) {
+            none => Face(none, self.bold, self.italic)
+            font => Face(font.source, self.bold && font.weight < 600, self.italic && !font.italic)
+        }
+    }
+}
+
+// The font a pen writes with (the window's own when none), and what is
+// made up for a face it does not have: bolder, or leaning.
+private class Face {
+    source: Bytes?
+    bolder: Bool
+    leaning: Bool
 }
 
 // Text as a pen shows it: in capitals, small letters or capitalized.
@@ -6804,6 +6941,8 @@ private fun laid_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
         start,
         1.0,
         crisp = app.canvas? { true } else { false },
+        family = theme.font,
+        fonts = theme.fonts,
     )
     window = desk.size
     // On a phone, the widgets stay inside the safe area (out of the status
@@ -7021,13 +7160,23 @@ private fun styled<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Style {
     } else {
         narrow
     }
+    short = if scope.window.height < theme.short.to_float() {
+        laid_over(wide, own.short)
+    } else {
+        wide
+    }
+    found = short.window_height? {
+        short.with(height = whole(scope.window.height * short.window_height, 0))
+    } else {
+        short
+    }
     match ui {
         Ui.Press { enabled, .. } => if enabled {
-            wide
+            found
         } else {
-            laid_over(wide.merge(Style(opacity = 0.5)), own.disabled)
+            laid_over(found.merge(Style(opacity = 0.5)), own.disabled)
         }
-        _ => wide
+        _ => found
     }
 }
 
@@ -7046,7 +7195,8 @@ private fun room_style<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Style {
         Ui.Words { role: Role.Code, .. } => true
         _ => false
     }
-    if code || is_set(own.narrow) || is_set(own.wide) || is_set(own.disabled) {
+    changes = is_set(own.narrow) || is_set(own.wide) || is_set(own.short)
+    if code || changes || is_set(own.disabled) {
         styled(ui, pen, scope)
     } else {
         own
@@ -7083,6 +7233,8 @@ private fun pen_of<M>(ui: Ui<M>, style: Style, pen: Pen) -> Pen {
         style.text_case ?? pen.case,
         style.text_shadows ?? pen.glows,
         pen.crisp,
+        style.font ?? pen.family,
+        pen.fonts,
     )
 }
 
@@ -7154,17 +7306,23 @@ private class Placed<M> {
     order: Int
 }
 
-// A style with its narrow or wide part laid over it, for the window's width.
+// A style with its narrow, wide or short part laid over it, for the window's
+// size.
 private fun at_width(style: Style, scope: Scope) -> Style {
     narrow = if scope.window.width < scope.theme.narrow.to_float() {
         laid_over(style, style.narrow)
     } else {
         style
     }
-    if scope.window.width >= scope.theme.wide.to_float() {
+    wide = if scope.window.width >= scope.theme.wide.to_float() {
         laid_over(narrow, style.wide)
     } else {
         narrow
+    }
+    if scope.window.height < scope.theme.short.to_float() {
+        laid_over(wide, style.short)
+    } else {
+        wide
     }
 }
 
@@ -7359,6 +7517,15 @@ private fun content_size<M>(
         }
         Ui.Lazy { count, row_height, .. } => Size(room, (count * row_height).to_float())
         Ui.Layer => Size(0.0, 0.0)
+        Ui.Choice { label, enabled, faces: Faces { buttons: true, .. }, .. } => {
+            small = pen.with(size = pen.size * 0.875)
+            legend = if label != "" { words_size(label, small, room).height + 4.0 } else { 0.0 }
+            lines = wrapped(pick_sizes(ui, pen, scope, room), room, pick_gap())
+            fun widest(found: Float, line: List<Size>) -> Float {
+                found.maximum(along(line, pick_gap()))
+            }
+            Size(lines.fold(0.0, widest), legend + stacked(lines, pick_gap()))
+        }
         Ui.Choice { options, label, .. } => {
             small = pen.with(size = pen.size * 0.875)
             legend = if label != "" { words_size(label, small, room).height + 4.0 } else { 0.0 }
@@ -7460,6 +7627,7 @@ private fun words_size(written: String, pen: Pen, room: Float) -> Size {
     natural = text_size(
         text,
         size = pen.size,
+        font = pen.face().source,
         crisp = pen.crisp,
         line_height = pen.line_height,
         spacing = pen.spacing,
@@ -7470,6 +7638,7 @@ private fun words_size(written: String, pen: Pen, room: Float) -> Size {
         wrapped = text_size(
             text,
             size = pen.size,
+            font = pen.face().source,
             crisp = pen.crisp,
             width = room,
             line_height = pen.line_height,
@@ -7799,7 +7968,7 @@ private fun place<M>(
         Ui.Choice { popup, .. } => if popup {
             select_laid(ui, inner_pen, scope, path, inner_x, inner_y, inner_width)
         } else {
-            choice_laid(ui, inner_pen, scope, path, inner_x, inner_y)
+            choice_laid(ui, inner_pen, scope, path, inner_x, inner_y, inner_width)
         }
         Ui.Lazy => lazy_laid(
             ui,
@@ -8340,27 +8509,29 @@ private fun words_drawings<M>(
         TextAlign.End => Lined.Right
         _ => Lined.Left
     }
+    face = pen.face()
     style = TextStyle(
         pen.size,
-        none,
+        face.source,
         align,
         pen.line_height,
-        slant = if pen.italic { 0.2 } else { 0.0 },
+        slant = if face.leaning { 0.2 } else { 0.0 },
         spacing = pen.spacing,
         crisp = pen.crisp,
     )
     natural = text_size(
         text,
         size = pen.size,
+        font = pen.face().source,
         crisp = pen.crisp,
         line_height = pen.line_height,
         spacing = pen.spacing,
     )
     one_line = natural.width <= width
     written = Drawing.Text(text, x, y, style, width, color, no_clicks)
-    // Bold: the same text again, a little to the right (the window's font
-    // has no bold face).
-    bold: List<Drawing<Felt<M>>> = if pen.bold {
+    // Bold: the same text again, a little to the right, when the font has no
+    // bold face (the window's own has none).
+    bold: List<Drawing<Felt<M>>> = if face.bolder {
         [Drawing.Text(text, x + pen.size / 24.0, y, style, width, color, no_clicks)]
     } else {
         []
@@ -8579,6 +8750,29 @@ private fun column_items<M>(
     total_growth = growth.fold(0, summed)
     used = sizes.fold(0.0, downward) + gap * (entries.length() - 1).maximum(0).to_float()
     left_over = (height - used).maximum(0.0)
+    // What each share of growth is worth: growing widgets have the same
+    // height for the same `grow`, whatever they hold, but none is less tall
+    // than what it holds.
+    fun share_of(held: Int, last: Float) -> Float {
+        fun kept(found: Pair<Float, Int>, index: Int) -> Pair<Float, Int> {
+            grow = growth.get(index) ?? 0
+            size = sizes.get(index) ?? Size(0.0, 0.0)
+            if grow == 0 {
+                found
+            } else if size.height > last * grow.to_float() {
+                found
+            } else {
+                found.first + size.height -> found.second + grow
+            }
+        }
+        sharing = (0..sizes.length()).fold(0.0 -> 0, kept)
+        if sharing.second == 0 {
+            return last
+        }
+        share = (left_over + sharing.first) / sharing.second.to_float()
+        if held == 0 || sharing.second == held { share } else { share_of(sharing.second, share) }
+    }
+    share = if total_growth > 0 && left_over > 0.0 { share_of(0, height) } else { 0.0 }
     spacing = if total_growth > 0 {
         0.0 -> 0.0
     } else {
@@ -8592,11 +8786,6 @@ private fun column_items<M>(
                 child_style = room_style(child, pen, scope)
                 size = sizes.get(index) ?? Size(0.0, 0.0)
                 grow = growth.get(index) ?? 0
-                extra = if total_growth > 0 {
-                    left_over * grow.to_float() / total_growth.to_float()
-                } else {
-                    0.0
-                }
                 stretched = align == Align.Stretch ||
                     child_style.fill_width ?? false ||
                     (match child {
@@ -8604,7 +8793,11 @@ private fun column_items<M>(
                         _ => false
                     })
                 w = if stretched { width } else { size.width.minimum(width) }
-                h = if child_style.fill_height ?? false { height } else { size.height + extra }
+                h = if child_style.fill_height ?? false {
+                    height
+                } else {
+                    size.height.maximum(share * grow.to_float())
+                }
                 at_x = x + offset_for(align, width - w)
                 laid = place(child, pen, scope, entry.first, at_x, found.first, w, h)
                 marked = if marker == 0 {
@@ -9344,14 +9537,14 @@ private fun rich_flow<M>(
         }
         if text == " " {
             // A space moves on; only code and links show it.
-            gap = text_size(" ", size = pen.size, crisp = pen.crisp).width
+            // (Alone, a space at the end of a line has no width.)
+            face = pen.face().source
+            between = text_size("n n", size = pen.size, font = face, crisp = pen.crisp).width
+            beside = text_size("nn", size = pen.size, font = face, crisp = pen.crisp).width
+            gap = between - beside
             return flow.with(x = flow.x + gap)
         }
         span = spans.get(token.first) ?? Span("")
-        wide = text_size(text, size = pen.size, crisp = pen.crisp).width
-        wraps = !starting && text != " " && flow.x + wide > left + width
-        x = if wraps { left } else { flow.x }
-        y = if wraps { flow.y + line } else { flow.y }
         linked = span.link != ""
         written = pen.with(
             bold = pen.bold || span.bold,
@@ -9360,6 +9553,11 @@ private fun rich_flow<M>(
             underline = pen.underline || linked,
             color = if linked { theme.primary } else { pen.color },
         )
+        font = written.face().source
+        wide = text_size(text, size = pen.size, font = font, crisp = pen.crisp).width
+        wraps = !starting && text != " " && flow.x + wide > left + width
+        x = if wraps { left } else { flow.x }
+        y = if wraps { flow.y + line } else { flow.y }
         box: List<Drawing<Felt<M>>> = if span.code && text != " " {
             tall = pen.size * 1.3
             [
@@ -9467,7 +9665,7 @@ private fun raw_text<M>(
         text,
         x,
         y,
-        TextStyle(pen.size, none, Lined.Left, pen.line_height, crisp = pen.crisp),
+        TextStyle(pen.size, pen.face().source, Lined.Left, pen.line_height, crisp = pen.crisp),
         none,
         color,
         no_clicks,
@@ -9523,7 +9721,12 @@ private fun field_laid<M>(
                 row = before.split("\n")
                 last = row.last() ?? ""
                 Point(
-                    text_size(last, size = pen.size, crisp = pen.crisp).width,
+                    text_size(
+                        last,
+                        size = pen.size,
+                        font = pen.face().source,
+                        crisp = pen.crisp,
+                    ).width,
                     (row.length() - 1).to_float() * tall,
                 )
             }
@@ -9569,11 +9772,13 @@ private fun field_laid<M>(
                     left = text_size(
                         row.slice(0, from - start),
                         size = pen.size,
+                        font = pen.face().source,
                         crisp = pen.crisp,
                     ).width
                     right = text_size(
                         row.slice(0, to - start),
                         size = pen.size,
+                        font = pen.face().source,
                         crisp = pen.crisp,
                     ).width
                     found.second.append(
@@ -9601,7 +9806,12 @@ private fun field_laid<M>(
             // underlined, over the text after it.
             composing = if focused { scope.composing } else { "" }
             composed_width = if composing != "" {
-                text_size(composing, size = pen.size, crisp = pen.crisp).width
+                text_size(
+                    composing,
+                    size = pen.size,
+                    font = pen.face().source,
+                    crisp = pen.crisp,
+                ).width
             } else {
                 0.0
             }
@@ -9674,6 +9884,7 @@ private fun field_laid<M>(
                 pen.size,
                 pen.line_height,
                 crisp = pen.crisp,
+                face = pen.face().source,
             )
             Laid(titled + [box, cut] + mistake, [hit])
         }
@@ -9792,7 +10003,131 @@ private fun check_laid<M>(
     }
 }
 
-// A choice: its label, and a round button and a label for each option.
+// Between the buttons of a choice.
+private fun pick_gap() -> Float {
+    8.0
+}
+
+// The style of one of a choice's buttons.
+private fun face_of(faces: Faces, chosen: Bool) -> Style {
+    if chosen {
+        Style(
+            background = theme().primary,
+            color = theme().on_primary,
+            border = Border(1, theme().primary),
+        )
+            .merge(faces.option)
+            .merge(faces.chosen)
+    } else {
+        Style(
+            background = theme().surface,
+            color = theme().on_surface,
+            border = Border(1, theme().outline),
+        ).merge(faces.option)
+    }
+}
+
+// Option number `index` of a choice shown as buttons, as a button.
+private fun pick_of<M>(ui: Ui<M>, index: Int) -> Ui<M> {
+    match ui {
+        Ui.Choice { selected, options, enabled, faces, .. } => {
+            option = options.get(index) ?? ("" -> "")
+            words: Ui<M> = Ui.Words(option.second, Role.Plain, Look())
+            Ui.Press([words], enabled, Look(face_of(faces, option.first == selected)))
+        }
+        _ => ui
+    }
+}
+
+private fun pick_sizes<M>(ui: Ui<M>, pen: Pen, scope: Scope, room: Float) -> List<Size> {
+    match ui {
+        Ui.Choice { options, .. } => {
+            fun size_of(index: Int) -> Size {
+                measure(pick_of(ui, index), pen, scope, "", room)
+            }
+            (0..options.length()).map(size_of).to_list()
+        }
+        _ => []
+    }
+}
+
+// How tall lines of widgets are, `gap` apart.
+private fun stacked(lines: List<List<Size>>, gap: Float) -> Float {
+    fun add(found: Float, line: List<Size>) -> Float {
+        found + line_height_of(line)
+    }
+    lines.fold(0.0, add) + gap * (lines.length() - 1).maximum(0).to_float()
+}
+
+private fun line_height_of(line: List<Size>) -> Float {
+    fun tallest(found: Float, size: Size) -> Float {
+        found.maximum(size.height)
+    }
+    line.fold(0.0, tallest)
+}
+
+// The buttons of a choice, line after line from `y`.
+private fun picks_laid<M>(
+    ui: Ui<M>,
+    pen: Pen,
+    scope: Scope,
+    path: String,
+    x: Float,
+    y: Float,
+    width: Float,
+    start: Laid<M>,
+) -> Laid<M> {
+    gap = pick_gap()
+    no_taps: List<Tap<M>> = []
+    fun one(found: Picked<M>, size: Size) -> Picked<M> {
+        at = "{path}#{found.index}"
+        drawn = place(
+            pick_of(ui, found.index),
+            pen,
+            scope,
+            at,
+            found.x,
+            found.y,
+            size.width,
+            size.height,
+        )
+        hit = Hit(
+            at,
+            found.x,
+            found.y,
+            size.width,
+            size.height,
+            no_taps,
+            "",
+            0.0,
+            ui,
+            option = found.index,
+        )
+        Picked(
+            found.index + 1,
+            found.x + size.width + gap,
+            found.y,
+            found.laid.then(drawn.with(hits = [hit], boxes = [hit])),
+        )
+    }
+    fun line(found: Picked<M>, sizes: List<Size>) -> Picked<M> {
+        done = sizes.fold(found.with(x = x), one)
+        done.with(y = done.y + line_height_of(sizes) + gap)
+    }
+    lines = wrapped(pick_sizes(ui, pen, scope, width), width, gap)
+    lines.fold(Picked(0, x, y, start), line).laid
+}
+
+// The buttons of a choice laid so far, and where the next one goes.
+private class Picked<M> {
+    index: Int
+    x: Float
+    y: Float
+    laid: Laid<M>
+}
+
+// A choice: its label, and a round button and a label for each option, or
+// its buttons.
 private fun choice_laid<M>(
     ui: Ui<M>,
     pen: Pen,
@@ -9800,9 +10135,10 @@ private fun choice_laid<M>(
     path: String,
     x: Float,
     y: Float,
+    width: Float,
 ) -> Laid<M> {
     match ui {
-        Ui.Choice { selected, options, label, enabled, .. } => {
+        Ui.Choice { selected, options, label, enabled, faces, .. } => {
             theme = scope.theme
             opacity = if enabled { pen.opacity } else { pen.opacity * 0.5 }
             small = pen.with(size = pen.size * 0.875, color = theme.muted, opacity = opacity)
@@ -9812,6 +10148,10 @@ private fun choice_laid<M>(
                 words_drawings(label, small, theme, x, y, legend_size.width)
             } else {
                 []
+            }
+            if faces.buttons {
+                start: Laid<M> = Laid(legend, [])
+                return picks_laid(ui, pen, scope, path, x, y + legend_height, width, start)
             }
             row = (pen.size * pen.line_height).maximum(18.0)
             no_clicks: List<Click<Felt<M>>> = []

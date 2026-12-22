@@ -190,17 +190,30 @@ function haptic(feel) {
   }
 }
 
+function bytesOf(base64) {
+  const binary = atob(base64);
+  const array = new Uint8Array(binary.length);
+  for (let at = 0; at < binary.length; at++) array[at] = binary.charCodeAt(at);
+  return array;
+}
+
+// A font of the app's own, from its file's bytes.
+function addFont({ family, source, weight, italic }) {
+  if (typeof FontFace === "undefined" || !document.fonts) return;
+  const face = new FontFace(family, bytesOf(source), {
+    weight: String(weight),
+    style: italic ? "italic" : "normal",
+  });
+  document.fonts.add(face);
+  face.load().catch((problem) => console.error(`the font ${family} cannot be used: ${problem.message}`));
+}
+
 // `share`: the browser's share sheet (navigator.share) with the text, the
 // title and the files ({name, kind, bytes} in base64), the files left out
 // when it cannot share them; without a share sheet, the text is copied.
 function share(text, title, files) {
   const nav = globalThis.navigator;
-  const made = (files ?? []).map(({ name, kind, bytes }) => {
-    const binary = atob(bytes);
-    const array = new Uint8Array(binary.length);
-    for (let at = 0; at < binary.length; at++) array[at] = binary.charCodeAt(at);
-    return new File([array], name, { type: kind });
-  });
+  const made = (files ?? []).map(({ name, kind, bytes }) => new File([bytesOf(bytes)], name, { type: kind }));
   const data = {};
   if (text !== "") data.text = text;
   if (title !== "") data.title = title;
@@ -1287,6 +1300,9 @@ function perform(command, send, replay, program) {
       break;
     case "haptic":
       haptic(command.feel);
+      break;
+    case "font":
+      addFont(command);
       break;
     case "share":
       share(command.text, command.title, command.files);
