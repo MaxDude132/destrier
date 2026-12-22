@@ -78,7 +78,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // while the next ones are: an early exit inside a later argument
         // (`f(items, read()?)`) then releases them with the other locals.
         // The call takes them over, so the scope ends without releasing.
-        self.push_scope();
+        self.hold_receiver();
         for (slot, expression) in ordered {
             let (value, owned) = if lent.get(slot).copied().unwrap_or(false) {
                 self.lower_operand(expression)?
@@ -92,12 +92,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 )
             };
             never |= value.ty == CType::Never;
-            if value.ty != CType::Never && owned {
-                self.bind("", value.value, value.ty.clone(), true);
+            if owned {
+                self.hold(value.value, &value.ty);
             }
             values[slot] = Some((value, owned));
         }
-        self.state().scopes.pop();
+        self.end_hold();
         if never {
             return Ok(None);
         }
@@ -208,110 +208,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 return Ok(receiver);
             }
             let (receiver, owned) = self.reach_member(receiver, owned, &field.name)?;
-            self.consumable_receiver = self.consumable(object, &receiver, owned);
-            let built_in = self.built_in_method(&receiver, owned, field, arguments, span);
-            self.consumable_receiver = None;
-            if let Some(value) = built_in? {
-                return Ok(value);
-            }
-            if let Some(function) = self.enum_method(&receiver.ty, &field.name) {
-                return self.call_enum_method(function, (receiver, owned), arguments, span, tail);
-            }
-            match receiver.ty.clone() {
-                CType::Class(instance) => {
-                    let class = self.class_of(instance);
-                    if let Some(callable) = self.method(class, &field.name) {
-                        return self.call_function_lending(
-                            callable,
-                            Some((receiver, owned)),
-                            arguments,
-                            span,
-                            tail,
-                        );
-                    }
-                    if let Some(index) = self.field_index(instance, &field.name) {
-                        // A field holding a function value.
-                        let layout = self.instances[instance].llvm;
-                        let field_type = self.instances[instance].fields[index].clone();
-                        let function = self.load_field(
-                            layout,
-                            receiver.value.into_pointer_value(),
-                            index as u32 + 2,
-                        )?;
-                        let result = self.call_value(
-                            Value {
-                                value: function,
-                                ty: field_type,
-                            },
-                            None,
-                            arguments,
-                            span,
-                        )?;
-                        self.done_with(&receiver, owned)?;
-                        return Ok(result);
-                    }
-                    Err(CodegenError::new(
-                        format!("internal error: no member `{}`", field.name),
-                        field.span,
-                    ))
-                }
-                CType::Function(_) if field.name == "call" => {
-                    let result = self.call_value(receiver.clone(), None, arguments, span)?;
-                    self.done_with(&receiver, owned)?;
-                    Ok(result)
-                }
-                CType::Dynamic(shape) => {
-                    if let Some(parameters) = self.dynamic_method(shape, &field.name) {
-                        let signature = self.dynamics[shape]
-                            .shape
-                            .methods
-                            .iter()
-                            .find(|method| method.name == field.name)
-                            .cloned()
-                            .expect("the method exists");
-                        let names: Vec<String> = signature
-                            .parameters
-                            .iter()
-                            .map(|(name, _)| name.clone())
-                            .collect();
-                        let hints: Vec<Option<CType>> =
-                            parameters.iter().cloned().map(Some).collect();
-                        let receiver = self.own(receiver, owned)?;
-                        let Some(values) =
-                            self.evaluate_arguments(&names, &hints, arguments, span)?
-                        else {
-                            self.release(receiver.value, &receiver.ty)?;
-                            return Ok(self.never());
-                        };
-                        return self.call_dynamic_method(
-                            receiver,
-                            shape,
-                            &field.name,
-                            values,
-                            span,
-                        );
-                    }
-                    // A field holding a function value.
-                    let Some(function) = self.dynamic_field(&receiver, shape, &field.name)? else {
-                        return Err(CodegenError::new(
-                            format!("internal error: no member `{}`", field.name),
-                            field.span,
-                        ));
-                    };
-                    let result = self.call_value(function.clone(), None, arguments, span)?;
-                    self.release(function.value, &function.ty)?;
-                    self.done_with(&receiver, owned)?;
-                    Ok(result)
-                }
-                other => Err(CodegenError::new(
-                    format!(
-                        "code generation does not support `.{}` on `{}` yet",
-                        field.name,
-                        self.describe(&other)
-                    ),
-                    field.span,
-                )),
-            }
+            self.held_receiver = owned.then(|| receiver.clone());
+            let result = self.call_method_of(receiver, owned, object, field, arguments, span, tail);
+            self.held_receiver = None;
+            result
         } else {
             let (function, owned) = self.lower_operand(callee)?;
             if function.ty == CType::Never {
@@ -321,9 +221,128 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 ExpressionKind::Name(name) => self.declared_parameter(name),
                 _ => None,
             };
-            let result = self.call_value(function.clone(), declared, arguments, span)?;
+            self.held_receiver = owned.then(|| function.clone());
+            let result = self.call_value(function.clone(), declared, arguments, span);
+            self.held_receiver = None;
+            let result = result?;
             self.done_with(&function, owned)?;
             Ok(result)
+        }
+    }
+
+    /// `receiver.method(arguments)`, the receiver evaluated.
+    #[allow(clippy::too_many_arguments)]
+    fn call_method_of(
+        &mut self,
+        receiver: Value<'ctx>,
+        owned: bool,
+        object: &Expression,
+        field: &Identifier,
+        arguments: &[Argument],
+        span: Span,
+        tail: bool,
+    ) -> Result<Value<'ctx>> {
+        self.consumable_receiver = self.consumable(object, &receiver, owned);
+        let built_in = self.built_in_method(&receiver, owned, field, arguments, span);
+        self.consumable_receiver = None;
+        if let Some(value) = built_in? {
+            return Ok(value);
+        }
+        if let Some(function) = self.enum_method(&receiver.ty, &field.name) {
+            return self.call_enum_method(function, (receiver, owned), arguments, span, tail);
+        }
+        match receiver.ty.clone() {
+            CType::Class(instance) => {
+                let class = self.class_of(instance);
+                if let Some(callable) = self.method(class, &field.name) {
+                    return self.call_function_lending(
+                        callable,
+                        Some((receiver, owned)),
+                        arguments,
+                        span,
+                        tail,
+                    );
+                }
+                if let Some(index) = self.field_index(instance, &field.name) {
+                    // A field holding a function value.
+                    let layout = self.instances[instance].llvm;
+                    let field_type = self.instances[instance].fields[index].clone();
+                    let function = self.load_field(
+                        layout,
+                        receiver.value.into_pointer_value(),
+                        index as u32 + 2,
+                    )?;
+                    let result = self.call_value(
+                        Value {
+                            value: function,
+                            ty: field_type,
+                        },
+                        None,
+                        arguments,
+                        span,
+                    )?;
+                    self.done_with(&receiver, owned)?;
+                    return Ok(result);
+                }
+                Err(CodegenError::new(
+                    format!("internal error: no member `{}`", field.name),
+                    field.span,
+                ))
+            }
+            CType::Function(_) if field.name == "call" => {
+                let result = self.call_value(receiver.clone(), None, arguments, span)?;
+                self.done_with(&receiver, owned)?;
+                Ok(result)
+            }
+            CType::Dynamic(shape) => {
+                if let Some(parameters) = self.dynamic_method(shape, &field.name) {
+                    let signature = self.dynamics[shape]
+                        .shape
+                        .methods
+                        .iter()
+                        .find(|method| method.name == field.name)
+                        .cloned()
+                        .expect("the method exists");
+                    let names: Vec<String> = signature
+                        .parameters
+                        .iter()
+                        .map(|(name, _)| name.clone())
+                        .collect();
+                    let hints: Vec<Option<CType>> = parameters.iter().cloned().map(Some).collect();
+                    let receiver = self.own(receiver, owned)?;
+                    self.held_receiver = Some(receiver.clone());
+                    let Some(values) = self.evaluate_arguments(&names, &hints, arguments, span)?
+                    else {
+                        self.release(receiver.value, &receiver.ty)?;
+                        return Ok(self.never());
+                    };
+                    return self.call_dynamic_method(receiver, shape, &field.name, values, span);
+                }
+                // A field holding a function value.
+                let Some(function) = self.dynamic_field(&receiver, shape, &field.name)? else {
+                    return Err(CodegenError::new(
+                        format!("internal error: no member `{}`", field.name),
+                        field.span,
+                    ));
+                };
+                // The receiver is held here, the function by the call.
+                self.hold_receiver();
+                self.held_receiver = Some(function.clone());
+                let result = self.call_value(function.clone(), None, arguments, span);
+                self.end_hold();
+                let result = result?;
+                self.release(function.value, &function.ty)?;
+                self.done_with(&receiver, owned)?;
+                Ok(result)
+            }
+            other => Err(CodegenError::new(
+                format!(
+                    "code generation does not support `.{}` on `{}` yet",
+                    field.name,
+                    self.describe(&other)
+                ),
+                field.span,
+            )),
         }
     }
 
@@ -3069,8 +3088,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let names = vec![if name == "map" { "transform" } else { "keep" }.to_string()];
         let ordered = order_arguments(&names, arguments, span)?;
         let function_expression = ordered[0].1;
+        self.hold_receiver();
         let function =
-            self.lower_function_value(function_expression, Some(std::slice::from_ref(element)))?;
+            self.lower_function_value(function_expression, Some(std::slice::from_ref(element)));
+        self.end_hold();
+        let function = function?;
         if function.ty == CType::Never {
             return Ok(None);
         }
@@ -3310,7 +3332,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         span: Span,
     ) -> Result<Value<'ctx>> {
         let (start, start_owned) = self.lower_operand(left)?;
-        let (end, end_owned) = self.lower_operand(right)?;
+        self.push_scope();
+        if start_owned {
+            self.hold(start.value, &start.ty);
+        }
+        let end = self.lower_operand(right);
+        self.end_hold();
+        let (end, end_owned) = end?;
         if start.ty == CType::Never || end.ty == CType::Never {
             return Ok(self.never());
         }
@@ -3320,7 +3348,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             end: end.value.into_int_value(),
             inclusive,
         };
-        let value = self.fold(source, &CType::Int, arguments, span)?;
+        self.push_scope();
+        if end_owned {
+            self.hold(end.value, &end.ty);
+        }
+        let value = self.fold(source, &CType::Int, arguments, span);
+        self.end_hold();
+        let value = value?;
         self.done_with(&end, end_owned)?;
         Ok(value.unwrap_or_else(|| self.never()))
     }
@@ -3352,17 +3386,24 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .find(|(slot, _)| *slot == 1)
             .map(|(_, e)| *e)
             .expect("combine");
+        self.hold_receiver();
+        if let FoldSource::Range { start, .. } = &source {
+            self.hold((*start).into(), &CType::Int);
+        }
         let initial = self.lower(initial_expression)?;
         if initial.ty == CType::Never {
+            self.end_hold();
             if let FoldSource::Range { start, .. } = source {
                 self.release(start.into(), &CType::Int)?;
             }
             return Ok(None);
         }
+        self.hold(initial.value, &initial.ty);
         let function = self.lower_function_value(
             function_expression,
             Some(&[initial.ty.clone(), element.clone()]),
         )?;
+        self.end_hold();
         let CType::Function(function_type) = function.ty.clone() else {
             return Err(CodegenError::new(
                 "internal error: `fold` needs a function",
@@ -3636,6 +3677,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // that field: `account.with(name = n)` is
         // `account.with(owner = account.owner.with(name = n))`.
         let mut through: Vec<(usize, Vec<Argument>)> = Vec::new();
+        self.hold_receiver();
         for argument in arguments {
             let name = argument
                 .name
@@ -3657,7 +3699,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
             };
             let value = self.lower_with_hint(&argument.value, Some(&field_types[index]))?;
+            self.hold(value.value, &value.ty);
             if value.ty == CType::Never {
+                self.end_hold();
                 return Ok(self.never());
             }
             replaced[index] = Some(value);
@@ -3678,11 +3722,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 ty: field_types[index].clone(),
             };
             let value = self.with_copy(&inner, inner_instance, &group, span)?;
+            self.hold(value.value, &value.ty);
             if value.ty == CType::Never {
+                self.end_hold();
                 return Ok(self.never());
             }
             replaced[index] = Some(value);
         }
+        self.end_hold();
         let mut values = Vec::new();
         for (index, ty) in field_types.iter().enumerate() {
             match replaced[index].take() {
