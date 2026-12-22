@@ -1,0 +1,35 @@
+// `+` adds to a list in place when nothing else holds it, and never changes
+// one that something holds.
+fun gather(count: Int) -> List<Int> {
+    fun add(done: List<Int>, item: Int) -> List<Int> {
+        done + [item, item * 2]
+    }
+    none_yet: List<Int> = []
+    (0..count).to_list().fold(none_yet, add)
+}
+
+fun grow(done: List<String>, left: Int) -> List<String> {
+    if left == 0 {
+        return done
+    }
+    grow(done + ["a{left}"], left - 1)
+}
+
+fun twice(items: List<Int>) -> List<Int> {
+    items + items
+}
+
+fun kept(items: List<Int>) -> List<Int> {
+    longer = items + [9]
+    longer + items
+}
+
+first = [1, 2]
+second = first + [3]
+third = first + [4]
+print("{first} {second} {third}")
+print("{twice(first)} {kept(first)} {first}")
+print("{[1] + [] + first + [5]}")
+print("{grow(["x"], 3)}")
+// (Copying at each step, these would take minutes.)
+print("{gather(300000).length()} {grow([], 200000).length()}")

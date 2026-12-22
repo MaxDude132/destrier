@@ -2620,7 +2620,7 @@ fn a_graphics_app_draws_with_webgl2_without_webgpu() {
         );
     }
     let steps = r#"[{"frames":3},{"click":[290,300]},{"frames":2},{"resize":[400,300]}]"#;
-    // WebGPU starts a pass for each segment, WebGL2 only draws: the rest is
+    // WebGPU starts a pass for each 3D scene, WebGL2 only draws: the rest is
     // the same, draw for draw (the same triangles, views, 2D or 3D, atlas
     // rows and vertices).
     let without_passes = |lines: Vec<String>| -> Vec<String> {
@@ -2643,6 +2643,70 @@ fn a_graphics_app_draws_with_webgl2_without_webgpu() {
     );
     assert!(webgl2[0].contains(" view 1, 2d "), "{}", webgl2[0]);
     assert_eq!(webgpu, webgl2);
+}
+
+#[test]
+fn a_graphics_app_draws_shadows_glass_and_glow_the_same_everywhere() {
+    if !tools() {
+        return;
+    }
+    let work = work("glass");
+    std::fs::write(
+        work.join("glass.dst"),
+        r##"from graphics import App, Color, Light, Material, Scene, Step, Vector, box, plane, scene, scene3d, rectangle
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    clear = Color(0.0, 0.0, 1.0, 0.5)
+    scene {
+        scene3d(light = Light(shadows = true)) {
+            box(color = clear)
+            box(at = Vector(1.0, 0.0, 0.0), material = Material(glow = true))
+            plane(at = Vector(0.0, -1.0, 0.0), material = Material(casts_shadow = false))
+            box(at = Vector(-1.0, 0.0, 0.0))
+        }
+        rectangle(0.0, 0.0, 10.0, 10.0)
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update).start()
+"##,
+    )
+    .unwrap();
+    let draws = |drawer: &str| {
+        let shown = app_drawn_with(&work, "glass.dst", "[]", drawer);
+        let draws = shown[0]
+            .split(" | ")
+            .find_map(|part| part.strip_prefix("draws "));
+        draws.expect("draws").to_string()
+    };
+    let webgpu = draws("webgpu");
+    let kinds: Vec<&str> = webgpu
+        .split(", ")
+        .map(|draw| {
+            draw.rsplit_once(" view ")
+                .unwrap()
+                .0
+                .rsplit_once(' ')
+                .unwrap()
+                .0
+        })
+        .collect();
+    // What casts shadows, the solids, then the see-through ones, the
+    // farthest from the eye first, and what is over the scene.
+    assert_eq!(
+        kinds,
+        ["shadow", "3d", "3d glow", "3d clear", "2d"],
+        "{webgpu}"
+    );
+    assert_eq!(webgpu, draws("webgl2"));
 }
 
 #[test]

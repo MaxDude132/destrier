@@ -2308,3 +2308,32 @@ Build step 5 (the thread pool) needed these.
     - **Events** `on_fullscreen`, `on_pointer_lock` and `on_preferences`, since Escape ends the first two and the system's settings change the third.
     - **While the pointer is locked**, `on_pointer` gives how far it `moved`; its point stays.
     - **In a window**, SDL does the first two, and each system is asked for its own setting of reduced motion.
+
+315. **More solids, and meshes lit smoothly (issue #337).** Built on 2026-12-22, as the issue suggests, in `runtime/graphics.c`, so that a solid stays a few numbers in the draw list:
+    - **`cylinder`** (with a `top_radius`), `cone`, `torus`, `capsule`, `ring`, `tube` along a smooth curve through its points, `tetrahedron`, `octahedron`, `dodecahedron`, `icosahedron`, and `box(corner_radius)`. The ones with an axis stand along y; `ring` lies flat, as `plane` does.
+    - **`mesh`** takes `smooth = true` (the average of the triangles that share a point), `normals` and `places` (texture coordinates, `Point`s from the image's top left).
+    - Each shape's triangles are worked out once and kept.
+    - **Tests:** `tests/cases/run/graphics_shapes.dst`.
+
+316. **Shadows, and see-through solids in order (issue #338).** Built on 2026-12-22, as the issue suggests:
+    - **`Light(shadows = true, shadow_size = 20.0)`**: one shadow map of 2,048 texels from the scene's main light, around the camera's target, softened by nine readings around each point. Off unless asked. `Material(casts_shadow = false)` opts a solid out.
+    - **Solids with a see-through color or image** are drawn after the others, the farthest first by their centers, tested against depth without writing it. Before, one listed first hid what is behind it. They cast no shadow.
+    - A click still goes to the nearest triangle, glass included.
+    - **Tests:** `a_3d_scene_has_shadows_glass_fog_and_glow` in `tests/graphics.rs`, `a_graphics_app_draws_shadows_glass_and_glow_the_same_everywhere` in `tests/browser.rs`.
+
+317. **Fog, glow, metals, tone and the rest of what 3D games rely on (issue #340).** Built on 2026-12-22, every line of the issue's table, each asked for, so that scenes drawn before look the same:
+    - **For the scene:** `scene3d(fog = Fog(color, near, far), tone = Tone.Filmic, exposure)`. `Filmic` is the ACES curve, worked out on linear light.
+    - **For the light:** `Light(ground = color)`, the ambient light from below, and `spot(at, direction, angle, softness, ...)`, one of the 8 lights.
+    - **For the material:** `double_sided`, `glow` (added to what is behind it, no depth written), `metalness` and `roughness` (GGX). Giving either switches the material from `specular` and `shininess`.
+    - **`line3d`**, whose width is in pixels, and **`sprite3d`**, an image facing the eye.
+    - A metal reflects the ambient light only: there are no reflections of the scene, nor images of surroundings.
+    - **Tests:** those of items 315 and 316.
+
+318. **A thousand moving solids (issue #339).** Built on 2026-12-22. The profile the issue asks for said that most of a frame went to copying lists in Destrier, not to the triangles:
+    - **`+` on lists adds in place** when nothing else holds the left one: a value just made, or a name read for the last time, as `append` and `append_all` do (item 76). `done + [item]` in a `fold` is no longer quadratic, in any program.
+    - **The draw list** gives where a solid is (seven numbers) instead of its matrix, worked out in C.
+    - **`instances(solid, poses, colors)`** is encoded as one solid and a flat list.
+    - **One render pass** for a whole scene, instead of one a segment.
+    - **Measured** in headless Chromium with WebGL2 on a cloud machine with 4 cores, main-thread time a frame at 800 by 600: 1,000 turning cubes from 38 ms to 3.6 ms; as `instances`, 2.1 ms. A phone was not measured.
+    - **Not done:** keeping the vertices of unchanged solids on the GPU, the issue's third suggestion. It would help scenes of many triangles that stand still.
+    - **Tests:** `tests/cases/run/list_plus_in_place.dst`.

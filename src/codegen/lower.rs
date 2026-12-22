@@ -1,5 +1,6 @@
 //! Statements and expressions.
 
+use super::calls::Consumable;
 use super::types::CType;
 use super::{Closing, CodegenError, Generator, Result, Returns, Value};
 use crate::source::Span;
@@ -1287,6 +1288,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // the path that may hold a big number (see `int_arithmetic_owned`).
         let int_owned = [left_owned, right_owned];
         let mut released = false;
+        let mut left_taken = false;
         let result = match operator {
             BinaryOperator::Add if matches!(left_value.ty, CType::List(_)) => {
                 let checked = self.checked.expression_types.get(&span).cloned();
@@ -1296,15 +1298,29 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                         span,
                     ));
                 };
-                // Both lists stay borrowed; the joined list is new.
+                // Both lists stay borrowed and the joined list is new, unless
+                // the left one is given up (a temporary, or a binding read
+                // for the last time): the items are then added in place when
+                // nothing else holds it, as `append_all` does.
                 let (left_list, left_converted) =
                     self.list_operand(&left_value, &list_type, span)?;
                 let (right_list, right_converted) =
                     self.list_operand(&right_value, &list_type, span)?;
-                let joined =
-                    self.call_runtime_value("destrier_list_append_all", &[left_list, right_list])?;
-                if left_converted {
-                    self.release(left_list, &list_type)?;
+                let consumed = if left_converted || left_value.ty != list_type {
+                    None
+                } else {
+                    self.consumable(left, &left_value, left_owned)
+                };
+                let function = if left_converted || consumed.is_some() {
+                    "destrier_list_append_all_owned"
+                } else {
+                    "destrier_list_append_all"
+                };
+                let joined = self.call_runtime_value(function, &[left_list, right_list])?;
+                match consumed {
+                    Some(Consumable::Temporary) => left_taken = true,
+                    Some(Consumable::Binding(name)) => self.consume_local(&name),
+                    None => {}
                 }
                 if right_converted {
                     self.release(right_list, &list_type)?;
@@ -1364,7 +1380,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             _ => unreachable!("handled above"),
         };
         if !released {
-            self.done_with(&left_value, left_owned)?;
+            self.done_with(&left_value, left_owned && !left_taken)?;
             self.done_with(&right_value, right_owned)?;
         }
         Ok(result)

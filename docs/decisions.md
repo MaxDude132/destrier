@@ -202,5 +202,9 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Long work runs beside the app with `work(compute, done)`: a thread in a window, a copy of the program in a Web Worker in a page; the sound is mixed in an AudioWorklet | 2026-12-22 | [item 312](spec-questions.md#item-312) |
 | A drawing among widgets takes the events of a graphics app, `on_pointer` tells fingers apart by an id, and `ui.App(on_key)` hears the keys no widget uses | 2026-12-22 | [item 313](spec-questions.md#item-313) |
 | `fullscreen`, `pointer_lock` and `preferences` are commands, with an event each for what the person changes | 2026-12-22 | [item 314](spec-questions.md#item-314) |
+| 3D shapes (`cylinder`, `torus`, `capsule`, `tube` and others) are solids of their own, made in C; `mesh` takes `smooth`, `normals` and `places` | 2026-12-22 | [item 315](spec-questions.md#item-315) |
+| Shadows come from the scene's main light, when asked with `Light(shadows = true)`; see-through solids are drawn last, the farthest first | 2026-12-22 | [item 316](spec-questions.md#item-316) |
+| Fog, glow, metalness and roughness, filmic tone, spots, 3D lines and sprites are all asked for: scenes without them look as before | 2026-12-22 | [item 317](spec-questions.md#item-317) |
+| `+` on lists adds in place when nothing else holds the left one; `instances` draws one solid at many places | 2026-12-22 | [item 318](spec-questions.md#item-318) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

@@ -1,0 +1,29 @@
+scene #000000
+  scene3d eye 0,1.5,5 target 0,0,0 light -0.4,-1,-0.6 #ffffff 0.7 ambient 0.3 shadows fog #ffffff 5 to 30 filmic
+    box at 0,0,0 1x1x1 corners 0.1 color #ffffff
+    cylinder at 0,0,0 radius 0.5 height 1 color #ffffff
+    cylinder at 0,0,0 radius 0.5 top 0.25 height 2 color #ffffff
+    cylinder at 0,0,0 radius 0.5 top 0 height 1 color #ffffff metalness 0 roughness 0.2
+    torus at 0,0,0 radius 0.5 tube 0.2 color #ffffff metalness 1 roughness 0.4
+    capsule at 0,0,0 radius 0.25 height 1 color #ffffff double-sided
+    ring at 0,0,0 radius 0.3 to 0.5 color #ffffff glow
+    4 faces at 0,0,0 radius 0.5 color #ffffff
+    8 faces at 0,0,0 radius 0.5 color #ffffff
+    12 faces at 0,0,0 radius 0.5 color #ffffff
+    20 faces at 0,0,0 radius 2 color #ffffff
+    tube at 0,0,0 3 points radius 0.1 closed color #ffffff
+    mesh at 0,0,0 3 points 1 triangles smooth color #ffffff
+    2 instances
+      group3d at 0,0,0
+        box at 0,0,0 1x1x1 color #ffffff
+        sphere at 0,0,0 radius 0.5 color #ffffff
+    line3d 0,0,0 1,0,0 width 2 color #ffffff closed glow
+    sprite3d 5 bytes at 0,0,0 2x1 color #ffffff
+    spot at 0,2,0 0,-1,0 #ffffff 1 range 10 angle 30
+
+cylinder
+nothing
+nothing
+behind
+glass
+instance

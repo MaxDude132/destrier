@@ -2283,6 +2283,103 @@ App(0, view, update).start()
 }
 
 #[test]
+fn a_3d_scene_has_shadows_glass_fog_and_glow() {
+    // Seen from straight above, 100 pixels to the metre: a floor, a box
+    // casting its shadow to the right, glass listed before what is under it,
+    // a glowing square, a line, and copies of a solid. The second drawing is
+    // far away, in the fog.
+    let work = work("lit_3d");
+    std::fs::write(
+        work.join("lit.dst"),
+        r##"from graphics import App, Camera, Color, Drawing, Fog, Light, Material, Place, Pose, Scene, Step, Vector
+from graphics import box, cylinder, instances, line3d, mesh, plane, scene3d
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    above = Camera(eye = Vector(0.0, 10.0, 0.0), target = Vector(0.0, 0.0, 0.0), up = Vector(0.0, 0.0, -1.0), field_of_view = 33.4)
+    glow = Material(emissive = true, glow = true)
+    under = [Vector(-0.4, 0.0, -0.4), Vector(0.4, 0.0, -0.4), Vector(0.0, 0.0, 0.4)]
+    both = Material(double_sided = true, emissive = true)
+    Scene(
+        Color.hex("#ffffff"),
+        [
+            scene3d(
+                above,
+                Light(direction = Vector(1.0, -1.0, 0.0), ambient = 0.2, intensity = 1.0, shadows = true, shadow_size = 10.0),
+                [
+                    plane(width = 7.0, depth = 5.0, color = Color.hex("#808080"), material = Material(specular = 0.0)),
+                    box(at = Vector(-2.0, 0.5, -1.5), color = Color.hex("#0000ff")),
+                    box(at = Vector(0.5, 1.5, -1.5), height = 0.1, color = Color(0.0, 1.0, 0.0, 0.5), material = Material(emissive = true, casts_shadow = false)),
+                    cylinder(at = Vector(0.5, 0.3, -1.5), radius = 0.3, height = 0.6, color = Color.hex("#ff0000"), material = Material(emissive = true)),
+                    box(at = Vector(2.5, 0.1, -1.5), height = 0.2, color = Color(0.4, 0.0, 0.0), material = glow),
+                    mesh(under, [0, 1, 2], at = Vector(-2.0, 0.5, 1.0), color = Color.hex("#ff00ff"), material = both),
+                    line3d([Vector(-1.0, 0.5, 1.0), Vector(1.0, 0.5, 1.0)], width = 6.0, color = Color.hex("#ffff00")),
+                    instances(
+                        box(width = 0.5, depth = 0.5, height = 0.1, material = Material(emissive = true)),
+                        [Pose(at = Vector(2.0, 0.1, 1.0)), Pose(at = Vector(3.0, 0.1, 1.0))],
+                        [Color.hex("#ff0000"), Color.hex("#00ffff")],
+                    ),
+                    plane(at = Vector(0.0, -40.0, 0.0), width = 60.0, depth = 60.0, color = Color.hex("#000000")),
+                ],
+                fog = Fog(Color.hex("#ffffff"), 12.0, 50.0),
+            ),
+        ],
+    )
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 800, height = 600).start()
+"##,
+    )
+    .unwrap();
+    let Some(image) = capture(&work, "lit.dst", 2) else {
+        return;
+    };
+    // A place in the picture, given in metres on the floor.
+    let at = |x: f64, z: f64| image.at((400.0 + x * 100.0) as usize, (300.0 + z * 100.0) as usize);
+    let [red, green, blue, _] = at(-3.0, 0.0);
+    let floor = [red, green, blue];
+    // Lit at 45 degrees: 0.2 + 0.71 of its gray.
+    assert!(near(at(-3.0, 0.0), [116, 116, 116], 6), "{floor:?}");
+    // The box's shadow, a metre long on its right; none on its left.
+    let shadow = at(-1.2, -1.5);
+    assert!(near(shadow, [26, 26, 26], 6), "{shadow:?}");
+    assert!(near(at(-3.0, -1.5), floor, 3));
+    assert!(near(at(-0.2, -1.5), floor, 3));
+    // The glass, listed first, shows the red cylinder through it, and casts
+    // no shadow.
+    let glass = at(0.5, -1.5);
+    assert!(near(glass, [128, 128, 0], 6), "{glass:?}");
+    // Glow adds to the floor.
+    let glow = at(2.5, -1.5);
+    assert!(
+        near(glow, [floor[0] + 102, floor[1], floor[2]], 6),
+        "{glow:?}"
+    );
+    // A triangle seen from behind.
+    assert!(near(at(-2.0, 0.9), [0xff, 0, 0xff], 3));
+    // The line is six pixels wide, whatever its distance.
+    assert!(
+        near(at(0.0, 1.05), [0xff, 0xff, 0], 40),
+        "{:?}",
+        at(0.0, 1.05)
+    );
+    assert!(near(at(0.0, 1.2), floor, 3));
+    // Copies, each its color.
+    assert!(near(at(2.0, 1.0), [0xff, 0, 0], 3));
+    assert!(near(at(3.0, 1.0), [0, 0xff, 0xff], 3));
+    // Black, almost lost in the fog, 50 metres away.
+    let far = at(-3.8, 2.7);
+    assert!(near(far, [0xff, 0xff, 0xff], 12), "{far:?}");
+}
+
+#[test]
 fn files_dropped_on_a_window_are_read() {
     let work = work("drop");
     std::fs::write(work.join("notes.txt"), "first notes").unwrap();

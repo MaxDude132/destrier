@@ -162,7 +162,15 @@ enum Drawing<M> {
     }
     // `area`: the part of the surface it fills, all of it when none (see
     // `views_within`).
-    View { camera: Camera, light: Light, solids: List<Solid<M>>, area: Area? = none }
+    View {
+        camera: Camera
+        light: Light
+        solids: List<Solid<M>>
+        area: Area? = none
+        fog: Fog? = none
+        tone: Tone = Tone.Plain
+        exposure: Float = 1.0
+    }
     // Items drawn only inside `area` (in the space they are drawn in, as
     // the box around it once moved, turned and scaled) and clicked only
     // there. With round corners (`corner_radius`) they are also cut to its
@@ -950,11 +958,11 @@ private fun mapped_drawing<M, N>(item: Drawing<M>, change: (M) -> N) -> Drawing<
             color,
             mapped_clicks(clicked, change),
         )
-        Drawing.View { camera, light, solids, area } => {
+        Drawing.View { camera, light, solids, area, fog, tone, exposure } => {
             fun solid(each: Solid<M>) -> Solid<N> {
                 mapped_solid(each, change)
             }
-            Drawing.View(camera, light, solids.map(solid), area)
+            Drawing.View(camera, light, solids.map(solid), area, fog, tone, exposure)
         }
         Drawing.Clip { area, items, corner_radius } => Drawing.Clip(
             area,
@@ -975,7 +983,16 @@ private fun mapped_solid<M, N>(item: Solid<M>, change: (M) -> N) -> Solid<N> {
             }
             Solid.Group3(pose, solids.map(solid))
         }
-        Solid.Box { pose, width, height, depth, color, material, clicked } => Solid.Box(
+        Solid.Box {
+            pose,
+            width,
+            height,
+            depth,
+            color,
+            material,
+            clicked,
+            corner_radius,
+        } => Solid.Box(
             pose,
             width,
             height,
@@ -983,6 +1000,38 @@ private fun mapped_solid<M, N>(item: Solid<M>, change: (M) -> N) -> Solid<N> {
             color,
             material,
             mapped_clicks(clicked, change),
+            corner_radius,
+        )
+        Solid.Shaped { pose, shape, color, material, clicked } => Solid.Shaped(
+            pose,
+            shape,
+            color,
+            material,
+            mapped_clicks(clicked, change),
+        )
+        Solid.Instances { solids, poses, colors } => {
+            fun solid(each: Solid<M>) -> Solid<N> {
+                mapped_solid(each, change)
+            }
+            Solid.Instances(solids.map(solid), poses, colors)
+        }
+        Solid.Image { at, image, width, height, turn, color, smooth, glow, clicked } => Solid.Image(
+            at,
+            image,
+            width,
+            height,
+            turn,
+            color,
+            smooth,
+            glow,
+            mapped_clicks(clicked, change),
+        )
+        Solid.Line { points, color, width, closed, glow } => Solid.Line(
+            points,
+            color,
+            width,
+            closed,
+            glow,
         )
         Solid.Sphere { pose, radius, color, material, clicked } => Solid.Sphere(
             pose,
@@ -999,13 +1048,26 @@ private fun mapped_solid<M, N>(item: Solid<M>, change: (M) -> N) -> Solid<N> {
             material,
             mapped_clicks(clicked, change),
         )
-        Solid.Mesh { pose, points, triangles, color, material, clicked } => Solid.Mesh(
+        Solid.Mesh {
+            pose,
+            points,
+            triangles,
+            color,
+            material,
+            clicked,
+            smooth,
+            normals,
+            places,
+        } => Solid.Mesh(
             pose,
             points,
             triangles,
             color,
             material,
             mapped_clicks(clicked, change),
+            smooth,
+            normals,
+            places,
         )
         Solid.Model { pose, file, color, clicked } => Solid.Model(
             pose,
@@ -1022,6 +1084,15 @@ private fun mapped_solid<M, N>(item: Solid<M>, change: (M) -> N) -> Solid<N> {
         )
         Solid.Sun { direction, color, intensity } => Solid.Sun(direction, color, intensity)
         Solid.Lamp { at, color, intensity, range } => Solid.Lamp(at, color, intensity, range)
+        Solid.Spot { at, direction, color, intensity, range, angle, softness } => Solid.Spot(
+            at,
+            direction,
+            color,
+            intensity,
+            range,
+            angle,
+            softness,
+        )
     }
 }
 
@@ -1094,18 +1165,56 @@ class Camera {
 
 // The main light of a 3D scene: a sun shining along `direction` with
 // `color` and `intensity`, and `ambient`, the share of light every side gets
-// (0.0 to 1.0). More lights go among the solids (`sun`, `lamp`).
+// (0.0 to 1.0). More lights go among the solids (`sun`, `lamp`, `spot`).
+//
+// With a `ground` color, `ambient` comes from above in the light's color and
+// from below in the ground's, as outdoors.
+//
+// With `shadows`, solids cast shadows from this light on what is within
+// `shadow_size` metres around the camera's target (half on each side): the
+// smaller it is, the sharper they are. A solid whose material has
+// `casts_shadow = false` casts none.
 class Light {
     direction: Vector = Vector(-0.4, -1.0, -0.6)
     ambient: Float = 0.3
     color: Color = Color(1.0, 1.0, 1.0)
     intensity: Float = 0.7
+    ground: Color? = none
+    shadows: Bool = false
+    shadow_size: Float = 20.0
+}
+
+// A 3D scene fading to `color` with distance, from `near` metres from the
+// eye to `far`, where nothing else is left. The scene's background is best
+// the same color.
+class Fog {
+    color: Color = Color(1.0, 1.0, 1.0)
+    near: Float = 10.0
+    far: Float = 50.0
+}
+
+// How the light of a 3D scene becomes colors on the screen: `Plain` adds it
+// up as it is, and what is brighter than white is cut; `Filmic` adds it up
+// as real light does and bends it as film does (ACES), so that bright
+// places keep their color. Meant for materials with metalness and
+// roughness.
+enum Tone {
+    Plain
+    Filmic
 }
 
 // How a solid's surface takes light: `specular` is how bright its
 // highlights are (0.0 for none) and `shininess` how small; an `emissive`
 // solid shows its color whatever the light; `texture` is an image (PNG or
 // JPEG bytes) wrapped onto it, its colors multiplied by the solid's.
+//
+// Given a `roughness` (0.0 for a mirror's surface, 1.0 for chalk) or a
+// `metalness` (1.0 for a metal), the surface takes light by them, as other
+// 3D tools do, instead of `specular` and `shininess`.
+//
+// A `double_sided` solid is seen from behind too (a flag, a road made with
+// `mesh`). A solid with `glow` adds its color to what is behind it, as light
+// does (a halo, a flame, a tracer), and hides nothing.
 class Material {
     specular: Float = 0.2
     shininess: Float = 32.0
@@ -1114,6 +1223,23 @@ class Material {
     // The texture drawn smoothly or, when false, as sharp blocks, one per
     // pixel of the image (pixel art; see `sprite`).
     smooth: Bool = true
+    metalness: Float = 0.0
+    roughness: Float? = none
+    double_sided: Bool = false
+    glow: Bool = false
+    casts_shadow: Bool = true
+}
+
+// A round shape, or one with equal faces, around its center: the ones that
+// have an axis stand along y.
+enum Shape {
+    Cylinder { top_radius: Float, bottom_radius: Float, height: Float }
+    Torus { radius: Float, tube: Float }
+    Capsule { radius: Float, height: Float }
+    Ring { inner_radius: Float, radius: Float }
+    // Of `faces` equal faces: 4, 8, 12 or 20.
+    Regular { faces: Int, radius: Float }
+    Tube { points: List<Vector>, radius: Float, closed: Bool }
 }
 
 // Something in a 3D scene: a solid, a group of them, or a light.
@@ -1127,7 +1253,11 @@ enum Solid<M> {
         color: Color
         material: Material
         clicked: List<Click<M>>
+        corner_radius: Float = 0.0
     }
+    Shaped { pose: Pose, shape: Shape, color: Color, material: Material, clicked: List<Click<M>> }
+    // Copies of `solids`, one at each of `poses`.
+    Instances { solids: List<Solid<M>>, poses: List<Pose>, colors: List<Color> }
     Sphere { pose: Pose, radius: Float, color: Color, material: Material, clicked: List<Click<M>> }
     Plane {
         pose: Pose
@@ -1144,11 +1274,35 @@ enum Solid<M> {
         color: Color
         material: Material
         clicked: List<Click<M>>
+        smooth: Bool = false
+        normals: List<Vector> = []
+        places: List<Point> = []
     }
     Model { pose: Pose, file: Bytes, color: Color, clicked: List<Click<M>> }
     Label { at: Vector, text: String, style: TextStyle, color: Color, clicked: List<Click<M>> }
     Sun { direction: Vector, color: Color, intensity: Float }
     Lamp { at: Vector, color: Color, intensity: Float, range: Float }
+    Spot {
+        at: Vector
+        direction: Vector
+        color: Color
+        intensity: Float
+        range: Float
+        angle: Float
+        softness: Float
+    }
+    Image {
+        at: Vector
+        image: Bytes
+        width: Float
+        height: Float
+        turn: Float
+        color: Color
+        smooth: Bool
+        glow: Bool
+        clicked: List<Click<M>>
+    }
+    Line { points: List<Vector>, color: Color, width: Float, closed: Bool, glow: Bool }
 }
 
 // How a solid is placed: at `at`, turned by `rotate` (radians around x,
@@ -1161,13 +1315,17 @@ class Pose {
 
 // A 3D scene, drawn where it is among the 2D items (over what comes before,
 // under what comes after), with its solids and lights as a block. Up to 8
-// lights count, `light` among them.
+// lights count, `light` among them. Solids whose color or image is
+// see-through are drawn after the others, the farthest first.
 fun scene3d<M>(
     camera: Camera = Camera(),
     light: Light = Light(),
     solids: List<Solid<M>> = [],
+    fog: Fog? = none,
+    tone: Tone = Tone.Plain,
+    exposure: Float = 1.0,
 ) -> Drawing<M> {
-    Drawing.View(camera, light, solids)
+    Drawing.View(camera, light, solids, none, fog, tone, exposure)
 }
 
 fun group3d<M>(
@@ -1179,7 +1337,8 @@ fun group3d<M>(
     Solid.Group3(Pose(at, rotate, scale), solids)
 }
 
-// A box `width` by `height` by `depth` metres around its center.
+// A box `width` by `height` by `depth` metres around its center, its edges
+// and corners round with a `corner_radius`.
 fun box<M>(
     at: Vector = Vector(0.0, 0.0, 0.0),
     rotate: Vector = Vector(0.0, 0.0, 0.0),
@@ -1193,6 +1352,7 @@ fun box<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
+    corner_radius: Float = 0.0,
 ) -> Solid<M> {
     Solid.Box(
         Pose(at, rotate, scale),
@@ -1202,6 +1362,7 @@ fun box<M>(
         color,
         material,
         gestured(on_click, on_enter, on_leave, on_hold),
+        corner_radius,
     )
 }
 
@@ -1273,7 +1434,12 @@ fun plane<M>(
 
 // A solid of triangles: `points`, and `triangles`, three indices into them
 // for each triangle, counterclockwise as seen from outside (the side away
-// is not drawn). Each triangle is lit flat.
+// is not drawn, unless its material is `double_sided`).
+//
+// Each triangle is lit flat. For a round solid, `smooth` lights each point by
+// the average of the triangles that share it (the same index), and `normals`
+// gives each point's own direction instead. `places` is where each point is
+// on the material's texture, from (0, 0), its top left, to (1, 1).
 fun mesh<M>(
     points: List<Vector>,
     triangles: List<Int>,
@@ -1286,6 +1452,9 @@ fun mesh<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
+    smooth: Bool = false,
+    normals: List<Vector> = [],
+    places: List<Point> = [],
 ) -> Solid<M> {
     Solid.Mesh(
         Pose(at, rotate, scale),
@@ -1293,6 +1462,292 @@ fun mesh<M>(
         triangles,
         color,
         material,
+        gestured(on_click, on_enter, on_leave, on_hold),
+        smooth,
+        normals,
+        places,
+    )
+}
+
+// A cylinder `radius` wide around its middle and `height` tall, standing along
+// y. With a `top_radius`, its top is as wide as that: a bucket, a lampshade.
+fun cylinder<M>(
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    radius: Float = 0.5,
+    height: Float = 1.0,
+    top_radius: Float? = none,
+    color: Color = Color(1.0, 1.0, 1.0),
+    material: Material = Material(),
+    on_click: M? = none,
+    on_enter: M? = none,
+    on_leave: M? = none,
+    on_hold: M? = none,
+) -> Solid<M> {
+    shape = Shape.Cylinder(top_radius ?? radius, radius, height)
+    Solid.Shaped(
+        Pose(at, rotate, 1.0),
+        shape,
+        color,
+        material,
+        gestured(on_click, on_enter, on_leave, on_hold),
+    )
+}
+
+// A cone, its point up.
+fun cone<M>(
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    radius: Float = 0.5,
+    height: Float = 1.0,
+    color: Color = Color(1.0, 1.0, 1.0),
+    material: Material = Material(),
+    on_click: M? = none,
+    on_enter: M? = none,
+    on_leave: M? = none,
+    on_hold: M? = none,
+) -> Solid<M> {
+    shape = Shape.Cylinder(0.0, radius, height)
+    Solid.Shaped(
+        Pose(at, rotate, 1.0),
+        shape,
+        color,
+        material,
+        gestured(on_click, on_enter, on_leave, on_hold),
+    )
+}
+
+// A torus lying flat: a `tube` (its radius) around a circle of `radius`.
+fun torus<M>(
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    radius: Float = 0.5,
+    tube: Float = 0.2,
+    color: Color = Color(1.0, 1.0, 1.0),
+    material: Material = Material(),
+    on_click: M? = none,
+    on_enter: M? = none,
+    on_leave: M? = none,
+    on_hold: M? = none,
+) -> Solid<M> {
+    shape = Shape.Torus(radius, tube)
+    Solid.Shaped(
+        Pose(at, rotate, 1.0),
+        shape,
+        color,
+        material,
+        gestured(on_click, on_enter, on_leave, on_hold),
+    )
+}
+
+// A cylinder with round ends, standing along y, `height` tall with its ends.
+fun capsule<M>(
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    radius: Float = 0.25,
+    height: Float = 1.0,
+    color: Color = Color(1.0, 1.0, 1.0),
+    material: Material = Material(),
+    on_click: M? = none,
+    on_enter: M? = none,
+    on_leave: M? = none,
+    on_hold: M? = none,
+) -> Solid<M> {
+    shape = Shape.Capsule(radius, height)
+    Solid.Shaped(
+        Pose(at, rotate, 1.0),
+        shape,
+        color,
+        material,
+        gestured(on_click, on_enter, on_leave, on_hold),
+    )
+}
+
+// A flat ring (a disc when `inner_radius` is 0.0), lying in x and z and facing
+// up, as `plane` does.
+fun ring<M>(
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    inner_radius: Float = 0.3,
+    radius: Float = 0.5,
+    color: Color = Color(1.0, 1.0, 1.0),
+    material: Material = Material(),
+    on_click: M? = none,
+    on_enter: M? = none,
+    on_leave: M? = none,
+    on_hold: M? = none,
+) -> Solid<M> {
+    shape = Shape.Ring(inner_radius, radius)
+    Solid.Shaped(
+        Pose(at, rotate, 1.0),
+        shape,
+        color,
+        material,
+        gestured(on_click, on_enter, on_leave, on_hold),
+    )
+}
+
+// A solid of 4 equal triangles, its corners `radius` from its center.
+fun tetrahedron<M>(
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    radius: Float = 0.5,
+    color: Color = Color(1.0, 1.0, 1.0),
+    material: Material = Material(),
+    on_click: M? = none,
+    on_enter: M? = none,
+    on_leave: M? = none,
+    on_hold: M? = none,
+) -> Solid<M> {
+    shape = Shape.Regular(4, radius)
+    Solid.Shaped(
+        Pose(at, rotate, 1.0),
+        shape,
+        color,
+        material,
+        gestured(on_click, on_enter, on_leave, on_hold),
+    )
+}
+
+// A solid of 8 equal triangles.
+fun octahedron<M>(
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    radius: Float = 0.5,
+    color: Color = Color(1.0, 1.0, 1.0),
+    material: Material = Material(),
+    on_click: M? = none,
+    on_enter: M? = none,
+    on_leave: M? = none,
+    on_hold: M? = none,
+) -> Solid<M> {
+    shape = Shape.Regular(8, radius)
+    Solid.Shaped(
+        Pose(at, rotate, 1.0),
+        shape,
+        color,
+        material,
+        gestured(on_click, on_enter, on_leave, on_hold),
+    )
+}
+
+// A solid of 12 equal pentagons.
+fun dodecahedron<M>(
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    radius: Float = 0.5,
+    color: Color = Color(1.0, 1.0, 1.0),
+    material: Material = Material(),
+    on_click: M? = none,
+    on_enter: M? = none,
+    on_leave: M? = none,
+    on_hold: M? = none,
+) -> Solid<M> {
+    shape = Shape.Regular(12, radius)
+    Solid.Shaped(
+        Pose(at, rotate, 1.0),
+        shape,
+        color,
+        material,
+        gestured(on_click, on_enter, on_leave, on_hold),
+    )
+}
+
+// A solid of 20 equal triangles.
+fun icosahedron<M>(
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    radius: Float = 0.5,
+    color: Color = Color(1.0, 1.0, 1.0),
+    material: Material = Material(),
+    on_click: M? = none,
+    on_enter: M? = none,
+    on_leave: M? = none,
+    on_hold: M? = none,
+) -> Solid<M> {
+    shape = Shape.Regular(20, radius)
+    Solid.Shaped(
+        Pose(at, rotate, 1.0),
+        shape,
+        color,
+        material,
+        gestured(on_click, on_enter, on_leave, on_hold),
+    )
+}
+
+// A tube of `radius` along a smooth curve through `points` (a wire, a rail),
+// round to its start again when `closed`.
+fun tube<M>(
+    points: List<Vector>,
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    rotate: Vector = Vector(0.0, 0.0, 0.0),
+    radius: Float = 0.1,
+    closed: Bool = false,
+    color: Color = Color(1.0, 1.0, 1.0),
+    material: Material = Material(),
+    on_click: M? = none,
+    on_enter: M? = none,
+    on_leave: M? = none,
+    on_hold: M? = none,
+) -> Solid<M> {
+    shape = Shape.Tube(points, radius, closed)
+    Solid.Shaped(
+        Pose(at, rotate, 1.0),
+        shape,
+        color,
+        material,
+        gestured(on_click, on_enter, on_leave, on_hold),
+    )
+}
+
+// `solid` drawn once at each of `poses` (in its own space: its own `at` is
+// from there), with `colors`, one for each, multiplying its color. For
+// particles, crowds and trees: it costs much less than as many solids.
+// `solid` may be a `group3d`. A click on any of them is a click on it.
+fun instances<M>(solid: Solid<M>, poses: List<Pose>, colors: List<Color> = []) -> Solid<M> {
+    Solid.Instances([solid], poses, colors)
+}
+
+// A line through `points`, `width` pixels wide however far it is, that takes
+// no light: a grid, a path. With `glow`, it adds its color to what is behind
+// it. It takes no clicks and casts no shadow.
+fun line3d<M>(
+    points: List<Vector>,
+    color: Color = Color(1.0, 1.0, 1.0),
+    width: Float = 1.0,
+    closed: Bool = false,
+    glow: Bool = false,
+) -> Solid<M> {
+    Solid.Line(points, color, width, closed, glow)
+}
+
+// An image (PNG or JPEG bytes) always facing the eye, `width` by `height`
+// metres around `at`, turned by `turn` radians, that takes no light: a halo,
+// a puff of smoke, a tree far away. With `glow`, it adds its colors to what
+// is behind it.
+fun sprite3d<M>(
+    image: Bytes,
+    at: Vector = Vector(0.0, 0.0, 0.0),
+    width: Float = 1.0,
+    height: Float = 1.0,
+    turn: Float = 0.0,
+    color: Color = Color(1.0, 1.0, 1.0),
+    smooth: Bool = true,
+    glow: Bool = false,
+    on_click: M? = none,
+    on_enter: M? = none,
+    on_leave: M? = none,
+    on_hold: M? = none,
+) -> Solid<M> {
+    Solid.Image(
+        at,
+        image,
+        width,
+        height,
+        turn,
+        color,
+        smooth,
+        glow,
         gestured(on_click, on_enter, on_leave, on_hold),
     )
 }
@@ -1363,6 +1818,21 @@ fun lamp<M>(
     range: Float = 10.0,
 ) -> Solid<M> {
     Solid.Lamp(at, color, intensity, range)
+}
+
+// A lamp at `at` shining only along `direction`, in a cone of `angle`
+// degrees from side to side, its edge fading over a `softness` share of it
+// (0.0 for a sharp edge, 1.0 to fade from the middle).
+fun spot<M>(
+    at: Vector = Vector(0.0, 2.0, 0.0),
+    direction: Vector = Vector(0.0, -1.0, 0.0),
+    color: Color = Color(1.0, 1.0, 1.0),
+    intensity: Float = 1.0,
+    range: Float = 10.0,
+    angle: Float = 45.0,
+    softness: Float = 0.2,
+) -> Solid<M> {
+    Solid.Spot(at, direction, color, intensity, range, angle, softness)
 }
 
 // ----- Events ----------------------------------------------------------------------
@@ -4221,16 +4691,11 @@ private fun windows_list<M>(windows: List<Window<M>>, first: Int) -> Encoded {
         [bytes.length().to_float()] + bytes.map(byte)
     }
     fun add(done: Encoded, window: Window<M>) -> Encoded {
-        fun more(sofar: Encoded, item: Drawing<M>) -> Encoded {
-            sofar.then(
-                drawing_list(
-                    item,
-                    identity_affine(),
-                    first + done.images.length() + sofar.images.length(),
-                ),
-            )
+        fun more(item: Drawing<M>, images: Int, picks: Int) -> Encoded {
+            drawing_list(item, identity_affine(), first + done.images.length() + images)
         }
-        own = window.scene.items.fold(plain([1.0] + color_numbers(window.scene.background)), more)
+        cleared = plain([1.0] + color_numbers(window.scene.background))
+        own = all_encoded(cleared, window.scene.items, more)
         head = [102.0] +
             text(window.id) +
             text(window.title) +
@@ -4726,7 +5191,9 @@ private fun in_window<S, M>(running: Running<S, M>, lines: List<String>) -> Runn
 // index in that list:
 //
 //     1  clear: r g b a
-//     2  begin 3D: eye(3) target(3) up(3) field_of_view near far ambient(3)
+//     2  begin 3D: eye(3) target(3) up(3) field_of_view near far sky(3) ground(3) (the
+//        ambient light from above and from below) fog: r g b near far (far 0 for none)
+//        exposure (0 for Tone.Plain) shadow_size (0 for no shadows)
 //     3  end 3D
 //     5  where the next 3D scene is, for a drawing among others: x y width height
 //        (without it, the whole window)
@@ -4745,14 +5212,27 @@ private fun in_window<S, M>(running: Running<S, M>, lines: List<String>) -> Runn
 //        count colors(4 * count) stops(count)
 //     19 shadow: color(4) x y blur, under the polygon, rectangle, ellipse or
 //        text after it
-//     20 box: model(16, by columns) material(9) width height depth
-//     21 sphere: model(16) material(9) radius
-//     22 plane: model(16) material(9) width depth
-//     23 mesh: model(16) material(9) count points(3 * count) triangles indices(3 * triangles)
-//     24 model: model(16) tint(4) file pick
-//     25 label: model(16) color(4) font size align line_height crisp pick count bytes(count)
+//     20 box: pose(7) material(9) width height depth corner_radius
+//     21 sphere: pose(7) material(9) radius
+//     22 plane: pose(7) material(9) width depth
+//     23 mesh: pose(7) material(9) smooth count points(3 * count) triangles indices(3 * triangles)
+//        count normals(3 * count) count places(2 * count)
+//     24 model: pose(7) tint(4) file pick
+//     25 label: at(3) color(4) font size align line_height crisp pick count bytes(count)
+//     26 shape: pose(7) material(9) kind (2 cylinder: top_radius bottom_radius height, 3 torus:
+//        radius tube, 4 capsule: radius height, 5 ring: inner_radius radius, 6 equal faces:
+//        faces radius) numbers(3)
+//     27 tube: pose(7) material(9) radius closed count points(3 * count)
+//     28 instances: colored (1 or 0) count length solid(length) then count places: pose(7), and
+//        color(4) when colored
+//     29 line: color(4) width closed glow count points(3 * count)
 //     30 sun: direction(3) color(3) intensity
-//     31 lamp: model(16) color(3) intensity range
+//     31 lamp: at(3) color(3) intensity range
+//     32 group: pose(7), around the solids until 33
+//     33 end of a group
+//     34 sprite: at(3) tint(4) image width height turn smooth glow pick
+//     35 spot: at(3) direction(3) color(3) intensity range, the cosines where its light ends and
+//        where it starts to fade
 //     100 quit
 //     101 title: count bytes(count)
 //     102 another window: count bytes(count) (its id), count bytes(count)
@@ -4760,8 +5240,11 @@ private fun in_window<S, M>(running: Running<S, M>, lines: List<String>) -> Runn
 //         before the main window's items (see `windows_list`)
 //
 // A 2D transform (a b c d e f) takes (x, y) to (a x + c y + e, b x + d y + f).
-// A stroke is a color and a width (0 for none); a material is a color,
-// specular, shininess, emissive (1 or 0, plus 2 for a pixelated image), an image (-1 for none) and a pick;
+// A stroke is a color and a width (0 for none); a pose is a place, an angle
+// around x, y, then z, and a scale; a material is a color, specular and
+// shininess (or metalness and roughness), flags added up (1 emissive, 2 a
+// pixelated image, 4 double-sided, 8 glow, 16 casts no shadow, 32 metalness
+// and roughness), an image (-1 for none) and a pick;
 // a missing width or height is -1; a font is a file's index, or -1 for the
 // default font; an alignment is 0 (left), 1 (center) or 2 (right). A pick numbers the 3D scene's solids
 // that take clicks, in order from 0 (-1 for one that takes none): a click
@@ -4782,6 +5265,37 @@ private class Encoded {
 private fun plain(numbers: List<Float>) -> Encoded {
     none_yet: List<Bytes> = []
     Encoded(numbers, none_yet)
+}
+
+// `start`, then each of `items` as `encode` gives it, from how many images
+// and clicks come before it. (The lists are handed on, not kept in an
+// `Encoded`, so that each item is added to them in place.)
+private fun all_encoded<T>(
+    start: Encoded,
+    items: List<T>,
+    encode: (T, Int, Int) -> Encoded,
+) -> Encoded {
+    encoded_from(items, 0, encode, start.numbers, start.images, start.picks)
+}
+
+private fun encoded_from<T>(
+    items: List<T>,
+    index: Int,
+    encode: (T, Int, Int) -> Encoded,
+    numbers: List<Float>,
+    images: List<Bytes>,
+    picks: Int,
+) -> Encoded {
+    item = items.get(index) ?? return Encoded(numbers, images, picks)
+    next = encode(item, images.length(), picks)
+    encoded_from(
+        items,
+        index + 1,
+        encode,
+        numbers + next.numbers,
+        images + next.images,
+        picks + next.picks,
+    )
 }
 
 // A 2D transform.
@@ -4868,10 +5382,10 @@ private fun point_numbers(points: List<Point>) -> List<Float> {
 }
 
 private fun encode<M>(scene: Scene<M>, size: Size) -> Encoded {
-    fun add(done: Encoded, item: Drawing<M>) -> Encoded {
-        done.then(drawing_list(item, identity_affine(), done.images.length()))
+    fun one(item: Drawing<M>, images: Int, picks: Int) -> Encoded {
+        drawing_list(item, identity_affine(), images)
     }
-    scene.items.fold(plain([1.0] + color_numbers(scene.background)), add)
+    all_encoded(plain([1.0] + color_numbers(scene.background)), scene.items, one)
 }
 
 // An item's numbers and images, the first of its images being the frame's
@@ -4881,11 +5395,11 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
     match item {
         Drawing.Group { place, items } => {
             inner = around.times(placed(place))
-            fun add(done: Encoded, each: Drawing<M>) -> Encoded {
-                done.then(drawing_list(each, inner, first + done.images.length()))
+            fun one(each: Drawing<M>, images: Int, picks: Int) -> Encoded {
+                drawing_list(each, inner, first + images)
             }
             none_yet: List<Float> = []
-            items.fold(plain(none_yet), add)
+            all_encoded(plain(none_yet), items, one)
         }
         // A clip, its items moved by the offset.
         Drawing.Scroll { id, area, content, offset, items } => {
@@ -4893,11 +5407,11 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             drawing_list(Drawing.Clip(area, [moved], 0.0), around, first)
         }
         Drawing.Shadowed { shadow, items } => {
-            fun add(done: Encoded, each: Drawing<M>) -> Encoded {
-                done.then(shadowed_list(shadow, each, around, first + done.images.length()))
+            fun one(each: Drawing<M>, images: Int, picks: Int) -> Encoded {
+                shadowed_list(shadow, each, around, first + images)
             }
             none_yet: List<Float> = []
-            items.fold(plain(none_yet), add)
+            all_encoded(plain(none_yet), items, one)
         }
         Drawing.Polygon { points, fill, stroke, clicked } => {
             shape = [points.length().to_float()] + point_numbers(points)
@@ -4933,11 +5447,11 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             )
         }
         Drawing.Clip { area, items, corner_radius } => {
-            fun add(done: Encoded, each: Drawing<M>) -> Encoded {
-                done.then(drawing_list(each, around, first + done.images.length()))
+            fun one(each: Drawing<M>, images: Int, picks: Int) -> Encoded {
+                drawing_list(each, around, first + images)
             }
             opened = plain([16.0] + head + [area.x, area.y, area.width, area.height, corner_radius])
-            items.fold(opened, add).then(plain([17.0]))
+            all_encoded(opened, items, one).then(plain([17.0]))
         }
         Drawing.Line { points, width, color, closed, dash } => {
             closing = if closed { 1.0 } else { 0.0 }
@@ -4996,8 +5510,18 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             start = [18.0] + head + box + spread + [colors.length().to_float()]
             plain(colors.fold(start, add) + gradient_stops(shape.stops, colors.length()))
         }
-        Drawing.View { camera, light, solids, area } => {
+        Drawing.View { camera, light, solids, area, fog, tone, exposure } => {
             ambient = light.ambient
+            ground = light.ground ?? light.color
+            fog_numbers = fog? {
+                [fog.color.red, fog.color.green, fog.color.blue, fog.near, fog.far.maximum(0.001)]
+            } else {
+                [0.0, 0.0, 0.0, 0.0, 0.0]
+            }
+            exposed = match tone {
+                Tone.Plain => 0.0
+                Tone.Filmic => exposure.maximum(0.001)
+            }
             start = [
                 2.0,
                 camera.eye.x,
@@ -5015,7 +5539,12 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
                 ambient * light.color.red,
                 ambient * light.color.green,
                 ambient * light.color.blue,
+                ambient * ground.red,
+                ambient * ground.green,
+                ambient * ground.blue,
             ]
+            covered = if light.shadows { light.shadow_size.maximum(0.001) } else { 0.0 }
+            scene_numbers = fog_numbers + [exposed, covered]
             sun_numbers = [
                 30.0,
                 light.direction.x,
@@ -5026,12 +5555,13 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
                 light.color.blue,
                 light.intensity,
             ]
-            fun add(done: Encoded, solid: Solid<M>) -> Encoded {
-                done.then(solid_list(solid, identity(), first + done.images.length(), done.picks))
+            fun one(solid: Solid<M>, images: Int, picks: Int) -> Encoded {
+                solid_list(solid, first + images, picks)
             }
             // "5 left top width height": the part of the surface it fills.
             within = area? { [5.0] + placed_area(around, area) } else { [] }
-            solids.fold(plain(within + start + sun_numbers), add).then(plain([3.0]))
+            lit = plain(within + start + scene_numbers + sun_numbers)
+            all_encoded(lit, solids, one).then(plain([3.0]))
         }
     }
 }
@@ -5084,7 +5614,9 @@ fun views_within<M>(drawings: List<Drawing<M>>, area: Area) -> List<Drawing<M>> 
                 shadow,
                 views_within(items, area),
             )
-            Drawing.View { camera, light, solids, .. } => Drawing.View(camera, light, solids, area)
+            Drawing.View { camera, light, solids, fog, tone, exposure, .. } => {
+                Drawing.View(camera, light, solids, area, fog, tone, exposure)
+            }
             _ => item
         }
     }
@@ -5101,53 +5633,17 @@ private fun unplaced(place: Place, area: Area) -> Area {
     Area(left, top, (last.x - first.x).absolute(), (last.y - first.y).absolute())
 }
 
-// 4 by 4 matrices, by columns.
-private fun identity() -> List<Float> {
-    [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
-}
-
-private fun multiplied(a: List<Float>, b: List<Float>) -> List<Float> {
-    fun cell(index: Int) -> Float {
-        column = index / 4
-        row = index % 4
-        terms = for k in 0..4 { (a.get(k * 4 + row) ?? 0.0) * (b.get(column * 4 + k) ?? 0.0) }
-        terms.to_list().sum()
-    }
-    cells = for index in 0..16 { cell(index) }
-    cells.to_list()
-}
-
-// The matrix of a pose: scaled, turned around x, y, then z, then moved.
+// Where a solid is, how it is turned and its scale.
 private fun posed(pose: Pose) -> List<Float> {
-    s = pose.scale
-    cx = pose.rotate.x.cosine()
-    sx = pose.rotate.x.sine()
-    cy = pose.rotate.y.cosine()
-    sy = pose.rotate.y.sine()
-    cz = pose.rotate.z.cosine()
-    sz = pose.rotate.z.sine()
-    around_x = [1.0, 0.0, 0.0, 0.0, 0.0, cx, sx, 0.0, 0.0, 0.0 - sx, cx, 0.0, 0.0, 0.0, 0.0, 1.0]
-    around_y = [cy, 0.0, 0.0 - sy, 0.0, 0.0, 1.0, 0.0, 0.0, sy, 0.0, cy, 0.0, 0.0, 0.0, 0.0, 1.0]
-    around_z = [cz, sz, 0.0, 0.0, 0.0 - sz, cz, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
-    moved = [
-        s,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        s,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        s,
-        0.0,
-        pose.at.x,
-        pose.at.y,
-        pose.at.z,
-        1.0,
-    ]
-    multiplied(moved, multiplied(around_z, multiplied(around_y, around_x)))
+    [pose.at.x, pose.at.y, pose.at.z, pose.rotate.x, pose.rotate.y, pose.rotate.z, pose.scale]
+}
+
+private fun vectors(points: List<Vector>) -> List<Float> {
+    fun add(done: List<Float>, point: Vector) -> List<Float> {
+        done + [point.x, point.y, point.z]
+    }
+    none_yet: List<Float> = []
+    points.fold(none_yet, add)
 }
 
 // A material's numbers; its texture, if any, is the frame's image `first`;
@@ -5159,10 +5655,17 @@ private fun material_list<M>(
     pick: Int,
     clicked: List<Click<M>>,
 ) -> Encoded {
-    // 1 for emissive, plus 2 for a texture drawn pixelated.
-    emissive = (if material.emissive { 1.0 } else { 0.0 }) +
-        (if material.smooth { 0.0 } else { 2.0 })
-    base = color_numbers(color) + [material.specular, material.shininess, emissive]
+    physical = material.metalness > 0.0 || (material.roughness? { true } else { false })
+    // (GRAPHICS_EMISSIVE and the others in runtime/graphics.c.)
+    flags = (if material.emissive { 1.0 } else { 0.0 }) +
+        (if material.smooth { 0.0 } else { 2.0 }) +
+        (if material.double_sided { 4.0 } else { 0.0 }) +
+        (if material.glow { 8.0 } else { 0.0 }) +
+        (if material.casts_shadow { 0.0 } else { 16.0 }) +
+        (if physical { 32.0 } else { 0.0 })
+    first_part = if physical { material.metalness } else { material.specular }
+    second_part = if physical { material.roughness ?? 0.5 } else { material.shininess }
+    base = color_numbers(color) + [first_part, second_part, flags]
     picked = picked_list(pick, clicked)
     match material.texture {
         none => Encoded(base + [-1.0] + picked.numbers, [], picked.picks)
@@ -5177,59 +5680,108 @@ private fun picked_list<M>(pick: Int, clicked: List<Click<M>>) -> Encoded {
 
 // A solid's numbers and images; its first image is the frame's image
 // `first`, and its first solid taking clicks is pick number `pick`.
-private fun solid_list<M>(solid: Solid<M>, around: List<Float>, first: Int, pick: Int) -> Encoded {
+private fun solid_list<M>(solid: Solid<M>, first: Int, pick: Int) -> Encoded {
     match solid {
         Solid.Group3 { pose, solids } => {
-            inner = multiplied(around, posed(pose))
-            fun add(done: Encoded, each: Solid<M>) -> Encoded {
-                done.then(solid_list(each, inner, first + done.images.length(), pick + done.picks))
+            fun one(each: Solid<M>, images: Int, picks: Int) -> Encoded {
+                solid_list(each, first + images, pick + picks)
+            }
+            all_encoded(plain([32.0] + posed(pose)), solids, one).then(plain([33.0]))
+        }
+        Solid.Instances { solids, poses, colors } => {
+            fun one(each: Solid<M>, images: Int, picks: Int) -> Encoded {
+                solid_list(each, first + images, pick + picks)
             }
             none_yet: List<Float> = []
-            solids.fold(plain(none_yet), add)
+            inner = all_encoded(plain(none_yet), solids, one)
+            colored = colors.length() > 0
+            white = Color(1.0, 1.0, 1.0)
+            fun place(done: List<Float>, index: Int) -> List<Float> {
+                at = posed(poses.get(index) ?? Pose())
+                more = if colored { at + color_numbers(colors.get(index) ?? white) } else { at }
+                done + more
+            }
+            places = (0..poses.length()).fold(none_yet, place)
+            head = [
+                28.0,
+                if colored { 1.0 } else { 0.0 },
+                poses.length().to_float(),
+                inner.numbers.length().to_float(),
+            ]
+            Encoded(head + inner.numbers + places, inner.images, inner.picks)
         }
-        Solid.Box { pose, width, height, depth, color, material, clicked } => {
+        Solid.Shaped { pose, shape, color, material, clicked } => {
             body = material_list(color, material, first, pick, clicked)
-            plain([20.0] + multiplied(around, posed(pose)))
+            fun shaped(kind: Float, one: Float, two: Float, three: Float = 0.0) -> Encoded {
+                plain([26.0] + posed(pose)).then(body).then(plain([kind, one, two, three]))
+            }
+            match shape {
+                Shape.Cylinder { top_radius, bottom_radius, height } => shaped(
+                    2.0,
+                    top_radius,
+                    bottom_radius,
+                    height,
+                )
+                Shape.Torus { radius, tube } => shaped(3.0, radius, tube)
+                Shape.Capsule { radius, height } => shaped(4.0, radius, height)
+                Shape.Ring { inner_radius, radius } => shaped(5.0, inner_radius, radius)
+                Shape.Regular { faces, radius } => shaped(6.0, faces.to_float(), radius)
+                Shape.Tube { points, radius, closed } => {
+                    round = if closed { 1.0 } else { 0.0 }
+                    along = [radius, round, points.length().to_float()] + vectors(points)
+                    plain([27.0] + posed(pose)).then(body).then(plain(along))
+                }
+            }
+        }
+        Solid.Box { pose, width, height, depth, color, material, clicked, corner_radius } => {
+            body = material_list(color, material, first, pick, clicked)
+            plain([20.0] + posed(pose))
                 .then(body)
-                .then(plain([width, height, depth]))
+                .then(plain([width, height, depth, corner_radius]))
         }
         Solid.Sphere { pose, radius, color, material, clicked } => {
             body = material_list(color, material, first, pick, clicked)
-            plain([21.0] + multiplied(around, posed(pose))).then(body).then(plain([radius]))
+            plain([21.0] + posed(pose)).then(body).then(plain([radius]))
         }
         Solid.Plane { pose, width, depth, color, material, clicked } => {
             body = material_list(color, material, first, pick, clicked)
-            plain([22.0] + multiplied(around, posed(pose))).then(body).then(plain([width, depth]))
+            plain([22.0] + posed(pose)).then(body).then(plain([width, depth]))
         }
-        Solid.Mesh { pose, points, triangles, color, material, clicked } => {
+        Solid.Mesh {
+            pose,
+            points,
+            triangles,
+            color,
+            material,
+            clicked,
+            smooth,
+            normals,
+            places,
+        } => {
             body = material_list(color, material, first, pick, clicked)
-            fun add_point(done: List<Float>, point: Vector) -> List<Float> {
-                done + [point.x, point.y, point.z]
-            }
             fun add_index(done: List<Float>, index: Int) -> List<Float> {
-                done + [index.to_float()]
+                done.append(index.to_float())
             }
-            corners = points.fold([points.length().to_float()], add_point)
+            fun add_place(done: List<Float>, place: Point) -> List<Float> {
+                done + [place.x, place.y]
+            }
             count = triangles.length() / 3
+            start = [if smooth { 1.0 } else { 0.0 }, points.length().to_float()] + vectors(points)
             indices = triangles.slice(0, count * 3).fold([count.to_float()], add_index)
-            plain([23.0] + multiplied(around, posed(pose)))
-                .then(body)
-                .then(plain(corners + indices))
+            turned = [normals.length().to_float()] + vectors(normals)
+            placed = places.fold([places.length().to_float()], add_place)
+            plain([23.0] + posed(pose)).then(body).then(plain(start + indices + turned + placed))
         }
         Solid.Model { pose, file, color, clicked } => {
-            head = [24.0] +
-                multiplied(around, posed(pose)) +
-                color_numbers(color) +
-                [first.to_float()]
+            head = [24.0] + posed(pose) + color_numbers(color) + [first.to_float()]
             Encoded(head, [file]).then(picked_list(pick, clicked))
         }
         Solid.Label { at, text, style, color, clicked } => {
             fonts = style_fonts(style)
             font_number = if fonts.is_empty() { -1.0 } else { first.to_float() }
-            placed_at = multiplied(around, posed(Pose(at = at)))
             crisp = if style.crisp { 1.0 } else { 0.0 }
             numbers = [25.0] +
-                placed_at +
+                [at.x, at.y, at.z] +
                 color_numbers(color) +
                 [font_number, style.size] +
                 style_numbers(style) +
@@ -5249,8 +5801,54 @@ private fun solid_list<M>(solid: Solid<M>, around: List<Float>, first: Int, pick
             ],
         )
         Solid.Lamp { at, color, intensity, range } => {
-            placed_at = multiplied(around, posed(Pose(at = at)))
-            plain([31.0] + placed_at + [color.red, color.green, color.blue, intensity, range])
+            plain([31.0, at.x, at.y, at.z, color.red, color.green, color.blue, intensity, range])
+        }
+        Solid.Spot { at, direction, color, intensity, range, angle, softness } => {
+            // The cosines where its light ends and where it starts to fade.
+            half = angle.maximum(0.1).minimum(179.0) * 3.141592653589793 / 360.0
+            full = half * (1.0 - softness.maximum(0.0).minimum(1.0))
+            plain(
+                [
+                    35.0,
+                    at.x,
+                    at.y,
+                    at.z,
+                    direction.x,
+                    direction.y,
+                    direction.z,
+                    color.red,
+                    color.green,
+                    color.blue,
+                    intensity,
+                    range,
+                    half.cosine(),
+                    full.cosine(),
+                ],
+            )
+        }
+        Solid.Image { at, image, width, height, turn, color, smooth, glow, clicked } => {
+            numbers = [34.0, at.x, at.y, at.z] +
+                color_numbers(color) +
+                [
+                    first.to_float(),
+                    width,
+                    height,
+                    turn,
+                    if smooth { 1.0 } else { 0.0 },
+                    if glow { 1.0 } else { 0.0 },
+                ]
+            Encoded(numbers, [image]).then(picked_list(pick, clicked))
+        }
+        Solid.Line { points, color, width, closed, glow } => {
+            head = [29.0] +
+                color_numbers(color) +
+                [
+                    width,
+                    if closed { 1.0 } else { 0.0 },
+                    if glow { 1.0 } else { 0.0 },
+                    points.length().to_float(),
+                ]
+            plain(head + vectors(points))
         }
     }
 }
@@ -5470,7 +6068,15 @@ private fun shown_material(color: Color, material: Material) -> String {
     }
     emissive = if material.emissive { " emissive" } else { "" }
     pixelated = if material.smooth { "" } else { " pixelated" }
-    " color {color.to_hex()}{emissive}{texture}{pixelated}"
+    physical = material.metalness > 0.0 || (material.roughness? { true } else { false })
+    surface = if physical {
+        " metalness {shown(material.metalness)} roughness {shown(material.roughness ?? 0.5)}"
+    } else {
+        ""
+    }
+    sides = if material.double_sided { " double-sided" } else { "" }
+    glow = if material.glow { " glow" } else { "" }
+    " color {color.to_hex()}{emissive}{texture}{pixelated}{surface}{sides}{glow}"
 }
 
 // Text in quotes, its line breaks as "\n".
@@ -5629,8 +6235,18 @@ private fun drawing_text<M>(item: Drawing<M>, indent: String) -> String {
             }
             "{indent}text {shown_text(text)} at {shown(x)},{shown(y)}{wrapped}{shown_style(style)} color {color.to_hex()}{shown_click(clicked)}\n"
         }
-        Drawing.View { camera, light, solids, area } => {
-            head = "{indent}scene3d eye {shown_vector(camera.eye)} target {shown_vector(camera.target)} light {shown_vector(light.direction)} {light.color.to_hex()} {shown(light.intensity)} ambient {shown(light.ambient)}\n"
+        Drawing.View { camera, light, solids, fog, tone, .. } => {
+            shadows = if light.shadows { " shadows" } else { "" }
+            foggy = fog? {
+                " fog {fog.color.to_hex()} {shown(fog.near)} to {shown(fog.far)}"
+            } else {
+                ""
+            }
+            toned = match tone {
+                Tone.Plain => ""
+                Tone.Filmic => " filmic"
+            }
+            head = "{indent}scene3d eye {shown_vector(camera.eye)} target {shown_vector(camera.target)} light {shown_vector(light.direction)} {light.color.to_hex()} {shown(light.intensity)} ambient {shown(light.ambient)}{shadows}{foggy}{toned}\n"
             fun add(done: String, each: Solid<M>) -> String {
                 done + solid_text(each, indent + "  ")
             }
@@ -5655,7 +6271,8 @@ private fun solid_text<M>(solid: Solid<M>, indent: String) -> String {
             color,
             material,
             clicked,
-        } => "{indent}box {shown_pose(pose)} {shown(width)}x{shown(height)}x{shown(depth)}{shown_material(color, material)}{shown_click(clicked)}\n"
+            corner_radius,
+        } => "{indent}box {shown_pose(pose)} {shown(width)}x{shown(height)}x{shown(depth)}{if corner_radius > 0.0 { " corners {shown(corner_radius)}" } else { "" }}{shown_material(color, material)}{shown_click(clicked)}\n"
         Solid.Sphere {
             pose,
             radius,
@@ -5678,7 +6295,10 @@ private fun solid_text<M>(solid: Solid<M>, indent: String) -> String {
             color,
             material,
             clicked,
-        } => "{indent}mesh {shown_pose(pose)} {points.length()} points {triangles.length() / 3} triangles{shown_material(color, material)}{shown_click(clicked)}\n"
+            smooth,
+            normals,
+            ..
+        } => "{indent}mesh {shown_pose(pose)} {points.length()} points {triangles.length() / 3} triangles{if smooth || normals.length() > 0 { " smooth" } else { "" }}{shown_material(color, material)}{shown_click(clicked)}\n"
         Solid.Model { pose, file, color, clicked } => {
             white = color.red == 1.0 &&
                 color.green == 1.0 &&
@@ -5705,6 +6325,51 @@ private fun solid_text<M>(solid: Solid<M>, indent: String) -> String {
             intensity,
             range,
         } => "{indent}lamp at {shown_vector(at)} {color.to_hex()} {shown(intensity)} range {shown(range)}\n"
+        Solid.Spot { at, direction, color, intensity, range, angle, .. } => {
+            "{indent}spot at {shown_vector(at)} {shown_vector(direction)} {color.to_hex()} {shown(intensity)} range {shown(range)} angle {shown(angle)}\n"
+        }
+        Solid.Shaped { pose, shape, color, material, clicked } => {
+            "{indent}{shown_shape(shape, shown_pose(pose))}{shown_material(color, material)}{shown_click(clicked)}\n"
+        }
+        Solid.Instances { solids, poses, colors } => {
+            fun add(done: String, each: Solid<M>) -> String {
+                done + solid_text(each, indent + "  ")
+            }
+            solids.fold("{indent}{poses.length()} instances\n", add)
+        }
+        Solid.Image { at, image, width, height, color, glow, clicked, .. } => {
+            glowing = if glow { " glow" } else { "" }
+            "{indent}sprite3d {image.length()} bytes at {shown_vector(at)} {shown(width)}x{shown(height)} color {color.to_hex()}{glowing}{shown_click(clicked)}\n"
+        }
+        Solid.Line { points, color, width, closed, glow } => {
+            joined = points.map(shown_vector).join(" ")
+            around = if closed { " closed" } else { "" }
+            glowing = if glow { " glow" } else { "" }
+            "{indent}line3d {joined} width {shown(width)} color {color.to_hex()}{around}{glowing}\n"
+        }
+    }
+}
+
+private fun shown_shape(shape: Shape, pose: String) -> String {
+    match shape {
+        Shape.Cylinder { top_radius, bottom_radius, height } => {
+            top = if top_radius == bottom_radius { "" } else { " top {shown(top_radius)}" }
+            "cylinder {pose} radius {shown(bottom_radius)}{top} height {shown(height)}"
+        }
+        Shape.Torus { radius, tube } => "torus {pose} radius {shown(radius)} tube {shown(tube)}"
+        Shape.Capsule {
+            radius,
+            height,
+        } => "capsule {pose} radius {shown(radius)} height {shown(height)}"
+        Shape.Ring {
+            inner_radius,
+            radius,
+        } => "ring {pose} radius {shown(inner_radius)} to {shown(radius)}"
+        Shape.Regular { faces, radius } => "{faces} faces {pose} radius {shown(radius)}"
+        Shape.Tube { points, radius, closed } => {
+            around = if closed { " closed" } else { "" }
+            "tube {pose} {points.length()} points radius {shown(radius)}{around}"
+        }
     }
 }
 
@@ -5877,7 +6542,7 @@ private fun item_found_at<M>(
         // The runtime finds the solid drawn nearest at the pointer, as it
         // draws the scene: over the whole surface (or its `area`),
         // whatever group it is in.
-        Drawing.View { camera, light, solids, area } => {
+        Drawing.View { solids, .. } => {
             clickable = solid_clicks(solids)
             fun is_wanted(clicked: List<Click<M>>) -> Bool {
                 wanted_clicks(clicked, wanted).length() > 0
@@ -5906,7 +6571,8 @@ private fun item_found_at<M>(
 private fun solid_clicks<M>(solids: List<Solid<M>>) -> List<List<Click<M>>> {
     fun add(done: List<List<Click<M>>>, solid: Solid<M>) -> List<List<Click<M>>> {
         match solid {
-            Solid.Group3 { pose, solids: inner } => done + solid_clicks(inner)
+            Solid.Group3 { solids: inner, .. } => done + solid_clicks(inner)
+            Solid.Instances { solids: inner, .. } => done + solid_clicks(inner)
             _ => {
                 clicked = solid_clicked(solid)
                 if clicked.is_empty() { done } else { done.append(clicked) }
@@ -5921,12 +6587,14 @@ private fun solid_clicks<M>(solids: List<Solid<M>>) -> List<List<Click<M>>> {
 private fun solid_clicked<M>(solid: Solid<M>) -> List<Click<M>> {
     none_yet: List<Click<M>> = []
     match solid {
-        Solid.Box { pose, width, height, depth, color, material, clicked } => clicked
-        Solid.Sphere { pose, radius, color, material, clicked } => clicked
-        Solid.Plane { pose, width, depth, color, material, clicked } => clicked
-        Solid.Mesh { pose, points, triangles, color, material, clicked } => clicked
-        Solid.Model { pose, file, color, clicked } => clicked
-        Solid.Label { at, text, style, color, clicked } => clicked
+        Solid.Box { clicked, .. } => clicked
+        Solid.Shaped { clicked, .. } => clicked
+        Solid.Sphere { clicked, .. } => clicked
+        Solid.Plane { clicked, .. } => clicked
+        Solid.Mesh { clicked, .. } => clicked
+        Solid.Model { clicked, .. } => clicked
+        Solid.Label { clicked, .. } => clicked
+        Solid.Image { clicked, .. } => clicked
         _ => none_yet
     }
 }

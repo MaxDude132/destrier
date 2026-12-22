@@ -1,0 +1,139 @@
+// The solids of a 3D scene beyond boxes and spheres, how the scene is lit,
+// and clicks on them.
+from graphics import App,
+    Camera,
+    Color,
+    Fog,
+    Light,
+    Material,
+    Point,
+    Pose,
+    Scene,
+    Step,
+    Tone,
+    Vector
+from graphics import box,
+    capsule,
+    cone,
+    cylinder,
+    dodecahedron,
+    group3d,
+    icosahedron,
+    instances,
+    line3d,
+    mesh
+from graphics import octahedron,
+    ring,
+    scene,
+    scene3d,
+    scene_text,
+    sphere,
+    spot,
+    sprite3d,
+    tetrahedron,
+    torus,
+    tube
+
+enum Msg {
+    Hit { name: String }
+}
+
+fun all() -> Scene<Msg> {
+    fog = Fog(Color.hex("#ffffff"), 5.0, 30.0)
+    light = Light(ground = Color.hex("#806040"), shadows = true)
+    scene {
+        scene3d(light = light, fog = fog, tone = Tone.Filmic) {
+            box(corner_radius = 0.1)
+            cylinder()
+            cylinder(radius = 0.5, top_radius = 0.25, height = 2.0)
+            cone(material = Material(roughness = 0.2))
+            torus(material = Material(metalness = 1.0, roughness = 0.4))
+            capsule(material = Material(double_sided = true))
+            ring(material = Material(glow = true, casts_shadow = false))
+            tetrahedron()
+            octahedron()
+            dodecahedron()
+            icosahedron(radius = 2.0)
+            tube(
+                [Vector(0.0, 0.0, 0.0), Vector(1.0, 0.0, 0.0), Vector(1.0, 1.0, 0.0)],
+                closed = true,
+            )
+            mesh(
+                [Vector(0.0, 0.0, 0.0), Vector(1.0, 0.0, 0.0), Vector(0.0, 1.0, 0.0)],
+                [0, 1, 2],
+                smooth = true,
+            )
+            instances(
+                group3d(solids = [box(), sphere()]),
+                [Pose(), Pose(at = Vector(2.0, 0.0, 0.0))],
+            )
+            line3d(
+                [Vector(0.0, 0.0, 0.0), Vector(1.0, 0.0, 0.0)],
+                width = 2.0,
+                closed = true,
+                glow = true,
+            )
+            sprite3d("image".to_bytes(), width = 2.0)
+            spot(angle = 30.0)
+        }
+    }
+}
+
+// What a click in the middle of a 100 by 100 window, on `solids`, sends.
+fun turned(solids: Scene<Msg>) -> String {
+    fun draw(state: String) -> Scene<Msg> {
+        solids
+    }
+    fun update(state: String, message: Msg) -> Step<String, Msg> {
+        match message {
+            Msg.Hit { name } => Step("{state}{name}")
+        }
+    }
+    hit = App("", draw, update, width = 100, height = 100).test().click(50.0, 50.0).state
+    if hit == "" { "nothing" } else { hit }
+}
+
+camera = Camera(eye = Vector(0.0, 0.0, 5.0))
+flag = [Vector(-1.0, -1.0, 0.0), Vector(1.0, -1.0, 0.0), Vector(0.0, 1.0, 0.0)]
+away = [2, 1, 0]
+both = Material(double_sided = true)
+glass = Color(1.0, 1.0, 1.0, 0.3)
+print(scene_text(all()))
+print(turned(scene { scene3d(camera) { cylinder(on_click = Msg.Hit("cylinder")) } }))
+print(
+    turned(
+        scene {
+            scene3d(camera) { torus(rotate = Vector(1.57, 0.0, 0.0), on_click = Msg.Hit("hole")) }
+        },
+    ),
+)
+print(turned(scene { scene3d(camera) { mesh(flag, away, on_click = Msg.Hit("behind")) } }))
+print(
+    turned(
+        scene {
+            scene3d(camera) { mesh(flag, away, material = both, on_click = Msg.Hit("behind")) }
+        },
+    ),
+)
+print(
+    turned(
+        scene {
+            scene3d(camera) {
+                box(at = Vector(0.0, 0.0, 2.0), color = glass, on_click = Msg.Hit("glass"))
+                box(on_click = Msg.Hit("box"))
+            }
+        },
+    ),
+)
+print(
+    turned(
+        scene {
+            scene3d(camera) {
+                instances(
+                    icosahedron(on_click = Msg.Hit("instance")),
+                    [Pose(at = Vector(3.0, 0.0, 0.0)), Pose(rotate = Vector(0.0, 1.0, 0.0))],
+                )
+            }
+        },
+    ),
+)

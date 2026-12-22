@@ -1364,18 +1364,24 @@ function showProblem(root, text) {
 // program answers with the frame, which the runtime has already turned into
 // triangles in its memory: vertices of 20 floats (the position in clip
 // space, the color, the place in the image atlas, the normal, the place in
-// the world), segments of 5 numbers (first vertex, count, drawn with depth,
-// depth cleared, view), a block of 128 floats of lights for each view, and
-// the atlas of images, whose changed rows are copied to the GPU. They are
+// the world), segments of 12 numbers (first vertex, count, how it is drawn,
+// whether a 3D scene starts there, view, whether it keeps to a box, the box
+// in clip space, then the first vertex and the count of what casts shadows),
+// a block of 192 floats of lights for each view, and the atlas of images, whose changed rows are copied to the GPU. They are
 // drawn here with WebGPU, as wgpu-native draws them on the desktop, with the
 // same shaders.
 
 const GRAPHICS_SHADER = `
 struct Light { position: vec4f, color: vec4f }
-struct View { eye: vec4f, ambient: vec4f, lights: array<Light, 8> }
+struct View {
+    eye: vec4f, ambient: vec4f, lights: array<Light, 8>,
+    ground: vec4f, fog: vec4f, shade: vec4f, shadow: mat4x4f, cones: array<vec4f, 8>,
+}
 @group(0) @binding(0) var<uniform> scene: View;
 @group(0) @binding(1) var atlas: texture_2d<f32>;
 @group(0) @binding(2) var atlas_sampler: sampler;
+@group(0) @binding(3) var shadow_map: texture_depth_2d;
+@group(0) @binding(4) var shadow_sampler: sampler_comparison;
 struct Out {
     @builtin(position) position: vec4f,
     @location(0) color: vec4f,
@@ -1394,13 +1400,35 @@ struct Out {
     out.world = world;
     return out;
 }
-@fragment fn fragment_main(in: Out) -> @location(0) vec4f {
+// How much of the main light reaches a point: the shadow map around it,
+// nine times smoothed.
+fn main_light(world: vec3f, normal: vec3f) -> f32 {
+    if (scene.shade.y < 0.5) {
+        return 1.0;
+    }
+    let at = scene.shadow * vec4f(world + normal * scene.shade.z, 1.0);
+    let edge = max(abs(at.x), abs(at.y));
+    if (edge > 1.0 || at.z < 0.0 || at.z > 1.0) {
+        return 1.0;
+    }
+    let place = vec2f(at.x * 0.5 + 0.5, 0.5 - at.y * 0.5);
+    var sum = 0.0;
+    for (var x = -1; x <= 1; x++) {
+        for (var y = -1; y <= 1; y++) {
+            let near = place + vec2f(f32(x), f32(y)) * scene.shade.w * 1.5;
+            sum += textureSampleCompareLevel(shadow_map, shadow_sampler, near, at.z);
+        }
+    }
+    return mix(sum / 9.0, 1.0, smoothstep(0.9, 1.0, edge));
+}
+fn around_light(way: vec3f) -> vec3f {
+    return mix(scene.ground.rgb, scene.ambient.rgb, clamp(way.y * 0.5 + 0.5, 0.0, 1.0));
+}
+@fragment fn fragment_main(in: Out, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let filtered = textureSample(atlas, atlas_sampler, in.surface.xy);
-    // An image drawn pixelated (3) takes the atlas's pixel under the point.
     let texel = vec2i(floor(in.surface.xy * 2048.0));
     let blocky = textureLoad(atlas, clamp(texel, vec2i(0), vec2i(2047)), 0);
     let sampled = select(filtered, blocky, in.surface.z > 2.5);
-    // A glyph's alpha is its distance to the glyph's edge (0.5 on it).
     let edge = max(fwidth(filtered.a), 0.0001) * 0.75;
     var base = in.color * mix(vec4f(1.0), sampled, min(in.surface.z, 1.0));
     if (in.surface.z > 1.5 && in.surface.z < 2.5) {
@@ -1410,39 +1438,98 @@ struct Out {
         }
         base = vec4f(in.color.rgb, in.color.a * coverage);
     }
-    // A crisp 3D label's letter (4): its empty pixels hide nothing.
     if (in.surface.z > 3.5 && sampled.a < 0.5) {
         discard;
     }
-    if (scene.eye.w < 0.5 || in.surface.w > 0.5) {
+    if (scene.eye.w < 0.5) {
         return base;
     }
-    let normal = normalize(in.normal.xyz);
-    let to_eye = normalize(scene.eye.xyz - in.world.xyz);
-    var lit = scene.ambient.rgb * base.rgb;
-    let count = u32(scene.ambient.w);
-    for (var index = 0u; index < count; index++) {
-        let light = scene.lights[index];
-        var toward = light.position.xyz;
-        var strength = 1.0;
-        if (light.position.w > 0.5) {
-            let offset = light.position.xyz - in.world.xyz;
-            let distance = length(offset);
-            toward = offset / max(distance, 0.0001);
-            if (light.color.w > 0.0) {
-                let fade = clamp(1.0 - distance / light.color.w, 0.0, 1.0);
-                strength = fade * fade;
+    let glow = in.surface.w > 3.5;
+    let kind = in.surface.w - select(0.0, 4.0, glow);
+    if (kind < 0.5 || kind > 1.5) {
+        let physical = kind > 1.5;
+        let filmic = scene.ground.w > 0.0;
+        if (filmic) {
+            base = vec4f(pow(base.rgb, vec3f(2.2)), base.a);
+        }
+        var normal = normalize(in.normal.xyz);
+        if (!front) {
+            normal = -normal;
+        }
+        let to_eye = normalize(scene.eye.xyz - in.world.xyz);
+        let metalness = in.normal.w;
+        let roughness = clamp(in.world.w, 0.05, 1.0);
+        let mirror = mix(vec3f(0.04), base.rgb, metalness);
+        var lit = around_light(normal) * base.rgb;
+        if (physical) {
+            let facing = pow(1.0 - max(dot(normal, to_eye), 0.0), 5.0);
+            let sheen = mirror + (max(vec3f(1.0 - roughness), mirror) - mirror) * facing;
+            lit = lit * (1.0 - metalness) + around_light(reflect(-to_eye, normal)) * sheen;
+        }
+        let count = u32(scene.ambient.w);
+        for (var index = 0u; index < count; index++) {
+            let light = scene.lights[index];
+            var toward = light.position.xyz;
+            var strength = 1.0;
+            if (light.position.w > 0.5) {
+                let offset = light.position.xyz - in.world.xyz;
+                let distance = length(offset);
+                toward = offset / max(distance, 0.0001);
+                if (light.color.w > 0.0) {
+                    let fade = clamp(1.0 - distance / light.color.w, 0.0, 1.0);
+                    strength = fade * fade;
+                }
+                if (light.position.w > 1.5) {
+                    let cone = scene.cones[index];
+                    let full = max(light.position.w - 3.0, cone.w + 0.0001);
+                    strength *= smoothstep(cone.w, full, dot(-toward, cone.xyz));
+                }
             }
+            if (index == 0u) {
+                strength *= main_light(in.world.xyz, normal);
+            }
+            let diffuse = max(dot(normal, toward), 0.0);
+            if (physical) {
+                if (diffuse > 0.0) {
+                    let half_way = normalize(toward + to_eye);
+                    let a = roughness * roughness;
+                    let nh = max(dot(normal, half_way), 0.0);
+                    let nv = max(dot(normal, to_eye), 0.0001);
+                    let vh = max(dot(to_eye, half_way), 0.0);
+                    let spread = nh * nh * (a * a - 1.0) + 1.0;
+                    let k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
+                    let hidden = 4.0 * (diffuse * (1.0 - k) + k) * (nv * (1.0 - k) + k);
+                    let shine = mirror + (vec3f(1.0) - mirror) * pow(1.0 - vh, 5.0);
+                    let given = (vec3f(1.0) - shine) * (1.0 - metalness) * base.rgb +
+                        shine * (a * a / (spread * spread * hidden));
+                    lit += given * diffuse * light.color.rgb * strength;
+                }
+                continue;
+            }
+            var shine = 0.0;
+            if (diffuse > 0.0) {
+                let half_way = normalize(toward + to_eye);
+                shine = pow(max(dot(normal, half_way), 0.0), in.world.w) * in.normal.w;
+            }
+            lit += (base.rgb * diffuse + vec3f(shine)) * light.color.rgb * strength;
         }
-        let diffuse = max(dot(normal, toward), 0.0);
-        var shine = 0.0;
-        if (diffuse > 0.0) {
-            let half_way = normalize(toward + to_eye);
-            shine = pow(max(dot(normal, half_way), 0.0), in.world.w) * in.normal.w;
+        if (filmic) {
+            let x = lit * scene.ground.w;
+            let toned = x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14);
+            lit = pow(clamp(toned, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2));
         }
-        lit += (base.rgb * diffuse + vec3f(shine)) * light.color.rgb * strength;
+        base = vec4f(lit, base.a);
     }
-    return vec4f(lit, base.a);
+    if (scene.fog.w > 0.0) {
+        let distance = length(scene.eye.xyz - in.world.xyz);
+        let share = clamp((distance - scene.shade.x) / max(scene.fog.w - scene.shade.x, 0.0001), 0.0, 1.0);
+        if (glow) {
+            base.a *= 1.0 - share;
+        } else {
+            base = vec4f(mix(base.rgb, scene.fog.rgb, share), base.a);
+        }
+    }
+    return base;
 }
 `;
 
@@ -1467,8 +1554,68 @@ function cText(memory, pointer) {
 }
 
 // The atlas of images is 2048 pixels on each side; each view's lights are a
-// block of 128 floats (512 bytes), of which the shaders read the first 72.
+// block of 192 floats (768 bytes), of which the shaders read the first 132.
 const GRAPHICS_ATLAS = 2048;
+const GRAPHICS_VIEW_FLOATS = 192;
+const GRAPHICS_VIEW_READ = 132;
+const GRAPHICS_SEGMENT = 12;
+// The shadow map is this many texels on each side (GRAPHICS_SHADOW_MAP in
+// graphics.c).
+const GRAPHICS_SHADOW_MAP = 2048;
+
+// Where the main light of a scene does not reach: the depth of what casts
+// shadows, seen from it.
+const GRAPHICS_SHADOW_SHADER = `
+struct Light { position: vec4f, color: vec4f }
+struct View {
+    eye: vec4f, ambient: vec4f, lights: array<Light, 8>,
+    ground: vec4f, fog: vec4f, shade: vec4f, shadow: mat4x4f, cones: array<vec4f, 8>,
+}
+@group(0) @binding(0) var<uniform> scene: View;
+@vertex fn shadow_vertex(@location(4) world: vec4f) -> @builtin(position) vec4f {
+    return scene.shadow * vec4f(world.xyz, 1.0);
+}
+`;
+
+// How a segment of `kind` is drawn (GRAPHICS_FLAT and the others in
+// graphics.c): 0 is flat, then solids, see-through ones and glowing ones,
+// each from one side then from both.
+function graphicsKind(kind) {
+  return {
+    depth: kind !== 0,
+    writes: kind === 1 || kind === 2,
+    glows: kind >= 5,
+    culls: kind === 1 || kind === 3 || kind === 5,
+  };
+}
+
+// The segments of a frame, for a target of `width` by `height` pixels: each
+// box in its pixels from the top left, none when nothing of it is there.
+function* graphicsSegments({ segments, segmentCount }, width, height) {
+  const boxes = new Float32Array(segments.buffer, segments.byteOffset, segments.length);
+  for (let index = 0; index < segmentCount; index++) {
+    const at = index * GRAPHICS_SEGMENT;
+    const box = [0, 0, width, height];
+    if (segments[at + 5]) {
+      const across = (place) => Math.round(((boxes[at + place] + 1) / 2) * width);
+      const down = (place) => Math.round(((1 - boxes[at + place]) / 2) * height);
+      box[0] = across(6);
+      box[1] = down(9);
+      box[2] = across(8) - box[0];
+      box[3] = down(7) - box[1];
+    }
+    yield {
+      first: segments[at],
+      count: box[2] > 0 && box[3] > 0 ? segments[at + 1] : 0,
+      kind: segments[at + 2],
+      starts: index === 0 || segments[at + 3] !== 0,
+      view: segments[at + 4],
+      box,
+      shadowFirst: segments[at + 10],
+      shadowCount: segments[at + 11],
+    };
+  }
+}
 
 // Shows an app's canvas of fixed size (pixel art, `App.canvas`) in the
 // viewport, each of its pixels a block: one triangle over the viewport. The
@@ -1513,10 +1660,12 @@ async function webGpuDrawer(canvas, art = null) {
       {
         binding: 0,
         visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-        buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 288 },
+        buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: GRAPHICS_VIEW_READ * 4 },
       },
       { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
       { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+      { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "depth" } },
+      { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "comparison" } },
     ],
   });
   const layout = device.createPipelineLayout({ bindGroupLayouts: [bindings] });
@@ -1526,8 +1675,44 @@ async function webGpuDrawer(canvas, art = null) {
     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
   });
   const sampler = device.createSampler({ magFilter: "linear", minFilter: "linear" });
-  const pipeline = (depth, samples = 4) =>
-    device.createRenderPipeline({
+  const shadowSampler = device.createSampler({ magFilter: "linear", minFilter: "linear", compare: "less-equal" });
+  const shadowMap = (side) =>
+    device.createTexture({
+      size: [side, side],
+      format: "depth32float",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+  // The shadow map (its real size, and what draws it, once a scene has
+  // shadows).
+  let shadows = { map: shadowMap(1), pipeline: null };
+  const startShadows = () => {
+    const shadowModule = device.createShaderModule({ code: GRAPHICS_SHADOW_SHADER });
+    const shadowBindings = device.createBindGroupLayout({
+      entries: [{
+        binding: 0,
+        visibility: GPUShaderStage.VERTEX,
+        buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: GRAPHICS_VIEW_READ * 4 },
+      }],
+    });
+    shadows.map.destroy();
+    shadows = {
+      map: shadowMap(GRAPHICS_SHADOW_MAP),
+      bindings: shadowBindings,
+      pipeline: device.createRenderPipeline({
+        layout: device.createPipelineLayout({ bindGroupLayouts: [shadowBindings] }),
+        vertex: {
+          module: shadowModule,
+          entryPoint: "shadow_vertex",
+          buffers: [{ arrayStride: 80, attributes: [{ shaderLocation: 4, offset: 64, format: "float32x4" }] }],
+        },
+        primitive: { topology: "triangle-list", cullMode: "none", frontFace: "ccw" },
+        depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
+      }),
+    };
+  };
+  const pipeline = (kind, samples) => {
+    const { depth, writes, glows, culls } = graphicsKind(kind);
+    return device.createRenderPipeline({
       layout,
       vertex: {
         module,
@@ -1547,21 +1732,22 @@ async function webGpuDrawer(canvas, art = null) {
         targets: [{
           format,
           blend: {
-            color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+            color: { srcFactor: "src-alpha", dstFactor: glows ? "one" : "one-minus-src-alpha", operation: "add" },
             alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
           },
         }],
       },
-      primitive: { topology: "triangle-list", cullMode: depth ? "back" : "none", frontFace: "ccw" },
+      primitive: { topology: "triangle-list", cullMode: culls ? "back" : "none", frontFace: "ccw" },
       depthStencil: {
         format: "depth24plus",
-        depthWriteEnabled: depth,
+        depthWriteEnabled: writes,
         depthCompare: depth ? "less" : "always",
       },
       multisample: { count: samples },
     });
-  const flat = pipeline(false);
-  const deep = pipeline(true);
+  };
+  // One for each kind of segment, made when first drawn.
+  const pipelines = [];
   let shown = null;
   if (art) {
     const blitModule = device.createShaderModule({ code: GRAPHICS_BLIT_SHADER });
@@ -1569,8 +1755,6 @@ async function webGpuDrawer(canvas, art = null) {
       entries: [{ binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "unfilterable-float" } }],
     });
     shown = {
-      flat: pipeline(false, 1),
-      deep: pipeline(true, 1),
       size: [0, 0],
       // The canvas's textures, at its size now (again when it grows).
       sized(width, height) {
@@ -1637,56 +1821,92 @@ async function webGpuDrawer(canvas, art = null) {
   let vertices = null;
   let uniforms = null;
   let group = null;
-  const draw = ({ vertices: data, segments, segmentCount, clear, views, atlasTop, atlasRows, atlas: atlasPixels, place }) => {
+  const draw = (frame) => {
+    const { vertices: data, clear, views, atlasTop, atlasRows, atlas: atlasPixels, place } = frame;
     if (shown && place[4] >= 1 && place[5] >= 1) shown.sized(place[4], place[5]);
     if (data.length > 0) {
       vertices = grown(vertices, data.byteLength, GPUBufferUsage.VERTEX);
       device.queue.writeBuffer(vertices, 0, data);
     }
+    const [across, down] = shown ? shown.size : pixels;
+    const parts = [...graphicsSegments(frame, across, down)];
+    let unbound = false;
+    if (!shadows.pipeline && parts.some((part) => part.shadowCount > 0)) {
+      startShadows();
+      unbound = true;
+    }
     if (views.length > 0) {
       const before = uniforms;
       uniforms = grown(uniforms, views.byteLength, GPUBufferUsage.UNIFORM);
-      if (uniforms !== before) {
+      if (uniforms !== before || unbound) {
+        const lights = { binding: 0, resource: { buffer: uniforms, offset: 0, size: GRAPHICS_VIEW_READ * 4 } };
         group = device.createBindGroup({
           layout: bindings,
           entries: [
-            { binding: 0, resource: { buffer: uniforms, offset: 0, size: 288 } },
+            lights,
             { binding: 1, resource: atlas.createView() },
             { binding: 2, resource: sampler },
+            { binding: 3, resource: shadows.map.createView() },
+            { binding: 4, resource: shadowSampler },
           ],
         });
+        if (shadows.pipeline) {
+          shadows.group = device.createBindGroup({ layout: shadows.bindings, entries: [lights] });
+        }
       }
       device.queue.writeBuffer(uniforms, 0, views);
     }
     if (atlasRows > 0) upload(atlasTop, atlasRows, atlasPixels);
     const commands = device.createCommandEncoder();
     const view = context.getCurrentTexture().createView();
-    for (let index = 0; index < segmentCount; index++) {
-      const [first, count, deepSegment, clearDepth, segmentView] = segments.subarray(index * 5, index * 5 + 5);
-      if (index > 0 && count === 0 && !clearDepth) continue;
-      const pass = commands.beginRenderPass({
-        colorAttachments: [{
-          view: shown ? shown.color.createView() : color.createView(),
-          resolveTarget: shown ? undefined : view,
-          loadOp: index === 0 ? "clear" : "load",
-          storeOp: "store",
-          clearValue: { r: clear[0], g: clear[1], b: clear[2], a: clear[3] },
-        }],
-        depthStencilAttachment: {
-          view: shown ? shown.depth.createView() : depth.createView(),
-          depthLoadOp: index === 0 || clearDepth ? "clear" : "load",
-          depthStoreOp: "store",
-          depthClearValue: 1,
-        },
-      });
-      if (count > 0 && group) {
-        pass.setPipeline(shown ? (deepSegment ? shown.deep : shown.flat) : deepSegment ? deep : flat);
-        pass.setBindGroup(0, group, [segmentView * 512]);
-        pass.setVertexBuffer(0, vertices);
-        pass.draw(count, 1, first, 0);
+    // One pass, until a 3D scene starts: its shadow map comes first, and its
+    // depth starts empty.
+    let pass = null;
+    parts.forEach((part, index) => {
+      const offset = [part.view * GRAPHICS_VIEW_FLOATS * 4];
+      if (part.starts) {
+        pass?.end();
+        if (part.shadowCount > 0) {
+          const casting = commands.beginRenderPass({
+            colorAttachments: [],
+            depthStencilAttachment: {
+              view: shadows.map.createView(),
+              depthLoadOp: "clear",
+              depthStoreOp: "store",
+              depthClearValue: 1,
+            },
+          });
+          casting.setPipeline(shadows.pipeline);
+          casting.setBindGroup(0, shadows.group, offset);
+          casting.setVertexBuffer(0, vertices);
+          casting.draw(part.shadowCount, 1, part.shadowFirst, 0);
+          casting.end();
+        }
+        pass = commands.beginRenderPass({
+          colorAttachments: [{
+            view: shown ? shown.color.createView() : color.createView(),
+            resolveTarget: shown ? undefined : view,
+            loadOp: index === 0 ? "clear" : "load",
+            storeOp: "store",
+            clearValue: { r: clear[0], g: clear[1], b: clear[2], a: clear[3] },
+          }],
+          depthStencilAttachment: {
+            view: shown ? shown.depth.createView() : depth.createView(),
+            depthLoadOp: "clear",
+            depthStoreOp: "store",
+            depthClearValue: 1,
+          },
+        });
+        if (vertices) pass.setVertexBuffer(0, vertices);
       }
-      pass.end();
-    }
+      if (part.count === 0 || !group) return;
+      pipelines[part.kind] ??= pipeline(part.kind, shown ? 1 : 4);
+      pass.setScissorRect(...part.box);
+      pass.setPipeline(pipelines[part.kind]);
+      pass.setBindGroup(0, group, offset);
+      pass.draw(part.count, 1, part.first, 0);
+    });
+    pass?.end();
     if (shown) {
       const [r, g, b] = art.border;
       const pass = commands.beginRenderPass({
@@ -1727,16 +1947,63 @@ void main() {
 }
 `;
 
+// The depth of what casts shadows, from the main light (see
+// GRAPHICS_SHADOW_SHADER).
+const GRAPHICS_GL_SHADOW_VERTEX = `#version 300 es
+struct Light { vec4 position; vec4 color; };
+layout(std140) uniform View {
+    vec4 eye; vec4 ambient; Light lights[8];
+    vec4 ground; vec4 fog; vec4 shade; mat4 shadow; vec4 cones[8];
+} scene;
+layout(location = 4) in vec4 world;
+void main() {
+    vec4 at = scene.shadow * vec4(world.xyz, 1.0);
+    gl_Position = vec4(at.xy, at.z * 2.0 - at.w, at.w);
+}
+`;
+
+const GRAPHICS_GL_SHADOW_FRAGMENT = `#version 300 es
+void main() {}
+`;
+
 const GRAPHICS_GL_FRAGMENT = `#version 300 es
 precision highp float;
+precision highp sampler2DShadow;
 struct Light { vec4 position; vec4 color; };
-layout(std140) uniform View { vec4 eye; vec4 ambient; Light lights[8]; } scene;
+layout(std140) uniform View {
+    vec4 eye; vec4 ambient; Light lights[8];
+    vec4 ground; vec4 fog; vec4 shade; mat4 shadow; vec4 cones[8];
+} scene;
 uniform sampler2D atlas;
+uniform sampler2DShadow shadow_map;
 in vec4 v_color;
 in vec4 v_surface;
 in vec4 v_normal;
 in vec4 v_world;
 out vec4 result;
+float main_light(vec3 world, vec3 normal) {
+    if (scene.shade.y < 0.5) {
+        return 1.0;
+    }
+    vec4 at = scene.shadow * vec4(world + normal * scene.shade.z, 1.0);
+    float edge = max(abs(at.x), abs(at.y));
+    if (edge > 1.0 || at.z < 0.0 || at.z > 1.0) {
+        return 1.0;
+    }
+    // (WebGL's textures start at the bottom.)
+    vec2 place = at.xy * 0.5 + 0.5;
+    float sum = 0.0;
+    for (int x = -1; x <= 1; x++) {
+        for (int y = -1; y <= 1; y++) {
+            vec2 near = place + vec2(float(x), float(y)) * scene.shade.w * 1.5;
+            sum += textureLod(shadow_map, vec3(near, at.z), 0.0);
+        }
+    }
+    return mix(sum / 9.0, 1.0, smoothstep(0.9, 1.0, edge));
+}
+vec3 around_light(vec3 way) {
+    return mix(scene.ground.rgb, scene.ambient.rgb, clamp(way.y * 0.5 + 0.5, 0.0, 1.0));
+}
 void main() {
     vec4 smoothed = texture(atlas, v_surface.xy);
     ivec2 texel = clamp(ivec2(floor(v_surface.xy * 2048.0)), ivec2(0), ivec2(2047));
@@ -1753,37 +2020,97 @@ void main() {
     if (v_surface.z > 3.5 && sampled.a < 0.5) {
         discard;
     }
-    if (scene.eye.w < 0.5 || v_surface.w > 0.5) {
+    if (scene.eye.w < 0.5) {
         result = base;
         return;
     }
-    vec3 normal = normalize(v_normal.xyz);
-    vec3 to_eye = normalize(scene.eye.xyz - v_world.xyz);
-    vec3 lit = scene.ambient.rgb * base.rgb;
-    int count = int(scene.ambient.w);
-    for (int index = 0; index < 8; index++) {
-        if (index >= count) break;
-        Light light = scene.lights[index];
-        vec3 toward = light.position.xyz;
-        float strength = 1.0;
-        if (light.position.w > 0.5) {
-            vec3 offset = light.position.xyz - v_world.xyz;
-            float distance = length(offset);
-            toward = offset / max(distance, 0.0001);
-            if (light.color.w > 0.0) {
-                float fade = clamp(1.0 - distance / light.color.w, 0.0, 1.0);
-                strength = fade * fade;
+    bool glow = v_surface.w > 3.5;
+    float kind = v_surface.w - (glow ? 4.0 : 0.0);
+    if (kind < 0.5 || kind > 1.5) {
+        bool physical = kind > 1.5;
+        bool filmic = scene.ground.w > 0.0;
+        if (filmic) {
+            base.rgb = pow(base.rgb, vec3(2.2));
+        }
+        vec3 normal = normalize(v_normal.xyz);
+        if (!gl_FrontFacing) {
+            normal = -normal;
+        }
+        vec3 to_eye = normalize(scene.eye.xyz - v_world.xyz);
+        float metalness = v_normal.w;
+        float roughness = clamp(v_world.w, 0.05, 1.0);
+        vec3 mirror = mix(vec3(0.04), base.rgb, metalness);
+        vec3 lit = around_light(normal) * base.rgb;
+        if (physical) {
+            float facing = pow(1.0 - max(dot(normal, to_eye), 0.0), 5.0);
+            vec3 sheen = mirror + (max(vec3(1.0 - roughness), mirror) - mirror) * facing;
+            lit = lit * (1.0 - metalness) + around_light(reflect(-to_eye, normal)) * sheen;
+        }
+        int count = int(scene.ambient.w);
+        for (int index = 0; index < 8; index++) {
+            if (index >= count) break;
+            Light light = scene.lights[index];
+            vec3 toward = light.position.xyz;
+            float strength = 1.0;
+            if (light.position.w > 0.5) {
+                vec3 offset = light.position.xyz - v_world.xyz;
+                float distance = length(offset);
+                toward = offset / max(distance, 0.0001);
+                if (light.color.w > 0.0) {
+                    float fade = clamp(1.0 - distance / light.color.w, 0.0, 1.0);
+                    strength = fade * fade;
+                }
+                if (light.position.w > 1.5) {
+                    vec4 cone = scene.cones[index];
+                    float full = max(light.position.w - 3.0, cone.w + 0.0001);
+                    strength *= smoothstep(cone.w, full, dot(-toward, cone.xyz));
+                }
             }
+            if (index == 0) {
+                strength *= main_light(v_world.xyz, normal);
+            }
+            float diffuse = max(dot(normal, toward), 0.0);
+            if (physical) {
+                if (diffuse > 0.0) {
+                    vec3 half_way = normalize(toward + to_eye);
+                    float a = roughness * roughness;
+                    float nh = max(dot(normal, half_way), 0.0);
+                    float nv = max(dot(normal, to_eye), 0.0001);
+                    float vh = max(dot(to_eye, half_way), 0.0);
+                    float spread = nh * nh * (a * a - 1.0) + 1.0;
+                    float k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
+                    float hidden = 4.0 * (diffuse * (1.0 - k) + k) * (nv * (1.0 - k) + k);
+                    vec3 shine = mirror + (vec3(1.0) - mirror) * pow(1.0 - vh, 5.0);
+                    vec3 given = (vec3(1.0) - shine) * (1.0 - metalness) * base.rgb +
+                        shine * (a * a / (spread * spread * hidden));
+                    lit += given * diffuse * light.color.rgb * strength;
+                }
+                continue;
+            }
+            float shine = 0.0;
+            if (diffuse > 0.0) {
+                vec3 half_way = normalize(toward + to_eye);
+                shine = pow(max(dot(normal, half_way), 0.0), v_world.w) * v_normal.w;
+            }
+            lit += (base.rgb * diffuse + vec3(shine)) * light.color.rgb * strength;
         }
-        float diffuse = max(dot(normal, toward), 0.0);
-        float shine = 0.0;
-        if (diffuse > 0.0) {
-            vec3 half_way = normalize(toward + to_eye);
-            shine = pow(max(dot(normal, half_way), 0.0), v_world.w) * v_normal.w;
+        if (filmic) {
+            vec3 x = lit * scene.ground.w;
+            vec3 toned = x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14);
+            lit = pow(clamp(toned, 0.0, 1.0), vec3(1.0 / 2.2));
         }
-        lit += (base.rgb * diffuse + vec3(shine)) * light.color.rgb * strength;
+        base.rgb = lit;
     }
-    result = vec4(lit, base.a);
+    if (scene.fog.w > 0.0) {
+        float distance = length(scene.eye.xyz - v_world.xyz);
+        float share = clamp((distance - scene.shade.x) / max(scene.fog.w - scene.shade.x, 0.0001), 0.0, 1.0);
+        if (glow) {
+            base.a *= 1.0 - share;
+        } else {
+            base.rgb = mix(base.rgb, scene.fog.rgb, share);
+        }
+    }
+    result = base;
 }
 `;
 
@@ -1836,6 +2163,7 @@ function webGl2Drawer(canvas, art = null) {
   gl.useProgram(program);
   gl.uniformBlockBinding(program, gl.getUniformBlockIndex(program, "View"), 0);
   gl.uniform1i(gl.getUniformLocation(program, "atlas"), 0);
+  gl.uniform1i(gl.getUniformLocation(program, "shadow_map"), 2);
 
   const vertices = gl.createBuffer();
   gl.bindVertexArray(gl.createVertexArray());
@@ -1847,7 +2175,7 @@ function webGl2Drawer(canvas, art = null) {
   const uniforms = gl.createBuffer();
   // Each view is bound where it lies in the block of all views when the GPU
   // allows that offset (most do); otherwise it is copied alone.
-  const aligned = 512 % gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT) === 0;
+  const aligned = (GRAPHICS_VIEW_FLOATS * 4) % gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT) === 0;
   let views = new Float32Array(0);
   const atlas = gl.createTexture();
   gl.activeTexture(gl.TEXTURE0);
@@ -1857,8 +2185,35 @@ function webGl2Drawer(canvas, art = null) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  // The shadow map (on unit 2): one texel until a scene has shadows, then
+  // its real size, drawn into through a framebuffer.
+  const shadowMap = (side) => {
+    const map = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, map);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT32F, side, side);
+    // (Depth compared, then smoothed, as WebGPU does.)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.activeTexture(gl.TEXTURE0);
+    return map;
+  };
+  let shadows = { map: shadowMap(1), program: null };
+  const startShadows = () => {
+    const shadowProgram = linked(GRAPHICS_GL_SHADOW_VERTEX, GRAPHICS_GL_SHADOW_FRAGMENT);
+    gl.uniformBlockBinding(shadowProgram, gl.getUniformBlockIndex(shadowProgram, "View"), 0);
+    gl.deleteTexture(shadows.map);
+    shadows = { map: shadowMap(GRAPHICS_SHADOW_MAP), program: shadowProgram, framebuffer: gl.createFramebuffer() };
+    gl.bindFramebuffer(gl.FRAMEBUFFER, shadows.framebuffer);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadows.map, 0);
+    gl.drawBuffers([gl.NONE]);
+    gl.readBuffer(gl.NONE);
+  };
   gl.enable(gl.BLEND);
-  gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   gl.enable(gl.DEPTH_TEST);
   gl.frontFace(gl.CCW);
   gl.cullFace(gl.BACK);
@@ -1910,12 +2265,18 @@ function webGl2Drawer(canvas, art = null) {
     gl.bindTexture(gl.TEXTURE_2D, atlas);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, top, GRAPHICS_ATLAS, rows, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
   };
-  const draw = ({ vertices: data, segments, segmentCount, clear, views: blocks, atlasTop, atlasRows, atlas: atlasPixels, place }) => {
-    if (shown) {
-      if (place[4] >= 1 && place[5] >= 1) shown.sized(place[4], place[5]);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, shown.framebuffer);
-      gl.viewport(0, 0, shown.size[0], shown.size[1]);
-    }
+  const draw = (frame) => {
+    const { vertices: data, clear, views: blocks, atlasTop, atlasRows, atlas: atlasPixels, place } = frame;
+    if (shown && place[4] >= 1 && place[5] >= 1) shown.sized(place[4], place[5]);
+    const [across, down] = shown ? shown.size : pixels;
+    // Drawing goes to the canvas, or to the texture of a canvas of fixed size.
+    const target = () => {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, shown ? shown.framebuffer : null);
+      gl.viewport(0, 0, across, down);
+    };
+    const parts = [...graphicsSegments(frame, across, down)];
+    if (!shadows.program && parts.some((part) => part.shadowCount > 0)) startShadows();
+    target();
     gl.bindBuffer(gl.ARRAY_BUFFER, vertices);
     if (data.length > 0) gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
     gl.bindBuffer(gl.UNIFORM_BUFFER, uniforms);
@@ -1926,36 +2287,51 @@ function webGl2Drawer(canvas, art = null) {
     }
     if (atlasRows > 0) upload(atlasTop, atlasRows, atlasPixels);
     let shownView = -1;
-    for (let index = 0; index < segmentCount; index++) {
-      const [first, count, deepSegment, clearDepth, segmentView] = segments.subarray(index * 5, index * 5 + 5);
-      if (index === 0) {
-        gl.depthMask(true);
-        gl.clearColor(clear[0], clear[1], clear[2], clear[3]);
-        gl.clearDepth(1);
-        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-      } else if (clearDepth) {
-        gl.depthMask(true);
-        gl.clear(gl.DEPTH_BUFFER_BIT);
-      }
-      if (count === 0 || blocks.length === 0) continue;
-      if (deepSegment) {
-        gl.enable(gl.CULL_FACE);
-        gl.depthFunc(gl.LESS);
-        gl.depthMask(true);
-      } else {
-        gl.disable(gl.CULL_FACE);
-        gl.depthFunc(gl.ALWAYS);
-        gl.depthMask(false);
-      }
+    const lit = (view) => {
+      if (view === shownView) return;
+      const at = view * GRAPHICS_VIEW_FLOATS;
       if (aligned) {
-        gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, uniforms, segmentView * 512, 288);
-      } else if (segmentView !== shownView) {
-        gl.bufferData(gl.UNIFORM_BUFFER, views.subarray(segmentView * 128, segmentView * 128 + 72), gl.DYNAMIC_DRAW);
+        gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, uniforms, at * 4, GRAPHICS_VIEW_READ * 4);
+      } else {
+        gl.bufferData(gl.UNIFORM_BUFFER, views.subarray(at, at + GRAPHICS_VIEW_READ), gl.DYNAMIC_DRAW);
         gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, uniforms);
-        shownView = segmentView;
       }
-      gl.drawArrays(gl.TRIANGLES, first, count);
-    }
+      shownView = view;
+    };
+    parts.forEach((part, index) => {
+      if (part.starts) {
+        gl.disable(gl.SCISSOR_TEST);
+        gl.depthMask(true);
+        gl.clearDepth(1);
+        if (part.shadowCount > 0) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, shadows.framebuffer);
+          gl.viewport(0, 0, GRAPHICS_SHADOW_MAP, GRAPHICS_SHADOW_MAP);
+          gl.clear(gl.DEPTH_BUFFER_BIT);
+          gl.useProgram(shadows.program);
+          gl.disable(gl.CULL_FACE);
+          gl.depthFunc(gl.LESS);
+          lit(part.view);
+          gl.drawArrays(gl.TRIANGLES, part.shadowFirst, part.shadowCount);
+          gl.useProgram(program);
+          target();
+        }
+        if (index === 0) gl.clearColor(clear[0], clear[1], clear[2], clear[3]);
+        gl.clear(index === 0 ? gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT : gl.DEPTH_BUFFER_BIT);
+        gl.enable(gl.SCISSOR_TEST);
+      }
+      if (part.count === 0 || blocks.length === 0) return;
+      const { depth, writes, glows, culls } = graphicsKind(part.kind);
+      gl[culls ? "enable" : "disable"](gl.CULL_FACE);
+      gl.depthFunc(depth ? gl.LESS : gl.ALWAYS);
+      gl.depthMask(writes);
+      gl.blendFuncSeparate(gl.SRC_ALPHA, glows ? gl.ONE : gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      // (WebGL's pixels start at the bottom.)
+      const [left, top, width, height] = part.box;
+      gl.scissor(left, down - top - height, width, height);
+      lit(part.view);
+      gl.drawArrays(gl.TRIANGLES, part.first, part.count);
+    });
+    gl.disable(gl.SCISSOR_TEST);
     if (shown) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, pixels[0], pixels[1]);
@@ -1994,10 +2370,10 @@ function readFrame(exports, memory, segmentCount, copy) {
   };
   return {
     vertices: view(Float32Array, exports.destrier_graphics_vertices(), vertexCount * 20),
-    segments: view(Int32Array, exports.destrier_graphics_segments(), segmentCount * 5),
+    segments: view(Int32Array, exports.destrier_graphics_segments(), segmentCount * GRAPHICS_SEGMENT),
     segmentCount,
     clear: view(Float32Array, exports.destrier_graphics_clear(), 4),
-    views: view(Float32Array, exports.destrier_graphics_views(), viewCount * 128),
+    views: view(Float32Array, exports.destrier_graphics_views(), viewCount * GRAPHICS_VIEW_FLOATS),
     atlasTop: top,
     atlasRows: rows,
     atlas: rows > 0

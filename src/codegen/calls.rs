@@ -2864,7 +2864,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// Whether a method may take the receiver's reference: a temporary the
     /// call would release anyway, or a binding read for the last time whose
     /// reference the function owns (see reuse.rs).
-    fn consumable(
+    pub(super) fn consumable(
         &self,
         object: &Expression,
         receiver: &Value<'ctx>,
