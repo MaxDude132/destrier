@@ -1321,9 +1321,14 @@ impl<'a> Analyzer<'a> {
             | ExpressionKind::None
             | ExpressionKind::Unit => {}
             ExpressionKind::Foreign(call) => {
-                for argument in &call.arguments {
+                for (argument, ty) in call.arguments.iter().zip(&call.parameters) {
                     let result = self.expression(argument, true);
                     value.effects.extend(result.effects);
+                    // C calls a callback's function while the call runs.
+                    if ty.callback.is_some() {
+                        let called = self.callable(&result.value, CallSite { slots: Vec::new() });
+                        value.effects.extend(called);
+                    }
                 }
                 // Calls into one C library run in the order written, and
                 // alongside every other target; `pure` ones need no order.

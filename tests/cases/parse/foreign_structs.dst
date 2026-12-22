@@ -1,0 +1,7 @@
+foreign "./native/geometry.c" {
+    struct Point { x: Float, y: Float }
+    callback Compare(a: Pointer, b: Pointer) -> Int32
+    fun distance(a: Point, b: Point) -> Float
+    fun total(values: List<Int32>, count: Size) -> Int64
+    fun sort(base: Pointer, count: Size, width: Size, compare: Compare) = "qsort"
+}

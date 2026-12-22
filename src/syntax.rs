@@ -5,6 +5,7 @@
 //! source text it came from so later phases can report errors precisely.
 
 use crate::source::Span;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Program {
@@ -185,7 +186,31 @@ pub struct Foreign {
     pub library: String,
     /// `handle Database = "sqlite3_close"` lines.
     pub handles: Vec<ForeignHandle>,
+    /// `struct Point { x: Float, y: Float }` lines.
+    pub structs: Vec<Arc<ForeignStruct>>,
+    /// `callback Compare(a: Pointer, b: Pointer) -> Int32` lines.
+    pub callbacks: Vec<Arc<ForeignCallback>>,
     pub functions: Vec<ForeignFunction>,
+    pub span: Span,
+}
+
+/// `struct Name { field: CType, ... }` in a foreign block: a C struct passed
+/// and given by value, seen as a class of its own with these fields.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignStruct {
+    pub name: Identifier,
+    pub fields: Vec<(Identifier, ForeignTypeExpression)>,
+    pub span: Span,
+}
+
+/// `callback Name(parameter: CType, ...) -> CType` in a foreign block: the
+/// type of a C function pointer, which takes a Destrier function of the
+/// matching types.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignCallback {
+    pub name: Identifier,
+    pub parameters: Vec<(Identifier, ForeignTypeExpression)>,
+    pub result: Option<ForeignTypeExpression>,
     pub span: Span,
 }
 
@@ -224,17 +249,41 @@ pub struct ForeignTypeExpression {
     pub handle: Option<(String, String)>,
     /// `String?`, `Pointer?` or `Database?`: a null pointer stands for none.
     pub optional: bool,
+    /// For [`ForeignType::List`]: the element's C type.
+    pub element: Option<Box<ForeignTypeExpression>>,
+    /// For [`ForeignType::Struct`] and [`ForeignType::Callback`]: the
+    /// declaration, once the parser has found it.
+    pub structure: Option<Arc<ForeignStruct>>,
+    pub callback: Option<Arc<ForeignCallback>>,
     pub span: Span,
 }
 
 impl ForeignTypeExpression {
     /// As written: `Int32`, `Database?`.
     pub fn written(&self) -> String {
-        let name = match &self.handle {
-            Some((name, _)) => name.as_str(),
-            None => self.ty.name(),
+        if let Some(element) = &self.element {
+            return format!("List<{}>", element.written());
+        }
+        let name = match (&self.handle, &self.structure, &self.callback) {
+            (Some((name, _)), _, _) => name.as_str(),
+            (_, Some(structure), _) => structure.name.name.as_str(),
+            (_, _, Some(callback)) => callback.name.name.as_str(),
+            _ => self.ty.name(),
         };
         format!("{name}{}", if self.optional { "?" } else { "" })
+    }
+
+    /// A plain C type (no handle, struct, list or callback).
+    pub fn plain(ty: ForeignType, span: Span) -> ForeignTypeExpression {
+        ForeignTypeExpression {
+            ty,
+            handle: None,
+            optional: false,
+            element: None,
+            structure: None,
+            callback: None,
+            span,
+        }
     }
 }
 
@@ -263,6 +312,12 @@ pub enum ForeignType {
     Pointer,
     /// A `handle` of a foreign block: a `void *` the program owns.
     Handle,
+    /// A `struct` of a foreign block, by value.
+    Struct,
+    /// `List<Int32>`: a C array of the element type, copied from a list.
+    List,
+    /// A `callback` of a foreign block: a C function pointer.
+    Callback,
 }
 
 impl ForeignType {
@@ -315,7 +370,12 @@ impl ForeignType {
             ForeignType::Float => "double",
             ForeignType::Bool => "bool",
             ForeignType::String => "const char *",
-            ForeignType::Pointer | ForeignType::Handle => "void *",
+            ForeignType::Pointer
+            | ForeignType::Handle
+            | ForeignType::List
+            | ForeignType::Callback => "void *",
+            // Written per struct (src/foreign.rs).
+            ForeignType::Struct => "struct",
         }
     }
 
@@ -329,7 +389,23 @@ impl ForeignType {
                 | ForeignType::String
                 | ForeignType::Pointer
                 | ForeignType::Handle
+                | ForeignType::Struct
+                | ForeignType::List
+                | ForeignType::Callback
         )
+    }
+
+    /// A number or `Bool` or `Pointer`: what a struct's field, a list's
+    /// element or a callback's parameter may be.
+    pub fn is_scalar(self) -> bool {
+        self.is_integer()
+            || matches!(
+                self,
+                ForeignType::Float32
+                    | ForeignType::Float
+                    | ForeignType::Bool
+                    | ForeignType::Pointer
+            )
     }
 }
 

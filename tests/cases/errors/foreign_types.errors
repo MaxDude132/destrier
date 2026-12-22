@@ -3,7 +3,7 @@ error: `Text` is not a C type a foreign function can use
   |
 2 |     fun length(text: Text) -> Size = "strlen"
   |                      ^^^^ unknown C type
-  = help: use one of Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Size, Float32, Float, Bool, String, Pointer, or a handle declared in a foreign block of this file: `handle Text = "release_function"`
+  = help: use one of Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Size, Float32, Float, Bool, String, Pointer, `List<...>`, or a handle, struct or callback declared in a foreign block of this file: `handle Text = "release_function"`
 
 error: a C `Int32` can't be absent
  --> errors/foreign_types.dst:3:25
@@ -23,6 +23,6 @@ error: `Int32` is a C type already
  --> errors/foreign_types.dst:5:12
   |
 5 |     handle Int32 = "free"
-  |            ^^^^^ pick another name for the handle
+  |            ^^^^^ pick another name
 
 4 errors found in errors/foreign_types.dst
