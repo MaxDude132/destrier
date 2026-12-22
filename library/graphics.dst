@@ -22,7 +22,15 @@
 // elements: `canvas(scene, width, height)`, its clicks sent to the page's
 // `update`.
 
-from browser import Html, Attribute, Handler, Pointing, Pointed, Fetched, PickedFile, picked_files
+from browser import Html,
+    Attribute,
+    Handler,
+    Painted,
+    Pointing,
+    Pointed,
+    Fetched,
+    PickedFile,
+    picked_files
 from browser import SocketEvent, socket_event
 from sound import SoundCommand, perform
 from time import Instant
@@ -5960,24 +5968,82 @@ fun canvas_with<M>(
     events: DrawingEvents<M>,
 ) -> Html<M> {
     size = Size(width, height)
-    fun paint() -> Int {
+    fun paint(across: Float, down: Float) -> Painted {
         encoded = encode(scene, size)
-        graphics_frame(encoded.numbers, encoded.images, width, height)
+        Painted(graphics_frame(encoded.numbers, encoded.images, width, height))
     }
     fun hear(lines: List<String>, pointing: Pointing<M>) -> Pointed<M> {
-        kind = lines.get(0) ?? ""
-        news = if kind == "held" {
-            press_held(pointing, pointing.presses)
-        } else {
-            pointed(pointing, scene.items, kind, Point(number(lines, 1), number(lines, 2)), size)
-        }
-        news.with(sent = news.sent + events.heard(lines))
+        heard_by(scene, size, events, lines, pointing)
     }
     sizing = "display:block;width:{shown(width)}px;height:{shown(height)}px;touch-action:none"
-    listens = ["pointer", if events.frames() { "frame" }, if events.keys() { "keys" }].join(" ")
     own: List<Attribute<M>> = [
         Attribute.Property("data-width", shown(width)),
         Attribute.Property("data-height", shown(height)),
+    ]
+    canvas_element(own, sizing, classes, id, style, events, paint, hear)
+}
+
+// A drawing as wide as the page gives it room for, in a page: `scene` makes
+// its scene for the size it has, again when that changes. It is
+// `height(width)` high, or as high as CSS says without `height`.
+fun fitted_canvas<M>(
+    scene: (Size) -> Scene<M>,
+    height: ((Float) -> Float)? = none,
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    events: DrawingEvents<M> = DrawingEvents(),
+) -> Html<M> {
+    fun paint(across: Float, down: Float) -> Painted {
+        tall = height? { height(across) } else { down }
+        encoded = encode(scene(Size(across, tall)), Size(across, tall))
+        Painted(
+            graphics_frame(encoded.numbers, encoded.images, across, tall),
+            height? { tall } else { 0.0 },
+        )
+    }
+    // (The page adds the drawing's size to an event's lines.)
+    fun hear(lines: List<String>, pointing: Pointing<M>) -> Pointed<M> {
+        size = Size(number(lines, 9), number(lines, 10))
+        heard_by(scene(size), size, events, lines, pointing)
+    }
+    own: List<Attribute<M>> = [
+        Attribute.Property("data-fitted", height? { "height" } else { "box" }),
+    ]
+    // (A width in percents alone would let a row be as narrow as the canvas.)
+    sizing = "display:block;width:100vw;max-width:100%;touch-action:none"
+    canvas_element(own, sizing, classes, id, style, events, paint, hear)
+}
+
+// What an event's lines do to a drawing in a page.
+private fun heard_by<M>(
+    scene: Scene<M>,
+    size: Size,
+    events: DrawingEvents<M>,
+    lines: List<String>,
+    pointing: Pointing<M>,
+) -> Pointed<M> {
+    kind = lines.get(0) ?? ""
+    news = if kind == "held" {
+        press_held(pointing, pointing.presses)
+    } else {
+        pointed(pointing, scene.items, kind, Point(number(lines, 1), number(lines, 2)), size)
+    }
+    news.with(sent = news.sent + events.heard(lines))
+}
+
+private fun canvas_element<M>(
+    sized: List<Attribute<M>>,
+    sizing: String,
+    classes: String,
+    id: String,
+    style: String,
+    events: DrawingEvents<M>,
+    paint: (Float, Float) -> Painted,
+    hear: (List<String>, Pointing<M>) -> Pointed<M>,
+) -> Html<M> {
+    listens = ["pointer", if events.frames() { "frame" }, if events.keys() { "keys" }].join(" ")
+    own: List<Attribute<M>> = [
         Attribute.Property("style", if style == "" { sizing } else { sizing + ";" + style }),
         if classes != "" { Attribute.Property("class", classes) },
         if id != "" { Attribute.Property("id", id) },
@@ -5986,7 +6052,7 @@ fun canvas_with<M>(
         Attribute.Event("draw", Handler.Draw(paint)),
         Attribute.Event("hear", Handler.Hear(hear)),
     ]
-    Html.Element("canvas", own, [])
+    Html.Element("canvas", sized + own, [])
 }
 
 // ----- Scenes as text ------------------------------------------------------------

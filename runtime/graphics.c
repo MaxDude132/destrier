@@ -4612,19 +4612,63 @@ int64_t destrier_graphics_pick(List *list, List *files, double width, double hei
     return found >= 0 ? found : -1;
 }
 
+// The frame a page's drawing shows, and the one encoded last, each as a
+// number telling frames apart (0 for none).
+static double graphics_known = 0;
+static double graphics_drawn = 0;
+
+// Tells frames apart: by their numbers, their size, their files (one in the
+// atlas is kept while it is there, so its address names it) and the atlas
+// their places are in.
+static uint64_t graphics_frame_hash(const List *list, const List *files, double width,
+                                    double height) {
+    uint64_t hash = 1469598103934665603u ^ (uint64_t)(uint32_t)graphics_atlas.generation;
+    const uint64_t *numbers = (const uint64_t *)list->data;
+    for (int64_t index = 0; index < list->length; index++) {
+        hash = (hash ^ numbers[index]) * 1099511628211u;
+        hash ^= hash >> 29;
+    }
+    for (int64_t index = 0; index < files->length; index++) {
+        const String *file = ((String **)files->data)[index];
+        hash = (hash ^ (uint64_t)(uintptr_t)file) * 1099511628211u;
+        hash = (hash ^ (uint64_t)file->length) * 1099511628211u;
+        hash ^= hash >> 29;
+    }
+    uint64_t sides[2];
+    memcpy(&sides[0], &width, sizeof width);
+    memcpy(&sides[1], &height, sizeof height);
+    for (int side = 0; side < 2; side++) {
+        hash = (hash ^ sides[side]) * 1099511628211u;
+        hash ^= hash >> 29;
+    }
+    return hash;
+}
+
+// `hash` as a whole number JavaScript holds exactly, never 0.
+static double graphics_hash_number(uint64_t hash) {
+    return (double)((hash >> 12) | 1);
+}
+
 // A drawing's frame in a page (`graphics_frame` in Destrier, for graphics
 // `canvas`): encodes `list`, drawing `files`, for a surface of `width` by
 // `height` logical pixels, as the frame `destrier.js` reads next; gives its
-// number of segments (0 for a malformed list). The files are kept until
-// the next frame.
+// number of segments (0 for a malformed list), or -2, encoding nothing,
+// when it is the frame the page says the drawing shows
+// (`destrier_graphics_known`). The files are kept until the next frame.
 int64_t destrier_graphics_frame(List *list, List *files, double width, double height) {
     destrier_retain(files);
     if (graphics_images_list != NULL) {
         destrier_release(graphics_images_list);
     }
     graphics_images_list = files;
+    uint64_t about = graphics_frame_hash(list, files, width, height);
+    if (graphics_known != 0 && graphics_known == graphics_hash_number(about)) {
+        return -2;
+    }
     graphics_encode(&graphics_frame, (const double *)list->data, list->length,
                     width > 0 ? width : 1.0, height > 0 ? height : 1.0);
+    // (Again: the atlas may have started over meanwhile.)
+    graphics_drawn = graphics_hash_number(graphics_frame_hash(list, files, width, height));
     return graphics_frame.problem != NULL ? 0 : (int64_t)graphics_frame.segment_count;
 }
 
@@ -5097,6 +5141,17 @@ destrier_graphics_atlas(void) {
 // The rows of the atlas changed since the last call, as top * 65536 +
 // bottom (bottom excluded), or 0 when none did; the page copies them to its
 // texture.
+// The page says which frame the drawing it asks for next shows (the number
+// `destrier_graphics_drawn` gave for it, 0 for none).
+__attribute__((export_name("destrier_graphics_known"))) void
+destrier_graphics_known(double frame) {
+    graphics_known = frame;
+}
+
+__attribute__((export_name("destrier_graphics_drawn"))) double destrier_graphics_drawn(void) {
+    return graphics_drawn;
+}
+
 __attribute__((export_name("destrier_graphics_atlas_changed"))) int32_t
 destrier_graphics_atlas_changed(void) {
     if (graphics_atlas.dirty_bottom <= graphics_atlas.dirty_top) {

@@ -700,6 +700,12 @@ function tellDrawing(element, lines, send) {
   const heard = element.__destrier;
   if (heard.hear === undefined) return;
   if (heard.number === undefined) heard.number = ++drawingsHeard;
+  if (element.__fitted) {
+    // (The program does not know its size: told after the event's lines.)
+    const told = lines.split("\n");
+    while (told.length < 9) told.push("");
+    lines = [...told, ...element.__fitted].join("\n");
+  }
   send(`hear ${heard.hear} ${heard.number}\n${lines}`);
 }
 
@@ -736,9 +742,9 @@ function listenToDrawing(element, send) {
   let holding = 0;
   const pointer = (kind) => (happened) => {
     const box = element.getBoundingClientRect();
-    const width = Number(element.getAttribute("data-width")) || box.width;
-    const height = Number(element.getAttribute("data-height")) || box.height;
-    tellDrawing(element, pointerLines(kind, happened, box, width, height, last), send);
+    const [width, height] = sizeOf(element);
+    const at = pointerLines(kind, happened, box, width || box.width, height || box.height, last);
+    tellDrawing(element, at, send);
   };
   const down = pointer("pointer_down");
   const up = pointer("pointer_up");
@@ -2505,8 +2511,9 @@ function showDrawing(canvas) {
   const state = canvas.__drawing;
   if (!state || !state.drawer || !state.frame) return;
   const ratio = window.devicePixelRatio || 1;
-  const width = Number(canvas.getAttribute("data-width")) || 300;
-  const height = Number(canvas.getAttribute("data-height")) || 150;
+  const [across, down] = sizeOf(canvas);
+  const width = across || 300;
+  const height = down || 150;
   const [pixelWidth, pixelHeight] = canvas.__devicePixels || [
     Math.max(1, Math.round((canvas.clientWidth || width) * ratio)),
     Math.max(1, Math.round((canvas.clientHeight || height) * ratio)),
@@ -2531,31 +2538,97 @@ function showDrawing(canvas) {
   state.drawer.draw(frame);
 }
 
+// Whether `canvas` shows at all (not in something hidden).
+function hasBox(canvas) {
+  return typeof canvas.getClientRects !== "function" || canvas.getClientRects().length > 0;
+}
+
+// The size of the box a fitted drawing fills, without its padding.
+function roomOf(canvas) {
+  const style = getComputedStyle(canvas);
+  const pixels = (length) => parseFloat(length) || 0;
+  return [
+    Math.max(0, canvas.clientWidth - pixels(style.paddingLeft) - pixels(style.paddingRight)),
+    Math.max(0, canvas.clientHeight - pixels(style.paddingTop) - pixels(style.paddingBottom)),
+  ];
+}
+
+// Tells when a drawing gets a box or another size: one that was hidden is
+// then drawn, and a fitted one again for its new size.
+let drawingSizes = null;
+
 function drawDrawings(exports, memory, ask) {
   if (!exports.destrier_graphics_vertices) return;
+  if (!drawingSizes && typeof ResizeObserver !== "undefined") {
+    drawingSizes = new ResizeObserver((entries) => {
+      for (const { target } of entries) target.__redraw?.();
+    });
+  }
   for (const canvas of [...drawings]) {
     if (!canvas.isConnected) {
       drawings.delete(canvas);
+      drawingSizes?.unobserve(canvas);
+      canvas.__redraw = undefined;
       if (canvas.__destrier && canvas.__destrier.number) ask(`hear -1 ${canvas.__destrier.number}\ngone`);
       continue;
     }
-    const id = canvas.__destrier && canvas.__destrier.draw;
-    if (id === undefined) continue;
-    const count = Number(ask(`draw ${id}`));
-    if (!(count >= 0)) continue;
-    const frame = readFrame(exports, memory, count, true);
-    if (frame.atlasRows > 0) {
-      for (const other of drawings) {
-        const state = other.__drawing;
-        if (other !== canvas && state && state.drawer && !state.full) {
-          state.drawer.upload(frame.atlasTop, frame.atlasRows, frame.atlas);
-        }
+    if (drawingSizes && !canvas.__redraw) {
+      canvas.__redraw = () => {
+        const room = canvas.hasAttribute("data-fitted") ? roomOf(canvas).join(" ") : "";
+        if (canvas.__waiting || room !== canvas.__room) drawOne(canvas, exports, memory, ask);
+      };
+      drawingSizes.observe(canvas);
+    }
+    drawOne(canvas, exports, memory, ask);
+  }
+}
+
+// Asks the program for `canvas`'s frame and draws it, unless the canvas does
+// not show, or shows that frame already.
+function drawOne(canvas, exports, memory, ask) {
+  const id = canvas.__destrier && canvas.__destrier.draw;
+  if (id === undefined || !canvas.isConnected) return;
+  canvas.__waiting = !hasBox(canvas);
+  if (canvas.__waiting) return;
+  const fitted = canvas.getAttribute("data-fitted");
+  let width = 0;
+  let height = 0;
+  if (fitted !== null) {
+    [width, height] = roomOf(canvas);
+    canvas.__room = `${width} ${height}`;
+    if (width === 0) return;
+  }
+  exports.destrier_graphics_known(canvas.__drawing?.frame ? canvas.__shown : 0);
+  const [count, tall] = ask(`draw ${id} ${width} ${height}`).split(" ").map(Number);
+  if (fitted !== null) {
+    canvas.__fitted = [width, tall > 0 ? tall : height];
+    const wanted = `${tall}px`;
+    if (fitted === "height" && canvas.style.height !== wanted) {
+      canvas.style.height = wanted;
+      canvas.__room = roomOf(canvas).join(" ");
+    }
+  }
+  if (!(count >= 0)) return;
+  canvas.__shown = exports.destrier_graphics_drawn();
+  const frame = readFrame(exports, memory, count, true);
+  if (frame.atlasRows > 0) {
+    for (const other of drawings) {
+      const state = other.__drawing;
+      if (other !== canvas && state && state.drawer && !state.full) {
+        state.drawer.upload(frame.atlasTop, frame.atlasRows, frame.atlas);
       }
     }
-    if (!canvas.__drawing) startDrawing(canvas, memory, exports);
-    canvas.__drawing.frame = frame;
-    showDrawing(canvas);
   }
+  if (!canvas.__drawing) startDrawing(canvas, memory, exports);
+  canvas.__drawing.frame = frame;
+  showDrawing(canvas);
+}
+
+// A drawing's own size, in its scene's pixels (none for one of a page that
+// has not drawn it yet).
+function sizeOf(canvas) {
+  return canvas.__fitted ??
+    [Number(canvas.getAttribute("data-width")), Number(canvas.getAttribute("data-height"))];
 }
 
 // SDL's numbers of the standard mapping's buttons (index by index; 6 and 7

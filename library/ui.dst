@@ -60,6 +60,7 @@ from graphics import Color,
     GradientShape,
     DropShadow
 from graphics import canvas_with as web_canvas,
+    fitted_canvas as web_fitted_canvas,
     DrawingEvents,
     Pointer,
     PointerChange,
@@ -208,6 +209,14 @@ enum Ui<M> {
         scene: Scene<M>
         width: Float
         height: Float
+        look: Look<M>
+        events: DrawingEvents<M> = DrawingEvents()
+    }
+    // A graphics scene made for the size the drawing gets, `height` of its
+    // width high.
+    Fitted {
+        paint: (Size) -> Scene<M>
+        height: ((Float) -> Float)?
         look: Look<M>
         events: DrawingEvents<M> = DrawingEvents()
     }
@@ -1510,6 +1519,41 @@ fun drawing<M>(
         on_pointer,
     )
     Ui.Drawn(scene, width, height, Look(style, id, tooltip, hidden, label), events)
+}
+
+// A drawing as wide as its place: `scene` makes the scene for the size the
+// drawing has, again when that changes, so that a score has more bars a
+// line, or a chart more marks, where there is room for them. It is
+// `height(width)` high, or as high as its style says (`height`, `grow`),
+// 150 pixels without either. The rest is as for `drawing`.
+//
+//     fitted_drawing(score_scene, height = score_height)
+fun fitted_drawing<M>(
+    scene: (Size) -> Scene<M>,
+    height: ((Float) -> Float)? = none,
+    style: Style = Style(),
+    id: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+    label: String = "",
+    on_frame: ((Float) -> M)? = none,
+    on_key_down: ((Key) -> M)? = none,
+    on_key_up: ((Key) -> M)? = none,
+    on_pointer_down: ((Point) -> M)? = none,
+    on_pointer_up: ((Point) -> M)? = none,
+    on_pointer_move: ((Point) -> M)? = none,
+    on_pointer: ((Pointer) -> M)? = none,
+) -> Ui<M> {
+    events = DrawingEvents(
+        on_frame,
+        on_key_down,
+        on_key_up,
+        on_pointer_down,
+        on_pointer_up,
+        on_pointer_move,
+        on_pointer,
+    )
+    Ui.Fitted(scene, height, Look(style, id, tooltip, hidden, label), events)
 }
 
 // A video from a URL or a path of the site, with the browser's controls;
@@ -2817,6 +2861,7 @@ private fun look_of<M>(ui: Ui<M>) -> Look<M> {
         Ui.Layer { look, .. } => look
         Ui.Rich { look, .. } => look
         Ui.Drawn { look, .. } => look
+        Ui.Fitted { look, .. } => look
         Ui.Media { look, .. } => look
         Ui.Target { look, .. } => look
     }
@@ -2972,6 +3017,7 @@ private fun outline<M>(ui: Ui<M>, indent: String) -> List<String> {
         Ui.Drawn { width, height, look, .. } => [
             "{indent}drawing {width}x{height}{look_text(look)}",
         ]
+        Ui.Fitted { look, .. } => ["{indent}fitted drawing{look_text(look)}"]
         Ui.Media { video, source, look, .. } => {
             name = if video { "video" } else { "audio" }
             ["{indent}{name} {source}{look_text(look)}"]
@@ -3427,7 +3473,20 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
             name = if css.is_empty() { "" } else { "s" + digest(css.join("")) }
             classes = if name == "" { "ui-drawing" } else { "ui-drawing {name}" }
             Lowered(
-                web_canvas(scene, width, height, classes, look.id, "", events),
+                looking(web_canvas(scene, width, height, classes, look.id, "", events), look),
+                css.map(scoped(name)),
+            )
+        }
+        Ui.Fitted { paint, height, look, events } => {
+            css = style_css(look.style, theme)
+            name = if css.is_empty() { "" } else { "s" + digest(css.join("")) }
+            classes = if name == "" {
+                "ui-drawing ui-fitted"
+            } else {
+                "ui-drawing ui-fitted {name}"
+            }
+            Lowered(
+                looking(web_fitted_canvas(paint, height, classes, look.id, "", events), look),
                 css.map(scoped(name)),
             )
         }
@@ -3697,6 +3756,21 @@ private fun look_attributes<M>(look: Look<M>) -> List<Attribute<M>> {
         if look.label != "" { Attribute.Property("aria-label", look.label) },
     ] +
         look.clicked.map(click)
+}
+
+// A drawing's canvas with the rest of its look: hidden, its tooltip and what
+// it shows, for those who cannot see it.
+private fun looking<M>(canvas: Html<M>, look: Look<M>) -> Html<M> {
+    match canvas {
+        Html.Element { tag, attributes, children } => {
+            described: List<Attribute<M>> = [
+                if look.label != "" { Attribute.Property("role", "img") },
+            ]
+            own = look_attributes(look.with(id = ""))
+            Html.Element(tag, attributes + described + own, children)
+        }
+        _ => canvas
+    }
 }
 
 // A style's CSS: its own declarations, then a rule for each state and
@@ -4186,7 +4260,7 @@ private fun base_rules(theme: Theme, dark: Theme?) -> String {
         "overflow:auto;white-space:pre;align-self:stretch}" +
         ".ui-quote\{margin:0;padding-left:16px;border-left:3px solid var(--ui-outline);color:var(--ui-muted);" +
         "display:flex;flex-direction:column;gap:8px}" +
-        ".ui-drawing\{max-width:100%}.ui-video\{max-width:100%;display:block}"
+        "[hidden]\{display:none!important}.ui-drawing\{max-width:100%}.ui-fitted\{height:150px}.ui-video\{max-width:100%;display:block}"
 }
 
 private fun theme_variables(theme: Theme) -> String {
@@ -4570,6 +4644,7 @@ private fun told_drawing<M>(events: DrawingEvents<M>, lines: List<String>) -> Li
 private fun events_of<M>(hit: Hit<M>) -> DrawingEvents<M>? {
     match hit.ui {
         Ui.Drawn { events, .. } => events
+        Ui.Fitted { events, .. } => events
         _ => none
     }
 }
@@ -5362,6 +5437,7 @@ private fun access_node<S, M>(hit: Hit<M>, desk: Desk<S>, title: String) -> List
             "",
         )
         Ui.Drawn => if look.label == "" { none_yet } else { node("image", 0, "", look.label, "") }
+        Ui.Fitted => if look.label == "" { none_yet } else { node("image", 0, "", look.label, "") }
         _ => none_yet
     }
 }
@@ -6642,6 +6718,7 @@ private class Hit<M> {
             Ui.Media => true
             // A drawing that hears keys takes the focus.
             Ui.Drawn { events, .. } => events.keys() || self.clicked.length() > 0
+            Ui.Fitted { events, .. } => events.keys() || self.clicked.length() > 0
             _ => self.scroll <= 0.0 && (self.clicked.length() > 0 || self.link != "")
         }
     }
@@ -7397,6 +7474,14 @@ private fun fallback_of<M>(ui: Ui<M>) -> Ui<M> {
 private fun is_drawing<M>(ui: Ui<M>) -> Bool {
     match ui {
         Ui.Drawn => true
+        Ui.Fitted => true
+        _ => false
+    }
+}
+
+private fun is_fitted<M>(ui: Ui<M>) -> Bool {
+    match ui {
+        Ui.Fitted => true
         _ => false
     }
 }
@@ -7472,6 +7557,7 @@ private fun content_size<M>(
         Ui.Words { text, role, .. } => words_size(text, pen, room)
         Ui.Rich { spans, .. } => rich_flow(ui, spans, pen, scope, path, 0.0, 0.0, room).size
         Ui.Drawn { width, height, .. } => Size(width, height)
+        Ui.Fitted { height, .. } => Size(room, height? { height(room) } else { 150.0 })
         Ui.Media { video, .. } => if video {
             Size(480.0.minimum(room), 270.0)
         } else {
@@ -7575,7 +7661,8 @@ private fun content_size<M>(
                         line_gaps = gap * (lines.length() - 1).maximum(0).to_float()
                         Size(lines.fold(0.0, line_width), lines.fold(0.0, line_height) + line_gaps)
                     } else {
-                        // Growing widgets start from nothing (CSS's `flex-basis: 0`).
+                        // Growing widgets start from nothing (CSS's `flex-basis: 0`),
+                        // but for a fitted drawing, which takes what there is.
                         fun across(found: Float, index: Int) -> Float {
                             entry = entries.get(index)
                             size = sizes.get(index) ?? Size(0.0, 0.0)
@@ -7584,7 +7671,12 @@ private fun content_size<M>(
                             } else {
                                 false
                             }
-                            found + (if growing { 0.0 } else { size.width })
+                            filling = entry? { is_fitted(entry.second) } else { false }
+                            if filling {
+                                room - gaps
+                            } else {
+                                found + (if growing { 0.0 } else { size.width })
+                            }
                         }
                         Size((0..sizes.length()).fold(0.0, across) + gaps, sizes.fold(0.0, tallest))
                     }
@@ -7660,6 +7752,28 @@ private fun grow_of<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Int {
         Ui.Space { grow, look } => look.style.grow ?? grow
         _ => room_style(ui, pen, scope).grow ?? 0
     }
+}
+
+// A drawing's scene at (x, y), kept inside its size.
+private fun drawing_laid<M>(
+    scene: Scene<M>,
+    x: Float,
+    y: Float,
+    width: Float,
+    height: Float,
+) -> Laid<M> {
+    fun felt(message: M) -> Felt<M> {
+        Felt.Message(message)
+    }
+    back: List<Drawing<Felt<M>>> = if scene.background.alpha > 0.0 {
+        [plain_rectangle(x, y, width, height, 0.0, scene.background)]
+    } else {
+        []
+    }
+    // (Its 3D scenes fill the drawing, not the window.)
+    items = views_within(map_drawings(scene.items, felt), Area(0.0, 0.0, width, height))
+    moved = Drawing.Group(Place(x, y), items)
+    Laid([Drawing.Clip(Area(x, y, width, height), back + [moved])], [])
 }
 
 // A widget drawn in its box (`x`, `y`, `width`, `height`, its margin
@@ -7882,18 +7996,11 @@ private fun place<M>(
             inner_width,
         ).laid
         Ui.Drawn { scene, width: wide, height: tall, .. } => {
-            fun felt(message: M) -> Felt<M> {
-                Felt.Message(message)
-            }
-            back: List<Drawing<Felt<M>>> = if scene.background.alpha > 0.0 {
-                [plain_rectangle(inner_x, inner_y, wide, tall, 0.0, scene.background)]
-            } else {
-                []
-            }
-            // (Its 3D scenes fill the drawing, not the window.)
-            items = views_within(map_drawings(scene.items, felt), Area(0.0, 0.0, wide, tall))
-            moved = Drawing.Group(Place(inner_x, inner_y), items)
-            Laid([Drawing.Clip(Area(inner_x, inner_y, wide, tall), back + [moved])], [])
+            drawing_laid(scene, inner_x, inner_y, wide, tall)
+        }
+        Ui.Fitted { paint, height: high, .. } => {
+            tall = high? { high(inner_width) } else { inner_height }
+            drawing_laid(paint(Size(inner_width, tall)), inner_x, inner_y, inner_width, tall)
         }
         Ui.Media { video, source, description, .. } => media_laid(
             ui,

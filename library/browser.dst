@@ -76,12 +76,19 @@ enum Handler<M> {
     // drawing: where it is).
     Maybe { make: (String) -> M? }
     // A drawing's frame (graphics `canvas`): made for the page to draw
-    // when it shows the element; gives the frame's number of segments.
-    Draw { paint: () -> Int }
+    // when it shows the element, given the element's width and height.
+    Draw { paint: (Float, Float) -> Painted }
     // The messages of what the pointer, the keys and the time do to a
     // drawing (graphics `canvas`): the event's lines, and what the pointer
     // was doing to it.
     Hear { hear: (List<String>, Pointing<M>) -> Pointed<M> }
+}
+
+// A drawing's frame: its number of segments (-2 when it is the frame drawn
+// last), and how high the element is to be (0 for the height it has).
+class Painted {
+    segments: Int
+    height: Float = 0.0
 }
 
 // What the pointer is doing to a drawing's items (see graphics).
@@ -3855,10 +3862,13 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
     if kind == "draw" {
         // A drawing's frame, for the page to draw (see graphics `canvas`).
         painted = match running.handlers.get(number) {
-            Handler.Draw { paint } => paint()
-            _ => -1
+            Handler.Draw { paint } => paint(
+                (head.get(2) ?? "").to_float() ?? 0.0,
+                (head.get(3) ?? "").to_float() ?? 0.0,
+            )
+            _ => Painted(-1)
         }
-        return Reacted(running, painted.to_string())
+        return Reacted(running, "{painted.segments} {painted.height}")
     }
     if kind == "render" {
         return Reacted(running, ready_made(running.page, rest.get(0) ?? "/", rest.get(1) ?? ""))

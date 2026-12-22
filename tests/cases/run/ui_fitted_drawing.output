@@ -1,0 +1,15 @@
+scene #ffffff
+  text "hit 300.0" at 20,20 width 71.75 size 16 line height 1.5 color #1d2030
+  clip 20,44 300x150
+    rectangle 20,44 300x150 fill #000000
+    group at 20,44
+      circle 150,75 radius 5 fill #ffffff clickable
+  clip 20,194 96.667x50
+    rectangle 20,194 96.667x50 fill #000000
+    group at 20,194
+      circle 48.333,25 radius 5 fill #ffffff clickable
+  clip 126.667,194 193.333x50
+    rectangle 126.667,194 193.333x50 fill #000000
+    group at 126.667,194
+      circle 96.667,25 radius 5 fill #ffffff clickable
+
