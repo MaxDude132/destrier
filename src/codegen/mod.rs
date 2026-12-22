@@ -1831,6 +1831,25 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_int_clamp" | "destrier_int_absolute" => {
                 self.context.i64_type().fn_type(&[i64_type], false)
             }
+            "destrier_list_compare" => self
+                .context
+                .i64_type()
+                .fn_type(&[pointer, pointer, pointer], false),
+            "destrier_list_extreme_by" => self
+                .context
+                .i64_type()
+                .fn_type(&[pointer, pointer, pointer, pointer, pointer, i64_type], false),
+            "destrier_int_bits" | "destrier_int_shift" => self
+                .context
+                .i64_type()
+                .fn_type(&[i64_type, i64_type, i64_type], false),
+            "destrier_int_to_string_in" => pointer_return.fn_type(&[i64_type, i64_type], false),
+            "destrier_string_to_int_in" => bool_type.fn_type(&[pointer, i64_type, pointer], false),
+            "destrier_bytes_from_int" => {
+                pointer_return.fn_type(&[i64_type, i64_type, i64_type], false)
+            }
+            "destrier_bytes_to_int" => self.context.i64_type().fn_type(&[pointer, i64_type], false),
+            "destrier_bytes_join" => pointer_return.fn_type(&[pointer], false),
             "destrier_int_pick" => self
                 .context
                 .i64_type()

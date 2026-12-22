@@ -275,6 +275,14 @@ pub fn bytes_static(name: &str) -> Option<Signature> {
     Some(match name {
         "from_hex" | "from_base64" => taking(name, &[("text", Type::String)], bytes),
         "from_list" => taking(name, &[("items", Type::List(Box::new(Type::Int)))], bytes),
+        "from_int" | "from_int_little" => {
+            taking(name, &[("value", Type::Int), ("size", Type::Int)], bytes)
+        }
+        "join" => taking(
+            name,
+            &[("pieces", Type::List(Box::new(Type::Bytes)))],
+            Type::Bytes,
+        ),
         _ => return None,
     })
 }
@@ -443,6 +451,13 @@ impl Types {
                 taking("maximum", &[("other", Type::Int)], Type::Int),
                 method("to_short", Type::String),
                 taking("to_short_with", &[("digits", Type::Int)], Type::String),
+                taking("to_string_in", &[("base", Type::Int)], Type::String),
+                // What `&`, `|`, `^`, `<<` and `>>` call.
+                taking("bit_and", &[("other", Type::Int)], Type::Int),
+                taking("bit_or", &[("other", Type::Int)], Type::Int),
+                taking("bit_xor", &[("other", Type::Int)], Type::Int),
+                taking("shift_left", &[("count", Type::Int)], Type::Int),
+                taking("shift_right", &[("count", Type::Int)], Type::Int),
             ],
             Type::Float => vec![
                 method("to_string", Type::String),
@@ -491,6 +506,8 @@ impl Types {
                     Type::optional(Type::Int),
                 ),
                 method("to_list", Type::List(Box::new(Type::Int))),
+                method("to_int", Type::Int),
+                method("to_int_little", Type::Int),
                 method("to_text", self.to_text_type()),
                 method("to_hex", Type::String),
                 method("to_base64", Type::String),
@@ -504,7 +521,14 @@ impl Types {
                     method("to_bytes", Type::Bytes),
                     method("length", Type::Int),
                     method("is_empty", Type::Bool),
-                    method("to_int", Type::optional(Type::Int)),
+                    // `to_int()` reads decimal digits, `to_int(16)` another base.
+                    Signature {
+                        defaults: Some(Rc::new(Defaults {
+                            owner: DefaultsOwner::BuiltIn,
+                            required: 0,
+                        })),
+                        ..taking("to_int", &[("base", Type::Int)], Type::optional(Type::Int))
+                    },
                     method("to_float", Type::optional(Type::Float)),
                     taking("contains", &[("part", Type::String)], Type::Bool),
                     taking("icontains", &[("part", Type::String)], Type::Bool),

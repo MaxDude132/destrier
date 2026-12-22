@@ -79,6 +79,8 @@ pub enum TokenKind {
     Question,
     QuestionQuestion,
     Ampersand,
+    Pipe,
+    Caret,
 
     Newline,
     EndOfFile,
@@ -171,6 +173,8 @@ impl TokenKind {
             TokenKind::Question => "?",
             TokenKind::QuestionQuestion => "??",
             TokenKind::Ampersand => "&",
+            TokenKind::Pipe => "|",
+            TokenKind::Caret => "^",
             TokenKind::Newline => "new line",
             TokenKind::EndOfFile => "end of file",
             TokenKind::Identifier(_)
@@ -446,8 +450,69 @@ impl<'a> Lexer<'a> {
         self.push(kind, start);
     }
 
+    /// `0xff`, `0b1010`, `0o17`: an `Int` written in base 16, 2 or 8.
+    fn number_in_base(&mut self, base: u32) {
+        let start = self.position;
+        self.bump();
+        self.bump();
+        let digits_at = self.position;
+        while matches!(self.peek(), Some(digit) if digit.is_ascii_alphanumeric() || digit == '_') {
+            self.bump();
+        }
+        let digits = &self.text[digits_at..self.position];
+        if digits.is_empty() || !digits.chars().all(|digit| digit.is_digit(base)) {
+            let name = match base {
+                16 => "hexadecimal digits (0 to 9, a to f)",
+                8 => "octal digits (0 to 7)",
+                _ => "binary digits (0 and 1)",
+            };
+            self.error(
+                Diagnostic::error("invalid number", Span::new(start, self.position))
+                    .with_label(format!("`{}` is followed by {name}", &self.text[start..digits_at])),
+            );
+            self.push(TokenKind::Integer(0), start);
+            return;
+        }
+        let kind = match i64::from_str_radix(digits, base) {
+            Ok(value) => TokenKind::Integer(value),
+            // Too big for 64 bits: its decimal digits, least significant
+            // first while they are worked out.
+            Err(_) => {
+                let mut decimal: Vec<u32> = vec![0];
+                for digit in digits.chars() {
+                    let mut carry = digit.to_digit(base).unwrap_or(0);
+                    for place in &mut decimal {
+                        let value = *place * base + carry;
+                        *place = value % 10;
+                        carry = value / 10;
+                    }
+                    while carry > 0 {
+                        decimal.push(carry % 10);
+                        carry /= 10;
+                    }
+                }
+                TokenKind::BigInteger(
+                    decimal
+                        .iter()
+                        .rev()
+                        .filter_map(|digit| char::from_digit(*digit, 10))
+                        .collect(),
+                )
+            }
+        };
+        self.push(kind, start);
+    }
+
     fn number(&mut self) {
         let start = self.position;
+        if self.peek() == Some('0') {
+            match self.peek_at(1) {
+                Some('x') => return self.number_in_base(16),
+                Some('b') => return self.number_in_base(2),
+                Some('o') => return self.number_in_base(8),
+                _ => {}
+            }
+        }
         while matches!(self.peek(), Some('0'..='9')) {
             self.bump();
         }
@@ -704,6 +769,8 @@ impl<'a> Lexer<'a> {
             ('&', Some('&')) => (K::AndAnd, 2),
             ('&', _) => (K::Ampersand, 1),
             ('|', Some('|')) => (K::OrOr, 2),
+            ('|', _) => (K::Pipe, 1),
+            ('^', _) => (K::Caret, 1),
             ('?', Some('?')) => (K::QuestionQuestion, 2),
             ('?', _) => (K::Question, 1),
             _ => {
@@ -715,7 +782,6 @@ impl<'a> Lexer<'a> {
                 diagnostic = match character {
                     ';' => diagnostic
                         .with_help("Destrier has no semicolons: end a statement with a new line"),
-                    '|' => diagnostic.with_help("for \"or\", write `||`"),
                     '\'' => diagnostic.with_help("strings use double quotes: \"text\""),
                     _ => diagnostic,
                 };

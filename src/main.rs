@@ -43,7 +43,9 @@ static ALLOCATOR: Mimalloc = Mimalloc;
 
 const USAGE: &str = "\
 Usage: dst <command> <file.dst>
+       dst <command> --help
        dst run <file.dst> [arguments for the program]...
+       dst build [--output <path>] <file.dst>
        dst migrations make [--name label] <file.dst>
        dst build --target web [--api <url> | --data <folder> [--copy-data]]
                 [--site <url>] <file.dst>
@@ -79,7 +81,8 @@ Commands:
            the site's address, for absolute canonical links on redirects;
            --target windows, android (phones), android-x86_64 (the
            emulator), ios (iPhones and iPads) or ios-simulator builds the
-           program for that system
+           program for that system; --output <path> (or -o) writes the
+           program, or the page's folder, there instead
   dev      Build a page (or a server with a frontend), serve it, and rebuild
            and reload it each time one of its files is saved; an app of the
            graphics module opens its window instead, closed and opened again
@@ -125,6 +128,68 @@ Commands:
   --version
            Print the version of dst
 ";
+
+/// What `dst <command> --help` prints: the usage lines of the command and
+/// its entry in the list of commands, both taken from [`USAGE`].
+fn command_help(command: &str) -> Option<String> {
+    let (usage, commands) = USAGE.split_once("\nCommands:\n")?;
+    let mut lines: Vec<&str> = Vec::new();
+    let mut taking = false;
+    for line in usage.lines() {
+        let text = line.strip_prefix("Usage: ").unwrap_or(line.trim_start());
+        // A usage line starts at column 7; what is deeper carries on the
+        // line above.
+        let carries_on = line.starts_with("        ");
+        if !carries_on {
+            taking = text
+                .strip_prefix("dst ")
+                .and_then(|rest| rest.strip_prefix(command))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
+        }
+        if taking {
+            lines.push(line.strip_prefix("Usage: ").unwrap_or(line.trim_start()));
+        }
+    }
+    let mut about: Vec<&str> = Vec::new();
+    let mut taking = false;
+    for line in commands.lines() {
+        if !line.starts_with("   ") {
+            taking = line
+                .strip_prefix("  ")
+                .and_then(|rest| rest.strip_prefix(command))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
+        }
+        if taking {
+            about.push(line);
+        }
+    }
+    if about.is_empty() {
+        return None;
+    }
+    if lines.is_empty() {
+        lines.push("");
+    }
+    let mut text = String::new();
+    for (index, line) in lines.iter().enumerate() {
+        let start = if index == 0 { "Usage: " } else { "       " };
+        if line.is_empty() {
+            text.push_str(&format!("{start}dst {command} <file.dst>\n"));
+        } else if line.starts_with("dst ") {
+            text.push_str(&format!("{start}{line}\n"));
+        } else {
+            text.push_str(&format!("{start}    {line}\n"));
+        }
+    }
+    text.push('\n');
+    for line in about {
+        text.push_str(line);
+        text.push('\n');
+    }
+    Some(text)
+}
+
+/// Where `dst build --output <path>` writes the program.
+static OUTPUT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 fn main() -> ExitCode {
     // How `dst debug` builds the program it debugs.
@@ -310,7 +375,10 @@ fn ask_password() -> Option<String> {
 
 /// `dst build --target web app.dst`: the page in `app-web/`.
 fn build_page(path: &str, options: destrier::frontend::StaticOptions) -> ExitCode {
-    let folder = destrier::frontend::default_folder(path);
+    let folder = match OUTPUT.get() {
+        Some(output) => output.into(),
+        None => destrier::frontend::default_folder(path),
+    };
     match destrier::frontend::build_static(path, &folder, options) {
         Ok(built) => {
             for note in &built.notes {
@@ -326,7 +394,45 @@ fn build_page(path: &str, options: destrier::frontend::StaticOptions) -> ExitCod
     }
 }
 
-fn run_with(arguments: Vec<String>) -> ExitCode {
+fn run_with(mut arguments: Vec<String>) -> ExitCode {
+    // `dst build --help`, `dst help build`: the command's own usage. After
+    // `dst run file.dst`, `--help` is the program's.
+    let asks_help = |argument: &String| argument == "--help" || argument == "-h";
+    let wanted = match arguments.as_slice() {
+        [help, command] if help == "help" => Some(command),
+        [command, first, ..] if command == "run" => asks_help(first).then_some(command),
+        [command, rest @ ..] if rest.iter().any(asks_help) => Some(command),
+        _ => None,
+    };
+    if let Some(command) = wanted {
+        return match command_help(command) {
+            Some(text) => {
+                print!("{text}");
+                ExitCode::SUCCESS
+            }
+            None => {
+                eprintln!("error: unknown command `{command}`\n");
+                eprint!("{USAGE}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    // `dst build --output bin/app app.dst` (or `-o`).
+    if arguments.first().is_some_and(|command| command == "build")
+        && let Some(at) = arguments
+            .iter()
+            .position(|argument| argument == "--output" || argument == "-o")
+    {
+        let Some(value) = arguments.get(at + 1).cloned() else {
+            eprintln!("error: `{}` needs a path", arguments[at]);
+            return ExitCode::from(2);
+        };
+        if OUTPUT.set(value).is_err() {
+            eprintln!("error: give `--output` once");
+            return ExitCode::from(2);
+        }
+        arguments.drain(at..at + 2);
+    }
     if arguments.first().is_some_and(|command| command == "lsp") {
         return match destrier::server::run() {
             Ok(()) => ExitCode::SUCCESS,
@@ -741,7 +847,18 @@ fn run_with(arguments: Vec<String>) -> ExitCode {
             let stem = std::path::Path::new(path)
                 .file_stem()
                 .map_or_else(|| "program".into(), |stem| stem.to_owned());
-            let mut output = std::env::var_os("DESTRIER_DEV_OUTPUT").unwrap_or(stem);
+            let mut output = match OUTPUT.get() {
+                Some(output) => output.into(),
+                None => std::env::var_os("DESTRIER_DEV_OUTPUT").unwrap_or(stem),
+            };
+            // `--output bin/app` makes `bin` when it is missing.
+            if let Some(folder) = std::path::Path::new(&output).parent()
+                && !folder.as_os_str().is_empty()
+                && let Err(error) = std::fs::create_dir_all(folder)
+            {
+                eprintln!("error: cannot create `{}`: {error}", shown_path(folder));
+                return ExitCode::FAILURE;
+            }
             // Windows runs programs by their `.exe`.
             if driver::for_windows() && std::path::Path::new(&output).extension().is_none() {
                 output.push(".exe");

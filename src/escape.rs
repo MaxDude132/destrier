@@ -78,6 +78,7 @@ const BORROWING: &[(&str, u32)] = &[
     ("destrier_list_map_keyed", 1),
     ("destrier_list_search", 1),
     ("destrier_list_sorted_by", 1),
+    ("destrier_list_extreme_by", 1),
     ("destrier_list_fold", 2),
     ("destrier_generator_fold", 2),
 ];

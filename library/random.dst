@@ -12,8 +12,10 @@ class Random {
     state: Int
 
     // A generator that always gives the same values for the same seed.
+    // The seed is scrambled first, so that seeds next to each other (1, 2,
+    // 3...) give draws that have nothing in common.
     fun seeded(seed: Int) -> Random {
-        Random(state = (seed + 25214903917) % 281474976710656)
+        Random(state = scrambled(seed) >> 16)
     }
 
     // A generator seeded by the system, different on every run.
@@ -24,6 +26,25 @@ class Random {
     // The generator after this one.
     fun step() -> Random {
         Random(state = (self.state * 25214903917 + 11) % 281474976710656)
+    }
+
+    // A generator of its own, and the one to go on with: what the new one
+    // gives does not depend on how many draws are made from the other.
+    fun split() -> Draw<Random> {
+        next = self.step()
+        Draw(value = Random(state = scrambled(next.state) >> 16), next = next)
+    }
+
+    // A generator of its own for the name: the same for the same generator
+    // and name, whatever is drawn from this one or from the other names'.
+    // One stream per stage of a program (`start.stream("melody")`) keeps a
+    // seed's melody when the rhythm stage starts drawing more numbers.
+    fun stream(name: String) -> Random {
+        fun mixed(state: Int, byte: Int) -> Int {
+            ((state ^ byte) * 0x100000001b3) & 0xffffffffffffffff
+        }
+        named = name.to_bytes().to_list().fold(self.state ^ 0xcbf29ce484222325, mixed)
+        Random(state = scrambled(named) >> 16)
     }
 
     // A whole number from `low` to `high`, both included.
@@ -57,6 +78,36 @@ class Random {
         Draw(value = next.state / 140737488355328 == 1, next = next)
     }
 
+    // true with the probability given: never for 0.0, always for 1.0.
+    fun chance(probability: Float) -> Draw<Bool> {
+        roll = self.float()
+        Draw(value = roll.value < probability, next = roll.next)
+    }
+
+    // One of the items, each as likely as its weight is large: with the
+    // weights 3 and 1, the first item comes three times in four. An item
+    // whose weight is 0 or less, or that has no weight, never comes; none
+    // when no item can.
+    fun pick_weighted<T>(items: List<T>, weights: List<Int>) -> Draw<T?> {
+        fun counted(weight: Int) -> Int {
+            weight.maximum(0)
+        }
+        fun at(index: Int, left: Int) -> Int {
+            weight = counted(weights.get(index) ?? 0)
+            if left < weight || index >= items.length() {
+                return index
+            }
+            at(index + 1, left - weight)
+        }
+        total = weights.take(items.length()).map(counted).sum()
+        if total < 1 {
+            nothing: T? = none
+            return Draw(value = nothing, next = self)
+        }
+        target = self.int_between(0, total - 1)
+        Draw(value = items.get(at(0, target.value)), next = target.next)
+    }
+
     // One of the items, each equally likely; none for an empty list.
     fun pick<T>(items: List<T>) -> Draw<T?> {
         if items.is_empty() {
@@ -83,6 +134,15 @@ class Random {
         tagged = items.fold(Draw(value = empty, next = self), tag)
         Draw(value = tagged.value.sorted_by(key).map(item), next = tagged.next)
     }
+}
+
+// A number's 64 low bits, mixed until each depends on all of them (the
+// finalizer of SplitMix64): numbers one apart come out unrelated.
+private fun scrambled(value: Int) -> Int {
+    first = (value + 0x9e3779b97f4a7c15) & 0xffffffffffffffff
+    second = ((first ^ (first >> 30)) * 0xbf58476d1ce4e5b9) & 0xffffffffffffffff
+    third = ((second ^ (second >> 27)) * 0x94d049bb133111eb) & 0xffffffffffffffff
+    third ^ (third >> 31)
 }
 
 // Random bits, 32 per step, until they can stand for `limit` values.

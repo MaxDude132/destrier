@@ -2911,7 +2911,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::Bool,
                 }
             }
-            (CType::String, "to_int" | "to_float") => {
+            (CType::String, "to_int" | "to_float") if arguments.is_empty() => {
                 let (inner, function) = if name == "to_int" {
                     (CType::Int, "destrier_string_to_int")
                 } else {

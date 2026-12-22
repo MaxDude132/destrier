@@ -1559,8 +1559,23 @@ String *destrier_int_to_string(int64_t word) {
     return text;
 }
 
-// Reads decimal digits (an optional sign, then digits) into an Int.
-static bool int_from_digits(const char *text, int64_t length, int64_t *out) {
+// The value of a digit in bases up to 36 (`a` and `A` are 10), or 99.
+static int digit_value(char digit) {
+    if (digit >= '0' && digit <= '9') {
+        return digit - '0';
+    }
+    if (digit >= 'a' && digit <= 'z') {
+        return digit - 'a' + 10;
+    }
+    if (digit >= 'A' && digit <= 'Z') {
+        return digit - 'A' + 10;
+    }
+    return 99;
+}
+
+// Reads the digits of a number written in `base` (an optional sign, then
+// digits) into an Int.
+static bool int_from_digits_in(const char *text, int64_t length, int base, int64_t *out) {
     int64_t index = 0;
     bool negative = false;
     if (index < length && (text[index] == '-' || text[index] == '+')) {
@@ -1570,18 +1585,19 @@ static bool int_from_digits(const char *text, int64_t length, int64_t *out) {
     if (index == length) {
         return false;
     }
-    int64_t capacity = (length - index) / 9 + 2;
+    // A digit holds under 6 bits (base 36), and 9 decimal digits fit a limb.
+    int64_t capacity = base == 10 ? (length - index) / 9 + 2 : (length - index) * 6 / 32 + 2;
     uint32_t *limbs = scratch(capacity);
     int64_t used = 0;
     for (; index < length; index++) {
-        char digit = text[index];
-        if (digit < '0' || digit > '9') {
+        int digit = digit_value(text[index]);
+        if (digit >= base) {
             free(limbs);
             return false;
         }
-        uint64_t carry = (uint64_t)(digit - '0');
+        uint64_t carry = (uint64_t)digit;
         for (int64_t limb = 0; limb < used; limb++) {
-            uint64_t value = (uint64_t)limbs[limb] * 10 + carry;
+            uint64_t value = (uint64_t)limbs[limb] * (uint64_t)base + carry;
             limbs[limb] = (uint32_t)value;
             carry = value >> 32;
         }
@@ -1594,6 +1610,11 @@ static bool int_from_digits(const char *text, int64_t length, int64_t *out) {
     return true;
 }
 
+// Reads decimal digits (an optional sign, then digits) into an Int.
+static bool int_from_digits(const char *text, int64_t length, int64_t *out) {
+    return int_from_digits_in(text, length, 10, out);
+}
+
 // An integer literal too big for 64 bits.
 int64_t destrier_int_from_text(const char *text) {
     int64_t value = small_word(0);
@@ -1604,6 +1625,63 @@ int64_t destrier_int_from_text(const char *text) {
 // Whole text only: an optional sign then digits, no spaces.
 bool destrier_string_to_int(String *string, int64_t *out) {
     return int_from_digits(string->bytes, string->length, out);
+}
+
+static void check_base(const char *method, int64_t base) {
+    if (base < 2 || base > 36) {
+        char message[96];
+        snprintf(message, sizeof message, "%s(%lld): a base is from 2 to 36", method,
+                 (long long)base);
+        destrier_panic_text(message);
+    }
+}
+
+// `text.to_int(base)`: the whole text as a number written in `base` (2 to
+// 36, letters in either case), an optional sign first.
+bool destrier_string_to_int_in(String *string, int64_t base, int64_t *out) {
+    check_base("to_int", base);
+    return int_from_digits_in(string->bytes, string->length, (int)base, out);
+}
+
+// `number.to_string_in(base)`: the digits of the number in `base` (2 to
+// 36), letters in lower case, `-` first for a negative number.
+String *destrier_int_to_string_in(int64_t word, int64_t base) {
+    check_base("to_string_in", base);
+    Magnitude number;
+    magnitude_of(word, &number);
+    int64_t length = number.length;
+    uint32_t *rest = scratch(length);
+    memcpy(rest, number.limbs, (size_t)length * sizeof(uint32_t));
+    // At most 32 digits a limb (base 2), a sign, and a lone zero.
+    char *digits = allocate_bytes((size_t)length * 32 + 2);
+    size_t count = 0;
+    while (length > 0) {
+        uint64_t carry = 0;
+        for (int64_t index = length - 1; index >= 0; index--) {
+            uint64_t current = (carry << 32) | rest[index];
+            rest[index] = (uint32_t)(current / (uint64_t)base);
+            carry = current % (uint64_t)base;
+        }
+        while (length > 0 && rest[length - 1] == 0) {
+            length--;
+        }
+        digits[count++] = "0123456789abcdefghijklmnopqrstuvwxyz"[carry];
+    }
+    if (count == 0) {
+        digits[count++] = '0';
+    }
+    if (number.negative) {
+        digits[count++] = '-';
+    }
+    for (size_t i = 0; i < count / 2; i++) {
+        char swap = digits[i];
+        digits[i] = digits[count - 1 - i];
+        digits[count - 1 - i] = swap;
+    }
+    String *text = destrier_string_new(digits, (int64_t)count);
+    free(digits);
+    free(rest);
+    return text;
 }
 
 double destrier_int_to_float(int64_t word) {
@@ -5151,6 +5229,69 @@ String *destrier_bytes_from_list(List *list) {
     return made;
 }
 
+// `Bytes.from_int(value, size)`: the number on `size` bytes, the most
+// significant first (or last, `little`); NULL when the number is negative
+// or needs more bytes.
+String *destrier_bytes_from_int(int64_t word, int64_t size, int64_t little) {
+    Magnitude number;
+    magnitude_of(word, &number);
+    if (number.negative || size < 0) {
+        return NULL;
+    }
+    int64_t needed = number.length * 4;
+    while (needed > 0 &&
+           ((number.limbs[(needed - 1) / 4] >> (((needed - 1) % 4) * 8)) & 0xff) == 0) {
+        needed--;
+    }
+    if (needed > size) {
+        return NULL;
+    }
+    char *buffer = allocate_bytes((size_t)size + 1);
+    memset(buffer, 0, (size_t)size + 1);
+    for (int64_t index = 0; index < needed; index++) {
+        char byte = (char)((number.limbs[index / 4] >> ((index % 4) * 8)) & 0xff);
+        buffer[little ? index : size - 1 - index] = byte;
+    }
+    String *made = destrier_string_new(buffer, size);
+    free(buffer);
+    return made;
+}
+
+// `bytes.to_int()`: the number the bytes write, the most significant first
+// (or last, `little`); never negative, and 0 for no bytes.
+int64_t destrier_bytes_to_int(String *bytes, int64_t little) {
+    int64_t length = (bytes->length + 3) / 4 + 1;
+    uint32_t *limbs = scratch(length);
+    memset(limbs, 0, (size_t)length * sizeof(uint32_t));
+    for (int64_t index = 0; index < bytes->length; index++) {
+        // `index` counts from the least significant byte.
+        unsigned char byte =
+            (unsigned char)bytes->bytes[little ? index : bytes->length - 1 - index];
+        limbs[index / 4] |= (uint32_t)byte << ((index % 4) * 8);
+    }
+    int64_t result = make_int(false, limbs, length);
+    free(limbs);
+    return result;
+}
+
+// `Bytes.join(pieces)`: the pieces one after another, copied once.
+String *destrier_bytes_join(List *list) {
+    String **pieces = (String **)list->data;
+    int64_t total = 0;
+    for (int64_t index = 0; index < list->length; index++) {
+        total += pieces[index]->length;
+    }
+    char *buffer = allocate_bytes((size_t)total + 1);
+    int64_t at = 0;
+    for (int64_t index = 0; index < list->length; index++) {
+        memcpy(buffer + at, pieces[index]->bytes, (size_t)pieces[index]->length);
+        at += pieces[index]->length;
+    }
+    String *made = destrier_string_new(buffer, total);
+    free(buffer);
+    return made;
+}
+
 // The length of the UTF-8 sequence starting at `at`, or 0 when it is not
 // one (overlong forms, surrogates and code points past U+10FFFF included).
 static int64_t utf8_sequence(const unsigned char *bytes, int64_t at, int64_t length) {
@@ -5403,6 +5544,143 @@ int64_t destrier_int_power(int64_t base, int64_t exponent) {
         }
     }
     destrier_int_release(square);
+    return result;
+}
+
+// A number as `length` limbs of two's complement, the form the operations
+// on bits work in: a negative number has every bit above its own set.
+static void twos_complement(const Magnitude *number, uint32_t *out, int64_t length) {
+    for (int64_t index = 0; index < length; index++) {
+        out[index] = index < number->length ? number->limbs[index] : 0;
+    }
+    if (number->negative) {
+        uint64_t carry = 1;
+        for (int64_t index = 0; index < length; index++) {
+            uint64_t value = (uint64_t)(uint32_t)~out[index] + carry;
+            out[index] = (uint32_t)value;
+            carry = value >> 32;
+        }
+    }
+}
+
+// `a.bit_and(b)` (`operation` 0), `bit_or` (1) and `bit_xor` (2), on numbers
+// of any size: a negative number counts as its two's complement with as
+// many leading ones as needed, so `-1.bit_and(x)` is `x`.
+int64_t destrier_int_bits(int64_t a, int64_t b, int64_t operation) {
+    if (is_small(a) && is_small(b)) {
+        int64_t x = small_value(a), y = small_value(b);
+        return small_word(operation == 0 ? x & y : operation == 1 ? x | y : x ^ y);
+    }
+    Magnitude x, y;
+    magnitude_of(a, &x);
+    magnitude_of(b, &y);
+    // One limb more than the longer one, for the sign.
+    int64_t length = (x.length > y.length ? x.length : y.length) + 1;
+    uint32_t *left = scratch(length);
+    uint32_t *right = scratch(length);
+    twos_complement(&x, left, length);
+    twos_complement(&y, right, length);
+    for (int64_t index = 0; index < length; index++) {
+        left[index] = operation == 0   ? left[index] & right[index]
+                      : operation == 1 ? left[index] | right[index]
+                                       : left[index] ^ right[index];
+    }
+    bool negative = (left[length - 1] >> 31) != 0;
+    if (negative) {
+        // Back to a magnitude: invert and add one.
+        uint64_t carry = 1;
+        for (int64_t index = 0; index < length; index++) {
+            uint64_t value = (uint64_t)(uint32_t)~left[index] + carry;
+            left[index] = (uint32_t)value;
+            carry = value >> 32;
+        }
+    }
+    int64_t result = make_int(negative, left, length);
+    free(left);
+    free(right);
+    return result;
+}
+
+// `a.shift_left(count)` (`left` not 0) and `a.shift_right(count)`: the
+// number times, or divided by, 2 to the power `count`. A shift to the right
+// rounds down, as on two's complement (`-5.shift_right(1)` is `-3`), and a
+// negative count shifts the other way.
+int64_t destrier_int_shift(int64_t a, int64_t count, int64_t left) {
+    int64_t by = destrier_int_clamp(count);
+    if (by < 0) {
+        left = !left;
+        by = by == INT64_MIN ? INT64_MAX : -by;
+    }
+    if (by == 0 || a == small_word(0)) {
+        destrier_int_retain(a);
+        return a;
+    }
+    if (left) {
+        if (is_small(a) && by < 62) {
+            int64_t value = small_value(a);
+            if (value <= (SMALL_MAX >> by) && value >= (SMALL_MIN >> by)) {
+                return small_word((int64_t)((uint64_t)value << by));
+            }
+        }
+        // 2^33 bits are a gigabyte of number.
+        if (by > ((int64_t)1 << 33)) {
+            destrier_panic_text("shift_left: the number would not fit in memory");
+        }
+        Magnitude number;
+        magnitude_of(a, &number);
+        int64_t limbs = by / 32;
+        int bits = (int)(by % 32);
+        int64_t length = number.length + limbs + 1;
+        uint32_t *out = scratch(length);
+        memset(out, 0, (size_t)length * sizeof(uint32_t));
+        for (int64_t index = 0; index < number.length; index++) {
+            uint64_t moved = (uint64_t)number.limbs[index] << bits;
+            out[index + limbs] |= (uint32_t)moved;
+            out[index + limbs + 1] |= (uint32_t)(moved >> 32);
+        }
+        int64_t result = make_int(number.negative, out, length);
+        free(out);
+        return result;
+    }
+    if (is_small(a)) {
+        int64_t value = small_value(a);
+        return small_word(by >= 63 ? (value < 0 ? -1 : 0) : value >> by);
+    }
+    Magnitude number;
+    magnitude_of(a, &number);
+    int64_t limbs = by / 32;
+    int bits = (int)(by % 32);
+    if (limbs >= number.length) {
+        return small_word(number.negative ? -1 : 0);
+    }
+    int64_t length = number.length - limbs;
+    uint32_t *out = scratch(length + 1);
+    bool lost = false;
+    for (int64_t index = 0; index < limbs; index++) {
+        lost = lost || number.limbs[index] != 0;
+    }
+    if (bits != 0 && (number.limbs[limbs] & (((uint32_t)1 << bits) - 1)) != 0) {
+        lost = true;
+    }
+    for (int64_t index = 0; index < length; index++) {
+        uint64_t pair = number.limbs[index + limbs];
+        if (index + limbs + 1 < number.length) {
+            pair |= (uint64_t)number.limbs[index + limbs + 1] << 32;
+        }
+        out[index] = (uint32_t)(pair >> bits);
+    }
+    out[length] = 0;
+    // Rounding down moves a negative number one further from zero.
+    if (number.negative && lost) {
+        uint64_t carry = 1;
+        for (int64_t index = 0; index <= length && carry != 0; index++) {
+            uint64_t value = (uint64_t)out[index] + carry;
+            out[index] = (uint32_t)value;
+            carry = value >> 32;
+        }
+    }
+    int64_t result = make_int(number.negative, out, length + 1);
+    free(out);
     return result;
 }
 
@@ -8784,6 +9062,60 @@ List *destrier_list_sorted_by(List *list, Closure *function, Adapter1 adapter,
     free(keys);
     free(order);
     return sorted;
+}
+
+// `list.minimum_by(key)` and `maximum_by`: the position of the first item
+// whose key is the smallest (or, `want_larger`, the largest), or -1 for an
+// empty list. Each key is computed once.
+int64_t destrier_list_extreme_by(List *list, Closure *function, Adapter1 adapter,
+                                 const TypeInfo *key_type, CompareFunction compare,
+                                 int64_t want_larger) {
+    int64_t count = list->length;
+    if (count == 0) {
+        return -1;
+    }
+    int64_t size = list->element->size;
+    int64_t key_size = key_type->size;
+    char *keys = allocate_bytes((size_t)key_size * 2);
+    char *best_key = keys, *key = keys + key_size;
+    int64_t best = 0;
+    for (int64_t index = 0; index < count; index++) {
+        char argument[size];
+        memcpy(argument, element_at(list, index), (size_t)size);
+        retain_element(list->element, argument);
+        adapter(function, argument, index == 0 ? best_key : key);
+        if (index == 0) {
+            continue;
+        }
+        int64_t order = compare(key, best_key);
+        if (want_larger ? order > 0 : order < 0) {
+            char *swap = best_key;
+            best_key = key;
+            key = swap;
+            best = index;
+        }
+        if (key_type->release != NULL) {
+            key_type->release(key);
+        }
+    }
+    if (key_type->release != NULL) {
+        key_type->release(best_key);
+    }
+    free(keys);
+    return best;
+}
+
+// The order of two lists used as sort keys: by their first items that
+// differ, and a list that is the start of the other comes first.
+int64_t destrier_list_compare(List *left, List *right, CompareFunction compare) {
+    int64_t shared = left->length < right->length ? left->length : right->length;
+    for (int64_t index = 0; index < shared; index++) {
+        int64_t order = compare(element_at(left, index), element_at(right, index));
+        if (order != 0) {
+            return order;
+        }
+    }
+    return left->length < right->length ? -1 : left->length > right->length ? 1 : 0;
 }
 
 // The position of the first largest (`want_larger`) or smallest element, or

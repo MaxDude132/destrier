@@ -2353,14 +2353,15 @@ impl<'a> Analyzer<'a> {
                 }
                 (
                     Some(Type::List(_)),
-                    "find" | "any" | "all" | "count" | "sorted_by" | "sorted_by_descending",
+                    "find" | "any" | "all" | "count" | "sorted_by" | "sorted_by_descending"
+                    | "minimum_by" | "maximum_by",
                 ) => {
                     if let Some(function) = argument_values.last() {
                         value
                             .effects
                             .extend(self.callable(function, CallSite { slots: Vec::new() }));
                     }
-                    if method == "find" {
+                    if matches!(method, "find" | "minimum_by" | "maximum_by") {
                         value.value = self.with_type(receiver.element(), call);
                     } else if method.starts_with("sorted_by") {
                         value.value = list_of(receiver.element());
