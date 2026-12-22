@@ -789,13 +789,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     missing.push((instance, target));
                 }
             }
-            if missing.is_empty() && self.pending.is_empty() {
+            if missing.is_empty() && self.pending.is_empty() && !self.plan_dynamics()? {
                 break;
             }
             for (instance, target) in missing {
                 self.vtable(instance, target, Span::default())?;
             }
         }
+        self.finish_work_plans();
         let conversions: Vec<((usize, usize), FunctionValue<'ctx>)> = self
             .dynamic_conversions
             .iter()

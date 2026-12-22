@@ -34,7 +34,7 @@ from json import Json, JsonError, parse, to_json
 from sound import SoundCommand, perform
 from time import Instant
 from device import Haptic, SharedFile, Position, PositionError, Photo, PhotoError, PushError
-from device import located, photographed, push_token
+from device import located, photographed, push_token, Work, beside, work_asked, work_done
 
 // ----- HTML ----------------------------------------------------------------
 
@@ -2345,6 +2345,8 @@ enum Command<M> {
     // Asks the browser to keep the site's data for good (`ask`), or reads
     // whether it does, and sends `done` of the answer.
     Persist { ask: Bool, done: (Bool) -> M }
+    // A value worked out beside the page (see `work`).
+    Apart { work: Work<M> }
     // The browser's file picker (see `open_files`).
     OpenFiles { kinds: List<String>, many: Bool, done: (List<PickedFile>) -> M }
     // A file saved as a download (see `save_file`).
@@ -2445,6 +2447,22 @@ fun send_socket<M>(url: String, text: String) -> Command<M> {
 // server); its `Closed` event follows.
 fun close_socket<M>(url: String, code: Int = 1000, reason: String = "") -> Command<M> {
     Command.CloseSocket(url, code, reason)
+}
+
+// Works `compute()` out beside the page and sends `done` of its value: the
+// page goes on answering meanwhile, however long it takes.
+//
+//     Msg.Search => Step(state.with(busy = true), [work(solution, Msg.Solved)])
+//
+// `compute` runs in a Web Worker, in a copy of the program as it is now
+// (values never change, so nothing it reads can move), and as many run at
+// once as the device has cores. What it prints goes to the console. A
+// value holding a function cannot come back from there, and a browser
+// without Web Workers has nowhere else to go: the page then works it out
+// itself, after showing the update. In a window (a `ui` app), a thread does
+// it.
+fun work<T, M>(compute: () -> T, done: (T) -> M) -> Command<M> {
+    Command.Apart(beside(compute, done))
 }
 
 // `message` after `milliseconds`.
@@ -3233,7 +3251,7 @@ private fun escape(text: String) -> String {
 // The page's script and the program talk in text. The script sends an event
 // as lines: `start\n<url>`, `url\n<url>` (the URL changed),
 // `event <id>\n<value>`, `fetched <id>\n<status>\n<body>`, `timer <id>`,
-// `loaded <id>\n<0 or 1>\n<value>`, `persisted <id>\n<0 or 1>`. The program
+// `loaded <id>\n<0 or 1>\n<value>`, `persisted <id>\n<0 or 1>`, `worked <id>`. The program
 // answers with JSON: `{"view": <node>, "run": [<command>...]}` where a node
 // is a string (text), `[tag, {attributes}, [children]]` or, for `unsafe_html`,
 // `[tag, {attributes}, {"html": markup}]`, and an event attribute
@@ -3360,6 +3378,10 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
                 _ => none
             }
         }
+        "worked" => match running.waiting.get(number) {
+            Command.Apart { work } => work_done(number, work)
+            _ => none
+        }
         "persisted" => match running.waiting.get(number) {
             Command.Persist { done, .. } => done(rest.get(0) ?? "" == "1")
             _ => none
@@ -3400,7 +3422,7 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
     // Only an answer to a command ends its wait: an event's number names a
     // handler, not a command (issue #205). A socket waits until it closes.
     socket_closed = kind == "socket" && rest.get(0) ?? "" == "closed"
-    answered = kind == "fetched" || kind == "timer" || kind == "loaded" || kind == "persisted" || kind == "notifications" || kind == "opened_files" || kind == "saved_file" || kind == "position" || kind == "photo" || kind == "push_token" || socket_closed
+    answered = kind == "fetched" || kind == "timer" || kind == "loaded" || kind == "worked" || kind == "persisted" || kind == "notifications" || kind == "opened_files" || kind == "saved_file" || kind == "position" || kind == "photo" || kind == "push_token" || socket_closed
     waiting = if answered { running.waiting.without(number) } else { running.waiting }
     match message {
         none => Reacted(running.with(waiting = waiting), "")
@@ -3453,6 +3475,10 @@ private fun render<S, M>(
     }
     waiting = numbered.fold(running.waiting, waits)
     fun command(each: Pair<Int, Command<M>>) -> Json {
+        match each.second {
+            Command.Apart { work } => work_asked(running.next_id + each.first, work)
+            _ => ()
+        }
         command_json(running.next_id + each.first, each.second)
     }
     fun route_path(each: PageRoute<S, M>) -> Json {
@@ -3630,6 +3656,7 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
             ["do" -> text_json("load"), "id" -> number, "key" -> text_json(key)],
         )
         Command.Remove { key } => object(["do" -> text_json("remove"), "key" -> text_json(key)])
+        Command.Apart { work } => object(["do" -> text_json("work"), "id" -> number, "apart" -> bool_json(work.apart)])
         Command.Persist { ask, .. } => object(
             ["do" -> text_json(if ask { "persist" } else { "persisted" }), "id" -> number],
         )

@@ -149,6 +149,7 @@ The browser module's HTML elements (`div`, `h1`, `p`, `button`, `a`, `input`...)
 | `fetch(url, done, method = "GET", body = "", headers = Map())` | An HTTP request; `done(reply)` is sent with a `Fetched { status, body, problem }`. A body is sent as JSON unless a `content-type` header says otherwise. |
 | `upload(url, input, done, field = "file", headers = Map())` | Sends the file chosen in the file input whose `id` is `input` as a form (a POST with the file under `field`), for a server route reading `Form<...>` with an `Upload` or `Image` field; `done(reply)` as for `fetch`. |
 | `after(milliseconds, message)` | Sends `message` later |
+| `work(compute, done)` | Works `compute()` out beside the page and sends `done` of its value (see [Long work](#long-work)) |
 | `save(key, value)`, `load(key, done)`, `remove(key)` | The browser's local storage; `done(value)` gets a `String?` |
 | `persist(done)`, `persisted(done)` | Ask the browser to keep local storage for good, or read whether it does; `done` gets a `Bool` (see [Graphics](graphics.md)) |
 | `haptic(feel)`, `share(text, title, files)` | A short vibration where the browser has them, and the browser's share sheet (see [The phone's features](device.md)) |
@@ -255,6 +256,60 @@ column
   button [clickable]
     text "Join"
 ```
+
+## Long work
+
+A page has one thread: while `update` works, nothing is drawn and no click is answered. `work(compute, done)` hands a long computation over instead, and sends `done` of its value when it is ready:
+
+```destrier check
+from ui import App, Step, Ui, column, button, text, work
+
+class State {
+    found: Int = 0
+    busy: Bool = false
+}
+
+enum Msg {
+    Search
+    Found {
+        found: Int
+    }
+}
+
+fun is_prime(number: Int) -> Bool {
+    fun divides(by: Int) -> Bool {
+        (number % by ?? 1) == 0
+    }
+    number > 1 && !(2..number).to_list().any(divides)
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    match message {
+        Msg.Search => {
+            fun primes() -> Int {
+                (0..5000).to_list().filter(is_prime).length()
+            }
+            Step(state.with(busy = true), [work(primes, Msg.Found)])
+        }
+        Msg.Found { found } => Step(State(found))
+    }
+}
+
+fun view(state: State) -> Ui<Msg> {
+    column {
+        text(if state.busy { "Searching..." } else { "{state.found} primes" })
+        button("Search", on_click = Msg.Search)
+    }
+}
+
+app = App(State(), view, update)
+```
+
+In a page, `compute` runs in a Web Worker, in a copy of the program as it is at that moment. Values never change, so what `compute` reads stays as it was, whatever the page does meanwhile. Several run at once, up to the number of cores; more wait their turn. The copy costs the program's memory, for as long as the work lasts, and some milliseconds to make: `work` is for computations longer than that. In a window, the value is worked out by a thread, and nothing is copied.
+
+The value can be of any type without functions in it. One that holds a function cannot leave its copy of the program, so the page works it out itself, after showing the update, as does a browser without Web Workers. What `compute` prints is in the console.
+
+In a test, `app.test().click("Search").worked()` is the app after the work it asked for is done.
 
 ## The page's head
 

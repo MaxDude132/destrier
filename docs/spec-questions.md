@@ -2283,3 +2283,12 @@ Build step 5 (the thread pool) needed these.
     - **`tune(channel, pitch, volume, pan, glide = 0.05)`** moves each value given over `glide` seconds; the sound goes on from where it is. `""` tunes every sound, as in `stop`.
     - **`tone(wave, from, to, seconds, volume, fade)`** gives a WAV file's bytes: 16 bits, 44,100 Hz, a 2 ms rise, the slide even to the ear (by the same interval in the same time). Noise is worked out from its place, so the same call gives the same bytes.
     - **Tests:** `a_sound_is_tuned_while_it_plays` in `tests/sound.rs`, `tests/cases/run/sound_tones.dst`.
+
+312. **Long work and sound off the page's thread (issue #353).** Built on 2026-12-22, both of the issue's suggestions:
+    - **`work(compute, done)`**, a command of `browser`, `graphics` and `ui`: works a value out beside the app and sends `done` of it. In a window, a thread does it (one a core at most) and the value is shared, not copied. In a page, a Web Worker does it.
+    - **The worker is another copy of the program:** the same module, its memory a copy of the page's at that moment, so every value and function `compute` needs is at the same address. Nothing has to be sent there, and `compute` may be any function. Nothing asks for shared memory, which needs headers many hosts do not send.
+    - **The value comes back as bytes**, written and read along a plan of its type that the compiler makes (`src/codegen/work_plan.rs`), as JSON is read (item 185): big numbers, maps with class keys, enums, values of a `type`, and parts held twice (which stay shared). A value holding a function is worked out in the page. So is one whose worker failed: a panic then shows as any other.
+    - **The sound is mixed in an AudioWorklet** in the same way: a copy of the program made once the worklet is ready takes over the sounds playing, at the exact sample where the page's own mixing ends. Without one, the page mixes as before.
+    - **Checked in Chromium:** an `update` of 5 seconds with a tone playing left no silence.
+    - **Found on the way:** `quit()` and `title(...)` given by an answer (a fetch, a timer) were lost in an app with `on_frame`, whose next frame replaced them before they were read. They are requests now.
+    - **Tests:** `work_runs_in_a_copy_of_the_page` in `tests/browser.rs`, `tests/cases/run/work_beside.dst`.

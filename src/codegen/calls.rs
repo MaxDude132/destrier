@@ -1466,6 +1466,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "json_token_position" => vec!["text".into(), "index".into()],
             "json_build" => vec!["text".into(), "make".into(), "field".into()],
             "json_decode" => vec!["text".into(), "like".into()],
+            "work_apart" => vec!["like".into()],
+            "work_pack" => vec!["value".into()],
+            "work_unpack" => vec!["bytes".into(), "like".into()],
+            "work_give" => vec!["number".into(), "away".into(), "back".into(), "here".into()],
+            "work_take" => vec!["number".into(), "like".into()],
             _ => return Ok(None),
         };
         if name == "asset" {
@@ -1716,6 +1721,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     value: decoded,
                     ty: like.ty,
                 }
+            }
+            "work_apart" | "work_pack" | "work_unpack" | "work_give" | "work_take" => {
+                self.work_call(name, values, span)?
             }
             "regex_run" => {
                 let [pattern, text, start, mode] =

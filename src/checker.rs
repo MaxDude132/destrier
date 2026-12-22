@@ -6117,6 +6117,34 @@ impl Checker {
                 _ => Type::Error,
             });
         }
+        if let "work_apart" | "work_pack" | "work_unpack" | "work_give" | "work_take" = short {
+            // `work` (library/device.dst): `like` is a list of the type
+            // read, or of the message given.
+            let any = |name: &str| (name.to_string(), Type::Error);
+            let parameters = match short {
+                "work_apart" => vec![any("like")],
+                "work_pack" => vec![any("value")],
+                "work_unpack" => vec![("bytes".to_string(), Type::Bytes), any("like")],
+                "work_give" => vec![
+                    ("number".to_string(), Type::Int),
+                    any("away"),
+                    any("back"),
+                    any("here"),
+                ],
+                _ => vec![("number".to_string(), Type::Int), any("like")],
+            };
+            let what = format!("`{short}`");
+            let matched = self.match_arguments(&parameters, arguments, span, &what);
+            return Some(match short {
+                "work_apart" => Type::Bool,
+                "work_pack" => Type::Bytes,
+                "work_give" => Type::Unit,
+                _ => match matched.get(1) {
+                    Some(Some((ty @ Type::List(_), _))) => ty.clone(),
+                    _ => Type::Error,
+                },
+            });
+        }
         if short == crate::expect::COMPARED {
             // `expect(a == b)` with both sides printable, as rewritten by
             // [`crate::expect`]: the check and the two sides as text.

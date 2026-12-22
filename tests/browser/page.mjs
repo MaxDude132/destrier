@@ -28,6 +28,9 @@
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
+import { PageWorker, workersMade } from "./worker.mjs";
+
+globalThis.Worker = PageWorker;
 
 class Node {
   constructor(name) {
@@ -561,5 +564,6 @@ for (const problem of problems) console.log(`problem: ${problem.textContent}`);
 console.log(`network: ${network}`);
 for (const asked of phoneAsked) console.log(`phone: ${asked}`);
 if (sounds.pieces > 0) console.log(`sound: ${sounds.peak.toFixed(2)} at most`);
+if (workersMade.length > 0) console.log(`workers: ${workersMade.join(", ")}`);
 // Sound's timer would keep the script going.
 process.exit(0);

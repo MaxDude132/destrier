@@ -16,8 +16,12 @@
 // without loading it again: the program gets the new URL as an event. See library/browser.dst
 // for the protocol.
 
-const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+// (The sound's own thread, an AudioWorklet, has neither.)
+const encoder = typeof TextEncoder === "undefined" ? null : new TextEncoder();
+const decoder =
+  typeof TextDecoder === "undefined"
+    ? { decode: (bytes) => String.fromCharCode(...bytes) }
+    : new TextDecoder();
 
 class Exit extends Error {
   constructor(code) {
@@ -929,8 +933,11 @@ function socketClose(url, code, reason) {
 
 // ----- Commands ----------------------------------------------------------------------
 
-function perform(command, send, replay) {
+function perform(command, send, replay, program) {
   switch (command.do) {
+    case "work":
+      workBeside(program, command.id, command.apart, () => send(`worked ${command.id}`));
+      break;
     case "socket_open":
       socketOpen(command.url, command.protocols, (text) => send(`socket ${command.id}\n${text}`));
       break;
@@ -1978,7 +1985,8 @@ function watchGamepads(send, redraw) {
   start();
 }
 
-async function runApp(instance, memory, root, settings) {
+async function runApp(program, memory, root, settings) {
+  const { instance } = program;
   const exports = instance.exports;
   const [title, , , frames, , artWidth, artHeight, , red, green, blue, , pads] = settings.split("\n");
   // A canvas of fixed size (pixel art), or none.
@@ -2198,6 +2206,11 @@ async function runApp(instance, memory, root, settings) {
         const reading = navigator.clipboard?.readText?.();
         if (reading) reading.then(answer, () => answer(""));
         else queueMicrotask(() => answer(""));
+      } else if (kind === "work") {
+        workBeside(program, Number(number), key === "1", () => {
+          send(`worked\n${number}`);
+          requestAnimationFrame(show);
+        });
       } else if (kind === "persist" || kind === "persisted") {
         storageKept(kind === "persist").then((kept) => {
           send(`persisted\n${number}\n${kept ? 1 : 0}`);
@@ -2368,23 +2381,38 @@ async function runApp(instance, memory, root, settings) {
 
 // ----- Sound (the `sound` module) --------------------------------------------
 
-// Plays what the program's mixer (runtime/sound.c) gives: once the person
-// has clicked or pressed a key (browsers allow sound only then), pieces of
-// samples are asked for a little ahead of Web Audio's clock and queued
-// one after the other. Nothing is asked while no sound plays.
+// Plays what the program's mixer (runtime/sound.c) gives, once the person
+// has clicked or pressed a key (browsers allow sound only then). A copy of
+// the program mixes on the sound's own thread (an AudioWorklet), so that a
+// long `update` is never heard. Until that copy is ready, and in a browser
+// without worklets, the page mixes: pieces of samples are asked for a little
+// ahead of Web Audio's clock and queued one after the other, and nothing is
+// asked while no sound plays.
 const SOUND_PIECE = 2048;
 const SOUND_AHEAD = 0.15;
 
-function startSound(exports, memory, page) {
+function startSound(program, memory, page, sound) {
+  const { exports } = program.instance;
   if (!exports.destrier_sound_mix) return;
   const Context = globalThis.AudioContext || globalThis.webkitAudioContext;
   if (!Context) return;
   let context = null;
   let queued = 0;
+  // The worklet, once it mixes, and the commands of this turn for it.
+  let worklet = null;
+  let commands = [];
+  // The next piece goes at `queued`: after a silence, a little from now, and
+  // the mixer's clock (which `after` counts on) moves on by the silence.
+  const catchUp = () => {
+    if (queued >= context.currentTime + 0.02) return;
+    const next = context.currentTime + 0.05;
+    if (queued > 0) exports.destrier_sound_skip(next - queued);
+    queued = next;
+  };
   const pump = () => {
-    if (!context || context.state !== "running") return;
+    if (!context || worklet || context.state !== "running") return;
     if (exports.destrier_sound_playing() === 0 && queued <= context.currentTime) return;
-    if (queued < context.currentTime + 0.02) queued = context.currentTime + 0.05;
+    catchUp();
     while (queued < context.currentTime + SOUND_AHEAD) {
       const pointer = exports.destrier_sound_mix(SOUND_PIECE);
       const samples = new Float32Array(memory().buffer, pointer, SOUND_PIECE * 2);
@@ -2402,6 +2430,48 @@ function startSound(exports, memory, page) {
       queued += SOUND_PIECE / context.sampleRate;
     }
   };
+  sound.given = (numbers, file, fileLength, name, nameLength) => {
+    if (!worklet) {
+      if (context && context.state === "running") catchUp();
+      return 0;
+    }
+    const all = new Uint8Array(memory().buffer);
+    const size = Math.max(0, fileLength);
+    const bytes = new Uint8Array(80 + size + nameLength);
+    bytes.set(all.subarray(numbers, numbers + 80));
+    bytes.set(all.subarray(file, file + size), 80);
+    bytes.set(all.subarray(name, name + nameLength), 80 + size);
+    // The commands of one update start together.
+    if (commands.length === 0) {
+      queueMicrotask(() => {
+        const given = commands;
+        commands = [];
+        worklet?.port.postMessage(given, given.map((each) => each.bytes.buffer));
+      });
+    }
+    commands.push({ bytes, fileLength, nameLength });
+    return 1;
+  };
+  const startWorklet = async () => {
+    if (!context.audioWorklet || typeof AudioWorkletNode === "undefined") return;
+    await context.audioWorklet.addModule(import.meta.url);
+    const node = new AudioWorkletNode(context, "destrier-sound", {
+      numberOfInputs: 0,
+      outputChannelCount: [2],
+      processorOptions: { module: program.module },
+    });
+    node.port.onmessage = () => {
+      const kept = memoryKept(program.instance);
+      node.port.postMessage({ kept, from: Math.max(queued, context.currentTime) }, [kept]);
+      worklet = node;
+      exports.destrier_sound_clear();
+    };
+    node.onprocessorerror = () => {
+      node.disconnect();
+      worklet = null;
+    };
+    node.connect(context.destination);
+  };
   const begin = () => {
     if (!context) {
       try {
@@ -2412,6 +2482,7 @@ function startSound(exports, memory, page) {
       }
       exports.destrier_sound_rate(context.sampleRate);
       setInterval(pump, 25);
+      startWorklet().catch(() => {});
     }
     if (context.state === "suspended" && page?.visibilityState !== "hidden") context.resume().then(pump, () => {});
     pump();
@@ -2521,21 +2592,170 @@ function zoneImports(memory) {
   };
 }
 
-// Loads the program from `url` and runs it in `root` (an element, emptied).
-// Gives a function that sends an event by hand (for tests).
-export async function run(url, root) {
-  let instance;
-  const memory = () => instance.exports.memory;
+// What the program asks of the script: WASI's calls, and its own.
+function programImports(memory, soundGiven) {
   const out = (fd, line) => (fd === 1 ? console.log(line) : console.error(line));
-  const imports = {
+  return {
     wasi_snapshot_preview1: wasi(memory, out),
     destrier: {
       panic(pointer, length) {
         throw new Panic(decoder.decode(new Uint8Array(memory().buffer, pointer, length)));
       },
+      sound_given: soundGiven,
       ...zoneImports(memory),
     },
   };
+}
+
+// ----- Copies of the program: work and sound on other threads ----------------
+//
+// A page's program has one thread. Another copy of it can run elsewhere: the
+// same module, started with a copy of the page's memory, so that every value
+// and function is where it was. This script is what runs there too: in a
+// Web Worker named "destrier-work" it works out what `work` asks for, in an
+// AudioWorklet it mixes the sound.
+
+// The program's memory as it is now. (Between two events: none of the
+// program's functions is running.)
+const memoryKept = (instance) => instance.exports.memory.buffer.slice(0);
+
+// Makes `instance` a copy of the program that memory came from.
+function memoryTaken(instance, kept) {
+  const { memory } = instance.exports;
+  const missing = kept.byteLength - memory.buffer.byteLength;
+  if (missing > 0) memory.grow(missing / 65536);
+  new Uint8Array(memory.buffer).set(new Uint8Array(kept));
+}
+
+function programCopy(module) {
+  let instance;
+  const memory = () => instance.exports.memory;
+  instance = new WebAssembly.Instance(module, programImports(memory, () => 1));
+  return instance;
+}
+
+const workers = { idle: [], count: 0, waiting: [], refused: false };
+
+// Works out the program's work `number` in a Web Worker (at most one for each
+// core; more wait) and gives the program what came of it, then calls `done`,
+// which has it send the message. Without a worker, or when it fails there (a
+// panic: it then shows as any other), the program works it out in `done`.
+function workBeside(program, number, apart, done) {
+  if (!apart || typeof Worker === "undefined" || workers.refused) {
+    setTimeout(done, 0);
+    return;
+  }
+  workers.waiting.push({ program, number, done });
+  workNext();
+}
+
+function workNext() {
+  while (workers.waiting.length > 0) {
+    let worker = workers.idle.pop();
+    if (!worker) {
+      if (workers.count >= Math.max(1, globalThis.navigator?.hardwareConcurrency || 2)) return;
+      try {
+        worker = new Worker(import.meta.url, { type: "module", name: "destrier-work" });
+      } catch {
+        workers.refused = true;
+        for (const { done } of workers.waiting.splice(0)) setTimeout(done, 0);
+        return;
+      }
+      workers.count++;
+    }
+    const { program, number, done } = workers.waiting.shift();
+    worker.onmessage = ({ data }) => {
+      worker.onmessage = worker.onerror = null;
+      workers.idle.push(worker);
+      if (data.bytes) {
+        const { exports } = program.instance;
+        const pointer = exports.destrier_page_buffer(data.bytes.length);
+        new Uint8Array(exports.memory.buffer, pointer, data.bytes.length).set(data.bytes);
+        exports.destrier_work_answer(number, pointer, data.bytes.length);
+      }
+      done();
+      workNext();
+    };
+    // The worker did not start (a page's security policy may refuse it).
+    worker.onerror = (problem) => {
+      problem.preventDefault?.();
+      worker.onmessage = worker.onerror = null;
+      worker.terminate();
+      workers.count--;
+      workers.refused = true;
+      done();
+      for (const { done: next } of workers.waiting.splice(0)) setTimeout(next, 0);
+    };
+    const kept = memoryKept(program.instance);
+    worker.postMessage({ module: program.module, kept, number }, [kept]);
+  }
+}
+
+if (typeof document === "undefined" && globalThis.name === "destrier-work") {
+  globalThis.onmessage = ({ data: { module, kept, number } }) => {
+    let bytes = null;
+    try {
+      const instance = programCopy(module);
+      memoryTaken(instance, kept);
+      const { exports } = instance;
+      const pointer = exports.destrier_work_run(number);
+      if (pointer) bytes = new Uint8Array(exports.memory.buffer, pointer, exports.destrier_work_length()).slice();
+    } catch {
+      // The page finds the same problem, and shows it.
+    }
+    globalThis.postMessage({ bytes }, bytes ? [bytes.buffer] : []);
+  };
+}
+
+// The mixer in the sound's own thread. It starts silent; the page then
+// hands it its memory, whose sounds go on from the time `from` of the
+// context's clock, and each command given after that.
+if (typeof registerProcessor === "function") {
+  registerProcessor("destrier-sound", class extends AudioWorkletProcessor {
+    constructor({ processorOptions }) {
+      super();
+      this.instance = programCopy(processorOptions.module);
+      this.from = Infinity;
+      this.port.onmessage = ({ data }) => {
+        if (data.kept) {
+          memoryTaken(this.instance, data.kept);
+          this.from = data.from;
+          return;
+        }
+        const { exports } = this.instance;
+        for (const { bytes, fileLength, nameLength } of data) {
+          const pointer = exports.destrier_page_buffer(bytes.length);
+          new Uint8Array(exports.memory.buffer, pointer, bytes.length).set(bytes);
+          exports.destrier_sound_do(pointer, fileLength, nameLength);
+        }
+      };
+      this.port.postMessage("ready");
+    }
+
+    process(inputs, [[left, right]]) {
+      const start = Math.max(0, Math.round((this.from - currentTime) * sampleRate));
+      const frames = left.length - start;
+      if (!(frames > 0)) return true;
+      const { exports } = this.instance;
+      const pointer = exports.destrier_sound_mix(frames);
+      const samples = new Float32Array(exports.memory.buffer, pointer, frames * 2);
+      for (let at = 0; at < frames; at++) {
+        left[start + at] = samples[2 * at];
+        right[start + at] = samples[2 * at + 1];
+      }
+      return true;
+    }
+  });
+}
+
+// Loads the program from `url` and runs it in `root` (an element, emptied).
+// Gives a function that sends an event by hand (for tests).
+export async function run(url, root) {
+  let instance;
+  const memory = () => instance.exports.memory;
+  // Where the program's sound commands go (`startSound`).
+  const sound = { given: null };
+  const imports = programImports(memory, (...command) => (sound.given ? sound.given(...command) : 0));
   const response = fetch(url);
   const compiled =
     WebAssembly.instantiateStreaming && typeof Response !== "undefined"
@@ -2544,7 +2764,8 @@ export async function run(url, root) {
         )
       : await WebAssembly.instantiate(await (await response).arrayBuffer(), imports);
   instance = compiled.instance;
-  startSound(instance.exports, memory, root.ownerDocument);
+  const program = { module: compiled.module, instance };
+  startSound(program, memory, root.ownerDocument, sound);
 
   // A page rendered ahead (by `dst build --target web`, or by its server
   // for each request) holds what its first fetches gave: the program gets
@@ -2618,7 +2839,7 @@ export async function run(url, root) {
         showProblem(root, message);
       }
     }
-    for (const command of reply.run) perform(command, send, replay);
+    for (const command of reply.run) perform(command, send, replay, program);
   };
 
   try {
@@ -2642,7 +2863,7 @@ export async function run(url, root) {
     ? cText(memory, instance.exports.destrier_graphics_settings())
     : "";
   if (settings !== "") {
-    await runApp(instance, memory, root, settings);
+    await runApp(program, memory, root, settings);
     return send;
   }
   followLinks(root, send);

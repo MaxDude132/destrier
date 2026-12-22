@@ -28,6 +28,7 @@ from sound import SoundCommand, perform
 from time import Instant
 from device import Haptic, SharedFile, Position, PositionError, Photo, PhotoError, DeviceProblem
 from device import Push, PushError, located, photographed, push_token, pushed
+from device import Work, beside, work_asked, work_done
 
 // ----- Colors and points ---------------------------------------------------------
 
@@ -1320,6 +1321,8 @@ enum Command<M> {
     // Asks to keep saved data for good (`ask`), or reads whether it is,
     // and sends `done` of the answer.
     Persist { ask: Bool, done: (Bool) -> M }
+    // A value worked out beside the app (see `work`).
+    Apart { work: Work<M> }
     // Puts `text` on the system's clipboard.
     Copy { text: String }
     // Reads the clipboard's text and sends `done` of it ("" when it holds
@@ -1609,6 +1612,17 @@ fun copy<M>(text: String) -> Command<M> {
 // or when a page is not allowed to read it).
 fun paste<M>(done: (String) -> M) -> Command<M> {
     Command.Paste(done)
+}
+
+// Works `compute()` out beside the app and sends `done` of its value: the
+// app goes on drawing and answering meanwhile, however long it takes.
+//
+//     Msg.Bar => Step(state, [work(next_bar, Msg.Rendered)])
+//
+// In a window a thread does it (as many at once as the machine has cores);
+// in a page a Web Worker, as `browser`'s `work` says.
+fun work<T, M>(compute: () -> T, done: (T) -> M) -> Command<M> {
+    Command.Apart(beside(compute, done))
 }
 
 // Sends `message` once, `milliseconds` from now, the same as a page's
@@ -2385,6 +2399,11 @@ private fun served<S, M>(test: AppTest<S, M>) -> AppTest<S, M> {
         match command {
             Command.Save { key, value } => sofar.with(storage = sofar.storage.with(key, value))
             Command.Remove { key } => sofar.with(storage = sofar.storage.without(key))
+            Command.Apart { work } => {
+                here = work.here
+                step = settle(sofar.app, Step(sofar.state, here().map(Command.Send)))
+                served(sofar.with(state = step.state, run = sofar.run + step.run))
+            }
             Command.Persist { done, .. } => {
                 step = settle(sofar.app, Step(sofar.state, [Command.Send(done(sofar.persistent))]))
                 served(sofar.with(state = step.state, run = sofar.run + step.run))
@@ -3121,6 +3140,10 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
             Command.Save { key, value } => sofar.with(text = sofar.text + request("save", 0, key, value))
             Command.Remove { key } => sofar.with(text = sofar.text + request("remove", 0, key, ""))
             Command.Copy { text } => sofar.with(text = sofar.text + request("copy", 0, text, ""))
+            // (Beside the draw list's: a list may be replaced by the next
+            // event's before it is drawn.)
+            Command.Quit => sofar.with(text = sofar.text + request("quit", 0, "", ""))
+            Command.Title { text } => sofar.with(text = sofar.text + request("title", 0, text, ""))
             // "rumble": "pad strength milliseconds".
             Command.Rumble { pad, strength, milliseconds } => sofar.with(text = sofar.text + request("rumble", 0, "{pad} {strength} {milliseconds}", ""))
             Command.Media { action, id, url, video, seconds } => {
@@ -3205,6 +3228,13 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
             Command.Load { key, .. } => {
                 waiting = sofar.running.waiting.with(at, command)
                 Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("load", at, key, ""))
+            }
+            // "work number": "1" when it can be done apart.
+            Command.Apart { work } => {
+                work_asked(at, work)
+                waiting = sofar.running.waiting.with(at, command)
+                asked = request("work", at, if work.apart { "1" } else { "0" }, "")
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + asked)
             }
             Command.Persist { ask, .. } => {
                 waiting = sofar.running.waiting.with(at, command)
@@ -3589,6 +3619,14 @@ private fun react_to<S, M>(running: Running<S, M>, event: String, elsewhere: Boo
             Command.OpenSocket { on_event, .. } => on_event(socket_event(lines.skip(2)))
             _ => none
         }
+        // "worked number": what `work` asked for is worked out.
+        "worked" => {
+            number = (lines.get(1) ?? "").to_int() ?? -1
+            match running.waiting.get(number) {
+                Command.Apart { work } => work_done(number, work)
+                _ => none
+            }
+        }
         // "persisted number 0/1": what `persist` or `persisted` asked for.
         "persisted" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
             Command.Persist { done, .. } => done(lines.get(2) ?? "" == "1")
@@ -3712,7 +3750,7 @@ private fun react_to<S, M>(running: Running<S, M>, event: String, elsewhere: Boo
     step = settle(app, sent)
     // A socket waits for its events until it closes.
     socket_closed = kind == "socket" && lines.get(2) ?? "" == "closed"
-    answer = kind == "loaded" || kind == "clock" || kind == "timer" || kind == "persisted" || kind == "notifications" || kind == "opened_files" || kind == "saved_file" || kind == "position" || kind == "photo" || kind == "push_token" || socket_closed
+    answer = kind == "loaded" || kind == "clock" || kind == "timer" || kind == "worked" || kind == "persisted" || kind == "notifications" || kind == "opened_files" || kind == "saved_file" || kind == "position" || kind == "photo" || kind == "push_token" || socket_closed
     waiting = if answer { running.waiting.without((lines.get(1) ?? "").to_int() ?? -1) } else { running.waiting }
     Running(app, step.state, size, step.run, waiting, running.next_id, running.periods, news.pointing, running.shown, scroll_news.scrolling, windowing)
 }

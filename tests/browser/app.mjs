@@ -20,6 +20,9 @@
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
+import { PageWorker, workersMade } from "./worker.mjs";
+
+globalThis.Worker = PageWorker;
 
 const [folder, name, stepsText = "[]", drawer = "webgpu"] = process.argv.slice(2);
 const { run } = await import(pathToFileURL(path.join(folder, "destrier.js")).href);
@@ -355,3 +358,4 @@ for (const step of JSON.parse(stepsText)) {
 if (stored.size > 0) console.log(`storage ${JSON.stringify(Object.fromEntries(stored))}`);
 for (const asked of phoneAsked) console.log(`phone: ${asked}`);
 if (rumbles.length > 0) console.log(`rumbles ${rumbles.join(", ")}`);
+if (workersMade.length > 0) console.log(`workers: ${workersMade.join(", ")}`);

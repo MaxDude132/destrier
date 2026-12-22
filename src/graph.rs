@@ -2167,6 +2167,9 @@ impl<'a> Analyzer<'a> {
                 | "json_tokens"
                 | "json_build"
                 | "json_decode"
+                | "work_apart"
+                | "work_pack"
+                | "work_unpack"
                 | "json_token_position"
                 | "sql_int"
                 | "sql_text"
@@ -2344,7 +2347,7 @@ impl<'a> Analyzer<'a> {
                     return value;
                 }
                 "graphics_run" | "graphics_next" | "graphics_images" | "graphics_requests"
-                | "graphics_pick" => {
+                | "graphics_pick" | "work_give" | "work_take" => {
                     // The app's window and its next handler: in order.
                     value.effects.insert(Target::Web(
                         FilePath::Literal("#app".to_string()),

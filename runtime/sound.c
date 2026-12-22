@@ -892,50 +892,92 @@ String *destrier_sound_ready(void) {
 #endif
 }
 
+// Does a command: ten numbers (see library/sound.dst), the file of a sound
+// to play (else NULL) and its channel. Under the lock.
+static void sound_do(const double *at, String *file, String *channel_name) {
+    int what = (int)at[0];
+    if (what == 1) {
+        if (file == NULL || !sound_start()) {
+            return;
+        }
+        sound_play(file, sound_channel(channel_name, 1), at[3], at[4] != 0, at[5], at[6], at[7],
+                   (int)at[8], at[9]);
+    } else if (what == 2) {
+        int channel = sound_channel(channel_name, 0);
+        if (channel >= 0 || channel_name->length == 0) {
+            sound_stop_channel(channel, channel_name->length == 0, at[7]);
+        }
+        sound_collect();
+    } else if (what == 3) {
+        double level = at[3] < 0 ? 0 : at[3];
+        if (channel_name->length == 0) {
+            sound_master = level;
+        } else {
+            int channel = sound_channel(channel_name, 1);
+            if (channel >= 0) {
+                sound_channels[channel].volume = level;
+            }
+        }
+    } else if (what == 4) {
+        int channel = sound_channel(channel_name, 0);
+        if (channel >= 0 || channel_name->length == 0) {
+            sound_tune(channel, channel_name->length == 0, at[3], at[5], at[6], at[7]);
+        }
+    }
+}
+
+#ifdef DESTRIER_WEB
+// Offers a command to the script, which gives it to the mixer of the sound's
+// own thread (an AudioWorklet, which runs this file in another copy of the
+// program) once that one plays: 0 when this mixer is to do it.
+DESTRIER_WEB_IMPORT("sound_given")
+int32_t destrier_web_sound_given(const double *numbers, const char *file, int32_t file_length,
+                                 const char *name, int32_t name_length);
+
+// In that copy: does a command given by the script, in bytes from
+// `destrier_page_buffer` (freed here): the numbers, the file, the channel.
+__attribute__((export_name("destrier_sound_do"))) void
+destrier_sound_do(char *bytes, int32_t file_length, int32_t name_length) {
+    double numbers[10];
+    memcpy(numbers, bytes, sizeof numbers);
+    const char *file_bytes = bytes + sizeof numbers;
+    String *file = file_length < 0 ? NULL : destrier_string_new(file_bytes, file_length);
+    String *name =
+        destrier_string_new(file_bytes + (file_length < 0 ? 0 : file_length), name_length);
+    sound_collect();
+    sound_do(numbers, file, name);
+    if (file != NULL) {
+        destrier_release(file);
+    }
+    destrier_release(name);
+    free(bytes);
+}
+#endif
+
 void destrier_sound_run(List *numbers, List *files, List *names) {
-    const double *at = (const double *)numbers->data;
+    const double *numbers_at = (const double *)numbers->data;
     String **file_items = (String **)files->data;
     String **name_items = (String **)names->data;
     pthread_mutex_lock(&sound_lock);
     sound_collect();
     for (int64_t index = 0; index + 10 <= numbers->length; index += 10) {
-        int what = (int)at[index];
-        int64_t file = (int64_t)at[index + 1];
-        int64_t name = (int64_t)at[index + 2];
+        const double *at = numbers_at + index;
+        int64_t file_index = (int64_t)at[1];
+        int64_t name = (int64_t)at[2];
         if (name < 0 || name >= names->length) {
             continue;
         }
-        String *channel_name = name_items[name];
-        if (what == 1) {
-            if (file < 0 || file >= files->length || !sound_start()) {
-                continue;
-            }
-            sound_play(file_items[file], sound_channel(channel_name, 1), at[index + 3],
-                       at[index + 4] != 0, at[index + 5], at[index + 6], at[index + 7],
-                       (int)at[index + 8], at[index + 9]);
-        } else if (what == 2) {
-            int channel = sound_channel(channel_name, 0);
-            if (channel >= 0 || channel_name->length == 0) {
-                sound_stop_channel(channel, channel_name->length == 0, at[index + 7]);
-            }
-            sound_collect();
-        } else if (what == 3) {
-            double level = at[index + 3] < 0 ? 0 : at[index + 3];
-            if (channel_name->length == 0) {
-                sound_master = level;
-            } else {
-                int channel = sound_channel(channel_name, 1);
-                if (channel >= 0) {
-                    sound_channels[channel].volume = level;
-                }
-            }
-        } else if (what == 4) {
-            int channel = sound_channel(channel_name, 0);
-            if (channel >= 0 || channel_name->length == 0) {
-                sound_tune(channel, channel_name->length == 0, at[index + 3], at[index + 5],
-                           at[index + 6], at[index + 7]);
-            }
+        String *file =
+            file_index < 0 || file_index >= files->length ? NULL : file_items[file_index];
+#ifdef DESTRIER_WEB
+        String *channel = name_items[name];
+        if (destrier_web_sound_given(at, file == NULL ? NULL : file->bytes,
+                                     file == NULL ? -1 : (int32_t)file->length, channel->bytes,
+                                     (int32_t)channel->length)) {
+            continue;
         }
+#endif
+        sound_do(at, file, name_items[name]);
     }
     pthread_mutex_unlock(&sound_lock);
 }
@@ -983,9 +1025,13 @@ void destrier_sound_wait(String *channel_name) {
 #endif
 }
 
-#ifndef DESTRIER_WEB
-// At the program's end: the files still playing are not leaks.
+// Ends every sound: at the program's end (the files still playing are not
+// leaks), and in a page once another mixer plays them.
+#ifdef DESTRIER_WEB
+__attribute__((export_name("destrier_sound_clear"))) void destrier_sound_clear(void) {
+#else
 static void sound_clear(void) {
+#endif
     pthread_mutex_lock(&sound_lock);
     for (int number = 0; number < SOUND_VOICES; number++) {
         if (sound_voices[number].used) {
@@ -996,7 +1042,6 @@ static void sound_clear(void) {
     pthread_mutex_unlock(&sound_lock);
 }
 
-#endif
 
 #include "stb_vorbis.h"
 

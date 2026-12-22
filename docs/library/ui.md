@@ -455,7 +455,7 @@ App(0, view, update)
 
 ## Routes, head and commands
 
-An app has routes, a head and commands exactly as a [page](browser.md) does: `@app.route("/blog/{slug}")` on a view giving `Ui<Msg>`, `url_for`, `App(..., head = Head(title = "Blog", tags = [meta("description", "...")]))`, `opened`, `paths` and `paths_from`. The `ui` module passes on the browser's commands and head functions (`fetch`, `after`, `save`, `load`, `go`, `title`, `status`, `Head`, `meta`, `stylesheet`...), so a program imports everything from `ui`.
+An app has routes, a head and commands exactly as a [page](browser.md) does: `@app.route("/blog/{slug}")` on a view giving `Ui<Msg>`, `url_for`, `App(..., head = Head(title = "Blog", tags = [meta("description", "...")]))`, `opened`, `paths` and `paths_from`. The `ui` module passes on the browser's commands and head functions (`fetch`, `after`, [`work`](browser.md#long-work), `save`, `load`, `go`, `title`, `status`, `Head`, `meta`, `stylesheet`...), so a program imports everything from `ui`.
 
 ## On the desktop
 

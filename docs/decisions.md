@@ -199,5 +199,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | `sound.ready()` says whether sound can be heard | 2026-12-22 | [item 309](spec-questions.md#item-309) |
 | `play(..., after = seconds)` and `queue` join sounds to the sample | 2026-12-22 | [item 310](spec-questions.md#item-310) |
 | `tune` changes a sound while it plays; `tone` makes one | 2026-12-22 | [item 311](spec-questions.md#item-311) |
+| Long work runs beside the app with `work(compute, done)`: a thread in a window, a copy of the program in a Web Worker in a page; the sound is mixed in an AudioWorklet | 2026-12-22 | [item 312](spec-questions.md#item-312) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

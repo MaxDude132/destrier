@@ -1,0 +1,100 @@
+// `work` in a test: the value is worked out at once, and its message sent.
+from graphics import App, Step, Scene, Size, scene, label, work
+from ui import App as Widgets, Step as Next, Ui, text, work as beside
+
+enum Kind {
+    One
+    Two {
+        names: Map<String, List<Int>>
+        same: List<String>
+        again: List<String>
+    }
+}
+
+class State {
+    note: String
+    kind: Kind = Kind.One
+}
+
+enum Msg {
+    Start
+    Done {
+        kind: Kind
+    }
+}
+
+fun add(a: Int, b: Int) -> Int {
+    a + b % 7
+}
+
+fun named(number: Int) -> String {
+    "n{number}"
+}
+
+fun slow(count: Int) -> Kind {
+    shared = [1, 2, 3].map(named)
+    big = 2.power(200)
+    total = (0..count).to_list().fold(0, add)
+    Kind.Two(["x" -> [total, big], "y" -> []].to_map(), shared, shared)
+}
+
+fun shown(kind: Kind) -> String {
+    match kind {
+        Kind.One => "one"
+        Kind.Two { names, same, again } => "{names.length()} {names.get("x") ?? []} {same} {again}"
+    }
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    match message {
+        Msg.Start => {
+            fun compute() -> Kind {
+                slow(1000)
+            }
+            Step(state.with(note = "busy"), [work(compute, Msg.Done)])
+        }
+        Msg.Done { kind } => Step(State("done", kind))
+    }
+}
+
+fun draw(state: State) -> Scene<Msg> {
+    scene {
+        label(state.note, 10.0, 10.0, 16.0)
+    }
+}
+
+app = App(State("new"), draw, update)
+tested = app.test().send(Msg.Start)
+print(tested.state.note)
+print(shown(tested.state.kind))
+
+
+enum News {
+    Press
+    Found {
+        found: Map<String, Int>
+    }
+}
+
+fun counted() -> Map<String, Int> {
+    ["a" -> 1, "b" -> 2].to_map()
+}
+
+fun view(state: String) -> Ui<News> {
+    text(state)
+}
+
+fun next(state: String, message: News) -> Next<String, News> {
+    match message {
+        News.Press => Next("busy", [beside(counted, News.Found)])
+        News.Found { found } => Next("found {found}")
+    }
+}
+
+// A widgets app's test does the work when it is told to (`worked`), the test of
+// its window at once.
+widgets = Widgets("new", view, next).test()
+pressed = widgets.send(News.Press)
+print(pressed.state)
+print(pressed.worked().state)
+print(widgets.window().send(News.Press).desk.state)

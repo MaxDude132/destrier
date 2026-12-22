@@ -1755,7 +1755,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 
     /// Comparison for keys, which may also be `Bool`.
-    fn key_compare_function(&mut self, ty: &CType, span: Span) -> Result<BasicValueEnum<'ctx>> {
+    pub(super) fn key_compare_function(
+        &mut self,
+        ty: &CType,
+        span: Span,
+    ) -> Result<BasicValueEnum<'ctx>> {
         if matches!(ty, CType::Bool) {
             return Ok(self
                 .runtime("destrier_compare_bool")

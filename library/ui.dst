@@ -65,12 +65,12 @@ from browser import Html, Attribute, Handler, Page, PageRoute, PageTest, Locatio
 from browser import Step, Command, Fetched, FormProblem, PickedFile, url_for, html_text
 from browser import on_drop as drop_attribute
 from browser import SocketEvent, open_socket, send_socket, close_socket
-from browser import fetch, upload, after, save, load, remove, persist, persisted, title, language
+from browser import fetch, upload, after, work, save, load, remove, persist, persisted, title, language
 from browser import notify_at, cancel_notification, notifications_allowed, ask_notifications
 from browser import haptic, share, save_secret, load_secret, remove_secret
 from browser import position, take_photo, pick_photo, ask_push
 from device import Haptic, SharedFile, Position, PositionError, Photo, PhotoError, DeviceProblem
-from device import Push, PushError
+from device import Push, PushError, Work, work_told
 from browser import open_files, save_file
 from browser import go, replace, back
 from browser import set_meta, status, meta, meta_property, stylesheet, icon, script
@@ -1899,6 +1899,24 @@ class AppTest<S, M> {
         }
     }
 
+    // The app after the work the last update asked for (`work`) is done:
+    // each value worked out now, its message handled.
+    fun worked() -> AppTest<S, M> {
+        fun messages(command: Command<M>) -> List<M> {
+            match command {
+                Command.Apart { work } => {
+                    here = work.here
+                    here()
+                }
+                _ => []
+            }
+        }
+        fun sent(app: AppTest<S, M>, message: M) -> AppTest<S, M> {
+            app.send(message)
+        }
+        self.run.flat_map(messages).fold(self, sent)
+    }
+
     // The app after the person chose `files` in the dialog to open files
     // the last update asked for (`open_files`; none: they cancelled).
     // Unchanged when it asked for none.
@@ -2279,6 +2297,13 @@ class WindowTest<S, M> {
                 Order.Send { message } => sofar.felt(message)
                 Order.Copy { text } => sofar.with(clipboard = text)
                 Order.Paste { done } => sofar.felt(done(sofar.clipboard))
+                Order.Apart { work } => {
+                    here = work.here
+                    fun after_work(window: WindowTest<S, M>, told: Felt<M>) -> WindowTest<S, M> {
+                        window.felt(told)
+                    }
+                    here().fold(sofar, after_work)
+                }
                 Order.Fetch { .. } => sofar.with(fetches = sofar.fetches.append(order))
                 Order.Download { .. } => sofar.with(fetches = sofar.fetches.append(order))
                 Order.Open { url } => sofar.with(opened = sofar.opened.append(url))
@@ -5371,6 +5396,7 @@ private fun obeyed<S, M>(
             Command.Save { key, value } => with(Order.Save(key, value))
             Command.Load { key, done } => with(Order.Load(key, felt_of(done)))
             Command.Remove { key } => with(Order.Remove(key))
+            Command.Apart { work } => with(Order.Apart(work_told(work, Felt.Message)))
             Command.Persist { ask, done } => with(Order.Persist(ask, felt_of_answer(done)))
             Command.Notify { .. } => with(notice_order(app, command))
             Command.Unnotify { id } => with(Order.Unnotify(id))

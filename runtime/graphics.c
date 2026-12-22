@@ -5414,6 +5414,10 @@ static bool graphics_fire_timers(void) {
 // own: how many run, and their answers as events ("fetched number status
 // text"), waiting for the loop to send them.
 static bool graphics_window_open;
+// What `quit` and `title` asked for since the last frame.
+static bool graphics_asked_quit = false;
+static char *graphics_asked_title = NULL;
+static void graphics_answer_later(char *event);
 static pthread_mutex_t graphics_fetch_lock = PTHREAD_MUTEX_INITIALIZER;
 static char **graphics_answers = NULL;
 static size_t graphics_answer_count = 0;
@@ -5504,6 +5508,82 @@ static void *graphics_fetch_thread(void *argument) {
     graphics_fetching--;
     pthread_mutex_unlock(&graphics_fetch_lock);
     return NULL;
+}
+
+// The work of `work` waiting for a thread, by number, and the threads
+// working: at most one for each core.
+static int64_t *graphics_work = NULL;
+static size_t graphics_work_count = 0;
+static int graphics_workers = 0;
+
+static void *graphics_work_thread(void *argument) {
+    (void)argument;
+    prepare_thread_stack();
+    serial_thread = true;
+    pthread_mutex_lock(&graphics_fetch_lock);
+    while (graphics_work_count > 0) {
+        int64_t number = graphics_work[0];
+        graphics_work_count--;
+        memmove(graphics_work, graphics_work + 1, graphics_work_count * sizeof(int64_t));
+        pthread_mutex_unlock(&graphics_fetch_lock);
+        work_run(number);
+        char *event = malloc(48);
+        snprintf(event, 48, "worked\n%lld", (long long)number);
+        // The last thing: the app's thread then takes the count of threads
+        // back (sharing_end), and this one touches no value of the app.
+        graphics_answer_later(event);
+        pthread_mutex_lock(&graphics_fetch_lock);
+        graphics_fetching--;
+    }
+    graphics_workers--;
+    pthread_mutex_unlock(&graphics_fetch_lock);
+    serial_thread_end();
+    return NULL;
+}
+
+// Does the work asked for as `number`: beside the window, or at once off
+// screen, where its message comes before the next frame.
+static void graphics_work_start(int64_t number) {
+    if (graphics_window_open) {
+        ensure_pool();
+        // Until its answer is sent (graphics_send_answers).
+        sharing_begin();
+        pthread_mutex_lock(&graphics_fetch_lock);
+        graphics_work = realloc(graphics_work, sizeof(int64_t) * (graphics_work_count + 1));
+        graphics_work[graphics_work_count++] = number;
+        graphics_fetching++;
+        bool more = graphics_workers < thread_count || graphics_workers == 0;
+        graphics_workers += more ? 1 : 0;
+        pthread_mutex_unlock(&graphics_fetch_lock);
+        if (!more) {
+            return;
+        }
+        pthread_attr_t attributes;
+        pthread_attr_init(&attributes);
+        pthread_attr_setstacksize(&attributes, (size_t)256 * 1024 * 1024);
+        pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+        pthread_t thread;
+        int made = pthread_create(&thread, &attributes, graphics_work_thread, NULL);
+        pthread_attr_destroy(&attributes);
+        if (made == 0) {
+            return;
+        }
+        pthread_mutex_lock(&graphics_fetch_lock);
+        graphics_workers--;
+        bool taken = graphics_workers > 0;  // by a thread already working
+        if (!taken) {
+            graphics_work_count--;
+            graphics_fetching--;
+        }
+        pthread_mutex_unlock(&graphics_fetch_lock);
+        if (taken) {
+            return;
+        }
+        sharing_end();
+    }
+    char event[48];
+    snprintf(event, sizeof event, "worked\n%lld", (long long)number);
+    graphics_send(event);
 }
 
 // Starts a fetch: on a thread of its own when a window is open; at once
@@ -6217,6 +6297,9 @@ static bool graphics_send_answers(void) {
     graphics_answer_count = 0;
     pthread_mutex_unlock(&graphics_fetch_lock);
     for (size_t index = 0; index < count; index++) {
+        if (strncmp(answers[index], "worked\n", 7) == 0) {
+            sharing_end();  // begun by graphics_work_start
+        }
         graphics_send(answers[index]);
         free(answers[index]);
     }
@@ -9510,6 +9593,13 @@ static void graphics_serve(void) {
             } else if (strcmp(kind, "notifications") == 0 ||
                        strcmp(kind, "ask_notifications") == 0) {
                 graphics_notifications(number, strcmp(kind, "ask_notifications") == 0);
+            } else if (strcmp(kind, "quit") == 0) {
+                graphics_asked_quit = true;
+            } else if (strcmp(kind, "title") == 0) {
+                free(graphics_asked_title);
+                graphics_asked_title = strndup(key, (size_t)key_length);
+            } else if (strcmp(kind, "work") == 0) {
+                graphics_work_start(number);
             } else if (strcmp(kind, "persist") == 0 || strcmp(kind, "persisted") == 0) {
                 // Saved data is files of the app's data folder: kept already.
                 char event[64];
@@ -10305,10 +10395,12 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
         }
         changed = false;
         graphics_encode_last(width, height);
-        if (graphics_frame.titled) {
-            sdl.SetWindowTitle(window, graphics_frame.title);
+        if (graphics_asked_title != NULL) {
+            sdl.SetWindowTitle(window, graphics_asked_title);
+            free(graphics_asked_title);
+            graphics_asked_title = NULL;
         }
-        if (graphics_frame.quit) {
+        if (graphics_frame.quit || graphics_asked_quit) {
             break;
         }
         WGPUSurfaceTexture next = {0};

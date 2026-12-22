@@ -198,3 +198,56 @@ fun pushed(lines: List<String>) -> Push {
 private fun with_field(found: Map<String, String>, field: Pair<String, String>) -> Map<String, String> {
     found.with(field.first, field.second)
 }
+
+// Work done beside an app (see `work` in `browser`, `graphics` and `ui`,
+// which make it with `beside`): a value to work out, and the message it is
+// sent back as.
+class Work<M> {
+    // Whether the value can be brought back from another copy of the page
+    // (a function in it cannot): else the page works it out itself.
+    apart: Bool
+    // The value as bytes, and the message of those bytes; the message
+    // worked out in one go. (Each message in a list of one.)
+    away: () -> Bytes
+    back: (Bytes) -> List<M>
+    here: () -> List<M>
+}
+
+fun beside<T, M>(compute: () -> T, done: (T) -> M) -> Work<M> {
+    like: List<T> = []
+    fun away() -> Bytes {
+        work_pack(compute())
+    }
+    fun back(bytes: Bytes) -> List<M> {
+        work_unpack(bytes, like).map(done)
+    }
+    fun here() -> List<M> {
+        [done(compute())]
+    }
+    Work(work_apart(like), away, back, here)
+}
+
+// The same work, its message told as `tell` gives it.
+fun work_told<M, N>(work: Work<M>, tell: (M) -> N) -> Work<N> {
+    fun back(bytes: Bytes) -> List<N> {
+        work_back = work.back
+        work_back(bytes).map(tell)
+    }
+    fun here() -> List<N> {
+        work_here = work.here
+        work_here().map(tell)
+    }
+    Work(work.apart, work.away, back, here)
+}
+
+// Registers the work the app asked for as `number`: the runtime does it
+// (in a page the script, told by the command).
+fun work_asked<M>(number: Int, work: Work<M>) {
+    work_give(number, work.away, work.back, work.here)
+}
+
+// The message of the work asked for as `number`, once it is done.
+fun work_done<M>(number: Int, work: Work<M>) -> M? {
+    like: List<M> = []
+    work_take(number, like).first()
+}

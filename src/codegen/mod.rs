@@ -46,6 +46,7 @@ mod recursion;
 mod reuse;
 pub(crate) mod split;
 pub mod types;
+mod work_plan;
 
 use crate::checker::Checked;
 use crate::source::Span;
@@ -390,6 +391,10 @@ pub struct Generator<'ctx, 'program> {
     /// Plans for `json_decode` by type (json_plan.rs); `None` for a type
     /// the runtime does not build directly.
     json_plans: HashMap<CType, Option<GlobalValue<'ctx>>>,
+    /// The plans of the types `work` passes between copies of a page
+    /// (work_plan.rs), and those of shapes, written last.
+    work_plans: HashMap<CType, GlobalValue<'ctx>>,
+    work_dynamics: Vec<(usize, GlobalValue<'ctx>)>,
     adapters: HashMap<Rc<FunctionType>, FunctionValue<'ctx>>,
     /// `bool equal(ptr, ptr)` helpers for list methods, per item type.
     equality_helpers: HashMap<CType, FunctionValue<'ctx>>,
@@ -582,6 +587,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             inferring: Vec::new(),
             type_infos: HashMap::default(),
             json_plans: HashMap::default(),
+            work_plans: HashMap::default(),
+            work_dynamics: Vec::new(),
             adapters: HashMap::default(),
             equality_helpers: HashMap::default(),
             compare_helpers: HashMap::default(),
@@ -1681,6 +1688,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             "destrier_json_build" => pointer_return.fn_type(&[pointer; 7], false),
             "destrier_json_decode" => pointer_return.fn_type(&[pointer; 3], false),
+            "destrier_work_apart" => self.context.bool_type().fn_type(&[pointer], false),
+            "destrier_work_pack" => pointer_return.fn_type(&[pointer; 2], false),
+            "destrier_work_unpack" => pointer_return.fn_type(&[pointer; 3], false),
+            "destrier_work_give" => {
+                let mut parameters = [pointer; 7];
+                parameters[0] = i64_type;
+                void.fn_type(&parameters, false)
+            }
+            "destrier_work_take" => pointer_return.fn_type(&[i64_type, pointer], false),
             "destrier_json_token_position" => {
                 self.context.i64_type().fn_type(&[pointer, i64_type], false)
             }

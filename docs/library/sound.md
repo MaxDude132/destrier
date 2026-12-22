@@ -164,7 +164,7 @@ WAV files hold PCM samples of 8, 16, 24 or 32 bits, or 32-bit floats; Ogg files 
 
 ## In a page
 
-Browsers let a page make sound only after the person has clicked, tapped or pressed a key: sounds started before that wait for it (music started with the page starts at the first click). The page's script then asks the program's mixer for samples a little ahead of time, only while something plays.
+Browsers let a page make sound only after the person has clicked, tapped or pressed a key: sounds started before that wait for it (music started with the page starts at the first click). The mixing is done on the browser's own sound thread (an AudioWorklet, with a copy of the program made at that first click), so sounds go on without a hole however long an `update` takes. In a browser without AudioWorklet, the page mixes, 0.15 seconds ahead: a longer `update` is then heard as a silence, unless it hands its work over (see [Long work](browser.md#long-work)).
 
 ## In a program of its own
 

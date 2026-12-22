@@ -3003,6 +3003,237 @@ App(Seen(), draw, update, on_show = Msg.Shown, on_hide = Msg.Hidden).start()
     assert_eq!(shown.last().unwrap(), r#"storage {"hidden":"2"}"#);
 }
 
+/// `work` in a page: a copy of the program in a Web Worker works the value
+/// out, which comes back whole, whatever it is made of. The page answers
+/// meanwhile; a value holding a function is worked out in the page.
+#[test]
+fn work_runs_in_a_copy_of_the_page() {
+    if !tools() {
+        return;
+    }
+    let folder = work("work-beside");
+    std::fs::write(
+        folder.join("busy.dst"),
+        r#"from ui import App, Step, Ui, column, text, button, work
+
+class Place {
+    x: Int
+    y: Int
+
+    fun equals(other: Place) -> Bool {
+        self.x == other.x && self.y == other.y
+    }
+
+    fun compare(other: Place) -> Int {
+        (self.x * 100 + self.y) - (other.x * 100 + other.y)
+    }
+}
+
+class Tree {
+    name: String
+    children: List<Tree>
+}
+
+type Named = {
+    name: String
+}
+
+class Cat {
+    name: String
+    lives: Int
+}
+
+class Dog {
+    name: String
+    owner: String?
+}
+
+enum Found<T> {
+    Nothing
+    Some {
+        value: T
+        others: List<T>
+    }
+}
+
+class Everything {
+    whole: Int
+    huge: Int
+    real: Float
+    flag: Bool
+    text: String
+    bytes: Bytes
+    empty: List<Int>
+    numbers: List<Float>
+    texts: List<String>
+    shared: List<List<String>>
+    places: Map<Place, String>
+    set: Set<Int>
+    maybe: String?
+    never: String?
+    parsed: List<Int ! String>
+    tree: Tree
+    pets: List<Named>
+    found: Found<Int>
+    lost: Found<String>
+}
+
+fun parsed(text: String) -> Int ! String {
+    text.to_int() ?? fail "not {text}"
+}
+
+fun everything(base: Int) -> Everything {
+    shared = ["a{base}", "b"]
+    leaf = Tree("leaf", [])
+    pets: List<Named> = [Cat("Tom", 9), Dog("Rex", none), Dog("Ace", "Bo")]
+    Everything(
+        base,
+        3.power(150) * (0 - base),
+        1.5,
+        true,
+        "é{base}",
+        "bytes{base}".to_bytes(),
+        [],
+        [0.5, 1.5, 2.5],
+        ["x", "", "y{base}"],
+        [shared, ["c"], shared],
+        [Place(2, 1) -> "two", Place(1, 5) -> "one"].to_map(),
+        [5, 3, 5, 1].to_set(),
+        "there",
+        none,
+        [parsed("12"), parsed("z")],
+        Tree("root", [leaf, Tree("branch", [leaf, leaf])]),
+        pets,
+        Found.Some(7, [8, 9]),
+        Found.Nothing,
+    )
+}
+
+fun outline(tree: Tree) -> String {
+    "{tree.name}({tree.children.map(outline).join(" ")})"
+}
+
+fun place(entry: Pair<Place, String>) -> String {
+    "{entry.first.x},{entry.first.y}={entry.second}"
+}
+
+fun result(each: Int ! String) -> String {
+    match each {
+        Failure(problem) => problem
+        value => "{value}"
+    }
+}
+
+fun pet(each: Named) -> String {
+    match each {
+        Cat { name, lives } => "{name} {lives}"
+        Dog { name, owner } => "{name} {owner ?? "nobody"}"
+        _ => each.name
+    }
+}
+
+fun found_text(found: Found<Int>) -> String {
+    match found {
+        Found.Nothing => "nothing"
+        Found.Some { value, others } => "{value} and {others}"
+    }
+}
+
+fun lost_text(lost: Found<String>) -> String {
+    match lost {
+        Found.Nothing => "nothing"
+        Found.Some { value, .. } => value
+    }
+}
+
+fun shown(all: Everything) -> String {
+    [
+        "{all.whole} {all.huge} {all.real} {all.flag} {all.text} {all.bytes.to_base64()}",
+        "{all.empty} {all.numbers} {all.texts} {all.shared}",
+        all.places.entries().map(place).join(";"),
+        all.places.get(Place(1, 5)) ?? "lost",
+        "{all.set} {all.maybe ?? "-"} {all.never ?? "-"}",
+        all.parsed.map(result).join(","),
+        outline(all.tree),
+        all.pets.map(pet).join(","),
+        "{found_text(all.found)} {lost_text(all.lost)}",
+    ].join("|")
+}
+
+class Handy {
+    double: (Int) -> Int
+}
+
+class State {
+    note: String
+    clicks: Int = 0
+}
+
+enum Msg {
+    Work
+    Count
+    Handy
+    Done {
+        all: Everything
+    }
+    Got {
+        handy: Handy
+    }
+}
+
+fun view(state: State) -> Ui<Msg> {
+    column {
+        text("{state.note} {state.clicks}")
+        button("Work", on_click = Msg.Work)
+        button("Count", on_click = Msg.Count)
+        button("Handy", on_click = Msg.Handy)
+    }
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    match message {
+        Msg.Work => {
+            base = state.clicks + 40
+            fun compute() -> Everything {
+                everything(base)
+            }
+            Step(state.with(note = "busy"), [work(compute, Msg.Done)])
+        }
+        Msg.Count => Step(state.with(clicks = state.clicks + 1))
+        Msg.Handy => {
+            fun handy() -> Handy {
+                fun double(each: Int) -> Int {
+                    each * 2
+                }
+                Handy(double)
+            }
+            Step(state.with(note = "handy"), [work(handy, Msg.Got)])
+        }
+        Msg.Done { all } => {
+            same = shown(all) == shown(everything(all.whole))
+            print(shown(all))
+            Step(state.with(note = "done {all.whole} {same}"))
+        }
+        Msg.Got { handy } => {
+            double = handy.double
+            Step(state.with(note = "got {double(21)}"))
+        }
+    }
+}
+
+App(State("new"), view, update).start()
+"#,
+    )
+    .unwrap();
+    let steps = r#"[{"click": "Count"}, {"click": "Work"}, {"click": "Count"}, {"wait": 1500}, {"click": "Handy"}, {"wait": 100}]"#;
+    let shown = page(&folder, "busy.dst", steps);
+    let all = shown.join("\n");
+    assert!(all.contains(">done 41 true 2<"), "{all}");
+    assert!(all.contains(">got 42 2<"), "{all}");
+    // One worker, for the work whose value could come back.
+    assert_eq!(shown.last().unwrap(), "workers: destrier-work", "{all}");
+}
+
 #[test]
 fn an_app_in_a_page_ticks_and_waits() {
     if !tools() {
