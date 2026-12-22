@@ -250,6 +250,12 @@ collects data, such as an account's email, gives its own manifest with
 `privacy_manifest`; check what App Store Connect's privacy report shows
 before submitting.
 
+SDL3 holds code for the camera and for Bluetooth controllers, so App
+Store Connect asks every app why it uses them (ITMS-90683), even one that
+never does. `dst bundle` answers in `Info.plist` that the app uses neither
+(`camera_reason` gives the camera's sentence instead). iOS shows these
+sentences only when an app asks for access.
+
 ### Testing on iOS
 
 `DESTRIER_CASES_IOS=1 cargo test --test cases` runs the `run/` cases in the
