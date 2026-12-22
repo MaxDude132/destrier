@@ -2650,6 +2650,10 @@ impl Renamer {
         }
         match &mut expression.kind {
             ExpressionKind::Name(name) => {
+                // A function passed without its last parameters.
+                if let Some(helper) = self.calls.get(&expression.span) {
+                    *name = helper.clone();
+                }
                 let first = name.split('.').next().unwrap_or(name);
                 if !self.is_local(first) {
                     match self.full(name) {
@@ -2726,7 +2730,15 @@ impl Renamer {
                     self.expression(&mut argument.value);
                 }
             }
-            ExpressionKind::Field { object, .. } => self.expression(object),
+            ExpressionKind::Field { object, field } => {
+                // A method passed as a function without its last parameters.
+                if let Some(name) = self.calls.get(&expression.span)
+                    && let Some(member) = name.strip_prefix('.')
+                {
+                    field.name = member.to_string();
+                }
+                self.expression(object);
+            }
             ExpressionKind::Index { object, index } => {
                 self.expression(object);
                 self.expression(index);

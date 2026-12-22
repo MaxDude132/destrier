@@ -533,7 +533,8 @@ function setAttributes(element, old, attributes, send) {
   for (const name of Object.keys(old)) {
     if (name in attributes) continue;
     if (name.startsWith("on:")) {
-      delete element.__destrier[name.slice(3)];
+      // Its listener stays, hearing nothing until the handler comes back.
+      element.__destrier[name.slice(3)] = undefined;
     } else if (PROPERTIES.has(name)) {
       element[name] = typeof old[name] === "boolean" ? false : "";
     } else {
@@ -547,7 +548,7 @@ function setAttributes(element, old, attributes, send) {
       drawings.add(element);
     } else if (name === "on:hear") {
       // What happens to a drawing: its pointers, keys and frames.
-      if (element.__destrier.hear === undefined) listenToDrawing(element, send);
+      if (!("hear" in element.__destrier)) listenToDrawing(element, send);
       element.__destrier.hear = value;
     } else if (name.startsWith("on:")) {
       const event = name.slice(3);

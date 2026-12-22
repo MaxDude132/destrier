@@ -1167,6 +1167,56 @@ impl Expression {
             _ => false,
         }
     }
+
+    /// `x.maximum(n)` and `x.minimum(n)`: the name of the method, and `n`.
+    fn bounded(&self) -> Option<(&str, &Expression)> {
+        let ExpressionKind::Call { callee, arguments } = &self.kind else {
+            return None;
+        };
+        let (ExpressionKind::Field { field, .. }, [argument]) =
+            (&callee.kind, arguments.as_slice())
+        else {
+            return None;
+        };
+        matches!(field.name.as_str(), "maximum" | "minimum")
+            .then_some((field.name.as_str(), &argument.value))
+    }
+
+    /// [`Self::bounded`], to change `n`.
+    pub fn bounded_mut(&mut self) -> Option<(&str, &mut Expression)> {
+        self.bounded()?;
+        let ExpressionKind::Call { callee, arguments } = &mut self.kind else {
+            return None;
+        };
+        let ExpressionKind::Field { field, .. } = &callee.kind else {
+            return None;
+        };
+        Some((field.name.as_str(), &mut arguments[0].value))
+    }
+
+    /// The `x` of `x.maximum(1)` or `x.minimum(-1)`, which gives an `Int`
+    /// other than zero when `x` is an `Int`.
+    pub fn kept_off_zero(&self) -> Option<&Expression> {
+        let (method, bound) = self.bounded()?;
+        let off = match (method, &bound.kind) {
+            ("maximum", ExpressionKind::Integer(value)) => *value > 0,
+            (
+                "minimum",
+                ExpressionKind::Unary {
+                    operator: UnaryOperator::Negate,
+                    operand,
+                },
+            ) => matches!(operand.kind, ExpressionKind::Integer(value) if value > 0),
+            _ => false,
+        };
+        let ExpressionKind::Call { callee, .. } = &self.kind else {
+            return None;
+        };
+        match &callee.kind {
+            ExpressionKind::Field { object, .. } if off => Some(object),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

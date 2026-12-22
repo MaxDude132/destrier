@@ -3478,6 +3478,25 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             return Ok(None);
         }
+        // `fold([], add)`: an empty list holds what the function's first
+        // parameter says.
+        let initial = if self.mentions_never(&initial.ty)
+            && let Some(ty) = self.checked.expression_types.get(&function_expression.span)
+            && let Some((_, total)) = self
+                .checked
+                .types
+                .members(ty)
+                .and_then(|members| members.method("call").cloned())
+                .and_then(|call| call.parameters.into_iter().next())
+            && let Some(total) = self.concretize(&total)
+        {
+            Value {
+                value: self.convert(initial, &total, span)?,
+                ty: total,
+            }
+        } else {
+            initial
+        };
         self.hold(initial.value, &initial.ty);
         let function = self.lower_function_value(
             function_expression,

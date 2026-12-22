@@ -1,0 +1,62 @@
+fun steps_per_beat() -> Int { 4 }
+
+fun half(step: Int) -> Int {
+    step % (2 * steps_per_beat())
+}
+
+fun share(total: Int, parts: Int) -> Int {
+    total / parts.maximum(1)
+}
+
+fun low(total: Int, parts: Int) -> Int {
+    total / parts.minimum(-(2 * steps_per_beat()))
+}
+
+fun wide(total: Int, parts: Int) -> Int {
+    total % parts.maximum(2 * steps_per_beat())
+}
+
+class Scale {
+    factor: Int = 3
+
+    fun grow(value: Int, by: Int = self.factor) -> Int {
+        value * by
+    }
+
+    fun double(value: Int, times: Int = 2) -> Int {
+        value * times
+    }
+}
+
+fun add(value: Int, more: Int = 10) -> Int { value + more }
+
+fun total(all: Int, item: Int, weight: Int = 2) -> Int { all + item * weight }
+
+fun twice(change: (Int) -> Int, value: Int) -> Int { change(change(value)) }
+
+fun push(all: List<Int>, item: Int) -> List<Int> { all.append(item) }
+
+
+
+fun main() {
+    print(half(9))
+    print(share(9, 0))
+    print(low(-100, 5))
+    print(wide(19, 3))
+    print(9 % (2 * 4))
+    print("1-2-x".split("-").map(String.to_int))
+    print([1, 2].map(add))
+    print([1, 2].map(Scale.double))
+    print([1, 2].map(Scale().grow))
+    print([1, 2].fold(0, total))
+    more = 5
+    fun near(value: Int, by: Int = more) -> Int { value + by }
+    print([1, 2].map(near))
+    change: (Int) -> Int = add
+    print(change(1))
+    print(twice(add, 1))
+    print([3].map("b".pad_start))
+    print([1, 2].fold([], push))
+}
+
+main()

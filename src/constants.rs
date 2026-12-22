@@ -5,7 +5,10 @@
 //! text or `true`/`false` while compiling (a literal, or operators on
 //! literals and on other such functions), each call of it is written as
 //! that literal. So `step / steps_per_bar()` divides by a literal, and
-//! cannot fail, and `2.power(octaves())` cannot either.
+//! cannot fail, and `2.power(octaves())` cannot either. A divisor made of
+//! such calls and literals where it is written (`step % (2 * 4)`) becomes
+//! the number it comes down to as well, and so does the floor of a divisor
+//! (`total / parts.maximum(2 * 4)`).
 //!
 //! The module loader notes, while it renames each file, the calls that
 //! name a top-level function (and not a local binding of the same name),
@@ -40,9 +43,6 @@ struct Settling<'a> {
 /// function called without arguments) of the functions that are one plain
 /// value as that value.
 pub fn settle(items: &mut [Item], calls: &HashMap<Span, String>) {
-    if calls.is_empty() {
-        return;
-    }
     let mut settling = Settling {
         calls,
         values: HashMap::default(),
@@ -79,13 +79,7 @@ pub fn settle(items: &mut [Item], calls: &HashMap<Span, String>) {
     for name in used {
         settling.known(name);
     }
-    if settling.known.values().all(Option::is_none) {
-        return;
-    }
-    let mut placing = Placing {
-        calls,
-        known: &settling.known,
-    };
+    let mut placing = Placing { settling };
     for item in items.iter_mut() {
         visit::walk_item(&mut placing, item);
     }
@@ -201,36 +195,67 @@ impl Settling<'_> {
     }
 }
 
-/// Writes each call of a function that is one plain value as that value.
+/// Writes each call of a function that is one plain value as that value,
+/// and each divisor that comes down to a number as that number.
 struct Placing<'a> {
-    calls: &'a HashMap<Span, String>,
-    known: &'a HashMap<String, Option<Known>>,
+    settling: Settling<'a>,
+}
+
+impl Placing<'_> {
+    /// Writes an `Int` worked out from literals and constants in its place.
+    fn settle_number(&mut self, expression: &mut Expression) {
+        if !matches!(
+            expression.kind,
+            ExpressionKind::Binary { .. }
+                | ExpressionKind::Unary { .. }
+                | ExpressionKind::Call { .. }
+        ) {
+            return;
+        }
+        if let Some(Known::Int(value)) = self.settling.fold(expression) {
+            expression.kind = written(Known::Int(value), expression.span);
+        }
+    }
+}
+
+/// A value as the literal that gives it.
+fn written(known: Known, span: Span) -> ExpressionKind {
+    let negated = |kind| ExpressionKind::Unary {
+        operator: UnaryOperator::Negate,
+        operand: Box::new(Expression { kind, span }),
+    };
+    match known {
+        Known::Int(value) if value < 0 && value != i64::MIN => {
+            negated(ExpressionKind::Integer(-value))
+        }
+        Known::Int(value) => ExpressionKind::Integer(value),
+        Known::Float(value) if value < 0.0 => negated(ExpressionKind::Float(-value)),
+        Known::Float(value) => ExpressionKind::Float(value),
+        Known::Bool(value) => ExpressionKind::Bool(value),
+        Known::Text(text) if text.is_empty() => ExpressionKind::String(Vec::new()),
+        Known::Text(text) => ExpressionKind::String(vec![StringPart::Text(text)]),
+    }
 }
 
 impl Visitor for Placing<'_> {
     fn expression(&mut self, expression: &mut Expression) {
-        if let Some(name) = self.calls.get(&expression.span)
+        if let Some(name) = self.settling.calls.get(&expression.span)
             && matches!(&expression.kind, ExpressionKind::Call { arguments, .. } if arguments.is_empty())
-            && let Some(Some(known)) = self.known.get(name)
+            && let Some(Some(known)) = self.settling.known.get(name)
         {
-            let span = expression.span;
-            let literal = |kind| Expression { kind, span };
-            expression.kind = match known.clone() {
-                Known::Int(value) if value < 0 && value != i64::MIN => ExpressionKind::Unary {
-                    operator: UnaryOperator::Negate,
-                    operand: Box::new(literal(ExpressionKind::Integer(-value))),
-                },
-                Known::Int(value) => ExpressionKind::Integer(value),
-                Known::Float(value) if value < 0.0 => ExpressionKind::Unary {
-                    operator: UnaryOperator::Negate,
-                    operand: Box::new(literal(ExpressionKind::Float(-value))),
-                },
-                Known::Float(value) => ExpressionKind::Float(value),
-                Known::Bool(value) => ExpressionKind::Bool(value),
-                Known::Text(text) if text.is_empty() => ExpressionKind::String(Vec::new()),
-                Known::Text(text) => ExpressionKind::String(vec![StringPart::Text(text)]),
-            };
+            expression.kind = written(known.clone(), expression.span);
             return;
+        }
+        if let ExpressionKind::Binary {
+            operator: BinaryOperator::Divide | BinaryOperator::Remainder,
+            right,
+            ..
+        } = &mut expression.kind
+        {
+            self.settle_number(right);
+            if let Some((_, bound)) = right.bounded_mut() {
+                self.settle_number(bound);
+            }
         }
         visit::walk_expression(self, expression);
     }

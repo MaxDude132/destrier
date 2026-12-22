@@ -1366,7 +1366,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// The common type of two branches.
     /// Whether a type has `Never` among its type arguments, however deep:
     /// a value of it was built where a type parameter was not known.
-    fn mentions_never(&self, ty: &CType) -> bool {
+    pub(super) fn mentions_never(&self, ty: &CType) -> bool {
         match ty {
             CType::Never => true,
             CType::List(inner)

@@ -898,6 +898,15 @@ impl Types {
                 if actual_id == expected_id {
                     return true;
                 }
+                // A variant is only itself, whatever fields another has.
+                if let Some(expected) = self.classes[*expected_id].enumeration
+                    && self.classes[*actual_id].enumeration.is_none_or(|actual| {
+                        self.enum_template(actual) != self.enum_template(expected)
+                            || self.variant_name(*actual_id) != self.variant_name(*expected_id)
+                    })
+                {
+                    return false;
+                }
                 let pair = (*actual_id, *expected_id);
                 if ASSUMPTIONS.with_borrow(|pairs| pairs.contains(&pair)) {
                     return true;
@@ -925,6 +934,10 @@ impl Types {
                     }
                 }
                 result
+            }
+            // An enum may hold another of its variants.
+            (Type::Enum(_), Type::Class(class)) if self.classes[*class].enumeration.is_some() => {
+                false
             }
             (_, Type::Class(_) | Type::Shape(_) | Type::Function(_)) => {
                 self.has_members(actual, expected)
@@ -1244,6 +1257,17 @@ impl Types {
             Some((template, _)) => *template,
             None => enumeration,
         }
+    }
+
+    /// A variant's own name, without its enum's: two instances of a generic
+    /// enum's variant have the same.
+    fn variant_name(&self, class: ClassId) -> &str {
+        let info = &self.classes[class];
+        let info = match &info.instance_of {
+            Some((template, _)) => &self.classes[*template],
+            None => info,
+        };
+        info.name.rsplit('.').next().unwrap_or(&info.name)
     }
 
     /// Whether a value of enum `actual` fits enum `expected`: the same enum,
