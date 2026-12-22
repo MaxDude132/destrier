@@ -276,6 +276,12 @@ fn is_intrinsic_global(name: &[u8]) -> bool {
 /// Makes every defined function and global of the module external and
 /// hidden, so that a part can use what another defines.
 ///
+/// The linker then sees their names next to the C library's and the
+/// runtime's: a function `read` of the program's main file would be called
+/// in place of C's by the C code linked into the program (or be defined
+/// twice). Those without a `.` in their name, which no C name has, get one
+/// at the end (at the start, `.L` would make a name local to its object).
+///
 /// # Safety
 /// `module` must be a valid module that nothing else uses meanwhile.
 unsafe fn externalize(module: LLVMModuleRef) {
@@ -309,6 +315,11 @@ unsafe fn make_external(value: LLVMValueRef, unnamed: &mut usize) {
             LLVMGetLinkage(value),
             LLVMLinkage::LLVMPrivateLinkage | LLVMLinkage::LLVMInternalLinkage
         ) {
+            let mut name = name_of(value);
+            if !name.contains(&b'.') {
+                name.push(b'.');
+                LLVMSetValueName2(value, name.as_ptr().cast(), name.len());
+            }
             LLVMSetLinkage(value, LLVMLinkage::LLVMExternalLinkage);
             LLVMSetVisibility(value, LLVMVisibility::LLVMHiddenVisibility);
         }
