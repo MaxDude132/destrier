@@ -1,7 +1,7 @@
 # Sound
 
 ```destrier check
-from sound import SoundCommand, play, queue, tune, stop, volume, tone, Wave, ready, perform, wait
+from sound import SoundCommand, play, queue, tune, stop, volume, tone, Wave, ready, perform, wait, sound_role, SoundRole, encode, AudioFormat
 ```
 
 The `sound` module plays short sounds and music: in [graphics](graphics.md) apps, in [pages](browser.md), and in programs of their own. Files are **WAV** or **Ogg Vorbis**, given as bytes, usually embedded in the program with `asset` (see [graphics](graphics.md#images)). The runtime decodes and mixes them itself, the same way on the desktop (through SDL3) and in a browser (through Web Audio).
@@ -162,9 +162,54 @@ It is a function like another, which works out 44,100 samples for each second: m
 
 WAV files hold PCM samples of 8, 16, 24 or 32 bits, or 32-bit floats; Ogg files hold Vorbis. Any rate and any number of channels play (mono in both speakers; of more than two channels, the first two). An Ogg file is decoded while it plays, a piece at a time, so a long piece of music takes little memory; WAV samples are read straight from the file. A file that is neither, or a WAV file of another kind, plays nothing and writes one line on standard error. `play` notes the file's kind (`format` is `"wav"`, `"ogg"`, or `""`).
 
+## Samples as a file
+
+`encode(samples, rate = 44100, channels = 1, format = AudioFormat.Flac)` makes a sound file of samples worked out by the program, to share, save or send. A sample is a `Float` from -1.0 to 1.0 (beyond, it is cut), `rate` of them a second; with several `channels` (up to 8), the samples of one moment follow each other: left, right, left. The file holds 16 bits a sample.
+
+- `AudioFormat.Flac` loses nothing and is smaller: about half the size of a WAV file for music, less for simple sounds. Browsers, phones and most chat apps play it.
+- `AudioFormat.Wav` holds every sample as it is, two bytes each. It is the one `play` reads: `play` does not read FLAC.
+
+```destrier
+from sound import AudioFormat, encode
+
+fun note(index: Int) -> Float {
+    (index.to_float() * 440.0 * 2.0 * Float.pi() / 44100.0).sine() * 0.5
+}
+
+samples = (0..44100).to_list().map(note)
+print(encode(samples, format = AudioFormat.Wav).length())
+print(encode(samples).length() < 30000)
+```
+
+```text output
+88244
+true
+```
+
+There is no lossy format (Ogg, MP3, AAC).
+
 ## In a page
 
 Browsers let a page make sound only after the person has clicked, tapped or pressed a key: sounds started before that wait for it (music started with the page starts at the first click). The mixing is done on the browser's own sound thread (an AudioWorklet, with a copy of the program made at that first click), so sounds go on without a hole however long an `update` takes. In a browser without AudioWorklet, the page mixes, 0.15 seconds ahead: a longer `update` is then heard as a silence, unless it hands its work over (see [Long work](browser.md#long-work)).
+
+## A silent iPhone
+
+An iPhone or an iPad whose ring switch is on silent mutes the sounds of apps and of pages, unless they say that sound is what they are for. `sound_role(SoundRole.Playback)`, among an app's first commands, says so; `SoundRole.Ambient` is the other way, the default. In a page it needs Safari 16.4 or later. Elsewhere it does nothing.
+
+```destrier check
+from ui import App, Ui, Step, text
+from sound import sound_role, SoundRole
+
+fun view(state: Int) -> Ui<Int> {
+    text("A player")
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(state)
+}
+
+App(0, view, update, run = [sound_role(SoundRole.Playback)])
+```
 
 ## In a program of its own
 

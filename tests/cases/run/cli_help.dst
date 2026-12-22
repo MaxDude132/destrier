@@ -54,3 +54,18 @@ match parse_arguments<Required>([]) {
     options => print(options.bars)
 }
 print(Options().tempo)
+
+// Options under headings of the help (item 321).
+class Grouped {
+    // The tonic.
+    key: String = option("C", heading = "Music")
+    // Beats per minute.
+    tempo: Int = 120
+    // Where the file goes.
+    output: String = option("song.mid", short = "o", heading = "Files")
+}
+
+match parse_arguments<Grouped>(["--help"]) {
+    Failure(problem) => print(problem)
+    options => print(options.key)
+}

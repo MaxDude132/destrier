@@ -1,0 +1,8 @@
+/a%20b/c?50%25=1%2B1%3D2%3F&text=one%0Atwo%09three%0D%0A
+true
+/a b/c
+1+1=2?
+%01%7Fé%2F%22%23%26
+true
+café € %
+%C3 %zz %2

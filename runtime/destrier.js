@@ -190,25 +190,62 @@ function haptic(feel) {
   }
 }
 
+function bytesOf(base64) {
+  const binary = atob(base64);
+  const array = new Uint8Array(binary.length);
+  for (let at = 0; at < binary.length; at++) array[at] = binary.charCodeAt(at);
+  return array;
+}
+
+// A font of the app's own, from its file's bytes.
+function addFont({ family, source, weight, italic }) {
+  if (typeof FontFace === "undefined" || !document.fonts) return;
+  const face = new FontFace(family, bytesOf(source), {
+    weight: String(weight),
+    style: italic ? "italic" : "normal",
+  });
+  document.fonts.add(face);
+  face.load().catch((problem) => console.error(`the font ${family} cannot be used: ${problem.message}`));
+}
+
 // `share`: the browser's share sheet (navigator.share) with the text, the
 // title and the files ({name, kind, bytes} in base64), the files left out
 // when it cannot share them; without a share sheet, the text is copied.
-function share(text, title, files) {
+// Resolves to what it did, as `shared_as` in library/device.dst reads it.
+async function share(text, title, files) {
   const nav = globalThis.navigator;
-  const made = (files ?? []).map(({ name, kind, bytes }) => {
-    const binary = atob(bytes);
-    const array = new Uint8Array(binary.length);
-    for (let at = 0; at < binary.length; at++) array[at] = binary.charCodeAt(at);
-    return new File([array], name, { type: kind });
-  });
+  const made = (files ?? []).map(({ name, kind, bytes }) => new File([bytesOf(bytes)], name, { type: kind }));
   const data = {};
   if (text !== "") data.text = text;
   if (title !== "") data.title = title;
   if (made.length > 0 && nav?.canShare?.({ files: made })) data.files = made;
-  if (nav?.share && (!nav.canShare || nav.canShare(data))) {
-    nav.share(data).catch(() => {});
-  } else if (text !== "") {
-    nav?.clipboard?.writeText(text).catch(() => {});
+  const some = data.text !== undefined || data.files !== undefined;
+  if (some && nav?.share && (!nav.canShare || nav.canShare(data))) {
+    try {
+      await nav.share(data);
+    } catch (problem) {
+      // (Closed without sharing: it did open.)
+      if (problem?.name !== "AbortError") return "unavailable";
+    }
+    return made.length > 0 && !data.files ? "text" : "opened";
+  }
+  return text !== "" && (await copyText(text)) ? "copied" : "unavailable";
+}
+
+// `can_share_files`: whether the share sheet takes files.
+function sharesFiles() {
+  const nav = globalThis.navigator;
+  if (!nav?.share || !nav.canShare || typeof File === "undefined") return false;
+  return nav.canShare({ files: [new File(["text"], "text.txt", { type: "text/plain" })] });
+}
+
+// `copy_text`: whether the browser let the text on the clipboard.
+async function copyText(text) {
+  try {
+    await globalThis.navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -533,7 +570,8 @@ function setAttributes(element, old, attributes, send) {
   for (const name of Object.keys(old)) {
     if (name in attributes) continue;
     if (name.startsWith("on:")) {
-      delete element.__destrier[name.slice(3)];
+      // Its listener stays, hearing nothing until the handler comes back.
+      element.__destrier[name.slice(3)] = undefined;
     } else if (PROPERTIES.has(name)) {
       element[name] = typeof old[name] === "boolean" ? false : "";
     } else {
@@ -547,7 +585,7 @@ function setAttributes(element, old, attributes, send) {
       drawings.add(element);
     } else if (name === "on:hear") {
       // What happens to a drawing: its pointers, keys and frames.
-      if (element.__destrier.hear === undefined) listenToDrawing(element, send);
+      if (!("hear" in element.__destrier)) listenToDrawing(element, send);
       element.__destrier.hear = value;
     } else if (name.startsWith("on:")) {
       const event = name.slice(3);
@@ -686,6 +724,12 @@ function tellDrawing(element, lines, send) {
   const heard = element.__destrier;
   if (heard.hear === undefined) return;
   if (heard.number === undefined) heard.number = ++drawingsHeard;
+  if (element.__fitted) {
+    // (The program does not know its size: told after the event's lines.)
+    const told = lines.split("\n");
+    while (told.length < 9) told.push("");
+    lines = [...told, ...element.__fitted].join("\n");
+  }
   send(`hear ${heard.hear} ${heard.number}\n${lines}`);
 }
 
@@ -722,9 +766,9 @@ function listenToDrawing(element, send) {
   let holding = 0;
   const pointer = (kind) => (happened) => {
     const box = element.getBoundingClientRect();
-    const width = Number(element.getAttribute("data-width")) || box.width;
-    const height = Number(element.getAttribute("data-height")) || box.height;
-    tellDrawing(element, pointerLines(kind, happened, box, width, height, last), send);
+    const [width, height] = sizeOf(element);
+    const at = pointerLines(kind, happened, box, width || box.width, height || box.height, last);
+    tellDrawing(element, at, send);
   };
   const down = pointer("pointer_down");
   const up = pointer("pointer_up");
@@ -1287,8 +1331,17 @@ function perform(command, send, replay, program) {
     case "haptic":
       haptic(command.feel);
       break;
+    case "font":
+      addFont(command);
+      break;
     case "share":
-      share(command.text, command.title, command.files);
+      share(command.text, command.title, command.files).then((what) => send(`shared ${command.id}\n${what}`));
+      break;
+    case "share_files":
+      queueMicrotask(() => send(`share_files ${command.id}\n${sharesFiles() ? 1 : 0}`));
+      break;
+    case "copy_text":
+      copyText(command.text).then((copied) => send(`copied ${command.id}\n${copied ? 1 : 0}`));
       break;
     case "save_secret":
       localStorage.setItem(SECRET + command.key, command.value);
@@ -2488,8 +2541,9 @@ function showDrawing(canvas) {
   const state = canvas.__drawing;
   if (!state || !state.drawer || !state.frame) return;
   const ratio = window.devicePixelRatio || 1;
-  const width = Number(canvas.getAttribute("data-width")) || 300;
-  const height = Number(canvas.getAttribute("data-height")) || 150;
+  const [across, down] = sizeOf(canvas);
+  const width = across || 300;
+  const height = down || 150;
   const [pixelWidth, pixelHeight] = canvas.__devicePixels || [
     Math.max(1, Math.round((canvas.clientWidth || width) * ratio)),
     Math.max(1, Math.round((canvas.clientHeight || height) * ratio)),
@@ -2514,31 +2568,97 @@ function showDrawing(canvas) {
   state.drawer.draw(frame);
 }
 
+// Whether `canvas` shows at all (not in something hidden).
+function hasBox(canvas) {
+  return typeof canvas.getClientRects !== "function" || canvas.getClientRects().length > 0;
+}
+
+// The size of the box a fitted drawing fills, without its padding.
+function roomOf(canvas) {
+  const style = getComputedStyle(canvas);
+  const pixels = (length) => parseFloat(length) || 0;
+  return [
+    Math.max(0, canvas.clientWidth - pixels(style.paddingLeft) - pixels(style.paddingRight)),
+    Math.max(0, canvas.clientHeight - pixels(style.paddingTop) - pixels(style.paddingBottom)),
+  ];
+}
+
+// Tells when a drawing gets a box or another size: one that was hidden is
+// then drawn, and a fitted one again for its new size.
+let drawingSizes = null;
+
 function drawDrawings(exports, memory, ask) {
   if (!exports.destrier_graphics_vertices) return;
+  if (!drawingSizes && typeof ResizeObserver !== "undefined") {
+    drawingSizes = new ResizeObserver((entries) => {
+      for (const { target } of entries) target.__redraw?.();
+    });
+  }
   for (const canvas of [...drawings]) {
     if (!canvas.isConnected) {
       drawings.delete(canvas);
+      drawingSizes?.unobserve(canvas);
+      canvas.__redraw = undefined;
       if (canvas.__destrier && canvas.__destrier.number) ask(`hear -1 ${canvas.__destrier.number}\ngone`);
       continue;
     }
-    const id = canvas.__destrier && canvas.__destrier.draw;
-    if (id === undefined) continue;
-    const count = Number(ask(`draw ${id}`));
-    if (!(count >= 0)) continue;
-    const frame = readFrame(exports, memory, count, true);
-    if (frame.atlasRows > 0) {
-      for (const other of drawings) {
-        const state = other.__drawing;
-        if (other !== canvas && state && state.drawer && !state.full) {
-          state.drawer.upload(frame.atlasTop, frame.atlasRows, frame.atlas);
-        }
+    if (drawingSizes && !canvas.__redraw) {
+      canvas.__redraw = () => {
+        const room = canvas.hasAttribute("data-fitted") ? roomOf(canvas).join(" ") : "";
+        if (canvas.__waiting || room !== canvas.__room) drawOne(canvas, exports, memory, ask);
+      };
+      drawingSizes.observe(canvas);
+    }
+    drawOne(canvas, exports, memory, ask);
+  }
+}
+
+// Asks the program for `canvas`'s frame and draws it, unless the canvas does
+// not show, or shows that frame already.
+function drawOne(canvas, exports, memory, ask) {
+  const id = canvas.__destrier && canvas.__destrier.draw;
+  if (id === undefined || !canvas.isConnected) return;
+  canvas.__waiting = !hasBox(canvas);
+  if (canvas.__waiting) return;
+  const fitted = canvas.getAttribute("data-fitted");
+  let width = 0;
+  let height = 0;
+  if (fitted !== null) {
+    [width, height] = roomOf(canvas);
+    canvas.__room = `${width} ${height}`;
+    if (width === 0) return;
+  }
+  exports.destrier_graphics_known(canvas.__drawing?.frame ? canvas.__shown : 0);
+  const [count, tall] = ask(`draw ${id} ${width} ${height}`).split(" ").map(Number);
+  if (fitted !== null) {
+    canvas.__fitted = [width, tall > 0 ? tall : height];
+    const wanted = `${tall}px`;
+    if (fitted === "height" && canvas.style.height !== wanted) {
+      canvas.style.height = wanted;
+      canvas.__room = roomOf(canvas).join(" ");
+    }
+  }
+  if (!(count >= 0)) return;
+  canvas.__shown = exports.destrier_graphics_drawn();
+  const frame = readFrame(exports, memory, count, true);
+  if (frame.atlasRows > 0) {
+    for (const other of drawings) {
+      const state = other.__drawing;
+      if (other !== canvas && state && state.drawer && !state.full) {
+        state.drawer.upload(frame.atlasTop, frame.atlasRows, frame.atlas);
       }
     }
-    if (!canvas.__drawing) startDrawing(canvas, memory, exports);
-    canvas.__drawing.frame = frame;
-    showDrawing(canvas);
   }
+  if (!canvas.__drawing) startDrawing(canvas, memory, exports);
+  canvas.__drawing.frame = frame;
+  showDrawing(canvas);
+}
+
+// A drawing's own size, in its scene's pixels (none for one of a page that
+// has not drawn it yet).
+function sizeOf(canvas) {
+  return canvas.__fitted ??
+    [Number(canvas.getAttribute("data-width")), Number(canvas.getAttribute("data-height"))];
 }
 
 // SDL's numbers of the standard mapping's buttons (index by index; 6 and 7
@@ -2824,7 +2944,11 @@ async function runApp(program, memory, root, settings) {
         const [slot, strength, milliseconds] = key.split(" ").map(Number);
         gamepadState.rumble?.(slot, Math.min(1, Math.max(0, strength)), milliseconds);
       } else if (kind === "copy") {
-        navigator.clipboard?.writeText(key).catch(() => {});
+        copyText(key).then((copied) => {
+          if (number === 0) return;
+          send(`copied\n${number}\n${copied ? 1 : 0}`);
+          requestAnimationFrame(show);
+        });
       } else if (kind === "open_files") {
         // The extensions by ","; the value "1" for many.
         pickFiles(key === "" ? [] : key.split(","), value === "1").then((lines) => {
@@ -2879,8 +3003,17 @@ async function runApp(program, memory, root, settings) {
         const [name, type] = key.split("\n");
         sharing.push({ name, kind: type, bytes: value });
       } else if (kind === "share") {
-        share(value, key, sharing);
+        share(value, key, sharing).then((what) => {
+          if (number === 0) return;
+          send(`shared\n${number}\n${what}`);
+          requestAnimationFrame(show);
+        });
         sharing = [];
+      } else if (kind === "share_files") {
+        queueMicrotask(() => {
+          send(`share_files\n${number}\n${sharesFiles() ? 1 : 0}`);
+          requestAnimationFrame(show);
+        });
       } else if (kind === "save_secret") {
         localStorage.setItem(SECRET + key, value);
       } else if (kind === "remove_secret") {
@@ -3082,6 +3215,14 @@ function startSound(program, memory, page, sound) {
     }
   };
   sound.given = (numbers, file, fileLength, name, nameLength) => {
+    const asked = new DataView(memory().buffer, numbers, 80);
+    if (asked.getFloat64(0, true) === 5) {
+      // `sound_role`: Safari on an iPhone mutes a page's sounds with the
+      // ring switch, unless it says that they are what the page is for.
+      const session = globalThis.navigator?.audioSession;
+      if (session) session.type = asked.getFloat64(24, true) === 1 ? "playback" : "ambient";
+      return 1;
+    }
     if (!worklet) {
       if (context && context.state === "running") catchUp();
       return 0;
@@ -3557,7 +3698,9 @@ export async function run(url, root) {
     if (keysStopped(first, key)) happened.preventDefault();
     send(`event ${first.__destrier.keydown}\n${key}`);
   });
-  send(`start\n${programUrl(new URL(location.href))}`);
+  // (The origin of a file's page is "null".)
+  const origin = location.origin === "null" ? "" : location.origin ?? "";
+  send(`start\n${programUrl(new URL(location.href))}\n${origin}`);
   if (location.hash.length > 1) scrollFor(new URL(location.href));
   // The replayed answers arrive as microtasks of this task; after them,
   // fetches go to the network.

@@ -1369,7 +1369,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// The common type of two branches.
     /// Whether a type has `Never` among its type arguments, however deep:
     /// a value of it was built where a type parameter was not known.
-    fn mentions_never(&self, ty: &CType) -> bool {
+    pub(super) fn mentions_never(&self, ty: &CType) -> bool {
         match ty {
             CType::Never => true,
             CType::List(inner)
@@ -1708,6 +1708,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 pointer_return.fn_type(&[pointer, pointer], false)
             }
             "destrier_regex_error" => pointer_return.fn_type(&[pointer], false),
+            "destrier_url_escape" | "destrier_url_unescape" => {
+                pointer_return.fn_type(&[pointer], false)
+            }
             "destrier_hash_run" => pointer_return.fn_type(&[pointer; 3], false),
             "destrier_image_run" => pointer_return.fn_type(&[pointer; 2], false),
             "destrier_regex_run" => {
@@ -1776,8 +1779,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_sql_batch_put" => void.fn_type(&[pointer, i64_type, pointer], false),
             "destrier_server_run" => pointer_return.fn_type(
                 &[
-                    pointer, i64_type, pointer, pointer, pointer, pointer, i64_type, pointer,
-                    pointer, pointer, pointer,
+                    pointer, i64_type, pointer, pointer, pointer, pointer, pointer, i64_type,
+                    pointer, pointer, pointer, pointer,
                 ],
                 false,
             ),
@@ -1802,9 +1805,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_graphics_images" => void.fn_type(&[pointer], false),
             "destrier_graphics_requests" => void.fn_type(&[pointer], false),
             "destrier_sound_kind" => self.context.i64_type().fn_type(&[pointer], false),
+            "destrier_ui_kept" => pointer_return.fn_type(&[pointer; 4], false),
             "destrier_ui_target" => self.context.i64_type().fn_type(&[], false),
             "destrier_sound_run" => void.fn_type(&[pointer, pointer, pointer], false),
             "destrier_sound_ready" => pointer_return.fn_type(&[], false),
+            "destrier_sound_encode" => {
+                pointer_return.fn_type(&[pointer, i64_type, i64_type, i64_type], false)
+            }
             "destrier_sound_wait" => void.fn_type(&[pointer], false),
             "destrier_graphics_frame" => {
                 let float = self.context.f64_type();

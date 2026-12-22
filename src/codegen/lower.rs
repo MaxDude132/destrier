@@ -1336,7 +1336,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
             }
             BinaryOperator::Divide | BinaryOperator::Remainder
-                if left_value.ty == CType::Int && !right.is_nonzero_integer_literal() =>
+                if left_value.ty == CType::Int
+                    && !crate::checker::never_zero(right, &self.checked.expression_types) =>
             {
                 self.checked_divide(operator, &left_value, &right_value, span)?
             }
@@ -1405,7 +1406,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply => {
                         self.int_arithmetic_owned(operator, a, b, int_owned)?.into()
                     }
-                    // A literal divisor other than zero.
+                    // A divisor that is never zero.
                     _ => self.int_divide_owned(operator, a, b, int_owned)?.into(),
                 }
             }

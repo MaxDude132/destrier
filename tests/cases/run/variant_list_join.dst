@@ -1,0 +1,19 @@
+enum Part {
+    Verse
+    Chorus
+    Other { name: String }
+}
+
+fun form(twice: Bool) -> List<Part> {
+    opening = if twice { [Part.Verse] } else { [] }
+    opening + [Part.Verse, Part.Chorus]
+}
+
+fun back(twice: Bool) -> List<Part> {
+    closing = if twice { [Part.Verse] } else { [] }
+    [Part.Verse, Part.Other("x")] + closing + [Part.Chorus]
+}
+
+print(form(true).length())
+print(back(false).length())
+print(back(true) == [Part.Verse, Part.Other("x"), Part.Verse, Part.Chorus])

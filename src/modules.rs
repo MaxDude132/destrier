@@ -83,7 +83,16 @@ const LIBRARY: [(&str, &str); 31] = [
 const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 31] = [
     (crate::stores::MODULE, &crate::stores::FUNCTIONS, true),
     (crate::redis::MODULE, &crate::redis::FUNCTIONS, true),
-    ("browser", &["browser_next", "browser_fetch"], true),
+    (
+        "browser",
+        &[
+            "browser_next",
+            "browser_fetch",
+            "url_escape",
+            "url_unescape",
+        ],
+        true,
+    ),
     (
         "graphics",
         &[
@@ -98,7 +107,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 31] = [
         true,
     ),
     ("graphics", &["asset"], false),
-    ("ui", &["ui_target"], true),
+    ("ui", &["ui_target", "ui_kept"], true),
     (
         "device",
         &[
@@ -112,7 +121,13 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 31] = [
     ),
     (
         "sound",
-        &["sound_kind", "sound_run", "sound_wait", "sound_ready"],
+        &[
+            "sound_kind",
+            "sound_run",
+            "sound_wait",
+            "sound_ready",
+            "sound_encode",
+        ],
         true,
     ),
     (
@@ -2650,6 +2665,10 @@ impl Renamer {
         }
         match &mut expression.kind {
             ExpressionKind::Name(name) => {
+                // A function passed without its last parameters.
+                if let Some(helper) = self.calls.get(&expression.span) {
+                    *name = helper.clone();
+                }
                 let first = name.split('.').next().unwrap_or(name);
                 if !self.is_local(first) {
                     match self.full(name) {
@@ -2726,7 +2745,15 @@ impl Renamer {
                     self.expression(&mut argument.value);
                 }
             }
-            ExpressionKind::Field { object, .. } => self.expression(object),
+            ExpressionKind::Field { object, field } => {
+                // A method passed as a function without its last parameters.
+                if let Some(name) = self.calls.get(&expression.span)
+                    && let Some(member) = name.strip_prefix('.')
+                {
+                    field.name = member.to_string();
+                }
+                self.expression(object);
+            }
             ExpressionKind::Index { object, index } => {
                 self.expression(object);
                 self.expression(index);

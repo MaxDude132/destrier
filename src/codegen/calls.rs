@@ -1324,6 +1324,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "certificate".into(),
                 "key".into(),
                 "files".into(),
+                "caches".into(),
                 "sockets".into(),
                 "body_limit".into(),
                 "answer".into(),
@@ -1355,9 +1356,16 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "graphics_requests" => vec!["text".into()],
             "sound_kind" => vec!["file".into()],
             "ui_target" => Vec::new(),
+            "ui_kept" => vec!["app".into(), "desk".into(), "like".into(), "make".into()],
             "sound_run" => vec!["numbers".into(), "files".into(), "names".into()],
             "sound_wait" => vec!["channel".into()],
             "sound_ready" => vec![],
+            "sound_encode" => vec![
+                "samples".into(),
+                "rate".into(),
+                "channels".into(),
+                "format".into(),
+            ],
             "graphics_frame" => vec![
                 "list".into(),
                 "files".into(),
@@ -1388,6 +1396,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "mode".into(),
             ],
             "regex_error" | "regex_names" => vec!["pattern".into()],
+            "url_escape" | "url_unescape" => vec!["text".into()],
             "hash_run" => vec!["algorithm".into(), "secret".into(), "data".into()],
             "image_run" => vec!["request".into(), "image".into()],
             "server_state" | "security_run" | "mail_run" | "log_run" | "socket_run" => {
@@ -1786,6 +1795,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::String,
                 }
             }
+            "url_escape" | "url_unescape" => {
+                let text = values[0].clone();
+                let made = self.call_runtime_value(&format!("destrier_{name}"), &[text.value])?;
+                self.release(text.value, &CType::String)?;
+                Value {
+                    value: made,
+                    ty: CType::String,
+                }
+            }
             "regex_error" => {
                 let pattern = values[0].clone();
                 let error = self.call_runtime_value("destrier_regex_error", &[pattern.value])?;
@@ -1825,11 +1843,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     certificate,
                     key,
                     files,
+                    caches,
                     sockets,
                     body_limit,
                     answer,
                     request,
-                ] = <[Value<'ctx>; 9]>::try_from(values).expect("nine arguments");
+                ] = <[Value<'ctx>; 10]>::try_from(values).expect("ten arguments");
                 let (CType::Function(function_type), CType::Function(request_type)) =
                     (answer.ty.clone(), request.ty.clone())
                 else {
@@ -1848,6 +1867,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                         certificate.value,
                         key.value,
                         files.value,
+                        caches.value,
                         sockets.value,
                         body_limit.value,
                         answer.value,
@@ -1862,6 +1882,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     (certificate, CType::String),
                     (key, CType::String),
                     (files, CType::String),
+                    (caches, CType::String),
                     (sockets, CType::String),
                     (body_limit, CType::Int),
                 ] {
@@ -1936,6 +1957,33 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::Float,
                 }
             }
+            "ui_kept" => {
+                let [app, desk, like, make] =
+                    <[Value<'ctx>; 4]>::try_from(values).expect("four arguments");
+                let CType::Function(function_type) = make.ty.clone() else {
+                    return Err(CodegenError::new(
+                        "internal error: `ui_kept` takes a function",
+                        span,
+                    ));
+                };
+                let adapter = self.adapter(&function_type)?;
+                let kept = self.call_runtime_value(
+                    "destrier_ui_kept",
+                    &[
+                        app.value,
+                        desk.value,
+                        make.value,
+                        adapter.as_global_value().as_pointer_value().into(),
+                    ],
+                )?;
+                for value in [&app, &desk, &like, &make] {
+                    self.release(value.value, &value.ty)?;
+                }
+                Value {
+                    value: kept,
+                    ty: like.ty,
+                }
+            }
             "ui_target" => {
                 let target = self
                     .call_runtime_value("destrier_ui_target", &[])?
@@ -1967,6 +2015,21 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.release(files.value, &files.ty)?;
                 self.release(names.value, &names.ty)?;
                 unit
+            }
+            "sound_encode" => {
+                let [samples, rate, channels, format] =
+                    <[Value<'ctx>; 4]>::try_from(values).expect("four arguments");
+                let made = self.call_runtime_value(
+                    "destrier_sound_encode",
+                    &[samples.value, rate.value, channels.value, format.value],
+                )?;
+                for value in [&samples, &rate, &channels, &format] {
+                    self.release(value.value, &value.ty)?;
+                }
+                Value {
+                    value: made,
+                    ty: CType::Bytes,
+                }
             }
             "sound_ready" => Value {
                 value: self.call_runtime_value("destrier_sound_ready", &[])?,
@@ -3486,6 +3549,25 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             return Ok(None);
         }
+        // `fold([], add)`: an empty list holds what the function's first
+        // parameter says.
+        let initial = if self.mentions_never(&initial.ty)
+            && let Some(ty) = self.checked.expression_types.get(&function_expression.span)
+            && let Some((_, total)) = self
+                .checked
+                .types
+                .members(ty)
+                .and_then(|members| members.method("call").cloned())
+                .and_then(|call| call.parameters.into_iter().next())
+            && let Some(total) = self.concretize(&total)
+        {
+            Value {
+                value: self.convert(initial, &total, span)?,
+                ty: total,
+            }
+        } else {
+            initial
+        };
         self.hold(initial.value, &initial.ty);
         let function = self.lower_function_value(
             function_expression,

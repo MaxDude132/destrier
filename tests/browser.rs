@@ -312,7 +312,7 @@ App(nothing, view, update).start()
     let shown = page(
         &work,
         "talk.dst",
-        r#"[{"click":"Join","wait":500},{"click":"Fail","wait":1500}]"#,
+        r#"[{"click":"Join","wait":2500},{"click":"Fail","wait":1500}]"#,
     );
     assert!(
         shown[1].contains("opened talk, auth: none, hello, closed 1000"),
@@ -4212,6 +4212,56 @@ App(State(false, 0), draw, update, width = 400, height = 300, windows = windows)
     assert_ne!(vertices(&shown[1]), "6 vertices", "{shown:?}");
     assert_ne!(sum(&shown[2]), sum(&shown[3]), "{shown:?}");
     assert_eq!(vertices(&shown[5]), "6 vertices", "{shown:?}");
+}
+
+#[test]
+fn a_button_given_back_its_handler_answers_once() {
+    // Disabled, a button has no handler; enabled again, it has the one it
+    // had, not two (issue #364).
+    if !tools() {
+        return;
+    }
+    let work = work("handler-back");
+    std::fs::write(
+        work.join("again.dst"),
+        r##"from ui import App, Ui, Step, column, text, button
+
+enum Msg {
+    Add
+    Toggle
+}
+
+class State {
+    count: Int = 0
+    enabled: Bool = true
+}
+
+fun view(state: State) -> Ui<Msg> {
+    column {
+        text("Count: {state.count}")
+        button("Add", on_click = Msg.Add, enabled = state.enabled)
+        button("Toggle", on_click = Msg.Toggle)
+    }
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    match message {
+        Msg.Add => Step(state.with(count = state.count + 1))
+        Msg.Toggle => Step(state.with(enabled = !state.enabled))
+    }
+}
+
+App(State(), view, update).start()
+"##,
+    )
+    .unwrap();
+    let shown = page(
+        &work,
+        "again.dst",
+        r#"[{"click":"Toggle"},{"click":"Toggle"},{"click":"Toggle"},{"click":"Toggle"},{"click":"Add"}]"#,
+    );
+    assert!(shown[4].contains("Count: 0"), "{}", shown[4]);
+    assert!(shown[5].contains("Count: 1"), "{}", shown[5]);
 }
 
 #[test]

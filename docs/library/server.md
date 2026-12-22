@@ -63,6 +63,7 @@ An app is declared once, at the top level of a file: `app = Server(...)`. Its se
 | --- | --- | --- | --- |
 | `title`, `version`, `description` | `String` | `"Destrier API"`, `"0.1.0"`, `""` | Shown in the API docs |
 | `files` | `Map<String, String>` | none | Folders served as they are, by path: `Map("/assets" -> "public")` |
+| `cache_control` | `Map<String, String>` | none | How long browsers and caches keep served files without asking, by path (see [Files, caches and compression](#files-caches-and-compression)) |
 | `docs` | `Bool` | `true` | Whether `/openapi.json` and `/docs` are served |
 | `routers` | list of routers | none | The routers whose routes the app serves (see [Routers](#routers)) |
 | `middleware` | list of middleware | none | Middleware around every request, such as `[cors(), sessions(...)]` (see [Ready-made middleware](#ready-made-middleware)) |
@@ -1006,6 +1007,16 @@ server: listening on http://127.0.0.1:8000 (Ctrl-C to stop)
 Connections wait in an event loop (epoll on Linux, kqueue on macOS), so an open connection that sends nothing, or sends a request slowly, holds no thread; a request is answered on one of the server's threads once all of it has come. There is a thread per core, and when a handler waits (on a database, another service, a `sleep`) another thread stands in for it, so waiting handlers do not hold up the others. HTTP/1.1 connections are kept alive between requests, and requests may be pipelined. Request bodies may be up to `body_limit` bytes (32 MB unless the server says otherwise), and websocket messages up to 16 MB.
 
 The folders given in `files` are served as they are: `Server(files = Map("/assets" -> "public"))` answers `/assets/app.css` with `public/app.css` (a folder's `index.html` for the folder itself), with a content type from the file's extension. A path that would leave the folder (`..`) is never served. Paths that are not files go to the routes.
+
+### Files, caches and compression
+
+The files of `files` and of the `frontend` page are answered the same way:
+
+- **Unchanged files are not sent again.** Each answer has an `etag`, and a browser that asks with it (`If-None-Match`) gets a 304 with no body while the file is the same.
+- **`cache-control`** is `no-cache` unless the server says otherwise: browsers keep the file, and ask each time whether it changed. `cache_control` gives another value by path, the longest path that fits being the one used: `Map("/assets" -> "public, max-age=31536000, immutable")` is for files whose names change with what they hold.
+- **Compressed files are sent to those who take them.** When `app.css.gz` is beside `app.css`, and is not older, a request with `Accept-Encoding: gzip` gets it, as `text/css` with `content-encoding: gzip`. The server compresses nothing itself, so a file without a `.gz` goes as it is. `dst build --target web` writes the `.gz` files of a page's program, script and HTML, and a server that builds its page in (`frontend`) holds them; `dst dev` does without them.
+
+Middleware is not called for these files: a header they all need goes in `cache_control` or in the proxy in front of the server, and a file that not everyone may read is answered by a route.
 
 ## API docs
 

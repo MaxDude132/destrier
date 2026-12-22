@@ -2,7 +2,7 @@
 // a rule for every field of `Style`, given on its own.
 from ui import App, Ui, Step, Style, Gradient, Texture, Shadow, Outline, TextCase, Color, Border
 from ui import Align, Justify, TextAlign, Transition, Animation
-from ui import column, text, button, switch, text_field
+from ui import column, text, button, switch, text_field, choice, ChoiceLook
 
 fun update(state: Bool, message: Bool) -> Step<Bool, Bool> {
     Step(message)
@@ -14,6 +14,7 @@ fun view(more: Bool) -> Ui<Bool> {
         button("More", on_click = true)
         if more {
             switch(true, label = "Sound")
+            choice("a", ["a", "b"], look = ChoiceLook.Buttons)
             text_field("", label = "Name", error = "Needed")
         }
     }
@@ -32,6 +33,9 @@ fun rules(html: String) -> List<Bool> {
         ".ui-field-label",
         ".ui-field-error",
         ".ui-input",
+        ".ui-choice",
+        ".ui-picks",
+        ".ui-pick",
         ".ui-dialog",
         ".ui-menu",
     ].map(has)
@@ -99,6 +103,8 @@ styles = [
     "rotate" -> Style(rotate = 0.5),
     "transition" -> Style(transition = Transition()),
     "appear" -> Style(appear = Style(bold = true)),
+    "window_height" -> Style(window_height = 0.5),
+    "short" -> Style(short = Style(bold = true)),
     "animation" -> Style(animation = Animation(Style(opacity = 0.5))),
 ]
 fun unseen(each: Pair<String, Style>) -> Bool {

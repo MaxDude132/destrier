@@ -127,7 +127,12 @@ work()!
 /// What the program printed: its folder is gone, and both doors closed.
 fn closed_everything(printed: &str) {
     let lines: Vec<&str> = printed.lines().collect();
-    assert_eq!(lines[1..], ["closed second", "closed first"], "{printed}");
+    assert_eq!(
+        lines[1..],
+        ["closed second", "closed first"],
+        "{printed} (is the folder left? {})",
+        Path::new(lines[0]).exists()
+    );
     assert!(!Path::new(lines[0]).exists(), "{} is left", lines[0]);
 }
 

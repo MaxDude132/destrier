@@ -22,14 +22,24 @@
 // elements: `canvas(scene, width, height)`, its clicks sent to the page's
 // `update`.
 
-from browser import Html, Attribute, Handler, Pointing, Pointed, Fetched, PickedFile, picked_files
+from browser import Html,
+    Attribute,
+    Handler,
+    Painted,
+    Pointing,
+    Pointed,
+    Fetched,
+    PickedFile,
+    picked_files
 from browser import SocketEvent, socket_event
 from sound import SoundCommand, perform
 from time import Instant
 from device import Preferences,
     preferences_read,
     Haptic,
+    Shared,
     SharedFile,
+    shared_as,
     Position,
     PositionError,
     Photo,
@@ -2200,7 +2210,7 @@ enum Command<M> {
     // A value worked out beside the app (see `work`).
     Apart { work: Work<M> }
     // Puts `text` on the system's clipboard.
-    Copy { text: String }
+    Copy { text: String, done: ((Bool) -> M)? = none }
     // Reads the clipboard's text and sends `done` of it ("" when it holds
     // none).
     Paste { done: (String) -> M }
@@ -2250,7 +2260,9 @@ enum Command<M> {
     // A feeling of the phone's haptic engine (see `haptic`).
     Feel { haptic: Haptic }
     // Opens the system's share sheet (see `share`).
-    Share { text: String, title: String, files: List<SharedFile> }
+    Share { text: String, title: String, files: List<SharedFile>, done: ((Shared) -> M)? }
+    // Whether the share sheet takes files (see `can_share_files`).
+    ShareFiles { done: (Bool) -> M }
     // Keeps `value` as a secret under `key`, reads one and sends `done` of
     // it, or forgets one (see `save_secret`).
     SaveSecret { key: String, value: String }
@@ -2417,9 +2429,21 @@ fun haptic<M>(feel: Haptic) -> Command<M> {
 // copies `text` to the clipboard instead; in a page it uses the browser's
 // share sheet where there is one (`navigator.share`: Safari, Chrome on
 // Android and Windows), else it copies `text`. Browsers open it only in
-// answer to a click or a tap.
-fun share<M>(text: String = "", title: String = "", files: List<SharedFile> = []) -> Command<M> {
-    Command.Share(text, title, files)
+// answer to a click or a tap. `done` is sent which of these it did (see
+// `device`'s `Shared`).
+fun share<M>(
+    text: String = "",
+    title: String = "",
+    files: List<SharedFile> = [],
+    done: ((Shared) -> M)? = none,
+) -> Command<M> {
+    Command.Share(text, title, files, done)
+}
+
+// Whether `share` can send files here: `done(true)` on phones and in
+// browsers whose share sheet takes them, `done(false)` on the desktop.
+fun can_share_files<M>(done: (Bool) -> M) -> Command<M> {
+    Command.ShareFiles(done)
 }
 
 // Keeps `value` as a secret under `key` between runs: a sign-in token, a
@@ -2518,9 +2542,9 @@ fun save_file<M>(name: String, bytes: Bytes, done: (Bool) -> M) -> Command<M> {
 }
 
 // Puts `text` on the system's clipboard (in a page, the browser's, when it
-// allows it).
-fun copy<M>(text: String) -> Command<M> {
-    Command.Copy(text)
+// allows it): `done(true)`, or `done(false)` when it was refused.
+fun copy<M>(text: String, done: ((Bool) -> M)? = none) -> Command<M> {
+    Command.Copy(text, done)
 }
 
 // Reads the clipboard and sends `done` of its text ("" when it holds none,
@@ -3492,7 +3516,32 @@ private fun served<S, M>(test: AppTest<S, M>) -> AppTest<S, M> {
                 step = settle(sofar.app, Step(sofar.state, [Command.Send(done(sofar.now))]))
                 served(sofar.with(state = step.state, run = sofar.run + step.run))
             }
-            Command.Copy { text } => sofar.with(clipboard = text)
+            Command.Copy { text, done } => {
+                copied = sofar.with(clipboard = text)
+                done? {
+                    step = settle(copied.app, Step(copied.state, [Command.Send(done(true))]))
+                    served(copied.with(state = step.state, run = copied.run + step.run))
+                } else {
+                    copied
+                }
+            }
+            // As on the desktop: no share sheet, the text is copied. The
+            // command stays in `run`, for what was shared.
+            Command.Share { text, done, .. } => {
+                asked = sofar.with(run = sofar.run.append(command))
+                copied = if text == "" { asked } else { asked.with(clipboard = text) }
+                what = if text == "" { Shared.Unavailable } else { Shared.Copied }
+                done? {
+                    step = settle(copied.app, Step(copied.state, [Command.Send(done(what))]))
+                    served(copied.with(state = step.state, run = copied.run + step.run))
+                } else {
+                    copied
+                }
+            }
+            Command.ShareFiles { done } => {
+                step = settle(sofar.app, Step(sofar.state, [Command.Send(done(false))]))
+                served(sofar.with(state = step.state, run = sofar.run + step.run))
+            }
             Command.Paste { done } => {
                 step = settle(sofar.app, Step(sofar.state, [Command.Send(done(sofar.clipboard))]))
                 served(sofar.with(state = step.state, run = sofar.run + step.run))
@@ -4320,7 +4369,25 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
                 text = sofar.text + request("save", 0, key, value),
             )
             Command.Remove { key } => sofar.with(text = sofar.text + request("remove", 0, key, ""))
-            Command.Copy { text } => sofar.with(text = sofar.text + request("copy", 0, text, ""))
+            Command.Copy { text, done } => {
+                waiting = sofar.running.waiting.with(at, command)
+                asked = request("copy", done? { at } else { 0 }, text, "")
+                done? {
+                    Requests(
+                        sofar.running.with(waiting = waiting, next_id = at + 1),
+                        sofar.text + asked,
+                    )
+                } else {
+                    sofar.with(text = sofar.text + asked)
+                }
+            }
+            Command.ShareFiles => {
+                waiting = sofar.running.waiting.with(at, command)
+                Requests(
+                    sofar.running.with(waiting = waiting, next_id = at + 1),
+                    sofar.text + request("share_files", at, "", ""),
+                )
+            }
             // (Beside the draw list's: a list may be replaced by the next
             // event's before it is drawn.)
             Command.Quit => sofar.with(text = sofar.text + request("quit", 0, "", ""))
@@ -4358,14 +4425,22 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
             )
             // "share_file" for each file ("name\nkind" and its bytes in
             // base64), then "share": the title and the text.
-            Command.Share { text, title, files } => {
+            Command.Share { text, title, files, done } => {
                 fun file_request(each: SharedFile) -> String {
                     named = "{each.name.replace("\n", " ")}\n{each.kind.replace("\n", " ")}"
                     request("share_file", 0, named, each.bytes.to_base64())
                 }
                 shared = files.map(file_request).join("") +
-                    request("share", 0, title.replace("\n", " "), text)
-                sofar.with(text = sofar.text + shared)
+                    request("share", done? { at } else { 0 }, title.replace("\n", " "), text)
+                waiting = sofar.running.waiting.with(at, command)
+                done? {
+                    Requests(
+                        sofar.running.with(waiting = waiting, next_id = at + 1),
+                        sofar.text + shared,
+                    )
+                } else {
+                    sofar.with(text = sofar.text + shared)
+                }
             }
             Command.SaveSecret { key, value } => sofar.with(
                 text = sofar.text + request("save_secret", 0, key, value),
@@ -4866,6 +4941,24 @@ private fun react_to<S, M>(
             Command.Notifications { done, .. } => done(lines.get(2) ?? "" == "1")
             _ => none
         }
+        // "shared number word", "share_files number 0/1" and "copied number
+        // 0/1": what `share`, `can_share_files` and `copy` asked for.
+        "shared" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.Share { done, .. } => done? {
+                done(shared_as(lines.get(2) ?? ""))
+            } else {
+                none
+            }
+            _ => none
+        }
+        "share_files" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.ShareFiles { done } => done(lines.get(2) ?? "" == "1")
+            _ => none
+        }
+        "copied" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.Copy { done, .. } => done? { done(lines.get(2) ?? "" == "1") } else { none }
+            _ => none
+        }
         // "timer number": an `after` is due.
         "timer" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
             Command.After { milliseconds, message, press } => if press > 0 { none } else { message }
@@ -5141,6 +5234,9 @@ private fun react_to<S, M>(
         kind == "pointer_lock" ||
         kind == "preferences" ||
         kind == "notifications" ||
+        kind == "shared" ||
+        kind == "share_files" ||
+        kind == "copied" ||
         kind == "opened_files" ||
         kind == "saved_file" ||
         kind == "position" ||
@@ -5960,24 +6056,82 @@ fun canvas_with<M>(
     events: DrawingEvents<M>,
 ) -> Html<M> {
     size = Size(width, height)
-    fun paint() -> Int {
+    fun paint(across: Float, down: Float) -> Painted {
         encoded = encode(scene, size)
-        graphics_frame(encoded.numbers, encoded.images, width, height)
+        Painted(graphics_frame(encoded.numbers, encoded.images, width, height))
     }
     fun hear(lines: List<String>, pointing: Pointing<M>) -> Pointed<M> {
-        kind = lines.get(0) ?? ""
-        news = if kind == "held" {
-            press_held(pointing, pointing.presses)
-        } else {
-            pointed(pointing, scene.items, kind, Point(number(lines, 1), number(lines, 2)), size)
-        }
-        news.with(sent = news.sent + events.heard(lines))
+        heard_by(scene, size, events, lines, pointing)
     }
     sizing = "display:block;width:{shown(width)}px;height:{shown(height)}px;touch-action:none"
-    listens = ["pointer", if events.frames() { "frame" }, if events.keys() { "keys" }].join(" ")
     own: List<Attribute<M>> = [
         Attribute.Property("data-width", shown(width)),
         Attribute.Property("data-height", shown(height)),
+    ]
+    canvas_element(own, sizing, classes, id, style, events, paint, hear)
+}
+
+// A drawing as wide as the page gives it room for, in a page: `scene` makes
+// its scene for the size it has, again when that changes. It is
+// `height(width)` high, or as high as CSS says without `height`.
+fun fitted_canvas<M>(
+    scene: (Size) -> Scene<M>,
+    height: ((Float) -> Float)? = none,
+    classes: String = "",
+    id: String = "",
+    style: String = "",
+    events: DrawingEvents<M> = DrawingEvents(),
+) -> Html<M> {
+    fun paint(across: Float, down: Float) -> Painted {
+        tall = height? { height(across) } else { down }
+        encoded = encode(scene(Size(across, tall)), Size(across, tall))
+        Painted(
+            graphics_frame(encoded.numbers, encoded.images, across, tall),
+            height? { tall } else { 0.0 },
+        )
+    }
+    // (The page adds the drawing's size to an event's lines.)
+    fun hear(lines: List<String>, pointing: Pointing<M>) -> Pointed<M> {
+        size = Size(number(lines, 9), number(lines, 10))
+        heard_by(scene(size), size, events, lines, pointing)
+    }
+    own: List<Attribute<M>> = [
+        Attribute.Property("data-fitted", height? { "height" } else { "box" }),
+    ]
+    // (A width in percents alone would let a row be as narrow as the canvas.)
+    sizing = "display:block;width:100vw;max-width:100%;touch-action:none"
+    canvas_element(own, sizing, classes, id, style, events, paint, hear)
+}
+
+// What an event's lines do to a drawing in a page.
+private fun heard_by<M>(
+    scene: Scene<M>,
+    size: Size,
+    events: DrawingEvents<M>,
+    lines: List<String>,
+    pointing: Pointing<M>,
+) -> Pointed<M> {
+    kind = lines.get(0) ?? ""
+    news = if kind == "held" {
+        press_held(pointing, pointing.presses)
+    } else {
+        pointed(pointing, scene.items, kind, Point(number(lines, 1), number(lines, 2)), size)
+    }
+    news.with(sent = news.sent + events.heard(lines))
+}
+
+private fun canvas_element<M>(
+    sized: List<Attribute<M>>,
+    sizing: String,
+    classes: String,
+    id: String,
+    style: String,
+    events: DrawingEvents<M>,
+    paint: (Float, Float) -> Painted,
+    hear: (List<String>, Pointing<M>) -> Pointed<M>,
+) -> Html<M> {
+    listens = ["pointer", if events.frames() { "frame" }, if events.keys() { "keys" }].join(" ")
+    own: List<Attribute<M>> = [
         Attribute.Property("style", if style == "" { sizing } else { sizing + ";" + style }),
         if classes != "" { Attribute.Property("class", classes) },
         if id != "" { Attribute.Property("id", id) },
@@ -5986,7 +6140,7 @@ fun canvas_with<M>(
         Attribute.Event("draw", Handler.Draw(paint)),
         Attribute.Event("hear", Handler.Hear(hear)),
     ]
-    Html.Element("canvas", own, [])
+    Html.Element("canvas", sized + own, [])
 }
 
 // ----- Scenes as text ------------------------------------------------------------

@@ -1,0 +1,37 @@
+from ui import App, Ui, Step, Style, column, row, text, fitted_drawing
+from graphics import scene, circle, Scene, Size
+
+enum Msg {
+    Hit { width: Float }
+}
+
+fun dot(size: Size) -> Scene<Msg> {
+    scene {
+        circle(size.width / 2.0, size.height / 2.0, 5.0, on_click = Msg.Hit(size.width))
+    }
+}
+
+fun half(width: Float) -> Float {
+    width / 2.0
+}
+
+fun view(hit: Float) -> Ui<Msg> {
+    column(padding = 20) {
+        text("hit {hit}")
+        fitted_drawing(dot, height = half)
+        row(gap = 10) {
+            fitted_drawing(dot, style = Style(grow = 1, height = 50))
+            fitted_drawing(dot, style = Style(grow = 2, height = 50))
+        }
+    }
+}
+
+fun update(hit: Float, msg: Msg) -> Step<Float, Msg> {
+    match msg {
+        Msg.Hit { width } => Step(width)
+    }
+}
+
+window = App(0.0, view, update).test().window(340.0, 420.0)
+
+print(window.tap(170.0, 119.0).text())

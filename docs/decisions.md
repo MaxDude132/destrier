@@ -207,5 +207,14 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Fog, glow, metalness and roughness, filmic tone, spots, 3D lines and sprites are all asked for: scenes without them look as before | 2026-12-22 | [item 317](spec-questions.md#item-317) |
 | `+` on lists adds in place when nothing else holds the left one; `instances` draws one solid at many places | 2026-12-22 | [item 318](spec-questions.md#item-318) |
 | The arms of enum variants that a program never makes are left out of it, so a page without drawings has no drawing engine | 2026-12-22 | [item 319](spec-questions.md#item-319) |
+| Dividing by what works out to a number other than zero, or by `x.maximum(1)`, cannot fail; functions with default parameters can be passed as functions | 2026-12-22 | [item 320](spec-questions.md#item-320) |
+| `option(..., heading = "Details")` groups a command line's options in the help | 2026-12-22 | [item 321](spec-questions.md#item-321) |
+| `choice(look = ChoiceLook.Buttons)`, `Style.window_height` and `short`, `Theme.fonts` | 2026-12-22 | [item 322](spec-questions.md#item-322) |
+| `fitted_drawing` is given its width; a page draws a drawing again only when it changed and shows | 2026-12-22 | [item 323](spec-questions.md#item-323) |
+| A window lays itself out once for each event | 2026-12-22 | [item 324](spec-questions.md#item-324) |
+| `Location.origin`; `share` tells what it did; `copy_text` and `can_share_files` | 2026-12-22 | [item 325](spec-questions.md#item-325) |
+| `encode` writes samples as FLAC or WAV; `sound_role` says sound is what an app is for | 2026-12-22 | [item 326](spec-questions.md#item-326) |
+| Served files are packed ahead with gzip, answered with a 304 when unchanged, and kept as `cache_control` says | 2026-12-22 | [item 327](spec-questions.md#item-327) |
+| Homebrew's SDL3 and wgpu-native are found on a Mac | 2026-12-22 | [item 328](spec-questions.md#item-328) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.
