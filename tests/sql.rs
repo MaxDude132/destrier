@@ -1949,7 +1949,8 @@ fn vector_index_follows_other_programs(kind: &str, location: &str, reset: Option
         &format!(
             "{declaration}fun run() -> Unit ! SqlError {{\n    \
              Doc.create(\"x\", [1.0, 0.0, 0.0])!\n    Doc.create(\"y\", [0.0, 1.0, 0.5])!\n    \
-             print(nearest()!)\n    sleep(Duration.of_milliseconds(2000))\n    \
+             print(nearest()!)\n    eprint(\"searched\")\n    \
+             sleep(Duration.of_milliseconds(5000))\n    \
              print(nearest()!)\n}}\n\nrun()!\n"
         ),
     );
@@ -1970,25 +1971,34 @@ fn vector_index_follows_other_programs(kind: &str, location: &str, reset: Option
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let started = Command::new(&searcher)
+    let mut started = Command::new(&searcher)
         .current_dir(&work)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("the searcher runs");
-    std::thread::sleep(std::time::Duration::from_millis(1000));
+    // The other program writes once the searcher says that it has made
+    // its first search (on its error output, which is not held back when
+    // piped), not after a fixed wait: a slow machine may take longer than
+    // that to connect. The searcher sleeps meanwhile.
+    use std::io::{BufRead, Read};
+    let mut said = std::io::BufReader::new(started.stderr.take().expect("its error output"));
+    let mut first = String::new();
+    said.read_line(&mut first).expect("the first search");
+    assert_eq!(first.trim(), "searched", "on {kind}");
     let written = run(&work, &writer, 1);
     assert!(
         written.status.success(),
         "the writer on {kind}:\n{}",
         String::from_utf8_lossy(&written.stderr)
     );
+    let mut problems = String::new();
+    let _ = said.read_to_string(&mut problems);
     let output = started.wait_with_output().expect("the searcher ends");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stdout).replace('\r', ""),
         "y\nz\n",
-        "on {kind}:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        "on {kind}:\n{problems}"
     );
     let _ = std::fs::remove_dir_all(&work);
 }
