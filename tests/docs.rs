@@ -29,6 +29,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug, PartialEq)]
 enum Expect {
@@ -57,8 +59,8 @@ fn main() {
     documents.sort();
 
     let network = std::env::var_os("DESTRIER_DOCS_NETWORK").is_some();
-    let (mut passed, mut skipped) = (0, 0);
-    let mut failures = Vec::new();
+    let mut skipped = 0;
+    let mut to_run = Vec::new();
     for document in &documents {
         let name = document
             .strip_prefix(root)
@@ -78,18 +80,53 @@ fn main() {
                 println!("skipped {label} (network)");
                 continue;
             }
-            match run(&snippet) {
-                Ok(()) => {
-                    passed += 1;
-                    println!("ok      {label}");
-                }
-                Err(message) => {
-                    println!("FAILED  {label}");
-                    failures.push((label, message));
-                }
-            }
+            to_run.push((label, snippet));
         }
     }
+
+    // One worker per core, each taking the next program from the list. The
+    // programs that write under /tmp or listen on a port, where two of them
+    // may use the same one, run one after another on a lane of their own.
+    let (alone, together): (Vec<_>, Vec<_>) = to_run
+        .into_iter()
+        .partition(|(_, snippet)| shares_something(snippet));
+    let workers = std::thread::available_parallelism().map_or(1, |count| count.get());
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::new());
+    let report = |label: &String, snippet: &Snippet| {
+        let result = run(label, snippet);
+        match &result {
+            Ok(()) => println!("ok      {label}"),
+            Err(_) => println!("FAILED  {label}"),
+        }
+        results
+            .lock()
+            .expect("no worker panicked")
+            .push((label.clone(), result));
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for (label, snippet) in &alone {
+                report(label, snippet);
+            }
+        });
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while let Some((label, snippet)) =
+                    together.get(next.fetch_add(1, Ordering::Relaxed))
+                {
+                    report(label, snippet);
+                }
+            });
+        }
+    });
+    let mut results = results.into_inner().expect("no worker panicked");
+    results.sort_by(|left, right| left.0.cmp(&right.0));
+    let passed = results.iter().filter(|(_, result)| result.is_ok()).count();
+    let failures: Vec<(String, String)> = results
+        .into_iter()
+        .filter_map(|(label, result)| result.err().map(|message| (label, message)))
+        .collect();
 
     for (label, message) in &failures {
         println!("\n---- {label} ----\n{message}");
@@ -101,6 +138,12 @@ fn main() {
     if !failures.is_empty() {
         std::process::exit(1);
     }
+}
+
+/// Whether a program may use something another one uses at the same time.
+fn shares_something(snippet: &Snippet) -> bool {
+    snippet.expect != Expect::Checks
+        && (snippet.code.contains("/tmp") || snippet.code.contains(".serve("))
 }
 
 fn collect(directory: &Path, documents: &mut Vec<PathBuf>) {
@@ -191,11 +234,11 @@ fn after_program_text(line: &str) -> bool {
     line.ends_with(':') && line.len() < 80
 }
 
-fn run(snippet: &Snippet) -> Result<(), String> {
+fn run(label: &str, snippet: &Snippet) -> Result<(), String> {
     let folder = std::env::temp_dir().join(format!(
         "destrier-docs-{}-{}",
         std::process::id(),
-        snippet.line
+        label.replace(['/', '\\', ':', '.'], "-")
     ));
     let _ = std::fs::remove_dir_all(&folder);
     for kind in ["images", "models", "sounds"] {

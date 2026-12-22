@@ -31,6 +31,44 @@ fun size(total: Int, text: String) -> Int {
     total + text.length()
 }
 
+fun chained(total: Int, n: Int) -> Int {
+    total + n * n - n % 3 + 1
+}
+
+fun around(total: Int, n: Int) -> Int {
+    n + (total - 2 * n) + n * n
+}
+
+fun some(total: Int, n: Int) -> Int {
+    if n % 3 == 0 {
+        total + n
+    } else if n % 3 == 1 {
+        double = n * 2
+        total - double
+    } else {
+        total
+    }
+}
+
+fun matched(total: Int, n: Int) -> Int {
+    match n % 4 {
+        0 => total
+        1 => total + 10
+        rest if rest == 2 => total - n
+        _ => 5 + total
+    }
+}
+
+// Multiplies on one branch and adds on the other: folds in order.
+fun either(total: Int, n: Int) -> Int {
+    if n % 2 == 0 { total + n } else { total * 3 % 1000003 }
+}
+
+// The value taken from holds the total on its right: folds in order.
+fun flipped(total: Int, n: Int) -> Int {
+    n - total
+}
+
 // Reads `total` twice: folds in order.
 fun mixed(total: Int, n: Int) -> Int {
     total + total % 3 + n
@@ -68,3 +106,9 @@ print(["a", "bb", "ccc", "dddd"].fold(0, size))
 print((0..30).fold(0, mixed))
 print((9223372036854775800..9223372036854775810).fold(0, cube))
 print((0..3).fold(0, noisy))
+print((0..500000).fold(0, chained))
+print((0..500000).fold(9, around))
+print((0..500000).fold(1, some))
+print((0..500000).fold(0, matched))
+print((0..200000).fold(0, either))
+print((0..200001).fold(4, flipped))

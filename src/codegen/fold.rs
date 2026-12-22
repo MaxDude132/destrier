@@ -21,12 +21,14 @@
 //! - its function is a named function, or a local one, that the dependency
 //!   graph found acts on no target (it prints nothing, writes nothing, ...),
 //!   so calling it on items out of order cannot be seen;
-//! - the function's body is `total + value`, `value + total`,
-//!   `total - value`, `total * value` or `value * total`, where `total` is
-//!   its first parameter and appears nowhere else, after any statements
-//!   that do not read `total`; and nothing in it leaves the function
-//!   (`?`, `!`, `return`, `fail`). `total - value` folds each part from `0`
-//!   and adds the parts' totals, which are negative.
+//! - the function's body is `total` with values added to it or taken from
+//!   it (`total + value`, `value + total`, `total + a - b`), or multiplied
+//!   by it, where `total` is its first parameter and appears nowhere else,
+//!   after any statements that do not read `total`; or an `if` or `match`
+//!   whose branches all are, `total` as it is included (`if n > 0 { total +
+//!   n } else { total }`); and nothing in it leaves the function (`?`, `!`,
+//!   `return`, `fail`). `total - value` folds each part from `0` and adds
+//!   the parts' totals, which are negative.
 //!
 //! Each part's calls catch their own panic, and the panic of the first part
 //! that panicked is raised once all parts are done: the panic of the first
@@ -43,7 +45,7 @@ use super::{Generator, Result, Returns, Value};
 use crate::syntax::*;
 use inkwell::IntPredicate;
 use inkwell::module::Linkage;
-use inkwell::values::{BasicValueEnum, IntValue, PointerValue};
+use inkwell::values::{BasicValueEnum, FunctionValue, IntValue, PointerValue};
 
 /// What a cut fold goes over.
 pub(super) enum SplitSource<'ctx> {
@@ -95,46 +97,9 @@ impl<'ctx> Generator<'ctx, '_> {
         let Parameter::Named { name: total, .. } = &declaration.parameters[skipped] else {
             return None;
         };
-        let total = &total.name;
-        let (last, before) = declaration.body.statements.split_last()?;
-        for statement in before {
-            let (Statement::Binding { value, .. } | Statement::Expression(value)) = statement
-            else {
-                return None;
-            };
-            if mentions(value, total) || super::parallel::may_leave(value) {
-                return None;
-            }
-        }
-        let Statement::Expression(result) = last else {
-            return None;
-        };
-        let ExpressionKind::Binary {
-            operator,
-            left,
-            right,
-        } = &result.kind
-        else {
-            return None;
-        };
-        let is_total =
-            |side: &Expression| matches!(&side.kind, ExpressionKind::Name(n) if n == total);
-        let value = match operator {
-            BinaryOperator::Add | BinaryOperator::Multiply if is_total(right) => left,
-            BinaryOperator::Add | BinaryOperator::Multiply | BinaryOperator::Subtract
-                if is_total(left) =>
-            {
-                right
-            }
-            _ => return None,
-        };
-        if mentions(value, total) || super::parallel::may_leave(value) {
-            return None;
-        }
-        Some(match operator {
-            BinaryOperator::Multiply => BinaryOperator::Multiply,
-            _ => BinaryOperator::Add,
-        })
+        [BinaryOperator::Add, BinaryOperator::Multiply]
+            .into_iter()
+            .find(|operator| block_adds_up(&declaration.body, &total.name, *operator))
     }
 
     /// Asks the runtime whether to cut the fold, and when it says so, folds
@@ -147,6 +112,7 @@ impl<'ctx> Generator<'ctx, '_> {
         operator: BinaryOperator,
         source: &SplitSource<'ctx>,
         closure: PointerValue<'ctx>,
+        known: Option<(FunctionValue<'ctx>, bool)>,
         function_type: &FunctionType,
         slot: PointerValue<'ctx>,
     ) -> Result<inkwell::basic_block::BasicBlock<'ctx>> {
@@ -238,7 +204,7 @@ impl<'ctx> Generator<'ctx, '_> {
             self.builder.build_store(field, value)?;
         }
         let chunk =
-            self.fold_chunk_function(source, closure, function_type, operator, frame_type)?;
+            self.fold_chunk_function(source, closure, known, function_type, operator, frame_type)?;
         let info = self.type_info(&CType::Int)?;
         let partials = self
             .call_runtime_value(
@@ -304,6 +270,7 @@ impl<'ctx> Generator<'ctx, '_> {
         &mut self,
         source: &SplitSource<'ctx>,
         closure: PointerValue<'ctx>,
+        known: Option<(FunctionValue<'ctx>, bool)>,
         function_type: &FunctionType,
         operator: BinaryOperator,
         frame_type: inkwell::types::StructType<'ctx>,
@@ -388,7 +355,9 @@ impl<'ctx> Generator<'ctx, '_> {
             let item: BasicValueEnum<'ctx> = match source {
                 SplitSource::List { element, .. } => {
                     let item = this.load_element(list, element, index_value)?;
-                    this.retain(item, element)?;
+                    if !known.is_some_and(|(_, lends)| lends) {
+                        this.retain(item, element)?;
+                    }
                     item
                 }
                 SplitSource::Range { .. } => {
@@ -405,8 +374,12 @@ impl<'ctx> Generator<'ctx, '_> {
                     )?
                 }
             };
-            let next =
-                this.call_closure(closure, function_type, &[total.as_basic_value(), item])?;
+            let next = this.call_closure_code(
+                closure,
+                known.map(|(code, _)| code),
+                function_type,
+                &[total.as_basic_value(), item],
+            )?;
             let following =
                 this.builder
                     .build_int_add(index_value, i64_type.const_int(1, false), "")?;
@@ -421,6 +394,81 @@ impl<'ctx> Generator<'ctx, '_> {
         })?;
         let _: () = result;
         Ok(function)
+    }
+}
+
+/// Whether the block's value is `total` with values that do not read it added
+/// to it (or taken from it), or for `Multiply`, multiplied by it.
+fn block_adds_up(block: &Block, total: &str, operator: BinaryOperator) -> bool {
+    let Some((Statement::Expression(last), before)) = block.statements.split_last() else {
+        return false;
+    };
+    before.iter().all(|statement| match statement {
+        Statement::Binding { name, value, .. } => name.name != total && stands_apart(value, total),
+        Statement::Expression(value) => stands_apart(value, total),
+        Statement::Function(_) => false,
+    }) && adds_up(last, total, operator)
+}
+
+/// `block_adds_up` for an expression.
+fn adds_up(expression: &Expression, total: &str, operator: BinaryOperator) -> bool {
+    match &expression.kind {
+        ExpressionKind::Name(name) => name == total,
+        ExpressionKind::Binary {
+            operator: used,
+            left,
+            right,
+        } => {
+            let from_left = adds_up(left, total, operator) && stands_apart(right, total);
+            if *used == BinaryOperator::Subtract {
+                operator == BinaryOperator::Add && from_left
+            } else {
+                *used == operator
+                    && (from_left || stands_apart(left, total) && adds_up(right, total, operator))
+            }
+        }
+        ExpressionKind::Block(block) => block_adds_up(block, total, operator),
+        ExpressionKind::If {
+            condition,
+            then_block,
+            else_branch: Some(other),
+        } => {
+            stands_apart(condition, total)
+                && block_adds_up(then_block, total, operator)
+                && adds_up(other, total, operator)
+        }
+        ExpressionKind::Match { subject, arms } => {
+            stands_apart(subject, total)
+                && arms.iter().all(|arm| {
+                    !binds(&arm.pattern, total)
+                        && arm
+                            .guard
+                            .as_ref()
+                            .is_none_or(|guard| stands_apart(guard, total))
+                        && adds_up(&arm.body, total, operator)
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Whether an expression neither reads the total nor leaves the function.
+fn stands_apart(expression: &Expression, total: &str) -> bool {
+    !mentions(expression, total) && !super::parallel::may_leave(expression)
+}
+
+/// Whether a pattern binds `name`.
+fn binds(pattern: &Pattern, name: &str) -> bool {
+    match &pattern.kind {
+        PatternKind::Binding(bound) => bound == name,
+        PatternKind::Failure(inner) => binds(inner, name),
+        PatternKind::Destructure { fields, .. } => {
+            fields.iter().any(|field| match &field.pattern {
+                Some(inner) => binds(inner, name),
+                None => field.name.name == name,
+            })
+        }
+        _ => false,
     }
 }
 

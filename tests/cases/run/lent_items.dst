@@ -1,0 +1,89 @@
+// Functions given to `fold`, `map` and `filter` borrow the items the list
+// holds (spec item 291): kept, returned, replaced or thrown away, each item
+// is counted right (a leak or an item freed too early fails this case).
+class Entry {
+    name: String
+    values: List<Int>
+}
+
+fun entry(n: Int) -> Entry {
+    Entry("entry {n}", [n, n + 1])
+}
+
+// Keeps every item it is given.
+fun kept(entries: List<Entry>, suffix: String) -> List<Entry> {
+    fun keep(found: List<Entry>, item: Entry) -> List<Entry> {
+        if item.name.ends_with(suffix) { found } else { found.append(item) }
+    }
+    none_yet: List<Entry> = []
+    entries.fold(none_yet, keep)
+}
+
+// Returns the item itself as the total.
+fun longest(entries: List<Entry>, first: Entry) -> Entry {
+    fun longer(best: Entry, item: Entry) -> Entry {
+        if item.name.length() > best.name.length() { item } else { best }
+    }
+    entries.fold(first, longer)
+}
+
+// Changes the item: the list's own stays as it was.
+fun renamed(entries: List<Entry>, mark: String) -> List<Entry> {
+    fun rename(item: Entry) -> Entry {
+        item.with(name = "{mark}{item.name}", values = item.values.append(0))
+    }
+    entries.map(rename)
+}
+
+fun names(entries: List<Entry>, mark: String) -> List<String> {
+    fun name(item: Entry) -> String {
+        if item.values.length() > 2 { "{item.name}{mark}" } else { item.name }
+    }
+    entries.map(name)
+}
+
+fun without(entries: List<Entry>, name: String) -> List<Entry> {
+    fun other(item: Entry) -> Bool {
+        item.name != name
+    }
+    entries.filter(other)
+}
+
+fun joined(words: List<String>, between: String) -> String {
+    fun add(text: String, word: String) -> String {
+        "{text}{between}{word}"
+    }
+    words.fold("", add)
+}
+
+// A list made for the call, freed by it.
+fun made(count: Int, mark: String) -> List<String> {
+    fun marked(text: String) -> String {
+        "{mark}{text}"
+    }
+    (0..count).map(entry).to_list().map(name_of).map(marked)
+}
+
+fun name_of(item: Entry) -> String {
+    item.name
+}
+
+entries = (0..12).map(entry).to_list()
+print(names(kept(entries, "1"), "!"))
+print(longest(entries, entry(3)).name)
+print(names(renamed(entries, "new "), "!").first() ?? "")
+print(entries.map(name_of))
+print(without(entries, "entry 4").length())
+print(joined(entries.map(name_of), ", "))
+print(made(3, "> "))
+big = (0..20000).map(entry).to_list()
+print(names(renamed(big, "x"), "y").map(name_length).fold(0, sum))
+print(without(big, "entry 7").length() + kept(big, "9").length())
+
+fun name_length(text: String) -> Int {
+    text.length()
+}
+
+fun sum(total: Int, n: Int) -> Int {
+    total + n
+}

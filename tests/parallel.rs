@@ -134,13 +134,16 @@ fn programs_give_the_same_output_with_any_number_of_threads() {
     });
 }
 
-/// Builds one run case and runs it `runs` times with each thread count.
+/// Builds one run case and runs it `runs` times with each thread count. A
+/// program that takes long (most of them wait, on `sleep` or on another
+/// program) runs with the four thread counts side by side, each in a folder
+/// of its own, unless it names files under /tmp.
 fn stress(case: &Path, work: &Work, runs: usize) {
     let expected_output = std::fs::read_to_string(case.with_extension("output"))
         .expect("every run case has an .output file");
     let expected_errors = std::fs::read_to_string(case.with_extension("errors")).ok();
     let executable = build(case, work);
-    for threads in [1, 2, 4, 8] {
+    let repeat = |threads: usize, work: &Work| {
         for attempt in 0..runs {
             let result = run(&executable, work, threads, false);
             let context = format!(
@@ -166,6 +169,23 @@ fn stress(case: &Path, work: &Work, runs: usize) {
                     result.stderr
                 ),
             }
+        }
+    };
+    let counts = [1, 2, 4, 8];
+    let started = std::time::Instant::now();
+    run(&executable, work, 1, false);
+    let long = started.elapsed() > std::time::Duration::from_millis(200);
+    let shares_files = std::fs::read_to_string(case).is_ok_and(|source| source.contains("/tmp"));
+    if long && !shares_files {
+        std::thread::scope(|scope| {
+            for threads in counts {
+                let repeat = &repeat;
+                scope.spawn(move || repeat(threads, &Work::new("stress-long")));
+            }
+        });
+    } else {
+        for threads in counts {
+            repeat(threads, work);
         }
     }
 }
