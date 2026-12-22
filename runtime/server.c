@@ -3276,6 +3276,10 @@ static const char *web_status_reason(int status) {
     }
 }
 
+// While a page's route is answered: the answer depends on the request's
+// `Accept` (see web_page_route), which its `vary` then says.
+static _Thread_local bool web_vary_accept = false;
+
 // Answers a request for a path of the page with its HTML rendered now, with
 // `status` unless the rendering set its own (`status(404)`, or a redirect
 // after `go`/`replace`). Gives the status sent, or 0, having sent nothing,
@@ -3381,7 +3385,11 @@ static int web_page(WebConnection *connection, WebRequest *request, bool keep_al
     }
     free(location.bytes);
     // The render follows the visitor's language (see web_render).
-    web_add(&reply, "vary: accept-language, cookie\r\n", 31);
+    if (web_vary_accept) {
+        web_add(&reply, "vary: accept, accept-language, cookie\r\n", 39);
+    } else {
+        web_add(&reply, "vary: accept-language, cookie\r\n", 31);
+    }
     web_add_common_headers(&reply, keep_alive);
     web_add(&reply, "\r\n", 2);
     bool sent = web_send_text(connection, &reply);
@@ -3400,6 +3408,9 @@ static void web_send_embedded(WebConnection *connection, const WebEmbedded *embe
                    "HTTP/1.1 %d %s\r\ncontent-type: text/html; charset=utf-8\r\n"
                    "content-length: %lld\r\ncache-control: no-cache\r\n",
                    status, status == 200 ? "OK" : "Not Found", (long long)embedded->length);
+    if (web_vary_accept) {
+        web_add(&head, "vary: accept\r\n", 14);
+    }
     web_add_common_headers(&head, keep_alive);
     web_add(&head, "\r\n", 2);
     bool sent = web_send_text(connection, &head);
@@ -3411,6 +3422,73 @@ static void web_send_embedded(WebConnection *connection, const WebEmbedded *embe
 
 static bool web_path_fits(const char *pattern, const char *path);
 
+// Whether a client sending this `Accept` header takes HTML: 2 when it
+// names `text/html`, 1 when it takes it without naming it (no header,
+// `*/*`, `text/*`), 0 when it does not (other types only, or `q=0`). The
+// most exact range that fits decides, as HTTP says; names in any case.
+static int web_accepts_html(const char *accept) {
+    if (accept == NULL) {
+        return 1;
+    }
+    // How exact the best range seen is (3 `text/html`, 2 `text/*`, 1
+    // `*/*`), and whether it has a `q` above 0.
+    int exact = 0;
+    bool wanted = false;
+    const char *at = accept;
+    while (*at != '\0') {
+        while (*at == ' ' || *at == '\t' || *at == ',') {
+            at++;
+        }
+        const char *end = at;
+        while (*end != '\0' && *end != ',') {
+            end++;
+        }
+        const char *name_end = at;
+        while (name_end < end && *name_end != ';' && *name_end != ' ' && *name_end != '\t') {
+            name_end++;
+        }
+        size_t length = (size_t)(name_end - at);
+        int fits = 0;
+        if (length == 9 && strncasecmp(at, "text/html", 9) == 0) {
+            fits = 3;
+        } else if (length == 6 && strncasecmp(at, "text/*", 6) == 0) {
+            fits = 2;
+        } else if (length == 3 && memcmp(at, "*/*", 3) == 0) {
+            fits = 1;
+        }
+        if (fits > exact) {
+            // Its `q` (1 when it has none): zero refuses the type.
+            bool positive = true;
+            for (const char *part = name_end; part < end; part++) {
+                if (*part != ';') {
+                    continue;
+                }
+                const char *value = part + 1;
+                while (value < end && (*value == ' ' || *value == '\t')) {
+                    value++;
+                }
+                if (end - value >= 2 && (value[0] == 'q' || value[0] == 'Q') && value[1] == '=') {
+                    positive = false;
+                    for (const char *digit = value + 2; digit < end && *digit != ';'; digit++) {
+                        if (*digit >= '1' && *digit <= '9') {
+                            positive = true;
+                        }
+                    }
+                    break;
+                }
+            }
+            exact = fits;
+            wanted = positive;
+        }
+        at = end;
+    }
+    if (!wanted) {
+        return 0;
+    }
+    return exact == 3 ? 2 : 1;
+}
+
+
 // For a page with routes (`@app.route(path)`), the page itself answers a
 // browser's GET that no route of the server answered: with 200 at the
 // paths of its routes (a deep link: `/blog/hello`), else with 404, its
@@ -3421,8 +3499,8 @@ static int web_page_route(WebConnection *connection, WebRequest *request, bool k
     if (strcmp(request->method, "GET") != 0 && strcmp(request->method, "HEAD") != 0) {
         return 0;
     }
-    const char *accept = web_header(request, "accept");
-    if (accept == NULL || strstr(accept, "text/html") == NULL) {
+    int taken = web_accepts_html(web_header(request, "accept"));
+    if (taken == 0) {
         return 0;
     }
     const WebEmbedded *routes = web_embedded("!routes");
@@ -3462,11 +3540,19 @@ static int web_page_route(WebConnection *connection, WebRequest *request, bool k
         at = line_end + 1;
     }
     free(path);
+    // A path of no route of the page: its "not found" view only for a
+    // client that asks for HTML by name (a `fetch` to a mistyped API path
+    // gets the server's JSON 404, not a page).
+    if (status == 404 && taken < 2) {
+        return 0;
+    }
+    web_vary_accept = true;
     int sent = web_page(connection, request, keep_alive, status);
     if (sent == 0) {
         web_send_embedded(connection, page, status, keep_alive);
         sent = status;
     }
+    web_vary_accept = false;
     return sent;
 }
 
@@ -4433,6 +4519,16 @@ static int web_answer_request(WebConnection *connection, WebRequest *request, bo
         }
         if (page_status != 0) {
             status = page_status;
+        } else if (call.status == 404 && web_embedded("!routes") != NULL &&
+                   (strcmp(request->method, "GET") == 0 || strcmp(request->method, "HEAD") == 0)) {
+            // Another `Accept` might have got the page (web_page_route):
+            // a cache must not give this answer to a browser.
+            WebHead head;
+            web_head_start(&head, call.status, call.reason->bytes, (size_t)call.reason->length);
+            web_head_map(&head, call.headers->root, value_offset(call.headers->key_type));
+            web_head_header(&head, "vary", 4, "accept", 6);
+            status = web_head_send(connection, &head, call.body->bytes,
+                                   (size_t)call.body->length, *keep_alive);
         } else {
             status = web_send_reply(connection, &call, *keep_alive);
         }

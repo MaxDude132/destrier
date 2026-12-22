@@ -1603,14 +1603,67 @@ fn a_server_serves_a_page_with_routes_at_each_route() {
     let (status, body) = get_html(port, "/nowhere/at/all");
     assert!(status.contains("404"), "{status}");
     assert!(bare(&String::from_utf8_lossy(&body)).contains("routes.wasm"));
-    // The server's own routes come first, and clients that don't ask for
-    // HTML get the server's answers.
+    // The server's own routes come first.
     let (status, body) = get_html(port, "/api/hello");
     assert!(status.contains("200"), "{status}");
     assert_eq!(body, b"hi");
-    let (status, _, body) = get(port, "/blog/hello");
-    assert!(status.contains("404"), "{status}");
-    assert!(bare(&String::from_utf8_lossy(&body)).contains("detail"));
+    // A page's route is answered unless the client refuses HTML: with no
+    // `Accept` header (link previews, monitors), `*/*` (curl), `text/*`,
+    // and `text/html` in any case.
+    let accepting = |path: &str, accept: &str| {
+        let line = if accept.is_empty() {
+            String::new()
+        } else {
+            format!("accept: {accept}\r\n")
+        };
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the server accepts");
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nhost: localhost\r\n{line}connection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).unwrap();
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        let (head, body) = answer.split_once("\r\n\r\n").expect("a head");
+        (head.to_lowercase(), body.to_string())
+    };
+    for accept in [
+        "",
+        "*/*",
+        "text/*",
+        "TEXT/HTML",
+        "application/xhtml+xml,*/*;q=0.8",
+        "application/json;q=0.9, text/html; q=0.1",
+    ] {
+        let (head, body) = accepting("/blog/hello", accept);
+        assert!(head.starts_with("http/1.1 200"), "`{accept}`: {head}");
+        assert!(body.contains("routes.wasm"), "`{accept}`");
+        assert!(
+            head.contains("vary: accept, accept-language, cookie"),
+            "`{accept}`: {head}"
+        );
+    }
+    // One that takes only other types, or refuses HTML (`q=0`), gets the
+    // server's answer, which says that it depends on `Accept`.
+    for accept in [
+        "application/json",
+        "application/json, text/html;q=0",
+        "text/html;q=0.0, */*",
+        "image/*, */*;q=0",
+    ] {
+        let (head, body) = accepting("/blog/hello", accept);
+        assert!(head.starts_with("http/1.1 404"), "`{accept}`: {head}");
+        assert!(body.contains("detail"), "`{accept}`: {body}");
+        assert!(head.contains("vary: accept\r\n"), "`{accept}`: {head}");
+    }
+    // A path of no route: the page's view for unknown URLs only for a
+    // client naming HTML; a `fetch` gets the JSON 404.
+    for accept in ["", "*/*", "text/*"] {
+        let (head, body) = accepting("/nowhere/at/all", accept);
+        assert!(head.starts_with("http/1.1 404"), "`{accept}`: {head}");
+        assert!(body.contains("detail"), "`{accept}`: {body}");
+    }
     let (status, _, _) = get(port, "/!routes");
     assert!(status.contains("404"), "{status}");
     let _ = child.kill();
