@@ -1,0 +1,20 @@
+from cli import parse_arguments
+
+class Point {
+    x: Int
+}
+
+class Options {
+    tempo: Int = 120
+    origin: Point
+}
+
+class Flags {
+    flags: List<Bool>
+    arguments: List<Int>
+}
+
+print(parse_arguments<Options>(["--tempo", "90"]) is Failure(_))
+print(parse_arguments<Flags>([]) is Failure(_))
+print(parse_arguments<Int>([]) is Failure(_))
+print(parse_arguments(["--tempo", "90"]))

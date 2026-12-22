@@ -23,7 +23,9 @@ use crate::parser;
 use crate::source::{SourceFile, SourceMap, Span};
 use crate::stable::{HashMap, HashSet};
 use crate::syntax::*;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// Declarations every program has, written in Destrier. They keep their
 /// plain names, like the entry script's.
@@ -41,10 +43,11 @@ pub const BUILT_IN_NAMES: [&str; 4] = ["Pair", "Pointer", "ForeignError", "TextE
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 29] = [
+const LIBRARY: [(&str, &str); 31] = [
     ("admin", include_str!("../library/admin.dst")),
     ("bignum", include_str!("../library/bignum.dst")),
     ("browser", include_str!("../library/browser.dst")),
+    ("cli", include_str!("../library/cli.dst")),
     ("device", include_str!("../library/device.dst")),
     ("files", include_str!("../library/files.dst")),
     ("graphics", include_str!("../library/graphics.dst")),
@@ -55,6 +58,7 @@ const LIBRARY: [(&str, &str); 29] = [
     ("json", include_str!("../library/json.dst")),
     ("log", include_str!("../library/log.dst")),
     ("mail", include_str!("../library/mail.dst")),
+    ("midi", include_str!("../library/midi.dst")),
     ("oauth", include_str!("../library/oauth.dst")),
     ("path", include_str!("../library/path.dst")),
     ("push", include_str!("../library/push.dst")),
@@ -1264,8 +1268,27 @@ fn load_options(
     // stay the program's.
     let mut items = Vec::new();
     let mut private = Vec::new();
+    // The top-level functions of every file that take nothing, by their
+    // full names, and the calls of them: one that is a plain value is
+    // written as that value (see `constants`).
+    let plain: Rc<HashSet<String>> = Rc::new(
+        modules
+            .iter()
+            .flat_map(|module| {
+                module.program.items.iter().filter_map(|item| match item {
+                    Item::Function(function) if function.parameters.is_empty() => {
+                        Some(module.full_name(&function.name.name))
+                    }
+                    _ => None,
+                })
+            })
+            .collect(),
+    );
+    let plain_calls: Rc<RefCell<HashMap<Span, String>>> = Rc::default();
     for (module, names) in modules.into_iter().zip(renames) {
         let mut renamer = Renamer {
+            plain: plain.clone(),
+            plain_calls: plain_calls.clone(),
             names,
             locals: Vec::new(),
             type_parameters: Vec::new(),
@@ -1305,6 +1328,7 @@ fn load_options(
     if !diagnostics.is_empty() {
         return Err((diagnostics, sources));
     }
+    crate::constants::settle(&mut items, &plain_calls.borrow());
     let listed_tables = move_listed_tables(&mut items);
     // The built-in declarations written in Destrier, after the program's own.
     let base = sources.end() + 1;
@@ -2087,6 +2111,10 @@ fn statement_span(statement: &Statement) -> Span {
 /// Rewrites one file's names to their full names, leaving local bindings
 /// and type parameters alone.
 struct Renamer {
+    /// The full names of the top-level functions that take nothing.
+    plain: Rc<HashSet<String>>,
+    /// The calls of those, without arguments, by their span.
+    plain_calls: Rc<RefCell<HashMap<Span, String>>>,
     /// Helpers of local functions that leave arguments out (see
     /// [`crate::defaults`]), declared right after the function, by where
     /// its name starts.
@@ -2114,6 +2142,8 @@ pub fn rename_items(
     calls: HashMap<Span, String>,
 ) {
     let mut renamer = Renamer {
+        plain: Rc::default(),
+        plain_calls: Rc::default(),
         names,
         locals: Vec::new(),
         type_parameters: Vec::new(),
@@ -2135,6 +2165,8 @@ pub fn rename_items_with_locals(
     local_helpers: HashMap<usize, Vec<Function>>,
 ) {
     let mut renamer = Renamer {
+        plain: Rc::default(),
+        plain_calls: Rc::default(),
         names: HashMap::default(),
         locals: Vec::new(),
         type_parameters: Vec::new(),
@@ -2154,6 +2186,8 @@ pub fn replace_expressions(
     replacements: &HashMap<Span, crate::values::Replacement>,
 ) {
     let mut renamer = Renamer {
+        plain: Rc::default(),
+        plain_calls: Rc::default(),
         names: HashMap::default(),
         locals: Vec::new(),
         type_parameters: Vec::new(),
@@ -2618,6 +2652,16 @@ impl Renamer {
                         }
                         _ => callee.kind = ExpressionKind::Name(name.clone()),
                     }
+                }
+                // `steps_per_bar()`: a call of a top-level function that
+                // takes nothing, which may be a plain value.
+                if arguments.is_empty()
+                    && let ExpressionKind::Name(name) = &callee.kind
+                    && !self.is_local(name)
+                    && let Some(full) = self.full(name)
+                    && self.plain.contains(&full)
+                {
+                    self.plain_calls.borrow_mut().insert(expression.span, full);
                 }
                 self.expression(callee);
                 for argument in arguments {

@@ -1,0 +1,29 @@
+// Bytes built from pieces: single bytes, integers on a count of bytes, and
+// many pieces joined at once.
+print(Bytes.of(77, 84, 104, 100).to_hex())
+print(Bytes.of().length())
+size = 300
+print(Bytes.of(1, size) is none)
+low = 44
+print((Bytes.of(1, low) ?? Bytes.of()).to_hex())
+print((Bytes.from_int(480, 2) ?? Bytes.of()).to_hex())
+print((Bytes.from_int(480, 4) ?? Bytes.of()).to_hex())
+print((Bytes.from_int_little(480, 4) ?? Bytes.of()).to_hex())
+print((Bytes.from_int(0, 0) ?? Bytes.of(1)).length())
+print(Bytes.from_int(70000, 2) is none)
+print(Bytes.from_int(65535, 2) is none)
+print(Bytes.from_int(-1, 2) is none)
+print((Bytes.from_int(1 << 100, 13) ?? Bytes.of()).to_hex())
+print(Bytes.of(1, 224).to_int())
+print(Bytes.of(1, 224).to_int_little())
+print(Bytes.of().to_int())
+print((Bytes.from_hex("ffffffffffffffffffffffff") ?? Bytes.of()).to_int())
+print((Bytes.from_hex("0100000000000000000000") ?? Bytes.of()).to_int_little())
+print(Bytes.join([Bytes.of(1), "ab".to_bytes(), Bytes.of()]).to_hex())
+none_yet: List<Bytes> = []
+print(Bytes.join(none_yet).length())
+
+fun number(value: Int) -> Bytes {
+    Bytes.from_int(value, 2) ?? Bytes.of()
+}
+print(Bytes.join((1..=4).to_list().map(number)).to_hex())

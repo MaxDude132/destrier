@@ -1,0 +1,399 @@
+// Standard MIDI files: written from notes, and read back into them.
+//
+//     from files import write_file
+//     from midi import MidiFile, Event, note
+//
+//     melody = [
+//         Event.Tempo(0, 96.0),
+//         Event.Instrument(0, 73, 0),
+//         note(0, 480, 60),
+//         note(480, 480, 64),
+//         note(960, 960, 67),
+//     ]
+//     write_file("song.mid", MidiFile([melody]).to_bytes())!
+//
+// A file holds tracks, and a track is a list of events. Every event says
+// when it happens in `at`, counted in ticks from the start of the track:
+// `ticks_per_beat` of them (480 unless said otherwise) make a quarter note.
+// A note holds its length, so nothing pairs "note on" with "note off" by
+// hand, and events are written in the order of their time whatever the
+// order of the list.
+//
+// `MidiFile.read(bytes)` gives the tracks of a file of format 0 or 1, with
+// each note's start and length. Channel pressure, aftertouch and system
+// exclusive messages are skipped; files timed in frames per second (SMPTE)
+// are refused.
+
+// Why bytes are not a MIDI file that can be read.
+class MidiError {
+    message: String
+
+    fun to_string() -> String {
+        self.message
+    }
+}
+
+// What happens in a track at the tick `at`. Channels are 0 to 15 (9 is the
+// drums in General MIDI); pitches, velocities, programs and controller
+// values are 0 to 127.
+enum Event {
+    // A note sounding for `length` ticks. Pitch 60 is middle C.
+    Note { at: Int, length: Int, pitch: Int, velocity: Int, channel: Int }
+    // The speed from here on, in quarter notes per minute (120 before any).
+    Tempo { at: Int, beats_per_minute: Float }
+    // `beats` in a bar, each a note of `unit` (4 for a quarter, 8 for an
+    // eighth): 6 and 8 for 6/8.
+    TimeSignature { at: Int, beats: Int, unit: Int }
+    // The instrument of a channel from here on: a General MIDI program,
+    // counted from 0 (0 is the grand piano).
+    Instrument { at: Int, program: Int, channel: Int }
+    // A controller: 7 is the volume, 10 the pan, 64 the sustain pedal.
+    Control { at: Int, controller: Int, value: Int, channel: Int }
+    // The pitch wheel, from -8192 to 8191; 0 is the middle.
+    PitchBend { at: Int, value: Int, channel: Int }
+    // The name of the track.
+    Name { at: Int, text: String }
+    // Any other meta event, by its kind (1 is text, 5 a lyric, 6 a marker,
+    // 0x59 the key signature) with its bytes.
+    Meta { at: Int, kind: Int, data: Bytes }
+
+    // When the event happens.
+    fun tick() -> Int {
+        match self {
+            Event.Note { at, length, pitch, velocity, channel } => at
+            Event.Tempo { at, beats_per_minute } => at
+            Event.TimeSignature { at, beats, unit } => at
+            Event.Instrument { at, program, channel } => at
+            Event.Control { at, controller, value, channel } => at
+            Event.PitchBend { at, value, channel } => at
+            Event.Name { at, text } => at
+            Event.Meta { at, kind, data } => at
+        }
+    }
+}
+
+// A note: `Event.Note` with a usual velocity on the first channel.
+fun note(at: Int, length: Int, pitch: Int, velocity: Int = 80, channel: Int = 0) -> Event {
+    Event.Note(at, length, pitch, velocity, channel)
+}
+
+class MidiFile {
+    // Each track's events, in any order.
+    tracks: List<List<Event>>
+    // Ticks in a quarter note.
+    ticks_per_beat: Int = 480
+
+    // The file's bytes: format 0 for one track, format 1 (tracks played
+    // together) for more.
+    fun to_bytes() -> Bytes {
+        format = if self.tracks.length() == 1 { 0 } else { 1 }
+        header = [
+            "MThd".to_bytes(),
+            number(6, 4),
+            number(format, 2),
+            number(self.tracks.length(), 2),
+            number(self.ticks_per_beat.maximum(1).minimum(0x7fff), 2),
+        ]
+        Bytes.join(header.append_all(self.tracks.map(track_bytes)))
+    }
+
+    // The file `data` holds.
+    fun read(data: Bytes) -> MidiFile ! MidiError {
+        if data.slice(0, 4) != "MThd".to_bytes() || data.length() < 14 {
+            fail MidiError("not a MIDI file: it does not start with a `MThd` header")
+        }
+        header_length = data.slice(4, 8).to_int()
+        division = data.slice(12, 14).to_int()
+        if division & 0x8000 != 0 {
+            fail MidiError("the file is timed in frames per second (SMPTE), which is not read")
+        }
+        if data.slice(8, 10).to_int() > 1 {
+            fail MidiError("the file is of format 2 (separate songs), which is not read")
+        }
+        no_tracks: List<List<Event>> = []
+        tracks = chunks(data, 8 + header_length, no_tracks)!
+        MidiFile(tracks, division)
+    }
+}
+
+// ----- Writing ---------------------------------------------------------------
+
+private class Timed {
+    tick: Int
+    // At the same tick: notes end, then everything else, then notes start.
+    order: Int
+    data: Bytes
+}
+
+private fun bytes(values: List<Int>) -> Bytes {
+    fun byte(value: Int) -> Int {
+        value & 255
+    }
+    Bytes.from_list(values.map(byte)) ?? "".to_bytes()
+}
+
+private fun within(value: Int, low: Int, high: Int) -> Int {
+    value.maximum(low).minimum(high)
+}
+
+private fun number(value: Int, size: Int) -> Bytes {
+    Bytes.from_int(value.maximum(0) & (1 << 8 * size) - 1, size) ?? "".to_bytes()
+}
+
+// A number in groups of 7 bits, the most significant first, every byte but
+// the last with its top bit set.
+private fun variable_length(value: Int) -> Bytes {
+    fun earlier(rest: Int, digits: List<Int>) -> List<Int> {
+        if rest == 0 {
+            return digits
+        }
+        earlier(rest >> 7, [rest & 127 | 128] + digits)
+    }
+    bytes(earlier(value >> 7, [value & 127]))
+}
+
+private fun meta(kind: Int, data: Bytes) -> Bytes {
+    Bytes.join([bytes([0xff, kind & 127]), variable_length(data.length()), data])
+}
+
+private fun halvings(unit: Int, count: Int) -> Int {
+    if unit <= 1 {
+        return count
+    }
+    halvings(unit >> 1, count + 1)
+}
+
+private fun timed(event: Event) -> List<Timed> {
+    match event {
+        Event.Note { at, length, pitch, velocity, channel } => [
+            Timed(
+                at.maximum(0),
+                2,
+                bytes([0x90 | channel & 15, pitch & 127, within(velocity, 1, 127)]),
+            ),
+            Timed(
+                at.maximum(0) + length.maximum(0),
+                0,
+                bytes([0x80 | channel & 15, pitch & 127, 0]),
+            ),
+        ]
+        Event.Tempo { at, beats_per_minute } => {
+            whole = (60000000.0 / beats_per_minute).round().to_int()
+            micro = whole ! whole : 500000
+            [Timed(at.maximum(0), 1, meta(0x51, number(within(micro, 1, 0xffffff), 3)))]
+        }
+        Event.TimeSignature { at, beats, unit } => [
+            Timed(
+                at.maximum(0),
+                1,
+                meta(0x58, bytes([within(beats, 1, 255), halvings(unit, 0), 24, 8])),
+            ),
+        ]
+        Event.Instrument { at, program, channel } => [
+            Timed(at.maximum(0), 1, bytes([0xc0 | channel & 15, program & 127])),
+        ]
+        Event.Control { at, controller, value, channel } => [
+            Timed(
+                at.maximum(0),
+                1,
+                bytes([0xb0 | channel & 15, controller & 127, within(value, 0, 127)]),
+            ),
+        ]
+        Event.PitchBend { at, value, channel } => {
+            wheel = within(value + 8192, 0, 16383)
+            [Timed(at.maximum(0), 1, bytes([0xe0 | channel & 15, wheel & 127, wheel >> 7]))]
+        }
+        Event.Name { at, text } => [Timed(at.maximum(0), 1, meta(3, text.to_bytes()))]
+        Event.Meta { at, kind, data } => [Timed(at.maximum(0), 1, meta(kind, data))]
+    }
+}
+
+private fun track_bytes(events: List<Event>) -> Bytes {
+    fun add(all: List<Timed>, event: Event) -> List<Timed> {
+        all.append_all(timed(event))
+    }
+    fun key(each: Timed) -> List<Int> {
+        [each.tick, each.order]
+    }
+    nothing: List<Timed> = []
+    ordered = events.fold(nothing, add).sorted_by(key)
+    fun piece(each: Pair<Int, Timed>) -> Bytes {
+        before = ordered.get(each.first - 1)
+        tick = before? { before.tick } else { 0 }
+        variable_length(each.second.tick - tick) + each.second.data
+    }
+    body = Bytes.join(ordered.with_index().map(piece).append(bytes([0, 0xff, 0x2f, 0])))
+    Bytes.join(["MTrk".to_bytes(), number(body.length(), 4), body])
+}
+
+// ----- Reading ---------------------------------------------------------------
+
+// A note that started and has not ended yet.
+private class Sounding {
+    at: Int
+    velocity: Int
+    // Its place among the track's events.
+    order: Int
+}
+
+// How far a track is read. Events are kept by their place in the track,
+// where a note has the place it started at though it is known only once it
+// has ended: maps, so that adding to one never copies the others.
+private class Scan {
+    position: Int
+    tick: Int
+    // The last status byte: an event without one repeats it.
+    status: Int
+    // Events started so far.
+    count: Int
+    events: Map<Int, Event>
+    // Notes that have not ended, by channel and pitch, oldest first.
+    sounding: Map<Int, List<Sounding>>
+    problem: String = ""
+
+    fun add(after: Int, tick: Int, status: Int, event: Event) -> Scan {
+        self.with(
+            position = after,
+            tick = tick,
+            status = status,
+            count = self.count + 1,
+            events = self.events.with(self.count, event),
+        )
+    }
+}
+
+private fun chunks(
+    data: Bytes,
+    position: Int,
+    tracks: List<List<Event>>,
+) -> List<List<Event>> ! MidiError {
+    if position + 8 > data.length() {
+        return tracks
+    }
+    length = data.slice(position + 4, position + 8).to_int()
+    after = position + 8 + length
+    if data.slice(position, position + 4) != "MTrk".to_bytes() {
+        return chunks(data, after, tracks)!
+    }
+    no_events: Map<Int, Event> = Map()
+    silent: Map<Int, List<Sounding>> = Map()
+    scanned = scan(data.slice(position + 8, after), Scan(0, 0, 0, 0, no_events, silent))
+    if !scanned.problem.is_empty() {
+        fail MidiError("track {tracks.length() + 1}: {scanned.problem}")
+    }
+    // A note still sounding at the end of the track ends there.
+    fun ended(events: Map<Int, Event>, left: Pair<Int, List<Sounding>>) -> Map<Int, Event> {
+        fun end(all: Map<Int, Event>, started: Sounding) -> Map<Int, Event> {
+            all.with(started.order, note_of(started, scanned.tick, left.first))
+        }
+        left.second.fold(events, end)
+    }
+    events = scanned.sounding.entries().fold(scanned.events, ended).values()
+    chunks(data, after, tracks.append(events))!
+}
+
+// The number in groups of 7 bits at `position`, and where it ends.
+private fun variable_at(data: Bytes, position: Int, value: Int) -> Pair<Int, Int> {
+    byte = data.get(position) ?? return value -> position
+    if byte & 128 == 0 {
+        return value << 7 | byte -> position + 1
+    }
+    variable_at(data, position + 1, value << 7 | byte & 127)
+}
+
+private fun meta_event(tick: Int, kind: Int, body: Bytes) -> Event {
+    if kind == 0x51 && body.length() == 3 && body.to_int() > 0 {
+        return Event.Tempo(tick, 60000000.0 / body.to_int().to_float())
+    }
+    if kind == 0x58 && body.length() >= 2 {
+        return Event.TimeSignature(tick, body.get(0) ?? 4, 1 << (body.get(1) ?? 2))
+    }
+    if kind == 3 {
+        text = body.to_text()
+        return Event.Name(tick, text ! text : "")
+    }
+    Event.Meta(tick, kind, body)
+}
+
+private fun note_of(started: Sounding, tick: Int, key: Int) -> Event {
+    Event.Note(started.at, tick - started.at, key & 127, started.velocity, key >> 7)
+}
+
+private fun scan(data: Bytes, state: Scan) -> Scan {
+    if state.position >= data.length() || !state.problem.is_empty() {
+        return state
+    }
+    scan(data, scan_event(data, state))
+}
+
+// The track after the event at `state.position`.
+private fun scan_event(data: Bytes, state: Scan) -> Scan {
+    cut_short = "it ends in the middle of an event"
+    delta = variable_at(data, state.position, 0)
+    tick = state.tick + delta.first
+    first = data.get(delta.second) ?? return state.with(problem = cut_short)
+    running = first < 128
+    status = if running { state.status } else { first }
+    start = if running { delta.second } else { delta.second + 1 }
+    if status < 128 {
+        return state.with(problem = "its first event has no status byte")
+    }
+    if status == 0xff {
+        kind = data.get(start) ?? return state.with(problem = cut_short)
+        size = variable_at(data, start + 1, 0)
+        after = size.second + size.first
+        if kind == 0x2f {
+            return state.with(position = data.length(), tick = tick)
+        }
+        return state.add(
+            after,
+            tick,
+            state.status,
+            meta_event(tick, kind, data.slice(size.second, after)),
+        )
+    }
+    if status == 0xf0 || status == 0xf7 {
+        size = variable_at(data, start, 0)
+        return state.with(position = size.second + size.first, tick = tick)
+    }
+    if status > 0xf0 {
+        return state.with(problem = "it holds an event that files do not have (status {status})")
+    }
+    kind = status >> 4
+    channel = status & 15
+    one = data.get(start) ?? return state.with(problem = cut_short)
+    two = data.get(start + 1) ?? 0
+    after = if kind == 0xc || kind == 0xd { start + 1 } else { start + 2 }
+    if after > data.length() {
+        return state.with(problem = cut_short)
+    }
+    moved = state.with(position = after, tick = tick, status = status)
+    if kind == 8 || kind == 9 {
+        key = channel << 7 | one
+        nothing: List<Sounding> = []
+        waiting = state.sounding.get(key) ?? nothing
+        if kind == 9 && two > 0 {
+            started = Sounding(tick, two, state.count)
+            return moved.with(
+                count = state.count + 1,
+                sounding = state.sounding.with(key, waiting.append(started)),
+            )
+        }
+        oldest = waiting.first() ?? return moved
+        return moved.with(
+            events = state.events.with(oldest.order, note_of(oldest, tick, key)),
+            sounding = state.sounding.with(key, waiting.skip(1)),
+        )
+    }
+    match kind {
+        0xb => state.add(after, tick, status, Event.Control(tick, one, two, channel))
+        0xc => state.add(after, tick, status, Event.Instrument(tick, one, channel))
+        0xe => state.add(
+            after,
+            tick,
+            status,
+            Event.PitchBend(tick, (two << 7 | one) - 8192, channel),
+        )
+        _ => moved
+    }
+}

@@ -10,13 +10,17 @@ Random numbers are values like everything else. A `Random` generator never chang
 
 | Function or method | Gives | Notes |
 | --- | --- | --- |
-| `Random.seeded(seed)` | `Random` | Pure: the same seed always gives the same draws |
+| `Random.seeded(seed)` | `Random` | Pure: the same seed always gives the same draws. Seeds next to each other (1, 2, 3...) give draws that have nothing in common |
 | `Random.from_system()` | `Random` | Seeded by the operating system, different on every run (an effect) |
 | `int_between(low, high)` | `Draw<Int>` | Both bounds included; any size of `Int` |
 | `float()` | `Draw<Float>` | From 0.0 (included) to 1.0 (not included) |
 | `bool()` | `Draw<Bool>` | |
 | `pick(items)` | `Draw<T?>` | Each item equally likely; `none` for an empty list |
 | `shuffled(items)` | `Draw<List<T>>` | Each order equally likely |
+| `chance(probability)` | `Draw<Bool>` | `true` with the probability given: never for 0.0, always for 1.0 |
+| `pick_weighted(items, weights)` | `Draw<T?>` | Each item as likely as its `Int` weight is large; an item with a weight of 0 or less, or without one, never comes; `none` when no item can |
+| `stream(name)` | `Random` | A generator of its own for the name: what it gives depends on this generator and the name only |
+| `split()` | `Draw<Random>` | A generator of its own as `value`, and the one to go on with as `next` |
 
 `Draw<T>` has the fields `value: T` and `next: Random`.
 
@@ -68,6 +72,30 @@ print(deck.value.sorted().map(text).join(" "))
 10
 true
 1 2 3 4 5
+```
+
+A program with several stages that each draw numbers (the chords of a song, then its rhythm, then its melody) gives each stage its own stream. With one generator passed through all of them, a stage that starts drawing one more number would change everything the later stages give for the same seed:
+
+```destrier
+from random import Random
+
+fun melody(random: Random) -> String {
+    note = random.pick_weighted(["C", "D", "E", "G"], [8, 1, 8, 4])
+    note.value ?? "rest"
+}
+
+start = Random.seeded(42)
+rhythm = start.stream("rhythm")
+print(rhythm.chance(0.5).value == start.stream("rhythm").chance(0.5).value)
+print(melody(start.stream("melody")) == melody(Random.seeded(42).stream("melody")))
+parts = start.split()
+print(parts.value.state != parts.next.state)
+```
+
+```text output
+true
+true
+true
 ```
 
 The generator is a 48-bit linear congruential generator written in Destrier ([library/random.dst](../../library/random.dst)). It suits games, simulations and tests, not passwords or keys.

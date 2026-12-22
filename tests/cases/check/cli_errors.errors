@@ -1,0 +1,33 @@
+error: the arguments cannot fill the field `origin`
+  --> check/cli_errors.dst:9:13
+   |
+ 9 |     origin: Point
+   |             ^^^^^ not an option's value
+17 | print(parse_arguments<Options>(["--tempo", "90"]) is Failure(_))
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ read from the arguments here
+   = help: an option gives text, an `Int`, a `Float`, a `Bool`, an enum without fields, or a list of them (not of `Bool`)
+
+error: the arguments cannot fill the field `flags`
+  --> check/cli_errors.dst:13:12
+   |
+13 |     flags: List<Bool>
+   |            ^^^^^^^^^^ not an option's value
+18 | print(parse_arguments<Flags>([]) is Failure(_))
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^ read from the arguments here
+   = help: an option gives text, an `Int`, a `Float`, a `Bool`, an enum without fields, or a list of them (not of `Bool`)
+
+error: `parse_arguments` fills a class
+  --> check/cli_errors.dst:19:23
+   |
+19 | print(parse_arguments<Int>([]) is Failure(_))
+   |                       ^^^ not a class
+   = help: declare a class with a field for each option: `class Options { tempo: Int = 120 }`
+
+error: `parse_arguments` takes the class to fill
+  --> check/cli_errors.dst:20:7
+   |
+20 | print(parse_arguments(["--tempo", "90"]))
+   |       ^^^^^^^^^^^^^^^ no class given
+   = help: name the class to fill: `parse_arguments<Options>(arguments())`
+
+4 errors found in check/cli_errors.dst

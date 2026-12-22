@@ -1,0 +1,48 @@
+// Seeds next to each other give unrelated draws; streams and splits of a
+// generator do not depend on what is drawn from it; weighted choices.
+from random import Random
+
+fun first_pick(seed: Int) -> Int {
+    Random.seeded(seed).int_between(0, 3).value
+}
+
+firsts = (1..=40).to_list().map(first_pick)
+print(firsts.to_set().length())
+fun first_float(seed: Int) -> Float {
+    Random.seeded(seed).float().value
+}
+fun far(pair: Pair<Int, Float>) -> Bool {
+    (pair.second - first_float(pair.first + 2)).absolute() > 0.001
+}
+print((1..=40).to_list().map(first_float).with_index().all(far))
+
+start = Random.seeded(42)
+melody = start.stream("melody")
+rhythm = start.stream("rhythm")
+print(melody.state != rhythm.state)
+print(melody.state == Random.seeded(42).stream("melody").state)
+print(melody.state != start.step().stream("melody").state)
+print(start.stream("").state != start.state)
+parts = start.split()
+print(parts.value.state != parts.next.state)
+print(parts.next.split().value.state != parts.value.state)
+
+fun tally(random: Random, left: Int, counts: Map<String, Int>) -> Map<String, Int> {
+    if left == 0 {
+        return counts
+    }
+    drawn = random.pick_weighted(["a", "b", "c", "d"], [6, 0, 3, 1])
+    key = drawn.value ?? "none"
+    tally(drawn.next, left - 1, counts.with(key, (counts.get(key) ?? 0) + 1))
+}
+counts = tally(start, 10000, Map())
+print(counts.keys())
+print((counts.get("a") ?? 0) > 5700 && (counts.get("a") ?? 0) < 6300)
+print((counts.get("d") ?? 0) > 800 && (counts.get("d") ?? 0) < 1200)
+empty: List<String> = []
+print(start.pick_weighted(empty, [1]).value ?? "none")
+print(start.pick_weighted(["x"], [0]).value ?? "none")
+print(start.pick_weighted(["x", "y"], [-5, 2]).value ?? "none")
+print(start.pick_weighted(["x", "y"], [3]).value ?? "none")
+print(start.chance(0.0).value)
+print(start.chance(1.0).value)

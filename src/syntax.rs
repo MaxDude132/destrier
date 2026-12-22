@@ -1152,6 +1152,11 @@ impl Expression {
         )
     }
 
+    /// `0` to `255`: a byte `Bytes.of` takes without a check.
+    pub fn is_byte_literal(&self) -> bool {
+        matches!(self.kind, ExpressionKind::Integer(value) if (0..=255).contains(&value))
+    }
+
     pub fn is_nonzero_integer_literal(&self) -> bool {
         match &self.kind {
             ExpressionKind::Integer(value) => *value != 0,
@@ -1206,6 +1211,15 @@ pub enum BinaryOperator {
     RangeInclusive,
     /// `a -> b`: a `Pair`.
     Pair,
+    /// `a & b`, `a | b`, `a ^ b`, `a << b`, `a >> b`: the methods `bit_and`,
+    /// `bit_or`, `bit_xor`, `shift_left` and `shift_right` of the left
+    /// side. Only a program parsed as written keeps them: the parser
+    /// writes the call for every other.
+    BitAnd,
+    BitOr,
+    BitXor,
+    ShiftLeft,
+    ShiftRight,
 }
 
 impl BinaryOperator {
@@ -1228,7 +1242,24 @@ impl BinaryOperator {
             BinaryOperator::RangeExclusive => "..",
             BinaryOperator::RangeInclusive => "..=",
             BinaryOperator::Pair => "->",
+            BinaryOperator::BitAnd => "&",
+            BinaryOperator::BitOr => "|",
+            BinaryOperator::BitXor => "^",
+            BinaryOperator::ShiftLeft => "<<",
+            BinaryOperator::ShiftRight => ">>",
         }
+    }
+
+    /// The method an operator on bits calls on its left side.
+    pub fn method(self) -> Option<&'static str> {
+        Some(match self {
+            BinaryOperator::BitAnd => "bit_and",
+            BinaryOperator::BitOr => "bit_or",
+            BinaryOperator::BitXor => "bit_xor",
+            BinaryOperator::ShiftLeft => "shift_left",
+            BinaryOperator::ShiftRight => "shift_right",
+            _ => return None,
+        })
     }
 }
 

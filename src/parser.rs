@@ -14,6 +14,10 @@
 //! | comparison     | `== != < <= > >=`, `is Pattern`    | not chainable   |
 //! | default        | `??`                               | right           |
 //! | range          | `..`, `..=`                        | not chainable   |
+//! | bit or         | `\|`                               | left            |
+//! | bit xor        | `^`                                | left            |
+//! | bit and        | `&`                                | left            |
+//! | shift          | `<< >>`                            | left            |
 //! | additive       | `+ -`                              | left            |
 //! | multiplicative | `* / %`                            | left            |
 //! | unary          | `-x`, `!x`                         | prefix          |
@@ -2419,15 +2423,110 @@ impl Parser {
     }
 
     fn range(&mut self) -> Result<Expression> {
-        let left = self.additive()?;
+        let left = self.bit_or()?;
         let operator = match self.peek_kind() {
             TokenKind::DotDot => BinaryOperator::RangeExclusive,
             TokenKind::DotDotEqual => BinaryOperator::RangeInclusive,
             _ => return Ok(left),
         };
         self.advance();
-        let right = self.additive()?;
+        let right = self.bit_or()?;
         Ok(binary(operator, left, right))
+    }
+
+    /// `left <operator> right` on bits: kept as written for the formatter,
+    /// and otherwise the call of the operator's method on the left side,
+    /// `left.bit_and(right)`, so that any class with the method takes the
+    /// operator.
+    fn bits(
+        &mut self,
+        operator: BinaryOperator,
+        sign: Span,
+        left: Expression,
+        right: Expression,
+    ) -> Expression {
+        let Some(method) = operator.method().filter(|_| self.lower_items) else {
+            return binary(operator, left, right);
+        };
+        let span = left.span.to(right.span);
+        Expression {
+            kind: ExpressionKind::Call {
+                callee: Box::new(Expression {
+                    span: left.span.to(sign),
+                    kind: ExpressionKind::Field {
+                        object: Box::new(left),
+                        field: Identifier {
+                            name: method.to_string(),
+                            span: sign,
+                        },
+                    },
+                }),
+                arguments: vec![Argument {
+                    name: None,
+                    value: right,
+                }],
+            },
+            span,
+        }
+    }
+
+    fn bit_or(&mut self) -> Result<Expression> {
+        let mut left = self.bit_xor()?;
+        while self.at(&TokenKind::Pipe) {
+            let sign = self.advance().span;
+            self.skip_newlines();
+            let right = self.bit_xor()?;
+            left = self.bits(BinaryOperator::BitOr, sign, left, right);
+        }
+        Ok(left)
+    }
+
+    fn bit_xor(&mut self) -> Result<Expression> {
+        let mut left = self.bit_and()?;
+        while self.at(&TokenKind::Caret) {
+            let sign = self.advance().span;
+            self.skip_newlines();
+            let right = self.bit_and()?;
+            left = self.bits(BinaryOperator::BitXor, sign, left, right);
+        }
+        Ok(left)
+    }
+
+    fn bit_and(&mut self) -> Result<Expression> {
+        let mut left = self.shift()?;
+        while self.at(&TokenKind::Ampersand) {
+            let sign = self.advance().span;
+            self.skip_newlines();
+            let right = self.shift()?;
+            left = self.bits(BinaryOperator::BitAnd, sign, left, right);
+        }
+        Ok(left)
+    }
+
+    /// `<<` and `>>` are two `<` or two `>` with nothing between them, so
+    /// that `List<List<Int>>` still closes two lists.
+    fn shift(&mut self) -> Result<Expression> {
+        let mut left = self.additive()?;
+        loop {
+            let first = self.peek().clone();
+            let operator = match first.kind {
+                TokenKind::Less => BinaryOperator::ShiftLeft,
+                TokenKind::Greater => BinaryOperator::ShiftRight,
+                _ => return Ok(left),
+            };
+            let Some(second) = self.tokens.get(self.position + 1) else {
+                return Ok(left);
+            };
+            if second.kind != first.kind || second.span.start != first.span.end {
+                return Ok(left);
+            }
+            let sign = first.span.to(second.span);
+            self.advance();
+            self.advance();
+            self.skip_newlines();
+            let right = self.additive()?;
+            left = self.bits(operator, sign, left, right);
+        }
     }
 
     fn additive(&mut self) -> Result<Expression> {

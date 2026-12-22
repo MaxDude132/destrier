@@ -1023,6 +1023,20 @@ impl Checker {
     }
 
     /// What `sorted`, `minimum` and `maximum` order.
+    /// What `sorted_by`, `minimum_by` and `maximum_by` order by: an `Int`,
+    /// a `Float` or a `String`, or several of them compared in turn, as a
+    /// pair (`time -> pitch`, `(time -> stops) -> pitch`) or a list.
+    fn is_sort_key(&self, ty: &Type) -> bool {
+        match ty {
+            Type::List(item) => self.is_sort_key(item),
+            Type::Class(class) if self.types.is_pair(*class) => self.types.classes[*class]
+                .instance_of
+                .as_ref()
+                .is_some_and(|(_, parts)| parts.iter().all(|part| self.is_sort_key(part))),
+            _ => is_ordered(ty),
+        }
+    }
+
     fn is_ordered_type(&mut self, ty: &Type) -> bool {
         is_ordered(ty) || self.ordered_class(ty)
     }
@@ -4188,6 +4202,13 @@ impl Checker {
                 Type::Generator(Box::new(Type::Int))
             }
             BinaryOperator::Default | BinaryOperator::Pair => unreachable!("handled above"),
+            // The parser writes these as calls of their methods; only a
+            // tree kept as written still holds them.
+            BinaryOperator::BitAnd
+            | BinaryOperator::BitOr
+            | BinaryOperator::BitXor
+            | BinaryOperator::ShiftLeft
+            | BinaryOperator::ShiftRight => Type::Error,
         }
     }
 
@@ -4992,7 +5013,22 @@ impl Checker {
             field.span,
         )
         .with_label("not found");
-        if let Some(suggestion) = closest(name, candidates) {
+        // An operator on bits, written as its sign: the span is the sign's.
+        let sign = [
+            ("bit_and", "&"),
+            ("bit_or", "|"),
+            ("bit_xor", "^"),
+            ("shift_left", "<<"),
+            ("shift_right", ">>"),
+        ]
+        .into_iter()
+        .find(|(method, sign)| *method == name && field.span.end - field.span.start == sign.len());
+        if let Some((method, sign)) = sign {
+            diagnostic = diagnostic.with_help(format!(
+                "`{sign}` calls the method `{method}` of its left side; `Int` has it, and a \
+                 class may write its own"
+            ));
+        } else if let Some(suggestion) = closest(name, candidates) {
             diagnostic = diagnostic.with_help(format!("did you mean `{suggestion}`?"));
         } else if matches!(object_type, Type::Shape(_)) {
             diagnostic = diagnostic.with_help(
@@ -5089,6 +5125,43 @@ impl Checker {
                 && self.lookup(name).is_none()
                 && !self.declarations.contains_key(name)
             {
+                // `Bytes.of(77, 84, 104, 100)`: any count of bytes, and
+                // plain `Bytes` when each is a number written from 0 to 255.
+                if field.name == "of" {
+                    let mut known = true;
+                    for argument in arguments {
+                        if let Some(name) = &argument.name {
+                            self.error(
+                                Diagnostic::error(
+                                    "`Bytes.of` takes bytes without names",
+                                    name.span,
+                                )
+                                .with_label("a named argument"),
+                            );
+                        }
+                        known = known && argument.value.is_byte_literal();
+                        let ty = self.expression(&argument.value, true);
+                        if ty != Type::Int && !ty.is_error() {
+                            self.mismatch(&ty, &Type::Int, argument.value.span, "a byte");
+                        }
+                        if let ExpressionKind::Integer(value) = argument.value.kind
+                            && !(0..=255).contains(&value)
+                        {
+                            self.error(
+                                Diagnostic::error(
+                                    format!("{value} is not a byte"),
+                                    argument.value.span,
+                                )
+                                .with_label("a byte is from 0 to 255"),
+                            );
+                        }
+                    }
+                    return if known {
+                        Type::Bytes
+                    } else {
+                        Type::optional(Type::Bytes)
+                    };
+                }
                 let Some(signature) = crate::types::bytes_static(&field.name) else {
                     self.error(
                         Diagnostic::error(
@@ -5096,7 +5169,7 @@ impl Checker {
                             field.span,
                         )
                         .with_label("not found")
-                        .with_help("make bytes with `Bytes.from_hex`, `Bytes.from_base64`, `Bytes.from_list` or `text.to_bytes()`"),
+                        .with_help("make bytes with `Bytes.of`, `Bytes.from_hex`, `Bytes.from_base64`, `Bytes.from_list`, `Bytes.from_int`, `Bytes.join` or `text.to_bytes()`"),
                     );
                     self.skip_arguments(arguments);
                     return Type::Error;
@@ -6773,7 +6846,14 @@ impl Checker {
             }
             (
                 Type::List(element),
-                "find" | "any" | "all" | "count" | "sorted_by" | "sorted_by_descending",
+                "find"
+                | "any"
+                | "all"
+                | "count"
+                | "sorted_by"
+                | "sorted_by_descending"
+                | "minimum_by"
+                | "maximum_by",
             ) => Some(self.list_test_method(element, field, arguments, span)),
             (Type::List(element), "with_index") => {
                 let signature = Signature {
@@ -7044,12 +7124,12 @@ impl Checker {
         let method = field.name.as_str();
         let item = element.clone();
         let result = match method {
-            "find" => Type::optional(item.clone()),
+            "find" | "minimum_by" | "maximum_by" => Type::optional(item.clone()),
             "any" | "all" => Type::Bool,
             "count" => Type::Int,
             _ => Type::List(Box::new(item.clone())),
         };
-        let sorting = method.starts_with("sorted_by");
+        let sorting = method.starts_with("sorted_by") || method.ends_with("imum_by");
         let parameter = if sorting { "key" } else { "test" };
         let description = format!("`.{method}`");
         let parameters = vec![(parameter.to_string(), Type::Error)];
@@ -7062,7 +7142,8 @@ impl Checker {
         }
         let shape = if sorting {
             format!(
-                "`fun key(item: {}) -> Int` (or `Float`, `String`)",
+                "`fun key(item: {}) -> Int` (or `Float`, `String`, or a pair or a list of these \
+                 for several keys in turn)",
                 self.display(&item)
             )
         } else {
@@ -7085,7 +7166,7 @@ impl Checker {
         let takes_item =
             signature.parameters.len() == 1 && self.types.fits(&item, &signature.parameters[0].1);
         let returns = if sorting {
-            is_ordered(&signature.return_type)
+            self.is_sort_key(&signature.return_type)
         } else {
             signature.return_type == Type::Bool
         };

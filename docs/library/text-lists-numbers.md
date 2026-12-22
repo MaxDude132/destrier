@@ -18,7 +18,7 @@ The global functions are here too:
 | --- | --- | --- |
 | `length()` | `Int` | Characters, not bytes |
 | `is_empty()` | `Bool` | |
-| `to_int()` | `Int?` | An optional sign and digits only, no spaces |
+| `to_int()`, `to_int(base)` | `Int?` | An optional sign and digits only, no spaces. With a base from 2 to 36, the digits of that base, letters in either case: `"ff".to_int(16)` is 255 |
 | `to_float()` | `Float?` | What C's `strtod` reads, without leading spaces |
 | `to_string()` | `String` | The text itself |
 | `contains(part)` | `Bool` | Matches the case of letters |
@@ -92,11 +92,42 @@ Data that is not text: a picture, a zip, a hash. Like `String`, a `Bytes` value 
 | `index_of(part)` | `Int?` | Byte position of the first match |
 | `to_text()` | `String ! TextError` | The bytes as text; fails with a `TextError` whose `position` is the first byte that starts no UTF-8 character |
 | `to_list()` | `List<Int>` | One `Int` per byte |
+| `to_int()`, `to_int_little()` | `Int` | The number the bytes write, the most significant byte first, or last (`little`); never negative, 0 for no bytes |
 | `to_hex()` | `String` | Two lowercase hexadecimal digits per byte |
 | `to_base64()`, `to_base64url()` | `String` | Base64, padded; or the URL-safe alphabet, unpadded |
 | `to_bytes()` | `Bytes` | The bytes themselves: `Bytes` fits wherever text or bytes are taken |
 
-`Bytes.from_hex(text)`, `Bytes.from_base64(text)` (either alphabet, padded or not, line breaks skipped) and `Bytes.from_list(items)` make bytes, or give `none` when the text or the list holds no bytes. Bytes join with `+` and compare with `==`. They have no `to_string`: show them with `to_hex()`, or read them as text with `to_text()`, so that a body is never printed as text by accident.
+`Bytes.from_hex(text)`, `Bytes.from_base64(text)` (either alphabet, padded or not, line breaks skipped) and `Bytes.from_list(items)` make bytes, or give `none` when the text or the list holds no bytes. Bytes join with `+` and compare with `==`.
+
+A binary file is built from pieces:
+
+| Function | Gives | Notes |
+| --- | --- | --- |
+| `Bytes.of(77, 84, 104, 100)` | `Bytes` | The bytes written, any count of them. `Bytes?` when one is not a number written from 0 to 255 (a name, a sum), since it may not be a byte |
+| `Bytes.from_int(value, size)` | `Bytes?` | The number on `size` bytes, the most significant first (big-endian); `none` when it is negative or needs more bytes |
+| `Bytes.from_int_little(value, size)` | `Bytes?` | The same, the least significant byte first |
+| `Bytes.join(pieces)` | `Bytes` | The pieces of a `List<Bytes>` one after another, copied once, where joining them with `+` in a `fold` copies the start again at every step |
+
+```destrier
+fun number(value: Int, size: Int) -> Bytes ! String {
+    Bytes.from_int(value, size) ?? fail "{value} does not fit in {size} bytes"
+}
+
+header = Bytes.join(["MThd".to_bytes(), number(6, 4)!, number(1, 2)!, number(480, 2)!])
+print(header.to_hex())
+print(header.slice(10, 12).to_int())
+print(Bytes.of(0xe0, 0x01).to_int_little())
+print(Bytes.from_int(70000, 2) is none)
+```
+
+```text output
+4d54686400000006000101e0
+480
+480
+true
+```
+
+They have no `to_string`: show them with `to_hex()`, or read them as text with `to_text()`, so that a body is never printed as text by accident.
 
 ```destrier
 data = "héllo".to_bytes()
@@ -153,8 +184,9 @@ A list whose items can be printed prints the way it is written: `print([1, 2])` 
 | `find(test)` | `T?` | The first item passing `test` |
 | `any(test)`, `all(test)` | `Bool` | Stop as soon as the answer is known |
 | `count(test)` | `Int` | |
-| `sorted_by(key)` | `List<T>` | `key: (T) -> K` with `K` an `Int`, `Float` or `String`; stable |
+| `sorted_by(key)` | `List<T>` | `key: (T) -> K` with `K` an `Int`, `Float` or `String`, or [several of them](#sorting-by-several-keys) as a pair or a list; stable |
 | `sorted_by_descending(key)` | `List<T>` | The same, largest key first; still stable |
+| `minimum_by(key)`, `maximum_by(key)` | `T?` | The item with the smallest or the largest key, the first of equal ones; `none` for an empty list. Each key is worked out once, and nothing is sorted |
 | `with_index()` | `List<Pair<Int, T>>` | Each item with its position from 0 as `first` |
 
 Two lists are `==` when they have the same length and their items are `==` in order; this needs items `==` works on, as `contains` does.
@@ -245,6 +277,34 @@ print((1..=100).fold(0, add))
 5050
 ```
 
+### Sorting by several keys
+
+A key that is a pair orders the items by its first part, then, for items equal there, by its second; `(a -> b) -> c` gives three keys. The parts may be of different types. A key that is a list compares item by item, and a list that is the start of another comes first.
+
+```destrier
+class Note {
+    tick: Int
+    pitch: Int
+    name: String
+}
+
+fun by_time(note: Note) -> Pair<Int, Int> { note.tick -> note.pitch }
+fun name_of(note: Note) -> String { note.name }
+fun distance(pitch: Int) -> Int { (pitch - 63).absolute() }
+
+notes = [Note(480, 64, "E"), Note(0, 67, "G"), Note(480, 60, "C"), Note(0, 60, "C")]
+print(notes.sorted_by(by_time).map(name_of).join(" "))
+last = notes.maximum_by(by_time)
+print(last ? last.name : "none")
+print([60, 62, 64, 65, 67].minimum_by(distance) ?? 0)
+```
+
+```text output
+C G C E
+E
+62
+```
+
 ## `Int`
 
 `Int` has no limits: it grows as large as needed, so arithmetic never overflows. `/` and `%` give `Int ! DivisionByZero`, unless the divisor is a literal other than zero; in the same way `power(exponent)` gives `Int ! NegativeExponent`, unless the exponent is a literal. Division rounds toward zero and `%` keeps the sign of the left side (`-7 % 3` is `-1`).
@@ -257,6 +317,11 @@ print((1..=100).fold(0, add))
 | `power(exponent)` | `Int ! NegativeExponent`, or `Int` when the exponent is a literal (`2.power(10)`) |
 | `minimum(other)`, `maximum(other)` | `Int` |
 | `to_short()`, `to_short_with(digits)` | `String`: as `Float`'s (below) |
+| `to_string_in(base)` | `String`: the digits in a base from 2 to 36, letters in lower case (`255.to_string_in(16)` is `ff`) |
+| `bit_and(other)`, `bit_or(other)`, `bit_xor(other)` | `Int`: what `&`, `\|` and `^` call |
+| `shift_left(count)`, `shift_right(count)` | `Int`: what `<<` and `>>` call |
+
+A number is also written in base 16, 2 or 8: `0xff`, `0b1010`, `0o17`.
 
 ```destrier
 big = 9223372036854775807 + 1
@@ -283,6 +348,77 @@ print(match (10 / 0) {
 -1
 -1
 ```
+
+### Bits
+
+`&`, `|`, `^`, `<<` and `>>` work on the bits of an `Int`. Each calls a method of its left side, so `a & b` is `a.bit_and(b)`, and a class that has the method takes the operator:
+
+| Operator | Method | |
+| --- | --- | --- |
+| `a & b` | `bit_and` | The bits set in both |
+| `a \| b` | `bit_or` | The bits set in either |
+| `a ^ b` | `bit_xor` | The bits set in one only |
+| `a << count` | `shift_left` | `a` times 2 to the power `count` |
+| `a >> count` | `shift_right` | `a` divided by 2 to the power `count`, rounded down |
+
+They bind tighter than comparisons and looser than `+` and `-`, in the order `<<` `>>`, then `&`, then `^`, then `|`: `flags & mask == 0` compares `flags & mask` with 0. Since an `Int` has no size, a negative number counts as having ones without end on its left, as in two's complement: `-1 & 0xff` is 255, and `-5 >> 1` is -3. For the same reason there is no "not": write `value ^ 0xff` for the bits of a byte. A negative count shifts the other way.
+
+```destrier
+// A MIDI variable-length number: seven bits a byte, the high bit on all but the last.
+fun variable_length(value: Int) -> List<Int> {
+    fun earlier(rest: Int, bytes: List<Int>) -> List<Int> {
+        if rest == 0 {
+            return bytes
+        }
+        earlier(rest >> 7, [rest & 0x7f | 0x80] + bytes)
+    }
+    earlier(value >> 7, [value & 0x7f])
+}
+
+class Rights {
+    bits: Int
+
+    fun bit_or(other: Rights) -> Rights {
+        Rights(self.bits | other.bits)
+    }
+}
+
+print(variable_length(480))
+print(1 << 100)
+print((0xf0 ^ 0xff).to_string_in(2))
+print("ff".to_int(16) ?? 0)
+print((Rights(0b01) | Rights(0b10)).bits)
+```
+
+```text output
+[131, 96]
+1267650600228229401496703205376
+1111
+255
+3
+```
+
+### Functions as constants
+
+A value shared by several functions or files is a function that takes nothing: `fun steps_per_bar() -> Int { 8 }`. When what such a function gives comes down to one number, text, `true` or `false` while the program is compiled (a literal, or operators on literals and on other such functions), each call of it is that literal. So dividing by it cannot fail when it is not zero, and `power` neither:
+
+```destrier
+fun steps_per_bar() -> Int { 8 }
+fun ticks_per_step() -> Int { 120 }
+fun ticks_per_bar() -> Int { steps_per_bar() * ticks_per_step() }
+
+fun bar_of(tick: Int) -> Int { tick / ticks_per_bar() }
+
+print(bar_of(2000))
+print(2.power(steps_per_bar()))
+```
+
+```text output
+2
+256
+```
+
+This holds for functions declared at the top level of a file, imported ones included, whose body is that one expression; a method, or a function that works its value out in several statements, is called as usual.
 
 ## `Float`
 

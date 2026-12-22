@@ -1,0 +1,19 @@
+error: invalid number
+ --> errors/number_bases.dst:1:7
+  |
+1 | print(0xZZ)
+  |       ^^^^ `0x` is followed by hexadecimal digits (0 to 9, a to f)
+
+error: invalid number
+ --> errors/number_bases.dst:2:7
+  |
+2 | print(0b)
+  |       ^^ `0b` is followed by binary digits (0 and 1)
+
+error: invalid number
+ --> errors/number_bases.dst:3:7
+  |
+3 | print(0o8)
+  |       ^^^ `0o` is followed by octal digits (0 to 7)
+
+3 errors found in errors/number_bases.dst

@@ -359,10 +359,14 @@ mod level {
     pub const PAIR: u8 = 5;
     pub const DEFAULT: u8 = 6;
     pub const RANGE: u8 = 7;
-    pub const ADDITIVE: u8 = 8;
-    pub const MULTIPLICATIVE: u8 = 9;
-    pub const UNARY: u8 = 10;
-    pub const POSTFIX: u8 = 11;
+    pub const BIT_OR: u8 = 8;
+    pub const BIT_XOR: u8 = 9;
+    pub const BIT_AND: u8 = 10;
+    pub const SHIFT: u8 = 11;
+    pub const ADDITIVE: u8 = 12;
+    pub const MULTIPLICATIVE: u8 = 13;
+    pub const UNARY: u8 = 14;
+    pub const POSTFIX: u8 = 15;
 }
 
 fn binary_level(operator: BinaryOperator) -> u8 {
@@ -374,6 +378,10 @@ fn binary_level(operator: BinaryOperator) -> u8 {
         Pair => level::PAIR,
         Default => level::DEFAULT,
         RangeExclusive | RangeInclusive => level::RANGE,
+        BitOr => level::BIT_OR,
+        BitXor => level::BIT_XOR,
+        BitAnd => level::BIT_AND,
+        ShiftLeft | ShiftRight => level::SHIFT,
         Add | Subtract => level::ADDITIVE,
         Multiply | Divide | Remainder => level::MULTIPLICATIVE,
     }

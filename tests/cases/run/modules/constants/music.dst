@@ -1,0 +1,10 @@
+fun steps_per_bar() -> Int { 8 }
+fun ticks_per_step() -> Int { 120 }
+fun ticks_per_bar() -> Int { steps_per_bar() * ticks_per_step() }
+fun title() -> String { "Song" }
+fun swing() -> Float { 2.0 / 3.0 }
+fun loud() -> Bool { !false }
+fun mask() -> Int { 1 << 7 | 0x0f }
+fun nothing() -> Int { steps_per_bar() - 8 }
+fun endless() -> Int { endless() }
+fun bar_of(step: Int) -> Int { step / steps_per_bar() }

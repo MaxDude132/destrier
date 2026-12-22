@@ -74,6 +74,46 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.discard(values[0].clone())?;
                 Some(value)
             }
+            (CType::Int, "bit_and" | "bit_or" | "bit_xor" | "shift_left" | "shift_right") => {
+                let shift = name.starts_with("shift");
+                let parameter = if shift { "count" } else { "other" };
+                let Some(values) =
+                    self.arguments_of(&[parameter], &[CType::Int], arguments, span)?
+                else {
+                    return Ok(Some(self.never_value()));
+                };
+                let (function, which) = match name {
+                    "bit_and" => ("destrier_int_bits", 0),
+                    "bit_or" => ("destrier_int_bits", 1),
+                    "bit_xor" => ("destrier_int_bits", 2),
+                    "shift_left" => ("destrier_int_shift", 1),
+                    _ => ("destrier_int_shift", 0),
+                };
+                let which = self.context.i64_type().const_int(which, false);
+                let value = self.call_runtime_value(
+                    function,
+                    &[receiver.value, values[0].value, which.into()],
+                )?;
+                self.discard(values[0].clone())?;
+                Some(Value {
+                    value,
+                    ty: CType::Int,
+                })
+            }
+            (CType::Int, "to_string_in") => {
+                let Some(values) = self.arguments_of(&["base"], &[CType::Int], arguments, span)?
+                else {
+                    return Ok(Some(self.never_value()));
+                };
+                let base = self.plain_number(&values[0])?;
+                Some(Value {
+                    value: self.call_runtime_value(
+                        "destrier_int_to_string_in",
+                        &[receiver.value, base.into()],
+                    )?,
+                    ty: CType::String,
+                })
+            }
             (CType::Int, "minimum" | "maximum") => {
                 let Some(values) = self.arguments_of(&["other"], &[CType::Int], arguments, span)?
                 else {
@@ -200,6 +240,32 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let string = receiver.value;
         let strings = CType::List(Rc::new(CType::String));
         let value = match name {
+            // `text.to_int(16)`; without a base the caller reads decimal.
+            "to_int" => {
+                let Some(values) = self.arguments_of(&["base"], &[CType::Int], arguments, span)?
+                else {
+                    return Ok(Some(self.never_value()));
+                };
+                let base = self.plain_number(&values[0])?;
+                let slot = self.entry_alloca(&CType::Int)?;
+                let present = self.call_runtime_value(
+                    "destrier_string_to_int_in",
+                    &[string, base.into(), slot.into()],
+                )?;
+                let parsed = self
+                    .builder
+                    .build_load(self.llvm_type(&CType::Int), slot, "")?;
+                // Absent values must be zero.
+                let zero = self.zero(&CType::Int);
+                let parsed =
+                    self.builder
+                        .build_select(present.into_int_value(), parsed, zero, "")?;
+                let ty = CType::optional(CType::Int);
+                Value {
+                    value: self.build_struct(&ty, &[present, parsed])?,
+                    ty,
+                }
+            }
             "contains" | "icontains" | "starts_with" | "istarts_with" | "ends_with"
             | "iends_with" | "index_of" => {
                 let parameter = match name {
@@ -413,6 +479,75 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         arguments: &[Argument],
         span: Span,
     ) -> Result<Value<'ctx>> {
+        // `Bytes.of(77, 84)`: `Bytes.from_list([77, 84])`, and never absent
+        // when every byte is written as a number from 0 to 255.
+        if name == "of" {
+            let known = arguments
+                .iter()
+                .all(|argument| argument.value.is_byte_literal());
+            let items = Expression {
+                kind: ExpressionKind::List(
+                    arguments
+                        .iter()
+                        .map(|argument| argument.value.clone())
+                        .collect(),
+                ),
+                span,
+            };
+            let list = Argument {
+                name: None,
+                value: items,
+            };
+            let made = self.bytes_static("from_list", &[list], span)?;
+            if !known || made.ty == CType::Never {
+                return Ok(made);
+            }
+            let bytes = self
+                .builder
+                .build_extract_value(made.value.into_struct_value(), 1, "")?;
+            return Ok(Value {
+                value: bytes,
+                ty: CType::Bytes,
+            });
+        }
+        if name == "join" {
+            let hint = CType::List(Rc::new(CType::Bytes));
+            let Some(values) = self.arguments_of(&["pieces"], &[hint], arguments, span)? else {
+                return Ok(self.never_value());
+            };
+            let made = self.call_runtime_value("destrier_bytes_join", &[values[0].value])?;
+            self.discard(values[0].clone())?;
+            return Ok(Value {
+                value: made,
+                ty: CType::Bytes,
+            });
+        }
+        if name == "from_int" || name == "from_int_little" {
+            let Some(values) = self.arguments_of(
+                &["value", "size"],
+                &[CType::Int, CType::Int],
+                arguments,
+                span,
+            )?
+            else {
+                return Ok(self.never_value());
+            };
+            let size = self.plain_number(&values[1])?;
+            let little = self.flag(name == "from_int_little");
+            let made = self
+                .call_runtime_value(
+                    "destrier_bytes_from_int",
+                    &[values[0].value, size.into(), little],
+                )?
+                .into_pointer_value();
+            self.discard(values[0].clone())?;
+            let present = self.builder.build_is_not_null(made, "")?;
+            let ty = CType::optional(CType::Bytes);
+            return Ok(Value {
+                value: self.build_struct(&ty, &[present.into(), made.into()])?,
+                ty,
+            });
+        }
         let (parameter, hint) = match name {
             "from_list" => ("items", CType::List(Rc::new(CType::Int))),
             _ => ("text", CType::String),
@@ -496,6 +631,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     ) -> Result<Option<Value<'ctx>>> {
         let bytes = receiver.value;
         let value = match name {
+            "to_int" | "to_int_little" => {
+                let little = self.flag(name == "to_int_little");
+                Value {
+                    value: self.call_runtime_value("destrier_bytes_to_int", &[bytes, little])?,
+                    ty: CType::Int,
+                }
+            }
             "to_bytes" => {
                 self.retain(bytes, &CType::Bytes)?;
                 Value {
@@ -687,6 +829,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
             }
             "append_all" => {
+                // As `append`: the items are added in place when the
+                // receiver is given up and nothing else holds it.
+                let consumed = self.consumable_receiver.take();
                 let Some(values) = self.arguments_of(
                     &["items"],
                     std::slice::from_ref(&list_type),
@@ -697,7 +842,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     return Ok(Some(self.never_value()));
                 };
                 let other = self.list_like(values[0].clone(), &list_type, span)?;
-                let joined = self.call_runtime_value("destrier_list_append_all", &[list, other])?;
+                let function = if consumed.is_some() {
+                    "destrier_list_append_all_owned"
+                } else {
+                    "destrier_list_append_all"
+                };
+                let joined = self.call_runtime_value(function, &[list, other])?;
+                self.receiver_taken(consumed);
                 self.release(other, &list_type)?;
                 Value {
                     value: joined,
@@ -835,6 +986,37 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     value,
                     ty: list_type,
                 }
+            }
+            "minimum_by" | "maximum_by" => {
+                let Some(function) = self.test_function(element, arguments, span)? else {
+                    return Ok(Some(self.never_value()));
+                };
+                let CType::Function(function_type) = function.ty.clone() else {
+                    return Err(CodegenError::new(
+                        "internal error: a key is a function",
+                        span,
+                    ));
+                };
+                let key = function_type.return_type.clone();
+                let adapter = self.adapter(&function_type)?;
+                let info = self.type_info(&key)?;
+                let compare = self.compare_function(&key, span)?;
+                let larger = self.flag(name == "maximum_by");
+                let index = self
+                    .call_runtime_value(
+                        "destrier_list_extreme_by",
+                        &[
+                            list,
+                            function.value,
+                            adapter.as_global_value().as_pointer_value().into(),
+                            info.into(),
+                            compare,
+                            larger,
+                        ],
+                    )?
+                    .into_int_value();
+                self.release(function.value, &function.ty)?;
+                self.optional_element(list.into_pointer_value(), element, index, span)?
             }
             "sorted_by" | "sorted_by_descending" => {
                 // Taken before the arguments, whose own calls set it again.
@@ -1192,6 +1374,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             CType::String => "destrier_compare_string",
             // An empty list literal: never called.
             CType::Never => "destrier_compare_int",
+            // Sort keys of several parts: `time -> pitch`, `[bar, beat]`.
+            CType::Class(instance) if self.is_pair_instance(*instance) => {
+                let function = self.parts_compare_function(ty, span)?;
+                return Ok(function.as_global_value().as_pointer_value().into());
+            }
+            CType::List(_) => {
+                let function = self.parts_compare_function(ty, span)?;
+                return Ok(function.as_global_value().as_pointer_value().into());
+            }
             CType::Class(_) => {
                 let function = self.class_compare_function(ty, span)?;
                 return Ok(function.as_global_value().as_pointer_value().into());
@@ -1211,6 +1402,109 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .as_global_value()
             .as_pointer_value()
             .into())
+    }
+
+    /// `int64 compare(ptr left, ptr right)` for a sort key made of parts: a
+    /// pair is ordered by its first part, then its second; a list by its
+    /// first items that differ.
+    fn parts_compare_function(&mut self, ty: &CType, span: Span) -> Result<FunctionValue<'ctx>> {
+        if let Some(function) = self.compare_helpers.get(ty) {
+            return Ok(*function);
+        }
+        let pointer = self.pointer_type();
+        let i64_type = self.context.i64_type();
+        let function_type = i64_type.fn_type(&[pointer.into(), pointer.into()], false);
+        let name = self.fresh("compare");
+        let function = self
+            .module
+            .add_function(&name, function_type, Some(Linkage::Private));
+        self.compare_helpers.insert(ty.clone(), function);
+        // The parts' own comparisons, made before this function's body.
+        let parts: Vec<(CType, BasicValueEnum<'ctx>)> = match ty {
+            CType::List(element) => {
+                vec![((**element).clone(), self.compare_function(element, span)?)]
+            }
+            CType::Class(instance) => {
+                let fields = self.instances[*instance].fields.clone();
+                let mut parts = Vec::new();
+                for field in fields {
+                    let compare = self.compare_function(&field, span)?;
+                    parts.push((field, compare));
+                }
+                parts
+            }
+            _ => unreachable!("only pairs and lists are keys of parts"),
+        };
+        let ty = ty.clone();
+        let (result, _) = self.with_function(function, Returns::Known(CType::Int), |this| {
+            let mut sides = Vec::new();
+            for index in 0..2 {
+                let slot = function
+                    .get_nth_param(index)
+                    .expect("two values")
+                    .into_pointer_value();
+                sides.push(
+                    this.builder
+                        .build_load(pointer, slot, "")?
+                        .into_pointer_value(),
+                );
+            }
+            let (left, right) = (sides[0], sides[1]);
+            match &ty {
+                CType::List(_) => {
+                    let order = this.call_runtime_value(
+                        "destrier_list_compare",
+                        &[left.into(), right.into(), parts[0].1],
+                    )?;
+                    this.builder.build_return(Some(&order))?;
+                }
+                CType::Class(instance) => {
+                    let layout = this.instances[*instance].llvm;
+                    let last = parts.len() - 1;
+                    for (index, (_, compare)) in parts.iter().enumerate() {
+                        let left_part =
+                            this.builder
+                                .build_struct_gep(layout, left, index as u32 + 2, "")?;
+                        let right_part =
+                            this.builder
+                                .build_struct_gep(layout, right, index as u32 + 2, "")?;
+                        let order = this
+                            .builder
+                            .build_indirect_call(
+                                function_type,
+                                compare.into_pointer_value(),
+                                &[left_part.into(), right_part.into()],
+                                "",
+                            )?
+                            .try_as_basic_value()
+                            .basic()
+                            .expect("a comparison gives a number")
+                            .into_int_value();
+                        if index == last {
+                            this.builder.build_return(Some(&order))?;
+                        } else {
+                            let differs = this.builder.build_int_compare(
+                                IntPredicate::NE,
+                                order,
+                                i64_type.const_zero(),
+                                "",
+                            )?;
+                            let decided = this.append_block("compare.decided");
+                            let next = this.append_block("compare.next");
+                            this.builder
+                                .build_conditional_branch(differs, decided, next)?;
+                            this.builder.position_at_end(decided);
+                            this.builder.build_return(Some(&order))?;
+                            this.builder.position_at_end(next);
+                        }
+                    }
+                }
+                _ => unreachable!("only pairs and lists are keys of parts"),
+            }
+            Ok(())
+        })?;
+        let _: () = result;
+        Ok(function)
     }
 
     /// `int64 compare(ptr left, ptr right)` for a class ordered by its

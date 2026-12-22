@@ -1101,8 +1101,8 @@ fun update(count: Int, message: Int) -> Step<Int, Int> {
     Step(count)
 }
 
-fun named() -> String {
-    "late"
+fun named(end: String = "e") -> String {
+    "lat{end}"
 }
 
 Page(0, view, update, head = Head(title = named())).start()

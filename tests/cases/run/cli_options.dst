@@ -1,0 +1,92 @@
+// `parse_arguments<Options>(arguments)` fills a class from the command line.
+from cli import parse_arguments, ArgumentError
+
+enum Mode {
+    Major
+    Minor
+    HarmonicMinor
+}
+
+class Options {
+    bars: Int
+    // The file to write.
+    output: String?
+    // The key of the piece.
+    key: String = "C"
+    // Major, minor or harmonic minor.
+    mode: Mode = Mode.Major
+    // Beats per minute.
+    tempo: Int = 120
+    // How much the timing swings,
+    // from 0 to 1.
+    swing: Float = 0.0
+    verbose: Bool = false
+    // Instruments, one per track.
+    track: List<String> = []
+    // The files to read.
+    arguments: List<String> = []
+}
+
+fun shown(options: Options) -> String {
+    mode = match options.mode {
+        Mode.Major => "major"
+        Mode.Minor => "minor"
+        Mode.HarmonicMinor => "harmonic minor"
+    }
+    "{options.key} {mode} {options.tempo} {options.swing} {options.output ?? "-"} {options.verbose} {options.track} {options.bars} {options.arguments}"
+}
+
+fun read(arguments: List<String>) -> Unit {
+    match parse_arguments<Options>(arguments) {
+        Failure(problem) => print(if problem.help { "help asked" } else { problem.message })
+        options => print(shown(options))
+    }
+}
+
+read(["--bars", "16"])
+read(["--key", "A", "--mode=minor", "--bars", "16", "-o", "song.mid", "--verbose"])
+read(["-k", "D", "--mode", "harmonic-minor", "--swing", "0.25", "--track", "piano", "--track=bass", "-b", "8"])
+read(["in.mid", "--bars", "4", "--tempo", "-3", "--", "--not-an-option"])
+read(["--bars", "4", "--verbose", "--no-verbose", "--tempo=90", "--tempo=100"])
+read(["--bars", "4", "--verbose=yes"])
+
+// What is wrong is said with the option's name.
+read([])
+read(["--bars", "many"])
+read(["--bars"])
+read(["--bars", "4", "--kee", "A"])
+read(["--bars", "4", "--mode", "dorian"])
+read(["--bars", "4", "--swing", "a lot"])
+read(["--bars", "4", "--verbose=maybe"])
+read(["--bars", "4", "--no-verbose=true"])
+read(["--bars", "4", "-m", "minor"])
+read(["--help"])
+read(["--bars", "4", "-h"])
+
+// The help is made from the class: names, types, comments and defaults.
+match parse_arguments<Options>(["--help"]) {
+    Failure(problem) => print(problem)
+    options => print("no help")
+}
+match parse_arguments<Options>(["--bars", "x"]) {
+    Failure(problem) => print(problem.to_string().lines().take(3))
+    options => print("no problem")
+}
+
+// A class without a field `arguments` takes options only.
+class Small {
+    names: List<String>
+    level: Float?
+    count: Int = 1
+}
+
+fun small(arguments: List<String>) -> Unit {
+    match parse_arguments<Small>(arguments) {
+        Failure(problem) => print(problem.message)
+        found => print("{found.count} {found.names} {found.level ?? -1.0}")
+    }
+}
+
+small([])
+small(["-c", "3", "-n", "a", "-n", "b", "--level", "2"])
+small(["extra"])
