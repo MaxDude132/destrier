@@ -2620,7 +2620,7 @@ fn a_graphics_app_draws_with_webgl2_without_webgpu() {
         );
     }
     let steps = r#"[{"frames":3},{"click":[290,300]},{"frames":2},{"resize":[400,300]}]"#;
-    // WebGPU starts a pass for each segment, WebGL2 only draws: the rest is
+    // WebGPU starts a pass for each 3D scene, WebGL2 only draws: the rest is
     // the same, draw for draw (the same triangles, views, 2D or 3D, atlas
     // rows and vertices).
     let without_passes = |lines: Vec<String>| -> Vec<String> {
@@ -2643,6 +2643,70 @@ fn a_graphics_app_draws_with_webgl2_without_webgpu() {
     );
     assert!(webgl2[0].contains(" view 1, 2d "), "{}", webgl2[0]);
     assert_eq!(webgpu, webgl2);
+}
+
+#[test]
+fn a_graphics_app_draws_shadows_glass_and_glow_the_same_everywhere() {
+    if !tools() {
+        return;
+    }
+    let work = work("glass");
+    std::fs::write(
+        work.join("glass.dst"),
+        r##"from graphics import App, Color, Light, Material, Scene, Step, Vector, box, plane, scene, scene3d, rectangle
+
+enum Msg {
+    Nothing
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    clear = Color(0.0, 0.0, 1.0, 0.5)
+    scene {
+        scene3d(light = Light(shadows = true)) {
+            box(color = clear)
+            box(at = Vector(1.0, 0.0, 0.0), material = Material(glow = true))
+            plane(at = Vector(0.0, -1.0, 0.0), material = Material(casts_shadow = false))
+            box(at = Vector(-1.0, 0.0, 0.0))
+        }
+        rectangle(0.0, 0.0, 10.0, 10.0)
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update).start()
+"##,
+    )
+    .unwrap();
+    let draws = |drawer: &str| {
+        let shown = app_drawn_with(&work, "glass.dst", "[]", drawer);
+        let draws = shown[0]
+            .split(" | ")
+            .find_map(|part| part.strip_prefix("draws "));
+        draws.expect("draws").to_string()
+    };
+    let webgpu = draws("webgpu");
+    let kinds: Vec<&str> = webgpu
+        .split(", ")
+        .map(|draw| {
+            draw.rsplit_once(" view ")
+                .unwrap()
+                .0
+                .rsplit_once(' ')
+                .unwrap()
+                .0
+        })
+        .collect();
+    // What casts shadows, the solids, then the see-through ones, the
+    // farthest from the eye first, and what is over the scene.
+    assert_eq!(
+        kinds,
+        ["shadow", "3d", "3d glow", "3d clear", "2d"],
+        "{webgpu}"
+    );
+    assert_eq!(webgpu, draws("webgl2"));
 }
 
 #[test]
@@ -2680,6 +2744,54 @@ fn a_graphics_app_draws_text_the_same_with_webgpu_and_webgl2() {
 }
 
 #[test]
+fn a_page_without_drawings_leaves_the_engine_out() {
+    // Issue #330: the same widgets, with a drawing and without.
+    if !tools() {
+        return;
+    }
+    let work = work("engine");
+    let size = |name: &str, more: &str| {
+        let source = format!(
+            r##"from ui import App, Ui, Step, column, text, button, drawing
+from graphics import Color, scene, circle
+
+enum Msg {{
+    More
+}}
+
+fun view(count: Int) -> Ui<Msg> {{
+    column {{
+        text("Count: {{count}}")
+        button("More", on_click = Msg.More)
+        {more}
+    }}
+}}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {{
+    Step(count + 1)
+}}
+
+App(0, view, update).start()
+"##
+        );
+        let file = format!("{name}.dst");
+        std::fs::write(work.join(&file), source).unwrap();
+        let shown = page(&work, &file, r#"[{"click":"More"}]"#);
+        assert!(shown[1].contains("Count: 1"), "{}", shown[1]);
+        let built = work.join(format!("{name}-web"));
+        let script = std::fs::read_to_string(built.join("destrier.js")).unwrap();
+        assert!(!script.contains("\n//") && !script.contains("\n "));
+        std::fs::metadata(built.join(format!("{name}.wasm")))
+            .unwrap()
+            .len()
+    };
+    let plain = size("plain", "");
+    let drawn = size("drawn", "drawing(scene { circle(20.0, 20.0, 10.0) })");
+    assert!(plain < 500_000, "{plain} bytes");
+    assert!(drawn > plain + 200_000, "{plain} and {drawn} bytes");
+}
+
+#[test]
 fn a_page_shows_a_drawing_and_sends_its_clicks() {
     if !tools() {
         return;
@@ -2698,7 +2810,7 @@ fn a_page_shows_a_drawing_and_sends_its_clicks() {
     );
     let shown: Vec<String> = shown.iter().map(|html| bare(html)).collect();
     assert!(
-        shown[0].contains(r#"<canvas data-width="400" data-height="320" style="display:block;width:400px;height:320px;touch-action:none"></canvas>"#),
+        shown[0].contains(r#"<canvas data-width="400" data-height="320" style="display:block;width:400px;height:320px;touch-action:none" data-hears="pointer"></canvas>"#),
         "{}",
         shown[0]
     );
@@ -2720,6 +2832,41 @@ fn a_page_shows_a_drawing_and_sends_its_clicks() {
         shown[4]
     );
     assert!(shown[5].contains("No seat picked yet."), "{}", shown[5]);
+}
+
+#[test]
+fn a_page_drawing_hears_pointers() {
+    if !tools() {
+        return;
+    }
+    let work = work("drawing_pointers");
+    copy(
+        &root().join("tests/cases/run/ui_drawing_events.dst"),
+        &work.join("pad.dst"),
+    );
+    let source = std::fs::read_to_string(work.join("pad.dst")).unwrap();
+    let app = source.find("app = App(").expect("the app");
+    std::fs::write(
+        work.join("pad.dst"),
+        format!("{}App(State(), view, update).start()\n", &source[..app]),
+    )
+    .unwrap();
+    let shown = page(
+        &work,
+        "pad.dst",
+        r#"[{"pointer":["down",100,50]},{"pointer":["move",120,50]},{"pointer":["up",120,60]},{"pointer":["down",5,100,2,"touch"]},{"pointer":["down",90,100,3,"touch"]},{"pointer":["up",90,100,3,"touch"]},{"pointer":["move",20,20]}]"#,
+    );
+    let shown: Vec<String> = shown.iter().map(|html| bare(html)).collect();
+    let says = |step: usize, text: &str| {
+        assert!(shown[step].contains(text), "step {step}: {}", shown[step]);
+    };
+    says(0, " 0 right false x 0.0 fingers 0 lit false");
+    says(1, " 1 right false x 0.0 fingers 1 lit false");
+    says(2, " 2 right false x 0.0 fingers 1 lit false");
+    says(3, " 2 right false x 0.0 fingers 0 lit false");
+    says(5, "fingers 2 lit false");
+    says(6, "fingers 1 lit false");
+    says(7, "fingers 1 lit true");
 }
 
 #[test]
@@ -3001,6 +3148,237 @@ App(Seen(), draw, update, on_show = Msg.Shown, on_hide = Msg.Hidden).start()
         "{shown:?}"
     );
     assert_eq!(shown.last().unwrap(), r#"storage {"hidden":"2"}"#);
+}
+
+/// `work` in a page: a copy of the program in a Web Worker works the value
+/// out, which comes back whole, whatever it is made of. The page answers
+/// meanwhile; a value holding a function is worked out in the page.
+#[test]
+fn work_runs_in_a_copy_of_the_page() {
+    if !tools() {
+        return;
+    }
+    let folder = work("work-beside");
+    std::fs::write(
+        folder.join("busy.dst"),
+        r#"from ui import App, Step, Ui, column, text, button, work
+
+class Place {
+    x: Int
+    y: Int
+
+    fun equals(other: Place) -> Bool {
+        self.x == other.x && self.y == other.y
+    }
+
+    fun compare(other: Place) -> Int {
+        (self.x * 100 + self.y) - (other.x * 100 + other.y)
+    }
+}
+
+class Tree {
+    name: String
+    children: List<Tree>
+}
+
+type Named = {
+    name: String
+}
+
+class Cat {
+    name: String
+    lives: Int
+}
+
+class Dog {
+    name: String
+    owner: String?
+}
+
+enum Found<T> {
+    Nothing
+    Some {
+        value: T
+        others: List<T>
+    }
+}
+
+class Everything {
+    whole: Int
+    huge: Int
+    real: Float
+    flag: Bool
+    text: String
+    bytes: Bytes
+    empty: List<Int>
+    numbers: List<Float>
+    texts: List<String>
+    shared: List<List<String>>
+    places: Map<Place, String>
+    set: Set<Int>
+    maybe: String?
+    never: String?
+    parsed: List<Int ! String>
+    tree: Tree
+    pets: List<Named>
+    found: Found<Int>
+    lost: Found<String>
+}
+
+fun parsed(text: String) -> Int ! String {
+    text.to_int() ?? fail "not {text}"
+}
+
+fun everything(base: Int) -> Everything {
+    shared = ["a{base}", "b"]
+    leaf = Tree("leaf", [])
+    pets: List<Named> = [Cat("Tom", 9), Dog("Rex", none), Dog("Ace", "Bo")]
+    Everything(
+        base,
+        3.power(150) * (0 - base),
+        1.5,
+        true,
+        "é{base}",
+        "bytes{base}".to_bytes(),
+        [],
+        [0.5, 1.5, 2.5],
+        ["x", "", "y{base}"],
+        [shared, ["c"], shared],
+        [Place(2, 1) -> "two", Place(1, 5) -> "one"].to_map(),
+        [5, 3, 5, 1].to_set(),
+        "there",
+        none,
+        [parsed("12"), parsed("z")],
+        Tree("root", [leaf, Tree("branch", [leaf, leaf])]),
+        pets,
+        Found.Some(7, [8, 9]),
+        Found.Nothing,
+    )
+}
+
+fun outline(tree: Tree) -> String {
+    "{tree.name}({tree.children.map(outline).join(" ")})"
+}
+
+fun place(entry: Pair<Place, String>) -> String {
+    "{entry.first.x},{entry.first.y}={entry.second}"
+}
+
+fun result(each: Int ! String) -> String {
+    match each {
+        Failure(problem) => problem
+        value => "{value}"
+    }
+}
+
+fun pet(each: Named) -> String {
+    match each {
+        Cat { name, lives } => "{name} {lives}"
+        Dog { name, owner } => "{name} {owner ?? "nobody"}"
+        _ => each.name
+    }
+}
+
+fun found_text(found: Found<Int>) -> String {
+    match found {
+        Found.Nothing => "nothing"
+        Found.Some { value, others } => "{value} and {others}"
+    }
+}
+
+fun lost_text(lost: Found<String>) -> String {
+    match lost {
+        Found.Nothing => "nothing"
+        Found.Some { value, .. } => value
+    }
+}
+
+fun shown(all: Everything) -> String {
+    [
+        "{all.whole} {all.huge} {all.real} {all.flag} {all.text} {all.bytes.to_base64()}",
+        "{all.empty} {all.numbers} {all.texts} {all.shared}",
+        all.places.entries().map(place).join(";"),
+        all.places.get(Place(1, 5)) ?? "lost",
+        "{all.set} {all.maybe ?? "-"} {all.never ?? "-"}",
+        all.parsed.map(result).join(","),
+        outline(all.tree),
+        all.pets.map(pet).join(","),
+        "{found_text(all.found)} {lost_text(all.lost)}",
+    ].join("|")
+}
+
+class Handy {
+    double: (Int) -> Int
+}
+
+class State {
+    note: String
+    clicks: Int = 0
+}
+
+enum Msg {
+    Work
+    Count
+    Handy
+    Done {
+        all: Everything
+    }
+    Got {
+        handy: Handy
+    }
+}
+
+fun view(state: State) -> Ui<Msg> {
+    column {
+        text("{state.note} {state.clicks}")
+        button("Work", on_click = Msg.Work)
+        button("Count", on_click = Msg.Count)
+        button("Handy", on_click = Msg.Handy)
+    }
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    match message {
+        Msg.Work => {
+            base = state.clicks + 40
+            fun compute() -> Everything {
+                everything(base)
+            }
+            Step(state.with(note = "busy"), [work(compute, Msg.Done)])
+        }
+        Msg.Count => Step(state.with(clicks = state.clicks + 1))
+        Msg.Handy => {
+            fun handy() -> Handy {
+                fun double(each: Int) -> Int {
+                    each * 2
+                }
+                Handy(double)
+            }
+            Step(state.with(note = "handy"), [work(handy, Msg.Got)])
+        }
+        Msg.Done { all } => {
+            same = shown(all) == shown(everything(all.whole))
+            print(shown(all))
+            Step(state.with(note = "done {all.whole} {same}"))
+        }
+        Msg.Got { handy } => {
+            double = handy.double
+            Step(state.with(note = "got {double(21)}"))
+        }
+    }
+}
+
+App(State("new"), view, update).start()
+"#,
+    )
+    .unwrap();
+    let steps = r#"[{"click": "Count"}, {"click": "Work"}, {"click": "Count"}, {"wait": 1500}, {"click": "Handy"}, {"wait": 100}]"#;
+    let shown = page(&folder, "busy.dst", steps);
+    let all = shown.join("\n");
+    assert!(all.contains(">done 41 true 2<"), "{all}");
+    assert!(all.contains(">got 42 2<"), "{all}");
+    // One worker, for the work whose value could come back.
+    assert_eq!(shown.last().unwrap(), "workers: destrier-work", "{all}");
 }
 
 #[test]
@@ -3346,7 +3724,7 @@ fn widget_routes_are_rendered_ahead() {
     let work = work("widget-routes");
     std::fs::write(
         work.join("site.dst"),
-        r#"from ui import App, Ui, Step, Head, column, heading, link, navigation, url_for
+        r##"from ui import App, Ui, Step, Head, Style, Color, column, heading, link, navigation, url_for
 
 enum Msg {
     Nothing
@@ -3364,7 +3742,7 @@ fun view(site: Site) -> Ui<Msg> {
 fun home(site: Site) -> Ui<Msg> {
     column {
         navigation { link("About", to = url_for(about)) }
-        heading("Welcome to {site.name}")
+        heading("Welcome to {site.name}", style = Style(color = Color.hex("#ff0000")))
     }
 }
 
@@ -3379,7 +3757,7 @@ fun update(site: Site, message: Msg) -> Step<Site, Msg> {
 
 app = App(Site(), view, update, head = Head(title = "Demo"))
 app.start()
-"#,
+"##,
     )
     .unwrap();
     let built = dst(&work, &["build", "--target", "web", "site.dst"]);

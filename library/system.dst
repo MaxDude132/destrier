@@ -157,7 +157,7 @@ fun start(
     command = Command(program, arguments, "", folder, environment, none)
     raw = process_start(request_of(command))
     answer = fields(raw)
-    if (answer.get(0) ?? "") != "running" {
+    if answer.get(0) ?? "" != "running" {
         result_of(command, raw)!
         fail RunError(program, "{program}: programs cannot run here")
     }
@@ -186,7 +186,10 @@ private fun request_of(command: Command) -> String {
         command.input,
         limit,
         "{command.arguments.length()}",
-    ] + command.arguments + variables.map(name_of) + variables.map(value_of)
+    ] +
+        command.arguments +
+        variables.map(name_of) +
+        variables.map(value_of)
     request.map(field).join("")
 }
 

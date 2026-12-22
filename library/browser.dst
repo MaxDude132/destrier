@@ -33,8 +33,16 @@
 from json import Json, JsonError, parse, to_json
 from sound import SoundCommand, perform
 from time import Instant
-from device import Haptic, SharedFile, Position, PositionError, Photo, PhotoError, PushError
-from device import located, photographed, push_token
+from device import Preferences,
+    preferences_read,
+    Haptic,
+    SharedFile,
+    Position,
+    PositionError,
+    Photo,
+    PhotoError,
+    PushError
+from device import located, photographed, push_token, Work, beside, work_asked, work_done
 
 // ----- HTML ----------------------------------------------------------------
 
@@ -70,6 +78,37 @@ enum Handler<M> {
     // A drawing's frame (graphics `canvas`): made for the page to draw
     // when it shows the element; gives the frame's number of segments.
     Draw { paint: () -> Int }
+    // The messages of what the pointer, the keys and the time do to a
+    // drawing (graphics `canvas`): the event's lines, and what the pointer
+    // was doing to it.
+    Hear { hear: (List<String>, Pointing<M>) -> Pointed<M> }
+}
+
+// What the pointer is doing to a drawing's items (see graphics).
+class Pointing<M> {
+    // The item it is over that has `on_enter` or `on_leave` (its path,
+    // see `Found` in graphics), and that item's `on_leave` messages.
+    hovered: String = ""
+    leaving: List<M> = []
+    // The presses so far; whether one is going on, where it started, the
+    // `on_hold` messages of the item it is on, and its `on_click` messages
+    // kept until it ends (when that item has `on_hold`); `over` when it was
+    // held or moved away, and sends no more.
+    presses: Int = 0
+    down: Bool = false
+    at_x: Float = 0.0
+    at_y: Float = 0.0
+    holding: List<M> = []
+    kept: List<M> = []
+    over: Bool = false
+}
+
+// What a pointer event does: the pointing after it, the messages it sends
+// (in order), and whether a long press starts (its timer to set).
+class Pointed<M> {
+    pointing: Pointing<M>
+    sent: List<M>
+    timed: Bool = false
 }
 
 // An attribute of an element, or an event it listens to.
@@ -81,7 +120,11 @@ enum Attribute<M> {
 }
 
 // An element by tag name, for the ones without a function below.
-fun element<M>(tag: String, attributes: List<Attribute<M>> = [], children: List<Html<M>> = []) -> Html<M> {
+fun element<M>(
+    tag: String,
+    attributes: List<Attribute<M>> = [],
+    children: List<Html<M>> = [],
+) -> Html<M> {
     Html.Element(tag, attributes, children)
 }
 
@@ -141,12 +184,29 @@ private fun shared<M>(
     data: Map<String, String>,
     on_click: M?,
 ) -> List<Attribute<M>> {
-    if id == "" && style == "" && tooltip == "" && !hidden && role == "" && aria.is_empty() && data.is_empty() {
+    if id == "" &&
+        style == "" &&
+        tooltip == "" &&
+        !hidden &&
+        role == "" &&
+        aria.is_empty() &&
+        data.is_empty() {
         tab_index? {
             all_shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click)
         } else {
             on_click? {
-                all_shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click)
+                all_shared(
+                    classes,
+                    id,
+                    style,
+                    tooltip,
+                    hidden,
+                    role,
+                    tab_index,
+                    aria,
+                    data,
+                    on_click,
+                )
             } else {
                 class_only(classes, on_click)
             }
@@ -208,7 +268,12 @@ fun div<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("div", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "div",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun span<M>(
@@ -225,7 +290,12 @@ fun span<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("span", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "span",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun header<M>(
@@ -242,7 +312,12 @@ fun header<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("header", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "header",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun footer<M>(
@@ -259,7 +334,12 @@ fun footer<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("footer", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "footer",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 // The page's main content (`<main>`).
@@ -277,7 +357,12 @@ fun main<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("main", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "main",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun nav<M>(
@@ -294,7 +379,12 @@ fun nav<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("nav", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "nav",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun section<M>(
@@ -311,7 +401,12 @@ fun section<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("section", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "section",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun article<M>(
@@ -328,7 +423,12 @@ fun article<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("article", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "article",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun aside<M>(
@@ -345,7 +445,12 @@ fun aside<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("aside", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "aside",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 // Text.
@@ -364,7 +469,12 @@ fun p<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("p", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "p",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun h1<M>(
@@ -381,7 +491,12 @@ fun h1<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("h1", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "h1",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun h2<M>(
@@ -398,7 +513,12 @@ fun h2<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("h2", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "h2",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun h3<M>(
@@ -415,7 +535,12 @@ fun h3<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("h3", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "h3",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun h4<M>(
@@ -432,7 +557,12 @@ fun h4<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("h4", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "h4",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun h5<M>(
@@ -449,7 +579,12 @@ fun h5<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("h5", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "h5",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun h6<M>(
@@ -466,7 +601,12 @@ fun h6<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("h6", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "h6",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun strong<M>(
@@ -483,7 +623,12 @@ fun strong<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("strong", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "strong",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun em<M>(
@@ -500,7 +645,12 @@ fun em<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("em", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "em",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun small<M>(
@@ -517,7 +667,12 @@ fun small<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("small", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "small",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun code<M>(
@@ -534,7 +689,12 @@ fun code<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("code", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "code",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun pre<M>(
@@ -551,7 +711,12 @@ fun pre<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("pre", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "pre",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun blockquote<M>(
@@ -568,7 +733,12 @@ fun blockquote<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("blockquote", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "blockquote",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun figure<M>(
@@ -585,7 +755,12 @@ fun figure<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("figure", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "figure",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun figcaption<M>(
@@ -602,7 +777,12 @@ fun figcaption<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("figcaption", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "figcaption",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun ul<M>(
@@ -619,7 +799,12 @@ fun ul<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("ul", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "ul",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun ol<M>(
@@ -637,10 +822,14 @@ fun ol<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    own: List<Attribute<M>> = [
-        start? { Attribute.Property("start", "{start}") },
-    ]
-    Html.Element("ol", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+    own: List<Attribute<M>> = [start? { Attribute.Property("start", "{start}") }]
+    Html.Element(
+        "ol",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        children,
+    )
 }
 
 fun li<M>(
@@ -657,7 +846,12 @@ fun li<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("li", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "li",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun dl<M>(
@@ -674,7 +868,12 @@ fun dl<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("dl", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "dl",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun dt<M>(
@@ -691,7 +890,12 @@ fun dt<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("dt", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "dt",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun dd<M>(
@@ -708,7 +912,12 @@ fun dd<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("dd", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "dd",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 // A link: `a(href = "https://example.com") { "Example" }`.
@@ -736,7 +945,13 @@ fun a<M>(
         if rel != "" { Attribute.Property("rel", rel) },
         if download != "" { Attribute.Property("download", download) },
     ]
-    Html.Element("a", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+    Html.Element(
+        "a",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        children,
+    )
 }
 
 // A link to another page of the site: `link_to(url_for(post, slug = "x")) { "Read" }`.
@@ -763,7 +978,14 @@ fun link_to<M>(
         if target != "" { Attribute.Property("target", target) },
         if rel != "" { Attribute.Property("rel", rel) },
     ]
-    Html.Element("a", [Attribute.Property("href", to)] + shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+    Html.Element(
+        "a",
+        [Attribute.Property("href", to)] +
+            shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        children,
+    )
 }
 
 // Media.
@@ -782,7 +1004,12 @@ fun picture<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("picture", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "picture",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun video<M>(
@@ -817,7 +1044,13 @@ fun video<M>(
         if width != "" { Attribute.Property("width", width) },
         if height != "" { Attribute.Property("height", height) },
     ]
-    Html.Element("video", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+    Html.Element(
+        "video",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        children,
+    )
 }
 
 fun audio<M>(
@@ -846,7 +1079,13 @@ fun audio<M>(
         if muted { Attribute.Flag("muted", true) },
         if loop { Attribute.Flag("loop", true) },
     ]
-    Html.Element("audio", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+    Html.Element(
+        "audio",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        children,
+    )
 }
 
 fun iframe<M>(
@@ -877,7 +1116,13 @@ fun iframe<M>(
         if height != "" { Attribute.Property("height", height) },
         if loading != "" { Attribute.Property("loading", loading) },
     ]
-    Html.Element("iframe", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+    Html.Element(
+        "iframe",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        children,
+    )
 }
 
 // Forms.
@@ -909,7 +1154,13 @@ fun form<M>(
         on_submit? { Attribute.Event("submit", Handler.Message(on_submit)) },
         on_submit_form? { on_submit_form },
     ]
-    Html.Element("form", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+    Html.Element(
+        "form",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        children,
+    )
 }
 
 fun button<M>(
@@ -936,7 +1187,13 @@ fun button<M>(
         value? { Attribute.Property("value", value) },
         if disabled { Attribute.Flag("disabled", true) },
     ]
-    Html.Element("button", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+    Html.Element(
+        "button",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        children,
+    )
 }
 
 fun label<M>(
@@ -954,10 +1211,14 @@ fun label<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    own: List<Attribute<M>> = [
-        if label_for != "" { Attribute.Property("for", label_for) },
-    ]
-    Html.Element("label", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+    own: List<Attribute<M>> = [if label_for != "" { Attribute.Property("for", label_for) }]
+    Html.Element(
+        "label",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        children,
+    )
 }
 
 // Text over several lines. Its text is `value`, like an `input`'s, kept in
@@ -1006,7 +1267,13 @@ fun textarea<M>(
         on_key? { Attribute.Event("keydown", Handler.Value(on_key)) },
         if prevent_keys.length() > 0 { Attribute.Property("data-keys", prevent_keys.join(" ")) },
     ]
-    Html.Element("textarea", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+    Html.Element(
+        "textarea",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        children,
+    )
 }
 
 // A choice among `option`s. Its `value` picks the option with that value;
@@ -1039,7 +1306,13 @@ fun select<M>(
         if disabled { Attribute.Flag("disabled", true) },
         on_change? { Attribute.Event("change", Handler.Value(on_change)) },
     ]
-    Html.Element("select", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+    Html.Element(
+        "select",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        children,
+    )
 }
 
 // A choice of a `select`: `option(value = "fr") { "Français" }`.
@@ -1065,7 +1338,13 @@ fun option<M>(
         selected? { Attribute.Flag("selected", selected) },
         if disabled { Attribute.Flag("disabled", true) },
     ]
-    Html.Element("option", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+    Html.Element(
+        "option",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        children,
+    )
 }
 
 fun optgroup<M>(
@@ -1088,7 +1367,13 @@ fun optgroup<M>(
         if label != "" { Attribute.Property("label", label) },
         if disabled { Attribute.Flag("disabled", true) },
     ]
-    Html.Element("optgroup", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+    Html.Element(
+        "optgroup",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        children,
+    )
 }
 
 fun fieldset<M>(
@@ -1106,10 +1391,14 @@ fun fieldset<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    own: List<Attribute<M>> = [
-        if disabled { Attribute.Flag("disabled", true) },
-    ]
-    Html.Element("fieldset", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+    own: List<Attribute<M>> = [if disabled { Attribute.Flag("disabled", true) }]
+    Html.Element(
+        "fieldset",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        children,
+    )
 }
 
 fun legend<M>(
@@ -1126,7 +1415,12 @@ fun legend<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("legend", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "legend",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 // Tables.
@@ -1145,7 +1439,12 @@ fun table<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("table", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "table",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun caption<M>(
@@ -1162,7 +1461,12 @@ fun caption<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("caption", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "caption",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun thead<M>(
@@ -1179,7 +1483,12 @@ fun thead<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("thead", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "thead",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun tbody<M>(
@@ -1196,7 +1505,12 @@ fun tbody<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("tbody", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "tbody",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun tfoot<M>(
@@ -1213,7 +1527,12 @@ fun tfoot<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("tfoot", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "tfoot",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun tr<M>(
@@ -1230,7 +1549,12 @@ fun tr<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("tr", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "tr",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 fun th<M>(
@@ -1255,7 +1579,13 @@ fun th<M>(
         rowspan? { Attribute.Property("rowspan", "{rowspan}") },
         if scope != "" { Attribute.Property("scope", scope) },
     ]
-    Html.Element("th", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+    Html.Element(
+        "th",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        children,
+    )
 }
 
 fun td<M>(
@@ -1278,7 +1608,13 @@ fun td<M>(
         colspan? { Attribute.Property("colspan", "{colspan}") },
         rowspan? { Attribute.Property("rowspan", "{rowspan}") },
     ]
-    Html.Element("td", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+    Html.Element(
+        "td",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        children,
+    )
 }
 
 // Elements without children.
@@ -1297,7 +1633,12 @@ fun hr<M>(
     on_click: M? = none,
     attributes: List<Attribute<M>> = [],
 ) -> Html<M> {
-    Html.Element("hr", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, [])
+    Html.Element(
+        "hr",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        [],
+    )
 }
 
 // A line break.
@@ -1314,7 +1655,12 @@ fun br<M>(
     on_click: M? = none,
     attributes: List<Attribute<M>> = [],
 ) -> Html<M> {
-    Html.Element("br", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, [])
+    Html.Element(
+        "br",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        [],
+    )
 }
 
 // An image: `img(src = "/static/me.jpg", alt = "Maxime")`.
@@ -1347,7 +1693,13 @@ fun img<M>(
         if height != "" { Attribute.Property("height", height) },
         if loading != "" { Attribute.Property("loading", loading) },
     ]
-    Html.Element("img", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, [])
+    Html.Element(
+        "img",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        [],
+    )
 }
 
 // A source of a `picture`, `video` or `audio`.
@@ -1374,7 +1726,13 @@ fun source<M>(
         if kind != "" { Attribute.Property("type", kind) },
         if media != "" { Attribute.Property("media", media) },
     ]
-    Html.Element("source", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, [])
+    Html.Element(
+        "source",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        [],
+    )
 }
 
 // A field. `value` is its text, kept in step with `on_input`; a checkbox's
@@ -1438,7 +1796,13 @@ fun input<M>(
         on_key? { Attribute.Event("keydown", Handler.Value(on_key)) },
         if prevent_keys.length() > 0 { Attribute.Property("data-keys", prevent_keys.join(" ")) },
     ]
-    Html.Element("input", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, [])
+    Html.Element(
+        "input",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        [],
+    )
 }
 
 // ----- SVG -------------------------------------------------------------------
@@ -1484,7 +1848,13 @@ fun svg<M>(
         if stroke_width != "" { Attribute.Property("stroke-width", stroke_width) },
         if transform != "" { Attribute.Property("transform", transform) },
     ]
-    Html.Element("svg", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+    Html.Element(
+        "svg",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        children,
+    )
 }
 
 // A group: its attributes (`fill`, `transform`) apply to its children.
@@ -1512,7 +1882,13 @@ fun g<M>(
         if stroke_width != "" { Attribute.Property("stroke-width", stroke_width) },
         if transform != "" { Attribute.Property("transform", transform) },
     ]
-    Html.Element("g", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+    Html.Element(
+        "g",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        children,
+    )
 }
 
 fun defs<M>(
@@ -1529,7 +1905,12 @@ fun defs<M>(
     attributes: List<Attribute<M>> = [],
     children: List<Html<M>> = [],
 ) -> Html<M> {
-    Html.Element("defs", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + attributes, children)
+    Html.Element(
+        "defs",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            attributes,
+        children,
+    )
 }
 
 // A shape drawn by `d`.
@@ -1558,7 +1939,13 @@ fun path<M>(
         if stroke_width != "" { Attribute.Property("stroke-width", stroke_width) },
         if transform != "" { Attribute.Property("transform", transform) },
     ]
-    Html.Element("path", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, [])
+    Html.Element(
+        "path",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        [],
+    )
 }
 
 fun circle<M>(
@@ -1590,7 +1977,13 @@ fun circle<M>(
         if stroke_width != "" { Attribute.Property("stroke-width", stroke_width) },
         if transform != "" { Attribute.Property("transform", transform) },
     ]
-    Html.Element("circle", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, [])
+    Html.Element(
+        "circle",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        [],
+    )
 }
 
 fun ellipse<M>(
@@ -1624,7 +2017,13 @@ fun ellipse<M>(
         if stroke_width != "" { Attribute.Property("stroke-width", stroke_width) },
         if transform != "" { Attribute.Property("transform", transform) },
     ]
-    Html.Element("ellipse", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, [])
+    Html.Element(
+        "ellipse",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        [],
+    )
 }
 
 fun rect<M>(
@@ -1662,7 +2061,13 @@ fun rect<M>(
         if stroke_width != "" { Attribute.Property("stroke-width", stroke_width) },
         if transform != "" { Attribute.Property("transform", transform) },
     ]
-    Html.Element("rect", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, [])
+    Html.Element(
+        "rect",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        [],
+    )
 }
 
 fun line<M>(
@@ -1696,7 +2101,13 @@ fun line<M>(
         if stroke_width != "" { Attribute.Property("stroke-width", stroke_width) },
         if transform != "" { Attribute.Property("transform", transform) },
     ]
-    Html.Element("line", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, [])
+    Html.Element(
+        "line",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        [],
+    )
 }
 
 fun polyline<M>(
@@ -1724,7 +2135,13 @@ fun polyline<M>(
         if stroke_width != "" { Attribute.Property("stroke-width", stroke_width) },
         if transform != "" { Attribute.Property("transform", transform) },
     ]
-    Html.Element("polyline", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, [])
+    Html.Element(
+        "polyline",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        [],
+    )
 }
 
 fun polygon<M>(
@@ -1752,7 +2169,13 @@ fun polygon<M>(
         if stroke_width != "" { Attribute.Property("stroke-width", stroke_width) },
         if transform != "" { Attribute.Property("transform", transform) },
     ]
-    Html.Element("polygon", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, [])
+    Html.Element(
+        "polygon",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        [],
+    )
 }
 
 // SVG's `<text>`: words drawn at `x`, `y`.
@@ -1784,7 +2207,13 @@ fun svg_text<M>(
         if stroke_width != "" { Attribute.Property("stroke-width", stroke_width) },
         if transform != "" { Attribute.Property("transform", transform) },
     ]
-    Html.Element("text", shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) + own + attributes, children)
+    Html.Element(
+        "text",
+        shared(classes, id, style, tooltip, hidden, role, tab_index, aria, data, on_click) +
+            own +
+            attributes,
+        children,
+    )
 }
 
 // The drawing's own coordinates: `view_box("0 0 24 24")`.
@@ -2148,7 +2577,10 @@ fun prevent_keys<M>(keys: List<String>) -> Attribute<M> {
 // optional or defaulted field with nothing. A field the class needs that
 // the form leaves out, or text in a number field, sends `invalid` with what
 // was wrong; without `invalid`, that stops the page with the problems.
-fun on_submit_form<T, M>(make: (T) -> M, invalid: ((List<FormProblem>) -> M)? = none) -> Attribute<M> {
+fun on_submit_form<T, M>(
+    make: (T) -> M,
+    invalid: ((List<FormProblem>) -> M)? = none,
+) -> Attribute<M> {
     // The compiler turns each call into `form_event`, with a reader for T.
     panic("on_submit_form is given a message naming the form's class: `on_submit_form(Msg.Saved)`")
 }
@@ -2176,7 +2608,11 @@ fun form_event<T, M>(
             Failure(found) => match invalid {
                 none => {
                     fun shown(each: FormProblem) -> String {
-                        if each.field.is_empty() { each.message } else { "{each.field}: {each.message}" }
+                        if each.field.is_empty() {
+                            each.message
+                        } else {
+                            "{each.field}: {each.message}"
+                        }
                     }
                     panic("the form could not be read: {found.problems.map(shown).join("; ")}")
                 }
@@ -2217,7 +2653,7 @@ fun form_json(fields: String, kinds: String) -> String {
             none => none
             first => match parts.get(1) {
                 none => none
-                second => (first.as_text() ?? "") -> (second.as_text() ?? "")
+                second => first.as_text() ?? "" -> second.as_text() ?? ""
             }
         }
     }
@@ -2229,7 +2665,11 @@ fun form_json(fields: String, kinds: String) -> String {
         name = kind_of.slice(0, colon)
         written_kind = kind_of.slice(colon + 1, kind_of.length())
         optional = written_kind.ends_with("?")
-        kind = if optional { written_kind.slice(0, written_kind.length() - 1) } else { written_kind }
+        kind = if optional {
+            written_kind.slice(0, written_kind.length() - 1)
+        } else {
+            written_kind
+        }
         fun named(each: Pair<String, String>) -> Bool {
             each.first == name
         }
@@ -2345,6 +2785,8 @@ enum Command<M> {
     // Asks the browser to keep the site's data for good (`ask`), or reads
     // whether it does, and sends `done` of the answer.
     Persist { ask: Bool, done: (Bool) -> M }
+    // A value worked out beside the page (see `work`).
+    Apart { work: Work<M> }
     // The browser's file picker (see `open_files`).
     OpenFiles { kinds: List<String>, many: Bool, done: (List<PickedFile>) -> M }
     // A file saved as a download (see `save_file`).
@@ -2364,6 +2806,12 @@ enum Command<M> {
     Notify { id: String, at: Instant, title: String, body: String }
     Unnotify { id: String }
     Notifications { ask: Bool, done: (Bool) -> M }
+    // Fills the screen, or stops (see `fullscreen`).
+    Fullscreen { on: Bool, done: (Bool) -> M }
+    // Hides and holds the pointer, or lets it go (see `pointer_lock`).
+    LockPointer { on: Bool, done: (Bool) -> M }
+    // Reads the device's preferences (see `preferences`).
+    Prefer { done: (Preferences) -> M }
     // A feeling of the phone's haptic engine (see `haptic`).
     Feel { haptic: Haptic }
     // Opens the share sheet (see `share`).
@@ -2447,6 +2895,22 @@ fun close_socket<M>(url: String, code: Int = 1000, reason: String = "") -> Comma
     Command.CloseSocket(url, code, reason)
 }
 
+// Works `compute()` out beside the page and sends `done` of its value: the
+// page goes on answering meanwhile, however long it takes.
+//
+//     Msg.Search => Step(state.with(busy = true), [work(solution, Msg.Solved)])
+//
+// `compute` runs in a Web Worker, in a copy of the program as it is now
+// (values never change, so nothing it reads can move), and as many run at
+// once as the device has cores. What it prints goes to the console. A
+// value holding a function cannot come back from there, and a browser
+// without Web Workers has nowhere else to go: the page then works it out
+// itself, after showing the update. In a window (a `ui` app), a thread does
+// it.
+fun work<T, M>(compute: () -> T, done: (T) -> M) -> Command<M> {
+    Command.Apart(beside(compute, done))
+}
+
 // `message` after `milliseconds`.
 fun after<M>(milliseconds: Int, message: M) -> Command<M> {
     Command.After(milliseconds, message)
@@ -2509,7 +2973,11 @@ fun notifications_allowed<M>(done: (Bool) -> M) -> Command<M> {
 // In a page, the browser's file picker, which browsers open only right
 // after a click or a key; its files have no `path`. A widgets app (`ui`) in
 // a window shows the system's dialog (see `graphics`'s `open_files`).
-fun open_files<M>(done: (List<PickedFile>) -> M, kinds: List<String> = [], many: Bool = false) -> Command<M> {
+fun open_files<M>(
+    done: (List<PickedFile>) -> M,
+    kinds: List<String> = [],
+    many: Bool = false,
+) -> Command<M> {
     Command.OpenFiles(kinds, many, done)
 }
 
@@ -2526,6 +2994,32 @@ fun save_file<M>(name: String, bytes: Bytes, done: (Bool) -> M) -> Command<M> {
 // them), and sends `done` of the answer.
 fun ask_notifications<M>(done: (Bool) -> M) -> Command<M> {
     Command.Notifications(true, done)
+}
+
+// Fills the whole screen with the app (`on`), or gives the screen back,
+// and sends `done` of whether it did. Browsers allow it
+// only right after a click or a key, and some not at all (Safari on an
+// iPhone): `false` then. The person can leave it too (Escape):
+// `on_fullscreen` tells.
+fun fullscreen<M>(on: Bool, done: (Bool) -> M) -> Command<M> {
+    Command.Fullscreen(on, done)
+}
+
+// Hides the mouse's pointer and holds it in place (`on`), or lets it go,
+// and sends `done` of whether it did: only how far the mouse moves is told
+// then, in the `moved` of `on_pointer`'s `Pointer` (to look around in 3D).
+// In a page, the pointer is locked to the drawing last pressed; browsers
+// allow it only right after a click or a key, and Escape ends it:
+// `on_pointer_lock` tells.
+fun pointer_lock<M>(on: Bool, done: (Bool) -> M) -> Command<M> {
+    Command.LockPointer(on, done)
+}
+
+// Reads whether the device is used by touch and whether the person asked
+// for less motion, and sends `done` of them. `on_preferences` tells of
+// changes.
+fun preferences<M>(done: (Preferences) -> M) -> Command<M> {
+    Command.Prefer(done)
 }
 
 // A feeling of the phone's haptic engine (see `graphics`'s `haptic`). In a
@@ -2676,6 +3170,14 @@ class Page<S, M> {
     // array of paths (`["/blog/hello", "/blog/second"]`). For routes with
     // values whose paths come from data.
     paths_from: List<String> = []
+    // The app fills the screen, or no longer does: after `fullscreen`, or
+    // because the person left it (Escape in a page).
+    on_fullscreen: ((Bool) -> M)? = none
+    // The pointer is held, or no longer is: after `pointer_lock`, or
+    // because the person ended it (Escape in a page).
+    on_pointer_lock: ((Bool) -> M)? = none
+    // The device's preferences changed (see `preferences`).
+    on_preferences: ((Preferences) -> M)? = none
 
     // Starts the page: shows the first view, then answers events until the
     // page is closed. Only a program built with `--target web` has a page.
@@ -2913,11 +3415,38 @@ class PageTest<S, M> {
     run: List<Command<M>>
     // Where the page is.
     location: Location
+    // What the pointer is doing to each drawing, by its `id`.
+    pointings: Map<String, Pointing<M>> = Map()
 
     // The page after `update` handled `message`.
     fun send(message: M) -> PageTest<S, M> {
         step = self.page.update(self.state, message)
-        PageTest(self.page, step.state, step.run, self.location)
+        self.with(state = step.state, run = step.run)
+    }
+
+    // The page after its script told a drawing (a graphics `canvas`) of an
+    // event, as `lines` ("frame", "0.016"): the drawing whose id is
+    // `drawing`, or the first one that listens to `kind` ("frame", "keys",
+    // "pointer") when it is "". Unchanged when there is none.
+    fun hear(kind: String, lines: List<String>, drawing: String = "") -> PageTest<S, M> {
+        match hearing_drawing(page_view(self.page, self.state, self.location), kind, drawing) {
+            none => self
+            found => {
+                fresh: Pointing<M> = Pointing()
+                hear = found.hear
+                heard = hear(lines, self.pointings.get(found.id) ?? fresh)
+                fun told(sofar: PageTest<S, M>, message: M) -> PageTest<S, M> {
+                    next = sofar.send(message)
+                    next.with(run = sofar.run + next.run)
+                }
+                kept = self.with(pointings = self.pointings.with(found.id, heard.pointing))
+                if heard.sent.is_empty() {
+                    kept
+                } else {
+                    heard.sent.fold(kept.with(run = []), told)
+                }
+            }
+        }
     }
 
     // The page after it went to `url`, as after a click on a link: its
@@ -2925,10 +3454,10 @@ class PageTest<S, M> {
     fun open(url: String) -> PageTest<S, M> {
         at = locate(self.page.routes, url)
         match self.page.opened {
-            none => PageTest(self.page, self.state, [], at)
+            none => self.with(run = [], location = at)
             make => {
                 step = self.page.update(self.state, make(at))
-                PageTest(self.page, step.state, step.run, at)
+                self.with(state = step.state, run = step.run, location = at)
             }
         }
     }
@@ -2951,13 +3480,9 @@ class PageTest<S, M> {
     // `canvas`), in the drawing's own pixels: the item there with `on_click`
     // sends its message; unchanged when there is none.
     fun click_drawing(x: Float, y: Float) -> PageTest<S, M> {
-        match first_drawing(page_view(self.page, self.state, self.location)) {
-            none => self
-            make => match make("{x}\n{y}") {
-                none => self
-                message => self.send(message)
-            }
-        }
+        self
+            .hear("", ["pointer_down", "{x}", "{y}", "1"])
+            .hear("", ["pointer_up", "{x}", "{y}", "1"])
     }
 
     // The page's head as the build writes it into index.html (without the
@@ -2972,24 +3497,38 @@ class PageTest<S, M> {
     }
 }
 
-// The click handler of the first drawing in a view.
-private fun first_drawing<M>(html: Html<M>) -> ((String) -> M?)? {
-    fun own(each: Attribute<M>) -> ((String) -> M?)? {
+// A drawing of a view that listens, and its id.
+private class Hearing<M> {
+    id: String
+    hear: (List<String>, Pointing<M>) -> Pointed<M>
+}
+
+// The drawing `id` in a view, or the first that listens to `kind` (any
+// when "") when `id` is "".
+private fun hearing_drawing<M>(html: Html<M>, kind: String, id: String) -> Hearing<M>? {
+    fun own(each: Attribute<M>) -> ((List<String>, Pointing<M>) -> Pointed<M>)? {
         match each {
             Attribute.Event { name, handler } => match handler {
-                Handler.Maybe { make } => make
+                Handler.Hear { hear } => hear
                 _ => none
             }
             _ => none
         }
     }
+    fun inner(found: Hearing<M>?, child: Html<M>) -> Hearing<M>? {
+        found ?? hearing_drawing(child, kind, id)
+    }
     match html {
         Html.Element { tag, attributes, children } => {
-            found = if tag == "canvas" { attributes.map(own).present().first() } else { none }
-            found? {
-                found
+            hear = if tag == "canvas" { attributes.map(own).present().first() } else { none }
+            named = property_of(attributes, "id") ?? ""
+            kinds = (property_of(attributes, "data-hears") ?? "").split(" ")
+            fits = if id != "" { named == id } else { kind == "" || kinds.contains(kind) }
+            none_yet: Hearing<M>? = none
+            hear? {
+                if fits { Hearing(named, hear) } else { none }
             } else {
-                children.map(first_drawing).present().first()
+                children.fold(none_yet, inner)
             }
         }
         _ => none
@@ -3035,7 +3574,11 @@ private fun page_view<S, M>(page: Page<S, M>, state: S, location: Location) -> H
 fun html_text<M>(html: Html<M>) -> String {
     match html {
         Html.Text { text } => escape(text)
-        Html.UnsafeHtml { tag, attributes, markup } => "<{tag}{attributes_text(attributes)}>{markup}</{tag}>"
+        Html.UnsafeHtml {
+            tag,
+            attributes,
+            markup,
+        } => "<{tag}{attributes_text(attributes)}>{markup}</{tag}>"
         Html.Element { tag, attributes, children } => {
             if tag != "textarea" && tag != "select" {
                 opened = "<{tag}{attributes_text(attributes)}>"
@@ -3067,8 +3610,18 @@ fun html_text<M>(html: Html<M>) -> String {
 
 // Whether elements named `tag` are written without an end tag.
 private fun is_void(tag: String) -> Bool {
-    tag == "input" || tag == "br" || tag == "hr" || tag == "img" || tag == "source" || tag == "wbr" ||
-        tag == "area" || tag == "col" || tag == "embed" || tag == "track" || tag == "meta" || tag == "link"
+    tag == "input" ||
+        tag == "br" ||
+        tag == "hr" ||
+        tag == "img" ||
+        tag == "source" ||
+        tag == "wbr" ||
+        tag == "area" ||
+        tag == "col" ||
+        tag == "embed" ||
+        tag == "track" ||
+        tag == "meta" ||
+        tag == "link"
 }
 
 private fun property_of<M>(attributes: List<Attribute<M>>, wanted: String) -> String? {
@@ -3081,7 +3634,10 @@ private fun property_of<M>(attributes: List<Attribute<M>>, wanted: String) -> St
     attributes.map(own).present().last()
 }
 
-private fun without_property<M>(attributes: List<Attribute<M>>, wanted: String) -> List<Attribute<M>> {
+private fun without_property<M>(
+    attributes: List<Attribute<M>>,
+    wanted: String,
+) -> List<Attribute<M>> {
     fun kept(each: Attribute<M>) -> Bool {
         match each {
             Attribute.Property { name, value } => name != wanted
@@ -3233,8 +3789,10 @@ private fun escape(text: String) -> String {
 // The page's script and the program talk in text. The script sends an event
 // as lines: `start\n<url>`, `url\n<url>` (the URL changed),
 // `event <id>\n<value>`, `fetched <id>\n<status>\n<body>`, `timer <id>`,
-// `loaded <id>\n<0 or 1>\n<value>`, `persisted <id>\n<0 or 1>`. The program
-// answers with JSON: `{"view": <node>, "run": [<command>...]}` where a node
+// `loaded <id>\n<0 or 1>\n<value>`, `persisted <id>\n<0 or 1>`, `worked <id>`,
+// `hear <id> <drawing>\n<event>...` (what happens to a drawing). The program
+// answers with JSON: `{"view": <node>, "run": [<command>...]}` (`"view": null`
+// when a drawing's event leaves the view as it was) where a node
 // is a string (text), `[tag, {attributes}, [children]]` or, for `unsafe_html`,
 // `[tag, {attributes}, {"html": markup}]`, and an event attribute
 // `"on:click": 3` names handler 3 of this view.
@@ -3250,6 +3808,11 @@ private class Running<S, M> {
     next_id: Int
     // Where the page is.
     location: Location
+    // The view on screen, as its JSON.
+    shown: String = ""
+    // What the pointer is doing to each drawing, by the number the script
+    // gave it.
+    pointings: Map<Int, Pointing<M>> = Map()
 }
 
 // What one event gives: the page after it, and the answer for the script.
@@ -3304,7 +3867,7 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
         // one of them matches `/` (else it would only show `/` as unknown).
         routes = running.page.routes
         given = match running.page.paths {
-            none => if routes.is_empty() || !(locate(routes, "/").route.is_empty()) {
+            none => if routes.is_empty() || !locate(routes, "/").route.is_empty() {
                 ["/"]
             } else {
                 []
@@ -3325,6 +3888,29 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
         fetched = running.page.paths_from.map(from_data)
         return Reacted(running, (listed + fetched).join("\n"))
     }
+    if kind == "hear" {
+        // The pointer, the keys or a frame's time of a drawing.
+        drawing = (head.get(2) ?? "").to_int() ?? 0
+        if rest.get(0) ?? "" == "gone" {
+            return Reacted(running.with(pointings = running.pointings.without(drawing)), "")
+        }
+        fresh: Pointing<M> = Pointing()
+        heard = match running.handlers.get(number) {
+            Handler.Hear { hear } => hear(rest, running.pointings.get(drawing) ?? fresh)
+            _ => Pointed(fresh, [])
+        }
+        after = running.with(pointings = running.pointings.with(drawing, heard.pointing))
+        if heard.sent.is_empty() {
+            return Reacted(after, "")
+        }
+        no_commands: List<Command<M>> = []
+        fun told(sofar: Step<S, M>, message: M) -> Step<S, M> {
+            next = running.page.update(sofar.state, message)
+            Step(next.state, sofar.run + next.run)
+        }
+        step = heard.sent.fold(Step(running.state, no_commands), told)
+        return render(after, step.state, step.run, false, true)
+    }
     message: M? = match kind {
         "event" => match running.handlers.get(number) {
             Handler.Message { message } => message
@@ -3333,6 +3919,7 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
             Handler.Form { make } => make(rest.join("\n"))
             Handler.Maybe { make } => make(rest.join("\n"))
             Handler.Draw { paint } => none
+            Handler.Hear { hear } => none
             none => none
         }
         "fetched" => match running.waiting.get(number) {
@@ -3360,9 +3947,38 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
                 _ => none
             }
         }
+        "worked" => match running.waiting.get(number) {
+            Command.Apart { work } => work_done(number, work)
+            _ => none
+        }
         "persisted" => match running.waiting.get(number) {
             Command.Persist { done, .. } => done(rest.get(0) ?? "" == "1")
             _ => none
+        }
+        "fullscreen" => match running.waiting.get(number) {
+            Command.Fullscreen { done, .. } => done(rest.get(0) ?? "" == "1")
+            _ => none
+        }
+        "pointer_lock" => match running.waiting.get(number) {
+            Command.LockPointer { done, .. } => done(rest.get(0) ?? "" == "1")
+            _ => none
+        }
+        "preferences" => match running.waiting.get(number) {
+            Command.Prefer { done } => done(preferences_read(rest))
+            _ => none
+        }
+        // What the person changed ("fullscreen_changed", then "1" or "0").
+        "fullscreen_changed" => match running.page.on_fullscreen {
+            none => none
+            make => make(rest.get(0) ?? "" == "1")
+        }
+        "lock_changed" => match running.page.on_pointer_lock {
+            none => none
+            make => make(rest.get(0) ?? "" == "1")
+        }
+        "preferences_changed" => match running.page.on_preferences {
+            none => none
+            make => make(preferences_read(rest))
         }
         "notifications" => match running.waiting.get(number) {
             Command.Notifications { done, .. } => done(rest.get(0) ?? "" == "1")
@@ -3400,7 +4016,21 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
     // Only an answer to a command ends its wait: an event's number names a
     // handler, not a command (issue #205). A socket waits until it closes.
     socket_closed = kind == "socket" && rest.get(0) ?? "" == "closed"
-    answered = kind == "fetched" || kind == "timer" || kind == "loaded" || kind == "persisted" || kind == "notifications" || kind == "opened_files" || kind == "saved_file" || kind == "position" || kind == "photo" || kind == "push_token" || socket_closed
+    answered = kind == "fetched" ||
+        kind == "timer" ||
+        kind == "loaded" ||
+        kind == "worked" ||
+        kind == "persisted" ||
+        kind == "fullscreen" ||
+        kind == "pointer_lock" ||
+        kind == "preferences" ||
+        kind == "notifications" ||
+        kind == "opened_files" ||
+        kind == "saved_file" ||
+        kind == "position" ||
+        kind == "photo" ||
+        kind == "push_token" ||
+        socket_closed
     waiting = if answered { running.waiting.without(number) } else { running.waiting }
     match message {
         none => Reacted(running.with(waiting = waiting), "")
@@ -3420,7 +4050,12 @@ private fun render<S, M>(
     state: S,
     run: List<Command<M>>,
     starting: Bool,
+    drawing: Bool = false,
 ) -> Reacted<S, M> {
+    // The view may be left out of the answer when it is the one on screen.
+    // (Not after an event of an input: the script then puts its value back
+    // to what the view says.)
+
     // Sounds start at once; the script does the other commands.
     fun sound_of(command: Command<M>) -> SoundCommand? {
         match command {
@@ -3430,7 +4065,7 @@ private fun render<S, M>(
     }
     fun scripted(command: Command<M>) -> Bool {
         match command {
-            Command.Sound { .. } => false
+            Command.Sound => false
             _ => true
         }
     }
@@ -3438,7 +4073,8 @@ private fun render<S, M>(
     others = run.filter(scripted)
     html = page_view(running.page, state, running.location)
     handlers = handlers_of(html)
-    view = node(html, 0).json
+    view = node(html, 0).json.to_string()
+    given = if drawing && view == running.shown { "null" } else { view }
     numbered = others.with_index()
     fun waits(found: Map<Int, Command<M>>, each: Pair<Int, Command<M>>) -> Map<Int, Command<M>> {
         // A socket opened again at the same URL replaces the old one.
@@ -3446,13 +4082,24 @@ private fun render<S, M>(
         fun same(entry: Pair<Int, Command<M>>) -> Bool {
             wanted? { opened_url(entry.second) == wanted } else { false }
         }
-        fun forget(sofar: Map<Int, Command<M>>, entry: Pair<Int, Command<M>>) -> Map<Int, Command<M>> {
+        fun forget(
+            sofar: Map<Int, Command<M>>,
+            entry: Pair<Int, Command<M>>,
+        ) -> Map<Int, Command<M>> {
             sofar.without(entry.first)
         }
-        found.entries().filter(same).fold(found, forget).with(running.next_id + each.first, each.second)
+        found
+            .entries()
+            .filter(same)
+            .fold(found, forget)
+            .with(running.next_id + each.first, each.second)
     }
     waiting = numbered.fold(running.waiting, waits)
     fun command(each: Pair<Int, Command<M>>) -> Json {
+        match each.second {
+            Command.Apart { work } => work_asked(running.next_id + each.first, work)
+            _ => ()
+        }
         command_json(running.next_id + each.first, each.second)
     }
     fun route_path(each: PageRoute<S, M>) -> Json {
@@ -3462,18 +4109,13 @@ private fun render<S, M>(
         none => false
         _ => running.page.routes.is_empty()
     }
-    answer = if starting {
-        object(
-            [
-                "view" -> view,
-                "run" -> array_json(numbered.map(command)),
-                "routes" -> array_json(running.page.routes.map(route_path)),
-                "every" -> bool_json(every),
-            ],
-        )
+    asked = array_json(numbered.map(command)).to_string()
+    routes = if starting {
+        ",\"routes\":{array_json(running.page.routes.map(route_path)).to_string()},\"every\":{every}"
     } else {
-        object(["view" -> view, "run" -> array_json(numbered.map(command))])
+        ""
     }
+    answer = "\{\"view\":{given},\"run\":{asked}{routes}}"
     Reacted(
         Running(
             running.page,
@@ -3482,8 +4124,10 @@ private fun render<S, M>(
             waiting,
             running.next_id + others.length(),
             running.location,
+            view,
+            running.pointings,
         ),
-        answer.to_string(),
+        answer,
     )
 }
 
@@ -3630,15 +4274,30 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
             ["do" -> text_json("load"), "id" -> number, "key" -> text_json(key)],
         )
         Command.Remove { key } => object(["do" -> text_json("remove"), "key" -> text_json(key)])
+        Command.Apart { work } => object(
+            ["do" -> text_json("work"), "id" -> number, "apart" -> bool_json(work.apart)],
+        )
         Command.Persist { ask, .. } => object(
             ["do" -> text_json(if ask { "persist" } else { "persisted" }), "id" -> number],
         )
-        Command.Notify { .. } => notice_json(command)
-        Command.Unnotify { .. } => notice_json(command)
-        Command.Notifications { ask, .. } => object(
-            ["do" -> text_json(if ask { "ask_notifications" } else { "notifications" }), "id" -> number],
+        Command.Fullscreen { on, .. } => object(
+            ["do" -> text_json("fullscreen"), "id" -> number, "on" -> bool_json(on)],
         )
-        Command.Feel { haptic } => object(["do" -> text_json("haptic"), "feel" -> text_json(haptic_name(haptic))])
+        Command.LockPointer { on, .. } => object(
+            ["do" -> text_json("pointer_lock"), "id" -> number, "on" -> bool_json(on)],
+        )
+        Command.Prefer => object(["do" -> text_json("preferences"), "id" -> number])
+        Command.Notify => notice_json(command)
+        Command.Unnotify => notice_json(command)
+        Command.Notifications { ask, .. } => object(
+            [
+                "do" -> text_json(if ask { "ask_notifications" } else { "notifications" }),
+                "id" -> number,
+            ],
+        )
+        Command.Feel { haptic } => object(
+            ["do" -> text_json("haptic"), "feel" -> text_json(haptic_name(haptic))],
+        )
         Command.Share { text, title, files } => {
             fun file_json(each: SharedFile) -> Json {
                 object(
@@ -3659,19 +4318,25 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
             )
         }
         Command.SaveSecret { key, value } => object(
-            ["do" -> text_json("save_secret"), "key" -> text_json(key), "value" -> text_json(value)],
+            [
+                "do" -> text_json("save_secret"),
+                "key" -> text_json(key),
+                "value" -> text_json(value),
+            ],
         )
         Command.LoadSecret { key, done } => object(
             ["do" -> text_json("load_secret"), "id" -> number, "key" -> text_json(key)],
         )
-        Command.RemoveSecret { key } => object(["do" -> text_json("remove_secret"), "key" -> text_json(key)])
+        Command.RemoveSecret { key } => object(
+            ["do" -> text_json("remove_secret"), "key" -> text_json(key)],
+        )
         Command.Locate { precise, .. } => object(
             ["do" -> text_json("position"), "id" -> number, "precise" -> bool_json(precise)],
         )
         Command.PickPhoto { camera, .. } => object(
             ["do" -> text_json("photo"), "id" -> number, "camera" -> bool_json(camera)],
         )
-        Command.AskPush { .. } => object(["do" -> text_json("ask_push"), "id" -> number])
+        Command.AskPush => object(["do" -> text_json("ask_push"), "id" -> number])
         Command.OpenFiles { kinds, many, .. } => object(
             [
                 "do" -> text_json("open_files"),
@@ -3698,7 +4363,9 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
         Command.Status { code } => object(
             ["do" -> text_json("status"), "code" -> number_json(code.to_float())],
         )
-        Command.Language { code } => object(["do" -> text_json("language"), "code" -> text_json(code)])
+        Command.Language { code } => object(
+            ["do" -> text_json("language"), "code" -> text_json(code)],
+        )
         Command.OpenSocket { url, protocols, .. } => object(
             [
                 "do" -> text_json("socket_open"),
@@ -3922,7 +4589,7 @@ private fun settle<S, M>(
     // fetches' messages come after them.
     fun fetches(command: Command<M>) -> Bool {
         match command {
-            Command.Fetch { .. } => true
+            Command.Fetch => true
             _ => false
         }
     }
@@ -4007,7 +4674,6 @@ fun socket_event(lines: List<String>) -> SocketEvent {
     }
     SocketEvent.Closed((lines.get(1) ?? "").to_int() ?? 1006, lines.skip(2).join("\n"))
 }
-
 
 // The URL of an `OpenSocket` command; none for others.
 private fun opened_url<M>(command: Command<M>) -> String? {

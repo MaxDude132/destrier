@@ -1312,17 +1312,19 @@ private fun slug_letter(letter: String) -> String {
     accented = "àáâãäåçèéêëìíîïñòóôõöùúûüýÿāăąćĉċčďēĕėęěĝğġģĥĩīĭįĵķĺļľńņňōŏőŕŗřśŝşšţťũūŭůűųŵŷźżž"
     plain = "aaaaaaceeeeiiiinooooouuuuyyaaaccccdeeeeegggghiiiijklllnnnooorrrssssttuuuuuuwyzzz"
     at = accented.index_of(letter)
-    at ? plain.slice(at, at + 1) : match letter {
-        "ß" => "ss"
-        "æ" => "ae"
-        "œ" => "oe"
-        "ø" => "o"
-        "đ" => "d"
-        "ð" => "d"
-        "þ" => "th"
-        "ł" => "l"
-        "ħ" => "h"
-        "ı" => "i"
-        _ => letter
-    }
+    at ?
+        plain.slice(at, at + 1)
+        : (match letter {
+            "ß" => "ss"
+            "æ" => "ae"
+            "œ" => "oe"
+            "ø" => "o"
+            "đ" => "d"
+            "ð" => "d"
+            "þ" => "th"
+            "ł" => "l"
+            "ħ" => "h"
+            "ı" => "i"
+            _ => letter
+        })
 }

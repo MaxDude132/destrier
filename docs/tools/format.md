@@ -15,7 +15,7 @@ The style:
 - A long `a + b + c` breaks after each operator; a chain of two or more method calls breaks before each `.call()`.
 - A block written on one line stays on one line when it holds a single statement and fits; otherwise every statement goes on its own line, as do `match` arms.
 - Blank lines are kept, at most one in a row, and none are added. Declarations are never reordered.
-- Comments are kept: on their own line, after code (lined up with the comments of neighbouring lines), or after an opening `{`.
+- Comments are kept: on their own line, after code (lined up with the comments of neighbouring lines), or after an opening `{`. A list or a call with comments between its items puts one item per line, and each comment stays with its item.
 - Parentheses are written only where precedence needs them, plus around arithmetic inside a range (`(n - 1)..n`) and around an `if`, `match` or `for` used as the condition of another one.
 - Number literals keep their spelling.
 

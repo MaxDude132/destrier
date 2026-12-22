@@ -4,8 +4,10 @@ fun add(a: Int, b: Int) -> Int { // adds
     a + b /* inline */
 }
 
-// the first
-total = add(1, 2)
+total = add(
+    1, // the first
+    2,
+)
 
 // Before an enum.
 enum Mood { // how it feels

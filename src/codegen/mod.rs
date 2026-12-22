@@ -46,6 +46,8 @@ mod recursion;
 mod reuse;
 pub(crate) mod split;
 pub mod types;
+mod unmade;
+mod work_plan;
 
 use crate::checker::Checked;
 use crate::source::Span;
@@ -167,16 +169,33 @@ pub fn generate_for<'ctx, 'program>(
         ),
         None => (program, checked, graph),
     };
-    let mut generator = Generator::new(context, program, checked, graph);
-    generator.source = source;
-    generator.windowless = windowless;
-    if let Some(split) = &split {
-        generator.split_gates = split.gates.clone();
-    }
-    if threads {
-        generator.define_probe_globals(mode.zip(lines));
-    }
-    generator.generate_program()?;
+    // (Probes count the lines of every arm, also of those that never run.)
+    let mut unmade = match mode {
+        Some(_) => HashSet::default(),
+        None => unmade::unmade_variants(program, windowless),
+    };
+    let mut lines = lines;
+    let generator = loop {
+        let mut generator = Generator::new(context, program, checked, &graph);
+        generator.source = source;
+        generator.windowless = windowless;
+        generator.threads = threads;
+        generator.unmade = unmade;
+        if let Some(split) = &split {
+            generator.split_gates = split.gates.clone();
+        }
+        if threads {
+            generator.define_probe_globals(mode.zip(lines.take()));
+        }
+        generator.generate_program()?;
+        if generator.made_after_all.is_empty() {
+            break generator;
+        }
+        unmade = generator.unmade;
+        for name in &generator.made_after_all {
+            unmade.remove(name);
+        }
+    };
     if let Err(message) = generator.module.verify() {
         return Err(CodegenError::new(
             format!(
@@ -284,6 +303,16 @@ enum Counted<'ctx> {
     Int(IntValue<'ctx>),
 }
 
+/// A resource of a `with` block being compiled.
+struct Closing<'ctx> {
+    /// The call of its `close()`.
+    close: crate::syntax::Expression,
+    /// The atomic blocks open around it.
+    depth: usize,
+    /// What the runtime knows it by (`destrier_with_open`).
+    opened: Option<BasicValueEnum<'ctx>>,
+}
+
 struct FunctionState<'ctx> {
     function: FunctionValue<'ctx>,
     scopes: Vec<Vec<Local<'ctx>>>,
@@ -312,7 +341,7 @@ struct FunctionState<'ctx> {
     /// The `close()` calls of the `with` blocks open at this point, the
     /// outermost first, each with the number of `atomic` blocks around it in
     /// this function: an early exit runs them before leaving.
-    closing: Vec<(crate::syntax::Expression, usize)>,
+    closing: Vec<Closing<'ctx>>,
 }
 
 pub struct Generator<'ctx, 'program> {
@@ -330,6 +359,13 @@ pub struct Generator<'ctx, 'program> {
     /// Compiling for the browser or a page's renderer: `ui`'s desktop part
     /// is left out.
     windowless: bool,
+    /// Variants nothing makes, as far as is known (see unmade.rs): their arms
+    /// are left out.
+    unmade: HashSet<String>,
+    /// Those of `unmade` that the code makes.
+    made_after_all: Vec<String>,
+    /// Whether the program has threads and gets signals: not a page.
+    threads: bool,
     split_profiles: HashMap<Span, PointerValue<'ctx>>,
     /// Set while compiling the copy of a function where split statements
     /// run as written: their condition is `false`.
@@ -377,6 +413,10 @@ pub struct Generator<'ctx, 'program> {
     /// Plans for `json_decode` by type (json_plan.rs); `None` for a type
     /// the runtime does not build directly.
     json_plans: HashMap<CType, Option<GlobalValue<'ctx>>>,
+    /// The plans of the types `work` passes between copies of a page
+    /// (work_plan.rs), and those of shapes, written last.
+    work_plans: HashMap<CType, GlobalValue<'ctx>>,
+    work_dynamics: Vec<(usize, GlobalValue<'ctx>)>,
     adapters: HashMap<Rc<FunctionType>, FunctionValue<'ctx>>,
     /// `bool equal(ptr, ptr)` helpers for list methods, per item type.
     equality_helpers: HashMap<CType, FunctionValue<'ctx>>,
@@ -457,7 +497,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         context: &'ctx Context,
         program: &'program Program,
         checked: &'program Checked,
-        graph: crate::graph::ProgramGraph,
+        graph: &crate::graph::ProgramGraph,
     ) -> Self {
         let mut function_items = Vec::new();
         let mut function_names = HashMap::default();
@@ -520,7 +560,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let borrowing = borrow::infer(&callables, &function_names, &class_names);
 
         let module = context.create_module("program");
-        let plans = parallel::plans(&graph);
+        let plans = parallel::plans(graph);
         let pure_functions = graph
             .functions
             .iter()
@@ -560,6 +600,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             source: None,
             split_gates: HashMap::default(),
             windowless: false,
+            unmade: HashSet::default(),
+            made_after_all: Vec::new(),
+            threads: true,
             split_profiles: HashMap::default(),
             plain_statements: false,
             type_arguments: Vec::new(),
@@ -568,6 +611,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             inferring: Vec::new(),
             type_infos: HashMap::default(),
             json_plans: HashMap::default(),
+            work_plans: HashMap::default(),
+            work_dynamics: Vec::new(),
             adapters: HashMap::default(),
             equality_helpers: HashMap::default(),
             compare_helpers: HashMap::default(),
@@ -1619,6 +1664,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .context
                 .i64_type()
                 .fn_type(&[i64_type, i64_type], false),
+            "destrier_with_open" => pointer_return.fn_type(&[pointer, pointer, i64_type], false),
+            "destrier_with_closing" | "destrier_with_closed" => void.fn_type(&[pointer], false),
             "destrier_run_block" => self.context.i32_type().fn_type(&[pointer, pointer], false),
             "destrier_split_wanted" => self.context.i32_type().fn_type(&[pointer], false),
             "destrier_release_edges" => void.fn_type(
@@ -1665,6 +1712,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             "destrier_json_build" => pointer_return.fn_type(&[pointer; 7], false),
             "destrier_json_decode" => pointer_return.fn_type(&[pointer; 3], false),
+            "destrier_work_apart" => self.context.bool_type().fn_type(&[pointer], false),
+            "destrier_work_pack" => pointer_return.fn_type(&[pointer; 2], false),
+            "destrier_work_unpack" => pointer_return.fn_type(&[pointer; 3], false),
+            "destrier_work_give" => {
+                let mut parameters = [pointer; 7];
+                parameters[0] = i64_type;
+                void.fn_type(&parameters, false)
+            }
+            "destrier_work_take" => pointer_return.fn_type(&[i64_type, pointer], false),
             "destrier_json_token_position" => {
                 self.context.i64_type().fn_type(&[pointer, i64_type], false)
             }
@@ -1745,6 +1801,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_sound_kind" => self.context.i64_type().fn_type(&[pointer], false),
             "destrier_ui_target" => self.context.i64_type().fn_type(&[], false),
             "destrier_sound_run" => void.fn_type(&[pointer, pointer, pointer], false),
+            "destrier_sound_ready" => pointer_return.fn_type(&[], false),
             "destrier_sound_wait" => void.fn_type(&[pointer], false),
             "destrier_graphics_frame" => {
                 let float = self.context.f64_type();
@@ -1927,6 +1984,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .context
                 .i64_type()
                 .fn_type(&[pointer, pointer, pointer, i64_type], false),
+            "destrier_generator_search" => self
+                .context
+                .i64_type()
+                .fn_type(&[pointer, pointer, pointer, i64_type, pointer], false),
+            "destrier_list_flatten" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_list_sorted" => pointer_return.fn_type(&[pointer, pointer, i64_type], false),
             "destrier_list_sorted_by" => pointer_return.fn_type(
                 &[

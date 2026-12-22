@@ -195,7 +195,7 @@ fn build(
     let wasm = folder.join(format!("{NAME}.wasm"));
     if let Some(found) = driver::cached_file(&cached)
         && std::fs::copy(&found, &wasm).is_ok()
-        && std::fs::write(folder.join("destrier.js"), driver::PAGE_SCRIPT).is_ok()
+        && std::fs::write(folder.join("destrier.js"), driver::page_script()).is_ok()
     {
         return Ok(page_head);
     }

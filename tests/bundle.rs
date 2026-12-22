@@ -354,3 +354,34 @@ fn an_ios_app_s_own_privacy_manifest_must_exist() {
         "{errors}"
     );
 }
+
+#[test]
+fn dark_and_tinted_ios_icons_are_checked() {
+    let work = work("ios-icons");
+    std::fs::write(work.join("icon.png"), icon(1024)).unwrap();
+    std::fs::write(work.join("small.png"), icon(512)).unwrap();
+    std::fs::write(work.join("text.png"), "not a picture").unwrap();
+    let problem = |settings: &str| {
+        std::fs::write(work.join("destrier.toml"), settings).unwrap();
+        let made = Command::new(env!("CARGO_BIN_EXE_dst"))
+            .args(["bundle", "--target", "ios-simulator", "spinning_cube.dst"])
+            .current_dir(&work)
+            .output()
+            .expect("the dst binary runs");
+        assert!(!made.status.success());
+        String::from_utf8_lossy(&made.stderr).into_owned()
+    };
+    let icon = "[bundle]\nicon = \"icon.png\"\n[bundle.ios]\n";
+    let missing = problem(&format!("{icon}icon_dark = \"none.png\"\n"));
+    assert!(missing.contains("`icon_dark`: cannot read"), "{missing}");
+    let small = problem(&format!("{icon}icon_tinted = \"small.png\"\n"));
+    assert!(
+        small.contains("must be 1024 pixels square, it is 512"),
+        "{small}"
+    );
+    let text = problem(&format!("{icon}icon_dark = \"text.png\"\n"));
+    assert!(text.contains("must be a square PNG"), "{text}");
+    let alone = problem("[bundle.ios]\nicon_dark = \"icon.png\"\n");
+    assert!(alone.contains("goes with an `icon`"), "{alone}");
+    let _ = std::fs::remove_dir_all(&work);
+}

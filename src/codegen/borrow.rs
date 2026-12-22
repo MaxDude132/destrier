@@ -89,6 +89,20 @@ pub fn infer(
             {
                 borrowing.get_mut(callable).expect("callable")[index] = false;
             }
+            // `done + [item]` reading the list `done` for the last time adds
+            // to it in place, as `append_all` does.
+            if let ExpressionKind::Binary {
+                operator: BinaryOperator::Add,
+                left,
+                ..
+            } = &expression.kind
+                && last.contains(&left.span)
+                && let Some(name) = name_of(left)
+                && let Some(index) = names.iter().position(|other| other == name)
+                && is_list(&function.parameters[index])
+            {
+                borrowing.get_mut(callable).expect("callable")[index] = false;
+            }
             // `"{out},"` reading `out` for the last time adds to it in
             // place (lower.rs, `lower_string_onto`).
             if let ExpressionKind::String(parts) = &expression.kind
@@ -189,6 +203,15 @@ pub fn infer(
         }
     }
     borrowing
+}
+
+/// Whether a parameter is declared as a list.
+fn is_list(parameter: &Parameter) -> bool {
+    matches!(
+        parameter,
+        Parameter::Named { type_expression, .. }
+            if matches!(&type_expression.kind, TypeKind::Named { name, .. } if name.name == "List")
+    )
 }
 
 fn name_of(expression: &Expression) -> Option<&str> {

@@ -998,7 +998,9 @@ impl Checker {
     /// Map keys and set items must be ordered basic values.
     fn require_key(&mut self, ty: &Type, span: Span, what: &str) {
         if !self.is_key_type(ty) {
-            let help = if matches!(ty, Type::Class(_)) {
+            let help = if self.pair_parts(ty).is_some() || matches!(ty, Type::List(_)) {
+                "a pair or a list is a key when each of its parts can be one".to_string()
+            } else if matches!(ty, Type::Class(_)) {
                 format!(
                     "give `{0}` the methods `fun equals(other: {0}) -> Bool` and `fun compare(other: {0}) -> Int`, or use a field of it as the key, such as an id or a name",
                     self.display(ty)
@@ -1009,7 +1011,7 @@ impl Checker {
             self.error(
                 Diagnostic::error(
                     format!(
-                        "{what} must be `Int`, `Float`, `String`, `Bool` or a class with `equals` and `compare`, not `{}`",
+                        "{what} must be `Int`, `Float`, `String`, `Bool`, a class with `equals` and `compare`, or a pair or a list of these, not `{}`",
                         self.display(ty)
                     ),
                     span,
@@ -1023,10 +1025,15 @@ impl Checker {
     /// Map keys and set items: basic values, or a class ordered by its
     /// `compare` method (spec-questions item 139).
     fn is_key_type(&mut self, ty: &Type) -> bool {
+        if let Type::List(item) = ty {
+            return self.is_key_type(item);
+        }
+        if let Some((first, second)) = self.pair_parts(ty) {
+            return self.is_key_type(&first) && self.is_key_type(&second);
+        }
         is_key(ty) || self.ordered_class(ty)
     }
 
-    /// What `sorted`, `minimum` and `maximum` order.
     /// What `sorted_by`, `minimum_by` and `maximum_by` order by: an `Int`,
     /// a `Float` or a `String`, or several of them compared in turn, as a
     /// pair (`time -> pitch`, `(time -> stops) -> pitch`) or a list.
@@ -1041,7 +1048,16 @@ impl Checker {
         }
     }
 
+    /// What `sorted`, `minimum` and `maximum` order: basic values, classes
+    /// with `compare`, and pairs and lists of them, by their first parts
+    /// that differ.
     fn is_ordered_type(&mut self, ty: &Type) -> bool {
+        if let Type::List(item) = ty {
+            return self.is_ordered_type(item);
+        }
+        if let Some((first, second)) = self.pair_parts(ty) {
+            return self.is_ordered_type(&first) && self.is_ordered_type(&second);
+        }
         is_ordered(ty) || self.ordered_class(ty)
     }
 
@@ -3870,6 +3886,10 @@ impl Checker {
             Type::Int | Type::Float | Type::Bool | Type::String | Type::Bytes | Type::Unit => true,
             Type::Optional(inner) => self.field_comparable(inner, enums),
             _ => {
+                if let Some((first, second)) = self.pair_parts(ty) {
+                    return self.field_comparable(&first, enums)
+                        && self.field_comparable(&second, enums);
+                }
                 let equals = self
                     .types
                     .members(ty)
@@ -4039,8 +4059,12 @@ impl Checker {
                             | Type::Unit
                     );
                 // Lists, maps and sets compare item by item when their items
-                // (a map's values) do; an empty literal compares with any.
+                // (a map's values) do, and pairs part by part; an empty
+                // literal compares with any.
+                let pairs =
+                    self.pair_parts(&left_type).is_some() && self.pair_parts(&right_type).is_some();
                 let collections = match (&left_type, &right_type) {
+                    _ if pairs && self.pairs_comparable(&left_type, &right_type, span) => true,
                     (Type::List(_), Type::List(_))
                     | (Type::Map(..), Type::Map(..))
                     | (Type::Set(_), Type::Set(_)) => {
@@ -4134,6 +4158,10 @@ impl Checker {
                     ) {
                         diagnostic = diagnostic.with_help(
                             "lists, maps and sets compare item by item: their items (a map's values) must compare with `==`, and both sides must hold the same type",
+                        );
+                    } else if pairs {
+                        diagnostic = diagnostic.with_help(
+                            "pairs compare part by part: both parts must compare with `==`, and both sides must hold the same types",
                         );
                     } else if let Some(problem) = enum_problem {
                         diagnostic = diagnostic.with_help(problem);
@@ -4921,7 +4949,12 @@ impl Checker {
                 return ty;
             }
         }
-        match self.member(&object_type, field, object.span) {
+        let member = match self.item_method_value(&object_type, field, span) {
+            Some(signature) if signature.return_type.is_error() => return Type::Error,
+            Some(signature) => Some(Member::Method(signature)),
+            None => self.member(&object_type, field, object.span),
+        };
+        match member {
             Some(Member::Field(ty)) => ty,
             // A bound method: `max.greeting` is a `() -> String` that
             // remembers `max`.
@@ -6084,6 +6117,34 @@ impl Checker {
                 _ => Type::Error,
             });
         }
+        if let "work_apart" | "work_pack" | "work_unpack" | "work_give" | "work_take" = short {
+            // `work` (library/device.dst): `like` is a list of the type
+            // read, or of the message given.
+            let any = |name: &str| (name.to_string(), Type::Error);
+            let parameters = match short {
+                "work_apart" => vec![any("like")],
+                "work_pack" => vec![any("value")],
+                "work_unpack" => vec![("bytes".to_string(), Type::Bytes), any("like")],
+                "work_give" => vec![
+                    ("number".to_string(), Type::Int),
+                    any("away"),
+                    any("back"),
+                    any("here"),
+                ],
+                _ => vec![("number".to_string(), Type::Int), any("like")],
+            };
+            let what = format!("`{short}`");
+            let matched = self.match_arguments(&parameters, arguments, span, &what);
+            return Some(match short {
+                "work_apart" => Type::Bool,
+                "work_pack" => Type::Bytes,
+                "work_give" => Type::Unit,
+                _ => match matched.get(1) {
+                    Some(Some((ty @ Type::List(_), _))) => ty.clone(),
+                    _ => Type::Error,
+                },
+            });
+        }
         if short == crate::expect::COMPARED {
             // `expect(a == b)` with both sides printable, as rewritten by
             // [`crate::expect`]: the check and the two sides as text.
@@ -6287,6 +6348,7 @@ impl Checker {
             ),
             "sound_kind" => (vec![("file".to_string(), Type::Bytes)], Type::Int),
             "ui_target" => (Vec::new(), Type::Int),
+            "sound_ready" => (Vec::new(), Type::String),
             "sound_run" => (
                 vec![
                     ("numbers".to_string(), Type::List(Box::new(Type::Float))),
@@ -6863,6 +6925,36 @@ impl Checker {
                     }
                 }
             }
+            (Type::Generator(element), "find" | "any" | "all" | "count") => {
+                Some(self.list_test_method(element, field, arguments, span))
+            }
+            (Type::List(element), "flat_map") => Some(self.flat_map(element, arguments, span)),
+            (Type::List(element), "flatten") => {
+                let signature = Signature {
+                    defaults: None,
+                    name: "flatten".to_string(),
+                    parameters: Vec::new(),
+                    return_type: Type::Error,
+                };
+                self.call_signature(&signature, arguments, span, "`.flatten`");
+                match &**element {
+                    Type::List(_) | Type::Never | Type::Error => Some((**element).clone()),
+                    other => {
+                        self.error(
+                            Diagnostic::error(
+                                format!(
+                                    "`.flatten` needs a list of lists, but the list holds `{}`",
+                                    self.display(other)
+                                ),
+                                field.span,
+                            )
+                            .with_label("not lists")
+                            .with_help("use the list as it is, or `.flat_map(transform)` to turn each item into a list"),
+                        );
+                        Some(Type::Error)
+                    }
+                }
+            }
             (
                 Type::List(element),
                 "find"
@@ -7019,6 +7111,9 @@ impl Checker {
             Type::Map(_, value) => return self.supports_equality(value),
             _ => {}
         }
+        if let Some((first, second)) = self.pair_parts(ty) {
+            return self.supports_equality(&first) && self.supports_equality(&second);
+        }
         let equals = self
             .types
             .members(ty)
@@ -7043,6 +7138,58 @@ impl Checker {
         true
     }
 
+    /// Whether `==` compares two pairs: at one type, which one of the sides
+    /// may have to be converted to (recorded).
+    fn pairs_comparable(&mut self, left: &Type, right: &Type, span: Span) -> bool {
+        let common = if left == right || self.types.fits(right, left) {
+            left.clone()
+        } else if self.types.fits(left, right) {
+            right.clone()
+        } else {
+            return false;
+        };
+        if !self.supports_equality(&common) {
+            return false;
+        }
+        if left != right {
+            self.comparison_types.insert(span, common == *left);
+        }
+        true
+    }
+
+    /// The signature of a list or map method that only exists for some
+    /// items (`contains`, `sorted`, `join`...), when it is taken as a
+    /// function instead of called: `words.filter(known.contains)`.
+    fn item_method_value(
+        &mut self,
+        object_type: &Type,
+        field: &Identifier,
+        span: Span,
+    ) -> Option<Signature> {
+        let (parameters, return_type) = match (object_type, field.name.as_str()) {
+            (Type::List(element), "contains" | "index_of" | "join") => {
+                let signature = self.list_item_signature(element, field);
+                (signature.parameters, signature.return_type)
+            }
+            (
+                Type::List(_),
+                "sorted" | "minimum" | "maximum" | "sum" | "to_set" | "to_map" | "present"
+                | "all_or_failure" | "with_index" | "flatten",
+            )
+            | (Type::Map(..), "entries") => (
+                Vec::new(),
+                self.built_in_method(object_type, field, &[], span)?,
+            ),
+            _ => return None,
+        };
+        Some(Signature {
+            defaults: None,
+            name: field.name.clone(),
+            parameters,
+            return_type,
+        })
+    }
+
     /// List methods that need something of the items: `contains` and
     /// `index_of` compare them with `==`, `sorted`, `minimum` and `maximum`
     /// order them, `join` needs strings and `sum` numbers.
@@ -7053,6 +7200,11 @@ impl Checker {
         arguments: &[Argument],
         span: Span,
     ) -> Type {
+        let signature = self.list_item_signature(element, field);
+        self.call_signature(&signature, arguments, span, &format!("`.{}`", field.name))
+    }
+
+    fn list_item_signature(&mut self, element: &Type, field: &Identifier) -> Signature {
         let method = field.name.as_str();
         let item = element.clone();
         let list = Type::List(Box::new(item.clone()));
@@ -7067,11 +7219,15 @@ impl Checker {
                     },
                     self.supports_equality(&item),
                     "items that can be compared with `==`",
-                    format!(
-                        "give `{}` a method `fun equals(other: {}) -> Bool`",
-                        self.display(&item),
-                        self.display(&item)
-                    ),
+                    if self.pair_parts(&item).is_some() {
+                        "two pairs compare when both of their parts do".to_string()
+                    } else {
+                        format!(
+                            "give `{}` a method `fun equals(other: {}) -> Bool`",
+                            self.display(&item),
+                            self.display(&item)
+                        )
+                    },
                 ),
                 "sorted" | "minimum" | "maximum" => (
                     Vec::new(),
@@ -7081,14 +7237,14 @@ impl Checker {
                         Type::optional(item.clone())
                     },
                     self.is_ordered_type(&item),
-                    "`Int`, `Float` or `String` items, or classes with `equals` and `compare`",
+                    "`Int`, `Float` or `String` items, classes with `equals` and `compare`, or pairs or lists of these",
                     "give the class `equals` and `compare` methods, or use `.sorted_by(key)` with a function giving each item's `Int`, `Float` or `String` key".to_string(),
                 ),
                 "to_set" => (
                     Vec::new(),
                     Type::Set(Box::new(item.clone())),
                     self.is_key_type(&item),
-                    "`Int`, `Float`, `String` or `Bool` items, or classes with `equals` and `compare`",
+                    "`Int`, `Float`, `String` or `Bool` items, classes with `equals` and `compare`, or pairs or lists of these",
                     "give the class `equals` and `compare` methods, or use a field of each item, as in `users.map(name_of).to_set()`".to_string(),
                 ),
                 "join" => (
@@ -7122,13 +7278,46 @@ impl Checker {
                 .with_help(help),
             );
         }
-        let signature = Signature {
+        Signature {
             defaults: None,
             name: method.to_string(),
             parameters,
             return_type,
+        }
+    }
+
+    /// `items.flat_map(transform)`: the lists `transform` gives, joined.
+    fn flat_map(&mut self, element: &Type, arguments: &[Argument], span: Span) -> Type {
+        let parameters = vec![("transform".to_string(), Type::Error)];
+        let matched = self.match_arguments(&parameters, arguments, span, "`.flat_map`");
+        let Some(Some((function_type, function_span))) = matched.first().cloned() else {
+            return Type::Error;
         };
-        self.call_signature(&signature, arguments, span, &format!("`.{method}`"))
+        if function_type.is_error() {
+            return Type::Error;
+        }
+        if let Some(signature) = self.callable(&function_type)
+            && signature.parameters.len() == 1
+            && self.types.fits(element, &signature.parameters[0].1)
+            && matches!(signature.return_type, Type::List(_) | Type::Error)
+        {
+            return signature.return_type.clone();
+        }
+        self.error(
+            Diagnostic::error(
+                format!(
+                    "`.flat_map` cannot use `{}` here",
+                    self.display(&function_type)
+                ),
+                function_span,
+            )
+            .with_label("incompatible function")
+            .with_help(format!(
+                "the function should look like `fun transform(item: {}) -> List<T>`",
+                self.display(element)
+            )),
+        );
+        Type::Error
     }
 
     /// List methods that call a function on each item: `find`, `any`, `all`

@@ -114,9 +114,6 @@ jobs:
       # programs with it, about 30% faster, for ~40 s more building it.
       CARGO_PROFILE_DEV_OPT_LEVEL: 1
       CARGO_PROFILE_TEST_OPT_LEVEL: 1
-      # The runner's default `clang` is a newer one without the
-      # WebAssembly runtime library; clang-18 has it (installed below).
-      DESTRIER_WEB_CC: clang-18
     steps:
       - uses: actions/checkout@v4
       - name: Install LLVM 18
@@ -241,6 +238,13 @@ jobs:
         with:
           path: ${{ runner.temp }}/dst-cache
           key: dst-${{ runner.os }}-${{ matrix.group }}-${{ github.sha }}
+      # With only the packages that docs/getting-started/installing.md names:
+      # the runner's own `clang` is a newer one without the WebAssembly
+      # runtime library, and `dst` has to find clang-18. The browser tests
+      # skip themselves where a page cannot be built.
+      - name: Build a page as the documentation says
+        if: contains(matrix.tests, '--test browser')
+        run: ./target/debug/dst build --target web examples/counter.dst && test -s examples/counter-web/counter.wasm
       - name: Doc tests
         if: matrix.group == 'runtime'
         run: cargo test --doc

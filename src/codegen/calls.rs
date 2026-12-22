@@ -848,6 +848,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let layout = self.instances[instance].llvm;
         let drop = self.instances[instance].drop;
         let field_types = self.instances[instance].fields.clone();
+        let class = &self.checked.types.classes[self.class_of(instance)].name;
+        if self.unmade.contains(class) && !self.made_after_all.contains(class) {
+            self.made_after_all.push(class.clone());
+        }
         let object = self.allocate(layout, drop)?;
         for (index, (value, ty)) in values.into_iter().zip(&field_types).enumerate() {
             let converted = self.convert(value, ty, span)?;
@@ -1345,6 +1349,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "ui_target" => Vec::new(),
             "sound_run" => vec!["numbers".into(), "files".into(), "names".into()],
             "sound_wait" => vec!["channel".into()],
+            "sound_ready" => vec![],
             "graphics_frame" => vec![
                 "list".into(),
                 "files".into(),
@@ -1465,6 +1470,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "json_token_position" => vec!["text".into(), "index".into()],
             "json_build" => vec!["text".into(), "make".into(), "field".into()],
             "json_decode" => vec!["text".into(), "like".into()],
+            "work_apart" => vec!["like".into()],
+            "work_pack" => vec!["value".into()],
+            "work_unpack" => vec!["bytes".into(), "like".into()],
+            "work_give" => vec!["number".into(), "away".into(), "back".into(), "here".into()],
+            "work_take" => vec!["number".into(), "like".into()],
             _ => return Ok(None),
         };
         if name == "asset" {
@@ -1716,6 +1726,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: like.ty,
                 }
             }
+            "work_apart" | "work_pack" | "work_unpack" | "work_give" | "work_take" => {
+                self.work_call(name, values, span)?
+            }
             "regex_run" => {
                 let [pattern, text, start, mode] =
                     <[Value<'ctx>; 4]>::try_from(values).expect("four arguments");
@@ -1947,6 +1960,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.release(names.value, &names.ty)?;
                 unit
             }
+            "sound_ready" => Value {
+                value: self.call_runtime_value("destrier_sound_ready", &[])?,
+                ty: CType::String,
+            },
             "sound_wait" => {
                 let [channel] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
                 self.call_runtime("destrier_sound_wait", &[channel.value])?;
@@ -2851,7 +2868,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// Whether a method may take the receiver's reference: a temporary the
     /// call would release anyway, or a binding read for the last time whose
     /// reference the function owns (see reuse.rs).
-    fn consumable(
+    pub(super) fn consumable(
         &self,
         object: &Expression,
         receiver: &Value<'ctx>,
@@ -3064,6 +3081,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 };
                 value
             }
+            (CType::Generator(element), "find" | "any" | "all" | "count") => {
+                let element = (**element).clone();
+                match self.generator_search(receiver.value, &element, name, arguments, span)? {
+                    Some(value) => value,
+                    None => return Ok(Some(self.never())),
+                }
+            }
             (CType::Generator(element), "to_list") => Value {
                 value: self.call_runtime_value("destrier_generator_to_list", &[receiver.value])?,
                 ty: CType::List(element.clone()),
@@ -3087,7 +3111,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
     /// `map`, `filter` and `fold` on lists (eager) and generators (lazy,
     /// except `fold`).
-    fn sequence_method(
+    pub(super) fn sequence_method(
         &mut self,
         sequence: BasicValueEnum<'ctx>,
         element: &CType,

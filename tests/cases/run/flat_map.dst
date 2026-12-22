@@ -1,0 +1,12 @@
+// `flat_map` and `flatten` (item 299).
+fun twice(number: Int) -> List<Int> { [number, number] }
+
+fun words(text: String) -> List<String> { text.words() }
+
+print([1, 2].flat_map(twice))
+print(["a b", "c", ""].flat_map(words))
+print([[1], [], [2, 3]].flatten())
+print([["a"], ["b", "c"]].flatten())
+empty: List<List<Int>> = []
+print(empty.flatten())
+print([[[1], [2]], [[3]]].flatten().flatten())

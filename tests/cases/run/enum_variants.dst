@@ -1,0 +1,15 @@
+// Every variant of an enum (item 300).
+enum Mood {
+    Calm
+    Upbeat
+    Driving
+}
+
+fun is_calm(mood: Mood) -> Bool { mood is Mood.Calm }
+
+print(Mood.variants().length())
+for mood in Mood.variants() {
+    print(mood is Mood.Upbeat)
+}
+all = Mood.variants
+print(all().count(is_calm))

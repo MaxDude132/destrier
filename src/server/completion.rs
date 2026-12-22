@@ -184,6 +184,13 @@ impl Server {
                     for signature in &info.static_methods {
                         items.push(signature_item(types, signature, FUNCTION));
                     }
+                    let plain = info
+                        .variants
+                        .iter()
+                        .all(|variant| types.classes[*variant].fields.is_empty());
+                    if plain && !items.iter().any(|item| item["label"] == "variants") {
+                        items.push(item("variants", FUNCTION, None));
+                    }
                 }
                 return items;
             }

@@ -13,13 +13,19 @@
 // WebGL2 records the draws instead (a pass for each draw call).
 // Prints what the last draw drew after the start and after each step:
 //
-//     title <title> | <vertices> vertices | <passes> passes | draws <2d|3d> <first>+<count> view <view>, ... | atlas <rows copied so far> rows | sum <the vertices' x + y + z, weighted by place>
+//     title <title> | <vertices> vertices | <passes> passes | draws <how> <first>+<count> view <view>, ... | atlas <rows copied so far> rows | sum <the vertices' x + y + z, weighted by place>
+//
+// <how> is 2d, 3d, `3d clear` (see-through: no depth written), `3d glow`
+// (added to what is behind) or `shadow` (into the shadow map).
 //
 //     node tests/browser/app.mjs <folder> <name> '<steps>' [webgl2]
 
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
+import { PageWorker, workersMade } from "./worker.mjs";
+
+globalThis.Worker = PageWorker;
 
 const [folder, name, stepsText = "[]", drawer = "webgpu"] = process.argv.slice(2);
 const { run } = await import(pathToFileURL(path.join(folder, "destrier.js")).href);
@@ -137,10 +143,19 @@ globalThis.fetch = async (url) => {
   return { ok: true, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) };
 };
 
+const how = (depth, writes, glows) => (!depth ? "2d" : writes ? "3d" : glows ? "3d glow" : "3d clear");
 // A WebGPU that keeps what it is asked to draw.
 const device = {
   createShaderModule: () => ({}),
-  createRenderPipeline: (description) => ({ deep: description.depthStencil?.depthWriteEnabled ?? false }),
+  createRenderPipeline: ({ fragment, depthStencil }) => ({
+    how: !fragment
+      ? "shadow"
+      : how(
+        depthStencil?.depthCompare === "less",
+        depthStencil?.depthWriteEnabled,
+        fragment.targets[0].blend?.color.dstFactor === "one",
+      ),
+  }),
   createBindGroupLayout: () => ({}),
   createPipelineLayout: () => ({}),
   createBindGroup: () => ({}),
@@ -151,21 +166,22 @@ const device = {
     const recorded = [];
     return {
       beginRenderPass: (description) => {
-        const pass = { load: description.colorAttachments[0].loadOp, draws: [] };
+        const pass = { load: description.colorAttachments[0]?.loadOp, draws: [] };
         recorded.push(pass);
         return {
           setPipeline: (pipeline) => {
-            pass.deep = pipeline.deep;
+            pass.how = pipeline.how;
           },
           setBindGroup: (index, group, offsets) => {
-            pass.view = (offsets?.[0] ?? 0) / 512;
+            pass.view = (offsets?.[0] ?? 0) / 768;
           },
           setViewport: (...place) => {
             pass.viewport = place;
           },
+          setScissorRect: () => {},
           setVertexBuffer: () => {},
           draw: (count, instances, first) =>
-            pass.draws.push(`${first}+${count} view ${pass.view}${pass.viewport ? ` at ${pass.viewport.slice(0, 4).join(",")}` : ""}`),
+            pass.draws.push(`${pass.how} ${first}+${count} view ${pass.view}${pass.viewport ? ` at ${pass.viewport.slice(0, 4).join(",")}` : ""}`),
           end: () => {},
         };
       },
@@ -188,10 +204,10 @@ const device = {
   },
 };
 // A WebGL2 that keeps what it is asked to draw.
-const glState = { cull: false, depthMask: true, view: 0, buffer: null };
+const glState = { depthMask: true, depthFunc: 0, glows: false, shadow: null, target: null, view: 0, buffer: null };
 const gl = new Proxy(
   {
-    ARRAY_BUFFER: 1, UNIFORM_BUFFER: 2, CULL_FACE: 3, COLOR_BUFFER_BIT: 16384, DEPTH_BUFFER_BIT: 256,
+    ARRAY_BUFFER: 1, UNIFORM_BUFFER: 2, CULL_FACE: 3, LESS: 7, ONE: 8, DEPTH_ATTACHMENT: 9, COLOR_BUFFER_BIT: 16384, DEPTH_BUFFER_BIT: 256,
     COMPILE_STATUS: 4, LINK_STATUS: 5, UNIFORM_BUFFER_OFFSET_ALIGNMENT: 6,
     getShaderParameter: () => true,
     getProgramParameter: () => true,
@@ -205,11 +221,18 @@ const gl = new Proxy(
     texSubImage2D: (target, level, x, y, width, rows) => {
       atlasRows += rows;
     },
-    enable: (what) => {
-      if (what === 3) glState.cull = true;
+    depthFunc: (compare) => {
+      glState.depthFunc = compare;
     },
-    disable: (what) => {
-      if (what === 3) glState.cull = false;
+    blendFuncSeparate: (source, destination) => {
+      glState.glows = destination === 8;
+    },
+    bindFramebuffer: (kind, framebuffer) => {
+      glState.target = framebuffer;
+    },
+    // The shadow map's framebuffer is the one whose depth is a texture.
+    framebufferTexture2D: (kind, attachment) => {
+      if (attachment === 9) glState.shadow = glState.target;
     },
     depthMask: (on) => {
       glState.depthMask = on;
@@ -218,10 +241,12 @@ const gl = new Proxy(
       if (bits & 16384) last = { passes: [] };
     },
     bindBufferRange: (target, index, buffer, offset) => {
-      glState.view = offset / 512;
+      glState.view = offset / 768;
     },
     drawArrays: (mode, first, count) => {
-      last.passes.push({ deep: glState.cull && glState.depthMask, draws: [`${first}+${count} view ${glState.view}`] });
+      const shadow = glState.target && glState.target === glState.shadow;
+      const drawn = shadow ? "shadow" : how(glState.depthFunc === 7, glState.depthMask, glState.glows);
+      last.passes.push({ draws: [`${drawn} ${first}+${count} view ${glState.view}`] });
     },
   },
   { get: (target, key) => (key in target ? target[key] : () => ({})) },
@@ -276,10 +301,10 @@ const shown = () => {
   if (!last) return `title ${document.title} | nothing drawn`;
   const vertices = last.passes.reduce(
     (most, pass) =>
-      Math.max(most, ...pass.draws.map((draw) => draw.split(" ")[0].split("+").map(Number).reduce((a, b) => a + b))),
+      Math.max(most, ...pass.draws.map((draw) => draw.match(/\d+\+\d+/)[0].split("+").map(Number).reduce((a, b) => a + b))),
     0,
   );
-  const draws = last.passes.flatMap((pass) => pass.draws.map((draw) => `${pass.deep ? "3d" : "2d"} ${draw}`));
+  const draws = last.passes.flatMap((pass) => pass.draws);
   // A sum of the drawn vertices' x, y and z (in clip space), each weighted by
   // its place, to see them move.
   let sum = 0;
@@ -355,3 +380,4 @@ for (const step of JSON.parse(stepsText)) {
 if (stored.size > 0) console.log(`storage ${JSON.stringify(Object.fromEntries(stored))}`);
 for (const asked of phoneAsked) console.log(`phone: ${asked}`);
 if (rumbles.length > 0) console.log(`rumbles ${rumbles.join(", ")}`);
+if (workersMade.length > 0) console.log(`workers: ${workersMade.join(", ")}`);

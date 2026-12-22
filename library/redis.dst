@@ -60,14 +60,14 @@ class Reply {
 // before the n items of a list.
 
 fun reply_checked(tokens: List<String>) -> List<String> ! RedisError {
-    if (tokens.get(0) ?? "") == "error" {
+    if tokens.get(0) ?? "" == "error" {
         fail RedisError(tokens.get(1) ?? "unknown error")
     }
     tokens
 }
 
 fun reply_done(tokens: List<String>) -> Unit ! RedisError {
-    if (tokens.get(0) ?? "") == "error" {
+    if tokens.get(0) ?? "" == "error" {
         fail RedisError(tokens.get(1) ?? "unknown error")
     }
 }
@@ -75,24 +75,24 @@ fun reply_done(tokens: List<String>) -> Unit ! RedisError {
 // For stores, whose functions cannot fail: a Redis failure stops the
 // program (or the request).
 fun reply_sure(tokens: List<String>) -> List<String> {
-    if (tokens.get(0) ?? "") == "error" {
+    if tokens.get(0) ?? "" == "error" {
         panic("redis: {tokens.get(1) ?? "unknown error"}")
     }
     tokens
 }
 
 fun reply_ensured(tokens: List<String>) {
-    if (tokens.get(0) ?? "") == "error" {
+    if tokens.get(0) ?? "" == "error" {
         panic("redis: {tokens.get(1) ?? "unknown error"}")
     }
 }
 
 fun reply_held(tokens: List<String>) -> Bool {
-    (tokens.get(0) ?? "") == "held"
+    tokens.get(0) ?? "" == "held"
 }
 
 fun reply_conflict(tokens: List<String>) -> Bool {
-    (tokens.get(0) ?? "") == "conflict"
+    tokens.get(0) ?? "" == "conflict"
 }
 
 fun reply_text(tokens: List<String>) -> String? {
@@ -195,7 +195,7 @@ fun reply_seconds(after: Duration) -> String {
 
 // A stream's consumer group made (XGROUP CREATE), or there already.
 fun reply_group_made(tokens: List<String>) -> Unit ! RedisError {
-    if (tokens.get(0) ?? "") == "error" && !(tokens.get(1) ?? "").starts_with("BUSYGROUP") {
+    if tokens.get(0) ?? "" == "error" && !(tokens.get(1) ?? "").starts_with("BUSYGROUP") {
         fail RedisError(tokens.get(1) ?? "unknown error")
     }
 }

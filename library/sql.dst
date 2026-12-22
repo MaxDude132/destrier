@@ -131,7 +131,10 @@ class Translated<T> {
     // The value in `language`, else in the default language.
     fun in(language: String) -> T {
         entries = self.values.entries()
-        found = entry_of(entries, language, 0) ?? entry_of(entries, self.fallback, 0) ?? entry_of(entries, "", 0) ?? entries.first() ?? panic("a Translated value holds no language")
+        found = entry_of(entries, language, 0) ??
+            entry_of(entries, self.fallback, 0) ??
+                entry_of(entries, "", 0) ??
+                    entries.first() ?? panic("a Translated value holds no language")
         found.second
     }
 
@@ -154,7 +157,11 @@ class Translated<T> {
 
 // The entry of `key`, looked for from `index`. (A `Map` of optional values
 // gives `none` both for a missing key and for a key holding `none`.)
-private fun entry_of<T>(entries: List<Pair<String, T>>, key: String, index: Int) -> Pair<String, T>? {
+private fun entry_of<T>(
+    entries: List<Pair<String, T>>,
+    key: String,
+    index: Int,
+) -> Pair<String, T>? {
     entry = entries.get(index) ?? return none
     if entry.first == key {
         return entry
@@ -232,7 +239,8 @@ class Rows {
     }
 
     fun int(row: Int, column: Int) -> Int ! SqlError {
-        sql_int(self.cells, self.place(row, column)) ?? self.optional_int(row, column)! ?? fail self.failure(row, column, "an Int")
+        sql_int(self.cells, self.place(row, column)) ??
+            self.optional_int(row, column)! ?? fail self.failure(row, column, "an Int")
     }
 
     fun optional_int(row: Int, column: Int) -> Int? ! SqlError {
@@ -575,7 +583,12 @@ fun translated_values<T>(value: Translated<T>, default: String) -> Map<String, T
     named_values(value.values.entries(), 0, default, empty)
 }
 
-private fun named_values<T>(entries: List<Pair<String, T>>, index: Int, default: String, done: Map<String, T>) -> Map<String, T> {
+private fun named_values<T>(
+    entries: List<Pair<String, T>>,
+    index: Int,
+    default: String,
+    done: Map<String, T>,
+) -> Map<String, T> {
     entry = entries.get(index) ?? return done
     next = if entry.first == "" {
         done.with(default, entry.second)
@@ -611,7 +624,12 @@ fun pick(driver: String, drivers: List<String>, texts: List<String>) -> String {
     pick_from(driver, drivers, texts, 0)
 }
 
-private fun pick_from(driver: String, drivers: List<String>, texts: List<String>, index: Int) -> String {
+private fun pick_from(
+    driver: String,
+    drivers: List<String>,
+    texts: List<String>,
+    index: Int,
+) -> String {
     found = drivers.get(index) ?? return texts.first() ?? ""
     if found == driver {
         return texts.get(index) ?? ""
@@ -621,7 +639,14 @@ private fun pick_from(driver: String, drivers: List<String>, texts: List<String>
 
 // A select statement of a query with its condition, order, limit and
 // offset, chained when the program runs.
-fun select(driver: String, base: String, where_sql: String, order: String, limit: Int?, skip: Int) -> String {
+fun select(
+    driver: String,
+    base: String,
+    where_sql: String,
+    order: String,
+    limit: Int?,
+    skip: Int,
+) -> String {
     condition = if where_sql.is_empty() { "" } else { " WHERE " + where_sql }
     sorting = if order.is_empty() { "" } else { " ORDER BY " + order }
     base + condition + sorting + limits(driver, limit, skip)

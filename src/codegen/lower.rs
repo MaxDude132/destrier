@@ -1,10 +1,14 @@
 //! Statements and expressions.
 
+use super::calls::Consumable;
 use super::types::CType;
-use super::{CodegenError, Generator, Result, Returns, Value};
+use super::{Closing, CodegenError, Generator, Result, Returns, Value};
 use crate::source::Span;
 use crate::syntax::*;
+use inkwell::AddressSpace;
 use inkwell::basic_block::BasicBlock;
+use inkwell::module::Linkage;
+use inkwell::types::BasicType;
 use inkwell::values::{BasicValueEnum, IntValue, PointerValue};
 use inkwell::{FloatPredicate, IntPredicate};
 use std::rc::Rc;
@@ -1284,6 +1288,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // the path that may hold a big number (see `int_arithmetic_owned`).
         let int_owned = [left_owned, right_owned];
         let mut released = false;
+        let mut left_taken = false;
         let result = match operator {
             BinaryOperator::Add if matches!(left_value.ty, CType::List(_)) => {
                 let checked = self.checked.expression_types.get(&span).cloned();
@@ -1293,15 +1298,29 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                         span,
                     ));
                 };
-                // Both lists stay borrowed; the joined list is new.
+                // Both lists stay borrowed and the joined list is new, unless
+                // the left one is given up (a temporary, or a binding read
+                // for the last time): the items are then added in place when
+                // nothing else holds it, as `append_all` does.
                 let (left_list, left_converted) =
                     self.list_operand(&left_value, &list_type, span)?;
                 let (right_list, right_converted) =
                     self.list_operand(&right_value, &list_type, span)?;
-                let joined =
-                    self.call_runtime_value("destrier_list_append_all", &[left_list, right_list])?;
-                if left_converted {
-                    self.release(left_list, &list_type)?;
+                let consumed = if left_converted || left_value.ty != list_type {
+                    None
+                } else {
+                    self.consumable(left, &left_value, left_owned)
+                };
+                let function = if left_converted || consumed.is_some() {
+                    "destrier_list_append_all_owned"
+                } else {
+                    "destrier_list_append_all"
+                };
+                let joined = self.call_runtime_value(function, &[left_list, right_list])?;
+                match consumed {
+                    Some(Consumable::Temporary) => left_taken = true,
+                    Some(Consumable::Binding(name)) => self.consume_local(&name),
+                    None => {}
                 }
                 if right_converted {
                     self.release(right_list, &list_type)?;
@@ -1361,7 +1380,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             _ => unreachable!("handled above"),
         };
         if !released {
-            self.done_with(&left_value, left_owned)?;
+            self.done_with(&left_value, left_owned && !left_taken)?;
             self.done_with(&right_value, right_owned)?;
         }
         Ok(result)
@@ -1618,6 +1637,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             CType::List(_) | CType::Map(..) | CType::Set(_) => {
                 return self.equal_collections(left, right, left_owned, right_owned, span);
             }
+            CType::Class(instance) if self.is_pair_instance(*instance) => {
+                return self.equal_pairs(left, right, left_owned, right_owned, span);
+            }
             CType::Class(_) | CType::Dynamic(_)
                 if self.enum_method(&left.ty, "equals").is_some() =>
             {
@@ -1675,6 +1697,73 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         }
         let copy = self.own(value.clone(), false)?;
         Ok((self.convert(copy, list_type, span)?, true))
+    }
+
+    /// `==` on two pairs: their first parts are equal, then their second.
+    fn equal_pairs(
+        &mut self,
+        left: &Value<'ctx>,
+        right: &Value<'ctx>,
+        left_owned: bool,
+        right_owned: bool,
+        span: Span,
+    ) -> Result<IntValue<'ctx>> {
+        if left.ty != right.ty {
+            // Both are converted to the one the checker compares them as.
+            let target = match self.checked.comparison_types.get(&span) {
+                Some(false) => right.ty.clone(),
+                _ => left.ty.clone(),
+            };
+            let mut converted = Vec::new();
+            for (side, owned) in [(left, left_owned), (right, right_owned)] {
+                let value = self.own(side.clone(), owned)?;
+                let value = if side.ty == target {
+                    value
+                } else {
+                    Value {
+                        value: self.convert(value, &target, span)?,
+                        ty: target.clone(),
+                    }
+                };
+                converted.push(value);
+            }
+            return self.equal_pairs(&converted[0], &converted[1], true, true, span);
+        }
+        let CType::Class(instance) = left.ty else {
+            unreachable!("a pair is a class");
+        };
+        let layout = self.instances[instance].llvm;
+        let fields = self.instances[instance].fields.clone();
+        let mut sides = Vec::new();
+        for (index, field) in fields.iter().enumerate().take(2) {
+            let mut parts = Vec::new();
+            for pair in [left, right] {
+                parts.push(Value {
+                    value: self.load_field(
+                        layout,
+                        pair.value.into_pointer_value(),
+                        index as u32 + 2,
+                    )?,
+                    ty: field.clone(),
+                });
+            }
+            sides.push(parts);
+        }
+        let first = self.equal(&sides[0][0], &sides[0][1], false, false, span)?;
+        let first_end = self.current_block();
+        let next = self.append_block("equal.second");
+        let merge = self.append_block("equal.pair");
+        self.builder.build_conditional_branch(first, next, merge)?;
+        self.builder.position_at_end(next);
+        let second = self.equal(&sides[1][0], &sides[1][1], false, false, span)?;
+        let second_end = self.current_block();
+        self.builder.build_unconditional_branch(merge)?;
+        self.builder.position_at_end(merge);
+        let phi = self.builder.build_phi(self.context.bool_type(), "")?;
+        phi.add_incoming(&[(&first, first_end), (&second, second_end)]);
+        self.done_with(left, left_owned)?;
+        self.done_with(right, right_owned)?;
+        Ok(phi.as_basic_value().into_int_value())
     }
 
     /// `==` on two lists, maps or sets: the same length and equal items (or
@@ -2233,11 +2322,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let closing = std::mem::take(&mut self.state().closing);
         let mut closed = 0;
         let result = (|| {
-            for (close, depth) in closing.iter().rev() {
-                if !which(*depth) {
+            for resource in closing.iter().rev() {
+                if !which(resource.depth) {
                     continue;
                 }
-                let value = self.lower(close)?;
+                let value = self.close_resource(resource)?;
                 self.discard(value)?;
                 closed += 1;
             }
@@ -2245,6 +2334,67 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         })();
         self.state().closing = closing;
         result.map(|_| closed)
+    }
+
+    /// Runs the `close()` of one resource, which the runtime no longer has to
+    /// do.
+    fn close_resource(&mut self, resource: &Closing<'ctx>) -> Result<Value<'ctx>> {
+        let Some(opened) = resource.opened else {
+            return self.lower(&resource.close);
+        };
+        self.call_runtime("destrier_with_closing", &[opened])?;
+        let value = self.lower(&resource.close)?;
+        self.call_runtime("destrier_with_closed", &[opened])?;
+        Ok(value)
+    }
+
+    /// Tells the runtime about an open resource, bound to `name`, with a
+    /// function that closes it: for a panic, `exit` or a signal, which leave
+    /// the block without its code (runtime.c). Gives what the runtime calls
+    /// it by, or `None` in a page, which nothing stops that way.
+    fn watch_resource(
+        &mut self,
+        name: &str,
+        value: BasicValueEnum<'ctx>,
+        ty: &CType,
+        close: &Expression,
+    ) -> Result<Option<BasicValueEnum<'ctx>>> {
+        if !self.threads {
+            return Ok(None);
+        }
+        let pointer = self.context.ptr_type(AddressSpace::default());
+        let function_name = self.fresh("with.close");
+        let function = self.module.add_function(
+            &function_name,
+            self.context.void_type().fn_type(&[pointer.into()], false),
+            Some(Linkage::Internal),
+        );
+        let llvm_type = self.llvm_type(ty);
+        let returns = Returns::Known(CType::Unit);
+        self.with_function(function, returns, |this| {
+            let slot = function.get_nth_param(0).expect("the value");
+            let held = this
+                .builder
+                .build_load(llvm_type, slot.into_pointer_value(), name)?;
+            this.push_scope();
+            this.bind(name, held, ty.clone(), false);
+            let closed = this.lower(close)?;
+            this.discard(closed)?;
+            this.pop_scope()?;
+            this.builder.build_return(None)?;
+            Ok(())
+        })?;
+        let slot = self.entry_alloca(ty)?;
+        self.builder.build_store(slot, value)?;
+        let size = llvm_type.size_of().expect("sized type");
+        self.call_runtime(
+            "destrier_with_open",
+            &[
+                function.as_global_value().as_pointer_value().into(),
+                slot.into(),
+                size.into(),
+            ],
+        )
     }
 
     /// `with name = value, ... { body }`: binds each resource, runs the block
@@ -2268,9 +2418,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             if value.ty == CType::Never {
                 break;
             }
-            self.bind(&binding.name.name, value.value, value.ty, true);
+            self.bind(&binding.name.name, value.value, value.ty.clone(), true);
+            let opened_as =
+                self.watch_resource(&binding.name.name, value.value, &value.ty, &binding.close)?;
             let depth = self.state().atomic_depth;
-            self.state().closing.push((binding.close.clone(), depth));
+            self.state().closing.push(Closing {
+                close: binding.close.clone(),
+                depth,
+                opened: opened_as,
+            });
             opened += 1;
         }
         if opened < bindings.len() {
@@ -2285,15 +2441,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // The resources are closed after the block's last call.
         self.state().tail = false;
         let value = self.lower_block(body, used);
-        self.state().closing.truncate(open);
+        let resources = self.state().closing.split_off(open);
         let value = value?;
         if value.ty == CType::Never {
             self.pop_scope()?;
             return Ok(value);
         }
         let mut closes = Vec::new();
-        for binding in bindings.iter().rev() {
-            closes.push(self.lower(&binding.close)?);
+        for resource in resources.iter().rev() {
+            closes.push(self.close_resource(resource)?);
         }
         self.pop_scope()?;
         let failing: Vec<CType> = closes
@@ -3429,7 +3585,7 @@ pub(super) fn collect_names(expression: &Expression, names: &mut Vec<String>) {
 }
 
 /// `ui_target() == 0`: whether the program runs natively in a window.
-fn is_desktop_test(condition: &Expression) -> bool {
+pub(super) fn is_desktop_test(condition: &Expression) -> bool {
     let ExpressionKind::Binary {
         operator: crate::syntax::BinaryOperator::Equal,
         left,

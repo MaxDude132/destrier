@@ -82,13 +82,17 @@ static pthread_mutex_t graphics_shared_lock = PTHREAD_MUTEX_INITIALIZER;
 // What each item of a draw list starts with. A 2D transform is 6 numbers
 // (a b c d e f: x' = a x + c y + e, y' = b x + d y + f, in logical pixels); a
 // stroke is a color (4) and a width, drawn when the width is above 0; a
-// material is a color (4), specular, shininess, emissive (0 or 1, plus 2
-// when its image is drawn pixelated), an image's index (-1 for none) and the solid's number for clicks (-1 when it
-// takes none); a model is 16 numbers, a 4 by 4 matrix by columns.
+// material is a color (4), specular (or metalness), shininess (or roughness),
+// flags (GRAPHICS_EMISSIVE...), an image's index (-1 for none) and the
+// solid's number for clicks (-1 when it takes none); a pose is where a solid
+// is (3), how it is turned (3, radians around x, y, then z) and its scale.
 enum {
     GRAPHICS_CLEAR = 1,       // r g b a
-    GRAPHICS_BEGIN_3D = 2,    // eye(3) target(3) up(3) fov near far ambient(3)
+    GRAPHICS_BEGIN_3D = 2,    // eye(3) target(3) up(3) fov near far sky(3) ground(3) fog(5: a color,
+                              // near, far; far 0 for none) exposure (0: not filmic) shadows (how
+                              // many metres they cover; 0 for none)
     GRAPHICS_END_3D = 3,
+    GRAPHICS_AREA_3D = 5,     // left top width height: the part of the surface the next 3D scene fills
     // A stroke is color(4) width; a dash is count lengths(count), on and
     // off in turn (none: solid).
     GRAPHICS_POLYGON = 10,    // transform fill(4) stroke(5) count points(2 * count) dash
@@ -105,14 +109,27 @@ enum {
                               // colors(4 * count) stops(count)
     GRAPHICS_SHADOW = 19,     // color(4) x y blur: a soft shadow under the next polygon,
                               // rectangle, ellipse or text
-    GRAPHICS_BOX = 20,        // model material(9) width height depth
-    GRAPHICS_SPHERE = 21,     // model material(9) radius
-    GRAPHICS_PLANE = 22,      // model material(9) width depth
-    GRAPHICS_MESH = 23,       // model material(9) count points(3 * count) triangles indices(3 * triangles)
-    GRAPHICS_MODEL = 24,      // model tint(4) file pick
-    GRAPHICS_LABEL = 25,      // model color(4) font size align line_height crisp pick count bytes(count)
+    GRAPHICS_BOX = 20,        // pose material width height depth corner_radius
+    GRAPHICS_SPHERE = 21,     // pose material radius
+    GRAPHICS_PLANE = 22,      // pose material width depth
+    GRAPHICS_MESH = 23,       // pose material smooth count points(3 * count) triangles
+                              // indices(3 * triangles) count normals(3 * count) count
+                              // places(2 * count)
+    GRAPHICS_MODEL = 24,      // pose tint(4) file pick
+    GRAPHICS_LABEL = 25,      // at(3) color(4) font size align line_height crisp pick count
+                              // bytes(count)
+    GRAPHICS_SHAPE = 26,      // pose material kind numbers(3): see GRAPHICS_SHAPE_CYLINDER...
+    GRAPHICS_TUBE = 27,       // pose material radius closed count points(3 * count)
+    GRAPHICS_INSTANCES = 28,  // colored count length solid(length) places(count * 7, or 11 with
+                              // a color each when colored is 1)
+    GRAPHICS_LINE_3D = 29,    // color(4) width closed glow count points(3 * count)
     GRAPHICS_SUN = 30,        // direction(3) color(3) intensity
-    GRAPHICS_LAMP = 31,       // model color(3) intensity range
+    GRAPHICS_LAMP = 31,       // at(3) color(3) intensity range
+    GRAPHICS_GROUP = 32,      // pose: the solids until GROUP_END are placed in it
+    GRAPHICS_GROUP_END = 33,
+    GRAPHICS_SPRITE_3D = 34,  // at(3) tint(4) image width height turn smooth glow pick
+    GRAPHICS_SPOT = 35,       // at(3) direction(3) color(3) intensity range cone fade: the cosines
+                              // where its light ends and where it starts to fade
     GRAPHICS_QUIT = 100,
     GRAPHICS_TITLE = 101,     // count bytes(count)
     GRAPHICS_WINDOW = 102,    // count bytes(count) count bytes(count) width height count
@@ -123,20 +140,38 @@ enum {
 // Floats per vertex: the position in clip space (x y z w), the color (r g b
 // a), the place in the atlas (u v), whether the atlas is used (0 or 1, or 2
 // for a glyph: the atlas's alpha there is a distance to the glyph's edge),
-// whether the vertex ignores lights (emissive, and all of 2D), the normal
-// (x y z), specular, the place in the world (x y z), shininess.
+// how it takes light (0: Blinn-Phong; 1: not at all, as all of 2D; 2:
+// metalness and roughness; 4 more when it glows), the normal (x y z),
+// specular (or metalness), the place in the world (x y z), shininess (or
+// roughness).
 #define GRAPHICS_VERTEX_FLOATS 20
 
 // A scene's uniforms (`View` in the shaders): the eye (x y z, then 1 for a
-// lit 3D scene, 0 for 2D), the ambient light (r g b, then the number of
-// lights), then up to GRAPHICS_LIGHTS lights of 8 floats: a position or a
-// direction (x y z, then 1 for a lamp, 0 for a sun) and a color times its
-// intensity (r g b, then a lamp's range, 0 for none). Each block takes 512
-// bytes, so that its offset meets every GPU's alignment of uniforms.
+// lit 3D scene, 0 for 2D), the ambient light from above (r g b, then the
+// number of lights), then up to GRAPHICS_LIGHTS lights of 8 floats: a
+// position or a direction (x y z, then 0 for a sun, 1 for a lamp, 3 plus the
+// cosine where it starts to fade for a spot) and a color times its intensity
+// (r g b, then a range, 0 for none), then what follows. Each block takes 768
+// bytes, so that its offset meets every GPU's alignment of uniforms. The
+// first light is the scene's main one, which casts the shadows.
 #define GRAPHICS_LIGHTS 8
-#define GRAPHICS_VIEW_FLOATS 128
+#define GRAPHICS_VIEW_FLOATS 192
+// Where each part of a block starts, after the lights.
+enum {
+    GRAPHICS_VIEW_GROUND = 8 + 8 * GRAPHICS_LIGHTS,    // r g b, exposure (0: not filmic)
+    GRAPHICS_VIEW_FOG = GRAPHICS_VIEW_GROUND + 4,      // r g b, far (0: none)
+    GRAPHICS_VIEW_SHADE = GRAPHICS_VIEW_FOG + 4,       // the fog's near, 1 with shadows, how far
+                                                       // a point is moved along its normal, the
+                                                       // size of the shadow map's texels
+    GRAPHICS_VIEW_SHADOW = GRAPHICS_VIEW_SHADE + 4,    // the light's view: a matrix by columns
+    GRAPHICS_VIEW_CONES = GRAPHICS_VIEW_SHADOW + 16,   // each light's direction and the cosine
+                                                       // of its cone (spots)
+    GRAPHICS_VIEW_END = GRAPHICS_VIEW_CONES + 4 * GRAPHICS_LIGHTS,
+};
 // What the shaders read of a block.
-#define GRAPHICS_VIEW_BYTES ((8 + 8 * GRAPHICS_LIGHTS) * sizeof(float))
+#define GRAPHICS_VIEW_BYTES (GRAPHICS_VIEW_END * sizeof(float))
+// The shadow map's side, in texels.
+#define GRAPHICS_SHADOW_MAP 2048
 
 // The atlas: one RGBA texture holding every image drawn.
 #define GRAPHICS_ATLAS 2048
@@ -144,10 +179,29 @@ enum {
 typedef struct GraphicsSegment {
     uint32_t first;       // first vertex
     uint32_t count;       // vertices
-    int32_t depth;        // drawn with depth (a 3D scene)
+    int32_t kind;         // how it is drawn: 0 for 2D, else a 3D scene's (GRAPHICS_SOLID...)
     int32_t clear_depth;  // starts a 3D scene: its depth starts empty
     int32_t view;         // its block of uniforms
+    int32_t cut;          // only `box` of the surface is drawn on
+    float box[4];         // left bottom right top, in clip space
+    // The vertices that cast shadows in the scene this segment starts, drawn
+    // from its light first; none without shadows.
+    uint32_t shadow_first, shadow_count;
 } GraphicsSegment;
+
+// Ints a segment takes, as destrier.js reads them.
+#define GRAPHICS_SEGMENT_INTS 12
+_Static_assert(sizeof(GraphicsSegment) == GRAPHICS_SEGMENT_INTS * 4, "a segment is 12 ints");
+
+// A solid's vertices in the frame, and when it is drawn among its scene's
+// (`graphics_scene_done`).
+typedef struct GraphicsItem {
+    uint32_t first, count;
+    int32_t order;
+    int32_t kind;
+    double distance;  // from the eye
+    uint32_t index;
+} GraphicsItem;
 
 // The most corners a round clip's outline keeps (its 36, and room for
 // the outer clip's cuts).
@@ -158,6 +212,13 @@ typedef struct GraphicsFrame {
     float *vertices;
     size_t vertex_count;
     size_t vertex_capacity;
+    // The 3D scene being encoded: its solids, and room to put their
+    // vertices in order.
+    GraphicsItem *items;
+    size_t item_count;
+    size_t item_capacity;
+    float *ordered;
+    size_t ordered_capacity;
     GraphicsSegment *segments;
     size_t segment_count;
     size_t segment_capacity;
@@ -201,6 +262,7 @@ typedef struct GraphicsImage {
     uint64_t sample;
     uint64_t swapped;             // a hash of the colors swapped in it; 0 for none
     int32_t x, y, width, height;  // in the atlas; width 0 when it cannot be read
+    bool clear;                   // some of its pixels are see-through
 } GraphicsImage;
 
 static struct {
@@ -230,6 +292,7 @@ static void graphics_frame_reset(GraphicsFrame *frame) {
     frame->titled = 0;
     frame->clip_depth = 0;
     frame->pending_count = 0;
+    frame->item_count = 0;
 }
 
 // A new block of uniforms, cleared; gives its index.
@@ -244,10 +307,10 @@ static int32_t graphics_view(GraphicsFrame *frame) {
     return (int32_t)frame->view_count++;
 }
 
-static void graphics_segment(GraphicsFrame *frame, int depth, int clear_depth, int32_t view) {
+static void graphics_segment(GraphicsFrame *frame, int32_t kind, int clear_depth, int32_t view) {
     if (!clear_depth && frame->segment_count > 0) {
         GraphicsSegment *last = &frame->segments[frame->segment_count - 1];
-        if (last->depth == depth && last->view == view) {
+        if (last->kind == kind && last->view == view) {
             return;
         }
     }
@@ -258,10 +321,53 @@ static void graphics_segment(GraphicsFrame *frame, int depth, int clear_depth, i
     frame->segments[frame->segment_count++] = (GraphicsSegment){
         .first = (uint32_t)frame->vertex_count,
         .count = 0,
-        .depth = depth,
+        .kind = kind,
         .clear_depth = clear_depth,
         .view = view,
+        .cut = 0,
     };
+}
+
+// The 3D scene just begun keeps to `within` (left, top, width, height) of the
+// surface's `width` by `height`, and to the clip around it.
+static void graphics_cut_scene(GraphicsFrame *frame, const double within[4], double width,
+                               double height) {
+    double box[4] = {
+        2.0 * within[0] / width - 1.0,
+        1.0 - 2.0 * (within[1] + within[3]) / height,
+        2.0 * (within[0] + within[2]) / width - 1.0,
+        1.0 - 2.0 * within[1] / height,
+    };
+    if (frame->clip_depth > 0) {
+        const double *outer = frame->clips[(frame->clip_depth < 32 ? frame->clip_depth : 32) - 1];
+        box[0] = fmax(box[0], outer[0]);
+        box[1] = fmax(box[1], outer[1]);
+        box[2] = fmin(box[2], outer[2]);
+        box[3] = fmin(box[3], outer[3]);
+    }
+    GraphicsSegment *segment = &frame->segments[frame->segment_count - 1];
+    segment->cut = 1;
+    for (int index = 0; index < 4; index++) {
+        segment->box[index] = (float)fmin(fmax(box[index], -1.0), 1.0);
+    }
+}
+
+// A segment's box in the pixels of a target of `width` by `height`: left, top,
+// width and height. False when nothing of it is there.
+static bool graphics_cut_pixels(const GraphicsSegment *segment, uint32_t width, uint32_t height,
+                                uint32_t out[4]) {
+    double left = round((segment->box[0] + 1.0) / 2.0 * width);
+    double right = round((segment->box[2] + 1.0) / 2.0 * width);
+    double top = round((1.0 - segment->box[3]) / 2.0 * height);
+    double bottom = round((1.0 - segment->box[1]) / 2.0 * height);
+    if (right <= left || bottom <= top) {
+        return false;
+    }
+    out[0] = (uint32_t)left;
+    out[1] = (uint32_t)top;
+    out[2] = (uint32_t)(right - left);
+    out[3] = (uint32_t)(bottom - top);
+    return true;
 }
 
 // A vertex, all of it: see GRAPHICS_VERTEX_FLOATS.
@@ -391,7 +497,7 @@ static int graphics_clip_level(const GraphicsVertex *in, int count, GraphicsVert
 // the innermost clip: whole ones inside go as they are, those outside are
 // left out, the rest are cut and fanned into triangles again.
 static void graphics_vertex(GraphicsFrame *frame, const GraphicsVertex *vertex) {
-    bool flat = frame->segment_count == 0 || !frame->segments[frame->segment_count - 1].depth;
+    bool flat = frame->segment_count == 0 || frame->segments[frame->segment_count - 1].kind == 0;
     if (frame->clip_depth == 0 || !flat) {
         graphics_vertex_out(frame, vertex);
         return;
@@ -707,6 +813,10 @@ static const GraphicsImage *graphics_atlas_image_swapped(const String *bytes, co
         graphics_atlas_clear();
         placed = graphics_atlas_place(width, height, &x, &y);
     }
+    bool clear = false;
+    for (size_t at = 3; placed && !clear && at < (size_t)width * height * 4; at += 4) {
+        clear = pixels[at] < 255;
+    }
     if (placed) {
         graphics_atlas_copy(pixels, width, height, x, y);
     } else if (pixels != NULL) {
@@ -732,6 +842,7 @@ static const GraphicsImage *graphics_atlas_image_swapped(const String *bytes, co
         .y = y,
         .width = placed ? width : 0,
         .height = placed ? height : 0,
+        .clear = clear,
     };
     return image;
 }
@@ -1351,7 +1462,11 @@ static void graphics_cross(const double a[3], const double b[3], double out[3]) 
 
 // A camera at `eye` looking at `target`: a right-handed view with y up, and a
 // perspective projection to WebGPU's clip space (z from 0 to 1).
-static void graphics_camera(GraphicsCamera *camera, const double *values, double aspect) {
+// It fills `within` (left, top, width, height) of the surface's `width` by
+// `height`.
+static void graphics_camera(GraphicsCamera *camera, const double *values, const double within[4],
+                            double width, double height) {
+    double aspect = within[2] / within[3];
     const double *eye = values, *target = values + 3, *up = values + 6;
     double fov = values[9] * 3.14159265358979323846 / 180.0;
     double near = values[10], far = values[11];
@@ -1379,6 +1494,18 @@ static void graphics_camera(GraphicsCamera *camera, const double *values, double
         0.0, 0.0, near * far / (near - far), 0.0,
     };
     graphics_multiply(projection, view, camera->view_projection);
+    // Scaled and moved in clip space to its part of the surface.
+    double *matrix = camera->view_projection;
+    double across = within[2] / width, down = within[3] / height;
+    double middle = 2.0 * (within[0] + within[2] / 2.0) / width - 1.0;
+    double center = 1.0 - 2.0 * (within[1] + within[3] / 2.0) / height;
+    if (across != 1.0 || down != 1.0 || middle != 0.0 || center != 0.0) {
+        for (int column = 0; column < 4; column++) {
+            double w = matrix[column * 4 + 3];
+            matrix[column * 4] = matrix[column * 4] * across + w * middle;
+            matrix[column * 4 + 1] = matrix[column * 4 + 1] * down + w * center;
+        }
+    }
     memcpy(camera->side, side, sizeof side);
     memcpy(camera->upward, upward, sizeof upward);
 }
@@ -1386,198 +1513,998 @@ static void graphics_camera(GraphicsCamera *camera, const double *values, double
 // A solid's material as the draw list gives it, with its image placed.
 typedef struct GraphicsMaterial {
     double color[4];
-    double specular, shininess, emissive;
+    double specular, shininess;  // a physical one's: metalness, roughness
+    double emissive;             // what the shaders do with it: see GRAPHICS_VERTEX_FLOATS
     const GraphicsImage *image;  // NULL for none
     bool smooth;                 // the image sampled smoothly, not pixelated
+    bool two_sided;
+    bool glow;
+    bool casts;  // a shadow
 } GraphicsMaterial;
 
-static GraphicsMaterial graphics_material(GraphicsFrame *frame, const double *values) {
+// A material's flags, added up.
+enum {
+    GRAPHICS_EMISSIVE = 1,
+    GRAPHICS_PIXELATED = 2,
+    GRAPHICS_TWO_SIDED = 4,
+    GRAPHICS_GLOW = 8,
+    GRAPHICS_NO_SHADOW = 16,
+    GRAPHICS_PHYSICAL = 32,
+};
+
+// How a segment is drawn (`GraphicsSegment.kind`).
+enum {
+    GRAPHICS_FLAT = 0,            // 2D: over what is there
+    GRAPHICS_SOLID = 1,           // 3D, hidden by what is nearer
+    GRAPHICS_SOLID_TWO_SIDED = 2,
+    GRAPHICS_CLEAR_SOLID = 3,     // see-through: hides nothing behind it
+    GRAPHICS_CLEAR_TWO_SIDED = 4,
+    GRAPHICS_GLOWING = 5,         // adds its light to what is behind it
+    GRAPHICS_GLOWING_TWO_SIDED = 6,
+    GRAPHICS_KINDS = 7,
+};
+
+// The 3D scene being encoded.
+typedef struct GraphicsScene3 {
+    GraphicsFrame *frame;
+    GraphicsCamera camera;
+    double eye[3];
+    double width, height;  // of the surface
+    int32_t view;          // its uniforms
+    bool filmic;
+    uint32_t first;        // its first vertex
+    bool plain;            // every solid so far is opaque, one-sided and casts
+} GraphicsScene3;
+
+static GraphicsMaterial graphics_material(GraphicsFrame *frame, const double *values,
+                                          const double tint[4]) {
     frame->pick = (int32_t)values[8];
+    int flags = (int)values[6];
     GraphicsMaterial material = {
         .color = {values[0], values[1], values[2], values[3]},
         .specular = values[4],
-        .shininess = values[5] > 1.0 ? values[5] : 1.0,
-        // 1 for emissive, plus 2 for an image drawn pixelated.
-        .emissive = fmod(values[6], 2.0) != 0.0 ? 1.0 : 0.0,
+        .shininess = flags & GRAPHICS_PHYSICAL ? values[5] : fmax(values[5], 1.0),
+        .emissive = (flags & GRAPHICS_EMISSIVE    ? 1.0
+                     : flags & GRAPHICS_PHYSICAL ? 2.0
+                                                  : 0.0) +
+                    (flags & GRAPHICS_GLOW ? 4.0 : 0.0),
         .image = graphics_frame_image(values[7]),
-        .smooth = values[6] < 2.0,
+        .smooth = !(flags & GRAPHICS_PIXELATED),
+        .two_sided = (flags & GRAPHICS_TWO_SIDED) != 0,
+        .glow = (flags & GRAPHICS_GLOW) != 0,
+        .casts = !(flags & GRAPHICS_NO_SHADOW),
     };
+    if (tint != NULL) {
+        for (int index = 0; index < 4; index++) {
+            material.color[index] *= tint[index];
+        }
+    }
     return material;
 }
 
-// A corner of a solid: its place and normal in the solid's own space, and
-// its place on the image (0 to 1).
-typedef struct GraphicsCorner {
+static double graphics_distance(const double a[3], const double b[3]) {
+    double x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
+    return sqrt(x * x + y * y + z * z);
+}
+
+// The vertices from `first` on are an item of the scene drawn as `kind`,
+// around `center`.
+static void graphics_item_done(GraphicsScene3 *scene, size_t first, int32_t kind, bool casts,
+                               const double center[3]) {
+    GraphicsFrame *frame = scene->frame;
+    if (frame->vertex_count == first || frame->picking) {
+        return;
+    }
+    if (kind != GRAPHICS_SOLID || !casts) {
+        scene->plain = false;
+    }
+    if (frame->item_count == frame->item_capacity) {
+        frame->item_capacity = frame->item_capacity == 0 ? 64 : frame->item_capacity * 2;
+        frame->items = realloc(frame->items, frame->item_capacity * sizeof *frame->items);
+    }
+    frame->items[frame->item_count] = (GraphicsItem){
+        .first = (uint32_t)first,
+        .count = (uint32_t)(frame->vertex_count - first),
+        // Drawn in this order: what casts shadows, the other solids, then
+        // what is see-through, the farthest first.
+        .order = kind >= GRAPHICS_CLEAR_SOLID ? 4 : (casts ? 0 : 2) + (kind == GRAPHICS_SOLID_TWO_SIDED),
+        .kind = kind,
+        .distance = graphics_distance(center, scene->eye),
+        .index = (uint32_t)frame->item_count,
+    };
+    frame->item_count++;
+}
+
+static void graphics_solid_done(GraphicsScene3 *scene, size_t first,
+                                const GraphicsMaterial *material, const double center[3]) {
+    bool clear = material->color[3] < 0.999 || (material->image != NULL && material->image->clear);
+    int32_t kind = material->glow ? (material->two_sided ? GRAPHICS_GLOWING_TWO_SIDED : GRAPHICS_GLOWING)
+                   : clear ? (material->two_sided ? GRAPHICS_CLEAR_TWO_SIDED : GRAPHICS_CLEAR_SOLID)
+                           : (material->two_sided ? GRAPHICS_SOLID_TWO_SIDED : GRAPHICS_SOLID);
+    graphics_item_done(scene, first, kind, material->casts, center);
+}
+
+static int graphics_item_order(const void *one, const void *two) {
+    const GraphicsItem *a = one, *b = two;
+    if (a->order != b->order) {
+        return a->order < b->order ? -1 : 1;
+    }
+    if (a->order == 4 && a->distance != b->distance) {
+        return a->distance > b->distance ? -1 : 1;
+    }
+    return a->index < b->index ? -1 : 1;
+}
+
+// The scene is complete: its items put in the order they are drawn in, as
+// few segments as that takes, and the part of them that casts shadows.
+static void graphics_scene_done(GraphicsScene3 *scene, bool shadows) {
+    GraphicsFrame *frame = scene->frame;
+    size_t segment = frame->segment_count - 1;
+    uint32_t casting = frame->segments[segment].count;
+    if (!scene->plain) {
+        qsort(frame->items, frame->item_count, sizeof *frame->items, graphics_item_order);
+        size_t stride = GRAPHICS_VERTEX_FLOATS;
+        size_t count = frame->vertex_count - scene->first;
+        if (count > frame->ordered_capacity) {
+            frame->ordered_capacity = count * 2;
+            free(frame->ordered);
+            frame->ordered = malloc(frame->ordered_capacity * stride * sizeof(float));
+        }
+        memcpy(frame->ordered, frame->vertices + scene->first * stride,
+               count * stride * sizeof(float));
+        GraphicsSegment start = frame->segments[segment];
+        uint32_t at = scene->first;
+        casting = 0;
+        frame->segments[segment].count = 0;
+        for (size_t index = 0; index < frame->item_count; index++) {
+            const GraphicsItem *item = &frame->items[index];
+            memcpy(frame->vertices + at * stride,
+                   frame->ordered + (item->first - scene->first) * stride,
+                   item->count * stride * sizeof(float));
+            GraphicsSegment *last = &frame->segments[frame->segment_count - 1];
+            if (last->count == 0) {
+                last->kind = item->kind;
+            } else if (last->kind != item->kind) {
+                graphics_segment(frame, item->kind, 0, start.view);
+                last = &frame->segments[frame->segment_count - 1];
+                last->first = at;
+                last->cut = start.cut;
+                memcpy(last->box, start.box, sizeof start.box);
+            }
+            last->count += item->count;
+            at += item->count;
+            if (item->order < 2) {
+                casting += item->count;
+            }
+        }
+    }
+    if (shadows) {
+        frame->segments[segment].shadow_first = scene->first;
+        frame->segments[segment].shadow_count = casting;
+    }
+}
+
+// Room for `count` more vertices of a 3D scene, counted in; the first.
+static float *graphics_vertices_for(GraphicsFrame *frame, size_t count) {
+    if (frame->vertex_count + count > frame->vertex_capacity) {
+        size_t capacity = frame->vertex_capacity == 0 ? 1024 : frame->vertex_capacity;
+        while (capacity < frame->vertex_count + count) {
+            capacity *= 2;
+        }
+        frame->vertex_capacity = capacity;
+        frame->vertices =
+            realloc(frame->vertices, capacity * GRAPHICS_VERTEX_FLOATS * sizeof(float));
+    }
+    if (frame->picking) {
+        if (frame->vertex_count + count > frame->pick_capacity) {
+            frame->pick_capacity = frame->vertex_capacity;
+            frame->picks = realloc(frame->picks, frame->pick_capacity * sizeof *frame->picks);
+        }
+        for (size_t index = 0; index < count; index++) {
+            frame->picks[frame->vertex_count + index] = frame->pick;
+        }
+    }
+    float *out = frame->vertices + frame->vertex_count * GRAPHICS_VERTEX_FLOATS;
+    frame->vertex_count += count;
+    frame->segments[frame->segment_count - 1].count += (uint32_t)count;
+    return out;
+}
+
+// What a two-sided solid's vertices hold when a click looks for it.
+#define GRAPHICS_PICK_TWO_SIDED 9.0f
+
+// Corners of a shape in its own space, three a triangle, counterclockwise
+// seen from outside: 8 floats each, the position, the normal, and the place
+// on the image (0 to 1).
+#define GRAPHICS_CORNER_FLOATS 8
+
+// `count` corners, their positions stretched by `stretch`, through the
+// matrix `model` (which turns, moves and scales every way alike) and the
+// camera.
+static void graphics_corners(GraphicsScene3 *scene, const double model[16],
+                             const GraphicsMaterial *material, const float *corners, size_t count,
+                             const double stretch[3]) {
+    float *out = graphics_vertices_for(scene->frame, count);
+    // The two matrices as one, and the first with normals kept at length 1.
+    double both[16];
+    graphics_multiply(scene->camera.view_projection, model, both);
+    double length = sqrt(model[0] * model[0] + model[1] * model[1] + model[2] * model[2]);
+    double unit = length > 0 ? 1.0 / length : 0.0;
+    float placed[16], turned[16], seen[16];
+    for (int column = 0; column < 4; column++) {
+        double along = column < 3 ? stretch[column] : 1.0;
+        for (int row = 0; row < 4; row++) {
+            placed[column * 4 + row] = (float)(model[column * 4 + row] * along);
+            seen[column * 4 + row] = (float)(both[column * 4 + row] * along);
+            turned[column * 4 + row] = (float)(model[column * 4 + row] * unit);
+        }
+    }
+    float color[4] = {(float)material->color[0], (float)material->color[1],
+                      (float)material->color[2], (float)material->color[3]};
+    float left = 0, top = 0, across = 0, down = 0, textured = 0;
+    if (material->image != NULL) {
+        const GraphicsImage *image = material->image;
+        left = (float)image->x / GRAPHICS_ATLAS, top = (float)image->y / GRAPHICS_ATLAS;
+        across = (float)image->width / GRAPHICS_ATLAS;
+        down = (float)image->height / GRAPHICS_ATLAS;
+        textured = material->smooth ? 1.0f : 3.0f;
+    }
+    if (scene->frame->picking && material->two_sided) {
+        textured = GRAPHICS_PICK_TWO_SIDED;
+    }
+    float emissive = (float)material->emissive, specular = (float)material->specular;
+    float shininess = (float)material->shininess;
+    for (size_t index = 0; index < count; index++) {
+        const float *from = corners + index * GRAPHICS_CORNER_FLOATS;
+        float x = from[0], y = from[1], z = from[2];
+        for (int row = 0; row < 4; row++) {
+            out[row] = seen[row] * x + seen[4 + row] * y + seen[8 + row] * z + seen[12 + row];
+            out[4 + row] = color[row];
+        }
+        out[8] = left + from[6] * across;
+        out[9] = top + from[7] * down;
+        out[10] = textured;
+        out[11] = emissive;
+        for (int row = 0; row < 3; row++) {
+            out[12 + row] = turned[row] * from[3] + turned[4 + row] * from[4] +
+                            turned[8 + row] * from[5];
+            out[16 + row] = placed[row] * x + placed[4 + row] * y + placed[8 + row] * z +
+                            placed[12 + row];
+        }
+        out[15] = specular;
+        out[19] = shininess;
+        out += GRAPHICS_VERTEX_FLOATS;
+    }
+}
+
+// ----- Shapes ----------------------------------------------------------------------
+
+// The corners of a shape being made.
+typedef struct GraphicsShape {
+    float *corners;
+    size_t count;
+    size_t capacity;
+} GraphicsShape;
+
+typedef struct GraphicsPoint3 {
     double position[3];
     double normal[3];
     double u, v;
-} GraphicsCorner;
+} GraphicsPoint3;
 
-// A triangle of a 3D item, through its model matrix and the camera.
-static void graphics_triangle_3d(GraphicsFrame *frame, const GraphicsCamera *camera,
-                                 const double model[16], const GraphicsCorner corners[3],
-                                 const GraphicsMaterial *material) {
-    for (int corner = 0; corner < 3; corner++) {
-        const GraphicsCorner *from = &corners[corner];
-        GraphicsVertex vertex = {
-            .color = {material->color[0], material->color[1], material->color[2],
-                      material->color[3]},
-            .emissive = material->emissive,
-            .specular = material->specular,
-            .shininess = material->shininess,
-        };
-        double world[4];
-        for (int row = 0; row < 4; row++) {
-            world[row] = model[row] * from->position[0] + model[4 + row] * from->position[1] +
-                         model[8 + row] * from->position[2] + model[12 + row];
+static void graphics_shape_point(GraphicsShape *shape, const GraphicsPoint3 *point) {
+    if (shape->count == shape->capacity) {
+        shape->capacity = shape->capacity == 0 ? 96 : shape->capacity * 2;
+        shape->corners = realloc(shape->corners,
+                                 shape->capacity * GRAPHICS_CORNER_FLOATS * sizeof(float));
+    }
+    float *out = shape->corners + shape->count++ * GRAPHICS_CORNER_FLOATS;
+    for (int axis = 0; axis < 3; axis++) {
+        out[axis] = (float)point->position[axis];
+        out[3 + axis] = (float)point->normal[axis];
+    }
+    out[6] = (float)point->u;
+    out[7] = (float)point->v;
+}
+
+// A triangle, unless two of its corners are in the same place.
+static void graphics_shape_triangle(GraphicsShape *shape, const GraphicsPoint3 *a,
+                                    const GraphicsPoint3 *b, const GraphicsPoint3 *c) {
+    if (graphics_distance(a->position, b->position) < 1e-9 ||
+        graphics_distance(b->position, c->position) < 1e-9 ||
+        graphics_distance(c->position, a->position) < 1e-9) {
+        return;
+    }
+    graphics_shape_point(shape, a);
+    graphics_shape_point(shape, b);
+    graphics_shape_point(shape, c);
+}
+
+static void graphics_shape_quad(GraphicsShape *shape, const GraphicsPoint3 *a,
+                                const GraphicsPoint3 *b, const GraphicsPoint3 *c,
+                                const GraphicsPoint3 *d) {
+    graphics_shape_triangle(shape, a, b, c);
+    graphics_shape_triangle(shape, a, c, d);
+}
+
+// A surface of `rows` by `columns` patches, each corner from `at(row,
+// column)`: rows go down, columns to the right as seen from outside.
+typedef GraphicsPoint3 (*GraphicsPointAt)(const double *numbers, int row, int column);
+
+static void graphics_shape_grid(GraphicsShape *shape, const double *numbers, int rows, int columns,
+                                GraphicsPointAt at) {
+    for (int row = 0; row < rows; row++) {
+        for (int column = 0; column < columns; column++) {
+            GraphicsPoint3 a = at(numbers, row, column), b = at(numbers, row + 1, column);
+            GraphicsPoint3 c = at(numbers, row + 1, column + 1), d = at(numbers, row, column + 1);
+            graphics_shape_quad(shape, &a, &b, &c, &d);
         }
-        for (int row = 0; row < 3; row++) {
-            vertex.world[row] = world[row];
-            vertex.normal[row] = model[row] * from->normal[0] + model[4 + row] * from->normal[1] +
-                                 model[8 + row] * from->normal[2];
-        }
-        graphics_normalize(vertex.normal);
-        const double *matrix = camera->view_projection;
-        for (int row = 0; row < 4; row++) {
-            vertex.clip[row] = matrix[row] * world[0] + matrix[4 + row] * world[1] +
-                               matrix[8 + row] * world[2] + matrix[12 + row] * world[3];
-        }
-        if (material->image != NULL) {
-            const GraphicsImage *image = material->image;
-            vertex.u = (image->x + from->u * image->width) / GRAPHICS_ATLAS;
-            vertex.v = (image->y + from->v * image->height) / GRAPHICS_ATLAS;
-            vertex.textured = material->smooth ? 1.0 : 3.0;
-        }
-        graphics_vertex(frame, &vertex);
     }
 }
 
-// A flat rectangle of a solid: its `center`, and half of it `across` (to
-// the right) and `up`, as seen from outside (across x up points out); its
-// image's top left is at -across +up.
-static void graphics_face(GraphicsFrame *frame, const GraphicsCamera *camera,
-                          const double model[16], const double center[3], const double across[3],
-                          const double up[3], const GraphicsMaterial *material) {
-    double normal[3];
-    graphics_cross(across, up, normal);
-    graphics_normalize(normal);
-    static const double signs[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
-    GraphicsCorner corners[4];
-    for (int corner = 0; corner < 4; corner++) {
-        for (int axis = 0; axis < 3; axis++) {
-            corners[corner].position[axis] = center[axis] + signs[corner][0] * across[axis] +
-                                             signs[corner][1] * up[axis];
-            corners[corner].normal[axis] = normal[axis];
-        }
-        corners[corner].u = (signs[corner][0] + 1.0) / 2.0;
-        corners[corner].v = (1.0 - signs[corner][1]) / 2.0;
-    }
-    // Counterclockwise seen from outside (from the side the normal points to).
-    GraphicsCorner one[3] = {corners[0], corners[1], corners[2]};
-    GraphicsCorner two[3] = {corners[0], corners[2], corners[3]};
-    graphics_triangle_3d(frame, camera, model, one, material);
-    graphics_triangle_3d(frame, camera, model, two, material);
+#define GRAPHICS_PI 3.14159265358979323846
+#define GRAPHICS_SPHERE_RINGS 24
+#define GRAPHICS_SIDES 48  // around a round shape
+#define GRAPHICS_TUBE_SIDES 16
+
+// A sphere of radius 1, from its top down.
+static GraphicsPoint3 graphics_sphere_at(const double *numbers, int row, int column) {
+    (void)numbers;
+    double down = GRAPHICS_PI * row / GRAPHICS_SPHERE_RINGS;
+    double around = 2 * GRAPHICS_PI * column / GRAPHICS_SIDES;
+    double x = sin(down) * sin(around), y = cos(down), z = sin(down) * cos(around);
+    return (GraphicsPoint3){
+        {x, y, z}, {x, y, z}, (double)column / GRAPHICS_SIDES, (double)row / GRAPHICS_SPHERE_RINGS};
 }
 
-static void graphics_box(GraphicsFrame *frame, const GraphicsCamera *camera, const double model[16],
-                         const GraphicsMaterial *material, double width, double height,
-                         double depth) {
-    double x = width / 2.0, y = height / 2.0, z = depth / 2.0;
-    // Each face: its center, then across and up as seen from outside.
-    const double faces[6][9] = {
-        {0, 0, z, x, 0, 0, 0, y, 0},    // front (+z)
-        {0, 0, -z, -x, 0, 0, 0, y, 0},  // back
-        {x, 0, 0, 0, 0, -z, 0, y, 0},   // right (+x)
-        {-x, 0, 0, 0, 0, z, 0, y, 0},   // left
-        {0, y, 0, x, 0, 0, 0, 0, -z},   // top (+y)
-        {0, -y, 0, x, 0, 0, 0, 0, z},   // bottom
-    };
+// A cylinder's side: its radius at the top, at the bottom, its height.
+static GraphicsPoint3 graphics_cylinder_at(const double *numbers, int row, int column) {
+    double around = 2 * GRAPHICS_PI * column / GRAPHICS_SIDES;
+    double radius = row == 0 ? numbers[0] : numbers[1];
+    GraphicsPoint3 point = {
+        {radius * sin(around), row == 0 ? numbers[2] / 2 : -numbers[2] / 2, radius * cos(around)},
+        {sin(around) * numbers[2], numbers[1] - numbers[0], cos(around) * numbers[2]},
+        (double)column / GRAPHICS_SIDES,
+        row};
+    graphics_normalize(point.normal);
+    return point;
+}
+
+// A flat disc or ring in x and z, facing up (`way` 1) or down (-1), at `y`.
+static void graphics_shape_disc(GraphicsShape *shape, double inner, double outer, double y,
+                                double way) {
+    if (outer <= 0) {
+        return;
+    }
+    for (int side = 0; side < GRAPHICS_SIDES; side++) {
+        GraphicsPoint3 corners[4];
+        for (int corner = 0; corner < 4; corner++) {
+            double around = way * 2 * GRAPHICS_PI * (side + (corner == 1 || corner == 2)) /
+                            GRAPHICS_SIDES;
+            double radius = corner < 2 ? outer : inner;
+            double x = radius * sin(around), z = radius * cos(around);
+            corners[corner] = (GraphicsPoint3){
+                {x, y, z}, {0, way, 0}, 0.5 + x / outer / 2, 0.5 + way * z / outer / 2};
+        }
+        graphics_shape_quad(shape, &corners[0], &corners[1], &corners[2], &corners[3]);
+    }
+}
+
+// A torus around the y axis: the radius of its ring, then of its tube.
+static GraphicsPoint3 graphics_torus_at(const double *numbers, int row, int column) {
+    double around = 2 * GRAPHICS_PI * column / GRAPHICS_SIDES;
+    // From the outside, over the bottom, the inside and the top.
+    double turn = -2 * GRAPHICS_PI * row / 24;
+    double out = cos(turn), up = sin(turn);
+    double radius = numbers[0] + numbers[1] * out;
+    return (GraphicsPoint3){{radius * sin(around), numbers[1] * up, radius * cos(around)},
+                            {out * sin(around), up, out * cos(around)},
+                            (double)column / GRAPHICS_SIDES,
+                            row / 24.0};
+}
+
+// A capsule around the y axis: its radius, and its height with its ends.
+static GraphicsPoint3 graphics_capsule_at(const double *numbers, int row, int column) {
+    double radius = numbers[0], straight = fmax(numbers[1] - 2 * radius, 0) / 2;
+    // 8 rows for each end, and one between them.
+    bool top = row <= 8;
+    double down = GRAPHICS_PI / 2 * (top ? row : row - 1) / 8;
+    double around = 2 * GRAPHICS_PI * column / GRAPHICS_SIDES;
+    double x = sin(down) * sin(around), y = cos(down), z = sin(down) * cos(around);
+    double at = radius * y + (top ? straight : -straight);
+    double tall = 2 * (radius + straight);
+    return (GraphicsPoint3){{radius * x, at, radius * z},
+                            {x, y, z},
+                            (double)column / GRAPHICS_SIDES,
+                            tall > 0 ? 0.5 - at / tall : 0};
+}
+
+// A box with round corners and edges: each point of the box's faces is
+// moved to `radius` from the smaller box inside.
+#define GRAPHICS_ROUND_STEPS 5
+
+static void graphics_shape_round_box(GraphicsShape *shape, const double size[3], double radius) {
+    double half[3] = {size[0] / 2, size[1] / 2, size[2] / 2};
+    radius = fmin(radius, fmin(half[0], fmin(half[1], half[2])));
+    // Each face: the axis it faces, its side, then the axes going right and
+    // up as seen from outside, and which way they go.
+    static const int faces[6][5] = {{2, 1, 0, 1, 1},   {2, -1, 0, -1, 1}, {0, 1, 2, -1, 1},
+                                    {0, -1, 2, 1, 1}, {1, 1, 0, 1, 2},   {1, -1, 0, 1, 2}};
+    enum { LINES = 2 * GRAPHICS_ROUND_STEPS + 2 };
     for (int face = 0; face < 6; face++) {
-        graphics_face(frame, camera, model, faces[face], faces[face] + 3, faces[face] + 6,
-                      material);
-    }
-}
-
-// A plane `width` by `depth` in x and z, facing up (+y).
-static void graphics_plane(GraphicsFrame *frame, const GraphicsCamera *camera,
-                           const double model[16], const GraphicsMaterial *material, double width,
-                           double depth) {
-    const double center[3] = {0, 0, 0};
-    const double across[3] = {width / 2.0, 0, 0};
-    const double up[3] = {0, 0, -depth / 2.0};
-    graphics_face(frame, camera, model, center, across, up, material);
-}
-
-// A sphere, smooth: each corner's normal points from the center.
-static void graphics_sphere(GraphicsFrame *frame, const GraphicsCamera *camera,
-                            const double model[16], const GraphicsMaterial *material,
-                            double radius) {
-    enum { RINGS = 24, SLICES = 48 };
-    const double pi = 3.14159265358979323846;
-    for (int ring = 0; ring < RINGS; ring++) {
-        for (int slice = 0; slice < SLICES; slice++) {
-            const int steps[4][2] = {
-                {ring, slice}, {ring + 1, slice}, {ring + 1, slice + 1}, {ring, slice + 1}};
-            GraphicsCorner corners[4];
-            for (int corner = 0; corner < 4; corner++) {
-                double down = pi * steps[corner][0] / RINGS;
-                double around = 2 * pi * steps[corner][1] / SLICES;
-                double unit[3] = {sin(down) * sin(around), cos(down), sin(down) * cos(around)};
-                for (int axis = 0; axis < 3; axis++) {
-                    corners[corner].position[axis] = radius * unit[axis];
-                    corners[corner].normal[axis] = unit[axis];
+        int out = faces[face][0], across = faces[face][2], up = faces[face][4];
+        double side = faces[face][1], right = faces[face][3];
+        double above = out == 1 ? -side : 1;  // the top's image goes up toward -z
+        double lines[2][LINES];
+        for (int step = 0; step <= GRAPHICS_ROUND_STEPS; step++) {
+            double share = radius * tan(GRAPHICS_PI / 4 * step / GRAPHICS_ROUND_STEPS);
+            for (int way = 0; way < 2; way++) {
+                double reach = half[way == 0 ? across : up] - radius;
+                lines[way][GRAPHICS_ROUND_STEPS - step] = -reach - share;
+                lines[way][GRAPHICS_ROUND_STEPS + 1 + step] = reach + share;
+            }
+        }
+        for (int row = 0; row + 1 < LINES; row++) {
+            for (int column = 0; column + 1 < LINES; column++) {
+                GraphicsPoint3 corners[4];
+                for (int corner = 0; corner < 4; corner++) {
+                    double x = lines[0][column + (corner == 1 || corner == 2)];
+                    double y = lines[1][row + (corner >= 2)];
+                    double point[3];
+                    point[out] = side * half[out];
+                    point[across] = right * x;
+                    point[up] = above * y;
+                    GraphicsPoint3 *made = &corners[corner];
+                    for (int axis = 0; axis < 3; axis++) {
+                        double reach = half[axis] - radius;
+                        double inner = fmin(fmax(point[axis], -reach), reach);
+                        made->normal[axis] = point[axis] - inner;
+                        point[axis] = inner;
+                    }
+                    graphics_normalize(made->normal);
+                    for (int axis = 0; axis < 3; axis++) {
+                        made->position[axis] = point[axis] + radius * made->normal[axis];
+                    }
+                    made->u = 0.5 + x / (2 * half[across]);
+                    made->v = 0.5 - y / (2 * half[up]);
                 }
-                corners[corner].u = (double)steps[corner][1] / SLICES;
-                corners[corner].v = (double)steps[corner][0] / RINGS;
-            }
-            GraphicsCorner one[3] = {corners[0], corners[1], corners[2]};
-            GraphicsCorner two[3] = {corners[0], corners[2], corners[3]};
-            // At the poles, one of the two triangles has two corners in the
-            // same place: it is left out.
-            if (ring < RINGS - 1) {
-                graphics_triangle_3d(frame, camera, model, one, material);
-            }
-            if (ring > 0) {
-                graphics_triangle_3d(frame, camera, model, two, material);
+                graphics_shape_quad(shape, &corners[0], &corners[1], &corners[2], &corners[3]);
             }
         }
     }
+}
+
+// A flat face of `count` corners around its middle.
+static void graphics_shape_face(GraphicsShape *shape, const double (*points)[3], int count) {
+    double middle[3] = {0, 0, 0}, normal[3], first[3], second[3];
+    for (int index = 0; index < count; index++) {
+        for (int axis = 0; axis < 3; axis++) {
+            middle[axis] += points[index][axis] / count;
+        }
+    }
+    for (int axis = 0; axis < 3; axis++) {
+        first[axis] = points[0][axis] - middle[axis];
+        second[axis] = points[1][axis] - middle[axis];
+    }
+    graphics_cross(first, second, normal);
+    graphics_normalize(normal);
+    GraphicsPoint3 corners[5];
+    for (int index = 0; index < count; index++) {
+        double turn = 2 * GRAPHICS_PI * index / count;
+        memcpy(corners[index].position, points[index], sizeof middle);
+        memcpy(corners[index].normal, normal, sizeof normal);
+        corners[index].u = 0.5 - sin(turn) / 2;
+        corners[index].v = 0.5 - cos(turn) / 2;
+    }
+    for (int index = 1; index + 1 < count; index++) {
+        graphics_shape_triangle(shape, &corners[0], &corners[index], &corners[index + 1]);
+    }
+}
+
+// The solid of `faces` equal faces (4, 8, 12 or 20) whose corners are
+// `radius` from its center.
+static void graphics_shape_regular(GraphicsShape *shape, int faces, double radius) {
+    static const double tetrahedron[4][3] = {{1, 1, 1}, {-1, -1, 1}, {-1, 1, -1}, {1, -1, -1}};
+    static const double octahedron[6][3] = {{1, 0, 0},  {-1, 0, 0}, {0, 1, 0},
+                                            {0, -1, 0}, {0, 0, 1},  {0, 0, -1}};
+    const double g = 1.61803398874989484820;
+    const double icosahedron[12][3] = {{-1, g, 0}, {1, g, 0},   {-1, -g, 0}, {1, -g, 0},
+                                       {0, -1, g}, {0, 1, g},   {0, -1, -g}, {0, 1, -g},
+                                       {g, 0, -1}, {g, 0, 1},   {-g, 0, -1}, {-g, 0, 1}};
+    const double (*points)[3] = faces == 4 ? tetrahedron : faces == 8 ? octahedron : icosahedron;
+    int count = faces == 4 ? 4 : faces == 8 ? 6 : 12;
+    double apart = faces == 4 ? sqrt(8.0) : faces == 8 ? sqrt(2.0) : 2.0;
+    // Every three corners next to each other are a face.
+    double middles[20][3];
+    int triangles[20][3];
+    int found = 0;
+    for (int a = 0; a < count; a++) {
+        for (int b = a + 1; b < count; b++) {
+            for (int c = b + 1; c < count && found < 20; c++) {
+                if (fabs(graphics_distance(points[a], points[b]) - apart) > 1e-6 ||
+                    fabs(graphics_distance(points[b], points[c]) - apart) > 1e-6 ||
+                    fabs(graphics_distance(points[c], points[a]) - apart) > 1e-6) {
+                    continue;
+                }
+                double first[3], second[3], normal[3];
+                for (int axis = 0; axis < 3; axis++) {
+                    first[axis] = points[b][axis] - points[a][axis];
+                    second[axis] = points[c][axis] - points[a][axis];
+                    middles[found][axis] = points[a][axis] + points[b][axis] + points[c][axis];
+                }
+                graphics_cross(first, second, normal);
+                bool outward = normal[0] * points[a][0] + normal[1] * points[a][1] +
+                                   normal[2] * points[a][2] > 0;
+                triangles[found][0] = a;
+                triangles[found][1] = outward ? b : c;
+                triangles[found][2] = outward ? c : b;
+                found++;
+            }
+        }
+    }
+    if (faces != 12) {
+        for (int face = 0; face < found; face++) {
+            double corners[3][3];
+            for (int corner = 0; corner < 3; corner++) {
+                memcpy(corners[corner], points[triangles[face][corner]], sizeof corners[corner]);
+                graphics_normalize(corners[corner]);
+                for (int axis = 0; axis < 3; axis++) {
+                    corners[corner][axis] *= radius;
+                }
+            }
+            graphics_shape_face(shape, (const double (*)[3])corners, 3);
+        }
+        return;
+    }
+    // A dodecahedron's corners are the middles of an icosahedron's faces,
+    // the five around each of its corners making a face.
+    for (int face = 0; face < found; face++) {
+        graphics_normalize(middles[face]);
+    }
+    for (int corner = 0; corner < count; corner++) {
+        double axis[3], across[3], up[3];
+        memcpy(axis, points[corner], sizeof axis);
+        graphics_normalize(axis);
+        const double other[3] = {axis[1], axis[2], axis[0]};
+        graphics_cross(axis, other, across);
+        graphics_normalize(across);
+        graphics_cross(axis, across, up);
+        double around[5][3], turns[5];
+        int made = 0;
+        for (int face = 0; face < found && made < 5; face++) {
+            const int *of = triangles[face];
+            if (of[0] != corner && of[1] != corner && of[2] != corner) {
+                continue;
+            }
+            const double *m = middles[face];
+            double turn = atan2(m[0] * up[0] + m[1] * up[1] + m[2] * up[2],
+                                m[0] * across[0] + m[1] * across[1] + m[2] * across[2]);
+            int place = made++;
+            while (place > 0 && turns[place - 1] > turn) {
+                turns[place] = turns[place - 1];
+                memcpy(around[place], around[place - 1], sizeof around[place]);
+                place--;
+            }
+            turns[place] = turn;
+            for (int at = 0; at < 3; at++) {
+                around[place][at] = m[at] * radius;
+            }
+        }
+        graphics_shape_face(shape, (const double (*)[3])around, 5);
+    }
+}
+
+// A smooth curve through the `count` points at `points` (Catmull-Rom), at
+// `share` of the way from point `index` to the next.
+static void graphics_curve_at(const double *points, int64_t count, bool closed, int64_t index,
+                              double share, double out[3]) {
+    const double *near[4];
+    for (int step = 0; step < 4; step++) {
+        int64_t at = index - 1 + step;
+        at = closed ? (at + count) % count : at < 0 ? 0 : at >= count ? count - 1 : at;
+        near[step] = points + 3 * at;
+    }
+    double t = share, t2 = t * t, t3 = t2 * t;
+    for (int axis = 0; axis < 3; axis++) {
+        double a = near[0][axis], b = near[1][axis], c = near[2][axis], d = near[3][axis];
+        out[axis] = 0.5 * (2 * b + (c - a) * t + (2 * a - 5 * b + 4 * c - d) * t2 +
+                           (3 * b - a - 3 * c + d) * t3);
+    }
+}
+
+// A tube of `radius` along the curve through `points`, its ends closed
+// unless it comes back to its start.
+static void graphics_shape_tube(GraphicsShape *shape, const double *points, int64_t count,
+                                double radius, bool closed) {
+    enum { STEPS = 8 };
+    if (count < 2) {
+        return;
+    }
+    int64_t rings = (closed ? count : count - 1) * STEPS + 1;
+    GraphicsPoint3 *before = malloc(2 * (GRAPHICS_TUBE_SIDES + 1) * sizeof *before);
+    GraphicsPoint3 *now = before + GRAPHICS_TUBE_SIDES + 1;
+    double across[3] = {0, 0, 0};
+    double start_across[3] = {0, 0, 0}, twist = 0;
+    // Twice around when closed: the first time finds how much the frame
+    // carried along the curve has turned when it is back.
+    for (int pass = closed ? 0 : 1; pass < 2; pass++) {
+        for (int64_t ring = 0; ring < rings; ring++) {
+            int64_t index = ring / STEPS;
+            double share = (double)(ring % STEPS) / STEPS;
+            if (!closed && index == count - 1) {
+                index--;
+                share = 1.0;
+            }
+            double at[3], ahead[3], behind[3], along[3];
+            graphics_curve_at(points, count, closed, index % count, share, at);
+            graphics_curve_at(points, count, closed, index % count, share + 0.01, ahead);
+            graphics_curve_at(points, count, closed, index % count, share - 0.01, behind);
+            for (int axis = 0; axis < 3; axis++) {
+                along[axis] = ahead[axis] - behind[axis];
+            }
+            graphics_normalize(along);
+            if (ring == 0) {
+                const double up[3] = {0, fabs(along[1]) < 0.9 ? 1 : 0, fabs(along[1]) < 0.9 ? 0 : 1};
+                graphics_cross(up, along, across);
+                graphics_normalize(across);
+                memcpy(start_across, across, sizeof across);
+            } else {
+                // Carried along: turned as little as it takes.
+                double lean = across[0] * along[0] + across[1] * along[1] + across[2] * along[2];
+                for (int axis = 0; axis < 3; axis++) {
+                    across[axis] -= lean * along[axis];
+                }
+                graphics_normalize(across);
+            }
+            double up[3];
+            graphics_cross(along, across, up);
+            if (pass == 0) {
+                if (ring == rings - 1) {
+                    twist = atan2(start_across[0] * up[0] + start_across[1] * up[1] +
+                                      start_across[2] * up[2],
+                                  start_across[0] * across[0] + start_across[1] * across[1] +
+                                      start_across[2] * across[2]);
+                }
+                continue;
+            }
+            double back = twist * ring / (rings - 1);
+            for (int side = 0; side <= GRAPHICS_TUBE_SIDES; side++) {
+                double turn = 2 * GRAPHICS_PI * side / GRAPHICS_TUBE_SIDES + back;
+                for (int axis = 0; axis < 3; axis++) {
+                    now[side].normal[axis] = cos(turn) * across[axis] + sin(turn) * up[axis];
+                    now[side].position[axis] = at[axis] + radius * now[side].normal[axis];
+                }
+                now[side].u = (double)side / GRAPHICS_TUBE_SIDES;
+                now[side].v = (double)ring / (rings - 1);
+            }
+            for (int side = 0; ring > 0 && side < GRAPHICS_TUBE_SIDES; side++) {
+                graphics_shape_quad(shape, &before[side], &before[side + 1], &now[side + 1],
+                                    &now[side]);
+            }
+            if (!closed && (ring == 0 || ring == rings - 1)) {
+                double way = ring == 0 ? -1 : 1;
+                GraphicsPoint3 middle = {.u = 0.5, .v = 0.5};
+                memcpy(middle.position, at, sizeof at);
+                for (int axis = 0; axis < 3; axis++) {
+                    middle.normal[axis] = way * along[axis];
+                }
+                for (int side = 0; side < GRAPHICS_TUBE_SIDES; side++) {
+                    GraphicsPoint3 one = now[side], two = now[side + 1];
+                    memcpy(one.normal, middle.normal, sizeof one.normal);
+                    memcpy(two.normal, middle.normal, sizeof two.normal);
+                    graphics_shape_triangle(shape, &middle, way > 0 ? &one : &two,
+                                            way > 0 ? &two : &one);
+                }
+            }
+            memcpy(before, now, (GRAPHICS_TUBE_SIDES + 1) * sizeof *before);
+        }
+    }
+    free(before);
+}
+
+// What a shape item is (its `kind`), and what its numbers are.
+enum {
+    GRAPHICS_SHAPE_SPHERE = 0,    // (radius 1)
+    GRAPHICS_SHAPE_ROUND_BOX = 1, // width height depth corner_radius
+    GRAPHICS_SHAPE_CYLINDER = 2,  // top_radius bottom_radius height
+    GRAPHICS_SHAPE_TORUS = 3,     // radius tube
+    GRAPHICS_SHAPE_CAPSULE = 4,   // radius height
+    GRAPHICS_SHAPE_RING = 5,      // inner outer
+    GRAPHICS_SHAPE_REGULAR = 6,   // faces radius
+    GRAPHICS_SHAPE_TUBE = 7,      // radius closed, then its points
+};
+
+// The shapes made lately, by what they are and their numbers: a scene
+// draws the same ones frame after frame.
+#define GRAPHICS_SHAPES 256
+
+typedef struct GraphicsKeptShape {
+    int32_t kind;
+    double *numbers;
+    int64_t count;
+    GraphicsShape shape;
+} GraphicsKeptShape;
+
+static GraphicsKeptShape graphics_shapes[GRAPHICS_SHAPES];
+
+static const GraphicsShape *graphics_shape(int32_t kind, const double *numbers, int64_t count) {
+    uint64_t hash = 1469598103934665603ull ^ (uint64_t)kind;
+    for (int64_t index = 0; index < count; index++) {
+        uint64_t bits;
+        memcpy(&bits, &numbers[index], sizeof bits);
+        hash = (hash ^ bits) * 1099511628211ull;
+        hash ^= hash >> 29;
+    }
+    GraphicsKeptShape *kept = &graphics_shapes[(hash ^ (hash >> 32)) % GRAPHICS_SHAPES];
+    if (kept->shape.corners != NULL && kept->kind == kind && kept->count == count &&
+        (count == 0 || memcmp(kept->numbers, numbers, (size_t)count * sizeof *numbers) == 0)) {
+        return &kept->shape;
+    }
+    kept->kind = kind;
+    kept->count = count;
+    kept->numbers = realloc(kept->numbers, (size_t)(count + 1) * sizeof *numbers);
+    memcpy(kept->numbers, numbers, (size_t)count * sizeof *numbers);
+    GraphicsShape *shape = &kept->shape;
+    shape->count = 0;
+    switch (kind) {
+    case GRAPHICS_SHAPE_SPHERE:
+        graphics_shape_grid(shape, numbers, GRAPHICS_SPHERE_RINGS, GRAPHICS_SIDES,
+                            graphics_sphere_at);
+        break;
+    case GRAPHICS_SHAPE_ROUND_BOX:
+        graphics_shape_round_box(shape, numbers, numbers[3]);
+        break;
+    case GRAPHICS_SHAPE_CYLINDER:
+        graphics_shape_grid(shape, numbers, 1, GRAPHICS_SIDES, graphics_cylinder_at);
+        graphics_shape_disc(shape, 0, numbers[0], numbers[2] / 2, 1);
+        graphics_shape_disc(shape, 0, numbers[1], -numbers[2] / 2, -1);
+        break;
+    case GRAPHICS_SHAPE_TORUS:
+        graphics_shape_grid(shape, numbers, 24, GRAPHICS_SIDES, graphics_torus_at);
+        break;
+    case GRAPHICS_SHAPE_CAPSULE:
+        graphics_shape_grid(shape, numbers, 17, GRAPHICS_SIDES, graphics_capsule_at);
+        break;
+    case GRAPHICS_SHAPE_RING:
+        graphics_shape_disc(shape, fmin(numbers[0], numbers[1]), numbers[1], 0, 1);
+        break;
+    case GRAPHICS_SHAPE_REGULAR:
+        graphics_shape_regular(shape, (int)numbers[0], numbers[1]);
+        break;
+    case GRAPHICS_SHAPE_TUBE:
+        graphics_shape_tube(shape, numbers + 2, (count - 2) / 3, numbers[0], numbers[1] != 0.0);
+        break;
+    default:
+        break;
+    }
+    return shape;
+}
+
+// Draws a kept shape.
+static void graphics_draw_shape(GraphicsScene3 *scene, const double model[16],
+                                const GraphicsMaterial *material, int32_t kind,
+                                const double *numbers, int64_t count, const double stretch[3]) {
+    const GraphicsShape *shape = graphics_shape(kind, numbers, count);
+    graphics_corners(scene, model, material, shape->corners, shape->count, stretch);
+}
+
+// A box of side 1, each face with its whole image.
+static const float *graphics_unit_box(void) {
+    static float corners[36 * GRAPHICS_CORNER_FLOATS];
+    static bool made = false;
+    if (!made) {
+        // Each face: which way it faces, then across and up as seen from
+        // outside.
+        static const float faces[6][9] = {
+            {0, 0, 1, 1, 0, 0, 0, 1, 0},   {0, 0, -1, -1, 0, 0, 0, 1, 0},
+            {1, 0, 0, 0, 0, -1, 0, 1, 0},  {-1, 0, 0, 0, 0, 1, 0, 1, 0},
+            {0, 1, 0, 1, 0, 0, 0, 0, -1},  {0, -1, 0, 1, 0, 0, 0, 0, 1}};
+        static const float places[6][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, -1}, {1, 1}, {-1, 1}};
+        for (int face = 0; face < 6; face++) {
+            for (int corner = 0; corner < 6; corner++) {
+                float *out = corners + (face * 6 + corner) * GRAPHICS_CORNER_FLOATS;
+                float right = places[corner][0], up = places[corner][1];
+                for (int axis = 0; axis < 3; axis++) {
+                    out[axis] = (faces[face][axis] + right * faces[face][3 + axis] +
+                                 up * faces[face][6 + axis]) / 2;
+                    out[3 + axis] = faces[face][axis];
+                }
+                out[6] = (right + 1) / 2;
+                out[7] = (1 - up) / 2;
+            }
+        }
+        made = true;
+    }
+    return corners;
 }
 
 // A mesh: `count` points and `triangles` triangles of indices into them,
-// counterclockwise seen from outside, each lit flat (one normal each).
-static void graphics_mesh(GraphicsFrame *frame, const GraphicsCamera *camera,
-                          const double model[16], const GraphicsMaterial *material,
-                          const double *points, int64_t count, const double *indices,
-                          int64_t triangles) {
-    for (int64_t triangle = 0; triangle < triangles; triangle++) {
-        GraphicsCorner corners[3];
-        bool valid = true;
-        for (int corner = 0; corner < 3; corner++) {
-            double index = indices[3 * triangle + corner];
-            if (index < 0 || index >= (double)count) {
-                valid = false;
-                break;
+// counterclockwise seen from outside. Each triangle is lit flat, unless
+// there is a normal for each point (`normals`), or `smooth` averages those
+// of the triangles that share it. `places` are the points' places on the
+// image, x and y from 0 to 1 (NULL: each triangle's corners at its top left,
+// top right and bottom left).
+static void graphics_mesh(GraphicsScene3 *scene, const double model[16],
+                          const GraphicsMaterial *material, const double *points, int64_t count,
+                          const double *indices, int64_t triangles, bool smooth,
+                          const double *normals, const double *places) {
+    double *averaged = NULL;
+    if (smooth && normals == NULL) {
+        averaged = calloc((size_t)count * 3 + 1, sizeof *averaged);
+        normals = averaged;
+    }
+    float *corners = malloc((size_t)(3 * triangles + 1) * GRAPHICS_CORNER_FLOATS * sizeof *corners);
+    size_t made = 0;
+    // When averaging, the first time adds up the normals.
+    for (int pass = averaged != NULL ? 0 : 1; pass < 2; pass++) {
+        for (int64_t triangle = 0; triangle < triangles; triangle++) {
+            const double *of[3];
+            int64_t at[3];
+            bool valid = true;
+            for (int corner = 0; corner < 3; corner++) {
+                double index = indices[3 * triangle + corner];
+                valid = valid && index >= 0 && index < (double)count;
+                at[corner] = valid ? (int64_t)index : 0;
+                of[corner] = points + 3 * at[corner];
             }
-            const double *point = points + 3 * (int64_t)index;
-            memcpy(corners[corner].position, point, 3 * sizeof(double));
-            corners[corner].u = corner == 1 ? 1.0 : 0.0;
-            corners[corner].v = corner == 2 ? 1.0 : 0.0;
+            if (!valid) {
+                continue;
+            }
+            double first[3], second[3], normal[3];
+            for (int axis = 0; axis < 3; axis++) {
+                first[axis] = of[1][axis] - of[0][axis];
+                second[axis] = of[2][axis] - of[0][axis];
+            }
+            graphics_cross(first, second, normal);
+            if (pass == 0) {
+                for (int corner = 0; corner < 3; corner++) {
+                    for (int axis = 0; axis < 3; axis++) {
+                        averaged[3 * at[corner] + axis] += normal[axis];
+                    }
+                }
+                continue;
+            }
+            graphics_normalize(normal);
+            for (int corner = 0; corner < 3; corner++) {
+                float *out = corners + made++ * GRAPHICS_CORNER_FLOATS;
+                double own[3];
+                memcpy(own, normals != NULL ? normals + 3 * at[corner] : normal, sizeof own);
+                graphics_normalize(own);
+                for (int axis = 0; axis < 3; axis++) {
+                    out[axis] = (float)of[corner][axis];
+                    out[3 + axis] = (float)own[axis];
+                }
+                out[6] = places != NULL ? (float)places[2 * at[corner]] : corner == 1;
+                out[7] = places != NULL ? (float)places[2 * at[corner] + 1] : corner == 2;
+            }
         }
-        if (!valid) {
+    }
+    static const double whole[3] = {1, 1, 1};
+    graphics_corners(scene, model, material, corners, made, whole);
+    free(corners);
+    free(averaged);
+}
+
+// A vertex of a 3D item that takes no light, at `world`.
+static void graphics_unlit(GraphicsFrame *frame, const double clip[4], const double color[4],
+                           const double world[3], double u, double v, double textured, bool glow) {
+    GraphicsVertex vertex = {
+        .clip = {clip[0], clip[1], clip[2], clip[3]},
+        .color = {color[0], color[1], color[2], color[3]},
+        .u = u,
+        .v = v,
+        .textured = textured,
+        .emissive = glow ? 5.0 : 1.0,
+        .world = {world[0], world[1], world[2]},
+        .shininess = 1.0,
+    };
+    graphics_vertex(frame, &vertex);
+}
+
+// A point of the world in clip space, through the camera.
+static void graphics_clip_of(const GraphicsCamera *camera, const double world[3], double clip[4]) {
+    const double *matrix = camera->view_projection;
+    for (int row = 0; row < 4; row++) {
+        clip[row] = matrix[row] * world[0] + matrix[4 + row] * world[1] +
+                    matrix[8 + row] * world[2] + matrix[12 + row];
+    }
+}
+
+static void graphics_point_through(const double model[16], const double point[3], double out[3]) {
+    for (int row = 0; row < 3; row++) {
+        out[row] = model[row] * point[0] + model[4 + row] * point[1] + model[8 + row] * point[2] +
+                   model[12 + row];
+    }
+}
+
+// A line through `count` points, `thick` pixels wide however far it is.
+static void graphics_line_3d(GraphicsScene3 *scene, const double model[16], const double *points,
+                             int64_t count, bool closed, double thick, const double color[4],
+                             bool glow, double middle[3]) {
+    double sum[3] = {0, 0, 0};
+    for (int64_t index = 0; index < count; index++) {
+        double world[2][3], clip[2][4];
+        graphics_point_through(model, points + 3 * index, world[0]);
+        for (int axis = 0; axis < 3; axis++) {
+            sum[axis] += world[0][axis] / (double)count;
+        }
+        if (index + 1 == count && (!closed || count < 3)) {
+            break;
+        }
+        graphics_point_through(model, points + 3 * ((index + 1) % count), world[1]);
+        graphics_clip_of(&scene->camera, world[0], clip[0]);
+        graphics_clip_of(&scene->camera, world[1], clip[1]);
+        // Cut where it comes nearer than the camera sees.
+        if (clip[0][2] <= 0 && clip[1][2] <= 0) {
             continue;
         }
-        double first[3], second[3], normal[3];
+        for (int end = 0; end < 2; end++) {
+            if (clip[end][2] < 0) {
+                double share = clip[end][2] / (clip[end][2] - clip[1 - end][2]);
+                for (int row = 0; row < 4; row++) {
+                    clip[end][row] += (clip[1 - end][row] - clip[end][row]) * share;
+                }
+                for (int row = 0; row < 3; row++) {
+                    world[end][row] += (world[1 - end][row] - world[end][row]) * share;
+                }
+            }
+        }
+        double places[2][2];
+        for (int end = 0; end < 2; end++) {
+            places[end][0] = clip[end][0] / clip[end][3] * scene->width / 2;
+            places[end][1] = clip[end][1] / clip[end][3] * scene->height / 2;
+        }
+        double x = places[1][0] - places[0][0], y = places[1][1] - places[0][1];
+        double length = sqrt(x * x + y * y);
+        if (length < 1e-9) {
+            continue;
+        }
+        x *= thick / 2 / length, y *= thick / 2 / length;
+        // Longer by half its width, so that turns have no notch.
+        double extra = color[3] >= 0.999 && !glow && count > 2 ? 1 : 0;
+        double corners[4][4];
+        const double ways[4][3] = {{0, -1, -1}, {1, 1, -1}, {1, 1, 1}, {0, -1, 1}};
+        for (int corner = 0; corner < 4; corner++) {
+            int end = (int)ways[corner][0];
+            double along = ways[corner][1] * extra, side = ways[corner][2], w = clip[end][3];
+            corners[corner][0] = clip[end][0] + (x * along - y * side) * 2 / scene->width * w;
+            corners[corner][1] = clip[end][1] + (y * along + x * side) * 2 / scene->height * w;
+            corners[corner][2] = clip[end][2];
+            corners[corner][3] = w;
+        }
+        static const int order[6] = {0, 1, 2, 0, 2, 3};
+        for (int at = 0; at < 6; at++) {
+            int corner = order[at];
+            graphics_unlit(scene->frame, corners[corner], color, world[corner == 1 || corner == 2],
+                           0, 0, 0, glow);
+        }
+    }
+    memcpy(middle, sum, sizeof sum);
+}
+
+// An image facing the eye, `width` by `height` metres around `center`,
+// turned by `turn` radians.
+static void graphics_sprite_3d(GraphicsScene3 *scene, const double center[3], double width,
+                               double height, double turn, const double color[4],
+                               const GraphicsImage *image, bool smooth, bool glow) {
+    double across = cos(turn), up = sin(turn);
+    static const double places[6][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, -1}, {1, 1}, {-1, 1}};
+    for (int corner = 0; corner < 6; corner++) {
+        double x = places[corner][0] * width / 2, y = places[corner][1] * height / 2;
+        double right = x * across - y * up, above = x * up + y * across;
+        double world[3], clip[4];
         for (int axis = 0; axis < 3; axis++) {
-            first[axis] = corners[1].position[axis] - corners[0].position[axis];
-            second[axis] = corners[2].position[axis] - corners[0].position[axis];
+            world[axis] = center[axis] + scene->camera.side[axis] * right +
+                          scene->camera.upward[axis] * above;
         }
-        graphics_cross(first, second, normal);
-        graphics_normalize(normal);
-        for (int corner = 0; corner < 3; corner++) {
-            memcpy(corners[corner].normal, normal, sizeof normal);
+        graphics_clip_of(&scene->camera, world, clip);
+        double u = 0, v = 0;
+        if (image != NULL) {
+            u = (image->x + (places[corner][0] + 1) / 2 * image->width) / GRAPHICS_ATLAS;
+            v = (image->y + (1 - places[corner][1]) / 2 * image->height) / GRAPHICS_ATLAS;
         }
-        graphics_triangle_3d(frame, camera, model, corners, material);
+        graphics_unlit(scene->frame, clip, color, world, u, v,
+                       image == NULL ? 0.0 : smooth ? 1.0 : 3.0, glow);
     }
 }
 
@@ -1877,15 +2804,17 @@ static const GraphicsModel *graphics_frame_model(double index) {
 
 // A model's triangles, through `matrix` and the camera, their colors
 // multiplied by `tint`.
-static void graphics_model(GraphicsFrame *frame, const GraphicsCamera *camera,
-                           const double matrix[16], const double tint[4],
+static void graphics_model(GraphicsScene3 *scene, const double matrix[16], const double tint[4],
                            const GraphicsModel *model) {
+    static const double whole[3] = {1, 1, 1};
     for (size_t index = 0; index < model->part_count; index++) {
         const GraphicsModelPart *part = &model->parts[index];
         GraphicsMaterial material = {
             .specular = part->specular,
             .shininess = part->shininess,
             .emissive = part->emissive,
+            .smooth = true,
+            .casts = true,
         };
         for (int at = 0; at < 4; at++) {
             material.color[at] = part->color[at] * tint[at];
@@ -1894,19 +2823,9 @@ static void graphics_model(GraphicsFrame *frame, const GraphicsCamera *camera,
             const GraphicsImage *image = graphics_atlas_image(part->texture);
             material.image = image->width > 0 ? image : NULL;
         }
-        for (size_t first = 0; first + 2 < part->count; first += 3) {
-            GraphicsCorner corners[3];
-            for (int corner = 0; corner < 3; corner++) {
-                const float *from = part->corners + (first + corner) * 8;
-                for (int axis = 0; axis < 3; axis++) {
-                    corners[corner].position[axis] = from[axis];
-                    corners[corner].normal[axis] = from[3 + axis];
-                }
-                corners[corner].u = from[6];
-                corners[corner].v = from[7];
-            }
-            graphics_triangle_3d(frame, camera, matrix, corners, &material);
-        }
+        size_t first = scene->frame->vertex_count;
+        graphics_corners(scene, matrix, &material, part->corners, part->count / 3 * 3, whole);
+        graphics_solid_done(scene, first, &material, matrix + 12);
     }
 }
 
@@ -2501,15 +3420,6 @@ static void graphics_glyph_3d(void *context, const GraphicsGlyph *glyph, const d
     }
 }
 
-// A point of the world in clip space, through the camera.
-static void graphics_clip_of(const GraphicsCamera *camera, const double world[3], double clip[4]) {
-    const double *matrix = camera->view_projection;
-    for (int row = 0; row < 4; row++) {
-        clip[row] = matrix[row] * world[0] + matrix[4 + row] * world[1] +
-                    matrix[8 + row] * world[2] + matrix[12 + row];
-    }
-}
-
 // Readies a crisp 3D label: its size becomes the pixels to the em that its
 // metres cover at its center (as far from the eye as the center is), and
 // its box is placed around the center on whole pixels of the surface
@@ -2962,11 +3872,12 @@ static void graphics_shadow_text(GraphicsFrame *frame, const double *transform,
     }
 }
 
-// Adds a light to the scene's uniforms: `position` (w 1 for a lamp) and
-// `color` (w the range).
-static void graphics_light(GraphicsFrame *frame, int32_t view, const double position[4],
-                           const double color[4]) {
-    float *block = frame->views + (size_t)view * GRAPHICS_VIEW_FLOATS;
+// Adds a light to the scene's uniforms: `position` (w 0 for a sun, 1 for a
+// lamp, more for a spot), `color` (w the range) and a spot's `cone` (its
+// direction and the cosine where it ends; NULL for the others).
+static void graphics_light(GraphicsScene3 *scene, const double position[4], const double color[3],
+                           double intensity, double range, const double *cone) {
+    float *block = scene->frame->views + (size_t)scene->view * GRAPHICS_VIEW_FLOATS;
     int count = (int)block[7];
     if (count >= GRAPHICS_LIGHTS) {
         return;
@@ -2974,9 +3885,405 @@ static void graphics_light(GraphicsFrame *frame, int32_t view, const double posi
     float *light = block + 8 + count * 8;
     for (int index = 0; index < 4; index++) {
         light[index] = (float)position[index];
-        light[4 + index] = (float)color[index];
+        if (index < 3) {
+            // Filmic scenes add up light as it is, not as screens show it.
+            double part = scene->filmic ? pow(fmax(color[index], 0.0), 2.2) : color[index];
+            light[4 + index] = (float)(part * intensity);
+        }
+        if (cone != NULL) {
+            block[GRAPHICS_VIEW_CONES + 4 * count + index] = (float)cone[index];
+        }
     }
+    light[7] = (float)range;
     block[7] = (float)(count + 1);
+}
+
+// Where a pose (at(3), rotate(3), scale) puts a solid, in the space `around`:
+// scaled, turned around x, y, then z, then moved.
+static void graphics_pose(const double around[16], const double *pose, double out[16]) {
+    double s = pose[6];
+    double cx = cos(pose[3]), sx = sin(pose[3]);
+    double cy = cos(pose[4]), sy = sin(pose[4]);
+    double cz = cos(pose[5]), sz = sin(pose[5]);
+    double placed[16] = {
+        s * cz * cy, s * sz * cy, -s * sy, 0,
+        s * (cz * sy * sx - sz * cx), s * (sz * sy * sx + cz * cx), s * cy * sx, 0,
+        s * (cz * sy * cx + sz * sx), s * (sz * sy * cx - cz * sx), s * cy * cx, 0,
+        pose[0], pose[1], pose[2], 1,
+    };
+    graphics_multiply(around, placed, out);
+}
+
+// The view of the scene's main light, looking along `toward` reversed at
+// `size` metres around `target`, as the shadow map is drawn: in the uniforms.
+static void graphics_shadow_view(GraphicsScene3 *scene, const double toward[3],
+                                 const double target[3], double size) {
+    double side[3], upward[3];
+    const double up[3] = {0, fabs(toward[1]) < 0.99 ? 1 : 0, fabs(toward[1]) < 0.99 ? 0 : 1};
+    graphics_cross(up, toward, side);
+    graphics_normalize(side);
+    graphics_cross(toward, side, upward);
+    double texel = size / GRAPHICS_SHADOW_MAP;
+    // Moved by whole texels, so that edges keep still as the target moves.
+    double x = side[0] * target[0] + side[1] * target[1] + side[2] * target[2];
+    double y = upward[0] * target[0] + upward[1] * target[1] + upward[2] * target[2];
+    double z = toward[0] * target[0] + toward[1] * target[1] + toward[2] * target[2];
+    x = floor(x / texel) * texel;
+    y = floor(y / texel) * texel;
+    // From 0 (nearest the light) to 1, twice as deep as it is wide.
+    double across = 2 / size, deep = 1 / (2 * size);
+    double matrix[16] = {
+        side[0] * across, upward[0] * across, -toward[0] * deep, 0,
+        side[1] * across, upward[1] * across, -toward[1] * deep, 0,
+        side[2] * across, upward[2] * across, -toward[2] * deep, 0,
+        -x * across,      -y * across,        0.5 + z * deep,    1,
+    };
+    float *block = scene->frame->views + (size_t)scene->view * GRAPHICS_VIEW_FLOATS;
+    float *shade = block + GRAPHICS_VIEW_SHADE;
+    shade[1] = 1.0f;
+    shade[2] = (float)(texel * 2.5);
+    shade[3] = 1.0f / GRAPHICS_SHADOW_MAP;
+    for (int index = 0; index < 16; index++) {
+        block[GRAPHICS_VIEW_SHADOW + index] = (float)matrix[index];
+    }
+}
+
+static void graphics_label_3d(GraphicsScene3 *scene, const double *values, int64_t count,
+                              const double center[3], const double color[4]) {
+    GraphicsFrame *frame = scene->frame;
+    double read[5] = {values[7], values[8], -1.0, values[9], values[10]};
+    char *kept = NULL;
+    GraphicsText text = graphics_text_read(read, count, values + 14, &kept);
+    frame->pick = (int32_t)values[12];
+    GraphicsText3D drawn = {.frame = frame, .camera = &scene->camera, .color = color};
+    memcpy(drawn.center, center, sizeof drawn.center);
+    GraphicsGlyphAt glyph_at = graphics_glyph_3d;
+    bool shown = true;
+    if (values[11] != 0.0) {
+        // Crisp: at the whole pixels to the em it covers where it stands,
+        // placed on whole pixels of the surface.
+        shown = graphics_crisp_label(&drawn, &text, scene->width, scene->height);
+        glyph_at = graphics_glyph_crisp_3d;
+    } else {
+        // Measured first: glyphs are placed around the box's center.
+        graphics_text_walk(&text, NULL, NULL, &drawn.box_width, &drawn.box_height);
+    }
+    size_t first = frame->vertex_count;
+    if (!shown) {
+        // Behind the eye: nothing to draw.
+    } else if (frame->picking) {
+        // A click anywhere on the label's box finds it.
+        static const GraphicsGlyph whole = {.width = 1, .height = 1};
+        double box[5] = {0, 0, drawn.box_width, drawn.box_height, 0};
+        glyph_at(&drawn, &whole, box);
+    } else {
+        double ignored_width = 0, ignored_height = 0;
+        graphics_text_walk(&text, glyph_at, &drawn, &ignored_width, &ignored_height);
+    }
+    graphics_item_done(scene, first, GRAPHICS_CLEAR_SOLID, false, center);
+    free(kept);
+}
+
+// The solids and lights from `at` on, placed by `model`, their colors
+// multiplied by `tint` when there is one, up to the end of the scene or of
+// the group. Gives the place after it, or -1 when the list is malformed.
+static int64_t graphics_solids(GraphicsScene3 *scene, const double *list, int64_t at,
+                               int64_t length, const double model[16], const double *tint) {
+    GraphicsFrame *frame = scene->frame;
+    static const double whole[3] = {1, 1, 1};
+#define GRAPHICS_NEED(count)                       \
+    if ((count) < 0 || at + (count) > length) {    \
+        frame->problem = "a draw list ends early"; \
+        return -1;                                 \
+    }
+    while (at < length) {
+        int operation = (int)list[at++];
+        const double *values = list + at;
+        size_t first = frame->vertex_count;
+        double placed[16];
+        // The solids with a pose and a material.
+        bool solid = (operation >= GRAPHICS_BOX && operation <= GRAPHICS_MESH) ||
+                     operation == GRAPHICS_SHAPE || operation == GRAPHICS_TUBE;
+        GraphicsMaterial material = {0};
+        const double *own = values + 16;
+        if (solid) {
+            GRAPHICS_NEED(17);
+            graphics_pose(model, values, placed);
+            material = graphics_material(frame, values + 7, tint);
+        }
+        switch (operation) {
+        case GRAPHICS_END_3D:
+        case GRAPHICS_GROUP_END:
+            return at;
+        case GRAPHICS_GROUP:
+            GRAPHICS_NEED(7);
+            graphics_pose(model, values, placed);
+            at = graphics_solids(scene, list, at + 7, length, placed, tint);
+            if (at < 0) {
+                return -1;
+            }
+            break;
+        case GRAPHICS_BOX: {
+            GRAPHICS_NEED(20);
+            if (own[3] > 0.0) {
+                graphics_draw_shape(scene, placed, &material, GRAPHICS_SHAPE_ROUND_BOX, own, 4,
+                                    whole);
+            } else {
+                graphics_corners(scene, placed, &material, graphics_unit_box(), 36, own);
+            }
+            at += 20;
+            break;
+        }
+        case GRAPHICS_SPHERE: {
+            GRAPHICS_NEED(17);
+            const double radius[3] = {own[0], own[0], own[0]};
+            graphics_draw_shape(scene, placed, &material, GRAPHICS_SHAPE_SPHERE, own, 0, radius);
+            at += 17;
+            break;
+        }
+        case GRAPHICS_PLANE: {
+            GRAPHICS_NEED(18);
+            // The top of the unit box, brought down to the middle.
+            const double size[3] = {own[0], 0.0, own[1]};
+            graphics_corners(scene, placed, &material,
+                             graphics_unit_box() + 4 * 6 * GRAPHICS_CORNER_FLOATS, 6, size);
+            at += 18;
+            break;
+        }
+        case GRAPHICS_SHAPE:
+            GRAPHICS_NEED(20);
+            graphics_draw_shape(scene, placed, &material, (int32_t)own[0], own + 1, 3, whole);
+            at += 20;
+            break;
+        case GRAPHICS_TUBE: {
+            GRAPHICS_NEED(19);
+            int64_t count = (int64_t)own[2];
+            GRAPHICS_NEED(19 + 3 * count);
+            // Its radius, whether it is closed, then its points.
+            double *numbers = malloc((size_t)(3 * count + 2) * sizeof *numbers);
+            memcpy(numbers, own, 2 * sizeof *numbers);
+            memcpy(numbers + 2, own + 3, (size_t)(3 * count) * sizeof *numbers);
+            graphics_draw_shape(scene, placed, &material, GRAPHICS_SHAPE_TUBE, numbers,
+                                3 * count + 2, whole);
+            free(numbers);
+            at += 19 + 3 * count;
+            break;
+        }
+        case GRAPHICS_MESH: {
+            GRAPHICS_NEED(18);
+            int64_t count = (int64_t)own[1];
+            GRAPHICS_NEED(19 + 3 * count);
+            const double *points = own + 2;
+            int64_t triangles = (int64_t)points[3 * count];
+            GRAPHICS_NEED(20 + 3 * count + 3 * triangles);
+            const double *indices = points + 3 * count + 1;
+            int64_t turned = (int64_t)indices[3 * triangles];
+            GRAPHICS_NEED(21 + 3 * count + 3 * triangles + 3 * turned);
+            const double *normals = indices + 3 * triangles + 1;
+            int64_t located = (int64_t)normals[3 * turned];
+            GRAPHICS_NEED(21 + 3 * count + 3 * triangles + 3 * turned + 2 * located);
+            const double *places = normals + 3 * turned + 1;
+            graphics_mesh(scene, placed, &material, points, count, indices, triangles,
+                          own[0] != 0.0, turned >= count && count > 0 ? normals : NULL,
+                          located >= count && count > 0 ? places : NULL);
+            at += 21 + 3 * count + 3 * triangles + 3 * turned + 2 * located;
+            break;
+        }
+        case GRAPHICS_MODEL: {
+            GRAPHICS_NEED(13);
+            graphics_pose(model, values, placed);
+            frame->pick = (int32_t)values[12];
+            double color[4];
+            for (int index = 0; index < 4; index++) {
+                color[index] = values[7 + index] * (tint != NULL ? tint[index] : 1.0);
+            }
+            const GraphicsModel *read = graphics_frame_model(values[11]);
+            if (read != NULL) {
+                graphics_model(scene, placed, color, read);
+            }
+            at += 13;
+            break;
+        }
+        case GRAPHICS_LABEL: {
+            GRAPHICS_NEED(14);
+            int64_t count = (int64_t)values[13];
+            GRAPHICS_NEED(14 + count);
+            double center[3], color[4];
+            graphics_point_through(model, values, center);
+            for (int index = 0; index < 4; index++) {
+                color[index] = values[3 + index] * (tint != NULL ? tint[index] : 1.0);
+            }
+            graphics_label_3d(scene, values, count, center, color);
+            at += 14 + count;
+            break;
+        }
+        case GRAPHICS_SPRITE_3D: {
+            GRAPHICS_NEED(14);
+            double center[3], color[4];
+            graphics_point_through(model, values, center);
+            for (int index = 0; index < 4; index++) {
+                color[index] = values[3 + index] * (tint != NULL ? tint[index] : 1.0);
+            }
+            frame->pick = (int32_t)values[13];
+            const GraphicsImage *image = graphics_frame_image(values[7]);
+            double length = sqrt(model[0] * model[0] + model[1] * model[1] + model[2] * model[2]);
+            if (image != NULL || frame->picking) {
+                graphics_sprite_3d(scene, center, values[8] * length, values[9] * length,
+                                   values[10], color, image, values[11] != 0.0, values[12] != 0.0);
+            }
+            graphics_item_done(scene, first,
+                               values[12] != 0.0 ? GRAPHICS_GLOWING_TWO_SIDED : GRAPHICS_CLEAR_TWO_SIDED,
+                               false, center);
+            at += 14;
+            break;
+        }
+        case GRAPHICS_LINE_3D: {
+            GRAPHICS_NEED(8);
+            int64_t count = (int64_t)values[7];
+            GRAPHICS_NEED(8 + 3 * count);
+            double middle[3] = {0, 0, 0}, color[4];
+            for (int index = 0; index < 4; index++) {
+                color[index] = values[index] * (tint != NULL ? tint[index] : 1.0);
+            }
+            bool glow = values[6] != 0.0;
+            frame->pick = -1;
+            // (A line takes no clicks, and hides nothing from them.)
+            if (!frame->picking) {
+                graphics_line_3d(scene, model, values + 8, count, values[5] != 0.0, values[4],
+                                 color, glow, middle);
+            }
+            graphics_item_done(scene, first,
+                               glow               ? GRAPHICS_GLOWING_TWO_SIDED
+                               : color[3] < 0.999 ? GRAPHICS_CLEAR_TWO_SIDED
+                                                  : GRAPHICS_SOLID_TWO_SIDED,
+                               false, middle);
+            at += 8 + 3 * count;
+            break;
+        }
+        case GRAPHICS_INSTANCES: {
+            GRAPHICS_NEED(3);
+            int64_t each = values[0] != 0.0 ? 11 : 7;
+            int64_t count = (int64_t)values[1], size = (int64_t)values[2];
+            GRAPHICS_NEED(3 + size + count * each);
+            const double *place = values + 3 + size;
+            for (int64_t index = 0; index < count; index++, place += each) {
+                double color[4];
+                const double *given = tint;
+                if (each == 11) {
+                    for (int part = 0; part < 4; part++) {
+                        color[part] = place[7 + part] * (tint != NULL ? tint[part] : 1.0);
+                    }
+                    given = color;
+                }
+                graphics_pose(model, place, placed);
+                if (graphics_solids(scene, values + 3, 0, size, placed, given) < 0) {
+                    return -1;
+                }
+            }
+            at += 3 + size + count * each;
+            break;
+        }
+        case GRAPHICS_SUN: {
+            GRAPHICS_NEED(7);
+            // Toward the light, as the shaders want it.
+            double toward[4] = {-values[0], -values[1], -values[2], 0.0};
+            graphics_normalize(toward);
+            graphics_light(scene, toward, values + 3, values[6], 0.0, NULL);
+            at += 7;
+            break;
+        }
+        case GRAPHICS_LAMP: {
+            GRAPHICS_NEED(8);
+            double position[4] = {0, 0, 0, 1.0};
+            graphics_point_through(model, values, position);
+            graphics_light(scene, position, values + 3, values[6], values[7], NULL);
+            at += 8;
+            break;
+        }
+        case GRAPHICS_SPOT: {
+            GRAPHICS_NEED(13);
+            double position[4] = {0, 0, 0, 3.0 + values[12]};
+            double cone[4] = {0, 0, 0, values[11]};
+            graphics_point_through(model, values, position);
+            for (int row = 0; row < 3; row++) {
+                cone[row] = model[row] * values[3] + model[4 + row] * values[4] +
+                            model[8 + row] * values[5];
+            }
+            graphics_normalize(cone);
+            graphics_light(scene, position, values + 6, values[9], values[10], cone);
+            at += 13;
+            break;
+        }
+        default:
+            frame->problem = "a draw list holds an unknown item";
+            return -1;
+        }
+        if (solid) {
+            graphics_solid_done(scene, first, &material, placed + 12);
+        }
+    }
+#undef GRAPHICS_NEED
+    return at;
+}
+
+// A 3D scene, from `at` (after its operation) to its end, filling `within`
+// (left, top, width, height), or the whole surface of `width` by `height`.
+// Gives the place after it, or -1 when the list is malformed.
+static int64_t graphics_scene(GraphicsFrame *frame, const double *list, int64_t at, int64_t length,
+                              const double *within, double width, double height) {
+    if (at + 25 > length) {
+        frame->problem = "a draw list ends early";
+        return -1;
+    }
+    const double *values = list + at;
+    const double whole[4] = {0.0, 0.0, width, height};
+    GraphicsScene3 scene = {
+        .frame = frame,
+        .eye = {values[0], values[1], values[2]},
+        .width = width,
+        .height = height,
+        .view = graphics_view(frame),
+        .filmic = values[23] > 0.0,
+        .plain = true,
+    };
+    graphics_camera(&scene.camera, values, within != NULL ? within : whole, width, height);
+    float *block = frame->views + (size_t)scene.view * GRAPHICS_VIEW_FLOATS;
+    for (int index = 0; index < 3; index++) {
+        double sky = values[12 + index], ground = values[15 + index];
+        block[index] = (float)values[index];
+        block[4 + index] = (float)(scene.filmic ? pow(fmax(sky, 0.0), 2.2) : sky);
+        block[GRAPHICS_VIEW_GROUND + index] =
+            (float)(scene.filmic ? pow(fmax(ground, 0.0), 2.2) : ground);
+        block[GRAPHICS_VIEW_FOG + index] = (float)values[18 + index];
+    }
+    block[3] = 1.0f;
+    block[GRAPHICS_VIEW_GROUND + 3] = (float)values[23];
+    block[GRAPHICS_VIEW_FOG + 3] = (float)values[22];
+    block[GRAPHICS_VIEW_SHADE] = (float)values[21];
+    graphics_segment(frame, GRAPHICS_SOLID, 1, scene.view);
+    if (within != NULL) {
+        graphics_cut_scene(frame, within, width, height);
+    }
+    frame->item_count = 0;
+    scene.first = (uint32_t)frame->vertex_count;
+    static const double identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    double size = values[24];
+    at = graphics_solids(&scene, list, at + 25, length, identity, NULL);
+    if (at < 0 || frame->picking) {
+        return at;
+    }
+    if (size > 0.0) {
+        // The main light is the scene's first.
+        block = frame->views + (size_t)scene.view * GRAPHICS_VIEW_FLOATS;
+        double toward[3] = {block[8], block[9], block[10]};
+        if (block[7] >= 1.0f && block[11] == 0.0f) {
+            graphics_shadow_view(&scene, toward, values + 3, size);
+        } else {
+            size = 0.0;
+        }
+    }
+    graphics_scene_done(&scene, size > 0.0);
+    return at;
 }
 
 // Turns a draw list into the frame's triangles, for a surface of `width` by
@@ -2986,8 +4293,6 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
     graphics_frame_reset(frame);
     int32_t flat = graphics_view(frame);  // 2D: no lights
     graphics_segment(frame, 0, 0, flat);
-    GraphicsCamera camera;
-    int32_t scene = -1;  // the 3D scene's uniforms, or -1 outside one
     int64_t at = 0;
 #define GRAPHICS_NEED(count)                       \
     if ((count) < 0 || at + (count) > length) {    \
@@ -2997,9 +4302,12 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
     // A shadow waiting for the item after it.
     double shadow_numbers[7];
     bool shadow_waiting = false;
+    // The part of the surface the next 3D scene fills.
+    double area_numbers[4];
+    bool area_waiting = false;
     while (at < length) {
         int operation = (int)list[at++];
-        const double *shadow = shadow_waiting && scene < 0 ? shadow_numbers : NULL;
+        const double *shadow = shadow_waiting ? shadow_numbers : NULL;
         shadow_waiting = false;
         switch (operation) {
         case GRAPHICS_SHADOW:
@@ -3015,43 +4323,37 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             }
             at += 4;
             break;
+        case GRAPHICS_AREA_3D:
+            GRAPHICS_NEED(4);
+            memcpy(area_numbers, list + at, sizeof area_numbers);
+            area_waiting = true;
+            at += 4;
+            break;
         case GRAPHICS_BEGIN_3D: {
-            GRAPHICS_NEED(15);
-            graphics_camera(&camera, list + at, width / height);
-            scene = graphics_view(frame);
-            float *block = frame->views + (size_t)scene * GRAPHICS_VIEW_FLOATS;
-            block[0] = (float)list[at];
-            block[1] = (float)list[at + 1];
-            block[2] = (float)list[at + 2];
-            block[3] = 1.0f;
-            block[4] = (float)list[at + 12];
-            block[5] = (float)list[at + 13];
-            block[6] = (float)list[at + 14];
-            at += 15;
-            graphics_segment(frame, 1, 1, scene);
+            bool part = area_waiting && area_numbers[2] > 0.0 && area_numbers[3] > 0.0;
+            area_waiting = false;
+            at = graphics_scene(frame, list, at, length, part ? area_numbers : NULL, width, height);
+            if (at < 0) {
+                return;
+            }
+            graphics_segment(frame, GRAPHICS_FLAT, 0, flat);
             break;
         }
-        case GRAPHICS_END_3D:
-            scene = -1;
-            graphics_segment(frame, 0, 0, flat);
-            break;
         case GRAPHICS_POLYGON: {
             GRAPHICS_NEED(16);
             int64_t count = (int64_t)list[at + 15];
             GRAPHICS_NEED(17 + 2 * count);
             int64_t dashes = (int64_t)list[at + 16 + 2 * count];
             GRAPHICS_NEED(17 + 2 * count + dashes);
-            if (scene < 0) {
-                const double *points = list + at + 16;
-                if (shadow != NULL) {
-                    graphics_shadow_polygon(frame, list + at, points, count, shadow, width,
-                                            height);
-                }
-                graphics_polygon_fill(frame, list + at, points, count, list + at + 6, width,
-                                      height);
-                graphics_stroke(frame, list + at, points, count, true, list[at + 14],
-                                list + at + 10, list + at + 17 + 2 * count, dashes, width, height);
+            const double *points = list + at + 16;
+            if (shadow != NULL) {
+                graphics_shadow_polygon(frame, list + at, points, count, shadow, width,
+                                        height);
             }
+            graphics_polygon_fill(frame, list + at, points, count, list + at + 6, width,
+                                  height);
+            graphics_stroke(frame, list + at, points, count, true, list[at + 14],
+                            list + at + 10, list + at + 17 + 2 * count, dashes, width, height);
             at += 17 + 2 * count + dashes;
             break;
         }
@@ -3059,19 +4361,17 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             GRAPHICS_NEED(21);
             int64_t dashes = (int64_t)list[at + 20];
             GRAPHICS_NEED(21 + dashes);
-            if (scene < 0) {
-                int64_t count = 0;
-                double *points = graphics_rounded(list + at + 15, list[at + 19], &count);
-                if (shadow != NULL) {
-                    graphics_shadow_polygon(frame, list + at, points, count, shadow, width,
-                                            height);
-                }
-                graphics_polygon_fill(frame, list + at, points, count, list + at + 6, width,
-                                      height);
-                graphics_stroke(frame, list + at, points, count, true, list[at + 14],
-                                list + at + 10, list + at + 21, dashes, width, height);
-                free(points);
+            int64_t count = 0;
+            double *points = graphics_rounded(list + at + 15, list[at + 19], &count);
+            if (shadow != NULL) {
+                graphics_shadow_polygon(frame, list + at, points, count, shadow, width,
+                                        height);
             }
+            graphics_polygon_fill(frame, list + at, points, count, list + at + 6, width,
+                                  height);
+            graphics_stroke(frame, list + at, points, count, true, list[at + 14],
+                            list + at + 10, list + at + 21, dashes, width, height);
+            free(points);
             at += 21 + dashes;
             break;
         }
@@ -3079,24 +4379,22 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             GRAPHICS_NEED(20);
             int64_t dashes = (int64_t)list[at + 19];
             GRAPHICS_NEED(20 + dashes);
-            if (scene < 0) {
-                const double *shape = list + at + 15;
-                enum { SIDES = 64 };
-                double points[2 * SIDES];
-                for (int side = 0; side < SIDES; side++) {
-                    double angle = 2.0 * 3.14159265358979323846 * side / SIDES;
-                    points[2 * side] = shape[0] + shape[2] * cos(angle);
-                    points[2 * side + 1] = shape[1] + shape[3] * sin(angle);
-                }
-                if (shadow != NULL) {
-                    graphics_shadow_polygon(frame, list + at, points, SIDES, shadow, width,
-                                            height);
-                }
-                graphics_polygon_fill(frame, list + at, points, SIDES, list + at + 6, width,
-                                      height);
-                graphics_stroke(frame, list + at, points, SIDES, true, list[at + 14],
-                                list + at + 10, list + at + 20, dashes, width, height);
+            const double *shape = list + at + 15;
+            enum { SIDES = 64 };
+            double points[2 * SIDES];
+            for (int side = 0; side < SIDES; side++) {
+                double angle = 2.0 * 3.14159265358979323846 * side / SIDES;
+                points[2 * side] = shape[0] + shape[2] * cos(angle);
+                points[2 * side + 1] = shape[1] + shape[3] * sin(angle);
             }
+            if (shadow != NULL) {
+                graphics_shadow_polygon(frame, list + at, points, SIDES, shadow, width,
+                                        height);
+            }
+            graphics_polygon_fill(frame, list + at, points, SIDES, list + at + 6, width,
+                                  height);
+            graphics_stroke(frame, list + at, points, SIDES, true, list[at + 14],
+                            list + at + 10, list + at + 20, dashes, width, height);
             at += 20 + dashes;
             break;
         }
@@ -3104,14 +4402,12 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             GRAPHICS_NEED(23);
             int64_t swaps = (int64_t)list[at + 22];
             GRAPHICS_NEED(23 + 8 * swaps);
-            if (scene < 0) {
-                const GraphicsImage *image =
-                    graphics_frame_image_swapped(list[at + 10], list + at + 23, swaps);
-                if (image != NULL) {
-                    graphics_sprite(frame, list + at, list + at + 6, image, list + at + 11,
-                                    list + at + 15, list[at + 19] != 0.0, list[at + 20] != 0.0,
-                                    list[at + 21] != 0.0, width, height);
-                }
+            const GraphicsImage *image =
+                graphics_frame_image_swapped(list[at + 10], list + at + 23, swaps);
+            if (image != NULL) {
+                graphics_sprite(frame, list + at, list + at + 6, image, list + at + 11,
+                                list + at + 15, list[at + 19] != 0.0, list[at + 20] != 0.0,
+                                list[at + 21] != 0.0, width, height);
             }
             at += 23 + 8 * swaps;
             break;
@@ -3122,23 +4418,19 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             GRAPHICS_NEED(14 + 2 * count);
             int64_t dashes = (int64_t)list[at + 13 + 2 * count];
             GRAPHICS_NEED(14 + 2 * count + dashes);
-            if (scene < 0) {
-                graphics_stroke(frame, list + at, list + at + 13, count, list[at + 11] != 0.0,
-                                list[at + 10], list + at + 6, list + at + 14 + 2 * count, dashes,
-                                width, height);
-            }
+            graphics_stroke(frame, list + at, list + at + 13, count, list[at + 11] != 0.0,
+                            list[at + 10], list + at + 6, list + at + 14 + 2 * count, dashes,
+                            width, height);
             at += 14 + 2 * count + dashes;
             break;
         }
         case GRAPHICS_CLIP:
             GRAPHICS_NEED(11);
-            if (scene < 0) {
-                graphics_clip_push(frame, list + at, list + at + 6, width, height);
-            }
+            graphics_clip_push(frame, list + at, list + at + 6, width, height);
             at += 11;
             break;
         case GRAPHICS_UNCLIP:
-            if (scene < 0 && frame->clip_depth > 0) {
+            if (frame->clip_depth > 0) {
                 frame->clip_depth--;
             }
             break;
@@ -3146,7 +4438,7 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             GRAPHICS_NEED(21);
             int64_t count = (int64_t)list[at + 20];
             GRAPHICS_NEED(21 + count);
-            if (scene < 0 && !graphics_no_images) {
+            if (!graphics_no_images) {
                 char *kept = NULL;
                 GraphicsText text = graphics_text_read(list + at + 10, count, list + at + 21, &kept);
                 text.spacing = list[at + 16];
@@ -3169,134 +4461,12 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             GRAPHICS_NEED(16);
             int64_t count = (int64_t)list[at + 15];
             GRAPHICS_NEED(16 + 5 * count);
-            if (scene < 0) {
-                graphics_gradient(frame, list + at, list + at + 6, list[at + 10], list[at + 11],
-                                  list[at + 12] != 0.0, list + at + 13, list + at + 16,
-                                  list + at + 16 + 4 * count, count, width, height);
-            }
+            graphics_gradient(frame, list + at, list + at + 6, list[at + 10], list[at + 11],
+                              list[at + 12] != 0.0, list + at + 13, list + at + 16,
+                              list + at + 16 + 4 * count, count, width, height);
             at += 16 + 5 * count;
             break;
         }
-        case GRAPHICS_BOX:
-            GRAPHICS_NEED(28);
-            if (scene >= 0) {
-                GraphicsMaterial material = graphics_material(frame, list + at + 16);
-                graphics_box(frame, &camera, list + at, &material, list[at + 25], list[at + 26],
-                             list[at + 27]);
-            }
-            at += 28;
-            break;
-        case GRAPHICS_SPHERE:
-            GRAPHICS_NEED(26);
-            if (scene >= 0) {
-                GraphicsMaterial material = graphics_material(frame, list + at + 16);
-                graphics_sphere(frame, &camera, list + at, &material, list[at + 25]);
-            }
-            at += 26;
-            break;
-        case GRAPHICS_PLANE:
-            GRAPHICS_NEED(27);
-            if (scene >= 0) {
-                GraphicsMaterial material = graphics_material(frame, list + at + 16);
-                graphics_plane(frame, &camera, list + at, &material, list[at + 25],
-                               list[at + 26]);
-            }
-            at += 27;
-            break;
-        case GRAPHICS_MESH: {
-            GRAPHICS_NEED(26);
-            int64_t count = (int64_t)list[at + 25];
-            GRAPHICS_NEED(27 + 3 * count);
-            int64_t triangles = (int64_t)list[at + 26 + 3 * count];
-            GRAPHICS_NEED(27 + 3 * count + 3 * triangles);
-            if (scene >= 0) {
-                GraphicsMaterial material = graphics_material(frame, list + at + 16);
-                graphics_mesh(frame, &camera, list + at, &material, list + at + 26, count,
-                              list + at + 27 + 3 * count, triangles);
-            }
-            at += 27 + 3 * count + 3 * triangles;
-            break;
-        }
-        case GRAPHICS_MODEL:
-            GRAPHICS_NEED(22);
-            if (scene >= 0) {
-                frame->pick = (int32_t)list[at + 21];
-                const GraphicsModel *model = graphics_frame_model(list[at + 20]);
-                if (model != NULL) {
-                    graphics_model(frame, &camera, list + at, list + at + 16, model);
-                }
-            }
-            at += 22;
-            break;
-        case GRAPHICS_LABEL: {
-            GRAPHICS_NEED(27);
-            int64_t count = (int64_t)list[at + 26];
-            GRAPHICS_NEED(27 + count);
-            if (scene >= 0) {
-                const double *model = list + at;
-                double values[5] = {list[at + 20], list[at + 21], -1.0, list[at + 22],
-                                    list[at + 23]};
-                char *kept = NULL;
-                GraphicsText text = graphics_text_read(values, count, list + at + 27, &kept);
-                frame->pick = (int32_t)list[at + 25];
-                GraphicsText3D drawn = {.frame = frame, .camera = &camera, .color = list + at + 16};
-                for (int axis = 0; axis < 3; axis++) {
-                    drawn.center[axis] = model[12 + axis];
-                }
-                GraphicsGlyphAt glyph_at = graphics_glyph_3d;
-                bool shown = true;
-                if (list[at + 24] != 0.0) {
-                    // Crisp: at the whole pixels to the em it covers where
-                    // it stands, placed on whole pixels of the surface.
-                    shown = graphics_crisp_label(&drawn, &text, width, height);
-                    glyph_at = graphics_glyph_crisp_3d;
-                } else {
-                    // Measured first: glyphs are placed around the box's
-                    // center.
-                    graphics_text_walk(&text, NULL, NULL, &drawn.box_width, &drawn.box_height);
-                }
-                if (!shown) {
-                    // Behind the eye: nothing to draw.
-                } else if (frame->picking) {
-                    // A click anywhere on the label's box finds it.
-                    static const GraphicsGlyph whole = {.width = 1, .height = 1};
-                    double box[5] = {0, 0, drawn.box_width, drawn.box_height, 0};
-                    glyph_at(&drawn, &whole, box);
-                } else {
-                    double ignored_width = 0, ignored_height = 0;
-                    graphics_text_walk(&text, glyph_at, &drawn, &ignored_width, &ignored_height);
-                }
-                free(kept);
-            }
-            at += 27 + count;
-            break;
-        }
-        case GRAPHICS_SUN:
-            GRAPHICS_NEED(7);
-            if (scene >= 0) {
-                // Toward the light, as the shaders want it.
-                double toward[3] = {-list[at], -list[at + 1], -list[at + 2]};
-                graphics_normalize(toward);
-                double intensity = list[at + 6];
-                double position[4] = {toward[0], toward[1], toward[2], 0.0};
-                double color[4] = {list[at + 3] * intensity, list[at + 4] * intensity,
-                                   list[at + 5] * intensity, 0.0};
-                graphics_light(frame, scene, position, color);
-            }
-            at += 7;
-            break;
-        case GRAPHICS_LAMP:
-            GRAPHICS_NEED(21);
-            if (scene >= 0) {
-                const double *model = list + at;
-                double intensity = list[at + 19];
-                double position[4] = {model[12], model[13], model[14], 1.0};
-                double color[4] = {list[at + 16] * intensity, list[at + 17] * intensity,
-                                   list[at + 18] * intensity, list[at + 20]};
-                graphics_light(frame, scene, position, color);
-            }
-            at += 21;
-            break;
         case GRAPHICS_QUIT:
             frame->quit = 1;
             break;
@@ -3396,7 +4566,7 @@ int64_t destrier_graphics_pick(List *list, List *files, double width, double hei
     double nearest = 2.0;
     for (size_t index = 0; index < frame.segment_count; index++) {
         const GraphicsSegment *segment = &frame.segments[index];
-        if (!segment->depth) {
+        if (segment->kind == GRAPHICS_FLAT) {
             continue;
         }
         for (uint32_t first = segment->first; first + 2 < segment->first + segment->count;
@@ -3420,7 +4590,9 @@ int64_t destrier_graphics_pick(List *list, List *files, double width, double hei
             const double *a = corners[0], *b = corners[1], *c = corners[2];
             // Facing the eye: counterclockwise with y up, so clockwise here.
             double area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-            if (area >= 0) {
+            bool two_sided = frame.vertices[(size_t)first * GRAPHICS_VERTEX_FLOATS + 10] ==
+                             GRAPHICS_PICK_TWO_SIDED;
+            if (area == 0 || (area > 0 && !two_sided)) {
                 continue;
             }
             double one = ((b[0] - x) * (c[1] - y) - (b[1] - y) * (c[0] - x)) / area;
@@ -3473,6 +4645,11 @@ static void graphics_clear(void) {
         destrier_release((void *)model->bytes);
     }
     graphics_models.count = 0;
+    for (size_t index = 0; index < GRAPHICS_SHAPES; index++) {
+        free(graphics_shapes[index].numbers);
+        free(graphics_shapes[index].shape.corners);
+    }
+    memset(graphics_shapes, 0, sizeof graphics_shapes);
     for (size_t index = 0; index < graphics_fonts.count; index++) {
         if (graphics_fonts.fonts[index]->bytes != NULL) {
             destrier_release((void *)graphics_fonts.fonts[index]->bytes);
@@ -3610,6 +4787,10 @@ static const char *graphics_canvas_event(const char *event, char *out, size_t ro
         char *after = NULL;
         values[count++] = strtod(at, &after);
         if (after == at) {
+            if (count == 5 && strncmp(kind, "pointer_", 8) == 0) {
+                count--;
+                break;
+            }
             return event;
         }
         at = *after == '\n' ? after + 1 : after;
@@ -3643,7 +4824,19 @@ static const char *graphics_canvas_event(const char *event, char *out, size_t ro
     }
     if (strncmp(kind, "pointer_", 8) == 0 && count >= 2) {
         graphics_canvas_point(&values[0], &values[1]);
-        if (count >= 3) {
+        // "x y button id kind dx dy": the distance in art pixels too. (The
+        // kind is a word: the numbers read stop at it.)
+        const char *what = at;
+        const char *after_kind = strchr(at, '\n');
+        if (count == 4 && after_kind != NULL) {
+            char *next = NULL;
+            double factor = graphics_canvas.density / scale;
+            double across = strtod(after_kind + 1, &next);
+            double down = *next == '\n' ? strtod(next + 1, NULL) : 0.0;
+            snprintf(out, room, "%s\n%.9g\n%.9g\n%.0f\n%.0f\n%.*s\n%.9g\n%.9g", kind, values[0],
+                     values[1], values[2], values[3], (int)(after_kind - what), what,
+                     across * factor, down * factor);
+        } else if (count >= 3) {
             snprintf(out, room, "%s\n%.9g\n%.9g\n%.0f", kind, values[0], values[1], values[2]);
         } else {
             snprintf(out, room, "%s\n%.9g\n%.9g", kind, values[0], values[1]);
@@ -3724,9 +4917,10 @@ static void graphics_encode_last(double width, double height) {
 
 // What `App.start()` gives: the window's title, its size in logical pixels,
 // whether the app wants an event every frame, whether it takes the back
-// button (`on_back`), and its canvas (width and height in art pixels, 0
-// for none; whole scales only, 1 or 0; the border's color, r g b), one per
-// line.
+// button (`on_back`), its canvas (width and height in art pixels, 0 for
+// none; whole scales only, 1 or 0; the border's color, r g b; grown or
+// not), whether it wants gamepads, and changes of the device's preferences,
+// one per line.
 typedef struct GraphicsSettings {
     char title[256];
     int width;
@@ -3734,10 +4928,11 @@ typedef struct GraphicsSettings {
     int frames;
     int back;
     int gamepads;  // the app has `on_gamepad`
+    int preferences;  // the app has `on_preferences`
 } GraphicsSettings;
 
 static GraphicsSettings graphics_settings_read(String *text) {
-    GraphicsSettings settings = {"Destrier", 800, 600, 0, 0, 0};
+    GraphicsSettings settings = {"Destrier", 800, 600, 0, 0, 0, 0};
     const char *line = text->bytes;
     const char *end = text->bytes + text->length;
     int index = 0;
@@ -3773,6 +4968,8 @@ static GraphicsSettings graphics_settings_read(String *text) {
             graphics_canvas.grow = atoi(line) != 0;
         } else if (index == 12) {
             settings.gamepads = atoi(line);
+        } else if (index == 13) {
+            settings.preferences = atoi(line);
         }
         index++;
         line = stop + 1;
@@ -3969,6 +5166,13 @@ typedef union SDLEvent {
     struct {
         uint32_t type, reserved;
         uint64_t timestamp;
+        uint64_t touch, finger;
+        float x, y, moved_x, moved_y, pressure;
+        uint32_t window;
+    } finger;
+    struct {
+        uint32_t type, reserved;
+        uint64_t timestamp;
         uint32_t window;
         const char *text;
     } text;
@@ -4043,6 +5247,8 @@ enum {
     SDL_EVENT_WINDOW_CLOSE_REQUESTED_TYPE = 0x210,
     // The part of the window the system does not draw over changed.
     SDL_EVENT_WINDOW_SAFE_AREA_CHANGED_TYPE = 0x215,
+    SDL_EVENT_WINDOW_ENTER_FULLSCREEN_TYPE = 0x217,
+    SDL_EVENT_WINDOW_LEAVE_FULLSCREEN_TYPE = 0x218,
     SDL_EVENT_KEY_DOWN_TYPE = 0x300,
     SDL_EVENT_KEY_UP_TYPE = 0x301,
     SDL_EVENT_TEXT_EDITING_TYPE = 0x302,
@@ -4051,6 +5257,11 @@ enum {
     SDL_EVENT_MOUSE_BUTTON_DOWN_TYPE = 0x401,
     SDL_EVENT_MOUSE_BUTTON_UP_TYPE = 0x402,
     SDL_EVENT_MOUSE_WHEEL_TYPE = 0x403,
+    // A finger on a touch screen (`x` and `y` from 0 to 1 of the window).
+    SDL_EVENT_FINGER_DOWN_TYPE = 0x700,
+    SDL_EVENT_FINGER_UP_TYPE = 0x701,
+    SDL_EVENT_FINGER_MOTION_TYPE = 0x702,
+    SDL_EVENT_FINGER_CANCELED_TYPE = 0x703,
     SDL_EVENT_GAMEPAD_AXIS_MOTION_TYPE = 0x650,
     SDL_EVENT_GAMEPAD_BUTTON_DOWN_TYPE = 0x651,
     SDL_EVENT_GAMEPAD_BUTTON_UP_TYPE = 0x652,
@@ -4102,6 +5313,9 @@ static struct {
     // links open in the system's browser.
     bool (*StopTextInput)(SDLWindow *window);
     bool (*OpenURL)(const char *url);
+    int (*GetTouchDeviceType)(uint64_t touch);
+    bool (*SetWindowFullscreen)(SDLWindow *window, bool on);
+    bool (*SetWindowRelativeMouseMode)(SDLWindow *window, bool on);
     // The part of the window the system leaves free (a phone's notch, its
     // bars): x, y, width, height.
     bool (*GetWindowSafeArea)(SDLWindow *window, int *rect);
@@ -4182,6 +5396,7 @@ static SDLWindow *graphics_window = NULL;
     X(DeviceCreateSampler)                    \
     X(QueueWriteTexture)                      \
     X(RenderPassEncoderSetBindGroup)          \
+    X(RenderPassEncoderSetScissorRect)        \
     X(RenderPassEncoderSetViewport)           \
     X(BindGroupRelease)
 
@@ -4278,6 +5493,10 @@ static void graphics_load_sdl(void) {
     *(void **)&sdl.GetWindowID = dlsym(library, "SDL_GetWindowID");
     *(void **)&sdl.StopTextInput = dlsym(library, "SDL_StopTextInput");
     *(void **)&sdl.OpenURL = dlsym(library, "SDL_OpenURL");
+    *(void **)&sdl.GetTouchDeviceType = dlsym(library, "SDL_GetTouchDeviceType");
+    *(void **)&sdl.SetWindowFullscreen = dlsym(library, "SDL_SetWindowFullscreen");
+    *(void **)&sdl.SetWindowRelativeMouseMode =
+        dlsym(library, "SDL_SetWindowRelativeMouseMode");
     *(void **)&sdl.GetWindowSafeArea = dlsym(library, "SDL_GetWindowSafeArea");
     *(void **)&sdl.AddEventWatch = dlsym(library, "SDL_AddEventWatch");
     *(void **)&sdl.PushEvent = dlsym(library, "SDL_PushEvent");
@@ -4322,8 +5541,8 @@ static _Noreturn void graphics_fail(const char *message) {
     exit(1);
 }
 
-// The GPU's state: one device, the two pipelines (items with and without
-// depth), the vertex buffer, the scenes' uniforms, the atlas, and the
+// The GPU's state: one device, a pipeline for each way of drawing (made when
+// first needed), the vertex buffer, the scenes' uniforms, the atlas, and the
 // textures drawn into (4x multisampled, with depth).
 static struct {
     WGPUInstance instance;
@@ -4333,8 +5552,9 @@ static struct {
     WGPUSurface surface;  // NULL when drawing off screen
     WGPUTextureFormat format;
     WGPUBindGroupLayout bindings;
-    WGPURenderPipeline flat;
-    WGPURenderPipeline deep;
+    WGPUShaderModule shader;
+    WGPUPipelineLayout layout;
+    WGPURenderPipeline kinds[GRAPHICS_KINDS];
     WGPUBuffer vertices;
     uint64_t vertex_size;
     WGPUBuffer uniforms;
@@ -4342,15 +5562,22 @@ static struct {
     WGPUTexture atlas;
     WGPUTextureView atlas_view;
     WGPUSampler sampler;
-    WGPUBindGroup group;     // the uniforms, the atlas and its sampler
+    WGPUBindGroup group;     // the uniforms, the atlas, the shadow map and their samplers
+    // The shadow map (one texel until a scene wants shadows), and what draws
+    // into it.
+    WGPUTexture shadow_map;
+    WGPUTextureView shadow_view;
+    WGPUSampler shadow_sampler;
+    WGPUBindGroupLayout shadow_bindings;
+    WGPURenderPipeline shadow_pipeline;
+    WGPUBindGroup shadow_group;  // the uniforms alone
     uint32_t width, height;  // in pixels
     WGPUTexture color;       // multisampled
     WGPUTexture depth;
     WGPUTexture target;      // off screen only
     // An app with a canvas of fixed size: its pipelines (one sample), the
     // canvas and its depth, and what shows it scaled in the window.
-    WGPURenderPipeline flat_art;
-    WGPURenderPipeline deep_art;
+    WGPURenderPipeline art_kinds[GRAPHICS_KINDS];
     WGPUTexture art;
     WGPUTextureView art_view;
     WGPUTexture art_depth;
@@ -4363,13 +5590,20 @@ static struct {
 #define GRAPHICS_SAMPLES 4
 
 // The shaders, the same as in destrier.js. A vertex is already in clip
-// space; 3D ones are lit here by their scene's lights (Blinn-Phong).
+// space; 3D ones are lit here by their scene's lights (Blinn-Phong, or by
+// metalness and roughness), in the shadow of what the main one meets first,
+// and fade into the fog.
 static const char graphics_shader[] =
     "struct Light { position: vec4f, color: vec4f }\n"
-    "struct View { eye: vec4f, ambient: vec4f, lights: array<Light, 8> }\n"
+    "struct View {\n"
+    "    eye: vec4f, ambient: vec4f, lights: array<Light, 8>,\n"
+    "    ground: vec4f, fog: vec4f, shade: vec4f, shadow: mat4x4f, cones: array<vec4f, 8>,\n"
+    "}\n"
     "@group(0) @binding(0) var<uniform> scene: View;\n"
     "@group(0) @binding(1) var atlas: texture_2d<f32>;\n"
     "@group(0) @binding(2) var atlas_sampler: sampler;\n"
+    "@group(0) @binding(3) var shadow_map: texture_depth_2d;\n"
+    "@group(0) @binding(4) var shadow_sampler: sampler_comparison;\n"
     "struct Out {\n"
     "    @builtin(position) position: vec4f,\n"
     "    @location(0) color: vec4f,\n"
@@ -4388,7 +5622,31 @@ static const char graphics_shader[] =
     "    out.world = world;\n"
     "    return out;\n"
     "}\n"
-    "@fragment fn fragment_main(in: Out) -> @location(0) vec4f {\n"
+    "// How much of the main light reaches a point: the shadow map around it,\n"
+    "// nine times smoothed.\n"
+    "fn main_light(world: vec3f, normal: vec3f) -> f32 {\n"
+    "    if (scene.shade.y < 0.5) {\n"
+    "        return 1.0;\n"
+    "    }\n"
+    "    let at = scene.shadow * vec4f(world + normal * scene.shade.z, 1.0);\n"
+    "    let edge = max(abs(at.x), abs(at.y));\n"
+    "    if (edge > 1.0 || at.z < 0.0 || at.z > 1.0) {\n"
+    "        return 1.0;\n"
+    "    }\n"
+    "    let place = vec2f(at.x * 0.5 + 0.5, 0.5 - at.y * 0.5);\n"
+    "    var sum = 0.0;\n"
+    "    for (var x = -1; x <= 1; x++) {\n"
+    "        for (var y = -1; y <= 1; y++) {\n"
+    "            let near = place + vec2f(f32(x), f32(y)) * scene.shade.w * 1.5;\n"
+    "            sum += textureSampleCompareLevel(shadow_map, shadow_sampler, near, at.z);\n"
+    "        }\n"
+    "    }\n"
+    "    return mix(sum / 9.0, 1.0, smoothstep(0.9, 1.0, edge));\n"
+    "}\n"
+    "fn around_light(way: vec3f) -> vec3f {\n"
+    "    return mix(scene.ground.rgb, scene.ambient.rgb, clamp(way.y * 0.5 + 0.5, 0.0, 1.0));\n"
+    "}\n"
+    "@fragment fn fragment_main(in: Out, @builtin(front_facing) front: bool) -> @location(0) vec4f {\n"
     "    let filtered = textureSample(atlas, atlas_sampler, in.surface.xy);\n"
     "    let texel = vec2i(floor(in.surface.xy * 2048.0));\n"
     "    let blocky = textureLoad(atlas, clamp(texel, vec2i(0), vec2i(2047)), 0);\n"
@@ -4405,35 +5663,108 @@ static const char graphics_shader[] =
     "    if (in.surface.z > 3.5 && sampled.a < 0.5) {\n"
     "        discard;\n"
     "    }\n"
-    "    if (scene.eye.w < 0.5 || in.surface.w > 0.5) {\n"
+    "    if (scene.eye.w < 0.5) {\n"
     "        return base;\n"
     "    }\n"
-    "    let normal = normalize(in.normal.xyz);\n"
-    "    let to_eye = normalize(scene.eye.xyz - in.world.xyz);\n"
-    "    var lit = scene.ambient.rgb * base.rgb;\n"
-    "    let count = u32(scene.ambient.w);\n"
-    "    for (var index = 0u; index < count; index++) {\n"
-    "        let light = scene.lights[index];\n"
-    "        var toward = light.position.xyz;\n"
-    "        var strength = 1.0;\n"
-    "        if (light.position.w > 0.5) {\n"
-    "            let offset = light.position.xyz - in.world.xyz;\n"
-    "            let distance = length(offset);\n"
-    "            toward = offset / max(distance, 0.0001);\n"
-    "            if (light.color.w > 0.0) {\n"
-    "                let fade = clamp(1.0 - distance / light.color.w, 0.0, 1.0);\n"
-    "                strength = fade * fade;\n"
+    "    let glow = in.surface.w > 3.5;\n"
+    "    let kind = in.surface.w - select(0.0, 4.0, glow);\n"
+    "    if (kind < 0.5 || kind > 1.5) {\n"
+    "        let physical = kind > 1.5;\n"
+    "        let filmic = scene.ground.w > 0.0;\n"
+    "        if (filmic) {\n"
+    "            base = vec4f(pow(base.rgb, vec3f(2.2)), base.a);\n"
+    "        }\n"
+    "        var normal = normalize(in.normal.xyz);\n"
+    "        if (!front) {\n"
+    "            normal = -normal;\n"
+    "        }\n"
+    "        let to_eye = normalize(scene.eye.xyz - in.world.xyz);\n"
+    "        let metalness = in.normal.w;\n"
+    "        let roughness = clamp(in.world.w, 0.05, 1.0);\n"
+    "        let mirror = mix(vec3f(0.04), base.rgb, metalness);\n"
+    "        var lit = around_light(normal) * base.rgb;\n"
+    "        if (physical) {\n"
+    "            let facing = pow(1.0 - max(dot(normal, to_eye), 0.0), 5.0);\n"
+    "            let sheen = mirror + (max(vec3f(1.0 - roughness), mirror) - mirror) * facing;\n"
+    "            lit = lit * (1.0 - metalness) + around_light(reflect(-to_eye, normal)) * sheen;\n"
+    "        }\n"
+    "        let count = u32(scene.ambient.w);\n"
+    "        for (var index = 0u; index < count; index++) {\n"
+    "            let light = scene.lights[index];\n"
+    "            var toward = light.position.xyz;\n"
+    "            var strength = 1.0;\n"
+    "            if (light.position.w > 0.5) {\n"
+    "                let offset = light.position.xyz - in.world.xyz;\n"
+    "                let distance = length(offset);\n"
+    "                toward = offset / max(distance, 0.0001);\n"
+    "                if (light.color.w > 0.0) {\n"
+    "                    let fade = clamp(1.0 - distance / light.color.w, 0.0, 1.0);\n"
+    "                    strength = fade * fade;\n"
+    "                }\n"
+    "                if (light.position.w > 1.5) {\n"
+    "                    let cone = scene.cones[index];\n"
+    "                    let full = max(light.position.w - 3.0, cone.w + 0.0001);\n"
+    "                    strength *= smoothstep(cone.w, full, dot(-toward, cone.xyz));\n"
+    "                }\n"
     "            }\n"
+    "            if (index == 0u) {\n"
+    "                strength *= main_light(in.world.xyz, normal);\n"
+    "            }\n"
+    "            let diffuse = max(dot(normal, toward), 0.0);\n"
+    "            if (physical) {\n"
+    "                if (diffuse > 0.0) {\n"
+    "                    let half_way = normalize(toward + to_eye);\n"
+    "                    let a = roughness * roughness;\n"
+    "                    let nh = max(dot(normal, half_way), 0.0);\n"
+    "                    let nv = max(dot(normal, to_eye), 0.0001);\n"
+    "                    let vh = max(dot(to_eye, half_way), 0.0);\n"
+    "                    let spread = nh * nh * (a * a - 1.0) + 1.0;\n"
+    "                    let k = (roughness + 1.0) * (roughness + 1.0) / 8.0;\n"
+    "                    let hidden = 4.0 * (diffuse * (1.0 - k) + k) * (nv * (1.0 - k) + k);\n"
+    "                    let shine = mirror + (vec3f(1.0) - mirror) * pow(1.0 - vh, 5.0);\n"
+    "                    let given = (vec3f(1.0) - shine) * (1.0 - metalness) * base.rgb +\n"
+    "                        shine * (a * a / (spread * spread * hidden));\n"
+    "                    lit += given * diffuse * light.color.rgb * strength;\n"
+    "                }\n"
+    "                continue;\n"
+    "            }\n"
+    "            var shine = 0.0;\n"
+    "            if (diffuse > 0.0) {\n"
+    "                let half_way = normalize(toward + to_eye);\n"
+    "                shine = pow(max(dot(normal, half_way), 0.0), in.world.w) * in.normal.w;\n"
+    "            }\n"
+    "            lit += (base.rgb * diffuse + vec3f(shine)) * light.color.rgb * strength;\n"
     "        }\n"
-    "        let diffuse = max(dot(normal, toward), 0.0);\n"
-    "        var shine = 0.0;\n"
-    "        if (diffuse > 0.0) {\n"
-    "            let half_way = normalize(toward + to_eye);\n"
-    "            shine = pow(max(dot(normal, half_way), 0.0), in.world.w) * in.normal.w;\n"
+    "        if (filmic) {\n"
+    "            let x = lit * scene.ground.w;\n"
+    "            let toned = x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14);\n"
+    "            lit = pow(clamp(toned, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2));\n"
     "        }\n"
-    "        lit += (base.rgb * diffuse + vec3f(shine)) * light.color.rgb * strength;\n"
+    "        base = vec4f(lit, base.a);\n"
     "    }\n"
-    "    return vec4f(lit, base.a);\n"
+    "    if (scene.fog.w > 0.0) {\n"
+    "        let distance = length(scene.eye.xyz - in.world.xyz);\n"
+    "        let share = clamp((distance - scene.shade.x) / max(scene.fog.w - scene.shade.x, 0.0001), 0.0, 1.0);\n"
+    "        if (glow) {\n"
+    "            base.a *= 1.0 - share;\n"
+    "        } else {\n"
+    "            base = vec4f(mix(base.rgb, scene.fog.rgb, share), base.a);\n"
+    "        }\n"
+    "    }\n"
+    "    return base;\n"
+    "}\n";
+
+// Draws what casts shadows as the scene's main light sees it: only how far
+// it is, into the shadow map.
+static const char graphics_shadow_shader[] =
+    "struct Light { position: vec4f, color: vec4f }\n"
+    "struct View {\n"
+    "    eye: vec4f, ambient: vec4f, lights: array<Light, 8>,\n"
+    "    ground: vec4f, fog: vec4f, shade: vec4f, shadow: mat4x4f, cones: array<vec4f, 8>,\n"
+    "}\n"
+    "@group(0) @binding(0) var<uniform> scene: View;\n"
+    "@vertex fn shadow_vertex(@location(4) world: vec4f) -> @builtin(position) vec4f {\n"
+    "    return scene.shadow * vec4f(world.xyz, 1.0);\n"
     "}\n";
 
 // Shows a canvas of fixed size in the viewport (the place of the canvas in
@@ -4494,8 +5825,12 @@ static void graphics_uncaptured(WGPUDevice const *device, WGPUErrorType type,
             message.data != NULL ? message.data : "");
 }
 
-static WGPURenderPipeline graphics_pipeline(WGPUShaderModule shader, WGPUPipelineLayout layout,
-                                            bool depth, uint32_t samples) {
+// The pipeline drawing segments of `kind`.
+static WGPURenderPipeline graphics_pipeline(int32_t kind, uint32_t samples) {
+    bool depth = kind != GRAPHICS_FLAT;
+    bool writes = kind == GRAPHICS_SOLID || kind == GRAPHICS_SOLID_TWO_SIDED;
+    bool glows = kind == GRAPHICS_GLOWING || kind == GRAPHICS_GLOWING_TWO_SIDED;
+    bool culls = kind == GRAPHICS_SOLID || kind == GRAPHICS_CLEAR_SOLID || kind == GRAPHICS_GLOWING;
     WGPUVertexAttribute attributes[5];
     for (uint32_t index = 0; index < 5; index++) {
         attributes[index] = (WGPUVertexAttribute){
@@ -4513,7 +5848,7 @@ static WGPURenderPipeline graphics_pipeline(WGPUShaderModule shader, WGPUPipelin
     WGPUBlendState blend = {
         .color = {.operation = WGPUBlendOperation_Add,
                   .srcFactor = WGPUBlendFactor_SrcAlpha,
-                  .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha},
+                  .dstFactor = glows ? WGPUBlendFactor_One : WGPUBlendFactor_OneMinusSrcAlpha},
         .alpha = {.operation = WGPUBlendOperation_Add,
                   .srcFactor = WGPUBlendFactor_One,
                   .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha},
@@ -4524,14 +5859,14 @@ static WGPURenderPipeline graphics_pipeline(WGPUShaderModule shader, WGPUPipelin
         .writeMask = WGPUColorWriteMask_All,
     };
     WGPUFragmentState fragment = {
-        .module = shader,
+        .module = gpu.shader,
         .entryPoint = graphics_text("fragment_main"),
         .targetCount = 1,
         .targets = &target,
     };
     WGPUDepthStencilState stencil = {
         .format = WGPUTextureFormat_Depth24Plus,
-        .depthWriteEnabled = depth ? WGPUOptionalBool_True : WGPUOptionalBool_False,
+        .depthWriteEnabled = writes ? WGPUOptionalBool_True : WGPUOptionalBool_False,
         .depthCompare = depth ? WGPUCompareFunction_Less : WGPUCompareFunction_Always,
         .stencilFront = {.compare = WGPUCompareFunction_Always,
                          .failOp = WGPUStencilOperation_Keep,
@@ -4546,15 +5881,15 @@ static WGPURenderPipeline graphics_pipeline(WGPUShaderModule shader, WGPUPipelin
     };
     WGPURenderPipelineDescriptor descriptor = {
         .label = graphics_text(depth ? "destrier 3d" : "destrier 2d"),
-        .layout = layout,
-        .vertex = {.module = shader,
+        .layout = gpu.layout,
+        .vertex = {.module = gpu.shader,
                    .entryPoint = graphics_text("vertex_main"),
                    .bufferCount = 1,
                    .buffers = &buffer},
         .primitive = {.topology = WGPUPrimitiveTopology_TriangleList,
                       .stripIndexFormat = WGPUIndexFormat_Undefined,
                       .frontFace = WGPUFrontFace_CCW,
-                      .cullMode = depth ? WGPUCullMode_Back : WGPUCullMode_None},
+                      .cullMode = culls ? WGPUCullMode_Back : WGPUCullMode_None},
         .depthStencil = &stencil,
         .multisample = {.count = samples, .mask = 0xFFFFFFFF},
         .fragment = &fragment,
@@ -4593,10 +5928,8 @@ static void graphics_art_textures(void) {
     gpu.blit_group = wgpu.DeviceCreateBindGroup(gpu.device, &group);
 }
 
-// The canvas of fixed size, its pipelines, and the pipeline showing it.
-static void graphics_start_art(WGPUShaderModule shader, WGPUPipelineLayout layout) {
-    gpu.flat_art = graphics_pipeline(shader, layout, false, 1);
-    gpu.deep_art = graphics_pipeline(shader, layout, true, 1);
+// The canvas of fixed size, and the pipeline showing it.
+static void graphics_start_art(void) {
     WGPUBindGroupLayoutEntry entry = {
         .binding = 0,
         .visibility = WGPUShaderStage_Fragment,
@@ -4681,10 +6014,108 @@ static void graphics_start_gpu(void) {
     gpu.queue = wgpu.DeviceGetQueue(device);
 }
 
+// The shadow map, `side` texels each way.
+static void graphics_size_shadow_map(uint32_t side) {
+    if (gpu.shadow_map != NULL) {
+        wgpu.TextureViewRelease(gpu.shadow_view);
+        wgpu.TextureRelease(gpu.shadow_map);
+    }
+    WGPUTextureDescriptor map = {
+        .usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding,
+        .dimension = WGPUTextureDimension_2D,
+        .size = {side, side, 1},
+        .format = WGPUTextureFormat_Depth32Float,
+        .mipLevelCount = 1,
+        .sampleCount = 1,
+    };
+    gpu.shadow_map = wgpu.DeviceCreateTexture(gpu.device, &map);
+    gpu.shadow_view = wgpu.TextureCreateView(gpu.shadow_map, NULL);
+}
+
+// What draws the shadow map, the first time a scene has shadows. Both sides
+// of a solid cast: a plane has only one.
+static void graphics_start_shadows(void) {
+    graphics_size_shadow_map(GRAPHICS_SHADOW_MAP);
+    WGPUBindGroupLayoutEntry entry = {
+        .binding = 0,
+        .visibility = WGPUShaderStage_Vertex,
+        .buffer = {.type = WGPUBufferBindingType_Uniform,
+                   .hasDynamicOffset = true,
+                   .minBindingSize = GRAPHICS_VIEW_BYTES}};
+    WGPUBindGroupLayoutDescriptor bindings = {.entryCount = 1, .entries = &entry};
+    gpu.shadow_bindings = wgpu.DeviceCreateBindGroupLayout(gpu.device, &bindings);
+    WGPUPipelineLayoutDescriptor layout_descriptor = {.bindGroupLayoutCount = 1,
+                                                      .bindGroupLayouts = &gpu.shadow_bindings};
+    WGPUShaderSourceWGSL source = {
+        .chain = {.sType = WGPUSType_ShaderSourceWGSL},
+        .code = graphics_text(graphics_shadow_shader),
+    };
+    WGPUShaderModuleDescriptor module = {.nextInChain = &source.chain,
+                                         .label = graphics_text("destrier shadows")};
+    WGPUShaderModule shader = wgpu.DeviceCreateShaderModule(gpu.device, &module);
+    WGPUVertexAttribute world = {
+        .format = WGPUVertexFormat_Float32x4, .offset = 64, .shaderLocation = 4};
+    WGPUVertexBufferLayout buffer = {
+        .stepMode = WGPUVertexStepMode_Vertex,
+        .arrayStride = GRAPHICS_VERTEX_FLOATS * sizeof(float),
+        .attributeCount = 1,
+        .attributes = &world,
+    };
+    WGPUStencilFaceState keep = {.compare = WGPUCompareFunction_Always,
+                                 .failOp = WGPUStencilOperation_Keep,
+                                 .depthFailOp = WGPUStencilOperation_Keep,
+                                 .passOp = WGPUStencilOperation_Keep};
+    WGPUDepthStencilState depth = {
+        .format = WGPUTextureFormat_Depth32Float,
+        .depthWriteEnabled = WGPUOptionalBool_True,
+        .depthCompare = WGPUCompareFunction_Less,
+        .stencilFront = keep,
+        .stencilBack = keep,
+    };
+    WGPURenderPipelineDescriptor descriptor = {
+        .label = graphics_text("destrier shadows"),
+        .layout = wgpu.DeviceCreatePipelineLayout(gpu.device, &layout_descriptor),
+        .vertex = {.module = shader,
+                   .entryPoint = graphics_text("shadow_vertex"),
+                   .bufferCount = 1,
+                   .buffers = &buffer},
+        .primitive = {.topology = WGPUPrimitiveTopology_TriangleList,
+                      .stripIndexFormat = WGPUIndexFormat_Undefined,
+                      .frontFace = WGPUFrontFace_CCW,
+                      .cullMode = WGPUCullMode_None},
+        .depthStencil = &depth,
+        .multisample = {.count = 1, .mask = 0xFFFFFFFF},
+    };
+    gpu.shadow_pipeline = wgpu.DeviceCreateRenderPipeline(gpu.device, &descriptor);
+    wgpu.ShaderModuleRelease(shader);
+}
+
+// Draws the shadow map of the scene `segment` starts.
+static void graphics_draw_shadows(WGPUCommandEncoder encoder, const GraphicsSegment *segment) {
+    WGPURenderPassDepthStencilAttachment depth = {
+        .view = gpu.shadow_view,
+        .depthLoadOp = WGPULoadOp_Clear,
+        .depthStoreOp = WGPUStoreOp_Store,
+        .depthClearValue = 1.0f,
+        .stencilLoadOp = WGPULoadOp_Undefined,
+        .stencilStoreOp = WGPUStoreOp_Undefined,
+    };
+    WGPURenderPassDescriptor descriptor = {.depthStencilAttachment = &depth};
+    WGPURenderPassEncoder pass = wgpu.CommandEncoderBeginRenderPass(encoder, &descriptor);
+    uint32_t offset = (uint32_t)(segment->view * GRAPHICS_VIEW_FLOATS * sizeof(float));
+    wgpu.RenderPassEncoderSetPipeline(pass, gpu.shadow_pipeline);
+    wgpu.RenderPassEncoderSetBindGroup(pass, 0, gpu.shadow_group, 1, &offset);
+    wgpu.RenderPassEncoderSetVertexBuffer(pass, 0, gpu.vertices, 0, gpu.vertex_size);
+    wgpu.RenderPassEncoderDraw(pass, segment->shadow_count, 1, segment->shadow_first, 0);
+    wgpu.RenderPassEncoderEnd(pass);
+    wgpu.RenderPassEncoderRelease(pass);
+}
+
 // The bindings (the uniforms of a scene, at an offset per scene; the
-// atlas; its sampler), the atlas, and the two pipelines.
+// atlas; its sampler; the shadow map; its sampler), the atlas, and the
+// shaders.
 static void graphics_start_pipelines(void) {
-    WGPUBindGroupLayoutEntry entries[3] = {
+    WGPUBindGroupLayoutEntry entries[5] = {
         {.binding = 0,
          .visibility = WGPUShaderStage_Fragment | WGPUShaderStage_Vertex,
          .buffer = {.type = WGPUBufferBindingType_Uniform,
@@ -4697,12 +6128,19 @@ static void graphics_start_pipelines(void) {
         {.binding = 2,
          .visibility = WGPUShaderStage_Fragment,
          .sampler = {.type = WGPUSamplerBindingType_Filtering}},
+        {.binding = 3,
+         .visibility = WGPUShaderStage_Fragment,
+         .texture = {.sampleType = WGPUTextureSampleType_Depth,
+                     .viewDimension = WGPUTextureViewDimension_2D}},
+        {.binding = 4,
+         .visibility = WGPUShaderStage_Fragment,
+         .sampler = {.type = WGPUSamplerBindingType_Comparison}},
     };
-    WGPUBindGroupLayoutDescriptor bindings = {.entryCount = 3, .entries = entries};
+    WGPUBindGroupLayoutDescriptor bindings = {.entryCount = 5, .entries = entries};
     gpu.bindings = wgpu.DeviceCreateBindGroupLayout(gpu.device, &bindings);
     WGPUPipelineLayoutDescriptor layout_descriptor = {.bindGroupLayoutCount = 1,
                                                       .bindGroupLayouts = &gpu.bindings};
-    WGPUPipelineLayout layout = wgpu.DeviceCreatePipelineLayout(gpu.device, &layout_descriptor);
+    gpu.layout = wgpu.DeviceCreatePipelineLayout(gpu.device, &layout_descriptor);
     WGPUTextureDescriptor atlas = {
         .usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst,
         .dimension = WGPUTextureDimension_2D,
@@ -4725,19 +6163,19 @@ static void graphics_start_pipelines(void) {
         .maxAnisotropy = 1,
     };
     gpu.sampler = wgpu.DeviceCreateSampler(gpu.device, &sampler);
+    sampler.compare = WGPUCompareFunction_LessEqual;
+    gpu.shadow_sampler = wgpu.DeviceCreateSampler(gpu.device, &sampler);
+    graphics_size_shadow_map(1);
     WGPUShaderSourceWGSL source = {
         .chain = {.sType = WGPUSType_ShaderSourceWGSL},
         .code = graphics_text(graphics_shader),
     };
     WGPUShaderModuleDescriptor descriptor = {.nextInChain = &source.chain,
                                              .label = graphics_text("destrier")};
-    WGPUShaderModule shader = wgpu.DeviceCreateShaderModule(gpu.device, &descriptor);
-    gpu.flat = graphics_pipeline(shader, layout, false, GRAPHICS_SAMPLES);
-    gpu.deep = graphics_pipeline(shader, layout, true, GRAPHICS_SAMPLES);
+    gpu.shader = wgpu.DeviceCreateShaderModule(gpu.device, &descriptor);
     if (graphics_canvas.on) {
-        graphics_start_art(shader, layout);
+        graphics_start_art();
     }
-    wgpu.ShaderModuleRelease(shader);
 }
 
 // A buffer for `needed` bytes of `usage`, grown (doubling) when too small;
@@ -4834,22 +6272,41 @@ static void graphics_draw(WGPUTextureView view) {
         wgpu.QueueWriteBuffer(gpu.queue, gpu.vertices, 0, frame->vertices, needed);
     }
     uint64_t uniforms = frame->view_count * GRAPHICS_VIEW_FLOATS * sizeof(float);
+    bool shadows = false;
+    for (size_t index = 0; index < frame->segment_count; index++) {
+        shadows = shadows || frame->segments[index].shadow_count > 0;
+    }
+    bool map_made = shadows && gpu.shadow_pipeline == NULL;
+    if (map_made) {
+        graphics_start_shadows();
+    }
     if (graphics_buffer(&gpu.uniforms, &gpu.uniform_size, uniforms, WGPUBufferUsage_Uniform) ||
-        gpu.group == NULL) {
+        gpu.group == NULL || map_made) {
         if (gpu.group != NULL) {
             wgpu.BindGroupRelease(gpu.group);
         }
-        WGPUBindGroupEntry entries[3] = {
+        if (gpu.shadow_group != NULL) {
+            wgpu.BindGroupRelease(gpu.shadow_group);
+        }
+        WGPUBindGroupEntry entries[5] = {
             {.binding = 0,
              .buffer = gpu.uniforms,
              .offset = 0,
              .size = GRAPHICS_VIEW_BYTES},
             {.binding = 1, .textureView = gpu.atlas_view},
             {.binding = 2, .sampler = gpu.sampler},
+            {.binding = 3, .textureView = gpu.shadow_view},
+            {.binding = 4, .sampler = gpu.shadow_sampler},
         };
         WGPUBindGroupDescriptor descriptor = {
-            .layout = gpu.bindings, .entryCount = 3, .entries = entries};
+            .layout = gpu.bindings, .entryCount = 5, .entries = entries};
         gpu.group = wgpu.DeviceCreateBindGroup(gpu.device, &descriptor);
+        if (gpu.shadow_bindings != NULL) {
+            // (The map cannot be read while it is drawn.)
+            descriptor.layout = gpu.shadow_bindings;
+            descriptor.entryCount = 1;
+            gpu.shadow_group = wgpu.DeviceCreateBindGroup(gpu.device, &descriptor);
+        }
     }
     wgpu.QueueWriteBuffer(gpu.queue, gpu.uniforms, 0, frame->views, uniforms);
     graphics_upload_atlas();
@@ -4863,42 +6320,64 @@ static void graphics_draw(WGPUTextureView view) {
     WGPUTextureView color = wgpu.TextureCreateView(art ? gpu.art : gpu.color, NULL);
     WGPUTextureView depth = wgpu.TextureCreateView(art ? gpu.art_depth : gpu.depth, NULL);
     WGPUCommandEncoder encoder = wgpu.DeviceCreateCommandEncoder(gpu.device, NULL);
+    // One pass, until a 3D scene starts: its shadow map comes first, and its
+    // depth starts empty.
+    WGPURenderPassEncoder pass = NULL;
+    uint32_t across = art ? gpu.art_width : gpu.width, down = art ? gpu.art_height : gpu.height;
+    WGPURenderPipeline *kinds = art ? gpu.art_kinds : gpu.kinds;
     for (size_t index = 0; index < frame->segment_count; index++) {
-        GraphicsSegment *segment = &frame->segments[index];
+        const GraphicsSegment *segment = &frame->segments[index];
         bool first = index == 0;
-        if (!first && segment->count == 0 && !segment->clear_depth) {
+        if (first || segment->clear_depth) {
+            if (pass != NULL) {
+                wgpu.RenderPassEncoderEnd(pass);
+                wgpu.RenderPassEncoderRelease(pass);
+            }
+            if (segment->shadow_count > 0) {
+                graphics_draw_shadows(encoder, segment);
+            }
+            WGPURenderPassColorAttachment attachment = {
+                .view = color,
+                .depthSlice = WGPU_DEPTH_SLICE_UNDEFINED,
+                .resolveTarget = art ? NULL : view,
+                .loadOp = first ? WGPULoadOp_Clear : WGPULoadOp_Load,
+                .storeOp = WGPUStoreOp_Store,
+                .clearValue = {frame->clear[0], frame->clear[1], frame->clear[2],
+                               frame->clear[3]},
+            };
+            WGPURenderPassDepthStencilAttachment depth_attachment = {
+                .view = depth,
+                .depthLoadOp = WGPULoadOp_Clear,
+                .depthStoreOp = WGPUStoreOp_Store,
+                .depthClearValue = 1.0f,
+                .stencilLoadOp = WGPULoadOp_Undefined,
+                .stencilStoreOp = WGPUStoreOp_Undefined,
+            };
+            WGPURenderPassDescriptor descriptor = {
+                .colorAttachmentCount = 1,
+                .colorAttachments = &attachment,
+                .depthStencilAttachment = &depth_attachment,
+            };
+            pass = wgpu.CommandEncoderBeginRenderPass(encoder, &descriptor);
+            if (frame->vertex_count > 0) {
+                wgpu.RenderPassEncoderSetVertexBuffer(pass, 0, gpu.vertices, 0, gpu.vertex_size);
+            }
+        }
+        uint32_t cut[4] = {0, 0, across, down};
+        if (segment->count == 0 ||
+            (segment->cut && !graphics_cut_pixels(segment, across, down, cut))) {
             continue;
         }
-        WGPURenderPassColorAttachment attachment = {
-            .view = color,
-            .depthSlice = WGPU_DEPTH_SLICE_UNDEFINED,
-            .resolveTarget = art ? NULL : view,
-            .loadOp = first ? WGPULoadOp_Clear : WGPULoadOp_Load,
-            .storeOp = WGPUStoreOp_Store,
-            .clearValue = {frame->clear[0], frame->clear[1], frame->clear[2], frame->clear[3]},
-        };
-        WGPURenderPassDepthStencilAttachment depth_attachment = {
-            .view = depth,
-            .depthLoadOp = first || segment->clear_depth ? WGPULoadOp_Clear : WGPULoadOp_Load,
-            .depthStoreOp = WGPUStoreOp_Store,
-            .depthClearValue = 1.0f,
-            .stencilLoadOp = WGPULoadOp_Undefined,
-            .stencilStoreOp = WGPUStoreOp_Undefined,
-        };
-        WGPURenderPassDescriptor descriptor = {
-            .colorAttachmentCount = 1,
-            .colorAttachments = &attachment,
-            .depthStencilAttachment = &depth_attachment,
-        };
-        WGPURenderPassEncoder pass = wgpu.CommandEncoderBeginRenderPass(encoder, &descriptor);
-        if (segment->count > 0) {
-            wgpu.RenderPassEncoderSetPipeline(pass, art ? (segment->depth ? gpu.deep_art : gpu.flat_art)
-                                                        : (segment->depth ? gpu.deep : gpu.flat));
-            uint32_t offset = (uint32_t)(segment->view * GRAPHICS_VIEW_FLOATS * sizeof(float));
-            wgpu.RenderPassEncoderSetBindGroup(pass, 0, gpu.group, 1, &offset);
-            wgpu.RenderPassEncoderSetVertexBuffer(pass, 0, gpu.vertices, 0, gpu.vertex_size);
-            wgpu.RenderPassEncoderDraw(pass, segment->count, 1, segment->first, 0);
+        if (kinds[segment->kind] == NULL) {
+            kinds[segment->kind] = graphics_pipeline(segment->kind, art ? 1 : GRAPHICS_SAMPLES);
         }
+        wgpu.RenderPassEncoderSetScissorRect(pass, cut[0], cut[1], cut[2], cut[3]);
+        wgpu.RenderPassEncoderSetPipeline(pass, kinds[segment->kind]);
+        uint32_t offset = (uint32_t)(segment->view * GRAPHICS_VIEW_FLOATS * sizeof(float));
+        wgpu.RenderPassEncoderSetBindGroup(pass, 0, gpu.group, 1, &offset);
+        wgpu.RenderPassEncoderDraw(pass, segment->count, 1, segment->first, 0);
+    }
+    if (pass != NULL) {
         wgpu.RenderPassEncoderEnd(pass);
         wgpu.RenderPassEncoderRelease(pass);
     }
@@ -5414,6 +6893,10 @@ static bool graphics_fire_timers(void) {
 // own: how many run, and their answers as events ("fetched number status
 // text"), waiting for the loop to send them.
 static bool graphics_window_open;
+// What `quit` and `title` asked for since the last frame.
+static bool graphics_asked_quit = false;
+static char *graphics_asked_title = NULL;
+static void graphics_answer_later(char *event);
 static pthread_mutex_t graphics_fetch_lock = PTHREAD_MUTEX_INITIALIZER;
 static char **graphics_answers = NULL;
 static size_t graphics_answer_count = 0;
@@ -5504,6 +6987,82 @@ static void *graphics_fetch_thread(void *argument) {
     graphics_fetching--;
     pthread_mutex_unlock(&graphics_fetch_lock);
     return NULL;
+}
+
+// The work of `work` waiting for a thread, by number, and the threads
+// working: at most one for each core.
+static int64_t *graphics_work = NULL;
+static size_t graphics_work_count = 0;
+static int graphics_workers = 0;
+
+static void *graphics_work_thread(void *argument) {
+    (void)argument;
+    prepare_thread_stack();
+    serial_thread = true;
+    pthread_mutex_lock(&graphics_fetch_lock);
+    while (graphics_work_count > 0) {
+        int64_t number = graphics_work[0];
+        graphics_work_count--;
+        memmove(graphics_work, graphics_work + 1, graphics_work_count * sizeof(int64_t));
+        pthread_mutex_unlock(&graphics_fetch_lock);
+        work_run(number);
+        char *event = malloc(48);
+        snprintf(event, 48, "worked\n%lld", (long long)number);
+        // The last thing: the app's thread then takes the count of threads
+        // back (sharing_end), and this one touches no value of the app.
+        graphics_answer_later(event);
+        pthread_mutex_lock(&graphics_fetch_lock);
+        graphics_fetching--;
+    }
+    graphics_workers--;
+    pthread_mutex_unlock(&graphics_fetch_lock);
+    serial_thread_end();
+    return NULL;
+}
+
+// Does the work asked for as `number`: beside the window, or at once off
+// screen, where its message comes before the next frame.
+static void graphics_work_start(int64_t number) {
+    if (graphics_window_open) {
+        ensure_pool();
+        // Until its answer is sent (graphics_send_answers).
+        sharing_begin();
+        pthread_mutex_lock(&graphics_fetch_lock);
+        graphics_work = realloc(graphics_work, sizeof(int64_t) * (graphics_work_count + 1));
+        graphics_work[graphics_work_count++] = number;
+        graphics_fetching++;
+        bool more = graphics_workers < thread_count || graphics_workers == 0;
+        graphics_workers += more ? 1 : 0;
+        pthread_mutex_unlock(&graphics_fetch_lock);
+        if (!more) {
+            return;
+        }
+        pthread_attr_t attributes;
+        pthread_attr_init(&attributes);
+        pthread_attr_setstacksize(&attributes, (size_t)256 * 1024 * 1024);
+        pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+        pthread_t thread;
+        int made = pthread_create(&thread, &attributes, graphics_work_thread, NULL);
+        pthread_attr_destroy(&attributes);
+        if (made == 0) {
+            return;
+        }
+        pthread_mutex_lock(&graphics_fetch_lock);
+        graphics_workers--;
+        bool taken = graphics_workers > 0;  // by a thread already working
+        if (!taken) {
+            graphics_work_count--;
+            graphics_fetching--;
+        }
+        pthread_mutex_unlock(&graphics_fetch_lock);
+        if (taken) {
+            return;
+        }
+        sharing_end();
+    }
+    char event[48];
+    snprintf(event, sizeof event, "worked\n%lld", (long long)number);
+    graphics_send(event);
 }
 
 // Starts a fetch: on a thread of its own when a window is open; at once
@@ -6217,6 +7776,9 @@ static bool graphics_send_answers(void) {
     graphics_answer_count = 0;
     pthread_mutex_unlock(&graphics_fetch_lock);
     for (size_t index = 0; index < count; index++) {
+        if (strncmp(answers[index], "worked\n", 7) == 0) {
+            sharing_end();  // begun by graphics_work_start
+        }
         graphics_send(answers[index]);
         free(answers[index]);
     }
@@ -9364,6 +10926,88 @@ static void graphics_capture_sockets(void) {
 }
 #endif
 
+// ----- The screen, the pointer and the device's preferences -----------------------
+
+// Whether the app wants an event every frame, once it said so ("frames"); -1
+// until then.
+static int graphics_asked_frames = -1;
+
+static bool graphics_fill_screen(bool on) {
+    return graphics_window != NULL && sdl.SetWindowFullscreen != NULL &&
+           sdl.SetWindowFullscreen(graphics_window, on);
+}
+
+// The mouse is held (`pointer_lock`): only its movement counts, told as
+// moves at the place it had.
+static bool graphics_locked = false;
+static double graphics_mouse_x = 0, graphics_mouse_y = 0;
+
+static bool graphics_lock_pointer(bool on) {
+    if (graphics_window == NULL || graphics_phone || sdl.SetWindowRelativeMouseMode == NULL ||
+        !sdl.SetWindowRelativeMouseMode(graphics_window, on)) {
+        return false;
+    }
+    if (graphics_locked != on) {
+        graphics_locked = on;
+        graphics_answer_later(strdup(on ? "lock_changed\n1" : "lock_changed\n0"));
+    }
+    return true;
+}
+
+// Whether the person asked the system for less motion.
+static bool graphics_reduced_motion(void) {
+    // (Never for captured frames, which are the same everywhere.)
+    if (graphics_captured_time >= 0) {
+        return false;
+    }
+#if defined(DESTRIER_WINDOWS)
+    // SPI_GETCLIENTAREAANIMATION.
+    BOOL animated = TRUE;
+    HMODULE user = LoadLibraryA("user32.dll");
+    BOOL(WINAPI * read)(UINT, UINT, void *, UINT) =
+        user != NULL ? (void *)GetProcAddress(user, "SystemParametersInfoW") : NULL;
+    return read != NULL && read(0x1042, 0, &animated, 0) && !animated;
+#elif defined(__APPLE__) && defined(DESTRIER_IOS)
+    bool (*read)(void) = (bool (*)(void))dlsym(RTLD_DEFAULT, "UIAccessibilityIsReduceMotionEnabled");
+    return read != NULL && read();
+#elif defined(__APPLE__)
+    void *(*get_class)(const char *) = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "objc_getClass");
+    void *(*selector)(const char *) =
+        (void *(*)(const char *))dlsym(RTLD_DEFAULT, "sel_registerName");
+    void *send = dlsym(RTLD_DEFAULT, "objc_msgSend");
+    void *workspaces = get_class != NULL ? get_class("NSWorkspace") : NULL;
+    if (workspaces == NULL || selector == NULL || send == NULL) {
+        return false;
+    }
+    void *workspace = ((void *(*)(void *, void *))send)(workspaces, selector("sharedWorkspace"));
+    return workspace != NULL &&
+           ((bool (*)(void *, void *))send)(workspace,
+                                            selector("accessibilityDisplayShouldReduceMotion"));
+#elif defined(__ANDROID__)
+    // "Remove animations" sets the scale of animations to 0.
+    char scale[32] = "";
+    FILE *read = popen("settings get global animator_duration_scale 2>/dev/null", "r");
+    if (read != NULL) {
+        if (fgets(scale, sizeof scale, read) == NULL) {
+            scale[0] = '\0';
+        }
+        pclose(read);
+    }
+    return scale[0] == '0' && strtod(scale, NULL) == 0.0;
+#else
+    // GNOME's setting, which GTK's desktops share.
+    char enabled[32] = "";
+    FILE *read = popen("gsettings get org.gnome.desktop.interface enable-animations 2>/dev/null", "r");
+    if (read != NULL) {
+        if (fgets(enabled, sizeof enabled, read) == NULL) {
+            enabled[0] = '\0';
+        }
+        pclose(read);
+    }
+    return strncmp(enabled, "false", 5) == 0;
+#endif
+}
+
 static void graphics_serve(void) {
     while (graphics_requests_length > 0) {
         char *text = graphics_requests_text;
@@ -9510,6 +11154,26 @@ static void graphics_serve(void) {
             } else if (strcmp(kind, "notifications") == 0 ||
                        strcmp(kind, "ask_notifications") == 0) {
                 graphics_notifications(number, strcmp(kind, "ask_notifications") == 0);
+            } else if (strcmp(kind, "quit") == 0) {
+                graphics_asked_quit = true;
+            } else if (strcmp(kind, "title") == 0) {
+                free(graphics_asked_title);
+                graphics_asked_title = strndup(key, (size_t)key_length);
+            } else if (strcmp(kind, "work") == 0) {
+                graphics_work_start(number);
+            } else if (strcmp(kind, "frames") == 0) {
+                graphics_asked_frames = key[0] == '1';
+            } else if (strcmp(kind, "fullscreen") == 0 || strcmp(kind, "pointer_lock") == 0) {
+                bool did = strcmp(kind, "fullscreen") == 0 ? graphics_fill_screen(key[0] == '1')
+                                                           : graphics_lock_pointer(key[0] == '1');
+                char event[64];
+                snprintf(event, sizeof event, "%s\n%lld\n%d", kind, number, did ? 1 : 0);
+                graphics_send(event);
+            } else if (strcmp(kind, "preferences") == 0) {
+                char event[64];
+                snprintf(event, sizeof event, "preferences\n%lld\n%d\n%d", number,
+                         graphics_phone ? 1 : 0, graphics_reduced_motion() ? 1 : 0);
+                graphics_send(event);
             } else if (strcmp(kind, "persist") == 0 || strcmp(kind, "persisted") == 0) {
                 // Saved data is files of the app's data folder: kept already.
                 char event[64];
@@ -9885,6 +11549,64 @@ void destrier_graphics_run(String *text, Closure *handler, Adapter1 adapter) {
     graphics_run_here(text, handler, adapter);
 }
 
+// The fingers on the screen, by the system's number: told as 2, 3... (the
+// mouse is 1).
+static uint64_t graphics_fingers[16];
+static double graphics_finger_places[16][2];
+
+static void graphics_pointer_text(char *event, size_t room, const char *kind, double x, double y,
+                                  int button, int id, const char *what, double across,
+                                  double down) {
+    snprintf(event, room, "%s\n%.9g\n%.9g\n%d\n%d\n%s\n%.9g\n%.9g", kind, x, y, button, id, what,
+             across, down);
+}
+
+// A finger's event as a pointer's, in a window of `width` by `height`.
+// (Nothing for a touchpad's fingers, nor for a mouse's played as one.)
+static void graphics_finger_event(const SDLEvent *happened, double width, double height,
+                                  char *event, size_t room) {
+    if (sdl.GetTouchDeviceType == NULL || happened->finger.touch == ~0ull ||
+        sdl.GetTouchDeviceType(happened->finger.touch) != 0) {
+        return;
+    }
+    bool down = happened->type == SDL_EVENT_FINGER_DOWN_TYPE;
+    bool moving = happened->type == SDL_EVENT_FINGER_MOTION_TYPE;
+    uint64_t finger = happened->finger.finger + 1;
+    int slot = -1;
+    for (int index = 15; index >= 0; index--) {
+        if (graphics_fingers[index] == finger) {
+            slot = index;
+            break;
+        }
+        if (down && graphics_fingers[index] == 0) {
+            slot = index;
+        }
+    }
+    if (slot < 0) {
+        return;
+    }
+    double x = happened->finger.x * width, y = happened->finger.y * height;
+    double *last = graphics_finger_places[slot];
+    double across = down ? 0.0 : x - last[0], along = down ? 0.0 : y - last[1];
+    last[0] = x;
+    last[1] = y;
+    graphics_fingers[slot] = down || moving ? finger : 0;
+    graphics_pointer_text(event, room,
+                          down ? "pointer_down" : moving ? "pointer_move" : "pointer_up", x, y,
+                          moving ? 0 : 1, slot + 2, "touch", moving ? across : 0.0,
+                          moving ? along : 0.0);
+}
+
+// What a mouse event comes from: a finger's are told as the finger's own
+// when they can be.
+static const char *graphics_mouse_kind(uint32_t which) {
+    return which == 0xFFFFFFFFu ? "touch" : which == 0xFFFFFFFEu ? "pen" : "mouse";
+}
+
+static bool graphics_finger_mouse(uint32_t which) {
+    return which == 0xFFFFFFFFu && sdl.GetTouchDeviceType != NULL;
+}
+
 static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) {
     GraphicsSettings settings = graphics_settings_read(text);
     graphics_find_data_folder(settings.title);
@@ -9933,6 +11655,9 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
         const char *count = getenv("DESTRIER_GRAPHICS_FRAMES");
         int frames = count != NULL ? atoi(count) : 0;
         for (int index = 0; index < frames; index++) {
+            if (graphics_asked_frames >= 0) {
+                settings.frames = graphics_asked_frames;
+            }
             // Time moves on a frame at a time, and timers come when due.
             graphics_captured_time = (index + 1) * 1000.0 / 60.0;
             graphics_fire_timers();
@@ -10051,10 +11776,14 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
 #endif
     uint64_t last = sdl.GetTicksNS();
     double drop_x = 0, drop_y = 0;
+    bool reduced_motion = settings.preferences && graphics_reduced_motion();
     bool running = true;
     bool changed = true;
     while (running) {
         SDLEvent happened;
+        if (graphics_asked_frames >= 0) {
+            settings.frames = graphics_asked_frames;
+        }
         // An app without frame events sleeps until something happens.
         bool waiting = !settings.frames && !changed;
         // Without frames, it sleeps until something happens or a timer is
@@ -10078,6 +11807,9 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
                 // (`window` is at the same place in each of these.)
                 other = graphics_other_of(happened.type < 0x300 ? happened.window.window
                                                                 : happened.motion.window);
+            } else if (happened.type >= SDL_EVENT_FINGER_DOWN_TYPE &&
+                       happened.type <= SDL_EVENT_FINGER_CANCELED_TYPE) {
+                other = graphics_other_of(happened.finger.window);
             }
             if (other != NULL && happened.type >= 0x200 && happened.type < 0x300) {
                 if (happened.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED_TYPE) {
@@ -10149,6 +11881,20 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
                 if (graphics_reader.running) {
                     graphics_reader.focus(happened.type == SDL_EVENT_WINDOW_FOCUS_GAINED_TYPE);
                 }
+                // The person may have changed the system's settings meanwhile.
+                if (settings.preferences && happened.type == SDL_EVENT_WINDOW_FOCUS_GAINED_TYPE) {
+                    bool reduced = graphics_reduced_motion();
+                    if (reduced != reduced_motion) {
+                        reduced_motion = reduced;
+                        snprintf(event, sizeof event, "preferences_changed\n%d\n%d",
+                                 graphics_phone ? 1 : 0, reduced ? 1 : 0);
+                    }
+                }
+                break;
+            case SDL_EVENT_WINDOW_ENTER_FULLSCREEN_TYPE:
+            case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN_TYPE:
+                snprintf(event, sizeof event, "fullscreen_changed\n%d",
+                         happened.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN_TYPE ? 1 : 0);
                 break;
             case SDL_EVENT_WINDOW_RESIZED_TYPE:
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED_TYPE:
@@ -10211,15 +11957,37 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
                 }
                 break;
             case SDL_EVENT_MOUSE_MOTION_TYPE:
-                snprintf(event, sizeof event, "pointer_move\n%.9g\n%.9g", happened.motion.x,
-                         happened.motion.y);
+                if (graphics_finger_mouse(happened.motion.which)) {
+                    break;
+                }
+                if (!graphics_locked) {
+                    graphics_mouse_x = happened.motion.x;
+                    graphics_mouse_y = happened.motion.y;
+                }
+                graphics_pointer_text(event, sizeof event, "pointer_move", graphics_mouse_x,
+                                      graphics_mouse_y, 0, 1,
+                                      graphics_mouse_kind(happened.motion.which),
+                                      happened.motion.moved_x, happened.motion.moved_y);
+                break;
+            case SDL_EVENT_FINGER_DOWN_TYPE:
+            case SDL_EVENT_FINGER_UP_TYPE:
+            case SDL_EVENT_FINGER_MOTION_TYPE:
+            case SDL_EVENT_FINGER_CANCELED_TYPE:
+                graphics_finger_event(&happened, other != NULL ? other->width : width,
+                                      other != NULL ? other->height : height, event, sizeof event);
                 break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN_TYPE:
             case SDL_EVENT_MOUSE_BUTTON_UP_TYPE:
-                snprintf(event, sizeof event, "%s\n%.9g\n%.9g\n%d",
-                         happened.type == SDL_EVENT_MOUSE_BUTTON_DOWN_TYPE ? "pointer_down"
-                                                                           : "pointer_up",
-                         happened.button.x, happened.button.y, happened.button.button);
+                if (graphics_finger_mouse(happened.button.which)) {
+                    break;
+                }
+                graphics_pointer_text(
+                    event, sizeof event,
+                    happened.type == SDL_EVENT_MOUSE_BUTTON_DOWN_TYPE ? "pointer_down"
+                                                                      : "pointer_up",
+                    graphics_locked ? graphics_mouse_x : happened.button.x,
+                    graphics_locked ? graphics_mouse_y : happened.button.y,
+                    happened.button.button, 1, graphics_mouse_kind(happened.button.which), 0, 0);
                 break;
             case SDL_EVENT_GAMEPAD_ADDED_TYPE:
             case SDL_EVENT_GAMEPAD_REMOVED_TYPE:
@@ -10305,10 +12073,12 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
         }
         changed = false;
         graphics_encode_last(width, height);
-        if (graphics_frame.titled) {
-            sdl.SetWindowTitle(window, graphics_frame.title);
+        if (graphics_asked_title != NULL) {
+            sdl.SetWindowTitle(window, graphics_asked_title);
+            free(graphics_asked_title);
+            graphics_asked_title = NULL;
         }
-        if (graphics_frame.quit) {
+        if (graphics_frame.quit || graphics_asked_quit) {
             break;
         }
         WGPUSurfaceTexture next = {0};

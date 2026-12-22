@@ -1,0 +1,50 @@
+error: `==` cannot compare `Pair<Plain, Int>` with `Pair<Plain, Int>`
+ --> check/pair_problems.dst:8:7
+  |
+8 | print(one == one)
+  |       ^^^^^^^^^^ incompatible operands
+  = help: pairs compare part by part: both parts must compare with `==`, and both sides must hold the same types
+
+error: `==` cannot compare `Pair<Int, String>` with `Pair<String, Int>`
+ --> check/pair_problems.dst:9:7
+  |
+9 | print((1 -> "a") == ("a" -> 1))
+  |       ^^^^^^^^^^^^^^^^^^^^^^^^ incompatible operands
+  = help: pairs compare part by part: both parts must compare with `==`, and both sides must hold the same types
+
+error: `Set<Pair<Plain, Int>>` cannot be printed as text
+  --> check/pair_problems.dst:10:7
+   |
+10 | print([one].to_set())
+   |       ^^^^^^^^^^^^^^ no `to_string` method
+   = help: a list, map or set prints when every item has a `fun to_string() -> String` method
+
+error: `.to_set` needs `Int`, `Float`, `String` or `Bool` items, classes with `equals` and `compare`, or pairs or lists of these, but the list holds `Pair<Plain, Int>`
+  --> check/pair_problems.dst:10:13
+   |
+10 | print([one].to_set())
+   |             ^^^^^^ unsupported items
+   = help: give the class `equals` and `compare` methods, or use a field of each item, as in `users.map(name_of).to_set()`
+
+error: `.flat_map` cannot use `(Int) -> Int` here
+  --> check/pair_problems.dst:11:23
+   |
+11 | print([1, 2].flat_map(half))
+   |                       ^^^^ incompatible function
+   = help: the function should look like `fun transform(item: Int) -> List<T>`
+
+error: `.flatten` needs a list of lists, but the list holds `Int`
+  --> check/pair_problems.dst:12:14
+   |
+12 | print([1, 2].flatten())
+   |              ^^^^^^^ not lists
+   = help: use the list as it is, or `.flat_map(transform)` to turn each item into a list
+
+error: `.contains` needs items that can be compared with `==`, but the list holds `Pair<Plain, Int>`
+  --> check/pair_problems.dst:13:23
+   |
+13 | print([one].map([one].contains))
+   |                       ^^^^^^^^ unsupported items
+   = help: two pairs compare when both of their parts do
+
+7 errors found in check/pair_problems.dst

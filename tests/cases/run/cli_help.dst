@@ -1,0 +1,56 @@
+// Short names a field chooses (item 301), and a readable help (item 302).
+from cli import parse_arguments, option
+
+enum Mode {
+    Major
+    Dorian
+    Phrygian
+    Lydian
+    Mixolydian
+    Minor
+    Locrian
+}
+
+enum Mood {
+    Calm
+    Upbeat
+}
+
+class Options {
+    // The tonic.
+    key: String = "C"
+    // The scale.
+    mode: Mode = Mode.Major
+    // How it feels.
+    mood: Mood? = none
+    // Beats per minute.
+    tempo: Int = option(120, short = "b")
+    // Random seed.
+    seed: Int? = option(short = "x")
+    // How many bars.
+    bars: Int = option(16, short = "")
+    // What it is called.
+    name: String = option("none")
+}
+
+fun read(arguments: List<String>) -> Unit {
+    match parse_arguments<Options>(arguments) {
+        Failure(problem) => print(problem)
+        options => print(
+            "{options.mode == Mode.Minor} {options.mood == Mood.Calm} {options.tempo} {options.seed ?? 0} {options.bars} {options.name}",
+        )
+    }
+}
+
+read(["-m", "minor", "--mood", "calm", "-b", "90", "-x", "7", "-n", "Air"])
+read(["--help"])
+
+class Required {
+    bars: Int = option(short = "n")
+}
+
+match parse_arguments<Required>([]) {
+    Failure(problem) => print(problem)
+    options => print(options.bars)
+}
+print(Options().tempo)

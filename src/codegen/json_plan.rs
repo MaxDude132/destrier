@@ -74,7 +74,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 
     /// The offset of a struct's field, as a constant.
-    fn json_offset(&self, layout: StructType<'ctx>, index: u32) -> IntValue<'ctx> {
+    pub(super) fn json_offset(&self, layout: StructType<'ctx>, index: u32) -> IntValue<'ctx> {
         let i32_type = self.context.i32_type();
         let indices = [
             i32_type.const_zero(),

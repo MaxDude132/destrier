@@ -285,11 +285,9 @@ fn build_from(
     let mut sources = loaded.sources;
     let files = program_files(&sources);
     // An app of the `graphics` module draws in a canvas: nothing is
-    // rendered ahead, so it needs no native renderer.
-    let app = loaded
-        .library_imports
-        .iter()
-        .any(|(module, _)| module == "graphics");
+    // rendered ahead, so it needs no native renderer. A page of widgets that
+    // takes a `Color` from there is not one.
+    let app = loaded.graphics_app;
     let refused: Vec<Diagnostic> = loaded
         .library_imports
         .iter()

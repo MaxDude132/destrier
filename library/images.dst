@@ -92,7 +92,7 @@ private fun resized(
 // The runtime's answer: "o" and the bytes, or "e" and why not.
 private fun answered(answer: Bytes) -> Bytes ! ImageError {
     rest = answer.slice(1, answer.length())
-    if (answer.get(0) ?? 0) == 101 {
+    if answer.get(0) ?? 0 == 101 {
         fail ImageError(plain(rest))
     }
     rest

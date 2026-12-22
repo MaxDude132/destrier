@@ -217,7 +217,7 @@ App(Files(), view, update)
 | --- | --- | --- |
 | `rich_text { "Read " span("this", bold = true) ... }` | A paragraph in pieces that look different: `span(text, bold, italic, code, strike, link)`; a string is a plain piece | `p` with `strong`, `em`, `code`, `s`, `a` |
 | `markdown(text)` | Markdown shown with widgets: headings, paragraphs, bold, italic, code, links, lists, quotations, code blocks, rules and images on their own line. HTML in it is shown as text, so Markdown from anyone is safe to show | the matching elements |
-| `drawing(scene, width, height)` | A [graphics](graphics.md) scene: shapes, sprites, text, 3D, their `on_click` messages sent to the app | `canvas` |
+| `drawing(scene, width, height)` | A [graphics](graphics.md) scene: shapes, sprites, text, 3D, their messages sent to the app, with its own [frames, keys and pointers](graphics.md#drawings-among-widgets) | `canvas` |
 | `video(source, description)`, `audio(source)` | A video or a sound with the browser's controls (in a window, Destrier's: play and pause, a track to click, the time; see below) | `video`, `audio` |
 | `on_target(web = ..., other = ...)` | Raw HTML on the web, a widget everywhere else | the HTML as written |
 
@@ -455,7 +455,13 @@ App(0, view, update)
 
 ## Routes, head and commands
 
-An app has routes, a head and commands exactly as a [page](browser.md) does: `@app.route("/blog/{slug}")` on a view giving `Ui<Msg>`, `url_for`, `App(..., head = Head(title = "Blog", tags = [meta("description", "...")]))`, `opened`, `paths` and `paths_from`. The `ui` module passes on the browser's commands and head functions (`fetch`, `after`, `save`, `load`, `go`, `title`, `status`, `Head`, `meta`, `stylesheet`...), so a program imports everything from `ui`.
+An app has routes, a head and commands exactly as a [page](browser.md) does: `@app.route("/blog/{slug}")` on a view giving `Ui<Msg>`, `url_for`, `App(..., head = Head(title = "Blog", tags = [meta("description", "...")]))`, `opened`, `paths` and `paths_from`. The `ui` module passes on the browser's commands and head functions (`fetch`, `after`, [`work`](browser.md#long-work), `save`, `load`, `go`, `title`, `status`, `Head`, `meta`, `stylesheet`...), so a program imports everything from `ui`.
+
+### Keys, the screen and the pointer
+
+`App(..., on_key = Msg.Key)` hears each key press that nothing with the focus uses, as a `KeyPress` of the [graphics](graphics.md#apps) module (its `key`, the keys held with it, whether it repeats): the arrows on a board made of buttons, Escape, shortcuts. A text field, a slider, a drop-down list and a drawing with key events keep their keys, except shortcuts (`press.shortcut()`: Control, or Command on a Mac), which are always heard. In a page the arrows then no longer scroll it.
+
+The commands `fullscreen(on, done)`, `pointer_lock(on, done)` and `preferences(done)` work as in a [graphics app](graphics.md#apps), in a page and in a window, with `on_fullscreen`, `on_pointer_lock` and `on_preferences` of `App` telling what the person changed. `pointer_lock` holds the pointer in the drawing pressed last, whose `on_pointer` gets the movements. The style and the theme follow the device by themselves (`narrow`, `wide`, `dark_theme`); `preferences` is for the rest: controls on the screen for a device used by touch, no movement for a person who asked for less.
 
 ## On the desktop
 
@@ -499,7 +505,7 @@ Images from URLs are read the same way: whole URLs as they are, paths of the sit
 
 ## Tests
 
-`app.test()` gives the app without a screen. `click(target)` clicks the first widget sending a message whose `id` or text is `target` (a button turned off sends nothing), `send(message)` sends a message, `open(url)` goes to a URL; `type_into(target, text)`, `submit(target)`, `check(target)`, `choose(target, option)` and `slide(target, value)` fill in the input whose `id` or label is `target`. `state`, `run` (the commands the last update gave), `view()`, `ui_text()` (the tree as an outline), `html()` (the web build's HTML) and `head_html()` (the head it writes) show the result; `click_drawing(x, y)` clicks the first drawing at a point of its scene.
+`app.test()` gives the app without a screen. `click(target)` clicks the first widget sending a message whose `id` or text is `target` (a button turned off sends nothing), `send(message)` sends a message, `open(url)` goes to a URL; `type_into(target, text)`, `submit(target)`, `check(target)`, `choose(target, option)` and `slide(target, value)` fill in the input whose `id` or label is `target`. `state`, `run` (the commands the last update gave), `view()`, `ui_text()` (the tree as an outline), `html()` (the web build's HTML) and `head_html()` (the head it writes) show the result; `click_drawing(x, y)` clicks the first drawing at a point of its scene, and `pointer(pointer)`, `pointer_out()`, `key_down(key)`, `key_up(key)` and `frame(seconds)` send a drawing its events, the first that takes them or the one whose `id` is `drawing`. `press(press)` sends `on_key`, and `fullscreen_changed(on)`, `pointer_lock_changed(on)` and `prefer(preferences)` what the person changed.
 
 For the desktop, `window_text(width, height)` gives what the window shows at that size (960 by 720 by default), each drawing a line as graphics' `scene_text` writes them, and `click_at(x, y, width, height)` clicks where a widget is drawn:
 
@@ -532,7 +538,7 @@ scene #ffffff
   text "Add 0" at 36,28 width 46.242 size 16 line height 1.5 color #ffffff
 ```
 
-`window(width, height)` goes further: it keeps what only the window knows (the focus, the caret, the selection, the scroll, open lists and menus, transitions and animations, and the clipboard) from one step to the next; `send(message)` gives it a message, `wait(milliseconds)` moves its animations' clock on, `moving()` says whether something still moves, and `scrolled()` gives how far each scrolling area is scrolled, by path. `tap(x, y)` (a drawing's `on_click` there first, as the window sends it), `drag(x, y, to_x, to_y)`, `press(key, shift, shortcut)`, `type_text(text)`, `compose(text)` (an input method's text, not typed yet), `hover(x, y)` (the pointer resting there, tooltips showing), `access(line)` (a screen reader asking, see [Screen readers](#screen-readers)) and `wheel(x, y, dy)` each give the window after them; `state()`, `text()`, `access_text()`, `url()` and `clipboard` show the result. `fetched()` lists the fetches waiting for an answer (`"GET https://example.com/api/items"`), and `answer(status, body)` answers the oldest:
+`window(width, height)` goes further: it keeps what only the window knows (the focus, the caret, the selection, the scroll, open lists and menus, transitions and animations, and the clipboard) from one step to the next; `send(message)` gives it a message, `wait(milliseconds)` moves its animations' clock on, `moving()` says whether something still moves, and `scrolled()` gives how far each scrolling area is scrolled, by path. `tap(x, y)` (a drawing's `on_click` there first, as the window sends it), `drag(x, y, to_x, to_y)`, `press(key, shift, shortcut)`, `type_text(text)`, `compose(text)` (an input method's text, not typed yet), `hover(x, y)` (the pointer resting there, tooltips showing), `pointer(pointer)` (any pointer's press, move or release), `release(key)` (a key let go), `frame(seconds)` (a frame, for the drawings in sight that want them; `framing()` says whether any does), `access(line)` (a screen reader asking, see [Screen readers](#screen-readers)) and `wheel(x, y, dy)` each give the window after them; `state()`, `text()`, `access_text()`, `url()` and `clipboard` show the result. `fetched()` lists the fetches waiting for an answer (`"GET https://example.com/api/items"`), and `answer(status, body)` answers the oldest:
 
 ```destrier
 from ui import App, Ui, Step, Key, column, text_field

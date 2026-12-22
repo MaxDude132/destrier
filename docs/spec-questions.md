@@ -2224,3 +2224,124 @@ Build step 5 (the thread pool) needed these.
     - **Rust 1.89 or newer** is needed to build `dst`, for locking files.
     - **Measured** (4 cores): `counter.dst` builds again after an edit in 2.6 s instead of 3.1 s; four apps built at the same time from an empty cache take 22 s instead of 33; the first build of a page takes 12.6 s instead of 16.2.
     - **Tests:** `builds_started_together_compile_the_runtime_once` (`tests/browser.rs`); every program of the tests gives the same graph and code as before.
+
+295. **List methods that need something of their items are values too (issue #351).** `words.filter(known.contains)` was "not found", while `kept.take` worked: methods that only exist for some items were looked up for calls only. Built on 2026-12-22: `contains`, `index_of`, `join`, `sorted`, `minimum`, `maximum`, `sum`, `to_set`, `to_map`, `present`, `all_or_failure`, `with_index`, `flatten` and a map's `entries` can be taken as functions, and give the error a call gives when the items do not allow them.
+    - **Tests:** `tests/cases/run/list_methods_as_values.dst`.
+
+296. **`==` compares two pairs (issue #349).** They are equal when both parts are, for every part `==` works on, inside lists, maps, enums and other pairs too. Built on 2026-12-22.
+    - **Tests:** `tests/cases/run/pair_equality.dst`, `tests/cases/check/pair_problems.dst`.
+
+297. **Pairs and lists as set items and map keys (issue #345).** Allowed when each of their parts can be one (basic values, classes with `equals` and `compare`, pairs and lists of these), in the order `sorted_by` already gave them: the first parts that differ decide, and a list that starts another comes first. Built on 2026-12-22. My call: `sorted()`, `minimum()` and `maximum()` take them too, as they take anything that can be a key (except `Bool`).
+    - **Tests:** `tests/cases/run/pair_keys.dst`.
+
+298. **`any`, `all`, `find` and `count` on generators (issue #347).** They consume the generator, as `fold` does. The first three take its items one at a time and stop at the answer, so nothing after it is computed. Built on 2026-12-22.
+    - **Tests:** `tests/cases/run/generator_answers.dst`.
+
+299. **`flat_map` and `flatten` on lists (issue #344).** `items.flat_map(transform)` joins the lists `transform` gives; `lists.flatten()` joins a list of lists, one level. Built on 2026-12-22. `transform` runs as `map`'s does, on several cores when it is pure. **Not done:** the two on generators, where `to_list()` comes first.
+    - **Tests:** `tests/cases/run/flat_map.dst`.
+
+300. **`Mood.variants()` lists an enum's variants (issue #343).** A `List<Mood>` in the order they are declared, for enums whose variants all hold nothing; for another enum, an error names the variant that needs a value. An enum with a variant or a function of its own named `variants` keeps it. Built on 2026-12-22 (`src/variants.rs`: the function is written as the program would write it, only for enums that are asked).
+    - **Tests:** `tests/cases/run/enum_variants.dst`, `tests/cases/check/enum_variants_with_fields.dst`.
+
+301. **A field gives its option's short name, and the first one keeps its letter (issue #342).** Adding `mood` to a class that had `mode` took `-m` away from `--mode`: both lost it. Decided by Maxime on 2026-12-22 (rather than a mark after the field's name, a parameter of `parse_arguments`, or only the new rule): **an explicit parameter in the class**. Built on 2026-12-22 as `mood: Mood? = option(none, short = "o")`, my reading of it, which needs no syntax:
+    - **`option(default, short)`** is a function of `cli` written as the field's default. The compiler reads it and leaves the default alone, so the class is built elsewhere as before. Without a default the option is required, or `none` when it is optional. `short = ""` gives no short name; `h` stays the help.
+    - **My call:** a field that says nothing still gets its first letter, and the first field declared with a letter keeps it unless another one chose it.
+    - **Tests:** `tests/cases/run/cli_help.dst`, `tests/cases/check/cli_short_names.dst`.
+
+302. **The help of `cli` stays readable (issues #348 and #332).** An option wider than 32 characters, such as an enum with seven names, has its description on the next line instead of pushing all of them to the right; and a default written `none` is not shown. Built on 2026-12-22.
+    - **Tests:** `tests/cases/run/cli_help.dst`.
+
+303. **Comments between the items of a list or a call stay there (issue #346).** They were all moved above the statement, which made a table of values with a comment per row unreadable after `dst format`. Built on 2026-12-22 (`src/format.rs`): a list or a call's arguments with a comment between them is written one item per line, with its comments above or after the item they were next to. Comments elsewhere in an expression still move above the statement.
+    - **Tests:** `tests/format/comments_between.dst`.
+
+304. **A page of widgets is rendered ahead whatever it imports from `ui` (issue #329).** Since files pass on what they import (item 251), `from ui import Color` counted as importing `graphics`, and the page was taken for an app that draws in a canvas: every route answered an empty shell. Fixed on 2026-12-22: only a program that imports the `App` of `graphics`, itself or through another file, has nothing rendered ahead. A page of widgets may import from `graphics` directly too.
+    - **Tests:** `widget_routes_are_rendered_ahead` in `tests/browser.rs`.
+
+305. **`dst` finds a clang that can link a page (issue #356).** On Ubuntu 26.04 `clang` is version 21, and the documented `libclang-rt-18-dev-wasm32` serves only clang 18: `dst` took the first and its link failed. Built on 2026-12-22: `dst` takes the first of `clang`, `clang-24` ... `clang-17` that has the WebAssembly runtime library; the documentation and the error name packages of one version; and a link that fails for that library names the package of that clang. CI builds a page with only the documented packages.
+
+306. **`with` blocks close when the program is stopped (issue #355).** Ctrl-C and SIGTERM ended the program without closing anything, so a `temporary_folder()` stayed on the disk; and so did `exit` and a panic. Built on 2026-12-22 (`destrier_with_open` in runtime.c):
+    - **A signal** (Ctrl-C, SIGTERM, SIGHUP; Ctrl-C, Ctrl-Break and the console closing on Windows) closes every open resource, the last opened first, then ends the program as stopped by that signal (a shell sees 130, 143 or 129). A second one ends it at once. Closes already running have 10 seconds to finish. The other threads go on meanwhile, up to the end of their `with`. A signal the program ignores, or that `Server.serve` handles, is left alone. The handlers are only there in a program that opened a resource.
+    - **`exit` and a panic** close too, on the thread that leaves, before the program ends (or before the server answers 500). A failure or a panic of `close()` is dropped there, and an atomic block being left does not hold back what `close()` does.
+    - **`dst run`** waits for the program it runs on Ctrl-C, and ends with 130.
+    - **Not done:** a way for a program to ask whether it was interrupted (the issue's second idea): nothing needs it once the blocks close.
+    - **Tests:** `exit_and_panic_close_what_with_opened` and `a_signal_closes_what_with_opened` in `tests/commands.rs`.
+
+307. **Dark and tinted icons for iOS apps (issue #286).** `icon_dark` and `icon_tinted` in `[bundle.ios]`, beside `icon`, are what iOS 18 and later show on a dark or a tinted home screen. Built on 2026-12-22: each goes in the icon set with its `appearances`, and `actool` compiles the three. A file that is missing, not a PNG or not 1024 pixels square is an error, and so is one of them without an `icon`. No command-line options: they are settings of the project.
+    - **Tests:** in `src/ios_bundle.rs` and `tests/bundle.rs`; the icon set was not tried on a simulator, which needs a Mac.
+
+308. **Rows read together, read twice (issue #282).** The race that the issue suspected was fixed by item 293 (the thread that reads for the others neither shares that work nor takes up other rows). Checked again on 2026-12-22: 800 runs of its case on 2 and 8 threads, one statement each.
+
+309. **A program can ask whether sound can be heard (issue #350).** `ready() -> Unit ! SoundError` in `sound` loads SDL3 and opens the speakers, waiting until they are, and its error says what is missing; the line on standard error is then left out. `perform` still gives `Unit`: an app's commands could not use a failure. In a page it always succeeds (the browser holds the sound until a click). Built on 2026-12-22.
+    - **Tests:** `a_program_can_ask_whether_sound_can_be_heard` in `tests/sound.rs`.
+
+310. **Sounds that follow each other to the sample (issue #354).** Built on 2026-12-22, both of the issue's ideas:
+    - **`play(..., after = seconds)`** counts from the start of the channel's last sound, given or still to come, so a chain of rounds does not drift. What plays goes on under it. **My call:** a loop, which never ends, stops where the new sound starts; and a time already gone by means now.
+    - **`queue(file, channel)`** starts where the channel's sound ends. **My call:** a loop ends with the time it is playing.
+    - **Tests:** `sounds_follow_each_other_to_the_sample` in `tests/sound.rs`.
+
+311. **Sounds change while they play, and tones (issue #341).** Built on 2026-12-22, as the issue suggests:
+    - **`tune(channel, pitch, volume, pan, glide = 0.05)`** moves each value given over `glide` seconds; the sound goes on from where it is. `""` tunes every sound, as in `stop`.
+    - **`tone(wave, from, to, seconds, volume, fade)`** gives a WAV file's bytes: 16 bits, 44,100 Hz, a 2 ms rise, the slide even to the ear (by the same interval in the same time). Noise is worked out from its place, so the same call gives the same bytes.
+    - **Tests:** `a_sound_is_tuned_while_it_plays` in `tests/sound.rs`, `tests/cases/run/sound_tones.dst`.
+
+312. **Long work and sound off the page's thread (issue #353).** Built on 2026-12-22, both of the issue's suggestions:
+    - **`work(compute, done)`**, a command of `browser`, `graphics` and `ui`: works a value out beside the app and sends `done` of it. In a window, a thread does it (one a core at most) and the value is shared, not copied. In a page, a Web Worker does it.
+    - **The worker is another copy of the program:** the same module, its memory a copy of the page's at that moment, so every value and function `compute` needs is at the same address. Nothing has to be sent there, and `compute` may be any function. Nothing asks for shared memory, which needs headers many hosts do not send.
+    - **The value comes back as bytes**, written and read along a plan of its type that the compiler makes (`src/codegen/work_plan.rs`), as JSON is read (item 185): big numbers, maps with class keys, enums, values of a `type`, and parts held twice (which stay shared). A value holding a function is worked out in the page. So is one whose worker failed: a panic then shows as any other.
+    - **The sound is mixed in an AudioWorklet** in the same way: a copy of the program made once the worklet is ready takes over the sounds playing, at the exact sample where the page's own mixing ends. Without one, the page mixes as before.
+    - **Checked in Chromium:** an `update` of 5 seconds with a tone playing left no silence.
+    - **Found on the way:** `quit()` and `title(...)` given by an answer (a fetch, a timer) were lost in an app with `on_frame`, whose next frame replaced them before they were read. They are requests now.
+    - **Tests:** `work_runs_in_a_copy_of_the_page` in `tests/browser.rs`, `tests/cases/run/work_beside.dst`.
+
+313. **A drawing among widgets hears what a graphics app hears, and boards of buttons hear keys (issue #335).** Built on 2026-12-22, as the issue suggests:
+    - **`drawing(...)`** takes `on_frame`, `on_key_down`, `on_key_up`, `on_pointer_down`, `on_pointer_up`, `on_pointer_move` and `on_pointer`, with the names and meanings of `graphics.App`, in a page and in a window. Points are in the scene's own pixels.
+    - **`Pointer`** says who points: its `id` (two fingers, two ids), the point, down, moved or up, mouse, touch or pen, the button, and how far it moved. `graphics.App` takes `on_pointer` too. The `Point` events stay.
+    - **The focus:** a drawing with key events takes it; while nothing has it, the first such drawing hears the keys. A key held when the focus leaves is let go there.
+    - **Frames** come only while the drawing is in sight. When an event changes nothing but drawings, the page draws their canvases and leaves the rest alone.
+    - **Solids** take `on_enter`, `on_leave` and `on_hold`, as the 2D shapes do.
+    - **`ui.App(on_key = ...)`** hears each key press that nothing with the focus uses, for boards made of buttons. The issue left key events of widgets such as `column` open; one listener for the app covers those games with one rule about who gets a key.
+    - **Found on the way:** a 3D scene in a drawing was drawn over the whole window, not in its drawing. It keeps to its box now.
+    - **Tests:** `tests/cases/run/ui_drawing_events.dst` and `ui_keys.dst`, `a_page_drawing_hears_pointers` in `tests/browser.rs`, `a_3d_drawing_among_widgets_keeps_to_its_box` in `tests/graphics.rs`.
+
+314. **Filling the screen, locking the pointer, and what the person prefers (issue #336).** Built on 2026-12-22, for `graphics`, `browser` and `ui`:
+    - **Commands** `fullscreen(on, done)` and `pointer_lock(on, done)`, where `done` gets whether it worked, and `preferences(done)`, which gives `Preferences(touch, reduced_motion)`.
+    - **Events** `on_fullscreen`, `on_pointer_lock` and `on_preferences`, since Escape ends the first two and the system's settings change the third.
+    - **While the pointer is locked**, `on_pointer` gives how far it `moved`; its point stays.
+    - **In a window**, SDL does the first two, and each system is asked for its own setting of reduced motion.
+
+315. **More solids, and meshes lit smoothly (issue #337).** Built on 2026-12-22, as the issue suggests, in `runtime/graphics.c`, so that a solid stays a few numbers in the draw list:
+    - **`cylinder`** (with a `top_radius`), `cone`, `torus`, `capsule`, `ring`, `tube` along a smooth curve through its points, `tetrahedron`, `octahedron`, `dodecahedron`, `icosahedron`, and `box(corner_radius)`. The ones with an axis stand along y; `ring` lies flat, as `plane` does.
+    - **`mesh`** takes `smooth = true` (the average of the triangles that share a point), `normals` and `places` (texture coordinates, `Point`s from the image's top left).
+    - Each shape's triangles are worked out once and kept.
+    - **Tests:** `tests/cases/run/graphics_shapes.dst`.
+
+316. **Shadows, and see-through solids in order (issue #338).** Built on 2026-12-22, as the issue suggests:
+    - **`Light(shadows = true, shadow_size = 20.0)`**: one shadow map of 2,048 texels from the scene's main light, around the camera's target, softened by nine readings around each point. Off unless asked. `Material(casts_shadow = false)` opts a solid out.
+    - **Solids with a see-through color or image** are drawn after the others, the farthest first by their centers, tested against depth without writing it. Before, one listed first hid what is behind it. They cast no shadow.
+    - A click still goes to the nearest triangle, glass included.
+    - **Tests:** `a_3d_scene_has_shadows_glass_fog_and_glow` in `tests/graphics.rs`, `a_graphics_app_draws_shadows_glass_and_glow_the_same_everywhere` in `tests/browser.rs`.
+
+317. **Fog, glow, metals, tone and the rest of what 3D games rely on (issue #340).** Built on 2026-12-22, every line of the issue's table, each asked for, so that scenes drawn before look the same:
+    - **For the scene:** `scene3d(fog = Fog(color, near, far), tone = Tone.Filmic, exposure)`. `Filmic` is the ACES curve, worked out on linear light.
+    - **For the light:** `Light(ground = color)`, the ambient light from below, and `spot(at, direction, angle, softness, ...)`, one of the 8 lights.
+    - **For the material:** `double_sided`, `glow` (added to what is behind it, no depth written), `metalness` and `roughness` (GGX). Giving either switches the material from `specular` and `shininess`.
+    - **`line3d`**, whose width is in pixels, and **`sprite3d`**, an image facing the eye.
+    - A metal reflects the ambient light only: there are no reflections of the scene, nor images of surroundings.
+    - **Tests:** those of items 315 and 316.
+
+318. **A thousand moving solids (issue #339).** Built on 2026-12-22. The profile the issue asks for said that most of a frame went to copying lists in Destrier, not to the triangles:
+    - **`+` on lists adds in place** when nothing else holds the left one: a value just made, or a name read for the last time, as `append` and `append_all` do (item 76). `done + [item]` in a `fold` is no longer quadratic, in any program.
+    - **The draw list** gives where a solid is (seven numbers) instead of its matrix, worked out in C.
+    - **`instances(solid, poses, colors)`** is encoded as one solid and a flat list.
+    - **One render pass** for a whole scene, instead of one a segment.
+    - **Measured** in headless Chromium with WebGL2 on a cloud machine with 4 cores, main-thread time a frame at 800 by 600: 1,000 turning cubes from 38 ms to 3.6 ms; as `instances`, 2.1 ms. A phone was not measured.
+    - **Not done:** keeping the vertices of unchanged solids on the GPU, the issue's third suggestion. It would help scenes of many triangles that stand still.
+    - **Tests:** `tests/cases/run/list_plus_in_place.dst`.
+
+319. **Widget pages without what they do not use (issue #330).** Built on 2026-12-22. After the rounds of items 289 to 294, an edit of the issue's counter already took 2.4 s, as the elements of 1.1.0 did. Its first build and its size were left:
+    - **The arms of variants that nothing makes are not compiled** (`src/codegen/unmade.rs`), nor the functions only they call. `ui` handles drawings, videos and menus in a `match`; a page of text and buttons makes none, and no longer carries the engine that draws them (triangles, fonts, images, glTF). It holds for every enum, in every program.
+    - **How it stays right:** the calls are followed from the script by name, which is a guess. Every object is made in one place of the code generator, which notes a variant thought unmade; the program is then generated again with its arms. No program of the tests needed it.
+    - **`destrier.js` is written without its comments and indentation**: 141 KB become 103 KB, 28 KB compressed.
+    - **Measured** on a cloud machine with 4 cores, for the counter of the issue: `.wasm` from 874 KB to 393 KB (130 KB compressed; 378 KB as elements on 1.1.0), first build from 11.9 s to 6.9 s (7.1 s), an edit 2.2 s. The site of the issue was not measured.
+    - **Not done:** a page that draws still gets the whole engine.
+    - **Tests:** `tests/cases/run/unmade_variants.dst`, `a_page_without_drawings_leaves_the_engine_out` in `tests/browser.rs`.

@@ -1,0 +1,14 @@
+enum Shape {
+    Circle { radius: Float }
+    Empty
+}
+
+enum Own {
+    One
+    Two
+
+    fun variants() -> Int { 2 }
+}
+
+print(Own.variants())
+print(Shape.variants().length())

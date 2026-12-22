@@ -20,6 +20,8 @@ Set(1, 3)
 
 `a -> b` makes a `Pair` with the fields `first` and `second`. It works anywhere, not only in maps. `Pair(a, b)` builds one too.
 
+Two pairs are `==` when their first parts are, and their second. A list of pairs sorts by the first parts, then the second (`sorted()`, `minimum()`, `maximum()`).
+
 `->` binds looser than arithmetic and `??` and tighter than comparisons, so `"a" -> 1 + 2` is `"a" -> 3`. It does not chain: write `(a -> b) -> c`.
 
 ```destrier
@@ -40,7 +42,7 @@ Ada
 
 A map is built by passing its entries to `Map`: `Map("Ada" -> 36, "Bo" -> 9)`. An empty map needs its type written: `empty: Map<String, Int> = Map()`. A later entry with the same key wins.
 
-Keys must be `Int`, `Float`, `String` or `Bool`, or a class with `equals` and `compare` methods (below). Maps are ordered by key, so `keys()`, `values()` and `entries()` always come out sorted, never in an order that depends on hashing or insertion.
+Keys must be `Int`, `Float`, `String` or `Bool`, a class with `equals` and `compare` methods (below), or a pair or a list of these: `Map((0 -> 36) -> "kick")`. Maps are ordered by key, so `keys()`, `values()` and `entries()` always come out sorted, never in an order that depends on hashing or insertion.
 
 | Method | Gives | Notes |
 | --- | --- | --- |
@@ -129,7 +131,7 @@ Ada
 
 ## `Set<T>`
 
-A set is built by passing its items to `Set`: `Set("red", "green")`. Duplicates are kept once. Items must be `Int`, `Float`, `String` or `Bool`, or a class with `equals` and `compare`, and come out sorted.
+A set is built by passing its items to `Set`: `Set("red", "green")`. Duplicates are kept once. Items must be `Int`, `Float`, `String` or `Bool`, a class with `equals` and `compare`, or a pair or a list of these, and come out sorted. Pairs are ordered by their first part, then their second; lists by their first items that differ.
 
 | Method | Gives |
 | --- | --- |
@@ -152,6 +154,7 @@ print(colors.union(warm).to_list().join(" "))
 print(colors.intersection(warm).to_list().join(" "))
 print(colors.difference(warm).to_list().join(" "))
 print([3, 1, 3, 2, 1].to_set().to_list().map(text).join(" "))
+print([0 -> 42, 0 -> 36, 0 -> 42].to_set())
 ```
 
 ```text output
@@ -161,6 +164,7 @@ green orange red
 red
 green
 1 2 3
+Set(0 -> 36, 0 -> 42)
 ```
 
 ## Classes as keys

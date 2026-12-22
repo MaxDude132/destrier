@@ -1,0 +1,13 @@
+class Plain {
+    name: String
+}
+
+fun half(number: Int) -> Int { number }
+
+one = Plain("a") -> 1
+print(one == one)
+print((1 -> "a") == ("a" -> 1))
+print([one].to_set())
+print([1, 2].flat_map(half))
+print([1, 2].flatten())
+print([one].map([one].contains))

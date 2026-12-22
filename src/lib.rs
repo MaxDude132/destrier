@@ -60,5 +60,6 @@ pub mod testing;
 pub mod tree;
 pub mod types;
 pub mod values;
+pub mod variants;
 pub mod web;
 pub mod widgets_fix;

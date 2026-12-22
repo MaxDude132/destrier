@@ -1,0 +1,64 @@
+// Keys heard by a widgets app (`App.on_key`): a board of buttons moved in
+// with the arrows, while a text field keeps its own.
+from ui import App, Ui, Step, column, row, button, text, text_field
+from graphics import Key, KeyPress
+
+class Board {
+    at: Int = 0
+    name: String = ""
+    saved: Int = 0
+}
+
+enum Msg {
+    Pressed { press: KeyPress }
+    Named { name: String }
+    Picked { index: Int }
+}
+
+fun view(board: Board) -> Ui<Msg> {
+    fun cell(index: Int) -> Ui<Msg> {
+        button(
+            if index == board.at { "[{index}]" } else { "{index}" },
+            on_click = Msg.Picked(index),
+        )
+    }
+    column {
+        text_field(board.name, label = "Name", on_change = Msg.Named)
+        row { for index in 0..3 { cell(index) } }
+        text("at {board.at}, saved {board.saved}")
+    }
+}
+
+fun update(board: Board, message: Msg) -> Step<Board, Msg> {
+    match message {
+        Msg.Pressed { press } => match press.key {
+            Key.Right => Step(board.with(at = (board.at + 1).minimum(2)))
+            Key.Left => Step(board.with(at = (board.at - 1).maximum(0)))
+            Key.Letter { letter } => Step(if letter == "s" && press.shortcut() {
+                board.with(saved = board.saved + 1)
+            } else {
+                board
+            })
+            _ => Step(board)
+        }
+        Msg.Named { name } => Step(board.with(name = name))
+        Msg.Picked { index } => Step(board.with(at = index))
+    }
+}
+
+app = App(Board(), view, update, on_key = Msg.Pressed).test()
+print(app.press(KeyPress(Key.Right)).press(KeyPress(Key.Right)).press(KeyPress(Key.Left)).state.at)
+print(app.html().contains("data-key-presses"))
+
+window = app.window(400.0, 300.0)
+moved = window.press(Key.Right).press(Key.Right)
+print(moved.state().at)
+// Tab gives the field the focus, which keeps the arrows but not shortcuts.
+field = moved
+    .press(Key.Tab)
+    .type_text("Ada")
+    .press(Key.Left)
+    .press(Key.Letter("s"), shortcut = true)
+print("{field.state().name} {field.state().at} {field.state().saved}")
+// A button with the focus uses none of the arrows.
+print(field.press(Key.Tab).press(Key.Left).state().at)

@@ -37,6 +37,10 @@ pub struct Request<'a> {
     pub version: &'a str,
     /// A square PNG.
     pub icon: Option<&'a [u8]>,
+    /// What iOS 18 and later show instead on a dark home screen, and tint
+    /// with the color picked: square PNGs of 1024 pixels.
+    pub icon_dark: Option<&'a [u8]>,
+    pub icon_tinted: Option<&'a [u8]>,
     pub platform: Platform,
     pub signing: Option<Signing>,
     /// The orientations the app takes when the phone turns.
@@ -407,7 +411,7 @@ fn bundle_in(request: &Request, work: &Path) -> Result<Vec<PathBuf>, String> {
     )
     .map_err(|error| error.to_string())?;
     if let Some(icon) = request.icon {
-        compile_icon(icon, request.platform, &app, work)?;
+        compile_icon(icon, request, &app, work)?;
     }
     // Privacy manifests: the app's own, or one made from what the program
     // calls; each framework's from what it calls, unless it has one.
@@ -663,16 +667,50 @@ pub fn is_bundle_id(id: &str) -> bool {
         })
 }
 
-/// The icon: an asset catalog with the one 1024-pixel image, compiled by
+/// The icon set's `Contents.json`: the icon, and its versions for a dark and
+/// a tinted home screen, those there are.
+fn icon_set(dark: bool, tinted: bool) -> String {
+    let image = |file: &str, look: &str| {
+        let appearances = if look.is_empty() {
+            String::new()
+        } else {
+            format!(r#""appearances":[{{"appearance":"luminosity","value":"{look}"}}],"#)
+        };
+        format!(
+            r#"{{{appearances}"filename":"{file}","idiom":"universal","platform":"ios","size":"1024x1024"}}"#
+        )
+    };
+    let mut images = vec![image("icon.png", "")];
+    if dark {
+        images.push(image("dark.png", "dark"));
+    }
+    if tinted {
+        images.push(image("tinted.png", "tinted"));
+    }
+    format!(
+        r#"{{"images":[{}],"info":{{"author":"dst","version":1}}}}"#,
+        images.join(",")
+    )
+}
+
+/// The icon: an asset catalog with its 1024-pixel images, compiled by
 /// `actool` into the app (`Assets.car` and the icon files), its keys
 /// merged into the app's `Info.plist`.
-fn compile_icon(icon: &[u8], platform: Platform, app: &Path, work: &Path) -> Result<(), String> {
+fn compile_icon(icon: &[u8], request: &Request, app: &Path, work: &Path) -> Result<(), String> {
     let set = work.join("Assets.xcassets").join("AppIcon.appiconset");
     std::fs::create_dir_all(&set).map_err(|error| format!("cannot write {error}"))?;
-    std::fs::write(set.join("icon.png"), icon).map_err(|error| error.to_string())?;
+    for (name, bytes) in [
+        ("icon.png", Some(icon)),
+        ("dark.png", request.icon_dark),
+        ("tinted.png", request.icon_tinted),
+    ] {
+        if let Some(bytes) = bytes {
+            std::fs::write(set.join(name), bytes).map_err(|error| error.to_string())?;
+        }
+    }
     std::fs::write(
         set.join("Contents.json"),
-        r#"{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"dst","version":1}}"#,
+        icon_set(request.icon_dark.is_some(), request.icon_tinted.is_some()),
     )
     .map_err(|error| error.to_string())?;
     std::fs::write(
@@ -687,7 +725,7 @@ fn compile_icon(icon: &[u8], platform: Platform, app: &Path, work: &Path) -> Res
             .arg(work.join("Assets.xcassets"))
             .arg("--compile")
             .arg(app)
-            .args(["--platform", platform.sdk()])
+            .args(["--platform", request.platform.sdk()])
             .args(["--minimum-deployment-target", MINIMUM_VERSION])
             .args(["--app-icon", "AppIcon"])
             .args(["--target-device", "iphone", "--target-device", "ipad"])
@@ -1031,6 +1069,19 @@ mod tests {
     }
 
     #[test]
+    fn the_icon_set_lists_the_dark_and_tinted_icons_given() {
+        assert_eq!(
+            icon_set(false, false),
+            r#"{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"dst","version":1}}"#
+        );
+        let both = icon_set(true, true);
+        assert!(both.contains(
+            r#"{"appearances":[{"appearance":"luminosity","value":"dark"}],"filename":"dark.png","#
+        ));
+        assert!(both.contains(r#"{"appearances":[{"appearance":"luminosity","value":"tinted"}],"filename":"tinted.png","#));
+    }
+
+    #[test]
     fn bundle_ids() {
         assert!(is_bundle_id("com.example.tasks"));
         assert!(is_bundle_id("org.destrier.spinning-cube"));
@@ -1049,6 +1100,8 @@ mod tests {
             id: "org.destrier.cube",
             version: "1.2.0",
             icon: None,
+            icon_dark: None,
+            icon_tinted: None,
             platform: Platform::Simulator,
             signing: None,
             orientation: Orientation::Any,
@@ -1083,6 +1136,8 @@ mod tests {
             id: "org.destrier.book",
             version: "1.4.0",
             icon: None,
+            icon_dark: None,
+            icon_tinted: None,
             platform: Platform::Device,
             signing: None,
             orientation: Orientation::Any,
@@ -1180,6 +1235,8 @@ mod tests {
             id: "org.destrier.book",
             version: "1.0.0",
             icon: None,
+            icon_dark: None,
+            icon_tinted: None,
             platform: Platform::Device,
             signing: None,
             orientation: Orientation::Portrait,

@@ -1,0 +1,17 @@
+true true 90 7 16 Air
+Options:
+  -k, --key <text>          The tonic. (default: C)
+  -m, --mode <major|dorian|phrygian|lydian|mixolydian|minor|locrian>
+                            The scale. (default: major)
+      --mood <calm|upbeat>  How it feels.
+  -b, --tempo <number>      Beats per minute. (default: 120)
+  -x, --seed <number>       Random seed.
+      --bars <number>       How many bars. (default: 16)
+  -n, --name <text>         What it is called. (default: none)
+  -h, --help                Shows this help
+`--bars` is required
+
+Options:
+  -n, --bars <number>  (required)
+  -h, --help           Shows this help
+120

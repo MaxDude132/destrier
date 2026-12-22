@@ -13,7 +13,9 @@
 //! - Blank lines between statements and declarations are kept, at most one
 //!   in a row. Comments are kept: a comment on a line of its own stays on its
 //!   own line, a comment after code stays after that code. A comment in the
-//!   middle of an expression moves to its own line before the statement.
+//!   middle of an expression moves to its own line before the statement,
+//!   except between the items of a list or the arguments of a call: those
+//!   stay above their item, one item per line.
 //! - Parentheses are only written where the meaning needs them.
 //!
 //! The formatter works on the syntax tree, so it only formats programs that
@@ -536,6 +538,18 @@ impl Formatter<'_> {
             return None;
         }
         Some(self.comment_doc(comment))
+    }
+
+    /// Whether a comment starts between the items of a bracket that goes from
+    /// `start` to `end`: neither inside one of them nor outside the bracket.
+    fn comments_between(&self, start: usize, items: &[Span], end: usize) -> bool {
+        self.comments.iter().any(|comment| {
+            let at = comment.span.start;
+            !comment.used.get()
+                && start < at
+                && at < end
+                && !items.iter().any(|item| item.start <= at && at < item.end)
+        })
     }
 
     /// Whether a comment starts inside `span`.
@@ -1460,11 +1474,30 @@ impl Formatter<'_> {
                 concat(parts)
             }
             ExpressionKind::SelfValue => text("self"),
-            ExpressionKind::List(items) => bracketed(
-                "[",
-                items.iter().map(|item| self.expression(item)).collect(),
-                "]",
-            ),
+            ExpressionKind::List(items) => {
+                let docs = |formatter: &Self| {
+                    items
+                        .iter()
+                        .map(|item| formatter.expression(item))
+                        .collect::<Vec<_>>()
+                };
+                let spans: Vec<Span> = items.iter().map(|item| item.span).collect();
+                if self.comments_between(expression.span.start, &spans, expression.span.end) {
+                    let inside = self.lines(
+                        items,
+                        |item| item.span,
+                        |item| concat(vec![self.expression(item), text(",")]),
+                        expression.span.end,
+                    );
+                    return concat(vec![
+                        text("["),
+                        nest(concat(vec![Doc::HardLine, inside])),
+                        Doc::HardLine,
+                        text("]"),
+                    ]);
+                }
+                bracketed("[", docs(self), "]")
+            }
             ExpressionKind::Unary { operator, operand } => concat(vec![
                 text(operator.symbol()),
                 // `-(-x)`, not `--x`.
@@ -1789,7 +1822,7 @@ impl Formatter<'_> {
         for link in links {
             match &link.kind {
                 ExpressionKind::Call { arguments, .. } => {
-                    let doc = self.arguments(arguments);
+                    let doc = self.arguments(arguments, link.span.end);
                     if breakable && !rest.is_empty() {
                         rest.push(doc);
                     } else {
@@ -1814,7 +1847,8 @@ impl Formatter<'_> {
         group(concat(vec![concat(parts), nest(concat(rest))]))
     }
 
-    fn arguments(&self, arguments: &[Argument]) -> Doc {
+    /// `(a, b)`, and the block after it, of a call that ends at `end`.
+    fn arguments(&self, arguments: &[Argument], end: usize) -> Doc {
         // A block after the call: `div(classes = "page") { ... }`, and
         // `header { ... }` with no other argument.
         if let [rest @ .., last] = arguments
@@ -1824,11 +1858,12 @@ impl Formatter<'_> {
                 .is_some_and(|name| name.name == crate::items::BLOCK_ARGUMENT)
             && let ExpressionKind::Block(block) = &last.value.kind
         {
+            let block_start = block.span.start;
             let block = self.block(block);
             if rest.is_empty() {
                 return concat(vec![text(" "), block]);
             }
-            return concat(vec![self.arguments(rest), text(" "), block]);
+            return concat(vec![self.arguments(rest, block_start), text(" "), block]);
         }
         // A lone `match`, `if` or `for` argument hugs the parentheses:
         // `print(match x {` ... `})`.
@@ -1843,20 +1878,39 @@ impl Formatter<'_> {
         {
             return concat(vec![text("("), self.expression(&argument.value), text(")")]);
         }
-        bracketed(
-            "(",
-            arguments
-                .iter()
-                .map(|argument| match &argument.name {
-                    Some(name) => concat(vec![
-                        text(format!("{} = ", name.name)),
-                        self.expression(&argument.value),
-                    ]),
-                    None => self.expression(&argument.value),
-                })
-                .collect(),
-            ")",
-        )
+        let span = |argument: &Argument| Span {
+            start: argument
+                .name
+                .as_ref()
+                .map_or(argument.value.span.start, |name| name.span.start),
+            end: argument.value.span.end,
+        };
+        let print = |argument: &Argument| match &argument.name {
+            Some(name) => concat(vec![
+                text(format!("{} = ", name.name)),
+                self.expression(&argument.value),
+            ]),
+            None => self.expression(&argument.value),
+        };
+        let spans: Vec<Span> = arguments.iter().map(span).collect();
+        if let Some(first) = spans.first()
+            && let Some(open) = self.text[..first.start].rfind('(')
+            && self.comments_between(open, &spans, end)
+        {
+            let inside = self.lines(
+                arguments,
+                span,
+                |argument| concat(vec![print(argument), text(",")]),
+                end,
+            );
+            return concat(vec![
+                text("("),
+                nest(concat(vec![Doc::HardLine, inside])),
+                Doc::HardLine,
+                text(")"),
+            ]);
+        }
+        bracketed("(", arguments.iter().map(print).collect(), ")")
     }
 
     /// A string literal: as written when it has no interpolation, else its

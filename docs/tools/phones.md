@@ -226,6 +226,8 @@ uses_encryption = false
 | `profile` | Your provisioning profile (`~/` is your home folder). |
 | `build` | The build number (`CFBundleVersion`): a whole number, or up to three separated by dots (`"1.4.2"`). Each upload of a version needs a new one, so a fixed TestFlight build keeps its version. `--build 43` gives it on the command line. Default: the version. |
 | `uses_encryption` | The answer to App Store Connect's encryption question (`ITSAppUsesNonExemptEncryption`), so it is not asked on every build. An app whose only encryption is HTTPS can usually answer `false` under Apple's exemption, but the answer is yours: without the key, nothing is written and App Store Connect asks. |
+| `icon_dark` | The icon on a dark home screen (iOS 18 and later): a PNG of 1024 pixels square, see-through where the system's dark background should show. Without it, iOS darkens `icon` itself. |
+| `icon_tinted` | The icon on a tinted home screen: a greyscale PNG of 1024 pixels square, which iOS colors with the tint picked. Without it, iOS makes one from `icon`. |
 | `privacy_manifest` | Your own privacy manifest (`PrivacyInfo.xcprivacy`), instead of the one `dst bundle` makes. An app that collects data, or tracks, declares it there. |
 
 `dst bundle` also writes the keys Xcode puts in every app, naming the

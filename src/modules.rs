@@ -80,7 +80,7 @@ const LIBRARY: [(&str, &str); 31] = [
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Destrier
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 30] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 31] = [
     (crate::stores::MODULE, &crate::stores::FUNCTIONS, true),
     (crate::redis::MODULE, &crate::redis::FUNCTIONS, true),
     ("browser", &["browser_next", "browser_fetch"], true),
@@ -99,7 +99,22 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 30] = [
     ),
     ("graphics", &["asset"], false),
     ("ui", &["ui_target"], true),
-    ("sound", &["sound_kind", "sound_run", "sound_wait"], true),
+    (
+        "device",
+        &[
+            "work_apart",
+            "work_pack",
+            "work_unpack",
+            "work_give",
+            "work_take",
+        ],
+        true,
+    ),
+    (
+        "sound",
+        &["sound_kind", "sound_run", "sound_wait", "sound_ready"],
+        true,
+    ),
     (
         "http",
         &[
@@ -663,6 +678,9 @@ pub struct Loaded {
     /// Every import of a library module, by the module's name, with the
     /// import's span: the browser build refuses some of them.
     pub library_imports: Vec<(String, Span)>,
+    /// Whether a file of the program imports the `App` of `graphics`, itself
+    /// or through another file.
+    pub graphics_app: bool,
 }
 
 /// What a module imports and so passes on to its users (spec item 251):
@@ -1063,6 +1081,7 @@ fn load_options(
     // What each name of each file stands for.
     let mut renames: Vec<HashMap<String, String>> = Vec::new();
     let mut library_imports = Vec::new();
+    let mut graphics_app = false;
     let mut imported_names = Vec::new();
     for (module_index, module) in modules.iter().enumerate() {
         let mut names: HashMap<String, String> = module
@@ -1190,6 +1209,12 @@ fn load_options(
                     diagnostics.push(diagnostic);
                     continue;
                 };
+                if library_module(&module.name).is_none()
+                    && target.name == "graphics"
+                    && declared_name == "App"
+                {
+                    graphics_app = true;
+                }
                 if target.private.contains(&declared_name) && !(testing && module_index == 0) {
                     diagnostics.push(
                         Diagnostic::error(
@@ -1389,6 +1414,7 @@ fn load_options(
         program,
         sources,
         library_imports,
+        graphics_app,
     })
 }
 

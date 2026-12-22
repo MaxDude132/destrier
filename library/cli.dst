@@ -20,7 +20,8 @@
 //
 // Each field is an option named after it: `tempo` is `--tempo 90` or
 // `--tempo=90`, `output_file` is `--output-file`. The first letter is its
-// short name (`-t 90`) when no other field starts with it. The field's type
+// short name (`-t 90`), kept by the first field that starts with it; a field
+// chooses its own with `mood: Mood? = option(none, short = "o")`. The type
 // says what the option takes: text, an `Int`, a `Float`, an enum without
 // fields by a variant's name, a `Bool` (`--verbose`, `--no-verbose`), a list
 // of them for an option given several times. A field with a default value,
@@ -81,8 +82,9 @@ class ArgumentOption {
 }
 
 // The options of a class from what the compiler writes of each field:
-// `field:kind:flags:variants` (flags: `m` for a list, `o` when it may be
-// left out), its default and its comment.
+// `field:kind:flags:variants:short` (flags: `m` for a list, `o` when it may be
+// left out; `short` is the letter the field chose, `-` for none, empty when
+// it did not say), its default and its comment.
 fun argument_options(
     kinds: List<String>,
     presets: List<String>,
@@ -91,17 +93,30 @@ fun argument_options(
     fun field_of(kind: String) -> String {
         kind.split(":").first() ?? ""
     }
+    fun chosen_by(kind: String) -> String {
+        kind.split(":").get(4) ?? ""
+    }
     fields = kinds.map(field_of)
+    chosen = kinds.map(chosen_by)
     fun made(each: Pair<Int, String>) -> ArgumentOption {
         parts = each.second.split(":")
         field = parts.get(0) ?? ""
         flags = parts.get(2) ?? ""
         variants = parts.get(3) ?? ""
         letter = field.slice(0, 1)
-        fun same(other: String) -> Bool {
-            other != "arguments" && other.slice(0, 1) == letter
+        // An earlier field that takes its first letter, the same as this one.
+        fun taken(other: Pair<Int, String>) -> Bool {
+            other.first < each.first &&
+                other.second != "arguments" &&
+                other.second.slice(0, 1) == letter &&
+                chosen.get(other.first) ?? "" == ""
         }
-        short = if letter == "h" || field == "arguments" || fields.count(same) > 1 {
+        own = chosen.get(each.first) ?? ""
+        short = if own == "-" || field == "arguments" {
+            ""
+        } else if own != "" {
+            own
+        } else if letter == "h" || chosen.contains(letter) || fields.with_index().any(taken) {
             ""
         } else {
             letter
@@ -166,9 +181,19 @@ private fun usage_of(options: List<ArgumentOption>) -> String {
     fun length_of(text: String) -> Int {
         text.length()
     }
-    width = lefts.map(length_of).maximum() ?? 0
+    // An option wider than this has its description on the next line, so that
+    // one long list of names does not push every description off the screen.
+    fun fits(length: Int) -> Bool {
+        length <= 32
+    }
+    width = lefts.map(length_of).filter(fits).maximum() ?? 0
     fun line(each: Pair<Int, String>) -> String {
-        "{each.second.pad_end(width + 2)}{rights.get(each.first) ?? ""}".trim_end()
+        about = rights.get(each.first) ?? ""
+        if fits(each.second.length()) || about.is_empty() {
+            "{each.second.pad_end(width + 2)}{about}".trim_end()
+        } else {
+            "{each.second}\n{"".pad_end(width + 2)}{about}"
+        }
     }
     fun positional(option: ArgumentOption) -> Bool {
         option.positional()
@@ -364,6 +389,14 @@ fun arguments_read<T>(value: T ! JsonError, options: List<ArgumentOption>) -> T 
         )
         found => found
     }
+}
+
+// What a field of the class says of its option besides its type, written as
+// its default value: `mood: Mood? = option(none, short = "o")` is `--mood` or
+// `-o`, with the default `none`; `short = ""` gives it no short name. Without
+// a default, as in `bars: Int = option(short = "n")`, the option is required.
+fun option<T>(default: T, short: String = "") -> T {
+    default
 }
 
 // `parse_arguments<Options>(arguments())`: the class `Options` filled from

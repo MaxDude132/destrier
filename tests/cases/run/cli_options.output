@@ -16,18 +16,19 @@ C minor 120 0.0 - false [] 4 []
 help asked
 help asked
 Options:
-  -b, --bars <number>                      (required)
-  -o, --output <text>                      The file to write.
-  -k, --key <text>                         The key of the piece. (default: C)
-  -m, --mode <major|minor|harmonic-minor>  Major, minor or harmonic minor. (default: major)
-      --tempo <number>                     Beats per minute. (default: 120)
-  -s, --swing <number>                     How much the timing swings, from 0 to 1. (default: 0.0)
+  -b, --bars <number>   (required)
+  -o, --output <text>   The file to write.
+  -k, --key <text>      The key of the piece. (default: C)
+  -m, --mode <major|minor|harmonic-minor>
+                        Major, minor or harmonic minor. (default: major)
+  -t, --tempo <number>  Beats per minute. (default: 120)
+  -s, --swing <number>  How much the timing swings, from 0 to 1. (default: 0.0)
   -v, --verbose
-      --track <text>                       Instruments, one per track. (may be given several times)
-  -h, --help                               Shows this help
+      --track <text>    Instruments, one per track. (may be given several times)
+  -h, --help            Shows this help
 
 Arguments:
-  <arguments...>                           The files to read.
+  <arguments...>        The files to read.
 ["`--bars` takes a whole number, not `x`", "", "Options:"]
 1 [] -1.0
 3 ["a", "b"] 2.0

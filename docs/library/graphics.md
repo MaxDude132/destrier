@@ -15,7 +15,7 @@ An app is built the way [pages](browser.md) are:
 
 Frames, keys, clicks and resizes become messages. The runtime calls `update`, then `draw`, and the GPU draws the scene. Nothing in the program draws directly, and nothing waits.
 
-> The module is built in stages. It has 2D shapes with outlines, lines, images and sprite sheets; boxes, spheres, floors, meshes and glTF models in 3D, with materials, textures, suns and lamps; text (labels, paragraphs, measuring, labels in 3D); keys, the pointer, clicks on 2D shapes, text and 3D solids, and the window's title; in a browser it draws with WebGPU, or WebGL2 where WebGPU is missing. A scene can also be drawn inside a page, as one of its elements. Sounds are commands of the [sound](sound.md) module. `dst bundle` makes an app ready to hand out (see [Shipping apps](#shipping-apps)).
+> The module is built in stages. It has 2D shapes with outlines, lines, images and sprite sheets; boxes, spheres, cylinders and other solids, meshes and glTF models in 3D, with materials, textures, lights, shadows and fog; text (labels, paragraphs, measuring, labels in 3D); keys, the pointer, clicks on 2D shapes, text and 3D solids, and the window's title; in a browser it draws with WebGPU, or WebGL2 where WebGPU is missing. A scene can also be drawn inside a page, as one of its elements. Sounds are commands of the [sound](sound.md) module. `dst bundle` makes an app ready to hand out (see [Shipping apps](#shipping-apps)).
 
 ## A spinning cube
 
@@ -91,6 +91,9 @@ built spinning_cube-web
 | `on_key` | `(KeyPress) -> M`: every key press, repeats included, with the keys held: `KeyPress(key, shift, control, alt, meta, repeat)`; `press.shortcut()` is Control, or Command on a Mac. For text editing and shortcuts. |
 | `on_text` | `(String) -> M`: text typed, as the system's keyboard layout makes it (accents and capitals included); not sent for shortcuts. |
 | `on_pointer_down`, `on_pointer_up`, `on_pointer_move` | `(Point) -> M`: the mouse or a finger, in logical pixels from the top left. |
+| `on_pointer` | `(Pointer) -> M`: the same with who points and how, after them: `Pointer(id, at, change, kind, button, moved)`. Two fingers have two `id`s, kept from the press to its end; `change` is `Down`, `Moved` or `Up` (a `PointerChange`), `kind` is `Mouse`, `Touch` or `Pen` (a `PointerKind`), `button` 1, 2 or 3 (left, middle, right; 0 for a move), and `moved` how far it went since its last event, which is all that changes while the pointer is locked. |
+| `on_fullscreen`, `on_pointer_lock` | `(Bool) -> M`: the app came to fill the screen or stopped, and the pointer was locked or let go, whether the app asked or the person did (Escape ends both in a browser). |
+| `on_preferences` | `(Preferences) -> M`: the device's preferences changed while the app runs (see `preferences` below). |
 | `on_resize` | `(Size) -> M`: the window or page's size, once as the app starts (before `on_show`, and before the first frame), then each time it or its safe area changes. `size.safe` (`Insets`: `top`, `right`, `bottom`, `left`) is how far in from each side a phone draws over the app (its status bar, notch, rounded corners, home indicator or gesture bar): keep buttons and text inside, and let backgrounds fill the window. All 0 on the desktop; in a page, the browser's `env(safe-area-inset-*)`. |
 | `on_wheel` | `(Point) -> M`: the mouse wheel or a touchpad turned, by so many pixels: a positive `y` asks to scroll down, a positive `x` to the right (a wheel's notch is about 50 pixels on the desktop; a page gives the browser's). `on_wheel_at` takes `(Point, Point) -> M`, with where the pointer is first. |
 | `on_show`, `on_hide` | `M`: the app was shown (once as it starts, then each time it comes back) or hidden: the window minimized or restored, the page's tab left or opened again, the phone locked. The window closing and the page going away are hidden too: the last moment to `save`. Sounds wait while the app is hidden, and the first frame after it comes back gives a frame's seconds, not the time away. |
@@ -112,6 +115,7 @@ built spinning_cube-web
 - `play(file)`, `stop(channel)` and `volume(level)` of the [sound](sound.md) module: sounds and music;
 - `save(key, value)`, `load(key, done)` and `remove(key)`: data kept between runs (see below), and `persist(done)` and `persisted(done)` to keep it for good in a browser;
 - `after(milliseconds, message)`: sends `message` once, later (the same as a page's `after`);
+- `work(compute, done)`: works `compute()` out beside the app and sends `done` of its value, so that a long computation holds up neither the drawing nor the answers. In a window a thread does it, as many at once as the machine has cores; in a page a Web Worker (see [Long work](browser.md#long-work)). An `AppTest` does the work at once;
 - `open_files(done, kinds = ["png", "jpg"], many = false)` and `save_file(name, bytes, done)`: the system's dialogs to open files and to save one (on Linux the desktop's portal, or zenity's GTK dialog). `done` gets the files chosen, each a `PickedFile` read whole (none when the person cancelled), or whether the file was written. In a page, the browser's file picker, which browsers open only right after a click or a key, and a download named `name` (`done(true)`). Not on phones (none chosen, nothing saved). An `AppTest` keeps the dialogs open in `dialogs` (`dialogs_open()` lists them as text); `choose_files(files)` and `confirm_save(saved = true)` answer the oldest;
 - `copy(text)` and `paste(done)`: put text on the system's clipboard, and read it (`done` gets `""` when it holds none, or when a page is not allowed to read it);
 - `fetch(url, done, method, body, headers)`: an HTTP request, as a page's `fetch`: `done` gets a `Fetched` (its `status` and `body`, or status 0 and the `problem`). It runs beside the app, which keeps drawing meanwhile. In a page the browser sends it; in a window the URL needs its server (`https://...`). A test lists the waiting fetches with `fetched()` and answers the oldest with `answer(status, body)`;
@@ -125,6 +129,9 @@ built spinning_cube-web
 - `haptic(feel)`, `share(text, title, files)`, `save_secret(key, value)`, `load_secret(key, done)` and `remove_secret(key)`: the phone's haptic engine, its share sheet, and secrets kept in the Keychain or encrypted by the Android Keystore (see [The phone's features](device.md)); `app.test(secrets = ...)` and the test's `secrets` field keep them in memory;
 - `position(done, precise)`, `take_photo(done)` and `pick_photo(done)`: where the phone is, and a photo taken or chosen (see [The phone's features](device.md)); a test answers them with `locate(answer)` and `photograph(answer)`;
 - `rumble(pad, strength = 1.0, milliseconds = 200)`: shakes a gamepad, when it has motors (in a page, in browsers that can: Chrome and Edge);
+- `fullscreen(on, done)`: fills the screen with the app, or gives the screen back; `done` gets whether it worked. Browsers do it only right after a click or a key;
+- `pointer_lock(on, done)`: hides the pointer and keeps it in the app, for looking around with the mouse: `on_pointer` then gives only how far it `moved`, and `at` stays. Browsers do it only right after a click or a key, and a phone has no pointer to lock (`done(false)`);
+- `preferences(done)`: reads the device's `Preferences`: `touch`, whether it is used mostly by touch (so that a game shows its buttons on the screen), and `reduced_motion`, whether the person asked the system for fewer movements;
 - `clock(done)`: reads the wall clock and sends `done(time)`, an `Instant` of the [time](random-and-time.md) module. With `on_show`, it is how an idle game counts the time it was away: `Msg.Shown => Step(game, [clock(Msg.Now)])`.
 
 ### Video and sound files
@@ -453,7 +460,7 @@ Each 2D shape takes `on_click = message`, and so does each 3D solid and model. A
 
 ### Hover and long press
 
-The 2D shapes, `label`, `paragraph` and `sprite` also take `on_enter` and `on_leave`, sent when the pointer comes over the drawing and when it goes, and `on_hold`, sent when the drawing is pressed for half a second without the pointer moving more than 10 pixels: the long press a touch screen uses to show a tooltip. Each goes to the topmost drawing under the pointer that has it, found as clicks are (inside groups, turned and scaled), so a game does not repeat those hit tests in `on_pointer_move`. A drawing is known from one frame to the next by its place in the scene, so the pointer resting on it while it is drawn again sends nothing new. A drawing with `on_hold` sends its `on_click` when the press ends instead of when it starts, and only when it was no long press and the pointer did not move away, so a button can do one thing on a tap and show a note on a long press.
+The 2D shapes, `label`, `paragraph` and `sprite` also take `on_enter` and `on_leave`, sent when the pointer comes over the drawing and when it goes, and `on_hold`, sent when the drawing is pressed for half a second without the pointer moving more than 10 pixels: the long press a touch screen uses to show a tooltip. Each goes to the topmost drawing under the pointer that has it, found as clicks are (inside groups, turned and scaled), so a game does not repeat those hit tests in `on_pointer_move`. A drawing is known from one frame to the next by its place in the scene, so the pointer resting on it while it is drawn again sends nothing new. A drawing with `on_hold` sends its `on_click` when the press ends instead of when it starts, and only when it was no long press and the pointer did not move away, so a button can do one thing on a tap and show a note on a long press. The solids of a 3D scene take the three as well (`box(..., on_enter = Msg.Over(3))`), found under the pointer as their clicks are.
 
 ```destrier
 from graphics import App, Scene, Step, Color, scene, rectangle, label
@@ -549,20 +556,40 @@ In 3D, `label3d(text, at, size, color)` draws text whose box is centered on `at`
 
 | Function | Draws |
 |---|---|
-| `box(at, rotate, scale, width, height, depth, color, material)` | A box around its center. |
+| `box(at, rotate, scale, width, height, depth, color, material, corner_radius)` | A box around its center, its edges round with a `corner_radius`. |
 | `cube(at, rotate, size, color, material)` | A cube around its center. |
 | `sphere(at, rotate, radius, color, material)` | A sphere around its center, smoothly lit. |
 | `plane(at, rotate, width, depth, color, material)` | A flat rectangle in x and z, facing up: a floor. |
+| `cylinder(at, rotate, radius, height, top_radius, color, material)` | A cylinder standing along y; with a `top_radius`, narrower or wider at its top. |
+| `cone(at, rotate, radius, height, color, material)` | A cone, its point up. |
+| `torus(at, rotate, radius, tube, color, material)` | A ring lying flat, `tube` the radius of its tube. |
+| `capsule(at, rotate, radius, height, color, material)` | A cylinder with round ends, `height` tall with them. |
+| `ring(at, rotate, inner_radius, radius, color, material)` | A flat ring facing up, or a disc when `inner_radius` is 0.0. |
+| `tube(points, at, rotate, radius, closed, color, material)` | A tube along a smooth curve through `points`: a wire, a rail. |
+| `tetrahedron`, `octahedron`, `dodecahedron`, `icosahedron` `(at, rotate, radius, color, material)` | Solids of 4, 8, 12 and 20 equal faces, their corners `radius` from the center. |
 | `model(file, at, rotate, scale, color)` | A glTF model (see [Models](#models)). |
-| `mesh(points, triangles, at, rotate, scale, color, material)` | Triangles through `points` (`Vector`s): `triangles` holds three indices into them for each, counterclockwise as seen from outside. Each triangle is lit flat. |
+| `mesh(points, triangles, at, rotate, scale, color, material)` | Triangles through `points` (`Vector`s): `triangles` holds three indices into them for each, counterclockwise as seen from outside. Each triangle is lit flat, unless `smooth = true` or `normals` are given (see [Meshes](#meshes)). |
+| `instances(solid, poses, colors)` | `solid` once at each of `poses` (see [Many solids](#many-solids)). |
+| `line3d(points, color, width, closed, glow)` | A line `width` pixels wide however far it is, that takes no light. |
+| `sprite3d(image, at, width, height, turn, color, smooth, glow)` | An image always facing the eye, `width` by `height` metres: a halo, smoke, a tree far away. |
 | `sun(direction, color, intensity)` | Another light from far away, shining along `direction`. |
 | `lamp(at, color, intensity, range)` | A light at a point, shining every way and fading to nothing `range` metres away. |
+| `spot(at, direction, color, intensity, range, angle, softness)` | A lamp shining only along `direction`, in a cone of `angle` degrees, its edge fading over a `softness` share of it. |
 | `label3d(text, at, size, color)` | Text facing the eye, centered on `at` (see [Text](#text)). |
 | `group3d(at, rotate, scale) { ... }` | Its solids, scaled, turned and moved as one; lamps in it move with it. |
 
-`rotate` is a `Vector` of radians around x, then y, then z. `Camera(eye, target, up, field_of_view, near, far)` looks from `eye` at `target` (default: from (0, 1.5, 5) at the origin, a 50 degree field of view). `Light(direction, ambient, color, intensity)` is the scene's main sun, and `ambient` the share of light every side gets; up to 8 lights count in a scene, this sun among them.
+`rotate` is a `Vector` of radians around x, then y, then z. `Camera(eye, target, up, field_of_view, near, far)` looks from `eye` at `target` (default: from (0, 1.5, 5) at the origin, a 50 degree field of view). `Light(direction, ambient, color, intensity)` is the scene's main sun, and `ambient` the share of light every side gets; up to 8 lights count in a scene, this sun among them. With a `ground` color, the ambient light comes from above in the light's color and from below in the ground's, as outdoors. With `shadows = true`, the solids cast [shadows](#shadows-in-3d) from this sun.
 
 `Material(specular, shininess, emissive, texture)` is how a surface takes light: `specular` is how bright its highlights are (0.2 by default, 0.0 for none) and `shininess` how small (32 by default; higher is smaller and sharper); an `emissive` solid shows its color whatever the light (a lamp's bulb); `texture` is an image wrapped onto it (each side of a box, around a sphere, across a plane), its colors multiplied by the solid's `color`. Light is computed for each pixel on the GPU (Blinn-Phong).
+
+A material may also say:
+
+- **`roughness`** (0.0 for a mirror's surface, 1.0 for chalk) and **`metalness`** (1.0 for a metal): with either, the surface takes light by them instead of `specular` and `shininess`, as other 3D tools do. They look best with `tone = Tone.Filmic` (see [Fog and tone](#fog-and-tone)).
+- **`double_sided = true`**: seen from behind too, as a flag or a road made with `mesh`.
+- **`glow = true`**: its color is added to what is behind it, as light is: a halo, a flame, a tracer. It hides nothing.
+- **`casts_shadow = false`**: casts no shadow.
+
+A solid with a see-through `color` (or image) shows what is behind it, wherever each is in the list: see-through solids are drawn after the others, the farthest first (by their centers), and hide nothing behind them.
 
 ```destrier check
 from graphics import Scene, Vector, Color, Camera, Material, scene, scene3d, plane, box, sphere, lamp, asset
@@ -584,6 +611,68 @@ fun draw(angle: Float) -> Scene<Msg> {
 ```
 
 Solids take `on_click` too (see [Clicks](#clicks)).
+
+### Shadows in 3D
+
+`Light(shadows = true)` makes the solids cast shadows from the scene's main light, on each other and on themselves. They fall within `shadow_size` metres around the camera's target (20.0 by default: 10 on each side): the smaller it is, the sharper they are. The other lights cast none. See-through and glowing solids, sprites, lines and labels cast none either.
+
+### Fog and tone
+
+`scene3d(fog = Fog(color, near, far))` fades the scene to `color` with distance, from `near` metres from the eye to `far`. Give the scene's `background` the same color, so that far solids disappear into it.
+
+`scene3d(tone = Tone.Filmic, exposure = 1.0)` adds light up as real light does, then bends it as film does (ACES), so that bright places keep their color instead of turning white; `exposure` makes the whole brighter or darker. The default, `Tone.Plain`, adds the colors up as they are.
+
+```destrier check
+from graphics import Camera, Color, Fog, Light, Material, Scene, Tone, Vector, scene, scene3d
+from graphics import capsule, cylinder, plane, spot, torus
+
+enum Msg {
+    Tick
+}
+
+fun draw(angle: Float) -> Scene<Msg> {
+    sky = Color.hex("#cfe3f5")
+    gold = Material(metalness = 1.0, roughness = 0.3)
+    light = Light(shadows = true, shadow_size = 12.0, ground = Color.hex("#6b5a3c"), intensity = 1.5)
+    scene(background = sky) {
+        scene3d(Camera(eye = Vector(0.0, 3.0, 6.0)), light, fog = Fog(sky, 10.0, 40.0), tone = Tone.Filmic) {
+            plane(width = 80.0, depth = 80.0, color = Color.hex("#7c9a5e"), material = Material(roughness = 1.0))
+            cylinder(at = Vector(-1.5, 0.5, 0.0), color = Color.hex("#d94f70"))
+            torus(at = Vector(0.0, 0.7, 0.0), rotate = Vector(1.57, 0.0, angle), color = Color.hex("#ffd34d"), material = gold)
+            capsule(at = Vector(1.5, 0.5, 0.0), color = Color.hex("#4f7cd9"))
+            spot(at = Vector(0.0, 4.0, 2.0), angle = 40.0, range = 8.0)
+        }
+    }
+}
+```
+
+### Meshes
+
+`mesh(points, triangles)` lights each triangle flat. For a round solid, `smooth = true` lights each point by the average of the triangles that share it (the same index in `triangles`), and `normals` gives each point's own direction instead. `places` is where each point is on the material's texture, from `Point(0.0, 0.0)`, its top left, to `Point(1.0, 1.0)`: a road's surface, a flag's picture.
+
+### Many solids
+
+A thousand solids moving at once are fine: measured in Chromium on a cloud machine, 1,000 turning boxes take about 4 ms of each frame. `instances(solid, poses, colors)` costs about half that, and says it in one line: `solid` (or a whole `group3d`) is drawn once at each `Pose(at, rotate, scale)`, its color multiplied by the one of `colors` at the same place, if given. A click on any of them is a click on `solid`.
+
+```destrier check
+from graphics import Color, Pose, Scene, Vector, cone, instances, scene, scene3d
+
+enum Msg {
+    Tick
+}
+
+fun forest(seconds: Float) -> Scene<Msg> {
+    fun tree(index: Int) -> Pose {
+        n = index.to_float()
+        Pose(at = Vector(n.sine() * 10.0, 0.5, n.cosine() * n / 20.0), rotate = Vector(0.0, 0.0, seconds.sine() * 0.05))
+    }
+    scene {
+        scene3d {
+            instances(cone(color = Color.hex("#2f6b3a")), (0..200).to_list().map(tree))
+        }
+    }
+}
+```
 
 ### Models
 
@@ -674,7 +763,66 @@ column
   paragraph "Picked: green"
 ```
 
-In a page, the scene is drawn again each time the view changes, with WebGPU or WebGL2 like a graphics app; an app may hold several drawings. The scene is a plain value of the view, so it changes with the state, as the rest of the app does. A drawing has no `on_frame` or keys of its own: the app's commands (timers) and events are used for that. `click_drawing(x, y)` on an `AppTest` clicks the app's first drawing at a point of its scene. `examples/seat_picker.dst` picks seats in a drawing and lists them beside it.
+In a page, the scene is drawn again each time the view changes, with WebGPU or WebGL2 like a graphics app; an app may hold several drawings. The scene is a plain value of the view, so it changes with the state, as the rest of the app does. When only the drawing changed, the page draws its canvas again and leaves the rest as it is.
+
+A drawing hears what a graphics app hears, with the same names and meanings: `on_frame`, `on_key_down`, `on_key_up`, `on_pointer_down`, `on_pointer_up`, `on_pointer_move` and `on_pointer`, with points in the scene's own pixels. So a page holds a game, or a pad to draw on, beside its text and inputs:
+
+```destrier
+from ui import App, Ui, Step, column, text_field, drawing
+from graphics import Key, Point, Pointer, PointerChange, Vector, scene, line, scene3d, box
+
+class State {
+    name: String = ""
+    stroke: List<Point> = []
+    right: Bool = false
+    x: Float = 0.0
+}
+
+enum Msg {
+    Named { name: String }
+    Pen { pointer: Pointer }
+    Down { key: Key }
+    Up { key: Key }
+    Frame { seconds: Float }
+}
+
+fun view(state: State) -> Ui<Msg> {
+    column {
+        text_field(state.name, label = "Name", on_change = Msg.Named)
+        drawing(scene { line(state.stroke, width = 3.0) }, id = "pad", on_pointer = Msg.Pen)
+        drawing(scene { scene3d { box(at = Vector(state.x, 0.0, 0.0)) } }, id = "cube", on_frame = Msg.Frame, on_key_down = Msg.Down, on_key_up = Msg.Up)
+    }
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    match message {
+        Msg.Named { name } => Step(state.with(name = name))
+        Msg.Pen { pointer } => match pointer.change {
+            PointerChange.Down => Step(state.with(stroke = [pointer.at]))
+            _ => Step(state.with(stroke = state.stroke.append(pointer.at)))
+        }
+        Msg.Down { key } => Step(state.with(right = key == Key.Right))
+        Msg.Up { key } => Step(state.with(right = false))
+        Msg.Frame { seconds } => Step(if state.right { state.with(x = state.x + seconds) } else { state })
+    }
+}
+
+app = App(State(), view, update).test()
+drawn = app.pointer(Pointer(1, Point(10.0, 10.0), PointerChange.Down)).pointer(Pointer(1, Point(40.0, 30.0)))
+print(drawn.state.stroke.length())
+print(app.key_down(Key.Right).frame(0.5).key_up(Key.Right).frame(0.5).state.x)
+```
+
+```text output
+2
+0.5
+```
+
+- A press keeps its pointer: a drag goes on outside the drawing until it is let go.
+- A drawing with key events takes the focus, by a click or Tab, and hears the keys while it has it. While nothing in the app has the focus, the first drawing with key events hears them. A key held when the focus goes elsewhere is let go: `on_key_up` is sent.
+- Frames come only while the drawing is in sight and its window or tab is shown.
+
+`click_drawing(x, y)` on an `AppTest` clicks the app's first drawing at a point of its scene. `examples/seat_picker.dst` picks seats in a drawing and lists them beside it.
 
 ## Testing an app
 
@@ -726,7 +874,7 @@ print(app.test().frames(60).send(Msg.Clicked).state.clicks)
 1
 ```
 
-`app.test(storage = ..., now = ..., safe_area = Insets(top = 47.0), notifications = true)` starts the test as the app starts, its `run` commands done and `on_show` sent, with `storage` (a `Map<String, String>`) as what `save` kept before and its clock at `now` (an `Instant`); the test keeps storage in memory, in its `storage` field, and the clipboard in its `clipboard` field. `clock(now)` sets the time `clock` gives, and `hide()` and `show()` send `on_hide` and `on_show`, so that a test checks time away without waiting, `back()` sends `on_back`, and `drop(files, x, y)` sends `on_drop` (files made with `PickedFile(name, bytes)`). `gamepad(news)` sends `on_gamepad` (`app.gamepad(Gamepad.Pressed(0, PadButton.South))`). `notifications` is what `notifications_allowed` and `ask_notifications` answer (`false` by default), and `scheduled` holds the notifications `notify_at` asked for and not cancelled, by id (each a `Notification`: `id`, `at`, `title`, `body`). `wait(milliseconds)` moves the test's time on: the timers of `after` and `every` due by then send their messages in the order they come, and its clock moves on as much. `send(message)`, `frames(count, seconds = 1/60)`, `key_down(key)`, `key_up(key)`, `press(key_press)` (`on_key`), `type_text(text)` (`on_text`), `click(x, y)`, `tap(x, y)` (down, then up), `hover(x, y)`, `hold(x, y)` (a long press), `pointer_move(x, y)`, `pointer_up(x, y)`, `wheel(x, y, dx, dy)` and `resize(width, height, safe = Insets())` each give the test after it; `state` is the state, `scene()` the scene `draw` gives, `scene_text()` that scene as text, and `draw_list()` the numbers the GPU is sent (see below).
+`app.test(storage = ..., now = ..., safe_area = Insets(top = 47.0), notifications = true)` starts the test as the app starts, its `run` commands done and `on_show` sent, with `storage` (a `Map<String, String>`) as what `save` kept before and its clock at `now` (an `Instant`); the test keeps storage in memory, in its `storage` field, and the clipboard in its `clipboard` field. `clock(now)` sets the time `clock` gives, and `hide()` and `show()` send `on_hide` and `on_show`, so that a test checks time away without waiting, `back()` sends `on_back`, and `leave_fullscreen()` and `leave_pointer_lock()` do what Escape does (the fields `fullscreen` and `pointer_locked` say how it is), `prefer(preferences)` changes what `preferences` gives, and `drop(files, x, y)` sends `on_drop` (files made with `PickedFile(name, bytes)`). `gamepad(news)` sends `on_gamepad` (`app.gamepad(Gamepad.Pressed(0, PadButton.South))`). `notifications` is what `notifications_allowed` and `ask_notifications` answer (`false` by default), and `scheduled` holds the notifications `notify_at` asked for and not cancelled, by id (each a `Notification`: `id`, `at`, `title`, `body`). `wait(milliseconds)` moves the test's time on: the timers of `after` and `every` due by then send their messages in the order they come, and its clock moves on as much. `send(message)`, `frames(count, seconds = 1/60)`, `key_down(key)`, `key_up(key)`, `press(key_press)` (`on_key`), `type_text(text)` (`on_text`), `click(x, y)`, `tap(x, y)` (down, then up), `hover(x, y)`, `hold(x, y)` (a long press), `pointer_move(x, y)`, `pointer_up(x, y)`, `pointer(pointer)` (`on_pointer`, and the events above it brings), `wheel(x, y, dx, dy)` and `resize(width, height, safe = Insets())` each give the test after it; `state` is the state, `scene()` the scene `draw` gives, `scene_text()` that scene as text, and `draw_list()` the numbers the GPU is sent (see below).
 
 `scene_text` (also a function: `scene_text(scene)`) writes one item a line, a group's items indented under it, colors in hex, numbers without trailing zeros and images by their size, so that a test can compare a whole scene at once:
 
@@ -854,7 +1002,7 @@ jobs:
 
 ## How it works
 
-Each time the app changes, the module turns the scene into a **draw list**, a `List<Float>`: each item is a kind number followed by its values (a rectangle is `11`, its 2D transform, its fill color, its outline, then `x y width height corner_radius`; a 3D view starts with `2` and its camera and light, and ends with `3`), plus the images the items name. The runtime (`runtime/graphics.c`, the same C on the desktop and in WebAssembly) turns the list into triangles: 2D shapes in pixels to the GPU's coordinates (concave polygons cut into triangles, outlines and lines into strips), 3D solids through the camera with their normals and places in the world, models read with cgltf, images decoded (stb_image) into the atlas, text laid out and its glyphs drawn into the atlas as distance fields (stb_truetype). A click on a 3D scene encodes it the same way and tests the triangles under the pointer. The triangles are drawn with the WebGPU API: wgpu-native on the desktop, the browser's own `navigator.gpu` in a page, or WebGL2 when the page has no WebGPU (`destrier.js` reads the triangles, the lights and the atlas's changed rows straight from the program's memory). The same shader (in GLSL for WebGL2) lights 3D pixels and samples images everywhere. Pictures are smoothed with 4x multisampling.
+Each time the app changes, the module turns the scene into a **draw list**, a `List<Float>`: each item is a kind number followed by its values (a rectangle is `11`, its 2D transform, its fill color, its outline, then `x y width height corner_radius`; a 3D view starts with `2` and its camera and light, and ends with `3`), plus the images the items name. The runtime (`runtime/graphics.c`, the same C on the desktop and in WebAssembly) turns the list into triangles: 2D shapes in pixels to the GPU's coordinates (concave polygons cut into triangles, outlines and lines into strips), 3D solids through the camera with their normals and places in the world, models read with cgltf, images decoded (stb_image) into the atlas, text laid out and its glyphs drawn into the atlas as distance fields (stb_truetype). A click on a 3D scene encodes it the same way and tests the triangles under the pointer. The triangles are drawn with the WebGPU API: in passes that each begin with a 3D scene (its shadow map first), solids before see-through ones: wgpu-native on the desktop, the browser's own `navigator.gpu` in a page, or WebGL2 when the page has no WebGPU (`destrier.js` reads the triangles, the lights and the atlas's changed rows straight from the program's memory). The same shader (in GLSL for WebGL2) lights 3D pixels and samples images everywhere. Pictures are smoothed with 4x multisampling.
 
 `examples/gallery.dst` draws one of everything.
 

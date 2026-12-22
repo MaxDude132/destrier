@@ -78,6 +78,10 @@ struct Settings {
     build: Option<String>,
     /// `uses_encryption` in `[bundle.ios]`.
     uses_encryption: Option<bool>,
+    /// The icon's versions for a dark and a tinted home screen (iOS 18):
+    /// `icon_dark` and `icon_tinted` in `[bundle.ios]`.
+    icon_dark: Option<String>,
+    icon_tinted: Option<String>,
     /// `privacy_manifest` in `[bundle.ios]`: the app's own.
     privacy_manifest: Option<String>,
     /// The orientations a phone app takes (`--orientation`, `orientation`
@@ -114,6 +118,8 @@ pub fn run(arguments: &[String]) -> ExitCode {
         profile: None,
         build: None,
         uses_encryption: None,
+        icon_dark: None,
+        icon_tinted: None,
         privacy_manifest: None,
         orientation: None,
         reasons: destrier::phone::Reasons::default(),
@@ -415,6 +421,8 @@ fn read_project(settings: &mut Settings) -> Result<(), String> {
             }
             settings.build = Some(build);
         }
+        settings.icon_dark = text_of(ios, "icon_dark")?.map(path_of);
+        settings.icon_tinted = text_of(ios, "icon_tinted")?.map(path_of);
         settings.privacy_manifest = text_of(ios, "privacy_manifest")?.map(path_of);
         if let Some(uses) = ios.get("uses_encryption") {
             settings.uses_encryption = Some(uses.as_bool().ok_or_else(|| {
@@ -438,6 +446,28 @@ fn ios_bundle(settings: &Settings) -> Result<Vec<PathBuf>, String> {
         Some(path) => Some(read_icon(Path::new(path))?),
         None => None,
     };
+    // The dark and tinted icons go beside the one they stand for.
+    let other_icon = |key: &str, path: &Option<String>| -> Result<Option<Icon>, String> {
+        let Some(path) = path else {
+            return Ok(None);
+        };
+        if icon.is_none() {
+            return Err(format!(
+                "`{key}` in `[bundle.ios]` goes with an `icon` in `[bundle]` (or --icon)"
+            ));
+        }
+        let read = read_icon(Path::new(path)).map_err(|problem| format!("`{key}`: {problem}"))?;
+        if read.size != 1024 {
+            return Err(format!(
+                "`{key}`: the icon {} must be 1024 pixels square, it is {}",
+                destrier::source::shown_path(Path::new(path)),
+                read.size
+            ));
+        }
+        Ok(Some(read))
+    };
+    let icon_dark = other_icon("icon_dark", &settings.icon_dark)?;
+    let icon_tinted = other_icon("icon_tinted", &settings.icon_tinted)?;
     let id = settings
         .id
         .clone()
@@ -492,6 +522,8 @@ fn ios_bundle(settings: &Settings) -> Result<Vec<PathBuf>, String> {
         id: &id,
         version: &settings.version,
         icon: icon.as_ref().map(|icon| icon.bytes.as_slice()),
+        icon_dark: icon_dark.as_ref().map(|icon| icon.bytes.as_slice()),
+        icon_tinted: icon_tinted.as_ref().map(|icon| icon.bytes.as_slice()),
         platform,
         signing,
         orientation: settings.orientation.unwrap_or_default(),

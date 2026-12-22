@@ -1,0 +1,18 @@
+// `any`, `all`, `find` and `count` of a generator (item 298).
+fun is_big(number: Int) -> Bool { number > 3 }
+
+fun seen(number: Int) -> String {
+    print("made {number}")
+    "n{number}"
+}
+
+fun is_two(text: String) -> Bool { text == "n2" }
+
+print((0..5).any(is_big))
+print((0..3).any(is_big))
+print((5..9).all(is_big))
+print((0..9).count(is_big))
+print([(0..9).find(is_big)])
+print([(0..2).find(is_big)])
+print([(for i in 0..5 { seen(i) }).find(is_two)])
+print((for i in 0..5 { seen(i) }).any(is_two))
