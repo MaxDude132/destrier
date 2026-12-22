@@ -15,6 +15,7 @@ pub mod android_bundle;
 pub mod assets;
 pub mod checker;
 pub mod codegen;
+pub mod constants;
 pub mod coverage;
 pub mod css_styles;
 pub mod debug;
