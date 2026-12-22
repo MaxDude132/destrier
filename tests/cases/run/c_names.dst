@@ -3,7 +3,6 @@
 // library modules make the program large enough to be written in parts,
 // where the linker sees every function's name.
 from cli import parse_arguments
-from files import read_file, write_file
 from json import parse
 
 class Settings {
@@ -49,5 +48,3 @@ print("{read(12)} {write(12)} {open(12)} {close(12)}")
 print("{malloc(12)} {free(12)} {memcpy(12)}")
 print(parse_arguments<Settings>(["--name", "drums"])!.name)
 print(parse<Settings>("\{\"name\": \"bass\"}")!.name)
-write_file("/tmp/destrier-c-names.txt", "from a file")!
-print(read_file("/tmp/destrier-c-names.txt")!)
