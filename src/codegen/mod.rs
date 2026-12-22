@@ -395,6 +395,9 @@ pub struct Generator<'ctx, 'program> {
     /// Set while lowering a library method whose receiver is a binding read
     /// for the last time, or a temporary: the method may take the reference.
     consumable_receiver: Option<calls::Consumable>,
+    /// The temporary a method is called on (or that is called), until the
+    /// call's arguments are evaluated: they hold it (see `hold_receiver`).
+    held_receiver: Option<Value<'ctx>>,
     /// Above 0 while the arguments of a map's `with` are generated: their
     /// lookups keep where they found their key (library.rs `map_find`).
     tracked_map_finds: u32,
@@ -565,6 +568,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             borrowing,
             borrowed_read: None,
             consumable_receiver: None,
+            held_receiver: None,
             tracked_map_finds: 0,
             receiver_moved: false,
             plans,
@@ -819,6 +823,32 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ty,
             owned,
         });
+    }
+
+    /// Holds an owned value that is part of an expression still being
+    /// evaluated (an item of a list, a piece of a text, an operand), in the
+    /// scope opened for the rest of it: when a later part leaves the
+    /// function (`!`, `?? fail ...`, `?? return ...`), the value is released
+    /// with the bindings. The expression then takes the values back with
+    /// `end_hold`.
+    fn hold(&mut self, value: BasicValueEnum<'ctx>, ty: &CType) {
+        if *ty != CType::Never {
+            self.bind(" held", value, ty.clone(), true);
+        }
+    }
+
+    /// Ends a scope of held values without releasing them.
+    fn end_hold(&mut self) {
+        self.state().scopes.pop();
+    }
+
+    /// Opens a scope for a call's arguments holding the call's receiver, if
+    /// it is a temporary.
+    fn hold_receiver(&mut self) {
+        self.push_scope();
+        if let Some(receiver) = self.held_receiver.take() {
+            self.hold(receiver.value, &receiver.ty);
+        }
     }
 
     fn lookup(&self, name: &str) -> Option<&Local<'ctx>> {

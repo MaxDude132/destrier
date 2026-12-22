@@ -2174,3 +2174,7 @@ Build step 5 (the thread pool) needed these.
     - **`append_all` now grows a list in place**, like `append`, when nothing else holds it: flattening lists with a `fold` copied everything at each step (30,000 steps took 4 s, now 14 ms).
     - **Not done:** format 2, SMPTE timing, system exclusive messages, playing a file.
     - **Tests:** `tests/cases/run/midi_files.dst`, `tests/cases/run/append_all_reuse.dst`.
+
+288. **Values made by an unfinished expression are freed when it leaves.** Found on 2026-12-22 while writing the `cli` module: in `"{key}:{read()!}"`, when `read()` failed, the pieces already made were never freed; the same for items of a list, pairs, `Map(...)` and `Set(...)`, operands of `+` and `==`, `list[index()!]`, a temporary a method is called on (`make().with(name = read()!)`) and `fold`. Fixed on 2026-12-22 (`hold` in `src/codegen/mod.rs`):
+    - **How:** each such value is held by a hidden binding while the rest of the expression is evaluated, as a call's arguments already were, so an early exit frees it with the function's other bindings. The code that runs when nothing leaves is unchanged.
+    - **Tests:** `tests/cases/run/leaving_mid_expression.dst` (98 values leaked before).

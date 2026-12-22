@@ -1,0 +1,236 @@
+// What an expression has already made is freed when a later part of it
+// leaves the function (the test runner fails a case that leaks).
+class Song {
+    name: String
+    tags: List<String>
+
+    fun titled(title: String) -> Song {
+        self.with(name = title)
+    }
+}
+
+class Runner {
+    prefix: String
+    run: (String) -> String
+}
+
+enum Kind {
+    Loud { by: String }
+    Quiet { by: String }
+
+    fun shown(end: String) -> String {
+        match self {
+            Kind.Loud { by } => "loud {by}{end}"
+            Kind.Quiet { by } => "quiet {by}{end}"
+        }
+    }
+}
+
+type Named = {
+    fun named(end: String) -> String
+}
+
+class Cat {
+    name: String
+
+    fun named(end: String) -> String {
+        "{self.name}{end}"
+    }
+}
+
+class Dog {
+    name: String
+
+    fun named(end: String) -> String {
+        "{end}{self.name}"
+    }
+}
+
+fun read(text: String) -> String ! String {
+    if text.starts_with("bad") {
+        fail "no {text}"
+    }
+    "ok {text}"
+}
+
+fun number(text: String) -> Int ! String {
+    text.to_int() ?? fail "not a number: {text}"
+}
+
+fun maybe(text: String) -> String? {
+    if text.starts_with("bad") { none } else { "ok {text}" }
+}
+
+fun song(name: String) -> Song {
+    Song("song {name}", [name, "{name}!"])
+}
+
+fun animal(name: String) -> Named {
+    if name.length() > 3 { Cat("cat {name}") } else { Dog("dog {name}") }
+}
+
+fun kind(name: String) -> Kind {
+    if name.length() > 3 { Kind.Loud("k {name}") } else { Kind.Quiet("k {name}") }
+}
+
+fun echo(text: String) -> String {
+    "<{text}>"
+}
+
+fun runner(name: String) -> Runner {
+    Runner("r {name}", echo)
+}
+
+fun two_parts(text: String) -> String ! String {
+    "{echo(text)}{read(text)!}"
+}
+
+fun parts(text: String) -> String ! String {
+    "{echo(text)}, {text}: {read(text)!}."
+}
+
+fun onto(text: String) -> String ! String {
+    start = "start {text}"
+    "{start}, {read(text)!}"
+}
+
+fun items(text: String) -> String ! String {
+    [echo(text), "b {text}", read(text)!].join(" ")
+}
+
+fun pair(text: String) -> String ! String {
+    made = echo(text) -> read(text)!
+    "{made.first} {made.second}"
+}
+
+fun mapped(text: String) -> String ! String {
+    made = Map(echo(text) -> "1 {text}", "k" -> read(text)!)
+    made.values().join(" ")
+}
+
+fun setted(text: String) -> Int ! String {
+    Set(echo(text), read(text)!).length()
+}
+
+fun compared(text: String) -> Bool ! String {
+    echo(text) == read(text)!
+}
+
+fun added(text: String) -> Int ! String {
+    big = 100000000000000000000000000
+    big * 3 + number(text)!
+}
+
+fun joined(text: String) -> Int ! String {
+    ([echo(text)] + [read(text)!]).length()
+}
+
+fun indexed(text: String) -> String ! String {
+    item = [echo(text), "z"][number(text)!]
+    item ! item : "outside"
+}
+
+fun argument(text: String) -> String ! String {
+    song(echo(text)).titled(read(text)!).name
+}
+
+fun copied(text: String) -> String ! String {
+    made = song(text).with(name = echo(text), tags = [read(text)!])
+    "{made.name} {made.tags}"
+}
+
+fun replaced(text: String) -> String ! String {
+    echo(text).replace("<", read(text)!)
+}
+
+fun appended(text: String) -> Int ! String {
+    [echo(text)].append(read(text)!).append(read(text)!).length()
+}
+
+fun on_enum(text: String) -> String ! String {
+    kind(text).shown(read(text)!)
+}
+
+fun on_shape(text: String) -> String ! String {
+    animal(text).named(read(text)!)
+}
+
+fun on_field(text: String) -> String ! String {
+    runner(text).run(read(text)!)
+}
+
+fun range_fold(text: String) -> Int ! String {
+    fun add(total: Int, each: Int) -> Int {
+        total + each
+    }
+    (0..(100000000000000000000000000 - 99999999999999999999999990)).fold(number(text)!, add)
+}
+
+fun list_fold(text: String) -> String ! String {
+    fun add(total: String, each: String) -> String {
+        "{total}{each}"
+    }
+    song(text).tags.map(echo).fold(read(text)!, add)
+}
+
+fun defaulted(text: String) -> String ! String {
+    "{echo(text)} {maybe(text) ?? fail "none for {text}"}"
+}
+
+fun returned(text: String) -> String {
+    "{echo(text)} {[echo(text), maybe(text) ?? return "early {text}"]}"
+}
+
+fun passed_none(text: String) -> String? {
+    "{echo(text)} {maybe(text)?}"
+}
+
+fun nested(text: String) -> String ! String {
+    "{echo(text)} {[echo("in {text}"), "{text} {echo(parts(text)!)}"].join("+")} {read(text)!}"
+}
+
+fun in_branch(text: String) -> String ! String {
+    "{echo(text)} {if text.length() > 1 { [echo(text), read(text)!].join("|") } else { "short" }}"
+}
+
+fun shown(result: String ! String) -> String {
+    match result {
+        Failure(problem) => "failed: {problem}"
+        text => text
+    }
+}
+
+fun counted(result: Int ! String) -> String {
+    match result {
+        Failure(problem) => "failed: {problem}"
+        count => "{count}"
+    }
+}
+
+for text in ["1", "bad", "bad one"] {
+    print(shown(two_parts(text)))
+    print(shown(parts(text)))
+    print(shown(onto(text)))
+    print(shown(items(text)))
+    print(shown(pair(text)))
+    print(shown(mapped(text)))
+    print(counted(setted(text)))
+    print(compared(text) ! "compared" : "failed")
+    print(counted(added(text)))
+    print(counted(joined(text)))
+    print(shown(indexed(text)))
+    print(shown(argument(text)))
+    print(shown(copied(text)))
+    print(shown(replaced(text)))
+    print(counted(appended(text)))
+    print(shown(on_enum(text)))
+    print(shown(on_shape(text)))
+    print(shown(on_field(text)))
+    print(counted(range_fold(text)))
+    print(shown(list_fold(text)))
+    print(shown(defaulted(text)))
+    print(returned(text))
+    print(passed_none(text) ?? "none")
+    print(shown(nested(text)))
+    print(shown(in_branch(text)))
+}

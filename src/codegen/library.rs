@@ -1357,8 +1357,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         _span: Span,
     ) -> Result<Option<Value<'ctx>>> {
         let expression = &arguments[0].value;
-        let function =
-            self.lower_function_value(expression, Some(std::slice::from_ref(element)))?;
+        self.hold_receiver();
+        let function = self.lower_function_value(expression, Some(std::slice::from_ref(element)));
+        self.end_hold();
+        let function = function?;
         if function.ty == CType::Never {
             return Ok(None);
         }
@@ -2018,7 +2020,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         };
         let mut map = self.new_map(&compare_key, value_type.as_ref(), span)?;
         for argument in arguments {
+            self.push_scope();
+            self.hold(map, &ty);
             let item = self.lower(&argument.value)?;
+            self.end_hold();
             if item.ty == CType::Never {
                 self.release(map, &ty)?;
                 return Ok(item);

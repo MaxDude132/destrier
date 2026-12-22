@@ -670,7 +670,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             ExpressionKind::Index { object, index } => {
                 let (list, owned) = self.lower_operand(object)?;
+                self.push_scope();
+                if owned {
+                    self.hold(list.value, &list.ty);
+                }
                 let index = self.lower(index)?;
+                self.end_hold();
                 if list.ty == CType::Never {
                     return Ok(list);
                 }
@@ -836,7 +841,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             let piece = match part {
                 StringPart::Text(text) => self.string_literal(text),
                 StringPart::Interpolation(inner) => {
+                    self.push_scope();
+                    if let Some(previous) = result {
+                        self.hold(previous.into(), &CType::String);
+                    }
                     let value = self.lower(inner)?;
+                    self.end_hold();
                     if value.ty == CType::Never {
                         return Ok(value);
                     }
@@ -925,18 +935,26 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         parts: &[StringPart],
         pieces: &mut Vec<PointerValue<'ctx>>,
     ) -> Result<Option<Value<'ctx>>> {
+        self.push_scope();
+        for piece in pieces.iter() {
+            self.hold((*piece).into(), &CType::String);
+        }
         for part in parts {
-            pieces.push(match part {
+            let piece = match part {
                 StringPart::Text(text) => self.string_literal(text),
                 StringPart::Interpolation(inner) => {
                     let value = self.lower(inner)?;
                     if value.ty == CType::Never {
+                        self.end_hold();
                         return Ok(Some(value));
                     }
                     self.text_of(value, inner.span)?.value.into_pointer_value()
                 }
-            });
+            };
+            self.hold(piece.into(), &CType::String);
+            pieces.push(piece);
         }
+        self.end_hold();
         Ok(None)
     }
 
@@ -1162,11 +1180,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         };
         let mut values = Vec::new();
         let mut element = CType::Never;
+        self.push_scope();
         for item in items {
             let value = self.lower_with_hint(item, hint.as_ref())?;
+            self.hold(value.value, &value.ty);
             element = self.join(&element, &value.ty, item.span)?;
             values.push((value, item.span));
         }
+        self.end_hold();
         // Items of an enum (or shape) expected here are stored as one: a
         // list of `Html<Never>` texts passed where `List<Html<Msg>>` goes.
         if let Some(hint @ CType::Dynamic(_)) = &hint
@@ -1220,7 +1241,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         if first.ty == CType::Never {
             return Ok(first);
         }
+        self.push_scope();
+        self.hold(first.value, &first.ty);
         let second = self.lower(right)?;
+        self.end_hold();
         if second.ty == CType::Never {
             self.discard(first)?;
             return Ok(second);
@@ -1244,7 +1268,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             _ => {}
         }
         let (left_value, left_owned) = self.lower_operand(left)?;
+        self.push_scope();
+        if left_owned {
+            self.hold(left_value.value, &left_value.ty);
+        }
         let (right_value, right_owned) = self.lower_operand(right)?;
+        self.end_hold();
         if left_value.ty == CType::Never || right_value.ty == CType::Never {
             return Ok(Value {
                 value: self.unit_value(),
