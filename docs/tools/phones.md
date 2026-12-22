@@ -65,9 +65,9 @@ On Android the back button (or the back gesture) leaves the app, unless the app 
 
 On Android the notification comes from an alarm, which Android may bring a few minutes late to save the battery, and which is set again when the phone restarts. On the desktop the system's notifications show too: from a Mac app bundle as on iOS, on Linux, Windows and from `dst run` on a Mac when due while the app runs (see [graphics](../library/graphics.md)); in a page it shows while the page is open, through the browser's notifications.
 
-### Haptics, sharing and secrets
+### The phone's features
 
-`haptic`, `share` and `save_secret` reach the phone's haptic engine, its share sheet and its Keychain (iOS) or Keystore (Android): see [The phone's features](../library/device.md). They need no permission.
+`haptic`, `share`, `save_secret`, `position`, `take_photo`, `pick_photo` and `ask_push` reach the phone's haptic engine, its share sheet, its Keychain (iOS) or Keystore (Android), where it is, its camera and push notifications from the app's server: see [The phone's features](../library/device.md). For push notifications, an iOS app's provisioning profile allows them, and an Android app names its Firebase file in `[bundle.android]` (`google_services = "google-services.json"`), which puts Firebase Cloud Messaging's libraries in it. Where the phone is and the camera (on iOS) need the person's leave, and the app says why in `[bundle]`: `location_reason` and `camera_reason`, the sentences iOS shows as it asks. Without one, the app does not declare that permission, and asking fails without bothering the person.
 
 ## Signing
 

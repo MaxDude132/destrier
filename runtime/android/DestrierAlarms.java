@@ -17,7 +17,7 @@ import java.util.Map;
 
 public class DestrierAlarms extends BroadcastReceiver {
     private static final String KEPT = "destrier-notifications";
-    private static final String CHANNEL = "destrier";
+    static final String CHANNEL = "destrier";
 
     static void schedule(Context context, String id, long at, String title, String body) {
         kept(context).edit().putString(id, at + "\n" + title + "\n" + body).apply();

@@ -2,7 +2,8 @@
 // shares them with: they are written under the app's cache, in
 // `shared/<n>/<name>`, and this provider gives them out as
 // content://<application id>.files/<n>/<name>, read only, to the apps the
-// share's intent grants them to.
+// share's intent grants them to. A photo `take_photo` asks the camera app
+// for is the one file that may be written: `shared/capture/<n>.jpg`.
 package org.destrier.app;
 
 import android.content.ContentProvider;
@@ -53,6 +54,28 @@ public class DestrierFiles extends ContentProvider {
             .build();
     }
 
+    // A file for the camera app to write a photo in (`take_photo`).
+    static Uri capture(Context context) throws IOException {
+        File folder = new File(folder(context), "capture");
+        folder.mkdirs();
+        String name = System.currentTimeMillis() + ".jpg";
+        new File(folder, name).createNewFile();
+        return new Uri.Builder()
+            .scheme("content")
+            .authority(context.getPackageName() + ".files")
+            .appendPath("capture")
+            .appendPath(name)
+            .build();
+    }
+
+    // The photo the camera wrote, once read.
+    static void forgetCapture(Context context, Uri uri) {
+        String name = uri.getLastPathSegment();
+        if (name != null && !name.contains("/") && !name.contains("..")) {
+            new File(new File(folder(context), "capture"), name).delete();
+        }
+    }
+
     private static void remove(File file) {
         File[] inside = file.listFiles();
         if (inside != null) {
@@ -84,10 +107,14 @@ public class DestrierFiles extends ContentProvider {
 
     @Override
     public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
-        if (!"r".equals(mode)) {
-            throw new FileNotFoundException("shared files are read only");
+        if ("r".equals(mode)) {
+            return ParcelFileDescriptor.open(file(uri), ParcelFileDescriptor.MODE_READ_ONLY);
         }
-        return ParcelFileDescriptor.open(file(uri), ParcelFileDescriptor.MODE_READ_ONLY);
+        // Only the camera's photo may be written.
+        if ("capture".equals(uri.getPathSegments().get(0))) {
+            return ParcelFileDescriptor.open(file(uri), ParcelFileDescriptor.parseMode(mode));
+        }
+        throw new FileNotFoundException("shared files are read only");
     }
 
     @Override

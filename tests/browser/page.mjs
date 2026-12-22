@@ -168,8 +168,16 @@ class Element extends Node {
     for (let node = other; node; node = node.parentNode) if (node === this) return true;
     return false;
   }
-  // A click, bubbling up from here; whether a listener prevented it.
+  // A click, bubbling up from here; whether a listener prevented it. On
+  // a file input (`take_photo`, `pick_photo`), a photo is chosen at once.
   click() {
+    if (this.tagName === "input" && this.getAttribute("type") === "file") {
+      const camera = this.getAttribute("capture") ?? "none";
+      phoneAsked.push(`photo ${this.getAttribute("accept")} capture ${camera}`);
+      this.files = [new File([new Uint8Array([0xff, 0xd8, 0xff, 0xe0])], "shot.jpg", { type: "image/jpeg" })];
+      this.dispatch("change");
+      return false;
+    }
     const event = {
       target: this,
       button: 0,
@@ -352,6 +360,16 @@ const phoneAsked = [];
 Object.defineProperty(globalThis, "navigator", {
   value: {
     vibrate: (pattern) => phoneAsked.push(`vibrate ${JSON.stringify(pattern)}`),
+    geolocation: {
+      getCurrentPosition(found, failed, options) {
+        phoneAsked.push(`position high accuracy ${options.enableHighAccuracy}`);
+        if (options.enableHighAccuracy) {
+          found({ coords: { latitude: 59.91, longitude: 10.75, accuracy: 20, altitude: null }, timestamp: 1700000000000 });
+        } else {
+          failed({ code: 1, message: "User denied Geolocation" });
+        }
+      },
+    },
     canShare: () => true,
     share: async ({ text, title, files }) => {
       const names = (files ?? []).map((file) => `${file.name} ${file.type} ${file.size}`);

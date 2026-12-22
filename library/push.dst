@@ -1,0 +1,366 @@
+// Push notifications sent by a server to the phones its app runs on:
+// through Apple's push service (APNs) to iPhones and iPads, and through
+// Firebase Cloud Messaging to Android phones.
+//
+//     from push import Pusher, Apple, Notification, google_account
+//
+//     pusher = Pusher(
+//         apple = Apple("ABCDE12345", "KEY1234567", read_file("AuthKey.p8")!, "org.example.app"),
+//         google = google_account(read_file("service-account.json")!)!,
+//     )
+//     pusher.send(token, Notification(title = "Ann answered", body = "See you at 8"))!
+//
+// The app asks for its token with `ask_push` (`graphics` and `ui`) and
+// sends it to the server, which keeps it with the user. A token tells which
+// service it belongs to: `send` picks the service by itself.
+
+from http import Request, Response, HttpError, Client, post
+from json import Json, parse, to_json
+from time import now
+
+// Apple's push service, with a key made in the Apple Developer account
+// (Certificates, Identifiers & Profiles, Keys, with Apple Push
+// Notifications service).
+class Apple {
+    // The team's ID (ten letters and digits).
+    team: String
+    // The key's ID (ten letters and digits).
+    key_id: String
+    // The text of the key's `.p8` file.
+    key: String
+    // The app's bundle ID, as in `[bundle] id`.
+    topic: String
+}
+
+// Firebase Cloud Messaging, with a service account of the Firebase project
+// (Project settings, Service accounts, Generate new private key):
+// `google_account` reads its JSON file.
+class Google {
+    // The project's ID.
+    project: String
+    // The service account's email address.
+    email: String
+    // Its private key, in PEM.
+    key: String
+}
+
+// The service account in a JSON file Firebase gives.
+fun google_account(json: String) -> Google ! SendError {
+    account = match parse(json) {
+        Failure(_) => fail SendError("not a service account's JSON file", none, false)
+        account => account
+    }
+    missing = SendError(
+        "a service account's file has project_id, client_email and private_key",
+        none,
+        false,
+    )
+    project = account.get("project_id").as_text() ?? fail missing
+    email = account.get("client_email").as_text() ?? fail missing
+    key = account.get("private_key").as_text() ?? fail missing
+    Google(project, email, key)
+}
+
+// What a notification shows and carries. With no title and no body, it
+// shows nothing: the app gets its data in `on_push` when it runs.
+class Notification {
+    title: String = ""
+    body: String = ""
+    // Given to the app with it.
+    data: Map<String, String> = Map()
+    // The number on the app's icon, where the phone shows one.
+    badge: Int? = none
+    // Whether the phone plays its sound for it.
+    sound: Bool = true
+    // A newer notification with the same group replaces the one shown.
+    group: String? = none
+}
+
+// Why a notification was not sent. `gone` is true when the token no longer
+// reaches the app (uninstalled, or a token from another app): forget it.
+class SendError {
+    message: String
+    // The service's HTTP status, when it answered.
+    status: Int?
+    gone: Bool
+
+    fun to_string() -> String {
+        self.message
+    }
+}
+
+// Where the services are. Changed only to send to a stand-in in tests.
+class PushServers {
+    apple: String = "https://api.push.apple.com"
+    apple_development: String = "https://api.sandbox.push.apple.com"
+    google: String = "https://fcm.googleapis.com"
+    google_token: String = "https://oauth2.googleapis.com/token"
+}
+
+// Sends notifications through the services it is given.
+class Pusher {
+    apple: Apple? = none
+    google: Google? = none
+    servers: PushServers = PushServers()
+
+    // Sends `notification` to the app whose token is `token`, as the app
+    // got it from `ask_push`.
+    fun send(token: String, notification: Notification) -> Unit ! SendError {
+        if token.starts_with("apple:") {
+            apple = self.apple ?? fail SendError("an Apple token, and no Apple key", none, false)
+            parts = token.split(":")
+            if parts.length() != 3 {
+                fail SendError("not a push token", none, true)
+            }
+            development = parts.get(1) ?? "" == "development"
+            server = if development { self.servers.apple_development } else { self.servers.apple }
+            send_apple(apple, server, parts.get(2) ?? "", notification)!
+        } else if token.starts_with("google:") {
+            google = self.google ?? fail SendError("a Google token, and no service account", none, false)
+            send_google(google, self.servers, token.slice(7, token.length()), notification)!
+        } else {
+            fail SendError("not a push token", none, true)
+        }
+    }
+}
+
+// ----- Apple -------------------------------------------------------------------
+
+private fun send_apple(
+    apple: Apple,
+    server: String,
+    device: String,
+    notification: Notification,
+) -> Unit ! SendError {
+    shows = !notification.title.is_empty() || !notification.body.is_empty()
+    headers = Map(
+        "authorization" -> "bearer {apple_token(apple)!}",
+        "apns-topic" -> apple.topic,
+        "apns-push-type" -> if shows { "alert" } else { "background" },
+        "apns-priority" -> if shows { "10" } else { "5" },
+        "content-type" -> "application/json",
+    )
+    grouped = match notification.group {
+        none => headers
+        group => headers.with("apns-collapse-id", group)
+    }
+    url = "{server}/3/device/{device}"
+    match post(url, apple_payload(notification), headers = grouped) {
+        Failure(error) => {
+            reason = json_of(error.body)
+            why = reason.get("reason").as_text() ?? error.message
+            gone = error.status == 410 || why == "BadDeviceToken" || why == "Unregistered" ||
+                why == "DeviceTokenNotForTopic"
+            fail SendError("Apple: {why}", error.status, gone)
+        }
+        _ => {}
+    }
+}
+
+// The JSON Apple takes: `aps` with what shows, and the data beside it.
+fun apple_payload(notification: Notification) -> String {
+    shows = !notification.title.is_empty() || !notification.body.is_empty()
+    alert = if shows {
+        "\"alert\":\{\"title\":{to_json(notification.title)},\"body\":{to_json(notification.body)}}"
+    } else {
+        "\"content-available\":1"
+    }
+    badge = match notification.badge {
+        none => ""
+        count => ",\"badge\":{count}"
+    }
+    sound = if shows && notification.sound { ",\"sound\":\"default\"" } else { "" }
+    data = notification.data.entries().filter(not_aps).map(json_field).join("")
+    "\{\"aps\":\{{alert}{badge}{sound}}{data}}"
+}
+
+private fun not_aps(entry: Pair<String, String>) -> Bool {
+    entry.first != "aps"
+}
+
+private fun json_field(entry: Pair<String, String>) -> String {
+    ",{to_json(entry.first)}:{to_json(entry.second)}"
+}
+
+// The provider token: a JSON Web Token signed with the key (ES256), kept
+// for 50 minutes, as Apple wants one at most every 20 minutes and refuses
+// those older than an hour.
+private fun apple_token(apple: Apple) -> String ! SendError {
+    name = "push apple {apple.team} {apple.key_id}"
+    match run("kept", [name]) {
+        Failure(_) => {}
+        kept => return kept.get(0) ?? ""
+    }
+    header = base64url("\{\"alg\":\"ES256\",\"kid\":{to_json(apple.key_id)}}")
+    claims = base64url("\{\"iss\":{to_json(apple.team)},\"iat\":{now().unix_seconds()}}")
+    signature = match run("key_sign", [apple.key, "{header}.{claims}"]) {
+        Failure(message) => fail SendError("Apple key: {message}", none, false)
+        signed => signed.get(0) ?? ""
+    }
+    token = "{header}.{claims}.{signature}"
+    keep(name, token, 3000)
+    token
+}
+
+// ----- Google ------------------------------------------------------------------
+
+private fun send_google(
+    google: Google,
+    servers: PushServers,
+    device: String,
+    notification: Notification,
+) -> Unit ! SendError {
+    access = google_access(google, servers)!
+    headers = Map(
+        "authorization" -> "Bearer {access}",
+        "content-type" -> "application/json",
+    )
+    url = "{servers.google}/v1/projects/{google.project}/messages:send"
+    match post(url, google_payload(device, notification), headers = headers) {
+        Failure(error) => {
+            answer = json_of(error.body)
+            problem = answer.get("error")
+            why = problem.get("message").as_text() ?? error.message
+            codes = (problem.get("details").as_array() ?? []).map(error_code)
+            gone = error.status == 404 || codes.contains("UNREGISTERED")
+            fail SendError("Google: {why}", error.status, gone)
+        }
+        _ => {}
+    }
+}
+
+private fun error_code(detail: Json) -> String {
+    detail.get("errorCode").as_text() ?? ""
+}
+
+// The JSON Firebase takes for one phone: a data message, with what shows
+// among the data (`destrier_title`, `destrier_body`...), which the app's
+// Firebase service shows itself (runtime/android/DestrierPush.java): so
+// the app hears of every message, and of the title and body of one tapped.
+fun google_payload(device: String, notification: Notification) -> String {
+    shows = !notification.title.is_empty() || !notification.body.is_empty()
+    shown = if shows {
+        Map("destrier_title" -> notification.title, "destrier_body" -> notification.body)
+    } else {
+        Map()
+    }
+    grouped = match notification.group {
+        none => shown
+        group => shown.with("destrier_group", group)
+    }
+    counted = match notification.badge {
+        none => grouped
+        count => grouped.with("destrier_badge", "{count}")
+    }
+    data = notification.data.entries().fold(counted, with_data)
+    collapse = match notification.group {
+        none => ""
+        group => ",\"collapse_key\":{to_json(group)}"
+    }
+    priority = if shows { "high" } else { "normal" }
+    android = ",\"android\":\{\"priority\":\"{priority}\"{collapse}}"
+    "\{\"message\":\{\"token\":{to_json(device)},\"data\":{to_json(data)}{android}}}"
+}
+
+private fun with_data(data: Map<String, String>, entry: Pair<String, String>) -> Map<String, String> {
+    data.with(entry.first, entry.second)
+}
+
+// An OAuth access token for the service account, from a JSON Web Token
+// signed with its key (RS256), kept until a few minutes before it ends.
+private fun google_access(google: Google, servers: PushServers) -> String ! SendError {
+    name = "push google {google.email}"
+    match run("kept", [name]) {
+        Failure(_) => {}
+        kept => return kept.get(0) ?? ""
+    }
+    time = now().unix_seconds()
+    header = base64url("\{\"alg\":\"RS256\",\"typ\":\"JWT\"}")
+    claims = base64url(
+        "\{\"iss\":{to_json(google.email)},"
+            + "\"scope\":\"https://www.googleapis.com/auth/firebase.messaging\","
+            + "\"aud\":{to_json(servers.google_token)},"
+            + "\"iat\":{time},\"exp\":{time + 3600}}",
+    )
+    signature = match run("key_sign", [google.key, "{header}.{claims}"]) {
+        Failure(message) => fail SendError("Google key: {message}", none, false)
+        signed => signed.get(0) ?? ""
+    }
+    assertion = "{header}.{claims}.{signature}"
+    body = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={assertion}"
+    headers = Map("content-type" -> "application/x-www-form-urlencoded")
+    answered = match post(servers.google_token, body, headers = headers) {
+        Failure(error) => {
+            refused = json_of(error.body)
+            why = refused.get("error_description").as_text() ?? error.message
+            fail SendError("Google sign-in: {why}", error.status, false)
+        }
+        answered => answered
+    }
+    answer = json_of(answered.body)
+    access = answer.get("access_token").as_text() ?? fail SendError(
+        "Google sign-in: no access token",
+        answered.status,
+        false,
+    )
+    lasts = answer.get("expires_in").as_int() ?? 3600
+    keep(name, access, lasts - 300)
+    access
+}
+
+// ----- What the module uses ----------------------------------------------------
+
+private fun base64url(text: String) -> String {
+    match run("base64url", [text]) {
+        Failure(message) => panic("push: {message}")
+        results => results.get(0) ?? ""
+    }
+}
+
+// Keeps a token for `seconds`, for the next notifications.
+private fun keep(name: String, token: String, seconds: Int) {
+    match run("keep", [name, token, "{seconds}"]) {
+        Failure(message) => panic("push: {message}")
+        _ => {}
+    }
+}
+
+// A body read as JSON: `Json.Null` when it is none, not UTF-8 or not JSON.
+private fun json_of(body: Bytes?) -> Json {
+    text = match (body ?? "".to_bytes()).to_text() {
+        Failure(_) => return Json.Null
+        text => text
+    }
+    match parse(text) {
+        Failure(_) => Json.Null
+        json => json
+    }
+}
+
+// Runs an operation of the runtime's security part: arguments and results
+// go as fields.
+private fun run(operation: String, arguments: List<String>) -> List<String> ! String {
+    results = fields(security_run(operation, arguments.map(field).join("")))
+    if results.get(0) ?? "" != "ok" {
+        fail results.get(1) ?? "unknown error"
+    }
+    results.slice(1, results.length())
+}
+
+// A field: its length in characters, `:`, then the text.
+private fun field(text: String) -> String {
+    "{text.length()}:{text}"
+}
+
+private fun fields(text: String) -> List<String> {
+    fun from(rest: String, found: List<String>) -> List<String> {
+        if rest.is_empty() {
+            return found
+        }
+        colon = rest.index_of(":") ?? return found
+        size = rest.slice(0, colon).to_int() ?? return found
+        end = colon + 1 + size
+        from(rest.slice(end, rest.length()), found.append(rest.slice(colon + 1, end)))
+    }
+    from(text, [])
+}

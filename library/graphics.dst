@@ -26,7 +26,8 @@ from browser import Html, Attribute, Handler, Fetched, PickedFile, picked_files
 from browser import SocketEvent, socket_event
 from sound import SoundCommand, perform
 from time import Instant
-from device import Haptic, SharedFile
+from device import Haptic, SharedFile, Position, PositionError, Photo, PhotoError, DeviceProblem
+from device import Push, PushError, located, photographed, push_token, pushed
 
 // ----- Colors and points ---------------------------------------------------------
 
@@ -1367,6 +1368,14 @@ enum Command<M> {
     SaveSecret { key: String, value: String }
     LoadSecret { key: String, done: (String?) -> M }
     RemoveSecret { key: String }
+    // Reads where the phone is and sends `done` of it (see `position`).
+    Locate { precise: Bool, done: (Position ! PositionError) -> M }
+    // Takes a photo (`camera`) or lets the person choose one, and sends
+    // `done` of it (see `take_photo` and `pick_photo`).
+    PickPhoto { camera: Bool, done: (Photo? ! PhotoError) -> M }
+    // Asks for the app's push token and sends `done` of it (see
+    // `ask_push`).
+    AskPush { done: (String ! PushError) -> M }
     // Shakes gamepad `pad` (see `rumble`).
     Rumble { pad: Int, strength: Float, milliseconds: Int }
     // Shows the system's dialog to open files (see `open_files`).
@@ -1518,6 +1527,49 @@ fun load_secret<M>(key: String, done: (String?) -> M) -> Command<M> {
 // Forgets the secret kept under `key`.
 fun remove_secret<M>(key: String) -> Command<M> {
     Command.RemoveSecret(key)
+}
+
+// Reads where the phone is, once, and sends `done` of it: a `Position`, or
+// a `PositionError` saying why there is none. The first time, the system
+// asks the person to allow it (while the app is in use), which an app
+// declares with `location_reason` in `[bundle]`: the sentence iOS shows
+// them. `precise = false` asks for the city block only (faster, less
+// battery; the person may also allow only that). In a page, the browser's
+// geolocation (HTTPS only); on the desktop, `Unavailable`.
+fun position<M>(done: (Position ! PositionError) -> M, precise: Bool = true) -> Command<M> {
+    Command.Locate(precise, done)
+}
+
+// Opens the camera for the person to take a photo, and sends `done` of it:
+// the `Photo` (a JPEG), `none` when they gave up, or a `PhotoError`. iOS
+// asks the person to allow the camera, with `camera_reason` in `[bundle]`
+// as the sentence it shows. In a page, the browser's file input for the
+// camera (phones open it; computers choose a file); on the desktop,
+// `Unavailable`.
+fun take_photo<M>(done: (Photo? ! PhotoError) -> M) -> Command<M> {
+    Command.PickPhoto(true, done)
+}
+
+// Lets the person choose a photo of theirs, and sends `done` of it: the
+// `Photo`, `none` when they gave up, or a `PhotoError`. The system's photo
+// picker, which needs no permission: the app sees only the photo chosen
+// (on iOS as a JPEG; on Android as its file was kept). In a page, the
+// browser's file input for images; on the desktop, a file dialog.
+fun pick_photo<M>(done: (Photo? ! PhotoError) -> M) -> Command<M> {
+    Command.PickPhoto(false, done)
+}
+
+// Asks for the token with which the app's server sends it notifications
+// (the server's `push` module), and sends `done` of it: a text to send to
+// the server, which keeps it with the person. Notifications that come then
+// go to `App.on_push`. The phone asks the person to allow notifications
+// the first time. On iOS through Apple's push service, which the app's
+// provisioning profile must allow (Push Notifications in its App ID); on
+// Android through Firebase Cloud Messaging, with `google_services` in
+// `[bundle.android]`. Elsewhere (the desktop, a page) `Unavailable`. Ask
+// each time the app starts: the token can change.
+fun ask_push<M>(done: (String ! PushError) -> M) -> Command<M> {
+    Command.AskPush(done)
 }
 
 // Shakes gamepad `pad` for `milliseconds`, at `strength` from 0 to 1 (its
@@ -1840,6 +1892,9 @@ class App<S, M> {
     // triggers moved (see `Gamepad`). In a page, the browser tells of a
     // gamepad once one of its buttons was pressed.
     on_gamepad: ((Gamepad) -> M)? = none
+    // A notification from the app's server came (see `ask_push`): while
+    // the app ran, or the person opened the app by tapping it.
+    on_push: ((Push) -> M)? = none
 
     // Opens the window (or, in a page, fills the canvas) and runs the app
     // until it is closed or quits.
@@ -2071,6 +2126,60 @@ class AppTest<S, M> {
         match self.app.on_show {
             none => self
             shown => self.send(shown)
+        }
+    }
+
+    // The app after the first `position` of the last update got `answer`
+    // (unchanged when there is none).
+    fun locate(answer: Position ! PositionError) -> AppTest<S, M> {
+        fun asked(command: Command<M>) -> Bool {
+            match command {
+                Command.Locate { .. } => true
+                _ => false
+            }
+        }
+        match self.run.filter(asked).first() {
+            Command.Locate { done, .. } => self.send(done(answer))
+            _ => self
+        }
+    }
+
+    // The app after the first `ask_push` of the last update got `answer`
+    // (unchanged when there is none).
+    fun push_token(answer: String ! PushError) -> AppTest<S, M> {
+        fun asked(command: Command<M>) -> Bool {
+            match command {
+                Command.AskPush { .. } => true
+                _ => false
+            }
+        }
+        match self.run.filter(asked).first() {
+            Command.AskPush { done } => self.send(done(answer))
+            _ => self
+        }
+    }
+
+    // The app after a notification came (`on_push`; unchanged without it).
+    fun push(push: Push) -> AppTest<S, M> {
+        match self.app.on_push {
+            none => self
+            make => self.send(make(push))
+        }
+    }
+
+    // The app after the first `take_photo` or `pick_photo` of the last
+    // update got `answer` (`none`: the person gave up; unchanged when there
+    // is none).
+    fun photograph(answer: Photo? ! PhotoError) -> AppTest<S, M> {
+        fun asked(command: Command<M>) -> Bool {
+            match command {
+                Command.PickPhoto { .. } => true
+                _ => false
+            }
+        }
+        match self.run.filter(asked).first() {
+            Command.PickPhoto { done, .. } => self.send(done(answer))
+            _ => self
         }
     }
 
@@ -3042,6 +3151,22 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
                 waiting = sofar.running.waiting.with(at, command)
                 Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("load_secret", at, key, ""))
             }
+            // "position number": "1" for a precise one.
+            Command.Locate { precise, .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                asked = request("position", at, if precise { "1" } else { "0" }, "")
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + asked)
+            }
+            // "photo number": "camera" or "library".
+            Command.PickPhoto { camera, .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                asked = request("photo", at, if camera { "camera" } else { "library" }, "")
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + asked)
+            }
+            Command.AskPush { .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                Requests(sofar.running.with(waiting = waiting, next_id = at + 1), sofar.text + request("ask_push", at, "", ""))
+            }
             Command.Notifications { ask, .. } => {
                 waiting = sofar.running.waiting.with(at, command)
                 asked = request(if ask { "ask_notifications" } else { "notifications" }, at, "", "")
@@ -3422,6 +3547,32 @@ private fun react_to<S, M>(running: Running<S, M>, event: String, elsewhere: Boo
             }
             _ => none
         }
+        // "position number 1 latitude longitude accuracy altitude
+        // milliseconds" (altitude empty when unknown), or "position number 0
+        // problem message": what `position` asked for.
+        "position" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.Locate { done, .. } => done(located(lines.skip(2)))
+            _ => none
+        }
+        // "photo number 1 kind name base64", "photo number 2" (given up),
+        // or "photo number 0 problem message": what `take_photo` or
+        // `pick_photo` asked for.
+        "photo" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.PickPhoto { done, .. } => done(photographed(lines.skip(2)))
+            _ => none
+        }
+        // "push_token number 1 token", or "push_token number 0 problem
+        // message": what `ask_push` asked for.
+        "push_token" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.AskPush { done } => done(push_token(lines.skip(2)))
+            _ => none
+        }
+        // "push 0 opened format json": a notification came (see `pushed`
+        // in device.dst).
+        "push" => match app.on_push {
+            none => none
+            make => make(pushed(lines.skip(2)))
+        }
         // "opened_files number" then a line per file (see `picked_files`).
         "opened_files" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
             Command.OpenFiles { done, .. } => done(picked_files(lines.skip(2).join("\n")))
@@ -3561,7 +3712,7 @@ private fun react_to<S, M>(running: Running<S, M>, event: String, elsewhere: Boo
     step = settle(app, sent)
     // A socket waits for its events until it closes.
     socket_closed = kind == "socket" && lines.get(2) ?? "" == "closed"
-    answer = kind == "loaded" || kind == "clock" || kind == "timer" || kind == "persisted" || kind == "notifications" || kind == "opened_files" || kind == "saved_file" || socket_closed
+    answer = kind == "loaded" || kind == "clock" || kind == "timer" || kind == "persisted" || kind == "notifications" || kind == "opened_files" || kind == "saved_file" || kind == "position" || kind == "photo" || kind == "push_token" || socket_closed
     waiting = if answer { running.waiting.without((lines.get(1) ?? "").to_int() ?? -1) } else { running.waiting }
     Running(app, step.state, size, step.run, waiting, running.next_id, running.periods, news.pointing, running.shown, scroll_news.scrolling, windowing)
 }

@@ -1,3 +1,16 @@
 ["t-2", "t-1", "none"]
 Map("token" -> "t-2")
 2
+2
+["at 59.91, 10.75 (20.0 m)"]
+["nowhere: not allowed"]
+["receipt.jpg: image/jpeg, 4 bytes"]
+["gave up"]
+["no photo: no camera"]
+["token apple:development:a1b2"]
+["no token: no push here"]
+["Ann: See you at 8 (room 7, opened true)"]
+[]
+Ann|Hi|Map("n" -> "3", "room" -> "7")|true
+|Just text|Map()|false
+||Map("sync" -> "1")|false

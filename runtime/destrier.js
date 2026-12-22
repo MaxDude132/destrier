@@ -208,6 +208,74 @@ function share(text, title, files) {
   }
 }
 
+// What `ask_push` answers in a page: pages get no push notifications.
+const NO_PUSH = "0\nunavailable\npush notifications come to apps, not pages";
+
+// `position`: the browser's geolocation, answered as the lines after a
+// "position" event's number: "1\nlatitude\nlongitude\naccuracy\naltitude
+// \nmilliseconds", or "0\nproblem\nmessage".
+function locate(precise, answer) {
+  const geolocation = globalThis.navigator?.geolocation;
+  if (!geolocation) {
+    queueMicrotask(() => answer("0\nunavailable\nthis browser cannot tell where it is"));
+    return;
+  }
+  geolocation.getCurrentPosition(
+    ({ coords, timestamp }) =>
+      answer(`1\n${coords.latitude}\n${coords.longitude}\n${coords.accuracy}\n${coords.altitude ?? ""}\n${Math.round(timestamp)}`),
+    (problem) => {
+      // 1: denied, 2: unavailable, 3: timed out.
+      const name = problem.code === 1 ? "denied" : problem.code === 2 ? "unavailable" : "failed";
+      answer(`0\n${name}\n${problem.message || name}`);
+    },
+    { enableHighAccuracy: precise, timeout: 30000, maximumAge: 60000 },
+  );
+}
+
+// `take_photo` and `pick_photo`: a file input for images (for the camera
+// with `capture`), answered as the lines after a "photo" event's number:
+// "1\nkind\nname\nbase64", "2" when given up, or "0\nproblem\nmessage".
+function choosePhoto(camera, answer) {
+  if (typeof document === "undefined" || !document.createElement) {
+    queueMicrotask(() => answer("0\nunavailable\nno page to choose a photo in"));
+    return;
+  }
+  const input = document.createElement("input");
+  input.setAttribute("type", "file");
+  input.setAttribute("accept", "image/*");
+  if (camera) input.setAttribute("capture", "environment");
+  input.setAttribute("style", "display:none");
+  let done = false;
+  const finish = (text) => {
+    if (done) return;
+    done = true;
+    input.remove?.();
+    answer(text);
+  };
+  input.addEventListener("cancel", () => finish("2"));
+  input.addEventListener("change", () => {
+    const file = input.files?.[0];
+    if (!file) {
+      finish("2");
+      return;
+    }
+    file.arrayBuffer().then(
+      (buffer) => {
+        let binary = "";
+        const bytes = new Uint8Array(buffer);
+        for (let at = 0; at < bytes.length; at += 0x8000) {
+          binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+        }
+        const name = (file.name || "photo").replace(/\n/g, " ");
+        finish(`1\n${file.type || "application/octet-stream"}\n${name}\n${btoa(binary)}`);
+      },
+      (problem) => finish(`0\nfailed\n${problem.message || problem}`),
+    );
+  });
+  document.body?.appendChild?.(input);
+  input.click();
+}
+
 // Secrets (`save_secret`): in a page, kept in local storage beside what
 // `save` keeps, under their own prefix (not encrypted: there is nothing in
 // a page to hide them from its own scripts).
@@ -906,6 +974,15 @@ function perform(command, send, replay) {
     }
     case "remove_secret":
       localStorage.removeItem(SECRET + command.key);
+      break;
+    case "position":
+      locate(command.precise, (text) => send(`position ${command.id}\n${text}`));
+      break;
+    case "photo":
+      choosePhoto(command.camera, (text) => send(`photo ${command.id}\n${text}`));
+      break;
+    case "ask_push":
+      queueMicrotask(() => send(`push_token ${command.id}\n${NO_PUSH}`));
       break;
     case "title":
       document.title = command.text;
@@ -2086,6 +2163,18 @@ async function runApp(instance, memory, root, settings) {
         localStorage.setItem(SECRET + key, value);
       } else if (kind === "remove_secret") {
         localStorage.removeItem(SECRET + key);
+      } else if (kind === "position" || kind === "photo") {
+        const answer = (text) => {
+          send(`${kind}\n${number}\n${text}`);
+          requestAnimationFrame(show);
+        };
+        if (kind === "position") locate(key === "1", answer);
+        else choosePhoto(key === "camera", answer);
+      } else if (kind === "ask_push") {
+        queueMicrotask(() => {
+          send(`push_token\n${number}\n${NO_PUSH}`);
+          requestAnimationFrame(show);
+        });
       } else if (kind === "load_secret") {
         const found = localStorage.getItem(SECRET + key);
         queueMicrotask(() => {

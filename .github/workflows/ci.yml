@@ -100,14 +100,14 @@ jobs:
             tests: --test cases --test examples
             android: true
           - group: android runtime
-            tests: --test parallel --test mail --test server --test stores --test storage --test uploads --test oauth --test server_auth --test http --test websocket_client --test log --test testing
+            tests: --test parallel --test mail --test server --test stores --test storage --test uploads --test oauth --test push --test server_auth --test http --test websocket_client --test log --test testing
             android: true
           - group: android sql
             tests: --test sql --test migrations --test admin --test redis
             databases: true
             android: true
           - group: runtime
-            tests: --lib --bins --test parallel --test mail --test bundle --test packages --test server --test examples --test graphics --test stores --test storage --test uploads --test oauth --test server_auth --test sound --test http --test websocket_client --test graph_properties
+            tests: --lib --bins --test parallel --test mail --test bundle --test packages --test server --test examples --test graphics --test stores --test storage --test uploads --test oauth --test push --test server_auth --test sound --test http --test websocket_client --test graph_properties
             graphics: true
     env:
       # The compiler built with light optimisation: the tests compile many
@@ -310,7 +310,7 @@ jobs:
           - group: macos tools
             tests: --test probes --test browser --test lsp --test fix --test format --test log --test profiling
           - group: macos runtime
-            tests: --lib --bins --test parallel --test mail --test bundle --test packages --test server --test examples --test graphics --test stores --test storage --test uploads --test oauth --test server_auth --test sound --test http --test websocket_client --test graph_properties
+            tests: --lib --bins --test parallel --test mail --test bundle --test packages --test server --test examples --test graphics --test stores --test storage --test uploads --test oauth --test push --test server_auth --test sound --test http --test websocket_client --test graph_properties
             graphics: true
           - group: ios simulator
             tests: --test cases
@@ -473,7 +473,7 @@ jobs:
           - group: probes
             tests: --test probes
           - group: runtime
-            tests: --lib --bins --test parallel --test mail --test bundle --test packages --test server --test examples --test graphics --test stores --test storage --test uploads --test oauth --test server_auth --test sound --test http --test websocket_client --test graph_properties
+            tests: --lib --bins --test parallel --test mail --test bundle --test packages --test server --test examples --test graphics --test stores --test storage --test uploads --test oauth --test push --test server_auth --test sound --test http --test websocket_client --test graph_properties
             graphics: true
     env:
       CARGO_PROFILE_DEV_OPT_LEVEL: 1

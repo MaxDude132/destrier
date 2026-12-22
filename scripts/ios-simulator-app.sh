@@ -95,6 +95,24 @@ if ! grep -q "kept secret none" "$documents/secret.txt"; then
     echo "the app did not read its secrets as it started"
     exit 1
 fi
+# `ask_push` is answered: an ad-hoc signed app has no aps-environment, so
+# Apple's service refuses it a token, and the app hears why.
+echo "== push.txt"; cat "$documents/push.txt" || true
+if ! grep -q "push token" "$documents/push.txt"; then
+    echo "the app's ask_push got no answer"
+    exit 1
+fi
+# A notification sent to the simulator while the app is in front. iOS
+# hands it to the app only when notifications are allowed, which the
+# simulator asks the person (no one, here): so this one is only told.
+printf '{"aps": {"alert": {"title": "Ann", "body": "Hi"}}, "room": "7"}' > "$work/push.json"
+xcrun simctl push "$device" org.destrier.tap "$work/push.json" || true
+sleep 3
+if grep -q "pushed Ann|Hi|7|false" "$documents/push.txt"; then
+    echo "the notification reached the app (on_push)"
+else
+    echo "note: the notification did not reach the app (notifications not allowed in the simulator)"
+fi
 xcrun simctl terminate "$device" org.destrier.tap || true
 rm -f "$documents/secret.txt"
 # Started again, it reads the secret it kept in the Keychain as it started.
@@ -108,4 +126,4 @@ if ! grep -q "kept secret started" "$documents/secret.txt"; then
     exit 1
 fi
 xcrun simctl terminate "$device" org.destrier.tap || true
-echo "the app runs in the iOS simulator, draws, and keeps secrets"
+echo "the app runs in the iOS simulator, draws, keeps secrets, and gets an answer to ask_push"
