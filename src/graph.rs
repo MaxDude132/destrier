@@ -484,22 +484,31 @@ pub fn build_split(program: &Program, checked: &Checked, written: ProgramGraph) 
 }
 
 fn build_from(program: &Program, checked: &Checked, settled: Settled) -> ProgramGraph {
-    let mut analyzer = Analyzer::new(program, checked);
-    let readers = settle(&mut analyzer, settled);
-    analyzer.graphs = true;
+    let mut workers = Workers::new(program, checked);
+    let (summaries, readers) = settle(&mut workers, settled);
 
-    let mut functions = Vec::new();
-    for key in analyzer.keys() {
-        let instance = analyzer.generic_instance(key.clone());
-        let (summary, body) = analyzer.analyze(&instance);
-        let (name, parameters) = analyzer.describe(&key);
-        functions.push(FunctionGraph {
-            name,
-            parameters,
-            effects: summary.effects,
-            body,
-        });
-    }
+    let instances: Vec<Instance> = {
+        let analyzer = &workers.analyzers[0];
+        let keys = analyzer.keys().into_iter();
+        keys.map(|key| analyzer.generic_instance(key)).collect()
+    };
+    let analyses = workers.analyze(&instances, &summaries, true);
+    let analyzer = &mut workers.analyzers[0];
+    let mut functions: Vec<FunctionGraph> = instances
+        .iter()
+        .zip(analyses)
+        .map(|(instance, analysis)| {
+            let (name, parameters) = analyzer.describe(&instance.key);
+            FunctionGraph {
+                name,
+                parameters,
+                effects: analysis.summary.effects,
+                body: analysis.body,
+            }
+        })
+        .collect();
+    analyzer.summaries = summaries.clone();
+    analyzer.graphs = true;
     let body = analyzer.analyze_script();
     let mut effects = Targets::new();
     for node in &body.nodes {
@@ -511,20 +520,134 @@ fn build_from(program: &Program, checked: &Checked, settled: Settled) -> Program
         effects,
         body,
     });
-    let pure_calls = analyzer
-        .calls
-        .difference(&analyzer.acting_calls)
-        .copied()
-        .collect();
+    let mut pure_calls = HashSet::default();
+    for analyzer in &mut workers.analyzers {
+        pure_calls.extend(analyzer.calls.drain());
+        analyzer.summaries = Arc::default();
+    }
+    for analyzer in &workers.analyzers {
+        for call in &analyzer.acting_calls {
+            pure_calls.remove(call);
+        }
+    }
     ProgramGraph {
         functions,
         pure_calls,
         settled: Settled {
-            summaries: std::mem::take(&mut analyzer.summaries),
+            summaries: Arc::unwrap_or_clone(summaries),
             readers,
         },
     }
 }
+
+/// What analyzing one copy of a function gave.
+struct Analysis {
+    summary: Summary,
+    /// Whether the summary is not the one known before.
+    changed: bool,
+    body: BlockGraph,
+    /// The copies whose summaries it read, and those of them without one.
+    reads: HashSet<Instance>,
+    wanted: HashSet<Instance>,
+}
+
+/// An analyzer for each core: an app reaches thousands of copies of the
+/// `ui` module's functions, and analyzing them on one core was half of
+/// building the app again after an edit.
+struct Workers<'a> {
+    analyzers: Vec<Analyzer<'a>>,
+}
+
+/// The most threads that analyze, and the fewest copies worth a thread more.
+const MOST_WORKERS: usize = 8;
+const WORTH_A_WORKER: usize = 8;
+
+/// The stack of a thread that analyzes, as deep as the main thread's:
+/// expressions nest.
+const WORKER_STACK: usize = 8 << 20;
+
+impl<'a> Workers<'a> {
+    fn new(program: &'a Program, checked: &'a Checked) -> Workers<'a> {
+        let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+        Workers {
+            analyzers: (0..cores.min(MOST_WORKERS))
+                .map(|_| Analyzer::new(program, checked))
+                .collect(),
+        }
+    }
+
+    /// Analyzes each of `instances`, with what `summaries` says of the
+    /// others: the results, in the same order, are the same whichever
+    /// thread each ran on.
+    fn analyze(
+        &mut self,
+        instances: &[Instance],
+        summaries: &Arc<HashMap<Instance, Arc<Summary>>>,
+        graphs: bool,
+    ) -> Vec<Analysis> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let next = AtomicUsize::new(0);
+        let work = |analyzer: &mut Analyzer| {
+            analyzer.summaries = summaries.clone();
+            analyzer.graphs = graphs;
+            let mut found = Vec::new();
+            loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(instance) = instances.get(index) else {
+                    break;
+                };
+                let (summary, body) = analyzer.analyze(instance);
+                let before = summaries.get(instance);
+                let analysis = Analysis {
+                    changed: before.is_none_or(|before| **before != summary),
+                    summary,
+                    body,
+                    reads: analyzer.reads.take(),
+                    wanted: analyzer.wanted.take(),
+                };
+                found.push((index, analysis));
+            }
+            analyzer.summaries = Arc::default();
+            found
+        };
+        let (first, others) = self.analyzers.split_at_mut(1);
+        let helping = (instances.len() / WORTH_A_WORKER).min(others.len());
+        let others = &mut others[..helping];
+        let mut found = std::thread::scope(|scope| {
+            let threads: Vec<_> = others
+                .iter_mut()
+                .filter_map(|analyzer| {
+                    std::thread::Builder::new()
+                        .stack_size(WORKER_STACK)
+                        .spawn_scoped(scope, || work(analyzer))
+                        .ok()
+                })
+                .collect();
+            let mut found = work(&mut first[0]);
+            for thread in threads {
+                match thread.join() {
+                    Ok(more) => found.extend(more),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+            found
+        });
+        found.sort_unstable_by_key(|(index, _)| *index);
+        found.into_iter().map(|(_, analysis)| analysis).collect()
+    }
+}
+
+/// Every copy's summary, shared by the threads that read them, and who read
+/// each: a copy, or `None` for the top level.
+type Summaries = (
+    Arc<HashMap<Instance, Arc<Summary>>>,
+    HashMap<Instance, HashSet<Option<Instance>>>,
+);
+
+/// The most copies analyzed at a time, each with what the ones before had
+/// found: more leaves more of them to analyze again. It does not depend on
+/// the computer, so that every one finds the same.
+const TOGETHER: usize = 256;
 
 /// Finds every copy's summary. Effects only grow and there are finitely
 /// many targets and copies, so this settles. A copy is analyzed again only
@@ -536,12 +659,10 @@ fn build_from(program: &Program, checked: &Checked, settled: Settled) -> Program
 ///
 /// `before` is what was found of the same program before its statements were
 /// split, or nothing: with it, only the functions with a split statement
-/// start in the queue. Returns who read each summary.
-fn settle(
-    analyzer: &mut Analyzer,
-    before: Settled,
-) -> HashMap<Instance, HashSet<Option<Instance>>> {
+/// start in the queue.
+fn settle(workers: &mut Workers, before: Settled) -> Summaries {
     use std::collections::VecDeque;
+    let analyzer = &workers.analyzers[0];
     let mut queue: VecDeque<Instance> = if before.summaries.is_empty() {
         analyzer
             .keys()
@@ -563,46 +684,54 @@ fn settle(
         changed.sort();
         changed.into()
     };
-    analyzer.summaries = before.summaries;
+    let mut summaries = Arc::new(before.summaries);
     let mut queued: HashSet<Instance> = queue.iter().cloned().collect();
     let mut known: Vec<Instance> = queue.iter().cloned().collect();
     // Who read each copy's summary: a copy, or `None` for the top level.
     let mut readers = before.readers;
     let mut script_stale = true;
+    let mut forget_returns = false;
     let mut analyses = 0usize;
     loop {
-        let reader = match queue.pop_front() {
-            Some(instance) => {
-                queued.remove(&instance);
-                Some(instance)
+        let mut wanted: Vec<Instance> = Vec::new();
+        if queue.is_empty() {
+            if !script_stale {
+                break;
             }
-            None if script_stale => None,
-            None => break,
-        };
-        analyzer.reads.borrow_mut().clear();
-        let changed = match &reader {
-            Some(instance) => {
-                let (summary, _) = analyzer.analyze(instance);
-                let changed = analyzer
-                    .summaries
-                    .get(instance)
-                    .is_none_or(|before| **before != summary);
-                analyzer
-                    .summaries
-                    .insert(instance.clone(), Arc::new(summary));
-                changed
+            script_stale = false;
+            let analyzer = &mut workers.analyzers[0];
+            analyzer.summaries = summaries.clone();
+            analyzer.analyze_script();
+            analyzer.summaries = Arc::default();
+            for read in analyzer.reads.take() {
+                readers.entry(read).or_default().insert(None);
             }
-            None => {
-                script_stale = false;
-                analyzer.analyze_script();
-                false
-            }
-        };
-        for read in analyzer.reads.borrow_mut().drain() {
-            readers.entry(read).or_default().insert(reader.clone());
+            wanted.extend(analyzer.wanted.take());
+            analyses += 1;
         }
-        if changed && let Some(instance) = &reader {
-            for waiting in readers.get(instance).into_iter().flatten() {
+        let batch: Vec<Instance> = queue.drain(..queue.len().min(TOGETHER)).collect();
+        for instance in &batch {
+            queued.remove(instance);
+        }
+        analyses += batch.len();
+        let analyzed = workers.analyze(&batch, &summaries, false);
+        let summaries = Arc::make_mut(&mut summaries);
+        // Every read is noted before any change is passed on: a copy of this
+        // batch may have read the summary another one of it changes.
+        let mut found = Vec::new();
+        for (instance, analysis) in batch.into_iter().zip(analyzed) {
+            for read in analysis.reads {
+                let reader = Some(instance.clone());
+                readers.entry(read).or_default().insert(reader);
+            }
+            wanted.extend(analysis.wanted);
+            if analysis.changed {
+                found.push((instance, analysis.summary));
+            }
+        }
+        for (instance, summary) in found {
+            summaries.insert(instance.clone(), Arc::new(summary));
+            for waiting in readers.get(&instance).into_iter().flatten() {
                 match waiting {
                     Some(copy) => {
                         if queued.insert(copy.clone()) {
@@ -613,18 +742,19 @@ fn settle(
                 }
             }
         }
-        let wanted: Vec<Instance> = analyzer.wanted.borrow_mut().drain().collect();
         for instance in wanted {
-            if !analyzer.summaries.contains_key(&instance) && queued.insert(instance.clone()) {
+            if !summaries.contains_key(&instance) && queued.insert(instance.clone()) {
                 known.push(instance.clone());
                 queue.push_back(instance);
             }
         }
-        analyses += 1;
         // About 50 rounds of every copy: returned values are forgotten,
         // and every copy is analyzed again with them unknown.
-        if analyses == 50 * known.len() && !analyzer.forget_returns {
-            analyzer.forget_returns = true;
+        if analyses >= 50 * known.len() && !forget_returns {
+            forget_returns = true;
+            for analyzer in &mut workers.analyzers {
+                analyzer.forget_returns = true;
+            }
             for instance in &known {
                 if queued.insert(instance.clone()) {
                     queue.push_back(instance.clone());
@@ -637,7 +767,7 @@ fn settle(
             "effect inference did not settle"
         );
     }
-    readers
+    (summaries, readers)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -932,7 +1062,8 @@ struct Analyzer<'a> {
     classes: Vec<&'a Class>,
     class_names: HashMap<&'a str, ClassId>,
     script: Vec<&'a Statement>,
-    summaries: HashMap<Instance, Arc<Summary>>,
+    /// Shared with the analyzers of the other threads (see [`Workers`]).
+    summaries: Arc<HashMap<Instance, Arc<Summary>>>,
     /// Copies asked for that have no summary yet.
     wanted: RefCell<HashSet<Instance>>,
     /// The copies whose summaries the body being analyzed read.
@@ -949,7 +1080,7 @@ struct Analyzer<'a> {
     graphs: bool,
     /// The members of the types asked for, by the type's address (types
     /// stay put in [`Checked`]).
-    members: RefCell<HashMap<*const Type, Option<Arc<crate::types::Members>>>>,
+    members: RefCell<HashMap<usize, Option<Arc<crate::types::Members>>>>,
     // State of the body being analyzed.
     scopes: Vec<HashMap<String, Local>>,
     returns: Option<Abstract>,
@@ -976,7 +1107,7 @@ impl<'a> Analyzer<'a> {
             classes: Vec::new(),
             class_names: HashMap::default(),
             script: Vec::new(),
-            summaries: HashMap::default(),
+            summaries: Arc::default(),
             wanted: RefCell::new(HashSet::default()),
             reads: RefCell::new(HashSet::default()),
             applying: RefCell::new(Vec::new()),
@@ -1919,7 +2050,7 @@ impl<'a> Analyzer<'a> {
     fn members(&self, ty: &'a Type) -> Option<Arc<crate::types::Members>> {
         self.members
             .borrow_mut()
-            .entry(std::ptr::from_ref(ty))
+            .entry(std::ptr::from_ref(ty) as usize)
             .or_insert_with(|| self.checked.types.members(ty).map(Arc::new))
             .clone()
     }

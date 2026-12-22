@@ -8,7 +8,7 @@
 
 use std::cell::RefCell;
 use std::fmt::Write;
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub type ClassId = usize;
 pub type EnumId = usize;
@@ -41,13 +41,13 @@ pub enum Type {
     /// variant has, plus the enum's own methods.
     Enum(EnumId),
     /// A structural type: `{ name: String }`, `Named & Printable`.
-    Shape(Rc<Shape>),
+    Shape(Arc<Shape>),
     /// A named function used as a value, as in `numbers.map(square)`. It has
     /// one method, `call`, with the function's signature.
-    Function(Rc<Signature>),
+    Function(Arc<Signature>),
     /// A type parameter, such as the `T` of `fun first<T>(items: List<T>)
     /// -> T?`. Each call fills it in.
-    Parameter(Rc<TypeParameter>),
+    Parameter(Arc<TypeParameter>),
     /// The literal `none` before it meets an optional type.
     None,
     /// The type of an expression that never produces a value: `return`,
@@ -82,7 +82,7 @@ pub struct Signature {
     pub return_type: Type,
     /// Set when some parameters have default values, which a call may
     /// leave out.
-    pub defaults: Option<Rc<Defaults>>,
+    pub defaults: Option<Arc<Defaults>>,
 }
 
 /// Which declaration's default values a call that leaves arguments out
@@ -119,7 +119,7 @@ pub struct ClassInfo {
     pub fields: Vec<(String, Type)>,
     /// Set when some fields have default values, which a constructor may
     /// leave out. Only on the class as declared, not on its instances.
-    pub defaults: Option<Rc<Defaults>>,
+    pub defaults: Option<Arc<Defaults>>,
     /// Methods with `self`.
     pub methods: Vec<Signature>,
     /// Methods without `self`, called as `Class.method()`.
@@ -130,7 +130,7 @@ pub struct ClassInfo {
     pub enumeration: Option<EnumId>,
     /// The declared type parameters of a generic class: the `T` of
     /// `class Box<T>`. Inside the class, `Box` means `Box<T>`.
-    pub type_parameters: Vec<Rc<TypeParameter>>,
+    pub type_parameters: Vec<Arc<TypeParameter>>,
     /// For a generic class filled in, such as `Box<Int>`: the class it comes
     /// from and its type arguments. Its fields and methods are the template's
     /// with the arguments put in.
@@ -149,7 +149,7 @@ pub struct EnumInfo {
     pub static_methods: Vec<Signature>,
     /// The declared type parameters of a generic enum: the `T` of
     /// `enum Tree<T>`. Its variants take the same parameters.
-    pub type_parameters: Vec<Rc<TypeParameter>>,
+    pub type_parameters: Vec<Arc<TypeParameter>>,
     /// For a generic enum filled in, such as `Tree<Int>`: the enum it comes
     /// from and its type arguments.
     pub instance_of: Option<(EnumId, Vec<Type>)>,
@@ -162,7 +162,7 @@ pub struct EnumInfo {
 pub const SELF_TYPE: &str = "Self";
 
 pub fn self_type() -> Type {
-    Type::Parameter(Rc::new(TypeParameter {
+    Type::Parameter(Arc::new(TypeParameter {
         name: SELF_TYPE.to_string(),
         bound: None,
     }))
@@ -190,7 +190,7 @@ pub fn replace_self(ty: &Type, with: &Type) -> Type {
             Box::new(replace_self(error, with)),
         ),
         Type::Function(signature) => {
-            Type::Function(Rc::new(replace_self_signature(signature, with)))
+            Type::Function(Arc::new(replace_self_signature(signature, with)))
         }
         _ => ty.clone(),
     }
@@ -300,7 +300,7 @@ pub fn float_static(name: &str) -> Option<Signature> {
 /// `pad_start` and `pad_end`: `(width: Int, fill: String = " ")`.
 fn padding(name: &str) -> Signature {
     Signature {
-        defaults: Some(Rc::new(Defaults {
+        defaults: Some(Arc::new(Defaults {
             owner: DefaultsOwner::BuiltIn,
             required: 1,
         })),
@@ -338,7 +338,7 @@ impl Type {
 
     /// The shape `{ fun to_string(self) -> String }`.
     pub fn printable() -> Type {
-        Type::Shape(Rc::new(Shape {
+        Type::Shape(Arc::new(Shape {
             name: Some("Printable".to_string()),
             fields: Vec::new(),
             methods: vec![method("to_string", Type::String)],
@@ -348,7 +348,7 @@ impl Type {
     /// `{ fun to_bytes() -> Bytes }`: what a file or a request body takes,
     /// `String` and `Bytes` alike.
     pub fn body() -> Type {
-        Type::Shape(Rc::new(Shape {
+        Type::Shape(Arc::new(Shape {
             name: Some("Body".to_string()),
             fields: Vec::new(),
             methods: vec![method("to_bytes", Type::Bytes)],
@@ -356,22 +356,26 @@ impl Type {
     }
 }
 
-/// The class table and the operations that need it.
-#[derive(Clone, Default)]
-pub struct Types {
-    pub classes: Vec<ClassInfo>,
-    pub enums: Vec<EnumInfo>,
+thread_local! {
     /// Pairs of classes assumed to fit while checking them, so that recursive
     /// classes are compared without looping forever. A pair found to fit
     /// stays until the outermost comparison ends, since what it rests on is
-    /// still being checked.
-    assumptions: RefCell<Vec<(ClassId, ClassId)>>,
+    /// still being checked. For each thread its own: several compare the
+    /// classes of one program at a time (see `graph.rs`).
+    static ASSUMPTIONS: RefCell<Vec<(ClassId, ClassId)>> = const { RefCell::new(Vec::new()) };
     /// Pairs of classes found not to fit during the outermost comparison:
     /// assuming more never makes a pair fit, so they are known for its whole
     /// length. Two classes of the same shape compared member by member reach
     /// the same pairs over and over (a migration's `User` and the
     /// program's), which without this took exponential time.
-    misfits: RefCell<Vec<(ClassId, ClassId)>>,
+    static MISFITS: RefCell<Vec<(ClassId, ClassId)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The class table and the operations that need it.
+#[derive(Clone, Default)]
+pub struct Types {
+    pub classes: Vec<ClassInfo>,
+    pub enums: Vec<EnumInfo>,
     /// Whether every class's own fields and methods are known, so that a
     /// generic class filled in from now on can copy them at once.
     templates_ready: bool,
@@ -523,7 +527,7 @@ impl Types {
                     method("is_empty", Type::Bool),
                     // `to_int()` reads decimal digits, `to_int(16)` another base.
                     Signature {
-                        defaults: Some(Rc::new(Defaults {
+                        defaults: Some(Arc::new(Defaults {
                             owner: DefaultsOwner::BuiltIn,
                             required: 0,
                         })),
@@ -764,7 +768,7 @@ impl Types {
                 .methods
                 .retain(|method| !shared.iter().any(|other| other.name == method.name));
         }
-        Type::Shape(Rc::new(Shape {
+        Type::Shape(Arc::new(Shape {
             name: None,
             fields: members.fields,
             methods: members.methods,
@@ -775,7 +779,7 @@ impl Types {
     /// variant is known only at run time.
     /// The enum's own methods are left out: they are functions, called
     /// directly rather than through the value's table.
-    pub fn enum_shape(&self, ty: &Type) -> Rc<Shape> {
+    pub fn enum_shape(&self, ty: &Type) -> Arc<Shape> {
         let mut members = self.members(ty).unwrap_or_default();
         if let Some(id) = self.enum_of(ty) {
             let shared = &self.enums[id].methods;
@@ -783,7 +787,7 @@ impl Types {
                 .methods
                 .retain(|method| !shared.iter().any(|other| other.name == method.name));
         }
-        Rc::new(Shape {
+        Arc::new(Shape {
             name: Some(self.display(ty)),
             fields: members.fields,
             methods: members.methods,
@@ -846,7 +850,7 @@ impl Types {
             // A shape fits itself: also what stops `Self` from going round
             // (`equals(other: Self)` read as the shape asks for the shape).
             (Type::Shape(actual_shape), Type::Shape(expected_shape))
-                if Rc::ptr_eq(actual_shape, expected_shape) || actual_shape == expected_shape =>
+                if Arc::ptr_eq(actual_shape, expected_shape) || actual_shape == expected_shape =>
             {
                 true
             }
@@ -895,29 +899,29 @@ impl Types {
                     return true;
                 }
                 let pair = (*actual_id, *expected_id);
-                if self.assumptions.borrow().contains(&pair) {
+                if ASSUMPTIONS.with_borrow(|pairs| pairs.contains(&pair)) {
                     return true;
                 }
-                if self.misfits.borrow().contains(&pair) {
+                if MISFITS.with_borrow(|pairs| pairs.contains(&pair)) {
                     return false;
                 }
-                let start = self.assumptions.borrow().len();
-                self.assumptions.borrow_mut().push(pair);
+                let start = ASSUMPTIONS.with_borrow(Vec::len);
+                ASSUMPTIONS.with_borrow_mut(|pairs| pairs.push(pair));
                 let result = self.has_members(actual, expected);
                 if result {
                     // Kept: it fits as long as the pairs it was assumed
                     // within do, which the comparisons above are checking.
                     if start == 0 {
-                        self.assumptions.borrow_mut().clear();
-                        self.misfits.borrow_mut().clear();
+                        ASSUMPTIONS.with_borrow_mut(|pairs| pairs.clear());
+                        MISFITS.with_borrow_mut(|pairs| pairs.clear());
                     }
                 } else {
                     // The pairs found to fit inside it may have rested on it.
-                    self.assumptions.borrow_mut().truncate(start);
+                    ASSUMPTIONS.with_borrow_mut(|pairs| pairs.truncate(start));
                     if start == 0 {
-                        self.misfits.borrow_mut().clear();
+                        MISFITS.with_borrow_mut(|pairs| pairs.clear());
                     } else {
-                        self.misfits.borrow_mut().push(pair);
+                        MISFITS.with_borrow_mut(|pairs| pairs.push(pair));
                     }
                 }
                 result
@@ -1334,7 +1338,7 @@ impl Types {
     }
 
     /// Every type parameter named in `ty`, once each, in order of appearance.
-    pub fn parameters_in(&self, ty: &Type, out: &mut Vec<Rc<TypeParameter>>) {
+    pub fn parameters_in(&self, ty: &Type, out: &mut Vec<Arc<TypeParameter>>) {
         match ty {
             Type::Parameter(parameter) => {
                 if !out.iter().any(|known| known.name == parameter.name) {
@@ -1380,7 +1384,11 @@ impl Types {
         }
     }
 
-    pub fn parameters_in_signature(&self, signature: &Signature, out: &mut Vec<Rc<TypeParameter>>) {
+    pub fn parameters_in_signature(
+        &self,
+        signature: &Signature,
+        out: &mut Vec<Arc<TypeParameter>>,
+    ) {
         for (_, ty) in &signature.parameters {
             self.parameters_in(ty, out);
         }
@@ -1507,7 +1515,7 @@ impl Types {
                 Box::new(self.substitute(success, bindings)),
                 Box::new(self.substitute(error, bindings)),
             ),
-            Type::Shape(shape) => Type::Shape(Rc::new(Shape {
+            Type::Shape(shape) => Type::Shape(Arc::new(Shape {
                 name: shape.name.clone(),
                 fields: shape
                     .fields
@@ -1521,7 +1529,7 @@ impl Types {
                     .collect(),
             })),
             Type::Function(signature) => {
-                Type::Function(Rc::new(self.substitute_signature(signature, bindings)))
+                Type::Function(Arc::new(self.substitute_signature(signature, bindings)))
             }
             Type::Class(id) => match self.class_arguments(*id) {
                 Some((template, arguments)) => {
@@ -1666,7 +1674,7 @@ impl Types {
     /// when both have it with the same parameters.
     pub fn common_shape(&self, left: &Type, right: &Type) -> Type {
         let (Some(left), Some(right)) = (self.members(left), self.members(right)) else {
-            return Type::Shape(Rc::new(Shape::default()));
+            return Type::Shape(Arc::new(Shape::default()));
         };
         let wider = |first: &Type, second: &Type| {
             if self.fits(first, second) {
@@ -1707,7 +1715,7 @@ impl Types {
                 })
             })
             .collect();
-        Type::Shape(Rc::new(Shape {
+        Type::Shape(Arc::new(Shape {
             name: None,
             fields,
             methods,
@@ -1868,7 +1876,7 @@ mod tests {
     use super::*;
 
     fn shape(fields: &[(&str, Type)]) -> Type {
-        Type::Shape(Rc::new(Shape {
+        Type::Shape(Arc::new(Shape {
             name: None,
             fields: fields
                 .iter()

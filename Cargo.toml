@@ -2,7 +2,7 @@
 name = "destrier"
 version = "1.2.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Compiler for Destrier, a language with implicit dataflow concurrency and structural types"
 publish = false
 

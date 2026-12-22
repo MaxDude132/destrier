@@ -364,7 +364,7 @@ print(Shop.query("SELECT count(*) AS orders FROM \"order\" WHERE total > {10.0}"
 
 You need:
 
-- Rust 1.88 or newer ([rustup.rs](https://rustup.rs)).
+- Rust 1.89 or newer ([rustup.rs](https://rustup.rs)).
 - LLVM 18 with its development files. The compiler uses [inkwell](https://github.com/TheDan64/inkwell) with the `llvm18-1` feature. On Ubuntu or Debian: `sudo apt install llvm-18-dev libpolly-18-dev`. On macOS: `brew install llvm@18`, then `export LLVM_SYS_181_PREFIX=$(brew --prefix llvm@18)`.
 - A C compiler (`cc`, or the one named by `CC`), which compiles the runtime and links programs.
 

@@ -12,7 +12,7 @@ use crate::source::Span;
 use crate::stable::{HashMap, HashSet};
 use crate::syntax::*;
 use crate::types::Signature;
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub fn lift(program: &mut Program, checked: &mut Checked) {
     if !checked.explicit_calls.is_empty() {
@@ -110,7 +110,7 @@ struct Lifted {
 struct Lifter<'a> {
     checked: &'a mut Checked,
     /// Local functions in scope, innermost last.
-    scopes: Vec<HashMap<String, Rc<Lifted>>>,
+    scopes: Vec<HashMap<String, Arc<Lifted>>>,
     /// The lifted functions, in the order their signatures were added to
     /// `checked.functions`.
     lifted: Vec<Function>,
@@ -130,7 +130,7 @@ impl Lifter<'_> {
         span
     }
 
-    fn find(&self, name: &str) -> Option<Rc<Lifted>> {
+    fn find(&self, name: &str) -> Option<Arc<Lifted>> {
         self.scopes
             .iter()
             .rev()
@@ -168,7 +168,7 @@ impl Lifter<'_> {
             count += 1;
         }
         self.names.insert(name.clone());
-        let lifted = Rc::new(Lifted {
+        let lifted = Arc::new(Lifted {
             name: name.clone(),
             captures: info.captures.iter().map(|(name, _)| name.clone()).collect(),
         });
@@ -202,7 +202,7 @@ impl Lifter<'_> {
         function.name.name = name.clone();
         let mut signature_parameters = info.captures.clone();
         signature_parameters.extend(info.signature.parameters.iter().cloned());
-        self.checked.functions.push(Rc::new(Signature {
+        self.checked.functions.push(Arc::new(Signature {
             defaults: None,
             name,
             parameters: signature_parameters,

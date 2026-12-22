@@ -2113,6 +2113,53 @@ print(App(0, view, update).test().click("More").html())
     assert!(printed.contains("20 points"), "{printed}");
 }
 
+/// Builds that start together need the same C runtime: one compiles it and
+/// the others wait, instead of each compiling its own on the same cores.
+#[cfg(unix)]
+#[test]
+fn builds_started_together_compile_the_runtime_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let work = work("together");
+    let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    // The C compiler, writing down each time it compiles.
+    let script = format!(
+        "#!/bin/sh\nfor argument in \"$@\"; do\n    [ \"$argument\" = -c ] && echo compiled >> '{}'\ndone\nexec {compiler} \"$@\"\n",
+        work.join("compiled").display()
+    );
+    let noted = work.join("noted-cc");
+    std::fs::write(&noted, script).unwrap();
+    std::fs::set_permissions(&noted, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let builds: Vec<_> = (0..4)
+        .map(|number| {
+            let source = work.join(format!("program{number}.dst"));
+            std::fs::write(&source, format!("print({number})\n")).unwrap();
+            Command::new(env!("CARGO_BIN_EXE_dst"))
+                .arg("build")
+                .arg("-o")
+                .arg(work.join(format!("program{number}")))
+                .arg(&source)
+                .env("DESTRIER_CACHE", work.join("cache"))
+                .env("CC", &noted)
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for mut build in builds {
+        assert!(build.wait().unwrap().success());
+    }
+    for number in 0..4 {
+        let printed = Command::new(work.join(format!("program{number}")))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&printed.stdout),
+            format!("{number}\n")
+        );
+    }
+    let compiled = std::fs::read_to_string(work.join("compiled")).unwrap();
+    assert_eq!(compiled.lines().count(), 1, "{compiled}");
+}
+
 #[test]
 fn a_server_rebuilt_takes_what_did_not_change_from_the_cache() {
     if !tools() {

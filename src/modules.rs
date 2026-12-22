@@ -25,7 +25,7 @@ use crate::stable::{HashMap, HashSet};
 use crate::syntax::*;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Declarations every program has, written in Destrier. They keep their
 /// plain names, like the entry script's.
@@ -1303,7 +1303,7 @@ fn load_options(
     // The top-level functions of every file that take nothing, by their
     // full names, and the calls of them: one that is a plain value is
     // written as that value (see `constants`).
-    let plain: Rc<HashSet<String>> = Rc::new(
+    let plain: Arc<HashSet<String>> = Arc::new(
         modules
             .iter()
             .flat_map(|module| {
@@ -1316,7 +1316,7 @@ fn load_options(
             })
             .collect(),
     );
-    let plain_calls: Rc<RefCell<HashMap<Span, String>>> = Rc::default();
+    let plain_calls: Arc<RefCell<HashMap<Span, String>>> = Arc::default();
     for (module, names) in modules.into_iter().zip(renames) {
         let mut renamer = Renamer {
             plain: plain.clone(),
@@ -2144,9 +2144,9 @@ fn statement_span(statement: &Statement) -> Span {
 /// and type parameters alone.
 struct Renamer {
     /// The full names of the top-level functions that take nothing.
-    plain: Rc<HashSet<String>>,
+    plain: Arc<HashSet<String>>,
     /// The calls of those, without arguments, by their span.
-    plain_calls: Rc<RefCell<HashMap<Span, String>>>,
+    plain_calls: Arc<RefCell<HashMap<Span, String>>>,
     /// Helpers of local functions that leave arguments out (see
     /// [`crate::defaults`]), declared right after the function, by where
     /// its name starts.
@@ -2174,8 +2174,8 @@ pub fn rename_items(
     calls: HashMap<Span, String>,
 ) {
     let mut renamer = Renamer {
-        plain: Rc::default(),
-        plain_calls: Rc::default(),
+        plain: Arc::default(),
+        plain_calls: Arc::default(),
         names,
         locals: Vec::new(),
         type_parameters: Vec::new(),
@@ -2197,8 +2197,8 @@ pub fn rename_items_with_locals(
     local_helpers: HashMap<usize, Vec<Function>>,
 ) {
     let mut renamer = Renamer {
-        plain: Rc::default(),
-        plain_calls: Rc::default(),
+        plain: Arc::default(),
+        plain_calls: Arc::default(),
         names: HashMap::default(),
         locals: Vec::new(),
         type_parameters: Vec::new(),
@@ -2218,8 +2218,8 @@ pub fn replace_expressions(
     replacements: &HashMap<Span, crate::values::Replacement>,
 ) {
     let mut renamer = Renamer {
-        plain: Rc::default(),
-        plain_calls: Rc::default(),
+        plain: Arc::default(),
+        plain_calls: Arc::default(),
         names: HashMap::default(),
         locals: Vec::new(),
         type_parameters: Vec::new(),
