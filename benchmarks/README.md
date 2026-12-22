@@ -30,6 +30,7 @@ To see where a benchmark spends its time, build it and run it under perf
 | `map_class_keys` | a 20,000-key map whose keys are a class with `equals` and `compare`, updated 500,000 times, then read (spec item 163) |
 | `map_loop` | a `for` over a 300,000-entry map, ten times (the loop walks the tree, spec item 163) |
 | `map_prefix_keys` | 3 million lookups in a 200,000-key map whose keys share a long start (`/api/v2/customers/{n}/orders`), by equal text built apart (spec item 171) |
+| `ui_frames` | a 300-row `ui` app drawn as a window and as a page while it is clicked and scrolled (spec item 289) |
 
 `run.py` prints the median wall time, the median CPU time and the peak
 memory of each, and stops if a program's output changes between runs.

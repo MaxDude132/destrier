@@ -522,7 +522,10 @@ fn optimize_module<'ctx>(
             if report.moved == 0 {
                 break;
             }
-            // Fold the local counts, forward the fields, drop dead objects.
+            // Fold the local counts, forward the fields, drop dead objects,
+            // in the functions where objects moved.
+            // SAFETY: as above.
+            unsafe { crate::escape::set_others_aside(module.as_mut_ptr(), &report) };
             module
                 .run_passes(
                     crate::escape::CLEANUP,
@@ -530,6 +533,8 @@ fn optimize_module<'ctx>(
                     PassBuilderOptions::create(),
                 )
                 .map_err(|error| BuildError::Tool(format!("LLVM optimization failed: {error}")))?;
+            // SAFETY: as above.
+            unsafe { crate::escape::take_others_back(module.as_mut_ptr()) };
         }
     }
     // Counting references inline, once escape.rs has read the calls.
@@ -697,9 +702,13 @@ fn keep_frames(context: &Context, module: &Module) {
     use inkwell::attributes::AttributeLoc;
     for function in module.get_functions() {
         if function.count_basic_blocks() > 0 {
+            // The counting that is called runs in a few instructions, and
+            // would spend a third of them on the pointer.
+            let counting = function.get_name().to_bytes().ends_with(b".called");
+            let frames = if counting { "non-leaf" } else { "all" };
             function.add_attribute(
                 AttributeLoc::Function,
-                context.create_string_attribute("frame-pointer", "all"),
+                context.create_string_attribute("frame-pointer", frames),
             );
         }
     }

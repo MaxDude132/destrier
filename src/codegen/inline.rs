@@ -13,7 +13,7 @@ use inkwell::IntPredicate;
 use inkwell::attributes::{Attribute, AttributeLoc};
 use inkwell::builder::BuilderError;
 use inkwell::module::{Linkage, Module};
-use inkwell::values::FunctionValue;
+use inkwell::values::{BasicValue, CallSiteValue, FunctionValue};
 
 use crate::escape::STACK_OBJECT;
 
@@ -44,7 +44,8 @@ pub fn inline_counting(module: &Module<'_>) -> Result<(), BuilderError> {
         let Some(runtime) = module.get_function(name) else {
             continue;
         };
-        let copy = counting_function(module, runtime, release)?;
+        call_in_interface(module, runtime, release)?;
+        let copy = counting_function(module, runtime, release, true)?;
         runtime.replace_all_uses_with(copy);
         // SAFETY: nothing refers to the declaration any more.
         unsafe { runtime.delete() };
@@ -52,19 +53,164 @@ pub fn inline_counting(module: &Module<'_>) -> Result<(), BuilderError> {
     Ok(())
 }
 
+/// The calling convention of the copies that are called: they keep nearly
+/// every register as it was, so a call costs its caller little more than the
+/// jump (LLVM's `preserve_mostcc`).
+const PRESERVE_MOST: u32 = 14;
+
+/// Makes the code of the library's interface modules (`ui.lower`, a node of
+/// one of its blocks, the drop of one of its classes...) call a copy instead
+/// of having it inlined, after a look at whether there is an object at all:
+/// most fields of a `Style` hold none. Inlined whole, counting makes that
+/// code more than twice as big, and it is most of what LLVM works on for an
+/// app or a page.
+fn call_in_interface<'ctx>(
+    module: &Module<'ctx>,
+    runtime: FunctionValue<'ctx>,
+    release: bool,
+) -> Result<(), BuilderError> {
+    let never = Attribute::get_named_enum_kind_id("noinline");
+    let mut calls = Vec::new();
+    for function in module.get_functions() {
+        let name = function.get_name().to_string_lossy();
+        let name = name.strip_prefix("drop.").unwrap_or(&name);
+        if !crate::modules::is_interface_name(name) {
+            continue;
+        }
+        for block in function.get_basic_blocks() {
+            for instruction in block.get_instructions() {
+                if let Ok(call) = CallSiteValue::try_from(instruction)
+                    && call.get_called_fn_value() == Some(runtime)
+                {
+                    let whole = call.get_enum_attribute(AttributeLoc::Function, never);
+                    calls.push((call, instruction, whole.is_some()));
+                }
+            }
+        }
+    }
+    if calls.is_empty() {
+        return Ok(());
+    }
+    let copy = counting_function(module, runtime, release, false)?;
+    copy.set_call_conventions(PRESERVE_MOST);
+    let context = module.get_context();
+    let checked = module.add_function(
+        if release {
+            "destrier.release.present"
+        } else {
+            "destrier.retain.present"
+        },
+        runtime.get_type(),
+        Some(Linkage::Private),
+    );
+    let inline = Attribute::get_named_enum_kind_id("alwaysinline");
+    checked.add_attribute(
+        AttributeLoc::Function,
+        context.create_enum_attribute(inline, 0),
+    );
+    let object = checked.get_first_param().expect("the object");
+    let builder = context.create_builder();
+    let entry = context.append_basic_block(checked, "entry");
+    let counted = context.append_basic_block(checked, "counted");
+    let done = context.append_basic_block(checked, "done");
+    builder.position_at_end(entry);
+    let null = builder.build_is_null(object.into_pointer_value(), "")?;
+    builder.build_conditional_branch(null, done, counted)?;
+    builder.position_at_end(counted);
+    let call = builder.build_call(copy, &[object.into()], "")?;
+    call.set_call_convention(PRESERVE_MOST);
+    builder.build_unconditional_branch(done)?;
+    builder.position_at_end(done);
+    builder.build_return(None)?;
+    for (call, instruction, whole) in calls {
+        // A count marked `noinline` (a big `Int`'s) goes to the copy itself.
+        let counting = if whole {
+            call.set_call_convention(PRESERVE_MOST);
+            copy
+        } else {
+            checked
+        };
+        // The function called is a call's last operand.
+        let last = instruction.get_num_operands() - 1;
+        instruction.set_operand(last, counting.as_global_value().as_pointer_value());
+    }
+    // LLVM reads a function nothing calls for nothing.
+    if checked
+        .as_global_value()
+        .as_pointer_value()
+        .get_first_use()
+        .is_none()
+    {
+        // SAFETY: nothing refers to it.
+        unsafe { checked.delete() };
+    }
+    Ok(())
+}
+
+/// Ends an object whose count was `before` a last release: the copy of
+/// `destrier_release` that is called leaves it to this function.
+fn ending_function<'ctx>(
+    module: &Module<'ctx>,
+    runtime: FunctionValue<'ctx>,
+) -> Result<FunctionValue<'ctx>, BuilderError> {
+    let context = module.get_context();
+    let pointer = context.ptr_type(inkwell::AddressSpace::default());
+    let i64_type = context.i64_type();
+    let ty = context
+        .void_type()
+        .fn_type(&[pointer.into(), i64_type.into()], false);
+    let function = module.add_function("destrier.release.end", ty, Some(Linkage::Private));
+    function.set_call_conventions(PRESERVE_MOST);
+    let never = Attribute::get_named_enum_kind_id("noinline");
+    function.add_attribute(
+        AttributeLoc::Function,
+        context.create_enum_attribute(never, 0),
+    );
+    let object = function.get_nth_param(0).expect("the object");
+    let before = function
+        .get_nth_param(1)
+        .expect("the count")
+        .into_int_value();
+    let builder = context.create_builder();
+    let entry = context.append_basic_block(function, "entry");
+    let free = context.append_basic_block(function, "free");
+    let stack = context.append_basic_block(function, "stack");
+    builder.position_at_end(entry);
+    let one = i64_type.const_int(1, false);
+    let last = builder.build_int_compare(IntPredicate::EQ, before, one, "")?;
+    builder.build_conditional_branch(last, free, stack)?;
+    for (block, name) in [
+        (free, "destrier_release_last"),
+        (stack, "destrier_drop_stack_object"),
+    ] {
+        builder.position_at_end(block);
+        let ends = module
+            .get_function(name)
+            .unwrap_or_else(|| module.add_function(name, runtime.get_type(), None));
+        builder.build_call(ends, &[object.into()], "")?;
+        builder.build_return(None)?;
+    }
+    Ok(function)
+}
+
+/// The module's own copy of the runtime's function: marked to be inlined,
+/// or never to be.
 fn counting_function<'ctx>(
     module: &Module<'ctx>,
     runtime: FunctionValue<'ctx>,
     release: bool,
+    inlined: bool,
 ) -> Result<FunctionValue<'ctx>, BuilderError> {
     let context = module.get_context();
-    let name = if release {
-        "destrier.release"
-    } else {
-        "destrier.retain"
+    let name = match (release, inlined) {
+        (true, true) => "destrier.release",
+        (false, true) => "destrier.retain",
+        (true, false) => "destrier.release.called",
+        (false, false) => "destrier.retain.called",
     };
     let function = module.add_function(name, runtime.get_type(), Some(Linkage::Private));
-    let inline = Attribute::get_named_enum_kind_id("alwaysinline");
+    let inline =
+        Attribute::get_named_enum_kind_id(if inlined { "alwaysinline" } else { "noinline" });
     function.add_attribute(
         AttributeLoc::Function,
         context.create_enum_attribute(inline, 0),
@@ -160,6 +306,24 @@ fn counting_function<'ctx>(
         let before = builder.build_phi(i64_type, "before")?;
         before.add_incoming(&[(&count, alone_block), (&shared_before, shared_block)]);
         let before = before.as_basic_value().into_int_value();
+        if !inlined {
+            // A tail call of a function of its own, so that this one saves
+            // no register for the calls below.
+            let kept = i64_type.const_int(STACK_OBJECT, false).const_not();
+            let rest = builder.build_and(before, kept, "")?;
+            let last = builder.build_int_compare(IntPredicate::EQ, rest, one, "")?;
+            let end = context.append_basic_block(function, "end");
+            builder.build_conditional_branch(last, end, done)?;
+            builder.position_at_end(end);
+            let ending = ending_function(module, runtime)?;
+            let call = builder.build_call(ending, &[object.into(), before.into()], "")?;
+            call.set_call_convention(PRESERVE_MOST);
+            call.set_tail_call(true);
+            builder.build_return(None)?;
+            builder.position_at_end(done);
+            builder.build_return(None)?;
+            return Ok(function);
+        }
         let last = builder.build_int_compare(IntPredicate::EQ, before, one, "")?;
         let free = context.append_basic_block(function, "free");
         let other = context.append_basic_block(function, "other");

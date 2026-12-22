@@ -122,14 +122,15 @@ pub fn split(program: &Program, checked: &Checked, graph: &ProgramGraph) -> Opti
                 items.extend(statements.into_iter().map(Item::Statement));
             }
             Item::Function(mut function) => {
-                if !written_by_the_compiler(&function.name.name) {
+                if !kept_whole(&function.name.name) {
                     splitter.block(&mut function.body);
                 }
                 items.push(Item::Function(function));
             }
             Item::Class(mut class) => {
+                let interface = crate::modules::is_interface_name(&class.name.name);
                 for method in &mut class.methods {
-                    if !written_by_the_compiler(&method.name.name) {
+                    if !interface && !written_by_the_compiler(&method.name.name) {
                         splitter.block(&mut method.body);
                     }
                 }
@@ -149,6 +150,14 @@ pub fn split(program: &Program, checked: &Checked, graph: &ProgramGraph) -> Opti
         checked,
         gates: splitter.gates,
     })
+}
+
+/// Whether a function's statements are never split: those of the functions
+/// the compiler writes, and of the library modules that draw an interface
+/// ([`crate::modules::is_interface_name`]), which work on one widget at a
+/// time, in steps too short for another thread.
+fn kept_whole(name: &str) -> bool {
+    written_by_the_compiler(name) || crate::modules::is_interface_name(name)
 }
 
 /// Whether a function or method is one the compiler writes (its name has

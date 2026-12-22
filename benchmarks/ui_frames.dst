@@ -1,0 +1,44 @@
+// A widget tree of 300 rows drawn again and again without a screen: what
+// an app does for each message (view, layout, drawing list, HTML).
+from ui import App, Ui, Step, Style, Border, theme, column, row, text, button, divider
+
+enum Msg {
+    Add
+}
+
+class Rows {
+    count: Int = 0
+}
+
+fun view(rows: Rows) -> Ui<Msg> {
+    column(gap = 8, padding = 24) {
+        text("{rows.count} clicks", bold = true)
+        button("Add", on_click = Msg.Add, id = "add")
+        for number in 1..300 {
+            row(gap = 8, padding = 4, style = Style(corner = 4, border = Border(1, theme().outline))) {
+                text("Row {number}", grow = 1)
+                text("{number * rows.count} points", color = theme().muted)
+            }
+        }
+        divider()
+    }
+}
+
+fun update(rows: Rows, message: Msg) -> Step<Rows, Msg> {
+    match message {
+        Msg.Add => Step(rows.with(count = rows.count + 1))
+    }
+}
+
+// Each round is a click: a new view, laid out for a window, then as HTML.
+fun window_round(length: Int, round: Int) -> Int {
+    tested = App(Rows(), view, update).test().window(500.0, 900.0).tap(20.0 + round.to_float(), 60.0)
+    length + tested.text().length()
+}
+
+fun page_round(length: Int, round: Int) -> Int {
+    length + App(Rows(), view, update).test().click("Add").html().length() + round
+}
+
+print((1..5).fold(0, window_round))
+print((1..10).fold(0, page_round))
