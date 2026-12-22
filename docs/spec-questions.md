@@ -2265,3 +2265,8 @@ Build step 5 (the thread pool) needed these.
     - **`dst run`** waits for the program it runs on Ctrl-C, and ends with 130.
     - **Not done:** a way for a program to ask whether it was interrupted (the issue's second idea): nothing needs it once the blocks close.
     - **Tests:** `exit_and_panic_close_what_with_opened` and `a_signal_closes_what_with_opened` in `tests/commands.rs`.
+
+307. **Dark and tinted icons for iOS apps (issue #286).** `icon_dark` and `icon_tinted` in `[bundle.ios]`, beside `icon`, are what iOS 18 and later show on a dark or a tinted home screen. Built on 2026-12-22: each goes in the icon set with its `appearances`, and `actool` compiles the three. A file that is missing, not a PNG or not 1024 pixels square is an error, and so is one of them without an `icon`. No command-line options: they are settings of the project.
+    - **Tests:** in `src/ios_bundle.rs` and `tests/bundle.rs`; the icon set was not tried on a simulator, which needs a Mac.
+
+308. **Rows read together, read twice (issue #282).** The race that the issue suspected was fixed by item 293 (the thread that reads for the others neither shares that work nor takes up other rows). Checked again on 2026-12-22: 800 runs of its case on 2 and 8 threads, one statement each.
