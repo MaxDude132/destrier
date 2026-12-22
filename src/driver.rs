@@ -441,19 +441,6 @@ fn web_machine() -> Result<TargetMachine, BuildError> {
         })
 }
 
-/// Generates and optimizes the module for a program.
-fn optimized_module<'ctx>(
-    context: &'ctx Context,
-    program: &Program,
-    checked: &Checked,
-    source: Option<&SourceMap>,
-    machine: &TargetMachine,
-) -> Result<Module<'ctx>, BuildError> {
-    let module = generated_module(context, program, checked, source, machine)?;
-    optimize_module(context, &module, machine)?;
-    Ok(module)
-}
-
 /// Generates the module for a program, not optimized yet.
 fn generated_module<'ctx>(
     context: &'ctx Context,
@@ -469,8 +456,9 @@ fn generated_module<'ctx>(
         .as_str()
         .to_string_lossy()
         .starts_with("wasm");
-    let module =
-        codegen::generate_for(context, program, checked, source, threads).map_err(program_error)?;
+    let windowless = !threads || PAGE_RENDERER.get();
+    let module = codegen::generate_for(context, program, checked, source, threads, windowless)
+        .map_err(program_error)?;
     if machine
         .get_triple()
         .as_str()
@@ -555,8 +543,15 @@ fn optimize_module<'ctx>(
         )
         .map_err(|error| BuildError::Tool(format!("LLVM optimization failed: {error}")))?;
     // The optimized IR, for looking at what the compiler made.
+    // (A page's two builds, for the browser and its renderer, each write
+    // theirs: the browser's at `<path>.web`.)
     if let Ok(path) = std::env::var("DESTRIER_DUMP_IR") {
-        let _ = module.print_to_file(path);
+        let web = machine
+            .get_triple()
+            .as_str()
+            .to_string_lossy()
+            .starts_with("wasm");
+        let _ = module.print_to_file(if web { format!("{path}.web") } else { path });
     }
     Ok(())
 }
@@ -734,6 +729,30 @@ pub fn build(
     output: &Path,
 ) -> Result<(), BuildError> {
     build_with(program, checked, source, output, &[])
+}
+
+thread_local! {
+    /// Whether the program being built on this thread is a page's renderer
+    /// (see [`build_renderer`]).
+    static PAGE_RENDERER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Compiles a page to the native program that renders its HTML ahead of
+/// the browser (frontend.rs). It only ever runs to print a page's HTML,
+/// so, like the browser's build, it leaves out what shows a `ui` app in a
+/// window: the desktop half of `ui` and the graphics engine under it.
+pub fn build_renderer(
+    program: &Program,
+    checked: &Checked,
+    output: &Path,
+) -> Result<(), BuildError> {
+    PAGE_RENDERER.set(true);
+    // (Without the source files, no function is named after its line: an
+    // edit that only moves lines gives the same code, taken from the
+    // cache.)
+    let built = build(program, checked, None, output);
+    PAGE_RENDERER.set(false);
+    built
 }
 
 /// What the runtime sees of the files a server keeps in the program and
@@ -1049,6 +1068,7 @@ pub fn compile_program(
         triple: machine.get_triple().as_str().to_string_lossy().into_owned(),
         cpu: machine.get_cpu().to_string_lossy().into_owned(),
         features: machine.get_feature_string().to_string_lossy().into_owned(),
+        position_independent: true,
     };
     let cached = |name: &str| cached_file(name);
     let keep = |file: &Path, name: &str| keep_in_cache(file, name);
@@ -2254,23 +2274,43 @@ pub fn build_web(
             call.symbol, call.library
         )));
     }
+    let started = std::time::Instant::now();
     let machine = web_machine()?;
     let context = Context::create();
-    let module = optimized_module(&context, program, checked, None, &machine)?;
+    let module = generated_module(&context, program, checked, None, &machine)?;
+    timed("page: WebAssembly: LLVM code", started);
+    std::fs::create_dir_all(folder).map_err(|error| {
+        BuildError::Tool(format!(
+            "cannot create `{}`: {error}",
+            crate::source::shown_path(folder)
+        ))
+    })?;
+    let wasm = folder.join(format!("{name}.wasm"));
+    // The same code generated before gives the same WebAssembly: after an
+    // edit that changes no code (a comment, a file the page does not use),
+    // it comes from the cache, neither optimized nor linked again.
+    // ([`cache_key`] changes with `dst` itself, so with its runtime.)
+    let kept =
+        (cache_folder().is_some() && std::env::var_os("DESTRIER_DUMP_IR").is_none()).then(|| {
+            let code = optimized_key(&module, &machine).to_le_bytes();
+            format!("page-code-{:016x}.wasm", cache_key(&[&code]))
+        });
+    if let Some(name_kept) = &kept
+        && let Some(found) = cached_file(name_kept)
+        && std::fs::copy(&found, &wasm).is_ok()
+    {
+        timed("page: WebAssembly: from the cache", started);
+        return write_page_files(folder, name, reload, head, !program.page_paths.is_empty());
+    }
+    optimize_module(&context, &module, &machine)?;
+    timed("page: WebAssembly: optimized", started);
     // C's `main(argc, argv)` is `__main_argc_argv` on WebAssembly.
     if let Some(main) = module.get_function("main") {
         main.as_global_value().set_name("__main_argc_argv");
     }
+    name_every_function(&module);
+    apart_from_c_names(&module);
     let work = WorkDirectory::new()?;
-    let object = work.path.join("program.o");
-    machine
-        .write_to_file(&module, FileType::Object, &object)
-        .map_err(|error| {
-            BuildError::Tool(format!("LLVM could not write the object file: {error}"))
-        })?;
-    let write_error =
-        |error: std::io::Error| BuildError::Tool(format!("cannot write the runtime: {error}"));
-    let runtime = work.path.join("runtime.c");
     // An app's page, or a page drawing scenes (graphics `canvas`, text
     // measured), gets the graphics part (its encoder and exports).
     let graphics = [
@@ -2281,31 +2321,122 @@ pub fn build_web(
     ]
     .iter()
     .any(|name| module.get_function(name).is_some());
-    let mut source = RUNTIME.to_string();
     // A page passing sound commands along, or playing sounds: the mixer
     // (`destrier.js` asks it for samples).
     let (sound, sound_player) = sound_uses(&module);
+    let compiler = web_compiler()?;
+    // The runtime is compiled (when the cache does not have it) on a
+    // thread of its own while the page's object code is written, in parts
+    // kept in the cache like a native program's (objects.rs): after an
+    // edit, only the parts whose functions changed are written again.
+    let runtime_folder = work.path.join("runtime");
+    let (written, runtime_object) = std::thread::scope(|scope| {
+        let runtime = scope.spawn(|| {
+            let made = web_runtime(&compiler, &runtime_folder, graphics, sound, sound_player);
+            timed("page: WebAssembly: runtime", started);
+            made
+        });
+        let description = crate::objects::Machine {
+            triple: machine.get_triple().as_str().to_string_lossy().into_owned(),
+            cpu: machine.get_cpu().to_string_lossy().into_owned(),
+            features: machine.get_feature_string().to_string_lossy().into_owned(),
+            position_independent: false,
+        };
+        let cached = |name: &str| cached_file(name);
+        let keep = |file: &Path, name: &str| keep_in_cache(file, name);
+        let written =
+            crate::objects::write(&module, &machine, &description, &work.path, &cached, &keep)
+                .map_err(BuildError::Tool);
+        timed("page: WebAssembly: object files", started);
+        let runtime = runtime.join().unwrap_or_else(|_| {
+            Err(BuildError::Tool(
+                "compiling the runtime stopped unexpectedly".to_string(),
+            ))
+        });
+        (written, runtime)
+    });
+    let written = written?;
+    let runtime_object = runtime_object?;
+    let mut command = Command::new(&compiler);
+    command
+        .arg("--target=wasm32-wasi")
+        .arg("-mexec-model=reactor")
+        .arg("-O2")
+        .arg("-Wl,-z,stack-size=8388608")
+        .arg("-Wl,--strip-debug");
+    if let Ok(sysroot) = std::env::var("DESTRIER_WASI_SYSROOT") {
+        command.arg(format!("--sysroot={sysroot}"));
+    }
+    let result = command
+        .arg("-o")
+        .arg(&wasm)
+        .args(written.iter().map(|part| &part.object))
+        .arg(&runtime_object)
+        .arg("-lm")
+        .output()
+        .map_err(|error| {
+            BuildError::Tool(format!(
+                "cannot run `{compiler}` to link the WebAssembly program: {error}"
+            ))
+        })?;
+    if !result.status.success() {
+        return Err(BuildError::Tool(format!(
+            "linking with `{compiler}` failed:\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        )));
+    }
+    timed("page: WebAssembly: linked", started);
+    if let Some(name_kept) = &kept {
+        keep_in_cache(&wasm, name_kept);
+    }
+    write_page_files(folder, name, reload, head, !program.page_paths.is_empty())
+}
+
+/// Written in parts, a module's own functions are symbols the linker sees
+/// (hidden ones), and WebAssembly links the C library in whole: a function
+/// of the program's main file named like one of C's (`open`, `read`) would
+/// be defined twice. Those functions (the others have a `.` in their name,
+/// which no C name has) get a `.` in front.
+fn apart_from_c_names(module: &Module) {
+    use inkwell::module::Linkage;
+    for function in module.get_functions() {
+        if function.count_basic_blocks() == 0 || function.get_linkage() != Linkage::Internal {
+            continue;
+        }
+        let name = function.get_name().to_string_lossy().into_owned();
+        if !name.contains('.') {
+            function.as_global_value().set_name(&format!(".{name}"));
+        }
+    }
+}
+
+/// Compiles the runtime of a page for the browser in `folder` (or takes it
+/// from the cache), with the parts the page uses.
+fn web_runtime(
+    compiler: &str,
+    folder: &Path,
+    graphics: bool,
+    sound: bool,
+    sound_player: bool,
+) -> Result<PathBuf, BuildError> {
+    let write_error =
+        |error: std::io::Error| BuildError::Tool(format!("cannot write the runtime: {error}"));
+    std::fs::create_dir_all(folder).map_err(write_error)?;
+    let runtime = folder.join("runtime.c");
+    let mut source = RUNTIME.to_string();
     if graphics {
         source.push_str("\n#include \"graphics.c\"\n");
-        write_graphics(&work.path).map_err(write_error)?;
+        write_graphics(folder).map_err(write_error)?;
     }
     if sound {
         source.push_str("\n#include \"sound.c\"\n");
-        std::fs::write(work.path.join("sound.c"), SOUND_RUNTIME).map_err(write_error)?;
+        std::fs::write(folder.join("sound.c"), SOUND_RUNTIME).map_err(write_error)?;
     }
     if sound_player {
-        std::fs::write(work.path.join("stb_vorbis.h"), STB_VORBIS_HEADER).map_err(write_error)?;
+        std::fs::write(folder.join("stb_vorbis.h"), STB_VORBIS_HEADER).map_err(write_error)?;
     }
     std::fs::write(&runtime, &source).map_err(write_error)?;
-    std::fs::write(work.path.join("web.h"), WEB_HEADER).map_err(write_error)?;
-    std::fs::create_dir_all(folder).map_err(|error| {
-        BuildError::Tool(format!(
-            "cannot create `{}`: {error}",
-            crate::source::shown_path(folder)
-        ))
-    })?;
-    let wasm = folder.join(format!("{name}.wasm"));
-    let compiler = web_compiler()?;
+    std::fs::write(folder.join("web.h"), WEB_HEADER).map_err(write_error)?;
     let mut flags: Vec<std::ffi::OsString> = vec![
         "--target=wasm32-wasi".into(),
         "-O2".into(),
@@ -2324,36 +2455,7 @@ pub fn build_web(
     if sound_player {
         flags.push("-DDESTRIER_SOUND_PLAYER".into());
     }
-    let runtime_object = compiled_runtime(&compiler, &flags, &source, &work.path, false)?;
-    let mut command = Command::new(&compiler);
-    command
-        .arg("--target=wasm32-wasi")
-        .arg("-mexec-model=reactor")
-        .arg("-O2")
-        .arg("-Wl,-z,stack-size=8388608")
-        .arg("-Wl,--strip-debug");
-    if let Ok(sysroot) = std::env::var("DESTRIER_WASI_SYSROOT") {
-        command.arg(format!("--sysroot={sysroot}"));
-    }
-    let result = command
-        .arg("-o")
-        .arg(&wasm)
-        .arg(&object)
-        .arg(&runtime_object)
-        .arg("-lm")
-        .output()
-        .map_err(|error| {
-            BuildError::Tool(format!(
-                "cannot run `{compiler}` to link the WebAssembly program: {error}"
-            ))
-        })?;
-    if !result.status.success() {
-        return Err(BuildError::Tool(format!(
-            "linking with `{compiler}` failed:\n{}",
-            String::from_utf8_lossy(&result.stderr)
-        )));
-    }
-    write_page_files(folder, name, reload, head, !program.page_paths.is_empty())
+    compiled_runtime(compiler, &flags, &source, folder, false)
 }
 
 /// The files beside a page's `<name>.wasm`: its script and HTML (and

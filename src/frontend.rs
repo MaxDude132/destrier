@@ -457,7 +457,7 @@ fn native_renderer(path: &str, output: &Path) -> Result<(), String> {
         return Err(render_all(&diagnostics, &sources));
     }
     lift::lift(&mut program, &mut checked);
-    driver::build(&program, &checked, Some(&sources), output).map_err(|error| match error {
+    driver::build_renderer(&program, &checked, output).map_err(|error| match error {
         BuildError::Program(diagnostic) => render_all(&[diagnostic], &sources),
         BuildError::Tool(message) => format!("error: {message}\n"),
     })
