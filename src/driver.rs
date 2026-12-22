@@ -475,6 +475,50 @@ fn generated_module<'ctx>(
     Ok(module)
 }
 
+/// The generated module, optimized: in sides on several threads when it has
+/// a good deal of the library's interface code (sides.rs), whole otherwise.
+fn optimized_module<'ctx>(
+    context: &'ctx Context,
+    module: Module<'ctx>,
+    machine: &TargetMachine,
+    description: &crate::objects::Machine,
+) -> Result<Module<'ctx>, BuildError> {
+    let threads = std::thread::available_parallelism().map_or(1, |count| count.get());
+    let dumped = std::env::var_os("DESTRIER_DUMP_IR").is_some();
+    if threads >= 2 && !dumped && crate::probes::mode().is_none() {
+        let settings = code_key(&[], machine);
+        let key = |code: &[u8]| {
+            let mut key = Fnv::new();
+            key.add(&settings.to_le_bytes());
+            key.add(code);
+            key.finish()
+        };
+        let optimize = crate::sides::optimizing(|context, side| {
+            let machine = crate::objects::target_machine(description)?;
+            optimize_module(context, side, &machine).map_err(|error| match error {
+                BuildError::Tool(message) => message,
+                BuildError::Program(diagnostic) => diagnostic.message,
+            })
+        });
+        let folder = WorkDirectory::new()?;
+        let cached = |name: &str| cached_file(name);
+        let keep = |code: &[u8], name: &str| {
+            let file = folder.path.join(name);
+            if std::fs::write(&file, code).is_ok() {
+                keep_in_cache(&file, name);
+            }
+        };
+        if let Some(joined) =
+            crate::sides::optimize(context, &module, &optimize, &key, &cached, &keep)
+                .map_err(BuildError::Tool)?
+        {
+            return Ok(joined);
+        }
+    }
+    optimize_module(context, &module, machine)?;
+    Ok(module)
+}
+
 /// Optimizes a generated module: LLVM's passes, objects on the stack
 /// (escape.rs) and counting inline. What it does depends only on the module,
 /// the target machine, LLVM, the settings read in [`optimized_key`] and the
@@ -565,11 +609,12 @@ fn optimize_module<'ctx>(
 /// optimization ([`optimize_module`], escape.rs, inline.rs) and the parts
 /// (objects.rs). It is part of [`optimized_key`], so that a change to any of
 /// it makes new objects.
-const PIPELINE_SOURCES: [&[u8]; 4] = [
+const PIPELINE_SOURCES: [&[u8]; 5] = [
     include_bytes!("driver.rs"),
     include_bytes!("escape.rs"),
     include_bytes!("codegen/inline.rs"),
     include_bytes!("objects.rs"),
+    include_bytes!("sides.rs"),
 ];
 
 /// The cache key of the objects made from a generated, not yet optimized
@@ -579,6 +624,11 @@ const PIPELINE_SOURCES: [&[u8]; 4] = [
 /// code for a program, the program's objects come from the cache without
 /// optimizing it again.
 fn optimized_key(module: &Module, machine: &TargetMachine) -> u64 {
+    code_key(module.write_bitcode_to_memory().as_slice(), machine)
+}
+
+/// [`optimized_key`] for a module's bitcode.
+fn code_key(code: &[u8], machine: &TargetMachine) -> u64 {
     let mut key = Fnv::new();
     key.add(b"optimized");
     for source in PIPELINE_SOURCES {
@@ -607,7 +657,7 @@ fn optimized_key(module: &Module, machine: &TargetMachine) -> u64 {
     } else {
         b"stack"
     });
-    key.add(module.write_bitcode_to_memory().as_slice());
+    key.add(code);
     key.finish()
 }
 
@@ -1065,7 +1115,13 @@ pub fn compile_program(
             runtime: std::sync::Mutex::new(runtime),
         });
     }
-    optimize_module(&context, &module, &machine)?;
+    let description = crate::objects::Machine {
+        triple: machine.get_triple().as_str().to_string_lossy().into_owned(),
+        cpu: machine.get_cpu().to_string_lossy().into_owned(),
+        features: machine.get_feature_string().to_string_lossy().into_owned(),
+        position_independent: true,
+    };
+    let module = optimized_module(&context, module, &machine, &description)?;
     timed("program: LLVM code and optimization", started);
     if keep_frame_pointers() {
         keep_frames(&context, &module);
@@ -1073,12 +1129,6 @@ pub fn compile_program(
     name_every_function(&module);
     let uses = Uses::of(&module);
     let runtime = StartedRuntime::start(uses, frontend, &work);
-    let description = crate::objects::Machine {
-        triple: machine.get_triple().as_str().to_string_lossy().into_owned(),
-        cpu: machine.get_cpu().to_string_lossy().into_owned(),
-        features: machine.get_feature_string().to_string_lossy().into_owned(),
-        position_independent: true,
-    };
     let cached = |name: &str| cached_file(name);
     let keep = |file: &Path, name: &str| keep_in_cache(file, name);
     let written =
@@ -1989,13 +2039,14 @@ fn prune_cache(folder: &Path) {
     };
     let month = std::time::Duration::from_secs(30 * 24 * 60 * 60);
     // `program-optimized-` before `program-`, which it starts with.
-    const KINDS: [&str; 6] = [
+    const KINDS: [&str; 7] = [
         "runtime-",
         "admin-",
         "page-",
         "program-optimized-",
         "program-",
         "part-",
+        "side-",
     ];
     // Per kind, the files left with when they were last used.
     let mut kept: Vec<Vec<(std::time::SystemTime, PathBuf)>> = vec![Vec::new(); KINDS.len()];
@@ -2019,7 +2070,7 @@ fn prune_cache(folder: &Path) {
     for (kind, mut files) in kept.into_iter().enumerate() {
         // A program's objects are many parts (objects.rs): a few edits'
         // worth of them.
-        let most = cache_files(KINDS[kind] == "part-");
+        let most = cache_files(matches!(KINDS[kind], "part-" | "side-"));
         if files.len() > most {
             files.sort_by_key(|file| std::cmp::Reverse(file.0));
             for (_, path) in &files[most..] {
@@ -2311,7 +2362,13 @@ pub fn build_web(
         timed("page: WebAssembly: from the cache", started);
         return write_page_files(folder, name, reload, head, !program.page_paths.is_empty());
     }
-    optimize_module(&context, &module, &machine)?;
+    let description = crate::objects::Machine {
+        triple: machine.get_triple().as_str().to_string_lossy().into_owned(),
+        cpu: machine.get_cpu().to_string_lossy().into_owned(),
+        features: machine.get_feature_string().to_string_lossy().into_owned(),
+        position_independent: false,
+    };
+    let module = optimized_module(&context, module, &machine, &description)?;
     timed("page: WebAssembly: optimized", started);
     // C's `main(argc, argv)` is `__main_argc_argv` on WebAssembly.
     if let Some(main) = module.get_function("main") {
@@ -2344,12 +2401,6 @@ pub fn build_web(
             timed("page: WebAssembly: runtime", started);
             made
         });
-        let description = crate::objects::Machine {
-            triple: machine.get_triple().as_str().to_string_lossy().into_owned(),
-            cpu: machine.get_cpu().to_string_lossy().into_owned(),
-            features: machine.get_feature_string().to_string_lossy().into_owned(),
-            position_independent: false,
-        };
         let cached = |name: &str| cached_file(name);
         let keep = |file: &Path, name: &str| keep_in_cache(file, name);
         let written =

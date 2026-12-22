@@ -50,6 +50,7 @@ pub mod probes;
 pub mod redis;
 pub mod regex;
 pub mod server;
+pub mod sides;
 pub mod source;
 pub mod sql;
 pub mod stable;

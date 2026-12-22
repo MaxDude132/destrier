@@ -2199,3 +2199,10 @@ Build step 5 (the thread pool) needed these.
     - **The tests:** the programs of the documentation run on one worker per core, and a stress test's program that waits runs with its four thread counts side by side.
     - **Measured** (4 cores): `benchmarks/list_loops.dst` 0.79 s to 0.39 s on 1 thread and 3.17 s to 0.45 s on 4; `map_small_unshared` 0.35 s to 0.12 s on 4 threads.
     - **Tests:** `tests/cases/run/parallel_fold.dst`, `tests/cases/run/lent_items.dst`.
+
+292. **Building again after an edit optimizes only what changed.** The third of the five rounds of item 289. No program behaves differently. My calls (`src/sides.rs`):
+    - **The library's big modules are optimized apart from the program's own code**: the interface modules (`ui`, `graphics`, `browser`, `device`, `admin`) and those a server is built on (`server`, `sql`, `http`, `storage`, `mail`, `oauth`, `log`, `redis`, `push`). LLVM optimized the whole program on one thread, and nearly all of it was the library's, the same after each edit. It is now cut into up to five sides, optimized on several threads and kept in the cache, then joined back into one module.
+    - **Small functions are copied** (60 instructions at most) into the sides that call them, to be inlined there, so programs are as fast as before.
+    - **When:** with more than one core and 10,000 instructions or more of those modules; not with the debugger or coverage. `DESTRIER_OPTIMIZE_WHOLE=1` optimizes in one piece, to compare.
+    - **Measured** (4 cores): after an edit, `counter.dst` builds in 2.9 s instead of 6.1 s, and `benchmarks/server/app.dst` in 2.4 s instead of 3.5 s. Drawing (`benchmarks/ui_frames.dst`) and the server's scenarios take the same time as before.
+    - **Tests:** every program of the tests that uses these modules (`tests/cases/run/ui_*.dst`), and `an_app_edited_optimizes_its_own_code_only` (`tests/browser.rs`).

@@ -2067,6 +2067,53 @@ fn cached(cache: &Path, kind: &str) -> usize {
 }
 
 #[test]
+fn an_app_edited_optimizes_its_own_code_only() {
+    if std::thread::available_parallelism().map_or(1, |cores| cores.get()) < 2 {
+        return;
+    }
+    let work = work("sides");
+    let cache = work.join("cache");
+    let program = r#"from ui import App, Ui, Step, column, text, button
+
+enum Msg {
+    More
+}
+
+fun view(count: Int) -> Ui<Msg> {
+    column {
+        text("{count} clicks")
+        button("More", on_click = Msg.More)
+    }
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    match message {
+        Msg.More => Step(count + 1)
+    }
+}
+
+print(App(0, view, update).test().click("More").html())
+"#;
+    std::fs::write(work.join("app.dst"), program).unwrap();
+    build_cached(&work, "app.dst", &cache);
+    let first = cached(&cache, "side-");
+    assert!(first >= 2, "{first} sides");
+    std::fs::write(
+        work.join("app.dst"),
+        program
+            .replace("count + 1", "count + 20")
+            .replace("clicks", "points"),
+    )
+    .unwrap();
+    build_cached(&work, "app.dst", &cache);
+    let sides = cached(&cache, "side-");
+    assert!(sides < 2 * first, "{sides} sides, {first} before the edit");
+    let printed = Command::new(work.join("app")).output().unwrap();
+    let printed = String::from_utf8_lossy(&printed.stdout).into_owned();
+    assert!(printed.contains("20 points"), "{printed}");
+}
+
+#[test]
 fn a_server_rebuilt_takes_what_did_not_change_from_the_cache() {
     if !tools() {
         return;
