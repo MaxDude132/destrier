@@ -1,0 +1,27 @@
+// In a list block, what a `for` goes through and what an `if` or a `match`
+// asks about are not items of the list: their strings stay strings.
+from ui import App, Step, Ui, column, text
+
+fun names(style: String) -> Ui<Int> {
+    column {
+        for name in ["Verse", "Chorus"] { text(name.lowercase()) }
+        for name in ["Bridge", "Outro"] {
+            name
+            text(name.uppercase())
+        }
+        if [style] == ["jazz"] { "swing" } else { "straight" }
+        match [style] {
+            all => text(all.join("-"))
+        }
+    }
+}
+
+fun update(count: Int, message: Int) -> Step<Int, Int> {
+    Step(message)
+}
+
+fun view(count: Int) -> Ui<Int> {
+    names("jazz")
+}
+
+print(App(0, view, update).test().ui_text())

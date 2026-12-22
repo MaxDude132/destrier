@@ -734,7 +734,12 @@ fn run_with(mut arguments: Vec<String>) -> ExitCode {
                         ExitCode::FAILURE
                     })?;
             files.extend(admin);
-            Ok(files)
+            // (`dst dev` rebuilds on each save, for one browser.)
+            Ok(if reload.is_some() {
+                files
+            } else {
+                destrier::frontend::with_packed(files)
+            })
         };
 
     if command == "migrate" {

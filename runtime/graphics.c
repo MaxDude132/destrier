@@ -2842,6 +2842,8 @@ static void graphics_model(GraphicsScene3 *scene, const double matrix[16], const
 #define GRAPHICS_GLYPH_SPREAD (128.0 / GRAPHICS_GLYPH_PADDING)
 
 // A font read once and kept, known by its bytes (the default font has none).
+#define GRAPHICS_KNOWN_CHARACTERS 0x250
+
 typedef struct GraphicsFont {
     const String *bytes;  // NULL for the default font
     int64_t length;
@@ -2849,6 +2851,9 @@ typedef struct GraphicsFont {
     bool ok;
     stbtt_fontinfo info;
     double units_per_em, ascent, descent;  // in font units
+    // The glyphs of the first characters (most text's), found once: one more
+    // than the glyph, 0 when not looked for yet.
+    int32_t glyphs[GRAPHICS_KNOWN_CHARACTERS];
 } GraphicsFont;
 
 static struct {
@@ -3106,6 +3111,16 @@ static int32_t graphics_next_character(const char *text, int64_t length, int64_t
 // How far `glyph` moves the pen after the glyph `before` (0 for none), in
 // font units, kerning included; for crisp text (`crisp`, its pixels per
 // font unit, above 0), rounded to whole pixels.
+static int32_t graphics_glyph_of(GraphicsFont *font, int32_t character) {
+    if (character < 0 || character >= GRAPHICS_KNOWN_CHARACTERS) {
+        return stbtt_FindGlyphIndex(&font->info, character);
+    }
+    if (font->glyphs[character] == 0) {
+        font->glyphs[character] = stbtt_FindGlyphIndex(&font->info, character) + 1;
+    }
+    return font->glyphs[character] - 1;
+}
+
 static double graphics_advance(GraphicsFont *font, int32_t before, int32_t glyph, double crisp) {
     int advance = 0, bearing = 0;
     stbtt_GetGlyphHMetrics(&font->info, glyph, &advance, &bearing);
@@ -3125,7 +3140,7 @@ static double graphics_run_width(GraphicsFont *font, const char *text, int64_t s
     double width = 0;
     int32_t before = 0;
     for (int64_t at = start; at < end;) {
-        int32_t glyph = stbtt_FindGlyphIndex(&font->info, graphics_next_character(text, end, &at));
+        int32_t glyph = graphics_glyph_of(font, graphics_next_character(text, end, &at));
         width += graphics_advance(font, before, glyph, crisp) + spacing;
         before = glyph;
     }
@@ -3176,7 +3191,7 @@ static size_t graphics_layout(GraphicsFont *font, const char *text, int64_t leng
             while (at < end) {
                 int64_t here = at;
                 int32_t character = graphics_next_character(text, end, &at);
-                int32_t glyph = stbtt_FindGlyphIndex(&font->info, character);
+                int32_t glyph = graphics_glyph_of(font, character);
                 width += graphics_advance(font, before, glyph, crisp) + spacing;
                 before = glyph;
                 if (character == ' ') {
@@ -3273,8 +3288,8 @@ static void graphics_text_walk(const GraphicsText *given, GraphicsGlyphAt glyph_
             }
             int32_t before = 0;
             for (int64_t at = line->start; at < line->end;) {
-                int32_t glyph = stbtt_FindGlyphIndex(
-                    &font->info, graphics_next_character(text->text, line->end, &at));
+                int32_t glyph = graphics_glyph_of(
+                    font, graphics_next_character(text->text, line->end, &at));
                 if (text->crisp) {
                     const GraphicsGlyph *placed =
                         graphics_no_images ? NULL
@@ -3485,6 +3500,20 @@ static void graphics_glyph_crisp_3d(void *context, const GraphicsGlyph *glyph,
     }
 }
 
+typedef struct GraphicsMeasured {
+    uint64_t hash;  // 0 for none
+    double width, height;
+} GraphicsMeasured;
+
+#define GRAPHICS_MEASURED 4096
+
+static GraphicsMeasured graphics_measured[GRAPHICS_MEASURED];
+
+static uint64_t graphics_mix(uint64_t hash, uint64_t bits) {
+    hash = (hash ^ bits) * 0x9e3779b97f4a7c15u;
+    return hash ^ (hash >> 32);
+}
+
 // The size of text (`graphics_measure` in Destrier): its width (`part` 0,
 // a small Int) or height (1), in the units of `size`, with `font` (empty for the
 // default font), wrapped at `width` when it is above 0; `part` 2 and 3 for
@@ -3506,10 +3535,33 @@ double destrier_graphics_measure(String *text, String *font_bytes, double size, 
         .length = text->length,
         .crisp = part >= 2,
     };
-    double measured_width = 0, measured_height = 0;
-    graphics_text_walk(&text_of, NULL, NULL, &measured_width, &measured_height);
+    // The same text is measured again and again (a layout for each update of
+    // a window): the last sizes are kept, by a hash of all that makes them.
+    const double makes[] = {number, text_of.size, width, line_height, spacing, text_of.crisp,
+                            (double)text->length};
+    uint64_t hash = 1469598103934665603u;
+    for (size_t index = 0; index < sizeof makes / sizeof *makes; index++) {
+        uint64_t bits;
+        memcpy(&bits, &makes[index], sizeof bits);
+        hash = graphics_mix(hash, bits);
+    }
+    int64_t at = 0;
+    for (; at + 8 <= text->length; at += 8) {
+        uint64_t bits;
+        memcpy(&bits, text->bytes + at, sizeof bits);
+        hash = graphics_mix(hash, bits);
+    }
+    uint64_t rest = 0;
+    memcpy(&rest, text->bytes + at, (size_t)(text->length - at));
+    hash = graphics_mix(hash, rest) | 1;
+    GraphicsMeasured *kept = &graphics_measured[(hash >> 32) % GRAPHICS_MEASURED];
+    if (kept->hash != hash) {
+        kept->hash = hash;
+        graphics_text_walk(&text_of, NULL, NULL, &kept->width, &kept->height);
+    }
+    double measured = part % 2 == 0 ? kept->width : kept->height;
     GRAPHICS_SHARED_UNLOCK();
-    return part % 2 == 0 ? measured_width : measured_height;
+    return measured;
 }
 
 // ----- Soft shadows ----------------------------------------------------------------
@@ -4612,26 +4664,131 @@ int64_t destrier_graphics_pick(List *list, List *files, double width, double hei
     return found >= 0 ? found : -1;
 }
 
+// The frame a page's drawing shows, and the one encoded last, each as a
+// number telling frames apart (0 for none).
+static double graphics_known = 0;
+static double graphics_drawn = 0;
+
+// Tells frames apart: by their numbers, their size, their files (one in the
+// atlas is kept while it is there, so its address names it) and the atlas
+// their places are in.
+static uint64_t graphics_frame_hash(const List *list, const List *files, double width,
+                                    double height) {
+    uint64_t hash = 1469598103934665603u ^ (uint64_t)(uint32_t)graphics_atlas.generation;
+    const uint64_t *numbers = (const uint64_t *)list->data;
+    for (int64_t index = 0; index < list->length; index++) {
+        hash = (hash ^ numbers[index]) * 1099511628211u;
+        hash ^= hash >> 29;
+    }
+    for (int64_t index = 0; index < files->length; index++) {
+        const String *file = ((String **)files->data)[index];
+        hash = (hash ^ (uint64_t)(uintptr_t)file) * 1099511628211u;
+        hash = (hash ^ (uint64_t)file->length) * 1099511628211u;
+        hash ^= hash >> 29;
+    }
+    uint64_t sides[2];
+    memcpy(&sides[0], &width, sizeof width);
+    memcpy(&sides[1], &height, sizeof height);
+    for (int side = 0; side < 2; side++) {
+        hash = (hash ^ sides[side]) * 1099511628211u;
+        hash ^= hash >> 29;
+    }
+    return hash;
+}
+
+// `hash` as a whole number JavaScript holds exactly, never 0.
+static double graphics_hash_number(uint64_t hash) {
+    return (double)((hash >> 12) | 1);
+}
+
 // A drawing's frame in a page (`graphics_frame` in Destrier, for graphics
 // `canvas`): encodes `list`, drawing `files`, for a surface of `width` by
 // `height` logical pixels, as the frame `destrier.js` reads next; gives its
-// number of segments (0 for a malformed list). The files are kept until
-// the next frame.
+// number of segments (0 for a malformed list), or -2, encoding nothing,
+// when it is the frame the page says the drawing shows
+// (`destrier_graphics_known`). The files are kept until the next frame.
 int64_t destrier_graphics_frame(List *list, List *files, double width, double height) {
     destrier_retain(files);
     if (graphics_images_list != NULL) {
         destrier_release(graphics_images_list);
     }
     graphics_images_list = files;
+    uint64_t about = graphics_frame_hash(list, files, width, height);
+    if (graphics_known != 0 && graphics_known == graphics_hash_number(about)) {
+        return -2;
+    }
     graphics_encode(&graphics_frame, (const double *)list->data, list->length,
                     width > 0 ? width : 1.0, height > 0 ? height : 1.0);
+    // (Again: the atlas may have started over meanwhile.)
+    graphics_drawn = graphics_hash_number(graphics_frame_hash(list, files, width, height));
     return graphics_frame.problem != NULL ? 0 : (int64_t)graphics_frame.segment_count;
 }
 
+// ----- Layouts kept -----------------------------------------------------------------
+//
+// A window asks for its layout several times for one event: to find what is
+// under the pointer, to follow the looks of its widgets, then to draw it
+// (`ui_kept` in Destrier). The last ones are kept, by the app and the desk
+// they were made for: those never change, and are held with the layout, so
+// that their addresses name them.
+
+typedef struct GraphicsKept {
+    void *app, *desk;
+    List *made;
+} GraphicsKept;
+
+#define GRAPHICS_KEPT 2
+
+static GraphicsKept graphics_kept[GRAPHICS_KEPT];
+static size_t graphics_kept_next = 0;
+
+static void graphics_kept_drop(GraphicsKept kept) {
+    if (kept.made != NULL) {
+        destrier_release(kept.made);
+        destrier_release(kept.desk);
+        destrier_release(kept.app);
+    }
+}
+
+List *destrier_ui_kept(void *app, void *desk, Closure *make, Adapter0 adapter) {
+    List *made = NULL;
+    GRAPHICS_SHARED_LOCK();
+    for (size_t index = 0; index < GRAPHICS_KEPT; index++) {
+        if (graphics_kept[index].made != NULL && graphics_kept[index].app == app &&
+            graphics_kept[index].desk == desk) {
+            made = graphics_kept[index].made;
+            destrier_retain(made);
+        }
+    }
+    GRAPHICS_SHARED_UNLOCK();
+    if (made != NULL) {
+        return made;
+    }
+    adapter(make, &made);
+    destrier_retain(made);
+    destrier_retain(desk);
+    destrier_retain(app);
+    GRAPHICS_SHARED_LOCK();
+    GraphicsKept before = graphics_kept[graphics_kept_next];
+    graphics_kept[graphics_kept_next] = (GraphicsKept){.app = app, .desk = desk, .made = made};
+    graphics_kept_next = (graphics_kept_next + 1) % GRAPHICS_KEPT;
+    GRAPHICS_SHARED_UNLOCK();
+    graphics_kept_drop(before);
+    return made;
+}
+
 #ifndef DESTRIER_WEB
+static void graphics_kept_clear(void) {
+    for (size_t index = 0; index < GRAPHICS_KEPT; index++) {
+        graphics_kept_drop(graphics_kept[index]);
+        graphics_kept[index] = (GraphicsKept){0};
+    }
+}
+
 // Lets go of the images and models read, and of the last frame (at the
 // end of the program, so that they are not counted as leaks).
 static void graphics_clear(void) {
+    graphics_kept_clear();
     graphics_atlas_clear();
     for (size_t index = 0; index < graphics_models.count; index++) {
         GraphicsModel *model = &graphics_models.models[index];
@@ -5097,6 +5254,17 @@ destrier_graphics_atlas(void) {
 // The rows of the atlas changed since the last call, as top * 65536 +
 // bottom (bottom excluded), or 0 when none did; the page copies them to its
 // texture.
+// The page says which frame the drawing it asks for next shows (the number
+// `destrier_graphics_drawn` gave for it, 0 for none).
+__attribute__((export_name("destrier_graphics_known"))) void
+destrier_graphics_known(double frame) {
+    graphics_known = frame;
+}
+
+__attribute__((export_name("destrier_graphics_drawn"))) double destrier_graphics_drawn(void) {
+    return graphics_drawn;
+}
+
 __attribute__((export_name("destrier_graphics_atlas_changed"))) int32_t
 destrier_graphics_atlas_changed(void) {
     if (graphics_atlas.dirty_bottom <= graphics_atlas.dirty_top) {
@@ -5450,7 +5618,7 @@ static void graphics_load_sdl(void) {
                                         "libSDL3.dylib", "SDL3.dll", "SDL3.framework/SDL3", NULL};
     void *library = graphics_open(names);
     if (library == NULL) {
-        sdl.problem = "graphics: cannot load SDL3 (libSDL3): install it, or set "
+        sdl.problem = "graphics: cannot load SDL3 (libSDL3): install it" DESTRIER_BREW("sdl3") ", or set "
                       "DESTRIER_GRAPHICS_LIBRARIES to the folder that holds it";
         return;
     }
@@ -5517,7 +5685,8 @@ static void graphics_load_wgpu(void) {
                                         NULL};
     void *library = graphics_open(names);
     if (library == NULL) {
-        wgpu.problem = "graphics: cannot load wgpu-native (libwgpu_native): install it, or set "
+        wgpu.problem = "graphics: cannot load wgpu-native (libwgpu_native): install it"
+                       DESTRIER_BREW("wgpu-native") ", or set "
                        "DESTRIER_GRAPHICS_LIBRARIES to the folder that holds it";
         return;
     }
@@ -7948,17 +8117,19 @@ static int32_t graphics_timer_wait(void) {
 // (off screen, in tests).
 static char *graphics_clipboard;
 
-static void graphics_copy(const char *text, size_t length) {
+// Puts `text` on the clipboard: whether the system took it.
+static bool graphics_copy(const char *text, size_t length) {
     char *copied = malloc(length + 1);
     memcpy(copied, text, length);
     copied[length] = '\0';
     if (sdl.SetClipboardText != NULL && sdl.problem == NULL && graphics_window_open) {
-        sdl.SetClipboardText(copied);
+        bool taken = sdl.SetClipboardText(copied);
         free(copied);
-    } else {
-        free(graphics_clipboard);
-        graphics_clipboard = copied;
+        return taken;
     }
+    free(graphics_clipboard);
+    graphics_clipboard = copied;
+    return true;
 }
 
 // What the clipboard holds, as text to free.
@@ -9401,7 +9572,8 @@ static id graphics_ios_shared_urls(void) {
 
 // `share`: the system's share sheet with `text`, `title` and the files of
 // the "share_file" requests before it. On the desktop, `text` is copied.
-static void graphics_share(const char *title, size_t title_length, const char *text,
+// Gives what it did, as `shared_as` in library/device.dst reads it.
+static const char *graphics_share(const char *title, size_t title_length, const char *text,
                            size_t text_length) {
     const char *capture = getenv("DESTRIER_PHONE_CAPTURE");
     if (capture != NULL && capture[0] != '\0') {
@@ -9421,11 +9593,13 @@ static void graphics_share(const char *title, size_t title_length, const char *t
         graphics_phone_captured(line);
         free(line);
         graphics_shared_forget();
-        return;
+        return "opened";
     }
+    const char *done = "unavailable";
 #if defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)
     JNIEnv *env = sdl.GetAndroidJNIEnv != NULL ? sdl.GetAndroidJNIEnv() : NULL;
     if (env != NULL) {
+        done = "opened";
         jclass text_class = (*env)->FindClass(env, "java/lang/String");
         jclass bytes_class = (*env)->FindClass(env, "[B");
         jobjectArray names =
@@ -9465,6 +9639,7 @@ static void graphics_share(const char *title, size_t title_length, const char *t
 #elif defined(DESTRIER_IOS)
     id presenter = graphics_ios_presenter();
     if (presenter != NULL) {
+        done = "opened";
         void *pool = objc_autoreleasePoolPush();
         id items = graphics_ios_shared_urls();
         if (text_length > 0) {
@@ -9505,9 +9680,12 @@ static void graphics_share(const char *title, size_t title_length, const char *t
         objc_autoreleasePoolPop(pool);
     }
 #else
-    graphics_copy(text, text_length);
+    if (text_length > 0) {
+        done = graphics_copy(text, text_length) ? "copied" : "unavailable";
+    }
 #endif
     graphics_shared_forget();
+    return done;
 }
 
 #if !(defined(__ANDROID__) && defined(DESTRIER_ANDROID_APP)) && !defined(DESTRIER_IOS)
@@ -11103,7 +11281,12 @@ static void graphics_serve(void) {
                 snprintf(asked, sizeof asked, "%.*s", (int)(key_length < 95 ? key_length : 95), key);
                 graphics_rumble(asked);
             } else if (strcmp(kind, "copy") == 0) {
-                graphics_copy(key, (size_t)key_length);
+                bool copied = graphics_copy(key, (size_t)key_length);
+                if (number != 0) {
+                    char event[64];
+                    snprintf(event, sizeof event, "copied\n%lld\n%d", number, copied ? 1 : 0);
+                    graphics_send(event);
+                }
             } else if (strcmp(kind, "paste") == 0) {
                 char *pasted = graphics_pasted();
                 char *event = malloc(strlen(pasted) + 64);
@@ -11129,7 +11312,22 @@ static void graphics_serve(void) {
             } else if (strcmp(kind, "share_file") == 0) {
                 graphics_share_file(key, (size_t)key_length, value, (size_t)value_length);
             } else if (strcmp(kind, "share") == 0) {
-                graphics_share(key, (size_t)key_length, value, (size_t)value_length);
+                const char *done =
+                    graphics_share(key, (size_t)key_length, value, (size_t)value_length);
+                if (number != 0) {
+                    char event[64];
+                    snprintf(event, sizeof event, "shared\n%lld\n%s", number, done);
+                    graphics_send(event);
+                }
+            } else if (strcmp(kind, "share_files") == 0) {
+#if defined(__ANDROID__) || defined(DESTRIER_IOS)
+                bool takes = true;
+#else
+                bool takes = getenv("DESTRIER_PHONE_CAPTURE") != NULL;
+#endif
+                char event[64];
+                snprintf(event, sizeof event, "share_files\n%lld\n%d", number, takes ? 1 : 0);
+                graphics_send(event);
             } else if (strcmp(kind, "save_secret") == 0) {
                 graphics_save_secret(key, (size_t)key_length, value, (size_t)value_length);
             } else if (strcmp(kind, "remove_secret") == 0) {

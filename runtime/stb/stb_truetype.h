@@ -4572,6 +4572,50 @@ static int stbtt__solve_cubic(float a, float b, float c, float* r)
    }
 }
 
+// Added for Destrier: the distance field below knows lines and quadratic
+// curves only, so the cubic ones of OpenType (CFF) fonts are cut in four
+// quadratic ones each, which are within a font unit or so of them.
+static int destrier_split_cubics(const stbtt_fontinfo *info, stbtt_vertex **verts, int count)
+{
+   int i, step, cubics = 0, made = 0;
+   stbtt_vertex *from = *verts, *to;
+   STBTT__NOTUSED(info);
+   for (i=0; i < count; ++i)
+      cubics += from[i].type == STBTT_vcubic;
+   if (cubics == 0) return count;
+   to = (stbtt_vertex *) STBTT_malloc((count + cubics*3) * sizeof(*to), info->userdata);
+   if (to == NULL) return count;
+   for (i=0; i < count; ++i) {
+      double x[4], y[4];
+      if (from[i].type != STBTT_vcubic || i == 0) {
+         to[made++] = from[i];
+         continue;
+      }
+      x[0] = from[i-1].x; x[1] = from[i].cx; x[2] = from[i].cx1; x[3] = from[i].x;
+      y[0] = from[i-1].y; y[1] = from[i].cy; y[2] = from[i].cy1; y[3] = from[i].y;
+      for (step=0; step < 4; ++step) {
+         double at[2][2], slope[2][2];
+         int end;
+         stbtt_vertex *v = &to[made++];
+         for (end=0; end < 2; ++end) {
+            double t = (step + end) / 4.0, u = 1 - t;
+            at[end][0] = u*u*u*x[0] + 3*u*u*t*x[1] + 3*u*t*t*x[2] + t*t*t*x[3];
+            at[end][1] = u*u*u*y[0] + 3*u*u*t*y[1] + 3*u*t*t*y[2] + t*t*t*y[3];
+            slope[end][0] = u*u*(x[1]-x[0]) + 2*u*t*(x[2]-x[1]) + t*t*(x[3]-x[2]);
+            slope[end][1] = u*u*(y[1]-y[0]) + 2*u*t*(y[2]-y[1]) + t*t*(y[3]-y[2]);
+         }
+         // The control point halfway between the ones each end asks for.
+         stbtt_setvertex(v, STBTT_vcurve,
+            (stbtt_int32) STBTT_ifloor(at[1][0] + 0.5), (stbtt_int32) STBTT_ifloor(at[1][1] + 0.5),
+            (stbtt_int32) STBTT_ifloor((at[0][0]+at[1][0])/2 + (slope[0][0]-slope[1][0])*3/16 + 0.5),
+            (stbtt_int32) STBTT_ifloor((at[0][1]+at[1][1])/2 + (slope[0][1]-slope[1][1])*3/16 + 0.5));
+      }
+   }
+   STBTT_free(from, info->userdata);
+   *verts = to;
+   return made;
+}
+
 STBTT_DEF unsigned char * stbtt_GetGlyphSDF(const stbtt_fontinfo *info, float scale, int glyph, int padding, unsigned char onedge_value, float pixel_dist_scale, int *width, int *height, int *xoff, int *yoff)
 {
    float scale_x = scale, scale_y = scale;
@@ -4608,6 +4652,7 @@ STBTT_DEF unsigned char * stbtt_GetGlyphSDF(const stbtt_fontinfo *info, float sc
       float *precompute;
       stbtt_vertex *verts;
       int num_verts = stbtt_GetGlyphShape(info, glyph, &verts);
+      num_verts = destrier_split_cubics(info, &verts, num_verts);
       data = (unsigned char *) STBTT_malloc(w * h, info->userdata);
       precompute = (float *) STBTT_malloc(num_verts * sizeof(float), info->userdata);
 

@@ -202,7 +202,67 @@ pub fn build_static(path: &str, folder: &Path, options: StaticOptions) -> Result
         _ => {}
     }
     built.notes.extend(notes);
+    write_packed(folder, &built)?;
     Ok(built)
+}
+
+/// Files smaller than this are not worth compressing.
+const WORTH_PACKING: usize = 1024;
+
+/// `bytes` as a gzip file.
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    // Its magic, deflate, no flags, no date, the best compression, no system.
+    let mut packed = vec![0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 2, 255];
+    packed.extend(miniz_oxide::deflate::compress_to_vec(bytes, 9));
+    packed.extend(crate::android_bundle::crc32(bytes).to_le_bytes());
+    packed.extend((bytes.len() as u32).to_le_bytes());
+    packed
+}
+
+/// Writes `<file>.gz` beside the page's program, script and HTML: a server
+/// (`Server(files = ...)`, nginx's `gzip_static`) sends it to the browsers
+/// that take it.
+fn write_packed(folder: &Path, built: &Built) -> Result<(), String> {
+    let mut files = vec![
+        folder.join("destrier.js"),
+        folder.join(format!("{}.wasm", built.name)),
+        folder.join("index.html"),
+        folder.join("404.html"),
+    ];
+    for page in &built.ready {
+        files.push(folder.join(&page.path[1..]).join("index.html"));
+    }
+    files.sort();
+    files.dedup();
+    for file in files {
+        let mut packed = file.clone().into_os_string();
+        packed.push(".gz");
+        match std::fs::read(&file) {
+            Ok(bytes) if bytes.len() >= WORTH_PACKING => {
+                std::fs::write(&packed, gzip(&bytes)).map_err(|error| {
+                    format!(
+                        "error: cannot write `{}`: {error}\n",
+                        crate::source::shown_path(Path::new(&packed))
+                    )
+                })?;
+            }
+            // (One of an earlier build would be served in its place.)
+            _ => drop(std::fs::remove_file(&packed)),
+        }
+    }
+    Ok(())
+}
+
+/// The files a server keeps in the program, each followed by itself
+/// compressed (`!gzip` and its path) when that is worth it.
+pub fn with_packed(files: Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
+    let mut packed = Vec::new();
+    for (path, bytes) in &files {
+        if path.starts_with('/') && bytes.len() >= WORTH_PACKING {
+            packed.push((format!("!gzip{path}"), gzip(bytes)));
+        }
+    }
+    files.into_iter().chain(packed).collect()
 }
 
 /// Copies the data folder into the built folder: each file at its path,

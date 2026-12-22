@@ -52,6 +52,29 @@ class SharedFile {
     kind: String
 }
 
+// What `share` did. Whether the person then sent it is not known.
+enum Shared {
+    // The share sheet opened, with all of it.
+    Opened
+    // The share sheet opened with the text alone: it takes no such files.
+    TextOnly
+    // There is no share sheet: the text is on the clipboard instead.
+    Copied
+    // Nothing happened: there is no share sheet, and no text to copy (or
+    // the browser refused, as it does without a click or a tap).
+    Unavailable
+}
+
+// The answer to `share` as the runtimes write it.
+fun shared_as(word: String) -> Shared {
+    match word {
+        "opened" => Shared.Opened
+        "text" => Shared.TextOnly
+        "copied" => Shared.Copied
+        _ => Shared.Unavailable
+    }
+}
+
 // Where the phone is (see `position`): its latitude and longitude in
 // degrees (WGS 84), how far off it may be in meters (`accuracy`, the
 // radius of 68% confidence), its altitude in meters above sea level when

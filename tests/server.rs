@@ -483,6 +483,83 @@ fn answers_stream_and_static_files_are_served() {
     assert_eq!(served.get("/static/missing.txt").status, 404);
 }
 
+/// A folder's files on a server with rules for how long they are kept.
+const KEPT_FILES: &str = r#"from server import Server
+
+app = Server(
+    files = Map("/static" -> "public"),
+    cache_control = Map("/static/sub" -> "public, max-age=60"),
+)
+app.serve(port = 0)!
+"#;
+
+#[test]
+fn files_are_compressed_and_not_sent_again_unchanged() {
+    let served = Served::start_program("kept", KEPT_FILES, &[]);
+    let ask = |path: &str, headers: &str| {
+        let mut stream = served.connect();
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n{headers}\r\n");
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer);
+        let end = answer
+            .windows(4)
+            .position(|part| part == b"\r\n\r\n")
+            .expect("a head and a body");
+        let head = String::from_utf8_lossy(&answer[..end]).to_lowercase();
+        (head, answer[end + 4..].to_vec())
+    };
+    let header = |head: &str, name: &str| {
+        head.lines()
+            .find_map(|line| line.strip_prefix(&format!("{name}: ")))
+            .map(str::to_string)
+    };
+    let written = ".page { color: red }\n".repeat(500);
+    std::fs::write(served.work.join("public/big.css"), &written).unwrap();
+    // A page's program, packed beside it when it is built.
+    let packed = |bytes: &[u8]| {
+        let mut file = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 2, 255];
+        file.extend(miniz_oxide::deflate::compress_to_vec(bytes, 6));
+        file.extend([0; 4]);
+        file.extend((bytes.len() as u32).to_le_bytes());
+        file
+    };
+    let gzip = packed(written.as_bytes());
+    std::fs::write(served.work.join("public/big.css.gz"), &gzip).unwrap();
+
+    let (head, body) = ask("/static/big.css", "");
+    assert_eq!(header(&head, "content-encoding"), None, "{head}");
+    assert_eq!(header(&head, "vary").as_deref(), Some("accept-encoding"));
+    assert_eq!(header(&head, "cache-control").as_deref(), Some("no-cache"));
+    assert_eq!(body, written.as_bytes());
+    let (head, body) = ask("/static/big.css", "Accept-Encoding: br, gzip\r\n");
+    assert_eq!(header(&head, "content-encoding").as_deref(), Some("gzip"));
+    assert_eq!(
+        header(&head, "content-type").as_deref(),
+        Some("text/css; charset=utf-8")
+    );
+    assert_eq!(body, gzip);
+    let (head, _) = ask("/static/big.css", "Accept-Encoding: gzip;q=0\r\n");
+    assert_eq!(header(&head, "content-encoding"), None, "{head}");
+
+    // The same file again: nothing is sent, until it changes.
+    let (head, _) = ask("/static/sub/style.css", "");
+    let kept = header(&head, "cache-control");
+    assert_eq!(kept.as_deref(), Some("public, max-age=60"));
+    let tag = header(&head, "etag").expect("a tag");
+    let known = format!("If-None-Match: {tag}\r\n");
+    let (head, body) = ask("/static/sub/style.css", &known);
+    assert!(head.starts_with("http/1.1 304"), "{head}");
+    assert!(body.is_empty());
+    std::fs::write(served.work.join("public/sub/style.css"), "body { }\n").unwrap();
+    let (head, body) = ask("/static/sub/style.css", &known);
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert_eq!(body, b"body { }\n");
+    let (code, printed) = served.stop();
+    assert_eq!((code, printed.as_str()), (0, "server: stopping\n"));
+}
+
 #[test]
 fn a_panic_is_a_500_and_undoes_the_handler() {
     let served = Served::start("panic", false);

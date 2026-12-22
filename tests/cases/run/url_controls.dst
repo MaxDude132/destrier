@@ -1,0 +1,20 @@
+// Line breaks, tabs and other control characters in an address are
+// percent-encoded, since browsers drop them, and read back.
+from browser import Location, location_of, url_part, url_decode
+
+written = Location("/a b/c", Map("text" -> "one\ntwo\tthree\r\n", "50%" -> "1+1=2?")).url()
+print(written)
+back = location_of(written)
+print(back.query.get("text") is "one\ntwo\tthree\r\n")
+print(back.path)
+print(back.query.get("50%") ?? "none")
+control = match Bytes.of(1, 127).to_text() {
+    Failure(error) => ""
+    text => text
+}
+print(url_part("{control}é/\"#&"))
+print(url_decode(url_part(control)) == control)
+
+// What a browser encodes too; what is not UTF-8 or not a code stays.
+print(url_decode("caf%C3%A9 %e2%82%ac %"))
+print(url_decode("%C3 %zz %2"))

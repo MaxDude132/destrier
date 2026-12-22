@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! fun cli#read1(arguments: List<String>) -> Options ! cli.ArgumentError {
-//!     options = cli.argument_options(["key:string:o:", "tempo:int:o:"], ["C", "120"], ["The key.", ""])
+//!     options = cli.argument_options(["key:string:o:", "tempo:int:o:"], ["C", "120"], ["The key.", ""], ["", ""])
 //!     cli.arguments_read(json.parse<Options>(cli.arguments_json(arguments, options)!), options)
 //! }
 //! ```
@@ -34,11 +34,15 @@ const OPTION: &str = "cli.option";
 /// and where, or `-` for none.
 type Shorts = HashMap<(String, String), (String, Span)>;
 
+/// The headings that fields start in the help, `option(..., heading = "Details")`.
+type Headings = HashMap<(String, String), String>;
+
 /// Takes `option(...)` off the defaults of every class's fields, leaving the
 /// value it holds: `none` for an optional field without one, and no default
 /// for another.
-fn take_options(program: &mut Program, diagnostics: &mut Vec<Diagnostic>) -> Shorts {
+fn take_options(program: &mut Program, diagnostics: &mut Vec<Diagnostic>) -> (Shorts, Headings) {
     let mut shorts = Shorts::default();
+    let mut headings = Headings::default();
     for item in &mut program.items {
         let Item::Class(class) = item else {
             continue;
@@ -55,15 +59,18 @@ fn take_options(program: &mut Program, diagnostics: &mut Vec<Diagnostic>) -> Sho
             }
             let mut value = None;
             let mut short = None;
+            let mut heading = None;
             for (index, argument) in std::mem::take(arguments).into_iter().enumerate() {
                 match argument.name.as_ref().map(|name| name.name.as_str()) {
                     Some("default") => value = Some(argument.value),
                     Some("short") => short = Some(argument.value),
+                    Some("heading") => heading = Some(argument.value),
                     None if index == 0 => value = Some(argument.value),
                     None if index == 1 => short = Some(argument.value),
+                    None if index == 2 => heading = Some(argument.value),
                     _ => diagnostics.push(
                         Diagnostic::error(
-                            "`option` takes a default and `short`",
+                            "`option` takes a default, `short` and `heading`",
                             argument.value.span,
                         )
                         .with_label("not one of them")
@@ -89,6 +96,21 @@ fn take_options(program: &mut Program, diagnostics: &mut Vec<Diagnostic>) -> Sho
                     ),
                 }
             }
+            if let Some(heading) = heading {
+                match plain_text(&heading) {
+                    Some(text) => {
+                        headings.insert(
+                            (class.name.name.clone(), field.name.name.clone()),
+                            text.trim().to_string(),
+                        );
+                    }
+                    None => diagnostics.push(
+                        Diagnostic::error("a heading is written as plain text", heading.span)
+                            .with_label("not known while compiling")
+                            .with_help("write it as text, `heading = \"Details\"`"),
+                    ),
+                }
+            }
             let span = default.span;
             let optional = matches!(field.type_expression.kind, TypeKind::Optional(_));
             field.default = value.or_else(|| {
@@ -99,19 +121,24 @@ fn take_options(program: &mut Program, diagnostics: &mut Vec<Diagnostic>) -> Sho
             });
         }
     }
-    shorts
+    (shorts, headings)
+}
+
+/// A text written without anything filled in.
+fn plain_text(expression: &Expression) -> Option<&str> {
+    let ExpressionKind::String(parts) = &expression.kind else {
+        return None;
+    };
+    match parts.as_slice() {
+        [] => Some(""),
+        [StringPart::Text(text)] => Some(text),
+        _ => None,
+    }
 }
 
 /// The letter a `short = "o"` gives, `-` for an empty text.
 fn letter(expression: &Expression) -> Option<String> {
-    let ExpressionKind::String(parts) = &expression.kind else {
-        return None;
-    };
-    let text = match parts.as_slice() {
-        [] => "",
-        [StringPart::Text(text)] => text,
-        _ => return None,
-    };
+    let text = plain_text(expression)?;
     let mut characters = text.chars();
     match (characters.next(), characters.next()) {
         (None, _) => Some("-".to_string()),
@@ -123,7 +150,7 @@ fn letter(expression: &Expression) -> Option<String> {
 /// Rewrites each `parse_arguments<T>(...)` call of the program.
 pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic> {
     let mut problems = Vec::new();
-    let shorts = take_options(program, &mut problems);
+    let (shorts, headings) = take_options(program, &mut problems);
     if !problems.is_empty() {
         return problems;
     }
@@ -158,6 +185,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         classes,
         plain_enums,
         shorts,
+        headings,
         sources,
         readers: HashMap::default(),
         names: HashMap::default(),
@@ -208,6 +236,7 @@ struct Rewriter<'a> {
     /// Enum -> its variants' names.
     plain_enums: HashMap<String, Vec<String>>,
     shorts: Shorts,
+    headings: Headings,
     sources: &'a SourceMap,
     /// Reading function by class.
     readers: HashMap<String, String>,
@@ -293,6 +322,7 @@ impl Rewriter<'_> {
         let mut kinds = Vec::new();
         let mut presets = Vec::new();
         let mut about = Vec::new();
+        let mut headings = Vec::new();
         let mut chosen: HashMap<String, Span> = HashMap::default();
         for field in declaration
             .fields
@@ -387,12 +417,18 @@ impl Rewriter<'_> {
             };
             presets.push(literal(&preset));
             about.push(literal(&self.about(field)));
+            headings.push(literal(
+                self.headings
+                    .get(&(class.to_string(), field.name.name.clone()))
+                    .map_or("", String::as_str),
+            ));
         }
         Some(format!(
-            "[{}], [{}], [{}]",
+            "[{}], [{}], [{}], [{}]",
             kinds.join(", "),
             presets.join(", "),
-            about.join(", ")
+            about.join(", "),
+            headings.join(", ")
         ))
     }
 

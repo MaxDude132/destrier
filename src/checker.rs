@@ -271,6 +271,28 @@ fn without_defaults(signature: &Signature) -> Arc<Signature> {
     })
 }
 
+/// Whether a divisor, already checked, is plainly never zero: a literal,
+/// or an `Int` with a floor above zero or a ceiling under it.
+pub fn never_zero(divisor: &Expression, types: &HashMap<Span, Type>) -> bool {
+    divisor.is_nonzero_integer_literal()
+        || divisor
+            .kept_off_zero()
+            .is_some_and(|value| types.get(&value.span) == Some(&Type::Int))
+}
+
+/// The type of any function called with `count` arguments, for the
+/// parameter of a method that checks the function itself.
+fn any_function(count: usize) -> Type {
+    Type::Function(Arc::new(Signature {
+        defaults: None,
+        name: "call".to_string(),
+        parameters: (0..count)
+            .map(|position| (format!("item{position}"), Type::Error))
+            .collect(),
+        return_type: Type::Error,
+    }))
+}
+
 /// The defaults of a function written in an enum body, called on the enum:
 /// `skipped` is 1 when `self` is left out of the parameters.
 fn enum_defaults(
@@ -536,6 +558,10 @@ struct Checker {
     /// The item type of the list argument being checked, for the items its
     /// static `from` converts (see [`crate::items`]).
     item_hint: Option<Type>,
+    /// The function value awaited where the expression with this span
+    /// stands, by its number of parameters: a function named there may
+    /// leave out the ones after that which have default values.
+    function_hint: Option<(Span, usize)>,
     failure_requests: Vec<FailureRequest>,
     narrowed_fields: HashMap<Span, (bool, bool)>,
     match_covers: HashMap<Span, (bool, bool)>,
@@ -2758,12 +2784,20 @@ impl Checker {
                 ..
             } => {
                 let hint = self.item_hint.take();
+                let annotated = type_expression.as_ref().map(|annotation| {
+                    let annotated = self.resolve_type(annotation, &[]);
+                    self.annotations.insert(annotation.span, annotated.clone());
+                    annotated
+                });
+                let awaited = match &annotated {
+                    Some(annotated) => self.await_function(value, annotated),
+                    None => self.function_hint.take(),
+                };
                 let value_type = self.expression(value, true);
+                self.function_hint = awaited;
                 self.item_hint = hint;
-                let ty = match type_expression {
-                    Some(annotation) => {
-                        let annotated = self.resolve_type(annotation, &[]);
-                        self.annotations.insert(annotation.span, annotated.clone());
+                let ty = match annotated {
+                    Some(annotated) => {
                         if !self.types.fits(&value_type, &annotated) {
                             self.mismatch(
                                 &value_type,
@@ -2874,6 +2908,15 @@ impl Checker {
             ty = converted;
         }
         self.expression_types.insert(expression.span, ty.clone());
+        ty
+    }
+
+    /// Checks what a `for`, an `if` or a `match` inside a list goes by: the
+    /// items of a list written there are not items of the list around it.
+    fn outside_items(&mut self, expression: &Expression) -> Type {
+        let hint = self.item_hint.take();
+        let ty = self.expression(expression, true);
+        self.item_hint = hint;
         ty
     }
 
@@ -3252,7 +3295,7 @@ impl Checker {
                 then_block,
                 else_block,
             } => {
-                let subject_type = self.expression(subject, true);
+                let subject_type = self.outside_items(subject);
                 let success =
                     self.presence_subject(&subject_type, subject.span, *test, *test_span, true);
                 let success_type = success.clone();
@@ -3292,7 +3335,7 @@ impl Checker {
                 when_present,
                 when_absent,
             } => {
-                let subject_type = self.expression(subject, true);
+                let subject_type = self.outside_items(subject);
                 let success =
                     self.presence_subject(&subject_type, subject.span, *test, *test_span, false);
                 self.push_scope();
@@ -3336,7 +3379,7 @@ impl Checker {
                         self.bind(&name, ty, span);
                     }
                 } else {
-                    let condition_type = self.expression(condition, true);
+                    let condition_type = self.outside_items(condition);
                     self.require_condition(&condition_type, condition.span);
                 }
                 // What the condition tells of names and paths in each branch:
@@ -3382,7 +3425,7 @@ impl Checker {
                 iterable,
                 body,
             } => {
-                let iterable_type = self.expression(iterable, true);
+                let iterable_type = self.outside_items(iterable);
                 let element = match iterable_type {
                     Type::List(element) | Type::Generator(element) => *element,
                     // A map's entries in key order, as `.entries()` gives
@@ -3588,11 +3631,21 @@ impl Checker {
             self.note_capture(index, span);
             self.mark_used(index);
             self.consume(name, index, span);
+            if self.locals[index].function.is_some()
+                && let Type::Function(signature) = self.locals[index].ty.clone()
+                && let Some(shorter) = self.shortened(&signature, span)
+            {
+                return Type::Function(Arc::new(shorter));
+            }
             return self.locals[index].ty.clone();
         }
         match self.declarations.get(name).copied() {
             Some(Declaration::Function(index)) => {
-                Type::Function(without_defaults(&self.functions[index]))
+                let signature = self.functions[index].clone();
+                match self.shortened(&signature, span) {
+                    Some(shorter) => Type::Function(Arc::new(shorter)),
+                    None => Type::Function(without_defaults(&signature)),
+                }
             }
             Some(Declaration::Class(_)) => {
                 self.error(
@@ -3990,10 +4043,11 @@ impl Checker {
                             && matches!(left_type, Type::String | Type::Bytes)))
                 {
                     // Dividing an `Int` gives a failure when the divisor is
-                    // zero, unless it is a literal other than zero.
+                    // zero, unless it is a literal other than zero, or a
+                    // number kept off zero (`parts.maximum(1)`).
                     if left_type == Type::Int
                         && matches!(operator, BinaryOperator::Divide | BinaryOperator::Remainder)
-                        && !right.is_nonzero_integer_literal()
+                        && !never_zero(right, &self.expression_types)
                     {
                         return Type::Fallible(
                             Box::new(Type::Int),
@@ -4856,6 +4910,63 @@ impl Checker {
         true
     }
 
+    /// A function named where one with fewer parameters is awaited: its
+    /// signature without the last ones, when those have default values.
+    /// `texts.map(String.to_int)` leaves the base out.
+    fn shortened(&mut self, signature: &Signature, span: Span) -> Option<Signature> {
+        self.shortened_by(signature, span, 0)
+    }
+
+    /// [`Self::shortened`] for a function whose first `taken` parameters
+    /// are not in the signature (the value of `String.to_int`).
+    fn shortened_by(
+        &mut self,
+        signature: &Signature,
+        span: Span,
+        taken: usize,
+    ) -> Option<Signature> {
+        let (at, awaited) = self.function_hint?;
+        let count = awaited.checked_sub(taken)?;
+        let defaults = signature.defaults.as_ref()?;
+        if at != span || count < defaults.required || count >= signature.parameters.len() {
+            return None;
+        }
+        if defaults.owner != DefaultsOwner::BuiltIn {
+            self.default_requests.push(DefaultRequest {
+                span,
+                defaults: (**defaults).clone(),
+                given: (0..signature.parameters.len())
+                    .map(|position| position < count)
+                    .collect(),
+            });
+        }
+        Some(Signature {
+            defaults: None,
+            parameters: signature.parameters[..count].to_vec(),
+            ..signature.clone()
+        })
+    }
+
+    /// Notes how many parameters a function written as `value` is called
+    /// with, when `expected` is a function's type; gives back the note it
+    /// replaces.
+    fn await_function(&mut self, value: &Expression, expected: &Type) -> Option<(Span, usize)> {
+        let expected = match expected {
+            Type::Optional(inner) => inner,
+            other => other,
+        };
+        let count = match expected {
+            Type::Function(_) | Type::Shape(_) => self
+                .callable(expected)
+                .map(|signature| signature.parameters.len()),
+            _ => None,
+        };
+        std::mem::replace(
+            &mut self.function_hint,
+            count.map(|count| (value.span, count)),
+        )
+    }
+
     fn class_named(&self, expression: &Expression) -> Option<ClassId> {
         if let ExpressionKind::Name(name) = &expression.kind
             && self.lookup(name).is_none()
@@ -4878,8 +4989,12 @@ impl Checker {
                 .static_methods
                 .iter()
                 .find(|method| method.name == field.name)
+                .cloned()
             {
-                return Type::Function(without_defaults(signature));
+                return Type::Function(match self.shortened(&signature, span) {
+                    Some(shorter) => Arc::new(shorter),
+                    None => without_defaults(&signature),
+                });
             }
             let diagnostic = if info.methods.iter().any(|method| method.name == field.name) {
                 Diagnostic::error(
@@ -4915,9 +5030,13 @@ impl Checker {
             }
         {
             self.expression_types.insert(object.span, receiver.clone());
-            let Some(Member::Method(signature)) = self.member(&receiver, field, object.span) else {
+            let Some(Member::Method(mut signature)) = self.member(&receiver, field, object.span)
+            else {
                 return Type::Error;
             };
+            if let Some(shorter) = self.shortened_by(&signature, span, 1) {
+                signature = shorter;
+            }
             self.value_requests.push(ValueRequest {
                 span,
                 name: field.name.clone(),
@@ -4953,6 +5072,12 @@ impl Checker {
             Some(signature) if signature.return_type.is_error() => return Type::Error,
             Some(signature) => Some(Member::Method(signature)),
             None => self.member(&object_type, field, object.span),
+        };
+        let member = match member {
+            Some(Member::Method(signature)) => Some(Member::Method(
+                self.shortened(&signature, span).unwrap_or(signature),
+            )),
+            other => other,
         };
         match member {
             Some(Member::Field(ty)) => ty,
@@ -5473,11 +5598,20 @@ impl Checker {
                     .find(|(parameter, _)| *parameter == name.name),
             };
             let hint = match parameter {
+                // The lists of a `for`'s items: items of the list around it.
+                _ if crate::items::is_flatten(description.trim_matches('`')) => {
+                    self.item_hint.clone()
+                }
                 Some((_, Type::List(item))) => Some((**item).clone()),
                 _ => None,
             };
             let saved = std::mem::replace(&mut self.item_hint, hint);
+            let awaited = match parameter {
+                Some((_, expected)) => self.await_function(&argument.value, expected),
+                None => self.function_hint.take(),
+            };
             let ty = self.expression(&argument.value, true);
+            self.function_hint = awaited;
             self.item_hint = saved;
             let slot = match &argument.name {
                 None => {
@@ -6145,6 +6279,17 @@ impl Checker {
                 },
             });
         }
+        if short == "ui_kept" {
+            // `ui_kept(app, desk, like, make)`: `make()`, a list of the type
+            // `like` is, or what it gave last for the same two objects.
+            let any = |name: &str| (name.to_string(), Type::Error);
+            let parameters = [any("app"), any("desk"), any("like"), any("make")];
+            let matched = self.match_arguments(&parameters, arguments, span, "`ui_kept`");
+            return Some(match matched.get(2) {
+                Some(Some((ty @ Type::List(_), _))) => ty.clone(),
+                _ => Type::Error,
+            });
+        }
         if short == crate::expect::COMPARED {
             // `expect(a == b)` with both sides printable, as rewritten by
             // [`crate::expect`]: the check and the two sides as text.
@@ -6285,6 +6430,7 @@ impl Checker {
                         text("certificate"),
                         text("key"),
                         text("files"),
+                        text("caches"),
                         text("sockets"),
                         ("body_limit".to_string(), Type::Int),
                         ("answer".to_string(), answer),
@@ -6349,6 +6495,15 @@ impl Checker {
             "sound_kind" => (vec![("file".to_string(), Type::Bytes)], Type::Int),
             "ui_target" => (Vec::new(), Type::Int),
             "sound_ready" => (Vec::new(), Type::String),
+            "sound_encode" => (
+                vec![
+                    ("samples".to_string(), Type::List(Box::new(Type::Float))),
+                    ("rate".to_string(), Type::Int),
+                    ("channels".to_string(), Type::Int),
+                    ("format".to_string(), Type::Int),
+                ],
+                Type::Bytes,
+            ),
             "sound_run" => (
                 vec![
                     ("numbers".to_string(), Type::List(Box::new(Type::Float))),
@@ -6417,6 +6572,9 @@ impl Checker {
                 Type::List(Box::new(Type::Int)),
             ),
             "regex_error" => (vec![("pattern".to_string(), Type::String)], Type::String),
+            "url_escape" | "url_unescape" => {
+                (vec![("text".to_string(), Type::String)], Type::String)
+            }
             "hash_run" => (
                 vec![
                     ("algorithm".to_string(), Type::String),
@@ -6683,7 +6841,9 @@ impl Checker {
                     self.skip_arguments(arguments);
                     return Some(Type::Error);
                 };
+                let awaited = self.await_function(&argument.value, &any_function(1));
                 let change = self.expression(&argument.value, true);
+                self.function_hint = awaited;
                 if change.is_error() {
                     return Some(Type::Error);
                 }
@@ -6810,10 +6970,10 @@ impl Checker {
                 let parameters: Vec<(String, Type)> = match method {
                     "fold" => vec![
                         ("initial".to_string(), Type::Error),
-                        ("combine".to_string(), Type::Error),
+                        ("combine".to_string(), any_function(2)),
                     ],
-                    "map" => vec![("transform".to_string(), Type::Error)],
-                    _ => vec![("keep".to_string(), Type::Error)],
+                    "map" => vec![("transform".to_string(), any_function(1))],
+                    _ => vec![("keep".to_string(), any_function(1))],
                 };
                 let description = format!("`.{method}`");
                 let matched = self.match_arguments(&parameters, arguments, span, &description);
@@ -7288,7 +7448,7 @@ impl Checker {
 
     /// `items.flat_map(transform)`: the lists `transform` gives, joined.
     fn flat_map(&mut self, element: &Type, arguments: &[Argument], span: Span) -> Type {
-        let parameters = vec![("transform".to_string(), Type::Error)];
+        let parameters = vec![("transform".to_string(), any_function(1))];
         let matched = self.match_arguments(&parameters, arguments, span, "`.flat_map`");
         let Some(Some((function_type, function_span))) = matched.first().cloned() else {
             return Type::Error;
@@ -7340,7 +7500,7 @@ impl Checker {
         let sorting = method.starts_with("sorted_by") || method.ends_with("imum_by");
         let parameter = if sorting { "key" } else { "test" };
         let description = format!("`.{method}`");
-        let parameters = vec![(parameter.to_string(), Type::Error)];
+        let parameters = vec![(parameter.to_string(), any_function(1))];
         let matched = self.match_arguments(&parameters, arguments, span, &description);
         let Some(Some((function_type, function_span))) = matched.first().cloned() else {
             return result;
@@ -7397,7 +7557,7 @@ impl Checker {
     // ----- Match and patterns ----------------------------------------------
 
     fn match_expression(&mut self, subject: &Expression, arms: &[MatchArm], used: bool) -> Type {
-        let subject_type = self.expression(subject, true);
+        let subject_type = self.outside_items(subject);
         let Parts {
             success,
             optional,

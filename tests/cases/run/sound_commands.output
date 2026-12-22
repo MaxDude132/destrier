@@ -10,3 +10,4 @@ wav true false 1.0
 play ogg 17599 bytes on music volume 1.0 looped
 1: play wav 17684 bytes volume 1.0, title Hit
 stop all
+role playback

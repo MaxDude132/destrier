@@ -2189,6 +2189,9 @@ impl<'a> Analyzer<'a> {
                 | "regex_error"
                 | "regex_names"
                 | "hash_run"
+                | "sound_encode"
+                | "url_escape"
+                | "url_unescape"
                 | "image_run"
                 // The rows read together: a cache of what the program reads,
                 // whose reads count as the table reads that fill it.
@@ -2197,6 +2200,16 @@ impl<'a> Analyzer<'a> {
                 | "sql_batch_claim"
                 | "sql_batch_put"
                 | "sql_batch_drop" => {
+                    return value;
+                }
+                "ui_kept" => {
+                    // What the function does, when it is called.
+                    if let Some(make) = argument_values.last() {
+                        value
+                            .effects
+                            .extend(self.callable(make, CallSite { slots: Vec::new() }));
+                    }
+                    value.value = self.unknown(call);
                     return value;
                 }
                 "sql_run" => {

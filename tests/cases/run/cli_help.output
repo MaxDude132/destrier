@@ -15,3 +15,10 @@ Options:
   -n, --bars <number>  (required)
   -h, --help           Shows this help
 120
+Music:
+  -k, --key <text>      The tonic. (default: C)
+  -t, --tempo <number>  Beats per minute. (default: 120)
+  -h, --help            Shows this help
+
+Files:
+  -o, --output <text>   Where the file goes. (default: song.mid)
