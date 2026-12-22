@@ -2186,3 +2186,7 @@ Build step 5 (the thread pool) needed these.
     - **Styles are merged only when there is something to merge**, and how a widget shares its parent's room is read from its own style.
     - **Measured** (4 cores): a cold build of `counter.dst` 25.4 s to 14.2 s, its program 5.1 MB to 3.1 MB, the compiler's peak memory 818 MB to 287 MB; `benchmarks/ui_frames.dst` 0.82 s to 0.53 s on 1 thread.
     - **Tests:** the existing ones (`tests/cases/run/ui_*.dst`, `tests/parallel.rs`), and `benchmarks/ui_frames.dst` for the time.
+
+290. **A program's function can have the name of one of C's.** Found on 2026-12-22 by `tests/cases/run/cli_options.dst` crashing on Android: its function `read` was called by the memory allocator in place of the C library's `read`. It could happen on any platform, in a program large enough for its object code to be written in parts (item 172, `src/objects.rs`), since the linker then sees the name of every function.
+    - **How:** when the code is written in parts, a function with no `.` in its name (those of the program's main file) gets one at the end, which no C name has. Pages already did this, with the `.` at the start; they now share the same code. A profiler shows `read.` for `read` in such a program.
+    - **Tests:** `tests/cases/run/c_names.dst`, with functions named `read`, `write`, `open`, `close`, `malloc`, `free` and `memcpy`.

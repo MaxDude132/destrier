@@ -2318,7 +2318,6 @@ pub fn build_web(
         main.as_global_value().set_name("__main_argc_argv");
     }
     name_every_function(&module);
-    apart_from_c_names(&module);
     let work = WorkDirectory::new()?;
     // An app's page, or a page drawing scenes (graphics `canvas`, text
     // measured), gets the graphics part (its encoder and exports).
@@ -2399,24 +2398,6 @@ pub fn build_web(
         keep_in_cache(&wasm, name_kept);
     }
     write_page_files(folder, name, reload, head, !program.page_paths.is_empty())
-}
-
-/// Written in parts, a module's own functions are symbols the linker sees
-/// (hidden ones), and WebAssembly links the C library in whole: a function
-/// of the program's main file named like one of C's (`open`, `read`) would
-/// be defined twice. Those functions (the others have a `.` in their name,
-/// which no C name has) get a `.` in front.
-fn apart_from_c_names(module: &Module) {
-    use inkwell::module::Linkage;
-    for function in module.get_functions() {
-        if function.count_basic_blocks() == 0 || function.get_linkage() != Linkage::Internal {
-            continue;
-        }
-        let name = function.get_name().to_string_lossy().into_owned();
-        if !name.contains('.') {
-            function.as_global_value().set_name(&format!(".{name}"));
-        }
-    }
 }
 
 /// Compiles the runtime of a page for the browser in `folder` (or takes it
