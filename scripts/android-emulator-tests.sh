@@ -1,7 +1,8 @@
 #!/bin/sh
 # The tests run on an Android emulator (CI's `android emulator` job, or any
 # device `adb` reaches): the programs of tests/cases, cross-built and run
-# there, then an app bundled as an APK, installed, started and tapped.
+# there, then an app bundled as an APK, installed, started, tapped and
+# started again (reading the secret its taps kept).
 #
 #     scripts/android-emulator-tests.sh
 #
@@ -64,9 +65,27 @@ if ! grep -q "back after 2 taps" "$work/log.txt" || ! adb shell pidof org.destri
     adb logcat -d | grep -iE "destrier|SDL|AndroidRuntime" | tail -80
     exit 1
 fi
+if ! grep -q "kept secret none" "$work/log.txt"; then
+    echo "the app did not read its secrets as it started"
+    adb logcat -d | grep -iE "destrier|SDL|AndroidRuntime" | tail -80
+    exit 1
+fi
 if adb logcat -d | grep -q "FATAL EXCEPTION\|Fatal signal"; then
     echo "the app crashed:"
     adb logcat -d | tail -150
     exit 1
 fi
-echo "the app runs on Android, and taps and the back button reach it"
+# Started again, it reads the secret its taps kept (`save_secret`,
+# encrypted by the Keystore).
+adb shell am force-stop org.destrier.tap
+adb logcat -c
+adb shell am start -W -n org.destrier.tap/org.destrier.app.DestrierActivity
+sleep 8
+adb logcat -d -s destrier:* > "$work/again.txt" || true
+cat "$work/again.txt"
+if ! grep -q "kept secret 2" "$work/again.txt"; then
+    echo "the secret kept by the taps was not read again"
+    adb logcat -d | grep -iE "destrier|SDL|AndroidRuntime|Keystore" | tail -80
+    exit 1
+fi
+echo "the app runs on Android, taps and the back button reach it, and it keeps secrets"

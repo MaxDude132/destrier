@@ -1,0 +1,35 @@
+// The phone's own features, for apps (`graphics`, `ui`) and pages
+// (`browser`): what their commands give and take. The commands themselves
+// are in those modules, beside the app's other commands:
+//
+//     from ui import Step, haptic, share, save_secret
+//     from device import Haptic, SharedFile
+//
+//     Msg.Liked => Step(post.with(liked = true), [haptic(Haptic.Light)])
+//     Msg.Shared => Step(post, [share(text = post.link, title = post.title)])
+//     Msg.SignedIn { token } => Step(state, [save_secret("token", token)])
+//
+// Each works on Android and iOS; in a page as far as the browser allows
+// (said for each); on the desktop as said for each.
+
+// A feeling of the phone's haptic engine (see `haptic`).
+enum Haptic {
+    // A choice changed (a picker's wheel, a toggle).
+    Selection
+    // Something touched or fell into place: light, medium or heavy.
+    Light
+    Medium
+    Heavy
+    // A task ended: well, with a warning, or badly.
+    Success
+    Warning
+    Failure
+}
+
+// A file to share (see `share`): its name with its extension
+// (`"score.png"`), its bytes, and its MIME type (`"image/png"`).
+class SharedFile {
+    name: String
+    bytes: Bytes
+    kind: String
+}
