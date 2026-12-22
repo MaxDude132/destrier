@@ -1,0 +1,47 @@
+// A choice as a row of buttons, a height as a share of the window, a style
+// for short windows, and a grid's columns from its style.
+from ui import App, Ui, Step, Style, Color, ChoiceLook, column, text, choice, grid
+
+fun same(value: String) -> String {
+    value
+}
+
+fun view(state: String) -> Ui<String> {
+    column(
+        style = Style(
+            window_height = 0.5,
+            background = Color.hex("#eeeeff"),
+            short = Style(window_height = 1.0, gap = 2),
+        ),
+    ) {
+        choice(
+            state,
+            ["verse", "chorus"],
+            names = Map("verse" -> "Verse"),
+            on_change = same,
+            label = "Part",
+            look = ChoiceLook.Buttons,
+            chosen_style = Style(bold = true),
+        )
+        grid(style = Style(columns = 3)) {
+            for name in ["a", "b", "c", "d"] { text(name) }
+        }
+        text("chosen: {state}")
+    }
+}
+
+fun update(state: String, message: String) -> Step<String, String> {
+    Step(message)
+}
+
+app = App("verse", view, update)
+print("tall:")
+print(app.test().window(400.0, 800.0).text())
+print("short:")
+print(app.test().window(400.0, 300.0).text())
+print("in a page:")
+html = app.test().html()
+fun wanted(line: String) -> Bool {
+    line.contains("vh") || line.contains("grid-template") || line.contains("@media")
+}
+print(html.split("}").filter(wanted).join("}\n"))

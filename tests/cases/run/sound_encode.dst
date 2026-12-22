@@ -1,0 +1,35 @@
+// Samples written as FLAC and WAV files. The same samples give the same
+// bytes; what a FLAC file holds was checked with its reference decoder.
+from sound import encode, AudioFormat
+from hashing import sha256
+
+fun wave(index: Int) -> Float {
+    t = index.to_float() / 8000.0
+    (t * 440.0 * 6.283185).sine() * 0.5 + (t * 660.0 * 6.283185).sine() * 0.2
+}
+
+fun harsh(index: Int) -> Float {
+    if index * 7919 % 13 < 6 { 1.5 } else { -1.5 }
+}
+
+fun silent(index: Int) -> Float {
+    0.0
+}
+
+fun shown(name: String, samples: List<Float>, channels: Int = 1) -> Unit {
+    flac = encode(samples, 8000, channels)
+    wav = encode(samples, 8000, channels, AudioFormat.Wav)
+    start = match flac.slice(0, 4).to_text() {
+        Failure(error) => "?"
+        text => text
+    }
+    print("{name}: {wav.length()} bytes, {flac.length()} as {start}, {sha256(flac).slice(0, 12)}")
+}
+
+waves = (0..20000).to_list().map(wave)
+shown("one channel", waves)
+shown("two channels", waves, channels = 2)
+shown("too loud", (0..5000).to_list().map(harsh))
+shown("silence", (0..8000).to_list().map(silent), channels = 8)
+shown("nothing", [])
+print(encode([0.0, 1.0, -1.0, 0.5], 44100, format = AudioFormat.Wav).to_hex())

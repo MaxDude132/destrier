@@ -1,0 +1,36 @@
+tall:
+scene #ffffff
+  rectangle 0,0 400x400 fill #eeeeff
+  text "Part" at 0,0 width 27.638 size 14 line height 1.5 color #5c6370
+  rectangle 0,25 78.305x42 corners 6 fill #3b5bdb stroke #3b5bdb 1
+  text "Verse" at 17,34 width 44.305 size 16 line height 1.5 color #ffffff
+  text "Verse" at 17.667,34 width 44.305 size 16 line height 1.5 color #ffffff
+  rectangle 86.305,25 87.781x42 corners 6 fill #ffffff stroke #d0d4dc 1
+  text "chorus" at 103.305,34 width 53.781 size 16 line height 1.5 color #1d2030
+  text "a" at 0,67 width 10.156 size 16 line height 1.5 color #1d2030
+  text "b" at 10.156,67 width 10.156 size 16 line height 1.5 color #1d2030
+  text "c" at 20.313,67 width 10.156 size 16 line height 1.5 color #1d2030
+  text "d" at 0,91 width 10.156 size 16 line height 1.5 color #1d2030
+  text "chosen: verse" at 0,115 width 111.594 size 16 line height 1.5 color #1d2030
+
+short:
+scene #ffffff
+  rectangle 0,0 400x300 fill #eeeeff
+  text "Part" at 0,0 width 27.638 size 14 line height 1.5 color #5c6370
+  rectangle 0,25 78.305x42 corners 6 fill #3b5bdb stroke #3b5bdb 1
+  text "Verse" at 17,34 width 44.305 size 16 line height 1.5 color #ffffff
+  text "Verse" at 17.667,34 width 44.305 size 16 line height 1.5 color #ffffff
+  rectangle 86.305,25 87.781x42 corners 6 fill #ffffff stroke #d0d4dc 1
+  text "chorus" at 103.305,34 width 53.781 size 16 line height 1.5 color #1d2030
+  text "a" at 0,69 width 10.156 size 16 line height 1.5 color #1d2030
+  text "b" at 10.156,69 width 10.156 size 16 line height 1.5 color #1d2030
+  text "c" at 20.313,69 width 10.156 size 16 line height 1.5 color #1d2030
+  text "d" at 0,93 width 10.156 size 16 line height 1.5 color #1d2030
+  text "chosen: verse" at 0,119 width 111.594 size 16 line height 1.5 color #1d2030
+
+in a page:
+.ui-root{font-family:var(--ui-font);font-size:var(--ui-size);line-height:1.5;color:var(--ui-on-surface);background:var(--ui-surface);min-height:100vh}
+.ui-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;min-width:0;margin:0;padding:0}
+.saeb9b4c72664{height:50.0vh;height:50.0dvh;background:#eeeeff;}
+@media (max-height: 499px){.saeb9b4c72664{gap:2px;height:100.0vh;height:100.0dvh;}
+.sa11c48c49937{grid-template-columns:repeat(3,minmax(0,1fr));
