@@ -108,6 +108,7 @@ For programs built by `dst`:
 | `DESTRIER_OPTIMIZE=light` | Set when running `dst build` or `dst run`: optimizes the program less (LLVM's `-O1` instead of `-O2`), so it builds sooner and may run a little slower. `dst dev` sets it for the servers it builds; `DESTRIER_OPTIMIZE=full dst dev ...` builds them as `dst build` does |
 | `DESTRIER_RUNTIME_WHOLE=1` | Set when running `dst build` or `dst run`: compiles the runtime in one piece, on one core, even with GCC, for comparing timings (it is only compiled when not in the cache) |
 | `DESTRIER_OBJECT_PARTS=1` | Set when running `dst build` or `dst run`: writes the program's object in one piece, on one thread, rather than in parts on every core, for comparing timings |
+| `DESTRIER_OPTIMIZE_WHOLE=1` | Set when running `dst build` or `dst run`: optimizes the program in one piece, on one thread, rather than the library's big modules apart from the program's own code, for comparing timings |
 | `DESTRIER_SPLIT=0` | Set when running `dst build` or `dst run`: never runs the calls of one statement apart (see [effects](../language/effects.md#calls-inside-one-statement)), for comparing timings |
 | `DESTRIER_WEB_CC=path` | The clang `dst build --target web` uses (default: the first `clang`, `clang-20` ... `clang-17` that targets WebAssembly) |
 | `DESTRIER_WASI_SYSROOT=path` | The wasi-libc sysroot for the browser build, when clang does not find it itself (the wasi-sdk's `share/wasi-sysroot`) |

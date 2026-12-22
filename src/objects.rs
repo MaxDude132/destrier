@@ -234,7 +234,7 @@ fn part_key(code: &[u8], description: &Machine) -> u64 {
     key.finish()
 }
 
-fn target_machine(description: &Machine) -> Result<TargetMachine, String> {
+pub(crate) fn target_machine(description: &Machine) -> Result<TargetMachine, String> {
     let triple = TargetTriple::create(&description.triple);
     let target = Target::from_triple(&triple).map_err(|error| error.to_string())?;
     target
@@ -257,7 +257,7 @@ fn target_machine(description: &Machine) -> Result<TargetMachine, String> {
         .ok_or_else(|| "LLVM cannot create a target machine for this computer".to_string())
 }
 
-fn name_of(value: LLVMValueRef) -> Vec<u8> {
+pub(crate) fn name_of(value: LLVMValueRef) -> Vec<u8> {
     let mut length = 0;
     // SAFETY: LLVM gives the name's bytes and their length.
     unsafe {
@@ -366,9 +366,18 @@ unsafe fn keep_part(module: LLVMModuleRef, part: usize) {
                 declare_global(module, global);
             }
         }
-        // What the part does not use is not declared in it: a part's code
-        // (and so its place in the cache) does not change with a function
-        // or a text elsewhere that it never names.
+        drop_unused_declarations(module);
+    }
+}
+
+/// Removes the declarations nothing uses: a part's code (and so its place
+/// in the cache) does not change with a function or a text elsewhere that
+/// it never names.
+///
+/// # Safety
+/// `module` must be a valid module that nothing else uses meanwhile.
+pub(crate) unsafe fn drop_unused_declarations(module: LLVMModuleRef) {
+    unsafe {
         let mut unused = Vec::new();
         let mut function = LLVMGetFirstFunction(module);
         while !function.is_null() {
@@ -396,7 +405,7 @@ unsafe fn keep_part(module: LLVMModuleRef, part: usize) {
 
 /// Puts a declaration of `function` in its place: same name, type, calling
 /// convention and attributes, no body.
-unsafe fn declare_function(module: LLVMModuleRef, function: LLVMValueRef) {
+pub(crate) unsafe fn declare_function(module: LLVMModuleRef, function: LLVMValueRef) {
     unsafe {
         let name = name_of(function);
         LLVMSetValueName2(function, c"".as_ptr(), 0);
@@ -425,7 +434,7 @@ unsafe fn declare_function(module: LLVMModuleRef, function: LLVMValueRef) {
 }
 
 /// Puts a declaration of `global` in its place.
-unsafe fn declare_global(module: LLVMModuleRef, global: LLVMValueRef) {
+pub(crate) unsafe fn declare_global(module: LLVMModuleRef, global: LLVMValueRef) {
     unsafe {
         let name = name_of(global);
         LLVMSetValueName2(global, c"".as_ptr(), 0);

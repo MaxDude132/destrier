@@ -215,6 +215,22 @@ pub fn is_library_name(name: &str) -> bool {
 /// call (`codegen/inline.rs`).
 const INTERFACE: [&str; 5] = ["ui", "graphics", "browser", "device", "admin"];
 
+/// The other library modules a program is built around rather than calls in
+/// its loops: big, the same after each edit, and optimized apart from the
+/// program's own code, as the interface modules are (`sides.rs`).
+const SERVICES: [&str; 9] = [
+    "server", "sql", "http", "storage", "mail", "oauth", "log", "redis", "push",
+];
+
+/// Whether a full name belongs to a module optimized apart from the
+/// program's own code: [`INTERFACE`] or [`SERVICES`].
+pub fn is_framework_name(name: &str) -> bool {
+    is_interface_name(name)
+        || name
+            .split_once('.')
+            .is_some_and(|(module, _)| SERVICES.contains(&module))
+}
+
 /// Whether a full name (`ui.lower`, `browser.Html`) belongs to a library
 /// module that draws an interface ([`INTERFACE`]).
 pub fn is_interface_name(name: &str) -> bool {
