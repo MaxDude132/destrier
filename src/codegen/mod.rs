@@ -1697,6 +1697,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 false,
             ),
             "destrier_http_close" => void.fn_type(&[i64_type], false),
+            "destrier_sql_int" => bool_type.fn_type(&[pointer, i64_type, pointer], false),
+            "destrier_sql_text" => pointer_return.fn_type(&[pointer, i64_type], false),
+            "destrier_place_keep" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_store_get" => pointer_return.fn_type(&[pointer, i64_type, pointer], false),
             "destrier_store_put" => {
                 void.fn_type(&[pointer, i64_type, pointer, pointer, i64_type], false)
@@ -3151,6 +3154,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         if let Some(split) = split {
             self.go_to_split(function, split)?;
         }
+        let kept = self
+            .callable_name(key.callable)
+            .ends_with(crate::sql::KEPT_LOCATION);
+        let kept = if kept {
+            Some(self.kept_location(function)?)
+        } else {
+            None
+        };
         self.state().declared = self.callable_signature(key.callable).parameters;
         reuse::last_uses(&item.body, &mut self.last_uses);
         let borrowed = self.borrowed_parameters(key.callable);
@@ -3174,7 +3185,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             CType::Fallible(success, _) => **success == CType::Unit,
             _ => false,
         };
-        self.state().tail = !unit_success;
+        // A kept location comes back here to be kept: no tail call.
+        self.state().tail = !unit_success && kept.is_none();
         let value = self.lower_block_contents(&item.body, !unit_success)?;
         self.state().tail = false;
         let span = item.body.span;
@@ -3196,9 +3208,46 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             self.convert(value, &return_type, span)?
         };
         self.release_all_locals()?;
+        let result = match kept {
+            Some(slot) => self.call_runtime_value("destrier_place_keep", &[slot.into(), result])?,
+            None => result,
+        };
         self.builder.build_return(Some(&result))?;
         self.end_function();
         Ok(())
+    }
+
+    /// At the start of the function giving a database's location when it
+    /// stays the same (see `sql::KEPT_LOCATION`): returns the one worked out
+    /// before, if any. Gives where to keep it. Every statement asks for its
+    /// database's location, which read the environment and cut the URL each
+    /// time (13% of the time of short SQLite queries).
+    fn kept_location(&mut self, function: FunctionValue<'ctx>) -> Result<PointerValue<'ctx>> {
+        let pointer = self.pointer_type();
+        let name = format!("{}.kept", function.get_name().to_string_lossy());
+        let global = self.module.add_global(pointer, None, &name);
+        global.set_linkage(Linkage::Private);
+        global.set_initializer(&pointer.const_null());
+        let slot = global.as_pointer_value();
+        let load = self.builder.build_load(pointer, slot, "kept")?;
+        let instruction = load
+            .into_pointer_value()
+            .as_instruction()
+            .expect("a load is an instruction");
+        instruction
+            .set_alignment(8)
+            .and_then(|_| instruction.set_atomic_ordering(inkwell::AtomicOrdering::Acquire))
+            .map_err(|error| CodegenError::new(error.to_string(), Span::default()))?;
+        let known = self
+            .builder
+            .build_is_not_null(load.into_pointer_value(), "")?;
+        let found = self.context.append_basic_block(function, "kept.found");
+        let body = self.context.append_basic_block(function, "kept.first");
+        self.builder.build_conditional_branch(known, found, body)?;
+        self.builder.position_at_end(found);
+        self.builder.build_return(Some(&load))?;
+        self.builder.position_at_end(body);
+        Ok(slot)
     }
 
     /// At the start of a function with split statements: when a thread of

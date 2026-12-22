@@ -6476,6 +6476,21 @@ impl Checker {
                     fallible(Type::List(Box::new(Type::String))),
                 )
             }
+            // A cell of a statement's result (`sql.Rows`).
+            "sql_int" => (
+                vec![
+                    ("cells".to_string(), Type::List(Box::new(Type::String))),
+                    ("index".to_string(), Type::Int),
+                ],
+                Type::Optional(Box::new(Type::Int)),
+            ),
+            "sql_text" => (
+                vec![
+                    ("cells".to_string(), Type::List(Box::new(Type::String))),
+                    ("index".to_string(), Type::Int),
+                ],
+                Type::Optional(Box::new(Type::String)),
+            ),
             "http_open" => (Vec::new(), Type::Int),
             "http_stream" => {
                 let text = |name: &str| (name.to_string(), Type::String);

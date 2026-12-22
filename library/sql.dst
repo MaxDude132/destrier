@@ -212,7 +212,11 @@ class Rows {
 
     // A cell as the runtime gives it: a tag letter, then the value.
     fun cell(row: Int, column: Int) -> String {
-        self.cells.get(3 + row * self.columns + column) ?? "n"
+        self.cells.get(self.place(row, column)) ?? "n"
+    }
+
+    fun place(row: Int, column: Int) -> Int {
+        3 + row * self.columns + column
     }
 
     fun failure(row: Int, column: Int, wanted: String) -> SqlError {
@@ -228,10 +232,15 @@ class Rows {
     }
 
     fun int(row: Int, column: Int) -> Int ! SqlError {
-        self.optional_int(row, column)! ?? fail self.failure(row, column, "an Int")
+        sql_int(self.cells, self.place(row, column)) ?? self.optional_int(row, column)! ?? fail self.failure(row, column, "an Int")
     }
 
     fun optional_int(row: Int, column: Int) -> Int? ! SqlError {
+        // A cell holding a whole number of at most 18 digits.
+        short = sql_int(self.cells, self.place(row, column))
+        short? {
+            return short
+        }
         found = self.cell(row, column)
         value = found.slice(1, found.length())
         match found.slice(0, 1) {
@@ -274,11 +283,7 @@ class Rows {
     }
 
     fun optional_string(row: Int, column: Int) -> String? ! SqlError {
-        found = self.cell(row, column)
-        match found.slice(0, 1) {
-            "n" => none
-            _ => found.slice(1, found.length())
-        }
+        sql_text(self.cells, self.place(row, column))
     }
 
     fun bool(row: Int, column: Int) -> Bool ! SqlError {

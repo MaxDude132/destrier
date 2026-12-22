@@ -298,6 +298,9 @@ typedef struct Redis {
     int socket;
     DestrierTls *tls;
     int timeout_ms;
+    // The wait `recv` was last told to give up after, in milliseconds: 0
+    // for none told yet.
+    int told_ms;
     unsigned char *received;
     size_t start;
     size_t end;
@@ -359,7 +362,21 @@ static bool rd_more(Redis *redis) {
         }
     }
     bool buffered = redis->tls != NULL && destrier_tls_pending(redis->tls) > 0;
-    if (!buffered) {
+    // The socket itself gives up after the wait, so that reading a reply is
+    // one call to the system rather than `poll` and then `recv`.
+    bool told = false;
+#ifndef _WIN32
+    if (redis->tls == NULL && redis->timeout_ms != 0) {
+        told = redis->told_ms == redis->timeout_ms;
+        if (!told) {
+            int wait = redis->timeout_ms < 0 ? 0 : redis->timeout_ms;
+            struct timeval limit = {.tv_sec = wait / 1000, .tv_usec = wait % 1000 * 1000};
+            told = setsockopt(redis->socket, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit) == 0;
+            redis->told_ms = told ? redis->timeout_ms : 0;
+        }
+    }
+#endif
+    if (!buffered && !told) {
         struct pollfd wait = {.fd = redis->socket, .events = POLLIN};
         int ready;
         do {
@@ -1823,6 +1840,7 @@ static void *rd_handler_thread(void *argument) {
         String *result = NULL;
         Boundary here;
         here.outer = boundary;
+        here.stays = stays_here;
         if (sigsetjmp(here.jump, 0) == 0) {
             boundary = &here;
             handler->adapter(handler->handler, &text, &result);

@@ -2037,6 +2037,8 @@ impl<'a> Analyzer<'a> {
                 | "json_build"
                 | "json_decode"
                 | "json_token_position"
+                | "sql_int"
+                | "sql_text"
                 | "arguments"
                 | "environment"
                 | "server_fields"

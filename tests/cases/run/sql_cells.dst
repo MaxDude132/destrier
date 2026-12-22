@@ -1,0 +1,42 @@
+// Values at the edges of what a result's cells are read through: whole
+// numbers of up to 18 digits have a path of their own, and so does text.
+from sql import sqlite, SqlError
+from system import environment
+
+// The environment never changes while a program runs, so this location is
+// worked out once.
+database Cells on sqlite(environment("SQL_CELLS_DATABASE") ?? ":memory:") {
+    table Cell {
+        name: String
+        number: Int
+        flag: Bool
+        share: Float
+        maybe: Int?
+        note: String?
+    }
+}
+
+fun fill() -> Unit ! SqlError {
+    Cell.create("zero", 0, false, 0.0)!
+    Cell.create("negative", 0 - 42, true, 0.1, 0 - 1, "")!
+    Cell.create("18 digits", 999999999999999999, true, 1.0, 0 - 999999999999999999, "none")!
+    Cell.create("19 digits", 1000000000000000000, false, 1.0e300, 9223372036854775807, "né")!
+    Cell.create("", 0 - 9223372036854775807, true, 0.30000000000000004, 7, "i12")!
+}
+
+fun show(cell: Cell) -> String {
+    maybe = cell.maybe ? "{cell.maybe}" : "-"
+    note = cell.note ? "'{cell.note}' ({cell.note.length()})" : "-"
+    "'{cell.name}' {cell.number} {maybe} {note} {cell.flag} {cell.share}"
+}
+
+fun program() -> Unit ! SqlError {
+    fill()!
+    for cell in Cell.all()! {
+        print(show(cell))
+    }
+    print(Cell.filter(Cell.number > 999999999999999999).all()!.length())
+    print(Cell.filter(Cell.note == none).all()!.length())
+}
+
+program()!

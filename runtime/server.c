@@ -1363,6 +1363,7 @@ static String *web_call_closure(Closure *closure, Adapter1 adapter, void *argume
     String *result = NULL;
     Boundary here;
     here.outer = boundary;
+    here.stays = stays_here;
     if (sigsetjmp(here.jump, 0) == 0) {
         boundary = &here;
         adapter(closure, argument, &result);

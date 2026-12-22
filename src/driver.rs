@@ -503,7 +503,7 @@ fn optimized_module<'ctx>(
         let folder = WorkDirectory::new()?;
         let cached = |name: &str| cached_file(name);
         let keep = |code: &[u8], name: &str| {
-            let file = folder.path.join(name);
+            let file = folder.path.join(format!("{name}.{}", unique()));
             if std::fs::write(&file, code).is_ok() {
                 keep_in_cache(&file, name);
             }
@@ -2013,13 +2013,22 @@ pub fn cached_file(name: &str) -> Option<PathBuf> {
     Some(found)
 }
 
+/// A text no other file being written has in its name, by this build or
+/// another: two threads may keep the same code at once (two parts of a
+/// program that hold the same).
+fn unique() -> String {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{next}", std::process::id())
+}
+
 /// Keeps a copy of `file` in the cache folder under `name` (nothing when
 /// there is no cache folder).
 pub fn keep_in_cache(file: &Path, name: &str) {
     let Some(folder) = cache_folder() else {
         return;
     };
-    let partial = folder.join(format!("{name}.{}.partial", std::process::id()));
+    let partial = folder.join(format!("{name}.{}.partial", unique()));
     if std::fs::create_dir_all(&folder).is_ok()
         && std::fs::copy(file, &partial).is_ok()
         && std::fs::rename(&partial, folder.join(name)).is_ok()

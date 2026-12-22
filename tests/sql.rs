@@ -1877,6 +1877,35 @@ fn batches_counted(work: &Path, program: &Path, url: &str, clear: &dyn Fn()) {
     }
 }
 
+/// The rows a `map` reaches from several threads are still read once: the
+/// thread that reads for them neither shares that work nor takes up other
+/// rows meanwhile. Run many times, since it depends on which thread is first
+/// (one run in ten read rows twice, and some waited 30 s, before it held).
+#[test]
+fn rows_read_together_are_read_once_on_many_threads() {
+    let work = work("batches-threads");
+    let (source, _) = case("sql_batches");
+    let program = build(&work, "batches", &source);
+    for run in 0..60 {
+        let output = Command::new(&program)
+            .current_dir(&work)
+            .env("BATCH_DATABASE", "sqlite::memory:")
+            .env("CASE", "8")
+            .env("DESTRIER_THREADS", "8")
+            .env("DESTRIER_SQL_LOG", "1")
+            .output()
+            .expect("the program runs");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        let statements = errors
+            .lines()
+            .skip_while(|line| !line.starts_with("=== orders"))
+            .filter(|line| line.starts_with("sql "))
+            .count();
+        assert_eq!(statements, 1, "run {run}:\n{errors}");
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 #[test]
 fn rows_read_together_load_together() {
     let work = work("batches");
