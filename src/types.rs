@@ -1667,6 +1667,18 @@ impl Types {
                     first
                 }))
             }
+            // The same when one of them, or both, may be absent.
+            (Type::Optional(inner), other) | (other, Type::Optional(inner))
+                if left != right
+                    && let present = (match other {
+                        Type::Optional(other) => other,
+                        other => other,
+                    })
+                    && self.enum_of(inner).is_some()
+                    && self.enum_of(present).is_some() =>
+            {
+                self.join(inner, present).map(Type::optional)
+            }
             _ if self.fits(left, right) => Some(right.clone()),
             _ if self.fits(right, left) => Some(left.clone()),
             _ => match (left, right) {

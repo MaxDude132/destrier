@@ -2911,6 +2911,15 @@ impl Checker {
         ty
     }
 
+    /// Checks what a `for`, an `if` or a `match` inside a list goes by: the
+    /// items of a list written there are not items of the list around it.
+    fn outside_items(&mut self, expression: &Expression) -> Type {
+        let hint = self.item_hint.take();
+        let ty = self.expression(expression, true);
+        self.item_hint = hint;
+        ty
+    }
+
     /// The type that converts a list item of type `ty` to `item`: `item`'s
     /// class or enum, when `ty` does not fit it and it has a static
     /// `from` taking `ty`.
@@ -3286,7 +3295,7 @@ impl Checker {
                 then_block,
                 else_block,
             } => {
-                let subject_type = self.expression(subject, true);
+                let subject_type = self.outside_items(subject);
                 let success =
                     self.presence_subject(&subject_type, subject.span, *test, *test_span, true);
                 let success_type = success.clone();
@@ -3326,7 +3335,7 @@ impl Checker {
                 when_present,
                 when_absent,
             } => {
-                let subject_type = self.expression(subject, true);
+                let subject_type = self.outside_items(subject);
                 let success =
                     self.presence_subject(&subject_type, subject.span, *test, *test_span, false);
                 self.push_scope();
@@ -3370,7 +3379,7 @@ impl Checker {
                         self.bind(&name, ty, span);
                     }
                 } else {
-                    let condition_type = self.expression(condition, true);
+                    let condition_type = self.outside_items(condition);
                     self.require_condition(&condition_type, condition.span);
                 }
                 // What the condition tells of names and paths in each branch:
@@ -3416,7 +3425,7 @@ impl Checker {
                 iterable,
                 body,
             } => {
-                let iterable_type = self.expression(iterable, true);
+                let iterable_type = self.outside_items(iterable);
                 let element = match iterable_type {
                     Type::List(element) | Type::Generator(element) => *element,
                     // A map's entries in key order, as `.entries()` gives
@@ -5589,6 +5598,10 @@ impl Checker {
                     .find(|(parameter, _)| *parameter == name.name),
             };
             let hint = match parameter {
+                // The lists of a `for`'s items: items of the list around it.
+                _ if crate::items::is_flatten(description.trim_matches('`')) => {
+                    self.item_hint.clone()
+                }
                 Some((_, Type::List(item))) => Some((**item).clone()),
                 _ => None,
             };
@@ -6559,6 +6572,9 @@ impl Checker {
                 Type::List(Box::new(Type::Int)),
             ),
             "regex_error" => (vec![("pattern".to_string(), Type::String)], Type::String),
+            "url_escape" | "url_unescape" => {
+                (vec![("text".to_string(), Type::String)], Type::String)
+            }
             "hash_run" => (
                 vec![
                     ("algorithm".to_string(), Type::String),
@@ -7541,7 +7557,7 @@ impl Checker {
     // ----- Match and patterns ----------------------------------------------
 
     fn match_expression(&mut self, subject: &Expression, arms: &[MatchArm], used: bool) -> Type {
-        let subject_type = self.expression(subject, true);
+        let subject_type = self.outside_items(subject);
         let Parts {
             success,
             optional,

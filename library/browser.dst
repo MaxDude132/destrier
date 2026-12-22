@@ -3388,19 +3388,11 @@ private fun has_text(part: String) -> Bool {
 }
 
 // A value made safe for a URL's path segment or query: `%`, `/`, `?`, `#`,
-// `&`, `=`, `+`, `"` and spaces are percent-encoded (other characters go
-// as they are; the browser encodes them).
+// `&`, `=`, `+`, `"`, spaces and control characters (line breaks, tabs,
+// which browsers would drop) are percent-encoded; other characters go as
+// they are, and the browser encodes them.
 fun url_part(text: String) -> String {
-    text
-        .replace("%", "%25")
-        .replace(" ", "%20")
-        .replace("/", "%2F")
-        .replace("?", "%3F")
-        .replace("#", "%23")
-        .replace("&", "%26")
-        .replace("=", "%3D")
-        .replace("+", "%2B")
-        .replace("\"", "%22")
+    url_escape(text)
 }
 
 // A query from names and values (`?page=2&tag=go`), leaving out the
@@ -3416,25 +3408,9 @@ fun url_query(pairs: List<Pair<String, String?>>) -> String {
     if parts.is_empty() { "" } else { "?" + parts.join("&") }
 }
 
-// The other way: what `url_part` encodes, decoded.
+// The other way: what `url_part` or a browser encodes, decoded.
 fun url_decode(text: String) -> String {
-    if !text.contains("%") {
-        return text
-    }
-    text
-        .replace("%20", " ")
-        .replace("%2F", "/")
-        .replace("%2f", "/")
-        .replace("%3F", "?")
-        .replace("%3f", "?")
-        .replace("%23", "#")
-        .replace("%26", "&")
-        .replace("%3D", "=")
-        .replace("%3d", "=")
-        .replace("%2B", "+")
-        .replace("%2b", "+")
-        .replace("%22", "\"")
-        .replace("%25", "%")
+    if text.contains("%") { url_unescape(text) } else { text }
 }
 
 // The URL of a route function: `url_for(post, slug = "hello")` gives

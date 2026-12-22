@@ -14720,6 +14720,69 @@ static void *script_main(void *argument) {
     return NULL;
 }
 
+// ----- Parts of URLs ----------------------------------------------------------
+
+// `url_escape`: `text` with what a part of a URL cannot have as it is
+// written `%2F`: the URL's own signs, spaces, quotes, and the control
+// characters, which browsers would drop.
+String *destrier_url_escape(String *text) {
+    static const char digits[] = "0123456789ABCDEF";
+    size_t length = (size_t)text->length;
+    char *made = allocate_bytes(length * 3 + 1);
+    size_t at = 0;
+    for (size_t index = 0; index < length; index++) {
+        unsigned char byte = (unsigned char)text->bytes[index];
+        if (byte <= ' ' || byte == 127 || strchr("%/?#&=+\"", byte) != NULL) {
+            made[at++] = '%';
+            made[at++] = digits[byte >> 4];
+            made[at++] = digits[byte & 15];
+        } else {
+            made[at++] = (char)byte;
+        }
+    }
+    String *escaped = destrier_string_new(made, (int64_t)at);
+    free(made);
+    return escaped;
+}
+
+static int url_digit(char digit) {
+    return digit >= '0' && digit <= '9'   ? digit - '0'
+           : digit >= 'a' && digit <= 'f' ? digit - 'a' + 10
+           : digit >= 'A' && digit <= 'F' ? digit - 'A' + 10
+                                          : -1;
+}
+
+// `url_unescape`: the other way, for every `%` with two digits. A text that
+// would not be UTF-8 stays as it is.
+String *destrier_url_unescape(String *text) {
+    int64_t length = text->length, at = 0;
+    char *made = allocate_bytes((size_t)length + 1);
+    for (int64_t index = 0; index < length; index++) {
+        int high = -1, low = -1;
+        if (text->bytes[index] == '%' && index + 2 < length) {
+            high = url_digit(text->bytes[index + 1]);
+            low = url_digit(text->bytes[index + 2]);
+        }
+        if (high >= 0 && low >= 0) {
+            made[at++] = (char)(high << 4 | low);
+            index += 2;
+        } else {
+            made[at++] = text->bytes[index];
+        }
+    }
+    for (int64_t index = 0; index < at;) {
+        int64_t size = utf8_sequence((const unsigned char *)made, index, at);
+        if (size == 0) {
+            free(made);
+            return string_retained(text);
+        }
+        index += size;
+    }
+    String *unescaped = destrier_string_new(made, at);
+    free(made);
+    return unescaped;
+}
+
 // ----- Pages in the browser ---------------------------------------------------
 //
 // The `browser` module's page keeps one function, `(String) -> String`, that

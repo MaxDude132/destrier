@@ -83,7 +83,16 @@ const LIBRARY: [(&str, &str); 31] = [
 const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 31] = [
     (crate::stores::MODULE, &crate::stores::FUNCTIONS, true),
     (crate::redis::MODULE, &crate::redis::FUNCTIONS, true),
-    ("browser", &["browser_next", "browser_fetch"], true),
+    (
+        "browser",
+        &[
+            "browser_next",
+            "browser_fetch",
+            "url_escape",
+            "url_unescape",
+        ],
+        true,
+    ),
     (
         "graphics",
         &[

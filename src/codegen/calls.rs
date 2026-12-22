@@ -1388,6 +1388,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "mode".into(),
             ],
             "regex_error" | "regex_names" => vec!["pattern".into()],
+            "url_escape" | "url_unescape" => vec!["text".into()],
             "hash_run" => vec!["algorithm".into(), "secret".into(), "data".into()],
             "image_run" => vec!["request".into(), "image".into()],
             "server_state" | "security_run" | "mail_run" | "log_run" | "socket_run" => {
@@ -1783,6 +1784,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.release(data.value, &CType::Bytes)?;
                 Value {
                     value: digest,
+                    ty: CType::String,
+                }
+            }
+            "url_escape" | "url_unescape" => {
+                let text = values[0].clone();
+                let made = self.call_runtime_value(&format!("destrier_{name}"), &[text.value])?;
+                self.release(text.value, &CType::String)?;
+                Value {
+                    value: made,
                     ty: CType::String,
                 }
             }

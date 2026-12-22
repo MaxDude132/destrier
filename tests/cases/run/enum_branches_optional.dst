@@ -1,0 +1,50 @@
+// Branches giving a variant that may be absent, and any of the enum's
+// variants, give the enum, which may be absent.
+enum Mode {
+    Major
+    Minor
+}
+
+fun home(is_minor: Bool, sure: Bool, other: Mode) -> Pair<String, Mode?> {
+    mode = if is_minor {
+        if sure { Mode.Minor } else { none }
+    } else {
+        other
+    }
+    "A" -> mode
+}
+
+fun either(is_minor: Bool, sure: Bool) -> Pair<String, Mode?> {
+    mode = if is_minor {
+        if sure { Mode.Minor } else { none }
+    } else {
+        if sure { Mode.Major } else { none }
+    }
+    "B" -> mode
+}
+
+fun first(is_minor: Bool, sure: Bool, other: Mode) -> Mode? {
+    mode = if is_minor {
+        other
+    } else {
+        if sure { Mode.Minor } else { none }
+    }
+    mode
+}
+
+fun shown(mode: Mode?) -> String {
+    match mode {
+        none => "none"
+        Mode.Major => "major"
+        Mode.Minor => "minor"
+    }
+}
+
+print(shown(home(true, true, Mode.Major).second))
+print(shown(home(true, false, Mode.Major).second))
+print(shown(home(false, false, Mode.Major).second))
+print(shown(either(true, true).second))
+print(shown(either(false, true).second))
+print(shown(either(false, false).second))
+print(shown(first(true, true, Mode.Major)))
+print(shown(first(false, true, Mode.Major)))
