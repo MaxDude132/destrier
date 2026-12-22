@@ -2270,3 +2270,16 @@ Build step 5 (the thread pool) needed these.
     - **Tests:** in `src/ios_bundle.rs` and `tests/bundle.rs`; the icon set was not tried on a simulator, which needs a Mac.
 
 308. **Rows read together, read twice (issue #282).** The race that the issue suspected was fixed by item 293 (the thread that reads for the others neither shares that work nor takes up other rows). Checked again on 2026-12-22: 800 runs of its case on 2 and 8 threads, one statement each.
+
+309. **A program can ask whether sound can be heard (issue #350).** `ready() -> Unit ! SoundError` in `sound` loads SDL3 and opens the speakers, waiting until they are, and its error says what is missing; the line on standard error is then left out. `perform` still gives `Unit`: an app's commands could not use a failure. In a page it always succeeds (the browser holds the sound until a click). Built on 2026-12-22.
+    - **Tests:** `a_program_can_ask_whether_sound_can_be_heard` in `tests/sound.rs`.
+
+310. **Sounds that follow each other to the sample (issue #354).** Built on 2026-12-22, both of the issue's ideas:
+    - **`play(..., after = seconds)`** counts from the start of the channel's last sound, given or still to come, so a chain of rounds does not drift. What plays goes on under it. **My call:** a loop, which never ends, stops where the new sound starts; and a time already gone by means now.
+    - **`queue(file, channel)`** starts where the channel's sound ends. **My call:** a loop ends with the time it is playing.
+    - **Tests:** `sounds_follow_each_other_to_the_sample` in `tests/sound.rs`.
+
+311. **Sounds change while they play, and tones (issue #341).** Built on 2026-12-22, as the issue suggests:
+    - **`tune(channel, pitch, volume, pan, glide = 0.05)`** moves each value given over `glide` seconds; the sound goes on from where it is. `""` tunes every sound, as in `stop`.
+    - **`tone(wave, from, to, seconds, volume, fade)`** gives a WAV file's bytes: 16 bits, 44,100 Hz, a 2 ms rise, the slide even to the ear (by the same interval in the same time). Noise is worked out from its place, so the same call gives the same bytes.
+    - **Tests:** `a_sound_is_tuned_while_it_plays` in `tests/sound.rs`, `tests/cases/run/sound_tones.dst`.

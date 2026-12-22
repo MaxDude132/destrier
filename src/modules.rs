@@ -99,7 +99,11 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 30] = [
     ),
     ("graphics", &["asset"], false),
     ("ui", &["ui_target"], true),
-    ("sound", &["sound_kind", "sound_run", "sound_wait"], true),
+    (
+        "sound",
+        &["sound_kind", "sound_run", "sound_wait", "sound_ready"],
+        true,
+    ),
     (
         "http",
         &[

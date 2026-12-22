@@ -914,9 +914,13 @@ struct Uses {
 /// Whether `module` passes sound commands along, and whether it plays
 /// sounds (`play` and `wait` are the only ways to make one heard).
 fn sound_uses(module: &Module) -> (bool, bool) {
-    let player = ["destrier_sound_kind", "destrier_sound_wait"]
-        .iter()
-        .any(|name| module.get_function(name).is_some());
+    let player = [
+        "destrier_sound_kind",
+        "destrier_sound_wait",
+        "destrier_sound_ready",
+    ]
+    .iter()
+    .any(|name| module.get_function(name).is_some());
     (
         player || module.get_function("destrier_sound_run").is_some(),
         player,

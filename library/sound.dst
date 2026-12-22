@@ -6,7 +6,7 @@
 //     Msg.Clicked => Step(game.with(score = game.score + 1), [play(asset("sounds/ding.ogg"))])
 //     Msg.Started => Step(game, [play(asset("music/theme.ogg"), channel = "music", loop = true)])
 //
-// `play`, `stop` and `volume` give commands: an app's or a page's `update`
+// `play`, `queue`, `tune`, `stop` and `volume` give commands: an app's or a page's `update`
 // returns them in its `Step`, like its other commands, and the runtime
 // plays them. A program without a window or page plays them with `perform`
 // and waits for them with `wait`.
@@ -32,7 +32,14 @@ enum SoundCommand {
         pitch: Float
         pan: Float
         fade: Float
+        // The seconds from the start of the channel's last sound.
+        after: Float? = none
+        // Once the channel's last sound ends.
+        queued: Bool = false
     }
+    // Moves what plays on `channel` (`""`: every sound) to another pitch,
+    // volume and pan over `glide` seconds; what is `none` stays.
+    Tune { channel: String, pitch: Float?, volume: Float?, pan: Float?, glide: Float }
     // Stops what plays on `channel` (`""`: every sound), fading out over
     // `fade` seconds.
     Stop { channel: String, fade: Float }
@@ -47,12 +54,20 @@ enum SoundCommand {
             if seconds > 0.0 { " fade {seconds}" } else { "" }
         }
         match self {
-            SoundCommand.Play { file, format, volume, loop, channel, pitch, pan, fade } => {
+            SoundCommand.Play { file, format, volume, loop, channel, pitch, pan, fade, after, queued } => {
+                started = after? { " after {after}" } else { if queued { " queued" } else { "" } }
                 shown = if format.is_empty() { "unknown" } else { format }
                 looped = if loop { " looped" } else { "" }
                 pitched = if pitch == 1.0 { "" } else { " pitch {pitch}" }
                 panned = if pan == 0.0 { "" } else { " pan {pan}" }
-                "play {shown} {file.length()} bytes{named(channel)} volume {volume}{pitched}{panned}{looped}{faded(fade)}"
+                "play {shown} {file.length()} bytes{named(channel)} volume {volume}{pitched}{panned}{looped}{faded(fade)}{started}"
+            }
+            SoundCommand.Tune { channel, pitch, volume, pan, glide } => {
+                fun moved(name: String, value: Float?) -> String {
+                    value? { " {name} {value}" } else { "" }
+                }
+                where = if channel.is_empty() { " all" } else { named(channel) }
+                "tune{where}{moved("pitch", pitch)}{moved("volume", volume)}{moved("pan", pan)} over {glide}"
             }
             SoundCommand.Stop { channel, fade } => if channel.is_empty() {
                 "stop all{faded(fade)}"
@@ -74,6 +89,12 @@ enum SoundCommand {
 // octave up) or slower and lower; `pan` places it from the left (-1) to the
 // right (1); `fade` brings it in over that many seconds, and on a channel
 // fades out what played there over the same time.
+//
+// With `after`, it starts that many seconds after the channel's last sound
+// started (or will start), to the sample: what plays there goes on under it
+// to its own end, except a loop, which stops as it starts (fading out over
+// `fade`). Too late, or on a channel nothing played on, the seconds count
+// from now.
 fun play(
     file: Bytes,
     volume: Float = 1.0,
@@ -82,13 +103,44 @@ fun play(
     pitch: Float = 1.0,
     pan: Float = 0.0,
     fade: Float = 0.0,
+    after: Float? = none,
 ) -> SoundCommand {
-    format = match sound_kind(file) {
+    SoundCommand.Play(file, format_of(file), volume, loop, channel, pitch, pan, fade, after)
+}
+
+// Plays `file` on `channel` once what plays there has ended, with no gap;
+// a loop ends with the time it is playing. At once when nothing plays.
+fun queue(
+    file: Bytes,
+    channel: String,
+    volume: Float = 1.0,
+    loop: Bool = false,
+    pitch: Float = 1.0,
+    pan: Float = 0.0,
+) -> SoundCommand {
+    SoundCommand.Play(file, format_of(file), volume, loop, channel, pitch, pan, 0.0, queued = true)
+}
+
+private fun format_of(file: Bytes) -> String {
+    match sound_kind(file) {
         1 => "wav"
         2 => "ogg"
         _ => ""
     }
-    SoundCommand.Play(file, format, volume, loop, channel, pitch, pan, fade)
+}
+
+// Changes what plays on `channel` (`""`: every sound) while it plays: its
+// `pitch`, `volume` and `pan`, as `play` gives them, reached over `glide`
+// seconds. What is not given stays as it is. Nothing when the channel is
+// silent.
+fun tune(
+    channel: String,
+    pitch: Float? = none,
+    volume: Float? = none,
+    pan: Float? = none,
+    glide: Float = 0.05,
+) -> SoundCommand {
+    SoundCommand.Tune(channel, pitch, volume, pan, glide)
 }
 
 // Stops what plays on `channel`; every sound when it is `""`. With `fade`,
@@ -110,7 +162,7 @@ fun perform(commands: List<SoundCommand>) -> () {
     names: List<String> = []
     fun add(done: Encoded, command: SoundCommand) -> Encoded {
         match command {
-            SoundCommand.Play { file, format, volume, loop, channel, pitch, pan, fade } => Encoded(
+            SoundCommand.Play { file, format, volume, loop, channel, pitch, pan, fade, after, queued } => Encoded(
                 done.numbers +
                     [
                         1.0,
@@ -121,17 +173,37 @@ fun perform(commands: List<SoundCommand>) -> () {
                         pitch,
                         pan,
                         fade,
+                        if queued { 2.0 } else { if after is none { 0.0 } else { 1.0 } },
+                        after ?? 0.0,
                     ],
                 done.files.append(file),
                 done.names.append(channel),
             )
             SoundCommand.Stop { channel, fade } => Encoded(
-                done.numbers + [2.0, 0.0, done.names.length().to_float(), 0.0, 0.0, 1.0, 0.0, fade],
+                done.numbers + [2.0, 0.0, done.names.length().to_float(), 0.0, 0.0, 1.0, 0.0, fade, 0.0, 0.0],
                 done.files,
                 done.names.append(channel),
             )
             SoundCommand.Volume { channel, level } => Encoded(
-                done.numbers + [3.0, 0.0, done.names.length().to_float(), level, 0.0, 1.0, 0.0, 0.0],
+                done.numbers + [3.0, 0.0, done.names.length().to_float(), level, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                done.files,
+                done.names.append(channel),
+            )
+            // -1, and 2 for the pan: what stays.
+            SoundCommand.Tune { channel, pitch, volume, pan, glide } => Encoded(
+                done.numbers +
+                    [
+                        4.0,
+                        0.0,
+                        done.names.length().to_float(),
+                        (volume ?? -1.0).maximum(if volume is none { -1.0 } else { 0.0 }),
+                        0.0,
+                        (pitch ?? -1.0).maximum(if pitch is none { -1.0 } else { 0.0 }),
+                        (pan ?? 2.0).minimum(if pan is none { 2.0 } else { 1.0 }),
+                        glide,
+                        0.0,
+                        0.0,
+                    ],
                 done.files,
                 done.names.append(channel),
             )
@@ -147,9 +219,128 @@ fun wait(channel: String = "") -> () {
     sound_wait(channel)
 }
 
-// Commands for the runtime: eight numbers each (what, file, channel,
-// volume or level, loop, pitch, pan, fade), with the files and channel
-// names they point to.
+// Why no sound can be heard: SDL3 is not there, or there are no speakers.
+class SoundError {
+    message: String
+}
+
+// Opens the speakers (loading SDL3 the first time), and fails when no sound
+// can be heard, saying what is missing. Without asking, `play` says it once
+// on standard error, and the program goes on, silent. In a page, sounds can
+// always be given: they are heard once the person clicks or presses a key.
+fun ready() -> Unit ! SoundError {
+    problem = sound_ready()
+    if !problem.is_empty() {
+        fail SoundError(problem)
+    }
+}
+
+// ----- Tones -----------------------------------------------------------------
+
+// The shape of a tone's wave, from the softest to the harshest; `Noise` is
+// a hiss, darker the lower its note.
+enum Wave {
+    Sine
+    Triangle
+    Square
+    Sawtooth
+    Noise
+}
+
+// A short sound made of one `wave`, as the bytes of a WAV file for `play`:
+// `from` hertz (440 is the A above middle C), sliding to `to` when given,
+// for `seconds`, starting at `volume` (0 to 1) and fading out over its last
+// `fade` seconds (all of them unless given). The same call gives the same
+// bytes, so make a sound once, and play it many times.
+fun tone(
+    wave: Wave,
+    from: Float = 440.0,
+    to: Float? = none,
+    seconds: Float = 0.2,
+    volume: Float = 1.0,
+    fade: Float? = none,
+) -> Bytes {
+    rate = 44100
+    count = whole((seconds.maximum(0.0) * rate.to_float()).round())
+    start = from.maximum(1.0)
+    ratio = ((to ?? from).maximum(1.0) / start).log()
+    length = count.to_float().maximum(1.0) / rate.to_float()
+    // How many times the wave came round after `time` seconds: the note
+    // slides by the same interval in the same time, as the ear hears it.
+    fun turns(time: Float) -> Float {
+        if ratio.absolute() < 0.000001 {
+            start * time
+        } else {
+            start * length / ratio * ((ratio * time / length).exponential() - 1.0)
+        }
+    }
+    falls = (fade ?? length).maximum(0.0001)
+    fun sample(index: Int) -> List<Int> {
+        time = index.to_float() / rate.to_float()
+        // The first 2 ms rise, so that the sound does not start with a click.
+        loudness = (time / 0.002).minimum(1.0) * ((length - time) / falls).minimum(1.0)
+        value = wave_at(wave, turns(time)) * loudness * volume.maximum(0.0).minimum(1.0)
+        number = whole((value * 32767.0).round())
+        word = if number < 0 { number + 65536 } else { number }
+        [word & 255, word >> 8]
+    }
+    fun little(value: Int, size: Int) -> Bytes {
+        Bytes.from_int_little(value, size) ?? "".to_bytes()
+    }
+    Bytes.join(
+        [
+            "RIFF".to_bytes(),
+            little(36 + count * 2, 4),
+            "WAVEfmt ".to_bytes(),
+            little(16, 4),
+            // PCM, one channel, 16 bits.
+            little(1, 2),
+            little(1, 2),
+            little(rate, 4),
+            little(rate * 2, 4),
+            little(2, 2),
+            little(16, 2),
+            "data".to_bytes(),
+            little(count * 2, 4),
+            Bytes.from_list((0..count).to_list().flat_map(sample)) ?? "".to_bytes(),
+        ],
+    )
+}
+
+// The wave's height, -1 to 1, after `turns` times round.
+private fun wave_at(wave: Wave, turns: Float) -> Float {
+    part = turns - turns.floor()
+    match wave {
+        Wave.Sine => (part * 6.283185307179586).sine()
+        Wave.Triangle => if part < 0.25 {
+            part * 4.0
+        } else {
+            if part < 0.75 { 2.0 - part * 4.0 } else { part * 4.0 - 4.0 }
+        }
+        Wave.Square => if part < 0.5 { 1.0 } else { -1.0 }
+        Wave.Sawtooth => if part < 0.5 { part * 2.0 } else { part * 2.0 - 2.0 }
+        // Another height 32 times a turn, the same for the same place.
+        Wave.Noise => {
+            step = whole((turns * 32.0).floor())
+            mixed = (step * 1103515245 + 12345) & 0x7fffffff
+            again = ((mixed ^ (mixed >> 15)) * 48271 + step) & 0x7fffffff
+            stirred = again ^ (again >> 13)
+            (stirred & 0xffff).to_float() / 32767.5 - 1.0
+        }
+    }
+}
+
+// A whole number written as a Float (0 for infinity and the like).
+private fun whole(value: Float) -> Int {
+    match value.to_int() {
+        Failure(_) => 0
+        number => number
+    }
+}
+
+// Commands for the runtime: ten numbers each (what, file, channel, volume
+// or level, loop, pitch, pan, fade or glide, when, seconds), with the files
+// and channel names they point to.
 private class Encoded {
     numbers: List<Float>
     files: List<Bytes>

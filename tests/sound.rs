@@ -239,3 +239,131 @@ wait("music")
         faded_out.len()
     );
 }
+
+#[test]
+fn sounds_follow_each_other_to_the_sample() {
+    let work = work("timed");
+    // The beep is 0.1 s of 440 Hz at 48,000 Hz: 44 whole waves, so two of
+    // them joined are 88 waves with nothing to hear between them.
+    let left = heard(
+        &work,
+        r#"from graphics import asset
+from sound import play, queue, perform, wait
+
+beep = asset("sounds/beep.wav")
+perform([play(beep, channel = "a"), queue(beep, "a"), queue(beep, "a")])
+wait()
+// Under each other: 0.05 s after the start of the first, then of the second.
+perform([play(beep, channel = "b"), play(beep, channel = "b", after = 0.05), play(beep, channel = "b", after = 0.15)])
+wait()
+// A loop ends with the time it plays, or as the next sound starts.
+perform([play(beep, channel = "c", loop = true), queue(beep, "c", volume = 0.5)])
+wait("c")
+perform([play(beep, channel = "d", loop = true), play(beep, channel = "d", volume = 0.5, after = 0.25)])
+wait("d")
+"#,
+    );
+    let step = seconds(1.0 / 60.0);
+    let joined = &left[..seconds(0.3)];
+    assert!(
+        (262..=266).contains(&crossings(joined)),
+        "{}",
+        crossings(joined)
+    );
+    for at in (0..joined.len() - 120).step_by(60) {
+        assert!(peak(&joined[at..at + 120]) > 0.45, "a gap at {at}");
+    }
+    // Silent once all three ended.
+    assert!(peak(&left[seconds(0.3) + 1..seconds(0.3) + step]) < 0.001);
+    let mut at = seconds(0.3) + step;
+    // The waits end on a 60th of a second.
+    at = at.div_ceil(step) * step - if at % step == 0 { 0 } else { step };
+    let part = |from: f64, to: f64| peak(&left[at + seconds(from) + 2..at + seconds(to) - 2]);
+    assert!((part(0.0, 0.05) - 0.5).abs() < 0.01);
+    assert!((part(0.05, 0.1) - 1.0).abs() < 0.02, "two at once");
+    assert!((part(0.1, 0.15) - 0.5).abs() < 0.01);
+    assert!(part(0.151, 0.199) < 0.001, "nothing until the third");
+    assert!((part(0.2, 0.3) - 0.5).abs() < 0.01, "the third");
+}
+
+#[test]
+fn a_sound_is_tuned_while_it_plays() {
+    let work = work("tuned");
+    let (left, right) = heard_stereo(
+        &work,
+        r#"from graphics import asset
+from sound import play, stop, tune, perform, wait
+
+beep = asset("sounds/beep.wav")
+perform([
+    tune("engine", pitch = 3.0),
+    play(beep, channel = "engine", loop = true),
+    play(beep, volume = 0.0),
+])
+wait()
+perform([tune("engine", pitch = 2.0, pan = 1.0, glide = 0.0), play(beep, volume = 0.0)])
+wait()
+perform([tune("engine", volume = 0.0, glide = 0.1), play(beep, volume = 0.0)])
+wait()
+perform([stop("engine")])
+"#,
+    );
+    let step = 1.0 / 60.0;
+    // Tuning a silent channel did nothing: 440 Hz, 880 sign changes a second.
+    let before = &left[..seconds(0.1)];
+    assert!((86..=90).contains(&crossings(before)));
+    // An octave up at once, on the right alone.
+    let at = seconds(0.1 + step) + 10;
+    let higher = &right[at..at + seconds(0.1)];
+    assert!(
+        (172..=180).contains(&crossings(higher)),
+        "{}",
+        crossings(higher)
+    );
+    assert!(peak(&left[at..at + seconds(0.1)]) < 0.001);
+    // Then quieter and quieter, the note going on.
+    let at = seconds(2.0 * (0.1 + step)) + 10;
+    let fading = &right[at..at + seconds(0.09)];
+    assert!(peak(&fading[..seconds(0.01)]) > 0.42);
+    assert!(peak(&fading[seconds(0.08)..]) < 0.12);
+    assert!(
+        fading
+            .windows(2)
+            .all(|pair| (pair[1] - pair[0]).abs() < 0.07),
+        "a click"
+    );
+}
+
+#[test]
+fn a_program_can_ask_whether_sound_can_be_heard() {
+    let work = work("ready");
+    let program = r#"from sound import ready, perform, play, tone, wait, Wave
+
+match ready() {
+    Failure(error) => print("silent: {error.message}")
+    _ => print("ready")
+}
+perform([play(tone(Wave.Sine))])
+wait()
+"#;
+    heard(&work, program);
+    let run = |variable: &str, value: &Path| {
+        let ran = Command::new(work.join("program"))
+            .env(variable, value)
+            .env("DESTRIER_CHECK_LEAKS", "1")
+            .output()
+            .expect("the program runs");
+        assert!(ran.status.success());
+        (
+            String::from_utf8_lossy(&ran.stdout).into_owned(),
+            String::from_utf8_lossy(&ran.stderr).into_owned(),
+        )
+    };
+    let (said, _) = run("DESTRIER_SOUND_CAPTURE", &work.join("again.wav"));
+    assert_eq!(said, "ready\n");
+    // Nowhere to write the capture stands for speakers that are not there:
+    // the program says it, and the runtime does not say it again.
+    let (said, errors) = run("DESTRIER_SOUND_CAPTURE", &work.join("no/such/folder.wav"));
+    assert!(said.starts_with("silent: cannot write "), "{said}");
+    assert_eq!(errors, "");
+}

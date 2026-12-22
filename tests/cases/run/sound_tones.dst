@@ -1,0 +1,45 @@
+// Tones are WAV files worked out by the program, the same each time; sound
+// commands say when a sound starts and how it changes.
+from sound import play, queue, tune, tone, SoundCommand, Wave
+
+fun shown(wave: Wave) -> String {
+    match wave {
+        Wave.Sine => "sine"
+        Wave.Triangle => "triangle"
+        Wave.Square => "square"
+        Wave.Sawtooth => "sawtooth"
+        Wave.Noise => "noise"
+    }
+}
+
+// The highest and the lowest sample, and how many times the wave crosses 0.
+fun measured(file: Bytes) -> String {
+    fun height(index: Int) -> Int {
+        word = file.slice(44 + index * 2, 46 + index * 2).to_int_little()
+        if word >= 32768 { word - 65536 } else { word }
+    }
+    samples = (0..(file.length() - 44) / 2).to_list().map(height)
+    // The sign now, and how many times it changed.
+    fun follow(seen: Pair<Bool, Int>, sample: Int) -> Pair<Bool, Int> {
+        below = sample < 0
+        below -> (if below == seen.first { seen.second } else { seen.second + 1 })
+    }
+    crossings = samples.fold(false -> 0, follow).second
+    "{samples.maximum() ?? 0} {samples.minimum() ?? 0} {crossings}"
+}
+
+for wave in Wave.variants() {
+    print("{shown(wave)}: {measured(tone(wave, 441.0, seconds = 0.1, fade = 0.0))}")
+}
+// An octave up and down in the same time, and silence.
+print(measured(tone(Wave.Sine, 441.0, to = 882.0, seconds = 0.1)))
+print(measured(tone(Wave.Sine, 882.0, to = 441.0, seconds = 0.1)))
+print(measured(tone(Wave.Square, volume = 0.0)))
+print(tone(Wave.Noise, seconds = 0.0).length())
+print(tone(Wave.Noise) == tone(Wave.Noise))
+
+short = tone(Wave.Sine, seconds = 0.01)
+print(play(short, channel = "music", after = 4.8))
+print(queue(short, "music", loop = true))
+print(tune("engine", pitch = 1.5, pan = -0.25))
+print(tune("", volume = 0.0, glide = 2.0))

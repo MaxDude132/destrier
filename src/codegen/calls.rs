@@ -1345,6 +1345,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "ui_target" => Vec::new(),
             "sound_run" => vec!["numbers".into(), "files".into(), "names".into()],
             "sound_wait" => vec!["channel".into()],
+            "sound_ready" => vec![],
             "graphics_frame" => vec![
                 "list".into(),
                 "files".into(),
@@ -1947,6 +1948,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.release(names.value, &names.ty)?;
                 unit
             }
+            "sound_ready" => Value {
+                value: self.call_runtime_value("destrier_sound_ready", &[])?,
+                ty: CType::String,
+            },
             "sound_wait" => {
                 let [channel] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
                 self.call_runtime("destrier_sound_wait", &[channel.value])?;

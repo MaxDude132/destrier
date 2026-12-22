@@ -196,5 +196,8 @@ Every design decision, newest areas last, with the date it was made and a link t
 | `dst` takes a clang that has the WebAssembly runtime library | 2026-12-22 | [item 305](spec-questions.md#item-305) |
 | Ctrl-C, SIGTERM, `exit` and a panic close what `with` blocks opened | 2026-12-22 | [item 306](spec-questions.md#item-306) |
 | `icon_dark` and `icon_tinted` in `[bundle.ios]` | 2026-12-22 | [item 307](spec-questions.md#item-307) |
+| `sound.ready()` says whether sound can be heard | 2026-12-22 | [item 309](spec-questions.md#item-309) |
+| `play(..., after = seconds)` and `queue` join sounds to the sample | 2026-12-22 | [item 310](spec-questions.md#item-310) |
+| `tune` changes a sound while it plays; `tone` makes one | 2026-12-22 | [item 311](spec-questions.md#item-311) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

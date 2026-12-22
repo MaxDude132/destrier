@@ -1,14 +1,14 @@
 # Sound
 
 ```destrier check
-from sound import SoundCommand, play, stop, volume, perform, wait
+from sound import SoundCommand, play, queue, tune, stop, volume, tone, Wave, ready, perform, wait
 ```
 
 The `sound` module plays short sounds and music: in [graphics](graphics.md) apps, in [pages](browser.md), and in programs of their own. Files are **WAV** or **Ogg Vorbis**, given as bytes, usually embedded in the program with `asset` (see [graphics](graphics.md#images)). The runtime decodes and mixes them itself, the same way on the desktop (through SDL3) and in a browser (through Web Audio).
 
 ## Sounds as commands
 
-`play`, `stop` and `volume` give a `SoundCommand`, a plain value. An app's or a page's `update` returns them in its `Step`, like its other commands, and the runtime plays them after the update:
+`play`, `queue`, `tune`, `stop` and `volume` give a `SoundCommand`, a plain value. An app's or a page's `update` returns them in its `Step`, like its other commands, and the runtime plays them after the update:
 
 ```destrier
 from graphics import App, Scene, Step, Color, scene, rectangle, asset
@@ -44,7 +44,10 @@ A sound command goes in a list of an app's or a page's commands as it is (`[play
 
 | Call | What it does |
 | --- | --- |
-| `play(file, volume = 1.0, loop = false, channel = "", pitch = 1.0, pan = 0.0, fade = 0.0)` | Plays `file` at `volume` (0 to 1), over and over when `loop` (with no gap). On a named `channel` it replaces what plays there (music, a voice); on `""`, sounds play over each other, up to 32 at once (the oldest gives way). `pitch` plays it faster and higher (2.0 is an octave up) or slower and lower; `pan` places it from the left (-1) to the right (1); `fade` brings it in over that many seconds, and on a channel fades out what played there over the same time (a crossfade). |
+| `play(file, volume = 1.0, loop = false, channel = "", pitch = 1.0, pan = 0.0, fade = 0.0, after = none)` | Plays `file` at `volume` (0 to 1), over and over when `loop` (with no gap). On a named `channel` it replaces what plays there (music, a voice); on `""`, sounds play over each other, up to 32 at once (the oldest gives way). `pitch` plays it faster and higher (2.0 is an octave up) or slower and lower; `pan` places it from the left (-1) to the right (1); `fade` brings it in over that many seconds, and on a channel fades out what played there over the same time (a crossfade). |
+| `play(..., channel = "music", after = 4.8)` | Starts that many seconds after the channel's last sound started, or will start ([below](#at-an-exact-time)). |
+| `queue(file, channel, volume = 1.0, loop = false, pitch = 1.0, pan = 0.0)` | Plays `file` on `channel` when what plays there ends, with no gap. |
+| `tune(channel, pitch = none, volume = none, pan = none, glide = 0.05)` | Changes what plays on `channel` (`""`: every sound) while it plays: each value given is reached over `glide` seconds, without a click or a new start. Nothing when the channel is silent. |
 | `stop(channel = "", fade = 0.0)` | Stops what plays on `channel`; every sound when it is `""`. With `fade`, fades it out over that many seconds. |
 | `volume(level, channel = "")` | Sets the volume of `channel` (0 to 1), for what plays on it now and later; of everything when it is `""`. |
 
@@ -88,6 +91,73 @@ fun mute(game: Int) -> Step<Int, Int> {
 }
 ```
 
+## At an exact time
+
+A sound starts when the command runs, which is not exact: a timer's message comes a little late, and samples are mixed a few hundredths of a second ahead. Two commands join sounds to the sample instead, whenever they are given:
+
+- `play(second, channel = "music", after = 4.8)` starts 4.8 seconds after the **start** of the channel's last sound. The first one goes on under it to its own end, so its last notes ring; a loop, which has no end, stops there (fading out over `fade`). Given late, it starts at once; when nothing has played on the channel, the seconds count from now.
+- `queue(second, "music")` starts at the **end** of the channel's last sound; a loop ends with the time it is playing.
+
+Both can be given again before the first ends: each counts from the one before it. `stop("music")` and a plain `play` on the channel forget the sounds that wait.
+
+```destrier check
+from graphics import Step, asset
+from sound import play, queue
+
+fun begin(game: Int) -> Step<Int, Int> {
+    round = asset("sounds/tune.ogg")
+    // Three rounds of two bars at 100 beats a minute, then the end.
+    Step(
+        game,
+        [
+            play(round, channel = "music"),
+            play(round, channel = "music", after = 4.8),
+            play(round, channel = "music", after = 4.8),
+            queue(asset("sounds/ding.wav"), "music"),
+        ],
+    )
+}
+```
+
+## Changing a sound while it plays
+
+An engine whose note follows the speed is one loop, tuned at each step of the game:
+
+```destrier check
+from graphics import Step, asset
+from sound import play, tune
+
+fun start_engine(speed: Float) -> Step<Float, Int> {
+    Step(speed, [play(asset("sounds/ding.wav"), channel = "engine", loop = true, volume = 0.3)])
+}
+
+fun drive(speed: Float) -> Step<Float, Int> {
+    Step(speed, [tune("engine", pitch = 0.6 + speed / 100.0, volume = 0.3 + speed / 400.0)])
+}
+```
+
+`volume` here is the sound's own, as `play` gave it; the channel's (`volume(level, channel)`) still multiplies it.
+
+## Tones
+
+`tone(wave, from = 440.0, to = none, seconds = 0.2, volume = 1.0, fade = none)` makes a short effect without a file: the bytes of a WAV file, for `play`. `wave` is a `Wave`: `Sine`, `Triangle`, `Square`, `Sawtooth` (each harsher than the one before) or `Noise` (a hiss, darker at a low note). The note is `from` hertz and slides to `to`; the sound fades out over its last `fade` seconds, or over its whole length.
+
+```destrier
+from sound import Wave, play, tone
+
+jump = tone(Wave.Square, 220.0, to = 660.0, seconds = 0.15, volume = 0.4)
+crash = tone(Wave.Noise, 300.0, to = 40.0, seconds = 0.6)
+print(play(jump).to_string())
+print(crash.length())
+```
+
+```text output
+play wav 13274 bytes volume 1.0
+52964
+```
+
+It is a function like another, which works out 44,100 samples for each second: make a sound once and keep it, rather than at each `play`.
+
 ## Files
 
 WAV files hold PCM samples of 8, 16, 24 or 32 bits, or 32-bit floats; Ogg files hold Vorbis. Any rate and any number of channels play (mono in both speakers; of more than two channels, the first two). An Ogg file is decoded while it plays, a piece at a time, so a long piece of music takes little memory; WAV samples are read straight from the file. A file that is neither, or a WAV file of another kind, plays nothing and writes one line on standard error. `play` notes the file's kind (`format` is `"wav"`, `"ogg"`, or `""`).
@@ -108,8 +178,23 @@ perform([play(asset("sounds/ding.wav"))])
 wait()
 ```
 
+When the program has something else to do without sound (another player, a message), it asks first: `ready()` opens the speakers and gives `Unit ! SoundError`, whose `message` says what is missing.
+
+```destrier check
+from files import read_bytes
+from sound import play, perform, ready, wait
+
+match ready() {
+    Failure(error) => print("open piece.wav in a player ({error.message})")
+    _ => {
+        perform([play(read_bytes("piece.wav")!)])
+        wait()
+    }
+}
+```
+
 ## Running
 
-On the desktop, sound goes through SDL3, loaded when the first sound plays, as for [windows](graphics.md#running-apps): install it, or set `DESTRIER_GRAPHICS_LIBRARIES` to the folder that holds it. When it cannot be loaded, or there are no speakers, the program says so once on standard error and goes on, silent.
+On the desktop, sound goes through SDL3, loaded when the first sound plays, as for [windows](graphics.md#running-apps): install it, or set `DESTRIER_GRAPHICS_LIBRARIES` to the folder that holds it. When it cannot be loaded, or there are no speakers, the program says so once on standard error and goes on, silent; a program that called `ready` has the reason, and nothing is written.
 
 With `DESTRIER_SOUND_CAPTURE` set to a path, a program opens no speakers: what it plays is mixed into that file (a WAV of 32-bit floats, stereo, 48,000 Hz). An app captured with `DESTRIER_GRAPHICS_CAPTURE` moves its sound on by 1/60 s each frame, and `wait` mixes until the sounds it waits for end. Tests use it.

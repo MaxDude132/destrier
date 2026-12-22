@@ -1,0 +1,14 @@
+sine: 32767 -32767 88
+triangle: 32767 -32767 88
+square: 32767 -32767 88
+sawtooth: 32767 -32767 88
+noise: 32752 -32667 720
+31843 -31473 127
+31865 -32037 127
+0 0 0
+44
+true
+play wav 926 bytes on music volume 1.0 after 4.8
+play wav 926 bytes on music volume 1.0 looped queued
+tune on engine pitch 1.5 pan -0.25 over 0.05
+tune all volume 0.0 over 2.0
