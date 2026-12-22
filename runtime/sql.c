@@ -1349,7 +1349,10 @@ void *destrier_sql_batch_get(String *value, int64_t slot_word) {
 // which the caller reads its own row alone: a slow query (on a loaded
 // machine, over a slow network) is still read once for all rows, and a wait
 // that cannot end still ends. The thread reading for the slot, should it
-// reach the slot again meanwhile, does not wait for itself.
+// reach the slot again meanwhile, does not wait for itself. Until it puts
+// what it read, nothing it runs goes on the pool: waiting for the pool, it
+// would run other queued work, which could reach the same slot (and read its
+// row alone) or wait for another slot whose reader waits for this one.
 bool destrier_sql_batch_claim(String *value, int64_t slot_word) {
     int64_t slot = batch_slot_of(slot_word);
     RowBatch *batch = (RowBatch *)value;
@@ -1362,6 +1365,7 @@ bool destrier_sql_batch_claim(String *value, int64_t slot_word) {
     if (claimed) {
         batch->slots[slot].loading = true;
         batch->slots[slot].loader = pthread_self();
+        stays_here++;
     } else if (batch->slots[slot].loading &&
                !pthread_equal(batch->slots[slot].loader, pthread_self())) {
         struct timespec until = patience_limit();
@@ -1388,6 +1392,10 @@ void destrier_sql_batch_put(String *value, int64_t slot_word, void *object) {
     batch_reach(batch, slot);
     void *old = batch->slots[slot].object;
     batch->slots[slot].object = object;
+    if (batch->slots[slot].loading && pthread_equal(batch->slots[slot].loader, pthread_self()) &&
+        stays_here > 0) {
+        stays_here--;
+    }
     batch->slots[slot].loading = false;
     pthread_cond_broadcast(&batch->put);
     pthread_mutex_unlock(&batch->lock);
@@ -1526,6 +1534,8 @@ typedef struct Prepared {
     // The select after \x1d that gives the rows of an insert (see
     // `sqlite_execute_gated`), or NULL.
     sqlite3_stmt *then;
+    // The value each parameter of `statement` takes (`parameter_places`).
+    int *places;
 } Prepared;
 
 typedef struct Sqlite {
@@ -1566,7 +1576,8 @@ static Prepared *prepared_find(Sqlite *sqlite, uint64_t hash, const char *statem
 }
 
 static void prepared_keep(Sqlite *sqlite, uint64_t hash, const char *statement,
-                          const char *tables, sqlite3_stmt *prepared, sqlite3_stmt *then) {
+                          const char *tables, sqlite3_stmt *prepared, sqlite3_stmt *then,
+                          int *places) {
     Prepared *slot;
     if (sqlite->count < STATEMENT_CACHE) {
         slot = &sqlite->prepared[sqlite->count++];
@@ -1576,11 +1587,13 @@ static void prepared_keep(Sqlite *sqlite, uint64_t hash, const char *statement,
         sqlite3_finalize(slot->statement);
         sqlite3_finalize(slot->then);
         free(slot->key);
+        free(slot->places);
     }
     slot->hash = hash;
     slot->key = text_format("%s\x1f%s", statement, tables);
     slot->statement = prepared;
     slot->then = then;
+    slot->places = places;
 }
 
 // ----- Vectors -----
@@ -1906,6 +1919,7 @@ static void sqlite_disconnect(Connection *connection) {
         sqlite3_finalize(sqlite->prepared[index].statement);
         sqlite3_finalize(sqlite->prepared[index].then);
         free(sqlite->prepared[index].key);
+        free(sqlite->prepared[index].places);
     }
     sqlite3_close_v2(sqlite->db);
     free(sqlite);
@@ -1935,19 +1949,43 @@ static int sqlite_authorize(void *argument, int action, const char *first, const
     }
 }
 
-static char *sqlite_bind(sqlite3 *db, sqlite3_stmt *prepared, List *parameters) {
+// The value each parameter of a statement takes: `$3` the third one, 0 for
+// a name that says none, NEAREST_PLACE for the rows a vector search's graph
+// proposes. SQLite looks for a parameter's name through all of them, so
+// they are read once for a statement kept prepared. NULL without
+// parameters; freed by the caller.
+#define NEAREST_PLACE (-1)
+
+static int *parameter_places(sqlite3_stmt *prepared) {
     int count = sqlite3_bind_parameter_count(prepared);
+    if (count == 0) {
+        return NULL;
+    }
+    int *places = allocate_bytes((size_t)count * sizeof(int));
     for (int index = 1; index <= count; index++) {
         const char *name = sqlite3_bind_parameter_name(prepared, index);
-        if (name != NULL && strcmp(name, ":dst_nearest") == 0) {
+        long number = name != NULL && name[0] == '$' ? strtol(name + 1, NULL, 10) : 0;
+        places[index - 1] = name != NULL && strcmp(name, ":dst_nearest") == 0 ? NEAREST_PLACE
+                            : number < 1 || number > INT_MAX                  ? 0
+                                                                              : (int)number;
+    }
+    return places;
+}
+
+static char *sqlite_bind(sqlite3 *db, sqlite3_stmt *prepared, const int *places,
+                         List *parameters) {
+    int count = places != NULL ? sqlite3_bind_parameter_count(prepared) : 0;
+    for (int index = 1; index <= count; index++) {
+        int number = places[index - 1];
+        if (number == NEAREST_PLACE) {
             const char *ids = sqlite_nearest != NULL ? sqlite_nearest : "[]";
             if (sqlite3_bind_text(prepared, index, ids, -1, SQLITE_TRANSIENT) != SQLITE_OK) {
                 return sqlite_failure(db);
             }
             continue;
         }
-        long number = name != NULL && name[0] == '$' ? strtol(name + 1, NULL, 10) : 0;
         if (parameters == NULL || number < 1 || number > parameters->length) {
+            const char *name = sqlite3_bind_parameter_name(prepared, index);
             return text_format("the statement has a parameter %s with no value",
                                name != NULL ? name : "?");
         }
@@ -2426,6 +2464,7 @@ static char *sqlite_execute_gated(Connection *connection, const char *statement,
     }
     sqlite3_stmt *prepared = NULL;
     sqlite3_stmt *then = NULL;
+    int *places = NULL;
     // Statements the compiler wrote are kept prepared, and so are the
     // commands of atomic groups (`BEGIN`, `COMMIT`, `SAVEPOINT
     // destrier_2`), run around every request's queries; other plain
@@ -2439,6 +2478,7 @@ static char *sqlite_execute_gated(Connection *connection, const char *statement,
         if (found != NULL) {
             prepared = found->statement;
             then = found->then;
+            places = found->places;
         }
     }
     if (prepared == NULL) {
@@ -2457,8 +2497,9 @@ static char *sqlite_execute_gated(Connection *connection, const char *statement,
             sqlite3_finalize(then);
             return NULL;  // nothing but space or comments
         }
+        places = parameter_places(prepared);
         if (keep) {
-            prepared_keep(sqlite, hash, statement, tables, prepared, then);
+            prepared_keep(sqlite, hash, statement, tables, prepared, then, places);
         }
     }
     bool writer = false;
@@ -2472,7 +2513,7 @@ static char *sqlite_execute_gated(Connection *connection, const char *statement,
             reader_take(gate);
         }
     }
-    char *error = sqlite_bind(db, prepared, parameters);
+    char *error = sqlite_bind(db, prepared, places, parameters);
     if (error == NULL) {
         int result = sqlite_rows(prepared, cells, columns);
         if (result != SQLITE_DONE) {
@@ -2494,6 +2535,7 @@ static char *sqlite_execute_gated(Connection *connection, const char *statement,
     } else {
         sqlite3_finalize(prepared);
         sqlite3_finalize(then);
+        free(places);
     }
     if (writer) {
         writer_give_back(gate);

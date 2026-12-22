@@ -2449,7 +2449,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 
     /// `T?` from a value slot the runtime found, or null.
-    fn optional_from_slot(
+    pub(super) fn optional_from_slot(
         &mut self,
         found: IntValue<'ctx>,
         slot: PointerValue<'ctx>,

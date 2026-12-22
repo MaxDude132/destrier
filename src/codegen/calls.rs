@@ -1405,6 +1405,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "statement".into(),
                 "parameters".into(),
             ],
+            "sql_int" | "sql_text" => vec!["cells".into(), "index".into()],
             "http_open" => Vec::new(),
             "http_close" => vec!["client".into()],
             "store_get" | "store_forget" => vec!["store".into(), "limit".into(), "key".into()],
@@ -2352,6 +2353,33 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let failed = self.builder.build_is_null(cells, "")?;
                 let ty = CType::List(Rc::new(CType::String));
                 self.file_result(name, ty, cells.into(), failed, slot, span)?
+            }
+            "sql_int" => {
+                let [cells, index] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let slot = self.entry_alloca(&CType::Int)?;
+                let found = self
+                    .call_runtime_value(
+                        "destrier_sql_int",
+                        &[cells.value, index.value, slot.into()],
+                    )?
+                    .into_int_value();
+                self.release(cells.value, &cells.ty)?;
+                self.release(index.value, &CType::Int)?;
+                self.optional_from_slot(found, slot, &CType::Int, span)?
+            }
+            "sql_text" => {
+                let [cells, index] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let text = self
+                    .call_runtime_value("destrier_sql_text", &[cells.value, index.value])?
+                    .into_pointer_value();
+                self.release(cells.value, &cells.ty)?;
+                self.release(index.value, &CType::Int)?;
+                let present = self.builder.build_is_not_null(text, "")?;
+                let ty = CType::optional(CType::String);
+                Value {
+                    value: self.build_struct(&ty, &[present.into(), text.into()])?,
+                    ty,
+                }
             }
             "store_get" => {
                 let [store, limit, key] =

@@ -249,8 +249,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         barriers
     }
 
-    /// True when some statement doing real work does not depend, directly
-    /// or not, on every other statement, or the other way around.
+    /// True when two statements doing real work do not depend on each other,
+    /// directly or not. One beside statements that only read a field or
+    /// build a value gains nothing from the pool, and while a block is on it
+    /// every reference is counted with atomic steps (an app's frames took a
+    /// third longer on 4 threads than on one).
     fn worth_running_in_parallel(
         &self,
         statements: &[&Statement],
@@ -258,7 +261,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         barriers: &[(usize, usize)],
     ) -> bool {
         let count = statements.len();
-        if count < 2 {
+        if count < 2 || statements.iter().any(|statement| reads_together(statement)) {
             return false;
         }
         // before[i][j]: statement i waits for statement j, directly or not.
@@ -285,10 +288,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
             }
         }
-        (0..count).any(|heavy| {
-            self.does_work(statements[heavy])
-                && (0..count)
-                    .any(|other| other != heavy && !before[heavy][other] && !before[other][heavy])
+        let working: Vec<usize> = (0..count)
+            .filter(|index| self.does_work(statements[*index]))
+            .collect();
+        working.iter().enumerate().any(|(position, later)| {
+            working[..position]
+                .iter()
+                .any(|earlier| !before[*later][*earlier])
         })
     }
 
@@ -1430,4 +1436,24 @@ pub(super) fn visit(expression: &Expression, f: &mut impl FnMut(&Expression)) {
 
 fn visit_dyn(expression: &Expression, f: &mut dyn FnMut(&Expression)) {
     visit(expression, &mut |inner| f(inner));
+}
+
+/// Whether a statement claims a slot of the rows read together
+/// (`sql_batch_claim`): the thread that claims it also reads for it and puts
+/// what it read, since the others wait for that thread.
+fn reads_together(statement: &Statement) -> bool {
+    let (Statement::Binding { value, .. } | Statement::Expression(value)) = statement else {
+        return false;
+    };
+    let mut found = false;
+    visit(value, &mut |expression| {
+        if let ExpressionKind::Call { callee, .. } = &expression.kind {
+            found |= match &callee.kind {
+                ExpressionKind::Name(name) => name.ends_with("sql_batch_claim"),
+                ExpressionKind::Field { field, .. } => field.name.ends_with("sql_batch_claim"),
+                _ => false,
+            };
+        }
+    });
+    found
 }

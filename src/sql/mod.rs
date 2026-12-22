@@ -679,6 +679,35 @@ fn backends_of(location: &Expression) -> Vec<&'static dyn Backend> {
     BACKENDS.to_vec()
 }
 
+/// The function giving a database's location the first time, and the same
+/// one after.
+pub const KEPT_LOCATION: &str = "kept_location#";
+
+/// Whether a database's location is the same all along the program's run:
+/// made of literals, the environment and this module's functions only.
+fn stays(location: &Expression) -> bool {
+    match &location.kind {
+        ExpressionKind::Integer(_) | ExpressionKind::Bool(_) | ExpressionKind::None => true,
+        ExpressionKind::String(parts) => parts.iter().all(|part| match part {
+            StringPart::Text(_) => true,
+            StringPart::Interpolation(value) => stays(value),
+        }),
+        ExpressionKind::Binary {
+            operator: BinaryOperator::Default | BinaryOperator::Add,
+            left,
+            right,
+        } => stays(left) && stays(right),
+        ExpressionKind::Call { callee, arguments } => {
+            matches!(&callee.kind, ExpressionKind::Name(name) if matches!(
+                name.as_str(),
+                "sql.sqlite" | "sql.postgres" | "sql.mysql" | "sql.mariadb" | "sql.mongo"
+                    | "sql.connect" | "redis.redis" | "environment" | "system.environment"
+            )) && arguments.iter().all(|argument| stays(&argument.value))
+        }
+        _ => false,
+    }
+}
+
 /// A Destrier string literal holding `text`.
 fn literal(text: &str) -> String {
     let mut out = String::from("\"");
@@ -1035,9 +1064,20 @@ impl Generator<'_> {
         } else {
             self.patch(&schema.location.clone())
         };
+        // A location that cannot change while the program runs is worked out
+        // once (`kept_location`, codegen/mod.rs): each statement asks for it.
+        let mut kept = String::new();
+        let location = if stays(&schema.location) && !self.historical[index] {
+            kept = format!(
+                "    fun {KEPT_LOCATION}() -> {sql}.Location {{\n        {location}\n    }}\n\n"
+            );
+            format!("{class}.{KEPT_LOCATION}()")
+        } else {
+            location
+        };
         let _ = writeln!(
             self.source,
-            "class {class} {{\n{redis_run}    fun location() -> {sql}.Location {{\n        {location}\n    }}\n\n    fun schema#() -> String {{\n        {}\n    }}\n",
+            "class {class} {{\n{redis_run}{kept}    fun location() -> {sql}.Location {{\n        {location}\n    }}\n\n    fun schema#() -> String {{\n        {}\n    }}\n",
             schema_marker(index)
         );
         // The driver its statements are picked by: the real database's for

@@ -238,6 +238,31 @@ static void sharing_begin(void) {
     }
 }
 
+// A block on the pool often has nodes left on one thread only: the others
+// found nothing to do. That thread is then the only one running Destrier
+// code, though blocks are still on the pool, and may count without atomic
+// steps until it gives another thread something to run
+// (`sharing_resume`). An app's frame spent a third of its time on atomic
+// counts while three threads slept.
+//
+// `running_threads` counts the threads of the pool that may touch objects.
+// A thread takes itself off once it has nothing to run. Whoever puts it
+// back does so before what lets others think it is still off: a thread
+// taking a node counts itself before it takes the node off `queued`, and
+// the thread finishing the last node of another one's block counts the
+// owner before it says the block is done (`finish_node`). So a thread that
+// reads no node queued, and then one thread running, is that thread.
+static _Alignas(64) _Atomic int32_t running_threads = 1;
+// Set for good once the runtime has threads of its own (see above).
+static _Atomic bool sharing_always;
+
+// By the one thread running, before another may start.
+static inline void sharing_resume(void) {
+    if (atomic_load_explicit(&destrier_sharing, memory_order_relaxed) == 0) {
+        atomic_store(&destrier_sharing, 1);
+    }
+}
+
 static void sharing_end(void) {
     if (atomic_fetch_sub(&sharing_reasons, 1) == 1) {
         atomic_store(&destrier_sharing, 0);
@@ -247,9 +272,9 @@ static void sharing_end(void) {
 // For the threads of the runtime's own that run Destrier code, before the
 // first of them starts: from then on, counts are always atomic.
 void destrier_sharing_forever(void) {
-    static _Atomic bool shared;
-    if (!atomic_exchange(&shared, true)) {
+    if (!atomic_exchange(&sharing_always, true)) {
         sharing_begin();
+        sharing_resume();
     }
 }
 
@@ -478,9 +503,15 @@ typedef struct String {
 typedef struct Boundary {
     sigjmp_buf jump;
     struct Boundary *outer;
+    // `stays_here` when it was set up, as a panic leaves it.
+    int32_t stays;
 } Boundary;
 
 static _Thread_local Boundary *boundary;
+// Above 0 while nothing this thread runs may go on the pool: calls run alone
+// to see how long they take by themselves (see `run_chunks`), or the thread
+// reads rows that other threads wait for (`destrier_sql_batch_claim`).
+static _Thread_local int32_t stays_here;
 // The message of the panic being carried to the innermost boundary.
 static _Thread_local char *panic_message;
 
@@ -526,6 +557,7 @@ static _Noreturn void raise_panic(char *message) {
 #endif
     if (boundary != NULL) {
         panic_message = message;
+        stays_here = boundary->stays;
         siglongjmp(boundary->jump, 1);
     }
     if (is_exit(message)) {
@@ -1916,6 +1948,43 @@ static bool vector_decimal(const char *text, size_t length, size_t *used, double
                                       1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
         value = (double)mantissa / tens[-exponent];
     } else if (exponent >= -19) {
+        // Times 10^-k first, as its top 64 bits rounded down: the product's
+        // top 64 bits are short of the quotient's by less than 3, which
+        // decides the rounding unless they fall next to a half. The division
+        // (128 bits wide, several times slower) settles those.
+        static const uint64_t tenths[] = {
+            0,
+            0xCCCCCCCCCCCCCCCC, 0xA3D70A3D70A3D70A, 0x83126E978D4FDF3B, 0xD1B71758E219652B,
+            0xA7C5AC471B478423, 0x8637BD05AF6C69B5, 0xD6BF94D5E57A42BC, 0xABCC77118461CEFC,
+            0x89705F4136B4A597, 0xDBE6FECEBDEDD5BE, 0xAFEBFF0BCB24AAFE, 0x8CBCCC096F5088CB,
+            0xE12E13424BB40E13, 0xB424DC35095CD80F, 0x901D7CF73AB0ACD9, 0xE69594BEC44DE15B,
+            0xB877AA3236A4B449, 0x9392EE8E921D5D07, 0xEC1E4A7DB69561A5};
+        // tenths[k] = 10^-k * 2^(64 + lifts[k]), rounded down.
+        static const uint8_t lifts[] = {0,  3,  6,  9,  13, 16, 19, 23, 26, 29,
+                                        33, 36, 39, 43, 46, 49, 53, 56, 59, 63};
+        int spare = __builtin_clzll(mantissa);
+        unsigned __int128 product =
+            (unsigned __int128)(mantissa << spare) * tenths[-exponent];
+        // In [2^126, 2^128), brought to [2^127, 2^128).
+        int over = (product >> 127) != 0 ? 0 : 1;
+        product <<= over;
+        uint64_t top = (uint64_t)(product >> 64);
+        uint64_t low = top & 0x7FF;
+        if (low < 0x3FE || low > 0x400) {
+            // top * 2^-(lift + spare + over), rounded to 53 bits.
+            uint64_t kept = (top >> 11) + (low > 0x400);
+            int power = 11 - (lifts[-exponent] + spare + over);
+            if (kept == (UINT64_C(1) << 53)) {
+                kept >>= 1;
+                power++;
+            }
+            uint64_t bits =
+                ((uint64_t)(1023 + 52 + power) << 52) | (kept & ((UINT64_C(1) << 52) - 1));
+            memcpy(&value, &bits, sizeof value);
+            *out = negative ? -value : value;
+            *used = at;
+            return true;
+        }
         uint64_t divisor = powers[-exponent];
         // The quotient (mantissa << shift) / divisor in [2^63, 2^64).
         int shift = 63 + (64 - __builtin_clzll(divisor)) - (64 - __builtin_clzll(mantissa));
@@ -11882,6 +11951,8 @@ struct BlockProfile {
     // For split statements (`destrier_split_wanted`): one more than the
     // shallowest stack depth (see `stack_depth`) at which a run gained too
     // little, or 0 while no run did.
+    // For `map`, `filter` and `fold`: CROWDED when the calls were found to
+    // slow each other down on several threads (see `run_chunks`).
     _Atomic int64_t depth_limit;
     // The order `run_in_order` runs the block's nodes in, worked out on its
     // first run in order (see `in_order_plan`), or NULL.
@@ -11907,7 +11978,7 @@ struct Block {
     bool parallel;
     int64_t depth;               // `stack_depth` where the block was run
     int32_t owner;               // the thread waiting for the block
-    _Atomic int32_t remaining;   // nodes not finished yet
+    _Atomic int32_t remaining;   // nodes not finished yet (see `finish_node`)
     _Atomic int32_t exit_index;  // the earliest node that left, or INT32_MAX
     _Atomic int64_t work;        // nanoseconds of work in the nodes
     int64_t *node_work;          // per node
@@ -12052,7 +12123,7 @@ static void park(_Atomic int32_t *remaining) {
     Parker *parker = &parkers[thread_index];
     atomic_store(&parker->sleeping, 1);
     atomic_fetch_add(&sleepers, 1);
-    if (atomic_load(&queued) > 0 || atomic_load(remaining) == 0) {
+    if (atomic_load(&queued) > 0 || atomic_load(remaining) <= 0) {
         int32_t expected = 1;
         if (atomic_compare_exchange_strong(&parker->sleeping, &expected, 0)) {
             atomic_fetch_sub(&sleepers, 1);
@@ -12080,6 +12151,7 @@ static void park(_Atomic int32_t *remaining) {
 // one itself right after (it calls this only when it goes back to its queue
 // next), and a chain of nodes stays on one thread without a system call.
 static void push_task(Block *block, int32_t node, bool eager) {
+    sharing_resume();
     Queue *queue = &queues[thread_index];
     pthread_mutex_lock(&queue->lock);
     size_t count = atomic_load_explicit(&queue->count, memory_order_relaxed);
@@ -12105,8 +12177,9 @@ static void push_task(Block *block, int32_t node, bool eager) {
 
 // The newest task of this thread's queue, or else the oldest of another's.
 // Tasks of blocks shallower than `least` (see `stack_depth`) are left
-// alone; INT64_MIN takes any.
-static bool find_task(Task *out, int64_t least) {
+// alone; INT64_MIN takes any. `idle`: the thread is not counted in
+// `running_threads`, and is once it has a task.
+static bool find_task(Task *out, int64_t least, bool idle) {
     for (int offset = 0; offset < slot_count; offset++) {
         int index = (thread_index + offset) % slot_count;
         Queue *queue = &queues[index];
@@ -12130,6 +12203,9 @@ static bool find_task(Task *out, int64_t least) {
         }
         pthread_mutex_unlock(&queue->lock);
         if (found) {
+            if (idle) {
+                atomic_fetch_add(&running_threads, 1);
+            }
             atomic_fetch_sub(&queued, 1);
             return true;
         }
@@ -12184,6 +12260,35 @@ char **destrier_split_floor_place(void) {
 }
 #endif
 
+// Counts a node as finished. The last one of a block whose owner is another
+// thread lets that thread go on: it is counted as running first, which
+// `remaining` tells it by going to BLOCK_HANDED instead of zero.
+#define BLOCK_HANDED (-1)
+
+static void finish_node(Block *block) {
+    // Read before the count: once no node is left, the owner may return and
+    // the block, which lives in the owner's stack frame, is gone.
+    int owner = block->owner;
+    int32_t left = atomic_load(&block->remaining);
+    for (;;) {
+        if (left == 1) {
+            // Only this node is left, so nobody else changes the count.
+            if (owner == thread_index) {
+                atomic_store(&block->remaining, 0);
+                return;
+            }
+            sharing_resume();
+            atomic_fetch_add(&running_threads, 1);
+            atomic_store(&block->remaining, BLOCK_HANDED);
+            wake_thread(owner);
+            return;
+        }
+        if (atomic_compare_exchange_weak(&block->remaining, &left, left - 1)) {
+            return;
+        }
+    }
+}
+
 static void run_node(Block *block, int32_t node) {
     int8_t status;
     if (atomic_load(&block->exit_index) < node) {
@@ -12203,6 +12308,7 @@ static void run_node(Block *block, int32_t node) {
         awaited_work = 0;
         Boundary here;
         here.outer = boundary;
+        here.stays = stays_here;
         char *outer_base = stack_base;
         char *outer_floor = destrier_split_floor;
         destrier_split_floor = NULL;
@@ -12239,12 +12345,7 @@ static void run_node(Block *block, int32_t node) {
     for (int32_t index = 0; index < info->successor_count; index++) {
         release_edge(block, info->successors[index], false);
     }
-    // Read before the count: once it reaches zero, the owner may return and
-    // the block, which lives in the owner's stack frame, is gone.
-    int owner = block->owner;
-    if (atomic_fetch_sub(&block->remaining, 1) == 1) {
-        wake_thread(owner);
-    }
+    finish_node(block);
 }
 
 // About how many times a thread with nothing to do checks again before it
@@ -12264,11 +12365,11 @@ _Alignas(CACHE_LINE) _Atomic int32_t destrier_idle_threads = 1;
 // nodes of blocks at least this deep run meanwhile (see `run_on_pool`).
 static void help_until_done(_Atomic int32_t *remaining, bool idle, int64_t least) {
     for (;;) {
-        if (atomic_load(remaining) == 0) {
+        if (atomic_load(remaining) <= 0) {
             break;
         }
         Task task;
-        if (find_task(&task, least)) {
+        if (find_task(&task, least, idle)) {
             if (idle) {
                 atomic_fetch_sub_explicit(&destrier_idle_threads, 1, memory_order_relaxed);
                 idle = false;
@@ -12278,19 +12379,20 @@ static void help_until_done(_Atomic int32_t *remaining, bool idle, int64_t least
         }
         if (!idle) {
             atomic_fetch_add_explicit(&destrier_idle_threads, 1, memory_order_relaxed);
+            atomic_fetch_sub(&running_threads, 1);
             idle = true;
         }
         for (int spin = 0; spin < SPINS; spin++) {
             cpu_relax();
             if ((least == INT64_MIN && atomic_load_explicit(&queued, memory_order_relaxed) > 0) ||
-                atomic_load_explicit(remaining, memory_order_relaxed) == 0) {
+                atomic_load_explicit(remaining, memory_order_relaxed) <= 0) {
                 break;
             }
         }
-        if (atomic_load(remaining) == 0) {
+        if (atomic_load(remaining) <= 0) {
             break;
         }
-        if (find_task(&task, least)) {
+        if (find_task(&task, least, idle)) {
             atomic_fetch_sub_explicit(&destrier_idle_threads, 1, memory_order_relaxed);
             idle = false;
             run_node(task.block, task.node);
@@ -12303,8 +12405,22 @@ static void help_until_done(_Atomic int32_t *remaining, bool idle, int64_t least
         }
         park(remaining);
     }
+    // An idle thread goes on only once another finished its block, and
+    // counted it as running; one still running then is counted twice.
     if (idle) {
         atomic_fetch_sub_explicit(&destrier_idle_threads, 1, memory_order_relaxed);
+    } else if (atomic_load(remaining) == BLOCK_HANDED) {
+        atomic_fetch_sub(&running_threads, 1);
+    }
+}
+
+// Asked now and then by a thread running Destrier code: whether it is the
+// only one, to count without atomic steps (see `running_threads`).
+static inline void sharing_check(void) {
+    if (atomic_load_explicit(&destrier_sharing, memory_order_relaxed) != 0 && !serial_thread &&
+        !atomic_load_explicit(&sharing_always, memory_order_relaxed) &&
+        atomic_load(&queued) == 0 && atomic_load(&running_threads) == 1) {
+        atomic_store(&destrier_sharing, 0);
     }
 }
 
@@ -12477,7 +12593,7 @@ static _Thread_local bool running_split;
 static _Thread_local bool check_in_order;
 
 static bool should_run_in_parallel(const BlockInfo *info) {
-    if (thread_count <= 1 || serial_thread ||
+    if (thread_count <= 1 || serial_thread || stays_here > 0 ||
         atomic_load_explicit(&queued, memory_order_relaxed) >= thread_count ||
         in_atomic_group()) {
         return false;
@@ -12515,7 +12631,7 @@ static int64_t stack_depth(void);
 // case calls this deep got bigger.
 int32_t destrier_split_wanted(BlockProfile *profile) {
     ensure_pool();
-    if (thread_count <= 1 || serial_thread || in_atomic_group()) {
+    if (thread_count <= 1 || serial_thread || stays_here > 0 || in_atomic_group()) {
         return 0;
     }
     if (atomic_load_explicit(&destrier_idle_threads, memory_order_relaxed) <=
@@ -12613,6 +12729,7 @@ static int32_t run_in_order(const BlockInfo *info, void *frame);
 
 int32_t destrier_run_block(const BlockInfo *info, void *frame) {
     ensure_pool();
+    sharing_check();
     tick++;
     if (should_run_in_parallel(info)) {
         return run_on_pool(info, frame);
@@ -13035,6 +13152,7 @@ static int32_t batch_chunk(void *frame, Block *block, int32_t node) {
     volatile int64_t next = first;  // read again after a panic jumps back
     Boundary here;
     here.outer = boundary;
+    here.stays = stays_here;
     while (next < last) {
         if (sigsetjmp(here.jump, 0) == 0) {
             boundary = &here;
@@ -13072,7 +13190,8 @@ static int32_t batch_chunk(void *frame, Block *block, int32_t node) {
 // `map` or `filter` over a list is a plain loop.
 static inline bool runs_alone(void) {
     ensure_pool();
-    return thread_count <= 1 || serial_thread;
+    sharing_check();
+    return thread_count <= 1 || serial_thread || stays_here > 0;
 }
 
 // Below this many nanoseconds of work in its calls, a batch runs on the
@@ -13082,12 +13201,140 @@ static inline bool runs_alone(void) {
 // than alone.
 #define BATCH_WORTH_SPLITTING (4 * WORTH_SPLITTING)
 
+// ----- Calls that slow each other down ----------------------------------------
+//
+// Calls that count references to the same few objects, or write the same
+// cache line in another way, can take longer on four threads than one after
+// the other, and measured on the pool they only look like more work. So a
+// `map` or a `fold` first runs two of its parts alone and some on every
+// thread: when even the fastest of those took nearly as many times longer as
+// there are threads, the rest runs here, and so do the next runs (one in 64
+// tries again).
+
+#define CROWDED 1
+
+static _Thread_local uint32_t crowd_tick;
+
+static bool stays_crowded(BlockProfile *profile) {
+    return atomic_load_explicit(&profile->depth_limit, memory_order_relaxed) == CROWDED &&
+           (++crowd_tick & 63) != 0;
+}
+
+// Whether this run on the pool finds out: the first, one trying again, and
+// one in 256.
+static bool crowding_unknown(BlockProfile *profile) {
+    return atomic_load_explicit(&profile->runs, memory_order_relaxed) == 0 ||
+           atomic_load_explicit(&profile->depth_limit, memory_order_relaxed) == CROWDED ||
+           (++crowd_tick & 255) == 0;
+}
+
+// How many parts to cut `count` calls in: more for a run that finds out, as
+// the two run alone are work the other threads wait for.
+static int64_t parts_of(int64_t count, BlockProfile *profile, int64_t most) {
+    int64_t parts = (int64_t)thread_count * (crowding_unknown(profile) ? 32 : 4);
+    if (parts > most) {
+        parts = most;
+    }
+    return parts < count ? parts : count;
+}
+
+typedef struct Parts {
+    NodeFunction run;
+    void *frame;
+    const int32_t *which;  // the part each node runs
+    int64_t *times;        // of each part, in nanoseconds
+} Parts;
+
+static int32_t run_part(void *frame, Block *block, int32_t node) {
+    Parts *parts = frame;
+    int32_t part = parts->which[node];
+    int64_t started = now();
+    parts->run(parts->frame, block, part);
+    parts->times[part] = now() - started;
+    return 0;
+}
+
+static void run_parts(Parts *parts, int64_t count) {
+    if (count == 0) {
+        return;
+    }
+    NodeInfo *nodes = allocate_bytes((size_t)count * sizeof(NodeInfo));
+    for (int64_t index = 0; index < count; index++) {
+        nodes[index] = (NodeInfo){run_part, 0, 0, NULL};
+    }
+    BlockInfo info = {(int32_t)count, 0, nodes, NULL, (int32_t)count};
+    run_on_pool(&info, parts);
+    free(nodes);
+}
+
+// Runs `count` parts, each by `run(frame, block, part)`, which never leaves
+// by a panic.
+static void run_chunks(NodeFunction run, void *frame, int64_t count, BlockProfile *profile) {
+    int32_t *which = allocate_bytes((size_t)count * sizeof(int32_t));
+    int64_t *times = allocate_bytes((size_t)count * sizeof(int64_t));
+    Parts parts = {run, frame, which, times};
+    int64_t together = (int64_t)thread_count * 4;
+    if (count < together * 2) {
+        for (int64_t index = 0; index < count; index++) {
+            which[index] = (int32_t)index;
+        }
+        run_parts(&parts, count);
+        free(which);
+        free(times);
+        return;
+    }
+    // The parts run alone are apart from each other, as calls may grow
+    // longer along a list.
+    int32_t first = (int32_t)(count / 3);
+    int32_t second = (int32_t)(2 * count / 3);
+    int64_t left = 0;
+    for (int32_t index = 0; index < count; index++) {
+        if (index != first && index != second) {
+            which[left++] = index;
+        }
+    }
+    int32_t alone[2] = {first, second};
+    Parts pair = {run, frame, alone, times};
+    sharing_check();
+    stays_here++;
+    run_part(&pair, NULL, 0);
+    run_part(&pair, NULL, 1);
+    stays_here--;
+    int64_t longest = times[first] > times[second] ? times[first] : times[second];
+    run_parts(&parts, together);
+    int64_t fastest = INT64_MAX;
+    for (int64_t index = 0; index < together; index++) {
+        if (times[which[index]] < fastest) {
+            fastest = times[which[index]];
+        }
+    }
+    bool crowded = longest >= WORTH_SPLITTING / 4 && fastest * 5 > longest * thread_count * 4;
+    int64_t limit = crowded ? CROWDED : 0;
+    if (atomic_load_explicit(&profile->depth_limit, memory_order_relaxed) != limit) {
+        atomic_store_explicit(&profile->depth_limit, limit, memory_order_relaxed);
+    }
+    parts.which = which + together;
+    if (crowded) {
+        stays_here++;
+        for (int64_t index = 0; index < left - together; index++) {
+            sharing_check();
+            run_part(&parts, NULL, (int32_t)index);
+        }
+        stays_here--;
+    } else {
+        run_parts(&parts, left - together);
+    }
+    free(which);
+    free(times);
+}
+
 // Whether `count` calls whose profile holds the average work of one call
 // should run on the pool: the pool has room, and their first runs, or
 // enough work in all.
 static bool batch_wanted(BlockProfile *profile, int64_t count) {
     if (count < 2 || runs_alone() ||
-        atomic_load_explicit(&queued, memory_order_relaxed) >= thread_count) {
+        atomic_load_explicit(&queued, memory_order_relaxed) >= thread_count ||
+        stays_crowded(profile)) {
         return false;
     }
     int64_t runs = atomic_load_explicit(&profile->runs, memory_order_relaxed);
@@ -13110,19 +13357,10 @@ static void run_batch(Batch *batch, BlockProfile *profile) {
     int64_t outer_waited = waited;
     int64_t outer_awaited = awaited_work;
     if (parallel) {
-        int64_t chunks = (int64_t)thread_count * 4;
-        if (chunks > batch->count) {
-            chunks = batch->count;
-        }
+        int64_t chunks = parts_of(batch->count, profile, batch->count);
         batch->chunk = (batch->count + chunks - 1) / chunks;
         chunks = (batch->count + batch->chunk - 1) / batch->chunk;
-        NodeInfo *nodes = allocate_bytes((size_t)chunks * sizeof(NodeInfo));
-        for (int64_t index = 0; index < chunks; index++) {
-            nodes[index] = (NodeInfo){batch_chunk, 0, 0, NULL};
-        }
-        BlockInfo info = {(int32_t)chunks, 0, nodes, NULL, (int32_t)chunks};
-        run_on_pool(&info, batch);
-        free(nodes);
+        run_chunks(batch_chunk, batch, chunks, profile);
     } else {
         batch->chunk = batch->count;
         batch_chunk(batch, NULL, 0);
@@ -13247,6 +13485,7 @@ static int32_t fold_chunk_node(void *frame, Block *block, int32_t node) {
     FoldRun *run = frame;
     Boundary here;
     here.outer = boundary;
+    here.stays = stays_here;
     if (sigsetjmp(here.jump, 0) == 0) {
         boundary = &here;
         run->chunk(run->frame, node, run->partials + (int64_t)node * run->size);
@@ -13269,9 +13508,9 @@ int64_t destrier_fold_chunks(int64_t count, BlockProfile *profile) {
         return 1;
     }
     ensure_pool();
-    if (thread_count <= 1 || serial_thread ||
+    if (thread_count <= 1 || serial_thread || stays_here > 0 ||
         atomic_load_explicit(&queued, memory_order_relaxed) >= thread_count ||
-        in_atomic_group()) {
+        in_atomic_group() || stays_crowded(profile)) {
         return 1;
     }
     int64_t runs = atomic_load_explicit(&profile->runs, memory_order_relaxed);
@@ -13279,11 +13518,7 @@ int64_t destrier_fold_chunks(int64_t count, BlockProfile *profile) {
     if (runs >= 4 && average * count < BATCH_WORTH_SPLITTING) {
         return 1;
     }
-    int64_t chunks = (int64_t)thread_count * 4;
-    if (chunks > FOLD_MOST_CHUNKS) {
-        chunks = FOLD_MOST_CHUNKS;
-    }
-    return chunks < count ? chunks : count;
+    return parts_of(count, profile, FOLD_MOST_CHUNKS);
 }
 
 // Folds `chunks` parts of `count` items on the pool, each part's total
@@ -13299,13 +13534,7 @@ void *destrier_fold_run(void *frame, int64_t chunks, FoldChunk chunk, BlockProfi
     int64_t started = now();
     int64_t outer_waited = waited;
     int64_t outer_awaited = awaited_work;
-    NodeInfo *nodes = allocate_bytes((size_t)chunks * sizeof(NodeInfo));
-    for (int64_t index = 0; index < chunks; index++) {
-        nodes[index] = (NodeInfo){fold_chunk_node, 0, 0, NULL};
-    }
-    BlockInfo info = {(int32_t)chunks, 0, nodes, NULL, (int32_t)chunks};
-    run_on_pool(&info, &run);
-    free(nodes);
+    run_chunks(fold_chunk_node, &run, chunks, profile);
     int64_t work = now() - started - (waited - outer_waited) + (awaited_work - outer_awaited);
     record_average(profile, work / count, 0, BATCH_WORTH_SPLITTING / count);
     char *first = NULL;
@@ -14399,6 +14628,88 @@ List *destrier_arguments(const TypeInfo *info) {
 String *destrier_environment(String *name) {
     const char *value = getenv(name->bytes);
     return value == NULL ? NULL : string_from_c(value);
+}
+
+// ----- Databases: what `sql.dst` reads of a statement's result ---------------------
+
+// A `sql.Location`, as compiled code lays it out.
+typedef struct Location {
+    Object header;
+    String *driver;
+    String *address;
+} Location;
+
+static void keep_forever(Object *object) {
+    // Negative counts never change (`retain_object`), whatever a count under
+    // way on another thread still adds.
+    if (atomic_load(&object->count) >= 0) {
+        atomic_store(&object->count, INT64_MIN / 2);
+        count_live(-1);
+    }
+}
+
+// Keeps the location a database worked out in `slot` until the program
+// ends, and gives the one kept: another thread's, when it came first.
+// Every thread's statements read it, so its count stays as it is.
+Location *destrier_place_keep(_Atomic(Location *) *slot, Location *location) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    Location *kept = atomic_load(slot);
+    if (kept == NULL) {
+        keep_forever(&location->driver->header);
+        keep_forever(&location->address->header);
+        keep_forever(&location->header);
+        atomic_store(slot, location);
+        kept = location;
+        location = NULL;
+    }
+    pthread_mutex_unlock(&lock);
+    if (location != NULL) {
+        destrier_release(location);
+    }
+    return kept;
+}
+
+static const String *sql_cell(const List *cells, int64_t index) {
+    int64_t place = is_small(index) ? small_value(index) : -1;
+    if (place < 0 || place >= cells->length) {
+        return NULL;
+    }
+    return ((String *const *)cells->data)[place];
+}
+
+// The whole number a cell holds (`i12`), when it has at most 18 digits:
+// false for any other cell.
+bool destrier_sql_int(const List *cells, int64_t index, int64_t *out) {
+    const String *cell = sql_cell(cells, index);
+    if (cell == NULL || cell->bytes[0] != 'i' || cell->length > 20) {
+        return false;
+    }
+    const char *digit = cell->bytes + 1;
+    const char *end = cell->bytes + cell->length;
+    bool negative = *digit == '-';
+    digit += negative;
+    if (digit == end || end - digit > 18) {
+        return false;
+    }
+    int64_t value = 0;
+    for (; digit < end; digit++) {
+        if (*digit < '0' || *digit > '9') {
+            return false;
+        }
+        value = value * 10 + (*digit - '0');
+    }
+    *out = small_word(negative ? -value : value);
+    return true;
+}
+
+// The text of a cell without its tag; NULL for a null one.
+String *destrier_sql_text(const List *cells, int64_t index) {
+    const String *cell = sql_cell(cells, index);
+    if (cell == NULL || cell->bytes[0] == 'n') {
+        return NULL;
+    }
+    return destrier_string_new(cell->bytes + 1, cell->length - 1);
 }
 
 // ----- Running other programs (`system.run`) ---------------------------------------
