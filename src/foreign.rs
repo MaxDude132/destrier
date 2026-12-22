@@ -293,6 +293,7 @@ const PRELUDE: &str = "\
 void *destrier_foreign_failure(const char *message);
 void *destrier_foreign_errno(int64_t code);
 bool destrier_foreign_integer(int64_t word, int64_t kind, uint64_t *out, void **failure);
+void destrier_int_release(int64_t word);
 int64_t destrier_foreign_int_result(uint64_t bits, int64_t kind);
 bool destrier_foreign_text(void *string, const char **out, void **failure);
 void *destrier_foreign_string(const char *text);
@@ -436,7 +437,7 @@ fn write_trampoline(out: &mut String, name: &str, index: usize, callback: &Forei
             };
             writeln!(
                 out,
-                "    uint64_t bits;\n    void *failure = NULL;\n    if (!destrier_foreign_integer(r, {kind}, &bits, &failure)) {{\n        {slot}_failure = failure;\n        {nothing}\n    }}\n    return ({result})(uintptr_t)bits;\n}}"
+                "    uint64_t bits;\n    void *failure = NULL;\n    bool fits = destrier_foreign_integer(r, {kind}, &bits, &failure);\n    destrier_int_release(r);\n    if (!fits) {{\n        {slot}_failure = failure;\n        {nothing}\n    }}\n    return ({result})(uintptr_t)bits;\n}}"
             )
         }
     }
