@@ -2250,3 +2250,11 @@ Build step 5 (the thread pool) needed these.
 
 302. **The help of `cli` stays readable (issues #348 and #332).** An option wider than 32 characters, such as an enum with seven names, has its description on the next line instead of pushing all of them to the right; and a default written `none` is not shown. Built on 2026-12-22.
     - **Tests:** `tests/cases/run/cli_help.dst`.
+
+303. **Comments between the items of a list or a call stay there (issue #346).** They were all moved above the statement, which made a table of values with a comment per row unreadable after `dst format`. Built on 2026-12-22 (`src/format.rs`): a list or a call's arguments with a comment between them is written one item per line, with its comments above or after the item they were next to. Comments elsewhere in an expression still move above the statement.
+    - **Tests:** `tests/format/comments_between.dst`.
+
+304. **A page of widgets is rendered ahead whatever it imports from `ui` (issue #329).** Since files pass on what they import (item 251), `from ui import Color` counted as importing `graphics`, and the page was taken for an app that draws in a canvas: every route answered an empty shell. Fixed on 2026-12-22: only a program that imports the `App` of `graphics`, itself or through another file, has nothing rendered ahead. A page of widgets may import from `graphics` directly too.
+    - **Tests:** `widget_routes_are_rendered_ahead` in `tests/browser.rs`.
+
+305. **`dst` finds a clang that can link a page (issue #356).** On Ubuntu 26.04 `clang` is version 21, and the documented `libclang-rt-18-dev-wasm32` serves only clang 18: `dst` took the first and its link failed. Built on 2026-12-22: `dst` takes the first of `clang`, `clang-24` ... `clang-17` that has the WebAssembly runtime library; the documentation and the error name packages of one version; and a link that fails for that library names the package of that clang. CI builds a page with only the documented packages.

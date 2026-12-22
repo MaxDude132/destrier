@@ -1,0 +1,34 @@
+colors = [
+  "red", // warm
+    // between the items
+    "green",
+  "blue" // last
+  // after the last
+]
+numbers = [1, 2, 3]
+fun pick(n: Int) -> List<Int> {
+  match n {
+    1 => [
+      // one
+      1,
+      10, /* ten */
+      100
+    ]
+    _ => []
+  }
+}
+fun add(a: Int, b: Int = 2) -> Int { a + b }
+total = add(
+  1, // the first
+  // the second
+  b = 2
+)
+print("{colors} {numbers} {pick(1)} {total}")
+nested = [
+  [1, 2], // a
+  [
+   3, // three
+   4
+  ]
+]
+print(nested.length()) // done

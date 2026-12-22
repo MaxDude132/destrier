@@ -2412,29 +2412,73 @@ pub fn page_html(
     )
 }
 
+/// The packages a page needs on Debian and Ubuntu, for clang `version`: its
+/// own, since the one named `clang` is often newer than the runtime library
+/// for WebAssembly there.
+fn web_packages(version: &str) -> String {
+    format!("clang-{version} lld-{version} wasi-libc libclang-rt-{version}-dev-wasm32")
+}
+
+/// Whether `compiler` has the runtime library for WebAssembly
+/// (`libclang_rt.builtins`), which linking a page needs: clang may accept the
+/// target without it.
+fn has_web_runtime(compiler: &str) -> bool {
+    Command::new(compiler)
+        .arg("--target=wasm32-wasi")
+        .arg("--print-libgcc-file-name")
+        .output()
+        .is_ok_and(|output| {
+            output.status.success()
+                && Path::new(String::from_utf8_lossy(&output.stdout).trim()).exists()
+        })
+}
+
 /// The C compiler for the browser build: `DESTRIER_WEB_CC`, or the first
-/// `clang` found that can target WebAssembly.
+/// `clang` found that can target WebAssembly and has its runtime library.
 fn web_compiler() -> Result<String, BuildError> {
+    static FOUND: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     if let Ok(compiler) = std::env::var("DESTRIER_WEB_CC") {
         return Ok(compiler);
     }
-    let candidates = ["clang", "clang-20", "clang-19", "clang-18", "clang-17"];
-    for candidate in candidates {
-        let works = Command::new(candidate)
-            .arg("--target=wasm32-wasi")
-            .arg("--print-target-triple")
-            .output()
-            .is_ok_and(|output| output.status.success());
-        if works {
-            return Ok(candidate.to_string());
-        }
+    let found = FOUND.get_or_init(|| {
+        std::iter::once("clang".to_string())
+            .chain((17..=24).rev().map(|version| format!("clang-{version}")))
+            .find(|candidate| has_web_runtime(candidate))
+    });
+    found.clone().ok_or_else(|| {
+        BuildError::Tool(format!(
+            "the browser build needs clang with the WebAssembly target and its runtime library, wasm-ld and wasi-libc \
+             (on Debian or Ubuntu: `apt install {}`; elsewhere the wasi-sdk, with \
+             DESTRIER_WEB_CC=<wasi-sdk>/bin/clang); none was found",
+            web_packages("18")
+        ))
+    })
+}
+
+/// What to install when linking a page failed because clang has no runtime
+/// library for WebAssembly: the package of that clang's version.
+fn missing_web_runtime(compiler: &str, problem: &str) -> String {
+    if !problem.contains("libclang_rt.builtins") {
+        return String::new();
     }
-    Err(BuildError::Tool(
-        "the browser build needs clang with the WebAssembly target, wasm-ld and wasi-libc \
-         (on Debian or Ubuntu: `apt install clang lld wasi-libc libclang-rt-18-dev-wasm32`; elsewhere the wasi-sdk, with \
-         DESTRIER_WEB_CC=<wasi-sdk>/bin/clang); none was found"
-            .to_string(),
-    ))
+    let version = Command::new(compiler)
+        .arg("-dumpversion")
+        .output()
+        .ok()
+        .and_then(|output| {
+            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            text.split('.').next().map(str::to_string)
+        })
+        .filter(|version| !version.is_empty());
+    let Some(version) = version else {
+        return String::new();
+    };
+    format!(
+        "\n`{compiler}` is clang {version} without its runtime library for WebAssembly: \
+         on Debian or Ubuntu, `apt install libclang-rt-{version}-dev-wasm32`, or \
+         `apt install {}` and DESTRIER_WEB_CC=clang-18",
+        web_packages("18")
+    )
 }
 
 /// Compiles a program to WebAssembly for a browser page: writes
@@ -2553,9 +2597,10 @@ pub fn build_web(
             ))
         })?;
     if !result.status.success() {
+        let problem = String::from_utf8_lossy(&result.stderr);
         return Err(BuildError::Tool(format!(
-            "linking with `{compiler}` failed:\n{}",
-            String::from_utf8_lossy(&result.stderr)
+            "linking with `{compiler}` failed:\n{problem}{}",
+            missing_web_runtime(&compiler, &problem)
         )));
     }
     timed("page: WebAssembly: linked", started);

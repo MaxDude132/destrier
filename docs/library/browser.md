@@ -596,4 +596,4 @@ A page runs in the browser's sandbox, on one thread, so:
 
 ## Building for the browser
 
-The browser build needs, besides `dst`, clang with the WebAssembly target, `wasm-ld` and wasi-libc: on Debian or Ubuntu `apt install clang lld wasi-libc libclang-rt-18-dev-wasm32`; elsewhere the [wasi-sdk](https://github.com/WebAssembly/wasi-sdk), with `DESTRIER_WEB_CC` set to its `clang` (and `DESTRIER_WASI_SYSROOT` to its sysroot if that clang does not find it). A counter is about 110 KB of WebAssembly before compression.
+The browser build needs, besides `dst`, clang with the WebAssembly target, `wasm-ld` and wasi-libc: on Debian or Ubuntu `apt install clang-18 lld-18 wasi-libc libclang-rt-18-dev-wasm32` (another version works too, with the same number everywhere: `dst` takes the first clang that has the WebAssembly runtime library); elsewhere the [wasi-sdk](https://github.com/WebAssembly/wasi-sdk), with `DESTRIER_WEB_CC` set to its `clang` (and `DESTRIER_WASI_SYSROOT` to its sysroot if that clang does not find it). A counter is about 110 KB of WebAssembly before compression.

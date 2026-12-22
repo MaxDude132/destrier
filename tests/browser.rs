@@ -3346,7 +3346,7 @@ fn widget_routes_are_rendered_ahead() {
     let work = work("widget-routes");
     std::fs::write(
         work.join("site.dst"),
-        r#"from ui import App, Ui, Step, Head, column, heading, link, navigation, url_for
+        r##"from ui import App, Ui, Step, Head, Style, Color, column, heading, link, navigation, url_for
 
 enum Msg {
     Nothing
@@ -3364,7 +3364,7 @@ fun view(site: Site) -> Ui<Msg> {
 fun home(site: Site) -> Ui<Msg> {
     column {
         navigation { link("About", to = url_for(about)) }
-        heading("Welcome to {site.name}")
+        heading("Welcome to {site.name}", style = Style(color = Color.hex("#ff0000")))
     }
 }
 
@@ -3379,7 +3379,7 @@ fun update(site: Site, message: Msg) -> Step<Site, Msg> {
 
 app = App(Site(), view, update, head = Head(title = "Demo"))
 app.start()
-"#,
+"##,
     )
     .unwrap();
     let built = dst(&work, &["build", "--target", "web", "site.dst"]);

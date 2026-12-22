@@ -191,5 +191,8 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Lists have `flat_map` and `flatten` | 2026-12-22 | [item 299](spec-questions.md#item-299) |
 | `Mood.variants()` lists the variants of an enum without fields | 2026-12-22 | [item 300](spec-questions.md#item-300) |
 | A command-line field gives its short name in the class, `mood: Mood? = option(none, short = "o")`; the first field with a letter keeps it | 2026-12-22 | [item 301](spec-questions.md#item-301) |
+| `dst format` keeps comments between the items of a list or a call | 2026-12-22 | [item 303](spec-questions.md#item-303) |
+| A page of widgets is rendered ahead whatever it imports from `ui` | 2026-12-22 | [item 304](spec-questions.md#item-304) |
+| `dst` takes a clang that has the WebAssembly runtime library | 2026-12-22 | [item 305](spec-questions.md#item-305) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

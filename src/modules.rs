@@ -663,6 +663,9 @@ pub struct Loaded {
     /// Every import of a library module, by the module's name, with the
     /// import's span: the browser build refuses some of them.
     pub library_imports: Vec<(String, Span)>,
+    /// Whether a file of the program imports the `App` of `graphics`, itself
+    /// or through another file.
+    pub graphics_app: bool,
 }
 
 /// What a module imports and so passes on to its users (spec item 251):
@@ -1063,6 +1066,7 @@ fn load_options(
     // What each name of each file stands for.
     let mut renames: Vec<HashMap<String, String>> = Vec::new();
     let mut library_imports = Vec::new();
+    let mut graphics_app = false;
     let mut imported_names = Vec::new();
     for (module_index, module) in modules.iter().enumerate() {
         let mut names: HashMap<String, String> = module
@@ -1190,6 +1194,12 @@ fn load_options(
                     diagnostics.push(diagnostic);
                     continue;
                 };
+                if library_module(&module.name).is_none()
+                    && target.name == "graphics"
+                    && declared_name == "App"
+                {
+                    graphics_app = true;
+                }
                 if target.private.contains(&declared_name) && !(testing && module_index == 0) {
                     diagnostics.push(
                         Diagnostic::error(
@@ -1389,6 +1399,7 @@ fn load_options(
         program,
         sources,
         library_imports,
+        graphics_app,
     })
 }
 
