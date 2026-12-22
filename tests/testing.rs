@@ -142,6 +142,52 @@ output:
 }
 
 #[test]
+fn a_file_or_folder_sees_the_modules_of_the_whole_project() {
+    // Issue #389: `dst test`, `dst test tests` and `dst test
+    // tests/a_test.dst` find modules from the same folder.
+    let files = [
+        ("lib/a.dst", "fun one() -> Int { 1 }\n"),
+        (
+            "lib/b.dst",
+            "from lib.a import one\n\nfun two() -> Int { one() + 1 }\n",
+        ),
+        (
+            "tests/a_test.dst",
+            "from lib.b import two\nfrom .helper import three\n\n@test\nfun adds() { expect(two() + 1 == three()) }\n",
+        ),
+        ("tests/helper.dst", "fun three() -> Int { 3 }\n"),
+    ];
+    let work = project("root", &files);
+    for arguments in [&[][..], &["tests"], &["tests/a_test.dst"], &["./tests/"]] {
+        let output = dst_test(&work, arguments);
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        assert!(
+            shown(&output).contains("ok    tests/a_test.dst  adds"),
+            "{arguments:?}: {}",
+            shown(&output)
+        );
+    }
+    // From the tests' own folder, and from outside the project.
+    let output = dst_test(&work.join("tests"), &["a_test.dst"]);
+    assert!(output.status.success(), "{output:?}");
+    let file = work.join("tests/a_test.dst");
+    let output = dst_test(&std::env::temp_dir(), &[file.to_str().unwrap()]);
+    assert!(output.status.success(), "{output:?}");
+    // A folder whose files import each other from there is its own root.
+    let nested: Vec<(String, &str)> = files
+        .iter()
+        .map(|(path, text)| (format!("my-app/{path}"), *text))
+        .collect();
+    let nested: Vec<(&str, &str)> = nested
+        .iter()
+        .map(|(path, text)| (path.as_str(), *text))
+        .collect();
+    let work = project("nested", &nested);
+    let output = dst_test(&work, &["my-app"]);
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
 fn runs_in_parallel_and_picks_tests_by_name() {
     let work = project("pick", &[("shop/prices.dst", PRICES), ("main.dst", MAIN)]);
     // Several at once: the same tests, in any order.

@@ -124,6 +124,34 @@ function wasi(memory, out) {
 // or the browser does not draw them. A `<foreignObject>`'s children are HTML
 // again.
 
+// Local storage: what `save`, `load` and `remove` do. Any use of it may
+// throw: the site's 5 MB or so are full, or the person blocks storage.
+// `saveLocal` gives why the value was not kept, "" when it was.
+function saveLocal(key, value) {
+  try {
+    localStorage.setItem(key, value);
+    return "";
+  } catch (error) {
+    console.error(`cannot save "${key}":`, error);
+    const full = error?.name === "QuotaExceededError" || error?.name === "NS_ERROR_DOM_QUOTA_REACHED";
+    return full ? "the browser's storage is full" : "the browser does not let this site keep data";
+  }
+}
+function loadLocal(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+function removeLocal(key) {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // Nothing was kept.
+  }
+}
+
 // Whether the browser keeps the site's data for good, asking it to when
 // `ask` (navigator.storage.persist), or only reading it (persisted).
 // false where there is no Storage API (or it fails).
@@ -1278,18 +1306,20 @@ function perform(command, send, replay, program) {
     case "after":
       setTimeout(() => send(`timer ${command.id}`), command.milliseconds);
       break;
-    case "save":
-      localStorage.setItem(command.key, command.value);
+    case "save": {
+      const problem = saveLocal(command.key, command.value);
+      queueMicrotask(() => send(`saved ${command.id}\n${problem === "" ? 1 : `0\n${problem}`}`));
       break;
+    }
     case "load": {
-      const value = localStorage.getItem(command.key);
+      const value = loadLocal(command.key);
       queueMicrotask(() =>
         send(value === null ? `loaded ${command.id}\n0` : `loaded ${command.id}\n1\n${value}`),
       );
       break;
     }
     case "remove":
-      localStorage.removeItem(command.key);
+      removeLocal(command.key);
       break;
     case "fullscreen":
       fillScreen(command.on).then((done) => send(`fullscreen ${command.id}\n${done ? 1 : 0}`));
@@ -1344,17 +1374,17 @@ function perform(command, send, replay, program) {
       copyText(command.text).then((copied) => send(`copied ${command.id}\n${copied ? 1 : 0}`));
       break;
     case "save_secret":
-      localStorage.setItem(SECRET + command.key, command.value);
+      saveLocal(SECRET + command.key, command.value);
       break;
     case "load_secret": {
-      const value = localStorage.getItem(SECRET + command.key);
+      const value = loadLocal(SECRET + command.key);
       queueMicrotask(() =>
         send(value === null ? `loaded ${command.id}\n0` : `loaded ${command.id}\n1\n${value}`),
       );
       break;
     }
     case "remove_secret":
-      localStorage.removeItem(SECRET + command.key);
+      removeLocal(SECRET + command.key);
       break;
     case "position":
       locate(command.precise, (text) => send(`position ${command.id}\n${text}`));
@@ -2873,9 +2903,15 @@ async function runApp(program, memory, root, settings) {
       const value = decoder.decode(bytes.subarray(keyEnd, keyEnd + Number(valueLength)));
       at = keyEnd + Number(valueLength);
       if (kind === "save") {
-        localStorage.setItem(key, value);
+        const problem = saveLocal(key, value);
+        if (number !== "0") {
+          queueMicrotask(() => {
+            send(`saved\n${number}\n${problem === "" ? 1 : `0\n${problem}`}`);
+            requestAnimationFrame(show);
+          });
+        }
       } else if (kind === "remove") {
-        localStorage.removeItem(key);
+        removeLocal(key);
       } else if (kind === "after") {
         setTimeout(() => {
           send(`timer\n${number}`);
@@ -3015,9 +3051,9 @@ async function runApp(program, memory, root, settings) {
           requestAnimationFrame(show);
         });
       } else if (kind === "save_secret") {
-        localStorage.setItem(SECRET + key, value);
+        saveLocal(SECRET + key, value);
       } else if (kind === "remove_secret") {
-        localStorage.removeItem(SECRET + key);
+        removeLocal(SECRET + key);
       } else if (kind === "position" || kind === "photo") {
         const answer = (text) => {
           send(`${kind}\n${number}\n${text}`);
@@ -3031,7 +3067,7 @@ async function runApp(program, memory, root, settings) {
           requestAnimationFrame(show);
         });
       } else if (kind === "load_secret") {
-        const found = localStorage.getItem(SECRET + key);
+        const found = loadLocal(SECRET + key);
         queueMicrotask(() => {
           send(found === null ? `loaded\n${number}\n0` : `loaded\n${number}\n1\n${found}`);
           requestAnimationFrame(show);
@@ -3042,7 +3078,7 @@ async function runApp(program, memory, root, settings) {
           requestAnimationFrame(show);
         });
       } else if (kind === "load") {
-        const found = localStorage.getItem(key);
+        const found = loadLocal(key);
         queueMicrotask(() => {
           send(found === null ? `loaded\n${number}\n0` : `loaded\n${number}\n1\n${found}`);
           requestAnimationFrame(show);

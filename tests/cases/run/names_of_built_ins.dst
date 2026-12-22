@@ -1,0 +1,29 @@
+// Issue #394: a program may take the names of built-in functions and types,
+// as the modules it imports may. The modules keep the language's own.
+from json import to_json
+from modules.sheet import first_line, say
+
+class List {
+    size: Int
+}
+
+class Pair {
+    left: Int
+}
+
+fun read_line(text: String) -> String {
+    "read {text.trim()}"
+}
+
+fun expect(value: Int) -> Int {
+    value + 1
+}
+
+fun print(text: String) {
+    say("printed {text}")
+}
+
+print(read_line("  a "))
+print("{List(3).size} {Pair(4).left} {expect(1)}")
+print(to_json(["b", "c"].map(read_line)))
+print(first_line("  d "))

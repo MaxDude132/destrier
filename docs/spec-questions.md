@@ -2401,3 +2401,30 @@ Build step 5 (the thread pool) needed these.
     - **Tried and dropped:** writing a view's HTML onto one text instead of joining each element's children. A parameter is not known to be held by nothing else, so each addition copied the whole text.
     - **Not done:** the first build of a page, most of which is compiling the C runtime for WebAssembly, kept in the cache afterwards.
     - **Tests:** `tests/cases/run/ui_page_css.dst`, `tests/cases/run/constant_objects.dst`.
+
+330. **`dst test` finds the same modules whichever tests are asked for (issue #389).** Built on 2026-12-22. Module paths started from the folder or file given, so `dst test tests/a_test.dst` missed modules that `dst test` found. They now start from the current folder, or from the nearest folder with a `destrier.toml` when the tests are in another project. When imports are missing from there, the folder given and those above it are tried, and the one with the fewest missing imports is taken, so that what worked before still does.
+    - **Test:** `a_file_or_folder_sees_the_modules_of_the_whole_project` in `tests/testing.rs`.
+
+331. **Two programs that `dst check` took and that did not compile (issues #390 and #391).** Built on 2026-12-22:
+    - **A list whose items are all `none`** is a `List<none>`, which goes where a `List<T?>` is asked for, as `none` goes where a `T?` is. An error in code the compiler wrote for a written `for` now points at the source.
+    - **What a function captures is found by its place, not by its name**: a binding of a `match` arm that had ended was taken for a later parameter of the same name.
+    - **Tests:** `lists_of_none.dst` and `captured_same_name.dst` in `tests/cases/run`.
+
+332. **The names of built-ins may be taken in every file (issue #394).** Built on 2026-12-22. A module could declare its own `read_line`, but `dst check` of that file alone, or the same function in the entry script, was an error. The entry script now follows the modules' rule: the file's own function is the one its code calls. Rejected: refusing the name in modules too, which would break modules that work today, and again each time the language gains a built-in.
+    - **Test:** `names_of_built_ins.dst` in `tests/cases/run`.
+
+333. **ZIP archives and CRC-32 (issue #395).** Built on 2026-12-22, the `zip` module: `zip_bytes(files, compress)`, `unzip(archive, most)` and `crc32(data)`.
+    - **Its own DEFLATE**, in `runtime/zip.c`, rather than zlib: nothing to install, and it goes in pages. Sizes are those of `zlib -6` within 1% on the text tried.
+    - **`unzip` does not trust the archive**: a total size over `most` (1 GB) is refused before anything is unpacked, and so are names that lead out of the folder, wherever the program would write them.
+    - **Files are dated 1980-01-01**, so that the same files make the same archive.
+    - **Not done:** passwords, ZIP64 (over 4 GB), dates and permissions, reading an archive from disk piece by piece.
+    - **Tests:** `zip_files.dst` in `tests/cases/run`; the page of `a_page_is_told_when_the_storage_is_full`. Archives were read with Python's `zipfile` and Info-ZIP, and the reader was given 20,000 damaged archives under the address sanitizer.
+
+334. **`save` tells whether the value was kept (issue #396).** Built on 2026-12-22, in `browser`, `ui` and `graphics`: `save(key, value, done = Msg.Saved)` sends `done` of a `() ! String`, a failure saying why (the browser's 5 MB or so are used, the site may not keep data, the disk is full).
+    - **`done` is optional**, so programs calling `save(key, value)` do not change. A `match` on `Command.Save { key, value }` in a test needs `..` for the new field.
+    - **A full storage no longer stops a page**: the browser's error went through the program, and the commands after the `save` were lost.
+    - **The first answer of an app** was thrown away on the desktop for `copy` and `share`, whose request had the number 0, kept for requests that nobody waits for. Numbers now start at 1.
+    - **Tests:** `graphics_save_answer.dst` in `tests/cases/run`, `a_page_is_told_when_the_storage_is_full` and `a_drawn_app_is_told_when_the_storage_is_full` in `tests/browser.rs`.
+
+335. **Tests of `ui` and `browser` apps have a storage (issue #397).** Built on 2026-12-22, as those of `graphics` do: `app.test(storage = Map("notes" -> "..."), storage_full = false)` answers `load`, and keeps what `save` and `remove` do in `storage`, in the window's test too. The app's own `run` is answered at the start. `run` still lists these commands, so tests reading them there do not change. A test that sent the message of a `load` by hand gets it twice, the first from the storage.
+    - **Test:** `ui_stored.dst` in `tests/cases/run`.

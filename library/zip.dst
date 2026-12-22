@@ -1,0 +1,223 @@
+// ZIP archives: several files made into one, and taken out again. In pages
+// too, where one archive is saved where the browser would ask for each file.
+//
+//     from files import read_bytes, write_file
+//     from zip import ZipFile, zip_bytes, unzip
+//
+//     archive = zip_bytes([
+//         ZipFile("notes/today.txt", "Buy milk".to_bytes()),
+//         ZipFile("photo.jpg", read_bytes("photo.jpg")!),
+//     ])
+//     write_file("all.zip", archive)!
+//
+//     for file in unzip(archive)! {
+//         print("{file.name}: {file.bytes.length()} bytes")
+//     }
+//
+// Files are compressed with DEFLATE, or stored when that saves nothing.
+// Archives over 4 GB (ZIP64) and archives with a password are not read.
+
+// A file of an archive: its name, with `/` between folders, and its bytes.
+class ZipFile {
+    name: String
+    bytes: Bytes
+}
+
+// Why bytes are not a ZIP archive that can be read.
+class ZipError {
+    message: String
+
+    fun status() -> Int {
+        422
+    }
+
+    fun to_string() -> String {
+        self.message
+    }
+}
+
+// What has a CRC-32: text (its UTF-8 bytes), bytes, or any value with a
+// `to_bytes` method.
+type Data = {
+    fun to_bytes() -> Bytes
+}
+
+// The archive of `files`, in their order. `compress = false` stores them as
+// they are, which is quicker, for files that would hardly get smaller:
+// sounds, pictures, videos. The same files always make the same archive:
+// their date is 1980-01-01.
+fun zip_bytes(files: List<ZipFile>, compress: Bool = true) -> Bytes {
+    way = if compress { "deflate" } else { "store" }
+    fun packed(file: ZipFile) -> Bytes {
+        if file.name.to_bytes().length() > 65535 {
+            panic("zip_bytes: a name of more than 65,535 bytes")
+        }
+        zip_run("{way} {file.name}", file.bytes)
+    }
+    if files.length() > 65534 {
+        panic("zip_bytes: more than 65,534 files")
+    }
+    entries = files.map(packed)
+    // Where each entry starts, then where the list of them does.
+    fun next(starts: List<Int>, entry: Bytes) -> List<Int> {
+        starts.append((starts.last() ?? 0) + entry.length())
+    }
+    starts = entries.fold([0], next)
+    // An entry's line in the list says what its header says, and where it is.
+    fun listed(entry: Bytes, index: Int) -> Bytes {
+        name_length = entry.slice(26, 28).to_int_little()
+        Bytes.join(
+            [
+                "PK".to_bytes(),
+                little(0x0201, 2),
+                little(20, 2),
+                entry.slice(4, 30),
+                little(0, 10),
+                little(starts.get(index) ?? 0, 4),
+                entry.slice(30, 30 + name_length),
+            ],
+        )
+    }
+    fun line(pair: Pair<Int, Bytes>) -> Bytes {
+        listed(pair.second, pair.first)
+    }
+    list = Bytes.join(entries.with_index().map(line))
+    end = Bytes.join(
+        [
+            "PK".to_bytes(),
+            little(0x0605, 2),
+            little(0, 4),
+            little(files.length(), 2),
+            little(files.length(), 2),
+            little(list.length(), 4),
+            little(starts.last() ?? 0, 4),
+            little(0, 2),
+        ],
+    )
+    Bytes.join(entries.append(list).append(end))
+}
+
+// The files of `archive`, its folders left out. An archive says itself how
+// large its files are, and a small one can hold gigabytes of zeros: it is
+// refused when they are more than `most` bytes together (1 GB unless said
+// otherwise). A name that leads out of the folder the files would be put in
+// (`../passwords`, `/etc/hosts`, `C:\file`) is refused too.
+fun unzip(archive: Bytes, most: Int = 1000000000) -> List<ZipFile> ! ZipError {
+    found = listed_from(answered(zip_run("list", archive))!, 0, [])
+    fun size(kept: Kept) -> Int {
+        kept.size
+    }
+    total = found.map(size).sum()
+    if total > most {
+        fail ZipError("the ZIP file's files are {total} bytes, more than the {most} allowed")
+    }
+    unsafe = found.map(name_of).filter(leads_out).first()
+    unsafe? {
+        fail ZipError("the ZIP file has a file named `{unsafe}`, outside its folder")
+    }
+    files: List<ZipFile> = []
+    unpacked(archive, found, files)!
+}
+
+// The CRC-32 of `data` (text as its UTF-8 bytes), as ZIP, gzip and PNG
+// use it: a number from 0 to 4294967295 that tells whether bytes were
+// damaged. It is no protection against someone changing them on purpose:
+// `hashing.sha256` is.
+fun crc32(data: Data) -> Int {
+    zip_run("crc", data.to_bytes()).to_int()
+}
+
+// ----- What the module uses --------------------------------------------------
+
+// A file as an archive's list tells it.
+private class Kept {
+    start: Int
+    length: Int
+    size: Int
+    crc: Int
+    method: Int
+    name: String
+}
+
+private fun name_of(kept: Kept) -> String {
+    kept.name
+}
+
+// The files of a list as the runtime gives it, from the byte `at`.
+private fun listed_from(list: Bytes, at: Int, before: List<Kept>) -> List<Kept> {
+    if at >= list.length() {
+        return before
+    }
+    fun number(start: Int, size: Int) -> Int {
+        list.slice(at + start, at + start + size).to_int_little()
+    }
+    end = at + 20 + number(18, 2)
+    kept = Kept(
+        number(0, 4),
+        number(4, 4),
+        number(8, 4),
+        number(12, 4),
+        number(16, 2),
+        name_from(list.slice(at + 20, end)),
+    )
+    listed_from(list, end, before.append(kept))
+}
+
+private fun unpacked(
+    archive: Bytes,
+    waiting: List<Kept>,
+    done: List<ZipFile>,
+) -> List<ZipFile> ! ZipError {
+    match waiting.first() {
+        none => done
+        kept => {
+            request = "whole {kept.method} {kept.size} {kept.crc}"
+            held = archive.slice(kept.start, kept.start + kept.length)
+            bytes = answered(zip_run(request, held))!
+            unpacked(archive, waiting.skip(1), done.append(ZipFile(kept.name, bytes)))!
+        }
+    }
+}
+
+private fun leads_out(name: String) -> Bool {
+    path = name.replace("\\", "/")
+    path.starts_with("/") || path.slice(1, 2) == ":" || path.split("/").contains("..")
+}
+
+// A name's bytes as text: UTF-8, or the characters of the first PCs, which
+// older programs write.
+private fun name_from(bytes: Bytes) -> String {
+    // (The last is a space that does not break.)
+    old = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ "
+    fun character(byte: Int) -> String {
+        if byte < 128 {
+            plain(Bytes.from_list([byte]) ?? "".to_bytes(), "")
+        } else {
+            old.slice(byte - 128, byte - 127)
+        }
+    }
+    match bytes.to_text() {
+        Failure(_) => bytes.to_list().map(character).join("")
+        text => text
+    }
+}
+
+private fun plain(bytes: Bytes, otherwise: String) -> String {
+    match bytes.to_text() {
+        Failure(_) => otherwise
+        text => text
+    }
+}
+
+private fun little(value: Int, size: Int) -> Bytes {
+    Bytes.from_int_little(value, size) ?? panic("zip_bytes: an archive of more than 4 GB")
+}
+
+// The runtime's answer: "o" and the bytes, or "e" and why not.
+private fun answered(answer: Bytes) -> Bytes ! ZipError {
+    rest = answer.slice(1, answer.length())
+    if answer.get(0) ?? 0 == 101 {
+        fail ZipError(plain(rest, "the ZIP file cannot be read"))
+    }
+    rest
+}

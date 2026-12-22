@@ -356,6 +356,15 @@ const BUILT_IN_TYPES: [&str; 15] = [
     "NegativeExponent",
 ];
 
+/// Whether the language has a function or a type named `name`. A file may
+/// declare its own: it is then the one meant in that file and in those
+/// importing it (see `modules::Module::full_name`).
+pub fn is_built_in_name(name: &str) -> bool {
+    BUILT_IN_FUNCTIONS.contains(&name)
+        || BUILT_IN_TYPES.contains(&name)
+        || crate::modules::BUILT_IN_NAMES.contains(&name)
+}
+
 struct Local {
     name: String,
     ty: Type,
@@ -639,19 +648,7 @@ impl Checker {
     /// other in any order.
     fn declare(&mut self, program: &Program) {
         let mut seen: HashMap<String, Span> = HashMap::default();
-        // The built-in declarations written in Destrier come last; a program
-        // declaration with one of their names comes before.
-        let last_class_named = |wanted: &str| {
-            program
-                .items
-                .iter()
-                .rposition(|item| matches!(item, Item::Class(class) if class.name.name == wanted))
-        };
-        let built_in_items: Vec<usize> = crate::modules::BUILT_IN_NAMES
-            .iter()
-            .filter_map(|name| last_class_named(name))
-            .collect();
-        for (position, item) in program.items.iter().enumerate() {
+        for item in &program.items {
             let (name, declaration) = match item {
                 Item::TypeDeclaration(declaration) => {
                     self.type_declarations
@@ -744,19 +741,6 @@ impl Checker {
                     continue;
                 }
             };
-            let reserved = crate::modules::BUILT_IN_NAMES.contains(&name.name.as_str())
-                && !built_in_items.contains(&position);
-            if BUILT_IN_TYPES.contains(&name.name.as_str())
-                || BUILT_IN_FUNCTIONS.contains(&name.name.as_str())
-                || reserved
-            {
-                self.error(
-                    Diagnostic::error(format!("`{}` is built in", name.name), name.span)
-                        .with_label("already defined by the language")
-                        .with_help("choose another name"),
-                );
-                continue;
-            }
             if let Some(previous) = seen.get(&name.name) {
                 let previous = *previous;
                 self.error(
@@ -3880,20 +3864,6 @@ impl Checker {
         self.consumed = consumed;
         self.context = Some(enclosing);
         let frame = self.capture_frames.pop().expect("pushed above");
-        // What this function captures, the functions around it capture too.
-        for outer in &mut self.capture_frames {
-            for (name, ty) in &frame.captures {
-                let outside = name == "self"
-                    || self
-                        .locals
-                        .iter()
-                        .take(outer.boundary)
-                        .any(|local| &local.name == name);
-                if outside {
-                    outer.add(name, ty);
-                }
-            }
-        }
         self.local_functions.insert(
             key,
             LocalFunction {
@@ -6587,6 +6557,13 @@ impl Checker {
                 vec![
                     ("request".to_string(), Type::String),
                     ("image".to_string(), Type::Bytes),
+                ],
+                Type::Bytes,
+            ),
+            "zip_run" => (
+                vec![
+                    ("request".to_string(), Type::String),
+                    ("data".to_string(), Type::Bytes),
                 ],
                 Type::Bytes,
             ),

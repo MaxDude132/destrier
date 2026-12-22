@@ -80,7 +80,7 @@ dst test --match refund        # only tests whose name or file contains "refund"
 dst test --jobs 1              # one at a time (default: one per core)
 ```
 
-Folders named `migrations`, `target` and `node_modules`, and hidden ones, are skipped. `dst test` writes one program that imports every test found, compiles it once, and runs it once per test, in a process of its own, as many at once as `--jobs` says. Module paths start from the folder given (or the file's folder), as for an entry script there: a test file's imports work as they do when it is run. The statements of a script holding tests do not run.
+Folders named `migrations`, `target` and `node_modules`, and hidden ones, are skipped. `dst test` writes one program that imports every test found, compiles it once, and runs it once per test, in a process of its own, as many at once as `--jobs` says. Module paths start from the same folder whichever tests are asked for, so `dst test tests/prices.dst` finds what `dst test` finds: the current folder, or the project's (the nearest with a `destrier.toml`) when the tests are in another project. If modules the tests import are not found from there, they are looked for from the folder given and the ones above it. The statements of a script holding tests do not run.
 
 Each test prints a line as it ends, `ok` or `FAIL`. Then, for each failed test, why it failed and what it printed (standard output, then standard error); a test that passes stays quiet. The last line counts them, and `dst test` exits with code 1 if any failed.
 

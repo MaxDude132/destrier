@@ -113,7 +113,7 @@ built spinning_cube-web
 - `quit()`: closes the window and ends the program (nothing in a page);
 - `send(message)`: runs `update` again right away with `message`;
 - `play(file)`, `stop(channel)` and `volume(level)` of the [sound](sound.md) module: sounds and music;
-- `save(key, value)`, `load(key, done)` and `remove(key)`: data kept between runs (see below), and `persist(done)` and `persisted(done)` to keep it for good in a browser;
+- `save(key, value, done)` (`done` optional), `load(key, done)` and `remove(key)`: data kept between runs (see below), and `persist(done)` and `persisted(done)` to keep it for good in a browser;
 - `after(milliseconds, message)`: sends `message` once, later (the same as a page's `after`);
 - `work(compute, done)`: works `compute()` out beside the app and sends `done` of its value, so that a long computation holds up neither the drawing nor the answers. In a window a thread does it, as many at once as the machine has cores; in a page a Web Worker (see [Long work](browser.md#long-work)). An `AppTest` does the work at once;
 - `open_files(done, kinds = ["png", "jpg"], many = false)` and `save_file(name, bytes, done)`: the system's dialogs to open files and to save one (on Linux the desktop's portal, or zenity's GTK dialog). `done` gets the files chosen, each a `PickedFile` read whole (none when the person cancelled), or whether the file was written. In a page, the browser's file picker, which browsers open only right after a click or a key, and a download named `name` (`done(true)`). Not on phones (none chosen, nothing saved). An `AppTest` keeps the dialogs open in `dialogs` (`dialogs_open()` lists them as text); `choose_files(files)` and `confirm_save(saved = true)` answer the oldest;
@@ -216,6 +216,46 @@ print(app.test(storage = ["ink" -> "41"].to_map()).send(Msg.Earn).storage.get("i
 In a page, the data is in the browser's local storage, as a page's `save` keeps it. On the desktop, each key is a file of the app's data folder: `~/Library/Application Support/<title>` on macOS, `$XDG_DATA_HOME/<title>` (or `~/.local/share/<title>`) on Linux, named after the app's `title`, or the folder `DESTRIER_APP_DATA` names. A save is written to a new file renamed over the old one, so a crash leaves the old value or the new one, never half of one. `load`'s answer comes as the next message, right after the update that asked for it.
 
 In a page, the browser may clear local storage on its own: Safari deletes what a site saved once it goes 7 days without a visit (unless it was added to the Home Screen), and other browsers do when the device is short of space. `persist(done)` asks the browser to keep the site's data for good (`navigator.storage.persist()`) and sends `done(true)` when it now does; `persisted(done)` only reads whether it does. The browser decides on its own (Chrome from how much the site is used, Firefox may ask the person, Safari more readily for a Home Screen app), so `false` is a normal answer: ask again later, such as on the next start, and a game can show a note ("Add to Home Screen to keep your progress"). A browser without the Storage API answers `false`. On the desktop, saved data is files of the app's data folder, so both answer `true`. In a test, `app.test(persistent = true)` says what they answer (`false` by default). Pages have the same commands, from `browser` and `ui`.
+
+#### When there is no room
+
+A browser gives a site about 5 MB, and a disk may be full. `save(key, value, done = Msg.Saved)` sends `done` of a `() ! String`: a success once the value is kept, or a failure saying why it is not ("the browser's storage is full"). What the key held before is still there then. Without `done`, a value that is not kept is lost in silence.
+
+```destrier
+from graphics import App, Scene, Step, scene, save
+
+enum Msg {
+    Keep
+    Saved { answer: () ! String }
+}
+
+fun draw(status: String) -> Scene<Msg> {
+    scene {}
+}
+
+fun update(status: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Keep => Step("saving", [save("song", "do re mi", done = Msg.Saved)])
+        Msg.Saved { answer } => match answer {
+            Failure(problem) => Step("not saved: {problem}")
+            _ => Step("saved")
+        }
+    }
+}
+
+app = App("", draw, update)
+print(app.test().send(Msg.Keep).state)
+print(app.test(storage_full = true).send(Msg.Keep).state)
+```
+
+```text output
+saved
+not saved: the storage is full
+```
+
+A test's `storage_full = true` makes each `save` fail. `browser` and `ui` have the same `save` and the same tests.
+
+### Keys
 
 `Key` is an enum: `Left`, `Right`, `Up`, `Down`, `Space`, `Enter`, `Escape`, `Tab`, `Backspace`, `Shift`, `Control`, `Alt`, `Meta`, `Letter { letter }` (`"a"` to `"z"`, lowercase whatever the Shift key), `Digit { digit }`, and `Other { name }` for the rest (`"F1"`, `"Delete"`, ...). The same keys come in a window and in a page.
 

@@ -18,7 +18,7 @@
 //! (the runtime then ends with code 1), it did not fail (`!` ends the
 //! script with code 1) and did not panic.
 
-use crate::stable::HashSet;
+use crate::stable::{HashMap, HashSet};
 use crate::syntax::{Item, TypeKind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -56,20 +56,21 @@ pub struct Found {
 /// Finds the tests of `path`: a `.dst` file, or every `.dst` file below a
 /// folder. `filter` keeps the tests whose name or file contains it.
 pub fn discover(path: &Path, filter: Option<&str>) -> Result<Found, String> {
-    let (root, files) = if path.is_dir() {
+    let (folder, files) = if path.is_dir() {
         let mut files = Vec::new();
         crate::modules::project_files(path, 0, &mut files);
         files.sort();
         (path.to_path_buf(), files)
     } else if path.is_file() {
-        let root = path
+        let folder = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-        (root, vec![path.to_path_buf()])
+        (folder, vec![path.to_path_buf()])
     } else {
         return Err(format!("cannot find `{}`", crate::source::shown_path(path)));
     };
+    let (root, below) = project_root(&folder, &files);
     let mut tests = Vec::new();
     let mut skipped = Vec::new();
     let mut aliases: HashSet<String> =
@@ -83,7 +84,7 @@ pub fn discover(path: &Path, filter: Option<&str>) -> Result<Found, String> {
             continue;
         }
         let (program, _) = crate::parser::parse_program_at(&text, 0);
-        let relative = file.strip_prefix(&root).unwrap_or(&file).to_path_buf();
+        let relative = below.join(file.strip_prefix(&folder).unwrap_or(&file));
         let shown = crate::source::shown_path(&relative);
         let parts: Vec<String> = relative
             .with_extension("")
@@ -151,7 +152,137 @@ pub fn discover(path: &Path, filter: Option<&str>) -> Result<Found, String> {
     })
 }
 
-fn is_identifier(text: &str) -> bool {
+/// The folder the module paths of the test files below `folder` start from,
+/// and the path from it to `folder`. `dst test`, `dst test tests` and
+/// `dst test tests/a_test.dst` see the same program: module paths start
+/// from the current folder, unless more imports are found from another
+/// folder at or above `folder`, the nearest first. A folder below the
+/// current one with a `destrier.toml` is a project of its own.
+fn project_root(folder: &Path, files: &[PathBuf]) -> (PathBuf, PathBuf) {
+    let given = (folder.to_path_buf(), PathBuf::new());
+    let (Ok(full), Ok(current)) = (
+        std::fs::canonicalize(folder),
+        std::env::current_dir().and_then(std::fs::canonicalize),
+    ) else {
+        return given;
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(project) = crate::packages::find_manifest(&full)
+        && !current.starts_with(&project)
+    {
+        candidates.push(project);
+    }
+    if full.starts_with(&current) {
+        candidates.push(current.clone());
+    }
+    candidates.extend(full.ancestors().map(Path::to_path_buf));
+    let mut imports = Imports::default();
+    let mut best: Option<(usize, PathBuf, PathBuf)> = None;
+    for root in candidates {
+        let Ok(below) = full.strip_prefix(&root) else {
+            continue;
+        };
+        // A module path cannot name a file below `my-project/`.
+        if !below
+            .components()
+            .all(|part| is_identifier(&part.as_os_str().to_string_lossy()))
+        {
+            continue;
+        }
+        let starts: Vec<PathBuf> = files
+            .iter()
+            .map(|file| full.join(file.strip_prefix(folder).unwrap_or(file)))
+            .collect();
+        let missing = imports.missing(&root, starts);
+        if best.as_ref().is_none_or(|(fewest, ..)| missing < *fewest) {
+            best = Some((missing, root.clone(), below.to_path_buf()));
+        }
+        if missing == 0 {
+            break;
+        }
+    }
+    match best {
+        // Shown as it was given, or from the current folder, when it can be.
+        Some((_, root, _)) if root == full && root != current => given,
+        Some((_, root, below)) => match root.strip_prefix(&current) {
+            Ok(inside) if inside.as_os_str().is_empty() => (PathBuf::from("."), below),
+            Ok(inside) => (inside.to_path_buf(), below),
+            Err(_) => (root, below),
+        },
+        None => given,
+    }
+}
+
+/// The imports of the files read so far, by file: the parts of each module
+/// path, and how many dots it starts with.
+#[derive(Default)]
+struct Imports {
+    files: HashMap<PathBuf, Vec<(usize, Vec<String>)>>,
+}
+
+impl Imports {
+    fn of(&mut self, file: &Path) -> &[(usize, Vec<String>)] {
+        self.files.entry(file.to_path_buf()).or_insert_with(|| {
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            let (program, _) = crate::parser::parse_program_at(&text, 0);
+            program
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Import(import) => Some((
+                        import.level,
+                        import.path.iter().map(|part| part.name.clone()).collect(),
+                    )),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
+    /// How many imports of the test files among `files`, and of the files
+    /// they import, name a file that is not there when module paths start
+    /// from `root`.
+    fn missing(&mut self, root: &Path, files: Vec<PathBuf>) -> usize {
+        let mut missing = 0;
+        let mut seen: HashSet<PathBuf> = HashSet::default();
+        let mut waiting: Vec<PathBuf> = files
+            .into_iter()
+            .filter(|file| std::fs::read_to_string(file).is_ok_and(|text| text.contains("@test")))
+            .collect();
+        while let Some(file) = waiting.pop() {
+            if !seen.insert(file.clone()) {
+                continue;
+            }
+            for (level, parts) in self.of(&file) {
+                // `from .shapes` starts from the file's own folder, and
+                // each further dot one folder up, not above the root.
+                let start = if *level == 0 {
+                    Some(root)
+                } else {
+                    file.ancestors()
+                        .nth(*level)
+                        .filter(|start| start.starts_with(root))
+                };
+                let found = start.map(|start| {
+                    let mut target = start.to_path_buf();
+                    target.extend(parts);
+                    target.set_extension("dst");
+                    target
+                });
+                match found {
+                    Some(target) if target.is_file() => waiting.push(target),
+                    _ if *level == 0
+                        && crate::modules::library_module(&parts.join(".")).is_some() => {}
+                    _ => missing += 1,
+                }
+            }
+        }
+        missing
+    }
+}
+
+/// Whether a module path can hold `text` as one of its parts.
+pub fn is_identifier(text: &str) -> bool {
     let mut characters = text.chars();
     characters
         .next()

@@ -1712,7 +1712,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 pointer_return.fn_type(&[pointer], false)
             }
             "destrier_hash_run" => pointer_return.fn_type(&[pointer; 3], false),
-            "destrier_image_run" => pointer_return.fn_type(&[pointer; 2], false),
+            "destrier_image_run" | "destrier_zip_run" => {
+                pointer_return.fn_type(&[pointer; 2], false)
+            }
             "destrier_regex_run" => {
                 pointer_return.fn_type(&[pointer, pointer, i64_type, i64_type, pointer], false)
             }
@@ -2595,14 +2597,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             Type::List(element) => match actual {
                 CType::List(actual_element) if **actual_element != CType::Never => {
                     let adapted = self.adapt(element, actual_element, span)?;
-                    if adapted != **actual_element {
-                        return Err(self.unsupported_conversion(
-                            actual,
-                            &CType::List(Rc::new(adapted)),
-                            span,
-                        ));
+                    let target = CType::List(Rc::new(adapted.clone()));
+                    // `convert` copies the items: `[none]` where a
+                    // `List<String?>` goes.
+                    if !self.list_items_convert(actual_element, &adapted) {
+                        return Err(self.unsupported_conversion(actual, &target, span));
                     }
-                    actual.clone()
+                    target
                 }
                 _ => match self.concretize(declared) {
                     Some(ty) => ty,

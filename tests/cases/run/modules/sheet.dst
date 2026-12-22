@@ -1,0 +1,12 @@
+// A module with names of its own that the language has too (issue #394).
+fun read_line(text: String) -> String {
+    text.trim()
+}
+
+fun first_line(text: String) -> String {
+    read_line(text)
+}
+
+fun say(text: String) {
+    print(text)
+}

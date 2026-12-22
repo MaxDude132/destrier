@@ -29,13 +29,6 @@ error: `User` is declared twice
    |       ^^^^ first declared here
    = help: every function, class and type needs its own name
 
-error: `print` is built in
-  --> check/errors/declarations.dst:17:5
-   |
-17 | fun print(value: String) {
-   |     ^^^^^ already defined by the language
-   = help: choose another name
-
 error: `&` combines shapes
   --> check/errors/declarations.dst:20:17
    |
@@ -49,4 +42,4 @@ error: unknown type `fun_name`
 22 | fun take(callback: fun_name) {
    |                    ^^^^^^^^ not declared
 
-7 errors found in check/errors/declarations.dst
+6 errors found in check/errors/declarations.dst

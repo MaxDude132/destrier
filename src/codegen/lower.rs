@@ -1205,12 +1205,6 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         {
             element = hint.clone();
         }
-        if element == CType::None {
-            return Err(CodegenError::new(
-                "code generation cannot pick the type of a list holding only `none`",
-                span,
-            ));
-        }
         let list = self.new_list(&element, values.len() as u64)?;
         for (index, (value, item_span)) in values.into_iter().enumerate() {
             let converted = self.convert(value, &element, item_span)?;

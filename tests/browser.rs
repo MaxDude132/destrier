@@ -3833,6 +3833,146 @@ App(0, draw, update, run = [persist(Msg.Asked)]).start()
 }
 
 #[test]
+fn a_page_is_told_when_the_storage_is_full() {
+    // Issue #396: `save` tells whether the value was kept, and the commands
+    // after it are done either way. (The test's storage holds 5 MB.) The
+    // `zip` module works in a page too (issue #395).
+    if !tools() {
+        return;
+    }
+    let work = work("storage-full");
+    std::fs::write(
+        work.join("saving.dst"),
+        r#"from ui import App, Ui, Step, column, text, button, save, load
+from zip import ZipFile, zip_bytes, unzip
+
+class State {
+    saved: String = ""
+    loaded: String = ""
+}
+
+enum Msg {
+    Write { size: Int }
+    Saved { answer: () ! String }
+    Loaded { value: String? }
+}
+
+fun view(state: State) -> Ui<Msg> {
+    column {
+        text("saved: {state.saved}; loaded: {state.loaded}")
+        button("Little", on_click = Msg.Write(3))
+        button("Much", on_click = Msg.Write(6000000))
+    }
+}
+
+fun packed(text: String) -> String {
+    match unzip(zip_bytes([ZipFile("a.txt", text.to_bytes())])) {
+        Failure(problem) => problem.to_string()
+        files => "{files.length()} file"
+    }
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    match message {
+        Msg.Write { size } => Step(
+            state,
+            [save("text", "x".repeat(size), done = Msg.Saved), load("text", Msg.Loaded)],
+        )
+        Msg.Saved { answer } => match answer {
+            Failure(problem) => Step(state.with(saved = problem))
+            _ => Step(state.with(saved = "yes, {packed("hello")}"))
+        }
+        Msg.Loaded { value } => Step(state.with(loaded = value ?? "nothing"))
+    }
+}
+
+App(State(), view, update).start()
+"#,
+    )
+    .unwrap();
+    let shown = page(
+        &work,
+        "saving.dst",
+        r#"[{"click":"Little"},{"click":"Much"}]"#,
+    );
+    assert!(
+        shown
+            .iter()
+            .any(|html| html.contains("saved: yes, 1 file; loaded: xxx")),
+        "{shown:?}"
+    );
+    assert!(
+        shown
+            .last()
+            .unwrap()
+            .contains("saved: the browser's storage is full; loaded: xxx"),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn a_drawn_app_is_told_when_the_storage_is_full() {
+    // Issue #396, for the `graphics` module in a page.
+    if !tools() {
+        return;
+    }
+    let work = work("storage-full-app");
+    std::fs::write(
+        work.join("saving.dst"),
+        r#"from graphics import App, Scene, Step, scene, save, title
+
+enum Msg {
+    First { answer: () ! String }
+    Second { answer: () ! String }
+}
+
+fun draw(state: String) -> Scene<Msg> {
+    scene {}
+}
+
+fun told(answer: () ! String) -> String {
+    match answer {
+        Failure(problem) => problem
+        _ => "kept"
+    }
+}
+
+fun update(state: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.First { answer } => Step(
+            told(answer),
+            [save("text", "x".repeat(6000000), done = Msg.Second)],
+        )
+        Msg.Second { answer } => Step(state, [title("{state}, then {told(answer)}")])
+    }
+}
+
+App("", draw, update, run = [save("text", "abc", done = Msg.First)]).start()
+"#,
+    )
+    .unwrap();
+    let shown = app_run(
+        &work,
+        "saving.dst",
+        r#"[{"frames":2},{"frames":2}]"#,
+        "webgpu",
+        "{}",
+        "",
+        "",
+    );
+    assert!(
+        shown
+            .iter()
+            .any(|line| line.starts_with("title kept, then the browser's storage is full")),
+        "{shown:?}"
+    );
+    assert!(
+        shown.iter().any(|line| line == r#"storage {"text":"abc"}"#),
+        "{shown:?}"
+    );
+}
+
+#[test]
 fn a_widgets_page_asks_to_keep_its_data_for_good() {
     // Issue #237, in a page of widgets: the test page has no Storage API,
     // so the browser answers false, as an older browser does.

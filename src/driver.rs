@@ -74,6 +74,9 @@ const STB_IMAGE_HEADER: &str = include_str!("../runtime/stb/stb_image.h");
 /// The `images` module: resizing, and stb_image_write, which writes PNG and
 /// JPEG.
 const IMAGES_RUNTIME: &str = include_str!("../runtime/images.c");
+
+/// The `zip` module: DEFLATE both ways, CRC-32 and the parts of an archive.
+const ZIP_RUNTIME: &str = include_str!("../runtime/zip.c");
 const STB_IMAGE_WRITE_HEADER: &str = include_str!("../runtime/stb/stb_image_write.h");
 const CGLTF_HEADER: &str = include_str!("../runtime/stb/cgltf.h");
 const STB_TRUETYPE_HEADER: &str = include_str!("../runtime/stb/stb_truetype.h");
@@ -196,8 +199,9 @@ pub enum BuildError {
 }
 
 fn program_error(error: codegen::CodegenError) -> BuildError {
-    let mut diagnostic =
-        Diagnostic::error(error.message, error.span).with_label("not supported yet");
+    // Code the compiler wrote stands for the program's own.
+    let span = crate::items::source_of(error.span);
+    let mut diagnostic = Diagnostic::error(error.message, span).with_label("not supported yet");
     if let Some(help) = error.help {
         diagnostic = diagnostic.with_help(help);
     }
@@ -901,6 +905,8 @@ struct Uses {
     redis: bool,
     /// Images resized (`images` module): images.c with stb.
     images: bool,
+    /// ZIP archives (`zip` module): zip.c.
+    zip: bool,
     graphics: bool,
     /// The websocket client: the `http` module's `WebSocket`, and every
     /// app's window (an app may open sockets).
@@ -948,6 +954,7 @@ impl Uses {
                 .any(|name| module.get_function(name).is_some()),
             mail: module.get_function("destrier_mail_run").is_some(),
             images: module.get_function("destrier_image_run").is_some(),
+            zip: module.get_function("destrier_zip_run").is_some(),
             redis: [
                 "destrier_redis_run",
                 "destrier_redis_listen",
@@ -987,6 +994,7 @@ impl Uses {
             (self.mail, 'm'),
             (self.redis, 'r'),
             (self.images, 'i'),
+            (self.zip, 'z'),
             (self.graphics, 'g'),
             (self.websocket, 'w'),
             (self.sound, 'a'),
@@ -1006,6 +1014,7 @@ impl Uses {
             mail: text.contains('m'),
             redis: text.contains('r'),
             images: text.contains('i'),
+            zip: text.contains('z'),
             graphics: text.contains('g'),
             websocket: text.contains('w'),
             sound: text.contains('a'),
@@ -1398,6 +1407,11 @@ impl RuntimeSource {
                 ("stb_image_write.h", STB_IMAGE_WRITE_HEADER),
             ]);
             flags.push("-DDESTRIER_IMAGES".into());
+        }
+        if uses.zip {
+            source.push_str("\n#include \"zip.c\"\n");
+            parts.push(("zip.c", ZIP_RUNTIME));
+            flags.push("-DDESTRIER_ZIP".into());
         }
         // Last: it ends with stb_vorbis, whose macros nothing after sees.
         if uses.sound {
@@ -2643,6 +2657,8 @@ struct WebParts {
     /// (`destrier.js` asks it for samples).
     sound: bool,
     sound_player: bool,
+    /// A page reading or writing ZIP archives.
+    zip: bool,
 }
 
 impl WebParts {
@@ -2661,6 +2677,7 @@ impl WebParts {
             graphics,
             sound,
             sound_player,
+            zip: module.get_function("destrier_zip_run").is_some(),
         }
     }
 }
@@ -2672,6 +2689,7 @@ fn web_runtime(compiler: &str, folder: &Path, parts: WebParts) -> Result<PathBuf
         graphics,
         sound,
         sound_player,
+        zip,
     } = parts;
     let write_error =
         |error: std::io::Error| BuildError::Tool(format!("cannot write the runtime: {error}"));
@@ -2681,6 +2699,10 @@ fn web_runtime(compiler: &str, folder: &Path, parts: WebParts) -> Result<PathBuf
     if graphics {
         source.push_str("\n#include \"graphics.c\"\n");
         write_graphics(folder).map_err(write_error)?;
+    }
+    if zip {
+        source.push_str("\n#include \"zip.c\"\n");
+        std::fs::write(folder.join("zip.c"), ZIP_RUNTIME).map_err(write_error)?;
     }
     if sound {
         source.push_str("\n#include \"sound.c\"\n");
@@ -2702,6 +2724,9 @@ fn web_runtime(compiler: &str, folder: &Path, parts: WebParts) -> Result<PathBuf
     }
     if graphics {
         flags.push("-DDESTRIER_GRAPHICS".into());
+    }
+    if zip {
+        flags.push("-DDESTRIER_ZIP".into());
     }
     if sound {
         flags.push("-DDESTRIER_SOUND".into());

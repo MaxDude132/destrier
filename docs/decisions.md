@@ -216,5 +216,11 @@ Every design decision, newest areas last, with the date it was made and a link t
 | `encode` writes samples as FLAC or WAV; `sound_role` says sound is what an app is for | 2026-12-22 | [item 326](spec-questions.md#item-326) |
 | Served files are packed ahead with gzip, answered with a 304 when unchanged, and kept as `cache_control` says | 2026-12-22 | [item 327](spec-questions.md#item-327) |
 | Homebrew's SDL3 and wgpu-native are found on a Mac | 2026-12-22 | [item 328](spec-questions.md#item-328) |
+| `dst test` finds modules from the same folder, whichever tests are asked for | 2026-12-22 | [item 330](spec-questions.md#item-330) |
+| A list holding only `none` compiles; what a function captures is found by place, not by name | 2026-12-22 | [item 331](spec-questions.md#item-331) |
+| A program may give its own functions the names of built-ins, in the entry script as in modules | 2026-12-22 | [item 332](spec-questions.md#item-332) |
+| The `zip` module: `zip_bytes`, `unzip`, `crc32`, in pages too | 2026-12-22 | [item 333](spec-questions.md#item-333) |
+| `save(key, value, done)` tells whether the value was kept | 2026-12-22 | [item 334](spec-questions.md#item-334) |
+| `app.test(storage, storage_full)` answers `load`, `save` and `remove` in `ui` and `browser` | 2026-12-22 | [item 335](spec-questions.md#item-335) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

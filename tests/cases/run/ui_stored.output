@@ -1,0 +1,11 @@
+nothing yet
+from last time
+hello, saved
+Map("notes" -> "hello")
+nothing yet
+not saved: the storage is full
+Map("notes" -> "old")
+typed, saved
+Map("notes" -> "typed")
+nothing yet
+not saved: the storage is full

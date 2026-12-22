@@ -382,7 +382,11 @@ document.head = new Element("head");
 const storage = new Map();
 globalThis.localStorage = {
   getItem: (key) => (storage.has(key) ? storage.get(key) : null),
-  setItem: (key, value) => storage.set(key, String(value)),
+  // Full after 5 MB, as in a browser.
+  setItem(key, value) {
+    if (String(value).length > 5_000_000) throw new DOMException("the quota was exceeded", "QuotaExceededError");
+    storage.set(key, String(value));
+  },
   removeItem: (key) => storage.delete(key),
 };
 

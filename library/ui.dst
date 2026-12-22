@@ -112,7 +112,7 @@ from device import Preferences,
     Photo,
     PhotoError,
     DeviceProblem
-from device import Push, PushError, Work, work_told
+from device import Push, PushError, Work, work_told, save_answer
 from browser import open_files, save_file
 from browser import go, replace, back
 from browser import set_meta, status, meta, meta_property, stylesheet, icon, script
@@ -2194,8 +2194,11 @@ class App<S, M> {
 
     // The app without a screen, for tests: send it messages, click its
     // widgets, and look at its state and what it shows. It starts at `/`.
-    fun test() -> AppTest<S, M> {
-        tested(self, self.page().test())
+    // `storage` is what `save` kept before, which `load` answers (the app's
+    // own `run` too); with `storage_full`, `save` fails, as when the
+    // browser's storage is full.
+    fun test(storage: Map<String, String> = Map(), storage_full: Bool = false) -> AppTest<S, M> {
+        tested(self, self.page().test(storage = storage, storage_full = storage_full))
     }
 
     // The app as a page of the browser: its widgets as HTML.
@@ -2251,13 +2254,15 @@ class App<S, M> {
 
 // An app in a test: `send` messages, `click` widgets, `open` URLs, and
 // look at `state`, `run` (the commands the last update gave), `view()` and
-// `ui_text()`.
+// `ui_text()`. `storage` is what `save` kept, by key: what `save`, `load`
+// and `remove` ask is done, and their messages handled.
 class AppTest<S, M> {
     app: App<S, M>
     state: S
     run: List<Command<M>>
     location: Location
     page: PageTest<S, M>
+    storage: Map<String, String> = Map()
 
     // The app after `update` handled `message`.
     fun send(message: M) -> AppTest<S, M> {
@@ -2521,7 +2526,12 @@ class AppTest<S, M> {
     // The app in a window `width` by `height` pixels, for tests of what the
     // desktop does: clicks, keys, typed text, the wheel.
     fun window(width: Float = 960.0, height: Float = 720.0) -> WindowTest<S, M> {
-        shown = WindowTest(self.app, desk_of(self, width, height))
+        shown = WindowTest(
+            self.app,
+            desk_of(self, width, height),
+            storage = self.storage,
+            storage_full = self.page.storage_full,
+        )
         // The images from URLs it shows are asked for as it opens, and its
         // widgets start from their `appear` looks.
         started: Felt<M> = Felt.Started
@@ -2559,6 +2569,9 @@ class WindowTest<S, M> {
     app: App<S, M>
     desk: Desk<S>
     clipboard: String = ""
+    // What `save` kept, by key, and whether there is no room for more.
+    storage: Map<String, String> = Map()
+    storage_full: Bool = false
     // The fetches waiting for an answer (see `answer`), oldest first.
     fetches: List<Order<Felt<M>>> = []
     // The app fills the screen, and holds the pointer; what `preferences`
@@ -2815,6 +2828,17 @@ class WindowTest<S, M> {
                     copied = sofar.with(clipboard = text)
                     done? { copied.felt(done(true)) } else { copied }
                 }
+                Order.Save { key, value, done } => {
+                    kept = if sofar.storage_full {
+                        sofar
+                    } else {
+                        sofar.with(storage = sofar.storage.with(key, value))
+                    }
+                    problem = if sofar.storage_full { "the storage is full" } else { "" }
+                    done? { kept.felt(done(save_answer(problem))) } else { kept }
+                }
+                Order.Load { key, done } => sofar.felt(done(sofar.storage.get(key)))
+                Order.Remove { key } => sofar.with(storage = sofar.storage.without(key))
                 Order.Share { text, done, .. } => {
                     copied = if text == "" { sofar } else { sofar.with(clipboard = text) }
                     what = if text == "" { Shared.Unavailable } else { Shared.Copied }
@@ -2883,7 +2907,7 @@ private fun desk_of<S, M>(
 }
 
 private fun tested<S, M>(app: App<S, M>, page: PageTest<S, M>) -> AppTest<S, M> {
-    AppTest(app, page.state, page.run, page.location, page)
+    AppTest(app, page.state, page.run, page.location, page, page.storage)
 }
 
 // The first input, depth first, whose `id` or label is `target`.
@@ -6821,7 +6845,9 @@ private fun obeyed<S, M>(
             Command.CloseSocket { url, code, reason } => with(
                 Order.CloseSocket(server_url(app.server, url), code, reason),
             )
-            Command.Save { key, value } => with(Order.Save(key, value))
+            Command.Save { key, value, done } => with(
+                Order.Save(key, value, done? { felt_of_saved(done) } else { none }),
+            )
             Command.Load { key, done } => with(Order.Load(key, felt_of(done)))
             Command.Remove { key } => with(Order.Remove(key))
             Command.Apart { work } => with(Order.Apart(work_told(work, Felt.Message)))
@@ -6947,6 +6973,13 @@ private fun clip_order<M>(text: String) -> Order<Felt<M>> {
 private fun felt_of_shared<M>(done: (Shared) -> M) -> (Shared) -> Felt<M> {
     fun sent(what: Shared) -> Felt<M> {
         Felt.Message(done(what))
+    }
+    sent
+}
+
+private fun felt_of_saved<M>(done: (() ! String) -> M) -> (() ! String) -> Felt<M> {
+    fun sent(value: () ! String) -> Felt<M> {
+        Felt.Message(done(value))
     }
     sent
 }
