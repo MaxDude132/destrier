@@ -43,7 +43,7 @@ use super::{Generator, Result, Returns, Value};
 use crate::syntax::*;
 use inkwell::IntPredicate;
 use inkwell::module::Linkage;
-use inkwell::values::{BasicValueEnum, IntValue, PointerValue};
+use inkwell::values::{BasicValueEnum, FunctionValue, IntValue, PointerValue};
 
 /// What a cut fold goes over.
 pub(super) enum SplitSource<'ctx> {
@@ -147,6 +147,7 @@ impl<'ctx> Generator<'ctx, '_> {
         operator: BinaryOperator,
         source: &SplitSource<'ctx>,
         closure: PointerValue<'ctx>,
+        known: Option<(FunctionValue<'ctx>, bool)>,
         function_type: &FunctionType,
         slot: PointerValue<'ctx>,
     ) -> Result<inkwell::basic_block::BasicBlock<'ctx>> {
@@ -238,7 +239,7 @@ impl<'ctx> Generator<'ctx, '_> {
             self.builder.build_store(field, value)?;
         }
         let chunk =
-            self.fold_chunk_function(source, closure, function_type, operator, frame_type)?;
+            self.fold_chunk_function(source, closure, known, function_type, operator, frame_type)?;
         let info = self.type_info(&CType::Int)?;
         let partials = self
             .call_runtime_value(
@@ -304,6 +305,7 @@ impl<'ctx> Generator<'ctx, '_> {
         &mut self,
         source: &SplitSource<'ctx>,
         closure: PointerValue<'ctx>,
+        known: Option<(FunctionValue<'ctx>, bool)>,
         function_type: &FunctionType,
         operator: BinaryOperator,
         frame_type: inkwell::types::StructType<'ctx>,
@@ -388,7 +390,9 @@ impl<'ctx> Generator<'ctx, '_> {
             let item: BasicValueEnum<'ctx> = match source {
                 SplitSource::List { element, .. } => {
                     let item = this.load_element(list, element, index_value)?;
-                    this.retain(item, element)?;
+                    if !known.is_some_and(|(_, lends)| lends) {
+                        this.retain(item, element)?;
+                    }
                     item
                 }
                 SplitSource::Range { .. } => {
@@ -405,8 +409,12 @@ impl<'ctx> Generator<'ctx, '_> {
                     )?
                 }
             };
-            let next =
-                this.call_closure(closure, function_type, &[total.as_basic_value(), item])?;
+            let next = this.call_closure_code(
+                closure,
+                known.map(|(code, _)| code),
+                function_type,
+                &[total.as_basic_value(), item],
+            )?;
             let following =
                 this.builder
                     .build_int_add(index_value, i64_type.const_int(1, false), "")?;
