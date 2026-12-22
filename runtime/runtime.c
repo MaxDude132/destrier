@@ -3145,8 +3145,10 @@ static void with_watch(void) {
     }
     for (size_t index = 0; index < WITH_SIGNALS; index++) {
         struct sigaction action;
+        // Not its flags: macOS keeps SA_SIGINFO from the program that started
+        // this one, when that one handled the signal.
         if (sigaction(with_signals[index], NULL, &action) == 0 &&
-            (action.sa_flags & SA_SIGINFO) == 0 && action.sa_handler == SIG_DFL) {
+            action.sa_handler == SIG_DFL) {
             memset(&action, 0, sizeof action);
             action.sa_handler = with_signal;
             action.sa_flags = SA_RESTART;
