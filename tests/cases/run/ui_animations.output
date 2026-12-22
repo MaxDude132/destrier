@@ -31,7 +31,6 @@ the pointer over a button, then 80 ms later, then done:
       rectangle 0,60 83.445x40 corners 6 fill #3b5bdb
   rectangle 40,140 79.711x40 corners 6 fill #ffffff
 in a page:
-.ui-switch::before{content:'';position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--ui-surface);transition:transform .15s}
 @keyframes ui-in-afba19f4c1b3{from{opacity:0.0;translate:0px 10px;}
 .s45f7e9ebe2b5{height:20px;transition:all 160ms linear 0ms;animation:ui-in-afba19f4c1b3 160ms linear 0ms both;}
 .scaae3dfcb820{width:100px;height:20px;background:#0000ff;transition:all 320ms linear 0ms;}

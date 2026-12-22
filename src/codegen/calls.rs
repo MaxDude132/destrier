@@ -852,11 +852,19 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         if self.unmade.contains(class) && !self.made_after_all.contains(class) {
             self.made_after_all.push(class.clone());
         }
-        let object = self.allocate(layout, drop)?;
-        for (index, (value, ty)) in values.into_iter().zip(&field_types).enumerate() {
-            let converted = self.convert(value, ty, span)?;
-            self.store_field(layout, object, index as u32 + 2, converted)?;
+        let mut fields = Vec::with_capacity(field_types.len());
+        for (value, ty) in values.into_iter().zip(&field_types) {
+            fields.push(self.convert(value, ty, span)?);
         }
+        let object = if fields.iter().all(|field| is_constant(*field)) {
+            self.constant_object(layout, &fields)
+        } else {
+            let object = self.allocate(layout, drop)?;
+            for (index, field) in fields.into_iter().enumerate() {
+                self.store_field(layout, object, index as u32 + 2, field)?;
+            }
+            object
+        };
         Ok(Value {
             value: object.into(),
             ty: CType::Class(instance),

@@ -434,6 +434,8 @@ pub struct Generator<'ctx, 'program> {
     /// The function value made last, whose code is known (`known_code`).
     last_closure: Option<KnownClosure<'ctx>>,
     strings: HashMap<String, PointerValue<'ctx>>,
+    /// The constant objects made so far (`constant_object`).
+    constant_objects: HashMap<StructValue<'ctx>, PointerValue<'ctx>>,
 
     states: Vec<FunctionState<'ctx>>,
     /// Names read for the last time, by the span of the `Name` expression
@@ -623,6 +625,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             lending_codes: HashMap::default(),
             last_closure: None,
             strings: HashMap::default(),
+            constant_objects: HashMap::default(),
             states: Vec::new(),
             last_uses: HashSet::default(),
             borrowing,
@@ -2134,6 +2137,38 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         global.set_linkage(Linkage::Private);
         let pointer = global.as_pointer_value();
         self.strings.insert(text.to_string(), pointer);
+        pointer
+    }
+
+    /// An object whose fields are all constants (`Style()`, `Pair(1, "a")`):
+    /// one constant that every evaluation gives, never counted or freed, as
+    /// a string literal is. Nothing can tell it from a new one, since values
+    /// never change (what changes an object in place first checks that its
+    /// count is one). `fields` are those after the header.
+    fn constant_object(
+        &mut self,
+        layout: StructType<'ctx>,
+        fields: &[BasicValueEnum<'ctx>],
+    ) -> PointerValue<'ctx> {
+        let count = self.context.i64_type().const_int(-1i64 as u64, true);
+        let mut values: Vec<BasicValueEnum<'ctx>> = vec![count.into(), self.null().into()];
+        values.extend_from_slice(fields);
+        let value = if layout.get_name().is_some() {
+            layout.const_named_struct(&values)
+        } else {
+            self.context.const_struct(&values, layout.is_packed())
+        };
+        // LLVM keeps one copy of equal constants, so equal objects are one.
+        if let Some(pointer) = self.constant_objects.get(&value) {
+            return *pointer;
+        }
+        let name = self.fresh("object");
+        let global = self.module.add_global(value.get_type(), None, &name);
+        global.set_initializer(&value);
+        global.set_constant(true);
+        global.set_linkage(Linkage::Private);
+        let pointer = global.as_pointer_value();
+        self.constant_objects.insert(value, pointer);
         pointer
     }
 
