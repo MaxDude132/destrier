@@ -58,7 +58,7 @@ On macOS, a file downloaded with a browser is quarantined: run `xattr -d com.app
 
 ## Building from source
 
-You need Rust 1.88 or newer ([rustup.rs](https://rustup.rs)), LLVM 18 with its development files, and a C compiler.
+You need Rust 1.89 or newer ([rustup.rs](https://rustup.rs)), LLVM 18 with its development files, and a C compiler.
 
 - Ubuntu or Debian: `sudo apt install llvm-18-dev libpolly-18-dev libzstd-dev`
 - macOS: `brew install llvm@18`, then `export LLVM_SYS_181_PREFIX=$(brew --prefix llvm@18)`

@@ -28,11 +28,11 @@ use inkwell::IntPredicate;
 use inkwell::module::Linkage;
 use inkwell::types::{BasicMetadataTypeEnum, BasicType, StructType};
 use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, PointerValue};
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub struct DynamicShape<'ctx> {
     /// The shape as the type checker sees it.
-    pub shape: Rc<Shape>,
+    pub shape: Arc<Shape>,
     pub fields: Vec<(String, CType)>,
     /// Name, parameter types (without `self`), return type.
     pub methods: Vec<(String, Vec<CType>, CType)>,
@@ -43,7 +43,7 @@ pub struct DynamicShape<'ctx> {
 impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// The concrete type of values of this shape that can be of any class
     /// fitting it, or `None` when one of its members has no concrete type.
-    pub(super) fn dynamic_for(&mut self, shape: &Rc<Shape>) -> Option<usize> {
+    pub(super) fn dynamic_for(&mut self, shape: &Arc<Shape>) -> Option<usize> {
         let key = self.shape_key(shape);
         self.dynamic_for_key(shape, key)
     }
@@ -53,7 +53,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// enum's methods and patterns know what `T` is.
     pub(super) fn dynamic_for_enum(
         &mut self,
-        shape: &Rc<Shape>,
+        shape: &Arc<Shape>,
         template: usize,
         bindings: Vec<(String, CType)>,
     ) -> Option<usize> {
@@ -65,7 +65,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         Some(id)
     }
 
-    fn dynamic_for_key(&mut self, shape: &Rc<Shape>, key: String) -> Option<usize> {
+    fn dynamic_for_key(&mut self, shape: &Arc<Shape>, key: String) -> Option<usize> {
         if let Some(id) = self.dynamic_keys.get(&key) {
             return Some(*id);
         }

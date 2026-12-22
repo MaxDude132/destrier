@@ -304,6 +304,39 @@ unsafe fn externalize(module: LLVMModuleRef) {
     }
 }
 
+/// Puts `prefix` before the name of every function and global that only the
+/// module sees: they are named by [`externalize`] for the linker, next to
+/// those of another module written this way.
+pub fn name_apart(module: &Module, prefix: &str) {
+    let rename = |value: LLVMValueRef| {
+        // SAFETY: the module is valid and only this thread uses it.
+        unsafe {
+            if matches!(
+                LLVMGetLinkage(value),
+                LLVMLinkage::LLVMPrivateLinkage | LLVMLinkage::LLVMInternalLinkage
+            ) {
+                let mut name = prefix.as_bytes().to_vec();
+                name.extend(name_of(value));
+                LLVMSetValueName2(value, name.as_ptr().cast(), name.len());
+            }
+        }
+    };
+    let module = module.as_mut_ptr();
+    // SAFETY: as above.
+    unsafe {
+        let mut function = LLVMGetFirstFunction(module);
+        while !function.is_null() {
+            rename(function);
+            function = LLVMGetNextFunction(function);
+        }
+        let mut global = LLVMGetFirstGlobal(module);
+        while !global.is_null() {
+            rename(global);
+            global = LLVMGetNextGlobal(global);
+        }
+    }
+}
+
 unsafe fn make_external(value: LLVMValueRef, unnamed: &mut usize) {
     unsafe {
         if name_of(value).is_empty() {

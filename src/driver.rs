@@ -1789,9 +1789,17 @@ fn compiled_runtime(
         && version
             .as_ref()
             .is_some_and(|version| is_gcc(&version.stdout));
+    let web = std::env::var_os("DESTRIER_RUNTIME_WHOLE").is_none()
+        && flags.iter().any(|flag| flag == "-DDESTRIER_WEB")
+        && version
+            .as_ref()
+            .is_some_and(|version| is_clang_of_this_llvm(&version.stdout));
     let input = folder.join("runtime.c");
     let compile = |object: &Path| -> Result<(), BuildError> {
         if in_parts && compile_in_parts(compiler, flags, &input, object) {
+            return Ok(());
+        }
+        if web && compile_web_in_parts(compiler, flags, &input, object) {
             return Ok(());
         }
         let result = Command::new(compiler)
@@ -1830,7 +1838,11 @@ fn compiled_runtime(
     for flag in flags {
         key.add(flag.as_encoded_bytes());
     }
-    key.add(if in_parts { b"in parts" } else { b"whole" });
+    key.add(if in_parts || web {
+        b"in parts"
+    } else {
+        b"whole"
+    });
     // `source` is runtime.c with the parts it includes named at its end.
     for part in [
         source,
@@ -1859,11 +1871,28 @@ fn compiled_runtime(
     }
     key.add(DEFAULT_FONT);
     let cached_object = cache.join(format!("runtime-{:016x}.o", key.finish()));
-    if cached_object.is_file() {
+    let kept = || {
+        if !cached_object.is_file() {
+            return false;
+        }
         // Used now: pruning (below) keeps it.
         if let Ok(file) = std::fs::File::options().append(true).open(&cached_object) {
             let _ = file.set_modified(std::time::SystemTime::now());
         }
+        true
+    };
+    if kept() {
+        return Ok(cached_object);
+    }
+    // Builds that start together (tests, a program for several platforms)
+    // need the same runtime: one compiles it, and the others wait for it.
+    // The lock goes with its file, also when the build is stopped. Where
+    // files cannot be locked, each compiles its own.
+    let lock = cache.join(format!("runtime-{:016x}.lock", key.finish()));
+    let held = std::fs::create_dir_all(&cache)
+        .and_then(|()| std::fs::File::create(&lock))
+        .and_then(|file| file.lock().map(|()| file));
+    if held.is_ok() && kept() {
         return Ok(cached_object);
     }
     compile(&in_work)?;
@@ -1878,10 +1907,13 @@ fn compiled_runtime(
         && std::fs::copy(&in_work, &partial).is_ok()
         && std::fs::rename(&partial, &cached_object).is_ok()
     {
+        // The others waiting have it open, and need it no longer.
+        let _ = std::fs::remove_file(&lock);
         prune_cache(&cache);
     } else {
         let _ = std::fs::remove_file(&partial);
     }
+    drop(held);
     Ok(in_work)
 }
 
@@ -1928,6 +1960,86 @@ fn compile_in_parts(
     );
     let _ = std::fs::remove_file(&read);
     made
+}
+
+/// Whether the C compiler that printed `version` (its `--version`) is a
+/// Clang of the LLVM version `dst` is linked with, which reads its bitcode.
+fn is_clang_of_this_llvm(version: &[u8]) -> bool {
+    let (mut major, mut minor, mut patch) = (0, 0, 0);
+    // SAFETY: LLVM writes the three numbers.
+    unsafe { llvm_sys::core::LLVMGetVersion(&mut major, &mut minor, &mut patch) };
+    let version = String::from_utf8_lossy(version);
+    version.contains(&format!("clang version {major}.")) && !version.contains("Apple")
+}
+
+/// Compiles the runtime of a page (`input`) to `object` with Clang and on
+/// every core: Clang optimizes it, and its machine code, half of the work,
+/// is written in parts like a program's (objects.rs), then joined into one
+/// object. Whether it worked: when it did not, the runtime is compiled whole.
+fn compile_web_in_parts(
+    compiler: &str,
+    flags: &[std::ffi::OsString],
+    input: &Path,
+    object: &Path,
+) -> bool {
+    let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+    let Some(folder) = object.parent() else {
+        return false;
+    };
+    let bitcode = folder.join("runtime.bc");
+    let succeeds =
+        |command: &mut Command| command.output().is_ok_and(|output| output.status.success());
+    if cores < 2
+        || !succeeds(
+            Command::new(compiler)
+                .args(flags)
+                .args(["-emit-llvm", "-c", "-o"])
+                .arg(&bitcode)
+                .arg(input),
+        )
+    {
+        return false;
+    }
+    let context = Context::create();
+    let (Ok(module), Ok(machine)) = (
+        Module::parse_bitcode_from_path(&bitcode, &context),
+        web_machine(),
+    ) else {
+        return false;
+    };
+    // The names only the runtime sees stay apart from the program's.
+    crate::objects::name_apart(&module, "destrier_runtime.");
+    let Ok(parts) = crate::objects::write(
+        &module,
+        &machine,
+        &web_description(&machine),
+        folder,
+        &|_| None,
+        &|_, _| {},
+    ) else {
+        return false;
+    };
+    succeeds(
+        Command::new(compiler)
+            .args([
+                "--target=wasm32-wasi",
+                "-nostdlib",
+                "-Wl,--relocatable",
+                "-o",
+            ])
+            .arg(object)
+            .args(parts.iter().map(|part| &part.object)),
+    )
+}
+
+/// What [`crate::objects::write`] needs to know of a page's machine.
+fn web_description(machine: &TargetMachine) -> crate::objects::Machine {
+    crate::objects::Machine {
+        triple: machine.get_triple().as_str().to_string_lossy().into_owned(),
+        cpu: machine.get_cpu().to_string_lossy().into_owned(),
+        features: machine.get_feature_string().to_string_lossy().into_owned(),
+        position_independent: false,
+    }
 }
 
 /// A key for what a build made from `parts`, for [`cached_file`] and
@@ -2371,60 +2483,53 @@ pub fn build_web(
         timed("page: WebAssembly: from the cache", started);
         return write_page_files(folder, name, reload, head, !program.page_paths.is_empty());
     }
-    let description = crate::objects::Machine {
-        triple: machine.get_triple().as_str().to_string_lossy().into_owned(),
-        cpu: machine.get_cpu().to_string_lossy().into_owned(),
-        features: machine.get_feature_string().to_string_lossy().into_owned(),
-        position_independent: false,
-    };
-    let module = optimized_module(&context, module, &machine, &description)?;
-    timed("page: WebAssembly: optimized", started);
-    // C's `main(argc, argv)` is `__main_argc_argv` on WebAssembly.
-    if let Some(main) = module.get_function("main") {
-        main.as_global_value().set_name("__main_argc_argv");
-    }
-    name_every_function(&module);
+    let description = web_description(&machine);
     let work = WorkDirectory::new()?;
-    // An app's page, or a page drawing scenes (graphics `canvas`, text
-    // measured), gets the graphics part (its encoder and exports).
-    let graphics = [
-        "destrier_graphics_run",
-        "destrier_graphics_pick",
-        "destrier_graphics_measure",
-        "destrier_graphics_frame",
-    ]
-    .iter()
-    .any(|name| module.get_function(name).is_some());
-    // A page passing sound commands along, or playing sounds: the mixer
-    // (`destrier.js` asks it for samples).
-    let (sound, sound_player) = sound_uses(&module);
     let compiler = web_compiler()?;
     // The runtime is compiled (when the cache does not have it) on a
-    // thread of its own while the page's object code is written, in parts
-    // kept in the cache like a native program's (objects.rs): after an
-    // edit, only the parts whose functions changed are written again.
-    let runtime_folder = work.path.join("runtime");
-    let (written, runtime_object) = std::thread::scope(|scope| {
-        let runtime = scope.spawn(|| {
-            let made = web_runtime(&compiler, &runtime_folder, graphics, sound, sound_player);
+    // thread of its own while the page is optimized and its object code
+    // written, in parts kept in the cache like a native program's
+    // (objects.rs): after an edit, only the parts whose functions changed
+    // are written again. Optimizing may drop the last use of a part of the
+    // runtime, which is then compiled again without it.
+    let parts = WebParts::of(&module);
+    let runtime = {
+        let (compiler, folder) = (compiler.clone(), work.path.join("runtime"));
+        std::thread::spawn(move || {
+            // (An error of `web_runtime` as text: it goes between threads.)
+            let made = web_runtime(&compiler, &folder, parts).map_err(|error| match error {
+                BuildError::Tool(message) => message,
+                BuildError::Program(diagnostic) => diagnostic.message,
+            });
             timed("page: WebAssembly: runtime", started);
             made
-        });
+        })
+    };
+    let written = optimized_module(&context, module, &machine, &description).and_then(|module| {
+        timed("page: WebAssembly: optimized", started);
+        // C's `main(argc, argv)` is `__main_argc_argv` on WebAssembly.
+        if let Some(main) = module.get_function("main") {
+            main.as_global_value().set_name("__main_argc_argv");
+        }
+        name_every_function(&module);
         let cached = |name: &str| cached_file(name);
         let keep = |file: &Path, name: &str| keep_in_cache(file, name);
         let written =
             crate::objects::write(&module, &machine, &description, &work.path, &cached, &keep)
                 .map_err(BuildError::Tool);
         timed("page: WebAssembly: object files", started);
-        let runtime = runtime.join().unwrap_or_else(|_| {
-            Err(BuildError::Tool(
-                "compiling the runtime stopped unexpectedly".to_string(),
-            ))
-        });
-        (written, runtime)
+        Ok((written?, WebParts::of(&module)))
     });
-    let written = written?;
-    let runtime_object = runtime_object?;
+    let runtime_object = runtime
+        .join()
+        .unwrap_or_else(|_| Err("compiling the runtime stopped unexpectedly".to_string()))
+        .map_err(BuildError::Tool);
+    let (written, used) = written?;
+    let runtime_object = if used == parts {
+        runtime_object?
+    } else {
+        web_runtime(&compiler, &work.path.join("runtime-used"), used)?
+    };
     let mut command = Command::new(&compiler);
     command
         .arg("--target=wasm32-wasi")
@@ -2460,15 +2565,45 @@ pub fn build_web(
     write_page_files(folder, name, reload, head, !program.page_paths.is_empty())
 }
 
-/// Compiles the runtime of a page for the browser in `folder` (or takes it
-/// from the cache), with the parts the page uses.
-fn web_runtime(
-    compiler: &str,
-    folder: &Path,
+/// The parts of the runtime a page uses.
+#[derive(Clone, Copy, PartialEq)]
+struct WebParts {
+    /// An app's page, or a page drawing scenes (graphics `canvas`, text
+    /// measured), gets the graphics part (its encoder and exports).
     graphics: bool,
+    /// A page passing sound commands along, or playing sounds: the mixer
+    /// (`destrier.js` asks it for samples).
     sound: bool,
     sound_player: bool,
-) -> Result<PathBuf, BuildError> {
+}
+
+impl WebParts {
+    fn of(module: &Module) -> WebParts {
+        let graphics = [
+            "destrier_graphics_run",
+            "destrier_graphics_pick",
+            "destrier_graphics_measure",
+            "destrier_graphics_frame",
+        ]
+        .iter()
+        .any(|name| module.get_function(name).is_some());
+        let (sound, sound_player) = sound_uses(module);
+        WebParts {
+            graphics,
+            sound,
+            sound_player,
+        }
+    }
+}
+
+/// Compiles the runtime of a page for the browser in `folder` (or takes it
+/// from the cache), with the parts the page uses.
+fn web_runtime(compiler: &str, folder: &Path, parts: WebParts) -> Result<PathBuf, BuildError> {
+    let WebParts {
+        graphics,
+        sound,
+        sound_player,
+    } = parts;
     let write_error =
         |error: std::io::Error| BuildError::Tool(format!("cannot write the runtime: {error}"));
     std::fs::create_dir_all(folder).map_err(write_error)?;

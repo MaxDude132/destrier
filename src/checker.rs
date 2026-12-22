@@ -22,7 +22,7 @@ use crate::stable::{HashMap, HashSet};
 use crate::syntax::*;
 use crate::types::*;
 use std::fmt::Write;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// What the checker learned about a program: the resolved declarations and
 /// the inferred type of every binding, printed by `dst check`.
@@ -34,7 +34,7 @@ pub struct Checked {
     /// `FloatError` and `NegativeExponent`.
     pub types: Types,
     /// Signatures of the top-level functions, in declaration order.
-    pub functions: Vec<Rc<Signature>>,
+    pub functions: Vec<Arc<Signature>>,
     /// The resolved type of every binding annotation (`name: Type = value`),
     /// keyed by the annotation's span.
     pub annotations: HashMap<Span, Type>,
@@ -264,8 +264,8 @@ fn later_parameters(parameters: &[Parameter], name: &str) -> Vec<String> {
 
 /// A function used as a value: its default values stay with the
 /// declaration, so calls through the value give every argument.
-fn without_defaults(signature: &Signature) -> Rc<Signature> {
-    Rc::new(Signature {
+fn without_defaults(signature: &Signature) -> Arc<Signature> {
+    Arc::new(Signature {
         defaults: None,
         ..signature.clone()
     })
@@ -273,7 +273,11 @@ fn without_defaults(signature: &Signature) -> Rc<Signature> {
 
 /// The defaults of a function written in an enum body, called on the enum:
 /// `skipped` is 1 when `self` is left out of the parameters.
-fn enum_defaults(signature: &Signature, enumeration: &str, skipped: usize) -> Option<Rc<Defaults>> {
+fn enum_defaults(
+    signature: &Signature,
+    enumeration: &str,
+    skipped: usize,
+) -> Option<Arc<Defaults>> {
     let defaults = signature.defaults.as_ref()?;
     let DefaultsOwner::Function(name) = &defaults.owner else {
         return Some(defaults.clone());
@@ -282,7 +286,7 @@ fn enum_defaults(signature: &Signature, enumeration: &str, skipped: usize) -> Op
         .strip_prefix(&format!("{enumeration}."))
         .unwrap_or(name)
         .to_string();
-    Some(Rc::new(Defaults {
+    Some(Arc::new(Defaults {
         owner: DefaultsOwner::EnumFunction {
             enumeration: enumeration.to_string(),
             method,
@@ -481,7 +485,7 @@ struct Checker {
     types: Types,
     /// The type parameters in scope: a generic function's, and its class's
     /// for a method.
-    type_parameters: Vec<Rc<TypeParameter>>,
+    type_parameters: Vec<Arc<TypeParameter>>,
     /// Where the entry script ends (`Program::entry_end`). A type parameter
     /// declared after it, in an imported file, cannot see the entry script's
     /// declarations, so it does not hide them: the built-in `Pair<A, B>` and
@@ -495,14 +499,14 @@ struct Checker {
     /// A generic type declaration's parameters (`type Source<T> = ...`),
     /// indexed like `type_declarations`: how many at first, their bounds
     /// once the declaration is resolved.
-    type_declaration_parameters: Vec<Vec<Rc<TypeParameter>>>,
+    type_declaration_parameters: Vec<Vec<Arc<TypeParameter>>>,
     /// Each top-level function's type parameters in declaration order,
     /// indexed like `functions`, for calls that write them (`first<Int>(...)`).
-    function_type_parameters: Vec<Vec<Rc<TypeParameter>>>,
+    function_type_parameters: Vec<Vec<Arc<TypeParameter>>>,
     /// The type parameters of the last signature resolved.
-    last_type_parameters: Vec<Rc<TypeParameter>>,
+    last_type_parameters: Vec<Arc<TypeParameter>>,
     /// Signatures of top-level functions, indexed like `functions`.
-    functions: Vec<Rc<Signature>>,
+    functions: Vec<Arc<Signature>>,
     /// Class name spans, for messages.
     class_spans: Vec<Span>,
     locals: Vec<Local>,
@@ -632,7 +636,7 @@ impl Checker {
                             .type_parameters
                             .iter()
                             .map(|parameter| {
-                                Rc::new(TypeParameter {
+                                Arc::new(TypeParameter {
                                     name: parameter.name.name.clone(),
                                     bound: None,
                                 })
@@ -651,7 +655,7 @@ impl Checker {
                         .type_parameters
                         .iter()
                         .map(|parameter| {
-                            Rc::new(TypeParameter {
+                            Arc::new(TypeParameter {
                                 name: parameter.name.name.clone(),
                                 bound: None,
                             })
@@ -669,7 +673,7 @@ impl Checker {
                     )
                 }
                 Item::Function(function) => {
-                    self.functions.push(Rc::new(Signature {
+                    self.functions.push(Arc::new(Signature {
                         defaults: None,
                         name: function.name.name.clone(),
                         parameters: Vec::new(),
@@ -685,7 +689,7 @@ impl Checker {
                         .type_parameters
                         .iter()
                         .map(|parameter| {
-                            Rc::new(TypeParameter {
+                            Arc::new(TypeParameter {
                                 name: parameter.name.name.clone(),
                                 bound: None,
                             })
@@ -1114,7 +1118,7 @@ impl Checker {
                 }
                 Item::Function(function) => {
                     let (signature, _) = self.signature(function, &declarations, None);
-                    self.functions[function_index] = Rc::new(signature);
+                    self.functions[function_index] = Arc::new(signature);
                     if self.function_type_parameters.len() <= function_index {
                         self.function_type_parameters
                             .resize(function_index + 1, Vec::new());
@@ -1352,7 +1356,7 @@ impl Checker {
         if let Type::Shape(shape) = &ty {
             let mut named = (**shape).clone();
             named.name = Some(declaration.name.name.clone());
-            ty = Type::Shape(Rc::new(named));
+            ty = Type::Shape(Arc::new(named));
         }
         if self.type_resolutions[index] == Resolution::Resolving {
             self.type_resolutions[index] = Resolution::Done(ty.clone());
@@ -1455,7 +1459,7 @@ impl Checker {
             }
         }
         let defaults = required.map(|required| {
-            Rc::new(Defaults {
+            Arc::new(Defaults {
                 owner: DefaultsOwner::Constructor(class.name.name.clone()),
                 required,
             })
@@ -1518,7 +1522,7 @@ impl Checker {
                 },
                 None => DefaultsOwner::Function(function.name.name.clone()),
             };
-            Rc::new(Defaults { owner, required })
+            Arc::new(Defaults { owner, required })
         });
         (
             Signature {
@@ -1567,7 +1571,7 @@ impl Checker {
                 .bound
                 .as_ref()
                 .map(|bound| self.resolve_type(bound, declarations));
-            self.type_parameters.push(Rc::new(TypeParameter {
+            self.type_parameters.push(Arc::new(TypeParameter {
                 name: parameter.name.name.clone(),
                 bound,
             }));
@@ -1674,7 +1678,7 @@ impl Checker {
                     })
                     .collect();
                 let return_type = self.resolve_type(return_type, declarations);
-                Type::Shape(Rc::new(Shape {
+                Type::Shape(Arc::new(Shape {
                     name: None,
                     fields: Vec::new(),
                     methods: vec![Signature {
@@ -1787,7 +1791,7 @@ impl Checker {
                 }
             }
         }
-        Type::Shape(Rc::new(shape))
+        Type::Shape(Arc::new(shape))
     }
 
     fn resolve_named_type(
@@ -2010,7 +2014,7 @@ impl Checker {
                 }
             }
         }
-        Type::Shape(Rc::new(shape))
+        Type::Shape(Arc::new(shape))
     }
 
     // ----- Bodies ----------------------------------------------------------
@@ -2115,7 +2119,7 @@ impl Checker {
                 let shown: Vec<String> = resolved.iter().map(|ty| self.display(ty)).collect();
                 let mut named = (*shape).clone();
                 named.name = Some(format!("{}<{}>", name.name, shown.join(", ")));
-                Type::Shape(Rc::new(named))
+                Type::Shape(Arc::new(named))
             }
             other => other,
         }
@@ -2124,7 +2128,7 @@ impl Checker {
     /// Reports each type argument that does not fit its parameter's bound.
     fn check_bounds(
         &mut self,
-        parameters: &[Rc<TypeParameter>],
+        parameters: &[Arc<TypeParameter>],
         bindings: &[(String, Type)],
         span: Span,
     ) {
@@ -2252,7 +2256,7 @@ impl Checker {
                 self.diagnostics.truncate(errors);
                 ty
             });
-            self.type_parameters.push(Rc::new(TypeParameter {
+            self.type_parameters.push(Arc::new(TypeParameter {
                 name: parameter.name.name.clone(),
                 bound,
             }));
@@ -3455,7 +3459,7 @@ impl Checker {
                 match self.declarations.get(function).copied() {
                     Some(Declaration::Function(index)) => {
                         let signature = &self.functions[index];
-                        Type::Function(Rc::new(Signature {
+                        Type::Function(Arc::new(Signature {
                             defaults: None,
                             name: "call".to_string(),
                             parameters: signature
@@ -3609,7 +3613,7 @@ impl Checker {
                     return_type: return_type.clone(),
                     unbound: false,
                 });
-                Type::Function(Rc::new(Signature {
+                Type::Function(Arc::new(Signature {
                     defaults: None,
                     name: name.to_string(),
                     parameters,
@@ -3723,7 +3727,7 @@ impl Checker {
         // Its default values belong to this declaration, found again by
         // where its name stands (local names need not be unique).
         if let Some(defaults) = &signature.defaults {
-            signature.defaults = Some(Rc::new(Defaults {
+            signature.defaults = Some(Arc::new(Defaults {
                 owner: DefaultsOwner::Local {
                     name: function.name.name.clone(),
                     at: function.name.span.start,
@@ -3736,7 +3740,7 @@ impl Checker {
         let before = self.locals.len();
         self.bind(
             &function.name.name,
-            Type::Function(Rc::new(signature.clone())),
+            Type::Function(Arc::new(signature.clone())),
             function.name.span,
         );
         if self.locals.len() > before {
@@ -3769,7 +3773,7 @@ impl Checker {
                 self.diagnostics.truncate(errors);
                 ty
             });
-            self.type_parameters.push(Rc::new(TypeParameter {
+            self.type_parameters.push(Arc::new(TypeParameter {
                 name: parameter.name.name.clone(),
                 bound,
             }));
@@ -4896,7 +4900,7 @@ impl Checker {
             });
             let mut parameters = vec![("value".to_string(), receiver)];
             parameters.extend(signature.parameters);
-            return Type::Function(Rc::new(Signature {
+            return Type::Function(Arc::new(Signature {
                 defaults: None,
                 name: "call".to_string(),
                 parameters,
@@ -4932,14 +4936,14 @@ impl Checker {
                     return_type: signature.return_type.clone(),
                     unbound: false,
                 });
-                Type::Function(Rc::new(Signature {
+                Type::Function(Arc::new(Signature {
                     defaults: None,
                     name: "call".to_string(),
                     parameters: signature.parameters,
                     return_type: signature.return_type,
                 }))
             }
-            Some(Member::Method(signature)) => Type::Shape(Rc::new(Shape {
+            Some(Member::Method(signature)) => Type::Shape(Arc::new(Shape {
                 name: None,
                 fields: Vec::new(),
                 methods: vec![Signature {
@@ -5421,7 +5425,7 @@ impl Checker {
         arguments: &[Argument],
         span: Span,
         description: &str,
-        defaults: Option<&Rc<Defaults>>,
+        defaults: Option<&Arc<Defaults>>,
     ) -> Vec<Option<(Type, Span)>> {
         let required = defaults.map_or(parameters.len(), |defaults| defaults.required);
         let mut matched: Vec<Option<(Type, Span)>> = vec![None; parameters.len()];
@@ -6158,7 +6162,7 @@ impl Checker {
                 };
                 let pair = self.pair_type(Type::String, json.clone());
                 let list = |ty: &Type| Type::List(Box::new(ty.clone()));
-                let make = Type::Function(Rc::new(Signature {
+                let make = Type::Function(Arc::new(Signature {
                     defaults: None,
                     name: "call".to_string(),
                     parameters: vec![
@@ -6170,7 +6174,7 @@ impl Checker {
                     ],
                     return_type: json.clone(),
                 }));
-                let field = Type::Function(Rc::new(Signature {
+                let field = Type::Function(Arc::new(Signature {
                     defaults: None,
                     name: "call".to_string(),
                     parameters: vec![
@@ -6199,7 +6203,7 @@ impl Checker {
             "zone_data" => (vec![path()], fallible(Type::List(Box::new(Type::Int)))),
             "server_run" => {
                 let text = |name: &str| (name.to_string(), Type::String);
-                let answer = Type::Function(Rc::new(Signature {
+                let answer = Type::Function(Arc::new(Signature {
                     defaults: None,
                     name: "call".to_string(),
                     parameters: vec![text("request")],
@@ -6207,7 +6211,7 @@ impl Checker {
                 }));
                 // HTTP requests: given the runtime's request (see
                 // `server_request_*`), gives `server_reply`'s "".
-                let request = Type::Function(Rc::new(Signature {
+                let request = Type::Function(Arc::new(Signature {
                     defaults: None,
                     name: "call".to_string(),
                     parameters: vec![("request".to_string(), Type::Int)],
@@ -6398,7 +6402,7 @@ impl Checker {
             }
             "redis_subscribe" => {
                 let text = |name: &str| (name.to_string(), Type::String);
-                let handler = Type::Function(Rc::new(Signature {
+                let handler = Type::Function(Arc::new(Signature {
                     defaults: None,
                     name: "call".to_string(),
                     parameters: vec![text("message")],
@@ -6426,7 +6430,7 @@ impl Checker {
                 Type::String,
             ),
             "graphics_run" | "graphics_next" => {
-                let handler = Type::Function(Rc::new(Signature {
+                let handler = Type::Function(Arc::new(Signature {
                     defaults: None,
                     name: "call".to_string(),
                     parameters: vec![("event".to_string(), Type::String)],
@@ -6439,7 +6443,7 @@ impl Checker {
                 (parameters, Type::Unit)
             }
             "browser_next" => {
-                let handler = Type::Function(Rc::new(Signature {
+                let handler = Type::Function(Arc::new(Signature {
                     defaults: None,
                     name: "call".to_string(),
                     parameters: vec![("event".to_string(), Type::String)],

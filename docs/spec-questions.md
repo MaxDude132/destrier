@@ -2216,3 +2216,11 @@ Build step 5 (the thread pool) needed these.
     - **Rows read together are read once on any number of threads.** The thread that reads a reference or relation for all the rows of a query shared that work through the pool, and took up other rows while it waited: with 8 threads one run in ten of a `map` over such rows read some of them again, one by one, and now and then a run waited 30 s. It now reads alone, and in order.
     - **Measured** (4 cores): SQLite queries (`benchmarks/database`) take 40 to 60% less time, 500 rows with their references 1.1 ms instead of 2.9; on Postgres large results 15 to 20% less. An app's frames (`benchmarks/ui_frames.dst`) on 4 threads: 0.44 s instead of 0.80, where one thread took 0.58. `benchmarks/list_loops.dst` on 4 threads: 0.6 s instead of 1.2.
     - **Tests:** `tests/cases/run/sql_cells.dst`, and every program of `tests/cases/run` on 1, 2, 4 and 8 threads (`tests/parallel.rs`).
+
+294. **Builds use every core, and share the C runtime.** The last of the five rounds of item 289. No program behaves differently. My calls:
+    - **Which statements may run at the same time is found on every core** (`src/graph.rs`): it was a third of building an app again after an edit. The copies of functions waiting to be analyzed are taken 256 at a time, each with what the ones before found, so that every computer finds the same, whatever its number of cores.
+    - **Builds that start together compile the C runtime once:** the others wait for the first (a lock file in the cache), instead of each compiling it on the same cores.
+    - **A page's C runtime is compiled on every core too:** Clang optimizes it, and its machine code is written in parts like a program's (`src/objects.rs`), when Clang and `dst` have the same version of LLVM. It starts before the page is optimized. `DESTRIER_RUNTIME_WHOLE=1` still compiles it in one piece.
+    - **Rust 1.89 or newer** is needed to build `dst`, for locking files.
+    - **Measured** (4 cores): `counter.dst` builds again after an edit in 2.6 s instead of 3.1 s; four apps built at the same time from an empty cache take 22 s instead of 33; the first build of a page takes 12.6 s instead of 16.2.
+    - **Tests:** `builds_started_together_compile_the_runtime_once` (`tests/browser.rs`); every program of the tests gives the same graph and code as before.

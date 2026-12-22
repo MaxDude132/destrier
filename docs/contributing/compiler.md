@@ -1,6 +1,6 @@
 # How the compiler works
 
-`dst` is a Rust program (edition 2024, Rust 1.88 or newer) that compiles Destrier to native code through LLVM 18, using the [inkwell](https://github.com/TheDan64/inkwell) bindings. This page follows a program through it.
+`dst` is a Rust program (edition 2024, Rust 1.89 or newer) that compiles Destrier to native code through LLVM 18, using the [inkwell](https://github.com/TheDan64/inkwell) bindings. This page follows a program through it.
 
 ## The pipeline
 
