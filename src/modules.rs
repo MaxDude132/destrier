@@ -98,7 +98,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 31] = [
         true,
     ),
     ("graphics", &["asset"], false),
-    ("ui", &["ui_target"], true),
+    ("ui", &["ui_target", "ui_kept"], true),
     (
         "device",
         &[

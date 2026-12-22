@@ -959,6 +959,7 @@ impl Uses {
                 "destrier_graphics_pick",
                 "destrier_graphics_measure",
                 "destrier_graphics_frame",
+                "destrier_ui_kept",
             ]
             .iter()
             .any(|name| module.get_function(name).is_some())
@@ -2649,6 +2650,7 @@ impl WebParts {
             "destrier_graphics_pick",
             "destrier_graphics_measure",
             "destrier_graphics_frame",
+            "destrier_ui_kept",
         ]
         .iter()
         .any(|name| module.get_function(name).is_some());

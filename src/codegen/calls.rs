@@ -1347,6 +1347,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "graphics_requests" => vec!["text".into()],
             "sound_kind" => vec!["file".into()],
             "ui_target" => Vec::new(),
+            "ui_kept" => vec!["app".into(), "desk".into(), "like".into(), "make".into()],
             "sound_run" => vec!["numbers".into(), "files".into(), "names".into()],
             "sound_wait" => vec!["channel".into()],
             "sound_ready" => vec![],
@@ -1926,6 +1927,33 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Value {
                     value: measured,
                     ty: CType::Float,
+                }
+            }
+            "ui_kept" => {
+                let [app, desk, like, make] =
+                    <[Value<'ctx>; 4]>::try_from(values).expect("four arguments");
+                let CType::Function(function_type) = make.ty.clone() else {
+                    return Err(CodegenError::new(
+                        "internal error: `ui_kept` takes a function",
+                        span,
+                    ));
+                };
+                let adapter = self.adapter(&function_type)?;
+                let kept = self.call_runtime_value(
+                    "destrier_ui_kept",
+                    &[
+                        app.value,
+                        desk.value,
+                        make.value,
+                        adapter.as_global_value().as_pointer_value().into(),
+                    ],
+                )?;
+                for value in [&app, &desk, &like, &make] {
+                    self.release(value.value, &value.ty)?;
+                }
+                Value {
+                    value: kept,
+                    ty: like.ty,
                 }
             }
             "ui_target" => {

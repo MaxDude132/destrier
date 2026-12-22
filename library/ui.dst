@@ -4849,6 +4849,9 @@ private fun looks_moved<S, M>(
         _ => {}
     }
     laid = laid_out(app, desk)
+    if laid.looks.is_empty() && desk.looks.is_empty() && desk.motions.is_empty() {
+        return moved
+    }
     clock = desk.clock
     theme = app.theme
     fun follow(
@@ -6982,6 +6985,15 @@ private fun cased(text: String, pen: Pen) -> String {
 // The window's widgets laid out and drawn. The window scrolls when they do
 // not fit in it.
 private fun laid_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
+    // (Asked for several times an event: the last ones are kept.)
+    like: List<Laid<M>> = []
+    fun make() -> List<Laid<M>> {
+        [lay_out(app, desk)]
+    }
+    ui_kept(app, desk, like, make).first() ?? lay_out(app, desk)
+}
+
+private fun lay_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
     ui = view_at(app, desk.state, desk.location)
     theme = app.theme
     scope = Scope(

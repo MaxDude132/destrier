@@ -2199,6 +2199,16 @@ impl<'a> Analyzer<'a> {
                 | "sql_batch_drop" => {
                     return value;
                 }
+                "ui_kept" => {
+                    // What the function does, when it is called.
+                    if let Some(make) = argument_values.last() {
+                        value
+                            .effects
+                            .extend(self.callable(make, CallSite { slots: Vec::new() }));
+                    }
+                    value.value = self.unknown(call);
+                    return value;
+                }
                 "sql_run" => {
                     // The database's name and the tables the compiler
                     // worked out, as `user:r order:w`, are literals in the

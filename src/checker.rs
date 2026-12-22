@@ -6266,6 +6266,17 @@ impl Checker {
                 },
             });
         }
+        if short == "ui_kept" {
+            // `ui_kept(app, desk, like, make)`: `make()`, a list of the type
+            // `like` is, or what it gave last for the same two objects.
+            let any = |name: &str| (name.to_string(), Type::Error);
+            let parameters = [any("app"), any("desk"), any("like"), any("make")];
+            let matched = self.match_arguments(&parameters, arguments, span, "`ui_kept`");
+            return Some(match matched.get(2) {
+                Some(Some((ty @ Type::List(_), _))) => ty.clone(),
+                _ => Type::Error,
+            });
+        }
         if short == crate::expect::COMPARED {
             // `expect(a == b)` with both sides printable, as rewritten by
             // [`crate::expect`]: the check and the two sides as text.
