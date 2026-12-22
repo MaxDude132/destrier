@@ -677,6 +677,55 @@ fn concurrent_writes_to_one_file_are_all_kept() {
     assert_eq!(names.len(), 40, "{log}");
 }
 
+/// The second request waits for the file longer than a claim waits, and its
+/// handler lets the failure of its write go: it runs again all the same, and
+/// does not answer that it wrote what it did not.
+#[test]
+fn a_write_that_waited_too_long_is_not_lost() {
+    let program = r#"
+from server import Server
+from files import append_file
+from time import sleep, Duration
+
+app = Server(title = "Waits")
+
+@app.post("/add/{name}")
+fun add(name: String, ms: Int = 0) -> String {
+    match append_file("names.log", "{name}\n") {
+        Failure(_) => ()
+        _ => ()
+    }
+    sleep(Duration.of_milliseconds(ms))
+    name
+}
+
+app.serve(port = 0)!
+"#;
+    let served = Served::start_program("waited", program, &[]);
+    let post = |path: &str| {
+        let mut stream = served.connect();
+        write!(
+            stream,
+            "POST {path} HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        stream
+    };
+    let status = |mut stream: TcpStream| {
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer);
+        Answer::parse(&answer.replace("\r\n", "\n")).status
+    };
+    let first = post("/add/first?ms=3000");
+    // Time for the first to be the one that holds the file.
+    std::thread::sleep(Duration::from_millis(500));
+    let second = post("/add/second");
+    assert_eq!(status(second), 201);
+    assert_eq!(status(first), 201);
+    let log = std::fs::read_to_string(served.work.join("names.log")).unwrap();
+    assert_eq!(log, "first\nsecond\n");
+}
+
 #[test]
 fn slow_handlers_and_slow_clients_hold_nobody_up() {
     let served = Served::start("event-loop", false);

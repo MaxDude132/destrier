@@ -2401,3 +2401,8 @@ Build step 5 (the thread pool) needed these.
     - **Tried and dropped:** writing a view's HTML onto one text instead of joining each element's children. A parameter is not known to be held by nothing else, so each addition copied the whole text.
     - **Not done:** the first build of a page, most of which is compiling the C runtime for WebAssembly, kept in the cache afterwards.
     - **Tests:** `tests/cases/run/ui_page_css.dst`, `tests/cases/run/constant_objects.dst`.
+
+330. **A conflict the block lets go still runs it again.** Built on 2026-12-22, after a CI run in which 29 of 40 requests answered 201 without their line in the file. A request that waits more than two seconds for a file another request holds gets a failure from its write, and its handler runs again ([item 83](#item-83) has the same rule for database transactions). When the handler let that failure go (`Failure(_) => ()`), it counted as done, and the write was lost without a word.
+    - **The outermost atomic block now looks at the conflict itself** when it ends (`destrier_atomic_end` in `runtime/runtime.c`), whatever the block did with the failure. After five tries it panics, so a request answers 500 rather than claim a write it did not make.
+    - **Other failures are the block's own business**, as before: a full disk or a refused folder, let go, does not run it again.
+    - **Test:** `a_write_that_waited_too_long_is_not_lost` in `tests/server.rs`.
