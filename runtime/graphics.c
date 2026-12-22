@@ -10375,7 +10375,8 @@ static void graphics_photo(long long number, bool camera) {
             sel_registerName("isSourceTypeAvailable:"), 1);
         if (!has) {
             graphics_photo_answer(number, "0\nunavailable\nthis phone has no camera");
-        } else if (!graphics_ios_declares("NSCameraUsageDescription")) {
+        } else if (!graphics_ios_declares("DestrierUsesCamera")) {
+            // Not NSCameraUsageDescription: every app has that one, for SDL.
             graphics_photo_answer(number, "0\ndenied\nthe app gives no reason to use the camera: "
                                           "add `camera_reason` to `[bundle]`");
         } else {

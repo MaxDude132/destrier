@@ -542,12 +542,25 @@ pub fn info_plist(request: &Request, toolchain: Option<&Toolchain>) -> String {
             escape(reason)
         );
     }
-    if let Some(reason) = &request.reasons.camera {
-        more += &format!(
-            "    <key>NSCameraUsageDescription</key><string>{}</string>\n",
-            escape(reason)
-        );
+    // SDL3's framework names the camera and Bluetooth (for Steam Controllers,
+    // off unless asked for), so App Store Connect wants a sentence for both
+    // from every app (ITMS-90683), those that never ask included.
+    // DestrierUsesCamera tells the runtime which kind of app this is.
+    if request.reasons.camera.is_some() {
+        more += "    <key>DestrierUsesCamera</key><true/>\n";
     }
+    more += &format!(
+        "    <key>NSCameraUsageDescription</key><string>{}</string>\n",
+        escape(
+            request
+                .reasons
+                .camera
+                .as_deref()
+                .unwrap_or("This app does not use the camera.")
+        )
+    );
+    more += "    <key>NSBluetoothAlwaysUsageDescription</key>\
+             <string>This app does not use Bluetooth.</string>\n";
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1270,7 +1283,15 @@ mod tests {
         assert!(plist.contains("<string>UIInterfaceOrientationPortrait</string>"));
         assert!(!plist.contains("Landscape"));
         assert!(plist.contains("<key>UIRequiresFullScreen</key><true/>"));
-        assert!(!plist.contains("UsageDescription"));
+        assert!(!plist.contains("NSLocationWhenInUseUsageDescription"));
+        // SDL3 names these two, so every app says it does not use them.
+        assert!(plist.contains(
+            "<key>NSCameraUsageDescription</key><string>This app does not use the camera.</string>"
+        ));
+        assert!(plist.contains(
+            "<key>NSBluetoothAlwaysUsageDescription</key><string>This app does not use Bluetooth.</string>"
+        ));
+        assert!(!plist.contains("DestrierUsesCamera"));
         let asking = info_plist(
             &Request {
                 reasons: crate::phone::Reasons {
@@ -1287,5 +1308,7 @@ mod tests {
         assert!(asking.contains(
             "<key>NSCameraUsageDescription</key><string>Photos of your &lt;receipts&gt;</string>"
         ));
+        assert_eq!(asking.matches("NSCameraUsageDescription").count(), 1);
+        assert!(asking.contains("<key>DestrierUsesCamera</key><true/>"));
     }
 }
