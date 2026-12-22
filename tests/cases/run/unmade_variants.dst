@@ -1,0 +1,81 @@
+// The arms of variants that nothing makes are not compiled: they may be made
+// in ways that are easy to miss.
+from json import parse
+
+enum Shape {
+    Circle { radius: Int }
+    Square { side: Int }
+    Never { note: String }
+    Mixed { left: Shape, right: Shape }
+    Wrapped { inner: Shape }
+
+    fun name() -> String {
+        match self {
+            Shape.Circle { radius } => "circle {radius}"
+            Shape.Square { side } => "square {side}"
+            Shape.Never { note } => "never {forgotten(note)}"
+            Shape.Mixed { left, right } => "{left.name()} and {right.name()}"
+            Shape.Wrapped { inner } => "wrapped {inner.name()}"
+        }
+    }
+}
+
+// Only an arm that never runs calls it.
+fun forgotten(note: String) -> String {
+    Shape.Never(note).name()
+}
+
+// A variant made only by an operator's method, by a conversion to text, and
+// by a constructor used as a function.
+class Pair2 {
+    first: Int
+
+    fun shift_left(count: Int) -> Shape {
+        Shape.Mixed(Shape.Circle(self.first), Shape.Square(count))
+    }
+
+    fun to_string() -> String {
+        Shape.Wrapped(Shape.Circle(self.first)).name()
+    }
+}
+
+enum Read {
+    Number { value: Int }
+    Word { value: String }
+    Nothing
+}
+
+fun told(read: Read) -> String {
+    match read {
+        Read.Number { value } => "number {value}"
+        Read.Word { value } => "word {value}"
+        Read.Nothing => "nothing"
+    }
+}
+
+// Every arm is for a variant that nothing makes.
+enum Empty {
+    One { value: Int }
+    Two { value: Int }
+}
+
+fun total(items: List<Empty>) -> Int {
+    fun counted(item: Empty) -> Int {
+        match item {
+            Empty.One { value } => value
+            Empty.Two { value } => value * 2
+        }
+    }
+    items.map(counted).sum()
+}
+
+print((Pair2(3) << 4).name())
+print("{Pair2(5)}")
+kept: List<Read> = [1, 2].map(Read.Number)
+print(kept.map(told).join(", "))
+print(match parse<Read>("\{\"type\": \"Word\", \"value\": \"hi\"}") {
+    Failure(error) => "{error}"
+    read => told(read)
+})
+none_yet: List<Empty> = []
+print(total(none_yet))

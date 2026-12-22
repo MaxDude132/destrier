@@ -2744,6 +2744,54 @@ fn a_graphics_app_draws_text_the_same_with_webgpu_and_webgl2() {
 }
 
 #[test]
+fn a_page_without_drawings_leaves_the_engine_out() {
+    // Issue #330: the same widgets, with a drawing and without.
+    if !tools() {
+        return;
+    }
+    let work = work("engine");
+    let size = |name: &str, more: &str| {
+        let source = format!(
+            r##"from ui import App, Ui, Step, column, text, button, drawing
+from graphics import Color, scene, circle
+
+enum Msg {{
+    More
+}}
+
+fun view(count: Int) -> Ui<Msg> {{
+    column {{
+        text("Count: {{count}}")
+        button("More", on_click = Msg.More)
+        {more}
+    }}
+}}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {{
+    Step(count + 1)
+}}
+
+App(0, view, update).start()
+"##
+        );
+        let file = format!("{name}.dst");
+        std::fs::write(work.join(&file), source).unwrap();
+        let shown = page(&work, &file, r#"[{"click":"More"}]"#);
+        assert!(shown[1].contains("Count: 1"), "{}", shown[1]);
+        let built = work.join(format!("{name}-web"));
+        let script = std::fs::read_to_string(built.join("destrier.js")).unwrap();
+        assert!(!script.contains("\n//") && !script.contains("\n "));
+        std::fs::metadata(built.join(format!("{name}.wasm")))
+            .unwrap()
+            .len()
+    };
+    let plain = size("plain", "");
+    let drawn = size("drawn", "drawing(scene { circle(20.0, 20.0, 10.0) })");
+    assert!(plain < 500_000, "{plain} bytes");
+    assert!(drawn > plain + 200_000, "{plain} and {drawn} bytes");
+}
+
+#[test]
 fn a_page_shows_a_drawing_and_sends_its_clicks() {
     if !tools() {
         return;

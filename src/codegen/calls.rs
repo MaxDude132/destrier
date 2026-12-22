@@ -848,6 +848,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let layout = self.instances[instance].llvm;
         let drop = self.instances[instance].drop;
         let field_types = self.instances[instance].fields.clone();
+        let class = &self.checked.types.classes[self.class_of(instance)].name;
+        if self.unmade.contains(class) && !self.made_after_all.contains(class) {
+            self.made_after_all.push(class.clone());
+        }
         let object = self.allocate(layout, drop)?;
         for (index, (value, ty)) in values.into_iter().zip(&field_types).enumerate() {
             let converted = self.convert(value, ty, span)?;

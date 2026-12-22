@@ -1735,7 +1735,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let layout = self.instances[instance].llvm;
         let fields = self.instances[instance].fields.clone();
         let mut sides = Vec::new();
-        for index in 0..2 {
+        for (index, field) in fields.iter().enumerate().take(2) {
             let mut parts = Vec::new();
             for pair in [left, right] {
                 parts.push(Value {
@@ -1744,7 +1744,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                         pair.value.into_pointer_value(),
                         index as u32 + 2,
                     )?,
-                    ty: fields[index].clone(),
+                    ty: field.clone(),
                 });
             }
             sides.push(parts);
@@ -3585,7 +3585,7 @@ pub(super) fn collect_names(expression: &Expression, names: &mut Vec<String>) {
 }
 
 /// `ui_target() == 0`: whether the program runs natively in a window.
-fn is_desktop_test(condition: &Expression) -> bool {
+pub(super) fn is_desktop_test(condition: &Expression) -> bool {
     let ExpressionKind::Binary {
         operator: crate::syntax::BinaryOperator::Equal,
         left,

@@ -46,6 +46,7 @@ mod recursion;
 mod reuse;
 pub(crate) mod split;
 pub mod types;
+mod unmade;
 mod work_plan;
 
 use crate::checker::Checked;
@@ -168,17 +169,33 @@ pub fn generate_for<'ctx, 'program>(
         ),
         None => (program, checked, graph),
     };
-    let mut generator = Generator::new(context, program, checked, graph);
-    generator.source = source;
-    generator.windowless = windowless;
-    generator.threads = threads;
-    if let Some(split) = &split {
-        generator.split_gates = split.gates.clone();
-    }
-    if threads {
-        generator.define_probe_globals(mode.zip(lines));
-    }
-    generator.generate_program()?;
+    // (Probes count the lines of every arm, also of those that never run.)
+    let mut unmade = match mode {
+        Some(_) => HashSet::default(),
+        None => unmade::unmade_variants(program, windowless),
+    };
+    let mut lines = lines;
+    let generator = loop {
+        let mut generator = Generator::new(context, program, checked, &graph);
+        generator.source = source;
+        generator.windowless = windowless;
+        generator.threads = threads;
+        generator.unmade = unmade;
+        if let Some(split) = &split {
+            generator.split_gates = split.gates.clone();
+        }
+        if threads {
+            generator.define_probe_globals(mode.zip(lines.take()));
+        }
+        generator.generate_program()?;
+        if generator.made_after_all.is_empty() {
+            break generator;
+        }
+        unmade = generator.unmade;
+        for name in &generator.made_after_all {
+            unmade.remove(name);
+        }
+    };
     if let Err(message) = generator.module.verify() {
         return Err(CodegenError::new(
             format!(
@@ -342,6 +359,11 @@ pub struct Generator<'ctx, 'program> {
     /// Compiling for the browser or a page's renderer: `ui`'s desktop part
     /// is left out.
     windowless: bool,
+    /// Variants nothing makes, as far as is known (see unmade.rs): their arms
+    /// are left out.
+    unmade: HashSet<String>,
+    /// Those of `unmade` that the code makes.
+    made_after_all: Vec<String>,
     /// Whether the program has threads and gets signals: not a page.
     threads: bool,
     split_profiles: HashMap<Span, PointerValue<'ctx>>,
@@ -475,7 +497,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         context: &'ctx Context,
         program: &'program Program,
         checked: &'program Checked,
-        graph: crate::graph::ProgramGraph,
+        graph: &crate::graph::ProgramGraph,
     ) -> Self {
         let mut function_items = Vec::new();
         let mut function_names = HashMap::default();
@@ -538,7 +560,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let borrowing = borrow::infer(&callables, &function_names, &class_names);
 
         let module = context.create_module("program");
-        let plans = parallel::plans(&graph);
+        let plans = parallel::plans(graph);
         let pure_functions = graph
             .functions
             .iter()
@@ -578,6 +600,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             source: None,
             split_gates: HashMap::default(),
             windowless: false,
+            unmade: HashSet::default(),
+            made_after_all: Vec::new(),
             threads: true,
             split_profiles: HashMap::default(),
             plain_statements: false,

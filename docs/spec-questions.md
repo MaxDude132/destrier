@@ -2337,3 +2337,11 @@ Build step 5 (the thread pool) needed these.
     - **Measured** in headless Chromium with WebGL2 on a cloud machine with 4 cores, main-thread time a frame at 800 by 600: 1,000 turning cubes from 38 ms to 3.6 ms; as `instances`, 2.1 ms. A phone was not measured.
     - **Not done:** keeping the vertices of unchanged solids on the GPU, the issue's third suggestion. It would help scenes of many triangles that stand still.
     - **Tests:** `tests/cases/run/list_plus_in_place.dst`.
+
+319. **Widget pages without what they do not use (issue #330).** Built on 2026-12-22. After the rounds of items 289 to 294, an edit of the issue's counter already took 2.4 s, as the elements of 1.1.0 did. Its first build and its size were left:
+    - **The arms of variants that nothing makes are not compiled** (`src/codegen/unmade.rs`), nor the functions only they call. `ui` handles drawings, videos and menus in a `match`; a page of text and buttons makes none, and no longer carries the engine that draws them (triangles, fonts, images, glTF). It holds for every enum, in every program.
+    - **How it stays right:** the calls are followed from the script by name, which is a guess. Every object is made in one place of the code generator, which notes a variant thought unmade; the program is then generated again with its arms. No program of the tests needed it.
+    - **`destrier.js` is written without its comments and indentation**: 141 KB become 103 KB, 28 KB compressed.
+    - **Measured** on a cloud machine with 4 cores, for the counter of the issue: `.wasm` from 874 KB to 393 KB (130 KB compressed; 378 KB as elements on 1.1.0), first build from 11.9 s to 6.9 s (7.1 s), an edit 2.2 s. The site of the issue was not measured.
+    - **Not done:** a page that draws still gets the whole engine.
+    - **Tests:** `tests/cases/run/unmade_variants.dst`, `a_page_without_drawings_leaves_the_engine_out` in `tests/browser.rs`.

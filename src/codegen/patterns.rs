@@ -287,6 +287,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             {
                 continue;
             }
+            // Nor one for a variant that nothing makes.
+            if super::unmade::variant_of(&arm.pattern)
+                .is_some_and(|variant| self.unmade.contains(variant))
+            {
+                continue;
+            }
             // The checker knows which arms above cover absence and failure
             // (`Failure(FileError { .. })` covers every failure).
             if let Some(&(none, failure)) = self.checked.match_covers.get(&arm.pattern.span) {

@@ -2323,8 +2323,24 @@ impl Drop for WorkDirectory {
     }
 }
 
-/// What the browser build writes next to the program: the page's script.
-pub const PAGE_SCRIPT: &str = include_str!("../runtime/destrier.js");
+/// What the browser build writes next to the program: the page's script,
+/// without its comments and indentation, which visitors would download. (No
+/// string of the script goes over several lines but the shaders, where
+/// neither counts.)
+pub fn page_script() -> &'static str {
+    static SCRIPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SCRIPT.get_or_init(|| {
+        let mut script = String::new();
+        for line in include_str!("../runtime/destrier.js").lines() {
+            let line = line.trim();
+            if !line.is_empty() && !line.starts_with("//") {
+                script.push_str(line);
+                script.push('\n');
+            }
+        }
+        script
+    })
+}
 
 /// The modules a page cannot use: they need files, a network server or the
 /// process (spec item: what runs in the browser).
@@ -2709,7 +2725,7 @@ pub fn write_page_files(
             ))
         })
     };
-    write("destrier.js", PAGE_SCRIPT)?;
+    write("destrier.js", page_script())?;
     write("index.html", &page_html(name, reload, head, "./", None))?;
     if routes {
         // Static hosts (GitHub Pages and others) answer a path they have no

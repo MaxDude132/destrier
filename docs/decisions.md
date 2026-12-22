@@ -206,5 +206,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Shadows come from the scene's main light, when asked with `Light(shadows = true)`; see-through solids are drawn last, the farthest first | 2026-12-22 | [item 316](spec-questions.md#item-316) |
 | Fog, glow, metalness and roughness, filmic tone, spots, 3D lines and sprites are all asked for: scenes without them look as before | 2026-12-22 | [item 317](spec-questions.md#item-317) |
 | `+` on lists adds in place when nothing else holds the left one; `instances` draws one solid at many places | 2026-12-22 | [item 318](spec-questions.md#item-318) |
+| The arms of enum variants that a program never makes are left out of it, so a page without drawings has no drawing engine | 2026-12-22 | [item 319](spec-questions.md#item-319) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.
