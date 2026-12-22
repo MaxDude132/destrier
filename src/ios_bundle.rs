@@ -633,6 +633,12 @@ fn orientations(orientation: Orientation) -> String {
     }
 }
 
+/// The version of a framework as App Store Connect takes it: at most three
+/// numbers (ITMS-90060), so wgpu-native's `29.0.1.1` is `29.0.1`.
+fn framework_version(version: &str) -> String {
+    version.split('.').take(3).collect::<Vec<_>>().join(".")
+}
+
 /// A framework's `Info.plist`.
 fn framework_plist(executable: &str, id: &str, platform: Platform) -> String {
     format!(
@@ -645,13 +651,14 @@ fn framework_plist(executable: &str, id: &str, platform: Platform) -> String {
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>{executable}</string>
     <key>CFBundlePackageType</key><string>FMWK</string>
-    <key>CFBundleShortVersionString</key><string>{WGPU_VERSION}</string>
-    <key>CFBundleVersion</key><string>{WGPU_VERSION}</string>
+    <key>CFBundleShortVersionString</key><string>{version}</string>
+    <key>CFBundleVersion</key><string>{version}</string>
     <key>CFBundleSupportedPlatforms</key><array><string>{platform}</string></array>
     <key>MinimumOSVersion</key><string>{MINIMUM_VERSION}</string>
 </dict>
 </plist>
 "#,
+        version = framework_version(WGPU_VERSION),
         platform = supported_platform(platform),
     )
 }
@@ -1204,6 +1211,20 @@ mod tests {
         assert!(!manifest.contains("FileTimestamp"));
         let manifest = privacy_manifest(b"\0_open\0");
         assert!(!manifest.contains("NSPrivacyAccessedAPIType<"));
+    }
+
+    #[test]
+    fn a_framework_has_a_version_of_three_numbers() {
+        assert_eq!(framework_version("29.0.1.1"), "29.0.1");
+        assert_eq!(framework_version("3.4"), "3.4");
+        let plist = framework_plist("wgpu_native", "org.destrier.wgpu-native", Platform::Device);
+        for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
+            let (_, rest) = plist
+                .split_once(&format!("<key>{key}</key><string>"))
+                .unwrap();
+            let (version, _) = rest.split_once('<').unwrap();
+            assert!(is_build_number(version), "{key} is {version}");
+        }
     }
 
     #[test]
