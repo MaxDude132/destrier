@@ -112,7 +112,13 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 31] = [
     ),
     (
         "sound",
-        &["sound_kind", "sound_run", "sound_wait", "sound_ready"],
+        &[
+            "sound_kind",
+            "sound_run",
+            "sound_wait",
+            "sound_ready",
+            "sound_encode",
+        ],
         true,
     ),
     (

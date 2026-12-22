@@ -6482,6 +6482,15 @@ impl Checker {
             "sound_kind" => (vec![("file".to_string(), Type::Bytes)], Type::Int),
             "ui_target" => (Vec::new(), Type::Int),
             "sound_ready" => (Vec::new(), Type::String),
+            "sound_encode" => (
+                vec![
+                    ("samples".to_string(), Type::List(Box::new(Type::Float))),
+                    ("rate".to_string(), Type::Int),
+                    ("channels".to_string(), Type::Int),
+                    ("format".to_string(), Type::Int),
+                ],
+                Type::Bytes,
+            ),
             "sound_run" => (
                 vec![
                     ("numbers".to_string(), Type::List(Box::new(Type::Float))),

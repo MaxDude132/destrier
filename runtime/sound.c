@@ -118,6 +118,321 @@ static float sound_mixed[2 * SOUND_MIX];
 // opening (sound_start), -1 no sound.
 static int sound_state = 0;
 
+// ----- Samples as a file (`encode`) ------------------------------------------------------
+
+// Bits written from the highest down, as FLAC has them.
+typedef struct SoundBits {
+    unsigned char *bytes;
+    size_t length, capacity;
+    uint64_t held;  // the bits not written yet, in its low `count` bits
+    int count;
+} SoundBits;
+
+static void sound_bits(SoundBits *out, uint32_t value, int count) {
+    if (out->length + 16 > out->capacity) {
+        out->capacity = out->capacity * 2 + 65536;
+        out->bytes = realloc(out->bytes, out->capacity);
+        if (out->bytes == NULL) {
+            out_of_memory();
+        }
+    }
+    out->held = out->held << count | (count < 32 ? value & ((1u << count) - 1) : value);
+    out->count += count;
+    while (out->count >= 8) {
+        out->count -= 8;
+        out->bytes[out->length++] = (unsigned char)(out->held >> out->count);
+    }
+}
+
+static void sound_bits_align(SoundBits *out) {
+    if (out->count > 0) {
+        sound_bits(out, 0, 8 - out->count);
+    }
+}
+
+// Whole numbers (their sign in the lowest bit) are written as `parameter`
+// low bits, after the rest as that many zeros and a one (Rice's code).
+static void sound_rice(SoundBits *out, uint32_t value, int parameter) {
+    uint32_t zeros = value >> parameter;
+    while (zeros >= 24) {
+        sound_bits(out, 0, 24);
+        zeros -= 24;
+    }
+    sound_bits(out, 1, (int)zeros + 1);
+    if (parameter > 0) {
+        sound_bits(out, value, parameter);
+    }
+}
+
+static uint32_t sound_crc(const unsigned char *bytes, size_t length, uint32_t polynomial, int bits) {
+    uint32_t crc = 0, top = 1u << (bits - 1), mask = (top << 1) - 1;
+    for (size_t index = 0; index < length; index++) {
+        crc ^= (uint32_t)bytes[index] << (bits - 8);
+        for (int bit = 0; bit < 8; bit++) {
+            crc = (crc & top ? crc << 1 ^ polynomial : crc << 1) & mask;
+        }
+    }
+    return crc;
+}
+
+#define FLAC_BLOCK 4096
+#define FLAC_PARTS 8       // the most orders of parts of a block tried
+#define FLAC_PARAMETER 30  // the largest Rice parameter
+
+// The bits `count` numbers of sum `sum` take, about, with the best
+// parameter, which goes in `*parameter`.
+static uint64_t sound_rice_cost(uint64_t sum, uint32_t count, int *parameter) {
+    int best = 0;
+    while (best < FLAC_PARAMETER && ((uint64_t)count << (best + 1)) < sum + count / 2) {
+        best++;
+    }
+    uint64_t cost = UINT64_MAX;
+    for (int tried = best > 0 ? best - 1 : 0; tried <= best + 1 && tried <= FLAC_PARAMETER; tried++) {
+        uint64_t bits = (uint64_t)count * (uint64_t)(tried + 1) + (sum >> tried);
+        if (bits < cost) {
+            cost = bits;
+            *parameter = tried;
+        }
+    }
+    return cost;
+}
+
+// How a channel of a block is written.
+typedef struct FlacPlan {
+    int order;       // each sample is guessed from this many before it
+    int parts;       // the leftovers are cut into 2^parts parts
+    uint64_t cost;   // in bits, about
+    int32_t left[FLAC_BLOCK];  // what is left after the guess
+    int parameters[1 << FLAC_PARTS];
+} FlacPlan;
+
+static uint32_t sound_folded(int32_t value) {
+    return (uint32_t)value << 1 ^ (uint32_t)(value >> 31);
+}
+
+static void sound_flac_plan(const int32_t *samples, int count, int bits,
+                            int32_t tried[5][FLAC_BLOCK], FlacPlan *plan) {
+    // The order with the smallest leftovers.
+    uint64_t least = UINT64_MAX;
+    plan->order = 0;
+    memcpy(tried[0], samples, sizeof(int32_t) * (size_t)count);
+    for (int order = 0; order <= 4 && order < count; order++) {
+        uint64_t sum = 0;
+        for (int index = order; index < count; index++) {
+            if (order > 0) {
+                tried[order][index] = tried[order - 1][index] - tried[order - 1][index - 1];
+            }
+            if (index >= 4) {
+                int32_t value = tried[order][index];
+                sum += (uint64_t)(value < 0 ? -(int64_t)value : value);
+            }
+        }
+        if (sum < least) {
+            least = sum;
+            plan->order = order;
+        }
+    }
+    memcpy(plan->left, tried[plan->order], sizeof(int32_t) * (size_t)count);
+    // The parts that make it smallest.
+    plan->cost = UINT64_MAX;
+    for (int parts = 0; parts <= FLAC_PARTS; parts++) {
+        int size = count >> parts;
+        if (size << parts != count || size <= plan->order) {
+            break;
+        }
+        int parameters[1 << FLAC_PARTS];
+        uint64_t cost = (uint64_t)(plan->order * bits);
+        for (int part = 0; part < 1 << parts; part++) {
+            int from = part == 0 ? plan->order : part * size;
+            uint64_t sum = 0;
+            for (int index = from; index < (part + 1) * size; index++) {
+                sum += sound_folded(plan->left[index]);
+            }
+            cost += 5 + sound_rice_cost(sum, (uint32_t)((part + 1) * size - from),
+                                        &parameters[part]);
+        }
+        if (cost < plan->cost) {
+            plan->cost = cost;
+            plan->parts = parts;
+            memcpy(plan->parameters, parameters, sizeof parameters);
+        }
+    }
+}
+
+static void sound_flac_channel(SoundBits *out, const int32_t *samples, int count, int bits,
+                               const FlacPlan *plan) {
+    bool same = true;
+    for (int index = 1; index < count && same; index++) {
+        same = samples[index] == samples[0];
+    }
+    if (same) {
+        sound_bits(out, 0, 8);  // one value for the whole block
+        sound_bits(out, (uint32_t)samples[0], bits);
+        return;
+    }
+    if (plan->cost >= (uint64_t)count * (uint64_t)bits) {
+        sound_bits(out, 1 << 1, 8);  // as they are (noise)
+        for (int index = 0; index < count; index++) {
+            sound_bits(out, (uint32_t)samples[index], bits);
+        }
+        return;
+    }
+    sound_bits(out, (uint32_t)(8 | plan->order) << 1, 8);
+    for (int index = 0; index < plan->order; index++) {
+        sound_bits(out, (uint32_t)samples[index], bits);
+    }
+    sound_bits(out, 1, 2);  // parameters of five bits
+    sound_bits(out, (uint32_t)plan->parts, 4);
+    int size = count >> plan->parts;
+    for (int part = 0; part < 1 << plan->parts; part++) {
+        sound_bits(out, (uint32_t)plan->parameters[part], 5);
+        for (int index = part == 0 ? plan->order : part * size; index < (part + 1) * size;
+             index++) {
+            sound_rice(out, sound_folded(plan->left[index]), plan->parameters[part]);
+        }
+    }
+}
+
+static int32_t sound_sixteen(double sample) {
+    double scaled = sample * 32767.0;
+    return scaled >= 32767.0 ? 32767 : scaled <= -32768.0 ? -32768 : (int32_t)lrint(scaled);
+}
+
+static void sound_flac(SoundBits *out, const double *samples, int64_t length, int rate,
+                       int channels) {
+    int64_t total = length / channels;
+    static const char start[] = "fLaC\x80\0\0\x22";
+    for (int index = 0; index < 8; index++) {
+        sound_bits(out, (unsigned char)start[index], 8);
+    }
+    sound_bits(out, FLAC_BLOCK, 16);
+    sound_bits(out, FLAC_BLOCK, 16);
+    sound_bits(out, 0, 24);  // the smallest and largest frames: not told
+    sound_bits(out, 0, 24);
+    sound_bits(out, (uint32_t)rate, 20);
+    sound_bits(out, (uint32_t)channels - 1, 3);
+    sound_bits(out, 15, 5);
+    sound_bits(out, (uint32_t)(total >> 32), 4);
+    sound_bits(out, (uint32_t)total, 32);
+    for (int index = 0; index < 4; index++) {
+        sound_bits(out, 0, 32);  // the samples' MD5: not told
+    }
+    typedef struct Work {
+        // Each channel; for two, also their middle and their difference.
+        int32_t channels[8][FLAC_BLOCK];
+        FlacPlan plans[8];
+        int32_t tried[5][FLAC_BLOCK];
+    } Work;
+    Work *work = malloc(sizeof *work);
+    if (work == NULL) {
+        out_of_memory();
+    }
+    for (int64_t frame = 0; frame * FLAC_BLOCK < total; frame++) {
+        int64_t from = frame * FLAC_BLOCK;
+        int count = (int)(total - from < FLAC_BLOCK ? total - from : FLAC_BLOCK);
+        for (int channel = 0; channel < channels; channel++) {
+            for (int index = 0; index < count; index++) {
+                work->channels[channel][index] =
+                    sound_sixteen(samples[(from + index) * channels + channel]);
+            }
+            sound_flac_plan(work->channels[channel], count, 16, work->tried, &work->plans[channel]);
+        }
+        // The two channels of the four to write, and FLAC's number for them.
+        int first = 0, second = 1, how = channels - 1;
+        if (channels == 2) {
+            for (int index = 0; index < count; index++) {
+                int32_t left = work->channels[0][index], right = work->channels[1][index];
+                work->channels[2][index] = (left + right) >> 1;
+                work->channels[3][index] = left - right;
+            }
+            sound_flac_plan(work->channels[2], count, 16, work->tried, &work->plans[2]);
+            sound_flac_plan(work->channels[3], count, 17, work->tried, &work->plans[3]);
+            static const int pairs[4][3] = {{0, 1, 1}, {0, 3, 8}, {3, 1, 9}, {2, 3, 10}};
+            uint64_t least = UINT64_MAX;
+            for (int pair = 0; pair < 4; pair++) {
+                uint64_t cost =
+                    work->plans[pairs[pair][0]].cost + work->plans[pairs[pair][1]].cost;
+                if (cost < least) {
+                    least = cost;
+                    first = pairs[pair][0];
+                    second = pairs[pair][1];
+                    how = pairs[pair][2];
+                }
+            }
+        }
+        size_t frame_start = out->length;
+        sound_bits(out, 0xFFF8, 16);
+        // The block's size: 4096, or told in 16 bits; the rate: the file's.
+        sound_bits(out, count == FLAC_BLOCK ? 12 : 7, 4);
+        sound_bits(out, 0, 4);
+        sound_bits(out, (uint32_t)how, 4);
+        sound_bits(out, 4 << 1, 4);  // 16 bits a sample
+        // The frame's number, as UTF-8 writes one.
+        if (frame < 0x80) {
+            sound_bits(out, (uint32_t)frame, 8);
+        } else {
+            int more = 1;
+            while (more < 6 && frame >> (6 * more + 6 - more) != 0) {
+                more++;
+            }
+            sound_bits(out, (0xFF80u >> more & 0xFF) | (uint32_t)(frame >> (6 * more)), 8);
+            for (int index = more - 1; index >= 0; index--) {
+                sound_bits(out, 0x80 | ((uint32_t)(frame >> (6 * index)) & 0x3F), 8);
+            }
+        }
+        if (count != FLAC_BLOCK) {
+            sound_bits(out, (uint32_t)count - 1, 16);
+        }
+        sound_bits(out, sound_crc(out->bytes + frame_start, out->length - frame_start, 0x07, 8), 8);
+        for (int channel = 0; channel < channels; channel++) {
+            int written = channels == 2 ? (channel == 0 ? first : second) : channel;
+            int bits = channels == 2 && written == 3 ? 17 : 16;
+            sound_flac_channel(out, work->channels[written], count, bits, &work->plans[written]);
+        }
+        sound_bits_align(out);
+        sound_bits(out, sound_crc(out->bytes + frame_start, out->length - frame_start, 0x8005, 16),
+                   16);
+    }
+    free(work);
+}
+
+static void sound_wav(SoundBits *out, const double *samples, int64_t length, int rate,
+                      int channels) {
+    uint32_t size = (uint32_t)(length * 2);
+    const uint32_t head[] = {0x46464952, 36 + size, 0x45564157, 0x20746D66, 16,
+                             1 | (uint32_t)channels << 16, (uint32_t)rate,
+                             (uint32_t)(rate * channels * 2), (uint32_t)channels * 2 | 16 << 16,
+                             0x61746164, size};
+    for (size_t index = 0; index < sizeof head / sizeof *head; index++) {
+        for (int byte = 0; byte < 4; byte++) {
+            sound_bits(out, head[index] >> (8 * byte) & 0xFF, 8);
+        }
+    }
+    for (int64_t index = 0; index < length; index++) {
+        uint32_t value = (uint32_t)sound_sixteen(samples[index]);
+        sound_bits(out, value & 0xFF, 8);
+        sound_bits(out, value >> 8 & 0xFF, 8);
+    }
+}
+
+// `encode`: samples (-1 to 1, the channels' one after the other) as a file
+// of 16 bits a sample; `format_word` is 0 for WAV and 1 for FLAC. The
+// library checked the rate and the channels.
+String *destrier_sound_encode(List *samples, int64_t rate_word, int64_t channels_word,
+                              int64_t format_word) {
+    int rate = (int)small_value(rate_word), channels = (int)small_value(channels_word);
+    int64_t length = samples->length - samples->length % channels;
+    SoundBits out = {0};
+    if (small_value(format_word) == 1) {
+        sound_flac(&out, (const double *)samples->data, length, rate, channels);
+    } else {
+        sound_wav(&out, (const double *)samples->data, length, rate, channels);
+    }
+    String *made = destrier_string_new((const char *)out.bytes, (int64_t)out.length);
+    free(out.bytes);
+    return made;
+}
+
 // What kind of file `bytes` holds: 1 WAV, 2 Ogg, 0 neither (`sound_kind`).
 int64_t destrier_sound_kind(String *bytes) {
     const unsigned char *at = (const unsigned char *)bytes->bytes;

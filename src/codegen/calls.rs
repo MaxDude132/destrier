@@ -1352,6 +1352,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "sound_run" => vec!["numbers".into(), "files".into(), "names".into()],
             "sound_wait" => vec!["channel".into()],
             "sound_ready" => vec![],
+            "sound_encode" => vec![
+                "samples".into(),
+                "rate".into(),
+                "channels".into(),
+                "format".into(),
+            ],
             "graphics_frame" => vec![
                 "list".into(),
                 "files".into(),
@@ -1991,6 +1997,21 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.release(files.value, &files.ty)?;
                 self.release(names.value, &names.ty)?;
                 unit
+            }
+            "sound_encode" => {
+                let [samples, rate, channels, format] =
+                    <[Value<'ctx>; 4]>::try_from(values).expect("four arguments");
+                let made = self.call_runtime_value(
+                    "destrier_sound_encode",
+                    &[samples.value, rate.value, channels.value, format.value],
+                )?;
+                for value in [&samples, &rate, &channels, &format] {
+                    self.release(value.value, &value.ty)?;
+                }
+                Value {
+                    value: made,
+                    ty: CType::Bytes,
+                }
             }
             "sound_ready" => Value {
                 value: self.call_runtime_value("destrier_sound_ready", &[])?,
