@@ -12467,6 +12467,15 @@ static _Thread_local bool running_split;
 // already move its average when its work grows.
 #define WORTH_TRYING_AGAIN (WORTH_SPLITTING / 4)
 
+// The work of a node on the pool is measured with what the pool adds to it:
+// locks, waking threads, waiting for a processor. For a small block that is
+// more than the block's own work, and it looked worth the pool because it
+// ran there (an app's layout took five times as long on 4 threads as on
+// one). So a block that gains less than this runs in order one time in 16,
+// and what it could gain is learned from those runs.
+#define WORTH_CHECKING (100 * WORTH_SPLITTING)
+static _Thread_local bool check_in_order;
+
 static bool should_run_in_parallel(const BlockInfo *info) {
     if (thread_count <= 1 || serial_thread ||
         atomic_load_explicit(&queued, memory_order_relaxed) >= thread_count ||
@@ -12484,6 +12493,10 @@ static bool should_run_in_parallel(const BlockInfo *info) {
     }
     int64_t average = atomic_load_explicit(&info->profile->average, memory_order_relaxed);
     if (average >= WORTH_SPLITTING) {
+        if (average < WORTH_CHECKING && (tick & 15) == 0) {
+            check_in_order = true;
+            return false;
+        }
         return true;
     }
     return (tick & 1023) == 0 && average >= WORTH_TRYING_AGAIN &&
@@ -12733,7 +12746,9 @@ static int32_t run_in_order(const BlockInfo *info, void *frame) {
     block.frame = frame;
     block.parallel = false;
     int32_t exit = -1;
-    bool timed = info->profile != NULL && thread_count > 1 && (tick & 255) == 0;
+    bool timed = info->profile != NULL && thread_count > 1 &&
+                 (check_in_order || (tick & 255) == 0);
+    check_in_order = false;
     if (!timed) {
         for (int32_t step = 0; step < steps; step++) {
             int32_t node = plan != NULL ? plan[step + 1] : step;
@@ -12839,7 +12854,13 @@ static int32_t run_on_pool(const BlockInfo *info, void *frame) {
     awaited_work += atomic_load_explicit(&block.work, memory_order_relaxed);
     if (info->profile != NULL) {
         int64_t gain = parallel_gain(info, block.node_work, block.node_work + count);
-        record_run(info->profile, gain);
+        // Only the first runs, and those showing less than was thought: see
+        // `WORTH_CHECKING`.
+        int64_t average = atomic_load_explicit(&info->profile->average, memory_order_relaxed);
+        if (gain < average || average >= WORTH_CHECKING ||
+            atomic_load_explicit(&info->profile->runs, memory_order_relaxed) < 4) {
+            record_run(info->profile, gain);
+        }
         record_depth(info->profile, block.depth, gain);
     }
 

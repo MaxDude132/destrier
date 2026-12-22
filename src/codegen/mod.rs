@@ -163,7 +163,7 @@ pub fn generate_for<'ctx, 'program>(
         Some(split) => (
             &split.program,
             &split.checked,
-            crate::graph::build(&split.program, &split.checked),
+            crate::graph::build_split(&split.program, &split.checked, graph),
         ),
         None => (program, checked, graph),
     };

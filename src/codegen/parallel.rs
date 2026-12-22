@@ -165,6 +165,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         {
             return Ok(None);
         }
+        // An interface module's code works on one widget at a time: a block
+        // of it that acts on nothing runs in order, compiled into its
+        // function (drawing a page of rows ran a million such blocks).
+        let name = self.state().function.get_name().to_string_lossy();
+        if crate::modules::is_interface_name(&name) && plan.nodes.iter().all(|node| node.pure) {
+            return Ok(None);
+        }
         let tail = self.state().tail;
         // The last statement of a function body stays in the function, after
         // the others, so that a tail call stays a tail call.

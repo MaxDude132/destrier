@@ -208,6 +208,22 @@ pub fn is_library_name(name: &str) -> bool {
     })
 }
 
+/// The library modules that draw an interface: big, and run once per frame,
+/// event or page rather than in a program's own loops. Their code is
+/// compiled to be small, which builds much faster: statements are not split
+/// for the thread pool (`codegen/split.rs`) and references are counted by a
+/// call (`codegen/inline.rs`).
+const INTERFACE: [&str; 5] = ["ui", "graphics", "browser", "device", "admin"];
+
+/// Whether a full name (`ui.lower`, `browser.Html`) belongs to a library
+/// module that draws an interface ([`INTERFACE`]).
+pub fn is_interface_name(name: &str) -> bool {
+    INTERFACE.iter().any(|module| {
+        name.strip_prefix(module)
+            .is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
 /// The source of a library module.
 pub fn library_module(name: &str) -> Option<&'static str> {
     LIBRARY

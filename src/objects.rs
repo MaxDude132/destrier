@@ -16,10 +16,10 @@
 //! cache, and only the others are written again.
 
 use inkwell::OptimizationLevel;
-use inkwell::context::Context;
-use inkwell::memory_buffer::MemoryBuffer;
+use inkwell::context::{AsContextRef, Context};
 use inkwell::module::Module;
 use inkwell::targets::{CodeModel, FileType, RelocMode, Target, TargetMachine, TargetTriple};
+use llvm_sys::bit_reader::LLVMGetBitcodeModuleInContext2;
 use llvm_sys::core::*;
 use llvm_sys::prelude::*;
 use llvm_sys::{LLVMLinkage, LLVMVisibility};
@@ -137,9 +137,10 @@ fn write_part(
     keep: &(dyn Fn(&Path, &str) + Sync),
 ) -> Result<Written, String> {
     let context = Context::create();
-    let buffer = MemoryBuffer::create_from_memory_range_copy(bitcode, "program");
-    let module = Module::parse_bitcode_from_buffer(&buffer, &context)
-        .map_err(|error| format!("LLVM could not read the program back: {error}"))?;
+    // SAFETY: only this thread uses the context and the module, and
+    // `bitcode` outlives both.
+    let module = unsafe { read_part(bitcode, &context, part) }
+        .ok_or("LLVM could not read the program back")?;
     // SAFETY: the module is valid and only this thread uses it.
     unsafe { keep_part(module.as_mut_ptr(), part) };
     let code = module.write_bitcode_to_memory();
@@ -162,6 +163,49 @@ fn write_part(
         object,
         cached: Some(name),
     })
+}
+
+/// Whether function `name` is in part `part`.
+fn in_part(name: &[u8], part: usize) -> bool {
+    part != PARTS && part_of(name) == part
+}
+
+/// The module in `bitcode`, with the bodies of the functions of part `part`
+/// only: LLVM reads the others' names and types, not their code (reading
+/// all of it for every part took a fifth of the time spent on them).
+///
+/// # Safety
+/// `bitcode` must outlive the module.
+unsafe fn read_part<'ctx>(
+    bitcode: &[u8],
+    context: &'ctx Context,
+    part: usize,
+) -> Option<Module<'ctx>> {
+    unsafe {
+        let buffer = LLVMCreateMemoryBufferWithMemoryRange(
+            bitcode.as_ptr().cast(),
+            bitcode.len(),
+            c"program".as_ptr(),
+            0,
+        );
+        let mut module = std::ptr::null_mut();
+        // LLVM owns the buffer from here on.
+        if LLVMGetBitcodeModuleInContext2(context.as_ctx_ref(), buffer, &mut module) != 0 {
+            return None;
+        }
+        // A function pass manager reads a function's body before its passes
+        // run on it; this one has none.
+        let reader = LLVMCreateFunctionPassManagerForModule(module);
+        let mut function = LLVMGetFirstFunction(module);
+        while !function.is_null() {
+            if LLVMIsDeclaration(function) == 0 && in_part(&name_of(function), part) {
+                LLVMRunFunctionPassManager(reader, function);
+            }
+            function = LLVMGetNextFunction(function);
+        }
+        LLVMDisposePassManager(reader);
+        Some(Module::new(module))
+    }
 }
 
 /// The cache key of a part's object: what LLVM makes it from, and nothing
@@ -285,9 +329,8 @@ unsafe fn keep_part(module: LLVMModuleRef, part: usize) {
         let mut functions = Vec::new();
         let mut function = LLVMGetFirstFunction(module);
         while !function.is_null() {
-            if LLVMCountBasicBlocks(function) > 0
-                && (part == PARTS || part_of(&name_of(function)) != part)
-            {
+            // (A body not read counts as one: the function is no declaration.)
+            if LLVMIsDeclaration(function) == 0 && !in_part(&name_of(function), part) {
                 functions.push(function);
             }
             function = LLVMGetNextFunction(function);

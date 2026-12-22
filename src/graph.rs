@@ -39,6 +39,7 @@ use crate::types::{ClassId, Type};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::sync::Arc;
 
 /// What an effect acts on. Two effects on the same target run in source
 /// order; effects on different targets may run at the same time.
@@ -269,6 +270,16 @@ pub struct ProgramGraph {
     /// one later, in every copy of the function they are in, by span. Code
     /// generation may run them apart from the rest of their statement.
     pub pure_calls: HashSet<Span>,
+    /// What was found of every function, for [`build_split`].
+    settled: Settled,
+}
+
+/// The summaries of every copy of a program's functions, and who read each.
+#[derive(Default)]
+struct Settled {
+    summaries: HashMap<Instance, Arc<Summary>>,
+    /// A copy, or `None` for the top-level statements.
+    readers: HashMap<Instance, HashSet<Option<Instance>>>,
 }
 
 pub struct FunctionGraph {
@@ -458,8 +469,24 @@ pub fn build_or_kept(program: &Program, checked: &Checked) -> ProgramGraph {
 }
 
 pub fn build(program: &Program, checked: &Checked) -> ProgramGraph {
+    build_from(program, checked, Settled::default())
+}
+
+/// The graph of a program whose statements were split (codegen/split.rs),
+/// from the graph of the program as written: only the functions holding a
+/// split statement, and what depends on what they do, are analyzed again.
+/// [`ProgramGraph::pure_calls`], which only splitting reads, is left empty.
+pub fn build_split(program: &Program, checked: &Checked, written: ProgramGraph) -> ProgramGraph {
+    ProgramGraph {
+        pure_calls: HashSet::default(),
+        ..build_from(program, checked, written.settled)
+    }
+}
+
+fn build_from(program: &Program, checked: &Checked, settled: Settled) -> ProgramGraph {
     let mut analyzer = Analyzer::new(program, checked);
-    settle(&mut analyzer);
+    let readers = settle(&mut analyzer, settled);
+    analyzer.graphs = true;
 
     let mut functions = Vec::new();
     for key in analyzer.keys() {
@@ -492,6 +519,10 @@ pub fn build(program: &Program, checked: &Checked) -> ProgramGraph {
     ProgramGraph {
         functions,
         pure_calls,
+        settled: Settled {
+            summaries: std::mem::take(&mut analyzer.summaries),
+            readers,
+        },
     }
 }
 
@@ -502,17 +533,41 @@ pub fn build(program: &Program, checked: &Checked) -> ProgramGraph {
 /// and needed some 15 rounds. What a call returns is not guaranteed to
 /// settle; if it has not after many analyses, returned values are treated
 /// as unknown, which is always safe, and the rest settles.
-fn settle(analyzer: &mut Analyzer) {
+///
+/// `before` is what was found of the same program before its statements were
+/// split, or nothing: with it, only the functions with a split statement
+/// start in the queue. Returns who read each summary.
+fn settle(
+    analyzer: &mut Analyzer,
+    before: Settled,
+) -> HashMap<Instance, HashSet<Option<Instance>>> {
     use std::collections::VecDeque;
-    let mut queue: VecDeque<Instance> = analyzer
-        .keys()
-        .into_iter()
-        .map(|key| analyzer.generic_instance(key))
-        .collect();
+    let mut queue: VecDeque<Instance> = if before.summaries.is_empty() {
+        analyzer
+            .keys()
+            .into_iter()
+            .map(|key| analyzer.generic_instance(key))
+            .collect()
+    } else {
+        let split: HashSet<Key> = analyzer
+            .keys()
+            .into_iter()
+            .filter(|key| crate::codegen::split::has_gate(&analyzer.function(key).body))
+            .collect();
+        let mut changed: Vec<Instance> = before
+            .summaries
+            .keys()
+            .filter(|instance| split.contains(&instance.key))
+            .cloned()
+            .collect();
+        changed.sort();
+        changed.into()
+    };
+    analyzer.summaries = before.summaries;
     let mut queued: HashSet<Instance> = queue.iter().cloned().collect();
     let mut known: Vec<Instance> = queue.iter().cloned().collect();
     // Who read each copy's summary: a copy, or `None` for the top level.
-    let mut readers: HashMap<Instance, HashSet<Option<Instance>>> = HashMap::default();
+    let mut readers = before.readers;
     let mut script_stale = true;
     let mut analyses = 0usize;
     loop {
@@ -531,8 +586,10 @@ fn settle(analyzer: &mut Analyzer) {
                 let changed = analyzer
                     .summaries
                     .get(instance)
-                    .is_none_or(|before| *before != summary);
-                analyzer.summaries.insert(instance.clone(), summary);
+                    .is_none_or(|before| **before != summary);
+                analyzer
+                    .summaries
+                    .insert(instance.clone(), Arc::new(summary));
                 changed
             }
             None => {
@@ -580,6 +637,7 @@ fn settle(analyzer: &mut Analyzer) {
             "effect inference did not settle"
         );
     }
+    readers
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -590,7 +648,7 @@ enum Key {
 
 /// One copy of a function, for the classes its parameters are known to have,
 /// like the copies code generation makes. The generic copy knows nothing.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct Instance {
     key: Key,
     /// Per parameter (`self` first in methods).
@@ -623,9 +681,10 @@ struct Abstract {
     /// What calling or consuming it does: a function value or a generator.
     deferred: Targets,
     /// Known values of its fields.
-    fields: BTreeMap<String, Abstract>,
+    /// Shared: values are copied far more often than changed.
+    fields: Arc<BTreeMap<String, Abstract>>,
     /// What is known of every element, for a list.
-    element: Option<Box<Abstract>>,
+    element: Option<Arc<Abstract>>,
     /// The parameter (and fields) it comes from, for values the caller knows.
     origin: Option<Access>,
 }
@@ -663,9 +722,10 @@ impl Abstract {
                         .get(name)
                         .map(|other| (name.clone(), field.join(other)))
                 })
-                .collect(),
+                .collect::<BTreeMap<_, _>>()
+                .into(),
             element: match (&self.element, &other.element) {
-                (Some(first), Some(second)) => Some(Box::new(first.join(second))),
+                (Some(first), Some(second)) => Some(Arc::new(first.join(second))),
                 _ => None,
             },
             origin: if self.origin == other.origin {
@@ -679,20 +739,45 @@ impl Abstract {
     /// Forgets what lies deeper than `depth` fields or elements, so that
     /// summaries stay finite.
     fn truncate(mut self, depth: usize) -> Abstract {
+        if !self.deeper_than(depth) {
+            return self;
+        }
         if depth == 0 {
-            self.fields.clear();
+            self.fields = Arc::default();
             self.element = None;
         } else {
             self.fields = self
                 .fields
-                .into_iter()
-                .map(|(name, field)| (name, field.truncate(depth - 1)))
-                .collect();
+                .iter()
+                .map(|(name, field)| (name.clone(), field.clone().truncate(depth - 1)))
+                .collect::<BTreeMap<_, _>>()
+                .into();
             self.element = self
                 .element
-                .map(|element| Box::new(element.truncate(depth - 1)));
+                .map(|element| Arc::new((*element).clone().truncate(depth - 1)));
         }
         self
+    }
+
+    /// Whether anything is known deeper than `depth` fields or elements.
+    fn deeper_than(&self, depth: usize) -> bool {
+        if depth == 0 {
+            return !self.fields.is_empty() || self.element.is_some();
+        }
+        self.fields
+            .values()
+            .chain(self.element.as_deref())
+            .any(|inside| inside.deeper_than(depth - 1))
+    }
+
+    /// Whether some target it holds is `wanted`.
+    fn holds(&self, wanted: &impl Fn(&Target) -> bool) -> bool {
+        self.deferred.iter().any(wanted)
+            || self
+                .fields
+                .values()
+                .chain(self.element.as_deref())
+                .any(|inside| inside.holds(wanted))
     }
 
     fn skeleton(&self, depth: usize) -> Skeleton {
@@ -719,11 +804,12 @@ impl Abstract {
                 .fields
                 .iter()
                 .map(|(name, field)| (name.clone(), field.map_targets(map)))
-                .collect(),
+                .collect::<BTreeMap<_, _>>()
+                .into(),
             element: self
                 .element
                 .as_ref()
-                .map(|element| Box::new(element.map_targets(map))),
+                .map(|element| Arc::new(element.map_targets(map))),
             origin: self.origin.clone(),
         }
     }
@@ -846,7 +932,7 @@ struct Analyzer<'a> {
     classes: Vec<&'a Class>,
     class_names: HashMap<&'a str, ClassId>,
     script: Vec<&'a Statement>,
-    summaries: HashMap<Instance, Summary>,
+    summaries: HashMap<Instance, Arc<Summary>>,
     /// Copies asked for that have no summary yet.
     wanted: RefCell<HashSet<Instance>>,
     /// The copies whose summaries the body being analyzed read.
@@ -858,6 +944,12 @@ struct Analyzer<'a> {
     applying: RefCell<Vec<Instance>>,
     /// Set when returned values did not settle: they are then unknown.
     forget_returns: bool,
+    /// Whether the bodies' graphs are wanted: not while the summaries
+    /// settle, where only what each statement does counts.
+    graphs: bool,
+    /// The members of the types asked for, by the type's address (types
+    /// stay put in [`Checked`]).
+    members: RefCell<HashMap<*const Type, Option<Arc<crate::types::Members>>>>,
     // State of the body being analyzed.
     scopes: Vec<HashMap<String, Local>>,
     returns: Option<Abstract>,
@@ -889,6 +981,8 @@ impl<'a> Analyzer<'a> {
             reads: RefCell::new(HashSet::default()),
             applying: RefCell::new(Vec::new()),
             forget_returns: false,
+            graphs: false,
+            members: RefCell::new(HashMap::default()),
             scopes: Vec::new(),
             returns: None,
             statements: Vec::new(),
@@ -988,13 +1082,13 @@ impl<'a> Analyzer<'a> {
 
     /// The summary of a copy. A copy not analyzed yet acts on nothing for
     /// now, and is analyzed in the next round.
-    fn summary(&self, instance: Instance) -> Summary {
+    fn summary(&self, instance: Instance) -> Arc<Summary> {
         self.reads.borrow_mut().insert(instance.clone());
         match self.summaries.get(&instance) {
             Some(summary) => summary.clone(),
             None => {
                 self.wanted.borrow_mut().insert(instance);
-                Summary::default()
+                Arc::default()
             }
         }
     }
@@ -1082,6 +1176,14 @@ impl<'a> Analyzer<'a> {
             if let Some(parent) = self.statements.last_mut() {
                 parent.may_exit |= state.may_exit;
                 parent.guards |= state.guards;
+            }
+
+            if !self.graphs {
+                value.effects.extend(result.effects);
+                if last && matches!(statement, Statement::Expression(_)) {
+                    value.value = result.value;
+                }
+                continue;
             }
 
             let mut after: BTreeMap<usize, Vec<Reason>> = BTreeMap::new();
@@ -1383,7 +1485,7 @@ impl<'a> Analyzer<'a> {
                         None => result.value,
                     });
                 }
-                value.value.element = element.map(Box::new);
+                value.value.element = element.map(Arc::new);
             }
             ExpressionKind::Unary { operand, .. } => {
                 value.effects = self.expression(operand, true).effects;
@@ -1403,13 +1505,9 @@ impl<'a> Analyzer<'a> {
                             Some(Type::Class(class)) => Some(*class),
                             _ => None,
                         };
-                        value
-                            .value
-                            .fields
+                        Arc::make_mut(&mut value.value.fields)
                             .insert("first".to_string(), left_value.value);
-                        value
-                            .value
-                            .fields
+                        Arc::make_mut(&mut value.value.fields)
                             .insert("second".to_string(), right_value.value);
                     }
                     BinaryOperator::Equal | BinaryOperator::NotEqual => {
@@ -1787,7 +1885,7 @@ impl<'a> Analyzer<'a> {
         let object_value = self.expression(object, true);
         let object_type = self.type_of(object);
         let is_method = object_type
-            .and_then(|ty| self.checked.types.members(ty))
+            .and_then(|ty| self.members(ty))
             .is_some_and(|members| {
                 members.field(&field.name).is_none() && members.method(&field.name).is_some()
             });
@@ -1816,6 +1914,14 @@ impl<'a> Analyzer<'a> {
             effects: object_value.effects,
             value,
         }
+    }
+
+    fn members(&self, ty: &'a Type) -> Option<Arc<crate::types::Members>> {
+        self.members
+            .borrow_mut()
+            .entry(std::ptr::from_ref(ty))
+            .or_insert_with(|| self.checked.types.members(ty).map(Arc::new))
+            .clone()
     }
 
     fn class_named(&self, expression: &Expression) -> Option<ClassId> {
@@ -2289,8 +2395,7 @@ impl<'a> Analyzer<'a> {
                 };
                 for (field, slot) in fields.iter().zip(line_up(&fields, arguments)) {
                     if let Some(index) = slot {
-                        object
-                            .fields
+                        Arc::make_mut(&mut object.fields)
                             .insert(field.clone(), argument_values[index].clone());
                     }
                 }
@@ -2455,10 +2560,10 @@ impl<'a> Analyzer<'a> {
                                 // Changed through an exposed field: what that
                                 // field now holds is not followed.
                                 Some(exposed) => {
-                                    copy.fields.remove(&exposed);
+                                    Arc::make_mut(&mut copy.fields).remove(&exposed);
                                 }
                                 None => {
-                                    copy.fields
+                                    Arc::make_mut(&mut copy.fields)
                                         .insert(name.name.clone(), argument_value.clone());
                                 }
                             }
@@ -2466,13 +2571,13 @@ impl<'a> Analyzer<'a> {
                     }
                     if receiver.class.is_none() {
                         // Fields not changed stay tied to the original.
-                        copy.fields.clear();
+                        copy.fields = Arc::default();
                     }
                     value.value = copy.truncate(DEPTH);
                 }
                 _ => {
                     let is_field = object_type
-                        .and_then(|ty| self.checked.types.members(ty))
+                        .and_then(|ty| self.members(ty))
                         .is_some_and(|members| members.field(method).is_some());
                     if is_field {
                         // A field holding a function, called.
@@ -3024,11 +3129,12 @@ impl<'a> Analyzer<'a> {
                 .fields
                 .iter()
                 .map(|(name, field)| (name.clone(), self.substitute_value(field, call_site)))
-                .collect(),
+                .collect::<BTreeMap<_, _>>()
+                .into(),
             element: value
                 .element
                 .as_ref()
-                .map(|element| Box::new(self.substitute_value(element, call_site))),
+                .map(|element| Arc::new(self.substitute_value(element, call_site))),
             origin: None,
         }
     }
@@ -3093,7 +3199,8 @@ fn from_skeleton(skeleton: &Skeleton, origin: Access) -> Abstract {
             .fields
             .iter()
             .map(|(name, field)| (name.clone(), from_skeleton(field, origin.child(name))))
-            .collect(),
+            .collect::<BTreeMap<_, _>>()
+            .into(),
         element: None,
         origin: Some(origin),
     }
@@ -3177,7 +3284,7 @@ fn carries_effects(ty: &Type) -> bool {
 /// A list whose items are like `element`.
 fn list_of(element: Abstract) -> Abstract {
     Abstract {
-        element: Some(Box::new(element)),
+        element: Some(Arc::new(element)),
         ..Abstract::default()
     }
 }
@@ -3234,6 +3341,16 @@ fn is_unit_type(ty: &TypeExpression) -> bool {
 }
 
 fn forget_scope(value: Value, scope: &HashMap<String, Local>) -> Value {
+    // Most blocks act on no file or address named by a binding.
+    let named = |target: &Target| {
+        matches!(
+            target,
+            Target::File(FilePath::Local(_), _) | Target::Web(FilePath::Local(_), _)
+        )
+    };
+    if scope.is_empty() || !(value.effects.iter().any(named) || value.value.holds(&named)) {
+        return value;
+    }
     let forget = |targets: &Targets| -> Targets {
         targets
             .iter()

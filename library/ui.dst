@@ -5884,7 +5884,7 @@ private fun brightened(color: Color, amount: Float) -> Color {
 private fun styled<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Style {
     own = look_of(ui).style
     theme = scope.theme
-    start = match ui {
+    start: Style? = match ui {
         Ui.Layout { role: Role.Quote, .. } => Style(align = Align.Start, padding_x = 16, color = theme.muted, gap = 8)
         Ui.Layout { kind, role: Role.Cell, .. } => Style(
             align = Align.Start,
@@ -5899,19 +5899,15 @@ private fun styled<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Style {
             // Padding .5em 1em, unless the widget sets any.
             padded = own.padding ?? own.padding_x ?? own.padding_y
             em = pen.size
-            spaced = match padded {
-                none => Style(padding_x = whole(em, 16), padding_y = whole(em / 2.0, 8))
-                _ => Style()
-            }
-            spaced.merge(
-                Style(
-                    corner = theme.corner,
-                    background = theme.primary,
-                    color = theme.on_primary,
-                    align = Align.Center,
-                    justify = Justify.Center,
-                    underline = false,
-                ),
+            Style(
+                padding_x = padded? { none } else { whole(em, 16) },
+                padding_y = padded? { none } else { whole(em / 2.0, 8) },
+                corner = theme.corner,
+                background = theme.primary,
+                color = theme.on_primary,
+                align = Align.Center,
+                justify = Justify.Center,
+                underline = false,
             )
         }
         Ui.Link { to, .. } => Style(color = theme.primary, underline = true, align = Align.Center)
@@ -5933,18 +5929,19 @@ private fun styled<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Style {
                 padding_x = whole(pen.size * 0.75, 12),
                 padding_y = whole(pen.size * 0.5, 8),
             )
-            _ => Style()
+            _ => none
         }
-        _ => Style()
+        _ => none
     }
-    plain = start.merge(own)
+    // Most widgets start from nothing: their style is their own.
+    plain = start? { start.merge(own) } else { own }
     narrow = if scope.window.width < theme.narrow.to_float() {
-        plain.merge(own.narrow ?? Style())
+        laid_over(plain, own.narrow)
     } else {
         plain
     }
     wide = if scope.window.width >= theme.wide.to_float() {
-        narrow.merge(own.wide ?? Style())
+        laid_over(narrow, own.wide)
     } else {
         narrow
     }
@@ -5952,9 +5949,31 @@ private fun styled<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Style {
         Ui.Press { enabled, .. } => if enabled {
             wide
         } else {
-            wide.merge(Style(opacity = 0.5)).merge(own.disabled ?? Style())
+            laid_over(wide.merge(Style(opacity = 0.5)), own.disabled)
         }
         _ => wide
+    }
+}
+
+// `under` with `over` laid over it, when there is one.
+private fun laid_over(under: Style, over: Style?) -> Style {
+    over? { under.merge(over) } else { under }
+}
+
+// The style that says how a widget shares its parent's room: only its
+// `grow`, `fill_width` and `fill_height` are to be read. A widget's own
+// style has them as they are, unless it changes with the window's width or
+// is disabled, or is a block of code, which fills its row.
+private fun room_style<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Style {
+    own = look_of(ui).style
+    code = match ui {
+        Ui.Words { role: Role.Code, .. } => true
+        _ => false
+    }
+    if code || is_set(own.narrow) || is_set(own.wide) || is_set(own.disabled) {
+        styled(ui, pen, scope)
+    } else {
+        own
     }
 }
 
@@ -6062,12 +6081,12 @@ private class Placed<M> {
 // A style with its narrow or wide part laid over it, for the window's width.
 private fun at_width(style: Style, scope: Scope) -> Style {
     narrow = if scope.window.width < scope.theme.narrow.to_float() {
-        style.merge(style.narrow ?? Style())
+        laid_over(style, style.narrow)
     } else {
         style
     }
     if scope.window.width >= scope.theme.wide.to_float() {
-        narrow.merge(style.wide ?? Style())
+        laid_over(narrow, style.wide)
     } else {
         narrow
     }
@@ -6368,7 +6387,7 @@ private fun gap_of<M>(ui: Ui<M>, style: Style, pen: Pen) -> Float {
 private fun grow_of<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Int {
     match ui {
         Ui.Space { grow, look } => look.style.grow ?? grow
-        _ => styled(ui, pen, scope).grow ?? 0
+        _ => room_style(ui, pen, scope).grow ?? 0
     }
 }
 
@@ -7116,7 +7135,7 @@ private fun laid_items<M>(
         Kind.Stack => {
             fun one(entry: Pair<String, Ui<M>>) -> Laid<M> {
                 child = entry.second
-                child_style = styled(child, pen, scope)
+                child_style = room_style(child, pen, scope)
                 size = measure(child, pen, scope, entry.first, width)
                 w = if child_style.fill_width ?? false || align == Align.Stretch {
                     width
@@ -7255,7 +7274,7 @@ private fun column_items<M>(
             none => found
             entry => {
                 child = entry.second
-                child_style = styled(child, pen, scope)
+                child_style = room_style(child, pen, scope)
                 size = sizes.get(index) ?? Size(0.0, 0.0)
                 grow = growth.get(index) ?? 0
                 extra = if total_growth > 0 {
@@ -7344,7 +7363,7 @@ private fun row_items<M>(
             none => found
             entry => {
                 child = entry.second
-                child_style = styled(child, pen, scope)
+                child_style = room_style(child, pen, scope)
                 size = sizes.get(index) ?? Size(0.0, 0.0)
                 grow = growth.get(index) ?? 0
                 w = if grow > 0 {
@@ -7413,7 +7432,7 @@ private fun row_lines<M>(
         fun grow_of(each: Int) -> Int {
             match entries.get(each) {
                 none => 0
-                entry => (styled(entry.second, pen, scope).grow ?? 0).maximum(0)
+                entry => (room_style(entry.second, pen, scope).grow ?? 0).maximum(0)
             }
         }
         fun sized_at(each: Int) -> Size {

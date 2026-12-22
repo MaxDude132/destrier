@@ -90,6 +90,81 @@ pub struct Report {
     pub moved: usize,
     /// Of those, the ones counted by a plain local instead of the runtime.
     pub local: usize,
+    /// The functions they are in.
+    changed: HashSet<LLVMValueRef>,
+}
+
+/// Marks the functions [`set_others_aside`] set aside.
+const ASIDE: &CStr = c"destrier-aside";
+
+/// Makes the passes run next ([`CLEANUP`]) leave alone the functions where
+/// no object moved, which they would only read through: `optnone`, until
+/// [`take_others_back`].
+///
+/// # Safety
+/// `module` must be the module of `report`, unchanged since, not used by
+/// anything else meanwhile.
+pub unsafe fn set_others_aside(module: LLVMModuleRef, report: &Report) {
+    unsafe {
+        let context = LLVMGetModuleContext(module);
+        let mut function = LLVMGetFirstFunction(module);
+        while !function.is_null() {
+            if LLVMCountBasicBlocks(function) > 0
+                && !report.changed.contains(&function)
+                && !has_attribute(function, b"alwaysinline")
+                && !has_attribute(function, b"noinline")
+            {
+                for name in [&b"optnone"[..], b"noinline"] {
+                    let attribute = LLVMCreateEnumAttribute(context, attribute_kind(name), 0);
+                    LLVMAddAttributeAtIndex(
+                        function,
+                        llvm_sys::LLVMAttributeFunctionIndex,
+                        attribute,
+                    );
+                }
+                LLVMAddTargetDependentFunctionAttr(function, ASIDE.as_ptr(), c"".as_ptr());
+            }
+            function = LLVMGetNextFunction(function);
+        }
+    }
+}
+
+/// Undoes [`set_others_aside`].
+///
+/// # Safety
+/// `module` must be a valid module, not used by anything else meanwhile.
+pub unsafe fn take_others_back(module: LLVMModuleRef) {
+    unsafe {
+        let mut function = LLVMGetFirstFunction(module);
+        while !function.is_null() {
+            let (index, length) = (llvm_sys::LLVMAttributeFunctionIndex, ASIDE.count_bytes());
+            let marked =
+                LLVMGetStringAttributeAtIndex(function, index, ASIDE.as_ptr(), length as u32);
+            if !marked.is_null() {
+                for name in [&b"optnone"[..], b"noinline"] {
+                    LLVMRemoveEnumAttributeAtIndex(function, index, attribute_kind(name));
+                }
+                LLVMRemoveStringAttributeAtIndex(function, index, ASIDE.as_ptr(), length as u32);
+            }
+            function = LLVMGetNextFunction(function);
+        }
+    }
+}
+
+fn attribute_kind(name: &[u8]) -> u32 {
+    // SAFETY: LLVM reads the name's bytes and length.
+    unsafe { LLVMGetEnumAttributeKindForName(name.as_ptr().cast(), name.len()) }
+}
+
+unsafe fn has_attribute(function: LLVMValueRef, name: &[u8]) -> bool {
+    unsafe {
+        !LLVMGetEnumAttributeAtIndex(
+            function,
+            llvm_sys::LLVMAttributeFunctionIndex,
+            attribute_kind(name),
+        )
+        .is_null()
+    }
 }
 
 /// Puts objects that cannot outlive their function on the stack.
@@ -141,6 +216,7 @@ pub unsafe fn stack_allocate(module: LLVMModuleRef) -> Report {
                 report.local += 1;
             }
             erase(moved);
+            report.changed.insert(function);
             report.moved += 1;
         }
     }
