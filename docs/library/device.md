@@ -69,7 +69,48 @@ App(first, view, update, run = [load_secret("token", Msg.Loaded)]).start()
 | A page | The browser's share sheet (`navigator.share`: Safari, Chrome on Android, Windows and ChromeOS) in answer to a click or a tap, with the files when the browser can share them; else `text` is copied to the clipboard |
 | The desktop | `text` is copied to the clipboard |
 
-There is no answer: the system does not tell apps whether something was shared.
+Whether the person then sent it is not known, but `share(..., done = Msg.Shared)` sends what happened, a `Shared` of the `device` module, so that a page can say "Link copied":
+
+| `Shared` | |
+| --- | --- |
+| `Opened` | The share sheet opened, with all of it |
+| `TextOnly` | The share sheet opened with the text alone: it takes no such files |
+| `Copied` | There is no share sheet: the text is on the clipboard |
+| `Unavailable` | Nothing happened: there is no share sheet and no text to copy, or the browser refused, as it does without a click or a tap |
+
+`can_share_files(done = Msg.CanShare)` asks first whether files can be shared here (`true` on phones, and in browsers whose share sheet takes them), to show a "Share" button or a "Download" one, which `save_file` answers. `copy_text(text, done)` puts text on the clipboard and sends `true`, or `false` when the browser refuses (`copy` in a `graphics` app).
+
+```destrier check
+from ui import App, Ui, Step, column, text, button, share, copy_text
+from device import Shared
+
+enum Msg {
+    Share
+    Copy
+    Sent { what: Shared }
+    Copied { done: Bool }
+}
+
+fun view(news: String) -> Ui<Msg> {
+    column(gap = 8) {
+        button("Share", on_click = Msg.Share)
+        button("Copy the link", on_click = Msg.Copy)
+        text(news)
+    }
+}
+
+fun update(news: String, message: Msg) -> Step<String, Msg> {
+    link = "https://example.com/song"
+    match message {
+        Msg.Share => Step(news, [share(text = link, done = Msg.Sent)])
+        Msg.Copy => Step(news, [copy_text(link, done = Msg.Copied)])
+        Msg.Sent { what } => Step(if what == Shared.Copied { "Link copied" } else { "" })
+        Msg.Copied { done } => Step(if done { "Link copied" } else { "The browser did not allow it" })
+    }
+}
+
+App("", view, update)
+```
 
 ## Secrets
 

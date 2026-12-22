@@ -94,7 +94,7 @@ Inputs are kept in the state, as everything else is: `value` comes from the stat
 | `text_field(value, on_change, label, placeholder, kind, on_submit, error, max_length)` | A line of text. `kind` is `FieldKind.Text`, `Password` (shown as dots), `Email`, `Number`, `Search`, `Url` or `Phone`; `on_submit` is sent on Enter; `error` shows under it in the theme's error color; no more than `max_length` characters can be typed | `label` around `input` |
 | `text_area(value, on_change, label, placeholder, lines = 4, error)` | Several lines of text; Enter starts a line | `label` around `textarea` |
 | `checkbox(checked, on_change, label)` | A box to tick; `on_change` gets the new `Bool` | `label` around `input type="checkbox"` |
-| `choice(selected, options, on_change, label, names)` | One of `options`, as round buttons; `names` maps an option to the text shown for it | `fieldset` of `input type="radio"` |
+| `choice(selected, options, on_change, label, names, look)` | One of `options`, as round buttons, or as a row of buttons with `look = ChoiceLook.Buttons`; `names` maps an option to the text shown for it | `fieldset` of `input type="radio"` |
 | `slider(value, on_change, minimum = 0, maximum = 100, step = 1, label)` | A number set by dragging or with the arrow keys; `on_change` gets the `Float` | `input type="range"` |
 
 ```destrier check
@@ -137,6 +137,34 @@ fun update(form: Signup, message: Msg) -> Step<Signup, Msg> {
 }
 
 App(Signup(), view, update)
+```
+
+With `look = ChoiceLook.Buttons`, a choice is a row of buttons, the chosen one filled in, going on to a next line when they do not fit. `option_style` changes its buttons, and `chosen_style` the chosen one besides. For a keyboard and a screen reader it is the same group as with round buttons:
+
+```destrier check
+from ui import App, Ui, Step, Style, ChoiceLook, choice
+
+fun chosen(part: String) -> String {
+    part
+}
+
+fun view(part: String) -> Ui<String> {
+    choice(
+        part,
+        ["Verse", "Chorus", "Bridge"],
+        on_change = chosen,
+        label = "Part",
+        look = ChoiceLook.Buttons,
+        option_style = Style(corner = 999),
+        chosen_style = Style(bold = true),
+    )
+}
+
+fun update(part: String, message: String) -> Step<String, String> {
+    Step(message)
+}
+
+App("Verse", view, update)
 ```
 
 On the desktop the inputs are drawn by Destrier and work as text boxes do elsewhere: a click puts the caret, Tab and Shift+Tab move the focus from input to input (and to buttons and links, which Enter and Space then press), Escape lets go of it. In a text field the arrows, Home and End move the caret (with Shift they select), Backspace and Delete erase, letters come as the keyboard layout makes them (accents and capitals included), and Ctrl+A, Ctrl+C, Ctrl+X and Ctrl+V (Command on a Mac) select all, copy, cut and paste with the system clipboard. The arrows also move a focused slider or choice.
@@ -218,8 +246,53 @@ App(Files(), view, update)
 | `rich_text { "Read " span("this", bold = true) ... }` | A paragraph in pieces that look different: `span(text, bold, italic, code, strike, link)`; a string is a plain piece | `p` with `strong`, `em`, `code`, `s`, `a` |
 | `markdown(text)` | Markdown shown with widgets: headings, paragraphs, bold, italic, code, links, lists, quotations, code blocks, rules and images on their own line. HTML in it is shown as text, so Markdown from anyone is safe to show | the matching elements |
 | `drawing(scene, width, height)` | A [graphics](graphics.md) scene: shapes, sprites, text, 3D, their messages sent to the app, with its own [frames, keys and pointers](graphics.md#drawings-among-widgets) | `canvas` |
+| `fitted_drawing(scene, height)` | A drawing as wide as its place: `scene` is a function making the scene for the `Size` it has (see below) | `canvas` |
 | `video(source, description)`, `audio(source)` | A video or a sound with the browser's controls (in a window, Destrier's: play and pause, a track to click, the time; see below) | `video`, `audio` |
 | `on_target(web = ..., other = ...)` | Raw HTML on the web, a widget everywhere else | the HTML as written |
+
+A `drawing` has the size it is given. `fitted_drawing(scene, height)` takes all the width there is, and calls `scene(size)` with the `Size` it got, again when that changes: a score puts more bars on a line where there is room. It is `height(width)` high, or as high as its style says (`height`, `grow`); 150 pixels without either:
+
+```destrier check
+from ui import App, Ui, Step, fitted_drawing
+from graphics import Scene, Size, scene, rectangle, Color
+
+// Sixteen bars, four on a line where they fit, else two.
+fun per_line(width: Float) -> Int {
+    if width >= 480.0 { 4 } else { 2 }
+}
+
+fun high(width: Float) -> Float {
+    16.0 / per_line(width).to_float() * 40.0
+}
+
+fun bars(size: Size) -> Scene<Int> {
+    each = per_line(size.width)
+    wide = size.width / each.to_float()
+    scene {
+        for bar in 0..16 {
+            rectangle(
+                x = (bar % each.maximum(1)).to_float() * wide,
+                y = (bar / each.maximum(1)).to_float() * 40.0,
+                width = wide - 2.0,
+                height = 38.0,
+                fill = Color.hex("#dbe4ff"),
+            )
+        }
+    }
+}
+
+fun view(state: Int) -> Ui<Int> {
+    fitted_drawing(bars, height = high)
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(message)
+}
+
+App(0, view, update)
+```
+
+A page draws a drawing again only when its scene changed, and not while it is hidden.
 
 Raw HTML and CSS exist only for the web, so they go through `on_target`, which also takes what to show on the other targets: a program always builds and shows something everywhere. `web_html(markup, tag = "div", css = "")` is HTML written as is (never put text from users in it: use `text` or `markdown` for that), and `web_style(css)` adds rules to the page's stylesheet. Neither is a widget, so neither can be used anywhere else.
 
@@ -275,6 +348,8 @@ A `Style` sets how a widget looks and takes room. Every field is optional: a sty
 | `saturation`, `accent` | How colorful the widget and all inside it are (1.0 as they are, 0.0 grey), and the color `theme().accent` stands for inside it |
 | `hover`, `pressed`, `focused`, `disabled` | Styles laid over this one in those states |
 | `columns`, `min_column` | A grid's number of columns, or as many columns at least `min_column` pixels wide as fit |
+| `window_height` | A share of the window's height (1.0 is all of it), whatever the widget holds; on a phone, what the browser's bars leave of it |
+| `short` | A style laid over this one, and over `narrow` and `wide`, in windows lower than the theme's `short` height (500): a phone held sideways |
 | `narrow`, `wide` | Styles laid over this one on screens narrower than the theme's `narrow` width (600) or at least its `wide` width (1,024) |
 | `shift_x`, `shift_y`, `scale`, `rotate` | The widget drawn moved by so many pixels, scaled (1.0 as it is) and turned by so many degrees clockwise around its middle, without changing the room it takes or moving the widgets around it |
 | `transition`, `appear`, `animation` | How it changes look, the look it starts from when it shows, and a look it goes to and back, over and over; see [Animations](#animations) |
@@ -391,7 +466,7 @@ A page keeps no style sheet of its own for its widgets: they carry no class name
 
 ## Themes
 
-A `Theme` holds the colors, font and shapes every widget starts from: `primary` and `on_primary` (buttons, links), `surface` and `on_surface` (the page and its text), `muted`, `outline`, `error`, `font`, `size`, `corner`, and the `narrow` and `wide` widths. Give one to the app, and another for dark mode:
+A `Theme` holds the colors, font and shapes every widget starts from: `primary` and `on_primary` (buttons, links), `surface` and `on_surface` (the page and its text), `muted`, `outline`, `error`, `font`, `size`, `corner`, the `narrow` and `wide` widths and the `short` height. Give one to the app, and another for dark mode:
 
 ```destrier check
 from ui import App, Ui, Step, Theme, Color, theme, column, text
@@ -418,6 +493,26 @@ App(State(), view, update, theme = Theme(primary = Color.hex("#7048e8")), dark_t
 ```
 
 `theme()` gives the colors of the theme in use, whichever it is: `theme().primary` is the light theme's primary color in light mode and the dark theme's in dark mode, without a new view. A color written out (`Color.hex("#7048e8")`) stays that color.
+
+### A font of the app's own
+
+A theme's `fonts` are font files the app brings, in a page and in a window: `Font(family, source, weight = 400, italic = false)`, its bytes usually embedded with `asset`. The theme's `font`, or a style's, then names the family:
+
+```destrier check
+from ui import Font, Theme
+
+// The bytes of `asset("fonts/familjen.ttf")` and `asset("fonts/familjen-bold.ttf")`.
+fun branded(plain: Bytes, bold: Bytes) -> Theme {
+    Theme(
+        font = "Familjen Grotesk",
+        fonts = [Font("Familjen Grotesk", plain), Font("Familjen Grotesk", bold, weight = 700)],
+    )
+}
+```
+
+A weight or an italic without a file of its own is drawn from the nearest. TrueType and OpenType files (`.ttf`, `.otf`) work everywhere; a page takes `.woff2` too, which a window can't read.
+
+### The accent
 
 `theme().accent` is the theme's `accent` (its primary color when it sets none), or the color a widget holding it sets with its style's `accent`. One color set on a card reaches every part of it that asks for `theme().accent`, as a CSS variable would, without being passed to each piece:
 

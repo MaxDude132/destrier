@@ -2345,3 +2345,50 @@ Build step 5 (the thread pool) needed these.
     - **Measured** on a cloud machine with 4 cores, for the counter of the issue: `.wasm` from 874 KB to 393 KB (130 KB compressed; 378 KB as elements on 1.1.0), first build from 11.9 s to 6.9 s (7.1 s), an edit 2.2 s. The site of the issue was not measured.
     - **Not done:** a page that draws still gets the whole engine.
     - **Tests:** `tests/cases/run/unmade_variants.dst`, `a_page_without_drawings_leaves_the_engine_out` in `tests/browser.rs`.
+
+320. **Five smaller language gaps (issues #365, #372, #373, #383 and #385).** Built on 2026-12-22:
+    - **Dividing by a constant or a value kept away from zero cannot fail.** `/` and `%` on `Int`s give a plain `Int` when the divisor works out to a number other than zero (`2 * steps_per_beat()`, with functions item 281 writes as literals), or is `x.maximum(n)` with `n` above zero, or `x.minimum(n)` with `n` under zero. Rejected: following ranges through bindings and conditions, which would make whether a line can fail depend on lines far from it.
+    - **A function or a method with default parameters can be passed as a function** (`map(String.to_int)`, `map(add)` with `fun add(value: Int, more: Int = 10)`). It is called with the parameters the place gives, and the others take their defaults, worked out at each call.
+    - **`fold([], f)`** takes the list's type from `f`, in code generation as in `dst check`.
+    - **`+` between lists of one variant and of several** gives a list of the enum.
+    - **Branches giving `Mode.Minor?` and `Mode` give `Mode?`**, as `Mode.Minor` and `Mode` give `Mode`.
+    - **Tests:** `shorter_functions.dst`, `variant_list_join.dst`, `enum_branches_optional.dst` in `tests/cases/run`.
+
+321. **Headings in a command line's help (issue #366).** Built on 2026-12-22. `option("C", heading = "Details")` starts a group with that option, which goes on to the next heading. It follows what Maxime decided for short names (item 301): an explicit parameter in the class. Options before the first heading stay under `Options:`, and `--help` is in the first group. Test: `tests/cases/run/cli_help.dst`.
+
+322. **Widgets: a row of choices, the window's height, own fonts (issues #364, #367, #368, #371, #381 and #387).** Built on 2026-12-22:
+    - **`choice(..., look = ChoiceLook.Buttons)`** is a row of buttons, the chosen one filled in, with `option_style` and `chosen_style`. It is `choice` and not a new widget, since what it asks, the keys and what a screen reader says are the same.
+    - **`Style.window_height`** is a share of the window's height (`dvh` in a page), and **`Style.short`** a style for windows lower than `Theme.short` (500), beside `narrow` and `wide`.
+    - **`Theme.fonts`** lists `Font(family, source, weight, italic)`, used by pages (`FontFace`) and windows. The bytes are given, not a URL, so both targets draw the same letters.
+    - **A grid takes `columns` from its style**, which it ignored.
+    - **A widget given back its handler answers once**: the page added a second listener.
+    - **In a list block, what a `for` goes through and what an `if` or a `match` asks about are not items**: their strings stay strings. A `for` with several items in its body also turns its strings into widgets, as an `if` did.
+    - Rich text in a window left out the space between two pieces.
+    - **Tests:** `ui_newer_styles.dst`, `ui_block_conditions.dst`, `ui_rich.dst` in `tests/cases/run`, `a_button_given_back_its_handler_answers_once` in `tests/browser.rs`.
+
+323. **Drawings that fit their place, and are drawn only when needed (issue #370).** Built on 2026-12-22:
+    - **`fitted_drawing(scene, height)`**: `scene` is a function of the `Size` the drawing got, `height` a function of its width. It is a widget apart from `drawing`, whose scene is a value; `graphics.fitted_canvas` is the same for HTML pages.
+    - **A page draws a drawing again only when its scene is another one** (the bytes for the engine are compared by their hash) or its size changed, and not while it is hidden; it is drawn when it shows again.
+    - `hidden`, `tooltip` and `label` had no effect on a drawing in a page.
+    - **Tests:** `tests/cases/run/ui_fitted_drawing.dst`; resizing, clicks, and hidden and unchanged drawings were tried in Chromium.
+
+324. **A window lays itself out once for each event (issue #380).** Built on 2026-12-22. Each event laid the whole app out several times: for the pointer, the focus, the animations and the drawing. The layout made for a view is now kept while the same view is shown (`ui_kept`), and a text's size is measured once (4,096 are remembered). An update of a page of 200 rows went from 8 ms to 3 ms. Still to do: laying out only what changed.
+
+325. **Pages: their own address, what sharing did, the clipboard, line breaks in addresses (issues #374, #375 and #388).** Built on 2026-12-22:
+    - **`Location.origin`** is the page's address without a path. `url()` stays the path and what follows it, which `go` and `replace` take.
+    - **`share(..., done)`** sends a `device.Shared` (`Opened`, `TextOnly`, `Copied`, `Unavailable`), **`can_share_files(done)`** says whether files can be sent, and **`copy_text(text, done)`** puts text on the clipboard. Whether the person sent it is not told, since not every system says so.
+    - **Control characters are encoded** in `Location.url()`, `url_for` and `url_part` (`%0A`), and `url_decode` decodes every code, not only those Destrier writes.
+    - **Tests:** `ui_shared.dst` and `url_controls.dst` in `tests/cases/run`; sharing was tried in Chromium with four kinds of share sheets.
+
+326. **Samples as a FLAC file, and sound on a silent iPhone (issues #376 and #377).** Built on 2026-12-22:
+    - **`encode(samples, rate, channels, format)`** gives a FLAC or a WAV file of 16 bits a sample. FLAC because it needs no patent, no library and loses nothing: its encoder is 300 lines of C (fixed predictors, Rice codes in parts, middle and side), within 8% of the size of `flac -8` on the tones tried. Not done: a lossy format (Ogg Vorbis, Opus, MP3), whose encoders are large libraries; `play` reading FLAC.
+    - **`sound_role(SoundRole.Playback)`** is a command that the app gives, rather than what every app is: an app whose sounds are an extra should stay silent when the phone is. In a page it sets `navigator.audioSession.type`; in an app, SDL's audio category.
+    - **Tests:** `sound_encode.dst`, whose FLAC files were decoded with the reference decoder, sample for sample; `sound_commands.dst`. Not tried on an iPhone.
+
+327. **Served files: compressed, a 304 when unchanged, `cache_control` (issue #378).** Built on 2026-12-22, for `files` and `frontend`:
+    - **Packed ahead, not by the server**: a `.gz` beside a file is sent to those who take gzip. `dst build --target web` and a server with a `frontend` pack the page's program, script and HTML: 418 KB become 136 KB. Rejected: compressing each answer, which costs every request what one build can do.
+    - **`etag` and 304** on every file, `cache-control: no-cache` by default, and `Server(cache_control = Map("/assets" -> "public, max-age=31536000, immutable"))` by path.
+    - **Middleware is still not called for files**: they are answered by the event loop, before any handler's thread. The documentation says so.
+    - **Test:** `files_are_compressed_and_not_sent_again_unchanged` in `tests/server.rs`.
+
+328. **Homebrew's SDL3 and wgpu-native are found on a Mac (issue #379).** Built on 2026-12-22. macOS does not look in `/opt/homebrew/lib` by itself, so a program looks there, and in `/usr/local/lib`, after its own folder and those of `DESTRIER_GRAPHICS_LIBRARIES`; the message for a missing library names the `brew install` to run.

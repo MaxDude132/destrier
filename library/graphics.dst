@@ -3525,9 +3525,11 @@ private fun served<S, M>(test: AppTest<S, M>) -> AppTest<S, M> {
                     copied
                 }
             }
-            // As on the desktop: no share sheet, the text is copied.
+            // As on the desktop: no share sheet, the text is copied. The
+            // command stays in `run`, for what was shared.
             Command.Share { text, done, .. } => {
-                copied = if text == "" { sofar } else { sofar.with(clipboard = text) }
+                asked = sofar.with(run = sofar.run.append(command))
+                copied = if text == "" { asked } else { asked.with(clipboard = text) }
                 what = if text == "" { Shared.Unavailable } else { Shared.Copied }
                 done? {
                     step = settle(copied.app, Step(copied.state, [Command.Send(done(what))]))

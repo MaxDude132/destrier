@@ -140,6 +140,38 @@ Options:
   -h, --help                Shows this help
 ```
 
+## Headings
+
+`option(default, short, heading)` with a `heading` starts a group of the help: the option and those declared after it are listed under it, until the next heading. Options before the first heading are under `Options`.
+
+```destrier
+from cli import parse_arguments, option
+
+class Options {
+    // The tonic.
+    key: String = option("C", heading = "Music")
+    // Beats per minute.
+    tempo: Int = 120
+    // Where the file goes.
+    output: String = option("song.mid", heading = "Files")
+}
+
+match parse_arguments<Options>(["--help"]) {
+    Failure(problem) => print(problem)
+    options => print("no help")
+}
+```
+
+```text output
+Music:
+  -k, --key <text>      The tonic. (default: C)
+  -t, --tempo <number>  Beats per minute. (default: 120)
+  -h, --help            Shows this help
+
+Files:
+  -o, --output <text>   Where the file goes. (default: song.mid)
+```
+
 ## `ArgumentError`
 
 | Member | Type | |
