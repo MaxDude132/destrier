@@ -430,6 +430,7 @@ static Adapter1 web_request_adapter;
 static DestrierTlsServer *web_tls;
 static int web_stop[2] = {-1, -1};
 static WebFields web_mounts;   // alternating: path, folder
+static WebFields web_caches;   // alternating: path, `cache-control`
 static WebFields web_sockets;  // websocket paths, by index
 static size_t web_body_limit = WEB_BODY_LIMIT;
 
@@ -2717,6 +2718,158 @@ static const char *web_media_type(const char *path) {
     return "application/octet-stream";
 }
 
+// While a page's route is answered: the answer depends on the request's
+// `Accept` (see web_page_route), which its `vary` then says.
+static _Thread_local bool web_vary_accept = false;
+
+// ----- Files: caches and compression ---------------------------------------------------
+
+// A file about to be sent.
+typedef struct WebFile {
+    const char *media;
+    int status;  // 304 once the client is known to have it
+    long long length;
+    char tag[64];       // its `etag`, without the quotes
+    char modified[64];  // `last-modified`; empty for none
+    bool packed;        // sent compressed (gzip)
+    bool varies;        // whether it is sent compressed depends on the client
+    bool guarded;       // the browser takes it for what its name says
+    bool picture;       // it runs no script
+} WebFile;
+
+// Whether the client takes gzip (`accept-encoding`).
+static bool web_accepts_gzip(WebRequest *request) {
+    const char *at = web_header(request, "accept-encoding");
+    while (at != NULL && *at != '\0') {
+        while (*at == ' ' || *at == '\t' || *at == ',') {
+            at++;
+        }
+        size_t length = strcspn(at, ",; \t");
+        size_t whole = strcspn(at, ",");
+        if (length == 4 && strncasecmp(at, "gzip", 4) == 0) {
+            // `gzip;q=0` refuses it.
+            for (size_t index = length; index + 1 < whole; index++) {
+                if ((at[index] == 'q' || at[index] == 'Q') && at[index + 1] == '=') {
+                    size_t digits = strspn(at + index + 2, "0. ");
+                    return index + 2 + digits < whole;
+                }
+            }
+            return true;
+        }
+        at += whole;
+    }
+    return false;
+}
+
+// Whether the client has the file: its `if-none-match` names `tag`, or,
+// without one, its `if-modified-since` is the date it was given.
+static bool web_has_file(WebRequest *request, const char *tag, const char *modified) {
+    const char *at = web_header(request, "if-none-match");
+    if (at == NULL) {
+        const char *since = web_header(request, "if-modified-since");
+        return since != NULL && modified[0] != '\0' && strcmp(since, modified) == 0;
+    }
+    size_t length = strlen(tag);
+    while (*at != '\0') {
+        while (*at == ' ' || *at == '\t' || *at == ',') {
+            at++;
+        }
+        if (*at == '*') {
+            return true;
+        }
+        if (strncmp(at, "W/", 2) == 0) {
+            at += 2;
+        }
+        if (*at == '"' && strncmp(at + 1, tag, length) == 0 && at[1 + length] == '"') {
+            return true;
+        }
+        at += strcspn(at, ",");
+    }
+    return false;
+}
+
+// What `Server(cache_control = ...)` says of `path`: the longest path of its
+// that fits.
+static const char *web_cache_rule(const char *path) {
+    const char *rule = "no-cache";
+    size_t best = 0;
+    for (size_t index = 0; index + 1 < web_caches.count; index += 2) {
+        const char *prefix = web_caches.items[index];
+        size_t length = strlen(prefix);
+        while (length > 0 && prefix[length - 1] == '/') {
+            length--;
+        }
+        if (strncmp(path, prefix, length) == 0 && (path[length] == '/' || path[length] == '\0') &&
+            length >= best) {
+            best = length;
+            rule = web_caches.items[index + 1];
+        }
+    }
+    return rule;
+}
+
+// Sends the head of `file`: a 304 (setting its status) when the client has
+// it. Whether it was sent.
+static bool web_send_file_head(WebConnection *connection, WebRequest *request, WebFile *file,
+                               bool keep_alive) {
+    if (file->packed) {
+        // Another tag: a cache tells the two apart.
+        snprintf(file->tag + strlen(file->tag), sizeof file->tag - strlen(file->tag), "-gzip");
+    }
+    if (file->status == 200 && web_has_file(request, file->tag, file->modified)) {
+        file->status = 304;
+    }
+    WebText head = {0};
+    web_add_format(&head, "HTTP/1.1 %d %s\r\n", file->status, file->status == 200 ? "OK"
+                                                       : file->status == 304 ? "Not Modified"
+                                                                             : "Not Found");
+    if (file->status != 304) {
+        web_add_format(&head, "content-type: %s\r\ncontent-length: %lld\r\n", file->media,
+                       file->length);
+        if (file->packed) {
+            web_add_c(&head, "content-encoding: gzip\r\n");
+        }
+    }
+    if (file->status == 200 || file->status == 304) {
+        web_add_format(&head, "etag: \"%s\"\r\n", file->tag);
+    }
+    const char *rule = web_cache_rule(request->path);
+    web_add_header(&head, "cache-control", 13, rule, strlen(rule));
+    if (file->modified[0] != '\0') {
+        web_add_format(&head, "last-modified: %s\r\n", file->modified);
+    }
+    if (web_vary_accept || file->varies) {
+        web_add_format(&head, "vary: %s%s%s\r\n", web_vary_accept ? "accept" : "",
+                       web_vary_accept && file->varies ? ", " : "",
+                       file->varies ? "accept-encoding" : "");
+    }
+    if (file->guarded) {
+        // A browser takes a served file for what its name says.
+        web_add_c(&head, "x-content-type-options: nosniff\r\n");
+    }
+    if (file->picture) {
+        web_add_c(&head, "content-security-policy: default-src 'none'; style-src 'unsafe-inline'; "
+                         "img-src data:; sandbox\r\n");
+    }
+    web_add_common_headers(&head, keep_alive);
+    web_add(&head, "\r\n", 2);
+    bool sent = web_send_text(connection, &head);
+    free(head.bytes);
+    return sent;
+}
+
+// The part of a file's last change below a second, where the system tells.
+static long web_modified_nanoseconds(const struct stat *information) {
+#if defined(__APPLE__)
+    return information->st_mtimespec.tv_nsec;
+#elif defined(__linux__)
+    return information->st_mtim.tv_nsec;
+#else
+    (void)information;
+    return 0;
+#endif
+}
+
 #ifdef DESTRIER_FRONTEND
 // ----- Pages rendered per request ------------------------------------------------
 //
@@ -3277,10 +3430,6 @@ static const char *web_status_reason(int status) {
     }
 }
 
-// While a page's route is answered: the answer depends on the request's
-// `Accept` (see web_page_route), which its `vary` then says.
-static _Thread_local bool web_vary_accept = false;
-
 // Answers a request for a path of the page with its HTML rendered now, with
 // `status` unless the rendering set its own (`status(404)`, or a redirect
 // after `go`/`replace`). Gives the status sent, or 0, having sent nothing,
@@ -3402,23 +3551,59 @@ static int web_page(WebConnection *connection, WebRequest *request, bool keep_al
     return status;
 }
 
-static void web_send_embedded(WebConnection *connection, const WebEmbedded *embedded, int status,
-                              bool keep_alive) {
-    WebText head = {0};
-    web_add_format(&head,
-                   "HTTP/1.1 %d %s\r\ncontent-type: text/html; charset=utf-8\r\n"
-                   "content-length: %lld\r\ncache-control: no-cache\r\n",
-                   status, status == 200 ? "OK" : "Not Found", (long long)embedded->length);
-    if (web_vary_accept) {
-        web_add(&head, "vary: accept\r\n", 14);
+// The tag of a file kept in the program: a hash of what it holds.
+static uint64_t web_embedded_tag(const WebEmbedded *embedded) {
+    // (Worked out once for each file; two threads doing it at once write the
+    // same.)
+    static _Atomic(uint64_t) tags[64];
+    size_t number = (size_t)(embedded - destrier_frontend_files);
+    uint64_t hash = number < 64 ? atomic_load(&tags[number]) : 0;
+    if (hash == 0) {
+        hash = 1469598103934665603u;
+        size_t at = 0;
+        for (; at + 8 <= embedded->length; at += 8) {
+            uint64_t bits;
+            memcpy(&bits, embedded->bytes + at, sizeof bits);
+            hash = (hash ^ bits) * 0x9e3779b97f4a7c15u;
+            hash ^= hash >> 32;
+        }
+        for (; at < embedded->length; at++) {
+            hash = (hash ^ embedded->bytes[at]) * 1099511628211u;
+        }
+        hash |= 1;
+        if (number < 64) {
+            atomic_store(&tags[number], hash);
+        }
     }
-    web_add_common_headers(&head, keep_alive);
-    web_add(&head, "\r\n", 2);
-    bool sent = web_send_text(connection, &head);
-    free(head.bytes);
-    if (sent && !connection->head_only) {
+    return hash;
+}
+
+// Sends a file kept in the program, compressed when the client takes it, or
+// a 304 when the client has it. Gives the status sent.
+static int web_send_embedded(WebConnection *connection, WebRequest *request,
+                             const WebEmbedded *embedded, const char *media, int status,
+                             bool keep_alive) {
+    char packed_path[1100];
+    snprintf(packed_path, sizeof packed_path, "!gzip%s", embedded->path);
+    const WebEmbedded *packed = web_embedded(packed_path);
+    WebFile file = {
+        .media = media,
+        .status = status,
+        .length = (long long)embedded->length,
+        .packed = packed != NULL && web_accepts_gzip(request),
+        .varies = packed != NULL,
+    };
+    snprintf(file.tag, sizeof file.tag, "%016llx",
+             (unsigned long long)web_embedded_tag(embedded));
+    if (file.packed) {
+        embedded = packed;
+        file.length = (long long)packed->length;
+    }
+    if (web_send_file_head(connection, request, &file, keep_alive) && file.status != 304 &&
+        !connection->head_only) {
         web_send(connection, (const char *)embedded->bytes, embedded->length);
     }
+    return file.status;
 }
 
 static bool web_path_fits(const char *pattern, const char *path);
@@ -3550,8 +3735,8 @@ static int web_page_route(WebConnection *connection, WebRequest *request, bool k
     web_vary_accept = true;
     int sent = web_page(connection, request, keep_alive, status);
     if (sent == 0) {
-        web_send_embedded(connection, page, status, keep_alive);
-        sent = status;
+        sent = web_send_embedded(connection, request, page, "text/html; charset=utf-8", status,
+                                 keep_alive);
     }
     web_vary_accept = false;
     return sent;
@@ -3606,20 +3791,9 @@ static int web_frontend_file(WebConnection *connection, WebRequest *request, boo
         if (rendered != 0) {
             return rendered;
         }
-        WebText head = {0};
-        web_add_format(&head,
-                       "HTTP/1.1 200 OK\r\ncontent-type: %s\r\ncontent-length: %lld\r\n"
-                       "cache-control: no-cache\r\n",
-                       page ? "text/html; charset=utf-8" : web_media_type(embedded->path),
-                       (long long)embedded->length);
-        web_add_common_headers(&head, keep_alive);
-        web_add(&head, "\r\n", 2);
-        bool sent = web_send_text(connection, &head);
-        free(head.bytes);
-        if (sent && !connection->head_only) {
-            web_send(connection, (const char *)embedded->bytes, embedded->length);
-        }
-        return 200;
+        return web_send_embedded(connection, request, embedded,
+                                 page ? "text/html; charset=utf-8" : web_media_type(embedded->path),
+                                 200, keep_alive);
     }
     return 0;
 }
@@ -3687,25 +3861,42 @@ static bool web_static(WebConnection *connection, WebRequest *request, bool keep
         free(file.bytes);
         return false;
     }
-    WebText head = {0};
-    web_add_format(&head, "HTTP/1.1 200 OK\r\ncontent-type: %s\r\ncontent-length: %lld\r\n",
-                   web_media_type(file.bytes), (long long)information.st_size);
-    char modified[64];
+    WebFile sending = {
+        .media = web_media_type(file.bytes),
+        .status = 200,
+        .length = (long long)information.st_size,
+        // An SVG picture (an upload `only` allowed, say) runs no script.
+        .picture = strcmp(web_media_type(file.bytes), "image/svg+xml") == 0,
+        .guarded = true,
+    };
+    snprintf(sending.tag, sizeof sending.tag, "%llx-%llx%09lx",
+             (unsigned long long)information.st_size, (unsigned long long)information.st_mtime,
+             web_modified_nanoseconds(&information));
     struct tm parts;
     gmtime_r(&information.st_mtime, &parts);
-    strftime(modified, sizeof modified, "%a, %d %b %Y %H:%M:%S GMT", &parts);
-    web_add_format(&head, "last-modified: %s\r\n", modified);
-    // A browser takes a served file for what its name says, and an SVG
-    // picture (an upload `only` allowed, say) runs no script.
-    web_add_c(&head, "x-content-type-options: nosniff\r\n");
-    if (strcmp(web_media_type(file.bytes), "image/svg+xml") == 0) {
-        web_add_c(&head, "content-security-policy: default-src 'none'; style-src 'unsafe-inline'; "
-                         "img-src data:; sandbox\r\n");
+    strftime(sending.modified, sizeof sending.modified, "%a, %d %b %Y %H:%M:%S GMT", &parts);
+    // The same file compressed, beside it (`dst build` writes them for a
+    // page), unless the file changed since.
+    struct stat packed_information;
+    web_add_c(&file, ".gz");
+    int packed = open(file.bytes, O_RDONLY | O_CLOEXEC);
+    if (packed >= 0 && fstat(packed, &packed_information) == 0 &&
+        S_ISREG(packed_information.st_mode) &&
+        packed_information.st_mtime >= information.st_mtime) {
+        sending.varies = true;
+        if (web_accepts_gzip(request)) {
+            sending.packed = true;
+            sending.length = (long long)packed_information.st_size;
+            int plain = descriptor;
+            descriptor = packed;
+            packed = plain;
+        }
     }
-    web_add_common_headers(&head, keep_alive);
-    web_add(&head, "\r\n", 2);
-    bool sent = web_send_text(connection, &head);
-    free(head.bytes);
+    if (packed >= 0) {
+        close(packed);
+    }
+    bool sent = web_send_file_head(connection, request, &sending, keep_alive) &&
+                sending.status != 304;
     free(file.bytes);
     if (sent && !connection->head_only) {
         char chunk[65536];
@@ -3720,7 +3911,7 @@ static bool web_static(WebConnection *connection, WebRequest *request, bool keep
         }
     }
     close(descriptor);
-    *status = 200;
+    *status = sending.status;
     return true;
 }
 
@@ -5590,7 +5781,7 @@ static bool web_jobs_stop(int seconds) {
 // Serves until SIGINT or SIGTERM, then waits (a while) for the requests
 // already started. Gives "" or why the server could not start.
 String *destrier_server_run(String *host, int64_t port_word, String *certificate, String *key,
-                          String *files, String *sockets, int64_t body_limit_word,
+                          String *files, String *caches, String *sockets, int64_t body_limit_word,
                           Closure *answer, Adapter1 adapter, Closure *request,
                           Adapter1 request_adapter) {
     if (!is_small(port_word) || small_value(port_word) < 0 || small_value(port_word) > 65535) {
@@ -5680,6 +5871,7 @@ String *destrier_server_run(String *host, int64_t port_word, String *certificate
     web_request_answer = request;
     web_request_adapter = request_adapter;
     web_mounts = web_fields(files->bytes, (size_t)files->length);
+    web_caches = web_fields(caches->bytes, (size_t)caches->length);
     web_sockets = web_fields(sockets->bytes, (size_t)sockets->length);
 
 #ifdef DESTRIER_WINDOWS
@@ -5795,6 +5987,7 @@ String *destrier_server_run(String *host, int64_t port_word, String *certificate
         destrier_tls_server_end(web_tls);
         web_tls = NULL;
         web_fields_free(&web_mounts);
+        web_fields_free(&web_caches);
         web_fields_free(&web_sockets);
         pthread_mutex_lock(&web_running_lock);
         web_running = false;

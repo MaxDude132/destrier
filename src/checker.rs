@@ -6417,6 +6417,7 @@ impl Checker {
                         text("certificate"),
                         text("key"),
                         text("files"),
+                        text("caches"),
                         text("sockets"),
                         ("body_limit".to_string(), Type::Int),
                         ("answer".to_string(), answer),

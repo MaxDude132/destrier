@@ -1316,6 +1316,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "certificate".into(),
                 "key".into(),
                 "files".into(),
+                "caches".into(),
                 "sockets".into(),
                 "body_limit".into(),
                 "answer".into(),
@@ -1818,11 +1819,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     certificate,
                     key,
                     files,
+                    caches,
                     sockets,
                     body_limit,
                     answer,
                     request,
-                ] = <[Value<'ctx>; 9]>::try_from(values).expect("nine arguments");
+                ] = <[Value<'ctx>; 10]>::try_from(values).expect("ten arguments");
                 let (CType::Function(function_type), CType::Function(request_type)) =
                     (answer.ty.clone(), request.ty.clone())
                 else {
@@ -1841,6 +1843,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                         certificate.value,
                         key.value,
                         files.value,
+                        caches.value,
                         sockets.value,
                         body_limit.value,
                         answer.value,
@@ -1855,6 +1858,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     (certificate, CType::String),
                     (key, CType::String),
                     (files, CType::String),
+                    (caches, CType::String),
                     (sockets, CType::String),
                     (body_limit, CType::Int),
                 ] {

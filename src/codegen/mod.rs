@@ -1773,8 +1773,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_sql_batch_put" => void.fn_type(&[pointer, i64_type, pointer], false),
             "destrier_server_run" => pointer_return.fn_type(
                 &[
-                    pointer, i64_type, pointer, pointer, pointer, pointer, i64_type, pointer,
-                    pointer, pointer, pointer,
+                    pointer, i64_type, pointer, pointer, pointer, pointer, pointer, i64_type,
+                    pointer, pointer, pointer, pointer,
                 ],
                 false,
             ),
