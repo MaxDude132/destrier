@@ -287,7 +287,7 @@ fun add(total: Int, number: Int) -> Int { total + number }
 squares = for n in 1..=5 { n * n }
 print(squares.to_list().map(text).join(" "))
 print((1..=100).fold(0, add))
-fun is_beat(step: Int) -> Bool { match step % 4 { 0 => true, _ => false } }
+fun is_beat(step: Int) -> Bool { step % 4 == 0 }
 print((5..9).any(is_beat))
 ```
 

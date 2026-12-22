@@ -277,7 +277,7 @@ wait("d")
     assert!(peak(&left[seconds(0.3) + 1..seconds(0.3) + step]) < 0.001);
     let mut at = seconds(0.3) + step;
     // The waits end on a 60th of a second.
-    at = at.div_ceil(step) * step - if at % step == 0 { 0 } else { step };
+    at = at / step * step;
     let part = |from: f64, to: f64| peak(&left[at + seconds(from) + 2..at + seconds(to) - 2]);
     assert!((part(0.0, 0.05) - 0.5).abs() < 0.01);
     assert!((part(0.05, 0.1) - 1.0).abs() < 0.02, "two at once");
