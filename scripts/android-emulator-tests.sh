@@ -33,7 +33,10 @@ case "$abi" in
     *) only=arm64 ;;
 esac
 target/debug/dst bundle --target android --abi "$only" --id org.destrier.tap "$work/tap.dst"
-adb install -r "$work/tap.apk"
+# -g grants the app its permissions: the dialog that asks to allow
+# notifications (ask_push, as the app starts) would take a tap meant for
+# the app.
+adb install -r -g "$work/tap.apk"
 adb logcat -c
 adb shell am start -W -n org.destrier.tap/org.destrier.app.DestrierActivity
 sleep 8
