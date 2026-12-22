@@ -3219,9 +3219,16 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         function_type: &Rc<super::types::FunctionType>,
         element: &CType,
     ) -> Result<Option<inkwell::values::FunctionValue<'ctx>>> {
-        if !is_constant(function.value) || function_type.parameters.len() != 1 {
+        if function_type.parameters.len() != 1 || function_type.parameters[0] != *element {
             return Ok(None);
         }
+        let known = self.known_code(function)?;
+        let constant = is_constant(function.value);
+        if known.is_none() && !constant {
+            return Ok(None);
+        }
+        let code = known.map(|(code, _)| code);
+        let lends = known.is_some_and(|(_, lends)| lends);
         let closure = function.value.into_pointer_value();
         let pointer = self.pointer_type();
         let i64_type = self.context.i64_type();
@@ -3248,6 +3255,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let function_type = function_type.clone();
         let (result, _) = self.with_function(bulk, Returns::Known(CType::Unit), |this| {
             let parameter = |index: u32| bulk.get_nth_param(index).expect("parameter");
+            let closure = if constant {
+                closure
+            } else {
+                parameter(0).into_pointer_value()
+            };
             let arguments = parameter(1).into_pointer_value();
             let argument_size = parameter(2).into_int_value();
             let results = parameter(3).into_pointer_value();
@@ -3291,13 +3303,29 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 i64_type.const_zero(),
                 "",
             )?;
-            this.builder
-                .build_conditional_branch(wanted, retained, call)?;
-            this.builder.position_at_end(retained);
-            this.retain(argument, &element)?;
-            this.builder.build_unconditional_branch(call)?;
-            this.builder.position_at_end(call);
-            let value = this.call_closure(closure, &function_type, &[argument])?;
+            let value = if lends {
+                // Lent as it is; one that was the call's to free is freed
+                // after it.
+                this.builder.build_unconditional_branch(call)?;
+                this.builder.position_at_end(call);
+                let value = this.call_closure_code(closure, code, &function_type, &[argument])?;
+                let done = this.append_block("bulk.done");
+                this.builder
+                    .build_conditional_branch(wanted, done, retained)?;
+                this.builder.position_at_end(retained);
+                this.release(argument, &element)?;
+                this.builder.build_unconditional_branch(done)?;
+                this.builder.position_at_end(done);
+                value
+            } else {
+                this.builder
+                    .build_conditional_branch(wanted, retained, call)?;
+                this.builder.position_at_end(retained);
+                this.retain(argument, &element)?;
+                this.builder.build_unconditional_branch(call)?;
+                this.builder.position_at_end(call);
+                this.call_closure_code(closure, code, &function_type, &[argument])?
+            };
             let offset = this.builder.build_int_mul(index_value, result_size, "")?;
             let out = unsafe {
                 this.builder
@@ -3420,12 +3448,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 function_expression.span,
             ));
         }
+        let known = self.known_code(&function)?;
         let initial = self.convert(initial, &total_type, span)?;
         let slot = self.entry_alloca(&total_type)?;
         self.builder.build_store(slot, initial)?;
         // The loops pass items as they are; a function taking another
         // type for them (a shape the item fits) folds in the runtime.
         let direct = function_type.parameters[1] == *element;
+        // The list keeps its items during the fold, so they can be lent.
+        let from_list = direct && matches!(source, FoldSource::List(_));
+        let known = known.filter(|(_, lends)| from_list || !lends);
+        let code = known.map(|(code, _)| code);
+        let lends = known.is_some_and(|(_, lends)| lends);
         // A fold that only adds up a value of each item may be cut into
         // parts folded on the pool (see fold.rs); the plain loop below
         // runs otherwise.
@@ -3453,6 +3487,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 operator,
                 &split,
                 function.value.into_pointer_value(),
+                known,
                 &function_type,
                 slot,
             )?),
@@ -3478,11 +3513,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.builder.build_conditional_branch(more, body, exit)?;
                 self.builder.position_at_end(body);
                 let item = self.load_element(list, element, index_value)?;
-                self.retain(item, element)?;
+                if !lends {
+                    self.retain(item, element)?;
+                }
                 let total = self
                     .builder
                     .build_load(self.llvm_type(&total_type), slot, "")?;
-                let next = self.call_closure(closure, &function_type, &[total, item])?;
+                let next = self.call_closure_code(closure, code, &function_type, &[total, item])?;
                 self.builder.build_store(slot, next)?;
                 let following =
                     self.builder
@@ -3557,8 +3594,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let total = self
                     .builder
                     .build_load(self.llvm_type(&total_type), slot, "")?;
-                let next = self.call_closure(
+                let next = self.call_closure_code(
                     function.value.into_pointer_value(),
+                    code,
                     &function_type,
                     &[total, item],
                 )?;
@@ -3609,8 +3647,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let total = self
                     .builder
                     .build_load(self.llvm_type(&total_type), slot, "")?;
-                let next = self.call_closure(
+                let next = self.call_closure_code(
                     function.value.into_pointer_value(),
+                    code,
                     &function_type,
                     &[total, item],
                 )?;

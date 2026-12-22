@@ -10049,6 +10049,20 @@ static inline __attribute__((always_inline)) void note_holders(const MapNode *no
     }
 }
 
+// The child of `node` a lookup in a big map goes on to. Which one it is
+// cannot be guessed there, and a wrong guess costs the processor more than
+// everything else a step does, so it is picked by arithmetic, not by a
+// branch. In a small map, where the same few keys are read again and again,
+// the guesses are good and branches are faster.
+_Static_assert(offsetof(MapNode, right) == offsetof(MapNode, left) + sizeof(void *),
+               "MapNode changed");
+
+static inline __attribute__((always_inline)) const MapNode *child_of(const MapNode *node,
+                                                                     bool larger) {
+    const char *slot = (const char *)&node->left + (size_t)larger * sizeof(void *);
+    return *(const MapNode *const *)slot;
+}
+
 // `destrier_map_find` for string keys: `compare_to_node` with its steps
 // kept in locals, as lookups are most of what maps do. With `owned`, it
 // also notes whether each node on the way has one holder (`note_holders`).
@@ -10067,6 +10081,10 @@ find_string_in(const MapNode *node, const String *text, bool *owned, bool fetch)
             if (__builtin_expect(node->key_skip != 0, 0)) {
                 order = string_order(text, *(String *const *)node->entry);
             } else if (word != node->key_word) {
+                if (fetch) {
+                    node = child_of(node, word > node->key_word);
+                    continue;
+                }
                 order = word < node->key_word ? -1 : 1;
             } else {
                 int64_t other = (int64_t)node->key_length;
@@ -10093,17 +10111,32 @@ find_string_in(const MapNode *node, const String *text, bool *owned, bool fetch)
         int64_t order;
         int64_t shared;
         if (__builtin_expect(skip <= known, 1)) {
-            if (skip != word_skip) {
-                word_skip = skip;
+            if (!fetch) {
+                if (skip != word_skip) {
+                    word_skip = skip;
+                    word = string_word(text, skip);
+                }
+            } else if (__builtin_expect(skip + 8 <= length, 1)) {
+                memcpy(&word, text->bytes + skip, 8);
+                word = __builtin_bswap64(word);
+            } else {
                 word = string_word(text, skip);
             }
             uint64_t stored = node->key_word;
             if (word != stored) {
-                order = word < stored ? -1 : 1;
                 shared = skip + __builtin_clzll(word ^ stored) / 8;
                 // Padding zeros are not bytes of either key.
                 shared = shared < other ? shared : other;
                 shared = shared < length ? shared : length;
+                if (fetch) {
+                    // `low` or `high` becomes `shared` (see `child_of`).
+                    int64_t larger = -(int64_t)(word > stored);
+                    low ^= (low ^ shared) & larger;
+                    high ^= (high ^ shared) & ~larger;
+                    node = child_of(node, larger != 0);
+                    continue;
+                }
+                order = word < stored ? -1 : 1;
             } else if (other <= skip + 8 || length <= skip + 8) {
                 order = length < other ? -1 : (length > other ? 1 : 0);
                 shared = length < other ? length : other;

@@ -1,0 +1,34 @@
+class Line {
+    text: String
+    price: Int
+}
+
+fun total(lines: List<Line>, least: Int) -> Int {
+    fun add(sum: Int, line: Line) -> Int {
+        if line.price > least { sum + line.price + line.text.length() } else { sum }
+    }
+    lines.fold(0, add)
+}
+
+fun names(lines: List<Line>, mark: String) -> List<String> {
+    fun name(line: Line) -> String {
+        if line.price % 3 == 0 { line.text } else { mark }
+    }
+    lines.map(name)
+}
+
+fun long(lines: List<Line>) -> Int {
+    fun is_long(line: Line) -> Bool {
+        line.text.length() > 7
+    }
+    lines.filter(is_long).length()
+}
+
+lines = (for n in 0..1000 { Line("line {n}", n) }).to_list()
+fun rounds(lines: List<Line>) -> Int {
+    fun round(sum: Int, n: Int) -> Int {
+        sum + total(lines, n % 500) + names(lines, "x").length() + long(lines)
+    }
+    (0..20000).fold(0, round)
+}
+print(rounds(lines))

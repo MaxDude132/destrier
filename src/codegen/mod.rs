@@ -202,6 +202,14 @@ pub enum Callable {
     },
 }
 
+/// A function value just made, and the function it calls.
+struct KnownClosure<'ctx> {
+    closure: PointerValue<'ctx>,
+    /// The parameters are what it captured, then its own.
+    key: FunctionKey,
+    captured: usize,
+}
+
 /// One compiled copy of a function, for one set of parameter types.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct FunctionKey {
@@ -380,6 +388,11 @@ pub struct Generator<'ctx, 'program> {
     text_helpers: HashMap<CType, FunctionValue<'ctx>>,
     static_closures: HashMap<FunctionKey, GlobalValue<'ctx>>,
     bound_methods: HashMap<FunctionKey, FunctionValue<'ctx>>,
+    /// Each closure code's twin that borrows its last argument
+    /// (`lending_code`), or `None` when the function takes it owned.
+    lending_codes: HashMap<FunctionKey, Option<FunctionValue<'ctx>>>,
+    /// The function value made last, whose code is known (`known_code`).
+    last_closure: Option<KnownClosure<'ctx>>,
     strings: HashMap<String, PointerValue<'ctx>>,
 
     states: Vec<FunctionState<'ctx>>,
@@ -562,6 +575,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             text_helpers: HashMap::default(),
             static_closures: HashMap::default(),
             bound_methods: HashMap::default(),
+            lending_codes: HashMap::default(),
+            last_closure: None,
             strings: HashMap::default(),
             states: Vec::new(),
             last_uses: HashSet::default(),
@@ -2288,8 +2303,25 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         function_type: &FunctionType,
         arguments: &[BasicValueEnum<'ctx>],
     ) -> Result<BasicValueEnum<'ctx>> {
-        let layout = self.closure_struct(&[]);
-        let code = self.load_field(layout, closure, 2)?.into_pointer_value();
+        self.call_closure_code(closure, None, function_type, arguments)
+    }
+
+    /// Calls a function value whose code is `code`, when it is known: LLVM
+    /// then sees the function and can inline it.
+    fn call_closure_code(
+        &mut self,
+        closure: PointerValue<'ctx>,
+        code: Option<FunctionValue<'ctx>>,
+        function_type: &FunctionType,
+        arguments: &[BasicValueEnum<'ctx>],
+    ) -> Result<BasicValueEnum<'ctx>> {
+        let code = match code {
+            Some(code) => code.as_global_value().as_pointer_value(),
+            None => {
+                let layout = self.closure_struct(&[]);
+                self.load_field(layout, closure, 2)?.into_pointer_value()
+            }
+        };
         let llvm_type =
             self.function_llvm_type(&function_type.parameters, &function_type.return_type, true);
         let mut llvm_arguments: Vec<inkwell::values::BasicMetadataValueEnum> = vec![closure.into()];
@@ -3382,7 +3414,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             parameters: parameters.clone(),
             return_type: instance.return_type.clone(),
         });
-        if let Some(global) = self.static_closures.get(&key) {
+        if let Some(global) = self.static_closures.get(&key).copied() {
+            let closure = global.as_pointer_value();
+            self.last_closure = Some(KnownClosure {
+                closure,
+                key,
+                captured: 0,
+            });
             return Ok(Value {
                 value: global.as_pointer_value().into(),
                 ty: CType::Function(function_type),
@@ -3421,7 +3459,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         global.set_initializer(&value);
         global.set_constant(true);
         global.set_linkage(Linkage::Private);
-        self.static_closures.insert(key, global);
+        self.static_closures.insert(key.clone(), global);
+        self.last_closure = Some(KnownClosure {
+            closure: global.as_pointer_value(),
+            key,
+            captured: 0,
+        });
         Ok(Value {
             value: global.as_pointer_value().into(),
             ty: CType::Function(function_type),
@@ -3503,7 +3546,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     }
                     this.call_owning(callable, instance.function, &arguments, &lent)
                 })?;
-                self.bound_methods.insert(key, code);
+                self.bound_methods.insert(key.clone(), code);
                 code
             }
         };
@@ -3518,10 +3561,105 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         for (index, value) in captured.iter().enumerate() {
             self.store_field(layout, closure, index as u32 + 3, value.value)?;
         }
+        self.last_closure = Some(KnownClosure {
+            closure,
+            key,
+            captured: captured_types.len(),
+        });
         Ok(Value {
             value: closure.into(),
             ty: CType::Function(function_type),
         })
+    }
+
+    /// The code to call `function` with when it is the function value made
+    /// last, in a loop that keeps each item it passes: the function's code,
+    /// and whether it borrows its last argument.
+    fn known_code(
+        &mut self,
+        function: &Value<'ctx>,
+    ) -> Result<Option<(FunctionValue<'ctx>, bool)>> {
+        let Some(known) = self.last_closure.take() else {
+            return Ok(None);
+        };
+        if function.value.into_pointer_value() != known.closure {
+            return Ok(None);
+        }
+        // The library's interface modules are compiled for size.
+        let current = self
+            .current_function()
+            .get_name()
+            .to_string_lossy()
+            .into_owned();
+        if crate::modules::is_interface_name(&current) {
+            return Ok(None);
+        }
+        if let Some(code) = self.lending_code(&known)? {
+            return Ok(Some((code, true)));
+        }
+        if known.captured == 0 {
+            // A constant: LLVM reads the code from it.
+            return Ok(None);
+        }
+        Ok(self
+            .bound_methods
+            .get(&known.key)
+            .map(|code| (*code, false)))
+    }
+
+    /// A twin of a closure's code that borrows its last argument, for a loop
+    /// that holds the item anyway (`fold`, `map`): without it each item is
+    /// counted once more for the call and once less after it. `None` when
+    /// the function takes that argument owned (borrow.rs).
+    fn lending_code(&mut self, known: &KnownClosure<'ctx>) -> Result<Option<FunctionValue<'ctx>>> {
+        if let Some(code) = self.lending_codes.get(&known.key) {
+            return Ok(*code);
+        }
+        let callable = known.key.callable;
+        let borrowed = self.borrowed_parameters(callable);
+        let all = known.key.parameters.clone();
+        let lends = all.len() > known.captured
+            && all.last().is_some_and(CType::is_lendable)
+            && borrowed.get(all.len() - 1).copied().unwrap_or(false);
+        if !lends {
+            self.lending_codes.insert(known.key.clone(), None);
+            return Ok(None);
+        }
+        let instance = self.function_instance(callable, all.clone(), Span::default())?;
+        let (captured_types, parameters) = all.split_at(known.captured);
+        let layout = self.closure_struct(captured_types);
+        let name = self.fresh(&format!("{}.lent", self.callable_name(callable)));
+        let llvm_type = self.function_llvm_type(parameters, &instance.return_type, true);
+        let code = self
+            .module
+            .add_function(&name, llvm_type, Some(Linkage::Private));
+        code.set_call_conventions(FAST_CALL);
+        let returns = Returns::Known(instance.return_type.clone());
+        self.with_function(code, returns, |this| {
+            let closure = code.get_nth_param(0).expect("closure").into_pointer_value();
+            let mut arguments: Vec<BasicValueEnum<'ctx>> = Vec::new();
+            let mut owned = Vec::new();
+            for (index, ty) in captured_types.iter().enumerate() {
+                let value = this.load_field(layout, closure, index as u32 + 3)?;
+                if !(borrowed.get(index).copied().unwrap_or(false) && ty.is_lendable()) {
+                    this.retain(value, ty)?;
+                }
+                arguments.push(value);
+                owned.push((this.null().into(), CType::Unit));
+            }
+            for (index, ty) in parameters.iter().enumerate() {
+                let value = code.get_nth_param(index as u32 + 1).expect("argument");
+                arguments.push(value);
+                owned.push(if index + 1 == parameters.len() {
+                    (value, CType::Unit)
+                } else {
+                    (value, ty.clone())
+                });
+            }
+            this.call_owning(callable, instance.function, &arguments, &owned)
+        })?;
+        self.lending_codes.insert(known.key.clone(), Some(code));
+        Ok(Some(code))
     }
 
     /// The drop function of a closure: releases what it captured.
