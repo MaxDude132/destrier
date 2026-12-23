@@ -1,0 +1,41 @@
+// Functions that add to what a call of their own gives run as a loop: no
+// stack, the same results, in the same order.
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+fun count(n: Int) -> Int {
+    if n == 0 { return 5 }
+    1 + count(n - 1)
+}
+fun shout(n: Int) -> Int {
+    print("at {n}")
+    if n == 0 { 0 } else { n + shout(n - 1) + 1 }
+}
+fun big(n: Int, by: Int) -> Int {
+    if n == 0 { by } else { by * by + big(n - 1, by + 1) }
+}
+fun length_of(items: List<String>, at: Int) -> Int {
+    match items.get(at) {
+        none => 0
+        text => text.length() + length_of(items, at + 1)
+    }
+}
+fun odd(n: Int) -> Int {
+    if n == 0 { 0 } else { 1 + odd(if n > 5 { return 100 + odd(5) } else { n - 1 }) }
+}
+class Tree {
+    value: Int
+    left: Tree?
+    right: Tree?
+    fun total() -> Int {
+        (self.left ? self.left.total() : 0) + self.value
+    }
+}
+print(fibonacci(20))
+print(count(3000000))
+print(shout(3))
+print(big(5, 4000000000000000000))
+print(big(40, 1))
+print(length_of(["a", "bcd", "ef"], 0))
+print(odd(9))
+print(odd(3))

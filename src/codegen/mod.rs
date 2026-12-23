@@ -28,6 +28,7 @@
 //! Each function is compiled once per combination of concrete argument
 //! types ([`types::CType`]), so field access and method calls are direct.
 
+mod accumulate;
 mod borrow;
 mod calls;
 mod dynamic;
@@ -368,6 +369,10 @@ struct FunctionState<'ctx> {
     /// outermost first, each with the number of `atomic` blocks around it in
     /// this function: an early exit runs them before leaving.
     closing: Vec<Closing<'ctx>>,
+    /// Set when the function adds up what it gives back instead of calling
+    /// itself (see accumulate.rs), with its name.
+    accumulator: Option<accumulate::Accumulator<'ctx>>,
+    accumulated: String,
 }
 
 pub struct Generator<'ctx, 'program> {
@@ -858,6 +863,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             atomic_depth: 0,
             atomic_retry: None,
             closing: Vec::new(),
+            accumulator: None,
+            accumulated: String::new(),
         });
     }
 
@@ -1836,7 +1843,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 false,
             ),
             "destrier_http_close" => void.fn_type(&[i64_type], false),
-            "destrier_sql_int" => bool_type.fn_type(&[pointer, i64_type, pointer], false),
+            "destrier_sql_int" | "destrier_sql_float" => {
+                bool_type.fn_type(&[pointer, i64_type, pointer], false)
+            }
+            "destrier_sql_version" => self.context.i64_type().fn_type(&[pointer, pointer], false),
             "destrier_sql_text" => pointer_return.fn_type(&[pointer, i64_type], false),
             "destrier_place_keep" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_store_get" => pointer_return.fn_type(&[pointer, i64_type, pointer], false),
@@ -1976,6 +1986,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_list_filter_bulk" | "destrier_list_filter_owned_bulk" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer, pointer, pointer], false)
             }
+            "destrier_list_count_bulk" => self
+                .context
+                .i64_type()
+                .fn_type(&[pointer, pointer, pointer, pointer, pointer], false),
             "destrier_fold_chunks" => self.context.i64_type().fn_type(&[i64_type, pointer], false),
             "destrier_fold_run" => pointer_return.fn_type(
                 &[pointer, i64_type, pointer, pointer, i64_type, pointer],
@@ -3400,13 +3414,20 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.state().declared = self.callable_signature(key.callable).parameters;
         reuse::last_uses(&item.body, &self.methods, &mut self.last_uses);
         let borrowed = self.borrowed_parameters(key.callable);
+        let mut values: Vec<BasicValueEnum> = function.get_param_iter().collect();
+        // Not in the copy with split statements: how deep a call is tells it
+        // how much work is left (see `destrier_split_wanted`).
+        if function == instance.function && kept.is_none() && self.accumulates(item, &return_type) {
+            values = self.begin_accumulating(&values)?;
+            self.state().accumulated = item.name.name.clone();
+        }
         self.push_scope();
         for (index, (name, ty)) in parameter_names(item)
             .iter()
             .zip(&key.parameters)
             .enumerate()
         {
-            let value = function.get_nth_param(index as u32).expect("parameter");
+            let value = values[index];
             let lent = borrowed.get(index).copied().unwrap_or(false) && ty.is_lendable();
             if lent {
                 self.state().lent.push(value);
@@ -3445,7 +3466,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.release_all_locals()?;
         let result = match kept {
             Some(slot) => self.call_runtime_value("destrier_place_keep", &[slot.into(), result])?,
-            None => result,
+            None => self.with_sum(result)?,
         };
         self.builder.build_return(Some(&result))?;
         self.end_function();
@@ -3614,17 +3635,6 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         branch
             .set_metadata(weights, prof)
             .map_err(|error| CodegenError::new(error.to_string(), Span::default()))
-    }
-
-    /// Marks the call that made `value` cold (see `mark_cold`).
-    pub(super) fn cold_call(&self, value: BasicValueEnum<'ctx>) -> Result<BasicValueEnum<'ctx>> {
-        use inkwell::values::BasicValue;
-        if let Some(instruction) = value.as_instruction_value()
-            && let Ok(call) = inkwell::values::CallSiteValue::try_from(instruction)
-        {
-            self.mark_cold(call);
-        }
-        Ok(value)
     }
 
     /// Marks a call made on a rarely taken path (a big `Int`) cold, so

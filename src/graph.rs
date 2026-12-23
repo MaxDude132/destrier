@@ -989,6 +989,7 @@ pub fn acts_on_nothing(short: &str) -> bool {
         | "work_unpack"
         | "json_token_position"
         | "sql_int"
+        | "sql_float"
         | "sql_text"
         | "arguments"
         | "environment"
@@ -2253,17 +2254,20 @@ impl<'a> Analyzer<'a> {
                     value.value = self.unknown(call);
                     return value;
                 }
-                "sql_run" => {
+                "sql_run" | "sql_version" => {
                     // The database's name and the tables the compiler
                     // worked out, as `user:r order:w`, are literals in the
                     // generated code that calls this.
-                    let parameters: Vec<String> = ["name", "driver", "address", "schema", "tables"]
-                        .iter()
-                        .map(|name| name.to_string())
-                        .collect();
+                    let names: &[&str] = match short {
+                        "sql_run" => &["name", "driver", "address", "schema", "tables"],
+                        _ => &["name", "tables"],
+                    };
+                    let parameters: Vec<String> =
+                        names.iter().map(|name| name.to_string()).collect();
                     let slots = line_up(&parameters, arguments);
                     let database = slots[0].and_then(|index| self.literal(&arguments[index].value));
-                    let tables = slots[4].and_then(|index| self.literal(&arguments[index].value));
+                    let tables = slots[names.len() - 1]
+                        .and_then(|index| self.literal(&arguments[index].value));
                     match (database, tables) {
                         // Applying migrations: everything before it comes
                         // first, everything after waits.

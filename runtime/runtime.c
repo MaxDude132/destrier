@@ -953,10 +953,22 @@ static int64_t utf8_characters(const char *bytes, int64_t length) {
         memcpy(&word, bytes + index, 8);
         count += starts_in_word(word);
     }
-    for (; index < length; index++) {
-        if (((unsigned char)bytes[index] & 0xC0) != 0x80) {
-            count++;
+    // What is left, fewer than 8 bytes, read as one word with zeros above
+    // (each counted as a character, and taken off again).
+    int64_t left = length - index;
+    if (left > 0) {
+        const unsigned char *rest = (const unsigned char *)bytes + index;
+        uint64_t word;
+        if (left >= 4) {
+            uint32_t low, high_part;
+            memcpy(&low, rest, 4);
+            memcpy(&high_part, rest + left - 4, 4);
+            word = low | (uint64_t)high_part << (left - 4) * 8;
+        } else {
+            word = rest[0] | (uint64_t)rest[left / 2] << left / 2 * 8 |
+                   (uint64_t)rest[left - 1] << (left - 1) * 8;
         }
+        count += starts_in_word(word) - (8 - left);
     }
     return count;
 }
@@ -2147,31 +2159,31 @@ static bool vector_decimal(const char *text, size_t length, size_t *used, double
 #endif
 }
 
-bool destrier_string_to_float(String *string, double *out) {
-    const char *text = string->bytes;
-    if (string->length == 0 || text[0] == ' ' || text[0] == '\t' || text[0] == '\n') {
-        return false;
-    }
-    if ((int64_t)strlen(text) != string->length) {
+// The number `length` characters write, which a zero ends.
+static bool float_from_text(const char *text, size_t length, double *out) {
+    if (length == 0 || text[0] == ' ' || text[0] == '\t' || text[0] == '\n') {
         return false;
     }
     // Plain decimals (`-0.22899999999999998`, `3`, `1.5e-7`) are read
     // without strtod, giving the same double; the rest with it.
     size_t used = 0;
     double value;
-    if (vector_decimal(text, (size_t)string->length, &used, &value) &&
-        used == (size_t)string->length) {
+    if (vector_decimal(text, length, &used, &value) && used == length) {
         *out = value;
         return true;
     }
     char *end = NULL;
     errno = 0;
     value = strtod(text, &end);
-    if (end != text + string->length || errno == ERANGE) {
+    if (end != text + length || errno == ERANGE) {
         return false;
     }
     *out = value;
     return true;
+}
+
+bool destrier_string_to_float(String *string, double *out) {
+    return float_from_text(string->bytes, (size_t)string->length, out);
 }
 
 // ----- Console and files -----------------------------------------------------
@@ -2303,57 +2315,68 @@ typedef struct Store {
     StoreEntry *newest;
     StoreEntry *oldest;
     uint64_t writes;
+    // Whether a key was ever written with an expiry: else there is nothing
+    // to look for among the keys.
+    bool expires;
     struct Store *next;
 } Store;
 
 typedef struct StoreRead {
     Store *store;
-    char *key;
-    size_t key_length;
     // The object read (counted), or NULL for none.
     void *value;
     struct StoreRead *next;
+    size_t key_length;
+    char key[];
 } StoreRead;
 
 typedef struct StoreChange {
     Store *store;
-    char *key;
-    size_t key_length;
     // The new object (counted), or NULL for a `forget`.
     void *value;
     // As in StoreEntry; -1 keeps the expiry the key has.
     int64_t expires;
     struct StoreChange *next;
+    size_t key_length;
+    char key[];
 } StoreChange;
 
 // One lock for every store: held only for a lookup or a few writes, and
 // while an outermost group checks its reads and makes its writes.
+// Held so shortly that a thread meeting another waits awake for a moment
+// (glibc) before it sleeps: sleeping and being woken cost more than the
+// whole wait.
+#ifdef PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP
+static pthread_mutex_t stores_lock = PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP;
+#else
 static pthread_mutex_t stores_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
 static Store *stores = NULL;
 
 // Running alone. Many requests changing one key (a counter every request
 // bumps) can keep meeting: each check finds that another wrote first, and
 // a request could run again and again until it gave up (a panic, a 500
-// and a closed connection). So a group that ran again because of the
-// stores runs alone, as a database transaction does after a conflict: it
-// waits, before it begins, for those writing to stores to end, and while
-// it runs no other group's store writes are made. A group that comes to
-// write to a store meanwhile goes on, but runs again at its end (and then
-// waits its turn, holding nothing). A group running alone meets nobody,
-// so it gets through on its next try. Groups that only read stores never
+// and a closed connection). So a group that ran again STORE_TRIES times
+// because of the stores runs alone, as a database transaction does after a
+// conflict: it waits, before it begins, for those writing to stores to
+// end, and while it runs no other group's store writes are made. A group
+// that comes to write to a store meanwhile goes on, but runs again at its
+// end (and first waits for the one alone, holding nothing). A group running
+// alone meets nobody, so it gets through on its next try. The tries before
+// that are not alone, as waiting for the others and making them run again
+// costs more than meeting now and then. Groups that only read stores never
 // run again because of them and take no part in this.
+#define STORE_TRIES 2
 static pthread_mutex_t stores_alone_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t stores_alone_changed = PTHREAD_COND_INITIALIZER;
-// Outermost groups that wrote to a store and have not ended.
-static int64_t stores_writers = 0;
-// Groups waiting in `store_group_begin`: a group leaving wakes them only
-// when there are some (most leave with nobody waiting).
-static int64_t stores_waiting = 0;
-// Whether a group runs alone (or waits for the writers to end, to).
-static bool stores_alone = false;
+// Outermost groups that wrote to a store and have not ended, plus
+// STORES_ALONE while a group runs alone (or waits for the writers to end,
+// to). Set and cleared with the lock held; writers come and go without it.
+#define STORES_ALONE ((int64_t)1 << 62)
+static _Atomic int64_t stores_writers = 0;
 // Set when the thread's outermost group runs again because of the stores:
-// its next try runs alone.
-static _Thread_local bool store_must_run_alone = false;
+// whether its next try waits for a group running alone, or runs alone.
+static _Thread_local enum { STORES_FREELY, STORES_AFTER, STORES_BY_ITSELF } store_next_try;
 
 static Group *outermost_group(Group *group) {
     while (group->parent != NULL) {
@@ -2362,25 +2385,38 @@ static Group *outermost_group(Group *group) {
     return group;
 }
 
-// The start of a thread's outermost group: alone, after a try that met
+// The start of a thread's outermost group: alone, after tries that met
 // others on the stores.
 static void store_group_begin(Group *group) {
-    if (!store_must_run_alone) {
+    if (store_next_try == STORES_FREELY) {
         return;
     }
-    store_must_run_alone = false;
+    bool alone = store_next_try == STORES_BY_ITSELF;
+    store_next_try = STORES_FREELY;
+    if (!alone && atomic_load(&stores_writers) < STORES_ALONE) {
+        return;
+    }
     pthread_mutex_lock(&stores_alone_lock);
-    stores_waiting++;
-    while (stores_alone) {
+    while (atomic_load(&stores_writers) >= STORES_ALONE) {
         pthread_cond_wait(&stores_alone_changed, &stores_alone_lock);
     }
-    stores_alone = true;
-    while (stores_writers > 0) {
-        pthread_cond_wait(&stores_alone_changed, &stores_alone_lock);
+    if (alone) {
+        atomic_fetch_add(&stores_writers, STORES_ALONE);
+        while (atomic_load(&stores_writers) != STORES_ALONE) {
+            pthread_cond_wait(&stores_alone_changed, &stores_alone_lock);
+        }
+        group->store_alone = true;
     }
-    stores_waiting--;
     pthread_mutex_unlock(&stores_alone_lock);
-    group->store_alone = true;
+}
+
+// One writer fewer: a group about to run alone may wait for that.
+static void store_writer_leaves(void) {
+    if (atomic_fetch_sub(&stores_writers, 1) > STORES_ALONE) {
+        pthread_mutex_lock(&stores_alone_lock);
+        pthread_cond_broadcast(&stores_alone_changed);
+        pthread_mutex_unlock(&stores_alone_lock);
+    }
 }
 
 // A group writes to a store: it counts as writing, unless one runs alone,
@@ -2390,34 +2426,27 @@ static void store_group_writes(Group *group) {
     if (outermost->store_writer || outermost->store_alone || outermost->store_doomed) {
         return;
     }
-    pthread_mutex_lock(&stores_alone_lock);
-    if (stores_alone) {
+    if (atomic_fetch_add(&stores_writers, 1) >= STORES_ALONE) {
+        store_writer_leaves();
         outermost->store_doomed = true;
     } else {
         outermost->store_writer = true;
-        stores_writers++;
     }
-    pthread_mutex_unlock(&stores_alone_lock);
 }
 
 // The thread's outermost group ended (its writes made or dropped).
 static void store_group_leave(Group *group) {
-    if (!group->store_writer && !group->store_alone) {
-        return;
-    }
-    pthread_mutex_lock(&stores_alone_lock);
     if (group->store_writer) {
-        stores_writers--;
+        store_writer_leaves();
+        group->store_writer = false;
     }
     if (group->store_alone) {
-        stores_alone = false;
-    }
-    if (stores_waiting > 0) {
+        pthread_mutex_lock(&stores_alone_lock);
+        atomic_fetch_sub(&stores_writers, STORES_ALONE);
         pthread_cond_broadcast(&stores_alone_changed);
+        pthread_mutex_unlock(&stores_alone_lock);
+        group->store_alone = false;
     }
-    pthread_mutex_unlock(&stores_alone_lock);
-    group->store_writer = false;
-    group->store_alone = false;
 }
 
 static int64_t store_clock(void) {
@@ -2507,18 +2536,19 @@ static void store_remove(Store *store, StoreEntry *entry) {
     free(entry);
 }
 
-static bool store_expired(const StoreEntry *entry, int64_t clock) {
-    return entry->expires != 0 && entry->expires <= clock;
+// Reads the clock only for a key that can expire.
+static bool store_expired(const StoreEntry *entry) {
+    return entry->expires != 0 && entry->expires <= store_clock();
 }
 
 // The live entry of a key, or NULL; removes it when it has expired.
-static StoreEntry *store_find(Store *store, const char *key, size_t length, int64_t clock) {
+static StoreEntry *store_find(Store *store, const char *key, size_t length) {
     uint64_t hash = store_hash(key, length);
     for (StoreEntry *entry = store->buckets[hash % store->bucket_count]; entry != NULL;
          entry = entry->next_in_bucket) {
         if (entry->hash == hash && entry->key_length == length &&
             memcmp(entry->key, key, length) == 0) {
-            if (store_expired(entry, clock)) {
+            if (store_expired(entry)) {
                 store_remove(store, entry);
                 return NULL;
             }
@@ -2547,11 +2577,15 @@ static void store_grow(Store *store) {
 }
 
 // Removes every expired key: once in a while, as writes go by.
-static void store_sweep(Store *store, int64_t clock) {
+static void store_sweep(Store *store) {
+    if (!store->expires) {
+        return;
+    }
+    int64_t clock = store_clock();
     StoreEntry *entry = store->oldest;
     while (entry != NULL) {
         StoreEntry *newer = entry->newer;
-        if (store_expired(entry, clock)) {
+        if (entry->expires != 0 && entry->expires <= clock) {
             store_remove(store, entry);
         }
         entry = newer;
@@ -2561,11 +2595,14 @@ static void store_sweep(Store *store, int64_t clock) {
 // Writes `value` (taking its reference; NULL forgets the key). With the
 // lock held.
 static void store_write(Store *store, const char *key, size_t length, void *value,
-                        int64_t expires, int64_t clock) {
-    if (++store->writes % 4096 == 0) {
-        store_sweep(store, clock);
+                        int64_t expires) {
+    if (expires > 0) {
+        store->expires = true;
     }
-    StoreEntry *entry = store_find(store, key, length, clock);
+    if (++store->writes % 4096 == 0) {
+        store_sweep(store);
+    }
+    StoreEntry *entry = store_find(store, key, length);
     if (value == NULL) {
         if (entry != NULL) {
             store_remove(store, entry);
@@ -2583,7 +2620,7 @@ static void store_write(Store *store, const char *key, size_t length, void *valu
     }
     if (store->limit > 0 && store->count >= (size_t)store->limit) {
         // Expired keys go first, then the least recently used.
-        store_sweep(store, clock);
+        store_sweep(store);
         while (store->count >= (size_t)store->limit && store->oldest != NULL) {
             store_remove(store, store->oldest);
         }
@@ -2609,7 +2646,7 @@ static void store_write(Store *store, const char *key, size_t length, void *valu
 
 // An expiry in nanoseconds from now (an Int: -1 for none, -2 to keep the
 // key's) as a deadline on the store's clock: 0 for none, -1 to keep.
-static int64_t store_deadline(int64_t word, int64_t clock) {
+static int64_t store_deadline(int64_t word) {
     int64_t nanoseconds = store_number(word);
     if (nanoseconds == -2) {
         return -1;
@@ -2620,7 +2657,7 @@ static int64_t store_deadline(int64_t word, int64_t clock) {
     if (nanoseconds > INT64_MAX / 4) {
         nanoseconds = INT64_MAX / 4;
     }
-    return clock + nanoseconds;
+    return store_clock() + nanoseconds;
 }
 
 static bool store_same_key(const char *key, size_t length, const char *other,
@@ -2668,9 +2705,8 @@ static bool store_group_has_read(Group *group, Store *store, const String *key) 
 static void store_group_add_change(Group *group, Store *store, const String *key, void *value,
                                    int64_t expires) {
     store_group_writes(group);
-    StoreChange *change = allocate_bytes(sizeof(StoreChange));
+    StoreChange *change = allocate_bytes(sizeof(StoreChange) + (size_t)key->length + 1);
     change->store = store;
-    change->key = allocate_bytes((size_t)key->length + 1);
     memcpy(change->key, key->bytes, (size_t)key->length + 1);
     change->key_length = (size_t)key->length;
     change->value = value;
@@ -2696,8 +2732,7 @@ void *destrier_store_get(String *name, int64_t limit, String *key) {
             destrier_retain(change->value);
             return change->value;
         }
-        StoreEntry *entry =
-            store_find(store, key->bytes, (size_t)key->length, store_clock());
+        StoreEntry *entry = store_find(store, key->bytes, (size_t)key->length);
         void *value = entry == NULL ? NULL : entry->value;
         if (entry != NULL) {
             store_mark_used(store, entry);
@@ -2705,9 +2740,8 @@ void *destrier_store_get(String *name, int64_t limit, String *key) {
         destrier_retain(value);
         pthread_mutex_unlock(&stores_lock);
         if (!store_group_has_read(group, store, key)) {
-            StoreRead *read = allocate_bytes(sizeof(StoreRead));
+            StoreRead *read = allocate_bytes(sizeof(StoreRead) + (size_t)key->length + 1);
             read->store = store;
-            read->key = allocate_bytes((size_t)key->length + 1);
             memcpy(read->key, key->bytes, (size_t)key->length + 1);
             read->key_length = (size_t)key->length;
             read->value = value;
@@ -2719,7 +2753,7 @@ void *destrier_store_get(String *name, int64_t limit, String *key) {
     }
     pthread_mutex_lock(&stores_lock);
     Store *store = store_named(name, limit);
-    StoreEntry *entry = store_find(store, key->bytes, (size_t)key->length, store_clock());
+    StoreEntry *entry = store_find(store, key->bytes, (size_t)key->length);
     void *value = NULL;
     if (entry != NULL) {
         value = entry->value;
@@ -2734,8 +2768,7 @@ void *destrier_store_get(String *name, int64_t limit, String *key) {
 // (value NULL). `nanoseconds`: the expiry from now (see store_deadline).
 void destrier_store_put(String *name, int64_t limit, String *key, void *value,
                         int64_t nanoseconds) {
-    int64_t clock = store_clock();
-    int64_t expires = store_deadline(nanoseconds, clock);
+    int64_t expires = store_deadline(nanoseconds);
     pthread_mutex_lock(&stores_lock);
     Store *store = store_named(name, limit);
     if (current_group != NULL) {
@@ -2743,7 +2776,7 @@ void destrier_store_put(String *name, int64_t limit, String *key, void *value,
         store_group_add_change(current_group, store, key, value, expires);
         return;
     }
-    store_write(store, key->bytes, (size_t)key->length, value, expires, clock);
+    store_write(store, key->bytes, (size_t)key->length, value, expires);
     pthread_mutex_unlock(&stores_lock);
 }
 
@@ -2753,8 +2786,7 @@ void destrier_store_put(String *name, int64_t limit, String *key, void *value,
 // outermost group succeeds.
 bool destrier_store_swap(String *name, int64_t limit, String *key, void *expected, void *value,
                          int64_t nanoseconds) {
-    int64_t clock = store_clock();
-    int64_t expires = store_deadline(nanoseconds, clock);
+    int64_t expires = store_deadline(nanoseconds);
     pthread_mutex_lock(&stores_lock);
     Store *store = store_named(name, limit);
     if (current_group != NULL) {
@@ -2762,11 +2794,11 @@ bool destrier_store_swap(String *name, int64_t limit, String *key, void *expecte
         store_group_add_change(current_group, store, key, value, expires);
         return true;
     }
-    StoreEntry *entry = store_find(store, key->bytes, (size_t)key->length, clock);
+    StoreEntry *entry = store_find(store, key->bytes, (size_t)key->length);
     void *current = entry == NULL ? NULL : entry->value;
     bool same = current == expected;
     if (same) {
-        store_write(store, key->bytes, (size_t)key->length, value, expires, clock);
+        store_write(store, key->bytes, (size_t)key->length, value, expires);
     }
     pthread_mutex_unlock(&stores_lock);
     if (!same) {
@@ -2779,7 +2811,6 @@ static void store_free_reads(StoreRead *read) {
     while (read != NULL) {
         StoreRead *next = read->next;
         destrier_release(read->value);
-        free(read->key);
         free(read);
         read = next;
     }
@@ -2789,7 +2820,6 @@ static void store_free_changes(StoreChange *change) {
     while (change != NULL) {
         StoreChange *next = change->next;
         destrier_release(change->value);
-        free(change->key);
         free(change);
         change = next;
     }
@@ -2806,9 +2836,8 @@ static bool store_group_prepare(Group *group) {
         return true;
     }
     pthread_mutex_lock(&stores_lock);
-    int64_t clock = store_clock();
     for (StoreRead *read = group->store_reads; read != NULL; read = read->next) {
-        StoreEntry *entry = store_find(read->store, read->key, read->key_length, clock);
+        StoreEntry *entry = store_find(read->store, read->key, read->key_length);
         void *current = entry == NULL ? NULL : entry->value;
         if (current != read->value) {
             pthread_mutex_unlock(&stores_lock);
@@ -2843,13 +2872,11 @@ static void store_group_done(Group *group, Group *parent) {
         if (!group->stores_locked) {
             pthread_mutex_lock(&stores_lock);
         }
-        int64_t clock = store_clock();
         StoreChange *change = group->store_changes;
         while (change != NULL) {
             StoreChange *next = change->next;
             store_write(change->store, change->key, change->key_length, change->value,
-                        change->expires, clock);
-            free(change->key);
+                        change->expires);
             free(change);
             change = next;
         }
@@ -3504,7 +3531,7 @@ int64_t destrier_atomic_end(int64_t succeeded, int64_t tries) {
         return 1;
     }
     // Something the group read from a store changed since (or another
-    // group runs alone): it runs again, alone (see "Running alone").
+    // group runs alone): it runs again (see "Running alone").
     if (outermost && store_group_prepare(group)) {
         if (!again_allowed) {
             char message[128];
@@ -3516,7 +3543,7 @@ int64_t destrier_atomic_end(int64_t succeeded, int64_t tries) {
         destrier_atomic_abort();
         atomic_conflict = false;
         atomic_retrying = true;
-        store_must_run_alone = true;
+        store_next_try = tries + 1 < STORE_TRIES ? STORES_AFTER : STORES_BY_ITSELF;
         return 1;
     }
     // A Redis key the group read changed since: it runs again. Redis has
@@ -5268,17 +5295,9 @@ static List *list_kept(List *list, const bool *keep) {
     return kept;
 }
 
-static List *list_filter_in_order(List *list, Closure *function, Adapter1 adapter, Bulk bulk) {
+static List *list_filter_in_order(List *list, Closure *function, Adapter1 adapter) {
     const TypeInfo *element = list->element;
     int64_t size = element->size;
-    if (bulk != NULL) {
-        bool *keep = allocate_bytes((size_t)list->length + 1);
-        volatile int64_t next = 0;
-        bulk(function, list->data, size, (char *)keep, sizeof(bool), 0, list->length, &next, 1);
-        List *kept = list_kept(list, keep);
-        free(keep);
-        return kept;
-    }
     List *kept = destrier_list_new(element, list->length);
     kept->length = 0;
     for (int64_t index = 0; index < list->length; index++) {
@@ -13526,8 +13545,13 @@ static int64_t stack_depth(void);
 // calls, which LLVM optimizes as usual. One block in 1024 tries anyway, in
 // case calls this deep got bigger.
 int32_t destrier_split_wanted(BlockProfile *profile) {
+    if (serial_thread) {
+        // Never, on this thread: no call on it asks again.
+        destrier_split_floor = (char *)UINTPTR_MAX;
+        return 0;
+    }
     ensure_pool();
-    if (thread_count <= 1 || serial_thread || stays_here > 0 || in_atomic_group()) {
+    if (thread_count <= 1 || stays_here > 0 || in_atomic_group()) {
         return 0;
     }
     if (atomic_load_explicit(&destrier_idle_threads, memory_order_relaxed) <=
@@ -13759,7 +13783,7 @@ static int32_t run_in_order(const BlockInfo *info, void *frame) {
     block.frame = frame;
     block.parallel = false;
     int32_t exit = -1;
-    bool timed = info->profile != NULL && thread_count > 1 &&
+    bool timed = info->profile != NULL && thread_count > 1 && !serial_thread &&
                  (check_in_order || (tick & 255) == 0);
     check_in_order = false;
     if (!timed) {
@@ -14497,6 +14521,7 @@ static inline bool runs_alone(void) {
 // tries again).
 
 #define CROWDED 1
+#define PART_TELLS 500000
 
 static _Thread_local uint32_t crowd_tick;
 
@@ -14586,6 +14611,13 @@ static void run_chunks(NodeFunction run, void *frame, int64_t count, BlockProfil
     run_part(&pair, NULL, 1);
     stays_here--;
     int64_t longest = times[first] > times[second] ? times[first] : times[second];
+    // One part for each thread tells enough once a part takes far longer
+    // than waking a thread: calls that slow each other down may take ten
+    // times as long, and the parts tried would then cost as much as all the
+    // others alone.
+    if (longest >= PART_TELLS) {
+        together = thread_count;
+    }
     run_parts(&parts, together);
     int64_t fastest = INT64_MAX;
     for (int64_t index = 0; index < together; index++) {
@@ -14916,15 +14948,63 @@ List *destrier_list_map_bulk(List *list, Closure *function, Adapter1 adapter,
     return list_map(list, function, adapter, result, profile, bulk);
 }
 
+// Whether each element of `list` passes the test: on the pool when the
+// calls are worth it.
+static bool *list_passing(List *list, Closure *function, Adapter1 adapter, BlockProfile *profile,
+                          Bulk bulk) {
+    int64_t size = list->element->size;
+    if (profile == NULL || list->length < 2 || runs_alone() ||
+        !batch_wanted(profile, list->length)) {
+        LoopTiming timing;
+        bool timed = profile != NULL && list->length >= 2 && !runs_alone() && loop_timed(&timing);
+        bool *keep = allocate_bytes((size_t)list->length + 1);
+        volatile int64_t next = 0;
+        bulk(function, list->data, size, (char *)keep, sizeof(bool), 0, list->length, &next, 1);
+        if (timed) {
+            loop_record(&timing, profile, list->length);
+        }
+        return keep;
+    }
+    bool *keep = calloc((size_t)list->length, sizeof(bool));
+    if (keep == NULL) {
+        out_of_memory();
+    }
+    Batch batch = {function,     (void *)adapter, list->data,    size,
+                   (char *)keep, sizeof(bool),    list->length,  0,
+                   NULL,         list->element,   bulk};
+    run_batch(&batch, profile);
+    raise_first_panic(&batch);
+    return keep;
+}
+
+// How many elements pass a named test, whose calls the compiler gave as one
+// loop: `count`, and `filter(...).length()`.
+int64_t destrier_list_count_bulk(List *list, Closure *function, Adapter1 adapter,
+                                 BlockProfile *profile, Bulk bulk) {
+    bool *keep = list_passing(list, function, adapter, profile, bulk);
+    int64_t count = 0;
+    for (int64_t index = 0; index < list->length; index++) {
+        count += keep[index];
+    }
+    free(keep);
+    return count;
+}
+
 static List *list_filter(List *list, Closure *function, Adapter1 adapter, BlockProfile *profile,
                          Bulk bulk) {
+    if (bulk != NULL) {
+        bool *keep = list_passing(list, function, adapter, profile, bulk);
+        List *kept = list_kept(list, keep);
+        free(keep);
+        return kept;
+    }
     if (profile == NULL || list->length < 2 || runs_alone()) {
-        return list_filter_in_order(list, function, adapter, bulk);
+        return list_filter_in_order(list, function, adapter);
     }
     if (!batch_wanted(profile, list->length)) {
         LoopTiming timing;
         bool timed = loop_timed(&timing);
-        List *kept = list_filter_in_order(list, function, adapter, bulk);
+        List *kept = list_filter_in_order(list, function, adapter);
         if (timed) {
             loop_record(&timing, profile, list->length);
         }
@@ -14937,7 +15017,7 @@ static List *list_filter(List *list, Closure *function, Adapter1 adapter, BlockP
     }
     Batch batch = {function,     (void *)adapter, list->data,   element->size,
                    (char *)keep, sizeof(bool),    list->length, 0,
-                   NULL,         element,         bulk};
+                   NULL,         element,         NULL};
     run_batch(&batch, profile);
     raise_first_panic(&batch);
     List *kept = list_kept(list, keep);
@@ -16594,6 +16674,13 @@ bool destrier_sql_int(const List *cells, int64_t index, int64_t *out) {
     }
     *out = small_word(negative ? -value : value);
     return true;
+}
+
+// The number a cell holds (`r1.5`, or a whole one): false for any other.
+bool destrier_sql_float(const List *cells, int64_t index, double *out) {
+    const String *cell = sql_cell(cells, index);
+    return cell != NULL && (cell->bytes[0] == 'r' || cell->bytes[0] == 'i') &&
+           float_from_text(cell->bytes + 1, (size_t)cell->length - 1, out);
 }
 
 // The text of a cell without its tag; NULL for a null one.

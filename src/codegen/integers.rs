@@ -6,9 +6,12 @@
 //! Integers section of `runtime/runtime.c`).
 
 use inkwell::IntPredicate;
+use inkwell::attributes::{Attribute, AttributeLoc};
+use inkwell::module::Linkage;
 use inkwell::values::{BasicValueEnum, IntValue};
 
-use super::{Generator, Result};
+use super::types::CType;
+use super::{Generator, Result, Returns};
 use crate::syntax::BinaryOperator;
 
 /// The smallest and largest numbers a small word holds.
@@ -197,11 +200,7 @@ impl<'ctx> Generator<'ctx, '_> {
             .build_conditional_branch(overflowed, slow_block, merge)?;
         self.rarely(branch)?;
         self.builder.position_at_end(slow_block);
-        let slow = self
-            .call_runtime_value(runtime, &[a.into(), b.into()])
-            .and_then(|value| self.cold_call(value))?
-            .into_int_value();
-        self.release_owned_ints(a, b, owned)?;
+        let slow = self.slow_int(runtime, a, b, owned)?;
         let slow_end = self.current_block();
         self.builder.build_unconditional_branch(merge)?;
         self.builder.position_at_end(merge);
@@ -216,19 +215,71 @@ impl<'ctx> Generator<'ctx, '_> {
         self.int_arithmetic(BinaryOperator::Subtract, zero, a)
     }
 
-    /// Releases the words of a slow path that the caller owns.
-    fn release_owned_ints(
+    /// The slow path of an operation on two words, one of which may be big:
+    /// calls the runtime's function `name`, then releases the words the
+    /// caller owns. Both are done by a function of the module's own that
+    /// keeps nearly every register as it was, so that a function doing
+    /// arithmetic saves no register for numbers it hardly ever meets (naive
+    /// fibonacci saved five on each call), and holds one call for each
+    /// operation instead of three.
+    fn slow_int(
         &mut self,
+        name: &str,
         a: IntValue<'ctx>,
         b: IntValue<'ctx>,
         owned: [bool; 2],
-    ) -> Result<()> {
-        for (word, owned) in [(a, owned[0]), (b, owned[1])] {
-            if owned && !word.is_const() {
-                self.count_int(word, true)?;
+    ) -> Result<IntValue<'ctx>> {
+        let owned = [owned[0] && !a.is_const(), owned[1] && !b.is_const()];
+        let of = match owned {
+            [false, false] => "",
+            [true, false] => ".left",
+            [false, true] => ".right",
+            [true, true] => ".both",
+        };
+        let own_name = format!("{}{of}.big", name.replace("destrier_", "destrier."));
+        let function = match self.module.get_function(&own_name) {
+            Some(function) => function,
+            None => {
+                let ty = self.runtime(name).get_type();
+                let function = self
+                    .module
+                    .add_function(&own_name, ty, Some(Linkage::Private));
+                function.set_call_conventions(super::inline::PRESERVE_MOST);
+                for attribute in ["noinline", "cold"] {
+                    let kind = Attribute::get_named_enum_kind_id(attribute);
+                    function.add_attribute(
+                        AttributeLoc::Function,
+                        self.context.create_enum_attribute(kind, 0),
+                    );
+                }
+                self.with_function(function, Returns::Known(CType::Int), |this| {
+                    let word = |index| {
+                        let value = function.get_nth_param(index).expect("a word");
+                        value.into_int_value()
+                    };
+                    let (a, b) = (word(0), word(1));
+                    let result = this.call_runtime_value(name, &[a.into(), b.into()])?;
+                    for (word, owned) in [(a, owned[0]), (b, owned[1])] {
+                        if owned {
+                            this.count_int(word, true)?;
+                        }
+                    }
+                    this.builder.build_return(Some(&result))?;
+                    Ok(())
+                })?;
+                function
             }
-        }
-        Ok(())
+        };
+        let call = self
+            .builder
+            .build_call(function, &[a.into(), b.into()], "")?;
+        call.set_call_convention(super::inline::PRESERVE_MOST);
+        self.mark_cold(call);
+        Ok(call
+            .try_as_basic_value()
+            .basic()
+            .expect("the operation gives a value")
+            .into_int_value())
     }
 
     /// `/` or `%` on two borrowed words, the divisor not zero; owned.
@@ -296,11 +347,7 @@ impl<'ctx> Generator<'ctx, '_> {
             self.builder.build_unconditional_branch(merge)?;
         }
         self.builder.position_at_end(slow_block);
-        let slow = self
-            .call_runtime_value(name, &[a.into(), b.into()])
-            .and_then(|value| self.cold_call(value))?
-            .into_int_value();
-        self.release_owned_ints(a, b, owned)?;
+        let slow = self.slow_int(name, a, b, owned)?;
         let slow_end = self.current_block();
         self.builder.build_unconditional_branch(merge)?;
         self.builder.position_at_end(merge);
@@ -336,9 +383,8 @@ impl<'ctx> Generator<'ctx, '_> {
                         .into())
                 },
                 |this| {
-                    let equal =
-                        this.call_runtime_value("destrier_int_equal", &[a.into(), b.into()])?;
-                    this.cold_call(equal)
+                    let equal = this.slow_int("destrier_int_equal", a, b, [false, false])?;
+                    Ok(equal.into())
                 },
             )?
             .into_int_value())
@@ -371,11 +417,7 @@ impl<'ctx> Generator<'ctx, '_> {
                 "int.compare",
                 |this| Ok(this.builder.build_int_compare(predicate, a, b, "")?.into()),
                 |this| {
-                    let order = this
-                        .call_runtime_value("destrier_int_compare", &[a.into(), b.into()])
-                        .and_then(|value| this.cold_call(value))?
-                        .into_int_value();
-                    this.release_owned_ints(a, b, owned)?;
+                    let order = this.slow_int("destrier_int_compare", a, b, owned)?;
                     Ok(this
                         .builder
                         .build_int_compare(
@@ -412,9 +454,9 @@ impl<'ctx> Generator<'ctx, '_> {
         self.mark_cold(call);
         // Big numbers are rare: this count stays a call when the others
         // are inlined (inline.rs), so the common path stays short.
-        let noinline = inkwell::attributes::Attribute::get_named_enum_kind_id("noinline");
+        let noinline = Attribute::get_named_enum_kind_id("noinline");
         call.add_attribute(
-            inkwell::attributes::AttributeLoc::Function,
+            AttributeLoc::Function,
             self.context.create_enum_attribute(noinline, 0),
         );
         self.builder.build_unconditional_branch(done)?;

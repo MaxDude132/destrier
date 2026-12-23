@@ -112,7 +112,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         ))
     }
 
-    fn never(&mut self) -> Value<'ctx> {
+    pub(super) fn never(&mut self) -> Value<'ctx> {
         Value {
             value: self.unit_value(),
             ty: CType::Never,
@@ -204,6 +204,37 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     arguments,
                     span,
                 );
+            }
+
+            // `items.filter(test).length()` counts: no list of what passed.
+            if field.name == "length"
+                && let ExpressionKind::Call {
+                    callee: filtering,
+                    arguments: test,
+                } = &object.kind
+                && let ExpressionKind::Field {
+                    object: items,
+                    field: filter,
+                } = &filtering.kind
+                && filter.name == "filter"
+                && matches!(test.as_slice(), [Argument { name: None, .. }])
+                && matches!(
+                    self.checked.expression_types.get(&items.span),
+                    Some(Type::List(_))
+                )
+            {
+                let (receiver, owned) = self.lower_operand(items)?;
+                if receiver.ty == CType::Never {
+                    return Ok(receiver);
+                }
+                let count = Identifier {
+                    name: "count".to_string(),
+                    span: filter.span,
+                };
+                self.held_receiver = owned.then(|| receiver.clone());
+                let result = self.call_method_of(receiver, owned, items, &count, test, span, false);
+                self.held_receiver = None;
+                return result;
             }
 
             let (receiver, owned) = self.lower_operand(object)?;
@@ -772,6 +803,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let tail_call = tail
             && lendable
             && matches!(&self.state().returns, Returns::Known(ty) if *ty == instance.return_type);
+        // A function keeping a sum starts again instead of calling itself,
+        // and has the sum left to add after any other call.
+        let sums = self.state().accumulator.is_some();
+        if sums && tail_call && instance.function == self.state().function {
+            self.start_again(&converted, span)?;
+            self.start_dead_block();
+            return Ok(self.never());
+        }
+        let tail_call = tail_call && !sums;
         if tail_call {
             // Everything the caller holds is released first, so the call can
             // replace the caller's frame.
@@ -1466,7 +1506,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "statement".into(),
                 "parameters".into(),
             ],
-            "sql_int" | "sql_text" => vec!["cells".into(), "index".into()],
+            "sql_version" => vec!["name".into(), "tables".into()],
+            "sql_int" | "sql_float" | "sql_text" => vec!["cells".into(), "index".into()],
             "http_open" => Vec::new(),
             "http_close" => vec!["client".into()],
             "store_get" | "store_forget" => vec!["store".into(), "limit".into(), "key".into()],
@@ -2695,18 +2736,30 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let ty = CType::List(Rc::new(CType::String));
                 self.file_result(name, ty, cells.into(), failed, slot, span)?
             }
-            "sql_int" => {
+            "sql_version" => {
+                let [name, tables] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let version =
+                    self.call_runtime_value("destrier_sql_version", &[name.value, tables.value])?;
+                self.release(name.value, &CType::String)?;
+                self.release(tables.value, &CType::String)?;
+                Value {
+                    value: version,
+                    ty: CType::Int,
+                }
+            }
+            "sql_int" | "sql_float" => {
                 let [cells, index] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
-                let slot = self.entry_alloca(&CType::Int)?;
+                let (ty, read) = match name {
+                    "sql_int" => (CType::Int, "destrier_sql_int"),
+                    _ => (CType::Float, "destrier_sql_float"),
+                };
+                let slot = self.entry_alloca(&ty)?;
                 let found = self
-                    .call_runtime_value(
-                        "destrier_sql_int",
-                        &[cells.value, index.value, slot.into()],
-                    )?
+                    .call_runtime_value(read, &[cells.value, index.value, slot.into()])?
                     .into_int_value();
                 self.release(cells.value, &cells.ty)?;
                 self.release(index.value, &CType::Int)?;
-                self.optional_from_slot(found, slot, &CType::Int, span)?
+                self.optional_from_slot(found, slot, &ty, span)?
             }
             "sql_text" => {
                 let [cells, index] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
@@ -3629,7 +3682,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// For a `map` or `filter` over a named function (a constant closure),
     /// the runtime's `Bulk`: a loop making the calls the adapter would make
     /// one by one, in which LLVM sees the function and can inline it.
-    fn bulk_function(
+    pub(super) fn bulk_function(
         &mut self,
         function: &Value<'ctx>,
         function_type: &Rc<super::types::FunctionType>,

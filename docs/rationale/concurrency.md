@@ -28,7 +28,7 @@ The spec makes running early a permission, not an obligation. Spawning a task fo
 
 - A block runs on the pool only when one of its statements does real work (a call, a loop, a file operation) and does not depend on every other statement.
 - Blocks whose runs take less than about 20 microseconds stop using the pool after a few runs, and a block runs in order when the pool is already busy.
-- The value of a function's last statement runs in the function itself, so a tail call stays a tail call and recursion of any depth works as a loop.
+- The value of a function's last statement runs in the function itself, so a tail call stays a tail call and recursion of any depth works as a loop. So does a function that only adds to what a call of its own gives (`1 + count(rest)`).
 
 None of this changes what a program prints, only how fast it runs.
 

@@ -954,7 +954,9 @@ fn sound_uses(module: &Module) -> (bool, bool) {
 impl Uses {
     fn of(module: &Module) -> Self {
         Uses {
-            sql: module.get_function("destrier_sql_run").is_some(),
+            sql: ["destrier_sql_run", "destrier_sql_version"]
+                .iter()
+                .any(|name| module.get_function(name).is_some()),
             server: [
                 "destrier_server_run",
                 "destrier_server_publish",
@@ -1343,8 +1345,16 @@ impl RuntimeSource {
         // A program that runs SQL gets the runtime's SQL part, one that
         // serves the server part. Objects come from mimalloc
         // (runtime/mimalloc), linked with the program.
-        let mut flags: Vec<std::ffi::OsString> =
-            vec!["-O2".into(), "-std=c11".into(), "-pthread".into()];
+        // Every function starts on a 64-byte boundary, as the program's do
+        // (see `configure_llvm`): otherwise a change anywhere in the runtime
+        // moves all that follows it, and the short loops of a map's look-ups
+        // ran up to a fifth slower for it.
+        let mut flags: Vec<std::ffi::OsString> = vec![
+            "-O2".into(),
+            "-std=c11".into(),
+            "-pthread".into(),
+            "-falign-functions=64".into(),
+        ];
         let mut source = RUNTIME.to_string();
         let mut parts = Vec::new();
         // On Windows: MinGW-w64's C library under win32.h, and its own
