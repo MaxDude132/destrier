@@ -12615,7 +12615,7 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
         }
         const char *count = getenv("DESTRIER_GRAPHICS_FRAMES");
         int frames = count != NULL ? atoi(count) : 0;
-        for (int index = 0; index < frames; index++) {
+        for (int index = 0; index < frames && !graphics_asked_quit; index++) {
             if (graphics_asked_frames >= 0) {
                 settings.frames = graphics_asked_frames;
             }
