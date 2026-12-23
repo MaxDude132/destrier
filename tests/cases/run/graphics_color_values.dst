@@ -1,0 +1,22 @@
+// Colors are values: compared, printed, sorted, in sets and map keys
+// (issue #414).
+from graphics import Color
+
+fun shown(color: Color) -> String {
+    "{color}"
+}
+
+red = Color.hex("#ff0000")
+glass = Color(0.0, 0.0, 1.0, 0.5)
+print("{red} {glass}")
+print(red == Color(1.0, 0.0, 0.0))
+print(red != glass)
+// The same red, less opaque, is another color.
+print(red == red.with_alpha(0.5))
+print([red, glass, Color.hex("#f00"), red.with_alpha(0.5)].to_set().length())
+print([red, Color.hex("#00ff00"), glass].sorted().map(shown).join(" "))
+names = Map(red -> "red", glass -> "glass")
+print(names.get(Color(1.0, 0.0, 0.0)) ?? "none")
+// What `to_string` writes, `Color.hex` reads.
+print(Color.hex("{Color.hex("#e6812f80")}") == Color.hex("#e6812f80"))
+print([red] == [Color.hex("#ff0000")])

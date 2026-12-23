@@ -48,6 +48,7 @@ class Server {
     docs: Bool = true
     // Middleware around every request, the first outermost, before the
     // functions annotated `@app.middleware`: `[cors(...), sessions(...)]`.
+    // Files (`files`, `media`, the frontend's) go through it too.
     middleware: List<(Request, (Request) -> Response) -> Response> = []
     // The largest request body taken, in bytes; larger ones get a 413.
     body_limit: Int = 33554432
@@ -391,6 +392,8 @@ class Context {
     image_pixels: Int = 40000000
     media: String = "media"
     bucket: Bucket? = none
+    // The runtime's request (0 for `app.test`), to ask it for a file.
+    call: Int = 0
 }
 
 // A route's answer when it cannot run the handler: a 422 for problems
@@ -487,6 +490,10 @@ class App {
                 field("{if self.jobs.is_empty() { 0 } else { self.settings.job_workers }}") +
                     field(if self.schedules.is_empty() { "" } else { "1" }),
             )
+        }
+        if !self.layers().is_empty() {
+            // Files are then answered through the middleware too.
+            server_state("layered", "")
         }
         use_for_requests(self.settings.logger)
         problem = server_run(
@@ -696,6 +703,7 @@ class App {
                 image_pixels = settings.image_pixels,
                 media = media_folder(settings.media),
                 bucket = media_bucket(settings.media),
+                call = call,
             )
             self.handle_given(context, request)
         }
@@ -872,7 +880,17 @@ class App {
 
     fun through(context: Context, index: Int, request: Request) -> Response {
         fun last(inner: Request) -> Response {
-            self.route(context.with(request = inner))
+            if self.layers().is_empty() || context.call == 0 {
+                // The runtime answers files itself.
+                return self.route(context.with(request = inner))
+            }
+            // A file, then the routes, then the frontend's pages.
+            file = file_at(context.call, false)
+            file? {
+                return file
+            }
+            response = self.route(context.with(request = inner))
+            if response.status == 404 { file_at(context.call, true) ?? response } else { response }
         }
         self.layered(self.layers(), index, request, last)
     }
@@ -1593,7 +1611,12 @@ fun cors(
         allowed = if credentials || !origins.contains("*") { origin } else { "*" }
         fun allow(response: Response) -> Response {
             base = response.headers.with("access-control-allow-origin", allowed)
-            vary = if allowed == "*" { base } else { base.with("vary", "origin") }
+            varied = response.headers.get("vary")
+            vary = if allowed == "*" {
+                base
+            } else {
+                base.with("vary", varied? { "{varied}, origin" } else { "origin" })
+            }
             with_credentials = if credentials {
                 vary.with("access-control-allow-credentials", "true")
             } else {
@@ -1678,7 +1701,9 @@ fun client_address(request: Request) -> String {
 // Headers that make browsers safer with the app's pages: no guessing of
 // content types, no framing by other sites (`frame`: "DENY" or
 // "SAMEORIGIN"), a referrer policy, a content security policy (left out of
-// /docs, which loads Swagger UI from a CDN; "" for none), and over HTTPS,
+// /docs, which loads Swagger UI from a CDN; "" for none; the default one is
+// left out of files, since a page's program would not start under it: give
+// one with "script-src 'self' 'wasm-unsafe-eval'" for them), and over HTTPS,
 // `strict-transport-security` for `strict_transport`. Headers the response
 // already has are kept.
 fun security_headers(
@@ -1698,7 +1723,10 @@ fun security_headers(
         }
         https = request.attributes.get("scheme") ?? "http" == "https"
         url = request.url
-        policy = if url == "/docs" { "" } else { content_security_policy }
+        // A page's program is WebAssembly, which the default policy stops.
+        for_apis = content_security_policy == "default-src 'self'" &&
+            response.headers.contains_key("x-destrier-file")
+        policy = if url == "/docs" || for_apis { "" } else { content_security_policy }
         transport = if https {
             "max-age={strict_transport.nanoseconds / 1000000000}; includeSubDomains"
         } else {
@@ -2118,6 +2146,19 @@ private fun from_bucket(bucket: Bucket, path: String, request: Request) -> Respo
             Response.of(304, "Not Modified", Map("etag" -> etag), "")
         }
     }
+}
+
+// The answer for a file served at the request's path, as the middleware
+// sees it: its status and headers, and an empty body, which the runtime
+// sends in its place while the response keeps the status and the
+// `x-destrier-file` header.
+private fun file_at(call: Int, pages: Bool) -> Response? {
+    given = fields(
+        server_state("file", field("{call}") + field(if pages { "1" } else { "" })),
+    )
+    status = (given.get(0) ?? return none).to_int() ?? return none
+    headers = header_map(given.slice(2, given.length())).with("x-destrier-file", "1")
+    Response.of(status, given.get(1) ?? "", headers, "")
 }
 
 // A client's file name cut to what is safe in a path.

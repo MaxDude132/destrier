@@ -415,15 +415,24 @@ static void sound_wav(SoundBits *out, const double *samples, int64_t length, int
     }
 }
 
-// `encode`: samples (-1 to 1, the channels' one after the other) as a file
-// of 16 bits a sample; `format_word` is 0 for WAV and 1 for FLAC. The
-// library checked the rate and the channels.
+#include "mp3.c"
+#include "vorbis.c"
+
+// `encode`: samples (-1 to 1, the channels' one after the other) as a file;
+// `format_word` is 0 for WAV, 1 for FLAC (16 bits a sample both) and, from
+// 8 on, the thousands of bits a second of an MP3, or 1000 more than those of
+// an Ogg Vorbis file. The library checked the rate and the channels.
 String *destrier_sound_encode(List *samples, int64_t rate_word, int64_t channels_word,
                               int64_t format_word) {
     int rate = (int)small_value(rate_word), channels = (int)small_value(channels_word);
     int64_t length = samples->length - samples->length % channels;
     SoundBits out = {0};
-    if (small_value(format_word) == 1) {
+    int format = (int)small_value(format_word);
+    if (format >= 1000) {
+        sound_vorbis(&out, (const double *)samples->data, length, rate, channels, format - 1000);
+    } else if (format >= 8) {
+        sound_mp3(&out, (const double *)samples->data, length, rate, channels, format);
+    } else if (format == 1) {
         sound_flac(&out, (const double *)samples->data, length, rate, channels);
     } else {
         sound_wav(&out, (const double *)samples->data, length, rate, channels);

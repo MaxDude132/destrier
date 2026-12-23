@@ -240,6 +240,8 @@ print(app.test(Request.get("/")).headers.get("x-served-by") ?? "none")
 destrier
 ```
 
+Middleware runs for files too: those of `files`, of the media folder and of the `frontend` page. `next` then gives the file's answer with its status and its headers, and an empty `body`, since a file is sent straight from the disk however large it is. A middleware may add headers, or answer something else in the file's place, such as a 403 to those who may not read it. The file follows an answer that keeps the status and the empty body; any other is sent as it is. `app.test` does not answer files.
+
 ## Forms and uploads
 
 `Form<T>` reads the body as an HTML form into a class, the way a class parameter reads JSON. Both kinds of form work: `application/x-www-form-urlencoded`, what a plain `<form method="post">` sends, and `multipart/form-data`, which forms with files send. A field may be a `String`, an `Int`, a `Float`, a `Bool` (a checkbox: `true` when it is sent as `on`, `yes`, `1` or `true`, and `false` when it is not sent), a list of those (inputs sharing a name), an `Upload`, or optional. What does not fit is a 422, and `validate` runs as for JSON:
@@ -685,7 +687,7 @@ app = Server(
 | `expose` | `[]`: the answer headers pages may read |
 | `max_age` | 10 minutes: how long browsers keep a preflight's answer |
 
-**`rate_limit(requests, per = duration)`** lets each client make at most `requests` requests per `duration`; the allowance comes back gradually over that time. A request over it gets a 429 with `retry-after`, in seconds, and every answer says what is left in `ratelimit-limit`, `ratelimit-remaining` and `ratelimit-reset`. Clients are told apart by their address; `key = function`, a `(Request) -> String`, counts by something else, such as an API key. Counts are kept in the server's memory. Several `rate_limit`s may be listed, such as a burst limit and an hourly one.
+**`rate_limit(requests, per = duration)`** lets each client make at most `requests` requests per `duration`; the allowance comes back gradually over that time. A request over it gets a 429 with `retry-after`, in seconds, and every answer says what is left in `ratelimit-limit`, `ratelimit-remaining` and `ratelimit-reset`. Clients are told apart by their address; `key = function`, a `(Request) -> String`, counts by something else, such as an API key. Counts are kept in the server's memory. Files count as requests, so opening a page counts once for each of its files. Several `rate_limit`s may be listed, such as a burst limit and an hourly one.
 
 ```destrier
 from server import Server, rate_limit
@@ -713,7 +715,7 @@ for _ in 1..=3 {
 
 **`compress(minimum = 1024)`** compresses answers with gzip for the clients that take it, as every browser does. Only text, JSON and the like, of at least `minimum` bytes; pictures and archives already are compressed, streamed answers are left as they are, and files the server serves itself have their own compression. Put it first in the list, so that it sees what the others answered. Leave it out where an answer holds a secret beside text a stranger can choose: the compressed size could tell the secret.
 
-**`security_headers(...)`** adds the headers that make browsers safer with the app's pages, unless the answer already has them: `x-content-type-options: nosniff`, `x-frame-options` (`frame = "DENY"`, or `"SAMEORIGIN"`), `referrer-policy` (`referrer = "strict-origin-when-cross-origin"`), `cross-origin-opener-policy: same-origin`, `content-security-policy` (`content_security_policy = "default-src 'self'"`, or `""` for none; never on `/docs`, which loads Swagger UI from a CDN), and over HTTPS, `strict-transport-security` for `strict_transport` (365 days).
+**`security_headers(...)`** adds the headers that make browsers safer with the app's pages, unless the answer already has them: `x-content-type-options: nosniff`, `x-frame-options` (`frame = "DENY"`, or `"SAMEORIGIN"`), `referrer-policy` (`referrer = "strict-origin-when-cross-origin"`), `cross-origin-opener-policy: same-origin`, `content-security-policy` (`content_security_policy = "default-src 'self'"`, or `""` for none; never on `/docs`, which loads Swagger UI from a CDN; the default one is left out of files, because it would keep a page's WebAssembly program from starting: give one with `script-src 'self' 'wasm-unsafe-eval'` to have it there), and over HTTPS, `strict-transport-security` for `strict_transport` (365 days).
 
 **`sessions(secret)`** is described in [Signing in](#signing-in), and **`oauth(providers, secret)`** in [Signing in with Google, GitHub and others](oauth.md).
 
@@ -1018,7 +1020,7 @@ The files of `files` and of the `frontend` page are answered the same way:
 - **`cache-control`** is `no-cache` unless the server says otherwise: browsers keep the file, and ask each time whether it changed. `cache_control` gives another value by path, the longest path that fits being the one used: `Map("/assets" -> "public, max-age=31536000, immutable")` is for files whose names change with what they hold.
 - **Compressed files are sent to those who take them.** When `app.css.gz` is beside `app.css`, and is not older, a request with `Accept-Encoding: gzip` gets it, as `text/css` with `content-encoding: gzip`. The server compresses nothing itself, so a file without a `.gz` goes as it is. `dst build --target web` writes the `.gz` files of a page's program, script and HTML, and a server that builds its page in (`frontend`) holds them; `dst dev` does without them.
 
-Middleware is not called for these files: a header they all need goes in `cache_control` or in the proxy in front of the server, and a file that not everyone may read is answered by a route.
+[Middleware](#middleware) runs for these files. A server without any sends them without running the program at all, which is faster.
 
 ## API docs
 

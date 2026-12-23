@@ -164,10 +164,14 @@ WAV files hold PCM samples of 8, 16, 24 or 32 bits, or 32-bit floats; Ogg files 
 
 ## Samples as a file
 
-`encode(samples, rate = 44100, channels = 1, format = AudioFormat.Flac)` makes a sound file of samples worked out by the program, to share, save or send. A sample is a `Float` from -1.0 to 1.0 (beyond, it is cut), `rate` of them a second; with several `channels` (up to 8), the samples of one moment follow each other: left, right, left. The file holds 16 bits a sample.
+`encode(samples, rate = 44100, channels = 1, format = AudioFormat.Flac)` makes a sound file of samples worked out by the program, to share, save or send. A sample is a `Float` from -1.0 to 1.0 (beyond, it is cut), `rate` of them a second; with several `channels` (up to 8), the samples of one moment follow each other: left, right, left.
 
 - `AudioFormat.Flac` loses nothing and is smaller: about half the size of a WAV file for music, less for simple sounds. Browsers, phones and most chat apps play it.
-- `AudioFormat.Wav` holds every sample as it is, two bytes each. It is the one `play` reads: `play` does not read FLAC.
+- `AudioFormat.Wav` holds every sample as it is.
+- `AudioFormat.Mp3` is much smaller and nearly the same to the ear: what sounds hide is left out. Everything that plays sound files plays it. It takes one or two channels, at 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100 or 48000 samples a second; anything else is a panic.
+- `AudioFormat.Ogg` (Ogg Vorbis) also leaves out what sounds hide, at any rate and up to 8 channels. Games and browsers read it, but not older versions of Safari.
+
+WAV and FLAC files hold 16 bits a sample. `play` reads WAV and Ogg files, not FLAC or MP3.
 
 ```destrier
 from sound import AudioFormat, encode
@@ -186,7 +190,26 @@ print(encode(samples).length() < 30000)
 true
 ```
 
-There is no lossy format (Ogg, MP3, AAC).
+`bitrate = 192` sets the size of MP3 and Ogg files: thousands of bits for each second of sound, all channels together, from 8 to 320. 192 is 1.4 MB a minute; 128 is enough for most music, and 64 for speech. An MP3 file takes the nearest bitrate that MP3 has for its rate. An Ogg file of a simple sound comes out smaller than asked, and a very short one larger, since it starts with 2 KB of tables.
+
+```destrier
+from sound import AudioFormat, encode
+
+fun note(index: Int) -> Float {
+    (index.to_float() * 440.0 * 2.0 * Float.pi() / 44100.0).sine() * 0.5
+}
+
+samples = (0..44100).to_list().map(note)
+print(encode(samples, format = AudioFormat.Mp3, bitrate = 128).length() < 20000)
+print(encode(samples, format = AudioFormat.Ogg, bitrate = 128).length() < 20000)
+```
+
+```text output
+true
+true
+```
+
+There is no AAC.
 
 ## Recording
 
