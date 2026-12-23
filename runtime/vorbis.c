@@ -77,6 +77,9 @@ static const int vorbis_shapes[VORBIS_LINE_BOOKS][3] = {
 #define VORBIS_FLOOR_BOOK 14
 #define VORBIS_KIND_BOOK 16
 #define VORBIS_BOOKS 18
+// A table's place in the file, where those of the lines come last: Chrome's
+// decoder (Symphonia) refuses a file whose first table is for lines.
+#define VORBIS_PLACE(book) (((book) + VORBIS_BOOKS - VORBIS_LINE_BOOKS) % VORBIS_BOOKS)
 
 // A size of block: `lines` lines from twice as many samples.
 typedef struct VorbisSize {
@@ -884,7 +887,7 @@ static void vorbis_setup(const Vorbis *vorbis, VorbisBits *out) {
     vorbis_name(out, 5);
     vorbis_bits(out, VORBIS_BOOKS - 1, 8);
     for (int index = 0; index < VORBIS_BOOKS; index++) {
-        const VorbisBook *book = &vorbis->books[index];
+        const VorbisBook *book = &vorbis->books[(index + VORBIS_LINE_BOOKS) % VORBIS_BOOKS];
         vorbis_bits(out, 0x564342, 24);
         vorbis_bits(out, (uint32_t)book->together, 16);
         vorbis_bits(out, (uint32_t)book->entries, 24);
@@ -932,7 +935,7 @@ static void vorbis_setup(const Vorbis *vorbis, VorbisBits *out) {
             }
             vorbis_bits(out, (uint32_t)points - 1, 3);
             vorbis_bits(out, 0, 2);
-            vorbis_bits(out, (uint32_t)(VORBIS_FLOOR_BOOK + is_long + 1), 8);
+            vorbis_bits(out, (uint32_t)VORBIS_PLACE(VORBIS_FLOOR_BOOK + is_long) + 1, 8);
         }
         vorbis_bits(out, 1, 2);  // two heights for each level
         int range = 0;
@@ -953,7 +956,7 @@ static void vorbis_setup(const Vorbis *vorbis, VorbisBits *out) {
         vorbis_bits(out, (uint32_t)(size->groups * size->group), 24);
         vorbis_bits(out, (uint32_t)size->group - 1, 24);
         vorbis_bits(out, VORBIS_KINDS - 1, 6);
-        vorbis_bits(out, (uint32_t)(VORBIS_KIND_BOOK + is_long), 8);
+        vorbis_bits(out, (uint32_t)VORBIS_PLACE(VORBIS_KIND_BOOK + is_long), 8);
         for (int kind = 0; kind < VORBIS_KINDS; kind++) {
             for (int turn = 0; turn < 3; turn++) {
                 vorbis_bits(out, vorbis_kinds[kind].books[turn] >= 0, 1);
@@ -963,7 +966,7 @@ static void vorbis_setup(const Vorbis *vorbis, VorbisBits *out) {
         for (int kind = 0; kind < VORBIS_KINDS; kind++) {
             for (int turn = 0; turn < 3; turn++) {
                 if (vorbis_kinds[kind].books[turn] >= 0) {
-                    vorbis_bits(out, (uint32_t)vorbis_kinds[kind].books[turn], 8);
+                    vorbis_bits(out, (uint32_t)VORBIS_PLACE(vorbis_kinds[kind].books[turn]), 8);
                 }
             }
         }

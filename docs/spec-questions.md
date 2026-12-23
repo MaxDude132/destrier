@@ -2487,6 +2487,7 @@ Build step 5 (the thread pool) needed these.
     - **`bitrate` is for all channels together**, 192 by default and kept between 8 and 320. MP3's is constant; Ogg's is an average, and less for a simple sound.
     - **An MP3 at a rate it does not have, or with more than two channels, is a panic**, as other wrong arguments of `encode` are: nothing is resampled.
     - **An MP3 file's length is exact** in players that read the info frame at its start. That frame names LAME as the encoder, because ffmpeg and browsers read it only under names they know.
+    - **Read by** ffmpeg, libvorbis, minimp3, stb_vorbis and Chromium. Chromium's Vorbis decoder refuses a file whose first table is for lines, and stb_vorbis reads blocks under 128 lines wrong, so the files have neither.
     - **Tests:** `small_files_hold_the_sound_they_were_made_of` in `tests/sound.rs` decodes both with other decoders; `sound_encode_mp3.dst` and `sound_encode_ogg.dst` in `tests/cases/run`.
 
 348. **Middleware runs for files (issue #378).** Built on 2026-12-23. It ran for routes only.
