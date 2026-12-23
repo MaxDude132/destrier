@@ -23,7 +23,7 @@ error: an indexed vector column cannot be optional
   |
 9 |         loose: Vector(3)? (index)
   |                           ^^^^^^^ an index
-  = help: MariaDB indexes only vectors every row has: drop the `?` or the index
+  = help: an index holds only the rows that have a vector: drop the `?` or the index
 
 error: a vector column cannot be unique
   --> check/sql_vector_errors.dst:10:9

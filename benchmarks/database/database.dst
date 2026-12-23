@@ -1,5 +1,5 @@
 // Database calls: run by run.py on each database it can reach, SQL or not
-// (SQLite, Postgres, MySQL, MariaDB, Redis, MongoDB): no raw SQL here, so
+// (SQLite, Postgres, Redis): no raw SQL here, so
 // `connect` serves every backend. `email` is read by `filter`, so the
 // compiler indexes it; unindexed.dst times the same lookup without one.
 from sql import connect, SqlError

@@ -7,16 +7,10 @@
 //! are skipped when it is not set. They drop everything the user owns in
 //! that database first, so give them a database of their own.
 //!
-//! The MySQL and MariaDB tests do the same with `DESTRIER_MYSQL_URL`
-//! (`mysql://user:password@127.0.0.1:3306/name`) and `DESTRIER_MARIADB_URL`
-//! (`mariadb://...`); they drop and create again the database named.
-//! The MongoDB test does the same with `DESTRIER_MONGO_URL`
-//! (`mongodb://127.0.0.1:27017/name`, a replica set), dropping the
-//! database named; raw SQL and views are left out of the cases it runs.
-//! Vectors need MySQL 9 and MariaDB 11.7: their case runs on the servers
-//! named by `DESTRIER_MYSQL_VECTOR_URL` and `DESTRIER_MARIADB_VECTOR_URL`,
-//! and on Postgres, which needs pgvector (`CREATE EXTENSION vector` made by
-//! a superuser when the user cannot).
+//! The Redis tests do the same with `DESTRIER_REDIS_URL`
+//! (`redis://localhost:6379/15`), emptying that database; raw SQL and views
+//! are left out of the cases they run. Vectors on Postgres need pgvector
+//! (`CREATE EXTENSION vector` made by a superuser when the user cannot).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -233,6 +227,10 @@ fn postgres() {
         "sql_translated_relations",
         "sql_relations",
         "sql_case",
+        "sql_dates",
+        "sql_enums",
+        "sql_column_names",
+        "sql_bulk",
         "sql_uuids",
         "sql_vectors",
     ] {
@@ -288,184 +286,6 @@ fn postgres() {
     let _ = std::fs::remove_dir_all(&work);
 }
 
-/// The `run/sql_*` cases, the schema check, and atomic blocks racing, on
-/// the MySQL or MariaDB server of `variable`'s URL (`kind` is `mysql` or
-/// `mariadb`, the function making the location).
-fn mysql_like(variable: &str, kind: &str) {
-    let Ok(url) = std::env::var(variable) else {
-        eprintln!("skipped: set {variable} to test {kind}");
-        return;
-    };
-    let work = work(kind);
-    let location = format!("{kind}({url:?})");
-    let name = url
-        .rsplit('/')
-        .next()
-        .and_then(|last| last.split('?').next())
-        .expect("the URL names a database")
-        .to_string();
-    let reset = build(
-        &work,
-        "reset",
-        &format!(
-            "from sql import {kind}, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
-             fun run() -> Unit ! SqlError {{\n    Reset.execute(\"DROP DATABASE IF EXISTS `{name}`\", tables = [])!\n    \
-             Reset.execute(\"CREATE DATABASE `{name}`\", tables = [])!\n}}\n\nrun()!\n"
-        ),
-    );
-    let clear = || {
-        let output = run(&work, &reset, 1);
-        assert!(
-            output.status.success(),
-            "cannot empty the database:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
-    for case_name in [
-        "sql_models",
-        "sql_references",
-        "sql_atomic",
-        "sql_raw",
-        "sql_query_functions",
-        "sql_update_order",
-        "sql_translated",
-        "sql_translated_relations",
-        "sql_relations",
-        "sql_case",
-        "sql_dates",
-        "sql_enums",
-        "sql_column_names",
-    ] {
-        let (source, expected) = case(case_name);
-        let source = source
-            .replace("sqlite(\":memory:\")", &location)
-            .replace(
-                "from sql import sqlite, ",
-                &format!("from sql import {kind}, "),
-            )
-            // A statement of no table, which they have no VACUUM for.
-            .replace("\"VACUUM\"", "\"DO 0\"");
-        let program = build(&work, case_name, &source);
-        for threads in [1, 4] {
-            clear();
-            let output = run(&work, &program, threads);
-            assert_eq!(
-                String::from_utf8_lossy(&output.stdout),
-                expected,
-                "{case_name} on {kind} with {threads} threads; errors:\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(output.status.success(), "{case_name} on {kind}");
-        }
-    }
-
-    // The schema is checked against the database's catalog.
-    clear();
-    let first = build(
-        &work,
-        "first",
-        &shop("", "")
-            .replace("sqlite(\"shop.db\")", &location)
-            .replace("import sqlite,", &format!("import {kind},")),
-    );
-    let output = run(&work, &first, 1);
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "1\n",
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let changed = build(
-        &work,
-        "changed",
-        &shop("", "")
-            .replace(
-                "name: String unique",
-                "name: String unique\n        age: Int = 0",
-            )
-            .replace("sqlite(\"shop.db\")", &location)
-            .replace("import sqlite,", &format!("import {kind},")),
-    );
-    let output = run(&work, &changed, 1);
-    let errors = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        errors.contains("it has no column user.age bigint not null"),
-        "{errors}"
-    );
-    clear();
-    race(&work, &url);
-    clear();
-    indexes_checked(&work, kind, &url);
-    let (source, _) = case("sql_batches");
-    let program = build(&work, "batches", &source);
-    batches_counted(&work, &program, &url, &clear);
-    clear();
-    let _ = std::fs::remove_dir_all(&work);
-}
-
-/// The vector case on a MySQL (9 or newer) or MariaDB (11.7 or newer)
-/// server, named by its own variable: older servers have no vectors, and
-/// need them only for a schema with a vector column.
-fn vectors_on(variable: &str, kind: &str) {
-    let Ok(url) = std::env::var(variable) else {
-        eprintln!("skipped: set {variable} to test vectors on {kind}");
-        return;
-    };
-    let work = work(&format!("{kind}-vectors"));
-    let location = format!("{kind}({url:?})");
-    let reset = build(
-        &work,
-        "reset",
-        &format!(
-            "from sql import {kind}, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
-             fun run() -> Unit ! SqlError {{\n    Reset.execute(\"DROP TABLE IF EXISTS doc, destrier_migration\", tables = [])!\n}}\n\nrun()!\n"
-        ),
-    );
-    let (source, expected) = case("sql_vectors");
-    let source = source.replace("sqlite(\":memory:\")", &location).replace(
-        "from sql import sqlite, ",
-        &format!("from sql import {kind}, "),
-    );
-    let program = build(&work, "sql_vectors", &source);
-    for threads in [1, 4] {
-        let output = run(&work, &reset, 1);
-        assert!(
-            output.status.success(),
-            "cannot empty the database:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let output = run(&work, &program, threads);
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            expected,
-            "sql_vectors on {kind} with {threads} threads; errors:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(output.status.success(), "sql_vectors on {kind}");
-    }
-    let _ = std::fs::remove_dir_all(&work);
-}
-
-#[test]
-fn mysql_vectors() {
-    vectors_on("DESTRIER_MYSQL_VECTOR_URL", "mysql");
-}
-
-#[test]
-fn mariadb_vectors() {
-    vectors_on("DESTRIER_MARIADB_VECTOR_URL", "mariadb");
-}
-
-#[test]
-fn mysql() {
-    mysql_like("DESTRIER_MYSQL_URL", "mysql");
-}
-
-#[test]
-fn mariadb() {
-    mysql_like("DESTRIER_MARIADB_URL", "mariadb");
-}
-
 /// `source` without the text from `from` up to `to` (not included).
 fn without(source: &str, from: &str, to: &str) -> String {
     let start = source.find(from).expect("the part to leave out");
@@ -484,373 +304,6 @@ fn without_lines(output: &str, from: usize, to: usize) -> String {
         .filter(|(index, _)| *index < from || *index >= to)
         .map(|(_, line)| format!("{line}\n"))
         .collect()
-}
-
-#[test]
-fn mongo() {
-    let Ok(url) = std::env::var("DESTRIER_MONGO_URL") else {
-        eprintln!("skipped: set DESTRIER_MONGO_URL to test MongoDB");
-        return;
-    };
-    let work = work("mongo");
-    let location = format!("mongo({url:?})");
-    let reset = build(
-        &work,
-        "reset",
-        &format!(
-            "from sql import mongo, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
-             fun run() -> Unit ! SqlError {{\n    Reset.command(\"\\{{\\\"dropDatabase\\\": 1}}\")!\n}}\n\nrun()!\n"
-        ),
-    );
-    let clear = || {
-        let output = run(&work, &reset, 1);
-        assert!(
-            output.status.success(),
-            "cannot empty the database:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
-    let mut cases: Vec<(&str, String, String)> = [
-        "sql_references",
-        "sql_atomic",
-        "sql_query_functions",
-        "sql_update_order",
-        "sql_translated_relations",
-        "sql_relations",
-        "sql_case",
-        "sql_column_names",
-        "sql_bulk",
-        "sql_vectors",
-        "sql_vector_index",
-    ]
-    .into_iter()
-    .map(|name| {
-        let (source, expected) = case(name);
-        (name, source, expected)
-    })
-    .collect();
-    // The cases that also run raw SQL, without it.
-    let (source, expected) = case("sql_dates");
-    cases.push((
-        "sql_dates",
-        without(&source, "    rows = Blog.query(", "    print(to_json(leap"),
-        without_lines(&expected, 8, 12),
-    ));
-    let (source, expected) = case("sql_enums");
-    let lines = expected.lines().count();
-    cases.push((
-        "sql_enums",
-        without(&source, "    print(Board.query(", "}\n"),
-        without_lines(&expected, lines - 1, lines),
-    ));
-    let (source, expected) = case("sql_uuids");
-    cases.push((
-        "sql_uuids",
-        without(
-            &source,
-            "    rows = Shop.query(",
-            "    print(to_json(lamp))",
-        ),
-        without_lines(&expected, 4, 5),
-    ));
-    let (source, expected) = case("sql_translated");
-    let lines = expected.lines().count();
-    cases.push((
-        "sql_translated",
-        without(&source, "    // Raw SQL sees", "    news.delete()!").replace(
-            "    print(Site.query(\"SELECT language FROM post_translation\")!.length())\n",
-            "",
-        ),
-        without_lines(&expected, lines - 3, lines),
-    ));
-    for (case_name, source, expected) in cases {
-        let source = source
-            .replace("sqlite(\":memory:\")", &location)
-            .replace("from sql import sqlite, ", "from sql import mongo, ");
-        let program = build(&work, case_name, &source);
-        for threads in [1, 4] {
-            clear();
-            let output = run(&work, &program, threads);
-            assert_eq!(
-                String::from_utf8_lossy(&output.stdout),
-                expected,
-                "{case_name} on MongoDB with {threads} threads ({}); errors:\n{}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(output.status.success(), "{case_name} on MongoDB");
-        }
-    }
-
-    // The schema is checked against the collections' validators.
-    clear();
-    let first = build(
-        &work,
-        "first",
-        &shop("", "")
-            .replace("sqlite(\"shop.db\")", &location)
-            .replace("import sqlite,", "import mongo,"),
-    );
-    let output = run(&work, &first, 1);
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "1\n",
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let changed = build(
-        &work,
-        "changed",
-        &shop("", "")
-            .replace(
-                "name: String unique",
-                "name: String unique\n        age: Int = 0",
-            )
-            .replace("sqlite(\"shop.db\")", &location)
-            .replace("import sqlite,", "import mongo,"),
-    );
-    let output = run(&work, &changed, 1);
-    let errors = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success());
-    assert!(errors.contains("user.age"), "{errors}");
-
-    // Commands as JSON; raw SQL is refused when the program is compiled,
-    // and leaves MongoDB out of a database `connect` chooses.
-    clear();
-    let commands = build(
-        &work,
-        "commands",
-        &format!(
-            r#"from sql import mongo, SqlError
-
-database Notes on {location} {{
-    table Note {{
-        text: String
-    }}
-}}
-
-fun run() -> Unit ! SqlError {{
-    Note.create("one")!
-    Note.create("two")!
-    reply = Notes.command("\{{\"count\": \"note\", \"query\": \{{\"text\": $1}}}}".replace("$1", "\"two\""))!
-    print(reply.contains("\"n\":1"))
-    failed = match Notes.command("\{{\"nonsense\": 1}}") {{
-        Failure(_) => "failed"
-        _ => "ran"
-    }}
-    print(failed)
-}}
-
-run()!
-"#
-        ),
-    );
-    let output = run(&work, &commands, 1);
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "true\nfailed\n",
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let file = work.join("raw.dst");
-    std::fs::write(
-        &file,
-        format!(
-            "from sql import mongo, SqlError\n\ndatabase Notes on {location} {{\n    table Note {{\n        text: String\n    }}\n}}\n\n\
-             fun run() -> Unit ! SqlError {{\n    Notes.execute(\"DELETE FROM note\")!\n}}\n\nrun()!\n"
-        ),
-    )
-    .expect("written");
-    let built = Command::new(env!("CARGO_BIN_EXE_dst"))
-        .arg("build")
-        .arg(&file)
-        .current_dir(&work)
-        .output()
-        .expect("the dst binary runs");
-    let errors = String::from_utf8_lossy(&built.stderr);
-    assert!(!built.status.success());
-    assert!(
-        errors.contains("`execute` runs SQL, which MongoDB has not got"),
-        "{errors}"
-    );
-    let either = build(
-        &work,
-        "either",
-        "from sql import connect, SqlError\nfrom system import environment\n\n\
-         database Notes on connect(environment(\"NOTES\") ?? \"sqlite::memory:\") {\n    table Note {\n        text: String\n    }\n}\n\n\
-         fun run() -> Unit ! SqlError {\n    print(Notes.execute(\"DELETE FROM note\")!)\n}\n\nrun()!\n",
-    );
-    let output = Command::new(&either)
-        .current_dir(&work)
-        .env("NOTES", &url)
-        .output()
-        .expect("the program runs");
-    let errors = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success());
-    assert!(
-        errors.contains("runs raw SQL, which MongoDB has not got"),
-        "{errors}"
-    );
-
-    clear();
-    race(&work, &url);
-    clear();
-    mongo_indexes_checked(&work, &url);
-    clear();
-    mongo_find_checked(&work, &location);
-    clear();
-    let _ = std::fs::remove_dir_all(&work);
-}
-
-/// Plain queries of one collection read with `find` (a missing optional
-/// field is none, skip and limit, `in` lists, ties going down newest
-/// first), and the others with an aggregation.
-fn mongo_find_checked(work: &Path, location: &str) {
-    let program = build(
-        work,
-        "found",
-        &format!(
-            r#"from sql import mongo, SqlError
-
-database Ranks on {location} {{
-    table Player {{
-        name: String
-        team: Int
-        score: Int
-        note: String?
-    }}
-}}
-
-fun name_of(player: Player) -> String {{
-    player.name
-}}
-
-fun run() -> Unit ! SqlError {{
-    Player.create("ann", 1, 5, "captain")!
-    Player.create("bob", 1, 7)!
-    Player.create("cy", 1, 5)!
-    Player.create("dee", 2, 9)!
-    Player.create("eve", 1, 3)!
-    print(Player.get(Player.id == 2)!.note ?? "no note")
-    print(Player.get(Player.id == 1)!.note ?? "no note")
-    down = Player.filter(Player.team == 1).order_by(Player.score.descending()).all()!
-    print(down.map(name_of).join(" "))
-    up = Player.filter(Player.team == 1).order_by(Player.score).skip(1).limit(2).all()!
-    print(up.map(name_of).join(" "))
-    listed = Player.filter([4, 1, 9].contains(Player.id)).all()!
-    print(listed.map(name_of).join(" "))
-    nobody = Player.filter(Player.team == 3).first()!
-    print(nobody ? nobody.name : "nobody")
-    print(Player.filter(Player.team == 1).limit(0).all()!.length())
-    print(Player.filter(Player.name.contains("e")).count()!)
-}}
-
-run()!
-"#
-        ),
-    );
-    let output = Command::new(&program)
-        .current_dir(work)
-        .env("DESTRIER_MONGO_LOG", "1")
-        .output()
-        .expect("the program runs");
-    let errors = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "no note\ncaptain\nbob cy ann eve\nann cy\nann dee\nnobody\n0\n2\n",
-        "on MongoDB; errors:\n{errors}"
-    );
-    let finds = errors
-        .lines()
-        .filter(|line| line.contains("{\"find\":\"player\""))
-        .count();
-    let aggregates: Vec<&str> = errors
-        .lines()
-        .filter(|line| line.contains("{\"aggregate\":\"player\""))
-        .collect();
-    // `limit(0)` sends nothing; a list the program gives (`contains`) is
-    // a filter too.
-    assert_eq!(finds, 6, "{errors}");
-    // Only the `contains` count is an aggregation.
-    assert_eq!(aggregates.len(), 1, "{aggregates:?}");
-    assert!(
-        errors.contains("\"sort\":{\"score\":-1,\"_id\":-1}"),
-        "ties going down, newest first: {errors}"
-    );
-    // A lookup of one `_id` sends no sort (MongoDB then reads the `_id`
-    // index directly), and every find keeps the fields as they are.
-    assert!(
-        errors.contains("{\"find\":\"player\",\"filter\":{\"_id\":2},\"limit\":2,"),
-        "{errors}"
-    );
-    assert!(
-        errors.contains("\"projection\":{\"_id\":1,\"name\":1,\"team\":1,\"score\":1,\"note\":1}"),
-        "{errors}"
-    );
-    assert!(
-        errors
-            .lines()
-            .filter(|line| line.contains("{\"find\":\"player\""))
-            .all(|line| !line.contains("\":\"$")),
-        "{errors}"
-    );
-}
-
-/// The derived indexes of `INDEXED` on an empty MongoDB database: made
-/// with `createIndexes`, the fields in the queries' directions (-1 going
-/// down), once.
-fn mongo_indexes_checked(work: &Path, url: &str) {
-    let program = build(work, "indexed", INDEXED);
-    let made = |program: &Path| -> Vec<String> {
-        let output = Command::new(program)
-            .current_dir(work)
-            .env("INDEX_DATABASE", url)
-            .env("DESTRIER_MONGO_LOG", "1")
-            .output()
-            .expect("the program runs");
-        let errors = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            INDEXED_OUTPUT,
-            "on MongoDB; errors:\n{errors}"
-        );
-        assert!(!errors.contains("cannot create the index"), "{errors}");
-        let mut made: Vec<String> = errors
-            .lines()
-            .filter(|line| line.contains("\"createIndexes\"") && line.contains("\"name\":\"dst_"))
-            .map(|line| line.to_string())
-            .collect();
-        made.sort();
-        made
-    };
-    let first = made(&program);
-    let names: Vec<&str> = first
-        .iter()
-        .filter_map(|command| command.split("\"name\":\"").nth(1)?.split('"').next())
-        .collect();
-    assert_eq!(
-        names,
-        [
-            "dst_task_code",
-            "dst_task_team_id_due_title_desc",
-            "dst_task_team_id_status_created",
-            "dst_task_title_status_created_desc",
-        ],
-        "{first:?}"
-    );
-    assert!(
-        first
-            .iter()
-            .any(|command| command.contains("{\"title\":1,\"status\":1,\"created\":-1,\"_id\":1}")),
-        "a descending field: {first:?}"
-    );
-    assert!(
-        first
-            .iter()
-            .any(|command| command.contains("{\"team_id\":1,\"due\":1,\"title\":-1,\"_id\":1}")),
-        "{first:?}"
-    );
-    assert!(made(&program).is_empty(), "made again on MongoDB");
 }
 
 /// Tables kept in Redis: the cases above (those with raw SQL without it),
@@ -1581,6 +1034,35 @@ fn holds(program: &Path, text: &str) -> bool {
         .any(|window| window == text.as_bytes())
 }
 
+/// An address known only when the program runs, of a database Destrier used
+/// to run on: the failure says so, and names those there are.
+#[test]
+fn removed_databases_are_named_at_run_time() {
+    let work = work("removed");
+    let either = build(&work, "either", EITHER);
+    for (url, name) in [
+        ("mysql://ana:secret@localhost/shop", "MySQL"),
+        ("mariadb://localhost/shop", "MariaDB"),
+        ("mongodb://localhost/shop", "MongoDB"),
+        ("mongodb+srv://cluster0.example.com/shop", "MongoDB"),
+    ] {
+        let output = Command::new(&either)
+            .current_dir(&work)
+            .env("EITHER_DATABASE", url)
+            .output()
+            .expect("the program runs");
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{url}");
+        assert!(
+            errors.contains(&format!(
+                "Destrier no longer runs on {name}: use SQLite, Postgres or Redis"
+            )),
+            "{url}: {errors}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 #[test]
 fn statements_are_written_per_backend() {
     let work = work("backends");
@@ -1777,8 +1259,6 @@ fn indexes_checked(work: &Path, kind: &str, url: &str) {
     // as the order does, so that it is read with no sort after it.
     let nullable = if kind == "postgres" {
         "\"due\" NULLS FIRST, \"title\" DESC)"
-    } else if kind.starts_with('m') {
-        "\"due\", \"title\"(191) DESC)"
     } else {
         "\"due\", \"title\" DESC)"
     };
@@ -1786,13 +1266,6 @@ fn indexes_checked(work: &Path, kind: &str, url: &str) {
         made.iter().any(|statement| statement.contains(nullable)),
         "a column that may be none on {kind}: {made:?}"
     );
-    if kind.starts_with('m') {
-        assert!(
-            made.iter()
-                .any(|statement| statement.contains("\"code\"(191)")),
-            "a TEXT column is indexed by its start on {kind}: {made:?}"
-        );
-    }
     // Indexes are made once: the next run finds them.
     assert!(
         indexes_made(work, &program, url).is_empty(),
@@ -1804,8 +1277,6 @@ fn indexes_checked(work: &Path, kind: &str, url: &str) {
 fn indexes_are_derived_from_queries() {
     let work = work("indexes");
     indexes_checked(&work, "sqlite", "sqlite:board.db");
-    // MySQL and MariaDB are checked by their own tests, which empty their
-    // databases.
     let Ok(url) = std::env::var("DESTRIER_POSTGRES_URL") else {
         eprintln!("skipped: set DESTRIER_POSTGRES_URL to test Postgres");
         return;
@@ -1912,8 +1383,6 @@ fn rows_read_together_load_together() {
     let (source, _) = case("sql_batches");
     let program = build(&work, "batches", &source);
     batches_counted(&work, &program, "sqlite::memory:", &|| {});
-    // MySQL and MariaDB are counted by their own tests, which empty their
-    // databases.
     let Ok(url) = std::env::var("DESTRIER_POSTGRES_URL") else {
         eprintln!("skipped: set DESTRIER_POSTGRES_URL to test Postgres");
         return;
@@ -1955,7 +1424,7 @@ fn only_tables_read_in_batches_get_the_grouping_code() {
     }
 }
 
-/// A vector index the program keeps (SQLite, MongoDB, Redis) takes in the
+/// A vector index the program keeps (SQLite, Redis) takes in the
 /// rows another program writes: a search after them finds them.
 fn vector_index_follows_other_programs(kind: &str, location: &str, reset: Option<&str>) {
     let work = work(&format!("{kind}-vector-others"));
@@ -2038,33 +1507,6 @@ fn sqlite_vector_index_follows_other_programs() {
 }
 
 #[test]
-fn mongo_vector_index_follows_other_programs() {
-    let Ok(url) = std::env::var("DESTRIER_MONGO_URL") else {
-        eprintln!("skipped: set DESTRIER_MONGO_URL to test MongoDB");
-        return;
-    };
-    // A database of its own: `mongo()` drops the one the URL names while
-    // this test runs.
-    let (address, options) = url.split_once('?').unwrap_or((&url, ""));
-    let host_end = address.find("://").map_or(0, |at| at + 3);
-    let host = match address[host_end..].find('/') {
-        Some(slash) => &address[..host_end + slash],
-        None => address,
-    };
-    let url = if options.is_empty() {
-        format!("{host}/dt_vector_others")
-    } else {
-        format!("{host}/dt_vector_others?{options}")
-    };
-    let location = format!("mongo({url:?})");
-    let reset = format!(
-        "from sql import mongo, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
-         fun run() -> Unit ! SqlError {{\n    Reset.command(\"\\{{\\\"dropDatabase\\\": 1}}\")!\n}}\n\nrun()!\n"
-    );
-    vector_index_follows_other_programs("mongo", &location, Some(&reset));
-}
-
-#[test]
 fn redis_vector_index_follows_other_programs() {
     let Ok(url) = std::env::var("DESTRIER_REDIS_URL") else {
         eprintln!("skipped: set DESTRIER_REDIS_URL to test tables on Redis");
@@ -2079,7 +1521,7 @@ fn redis_vector_index_follows_other_programs() {
     vector_index_follows_other_programs("redis", &location, Some(&reset));
 }
 
-/// A vector index the program keeps (SQLite, MongoDB, Redis) is built when
+/// A vector index the program keeps (SQLite, Redis) is built when
 /// the program starts, in the background: a search made once it is built
 /// uses it, though no search came before.
 fn vector_index_built_at_launch(kind: &str, location: &str, reset: Option<&str>) {
@@ -2161,32 +1603,6 @@ fn sqlite_vector_index_is_built_at_launch() {
 }
 
 #[test]
-fn mongo_vector_index_is_built_at_launch() {
-    let Ok(url) = std::env::var("DESTRIER_MONGO_URL") else {
-        eprintln!("skipped: set DESTRIER_MONGO_URL to test MongoDB");
-        return;
-    };
-    // A database of its own, as above.
-    let (address, options) = url.split_once('?').unwrap_or((&url, ""));
-    let host_end = address.find("://").map_or(0, |at| at + 3);
-    let host = match address[host_end..].find('/') {
-        Some(slash) => &address[..host_end + slash],
-        None => address,
-    };
-    let url = if options.is_empty() {
-        format!("{host}/dt_vector_launch")
-    } else {
-        format!("{host}/dt_vector_launch?{options}")
-    };
-    let location = format!("mongo({url:?})");
-    let reset = format!(
-        "from sql import mongo, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
-         fun run() -> Unit ! SqlError {{\n    Reset.command(\"\\{{\\\"dropDatabase\\\": 1}}\")!\n}}\n\nrun()!\n"
-    );
-    vector_index_built_at_launch("mongo", &location, Some(&reset));
-}
-
-#[test]
 fn redis_vector_index_is_built_at_launch() {
     let Ok(url) = std::env::var("DESTRIER_REDIS_URL") else {
         eprintln!("skipped: set DESTRIER_REDIS_URL to test tables on Redis");
@@ -2199,145 +1615,4 @@ fn redis_vector_index_is_built_at_launch() {
          fun run() -> Unit ! RedisError {{\n    Reset.run([\"FLUSHDB\"])!\n}}\n\nrun()!\n"
     );
     vector_index_built_at_launch("redis", &location, Some(&reset));
-}
-
-/// A `mongodb+srv://` URL takes one name and no port, and a name with no
-/// SRV records fails, saying so (finding real records needs a DNS server
-/// of the test's own: checked by hand). Android has no SRV lookup.
-#[test]
-fn mongo_srv_addresses_are_checked() {
-    let work = work("mongo_srv");
-    let missing = if std::env::var_os("DESTRIER_RUN_ON_ANDROID").is_some() {
-        "mongodb+srv:// URLs are not supported here"
-    } else {
-        "no SRV records found (_mongodb._tcp.cluster0.destrier.invalid)"
-    };
-    for (name, url, expected) in [
-        (
-            "port",
-            "mongodb+srv://cluster0.example.com:27017/shop",
-            "gives one name and no port",
-        ),
-        (
-            "missing",
-            "mongodb+srv://cluster0.destrier.invalid/shop",
-            missing,
-        ),
-    ] {
-        let program = build(
-            &work,
-            name,
-            &format!(
-                "from sql import mongo, SqlError\n\ndatabase Shop on mongo({url:?}) {{\n    table Item {{\n        name: String\n    }}\n}}\n\n\
-                 match Item.all() {{\n    Failure(problem) => print(\"failed: {{problem}}\")\n    _ => print(\"connected\")\n}}\n"
-            ),
-        );
-        let output = run(&work, &program, 1);
-        let printed = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            printed.contains(expected),
-            "{url}: expected `{expected}`, got:\n{printed}{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-}
-
-/// With `readPreference=secondary` in the URL, an atomic block that only
-/// reads runs on a secondary, its reads at one snapshot time; with
-/// `secondaryPreferred` and no secondary (CI's replica set of one), it runs
-/// on the primary.
-#[test]
-fn mongo_reading_blocks_use_secondaries() {
-    let mut urls = Vec::new();
-    if let Ok(url) = std::env::var("DESTRIER_MONGO_URL") {
-        let base = url.split('?').next().unwrap_or(&url).to_string();
-        let base = base
-            .rsplit_once('/')
-            .map_or(base.clone(), |(start, _)| start.to_string());
-        urls.push((
-            format!("{base}/destrier_reads?readPreference=secondaryPreferred"),
-            false,
-        ));
-    }
-    if let Ok(url) = std::env::var("DESTRIER_MONGO_SECONDARY_URL") {
-        urls.push((url, true));
-    }
-    if urls.is_empty() {
-        eprintln!("skipped: set DESTRIER_MONGO_URL or DESTRIER_MONGO_SECONDARY_URL");
-        return;
-    }
-    let work = work("mongo_secondaries");
-    for (index, (url, secondary)) in urls.iter().enumerate() {
-        let database = format!(
-            "from sql import mongo, SqlError\n\ndatabase Notes on mongo({url:?}) {{\n    table Note {{\n        text: String\n        size: Int\n    }}\n}}\n\n"
-        );
-        let reset = build(
-            &work,
-            &format!("reset{index}"),
-            &format!(
-                "from sql import mongo, SqlError\n\ndatabase Reset on mongo({url:?}) {{\n}}\n\n\
-                 fun run() -> Unit ! SqlError {{\n    Reset.command(\"\\{{\\\"dropDatabase\\\": 1}}\")!\n}}\n\nrun()!\n"
-            ),
-        );
-        let output = run(&work, &reset, 1);
-        assert!(
-            output.status.success(),
-            "{url}: emptying failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let write = build(
-            &work,
-            &format!("write{index}"),
-            &format!(
-                "{database}fun run() -> Unit ! SqlError {{\n    Note.create(\"a\", 1)!\n    Note.create(\"b\", 2)!\n    Note.create(\"c\", 3)!\n}}\n\nrun()!\n"
-            ),
-        );
-        let read = build(
-            &work,
-            &format!("read{index}"),
-            &format!(
-                "{database}fun show() -> Unit ! SqlError {{\n    atomic {{\n        notes = Note.order_by(Note.size).all()!\n        big = Note.filter(Note.size > 1).all()!\n        print(\"{{notes.length()}} notes, {{big.length()}} big\")\n    }}\n}}\n\nshow()!\n"
-            ),
-        );
-        let output = run(&work, &write, 1);
-        assert!(
-            output.status.success(),
-            "{url}: writing failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        // A secondary catches up with the primary a moment later.
-        let mut last = String::new();
-        for _ in 0..100 {
-            let output = Command::new(&read)
-                .current_dir(&work)
-                .env("DESTRIER_CHECK_LEAKS", "1")
-                .env("DESTRIER_MONGO_LOG", "1")
-                .output()
-                .expect("the program runs");
-            let printed = String::from_utf8_lossy(&output.stdout).to_string();
-            let log = String::from_utf8_lossy(&output.stderr).to_string();
-            assert!(output.status.success(), "{url}: reading failed:\n{log}");
-            assert_eq!(
-                log.contains("\"$readPreference\""),
-                *secondary,
-                "{url}: the block ran on the wrong member:\n{log}"
-            );
-            if *secondary {
-                assert!(
-                    log.contains("\"atClusterTime\""),
-                    "{url}: no shared snapshot:\n{log}"
-                );
-                assert!(
-                    !log.contains("startTransaction"),
-                    "{url}: a transaction:\n{log}"
-                );
-            }
-            last = printed;
-            if last.trim() == "3 notes, 2 big" {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        assert_eq!(last.trim(), "3 notes, 2 big", "{url}");
-    }
 }

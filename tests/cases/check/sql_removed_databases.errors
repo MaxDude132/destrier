@@ -1,0 +1,22 @@
+error: Destrier no longer runs on MariaDB
+ --> check/sql_removed_databases.dst:3:26
+  |
+3 | from sql import connect, mariadb, mongo, mysql
+  |                          ^^^^^^^ `mariadb` was removed
+  = help: keep the database on Postgres (`postgres(url)`), SQLite (`sqlite(path)`) or Redis (`redis(url)`)
+
+error: Destrier no longer runs on MongoDB
+ --> check/sql_removed_databases.dst:3:35
+  |
+3 | from sql import connect, mariadb, mongo, mysql
+  |                                   ^^^^^ `mongo` was removed
+  = help: keep the database on Postgres (`postgres(url)`), SQLite (`sqlite(path)`) or Redis (`redis(url)`)
+
+error: Destrier no longer runs on MySQL
+ --> check/sql_removed_databases.dst:3:42
+  |
+3 | from sql import connect, mariadb, mongo, mysql
+  |                                          ^^^^^ `mysql` was removed
+  = help: keep the database on Postgres (`postgres(url)`), SQLite (`sqlite(path)`) or Redis (`redis(url)`)
+
+3 errors found in check/sql_removed_databases.dst

@@ -1,0 +1,9 @@
+// Databases Destrier no longer runs on (MySQL, MariaDB and MongoDB) are
+// named by the error, with what to use instead.
+from sql import connect, mariadb, mongo, mysql
+
+database Shop on mysql("mysql://localhost/shop") {
+    table Item {
+        name: String
+    }
+}

@@ -1,6 +1,6 @@
-// Vector columns: `vector(n)` with pgvector on Postgres, `VECTOR(n)` on
-// MySQL 9 and MariaDB 11.7, text on SQLite; searched by cosine, Euclidean
-// and inner-product distance, in conditions and in the order of a query.
+// Vector columns: `vector(n)` with pgvector on Postgres, text on
+// SQLite and Redis; searched by cosine, Euclidean and inner-product
+// distance, in conditions and in the order of a query.
 from sql import sqlite, SqlError
 from json import to_json
 

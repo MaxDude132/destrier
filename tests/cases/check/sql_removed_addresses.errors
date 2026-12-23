@@ -1,0 +1,15 @@
+error: Destrier no longer runs on MongoDB
+ --> check/sql_removed_addresses.dst:5:26
+  |
+5 | database Shop on connect("mongodb://localhost/shop") {
+  |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^ a MongoDB address
+  = help: keep the database on Postgres (`postgres(url)`), SQLite (`sqlite(path)`) or Redis (`redis(url)`)
+
+error: Destrier no longer runs on MariaDB
+  --> check/sql_removed_addresses.dst:11:51
+   |
+11 | database Stock on connect(environment("STOCK") ?? "mariadb://localhost/stock") {
+   |                                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^ a MariaDB address
+   = help: keep the database on Postgres (`postgres(url)`), SQLite (`sqlite(path)`) or Redis (`redis(url)`)
+
+2 errors found in check/sql_removed_addresses.dst
