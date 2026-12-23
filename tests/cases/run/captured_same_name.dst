@@ -1,0 +1,22 @@
+// Issue #391: a binding of a match that ended has nothing to do with a
+// later parameter of the same name, which a function of its own captures.
+fun go(answers: List<Int?>) -> Unit {
+    starts = [
+        for answer in answers {
+            match answer {
+                none => 0
+                p => p
+            }
+        },
+    ]
+    fun is_there(p: Int) -> Bool {
+        fun is_p(x: Int) -> Bool {
+            x == p
+        }
+        starts.any(is_p)
+    }
+    print(is_there(3))
+    print(is_there(4))
+}
+
+go([3, none])

@@ -1,0 +1,16 @@
+3421780262
+0
+notes/été.txt 10000 81555645, short.bin 3 1909601284, empty 0 0
+true
+true
+notes/été.txt 10000 81555645, short.bin 3 1909601284, empty 0 0
+true
+notes/été.txt 10000 81555645, short.bin 3 1909601284, empty 0 0
+true
+refused: not a ZIP file
+refused: not a ZIP file
+refused: the ZIP file's files are 10003 bytes, more than the 100 allowed
+refused: the ZIP file has a file named `a/../../passwords`, outside its folder
+refused: the ZIP file has a file named `C:\file`, outside its folder
+refused: the ZIP file is damaged
+café.txt 50 2892139011

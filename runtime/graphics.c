@@ -6830,25 +6830,29 @@ static void graphics_make_folder(const char *folder) {
 
 // Writes `value` for `key`: into a new file, then renamed over the old one,
 // so that a crash leaves the old value or the new one, never half of one.
-static void graphics_store(const char *key, int64_t key_length, const char *value,
-                           int64_t length) {
+// Gives 0, or the error that kept it from being written.
+static int graphics_store(const char *key, int64_t key_length, const char *value, int64_t length) {
     char path[PATH_MAX], temporary[PATH_MAX + 32];
     graphics_make_folder(graphics_data_folder);
     graphics_data_path(path, sizeof path, key, key_length);
     snprintf(temporary, sizeof temporary, "%s.%d.new", path, (int)getpid());
     FILE *file = fopen(temporary, "wb");
     if (file == NULL) {
-        fprintf(stderr, "graphics: cannot save in %s: %s\n", graphics_data_folder, strerror(errno));
-        return;
+        int problem = errno;
+        fprintf(stderr, "graphics: cannot save in %s: %s\n", graphics_data_folder, strerror(problem));
+        return problem != 0 ? problem : EIO;
     }
     bool written = fwrite(value, 1, (size_t)length, file) == (size_t)length;
     written = fflush(file) == 0 && written;
     written = fsync(fileno(file)) == 0 && written;
     written = fclose(file) == 0 && written;
     if (!written || rename(temporary, path) != 0) {
-        fprintf(stderr, "graphics: cannot save in %s: %s\n", graphics_data_folder, strerror(errno));
+        int problem = errno;
+        fprintf(stderr, "graphics: cannot save in %s: %s\n", graphics_data_folder, strerror(problem));
         unlink(temporary);
+        return problem != 0 ? problem : EIO;
     }
+    return 0;
 }
 
 // ----- Files given to the app (`on_drop`, file dialogs) --------------------------------
@@ -11210,7 +11214,16 @@ static void graphics_serve(void) {
             char path[PATH_MAX];
             graphics_data_path(path, sizeof path, key, key_length);
             if (strcmp(kind, "save") == 0) {
-                graphics_store(key, key_length, value, value_length);
+                int problem = graphics_store(key, key_length, value, value_length);
+                if (number != 0) {
+                    char event[256];
+                    if (problem == 0) {
+                        snprintf(event, sizeof event, "saved\n%lld\n1", number);
+                    } else {
+                        snprintf(event, sizeof event, "saved\n%lld\n0\n%s", number, strerror(problem));
+                    }
+                    graphics_send(event);
+                }
             } else if (strcmp(kind, "remove") == 0) {
                 unlink(path);
             } else if (strcmp(kind, "after") == 0) {

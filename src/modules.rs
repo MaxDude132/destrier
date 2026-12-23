@@ -43,7 +43,7 @@ pub const BUILT_IN_NAMES: [&str; 4] = ["Pair", "Pointer", "ForeignError", "TextE
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 31] = [
+const LIBRARY: [(&str, &str); 32] = [
     ("admin", include_str!("../library/admin.dst")),
     ("bignum", include_str!("../library/bignum.dst")),
     ("browser", include_str!("../library/browser.dst")),
@@ -75,12 +75,13 @@ const LIBRARY: [(&str, &str); 31] = [
     ("ui", include_str!("../library/ui.dst")),
     ("uuid", include_str!("../library/uuid.dst")),
     ("validation", include_str!("../library/validation.dst")),
+    ("zip", include_str!("../library/zip.dst")),
 ];
 
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Destrier
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 31] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 32] = [
     (crate::stores::MODULE, &crate::stores::FUNCTIONS, true),
     (crate::redis::MODULE, &crate::redis::FUNCTIONS, true),
     (
@@ -205,6 +206,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 31] = [
     ("push", &["security_run"], true),
     ("hashing", &["hash_run"], true),
     ("images", &["image_run"], true),
+    ("zip", &["zip_run"], true),
     ("uuid", &["security_run"], true),
     ("mail", &["mail_run"], true),
     ("log", &["log_run"], true),
@@ -750,6 +752,10 @@ struct Module {
     private: HashSet<String>,
     /// Where its `foreign` blocks are: a package needs `allow = ["foreign"]`.
     foreign: Vec<Span>,
+    /// For a file whose names stay as they are, what comes before those
+    /// that are also names of the language: its `read_line` is `main.read_line`
+    /// in the merged program, whose library modules use the built-in one.
+    stem: String,
 }
 
 /// Loads the program whose entry script is `path`, holding `text`. On
@@ -818,6 +824,7 @@ fn load_options(
         }
     };
     let mut modules = vec![Module::new(entry_name.clone(), program)];
+    modules[0].stem = entry_stem(path);
     let mut index_of: HashMap<String, usize> = HashMap::default();
     index_of.insert(entry_name, 0);
 
@@ -1577,12 +1584,15 @@ impl Module {
             declared,
             private,
             foreign,
+            stem: ENTRY_STEM.to_string(),
         }
     }
 
     /// The name a declaration of this file has in the merged program.
     fn full_name(&self, name: &str) -> String {
-        if self.name.is_empty() {
+        if self.name.is_empty() && crate::checker::is_built_in_name(name) {
+            format!("{}.{name}", self.stem)
+        } else if self.name.is_empty() {
             name.to_string()
         } else {
             format!("{}.{name}", self.name)
@@ -1621,6 +1631,19 @@ fn refused(
         problem = problem.with_related(line, "listed here");
     }
     Some(problem)
+}
+
+/// What an entry script's file is called where its own name cannot be used.
+const ENTRY_STEM: &str = "script";
+
+/// The name of an entry script's file, for [`Module::stem`], unless it is
+/// no module's name or that of a library module.
+fn entry_stem(path: &str) -> String {
+    Path::new(path)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .filter(|stem| crate::testing::is_identifier(stem) && library_module(stem).is_none())
+        .unwrap_or_else(|| ENTRY_STEM.to_string())
 }
 
 /// `geometry.shapes` for `root/geometry/shapes.dst`; empty for a file

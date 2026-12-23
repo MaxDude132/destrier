@@ -150,7 +150,7 @@ The browser module's HTML elements (`div`, `h1`, `p`, `button`, `a`, `input`...)
 | `upload(url, input, done, field = "file", headers = Map())` | Sends the file chosen in the file input whose `id` is `input` as a form (a POST with the file under `field`), for a server route reading `Form<...>` with an `Upload` or `Image` field; `done(reply)` as for `fetch`. |
 | `after(milliseconds, message)` | Sends `message` later |
 | `work(compute, done)` | Works `compute()` out beside the page and sends `done` of its value (see [Long work](#long-work)) |
-| `save(key, value)`, `load(key, done)`, `remove(key)` | The browser's local storage; `done(value)` gets a `String?` |
+| `save(key, value, done)`, `load(key, done)`, `remove(key)` | The browser's local storage; `load`'s `done` gets a `String?`, and `save`'s, optional, a `() ! String`: whether the value was kept, or why not (see [When there is no room](graphics.md#when-there-is-no-room)) |
 | `persist(done)`, `persisted(done)` | Ask the browser to keep local storage for good, or read whether it does; `done` gets a `Bool` (see [Graphics](graphics.md)) |
 | `fullscreen(on, done)`, `pointer_lock(on, done)`, `preferences(done)` | Fill the screen, hold the pointer in the drawing pressed last, and read whether the device is used by touch and whether the person asked for fewer movements (see [ui](ui.md#keys-the-screen-and-the-pointer)) |
 | `haptic(feel)`, `share(text, title, files, done)` | A short vibration where the browser has them, and the browser's share sheet, `done` telling what it did (see [The phone's features](device.md)) |
@@ -559,7 +559,7 @@ Map("name" -> "destrier")
 
 ## Testing a page
 
-`app.test()` gives an `AppTest` that runs without a browser (see [ui](ui.md#tests)): `send(message)`, `click(target)`, `type_into(target, text)` and the other inputs give the app after `update`, `open(url)` the app after it went to a URL, `state` is its state, `location` where it is, `run` the commands the last update gave, `ui_text()` its widgets as an outline, `html()` its view as the web build's HTML, `head_html()` the head the build writes, and `click_drawing(x, y)` the app after a click on its first [drawing](ui.md#rich-content) at a point of its scene. Commands are not run; send the message they would send instead, as above.
+`app.test()` gives an `AppTest` that runs without a browser (see [ui](ui.md#tests)): `send(message)`, `click(target)`, `type_into(target, text)` and the other inputs give the app after `update`, `open(url)` the app after it went to a URL, `state` is its state, `location` where it is, `run` the commands the last update gave, `ui_text()` its widgets as an outline, `html()` its view as the web build's HTML, `head_html()` the head the build writes, and `click_drawing(x, y)` the app after a click on its first [drawing](ui.md#rich-content) at a point of its scene. Commands are not run, so send the message they would send instead, as above. `save`, `load` and `remove` are the exception: they use the test's `storage`, which `app.test(storage = Map("notes" -> "..."))` fills (see [ui](ui.md#tests)).
 
 ## With a Destrier server
 

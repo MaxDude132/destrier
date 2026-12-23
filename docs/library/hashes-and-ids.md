@@ -34,7 +34,7 @@ true
 
 A hash from this module is not the way to store a password: [`security.hash_password`](security.md) is salted and slow on purpose.
 
-Hashes take text or `Bytes` (anything with a `to_bytes` method), so a file read with `files.read_bytes` or a body can be hashed as it is: `sha256(response.body)`.
+Hashes take text or `Bytes` (anything with a `to_bytes` method), so a file read with `files.read_bytes` or a body can be hashed as it is: `sha256(response.body)`. For a CRC-32, see [`crc32`](zip.md).
 
 ## UUIDs
 
