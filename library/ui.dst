@@ -139,8 +139,9 @@ enum Ui<M> {
     // turned off), and whether it is turned on.
     // `item` is what makes it an item of a menu.
     Press { items: List<Ui<M>>, enabled: Bool, look: Look<M>, item: MenuEntry? = none }
-    // A link to another page, of the app or elsewhere.
-    Link { to: String, items: List<Ui<M>>, look: Look<M> }
+    // A link to another page, of the app or elsewhere; it looks like a
+    // button when `button` is true.
+    Link { to: String, items: List<Ui<M>>, look: Look<M>, button: Bool = false }
     // A line between widgets.
     Rule { look: Look<M> }
     // Empty room taking a share of what is left.
@@ -1252,7 +1253,9 @@ fun image<M>(
 
 // A button showing `value`, sending `on_click` when pressed; turned off
 // (shown so, and pressing it does nothing) unless `enabled`. With a block,
-// the block is its content instead (an icon and a word).
+// the block is its content instead (an icon and a word). With `to`, it is a
+// link that looks like a button: it opens a page of the app or an address
+// elsewhere, as `link` does, and sends nothing. An email can show that one.
 fun button<M>(
     value: String = "",
     on_click: M? = none,
@@ -1264,13 +1267,27 @@ fun button<M>(
     tooltip: String = "",
     hidden: Bool = false,
     label: String = "",
+    to: String? = none,
     items: List<Ui<M>> = [],
 ) -> Ui<M> {
     plain: Ui<M> = Ui.Words(value, Role.Plain, Look())
     content = if items.is_empty() { [plain] } else { items }
     clicked = if enabled { listed(on_click) } else { [] }
     given = Style(width = width, fill_width = fill_width)
-    Ui.Press(content, enabled, Look(style.merge(given), id, tooltip, hidden, label, clicked))
+    pressed: Ui<M> = Ui.Press(
+        content,
+        enabled,
+        Look(style.merge(given), id, tooltip, hidden, label, clicked),
+    )
+    match to {
+        none => pressed
+        address => if enabled {
+            look = Style(underline = false).merge(style).merge(given)
+            Ui.Link(address, content, Look(look, id, tooltip, hidden, label), true)
+        } else {
+            pressed
+        }
+    }
 }
 
 // A link showing `value` (or its block) to `to`: a page of the app
@@ -3233,7 +3250,7 @@ private fun look_of<M>(ui: Ui<M>) -> Look<M> {
         Ui.Words { text, role, look } => look
         Ui.Picture { source, description, look } => look
         Ui.Press { items, enabled, look, .. } => look
-        Ui.Link { to, items, look } => look
+        Ui.Link { look, .. } => look
         Ui.Rule { look } => look
         Ui.Space { grow, look } => look
         Ui.Field { look, .. } => look
@@ -3255,7 +3272,7 @@ private fun children_of<M>(ui: Ui<M>) -> List<Ui<M>> {
     match ui {
         Ui.Layout { kind, role, look, items } => items
         Ui.Press { items, enabled, look, .. } => items
-        Ui.Link { to, items, look } => items
+        Ui.Link { items, .. } => items
         Ui.Lazy { count, build, .. } => (0..count).map(build).to_list()
         Ui.Layer { items, .. } => items
         Ui.Target { other, .. } => other
@@ -3330,7 +3347,7 @@ private fun outline<M>(ui: Ui<M>, indent: String) -> List<String> {
             state = if enabled { "" } else { " (off)" }
             items.fold(["{indent}button{state}{look_text(look)}"], inner)
         }
-        Ui.Link { to, items, look } => items.fold(["{indent}link {to}{look_text(look)}"], inner)
+        Ui.Link { to, items, look, .. } => items.fold(["{indent}link {to}{look_text(look)}"], inner)
         Ui.Rule { look } => ["{indent}divider"]
         Ui.Space { grow, look } => ["{indent}spacer"]
         Ui.Field { value, kind, lines, label, error, enabled, look, .. } => {
@@ -3652,9 +3669,9 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                 shortcut_told(item),
             all(items),
         )
-        Ui.Link { to, items, look } => element(
+        Ui.Link { to, items, look, button } => element(
             "a",
-            "link",
+            if button { "button" } else { "link" },
             look,
             [Attribute.Property("href", to)],
             all(items),
@@ -8188,22 +8205,12 @@ private fun styled<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Style {
             Kind.Row => Style(align = Align.Center)
             _ => Style(align = Align.Start)
         }
-        Ui.Press => {
-            // Padding .5em 1em, unless the widget sets any.
-            padded = own.padding ?? own.padding_x ?? own.padding_y
-            em = pen.size
-            Style(
-                padding_x = padded? { none } else { whole(em, 16) },
-                padding_y = padded? { none } else { whole(em / 2.0, 8) },
-                corner = theme.corner,
-                background = theme.primary,
-                color = theme.on_primary,
-                align = Align.Center,
-                justify = Justify.Center,
-                underline = false,
-            )
+        Ui.Press => button_look(own, theme, pen.size)
+        Ui.Link { button, .. } => if button {
+            button_look(own, theme, pen.size)
+        } else {
+            Style(color = theme.primary, underline = true, align = Align.Center)
         }
-        Ui.Link { to, .. } => Style(color = theme.primary, underline = true, align = Align.Center)
         Ui.Rich { role: Role.Heading, .. } => Style(bold = true, line_height = 1.2)
         Ui.Words { text, role, .. } => match role {
             Role.Heading { level } => Style(bold = true, line_height = 1.2)
@@ -8256,6 +8263,22 @@ private fun styled<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Style {
         }
         _ => found
     }
+}
+
+// What a button starts from, in text of `size` pixels: padding .5em 1em,
+// unless its own style sets any.
+private fun button_look(own: Style, theme: Theme, size: Float) -> Style {
+    padded = own.padding ?? own.padding_x ?? own.padding_y
+    Style(
+        padding_x = padded? { none } else { whole(size, 16) },
+        padding_y = padded? { none } else { whole(size / 2.0, 8) },
+        corner = theme.corner,
+        background = theme.primary,
+        color = theme.on_primary,
+        align = Align.Center,
+        justify = Justify.Center,
+        underline = false,
+    )
 }
 
 // `under` with `over` laid over it, when there is one.
@@ -8746,6 +8769,7 @@ private fun words_size(written: String, pen: Pen, room: Float) -> Size {
 private fun gap_of<M>(ui: Ui<M>, style: Style, pen: Pen) -> Float {
     match ui {
         Ui.Press => pixels(style.gap, pen.size / 2.0)
+        Ui.Link { button, .. } => pixels(style.gap, if button { pen.size / 2.0 } else { 0.0 })
         _ => pixels(style.gap, 0.0)
     }
 }
@@ -8844,6 +8868,15 @@ private fun place<M>(
     // Buttons light up under the pointer and darken pressed.
     lit = match ui {
         Ui.Press => if !enabled { 0.0 } else if held { -0.05 } else if over { 0.08 } else { 0.0 }
+        Ui.Link { button, .. } => if !button {
+            0.0
+        } else if held {
+            -0.05
+        } else if over {
+            0.08
+        } else {
+            0.0
+        }
         _ => 0.0
     }
     corner = pixels(style.corner, 0.0)

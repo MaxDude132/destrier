@@ -62,28 +62,13 @@ A message with more than plain text is written with the [widgets](ui.md) of the 
 
 ```destrier
 from mail import Mailer, Message, Mail
-from ui import Ui, Style, theme, column, heading, paragraph, link, divider, text
-
-// A link that looks like a button. It takes any message type, so pages can
-// use it too.
-fun action<M>(label: String, to: String) -> Ui<M> {
-    look = Style(
-        background = theme().primary,
-        color = theme().on_primary,
-        underline = false,
-        bold = true,
-        padding_x = 20,
-        padding_y = 12,
-        corner = 6,
-    )
-    link(label, to, style = look)
-}
+from ui import Ui, theme, column, heading, paragraph, button, divider, text
 
 fun welcome(name: String) -> Ui<Mail> {
     column(gap = 16, padding = 24) {
         heading("Welcome, {name}")
         paragraph("Your account is ready.")
-        action("Open it", "/account")
+        button("Open it", to = "/account")
         divider()
         text("You get this message because you signed up.", size = 12, color = theme().muted)
     }
@@ -144,9 +129,9 @@ error: an email cannot show a `text_field`
 
 | In an email | Widgets |
 | --- | --- |
-| Shown | `column`, `row`, `grid`, `table`, `list`, `spacer`, `divider`, `text`, `heading`, `paragraph`, `rich_text`, `markdown`, `image`, `link`, `progress`, `page_header`, `section` and the other parts of a page |
+| Shown | `column`, `row`, `grid`, `table`, `list`, `spacer`, `divider`, `text`, `heading`, `paragraph`, `rich_text`, `markdown`, `image`, `link`, `button` with `to` (a link that looks like a button), `progress`, `page_header`, `section` and the other parts of a page |
 | Shown whole, without scrolling | `scroll`, `lazy_list` |
-| Refused | `button`, the fields, `choice`, `tabs`, `menu`, `dialog`, `toast`, `stack`, `drawing`, `video`, `audio` |
+| Refused | `button` without `to`, the fields, `choice`, `tabs`, `menu`, `dialog`, `toast`, `stack`, `drawing`, `video`, `audio` |
 
 Of an `on_target`, an email shows `other`. Of a style, it leaves out what only some mail programs show: shadows, outlines, animations and transitions, opacity, `hover` and the other states, `narrow`, `wide` and `short`, textures. A gradient is its first color. Outlook also draws round corners square.
 

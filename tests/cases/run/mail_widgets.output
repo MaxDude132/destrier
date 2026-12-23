@@ -79,6 +79,16 @@ other
 row 1
 row 2
 
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:separate;"><tr><td align="left" bgcolor="#3b5bdb" style="mso-padding-alt:8px 16px;background-color:#3b5bdb;border-radius:6px;"><a href="https://example.com/open" target="_blank" style="display:block;padding:8px 16px;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#ffffff;text-decoration:none;text-align:center">Open</a></td></tr></table>
+--
+Open: https://example.com/open
+
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="200" style="border-collapse:separate;width:100%;max-width:200px"><tr><td align="left" bgcolor="#3b5bdb" style="padding:4px 4px;background-color:#3b5bdb;border-radius:0px;"><table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:separate;"><tr><td width="50%" style="font-size:0;line-height:0">&nbsp;</td><td align="left" valign="middle" style="padding-left:8px;white-space:nowrap;"><a href="https://example.com/open" target="_blank" style="color:#ffffff;text-decoration:none"><img src="https://example.com/icon.png" alt="" width="16" height="16" style="display:block;border:0;outline:none;width:16px;height:16px;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#ffffff;"></a></td><td align="left" valign="middle" style="padding-left:8px;white-space:nowrap;"><div style="margin:0;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#ffffff;"><a href="https://example.com/open" target="_blank" style="color:#ffffff;text-decoration:none">Open</a></div></td><td width="50%" style="padding-left:8px;font-size:0;line-height:0">&nbsp;</td></tr></table></td></tr></table>
+--
+Open: https://example.com/open
+
+refused: an email cannot show a button with no `to`, or turned off: give it the page it opens: `button("Open", to = "/open")`
+refused: an email cannot show a button with no `to`, or turned off: give it the page it opens: `button("Open", to = "/open")`
 refused: the link "about" leads nowhere from an email: give a whole address (`https://...`) or a path of the site (`/...`)
 refused: mail programs do not show the image "data:image/png;base64,AAAA": give a whole address (`https://...`), a path of the site (`/...`) or an attachment (`cid:name`)
 refused: the image "cid:logo.png" is not attached: add `Attachment("logo.png", bytes, inline = true)`

@@ -82,6 +82,7 @@ Every widget takes its content as a block, and a string written where a widget g
 | `paragraph(value)` | A paragraph | `p` |
 | `image(source, description)` | An image from a URL or path; the description is read by screen readers | `img` |
 | `button(value, on_click, enabled)` | A button; turned off, it is shown so and sends nothing | `button` |
+| `button(value, to = "/page")` | A link that looks like a button: it opens a page of the app or an address, as `link` does, and sends no message, even with `on_click`. An [email](mail.md#messages-made-of-widgets) can show it | `a` |
 | `link(value, to)` | A link to a page of the app (`url_for(post, slug = "x")`) or elsewhere | `a` |
 | `page_header`, `page_footer`, `navigation`, `main_area`, `section`, `article` | Columns that say which part of the page they are | `header`, `footer`, `nav`, `main`, `section`, `article` |
 
