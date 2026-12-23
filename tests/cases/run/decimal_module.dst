@@ -1,0 +1,50 @@
+from decimal import Decimal, decimal, total
+from json import to_json, parse
+
+class Line {
+    name: String
+    price: Decimal
+}
+
+fun shown(value: Decimal) -> String { value.to_string() }
+
+print(decimal("0.1").plus(decimal("0.2")))
+print(decimal("19.99").times_int(3))
+print(decimal("19.99").times(decimal("0.0825")).round(2))
+print(decimal("-2.345").round(2))
+print(
+    "{decimal("2.345").round_even(2)} {decimal("2.355").round_even(2)} {decimal("2.3451").round_even(2)}",
+)
+print("{decimal("-1.01").floor()} {decimal("-1.01").ceiling()} {decimal("1.01").ceiling(1)}")
+print("{decimal("1234").round(-2)} {decimal("1250").round(-2)}")
+print(decimal("10.00").share(3).map(shown).join(" "))
+print(decimal("-0.05").share(2).map(shown).join(" "))
+print(total(decimal("10.00").share(7)))
+print(decimal("2.5") == decimal("2.50"))
+print([decimal("3"), decimal("-1.5"), decimal("2.99")].sorted().map(shown).join(" "))
+print(match decimal("10").divided_by(decimal("3"), 4) {
+    Failure(error) => "{error}"
+    found => "{found}"
+})
+print(match decimal("1").divided_by(decimal("0.00"), 2) {
+    Failure(error) => "{error}"
+    found => "{found}"
+})
+for text in ["1,5", "", ".5", "5.", "1.2.3", "--1", "+4.0", "1e3"] {
+    print(match Decimal.parse(text) {
+        Failure(error) => "{error}"
+        found => "{found}"
+    })
+}
+line = Line("Pen", decimal("1.50"))
+print(to_json(line))
+print(match parse<Line>("\{\"name\": \"Ink\", \"price\": \"12.345\"}") {
+    Failure(error) => "{error}"
+    found => "{found.price}"
+})
+print(match parse<Line>("\{\"name\": \"Ink\", \"price\": \"abc\"}") {
+    Failure(error) => "{error}"
+    found => "{found.price}"
+})
+print(decimal("123456789012345678901234567890.12").times_int(10))
+print("{decimal("-3.9").to_int()} {decimal("0.5").to_float()}")

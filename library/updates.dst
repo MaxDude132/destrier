@@ -1,0 +1,461 @@
+// Apps that update themselves: a bundled app asks its site whether there is
+// a newer version, downloads it, checks who made it, and takes its place.
+//
+//     from updates import check, install, restart
+//
+//     match check() {
+//         Failure(error) => print("cannot look for updates: {error}")
+//         none => print("up to date")
+//         update => {
+//             install(update)!
+//             restart()!
+//         }
+//     }
+//
+// `[update]` in the project's destrier.toml says where updates are (`url`)
+// and the public key they are signed for (`key`); `dst bundle` writes both
+// into the app. The site is a folder of files, as `pack` makes them: no
+// server is needed, and what it serves is not trusted without the
+// signature.
+
+from files import read_file, read_bytes, write_file, file_exists, list_folder, create_folder
+from files import delete_folder, move_file, is_folder
+from hashing import sha256
+from http import get
+from json import Json, parse, to_json
+from time import Duration
+from zip import zip_bytes, unzip, ZipFile
+
+// Why there is no update, or it was not installed.
+class UpdateError {
+    message: String
+
+    fun to_string() -> String {
+        self.message
+    }
+}
+
+// A newer version of this app (see `check`).
+class Update {
+    version: String
+    // What the developer says is new (`pack`'s `notes`).
+    notes: String
+    // The archive's URL and SHA-256, and the files of it that are programs.
+    url: String
+    sha256: String
+    programs: List<String>
+}
+
+// A pair of keys: updates are signed with the private one, which only the
+// developer has, and checked with the public one, which the app holds.
+class UpdateKeys {
+    public: String
+    private_key: String
+}
+
+// What `dst bundle` writes into an app: update.json, beside the program
+// (in `Contents/Resources` on macOS).
+private class About {
+    name: String
+    version: String
+    platform: String
+    url: String
+    key: String
+}
+
+// What the site says is the newest version, signed as its text.
+private class Newest {
+    version: String
+    platform: String
+    archive: String
+    sha256: String
+    programs: List<String>
+    notes: String
+}
+
+private class Signed {
+    newest: String
+    signature: String
+}
+
+// ----- In the app ------------------------------------------------------------
+
+// The version of this app, from `[bundle]` in destrier.toml; none for a
+// program that is not in a bundle with updates.
+fun current_version() -> String? {
+    match about(here()) {
+        Failure(_) => none
+        found => found.version
+    }
+}
+
+// The newer version there is, if any. Fails when the app is not in a bundle
+// made with `[update]`, when its site does not answer, and when what it
+// answers is not signed for the app. An app calls it with `work`, so that
+// it goes on meanwhile.
+fun check() -> Update? ! UpdateError {
+    place = here()
+    own = about(place)!
+    // What an update left behind: on Windows the program it replaced, which
+    // was still running.
+    swept(place.stage)
+    address = "{base_of(own.url)}{own.platform}.json"
+    answer = match get(address, timeout = Duration.of_seconds(30)) {
+        Failure(error) => fail UpdateError("cannot read {address}: {error}")
+        found => found
+    }
+    signed: Signed = match parse<Signed>(text_of(answer.body)) {
+        Failure(error) => fail UpdateError("{address} is not what `pack` writes: {error}")
+        found => found
+    }
+    if !verified(own.key, signed.newest, signed.signature) {
+        fail UpdateError("{address} is not signed with this app's key")
+    }
+    newest = match parse<Newest>(signed.newest) {
+        Failure(error) => fail UpdateError("{address} is not what `pack` writes: {error}")
+        found => found
+    }
+    if newest.platform != own.platform {
+        fail UpdateError("{address} is for {newest.platform}")
+    }
+    if !newer(newest.version, own.version) {
+        return none
+    }
+    Update(
+        newest.version,
+        newest.notes,
+        "{base_of(own.url)}{newest.archive}",
+        newest.sha256,
+        newest.programs,
+    )
+}
+
+// Downloads `update` and puts it in this app's place. The app that runs
+// goes on as it is; the new one starts the next time, or with `restart`.
+// When anything fails, the app stays as it was.
+fun install(update: Update) -> Unit ! UpdateError {
+    place = here()
+    about(place)!
+    archive = match get(update.url, timeout = Duration.of_minutes(60)) {
+        Failure(error) => fail UpdateError("cannot read {update.url}: {error}")
+        found => found.body
+    }
+    if sha256(archive) != update.sha256 {
+        fail UpdateError("{update.url} is not the file that was signed")
+    }
+    files = match unzip(archive, most = 4000000000) {
+        Failure(error) => fail UpdateError("{update.url}: {error}")
+        found => found
+    }
+    outside = files.map(name_of).filter(goes_outside)
+    if outside.length() > 0 {
+        fail UpdateError("{update.url} holds a file outside the app: {outside.join(", ")}")
+    }
+    swept(place.stage)
+    match staged(place, files, update.programs) {
+        Failure(error) => {
+            swept(place.stage)
+            fail UpdateError("cannot write the update: {error}")
+        }
+        _ => ()
+    }
+    match put_in_place(place, files.map(name_of)) {
+        Failure(error) => {
+            swept(place.stage)
+            fail UpdateError("cannot replace the app: {error}")
+        }
+        _ => ()
+    }
+    swept(place.stage)
+}
+
+// Starts this app again once it has ended: `install` first, then this, then
+// the app ends itself (`quit()`, or a program's last line).
+fun restart() -> Unit ! UpdateError {
+    problem = update_run("restart", here().program)
+    if problem != "" {
+        fail UpdateError("cannot start the app again: {problem}")
+    }
+}
+
+// ----- For the developer --------------------------------------------------------
+
+// A new pair of keys. Make one for an app, once: the public key goes in
+// destrier.toml, and the private one stays with the developer's other
+// secrets. Apps already installed take no update signed with another.
+fun update_keys() -> UpdateKeys {
+    found = fields(security_run("web_push_keys", ""))
+    if found.length() < 3 {
+        panic("update_keys: {found.get(1) ?? "no random bytes"}")
+    }
+    UpdateKeys(found.get(1) ?? "", found.get(2) ?? "")
+}
+
+// Writes the files an update needs into the folder `into`: the archive of
+// the app `bundle` (what `dst bundle` made, after it was signed for its
+// system when it is), and `<platform>.json`, which says it is the newest
+// version, signed with `private_key`. Put both on the site: the archive
+// first, so that no app reads of one that is not there yet.
+fun pack(
+    bundle: String,
+    private_key: String,
+    into: String = "updates",
+    notes: String = "",
+) -> Unit ! UpdateError {
+    folder = trimmed(bundle)
+    root = if folder.ends_with(".app") { "{folder}/Contents" } else { folder }
+    own = about(Place(root, "", "", ""))!
+    match packed(own, root, folder, private_key, into, notes) {
+        Failure(error) => fail UpdateError("{error}")
+        _ => ()
+    }
+}
+
+private fun packed(
+    own: About,
+    root: String,
+    folder: String,
+    private_key: String,
+    into: String,
+    notes: String,
+) -> Unit ! FileError {
+    names = files_in(root, "")!
+    fun read(files: List<ZipFile>) -> List<ZipFile> ! FileError {
+        name = names.get(files.length()) ?? return files
+        read(files.append(ZipFile(name, read_bytes("{root}/{name}")!)))!
+    }
+    fun runs(name: String) -> Bool {
+        update_run("runs", "{root}/{name}") == "yes"
+    }
+    archive = zip_bytes(read([])!)
+    archive_name = "{own.name}-{own.version}-{own.platform}.zip"
+    newest = to_json(
+        Newest(own.version, own.platform, archive_name, sha256(archive), names.filter(runs), notes),
+    ).to_string()
+    signed = fields(security_run("web_push_sign", field(private_key) + field(newest)))
+    if signed.get(0) != "ok" {
+        fail FileError(folder, "the private key is not one of `update_keys`")
+    }
+    create_folder(into)!
+    write_file("{into}/{archive_name}", archive)!
+    answer = to_json(Signed(newest, signed.get(1) ?? "")).to_string()
+    write_file("{into}/{own.platform}.json", "{answer}\n")!
+}
+
+// ----- Where the app is ----------------------------------------------------------
+
+// An app's place: the folder an update replaces (`Contents` of an .app), the
+// program in it, the .app, and a folder beside the files for the new ones and
+// then the old ones, on the same disk so that each only changes its name.
+private class Place {
+    root: String
+    program: String
+    app: String
+    stage: String
+
+    fun mac() -> Bool {
+        self.app != ""
+    }
+}
+
+private fun here() -> Place {
+    program = update_run("program", "")
+    folder = folder_of(program)
+    if folder.ends_with(".app/Contents/MacOS") {
+        root = folder_of(folder)
+        app = folder_of(root)
+        name = app.slice(folder_of(app).length() + 1, app.length())
+        Place(root, program, app, "{folder_of(app)}/.{name}.update")
+    } else {
+        Place(folder, program, "", "{folder}/.update")
+    }
+}
+
+private fun folder_of(path: String) -> String {
+    parts = path.split("/")
+    parts.slice(0, parts.length() - 1).join("/")
+}
+
+private fun trimmed(path: String) -> String {
+    if path.length() > 1 && path.ends_with("/") { path.slice(0, path.length() - 1) } else { path }
+}
+
+private fun about(place: Place) -> About ! UpdateError {
+    mac = "{place.root}/Resources/update.json"
+    file = if file_exists(mac) { mac } else { "{place.root}/update.json" }
+    text = match read_file(file) {
+        Failure(_) => {
+            fail UpdateError("no update.json: the app is not in a bundle made with `[update]`")
+        }
+        found => found
+    }
+    match parse<About>(text) {
+        Failure(error) => fail UpdateError("{file}: {error}")
+        found => found
+    }
+}
+
+// ----- Putting the new files in place -----------------------------------------------
+
+private fun name_of(file: ZipFile) -> String {
+    file.name
+}
+
+private fun goes_outside(name: String) -> Bool {
+    name.starts_with("/") ||
+        name.contains("\\") ||
+        name.contains(":") ||
+        name.split("/").contains("..") ||
+        name == ""
+}
+
+private fun staged(place: Place, files: List<ZipFile>, programs: List<String>) -> Unit ! FileError {
+    for file in files {
+        path = "{place.stage}/new/{file.name}"
+        create_folder(folder_of(path))!
+        write_file(path, file.bytes)!
+        if programs.contains(file.name) {
+            problem = update_run("allow", path)
+            if problem != "" {
+                fail FileError(path, problem)
+            }
+        }
+    }
+    create_folder("{place.stage}/old")!
+}
+
+// Each old file moved away and the new one moved in: a running program can
+// be moved, though on Windows not deleted. An .app's `Contents` goes whole,
+// so that nothing of the old one is left in what macOS checks.
+private fun put_in_place(place: Place, names: List<String>) -> Unit ! FileError {
+    if place.mac() {
+        old = "{place.stage}/old/Contents"
+        move_file(place.root, old)!
+        match move_file("{place.stage}/new", place.root) {
+            Failure(error) => {
+                move_file(old, place.root)!
+                fail error
+            }
+            _ => ()
+        }
+    } else {
+        replaced(place, names, 0)!
+    }
+}
+
+private fun replaced(place: Place, names: List<String>, index: Int) -> Unit ! FileError {
+    name = names.get(index) ?? return ()
+    now_at = "{place.root}/{name}"
+    old = "{place.stage}/old/{name}"
+    there = file_exists(now_at)
+    create_folder(folder_of(now_at))!
+    if there {
+        create_folder(folder_of(old))!
+        move_file(now_at, old)!
+    }
+    fun put_back() -> Unit ! FileError {
+        if there {
+            move_file(old, now_at)!
+        }
+    }
+    match move_file("{place.stage}/new/{name}", now_at) {
+        Failure(error) => {
+            put_back()!
+            fail error
+        }
+        _ => ()
+    }
+    match replaced(place, names, index + 1) {
+        Failure(error) => {
+            // A later file failed: this one goes back too.
+            move_file(now_at, "{place.stage}/new/{name}")!
+            put_back()!
+            fail error
+        }
+        _ => ()
+    }
+}
+
+// Deletes what an update left; what cannot be deleted yet stays.
+private fun swept(stage: String) -> () {
+    if stage != "" && file_exists(stage) {
+        match delete_folder(stage) {
+            Failure(_) => ()
+            _ => ()
+        }
+    }
+}
+
+// The files in `root`, by their paths from it.
+private fun files_in(root: String, from: String) -> List<String> ! FileError {
+    folder = if from == "" { root } else { "{root}/{from}" }
+    names = list_folder(folder)!
+    fun added(files: List<String>, index: Int) -> List<String> ! FileError {
+        name = names.get(index) ?? return files
+        path = if from == "" { name } else { "{from}/{name}" }
+        more = if name == ".update" {
+            []
+        } else if is_folder("{root}/{path}") {
+            files_in(root, path)!
+        } else {
+            [path]
+        }
+        added(files + more, index + 1)!
+    }
+    added([], 0)!
+}
+
+// ----- Versions and signatures ------------------------------------------------------
+
+// Whether version `one` comes after `other`: number by number, a missing one
+// being 0.
+fun newer(one: String, other: String) -> Bool {
+    first = numbers(one)
+    second = numbers(other)
+    fun compared(found: Int, index: Int) -> Int {
+        if found != 0 {
+            found
+        } else {
+            (first.get(index) ?? 0) - (second.get(index) ?? 0)
+        }
+    }
+    (0..first.length().maximum(second.length())).fold(0, compared) > 0
+}
+
+private fun numbers(version: String) -> List<Int> {
+    fun number(part: String) -> Int {
+        part.to_int() ?? 0
+    }
+    version.split(".").map(number)
+}
+
+private fun base_of(url: String) -> String {
+    if url.ends_with("/") { url } else { "{url}/" }
+}
+
+private fun text_of(bytes: Bytes) -> String {
+    match bytes.to_text() {
+        Failure(_) => ""
+        text => text
+    }
+}
+
+private fun verified(key: String, text: String, signature: String) -> Bool {
+    fields(security_run("key_verify", field(key) + field(text) + field(signature))).get(1) == "yes"
+}
+
+// A field: its length in characters, `:`, then the text.
+private fun field(text: String) -> String {
+    "{text.length()}:{text}"
+}
+
+private fun fields(text: String) -> List<String> {
+    fun from(rest: String, found: List<String>) -> List<String> {
+        colon = rest.index_of(":") ?? return found
+        size = rest.slice(0, colon).to_int() ?? return found
+        end = colon + 1 + size
+        from(rest.slice(end, rest.length()), found.append(rest.slice(colon + 1, end)))
+    }
+    none_yet: List<String> = []
+    from(text, none_yet)
+}

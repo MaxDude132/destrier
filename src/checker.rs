@@ -107,6 +107,9 @@ pub struct Checked {
     /// class when the value is a table's row (it has `batch#`), else none.
     /// [`crate::sql::fetch`] writes them out.
     pub batch_values: HashMap<Span, Option<usize>>,
+    /// Those of `batch_values` asked about an Int or a String under a name:
+    /// perhaps the item of a loop.
+    pub batch_items: HashSet<Span>,
     /// For each match arm, by the span of its pattern: whether the arms
     /// above it covered absence and failure, so its bindings are narrowed.
     pub match_covers: HashMap<Span, (bool, bool)>,
@@ -179,6 +182,10 @@ pub struct JsonRequest {
 pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
     let mut checker = Checker {
         entry_end: program.entry_end,
+        sources_end: program.sources_end,
+        private_spans: (program.private_members.iter())
+            .map(|member| (member.name, *member))
+            .collect(),
         ..Checker::default()
     };
     checker.declare(program);
@@ -211,6 +218,7 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         explicit_calls: std::mem::take(&mut checker.explicit_calls),
         fetches: std::mem::take(&mut checker.fetches),
         batch_values: std::mem::take(&mut checker.batch_values),
+        batch_items: std::mem::take(&mut checker.batch_items),
         match_covers: std::mem::take(&mut checker.match_covers),
         asset_paths: std::mem::take(&mut checker.asset_paths),
         assets: HashMap::default(),
@@ -450,7 +458,13 @@ struct Cover {
     variants: u128,
     /// For a failure carrying an enum: the variants covered, by position.
     failure_variants: u128,
+    /// For a list: the lengths covered, one bit each; the last bit is for
+    /// every length from [`LAST_LENGTH`] on.
+    lengths: u64,
 }
+
+/// The longest length of a list a [`Cover`] tells from longer ones, less one.
+const LAST_LENGTH: usize = 63;
 
 impl Cover {
     fn everything() -> Cover {
@@ -462,6 +476,7 @@ impl Cover {
             bool_false: true,
             variants: 0,
             failure_variants: 0,
+            lengths: 0,
         }
     }
 
@@ -473,7 +488,8 @@ impl Cover {
         self.bool_false |= other.bool_false;
         self.variants |= other.variants;
         self.failure_variants |= other.failure_variants;
-        if self.bool_true && self.bool_false {
+        self.lengths |= other.lengths;
+        if (self.bool_true && self.bool_false) || self.lengths == u64::MAX {
             self.success = true;
         }
     }
@@ -489,6 +505,13 @@ struct Parts {
 
 fn parts(ty: &Type) -> Parts {
     match ty {
+        // A result that may be a failure of its own (`within`): matched
+        // once this one's failure is out of the way.
+        Type::Fallible(success, error) if matches!(**success, Type::Fallible(..)) => Parts {
+            success: (**success).clone(),
+            optional: false,
+            error: Some((**error).clone()),
+        },
         Type::Fallible(success, error) => {
             let inner = parts(success);
             Parts {
@@ -538,6 +561,11 @@ struct Checker {
     /// declarations, so it does not hide them: the built-in `Pair<A, B>` and
     /// `json`'s `parse<T>` stay valid when the program has a class `A` or `T`.
     entry_end: usize,
+    /// Where the source files end (`Program::sources_end`): code past it is
+    /// the compiler's, which may use private members.
+    sources_end: usize,
+    /// The members declared `private`, by their name's span.
+    private_spans: HashMap<Span, PrivateMember>,
     diagnostics: Vec<Diagnostic>,
     declarations: HashMap<String, Declaration>,
     /// Indexed like the program's type declarations.
@@ -609,6 +637,7 @@ struct Checker {
     explicit_calls: HashMap<Span, Vec<Type>>,
     fetches: HashMap<Span, String>,
     batch_values: HashMap<Span, Option<usize>>,
+    batch_items: HashSet<Span>,
 }
 
 impl Checker {
@@ -652,6 +681,28 @@ impl Checker {
 
     fn error(&mut self, diagnostic: Diagnostic) {
         self.diagnostics.push(diagnostic);
+    }
+
+    /// Reports the use at `span` of a member of `class` that is private to
+    /// another file.
+    fn check_private(&mut self, class: ClassId, name: &str, span: Span) {
+        let Some((owner, member)) = self.types.private_member(class, name) else {
+            return;
+        };
+        let written = crate::items::source_of(span);
+        if written.start >= self.sources_end
+            || (member.file.start <= written.start && written.end <= member.file.end)
+        {
+            return;
+        }
+        let diagnostic = Diagnostic::error(format!("`{name}` is private to `{owner}`"), span)
+            .with_label("cannot be used here")
+            .with_related(member.name, "declared `private` here")
+            .with_help(format!(
+                "only the file declaring `{owner}` can use it; remove `private`, or give the \
+                 class a method for what you need"
+            ));
+        self.error(diagnostic);
     }
 
     fn display(&self, ty: &Type) -> String {
@@ -1506,6 +1557,13 @@ impl Checker {
                 required,
             })
         });
+        for (name, &span) in &names {
+            if let Some(member) = self.private_spans.get(&span) {
+                self.types
+                    .private_members
+                    .insert((class.name.name.clone(), name.clone()), *member);
+            }
+        }
         let info = &mut self.types.classes[id];
         info.defaults = defaults;
         info.fields = fields;
@@ -2495,6 +2553,10 @@ impl Checker {
     }
 
     fn report_unhandled_bindings_from(&mut self, start: usize) {
+        // In `dst repl` the value was shown: what it held is told.
+        if std::env::var_os("DESTRIER_SESSION").is_some() {
+            return;
+        }
         let unhandled: Vec<(String, Span, Type)> = self
             .locals
             .iter()
@@ -5019,6 +5081,7 @@ impl Checker {
                 .find(|method| method.name == field.name)
                 .cloned()
             {
+                self.check_private(class, &field.name, field.span);
                 return Type::Function(match self.shortened(&signature, span) {
                     Some(shorter) => Arc::new(shorter),
                     None => without_defaults(&signature),
@@ -5181,6 +5244,9 @@ impl Checker {
                 return None;
             }
             _ => {}
+        }
+        if let Type::Class(class) = object_type {
+            self.check_private(*class, name, field.span);
         }
         let members = self.types.members(object_type).unwrap_or_default();
         if let Some(ty) = members.field(name) {
@@ -5406,6 +5472,7 @@ impl Checker {
                     .find(|method| method.name == field.name)
                     .cloned()
                 {
+                    self.check_private(class, &field.name, field.span);
                     return self.call_signature(
                         &signature,
                         arguments,
@@ -5781,6 +5848,11 @@ impl Checker {
             &description,
             defaults.as_ref(),
         );
+        for ((name, _), argument) in info.fields.iter().zip(&matched) {
+            if let Some((_, value_span)) = argument {
+                self.check_private(class, name, *value_span);
+            }
+        }
         // A generic class: its type arguments come from the field values,
         // like a generic function's from its arguments.
         let (class, fields) = if info.type_parameters.is_empty() || info.instance_of.is_some() {
@@ -6138,6 +6210,13 @@ impl Checker {
                 }
                 _ => None,
             };
+            let item = matches!(found, Some(Type::Int | Type::String))
+                && arguments
+                    .first()
+                    .is_some_and(|argument| matches!(argument.value.kind, ExpressionKind::Name(_)));
+            if item {
+                self.batch_items.insert(span);
+            }
             let _ = parameters;
             self.batch_values.insert(span, position);
             return if short == "sql_batch_of" {
@@ -6318,6 +6397,55 @@ impl Checker {
                 _ => Type::Error,
             });
         }
+        if short == "trace_span" {
+            // `trace_span(works, name, attributes)`: a list of the result of
+            // the one function of `works`.
+            let parameters = [
+                ("works".to_string(), Type::Error),
+                ("name".to_string(), Type::String),
+                ("attributes".to_string(), Type::String),
+            ];
+            let matched = self.match_arguments(&parameters, arguments, span, "`trace_span`");
+            return Some(match matched.first() {
+                Some(Some((Type::List(work), _))) => match &**work {
+                    Type::Function(function) => Type::List(Box::new(function.return_type.clone())),
+                    _ => Type::Error,
+                },
+                _ => Type::Error,
+            });
+        }
+        if short == "network_serve" {
+            // `network_serve(works, listener)`: the one function of `works`
+            // for each connection.
+            let parameters = [
+                ("works".to_string(), Type::Error),
+                ("listener".to_string(), Type::String),
+            ];
+            self.match_arguments(&parameters, arguments, span, "`network_serve`");
+            return Some(Type::Unit);
+        }
+        if short == "measured" {
+            // `measured(works)`: runs the one function of `works`.
+            let parameters = [("works".to_string(), Type::Error)];
+            self.match_arguments(&parameters, arguments, span, "`measured`");
+            return Some(Type::Unit);
+        }
+        if short == "first_finished" {
+            // `first_finished(works, limit)`: a list of the result of the
+            // first of `works` to finish, or an empty one past the limit.
+            let parameters = [
+                ("works".to_string(), Type::Error),
+                ("limit".to_string(), Type::Int),
+            ];
+            let matched = self.match_arguments(&parameters, arguments, span, "`first_finished`");
+            return Some(match matched.first() {
+                Some(Some((Type::List(work), _))) => match &**work {
+                    Type::Function(function) => Type::List(Box::new(function.return_type.clone())),
+                    _ => Type::Error,
+                },
+                _ => Type::Error,
+            });
+        }
         if short == crate::expect::COMPARED {
             // `expect(a == b)` with both sides printable, as rewritten by
             // [`crate::expect`]: the check and the two sides as text.
@@ -6367,6 +6495,19 @@ impl Checker {
                 (vec![path()], fallible(Type::Unit))
             }
             "temporary_folder_path" => (Vec::new(), fallible(Type::String)),
+            "copy_file" | "move_file" => (
+                vec![path(), ("to".to_string(), Type::String)],
+                fallible(Type::Unit),
+            ),
+            "file_facts" => (vec![path()], fallible(Type::String)),
+            "file_part" => (
+                vec![
+                    path(),
+                    ("start".to_string(), Type::Int),
+                    ("count".to_string(), Type::Int),
+                ],
+                fallible(Type::Bytes),
+            ),
             "file_exists" => (vec![path()], Type::Bool),
             "system_seed" => (Vec::new(), Type::Int),
             "arguments" => (Vec::new(), Type::List(Box::new(Type::String))),
@@ -6467,6 +6608,13 @@ impl Checker {
                     Type::String,
                 )
             }
+            "update_run" => (
+                vec![
+                    ("operation".to_string(), Type::String),
+                    ("path".to_string(), Type::String),
+                ],
+                Type::String,
+            ),
             "process_run" | "process_start" => {
                 (vec![("request".to_string(), Type::String)], Type::String)
             }
@@ -6523,6 +6671,7 @@ impl Checker {
             "sound_kind" => (vec![("file".to_string(), Type::Bytes)], Type::Int),
             "ui_target" => (Vec::new(), Type::Int),
             "sound_ready" => (Vec::new(), Type::String),
+            "sound_record" => (vec![("seconds".to_string(), Type::Float)], Type::Bytes),
             "sound_encode" => (
                 vec![
                     ("samples".to_string(), Type::List(Box::new(Type::Float))),
@@ -6550,6 +6699,8 @@ impl Checker {
                 vec![("text".to_string(), Type::String)],
                 Type::List(Box::new(Type::String)),
             ),
+            "trace_id" => (Vec::new(), Type::String),
+            "server_route" => (vec![("path".to_string(), Type::String)], Type::Unit),
             "server_request_text" => (
                 vec![
                     ("request".to_string(), Type::Int),
@@ -6673,11 +6824,27 @@ impl Checker {
                     Type::Unit,
                 )
             }
+            "network_run" => (
+                vec![
+                    ("operation".to_string(), Type::String),
+                    ("arguments".to_string(), Type::String),
+                    ("bytes".to_string(), Type::Bytes),
+                ],
+                Type::Bytes,
+            ),
+            "network_coming" => (
+                vec![
+                    ("kind".to_string(), Type::String),
+                    ("number".to_string(), Type::String),
+                ],
+                Type::Generator(Box::new(Type::Bytes)),
+            ),
             "socket_messages" => (
                 vec![("arguments".to_string(), Type::String)],
                 Type::Generator(Box::new(Type::String)),
             ),
-            "server_state" | "security_run" | "mail_run" | "log_run" | "socket_run" => (
+            "server_state" | "security_run" | "mail_run" | "metrics_run" | "log_run"
+            | "socket_run" => (
                 vec![
                     ("operation".to_string(), Type::String),
                     ("arguments".to_string(), Type::String),
@@ -6933,6 +7100,7 @@ impl Checker {
                     let name = argument.name.as_ref().expect("checked above");
                     match self.types.field_path(*class, &name.name) {
                         Some((path, expected)) => {
+                            self.check_private(*class, &name.name, name.span);
                             if !self.types.fits(&ty, &expected) {
                                 self.mismatch(
                                     &ty,
@@ -7643,6 +7811,7 @@ impl Checker {
 
     fn match_expression(&mut self, subject: &Expression, arms: &[MatchArm], used: bool) -> Type {
         let subject_type = self.outside_items(subject);
+        let errors_before = self.diagnostics.len();
         let Parts {
             success,
             optional,
@@ -7751,11 +7920,37 @@ impl Checker {
                         missing.push(format!("`{}`", self.types.classes[template].name));
                     }
                 }
+            } else if covered.lengths != 0 && matches!(success, Type::List(_)) {
+                let length = covered.lengths.trailing_ones() as usize;
+                missing.push(match length {
+                    0 => "`[]`".to_string(),
+                    1 => "lists of 1 item".to_string(),
+                    _ if covered.lengths >> length == 0 => {
+                        format!("lists of {length} items and more")
+                    }
+                    _ => format!("lists of {length} items"),
+                });
             } else {
                 missing.push(format!("other `{}` values", self.display(&success)));
             }
         }
-        if !missing.is_empty() {
+        if !missing.is_empty() && crate::apart::is_taken(subject) {
+            // `Point { x, y } = point`, for a value that may be another. An
+            // error in the pattern itself says enough.
+            if self.diagnostics.len() == errors_before {
+                self.error(
+                    Diagnostic::error(
+                        "this pattern does not match every value",
+                        arms[0].pattern.span,
+                    )
+                    .with_label(format!("missing {}", missing.join(", ")))
+                    .with_help(
+                        "take apart with `=` only what always has this form; use `match` to \
+                         say what happens otherwise",
+                    ),
+                );
+            }
+        } else if !missing.is_empty() {
             self.error(
                 Diagnostic::error("`match` does not cover every case", subject.span)
                     .with_label(format!("missing {}", missing.join(", ")))
@@ -7843,12 +8038,73 @@ impl Checker {
                     ..Cover::default()
                 }
             }
+            PatternKind::List {
+                before,
+                rest,
+                after,
+            } => {
+                let element = match &success {
+                    Type::List(element) => (**element).clone(),
+                    Type::Error | Type::Never => Type::Error,
+                    other => {
+                        if !unknown {
+                            let message = format!(
+                                "this pattern is a list, but the value is `{}`",
+                                self.display(other)
+                            );
+                            self.error(
+                                Diagnostic::error(message, span).with_label("can never match"),
+                            );
+                        }
+                        Type::Error
+                    }
+                };
+                let whole = parts(&element);
+                let mut always = true;
+                for (position, item) in before.iter().chain(after).enumerate() {
+                    if position == before.len() {
+                        self.bind_rest(rest, &element, bindings);
+                    }
+                    let cover = self.pattern(item, &element, bindings);
+                    always &= cover.success
+                        && (cover.none || !whole.optional)
+                        && (cover.failure || whole.error.is_none());
+                }
+                if after.is_empty() {
+                    self.bind_rest(rest, &element, bindings);
+                }
+                let least = before.len() + after.len();
+                let lengths = match rest {
+                    _ if !always || least > LAST_LENGTH => 0,
+                    Some(_) => u64::MAX << least,
+                    None if least == LAST_LENGTH => 0,
+                    None => 1 << least,
+                };
+                Cover {
+                    lengths,
+                    success: lengths == u64::MAX,
+                    ..Cover::default()
+                }
+            }
             PatternKind::Destructure {
                 class,
                 fields,
                 has_rest,
             } => self
                 .destructure_pattern(class, fields, *has_rest, &success, unknown, span, bindings),
+        }
+    }
+
+    /// Binds the name of `..rest` in a list pattern to the list it is.
+    fn bind_rest(
+        &mut self,
+        rest: &Option<ListRest>,
+        element: &Type,
+        bindings: &mut Vec<(String, Type, Span)>,
+    ) {
+        if let Some(name) = rest.as_ref().and_then(|rest| rest.name.as_ref()) {
+            let list = Type::List(Box::new(element.clone()));
+            bindings.push((name.name.clone(), list, name.span));
         }
     }
 
@@ -7955,6 +8211,7 @@ impl Checker {
                 }
                 continue;
             }
+            self.check_private(id, &field.name.name, field.name.span);
             let Some((_, field_type)) = &found else {
                 let candidates = info.fields.iter().map(|(name, _)| name.as_str());
                 let mut diagnostic = Diagnostic::error(

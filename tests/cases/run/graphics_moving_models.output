@@ -1,0 +1,12 @@
+wave: 2.0
+jump: 0.5
+0
+0
+scene #000000
+  scene3d eye 0,1.5,5 target 0,0,0 light -0.4,-1,-0.6 #ffffff 0.7 ambient 0.3
+    model 5240 bytes at 0,0,0
+    model 5240 bytes at 0,0,0 animation at 1.25 clickable
+    model 5240 bytes at 0,0,0 animation "jump" at 1.25 once
+    box at 0,0,0 1x1x1 color #ffffff normal map
+    box at 0,0,0 1x1x1 color #ffffff texture 64x64 normal map
+

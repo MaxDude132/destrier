@@ -16,6 +16,7 @@
 // code from the declaration; this module holds what it shares.
 
 // Enum columns are stored as text through their JSON form.
+from decimal import Decimal
 from json import parse, to_json
 // Date and Instant columns are stored as text in SQLite, as DATE and
 // TIMESTAMPTZ in Postgres.
@@ -170,6 +171,25 @@ class Site {
     far: Int
 }
 
+// The items of a loop, as rows read together: a query comparing a column
+// with the item is read for all of them at once.
+fun batch_of_ints(items: List<Int>) -> String? {
+    batch_of(items.map(encode_int))
+}
+
+fun batch_of_strings(items: List<String>) -> String? {
+    batch_of(items.map(encode_string))
+}
+
+private fun batch_of(cells: List<String>) -> String? {
+    count = cells.length()
+    if count < 2 {
+        return none
+    }
+    rows = Rows("", 1, 0, count, ["1", "0", "{count}"].append_all(cells))
+    sql_batch_new("sql.Rows", rows, 1)
+}
+
 // The cells of a column, every row of `rows`.
 fun cells_of(rows: Rows, column: Int, index: Int, done: List<String>) -> List<String> {
     if index >= rows.count {
@@ -316,6 +336,27 @@ class Rows {
         none
     }
 
+    // A decimal: Postgres writes all its digits, SQLite and Redis a number,
+    // put back on the digits after the point of its column.
+    fun decimal(row: Int, column: Int, places: Int) -> Decimal ! SqlError {
+        self.optional_decimal(row, column, places)! ?? fail self.failure(row, column, "a Decimal")
+    }
+
+    fun optional_decimal(row: Int, column: Int, places: Int) -> Decimal? ! SqlError {
+        cell = self.cell(row, column)
+        if cell == "n" {
+            return none
+        }
+        text = cell.slice(1, cell.length())
+        match Decimal.parse(text) {
+            Failure(_) => match Decimal.from_float(text.to_float() ?? 0.0 / 0.0, places) {
+                Failure(_) => fail self.failure(row, column, "a Decimal")
+                made => made
+            }
+            made => made.round(places)
+        }
+    }
+
     fun vector(row: Int, column: Int) -> List<Float> ! SqlError {
         self.optional_vector(row, column)! ?? fail self.failure(row, column, "a vector")
     }
@@ -456,6 +497,24 @@ private fun number_text(number: Float) -> String {
     "{number}"
 }
 
+// A decimal of a column with `places` digits after the point, tagged `m`.
+// One that needs more digits is refused rather than rounded behind the
+// program's back.
+fun encode_decimal_sized(value: Decimal, places: Int) -> String {
+    kept = value.round(places)
+    if !kept.equals(value) {
+        return "e{value} has more than {places} digits after the point: round it first, with `.round({places})`"
+    }
+    if kept.units.absolute().to_string().length() > 15 {
+        return "e{value} has more than the 15 digits a decimal column holds"
+    }
+    "m{kept}"
+}
+
+fun encode_optional_decimal_sized(value: Decimal?, places: Int) -> String {
+    value ? encode_decimal_sized(value, places) : "n"
+}
+
 // The numbers of a vector's text, `[1,2.5,3]`.
 fun vector_of(text: String) -> List<Float>? {
     inside = text.trim()
@@ -519,6 +578,19 @@ fun like_text(text: String) -> String {
 // `$1, $2, ...` for `count` values.
 fun parameter_list(count: Int) -> String {
     (1..(count + 1)).map(number_place).to_list().join(", ")
+}
+
+// `($1, $2), ($3, $4)`: the places of `rows` rows of `columns` values.
+fun row_places(rows: Int, columns: Int) -> String {
+    fun place(row: Int) -> String {
+        first = row * columns + 1
+        "({(first..(first + columns)).map(number_place).to_list().join(", ")})"
+    }
+    (0..rows).map(place).to_list().join(", ")
+}
+
+fun with_cells(done: List<String>, row: List<String>) -> List<String> {
+    done.append_all(row)
 }
 
 fun number_place(number: Int) -> String {
@@ -617,6 +689,164 @@ fun select(
     condition = if where_sql.is_empty() { "" } else { " WHERE " + where_sql }
     sorting = if order.is_empty() { "" } else { " ORDER BY " + order }
     base + condition + sorting + limits(driver, limit, skip)
+}
+
+// A total of the rows `inner` selects, their values named `v`: one row, or
+// with `keyed` one per value `k` of a column, for every row of a loop at once.
+fun total_text(function: String, inner: String, keyed: Bool) -> String {
+    first = if keyed { "\"k\", " } else { "" }
+    last = if keyed { " GROUP BY \"k\"" } else { "" }
+    "SELECT " + first + function + " FROM (" + inner + ") AS \"counted\"" + last
+}
+
+// The different values `v` of the rows `inner` selects, in order.
+fun values_text(inner: String) -> String {
+    "SELECT \"v\" FROM (" + inner + ") AS \"counted\" GROUP BY \"v\" ORDER BY \"v\""
+}
+
+// The rows of one cell.
+fun one_cell(database: String, cell: String) -> Rows {
+    Rows(database, 1, 0, 1, ["1", "0", "1", cell])
+}
+
+// The totals of a query read for every row of a loop at once: one by one
+// they are looked up by the row's value.
+class Totals {
+    key: String
+    version: Int
+    cells: Map<String, String>
+}
+
+fun totals_into(rows: Rows, index: Int, done: Map<String, String>) -> Map<String, String> {
+    if index >= rows.count {
+        return done
+    }
+    totals_into(rows, index + 1, done.with(rows.cell(index, 0), rows.cell(index, 1)))
+}
+
+// What `sum`, `average`, `minimum`, `maximum` and `values` give of the rows
+// of their statement.
+fun sum_int(rows: Rows ! SqlError) -> Int ! SqlError {
+    found = rows!
+    found.optional_int(0, 0)! ?? 0
+}
+
+fun sum_float(rows: Rows ! SqlError) -> Float ! SqlError {
+    found = rows!
+    found.optional_float(0, 0)! ?? 0.0
+}
+
+fun one_int(rows: Rows ! SqlError) -> Int? ! SqlError {
+    found = rows!
+    found.optional_int(0, 0)
+}
+
+fun values_int(rows: Rows ! SqlError) -> List<Int> ! SqlError {
+    ints_from(rows!, 0, [])
+}
+
+private fun ints_from(rows: Rows, index: Int, done: List<Int>) -> List<Int> ! SqlError {
+    if index >= rows.count {
+        return done
+    }
+    value = rows.optional_int(index, 0)! ?? return ints_from(rows, index + 1, done)
+    ints_from(rows, index + 1, done.append(value))
+}
+
+fun one_float(rows: Rows ! SqlError) -> Float? ! SqlError {
+    found = rows!
+    found.optional_float(0, 0)
+}
+
+fun values_float(rows: Rows ! SqlError) -> List<Float> ! SqlError {
+    floats_from(rows!, 0, [])
+}
+
+private fun floats_from(rows: Rows, index: Int, done: List<Float>) -> List<Float> ! SqlError {
+    if index >= rows.count {
+        return done
+    }
+    value = rows.optional_float(index, 0)! ?? return floats_from(rows, index + 1, done)
+    floats_from(rows, index + 1, done.append(value))
+}
+
+fun sum_decimal(rows: Rows ! SqlError, places: Int) -> Decimal ! SqlError {
+    found = one_decimal(rows, places)!
+    found ?? Decimal(0, places)
+}
+
+fun one_decimal(rows: Rows ! SqlError, places: Int) -> Decimal? ! SqlError {
+    found = rows!
+    found.optional_decimal(0, 0, places)
+}
+
+fun values_decimal(rows: Rows ! SqlError, places: Int) -> List<Decimal> ! SqlError {
+    decimals_from(rows!, places, 0, [])
+}
+
+private fun decimals_from(
+    rows: Rows,
+    places: Int,
+    index: Int,
+    done: List<Decimal>,
+) -> List<Decimal> ! SqlError {
+    if index >= rows.count {
+        return done
+    }
+    value = rows.optional_decimal(index, 0, places)! ??
+        return decimals_from(rows, places, index + 1, done)
+    decimals_from(rows, places, index + 1, done.append(value))
+}
+
+fun one_string(rows: Rows ! SqlError) -> String? ! SqlError {
+    found = rows!
+    found.optional_string(0, 0)
+}
+
+fun values_string(rows: Rows ! SqlError) -> List<String> ! SqlError {
+    strings_from(rows!, 0, [])
+}
+
+private fun strings_from(rows: Rows, index: Int, done: List<String>) -> List<String> ! SqlError {
+    if index >= rows.count {
+        return done
+    }
+    value = rows.optional_string(index, 0)! ?? return strings_from(rows, index + 1, done)
+    strings_from(rows, index + 1, done.append(value))
+}
+
+fun one_date(rows: Rows ! SqlError) -> Date? ! SqlError {
+    found = rows!
+    found.optional_date(0, 0)
+}
+
+fun values_date(rows: Rows ! SqlError) -> List<Date> ! SqlError {
+    dates_from(rows!, 0, [])
+}
+
+private fun dates_from(rows: Rows, index: Int, done: List<Date>) -> List<Date> ! SqlError {
+    if index >= rows.count {
+        return done
+    }
+    value = rows.optional_date(index, 0)! ?? return dates_from(rows, index + 1, done)
+    dates_from(rows, index + 1, done.append(value))
+}
+
+fun one_instant(rows: Rows ! SqlError) -> Instant? ! SqlError {
+    found = rows!
+    found.optional_instant(0, 0)
+}
+
+fun values_instant(rows: Rows ! SqlError) -> List<Instant> ! SqlError {
+    instants_from(rows!, 0, [])
+}
+
+private fun instants_from(rows: Rows, index: Int, done: List<Instant>) -> List<Instant> ! SqlError {
+    if index >= rows.count {
+        return done
+    }
+    value = rows.optional_instant(index, 0)! ?? return instants_from(rows, index + 1, done)
+    instants_from(rows, index + 1, done.append(value))
 }
 
 // `LIMIT` and `OFFSET`. SQLite takes an `OFFSET` only after a `LIMIT`, so

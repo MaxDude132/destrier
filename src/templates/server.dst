@@ -1,0 +1,58 @@
+// A web API that keeps notes in a database.
+//
+//     dst dev main.dst      runs it, again after each save
+//     dst test              runs its tests
+//
+// Its documentation is at http://127.0.0.1:8000/docs.
+
+from http import Request
+from json import to_json
+from server import Server
+from sql import SqlError, sqlite
+
+database Store on sqlite("notes.db") {
+    migrate on open
+
+    table Note {
+        text: String
+    }
+}
+
+// What a request to add a note holds.
+class NewNote {
+    text: String
+}
+
+// Answered with the status 503 when the database cannot be used.
+class Unavailable {
+    message: String
+
+    fun status() -> Int {
+        503
+    }
+
+    fun from(error: SqlError) -> Unavailable {
+        Unavailable(error.to_string())
+    }
+}
+
+app = Server(title = "Notes")
+
+@app.get("/notes")
+fun notes() -> List<Note> ! Unavailable {
+    Note.all()!
+}
+
+@app.post("/notes")
+fun add(note: NewNote) -> Note ! Unavailable {
+    Note.create(note.text)!
+}
+
+@test
+fun keeps_notes() {
+    note = NewNote("buy tea")
+    expect(app.test(Request.post("/notes", to_json(note))).status == 201)
+    expect(app.test(Request.get("/notes")).status == 200)
+}
+
+app.serve(port = 8000)!

@@ -756,8 +756,146 @@ enum {
     MAIL_HEADERS,
     // The session (`mailer.connect()`) to send through, or empty.
     MAIL_SESSION,
+    // Four lines per attached file: its name, its media type, "inline" when
+    // the HTML shows it (else nothing), and its bytes in base64.
+    MAIL_FILES,
     MAIL_FIELD_COUNT,
 };
+
+// A boundary between parts, which no part's text can hold: `=_` appears in
+// neither quoted-printable nor base64.
+static void mail_boundary(char out[80]) {
+    strcpy(out, "=_destrier_");
+    mail_random_hex(out + strlen(out), 12);
+}
+
+static void mail_multipart(MailText *out, const char *kind, const char *boundary) {
+    mail_add_c(out, "Content-Type: multipart/");
+    mail_add_c(out, kind);
+    mail_add_c(out, "; boundary=\"");
+    mail_add_c(out, boundary);
+    mail_add_c(out, "\"\r\n\r\n");
+}
+
+// A line between parts, or after the last one.
+static void mail_divide(MailText *out, const char *boundary, bool last) {
+    mail_add_c(out, "--");
+    mail_add_c(out, boundary);
+    mail_add_c(out, last ? "--\r\n" : "\r\n");
+}
+
+// The text, with the HTML beside it when there is one.
+static void mail_texts(MailText *out, char **fields) {
+    if (fields[MAIL_HAS_HTML][0] == '\0') {
+        mail_part(out, "text/plain", fields[MAIL_TEXT]);
+        return;
+    }
+    char boundary[80];
+    mail_boundary(boundary);
+    mail_multipart(out, "alternative", boundary);
+    mail_divide(out, boundary, false);
+    mail_part(out, "text/plain", fields[MAIL_TEXT]);
+    mail_divide(out, boundary, false);
+    mail_part(out, "text/html", fields[MAIL_HTML]);
+    mail_divide(out, boundary, true);
+}
+
+// A file's name as a header's parameter: quoted, or percent-encoded when it
+// is not plain ASCII (RFC 2231).
+static void mail_file_name(MailText *out, const char *name) {
+    if (mail_is_ascii(name)) {
+        mail_add_c(out, "filename=\"");
+        for (const char *at = name; *at != '\0'; at++) {
+            if (*at == '"' || *at == '\\') {
+                mail_add(out, "\\", 1);
+            }
+            mail_add(out, at, 1);
+        }
+        mail_add_c(out, "\"");
+        return;
+    }
+    mail_add_c(out, "filename*=UTF-8''");
+    for (const unsigned char *at = (const unsigned char *)name; *at != '\0'; at++) {
+        bool plain = (*at >= '0' && *at <= '9') || (*at >= 'A' && *at <= 'Z') ||
+                     (*at >= 'a' && *at <= 'z') || *at == '.' || *at == '-' || *at == '_';
+        char piece[4];
+        snprintf(piece, sizeof piece, plain ? "%c" : "%%%02X", *at);
+        mail_add_c(out, piece);
+    }
+}
+
+// Writes the attached files that are inline, or those that are not, each
+// after a divider; with `out` NULL, only counts them.
+static size_t mail_files(MailText *out, const char *files, bool inlined, const char *boundary) {
+    size_t count = 0;
+    const char *at = files;
+    while (*at != '\0') {
+        const char *lines[4];
+        size_t lengths[4];
+        for (int index = 0; index < 4; index++) {
+            lines[index] = at;
+            lengths[index] = strcspn(at, "\n");
+            at += lengths[index];
+            if (*at == '\n') {
+                at++;
+            }
+        }
+        if ((lengths[2] > 0) != inlined) {
+            continue;
+        }
+        count++;
+        if (out == NULL) {
+            continue;
+        }
+        char *name = strndup(lines[0], lengths[0]);
+        mail_divide(out, boundary, false);
+        mail_add_c(out, "Content-Type: ");
+        mail_add(out, lines[1], lengths[1]);
+        mail_add_c(out, "\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: ");
+        mail_add_c(out, inlined ? "inline; " : "attachment; ");
+        mail_file_name(out, name);
+        if (inlined) {
+            mail_add_c(out, "\r\nContent-ID: <");
+            mail_add_c(out, name);
+            mail_add_c(out, ">");
+        }
+        mail_add_c(out, "\r\n\r\n");
+        for (size_t done = 0; done < lengths[3]; done += 76) {
+            size_t take = lengths[3] - done < 76 ? lengths[3] - done : 76;
+            mail_add(out, lines[3] + done, take);
+            mail_add_c(out, "\r\n");
+        }
+        free(name);
+    }
+    return count;
+}
+
+// The texts with the pictures the HTML shows, then the attached files.
+static void mail_body(MailText *out, char **fields) {
+    const char *files = fields[MAIL_FILES];
+    char mixed[80], related[80];
+    bool attached = mail_files(NULL, files, false, NULL) > 0;
+    bool shown = mail_files(NULL, files, true, NULL) > 0;
+    if (attached) {
+        mail_boundary(mixed);
+        mail_multipart(out, "mixed", mixed);
+        mail_divide(out, mixed, false);
+    }
+    if (shown) {
+        mail_boundary(related);
+        mail_multipart(out, "related", related);
+        mail_divide(out, related, false);
+    }
+    mail_texts(out, fields);
+    if (shown) {
+        mail_files(out, files, true, related);
+        mail_divide(out, related, true);
+    }
+    if (attached) {
+        mail_files(out, files, false, mixed);
+        mail_divide(out, mixed, true);
+    }
+}
 
 // The message's text, headers and body, before dots are doubled.
 static bool mail_compose(char **fields, MailAddresses *sender, MailAddresses *to,
@@ -817,26 +955,7 @@ static bool mail_compose(char **fields, MailAddresses *sender, MailAddresses *to
         mail_add_c(out, "\r\n");
         line += length + (end == NULL ? 0 : 1);
     }
-    if (fields[MAIL_HAS_HTML][0] == '\0') {
-        mail_part(out, "text/plain", fields[MAIL_TEXT]);
-        return true;
-    }
-    char boundary[80] = "=_destrier_";
-    mail_random_hex(boundary + strlen(boundary), 12);
-    mail_add_c(out, "Content-Type: multipart/alternative; boundary=\"");
-    mail_add_c(out, boundary);
-    mail_add_c(out, "\"\r\n\r\n");
-    mail_add_c(out, "--");
-    mail_add_c(out, boundary);
-    mail_add_c(out, "\r\n");
-    mail_part(out, "text/plain", fields[MAIL_TEXT]);
-    mail_add_c(out, "--");
-    mail_add_c(out, boundary);
-    mail_add_c(out, "\r\n");
-    mail_part(out, "text/html", fields[MAIL_HTML]);
-    mail_add_c(out, "--");
-    mail_add_c(out, boundary);
-    mail_add_c(out, "--\r\n");
+    mail_body(out, fields);
     return true;
 }
 

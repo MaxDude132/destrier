@@ -298,8 +298,64 @@ async function copyText(text) {
   }
 }
 
-// What `ask_push` answers in a page: pages get no push notifications.
-const NO_PUSH = "0\nunavailable\npush notifications come to apps, not pages";
+// ----- Notifications from the server ------------------------------------------------------
+
+// Where the page's files are, the service worker among them (`run` sets it).
+let siteUrl = "";
+// What the service worker told before the program heard it (`watchPush`):
+// a notification clicked opens the page, and tells it at once.
+const pushes = [];
+let pushHeard = null;
+globalThis.navigator?.serviceWorker?.addEventListener?.("message", ({ data }) => {
+  if (data?.destrier !== "push") return;
+  if (pushHeard) pushHeard(data);
+  else pushes.push(data);
+});
+
+// Tells `tell` of each notification: whether it was clicked, and its JSON.
+function watchPush(tell) {
+  pushHeard = (data) => tell(`${data.opened ? 1 : 0}\nplain\n${data.text}`);
+  for (const data of pushes.splice(0)) queueMicrotask(() => pushHeard(data));
+}
+
+// `ask_push`: the lines after a "push_token" event's number, "1\ntoken" or
+// "0\nproblem\nmessage". The token holds what the server needs to send:
+// the browser's keys and the address of its push service.
+async function pushToken(key) {
+  const no = (problem, message) => `0\n${problem}\n${message}`;
+  const workers = globalThis.navigator?.serviceWorker;
+  if (key === "") return no("unavailable", "a page asks with `web_key`, the server's public key");
+  if (!workers || typeof PushManager === "undefined" || typeof Notification === "undefined") {
+    return no("unavailable", "this browser has no push notifications here");
+  }
+  try {
+    if ((await Notification.requestPermission()) !== "granted") {
+      return no("denied", "the person does not allow notifications");
+    }
+    await workers.register(new URL("service-worker.js", siteUrl));
+    const { pushManager } = await workers.ready;
+    const options = { userVisibleOnly: true, applicationServerKey: fromBase64Url(key) };
+    let subscribed;
+    try {
+      subscribed = await pushManager.subscribe(options);
+    } catch (problem) {
+      // Subscribed with another key before.
+      const old = await pushManager.getSubscription();
+      if (!old) throw problem;
+      await old.unsubscribe();
+      subscribed = await pushManager.subscribe(options);
+    }
+    const { endpoint, keys } = subscribed.toJSON();
+    return `1\nweb:${keys.p256dh}:${keys.auth}:${endpoint}`;
+  } catch (problem) {
+    return no("failed", String(problem?.message ?? problem).replaceAll("\n", " "));
+  }
+}
+
+function fromBase64Url(text) {
+  const plain = atob(text.replaceAll("-", "+").replaceAll("_", "/").replaceAll("=", ""));
+  return Uint8Array.from(plain, (letter) => letter.charCodeAt(0));
+}
 
 // `position`: the browser's geolocation, answered as the lines after a
 // "position" event's number: "1\nlatitude\nlongitude\naccuracy\naltitude
@@ -351,19 +407,105 @@ function choosePhoto(camera, answer) {
     }
     file.arrayBuffer().then(
       (buffer) => {
-        let binary = "";
-        const bytes = new Uint8Array(buffer);
-        for (let at = 0; at < bytes.length; at += 0x8000) {
-          binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
-        }
         const name = (file.name || "photo").replace(/\n/g, " ");
-        finish(`1\n${file.type || "application/octet-stream"}\n${name}\n${btoa(binary)}`);
+        finish(`1\n${file.type || "application/octet-stream"}\n${name}\n${base64(new Uint8Array(buffer))}`);
       },
       (problem) => finish(`0\nfailed\n${problem.message || problem}`),
     );
   });
   document.body?.appendChild?.(input);
   input.click();
+}
+
+// `record` and `stop_recording`: the browser's microphone, answered as the
+// lines after a "recorded" event's number: "1\nbase64" of a WAV file (one
+// channel, 16 bits, 44,100 samples a second), or "0\nproblem\nmessage".
+let recording = null;
+
+async function recordSound(answer) {
+  if (recording) {
+    queueMicrotask(() => answer("0\nfailed\nthe microphone is recording already"));
+    return;
+  }
+  const mine = { stop: null, stopped: false };
+  recording = mine;
+  const devices = globalThis.navigator?.mediaDevices;
+  let stream;
+  try {
+    if (!devices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      await null;
+      answer("0\nunavailable\nthis page cannot use a microphone (it needs HTTPS)");
+      return;
+    }
+    stream = await devices.getUserMedia({ audio: true });
+    const pieces = [];
+    const recorder = new MediaRecorder(stream);
+    const began = performance.now();
+    recorder.addEventListener("dataavailable", ({ data }) => pieces.push(data));
+    await new Promise((resolve, reject) => {
+      recorder.addEventListener("stop", resolve);
+      recorder.addEventListener("error", ({ error }) => reject(error));
+      recorder.start();
+      // (The person may also end it from the browser's own bar.)
+      mine.stop = () => recorder.state !== "inactive" && recorder.stop();
+      if (mine.stopped) mine.stop();
+    });
+    const bytes = await new Blob(pieces).arrayBuffer();
+    let heard = null;
+    try {
+      heard = await new OfflineAudioContext(1, 1, 44100).decodeAudioData(bytes);
+    } catch (problem) {
+      // Stopped at once: a file without a sound, which no browser decodes.
+      if (performance.now() - began > 500) throw problem;
+    }
+    answer(`1\n${base64(wavOf(heard))}`);
+  } catch (problem) {
+    const name =
+      problem?.name === "NotAllowedError" ? "denied"
+      : problem?.name === "NotFoundError" ? "unavailable"
+      : "failed";
+    answer(`0\n${name}\n${String(problem?.message || problem).replaceAll("\n", " ")}`);
+  } finally {
+    for (const track of stream?.getTracks() ?? []) track.stop();
+    recording = null;
+  }
+}
+
+function stopRecording() {
+  if (!recording) return;
+  recording.stopped = true;
+  recording.stop?.();
+}
+
+// An AudioBuffer's channels, mixed into one, as a WAV file's bytes.
+function wavOf(heard) {
+  const frames = heard?.length ?? 0;
+  const channels = Array.from({ length: heard?.numberOfChannels ?? 0 }, (_, at) => heard.getChannelData(at));
+  const bytes = new Uint8Array(44 + frames * 2);
+  const view = new DataView(bytes.buffer);
+  const word = (at, text) => {
+    for (let index = 0; index < 4; index++) bytes[at + index] = text.charCodeAt(index);
+  };
+  word(0, "RIFF");
+  view.setUint32(4, 36 + frames * 2, true);
+  word(8, "WAVE");
+  word(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, 44100, true);
+  view.setUint32(28, 88200, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  word(36, "data");
+  view.setUint32(40, frames * 2, true);
+  for (let frame = 0; frame < frames; frame++) {
+    let sum = 0;
+    for (const channel of channels) sum += channel[frame];
+    const sample = Math.max(-1, Math.min(1, sum / channels.length));
+    view.setInt16(44 + frame * 2, Math.round(sample * 32767), true);
+  }
+  return bytes;
 }
 
 // Secrets (`save_secret`): in a page, kept in local storage beside what
@@ -511,6 +653,28 @@ function pressForApp(element, happened, send) {
   const key = graphicsKey(happened);
   if (!uses && !shortcut && ["Left", "Right", "Up", "Down"].includes(key)) happened.preventDefault();
   send(`event ${element.__destrier.keydown}\n${pressLines(happened)}`);
+}
+
+// Clicks the menu item that the keys are the shortcut of (`menu_item`'s):
+// true when there is one. A text field keeps the keys that edit it, and an
+// open dialog hides the items behind it.
+function chooseShortcut(root, happened) {
+  if (!(happened.ctrlKey || happened.metaKey) || happened.altKey || happened.repeat) return false;
+  if (happened.defaultPrevented || typeof root.querySelectorAll !== "function") return false;
+  const key = graphicsKey(happened);
+  const editing = ["INPUT", "TEXTAREA"].includes(String(happened.target?.tagName).toUpperCase());
+  if (editing && !happened.shiftKey && ["a", "c", "v", "x", "z", "y"].includes(key)) return false;
+  const wanted = `${happened.shiftKey ? "Shift+" : ""}${key}`;
+  const dialogs = root.querySelectorAll(".ui-backdrop");
+  const inside = dialogs.length ? dialogs[dialogs.length - 1] : root;
+  for (const item of inside.querySelectorAll("[data-shortcut]")) {
+    if (item.getAttribute("data-shortcut") !== wanted) continue;
+    happened.preventDefault();
+    if (item.disabled) return true;
+    item.click();
+    return true;
+  }
+  return false;
 }
 
 // A key press as the programs read it (`key_press_of`).
@@ -1416,8 +1580,18 @@ function perform(command, send, replay, program) {
     case "photo":
       choosePhoto(command.camera, (text) => send(`photo ${command.id}\n${text}`));
       break;
+    case "record":
+      recordSound((text) => send(`recorded ${command.id}\n${text}`));
+      break;
+    case "quit":
+      // Only a window the browser lets a page close.
+      globalThis.close?.();
+      break;
+    case "stop_recording":
+      stopRecording();
+      break;
     case "ask_push":
-      queueMicrotask(() => send(`push_token ${command.id}\n${NO_PUSH}`));
+      pushToken(command.key).then((text) => send(`push_token ${command.id}\n${text}`));
       break;
     case "title":
       document.title = command.text;
@@ -1535,7 +1709,12 @@ fn around_light(way: vec3f) -> vec3f {
     let filtered = textureSample(atlas, atlas_sampler, in.surface.xy);
     let texel = vec2i(floor(in.surface.xy * 2048.0));
     let blocky = textureLoad(atlas, clamp(texel, vec2i(0), vec2i(2047)), 0);
-    let sampled = select(filtered, blocky, in.surface.z > 2.5);
+    let bumped = in.surface.z > 9.5;
+    let sampled = select(filtered, blocky, in.surface.z > 2.5 && !bumped);
+    let across = dpdx(in.world.xyz);
+    let down = dpdy(in.world.xyz);
+    let across_image = dpdx(in.surface.xy);
+    let down_image = dpdy(in.surface.xy);
     let edge = max(fwidth(filtered.a), 0.0001) * 0.75;
     var base = in.color * mix(vec4f(1.0), sampled, min(in.surface.z, 1.0));
     if (in.surface.z > 1.5 && in.surface.z < 2.5) {
@@ -1545,7 +1724,7 @@ fn around_light(way: vec3f) -> vec3f {
         }
         base = vec4f(in.color.rgb, in.color.a * coverage);
     }
-    if (in.surface.z > 3.5 && sampled.a < 0.5) {
+    if (in.surface.z > 3.5 && !bumped && sampled.a < 0.5) {
         discard;
     }
     if (scene.eye.w < 0.5) {
@@ -1562,6 +1741,19 @@ fn around_light(way: vec3f) -> vec3f {
         var normal = normalize(in.normal.xyz);
         if (!front) {
             normal = -normal;
+        }
+        if (bumped) {
+            // Which way the image goes along the surface, from how both
+            // change between pixels.
+            let below = in.surface.xy + vec2f(0.0, in.surface.z - 10.0);
+            let slope = textureSampleLevel(atlas, atlas_sampler, below, 0.0).xyz * 2.0 - 1.0;
+            let one = cross(down, normal);
+            let other = cross(normal, across);
+            let way = sign(dot(across, one));
+            let along = (one * across_image.x + other * down_image.x) * way;
+            let up = (one * across_image.y + other * down_image.y) * -way;
+            normal = normalize(along * slope.x / max(length(along), 1e-12) +
+                up * slope.y / max(length(up), 1e-12) + normal * max(slope.z, 0.01));
         }
         let to_eye = normalize(scene.eye.xyz - in.world.xyz);
         let metalness = in.normal.w;
@@ -1894,7 +2086,7 @@ async function webGpuDrawer(canvas, art = null) {
   let depth = null;
   const resize = (pixelWidth, pixelHeight) => {
     pixels = [pixelWidth, pixelHeight];
-    context.configure({ device, format, alphaMode: "opaque" });
+    context.configure({ device, format, alphaMode: "premultiplied" });
     if (color) color.destroy();
     if (depth) depth.destroy();
     const texture = (textureFormat) =>
@@ -1995,7 +2187,9 @@ async function webGpuDrawer(canvas, art = null) {
             resolveTarget: shown ? undefined : view,
             loadOp: index === 0 ? "clear" : "load",
             storeOp: "store",
-            clearValue: { r: clear[0], g: clear[1], b: clear[2], a: clear[3] },
+            // (Colors are kept multiplied by their alpha, as blending leaves
+            // them: a canvas without a background shows the page.)
+            clearValue: { r: clear[0] * clear[3], g: clear[1] * clear[3], b: clear[2] * clear[3], a: clear[3] },
           }],
           depthStencilAttachment: {
             view: shown ? shown.depth.createView() : depth.createView(),
@@ -2114,7 +2308,12 @@ vec3 around_light(vec3 way) {
 void main() {
     vec4 smoothed = texture(atlas, v_surface.xy);
     ivec2 texel = clamp(ivec2(floor(v_surface.xy * 2048.0)), ivec2(0), ivec2(2047));
-    vec4 sampled = v_surface.z > 2.5 ? texelFetch(atlas, texel, 0) : smoothed;
+    bool bumped = v_surface.z > 9.5;
+    vec3 across = dFdx(v_world.xyz);
+    vec3 down = dFdy(v_world.xyz);
+    vec2 across_image = dFdx(v_surface.xy);
+    vec2 down_image = dFdy(v_surface.xy);
+    vec4 sampled = v_surface.z > 2.5 && !bumped ? texelFetch(atlas, texel, 0) : smoothed;
     float edge = max(fwidth(smoothed.a), 0.0001) * 0.75;
     vec4 base = v_color * mix(vec4(1.0), sampled, min(v_surface.z, 1.0));
     if (v_surface.z > 1.5 && v_surface.z < 2.5) {
@@ -2124,7 +2323,7 @@ void main() {
         }
         base = vec4(v_color.rgb, v_color.a * coverage);
     }
-    if (v_surface.z > 3.5 && sampled.a < 0.5) {
+    if (v_surface.z > 3.5 && !bumped && sampled.a < 0.5) {
         discard;
     }
     if (scene.eye.w < 0.5) {
@@ -2142,6 +2341,17 @@ void main() {
         vec3 normal = normalize(v_normal.xyz);
         if (!gl_FrontFacing) {
             normal = -normal;
+        }
+        if (bumped) {
+            vec2 below = v_surface.xy + vec2(0.0, v_surface.z - 10.0);
+            vec3 slope = textureLod(atlas, below, 0.0).xyz * 2.0 - 1.0;
+            vec3 one = cross(down, normal);
+            vec3 other = cross(normal, across);
+            float way = sign(dot(across, one));
+            vec3 along = (one * across_image.x + other * down_image.x) * way;
+            vec3 up = (one * across_image.y + other * down_image.y) * -way;
+            normal = normalize(along * slope.x / max(length(along), 1e-12) +
+                up * slope.y / max(length(up), 1e-12) + normal * max(slope.z, 0.01));
         }
         vec3 to_eye = normalize(scene.eye.xyz - v_world.xyz);
         float metalness = v_normal.w;
@@ -2249,7 +2459,7 @@ void main() {
 // lights and atlas, each segment one draw call. Null without WebGL2. With
 // `art`, as `webGpuDrawer`.
 function webGl2Drawer(canvas, art = null) {
-  const gl = canvas.getContext("webgl2", { alpha: false, antialias: true, depth: true });
+  const gl = canvas.getContext("webgl2", { alpha: true, premultipliedAlpha: true, antialias: true, depth: true });
   if (!gl) return null;
   const shader = (kind, source) => {
     const made = gl.createShader(kind);
@@ -2422,7 +2632,7 @@ function webGl2Drawer(canvas, art = null) {
           gl.useProgram(program);
           target();
         }
-        if (index === 0) gl.clearColor(clear[0], clear[1], clear[2], clear[3]);
+        if (index === 0) gl.clearColor(clear[0] * clear[3], clear[1] * clear[3], clear[2] * clear[3], clear[3]);
         gl.clear(index === 0 ? gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT : gl.DEPTH_BUFFER_BIT);
         gl.enable(gl.SCISSOR_TEST);
       }
@@ -3085,9 +3295,16 @@ async function runApp(program, memory, root, settings) {
         };
         if (kind === "position") locate(key === "1", answer);
         else choosePhoto(key === "camera", answer);
+      } else if (kind === "record") {
+        recordSound((text) => {
+          send(`recorded\n${number}\n${text}`);
+          requestAnimationFrame(show);
+        });
+      } else if (kind === "stop_recording") {
+        stopRecording();
       } else if (kind === "ask_push") {
-        queueMicrotask(() => {
-          send(`push_token\n${number}\n${NO_PUSH}`);
+        pushToken(key).then((text) => {
+          send(`push_token\n${number}\n${text}`);
           requestAnimationFrame(show);
         });
       } else if (kind === "load_secret") {
@@ -3424,6 +3641,50 @@ export function localZone() {
   }
 }
 
+// Text a drawing's font does not have, and emoji, drawn by the browser:
+// `text_drawn` gives how many bytes its picture takes and writes its
+// advance, left, top, width and height; `text_copy` writes its pixels.
+function textImports(memory) {
+  let context = null;
+  let pixels = null;
+  return {
+    text_drawn(pointer, length, size, backward, into) {
+      const text = decoder.decode(new Uint8Array(memory().buffer, pointer, length));
+      const told = new Float64Array(memory().buffer, into, 5);
+      pixels = null;
+      if (typeof document === "undefined") {
+        told[0] = size / 2;
+        return 0;
+      }
+      context ??= document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+      const ready = () => {
+        context.font = `${size}px system-ui, sans-serif`;
+        context.direction = backward ? "rtl" : "ltr";
+        context.textAlign = "left";
+        context.fillStyle = "#fff";
+      };
+      ready();
+      const box = context.measureText(text);
+      const left = Math.floor(-box.actualBoundingBoxLeft) - 1;
+      const top = Math.floor(-box.actualBoundingBoxAscent) - 1;
+      const width = Math.ceil(box.actualBoundingBoxRight) + 1 - left;
+      const height = Math.ceil(box.actualBoundingBoxDescent) + 1 - top;
+      told[0] = box.width;
+      if (!(width > 2 && height > 2 && width <= 2048 && height <= 2048)) return 0;
+      context.canvas.width = width;
+      context.canvas.height = height;
+      ready();
+      context.fillText(text, -left, -top);
+      pixels = context.getImageData(0, 0, width, height).data;
+      told.set([left, top, width, height], 1);
+      return pixels.length;
+    },
+    text_copy(into) {
+      new Uint8Array(memory().buffer, into, pixels.length).set(pixels);
+    },
+  };
+}
+
 function zoneImports(memory) {
   let found = [];
   return {
@@ -3455,6 +3716,7 @@ function programImports(memory, soundGiven) {
       },
       sound_given: soundGiven,
       ...zoneImports(memory),
+      ...textImports(memory),
     },
   };
 }
@@ -3603,6 +3865,7 @@ if (typeof registerProcessor === "function") {
 // Loads the program from `url` and runs it in `root` (an element, emptied).
 // Gives a function that sends an event by hand (for tests).
 export async function run(url, root) {
+  siteUrl = new URL(".", new URL(url, globalThis.location?.href)).href;
   let instance;
   const memory = () => instance.exports.memory;
   // Where the program's sound commands go (`startSound`).
@@ -3745,8 +4008,10 @@ export async function run(url, root) {
     }
   }
   // Keys pressed when nothing has the focus go to the view's outermost
-  // element, when it listens for them (`on_key`).
+  // element, when it listens for them (`on_key`). A menu item's shortcut
+  // clicks it, wherever the focus is.
   if (typeof document.addEventListener === "function") document.addEventListener("keydown", (happened) => {
+    if (chooseShortcut(root, happened)) return;
     if (happened.target !== document.body && happened.target !== document.documentElement) return;
     const first = root.firstElementChild;
     if (!first || !first.__destrier || first.__destrier.keydown === undefined) return;
@@ -3761,6 +4026,7 @@ export async function run(url, root) {
   // (The origin of a file's page is "null".)
   const origin = location.origin === "null" ? "" : location.origin ?? "";
   send(`start\n${programUrl(new URL(location.href))}\n${origin}`);
+  watchPush((text) => send(`push\n${text}`));
   if (location.hash.length > 1) scrollFor(new URL(location.href));
   // The replayed answers arrive as microtasks of this task; after them,
   // fetches go to the network.

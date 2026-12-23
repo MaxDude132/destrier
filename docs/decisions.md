@@ -236,5 +236,30 @@ Every design decision, newest areas last, with the date it was made and a link t
 | `encode` writes MP3 and Ogg Vorbis files, with encoders of its own | 2026-12-23 | [item 348](spec-questions.md#item-348) |
 | Middleware runs for every file the server sends | 2026-12-23 | [item 349](spec-questions.md#item-349) |
 | A `Color` is compared, printed and sorted | 2026-12-23 | [item 350](spec-questions.md#item-350) |
+| `files` copies, moves, describes and reads files line by line | 2026-12-23 | [item 351](spec-questions.md#item-351) |
+| Methods of generic classes have type parameters of their own | 2026-12-23 | [item 352](spec-questions.md#item-352) |
+| List patterns (`[first, ..rest]`), and `Point { x, y } = point` with the patterns of `match` | 2026-12-23 | [item 353](spec-questions.md#item-353) |
+| `private` on a class's fields and methods keeps them to their file | 2026-12-23 | [item 354](spec-questions.md#item-354) |
+| Queries have `sum`, `average`, `minimum`, `maximum` and `values`; the compiler groups them, there is no `group_by` | 2026-12-23 | [item 355](spec-questions.md#item-355) |
+| A `for` loop that only creates rows inserts them together | 2026-12-23 | [item 356](spec-questions.md#item-356) |
+| `Table.create_or_update(...)` finds the row by the table's only unique column | 2026-12-23 | [item 357](spec-questions.md#item-357) |
+| Raw SQL takes window functions and `WITH RECURSIVE` | 2026-12-23 | [item 358](spec-questions.md#item-358) |
+| `Decimal` for exact amounts, text in JSON, and `price: Decimal(2)` in databases | 2026-12-23 | [item 359](spec-questions.md#item-359) |
+| `format_number`, `format_money` and `format_percent` write numbers as each language does | 2026-12-23 | [item 360](spec-questions.md#item-360) |
+| `within(limit, work)` and `first_of(works)` put a time limit on any work | 2026-12-23 | [item 361](spec-questions.md#item-361) |
+| Mail attachments, `post_form` for forms with files, and the `csv` module | 2026-12-23 | [item 362](spec-questions.md#item-362) |
+| The server counts its requests once `metrics` is imported; traces are turned on by the standard `OTEL_` variables | 2026-12-23 | [item 363](spec-questions.md#item-363) |
+| Route answers are compressed by `compress()`, middleware the program chooses | 2026-12-23 | [item 364](spec-questions.md#item-364) |
+| Dates, tabs and progress bars are widgets of `ui`; charts are a module of widgets, `charts` | 2026-12-23 | [item 365](spec-questions.md#item-365) |
+| Drawn text has emoji and right-to-left scripts, with characters its font lacks from the system | 2026-12-23 | [item 366](spec-questions.md#item-366) |
+| 3D models are drawn at a moment of their animations, given by the app; `Material(normal_map = ...)` | 2026-12-23 | [item 367](spec-questions.md#item-367) |
+| The debugger works out conditions and watches itself, from the values the program sends, and never calls the program's code | 2026-12-23 | [item 368](spec-questions.md#item-368) |
+| A `@benchmark` function is measured by `dst bench`; when it gives a function, that one is measured and the rest is its setup | 2026-12-23 | [item 369](spec-questions.md#item-369) |
+| The REPL compiles the session as one program at each entry: bindings run again, other statements once | 2026-12-23 | [item 370](spec-questions.md#item-370) |
+| `network` listens on this machine's own address unless told otherwise, and all its operations keep the order written | 2026-12-23 | [item 371](spec-questions.md#item-371) |
+| `[web] offline = true` keeps a page's own files and the pages seen, never what `fetch` got | 2026-12-23 | [item 372](spec-questions.md#item-372) |
+| `record(done)` hears the microphone until `stop_recording()`; `sound.record(length)` waits, for programs | 2026-12-23 | [item 373](spec-questions.md#item-373) |
+| `App(menus = ...)` is a function to `menu` widgets: the system's bar on a Mac, drawn elsewhere; items take a `shortcut` | 2026-12-23 | [item 374](spec-questions.md#item-374) |
+| `updates`: an app checks, installs and restarts its newer version, signed with ES256; `[update]` in destrier.toml, `pack` for the site | 2026-12-23 | [item 375](spec-questions.md#item-375) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

@@ -56,13 +56,18 @@ const SERVER_RUNTIME: &str = include_str!("../runtime/server.c");
 /// The runtime's security part: password hashes and sealed tokens.
 const SECURITY_RUNTIME: &str = include_str!("../runtime/security.c");
 
+/// The runtime's metrics and traces.
+const OBSERVE_RUNTIME: &str = include_str!("../runtime/observe.c");
 /// The runtime's mail part: an SMTP client.
 const MAIL_RUNTIME: &str = include_str!("../runtime/mail.c");
 const WEBSOCKET_RUNTIME: &str = include_str!("../runtime/websocket.c");
+const NETWORK_RUNTIME: &str = include_str!("../runtime/network.c");
 /// The Redis client, for programs that declare Redis keys or keep a store
 /// in Redis.
 const REDIS_RUNTIME: &str = include_str!("../runtime/redis.c");
 const GRAPHICS_RUNTIME: &str = include_str!("../runtime/graphics.c");
+/// Shaping, system fonts and emoji, which graphics.c includes.
+const TEXT_RUNTIME: &str = include_str!("../runtime/text.c");
 /// The `webgpu.h` API that wgpu-native implements, for the graphics part.
 const WEBGPU_HEADER: &str = include_str!("../runtime/webgpu/webgpu.h");
 const WGPU_HEADER: &str = include_str!("../runtime/webgpu/wgpu.h");
@@ -80,6 +85,7 @@ const CGLTF_HEADER: &str = include_str!("../runtime/stb/cgltf.h");
 const STB_TRUETYPE_HEADER: &str = include_str!("../runtime/stb/stb_truetype.h");
 /// The sound module's mixer, and stb_vorbis, which decodes its Ogg files.
 const SOUND_RUNTIME: &str = include_str!("../runtime/sound.c");
+const MICROPHONE_RUNTIME: &str = include_str!("../runtime/microphone.c");
 /// Its MP3 and Ogg Vorbis encoders.
 const MP3_RUNTIME: &str = include_str!("../runtime/mp3.c");
 const VORBIS_RUNTIME: &str = include_str!("../runtime/vorbis.c");
@@ -108,6 +114,7 @@ fn default_font_header() -> &'static str {
 /// Writes the graphics part of the runtime, with its headers, into `folder`.
 fn write_graphics(folder: &Path) -> std::io::Result<()> {
     std::fs::write(folder.join("graphics.c"), GRAPHICS_RUNTIME)?;
+    std::fs::write(folder.join("text.c"), TEXT_RUNTIME)?;
     std::fs::create_dir_all(folder.join("webgpu"))?;
     std::fs::write(folder.join("webgpu").join("webgpu.h"), WEBGPU_HEADER)?;
     std::fs::write(folder.join("webgpu").join("wgpu.h"), WGPU_HEADER)?;
@@ -903,6 +910,10 @@ struct Uses {
     server: bool,
     security: bool,
     mail: bool,
+    /// Metrics and traces: observe.c, in every server.
+    observe: bool,
+    /// The `metrics` module: servers count their requests.
+    metrics: bool,
     redis: bool,
     /// Images resized (`images` module): images.c with stb.
     images: bool,
@@ -912,6 +923,9 @@ struct Uses {
     /// The websocket client: the `http` module's `WebSocket`, and every
     /// app's window (an app may open sockets).
     websocket: bool,
+    /// Connections and packets (`network` module): network.c, which uses
+    /// websocket.c.
+    network: bool,
     /// Sound commands passed along (an app's or a page's).
     sound: bool,
     /// Sounds played: the mixer itself.
@@ -926,6 +940,7 @@ fn sound_uses(module: &Module) -> (bool, bool) {
         "destrier_sound_kind",
         "destrier_sound_wait",
         "destrier_sound_ready",
+        "destrier_sound_record",
         "destrier_sound_encode",
     ]
     .iter()
@@ -954,6 +969,16 @@ impl Uses {
                 .iter()
                 .any(|name| module.get_function(name).is_some()),
             mail: module.get_function("destrier_mail_run").is_some(),
+            observe: [
+                "destrier_server_run",
+                "destrier_server_route",
+                "destrier_metrics_run",
+                "destrier_trace_span",
+                "destrier_trace_id",
+            ]
+            .iter()
+            .any(|name| module.get_function(name).is_some()),
+            metrics: module.get_function("destrier_metrics_run").is_some(),
             images: module.get_function("destrier_image_run").is_some(),
             zip: module.get_function("destrier_zip_run").is_some(),
             redis: [
@@ -978,9 +1003,11 @@ impl Uses {
                 "destrier_socket_run",
                 "destrier_socket_messages",
                 "destrier_graphics_run",
+                "destrier_network_run",
             ]
             .iter()
             .any(|name| module.get_function(name).is_some()),
+            network: module.get_function("destrier_network_run").is_some(),
             sound: sound_uses(module).0,
             sound_player: sound_uses(module).1,
         }
@@ -993,11 +1020,14 @@ impl Uses {
             (self.server, 's'),
             (self.security, 'c'),
             (self.mail, 'm'),
+            (self.observe, 'o'),
+            (self.metrics, 'n'),
             (self.redis, 'r'),
             (self.images, 'i'),
             (self.zip, 'z'),
             (self.graphics, 'g'),
             (self.websocket, 'w'),
+            (self.network, 't'),
             (self.sound, 'a'),
             (self.sound_player, 'p'),
         ]
@@ -1013,11 +1043,14 @@ impl Uses {
             server: text.contains('s'),
             security: text.contains('c'),
             mail: text.contains('m'),
+            observe: text.contains('o'),
+            metrics: text.contains('n'),
             redis: text.contains('r'),
             images: text.contains('i'),
             zip: text.contains('z'),
             graphics: text.contains('g'),
             websocket: text.contains('w'),
+            network: text.contains('t'),
             sound: text.contains('a'),
             sound_player: text.contains('p'),
         }
@@ -1346,6 +1379,15 @@ impl RuntimeSource {
         } else {
             flags.push("-DDESTRIER_MIMALLOC".into());
         }
+        // First: the server and the `sql` module report to it.
+        if uses.observe || uses.server {
+            source.push_str("\n#include \"observe.c\"\n");
+            parts.push(("observe.c", OBSERVE_RUNTIME));
+            flags.push("-DDESTRIER_OBSERVE".into());
+        }
+        if uses.metrics {
+            flags.push("-DDESTRIER_METRICS".into());
+        }
         if uses.sql {
             source.push_str("\n#include \"sql.c\"\n");
             parts.extend([
@@ -1394,6 +1436,10 @@ impl RuntimeSource {
             parts.push(("websocket.c", WEBSOCKET_RUNTIME));
             flags.push("-DDESTRIER_WEBSOCKET".into());
         }
+        if uses.network {
+            source.push_str("\n#include \"network.c\"\n");
+            parts.push(("network.c", NETWORK_RUNTIME));
+        }
         if uses.graphics {
             source.push_str("\n#include \"graphics.c\"\n");
             flags.push("-DDESTRIER_GRAPHICS".into());
@@ -1412,6 +1458,11 @@ impl RuntimeSource {
             source.push_str("\n#include \"zip.c\"\n");
             parts.push(("zip.c", ZIP_RUNTIME));
             flags.push("-DDESTRIER_ZIP".into());
+        }
+        // Before sound.c, for a reason of its own (below).
+        if uses.graphics || uses.sound_player {
+            source.push_str("\n#include \"microphone.c\"\n");
+            parts.push(("microphone.c", MICROPHONE_RUNTIME));
         }
         // Last: it ends with stb_vorbis, whose macros nothing after sees.
         if uses.sound {
@@ -1691,6 +1742,10 @@ pub fn link_program(
         }
     } else {
         link.arg("-ldl");
+        // The system draws the characters the fonts lack (text.c).
+        if cfg!(target_os = "macos") && uses.graphics {
+            link.args(["-framework", "CoreFoundation"]);
+        }
     }
     let result = link.output().map_err(|error| {
         BuildError::Tool(format!(
@@ -1876,14 +1931,18 @@ fn compiled_runtime(
         SERVER_RUNTIME,
         SECURITY_RUNTIME,
         MAIL_RUNTIME,
+        OBSERVE_RUNTIME,
         WEBSOCKET_RUNTIME,
+        NETWORK_RUNTIME,
         REDIS_RUNTIME,
         REDIS_TABLES_RUNTIME,
         EMBEDDED_DECLARATIONS,
         GRAPHICS_RUNTIME,
+        TEXT_RUNTIME,
         HTTP_NATIVE_RUNTIME,
         STB_TRUETYPE_HEADER,
         SOUND_RUNTIME,
+        MICROPHONE_RUNTIME,
         STB_VORBIS_HEADER,
     ] {
         key.add(part.as_bytes());
@@ -2251,7 +2310,7 @@ const PART_FILES: usize = 8 * (crate::objects::PARTS + 1);
 /// else `$XDG_CACHE_HOME/destrier`, `~/Library/Caches/destrier` on macOS, or
 /// `~/.cache/destrier`. `DESTRIER_CACHE=off` (or an empty value) turns the
 /// cache off.
-fn cache_folder() -> Option<PathBuf> {
+pub fn cache_folder() -> Option<PathBuf> {
     if let Some(folder) = std::env::var_os("DESTRIER_CACHE") {
         if folder.is_empty() || folder == "off" {
             return None;
@@ -2359,9 +2418,9 @@ pub fn page_script() -> &'static str {
 
 /// The modules a page cannot use: they need files, a network server or the
 /// process (spec item: what runs in the browser).
-pub const NOT_IN_BROWSER: [&str; 13] = [
-    "files", "system", "sql", "server", "http", "security", "mail", "storage", "oauth", "log",
-    "hashing", "images", "push",
+pub const NOT_IN_BROWSER: [&str; 17] = [
+    "files", "system", "sql", "server", "http", "security", "metrics", "trace", "mail", "storage",
+    "oauth", "log", "hashing", "images", "push", "network", "updates",
 ];
 
 /// What a page's renderer gives for one path: the head's HTML (its title,
@@ -2429,18 +2488,36 @@ pub fn page_html(
     };
     let tags = tags + &head.fonts_html(name, root, "    ");
     let view = ready.map_or("", |ready| ready.view);
+    // Kept for offline: installed like an app, and its worker started.
+    let (mut links, mut start) = (String::new(), String::new());
+    if let Some(offline) = &head.offline {
+        links = format!(
+            "    <link rel=\"manifest\" href=\"{root}{}\">\n",
+            crate::offline::MANIFEST_FILE
+        );
+        if offline.icon.is_some() {
+            links.push_str(&format!(
+                "    <link rel=\"apple-touch-icon\" href=\"{root}{}\">\n",
+                crate::offline::ICON_FILE
+            ));
+        }
+        start = format!(
+            "\n      navigator.serviceWorker?.register(\"{root}{}\").catch(console.error);",
+            crate::offline::WORKER_FILE
+        );
+    }
     format!(
         r#"<!DOCTYPE html>
 <html lang="{language}">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-{tags}  </head>
+{tags}{links}  </head>
   <body>
     <div id="app">{view}</div>
     <script type="module">
       import {{ run }} from "{root}destrier.js";
-      run("{root}{name}.wasm", document.getElementById("app"));
+      run("{root}{name}.wasm", document.getElementById("app"));{start}
     </script>{reload}
   </body>
 </html>

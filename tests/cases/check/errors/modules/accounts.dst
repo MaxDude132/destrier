@@ -1,0 +1,27 @@
+class Account {
+    owner: String
+    private balance: Int
+    private notes: List<String> = []
+
+    static_: Int = 0
+
+    fun total() -> Int {
+        self.checked()
+    }
+
+    private fun checked() -> Int {
+        self.balance
+    }
+
+    private fun secret() -> Int {
+        4
+    }
+}
+
+fun open_account(owner: String) -> Account {
+    Account(owner, 10)
+}
+
+fun peek(account: Account) -> Int {
+    account.with(balance = 12).balance + Account.secret()
+}

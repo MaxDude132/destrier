@@ -549,9 +549,31 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // arguments themselves are evaluated in the caller's bindings.
         let hint = self.result_hint.take();
         let from_result = self.bindings_from_result(&signature, span, hint.as_ref());
-        let frame = (!from_result.is_empty()).then(|| {
-            let mut frame = from_result;
-            frame.extend(self.type_arguments.last().cloned().unwrap_or_default());
+        // A generic class's method, or one with type parameters of its own,
+        // speaks of its own `T` and `R`, whatever the caller's stand for.
+        let of_receiver = match (callable, &receiver) {
+            (Callable::Method { has_self: true, .. }, Some((receiver, _))) => match &receiver.ty {
+                CType::Class(instance) => self.instance_type_arguments(*instance),
+                CType::Dynamic(id) => self.dynamic_arguments.get(id).cloned().unwrap_or_default(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        let mut own = Vec::new();
+        if matches!(callable, Callable::Method { .. }) {
+            self.checked
+                .types
+                .parameters_in_signature(&signature, &mut own);
+        }
+        let frame = (!from_result.is_empty() || !own.is_empty()).then(|| {
+            let mut frame = of_receiver;
+            frame.extend(from_result);
+            let around = self.type_arguments.last().cloned().unwrap_or_default();
+            frame.extend(
+                around
+                    .into_iter()
+                    .filter(|(name, _)| !own.iter().any(|own| own.name == *name)),
+            );
             frame
         });
         if let Some(frame) = &frame {
@@ -1312,15 +1334,25 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "temporary_folder_path" => Vec::new(),
             "environment" => vec!["name".into()],
             "read_file" | "read_bytes" | "delete_file" | "file_exists" | "list_folder"
-            | "create_folder" | "delete_folder" | "zone_data" => {
+            | "create_folder" | "delete_folder" | "zone_data" | "file_facts" => {
                 vec!["path".into()]
             }
             "write_file" | "append_file" => vec!["path".into(), "contents".into()],
+            "copy_file" | "move_file" => vec!["path".into(), "to".into()],
+            "file_part" => vec!["path".into(), "start".into(), "count".into()],
             "panic" => vec!["message".into()],
             "exit" => vec!["code".into()],
             "expect" => vec!["condition".into()],
             crate::expect::COMPARED => vec!["condition".into(), "left".into(), "right".into()],
             "pause" => vec!["nanoseconds".into()],
+            "first_finished" => vec!["works".into(), "limit".into()],
+            "measured" => vec!["works".into()],
+            "network_serve" => vec!["works".into(), "listener".into()],
+            "network_run" => vec!["operation".into(), "arguments".into(), "bytes".into()],
+            "network_coming" => vec!["kind".into(), "number".into()],
+            "trace_span" => vec!["works".into(), "name".into(), "attributes".into()],
+            "server_route" => vec!["path".into()],
+            "trace_id" => Vec::new(),
             "server_run" => vec![
                 "host".into(),
                 "port".into(),
@@ -1351,6 +1383,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "body".into(),
             ],
             "process_run" | "process_start" => vec!["request".into()],
+            "update_run" => vec!["operation".into(), "path".into()],
             "process_control" => vec!["number".into(), "operation".into(), "text".into()],
             "process_lines" => vec!["number".into(), "which".into()],
             "bytes_text" => vec!["bytes".into()],
@@ -1363,6 +1396,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "sound_run" => vec!["numbers".into(), "files".into(), "names".into()],
             "sound_wait" => vec!["channel".into()],
             "sound_ready" => vec![],
+            "sound_record" => vec!["seconds".into()],
             "sound_encode" => vec![
                 "samples".into(),
                 "rate".into(),
@@ -1403,7 +1437,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "hash_run" => vec!["algorithm".into(), "secret".into(), "data".into()],
             "image_run" => vec!["request".into(), "image".into()],
             "zip_run" => vec!["request".into(), "data".into()],
-            "server_state" | "security_run" | "mail_run" | "log_run" | "socket_run" => {
+            "server_state" | "security_run" | "mail_run" | "metrics_run" | "log_run"
+            | "socket_run" => {
                 vec!["operation".into(), "arguments".into()]
             }
             "socket_messages" => vec!["arguments".into()],
@@ -1509,6 +1544,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             value: self.unit_value(),
             ty: CType::Unit,
         };
+        if !crate::graph::acts_on_nothing(name) {
+            self.call_runtime(super::LIMIT_CHECK, &[])?;
+        }
         Ok(Some(match name {
             "expect" | crate::expect::COMPARED => {
                 let mut values = values.into_iter();
@@ -1584,6 +1622,47 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     .into_pointer_value();
                 let failed = self.builder.build_is_null(contents, "")?;
                 self.file_result(path, CType::String, contents.into(), failed, slot, span)?
+            }
+            "file_facts" => {
+                let path = values[0].clone();
+                let slot = self.entry_alloca(&CType::String)?;
+                let facts = self
+                    .call_runtime_value("destrier_file_facts", &[path.value, slot.into()])?
+                    .into_pointer_value();
+                let failed = self.builder.build_is_null(facts, "")?;
+                self.file_result(path, CType::String, facts.into(), failed, slot, span)?
+            }
+            "file_part" => {
+                let [path, start, count] =
+                    <[Value<'ctx>; 3]>::try_from(values).expect("three arguments");
+                let slot = self.entry_alloca(&CType::String)?;
+                let part = self
+                    .call_runtime_value(
+                        "destrier_file_part",
+                        &[path.value, start.value, count.value, slot.into()],
+                    )?
+                    .into_pointer_value();
+                self.release(start.value, &CType::Int)?;
+                self.release(count.value, &CType::Int)?;
+                let failed = self.builder.build_is_null(part, "")?;
+                self.file_result(path, CType::Bytes, part.into(), failed, slot, span)?
+            }
+            "copy_file" | "move_file" => {
+                let path = values[0].clone();
+                let to = values[1].clone();
+                let function = if name == "copy_file" {
+                    "destrier_copy_file"
+                } else {
+                    "destrier_move_file"
+                };
+                let message = self
+                    .call_runtime_value(function, &[path.value, to.value])?
+                    .into_pointer_value();
+                self.release(to.value, &CType::String)?;
+                let failed = self.builder.build_is_not_null(message, "")?;
+                let slot = self.entry_alloca(&CType::String)?;
+                self.builder.build_store(slot, message)?;
+                self.file_result(path, CType::Unit, self.unit_value(), failed, slot, span)?
             }
             "read_bytes" => {
                 let path = values[0].clone();
@@ -2037,6 +2116,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::Bytes,
                 }
             }
+            "sound_record" => {
+                let [seconds] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
+                Value {
+                    value: self.call_runtime_value("destrier_sound_record", &[seconds.value])?,
+                    ty: CType::Bytes,
+                }
+            }
             "sound_ready" => Value {
                 value: self.call_runtime_value("destrier_sound_ready", &[])?,
                 ty: CType::String,
@@ -2251,13 +2337,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::Generator(Rc::new(CType::String)),
                 }
             }
-            short @ ("server_state" | "security_run" | "mail_run" | "log_run" | "socket_run") => {
+            short @ ("server_state" | "security_run" | "mail_run" | "metrics_run" | "log_run"
+            | "socket_run") => {
                 let [operation, arguments] =
                     <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
                 let runtime = match short {
                     "server_state" => "destrier_server_state",
                     "security_run" => "destrier_security_run",
                     "log_run" => "destrier_log_run",
+                    "metrics_run" => "destrier_metrics_run",
                     "socket_run" => "destrier_socket_run",
                     _ => "destrier_mail_run",
                 };
@@ -2274,6 +2362,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let [request] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
                 let result = self.call_runtime_value("destrier_process_start", &[request.value])?;
                 self.release(request.value, &CType::String)?;
+                Value {
+                    value: result,
+                    ty: CType::String,
+                }
+            }
+            "update_run" => {
+                let [operation, path] =
+                    <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let result =
+                    self.call_runtime_value("destrier_update_run", &[operation.value, path.value])?;
+                self.release(operation.value, &CType::String)?;
+                self.release(path.value, &CType::String)?;
                 Value {
                     value: result,
                     ty: CType::String,
@@ -2394,6 +2494,153 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.call_runtime("destrier_pause", &[nanoseconds.value])?;
                 self.release(nanoseconds.value, &CType::Int)?;
                 unit
+            }
+            "trace_id" => Value {
+                value: self.call_runtime_value("destrier_trace_id", &[])?,
+                ty: CType::String,
+            },
+            "server_route" => {
+                let [path] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
+                self.call_runtime("destrier_server_route", &[path.value])?;
+                self.release(path.value, &CType::String)?;
+                unit
+            }
+            "trace_span" => {
+                let [works, name, attributes] =
+                    <[Value<'ctx>; 3]>::try_from(values).expect("three arguments");
+                let function_type = match &works.ty {
+                    CType::List(work) => match &**work {
+                        CType::Function(function_type) => Some(function_type.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let Some(function_type) = function_type else {
+                    return Err(CodegenError::new(
+                        "internal error: `trace_span` takes a list of functions",
+                        span,
+                    ));
+                };
+                let result = function_type.return_type.clone();
+                let adapter = self.adapter(&function_type)?;
+                let info = self.type_info(&result)?;
+                let failing = matches!(result, CType::Fallible(..));
+                let made = self.call_runtime_value(
+                    "destrier_trace_span",
+                    &[
+                        works.value,
+                        name.value,
+                        attributes.value,
+                        adapter.as_global_value().as_pointer_value().into(),
+                        info.into(),
+                        self.context
+                            .i32_type()
+                            .const_int(u64::from(failing), false)
+                            .into(),
+                    ],
+                )?;
+                self.release(works.value, &works.ty)?;
+                self.release(name.value, &CType::String)?;
+                self.release(attributes.value, &CType::String)?;
+                Value {
+                    value: made,
+                    ty: CType::List(Rc::new(result)),
+                }
+            }
+            "network_run" => {
+                let [operation, arguments, bytes] =
+                    <[Value<'ctx>; 3]>::try_from(values).expect("three arguments");
+                let result = self.call_runtime_value(
+                    "destrier_network_run",
+                    &[operation.value, arguments.value, bytes.value],
+                )?;
+                for value in [&operation, &arguments, &bytes] {
+                    self.release(value.value, &value.ty)?;
+                }
+                Value {
+                    value: result,
+                    ty: CType::Bytes,
+                }
+            }
+            "network_coming" => {
+                let [kind, number] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let info = self.type_info(&CType::Bytes)?;
+                let result = self.call_runtime_value(
+                    "destrier_network_coming",
+                    &[kind.value, number.value, info.into()],
+                )?;
+                self.release(kind.value, &kind.ty)?;
+                self.release(number.value, &number.ty)?;
+                Value {
+                    value: result,
+                    ty: CType::Generator(Rc::new(CType::Bytes)),
+                }
+            }
+            "measured" | "network_serve" => {
+                let mut values = values.into_iter();
+                let works = values.next().expect("the functions");
+                let listener = values.next();
+                let function_type = match &works.ty {
+                    CType::List(work) => match &**work {
+                        CType::Function(function_type) => Some(function_type.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let Some(function_type) = function_type else {
+                    return Err(CodegenError::new(
+                        "internal error: this takes a list of functions",
+                        span,
+                    ));
+                };
+                let adapter = self.adapter(&function_type)?;
+                let info = self.type_info(&function_type.return_type)?;
+                let adapter = adapter.as_global_value().as_pointer_value().into();
+                if let Some(listener) = listener {
+                    self.call_runtime(
+                        "destrier_network_serve",
+                        &[works.value, listener.value, adapter, info.into()],
+                    )?;
+                    self.release(listener.value, &listener.ty)?;
+                } else {
+                    self.call_runtime("destrier_measured", &[works.value, adapter, info.into()])?;
+                }
+                self.release(works.value, &works.ty)?;
+                unit
+            }
+            "first_finished" => {
+                let [works, limit] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let function_type = match &works.ty {
+                    CType::List(work) => match &**work {
+                        CType::Function(function_type) => Some(function_type.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let Some(function_type) = function_type else {
+                    return Err(CodegenError::new(
+                        "internal error: `first_finished` takes a list of functions",
+                        span,
+                    ));
+                };
+                let result = function_type.return_type.clone();
+                let adapter = self.adapter(&function_type)?;
+                let info = self.type_info(&result)?;
+                // The runtime takes the list's reference.
+                let finished = self.call_runtime_value(
+                    super::FIRST_FINISHED,
+                    &[
+                        works.value,
+                        limit.value,
+                        adapter.as_global_value().as_pointer_value().into(),
+                        info.into(),
+                    ],
+                )?;
+                self.release(limit.value, &CType::Int)?;
+                Value {
+                    value: finished,
+                    ty: CType::List(Rc::new(result)),
+                }
             }
             "local_zone" => Value {
                 value: self.call_runtime_value("destrier_local_zone", &[])?,

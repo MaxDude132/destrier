@@ -215,3 +215,7 @@ with sorter = start("sort")! {
 ```
 
 `start`, each `Process` call, and starting to read `lines()` are barriers, like `run`: the program may act on any file or URL. Reading the lines themselves waits only for the program.
+
+## For benchmarks: `measure`
+
+`measure(work)` calls a function and drops what it gives. It is what [`dst bench`](../tools/benchmarks.md) calls for each `@benchmark` function: run by it, the function is called again and again and timed. In any other program it is called once, so there is no reason to use it by hand.

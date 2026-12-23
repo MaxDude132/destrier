@@ -1,0 +1,16 @@
+from modules.accounts import Account, open_account, peek
+
+type Checked = { fun checked() -> Int }
+
+fun see(value: Checked) -> Int {
+    value.checked()
+}
+
+account = open_account("Ana")
+print(account.balance)
+print(account.checked())
+print(Account.secret())
+print(see(account))
+other = account.with(balance = 3)
+third = Account("Bo", 3)
+Account { balance, .. } = account

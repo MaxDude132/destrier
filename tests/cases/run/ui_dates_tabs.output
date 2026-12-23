@@ -1,0 +1,98 @@
+column
+  column
+    column
+      choice (When) | how
+      divider
+    date_field "Due" = "" [#due]
+  column
+    text "Copying"
+    row
+      spacer
+      spacer
+    on_target (web: html)
+      spacer
+  column
+    row
+      spacer
+    on_target (web: html)
+      spacer
+column
+  column
+    column
+      choice (When) | how
+      divider
+    date_field "Due" = "2026-12-23" [#due]
+  column
+    text "Copying"
+    row
+      spacer
+      spacer
+    on_target (web: html)
+      spacer
+  column
+    row
+      spacer
+    on_target (web: html)
+      spacer
+true
+how
+input type="date" class="ui-input" value="2026-12-23" min="2026-12-05">
+div role="progressbar" aria-label="Copying" aria-valuenow="25" aria-valuemin="0" aria-valuemax="100">
+div role="progressbar" aria-label="progress">
+focus 5
+language en
+1	-	window	0.0 0.0 400.0 700.0	0		Destrier		
+2	1	radio_group	10.0 10.0 142.9609375 44.0	0				
+3	2	radio	10.0 10.0 73.9453125 44.0	0	fct	When		
+4	2	radio	91.9453125 10.0 61.015625 44.0	0	fco	how		
+5	1	combo_box	10.0 71.0 240.0 67.0	0	fce	Due	Dec 23, 2026	
+6	5	button	18.0 146.0 36.0 36.0	0	c	November 2026		
+7	5	button	234.0 146.0 36.0 36.0	0	c	January 2027		
+8	5	option	18.0 218.0 36.0 36.0	0	cd	Sunday, November 29, 2026		
+9	5	option	54.0 218.0 36.0 36.0	0	cd	Monday, November 30, 2026		
+10	5	option	90.0 218.0 36.0 36.0	0	cd	Tuesday, December 1, 2026		
+    rectangle 10,142 268x300 corners 6 fill #00000000
+  rectangle 10,142 268x300 corners 6 fill #ffffff stroke #d0d4dc 1
+  text "December 2026" at 79.613,152 size 16 line height 1.5 color #1d2030
+  text "Su" at 27.12,189.5 size 14 line height 1.5 color #5c6370
+  text "Mo" at 61.678,189.5 size 14 line height 1.5 color #5c6370
+  text "Tu" at 100.351,189.5 size 14 line height 1.5 color #5c6370
+  text "We" at 133.182,189.5 size 14 line height 1.5 color #5c6370
+  text "Th" at 171.288,189.5 size 14 line height 1.5 color #5c6370
+  text "Fr" at 209.605,189.5 size 14 line height 1.5 color #5c6370
+  text "Sa" at 243.267,189.5 size 14 line height 1.5 color #5c6370
+  text "‹" at 32.801,152 size 16 line height 1.5 color #1d2030
+  text "›" at 248.801,152 size 16 line height 1.5 color #1d2030
+  text "29" at 25.82,224 size 16 line height 1.5 color #5c6370
+  line 27,236 45,236 width 1 color #5c6370
+  text "30" at 61.82,224 size 16 line height 1.5 color #5c6370
+  line 63,236 81,236 width 1 color #5c6370
+  text "1" at 102.91,224 size 16 line height 1.5 color #5c6370
+  line 99,236 117,236 width 1 color #5c6370
+  text "2" at 138.91,224 size 16 line height 1.5 color #5c6370
+  line 135,236 153,236 width 1 color #5c6370
+  text "3" at 174.91,224 size 16 line height 1.5 color #5c6370
+  line 171,236 189,236 width 1 color #5c6370
+  text "4" at 210.91,224 size 16 line height 1.5 color #5c6370
+  line 207,236 225,236 width 1 color #5c6370
+  text "5" at 246.91,224 size 16 line height 1.5 color #1d2030
+  text "6" at 30.91,260 size 16 line height 1.5 color #1d2030
+  text "7" at 66.91,260 size 16 line height 1.5 color #1d2030
+  text "8" at 102.91,260 size 16 line height 1.5 color #1d2030
+  text "9" at 138.91,260 size 16 line height 1.5 color #1d2030
+  text "10" at 169.82,260 size 16 line height 1.5 color #1d2030
+due 2026-12-29
+no day
+no day
+due 2026-12-23
+due 2026-12-23
+due 2026-12-11
+due 2027-01-08
+  text "janvier 2026" at 93.734,152 size 16 line height 1.5 color #1d2030
+  text "lu" at 29.619,189.5 size 14 line height 1.5 color #5c6370
+  text "ma" at 60.892,189.5 size 14 line height 1.5 color #5c6370
+  text "me" at 96.875,189.5 size 14 line height 1.5 color #5c6370
+  text "je" at 137.749,189.5 size 14 line height 1.5 color #5c6370
+  text "ve" at 171.551,189.5 size 14 line height 1.5 color #5c6370
+  text "sa" at 208.063,189.5 size 14 line height 1.5 color #5c6370
+  text "di" at 245.612,189.5 size 14 line height 1.5 color #5c6370

@@ -1375,6 +1375,10 @@ static String *rt_eval(Rt *rt, Node *node, RtScope *scope) {
         if (value == NULL) {
             rt_fail(rt, text_format("no value is given for $%" PRId64, node->integer));
         }
+        // A decimal, of at most 15 digits, is kept as a number.
+        if (value->length > 0 && value->bytes[0] == 'm') {
+            return tagged_c('r', value->bytes + 1);
+        }
         destrier_retain(value);
         return value;
     }
@@ -1546,6 +1550,20 @@ static String *rt_eval(Rt *rt, Node *node, RtScope *scope) {
                 destrier_release(value);
             }
             return rt_null();
+        }
+        if (strcmp(node->name, "round") == 0 && node->count == 2) {
+            String *value = rt_eval(rt, node->items[0], scope);
+            String *places = rt_eval(rt, node->items[1], scope);
+            if (!rt_is_null(value) && !rt_is_null(places)) {
+                char digits[400];
+                int count = (int)rt_number(places);
+                snprintf(digits, sizeof digits, "%.*f", count < 0 ? 0 : count > 15 ? 15 : count,
+                         rt_number(value));
+                destrier_release(value);
+                value = tagged_c('r', digits);
+            }
+            destrier_release(places);
+            return value;
         }
         if ((strcmp(node->name, "lower") == 0 || strcmp(node->name, "upper") == 0) &&
             node->count == 1) {
@@ -2083,6 +2101,74 @@ static String *rt_order_key(Rt *rt, Select *select, Node *key, RtScope *scope,
     return rt_eval(rt, key, scope);
 }
 
+typedef struct RtGrouped {
+    String *key;
+    RtRow **tuple;
+    size_t position;
+} RtGrouped;
+
+static int rt_grouped_order(const void *a, const void *b) {
+    const RtGrouped *x = a;
+    const RtGrouped *y = b;
+    int order = rt_sort_order(x->key, y->key);
+    if (order != 0) {
+        return order;
+    }
+    return x->position < y->position ? -1 : x->position > y->position ? 1 : 0;
+}
+
+// The rows of a `GROUP BY`: one per value of the group's, in its order, of
+// the aggregates over the tuples with that value.
+static void rt_groups(Rt *rt, RtQuery *query, RtResult *result) {
+    Select *select = query->select;
+    size_t count = query->tuple_count;
+    RtGrouped *all = calloc(count + 1, sizeof(RtGrouped));
+    RtRow ***tuples = calloc(count + 1, sizeof(RtRow **));
+    if (all == NULL || tuples == NULL) {
+        out_of_memory();
+    }
+    for (size_t index = 0; index < count; index++) {
+        query->scope.tuple = query->tuples[index];
+        all[index] = (RtGrouped){rt_eval(rt, select->group, &query->scope), query->tuples[index],
+                                 index};
+    }
+    qsort(all, count, sizeof(RtGrouped), rt_grouped_order);
+    size_t groups = 0;
+    for (size_t index = 0; index < count; index++) {
+        tuples[index] = all[index].tuple;
+        groups += index == 0 || rt_sort_order(all[index - 1].key, all[index].key) != 0;
+    }
+    result->capacity = groups * select->column_count + 1;
+    result->cells = calloc(result->capacity, sizeof(String *));
+    if (result->cells == NULL) {
+        out_of_memory();
+    }
+    bool backward = select->order_count > 0 && select->order[0].descending;
+    query->scope.aggregating = true;
+    size_t start = 0;
+    while (start < count) {
+        size_t end = start + 1;
+        while (end < count && rt_sort_order(all[start].key, all[end].key) == 0) {
+            end++;
+        }
+        query->scope.tuple = tuples[start];
+        query->scope.tuples = tuples + start;
+        query->scope.tuple_count = end - start;
+        size_t row = backward ? groups - 1 - result->rows : result->rows;
+        for (size_t column = 0; column < select->column_count; column++) {
+            result->cells[row * select->column_count + column] =
+                rt_eval(rt, select->columns[column], &query->scope);
+        }
+        result->rows++;
+        start = end;
+    }
+    for (size_t index = 0; index < count; index++) {
+        destrier_release(all[index].key);
+    }
+    free(all);
+    free(tuples);
+}
+
 static RtResult *rt_select(Rt *rt, Select *select, RtScope *outer) {
     RtQuery query = {0};
     query.select = select;
@@ -2112,7 +2198,7 @@ static RtResult *rt_select(Rt *rt, Select *select, RtScope *outer) {
         }
     }
     query.scope = (RtScope){sources, count, tuple, NULL, 0, false, outer};
-    bool grouped = false;
+    bool grouped = select->group != NULL;
     for (size_t index = 0; index < select->column_count; index++) {
         grouped = grouped || rt_has_aggregate(select->columns[index]);
     }
@@ -2135,7 +2221,9 @@ static RtResult *rt_select(Rt *rt, Select *select, RtScope *outer) {
     }
     result->columns = select->column_count;
     result->names = select->names;
-    if (grouped) {
+    if (grouped && select->group != NULL) {
+        rt_groups(rt, &query, result);
+    } else if (grouped) {
         // One row, of the aggregates over every tuple.
         RtRow **none = calloc(count + 1, sizeof(RtRow *));
         if (none == NULL) {

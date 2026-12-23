@@ -1,0 +1,40 @@
+from sql import sqlite, SqlError
+
+database Office on sqlite(":memory:") {
+    table Person {
+        name: String
+        pay: Int
+        boss: Person?
+    }
+}
+
+fun run() -> Unit ! SqlError {
+    ana = Person.create("Ana", 90)!
+    ben = Person.create("Ben", 70, boss_id = ana.id)!
+    Person.create("Cleo", 70, boss_id = ana.id)!
+    Person.create("Dan", 50, boss_id = ben.id)!
+
+    places = Office.query("
+        SELECT name, rank() OVER w AS place, lag(name) OVER w AS above,
+               sum(pay) OVER (ORDER BY id) AS so_far
+        FROM person WINDOW w AS (ORDER BY pay DESC) ORDER BY place, name
+    ")!
+    for row in places {
+        print("{row.place}. {row.name} after {row.above ?? "nobody"}, {row.so_far} so far")
+    }
+
+    // Everybody under Ana, however far.
+    under = Office.query("
+        WITH RECURSIVE team(id, name, depth) AS (
+            SELECT id, name, 0 FROM person WHERE name = {"Ana"}
+            UNION ALL
+            SELECT p.id, p.name, t.depth + 1 FROM person p JOIN team t ON p.boss_id = t.id
+        )
+        SELECT name, depth FROM team ORDER BY depth, name
+    ")!
+    for row in under {
+        print("{row.depth} {row.name}")
+    }
+}
+
+run()!

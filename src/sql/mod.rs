@@ -26,6 +26,7 @@
 
 pub mod analyze;
 pub mod backend;
+mod bulk;
 pub mod fetch;
 pub mod indexes;
 pub mod make;
@@ -42,7 +43,7 @@ use analyze::{Column, Kind, Operation};
 use backend::{BACKENDS, Backend};
 use query::{
     Arithmetic, Assignments, Comparison, Condition, Conflict, Join, OrderKey, Rows, Select, Source,
-    Value,
+    Total, Value,
 };
 use schema::Schema;
 use std::fmt::Write;
@@ -196,7 +197,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
                 }
                 let known = matches!(
                     name.name.as_str(),
-                    "Int" | "Float" | "String" | "Bool" | "Date" | "time.Date" | "Instant" | "time.Instant" | "Uuid" | "uuid.Uuid"
+                    "Int" | "Float" | "String" | "Bool" | "Date" | "time.Date" | "Instant" | "time.Instant" | "Uuid" | "uuid.Uuid" | "Decimal" | "decimal.Decimal"
                         | "Translated" | "sql.Translated" | "Vector" | "sql.Vector"
                 )
                     || database.members.iter().any(|other| {
@@ -206,7 +207,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
                 if !known {
                     errors.push(
                         Diagnostic::error(
-                            "a column holds an Int, Float, String, Bool, Date, Instant, Uuid, Vector or enum, or refers to a table",
+                            "a column holds an Int, Float, String, Bool, Date, Instant, Uuid, Decimal, Vector or enum, or refers to a table",
                             base.span,
                         )
                         .with_label("not a column type")
@@ -414,6 +415,8 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         uses: vec![indexes::Uses::default(); schemas.len()],
         sites: 0,
         batched: HashSet::default(),
+        totalled: HashSet::default(),
+        bulk: bulk::mark(program, &schemas),
         site_positions: sources.end() + 1,
     };
 
@@ -443,6 +446,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         chains: HashMap::default(),
         function_chains: HashMap::default(),
         redis_keys,
+        items: Vec::new(),
     };
     for item in &program.items {
         if let Item::Function(function) = item
@@ -668,6 +672,12 @@ struct Generator<'a> {
     /// The tables (database, table) some query reads for many rows at once
     /// (`filter_batched#`): only those get the methods doing it.
     batched: HashSet<(usize, usize)>,
+    /// The tables with a query giving a total (`sum`, `average`...) or the
+    /// different values of a column: only those get the methods for it.
+    totalled: HashSet<(usize, usize)>,
+    /// The tables some loop only adds rows to: they get the functions adding
+    /// many at once.
+    bulk: HashSet<(usize, usize)>,
     /// Where the made-up positions of the calls written for those queries
     /// start: a file of their own, so that each call has a span of its own.
     site_positions: usize,
@@ -765,7 +775,9 @@ fn literal(text: &str) -> String {
 /// is checked against.
 fn encode_text(sql: &str, kind: Kind, optional: bool, value: &str) -> String {
     match kind {
-        Kind::Vector(size) => format!("{sql}.{}_sized({value}, {size})", encoder(kind, optional)),
+        Kind::Vector(size) | Kind::Decimal(size) => {
+            format!("{sql}.{}_sized({value}, {size})", encoder(kind, optional))
+        }
         _ => format!("{sql}.{}({value})", encoder(kind, optional)),
     }
 }
@@ -780,6 +792,7 @@ fn encoder(kind: Kind, optional: bool) -> String {
         Kind::Instant => "instant",
         Kind::Uuid => "uuid",
         Kind::Vector(_) => "vector",
+        Kind::Decimal(_) => "decimal",
     };
     if optional {
         format!("encode_optional_{base}")
@@ -798,11 +811,21 @@ fn reader(kind: Kind, optional: bool) -> String {
         Kind::Instant => "instant",
         Kind::Uuid => "uuid",
         Kind::Vector(_) => "vector",
+        Kind::Decimal(_) => "decimal",
     };
     if optional {
         format!("optional_{base}")
     } else {
         base.to_string()
+    }
+}
+
+/// The call reading a cell of that kind: `decimal(row, 3, 2)`.
+fn reading(kind: Kind, optional: bool, row: &str, column: usize) -> String {
+    let name = reader(kind, optional);
+    match kind {
+        Kind::Decimal(places) => format!("{name}({row}, {column}, {places})"),
+        _ => format!("{name}({row}, {column})"),
     }
 }
 
@@ -823,6 +846,7 @@ impl Generator<'_> {
             Kind::Date => self.name("time.Date"),
             Kind::Instant => self.name("time.Instant"),
             Kind::Uuid => self.name("uuid.Uuid"),
+            Kind::Decimal(_) => self.name("decimal.Decimal"),
             other => other.destrier().to_string(),
         };
         if optional { format!("{base}?") } else { base }
@@ -1227,8 +1251,8 @@ impl Generator<'_> {
                 self.type_text(column.kind, column.optional)
             );
             reads.push(format!(
-                "rows.{}(row, {index})!",
-                reader(column.kind, column.optional)
+                "rows.{}!",
+                reading(column.kind, column.optional, "row", index)
             ));
         }
         let _ = writeln!(
@@ -1388,9 +1412,8 @@ impl Generator<'_> {
             let name = &column.name;
             let _ = writeln!(
                 fill,
-                "        value{position} = rows.{}(index, {})!\n        row{} = value{position} ? row{position}.with({name} = row{position}.{name}.with_language(language, value{position})) : row{position}",
-                reader(column.kind, true),
-                position + 2,
+                "        value{position} = rows.{}!\n        row{} = value{position} ? row{position}.with({name} = row{position}.{name}.with_language(language, value{position})) : row{position}",
+                reading(column.kind, true, "index", position + 2),
                 position + 1
             );
         }
@@ -1599,8 +1622,8 @@ impl Generator<'_> {
             .enumerate()
             .map(|(index, column)| {
                 let read = format!(
-                    "rows.{}(row, {index})!",
-                    reader(column.kind, column.optional)
+                    "rows.{}!",
+                    reading(column.kind, column.optional, "row", index)
                 );
                 match (&column.enumeration, column.optional) {
                     (Some(_), false) => format!("{class}.{}_value#({read})", column.name),
@@ -1762,6 +1785,86 @@ impl Generator<'_> {
             let _ = writeln!(
                 out,
                 "    fun create({}) -> {class} ! {error} {{\n        {class}.check_translations#({names})!\n        rows# = {call}!\n        created# = {class}.read#(rows#, 0)!\n        {class}.write_translations#(created#.id, {names})!\n        {class}.by_id#(created#.id)\n    }}\n",
+                parameters.join(", ")
+            );
+        }
+
+        if self.bulk.contains(&(schema_index, table_index)) {
+            let statement = query::Statement::Insert {
+                table: table.sql.clone(),
+                columns: inserted.iter().map(|column| column.name.clone()).collect(),
+                rows: Rows::Splice(0),
+                conflict: None,
+                returning: Vec::new(),
+            };
+            let several = self.statement(
+                schema_index,
+                &statement,
+                &[&format!(
+                    "{sql}.row_places(part.length(), {})",
+                    inserted.len()
+                )],
+            );
+            let several = self.run(
+                schema_index,
+                &inserts,
+                &several,
+                &format!("part.fold([], {sql}.with_cells)"),
+            );
+            let statement = query::Statement::Insert {
+                table: table.sql.clone(),
+                columns: inserted.iter().map(|column| column.name.clone()).collect(),
+                rows: Rows::Values((1..=inserted.len()).map(Value::Numbered).collect()),
+                conflict: None,
+                returning: Vec::new(),
+            };
+            let one = self.statement(schema_index, &statement, &[]);
+            let one = self.run(schema_index, &inserts, &one, "row");
+            // What the databases take in one statement: 32766 values for
+            // SQLite, 65535 for Postgres. Redis adds rows one at a time.
+            let size = (30_000 / inserted.len()).clamp(1, 1000);
+            let database = self.name(&schema.name.clone());
+            let _ = writeln!(
+                out,
+                "    fun row_text#({}) -> List<String> {{\n        [{}]\n    }}\n\n    fun create_all#(rows: List<List<String>>, start: Int) -> Unit ! {error} {{\n        part = rows.slice(start, start + {size})\n        if part.length() == 0 {{\n            return ()\n        }}\n        if part.length() == 1 || {database}.driver#() == \"redis\" {{\n            {class}.create_each#(part, 0)!\n        }} else {{\n            match {class}.create_part#(part) {{\n                Failure(_) => {class}.create_each#(part, 0)!\n                _ => ()\n            }}\n        }}\n        {class}.create_all#(rows, start + {size})!\n    }}\n\n    fun create_part#(part: List<List<String>>) -> Unit ! {error} {{\n        {several}!\n        ()\n    }}\n\n    fun create_each#(rows: List<List<String>>, index: Int) -> Unit ! {error} {{\n        row = rows.get(index) ?? return ()\n        {one}!\n        {class}.create_each#(rows, index + 1)!\n    }}\n",
+                parameters.join(", "),
+                values.join(", "),
+            );
+        }
+        // create_or_update: the row with the same unique value gets the
+        // others.
+        let both = {
+            let mut touches = schema.referenced_from(table_index);
+            touches.push((table.sql.clone(), Operation::Insert));
+            touches.push((table.sql.clone(), Operation::Update));
+            schema.reach(&touches)
+        };
+        if let Some(key) = table.only_key()
+            && table.translated.is_empty()
+        {
+            let statement = query::Statement::Insert {
+                table: table.sql.clone(),
+                columns: inserted.iter().map(|column| column.name.clone()).collect(),
+                rows: Rows::Values((1..=inserted.len()).map(Value::Numbered).collect()),
+                conflict: Some(Conflict::Update {
+                    key: vec![key.name.clone()],
+                    set: inserted
+                        .iter()
+                        .map(|column| (column.name.clone(), Value::Excluded(column.name.clone())))
+                        .collect(),
+                }),
+                returning: columns.clone(),
+            };
+            let statement = self.statement(schema_index, &statement, &[]);
+            let call = self.run(
+                schema_index,
+                &both,
+                &statement,
+                &format!("[{}]", values.join(", ")),
+            );
+            let _ = writeln!(
+                out,
+                "    fun create_or_update({}) -> {class} ! {error} {{\n        rows# = {call}!\n        {class}.read#(rows#, 0)\n    }}\n",
                 parameters.join(", ")
             );
         }
@@ -2100,6 +2203,60 @@ impl Generator<'_> {
         let all_translated = translate_all("found", "self.language#")
             .trim_end_matches('?')
             .to_string();
+        // The totals of a query and the values of a column: over the query
+        // itself, so that its limit and skip hold. The order only matters
+        // with those.
+        let is_batched = self.batched.contains(&(schema_index, table_index));
+        let is_totalled = self.totalled.contains(&(schema_index, table_index));
+        let totals = if is_totalled || is_batched {
+            let inner = {
+                let base = self.statement(
+                    schema_index,
+                    &query::Statement::Select(Select::new(
+                        vec![Value::Splice(0)],
+                        Source::table(&table.sql),
+                    )),
+                    &["columns"],
+                );
+                format!(
+                    "{sql}.select({database}.driver#(), {base}, self.where_sql, self.order, self.limit#, self.skip#)"
+                )
+            };
+            let parameters = "values.append_all(self.parameters).append_all(self.order_values#)";
+            let total_call = self.run(
+                schema_index,
+                &reads,
+                &format!("{sql}.number_parameters({sql}.total_text(function, {inner}, keyed), 1)"),
+                parameters,
+            );
+            let mut out = format!(
+                "    fun unordered#() -> {query} {{\n        if self.skip# > 0 || (self.limit# ?? -1) >= 0 {{\n            return self\n        }}\n        self.with(order = \"\", order_values# = [])\n    }}\n\n    fun total_rows#(function: String, columns: String, values: List<String>, keyed: Bool) -> {sql}.Rows ! {error} {{\n        {total_call}\n    }}\n\n"
+            );
+            let grouped = if is_batched {
+                "        grouped = self.total_grouped#(function, value, values, slot)!\n        grouped? {\n            return grouped\n        }\n"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "    fun total#(function: String, value: String, values: List<String>, slot: Int) -> {sql}.Rows ! {error} {{\n{grouped}        self.unordered#().total_rows#(function, value + \" AS \\\"v\\\"\", values, false)\n    }}\n"
+            );
+            if is_totalled {
+                let values_call = self.run(
+                    schema_index,
+                    &reads,
+                    &format!("{sql}.number_parameters({sql}.values_text({inner}), 1)"),
+                    parameters,
+                );
+                let _ = writeln!(
+                    out,
+                    "    fun values_rows#(columns: String, values: List<String>) -> {sql}.Rows ! {error} {{\n        {values_call}\n    }}\n\n    fun values#(value: String, values: List<String>) -> {sql}.Rows ! {error} {{\n        self.unordered#().values_rows#(value + \" AS \\\"v\\\"\", values)\n    }}\n"
+                );
+            }
+            out
+        } else {
+            String::new()
+        };
         // A query comparing a column with a value of a row read with others
         // (`Order.filter(Order.user_id == user.id)`): read for all of them
         // at once, grouped by the column, and kept in their batch's slot for
@@ -2107,15 +2264,28 @@ impl Generator<'_> {
         // Only a table some query reads that way gets the methods for it:
         // the others' `all` and `count` read their rows directly, which
         // keeps the code compiled for each table small.
-        let is_batched = self.batched.contains(&(schema_index, table_index));
         let grouped = format!("{class}#Grouped");
         let grouped_name = self.name(&grouped);
         let group_translated = translate_all("list", "self.language#");
+        let names: Vec<String> = table
+            .columns
+            .iter()
+            .map(|column| literal(&schema::quote(&column.name)))
+            .collect();
+        let names = names.join(", ");
+        // The totals of such a query, one statement for every row at once.
+        let batched_totals = if !is_batched {
+            String::new()
+        } else {
+            format!(
+                "    fun total_grouped#(function: String, value: String, values: List<String>, slot: Int) -> {sql}.Rows? ! {error} {{\n        site = self.site# ?? return none\n        if self.skip# > 0 || (self.limit# ?? -1) >= 0 {{\n            return none\n        }}\n        whole = self.unordered#()\n        key = {sql}.encode_list([function, value, {sql}.encode_list(values), whole.group_key#(site)])\n        cached = {sql}.sql_batch_get(\"sql.Totals\", site.batch, slot) ?? whole.total_load#(site, key, function, value, values, slot)\n        found = cached ?? return none\n        version = {class}.version#()!\n        if found.key != key || found.version != version {{\n            return none\n        }}\n        {sql}.one_cell({short}, found.cells.get(site.key) ?? \"n\")\n    }}\n\n    fun total_load#(site: {sql}.Site, key: String, function: String, value: String, values: List<String>, slot: Int) -> {sql}.Totals? {{\n        if !{sql}.sql_batch_claim(site.batch, slot) {{\n            return {sql}.sql_batch_get(\"sql.Totals\", site.batch, slot)\n        }}\n        loaded = match self.total_read#(site, key, function, value, values) {{\n            Failure(_) => {{\n                {sql}.sql_batch_drop(site.batch, slot)\n                return none\n            }}\n            found => found\n        }}\n        {sql}.sql_batch_put(\"sql.Totals\", site.batch, slot, loaded)\n        loaded\n    }}\n\n    fun total_read#(site: {sql}.Site, key: String, function: String, value: String, values: List<String>) -> {sql}.Totals ! {error} {{\n        version = {class}.version#()!\n        far = [{names}].get(site.far) ?? \"\"\n        columns = far + \" AS \\\"k\\\", \" + value + \" AS \\\"v\\\"\"\n        keys = self.group_keys#(site)!\n        empty: Map<String, String> = Map()\n        {sql}.Totals(key, version, self.total_parts#(site, keys, function, columns, values, 0, empty)!)\n    }}\n\n    fun total_parts#(site: {sql}.Site, keys: List<String>, function: String, columns: String, values: List<String>, start: Int, done: Map<String, String>) -> Map<String, String> ! {error} {{\n        if start >= keys.length() {{\n            return done\n        }}\n        rows = self.group_part#(site, keys.slice(start, start + 10000)).total_rows#(function, columns, values, true)!\n        self.total_parts#(site, keys, function, columns, values, start + 10000, {sql}.totals_into(rows, 0, done))\n    }}\n\n"
+            )
+        };
         let batched = if !is_batched {
             String::new()
         } else {
             format!(
-                "    fun filter_batched#(condition: String, alternative: String, values: List<String>, place: Int, batch: String?, column: Int, slot: Int, far: Int) -> {query} {{\n        narrowed = self.filter#(condition, values)\n        found = batch ?? return narrowed\n        if column < 0 {{\n            return narrowed\n        }}\n        key = values.get(place) ?? return narrowed\n        narrowed.with(site# = {sql}.Site(found, column, slot, key, self.where_sql, self.parameters, alternative, values, place, far))\n    }}\n\n    fun group_key#(site: {sql}.Site) -> String {{\n        {sql}.encode_list([self.order, {sql}.encode_list(self.order_values#), self.language# ?? \"\", site.where_sql, {sql}.encode_list(site.parameters), site.text, {sql}.encode_list(site.values.take(site.place)), {sql}.encode_list(site.values.skip(site.place + 1))])\n    }}\n\n    fun grouped#() -> List<{class}>? ! {error} {{\n        site = self.site# ?? return none\n        cached = {sql}.sql_batch_get(\"{grouped}\", site.batch, site.slot) ?? self.group_load#(site)\n        found = cached ?? return none\n        version = {class}.version#()!\n        if found.key != self.group_key#(site) || found.version != version {{\n            return none\n        }}\n        empty: List<{class}> = []\n        found.rows.get(site.key) ?? empty\n    }}\n\n    fun group_load#(site: {sql}.Site) -> {grouped_name}? {{\n        if !{sql}.sql_batch_claim(site.batch, site.slot) {{\n            return {sql}.sql_batch_get(\"{grouped}\", site.batch, site.slot)\n        }}\n        loaded = match self.group_read#(site) {{\n            Failure(_) => {{\n                {sql}.sql_batch_drop(site.batch, site.slot)\n                return none\n            }}\n            found => found\n        }}\n        {sql}.sql_batch_put(\"{grouped}\", site.batch, site.slot, loaded)\n        loaded\n    }}\n\n    fun group_read#(site: {sql}.Site) -> {grouped_name} ! {error} {{\n        version = {class}.version#()!\n        rows = {sql}.sql_batch_get(\"sql.Rows\", site.batch, 0) ?? fail {sql}.SqlError({short}, \"the rows read together are gone\")\n        if site.column >= rows.columns {{\n            fail {sql}.SqlError({short}, \"not a column of the rows read together\")\n        }}\n        keys = {sql}.cells_of(rows, site.column, 0, []).to_set().to_list()\n        empty: Map<String, List<{class}>> = Map()\n        grouped = self.group_parts#(site, keys, 0, empty)!\n        {grouped_name}(self.group_key#(site), version, grouped)\n    }}\n\n    fun group_parts#(site: {sql}.Site, keys: List<String>, start: Int, done: Map<String, List<{class}>>) -> Map<String, List<{class}>> ! {error} {{\n        if start >= keys.length() {{\n            return done\n        }}\n        part = keys.slice(start, start + 10000)\n        values = site.values.take(site.place).append({sql}.encode_list(part)).append_all(site.values.skip(site.place + 1))\n        expanded = {sql}.expand_lists(site.text, values)\n        whole = self.with(where_sql = {sql}.both(site.where_sql, expanded.text), parameters = site.parameters.append_all(expanded.values), limit# = none, skip# = 0, site# = none)\n        rows = whole.rows#()!\n        list = {class}.read_all#(rows, 0, [])!\n        found = {group_translated}\n        self.group_parts#(site, keys, start + 10000, {query}.group_into#(rows, found, site.far, 0, done))\n    }}\n\n    fun group_into#(rows: {sql}.Rows, found: List<{class}>, far: Int, index: Int, done: Map<String, List<{class}>>) -> Map<String, List<{class}>> {{\n        row = found.get(index) ?? return done\n        key = rows.cell(index, far)\n        empty: List<{class}> = []\n        list = done.get(key) ?? empty\n        {query}.group_into#(rows, found, far, index + 1, done.with(key, list.append(row)))\n    }}\n\n"
+                "    fun filter_batched#(condition: String, alternative: String, values: List<String>, place: Int, batch: String?, column: Int, slot: Int, far: Int) -> {query} {{\n        narrowed = self.filter#(condition, values)\n        found = batch ?? return narrowed\n        if column < 0 {{\n            return narrowed\n        }}\n        key = values.get(place) ?? return narrowed\n        narrowed.with(site# = {sql}.Site(found, column, slot, key, self.where_sql, self.parameters, alternative, values, place, far))\n    }}\n\n    fun group_key#(site: {sql}.Site) -> String {{\n        {sql}.encode_list([self.order, {sql}.encode_list(self.order_values#), self.language# ?? \"\", site.where_sql, {sql}.encode_list(site.parameters), site.text, {sql}.encode_list(site.values.take(site.place)), {sql}.encode_list(site.values.skip(site.place + 1))])\n    }}\n\n    fun grouped#() -> List<{class}>? ! {error} {{\n        site = self.site# ?? return none\n        cached = {sql}.sql_batch_get(\"{grouped}\", site.batch, site.slot) ?? self.group_load#(site)\n        found = cached ?? return none\n        version = {class}.version#()!\n        if found.key != self.group_key#(site) || found.version != version {{\n            return none\n        }}\n        empty: List<{class}> = []\n        found.rows.get(site.key) ?? empty\n    }}\n\n    fun group_load#(site: {sql}.Site) -> {grouped_name}? {{\n        if !{sql}.sql_batch_claim(site.batch, site.slot) {{\n            return {sql}.sql_batch_get(\"{grouped}\", site.batch, site.slot)\n        }}\n        loaded = match self.group_read#(site) {{\n            Failure(_) => {{\n                {sql}.sql_batch_drop(site.batch, site.slot)\n                return none\n            }}\n            found => found\n        }}\n        {sql}.sql_batch_put(\"{grouped}\", site.batch, site.slot, loaded)\n        loaded\n    }}\n\n    fun group_read#(site: {sql}.Site) -> {grouped_name} ! {error} {{\n        version = {class}.version#()!\n        keys = self.group_keys#(site)!\n        empty: Map<String, List<{class}>> = Map()\n        grouped = self.group_parts#(site, keys, 0, empty)!\n        {grouped_name}(self.group_key#(site), version, grouped)\n    }}\n\n    fun group_keys#(site: {sql}.Site) -> List<String> ! {error} {{\n        rows = {sql}.sql_batch_get(\"sql.Rows\", site.batch, 0) ?? fail {sql}.SqlError({short}, \"the rows read together are gone\")\n        if site.column >= rows.columns {{\n            fail {sql}.SqlError({short}, \"not a column of the rows read together\")\n        }}\n        {sql}.cells_of(rows, site.column, 0, []).to_set().to_list()\n    }}\n\n    fun group_part#(site: {sql}.Site, part: List<String>) -> {query} {{\n        values = site.values.take(site.place).append({sql}.encode_list(part)).append_all(site.values.skip(site.place + 1))\n        expanded = {sql}.expand_lists(site.text, values)\n        self.with(where_sql = {sql}.both(site.where_sql, expanded.text), parameters = site.parameters.append_all(expanded.values), limit# = none, skip# = 0, site# = none)\n    }}\n\n    fun group_parts#(site: {sql}.Site, keys: List<String>, start: Int, done: Map<String, List<{class}>>) -> Map<String, List<{class}>> ! {error} {{\n        if start >= keys.length() {{\n            return done\n        }}\n        rows = self.group_part#(site, keys.slice(start, start + 10000)).rows#()!\n        list = {class}.read_all#(rows, 0, [])!\n        found = {group_translated}\n        self.group_parts#(site, keys, start + 10000, {query}.group_into#(rows, found, site.far, 0, done))\n    }}\n\n    fun group_into#(rows: {sql}.Rows, found: List<{class}>, far: Int, index: Int, done: Map<String, List<{class}>>) -> Map<String, List<{class}>> {{\n        row = found.get(index) ?? return done\n        key = rows.cell(index, far)\n        empty: List<{class}> = []\n        list = done.get(key) ?? empty\n        {query}.group_into#(rows, found, far, index + 1, done.with(key, list.append(row)))\n    }}\n\n"
             )
         };
         let (all_body, count_body) = if is_batched {
@@ -2125,7 +2295,7 @@ impl Generator<'_> {
             );
             (
                 "        grouped = self.grouped#()!\n        found = grouped ?? return self.all_plain#()\n        found.skip(self.skip#).take(self.limit# ?? found.length())\n",
-                "        grouped = self.grouped#()!\n        found = grouped ?? return self.count_plain#()\n        found.skip(self.skip#).take(self.limit# ?? found.length()).length()\n",
+                "        site = self.site# ?? return self.count_plain#()\n        grouped = self.with(limit# = none, skip# = 0).total_grouped#(\"COUNT(*)\", \"1\", [], site.slot + 1)!\n        rows = grouped ?? return self.count_plain#()\n        found = (rows.optional_int(0, 0)! ?? 0) - self.skip#\n        found.minimum(self.limit# ?? found).maximum(0)\n",
             )
         } else {
             (
@@ -2135,13 +2305,21 @@ impl Generator<'_> {
         };
         let _ = writeln!(
             out,
-            "class {query} {{\n    where_sql: String\n    parameters: List<String>\n    order: String\n    limit#: Int?\n    skip#: Int\n    language#: String?\n    order_values#: List<String>\n    site#: {sql}.Site? = none\n\n{language_method}    fun filter#(condition: String, values: List<String>) -> {query} {{\n        expanded = {sql}.expand_lists(condition, values)\n        self.with(where_sql = {sql}.both(self.where_sql, expanded.text), parameters = self.parameters.append_all(expanded.values), site# = none)\n    }}\n\n{batched}    fun exclude#(condition: String, values: List<String>) -> {query} {{\n        self.filter#({excluded}, values)\n    }}\n\n    fun order_by#(order: String, values: List<String>) -> {query} {{\n        self.with(order = order, order_values# = values)\n    }}\n\n    fun limit(count: Int) -> {query} {{\n        self.with(limit# = count)\n    }}\n\n    fun skip(count: Int) -> {query} {{\n        self.with(skip# = count)\n    }}\n\n    fun all() -> List<{class}> ! {error} {{\n{all_body}    }}\n\n    fun rows#() -> {sql}.Rows ! {error} {{\n        {all_call}\n    }}\n\n    fun all_plain#() -> List<{class}> ! {error} {{\n        rows = {all_call}!\n        empty: List<{class}> = []\n        found = {class}.read_all#(rows, 0, empty)!\n        {all_translated}\n    }}\n\n    fun first() -> {class}? ! {error} {{\n        found = self.with(limit# = 1).all()!\n        found.first()\n    }}\n\n    fun get#() -> {class} ! {error} {{\n        found = self.with(limit# = 2).all()!\n        if found.length() > 1 {{\n            fail {sql}.SqlError({short}, \"more than one {what} matches\")\n        }}\n        found.first() ?? fail {sql}.SqlError({short}, \"no {what} matches\")\n    }}\n\n    fun only#() -> {class} ! {error} {{\n        self.get#()\n    }}\n\n    fun count() -> Int ! {error} {{\n{count_body}    }}\n\n    fun count_plain#() -> Int ! {error} {{\n        rows = {count_call}!\n        rows.int(0, 0)\n    }}\n\n    fun exists() -> Bool ! {error} {{\n        found = self.with(limit# = 1).count()!\n        found > 0\n    }}\n\n    fun delete() -> Int ! {error} {{\n        rows = {delete_call}!\n        rows.changed\n    }}\n\n    fun update#(assignments: String, values: List<String>) -> Int ! {error} {{\n        rows = {update_call}!\n        rows.changed\n    }}\n}}\n"
+            "class {query} {{\n    where_sql: String\n    parameters: List<String>\n    order: String\n    limit#: Int?\n    skip#: Int\n    language#: String?\n    order_values#: List<String>\n    site#: {sql}.Site? = none\n\n{language_method}    {totals}{batched_totals}    fun filter#(condition: String, values: List<String>) -> {query} {{\n        expanded = {sql}.expand_lists(condition, values)\n        self.with(where_sql = {sql}.both(self.where_sql, expanded.text), parameters = self.parameters.append_all(expanded.values), site# = none)\n    }}\n\n{batched}    fun exclude#(condition: String, values: List<String>) -> {query} {{\n        self.filter#({excluded}, values)\n    }}\n\n    fun order_by#(order: String, values: List<String>) -> {query} {{\n        self.with(order = order, order_values# = values)\n    }}\n\n    fun limit(count: Int) -> {query} {{\n        self.with(limit# = count)\n    }}\n\n    fun skip(count: Int) -> {query} {{\n        self.with(skip# = count)\n    }}\n\n    fun all() -> List<{class}> ! {error} {{\n{all_body}    }}\n\n    fun rows#() -> {sql}.Rows ! {error} {{\n        {all_call}\n    }}\n\n    fun all_plain#() -> List<{class}> ! {error} {{\n        rows = {all_call}!\n        empty: List<{class}> = []\n        found = {class}.read_all#(rows, 0, empty)!\n        {all_translated}\n    }}\n\n    fun first() -> {class}? ! {error} {{\n        found = self.with(limit# = 1).all()!\n        found.first()\n    }}\n\n    fun get#() -> {class} ! {error} {{\n        found = self.with(limit# = 2).all()!\n        if found.length() > 1 {{\n            fail {sql}.SqlError({short}, \"more than one {what} matches\")\n        }}\n        found.first() ?? fail {sql}.SqlError({short}, \"no {what} matches\")\n    }}\n\n    fun only#() -> {class} ! {error} {{\n        self.get#()\n    }}\n\n    fun count() -> Int ! {error} {{\n{count_body}    }}\n\n    fun count_plain#() -> Int ! {error} {{\n        rows = {count_call}!\n        rows.int(0, 0)\n    }}\n\n    fun exists() -> Bool ! {error} {{\n        found = self.with(limit# = 1).count()!\n        found > 0\n    }}\n\n    fun delete() -> Int ! {error} {{\n        rows = {delete_call}!\n        rows.changed\n    }}\n\n    fun update#(assignments: String, values: List<String>) -> Int ! {error} {{\n        rows = {update_call}!\n        rows.changed\n    }}\n}}\n"
         );
         self.source.push_str(&out);
     }
 }
 
 impl Generator<'_> {
+    /// The first of `count` slots of the rows' batches for a place of the
+    /// program.
+    fn take_slots(&mut self, count: usize) -> usize {
+        let slot = self.site_base() + self.sites;
+        self.sites += count;
+        slot
+    }
+
     /// The first slot of the rows' batches past every table's own (its
     /// cells, references and relations): the queries comparing a column
     /// with a row's value take those after it.
@@ -2472,7 +2650,24 @@ impl Generator<'_> {
                 "filter_batched#(condition: String, alternative: String, values: List<String>, place: Int, batch: String?, column: Int, slot: Int, far: Int)",
                 "filter_batched#(condition, alternative, values, place, batch, column, slot, far)",
             ),
+            (
+                "total#(function: String, value: String, values: List<String>, slot: Int)",
+                "total#(function, value, values, slot)",
+            ),
+            (
+                "values#(value: String, values: List<String>)",
+                "values#(value, values)",
+            ),
         ] {
+            if call.starts_with("total#") || call.starts_with("values#") {
+                if self.totalled.contains(&(schema_index, side.far)) {
+                    let _ = writeln!(
+                        body,
+                        "    fun {signature} -> {sql}.Rows ! {error} {{\n        self.query#.{call}\n    }}\n"
+                    );
+                }
+                continue;
+            }
             if call.starts_with("filter_batched#")
                 && !self.batched.contains(&(schema_index, side.far))
             {
@@ -2616,6 +2811,8 @@ struct Rewriter<'g, 'a> {
     /// the function's name: a call of the function starts its caller's
     /// chain with it.
     function_chains: HashMap<String, Chain>,
+    /// The variables of the `for` loops around the expression read.
+    items: Vec<String>,
 }
 
 /// See [`Rewriter::batch_site`].
@@ -2777,7 +2974,7 @@ fn encode_column(
 
 fn encode(value: Expression, kind: Kind, optional: bool) -> Expression {
     let span = value.span;
-    if let Kind::Vector(size) = kind {
+    if let Kind::Vector(size) | Kind::Decimal(size) = kind {
         let size = Expression {
             kind: ExpressionKind::Integer(i64::from(size)),
             span,
@@ -2868,6 +3065,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                             | "filter#"
                             | "exclude#"
                             | "order_by#"
+                            | "filter_batched#"
                             | "query#"
                     ) =>
                 {
@@ -3111,7 +3309,9 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 self.expression(iterable);
                 self.scopes.push(HashMap::default());
                 self.bind(&variable.name, None);
+                self.items.push(variable.name.clone());
                 self.block(body);
+                self.items.pop();
                 self.scopes.pop();
             }
             ExpressionKind::Block(block) | ExpressionKind::Atomic(block) => self.block(block),
@@ -3182,7 +3382,11 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         match method.as_str() {
             "filter" | "exclude" | "get" => self.rewrite_condition(expression, &method),
             "order_by" => self.rewrite_order(expression),
+            "sum" | "average" | "minimum" | "maximum" | "values" => {
+                self.rewrite_total(expression, &method)
+            }
             "update" => self.rewrite_update(expression),
+            "create_or_update" => self.check_key(expression),
             _ => false,
         }
     }
@@ -3649,8 +3853,9 @@ impl<'g, 'a> Rewriter<'g, 'a> {
     }
 
     /// A condition comparing a column of `table` with a field of a row
-    /// (`Order.user_id == user.id`, among others joined with `&&`): the
-    /// query is read for every row its row was read with, at once. Gives
+    /// (`Order.user_id == user.id`, among others joined with `&&`), or with
+    /// the item of a loop (`Order.country == country`): the query is read
+    /// for every row its row was read with, or every item, at once. Gives
     /// the condition with a list in the value's place, the place of the
     /// value among the condition's values, the row and its field, the
     /// query's slot in the rows' batch and the column's place in the table.
@@ -3701,6 +3906,9 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 _ => None,
             };
             let row_of = |side: &Expression| match &side.kind {
+                ExpressionKind::Name(name) if self.items.contains(name) => {
+                    Some((side.clone(), String::new()))
+                }
                 ExpressionKind::Field { object, field } => match &object.kind {
                     ExpressionKind::Name(name)
                         if self.table_named(name).is_none()
@@ -3764,9 +3972,9 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             .iter()
             .position(|parameter| mentions(parameter, marker))?;
         let text = self.rendered(table.schema, span, |backend| backend.condition(&condition));
-        let slot = self.generator.site_base() + self.generator.sites;
+        // Two slots: its rows, and how many there are.
         let first = self.generator.site_positions + self.generator.sites * 2;
-        self.generator.sites += 1;
+        let slot = self.generator.take_slots(2);
         self.generator.batched.insert((table.schema, table.table));
         Some(BatchSite {
             alternative: text,
@@ -5180,6 +5388,227 @@ impl<'g, 'a> Rewriter<'g, 'a> {
 }
 
 impl Rewriter<'_, '_> {
+    /// `Sale.sum(Sale.amount)`, `query.average(Sale.price * Sale.count)`,
+    /// `Sale.values(Sale.country)`: worked out by the database. False when
+    /// no column is named (a list's own `sum()`).
+    /// `User.create_or_update(...)` finds the row by its unique column: an
+    /// error when the table has not got exactly one.
+    fn check_key(&mut self, expression: &Expression) -> bool {
+        let ExpressionKind::Call { callee, .. } = &expression.kind else {
+            return false;
+        };
+        let ExpressionKind::Field { object, field } = &callee.kind else {
+            return false;
+        };
+        let ExpressionKind::Name(name) = &object.kind else {
+            return false;
+        };
+        let Some(table) = self.table_named(name) else {
+            return false;
+        };
+        let info = self.table_info(table);
+        let (label, help) = if !info.translated.is_empty() {
+            (
+                format!("`{}` has translated columns", info.short),
+                "find the row with `filter`, then `save` or `create` it".to_string(),
+            )
+        } else if info.only_key().is_some() {
+            return false;
+        } else if info.columns.iter().any(|column| column.unique) {
+            (
+                format!("`{}` has several unique columns", info.short),
+                "the row to update is found by its unique column, and here two rows could match: find it with `filter`, then `save` or `create` it".to_string(),
+            )
+        } else {
+            (
+                format!("`{}` has no unique column", info.short),
+                "the row to update is found by its unique column: mark one, like `email: String unique`".to_string(),
+            )
+        };
+        self.errors.push(
+            Diagnostic::error(
+                "`create_or_update` cannot tell which row to update".to_string(),
+                field.span,
+            )
+            .with_label(label)
+            .with_help(help),
+        );
+        true
+    }
+
+    fn rewrite_total(&mut self, expression: &mut Expression, method: &str) -> bool {
+        let ExpressionKind::Call { callee, arguments } = &expression.kind else {
+            return false;
+        };
+        let ExpressionKind::Field { object, .. } = &callee.kind else {
+            return false;
+        };
+        let span = expression.span;
+        let receiver = (**object).clone();
+        let on_table = matches!(&receiver.kind, ExpressionKind::Name(name) if self.table_named(name).is_some());
+        let given: Vec<Expression> = arguments
+            .iter()
+            .map(|argument| argument.value.clone())
+            .collect();
+        let example = format!("for example `Sale.{method}(Sale.amount)`");
+        let table = match self.condition_table(expression, &receiver, &given) {
+            None => return true,
+            Some(Some(table)) => table,
+            Some(None) if on_table => {
+                self.errors.push(
+                    Diagnostic::error(format!("`{method}` takes a column of the table"), span)
+                        .with_label("no column here")
+                        .with_help(example),
+                );
+                return true;
+            }
+            Some(None) => return false,
+        };
+        let [value] = given.as_slice() else {
+            self.errors.push(
+                Diagnostic::error(format!("`{method}` takes one value"), span)
+                    .with_label(format!("given {}", given.len()))
+                    .with_help(example),
+            );
+            return true;
+        };
+        // The column, or the first one of a value computed from several.
+        let mut parameters = Vec::new();
+        let errors = self.errors.len();
+        let info = self.table_info(table);
+        let single = self
+            .column_path(value)
+            .filter(|path| path.steps.len() == 1 && path.language.is_none())
+            .and_then(|path| info.column(&path.steps[0].name));
+        let (kind, computed) = match single {
+            Some(column) if column.enumeration.is_none() => {
+                (column.kind, Some(query::column(None, &column.name)))
+            }
+            Some(_) => {
+                self.errors.push(
+                    Diagnostic::error(format!("`{method}` of an enum's values"), value.span)
+                        .with_label("this column holds an enum"),
+                );
+                return true;
+            }
+            None => {
+                let kind = self.first_kind(value, table).unwrap_or(Kind::Int);
+                (kind, self.update_value(value, table, kind, &mut parameters))
+            }
+        };
+        for error in &mut self.errors[errors..] {
+            for text in std::iter::once(&mut error.message).chain(&mut error.help) {
+                *text = text
+                    .replace("an update can", &format!("`{method}` can"))
+                    .replace("an `update`", &format!("`{method}`"));
+            }
+        }
+        let Some(computed) = computed else {
+            return true;
+        };
+        let total = Total::from_method(method);
+        let fits = match (total, kind) {
+            (Some(Total::Sum | Total::Average), Kind::Int | Kind::Float | Kind::Decimal(_)) => true,
+            (Some(Total::Sum | Total::Average), _) => false,
+            (
+                _,
+                Kind::Int
+                | Kind::Float
+                | Kind::String
+                | Kind::Date
+                | Kind::Instant
+                | Kind::Decimal(_),
+            ) => true,
+            _ => false,
+        };
+        if !fits {
+            self.errors.push(
+                Diagnostic::error(
+                    format!("`{method}` does not take {} values", kind.destrier()),
+                    value.span,
+                )
+                .with_label(match total {
+                    Some(Total::Sum | Total::Average) => "not a number",
+                    _ => "values without an order",
+                }),
+            );
+            return true;
+        }
+        self.generator.totalled.insert((table.schema, table.table));
+        let text = self.rendered(table.schema, span, |backend| backend.value(&computed));
+        let receiver = if on_table {
+            call(
+                field(
+                    name_expression(&self.table_info(table).class, receiver.span),
+                    "query#",
+                    span,
+                ),
+                Vec::new(),
+                span,
+            )
+        } else {
+            receiver
+        };
+        let values = Expression {
+            kind: ExpressionKind::List(parameters),
+            span,
+        };
+        let name = match kind {
+            Kind::Float => "float",
+            Kind::String => "string",
+            Kind::Date => "date",
+            Kind::Instant => "instant",
+            Kind::Decimal(_) => "decimal",
+            _ => "int",
+        };
+        let (rows, reader) = match total {
+            Some(total) => {
+                let function =
+                    self.rendered(table.schema, span, |backend| backend.total(total, kind));
+                let slot = self.generator.take_slots(1);
+                let slot = integer_expression(slot, span);
+                let reader = match total {
+                    Total::Sum => format!("sql.sum_{name}"),
+                    Total::Average => "sql.one_float".to_string(),
+                    Total::Minimum | Total::Maximum => format!("sql.one_{name}"),
+                };
+                let arguments = vec![function, text, values, slot];
+                (
+                    call(field(receiver, "total#", span), arguments, span),
+                    reader,
+                )
+            }
+            None => (
+                call(field(receiver, "values#", span), vec![text, values], span),
+                format!("sql.values_{name}"),
+            ),
+        };
+        let mut arguments = vec![rows];
+        if let Kind::Decimal(places) = kind
+            && reader.ends_with("_decimal")
+        {
+            arguments.push(integer_expression(places as usize, span));
+        }
+        *expression = call(name_expression(&reader, span), arguments, span);
+        true
+    }
+
+    /// The kind of the first column of `table` a value is computed from.
+    fn first_kind(&self, expression: &Expression, table: TableId) -> Option<Kind> {
+        if let Some(path) = self.column_path(expression)
+            && let Some(step) = path.steps.first()
+        {
+            return Some(self.table_info(table).column(&step.name)?.kind);
+        }
+        match &expression.kind {
+            ExpressionKind::Binary { left, right, .. } => self
+                .first_kind(left, table)
+                .or_else(|| self.first_kind(right, table)),
+            ExpressionKind::Unary { operand, .. } => self.first_kind(operand, table),
+            _ => None,
+        }
+    }
+
     /// An `update` value computed from the row's columns, as SQL of the
     /// column's kind: `Book.copies - 1` is `("copies" - ?)`. Columns are the
     /// table's own, required ones; values of the program become parameters.
@@ -5259,6 +5688,10 @@ impl Rewriter<'_, '_> {
                     (BinaryOperator::Add, Kind::Int | Kind::Float) => Arithmetic::Add,
                     (BinaryOperator::Subtract, Kind::Int | Kind::Float) => Arithmetic::Subtract,
                     (BinaryOperator::Multiply, Kind::Int | Kind::Float) => Arithmetic::Multiply,
+                    (BinaryOperator::Add, Kind::Decimal(_)) => Arithmetic::Add,
+                    (BinaryOperator::Subtract, Kind::Decimal(_)) => Arithmetic::Subtract,
+                    // A price by a count: the other side is an Int.
+                    (BinaryOperator::Multiply, Kind::Decimal(_)) => Arithmetic::Multiply,
                     (BinaryOperator::Divide, Kind::Float) => Arithmetic::Divide,
                     _ => {
                         self.errors.push(
@@ -5276,18 +5709,32 @@ impl Rewriter<'_, '_> {
                         return None;
                     }
                 };
-                let left = self.update_value(left, table, kind, parameters)?;
-                let right = self.update_value(right, table, kind, parameters)?;
-                Some(Value::Operation {
+                let (mut left_kind, mut right_kind) = (kind, kind);
+                if matches!(kind, Kind::Decimal(_)) && symbol == Arithmetic::Multiply {
+                    if self.first_kind(left, table) == Some(kind) {
+                        right_kind = Kind::Int;
+                    } else {
+                        left_kind = Kind::Int;
+                    }
+                }
+                let left = self.update_value(left, table, left_kind, parameters)?;
+                let right = self.update_value(right, table, right_kind, parameters)?;
+                let computed = Value::Operation {
                     left: Box::new(left),
                     operator: symbol,
                     right: Box::new(right),
+                };
+                // Some databases compute with Floats: 0.1 + 0.2 is put back
+                // on its digits.
+                Some(match kind {
+                    Kind::Decimal(places) => Value::Round(Box::new(computed), places),
+                    _ => computed,
                 })
             }
             ExpressionKind::Unary {
                 operator: UnaryOperator::Negate,
                 operand,
-            } if matches!(kind, Kind::Int | Kind::Float) => {
+            } if matches!(kind, Kind::Int | Kind::Float | Kind::Decimal(_)) => {
                 let operand = self.update_value(operand, table, kind, parameters)?;
                 Some(Value::Negate(Box::new(operand)))
             }

@@ -32,6 +32,8 @@ impl Backend for Sqlite {
         match kind {
             Kind::Int | Kind::Bool => "INTEGER",
             Kind::Float => "REAL",
+            // Kept as a number (NUMERIC affinity), 15 digits of it exactly.
+            Kind::Decimal(places) => return format!("DECIMAL(18, {places})"),
             // A vector as its text, `[1,2.5,3]`.
             Kind::String | Kind::Date | Kind::Instant | Kind::Uuid | Kind::Vector(_) => "TEXT",
         }

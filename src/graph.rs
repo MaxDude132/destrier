@@ -973,6 +973,56 @@ impl Abstract {
     }
 }
 
+/// The compiler's functions that act on no target.
+pub fn acts_on_nothing(short: &str) -> bool {
+    matches!(
+        short,
+        "code_of"
+        | "character_of"
+        | "json_quoted"
+        | "json_quoted_onto"
+        | "json_tokens"
+        | "json_build"
+        | "json_decode"
+        | "work_apart"
+        | "work_pack"
+        | "work_unpack"
+        | "json_token_position"
+        | "sql_int"
+        | "sql_text"
+        | "arguments"
+        | "environment"
+        | "server_fields"
+        // The request being answered: never changed while its
+        // handler runs. Its reply is kept apart for the runtime.
+        | "server_request_text"
+        | "server_request_connection"
+        | "server_request_body"
+        | "server_request_headers"
+        | "server_request_query"
+        | "server_request_attributes"
+        | "server_reply"
+        | "server_route"
+        | "trace_id"
+        | "regex_run"
+        | "regex_error"
+        | "regex_names"
+        | "hash_run"
+        | "sound_encode"
+        | "url_escape"
+        | "url_unescape"
+        | "image_run"
+        | "zip_run"
+        // The rows read together: a cache of what the program reads,
+        // whose reads count as the table reads that fill it.
+        | "sql_batch_new"
+        | "sql_batch_get"
+        | "sql_batch_claim"
+        | "sql_batch_put"
+        | "sql_batch_drop"
+    )
+}
+
 /// The path step for "an element of this list".
 const ELEMENT: &str = "[]";
 
@@ -1953,6 +2003,19 @@ impl<'a> Analyzer<'a> {
             }
             // The error of a failure: not tracked.
             PatternKind::Failure(inner) => self.declare_pattern(inner, &Abstract::any()),
+            PatternKind::List {
+                before,
+                rest,
+                after,
+            } => {
+                let element = matched.element();
+                for item in before.iter().chain(after) {
+                    self.declare_pattern(item, &element);
+                }
+                if let Some(name) = rest.as_ref().and_then(|rest| rest.name.as_ref()) {
+                    self.declare(&name.name, matched.clone());
+                }
+            }
             PatternKind::Destructure { fields, .. } => {
                 for field in fields {
                     let value = self
@@ -2143,6 +2206,23 @@ impl<'a> Analyzer<'a> {
                     value.effects.insert(Target::Pause);
                     return value;
                 }
+                "first_finished" | "trace_span" | "measured" | "network_serve" => {
+                    // What each function of the list does, when called.
+                    if let Some(works) = argument_values.first() {
+                        value.effects.extend(
+                            self.callable(&works.element(), CallSite { slots: Vec::new() }),
+                        );
+                    }
+                    if short == "measured" {
+                        value.effects.insert(Target::Clock);
+                    }
+                    if short == "network_serve" {
+                        // Until the listener is closed: a barrier.
+                        value.effects.insert(Target::Pause);
+                    }
+                    value.value = self.unknown(call);
+                    return value;
+                }
                 "local_zone" => {
                     // Reads the environment and where /etc/localtime points.
                     let path = FilePath::Literal("/etc/localtime".to_string());
@@ -2160,47 +2240,7 @@ impl<'a> Analyzer<'a> {
                 }
                 // The arguments and environment never change while the
                 // program runs: reading them acts on no target.
-                "code_of"
-                | "character_of"
-                | "json_quoted"
-                | "json_quoted_onto"
-                | "json_tokens"
-                | "json_build"
-                | "json_decode"
-                | "work_apart"
-                | "work_pack"
-                | "work_unpack"
-                | "json_token_position"
-                | "sql_int"
-                | "sql_text"
-                | "arguments"
-                | "environment"
-                | "server_fields"
-                // The request being answered: never changed while its
-                // handler runs. Its reply is kept apart for the runtime.
-                | "server_request_text"
-                | "server_request_connection"
-                | "server_request_body"
-                | "server_request_headers"
-                | "server_request_query"
-                | "server_request_attributes"
-                | "server_reply"
-                | "regex_run"
-                | "regex_error"
-                | "regex_names"
-                | "hash_run"
-                | "sound_encode"
-                | "url_escape"
-                | "url_unescape"
-                | "image_run"
-                | "zip_run"
-                // The rows read together: a cache of what the program reads,
-                // whose reads count as the table reads that fill it.
-                | "sql_batch_new"
-                | "sql_batch_get"
-                | "sql_batch_claim"
-                | "sql_batch_put"
-                | "sql_batch_drop" => {
+                short if acts_on_nothing(short) => {
                     return value;
                 }
                 "ui_kept" => {
@@ -2250,7 +2290,8 @@ impl<'a> Analyzer<'a> {
                     }
                     return value;
                 }
-                "process_run" | "process_start" | "process_control" | "process_lines" => {
+                "process_run" | "process_start" | "process_control" | "process_lines"
+                | "update_run" => {
                     // Another program may act on any file, URL or table: a
                     // barrier, like `sleep`.
                     value.effects.insert(Target::Pause);
@@ -2345,6 +2386,30 @@ impl<'a> Analyzer<'a> {
                     }
                     return value;
                 }
+                "network_run" | "network_coming" => {
+                    // Connections and packets, in the order written.
+                    value.effects.insert(Target::Web(
+                        FilePath::Literal("#network".to_string()),
+                        FileUse::Write,
+                    ));
+                    return value;
+                }
+                "metrics_run" => {
+                    // Adding needs no order with other adding; setting a
+                    // value and reading them all do.
+                    let operation = arguments
+                        .first()
+                        .and_then(|argument| self.literal(&argument.value));
+                    let metrics_use = match operation.as_deref() {
+                        Some("add" | "observe") => FileUse::Read,
+                        _ => FileUse::Write,
+                    };
+                    value.effects.insert(Target::Web(
+                        FilePath::Literal("#metrics".to_string()),
+                        metrics_use,
+                    ));
+                    return value;
+                }
                 "mail_run" => {
                     // Mail goes out in the order it is written.
                     value.effects.insert(Target::Web(
@@ -2369,7 +2434,7 @@ impl<'a> Analyzer<'a> {
                     ));
                     return value;
                 }
-                "sound_run" | "sound_wait" | "sound_ready" => {
+                "sound_run" | "sound_wait" | "sound_ready" | "sound_record" => {
                     // The speakers: sounds start and are waited for in order.
                     value.effects.insert(Target::Web(
                         FilePath::Literal("#sound".to_string()),
@@ -2423,7 +2488,18 @@ impl<'a> Analyzer<'a> {
                     value.effects.insert(Target::Web(url, web_use));
                     return value;
                 }
-                "http_stream" | "http_head" | "piece_lines" => {
+                "piece_lines" => {
+                    // Reads its source where the program loops over it.
+                    if let Some(source) = argument_values.first() {
+                        value.value.deferred.extend(source.deferred.clone());
+                    }
+                    if name.starts_with("http.") {
+                        let url = FilePath::Computed;
+                        value.effects.insert(Target::Web(url, FileUse::Read));
+                    }
+                    return value;
+                }
+                "http_stream" | "http_head" => {
                     // A streamed answer: the request starts at once, and
                     // its body is read where the program loops over it.
                     let url = match arguments.get(1).filter(|_| short == "http_stream") {
@@ -2484,7 +2560,7 @@ impl<'a> Analyzer<'a> {
                 }
                 short @ ("read_file" | "read_bytes" | "write_file" | "append_file"
                 | "delete_file" | "file_exists" | "list_folder" | "create_folder"
-                | "delete_folder") => {
+                | "delete_folder" | "file_facts" | "file_part") => {
                     let parameters = ["path".to_string(), "contents".to_string()];
                     let path = match line_up(&parameters, arguments)[0] {
                         Some(index) => self.path_of(&arguments[index].value),
@@ -2492,13 +2568,35 @@ impl<'a> Analyzer<'a> {
                     };
                     let file_use = if matches!(
                         short,
-                        "read_file" | "read_bytes" | "file_exists" | "list_folder"
+                        "read_file"
+                            | "read_bytes"
+                            | "file_exists"
+                            | "list_folder"
+                            | "file_facts"
+                            | "file_part"
                     ) {
                         FileUse::Read
                     } else {
                         FileUse::Write
                     };
                     value.effects.insert(Target::File(path, file_use));
+                    return value;
+                }
+                "copy_file" | "move_file" => {
+                    let parameters = ["path".to_string(), "to".to_string()];
+                    let lined = line_up(&parameters, arguments);
+                    let named = |index: Option<usize>| match index {
+                        Some(index) => self.path_of(&arguments[index].value),
+                        None => FilePath::Computed,
+                    };
+                    let (from, to) = (named(lined[0]), named(lined[1]));
+                    let from_use = if short == "copy_file" {
+                        FileUse::Read
+                    } else {
+                        FileUse::Write
+                    };
+                    value.effects.insert(Target::File(from, from_use));
+                    value.effects.insert(Target::File(to, FileUse::Write));
                     return value;
                 }
                 "exit" => {

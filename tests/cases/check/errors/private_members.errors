@@ -1,0 +1,74 @@
+error: `balance` is private to `modules.accounts.Account`
+  --> check/errors/private_members.dst:10:15
+   |
+10 | print(account.balance)
+   |               ^^^^^^^ cannot be used here
+  --> check/errors/modules/accounts.dst:3:13
+   |
+ 3 |     private balance: Int
+   |             ^^^^^^^ declared `private` here
+   = help: only the file declaring `modules.accounts.Account` can use it; remove `private`, or give the class a method for what you need
+
+error: `checked` is private to `modules.accounts.Account`
+  --> check/errors/private_members.dst:11:15
+   |
+11 | print(account.checked())
+   |               ^^^^^^^ cannot be used here
+  --> check/errors/modules/accounts.dst:12:17
+   |
+12 |     private fun checked() -> Int {
+   |                 ^^^^^^^ declared `private` here
+   = help: only the file declaring `modules.accounts.Account` can use it; remove `private`, or give the class a method for what you need
+
+error: `secret` is private to `modules.accounts.Account`
+  --> check/errors/private_members.dst:12:15
+   |
+12 | print(Account.secret())
+   |               ^^^^^^ cannot be used here
+  --> check/errors/modules/accounts.dst:16:17
+   |
+16 |     private fun secret() -> Int {
+   |                 ^^^^^^ declared `private` here
+   = help: only the file declaring `modules.accounts.Account` can use it; remove `private`, or give the class a method for what you need
+
+error: expected `Checked`, found `modules.accounts.Account`
+  --> check/errors/private_members.dst:13:11
+   |
+13 | print(see(account))
+   |           ^^^^^^^ argument `value`
+   = help: `checked` of `modules.accounts.Account` is private
+
+error: `balance` is private to `modules.accounts.Account`
+  --> check/errors/private_members.dst:14:22
+   |
+14 | other = account.with(balance = 3)
+   |                      ^^^^^^^ cannot be used here
+  --> check/errors/modules/accounts.dst:3:13
+   |
+ 3 |     private balance: Int
+   |             ^^^^^^^ declared `private` here
+   = help: only the file declaring `modules.accounts.Account` can use it; remove `private`, or give the class a method for what you need
+
+error: `balance` is private to `modules.accounts.Account`
+  --> check/errors/private_members.dst:15:23
+   |
+15 | third = Account("Bo", 3)
+   |                       ^ cannot be used here
+  --> check/errors/modules/accounts.dst:3:13
+   |
+ 3 |     private balance: Int
+   |             ^^^^^^^ declared `private` here
+   = help: only the file declaring `modules.accounts.Account` can use it; remove `private`, or give the class a method for what you need
+
+error: `balance` is private to `modules.accounts.Account`
+  --> check/errors/private_members.dst:16:11
+   |
+16 | Account { balance, .. } = account
+   |           ^^^^^^^ cannot be used here
+  --> check/errors/modules/accounts.dst:3:13
+   |
+ 3 |     private balance: Int
+   |             ^^^^^^^ declared `private` here
+   = help: only the file declaring `modules.accounts.Account` can use it; remove `private`, or give the class a method for what you need
+
+7 errors found in check/errors/private_members.dst

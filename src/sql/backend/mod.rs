@@ -66,6 +66,9 @@ pub trait Backend: Sync {
                     Rows::Select(select) => {
                         let _ = write!(out, " {}", self.select(select));
                     }
+                    Rows::Splice(index) => {
+                        let _ = write!(out, " VALUES {}", self.value(&Value::Splice(*index)));
+                    }
                 }
                 match conflict {
                     None => {}
@@ -202,6 +205,14 @@ pub trait Backend: Sync {
 
     fn condition(&self, condition: &Condition) -> String {
         condition_text(self, condition)
+    }
+
+    /// A total of the values `v` of the rows selected, which are of `kind`:
+    /// an Int or a Float as the language has them, whatever wider type the
+    /// database adds numbers up in.
+    fn total(&self, total: Total, kind: Kind) -> String {
+        let _ = kind;
+        format!("{}(\"v\")", total.function())
     }
 
     /// A `LIKE` pattern match. Ignoring case, both sides are put in
@@ -521,6 +532,7 @@ pub fn value_text<B: Backend + ?Sized>(backend: &B, value: &Value) -> String {
         Value::Select(select) => format!("({})", backend.select(select)),
         Value::Excluded(name) => format!("excluded.{}", quote(name)),
         Value::Splice(index) => format!("{SPLICE_START}{index}{SPLICE_END}"),
+        Value::Round(value, places) => format!("ROUND({}, {places})", backend.value(value)),
         Value::Distance {
             column,
             distance,

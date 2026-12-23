@@ -87,10 +87,11 @@ class Position {
     at: Instant = Instant(0)
 }
 
-// Why `position` or a photo gave nothing.
+// Why `position`, a photo or a recording gave nothing.
 enum DeviceProblem {
     // The person refused (now or before), or the app did not declare it
-    // needs it (`location_reason` or `camera_reason` in `[bundle]`).
+    // needs it (`location_reason`, `camera_reason` or `microphone_reason`
+    // in `[bundle]`).
     Denied
     // The phone has none, or it is turned off (location services, no
     // camera), or this platform has none (the desktop).
@@ -122,6 +123,28 @@ class Photo {
 // Why `take_photo` or `pick_photo` gave no photo: `problem`, and the
 // system's words.
 class PhotoError {
+    problem: DeviceProblem
+    message: String
+
+    fun to_string() -> String {
+        self.message
+    }
+}
+
+// What the microphone heard (see `record`): a WAV file (one channel, 16
+// bits, 44,100 samples a second), to `play`, save, share or send.
+class Recording {
+    bytes: Bytes
+
+    // How many seconds it lasts.
+    fun seconds() -> Float {
+        samples = (self.bytes.length() - 44) / 2
+        if samples > 0 { samples.to_float() / 44100.0 } else { 0.0 }
+    }
+}
+
+// Why `record` gave no recording: `problem`, and the system's words.
+class RecordingError {
     problem: DeviceProblem
     message: String
 
@@ -202,6 +225,17 @@ fun photographed(lines: List<String>) -> Photo? ! PhotoError {
     match bytes {
         none => fail PhotoError(DeviceProblem.Failed, "the photo's bytes could not be read")
         found => Photo(found, lines.get(1) ?? "", lines.get(2) ?? "")
+    }
+}
+
+// The recording of a "recorded" answer's lines (after its number).
+fun recorded(lines: List<String>) -> Recording ! RecordingError {
+    if lines.get(0) ?? "" != "1" {
+        fail RecordingError(device_problem(lines.get(1) ?? ""), lines.skip(2).join("\n"))
+    }
+    match Bytes.from_base64(lines.get(1) ?? "") {
+        none => fail RecordingError(DeviceProblem.Failed, "the recording could not be read")
+        found => Recording(found)
     }
 }
 

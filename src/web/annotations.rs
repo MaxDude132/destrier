@@ -320,21 +320,29 @@ impl Expander<'_> {
     }
 
     fn function(&mut self, annotations: Vec<Expression>, mut function: Function) {
-        // `@test` marks a test for `dst test` (spec item 148): it leaves the
-        // function as it is.
-        let (tests, annotations): (Vec<Expression>, Vec<Expression>) =
-            annotations.into_iter().partition(is_test);
-        if !tests.is_empty() {
+        // `@test` marks a test for `dst test` (spec item 148), `@benchmark` a
+        // benchmark for `dst bench`: they leave the function as it is.
+        let mut annotations = annotations;
+        for (mark, command) in MARKS {
+            let (marks, others): (Vec<Expression>, Vec<Expression>) = annotations
+                .into_iter()
+                .partition(|annotation| is_marked(annotation, mark));
+            annotations = others;
+            if marks.is_empty() {
+                continue;
+            }
             if !function.parameters.is_empty() || !function.type_parameters.is_empty() {
                 self.error(
-                    Diagnostic::error("a test takes no parameters", function.name.span)
+                    Diagnostic::error(format!("a {mark} takes no parameters"), function.name.span)
                         .with_label("has parameters")
-                        .with_help("`dst test` calls each `@test` function with no arguments"),
+                        .with_help(format!(
+                            "`{command}` calls each `@{mark}` function with no arguments"
+                        )),
                 );
             }
-            if tests.len() > 1 {
+            if marks.len() > 1 {
                 self.error(
-                    Diagnostic::error("`@test` is written twice", tests[1].span)
+                    Diagnostic::error(format!("`@{mark}` is written twice"), marks[1].span)
                         .with_label("once is enough"),
                 );
             }
@@ -978,7 +986,11 @@ fn mentions(type_expression: &TypeExpression, name: &str) -> bool {
     finder.1
 }
 
-/// Whether an annotation is `@test`, which marks a test for `dst test`.
-pub fn is_test(annotation: &Expression) -> bool {
-    matches!(&annotation.kind, ExpressionKind::Name(name) if name == "test")
+/// The annotations that mark a function for a command of `dst`: `@test` for
+/// `dst test`, `@benchmark` for `dst bench`.
+pub const MARKS: [(&str, &str); 2] = [("test", "dst test"), ("benchmark", "dst bench")];
+
+/// Whether an annotation is `@test` or another mark, `mark`.
+pub fn is_marked(annotation: &Expression, mark: &str) -> bool {
+    matches!(&annotation.kind, ExpressionKind::Name(name) if name == mark)
 }

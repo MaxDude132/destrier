@@ -1,0 +1,265 @@
+// Connections to other machines, below HTTP: TCP, with TLS or without, and
+// UDP packets.
+//
+//     from network import Connection
+//
+//     with mail = Connection.connect("mail.example.com", 25)! {
+//         print(mail.receive_line()! ?? "")
+//         mail.send_text("QUIT\r\n")!
+//     }
+//
+// Everything done on connections happens in the order it is written.
+
+from time import Duration
+
+// Why something on the network failed. `timed_out` is true when only the
+// time limit given had passed: the connection is still there.
+class NetworkError {
+    message: String
+    timed_out: Bool = false
+
+    fun to_string() -> String {
+        self.message
+    }
+}
+
+// A TCP connection. Open one in a `with` block, which closes it at the end.
+class Connection {
+    // The address of the other end.
+    host: String
+    port: Int
+    private number: Int
+
+    // Connects to a server; `secure` speaks TLS with it, and checks its
+    // certificate.
+    fun connect(
+        host: String,
+        port: Int,
+        secure: Bool = false,
+        timeout: Duration = Duration.of_seconds(30),
+    ) -> Connection ! NetworkError {
+        kind = if secure { 1 } else { 0 }
+        made = asked("connect", "{one_line(host)}\n{port}\n{kind}\n{milliseconds(timeout)}")!
+        connection_of(made)
+    }
+
+    // Sends every byte, waiting while the other end is slow to take them.
+    fun send(bytes: Bytes) -> Unit ! NetworkError {
+        answered(network_run("send", "{self.number}", bytes))!
+    }
+
+    fun send_text(text: String) -> Unit ! NetworkError {
+        self.send(text.to_bytes())!
+    }
+
+    // What has come, waiting for some: from 1 to `most` bytes, however the
+    // other end cut them. None once it ended the connection. Without a
+    // `timeout`, waits as long as it takes.
+    fun receive(most: Int = 65536, timeout: Duration? = none) -> Bytes? ! NetworkError {
+        if most < 1 {
+            fail NetworkError("cannot receive {most} bytes")
+        }
+        came("receive", self.number, most, timeout)
+    }
+
+    // The next `count` bytes. Fails when the connection ends before them.
+    fun receive_exactly(count: Int, timeout: Duration? = none) -> Bytes ! NetworkError {
+        if count < 0 {
+            fail NetworkError("cannot receive {count} bytes")
+        }
+        came("exactly", self.number, count, timeout)! ?? fail NetworkError("the connection ended")
+    }
+
+    // The next line of text, without its end (`\n` or `\r\n`). None once the
+    // other end ended the connection.
+    fun receive_line(timeout: Duration? = none) -> String? ! NetworkError {
+        line = came("line", self.number, 0, timeout)! ?? return none
+        match line.to_text() {
+            Failure(error) => fail NetworkError("a line that is not text: {error}")
+            text => text
+        }
+    }
+
+    // The lines as they come, until the connection ends (or is lost, or a
+    // line is not text): for a `for`.
+    fun lines() -> Generator<String> {
+        network_coming("line", "{self.number}").map(line_of)
+    }
+
+    // The bytes as they come, until the connection ends or is lost.
+    fun chunks() -> Generator<Bytes> {
+        network_coming("receive", "{self.number}").map(payload)
+    }
+
+    // Tells the other end that nothing more will be sent; what it sends can
+    // still be received.
+    fun finish() {
+        network_run("finish", "{self.number}", nothing())
+    }
+
+    fun close() {
+        network_run("close", "{self.number}", nothing())
+    }
+}
+
+// Takes the connections made to a port of this machine.
+class Listener {
+    host: String
+    port: Int
+    private number: Int
+
+    // Listens on `port`, or on a free one for 0: see `port`. Only programs of
+    // this machine can connect, unless `host` is "0.0.0.0", every address of
+    // the machine ("::" with IPv6 ones too).
+    fun open(port: Int, host: String = "127.0.0.1") -> Listener ! NetworkError {
+        lines = asked("listen", "{one_line(host)}\n{port}")!
+        Listener(lines.get(1) ?? "", number_at(lines, 2), number_at(lines, 0))
+    }
+
+    // Waits for the next connection. None once the listener is closed.
+    fun accept() -> Connection? ! NetworkError {
+        made = came("accept", self.number, 0, none)! ?? return none
+        connection_of(lines_of(made))
+    }
+
+    // The connections as they are made, one after another, for a `for`:
+    // each waits for the ones before it to be answered. Close each one.
+    fun connections() -> Generator<Connection> {
+        fun each(made: Bytes) -> Connection {
+            connection_of(lines_of(payload(made)))
+        }
+        network_coming("accept", "{self.number}").map(each)
+    }
+
+    // Calls `answer` for each connection as it is made, many at the same
+    // time, and closes the connection after it. Goes on until the listener
+    // is closed, or the program stopped.
+    fun serve(answer: (Connection) -> Unit) {
+        fun one() -> Unit {
+            match asked("served", "") {
+                Failure(_) => ()
+                made => answer(connection_of(made))
+            }
+        }
+        network_serve([one], "{self.number}")
+    }
+
+    fun close() {
+        network_run("close", "{self.number}", nothing())
+    }
+}
+
+// A packet received by a `PacketSocket`, and who sent it.
+class Packet {
+    bytes: Bytes
+    host: String
+    port: Int
+}
+
+// Sends and receives UDP packets. A packet comes whole or not at all: some
+// get lost, and they may change order.
+class PacketSocket {
+    host: String
+    port: Int
+    private number: Int
+
+    // Opens `port`, or a free one for 0, at every address of the machine;
+    // `host` names one of them ("127.0.0.1" for this machine's programs only).
+    fun open(port: Int = 0, host: String = "0.0.0.0") -> PacketSocket ! NetworkError {
+        lines = asked("packets", "{one_line(host)}\n{port}")!
+        PacketSocket(lines.get(1) ?? "", number_at(lines, 2), number_at(lines, 0))
+    }
+
+    // Sends one packet, of 65,507 bytes at most (1,200 pass everywhere).
+    fun send(bytes: Bytes, host: String, port: Int) -> Unit ! NetworkError {
+        answered(network_run("send_to", "{self.number}\n{one_line(host)}\n{port}", bytes))!
+    }
+
+    // Waits for the next packet. None once the socket is closed.
+    fun receive(timeout: Duration? = none) -> Packet? ! NetworkError {
+        packet = came("packet", self.number, 0, timeout)! ?? return none
+        packet_of(packet)
+    }
+
+    // The packets as they come, for a `for`.
+    fun packets() -> Generator<Packet> {
+        fun each(packet: Bytes) -> Packet {
+            packet_of(payload(packet))
+        }
+        network_coming("packet", "{self.number}").map(each)
+    }
+
+    fun close() {
+        network_run("close", "{self.number}", nothing())
+    }
+}
+
+// ----- What the runtime answers ----------------------------------------------
+// A letter, and what follows it: see `runtime/network.c`.
+
+private fun nothing() -> Bytes {
+    "".to_bytes()
+}
+
+private fun one_line(text: String) -> String {
+    text.replace("\n", " ")
+}
+
+private fun milliseconds(limit: Duration) -> Int {
+    limit.nanoseconds / 1000000
+}
+
+private fun payload(answer: Bytes) -> Bytes {
+    answer.slice(1, answer.length())
+}
+
+private fun answered(answer: Bytes) -> Bytes? ! NetworkError {
+    match answer.get(0) ?? 0 {
+        107 => payload(answer)
+        110 => none
+        116 => fail NetworkError("nothing came in the time given", true)
+        _ => fail NetworkError(text_of(payload(answer)))
+    }
+}
+
+private fun came(
+    kind: String,
+    number: Int,
+    amount: Int,
+    limit: Duration?,
+) -> Bytes? ! NetworkError {
+    most = limit? { milliseconds(limit) } else { -1 }
+    answered(network_run(kind, "{number}\n{amount}\n{most}", nothing()))
+}
+
+private fun asked(operation: String, arguments: String) -> List<String> ! NetworkError {
+    lines_of(answered(network_run(operation, arguments, nothing()))! ?? nothing())
+}
+
+private fun text_of(bytes: Bytes) -> String {
+    match bytes.to_text() {
+        Failure(_) => ""
+        text => text
+    }
+}
+
+private fun line_of(answer: Bytes) -> String {
+    text_of(payload(answer))
+}
+
+private fun lines_of(bytes: Bytes) -> List<String> {
+    text_of(bytes).lines()
+}
+
+private fun number_at(lines: List<String>, place: Int) -> Int {
+    (lines.get(place) ?? "").to_int() ?? 0
+}
+
+private fun connection_of(lines: List<String>) -> Connection {
+    Connection(lines.get(1) ?? "", number_at(lines, 2), number_at(lines, 0))
+}
+
+private fun packet_of(packet: Bytes) -> Packet {
+    from = text_of(packet.slice(0, 64)).trim().split(" ")
+    Packet(packet.slice(64, packet.length()), from.first() ?? "", number_at(from, 1))
+}

@@ -1,0 +1,45 @@
+// The charts module: what charts are made of, their axis, their tooltips
+// and the numbers as a table.
+from ui import App, Ui, Step, Style, column
+from charts import Series, bar_chart, line_chart, ring_chart, chart_table
+
+enum Msg {
+    None
+}
+
+fun dollars(value: Float) -> String {
+    "{value.round()} $"
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    sales = Series("Sales", [12.0, 19.0, 7.0])
+    costs = Series("Costs", [8.0, 9.0])
+    change = Series("Change", [2.5, -1.0, 0.0])
+    column(padding = 10, gap = 10) {
+        bar_chart(
+            ["Jan", "Feb", "Mar"],
+            [sales, costs],
+            label = "Money",
+            format = dollars,
+            height = 100,
+        )
+        bar_chart(["a", "b", "c"], [change], height = 100, stacked = true)
+        line_chart(
+            ["Jan", "Feb", "Mar"],
+            [sales, costs],
+            label = "Over time",
+            height = 100,
+            area = true,
+        )
+        ring_chart(["Rent" -> 900.0, "Food" -> 300.0], label = "Spending", size = 100)
+        chart_table(["Jan", "Feb", "Mar"], [sales, costs], format = dollars)
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+test = App(0, view, update).test()
+print(test.ui_text())
+print(test.window(420.0, 1200.0).text())

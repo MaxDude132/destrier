@@ -40,7 +40,7 @@ fun ping(room: String, token: String) -> String {
 }
 ```
 
-`send(token, notification)` picks the service by the token (`ask_push` gives `apple:...` on iOS and `google:...` on Android), and fails with a `SendError`: its `message`, the service's HTTP `status` when it answered, and `gone`, true when the token no longer reaches the app (it was uninstalled, or the token is not the app's). Forget a token that is `gone`.
+`send(token, notification)` picks the service by the token (`ask_push` gives `apple:...` on iOS, `google:...` on Android and `web:...` in a page), and fails with a `SendError`: its `message`, the service's HTTP `status` when it answered, and `gone`, true when the token no longer reaches the app (it was uninstalled, or the token is not the app's). Forget a token that is `gone`.
 
 ## What a notification holds
 
@@ -65,6 +65,42 @@ Apple's service speaks only HTTP/2: the server's libcurl must have it (it does o
 In the Firebase project, under Project settings, Service accounts, generate a private key: a JSON file. `google_account(json)` reads it into a `Google` (the project's ID, the account's email and its key). The module signs a token with the key (RS256), trades it for an access token, and uses that until a few minutes before it ends.
 
 Android apps get data messages, with the title and body among the data: the app shows the notification itself (so a tap gives the app the whole notification, and the app in front gets it instead of a notification).
+
+## Pages
+
+A page opened in a browser gets notifications too, also while it is closed, through the push service of the browser's maker. The server needs a pair of keys. Make them once, and keep them with its other secrets, since the pages that subscribed with one pair are not reached with another:
+
+```destrier check
+from push import web_keys
+
+keys = web_keys()
+print("public  {keys.first}")
+print("private {keys.second}")
+```
+
+```destrier check
+from push import Pusher, Web, Notification
+from system import environment
+
+pusher = Pusher(
+    web = Web(
+        public_key = environment("PUSH_PUBLIC") ?? "",
+        private_key = environment("PUSH_PRIVATE") ?? "",
+        contact = "mailto:ann@example.com",
+    ),
+)
+match pusher.send("web:...", Notification(title = "Ann", body = "See you at 8")) {
+    Failure(error) => print("not sent: {error.message}")
+    _ => print("sent")
+}
+```
+
+The page asks with the public key, `ask_push(done, web_key = "...")`, and gives its token (`web:...`) to the server like an app does. `contact` tells the push services who to write to when something is wrong with what the server sends.
+
+- The notification is encrypted for that one browser (RFC 8291), so the push service cannot read it, and signed with the private key (RFC 8292). It holds 3,993 bytes at most, `data` included.
+- The browser shows it by itself, with the icon of an [offline page](browser.md#without-a-network) when there is one, unless the page is in front: then the page gets it in `on_push`. A click opens the page, and gives it to `on_push` with `opened` true.
+- Browsers show something for every notification, so one with no title and no body shows the page's name.
+- The token holds the address to send to, and comes from whoever opened the page. The module sends only to the push services of Chrome, Edge, Firefox and Safari; `PushServers(web = [...])` names others.
 
 ## Tests
 

@@ -1,0 +1,81 @@
+// Lists taken apart by their items, in `match`, `is` and `=`.
+
+class Point {
+    x: Int
+    y: Int
+}
+
+class Line {
+    from_: Point
+    to: Point
+    name: String
+}
+
+class Box<T> {
+    value: T
+}
+
+fun sum(numbers: List<Int>) -> Int {
+    match numbers {
+        [] => 0
+        [first, ..rest] => first + sum(rest)
+    }
+}
+
+fun describe(words: List<String>) -> String {
+    match words {
+        [] => "nothing"
+        [only] => "just {only}"
+        ["go", ..way] if way.length() > 2 => "a long way: {way.join(" ")}"
+        ["go", ..way] => "go {way.join("-")}"
+        [first, .., last] => "{first} to {last}"
+    }
+}
+
+fun nested(points: List<Point?>) -> String {
+    match points {
+        [Point { x, .. }, none] => "one at {x}"
+        [none, ..others] => "none, then {others.length()}"
+        [..] => "other"
+    }
+}
+
+fun ends(rows: List<List<Int>>) -> List<Int> {
+    match rows {
+        [[a, ..], .., [.., b]] => [a, b]
+        _ => []
+    }
+}
+
+print(sum([1, 2, 3, 4]))
+for words in [[], ["a"], ["go", "on"], ["go", "a", "b", "c"], ["x", "y", "z"]] {
+    print(describe(words))
+}
+print(nested([Point(1, 2), none]))
+print(nested([none, Point(1, 2), none]))
+print(nested([]))
+print(ends([[1, 2], [3], [4, 5]]))
+
+words = ["one", "two", "three"]
+if words is [head, ..tail] {
+    print("{head} {tail}")
+}
+print(words is [_, _])
+
+Point { x, y } = Point(3, 4)
+print(x + y)
+
+fun length(line: Line) -> Int {
+    Line { from_: Point { x: left, .. }, to: Point { x: right, .. }, name } = line
+    print(name)
+    right - left
+}
+print(length(Line(Point(1, 1), Point(9, 1), "base")))
+
+fun open<T>(box: Box<T>) -> T {
+    Box { value } = box
+    value
+}
+print(open(Box("text")))
+[..every] = words
+print(every)

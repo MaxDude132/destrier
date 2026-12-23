@@ -20,11 +20,16 @@ from path import join
 | `list_folder(path)` | `List<String> ! FileError` | The names inside the folder, sorted |
 | `create_folder(path)` | `Unit ! FileError` | Makes missing parent folders too; an existing folder is fine |
 | `delete_folder(path)` | `Unit ! FileError` | The folder and everything in it |
+| `copy_file(path, to)` | `Unit ! FileError` | Copies one file, of any size, with its permissions; replaces `to` |
+| `move_file(path, to)` | `Unit ! FileError` | Moves or renames a file or a folder; replaces a file at `to` |
+| `file_info(path)` | `FileInfo ! FileError` | `size` in bytes, `modified` (an [`Instant`](random-and-time.md)) and `is_folder` |
+| `is_folder(path)` | `Bool` | `false` for a file, and when nothing is there |
+| `read_lines(path)` | `Generator<String ! FileError>` | The lines of a file one at a time, for files of any size |
 | `temporary_folder()` | `TemporaryFolder ! FileError` | A new empty folder, deleted by its `with` block (below) |
 
 A failure is a `FileError { path, message }`, whose `to_string()` gives `path: message`, with the operating system's message. `read_file` on a file that is not UTF-8 fails with `not UTF-8 text at byte N (read it with read_bytes)`.
 
-`contents` is text or bytes: any value with a `to_bytes()` method. Copying a file of any kind is `write_file(copy, read_bytes(original)!)!`.
+`contents` is text or bytes: any value with a `to_bytes()` method.
 
 ```destrier
 from files import read_file, write_file, append_file, delete_file, file_exists, list_folder, create_folder
@@ -49,6 +54,37 @@ todo.txt
 false
 missing.txt: No such file or directory
 ```
+
+### Large files, copies and details
+
+`read_lines` reads a file in parts and holds only one part at a time, so a log of several gigabytes takes no more memory than a small one. Each line comes as a `String ! FileError`, since the disk may fail in the middle:
+
+```destrier
+from files import write_file, copy_file, move_file, file_info, is_folder, read_lines, create_folder
+
+create_folder("logs")!
+write_file("logs/today.txt", "start\nerror: disk\nstop\n")!
+for line in read_lines("logs/today.txt") {
+    text = line!
+    if text.starts_with("error") {
+        print(text)
+    }
+}
+
+copy_file("logs/today.txt", "logs/copy.txt")!
+move_file("logs/copy.txt", "logs/yesterday.txt")!
+info = file_info("logs/yesterday.txt")!
+print("{info.size} bytes, a folder: {info.is_folder}")
+print(is_folder("logs"))
+```
+
+```text output
+error: disk
+23 bytes, a folder: false
+true
+```
+
+`move_file` also works from one disk to another, by copying then deleting. In an `atomic` block, a copy and a move of a file happen when the block succeeds; a folder cannot be moved there.
 
 ### Effects
 
@@ -116,6 +152,7 @@ The `path` module is written in Destrier ([library/path.dst](../../library/path.
 | `parts(path)` | `List<String>` | `parts("/a//b/")` is `a`, `b` |
 | `name(path)` | `String?` | `name("notes/todo.txt")` is `todo.txt`; `none` for `""` and `/` |
 | `parent(path)` | `String?` | `parent("notes/todo.txt")` is `notes`; `none` for `todo.txt` |
+| `media_type(path)` | `String` | The media type its extension says: `media_type("photo.png")` is `image/png`; `application/octet-stream` when it says none |
 | `extension(path)` | `String?` | `extension("photo.jpeg")` is `jpeg`; `none` for `notes` and `.profile` |
 | `stem(path)` | `String?` | `stem("photo.jpeg")` is `photo` |
 | `is_absolute(path)` | `Bool` | Starts with `/` |

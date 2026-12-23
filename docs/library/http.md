@@ -12,6 +12,7 @@ The `http` module makes web requests. Every request gives `Response ! HttpError`
 | --- | --- |
 | `get(url)` | `Response ! HttpError` |
 | `post(url, body)` | `Response ! HttpError` |
+| `post_form(url, fields, files)` | `Response ! HttpError`, a form sent as a browser sends it (see [Forms and files](#forms-and-files)) |
 | `put(url, body)` | `Response ! HttpError` |
 | `delete(url)` | `Response ! HttpError` |
 | `send(request)` | `Response ! HttpError`, for any method, headers and timeout |
@@ -71,6 +72,7 @@ A `Request` describes a request for `send`. Start from one of its functions, the
 | --- | --- | --- |
 | `Request.get(url)`, `Request.head(url)`, `Request.delete(url)` | `Request` | No headers, an empty body, a 30 second timeout |
 | `Request.post(url, body)`, `Request.put(url, body)`, `Request.patch(url, body)` | `Request` | The same, with a body |
+| `Request.form(url, fields, files)` | `Request` | A form, sent with POST (see [Forms and files](#forms-and-files)) |
 | `Request.options(url)` | `Request` | Like `get`, for the `OPTIONS` method |
 | `with_header(name, value)` | `Request` | Adds or replaces one header |
 | `with(timeout = ..., ...)` | `Request` | A copy with any fields changed, as for every class |
@@ -88,6 +90,27 @@ request = Request.post("https://example.com/notes", "\{\"text\": \"hello\"}")
 saved = send(request)!
 print("{saved.status} {saved.reason}")
 ```
+
+## Forms and files
+
+`post_form` sends what a browser sends for a form: the `fields`, a `Map<String, String>`, and the `files` chosen in it, each a `FormFile` with the name of its form field, its file name and its bytes. Both may be left out.
+
+```destrier check
+from http import post_form, FormFile
+from files import read_bytes
+
+sent = post_form(
+    "https://example.com/posts",
+    Map("title" -> "Holidays"),
+    [
+        FormFile("photo", "beach.jpg", read_bytes("beach.jpg")!),
+        FormFile("notes", "notes.txt", "Sunny.".to_bytes()),
+    ],
+)!
+print(sent.status)
+```
+
+A form without files goes out as `application/x-www-form-urlencoded`, and one with files as `multipart/form-data`, whose parts are kept in their order. Each file's media type is the one its name says, unless it has a `kind`: `FormFile("data", "export.bin", bytes, kind = "text/csv")`. `Request.form(url, fields, files)` is the same as a `Request`, for `send` or a [`Client`](#client-one-connection-for-many-requests).
 
 ## `Response`
 

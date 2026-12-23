@@ -102,6 +102,13 @@ fn column_text(column: &Column, name: &str, type_override: Option<&str>) -> Stri
             }
         }
     }
+    // `Decimal(2)`: its digits after the point.
+    if let Some((places, _)) = column.dimensions
+        && let Some(rest) = written.strip_prefix("Decimal").map(str::to_string)
+        && (rest.is_empty() || rest == "?")
+    {
+        written = format!("Decimal({places}){rest}");
+    }
     let mut text = format!("{name}: {written}");
     if let Some(default) = column.field.default.as_ref().and_then(literal_text) {
         let _ = write!(text, " = {default}");

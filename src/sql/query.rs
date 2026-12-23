@@ -53,6 +53,8 @@ pub enum Value {
     /// Text the running program puts here, given as Destrier where the
     /// statement is written (see `Generator::statement`).
     Splice(usize),
+    /// A number rounded to that many digits after the point.
+    Round(Box<Value>, u32),
     /// The distance between a vector column and a bound vector.
     Distance {
         column: Box<Value>,
@@ -91,6 +93,39 @@ impl Distance {
             "l2_distance" => Some(Distance::L2),
             "inner_product" => Some(Distance::InnerProduct),
             _ => None,
+        }
+    }
+}
+
+/// What a query's `sum`, `average`, `minimum` and `maximum` give of a value
+/// of its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Total {
+    Sum,
+    Average,
+    Minimum,
+    Maximum,
+}
+
+impl Total {
+    /// The method of a query that gives it: `Sale.sum(Sale.amount)`.
+    pub fn from_method(method: &str) -> Option<Total> {
+        match method {
+            "sum" => Some(Total::Sum),
+            "average" => Some(Total::Average),
+            "minimum" => Some(Total::Minimum),
+            "maximum" => Some(Total::Maximum),
+            _ => None,
+        }
+    }
+
+    /// The SQL function every database has for it.
+    pub fn function(self) -> &'static str {
+        match self {
+            Total::Sum => "SUM",
+            Total::Average => "AVG",
+            Total::Minimum => "MIN",
+            Total::Maximum => "MAX",
         }
     }
 }
@@ -259,6 +294,8 @@ pub enum Rows {
     Values(Vec<Value>),
     Defaults,
     Select(Box<Select>),
+    /// Rows the running program puts here: `($1, $2), ($3, $4)`.
+    Splice(usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]

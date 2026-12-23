@@ -15,6 +15,13 @@ void destrier_hmac_sha256(const unsigned char *key, size_t key_length, const uns
                         size_t length, unsigned char out[32]);
 long destrier_key_sign(const char *pem, size_t pem_length, const unsigned char *input,
                        size_t length, unsigned char *out, size_t room, const char **problem);
+int destrier_web_push_keys(unsigned char public_key[65], unsigned char private_key[32]);
+int destrier_web_push_sign(const unsigned char private_key[32], const unsigned char *input,
+                           size_t length, unsigned char out[64]);
+int destrier_key_verify(const unsigned char public_key[65], const unsigned char *input,
+                        size_t length, const unsigned char signature[64]);
+int destrier_web_push_seal(const unsigned char browser[65], const unsigned char secret[16],
+                           const unsigned char *input, size_t length, unsigned char *out);
 int destrier_aes_gcm_seal(const unsigned char key[32], const unsigned char nonce[12],
                         const unsigned char *input, size_t length, unsigned char *out);
 int destrier_aes_gcm_open(const unsigned char key[32], const unsigned char nonce[12],
@@ -406,6 +413,13 @@ static bool security_kept_text(const char *name, size_t name_length, SecurityTex
     return found;
 }
 
+static void security_field_base64(SecurityText *out, const unsigned char *bytes, size_t length) {
+    SecurityText text = {0};
+    security_base64(&text, bytes, length, true);
+    security_field(out, text.bytes, text.length);
+    free(text.bytes);
+}
+
 String *destrier_security_run(String *operation, String *arguments) {
     const char *starts[5] = {0};
     size_t lengths[5] = {0};
@@ -608,6 +622,65 @@ String *destrier_security_run(String *operation, String *arguments) {
             security_field(&out, text.bytes, text.length);
             free(text.bytes);
         }
+    } else if (strcmp(name, "web_push_keys") == 0) {
+        // A new pair of keys, public then private, in base64url.
+        unsigned char public_key[65], private_key[32];
+        if (destrier_web_push_keys(public_key, private_key) != 0) {
+            security_field_c(&out, "error");
+            security_field_c(&out, "no random bytes");
+        } else {
+            security_field_c(&out, "ok");
+            security_field_base64(&out, public_key, sizeof public_key);
+            security_field_base64(&out, private_key, sizeof private_key);
+        }
+    } else if (strcmp(name, "web_push_sign") == 0) {
+        // The second field signed (ES256) with the private key in the first.
+        size_t size = 0;
+        unsigned char *key = security_unbase64(starts[0], lengths[0], &size);
+        unsigned char signature[64];
+        if (key == NULL || size != 32 ||
+            destrier_web_push_sign(key, (const unsigned char *)starts[1], lengths[1], signature) !=
+                0) {
+            security_field_c(&out, "error");
+            security_field_c(&out, "not a private key of `web_keys`");
+        } else {
+            security_field_c(&out, "ok");
+            security_field_base64(&out, signature, sizeof signature);
+        }
+        free(key);
+    } else if (strcmp(name, "key_verify") == 0) {
+        // Whether the third field signs the second for the public key in
+        // the first ("yes" or "no"): the updates of apps.
+        size_t key_size = 0, signature_size = 0;
+        unsigned char *key = security_unbase64(starts[0], lengths[0], &key_size);
+        unsigned char *signature = security_unbase64(starts[2], lengths[2], &signature_size);
+        bool fits = key != NULL && signature != NULL && key_size == 65 && signature_size == 64 &&
+                    destrier_key_verify(key, (const unsigned char *)starts[1], lengths[1],
+                                        signature);
+        security_field_c(&out, "ok");
+        security_field_c(&out, fits ? "yes" : "no");
+        free(key);
+        free(signature);
+    } else if (strcmp(name, "web_push_seal") == 0) {
+        // The third field sealed for the browser whose public key and
+        // secret are the first two.
+        size_t browser_size = 0, secret_size = 0;
+        unsigned char *browser = security_unbase64(starts[0], lengths[0], &browser_size);
+        unsigned char *secret = security_unbase64(starts[1], lengths[1], &secret_size);
+        unsigned char *sealed = malloc(lengths[2] + 103);
+        if (browser == NULL || secret == NULL || sealed == NULL || browser_size != 65 ||
+            secret_size != 16 ||
+            destrier_web_push_seal(browser, secret, (const unsigned char *)starts[2], lengths[2],
+                                   sealed) != 0) {
+            security_field_c(&out, "error");
+            security_field_c(&out, "not a browser's keys");
+        } else {
+            security_field_c(&out, "ok");
+            security_field_base64(&out, sealed, lengths[2] + 103);
+        }
+        free(browser);
+        free(secret);
+        free(sealed);
     } else if (strcmp(name, "keep") == 0) {
         // Keeps the second field under the name in the first for the
         // number of seconds in the third.

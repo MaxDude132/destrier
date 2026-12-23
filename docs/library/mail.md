@@ -1,6 +1,6 @@
 # Mail
 
-`from mail import Mailer, Message, Security, MailError`
+`from mail import Mailer, Message, Attachment, Security, MailError`
 
 The `mail` module sends email through an SMTP server: a contact form, a sign-up confirmation, a password reset link. All of it is native, built into `dst`: the SMTP client, TLS (the bundled Mbed TLS) and the message's MIME encoding. A page in the browser cannot import it.
 
@@ -50,8 +50,36 @@ A `Message`:
 | `cc`, `bcc` | `List<String>` | `[]` | Copies; `bcc` addresses get the message without being listed in it |
 | `reply_to` | `String?` | none | Where answers go: for a contact form, the visitor's address |
 | `headers` | `Map<String, String>` | `Map()` | Headers of your own: `Map("X-Origin" -> "contact form")` |
+| `attachments` | `List<Attachment>` | `[]` | Files sent with it (see [Attachments](#attachments)) |
 
 There must be at least one address in `to`, `cc` or `bcc`. Names and subjects with accents or other non-ASCII characters are encoded as mail programs expect, and bodies are sent as UTF-8. The message also gets a `Date`, a `Message-ID` and its MIME headers.
+
+## Attachments
+
+An `Attachment` is a file sent with the message: its name and its bytes. Its media type is the one its name says, unless it has a `kind`. An `inline` one is a picture shown by the message's HTML, by its name:
+
+```destrier check
+from mail import Mailer, Message, Attachment
+from files import read_bytes
+
+fun invoice(number: Int, pdf: Bytes) -> Message ! FileError {
+    Message(
+        sender = "Shop <shop@example.com>",
+        to = ["ann@example.com"],
+        subject = "Your invoice",
+        text = "Your invoice is attached.",
+        html = "<img src=\"cid:logo.png\"> <p>Your invoice is attached.</p>",
+        attachments = [
+            Attachment("invoice-{number}.pdf", pdf),
+            Attachment("logo.png", read_bytes("logo.png")!, inline = true),
+        ],
+    )
+}
+
+Mailer("smtp.example.com").send(invoice(12, read_bytes("12.pdf")!)!)!
+```
+
+Mail servers refuse messages past a size of theirs, often 10 to 25 MB; files grow by a third on the way.
 
 ## Failures
 

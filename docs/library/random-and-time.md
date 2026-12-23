@@ -114,6 +114,8 @@ The `time` module has instants, durations, calendar dates, times of day and time
 | --- | --- | --- |
 | `now()` | `Instant` | Reads the clock |
 | `sleep(duration)` | `Unit` | Pauses its block |
+| `within(limit, work)` | `T ! TimedOut` | What the function `work` gives, or a failure once `limit` has passed |
+| `first_of(works)` | `T` | Runs every function of the list at the same time and gives the result of the first to finish |
 
 `now()` waits for every statement above it in its block, so a clock read sees the work written before it done, even work whose result it does not read. Statements below it do not wait for it, unless they use what it read. Timing some work is just two clock reads around it:
 
@@ -150,6 +152,62 @@ print(waited.whole_milliseconds() >= 20)
 
 ```text output
 true
+```
+
+### Time limits
+
+`within` puts a limit on any piece of work, given as a function without parameters. A nested function takes what it needs from around it:
+
+```destrier
+from time import within, sleep, Duration, TimedOut
+
+fun report(rows: Int) -> String ! TimedOut {
+    fun build() -> String {
+        sleep(Duration.of_milliseconds(rows))
+        "{rows} rows"
+    }
+    within(Duration.of_seconds(2), build)!
+}
+
+print(report(5)!)
+match report(60000) {
+    Failure(late) => print(late)
+    text => print(text)
+}
+```
+
+```text output
+5 rows
+not done within 2s
+```
+
+- **Past the limit, `within` answers at once.** No effect of the work starts any more, in its nested limits and overlapping statements too. An effect that is already running (a request being sent, a file being written) finishes behind the program, unless the program ends first; `sleep` stops at once.
+- **Computing is not interrupted:** a long calculation without effects goes on until its next effect, and its result is dropped.
+- **A `with` block of the work still closes** what it opened.
+- **The work's own failure is its result.** With `fetch` failing with an `HttpError`, `within(limit, fetch)!` is what `fetch` gave, a value or an `HttpError`, so `within(limit, fetch)!!` passes both failures up (as with any two calls, a function that does so needs an error type both turn into).
+- **In an `atomic` block** the work stays part of the block: the limit is looked at before each of its effects and once it is done, and what it wrote is kept or undone with the block. Pages do the same, as they have one thread.
+- **What work left behind held** (its lists and texts) is not given back to the system before the program ends, as after a panic. In a server, prefer the limits of the calls themselves (`timeout` in `http`) where they exist.
+
+`first_of` runs several functions and gives the first result; the others are left behind the same way:
+
+```destrier
+from time import first_of, sleep, Duration
+
+fun near() -> String {
+    sleep(Duration.of_milliseconds(10))
+    "near"
+}
+
+fun far() -> String {
+    sleep(Duration.of_seconds(30))
+    "far"
+}
+
+print(first_of([far, near]))
+```
+
+```text output
+near
 ```
 
 ### `Duration`

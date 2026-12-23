@@ -211,6 +211,26 @@ true
 
 There is no AAC.
 
+## Recording
+
+`record(length)` hears the system's default microphone for a `Duration`, and gives a WAV file (one channel, 16 bits, 44,100 samples a second), or a `SoundError` when there is no microphone or the program may not use it:
+
+```destrier check
+from sound import record, SoundError
+from files import write_file
+from time import Duration
+
+match record(Duration.of_seconds(5)) {
+    Failure(error) => print(error.message)
+    memo => match write_file("memo.wav", memo) {
+        Failure(error) => print("not saved: {error}")
+        _ => print("saved")
+    }
+}
+```
+
+It waits until the time has passed, so an app or a page uses the [`record` command](device.md#the-microphone) instead, which goes on until `stop_recording`.
+
 ## In a page
 
 Browsers let a page make sound only after the person has clicked, tapped or pressed a key: sounds started before that wait for it (music started with the page starts at the first click). The mixing is done on the browser's own sound thread (an AudioWorklet, with a copy of the program made at that first click), so sounds go on without a hole however long an `update` takes. In a browser without AudioWorklet, the page mixes, 0.15 seconds ahead: a longer `update` is then heard as a silence, unless it hands its work over (see [Long work](browser.md#long-work)).

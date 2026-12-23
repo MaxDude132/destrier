@@ -196,6 +196,7 @@ pub fn generate_for<'ctx, 'program>(
             unmade.remove(name);
         }
     };
+    drop_limit_checks(&generator.module);
     if let Err(message) = generator.module.verify() {
         return Err(CodegenError::new(
             format!(
@@ -206,6 +207,31 @@ pub fn generate_for<'ctx, 'program>(
         ));
     }
     Ok(generator.module)
+}
+
+/// Called before each effect: leaves the work of a `within` or `first_of`
+/// that nobody waits for any more.
+const LIMIT_CHECK: &str = "destrier_limit_check";
+/// Runs that work.
+const FIRST_FINISHED: &str = "destrier_first_finished";
+
+/// A program that puts no limit on any work has nothing to check.
+fn drop_limit_checks(module: &Module) {
+    use inkwell::values::BasicValue;
+    if module.get_function(FIRST_FINISHED).is_some() {
+        return;
+    }
+    let Some(check) = module.get_function(LIMIT_CHECK) else {
+        return;
+    };
+    while let Some(usage) = check.as_global_value().as_pointer_value().get_first_use() {
+        let inkwell::values::AnyValueEnum::InstructionValue(call) = usage.get_user() else {
+            return;
+        };
+        call.erase_from_basic_block();
+    }
+    // SAFETY: nothing calls it any more.
+    unsafe { check.delete() };
 }
 
 /// What can be called directly: a top-level function or a class method.
@@ -1200,6 +1226,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let converted = self.convert(value, inner, span)?;
                 self.some(converted, target)
             }
+            (CType::Fallible(success, _), CType::Fallible(..)) if **success == value.ty => {
+                // A result that is a failure or not itself (`within`).
+                self.success(value.value, target)
+            }
             (CType::Fallible(success, error), CType::Fallible(actual_success, actual_error)) => {
                 let failed = self.extract(value.value, 0)?;
                 let payload = self.extract(value.value, 1)?;
@@ -1711,6 +1741,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             "destrier_read_file"
             | "destrier_read_bytes"
+            | "destrier_file_facts"
+            | "destrier_copy_file"
+            | "destrier_move_file"
             | "destrier_write_file"
             | "destrier_append_file" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_temporary_folder" => pointer_return.fn_type(&[pointer], false),
@@ -1754,6 +1787,29 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_string_of_code" => {
                 pointer_return.fn_type(&[self.context.i64_type().into()], false)
             }
+            "destrier_limit_check" => void.fn_type(&[], false),
+            "destrier_trace_id" => pointer_return.fn_type(&[], false),
+            "destrier_server_route" => void.fn_type(&[pointer], false),
+            "destrier_trace_span" => pointer_return.fn_type(
+                &[
+                    pointer,
+                    pointer,
+                    pointer,
+                    pointer,
+                    pointer,
+                    self.context.i32_type().into(),
+                ],
+                false,
+            ),
+            "destrier_network_run" | "destrier_network_coming" => {
+                pointer_return.fn_type(&[pointer, pointer, pointer], false)
+            }
+            "destrier_network_serve" => void.fn_type(&[pointer, pointer, pointer, pointer], false),
+            "destrier_measured" => void.fn_type(&[pointer, pointer, pointer], false),
+            "destrier_first_finished" => pointer_return.fn_type(
+                &[pointer, self.context.i64_type().into(), pointer, pointer],
+                false,
+            ),
             "destrier_pause" => void.fn_type(&[self.context.i64_type().into()], false),
             "destrier_http" => pointer_return.fn_type(
                 &[pointer, pointer, pointer, pointer, i64_type, pointer],
@@ -1792,6 +1848,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 false,
             ),
             "destrier_zone_data" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
+            "destrier_file_part" => {
+                pointer_return.fn_type(&[pointer, i64_type, i64_type, pointer], false)
+            }
             "destrier_list_folder" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "destrier_sql_run" => pointer_return.fn_type(&[pointer; 9], false),
             "destrier_sql_batch_new" => pointer_return.fn_type(&[pointer, i64_type], false),
@@ -1830,6 +1889,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_ui_target" => self.context.i64_type().fn_type(&[], false),
             "destrier_sound_run" => void.fn_type(&[pointer, pointer, pointer], false),
             "destrier_sound_ready" => pointer_return.fn_type(&[], false),
+            "destrier_sound_record" => {
+                pointer_return.fn_type(&[self.context.f64_type().into()], false)
+            }
             "destrier_sound_encode" => {
                 pointer_return.fn_type(&[pointer, i64_type, i64_type, i64_type], false)
             }
@@ -1880,6 +1942,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_server_state"
             | "destrier_security_run"
             | "destrier_mail_run"
+            | "destrier_update_run"
+            | "destrier_metrics_run"
             | "destrier_socket_run"
             | "destrier_log_run" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_socket_messages" => pointer_return.fn_type(&[pointer, pointer], false),
@@ -2781,7 +2845,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
     /// What the type parameters of an instance's class stand for, read
     /// from its concrete fields.
-    fn instance_type_arguments(&self, instance: InstanceId) -> Vec<(String, CType)> {
+    pub(super) fn instance_type_arguments(&self, instance: InstanceId) -> Vec<(String, CType)> {
         if let Some(bindings) = self.instance_arguments.get(&instance) {
             return bindings.clone();
         }

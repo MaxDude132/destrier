@@ -41,6 +41,8 @@ pub struct Test {
     pub module: String,
     /// Whether it can fail (`-> () ! E`).
     pub fallible: bool,
+    /// Whether it gives a function: for a benchmark, what to measure.
+    pub gives_function: bool,
 }
 
 /// What `dst test` runs: the root folder module paths start from, and the
@@ -54,8 +56,9 @@ pub struct Found {
 }
 
 /// Finds the tests of `path`: a `.dst` file, or every `.dst` file below a
-/// folder. `filter` keeps the tests whose name or file contains it.
-pub fn discover(path: &Path, filter: Option<&str>) -> Result<Found, String> {
+/// folder. `filter` keeps the tests whose name or file contains it. `mark`
+/// is the annotation looked for: `test`, or `benchmark` for `dst bench`.
+pub fn discover(path: &Path, filter: Option<&str>, mark: &str) -> Result<Found, String> {
     let (folder, files) = if path.is_dir() {
         let mut files = Vec::new();
         crate::modules::project_files(path, 0, &mut files);
@@ -70,17 +73,18 @@ pub fn discover(path: &Path, filter: Option<&str>) -> Result<Found, String> {
     } else {
         return Err(format!("cannot find `{}`", crate::source::shown_path(path)));
     };
-    let (root, below) = project_root(&folder, &files);
+    let written = format!("@{mark}");
+    let (root, below) = project_root(&folder, &files, &written);
     let mut tests = Vec::new();
     let mut skipped = Vec::new();
     let mut aliases: HashSet<String> =
-        HashSet::from_iter(["arguments".to_string(), "which".to_string()]);
+        HashSet::from_iter(["arguments", "which", "measure"].map(String::from));
     for file in files {
         let Ok(text) = std::fs::read_to_string(&file) else {
             continue;
         };
         // A quick look first: most files hold no tests.
-        if !text.contains("@test") {
+        if !text.contains(&written) {
             continue;
         }
         let (program, _) = crate::parser::parse_program_at(&text, 0);
@@ -91,7 +95,7 @@ pub fn discover(path: &Path, filter: Option<&str>) -> Result<Found, String> {
             .components()
             .map(|part| part.as_os_str().to_string_lossy().into_owned())
             .collect();
-        let found: Vec<(String, bool)> = program
+        let found: Vec<(String, bool, bool)> = program
             .items
             .iter()
             .filter_map(|item| match item {
@@ -99,15 +103,23 @@ pub fn discover(path: &Path, filter: Option<&str>) -> Result<Found, String> {
                     if annotated
                         .annotations
                         .iter()
-                        .any(crate::web::annotations::is_test) =>
+                        .any(|annotation| crate::web::annotations::is_marked(annotation, mark)) =>
                 {
                     match annotated.item.as_ref() {
-                        Item::Function(function) => Some((
-                            function.name.name.clone(),
-                            function.return_type.as_ref().is_some_and(|returned| {
-                                matches!(returned.kind, TypeKind::Fallible { .. })
-                            }),
-                        )),
+                        Item::Function(function) => {
+                            let given = function.return_type.as_ref().map(|given| &given.kind);
+                            let (given, fallible) = match given {
+                                Some(TypeKind::Fallible { success, .. }) => {
+                                    (Some(&success.kind), true)
+                                }
+                                given => (given, false),
+                            };
+                            Some((
+                                function.name.name.clone(),
+                                fallible,
+                                matches!(given, Some(TypeKind::Function { .. })),
+                            ))
+                        }
                         _ => None,
                     }
                 }
@@ -119,12 +131,12 @@ pub fn discover(path: &Path, filter: Option<&str>) -> Result<Found, String> {
         }
         if let Some(part) = parts.iter().find(|part| !is_identifier(part)) {
             skipped.push(format!(
-                "{shown}: `{part}` is not a name a module path can hold, so its tests cannot be imported"
+                "{shown}: `{part}` is not a name a module path can hold, so its {mark}s cannot be imported"
             ));
             continue;
         }
         let module = parts.join(".");
-        for (name, fallible) in found {
+        for (name, fallible, gives_function) in found {
             let words = filter.unwrap_or("");
             if !name.contains(words) && !shown.contains(words) {
                 continue;
@@ -142,6 +154,7 @@ pub fn discover(path: &Path, filter: Option<&str>) -> Result<Found, String> {
                 alias,
                 module: module.clone(),
                 fallible,
+                gives_function,
             });
         }
     }
@@ -158,7 +171,7 @@ pub fn discover(path: &Path, filter: Option<&str>) -> Result<Found, String> {
 /// from the current folder, unless more imports are found from another
 /// folder at or above `folder`, the nearest first. A folder below the
 /// current one with a `destrier.toml` is a project of its own.
-fn project_root(folder: &Path, files: &[PathBuf]) -> (PathBuf, PathBuf) {
+fn project_root(folder: &Path, files: &[PathBuf], written: &str) -> (PathBuf, PathBuf) {
     let given = (folder.to_path_buf(), PathBuf::new());
     let (Ok(full), Ok(current)) = (
         std::fs::canonicalize(folder),
@@ -193,7 +206,7 @@ fn project_root(folder: &Path, files: &[PathBuf]) -> (PathBuf, PathBuf) {
             .iter()
             .map(|file| full.join(file.strip_prefix(folder).unwrap_or(file)))
             .collect();
-        let missing = imports.missing(&root, starts);
+        let missing = imports.missing(&root, starts, written);
         if best.as_ref().is_none_or(|(fewest, ..)| missing < *fewest) {
             best = Some((missing, root.clone(), below.to_path_buf()));
         }
@@ -242,12 +255,12 @@ impl Imports {
     /// How many imports of the test files among `files`, and of the files
     /// they import, name a file that is not there when module paths start
     /// from `root`.
-    fn missing(&mut self, root: &Path, files: Vec<PathBuf>) -> usize {
+    fn missing(&mut self, root: &Path, files: Vec<PathBuf>, written: &str) -> usize {
         let mut missing = 0;
         let mut seen: HashSet<PathBuf> = HashSet::default();
         let mut waiting: Vec<PathBuf> = files
             .into_iter()
-            .filter(|file| std::fs::read_to_string(file).is_ok_and(|text| text.contains("@test")))
+            .filter(|file| std::fs::read_to_string(file).is_ok_and(|text| text.contains(written)))
             .collect();
         while let Some(file) = waiting.pop() {
             if !seen.insert(file.clone()) {
@@ -290,9 +303,13 @@ pub fn is_identifier(text: &str) -> bool {
         && characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
 }
 
-/// The test program's entry script.
-pub fn program_text(tests: &[Test]) -> String {
+/// The test program's entry script; for `benchmarks`, one that measures the
+/// one its first argument names.
+pub fn program_text(tests: &[Test], benchmarks: bool) -> String {
     let mut text = String::from("from system import arguments\n");
+    if benchmarks {
+        text.push_str("from system import measure\n");
+    }
     for test in tests {
         if test.alias == test.name {
             text.push_str(&format!("from {} import {}\n", test.module, test.name));
@@ -306,10 +323,12 @@ pub fn program_text(tests: &[Test]) -> String {
     text.push_str("which = arguments().get(0) ?? \"\"\n");
     for (index, test) in tests.iter().enumerate() {
         let pass_up = if test.fallible { "!" } else { "" };
-        text.push_str(&format!(
-            "if which == \"{index}\" {{\n    {}(){pass_up}\n}}\n",
-            test.alias
-        ));
+        let call = match (benchmarks, test.gives_function) {
+            (false, _) => format!("{}(){pass_up}", test.alias),
+            (true, true) => format!("measure({}(){pass_up})", test.alias),
+            (true, false) => format!("measure({})", test.alias),
+        };
+        text.push_str(&format!("if which == \"{index}\" {{\n    {call}\n}}\n"));
     }
     text
 }
@@ -462,7 +481,7 @@ fn run_one(executable: &Path, index: usize, work: &Path) -> Outcome {
     }
 }
 
-fn duration_text(duration: Duration) -> String {
+pub fn duration_text(duration: Duration) -> String {
     let milliseconds = duration.as_millis();
     if milliseconds < 1000 {
         format!("{milliseconds} ms")

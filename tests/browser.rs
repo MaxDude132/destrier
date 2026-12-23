@@ -4881,6 +4881,171 @@ App("nothing", view, update).start()
 }
 
 #[test]
+fn a_widgets_page_hears_the_microphone() {
+    // The test's browser gives two channels, mixed into a WAV file of one,
+    // then refuses the microphone.
+    if !tools() {
+        return;
+    }
+    let work = work("microphone");
+    std::fs::write(
+        work.join("memo.dst"),
+        r#"from ui import App, Ui, Step, column, text, button, record, stop_recording
+from device import Recording, RecordingError, DeviceProblem
+
+enum Msg {
+    Record
+    Stop
+    Heard { heard: Recording ! RecordingError }
+}
+
+fun view(shown: String) -> Ui<Msg> {
+    column {
+        text("seen: {shown}")
+        button("Record", on_click = Msg.Record)
+        button("Stop", on_click = Msg.Stop)
+    }
+}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Record => Step(shown, [record(Msg.Heard)])
+        Msg.Stop => Step(shown, [stop_recording()])
+        Msg.Heard { heard } => match heard {
+            Failure(error) => Step("{error.problem == DeviceProblem.Denied} {error.message}")
+            sound => Step("{(sound.seconds() * 44100.0)} samples, {sound.bytes.length()} bytes, {sound.bytes.slice(40, 50).to_list()}")
+        }
+    }
+}
+
+App("nothing", view, update).start()
+"#,
+    )
+    .unwrap();
+    let shown = page(
+        &work,
+        "memo.dst",
+        r#"[{"click":"Stop"},{"click":"Record"},{"click":"Record"},{"click":"Stop"},{"click":"Record"}]"#,
+    );
+    let joined = shown.join("\n");
+    let seen: Vec<&str> = shown
+        .iter()
+        .filter_map(|line| line.split("seen: ").nth(1))
+        .map(|rest| rest.split('<').next().unwrap())
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            "nothing",
+            "nothing",
+            "nothing",
+            "false the microphone is recording already",
+            "3.0 samples, 50 bytes, [6, 0, 0, 0, 0, 48, 1, 128, 255, 127]",
+            "true Permission denied",
+        ],
+        "{joined}"
+    );
+    let asked: Vec<&String> = shown
+        .iter()
+        .filter(|line| line.starts_with("phone: "))
+        .collect();
+    assert_eq!(
+        asked,
+        ["phone: microphone", "phone: microphone off"],
+        "{joined}"
+    );
+}
+
+#[test]
+fn a_pages_menu_shortcuts_click_their_items() {
+    // The items of closed menus, unless they are off, and of a menu in one.
+    if !tools() {
+        return;
+    }
+    let work = work("menus");
+    std::fs::write(
+        work.join("menus.dst"),
+        r#"from ui import App, Ui, Step, Head, column, text, text_field, menu, menu_item, divider
+from graphics import Key
+
+enum Msg {
+    New
+    Save
+    SaveAs
+    Dark
+    Typed { value: String }
+}
+
+class Doc {
+    log: List<String> = []
+    dark: Bool = false
+    name: String = ""
+}
+
+fun menus(doc: Doc) -> List<Ui<Msg>> {
+    [
+        menu("File") {
+            menu_item("New", Msg.New, shortcut = Key.Letter("n"))
+            divider()
+            menu_item("Save", Msg.Save, shortcut = Key.Letter("s"), enabled = doc.log.length() > 0)
+            menu_item("Save as...", Msg.SaveAs, shortcut = Key.Letter("s"), shift = true)
+        },
+        menu("View") {
+            menu_item("Dark", Msg.Dark, checked = doc.dark)
+            menu("Zoom") {
+                menu_item("In", Msg.New, shortcut = Key.Letter("x"))
+            }
+        },
+    ]
+}
+
+fun view(doc: Doc) -> Ui<Msg> {
+    column(padding = 16, gap = 8) {
+        text("done: {doc.log.join(", ")}")
+        text_field(doc.name, Msg.Typed, label = "Name", id = "name")
+    }
+}
+
+fun update(doc: Doc, message: Msg) -> Step<Doc, Msg> {
+    fun did(what: String) -> Step<Doc, Msg> {
+        Step(doc.with(log = doc.log.append(what)))
+    }
+    match message {
+        Msg.New => did("new")
+        Msg.Save => did("save")
+        Msg.SaveAs => did("save as")
+        Msg.Dark => Step(doc.with(dark = !doc.dark))
+        Msg.Typed { value } => Step(doc.with(name = value))
+    }
+}
+
+App(Doc(), view, update, menus = menus).start()
+"#,
+    )
+    .unwrap();
+    let steps = r#"[{"shortcut":"s"},{"shortcut":"n"},{"shortcut":"s"},{"shortcut":"Shift+s"},{"shortcut":"x"},{"shortcut":"q"}]"#;
+    let shown = page(&work, "menus.dst", steps);
+    let seen: Vec<&str> = shown
+        .iter()
+        .filter_map(|line| line.split("done: ").nth(1))
+        .map(|rest| rest.split('<').next().unwrap())
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            "",
+            "",
+            "new",
+            "new, save",
+            "new, save, save as",
+            "new, save, save as, new",
+            "new, save, save as, new",
+        ]
+    );
+    assert!(shown[0].contains("aria-keyshortcuts=\"Control+Shift+s\""));
+}
+
+#[test]
 fn a_graphics_app_in_a_page_hears_gamepads() {
     if !tools() {
         return;
@@ -4941,4 +5106,117 @@ App(none_yet, draw, update, width = 20, height = 20, on_gamepad = Msg.Pad).start
             .any(|line| line.starts_with("rumbles dual-rumble 50 1")),
         "{shown:?}"
     );
+}
+
+/// `[web] offline = true`: the page's worker keeps its files and answers
+/// without a network; it shows the notifications of the server's `push`
+/// module in every page.
+#[test]
+fn a_page_is_kept_for_offline() {
+    if !tools() {
+        return;
+    }
+    let work = work("offline");
+    let page = "\
+from ui import App, Ui, Step, text
+
+enum Msg {
+    Never
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    text(\"{state}\")
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(1, view, update).start()
+";
+    std::fs::write(work.join("page.dst"), page).unwrap();
+    std::fs::copy(
+        root().join("examples/images/checker.png"),
+        work.join("icon.png"),
+    )
+    .unwrap();
+    let worker = |manifest: &str| {
+        std::fs::write(
+            work.join("destrier.toml"),
+            format!("[package]\nname = \"tasks\"\n\n{manifest}"),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(work.join("site"));
+        let built = dst(
+            &work,
+            &["build", "--target", "web", "page.dst", "-o", "site"],
+        );
+        if !built.status.success() {
+            return String::from_utf8_lossy(&built.stderr).into_owned();
+        }
+        let ran = Command::new("node")
+            .arg(root().join("tests/browser/offline.mjs"))
+            .arg("site")
+            .current_dir(&work)
+            .output()
+            .expect("node runs");
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        String::from_utf8(ran.stdout).unwrap()
+    };
+    let site = "https://example.org/app/";
+    let pushed = |title: &str, icon: &str| {
+        format!(
+            "[[\"Ann\",{{\"body\":\"Hi\",\"data\":\"{{\\\"title\\\":\\\"Ann\\\",\\\"body\\\":\\\"Hi\\\",\\\"data\\\":{{}},\\\"sound\\\":false,\\\"group\\\":\\\"chat\\\"}}\",\"silent\":true{icon},\"tag\":\"chat\",\"renotify\":false}}],\
+             [\"{title}\",{{\"body\":\"\",\"data\":\"{{\\\"title\\\":\\\"\\\",\\\"body\\\":\\\"\\\",\\\"data\\\":{{}},\\\"sound\\\":true}}\",\"silent\":false{icon}}}]]\n\
+             [{{\"destrier\":\"push\",\"opened\":false,\"text\":\"{{\\\"title\\\":\\\"Seen\\\",\\\"body\\\":\\\"\\\",\\\"data\\\":{{}},\\\"sound\\\":true}}\"}},\"focused\",{{\"destrier\":\"push\",\"opened\":true,\"text\":\"{{}}\"}},\"opened {site}\",{{\"destrier\":\"push\",\"opened\":true,\"text\":\"{{}}\"}}]\n"
+        )
+    };
+    assert_eq!(
+        worker(
+            "[web]\noffline = true\nname = \"My tasks\"\nicon = \"icon.png\"\ncolor = \"#2d6cdf\"\n"
+        ),
+        format!(
+            "other, destrier files VERSION {site}\n\
+             kept {site}destrier.js\n\
+             undefined undefined\n\
+             page {site}list\n\
+             page {site}list\n\
+             import {{ run }} from \"{site}destrier.js\";\n{}",
+            pushed("My tasks", &format!(",\"icon\":\"{site}app-icon.png\""))
+        )
+    );
+    let read = |file: &str| std::fs::read_to_string(work.join("site").join(file)).unwrap();
+    let html = read("index.html");
+    assert!(
+        html.contains("<link rel=\"manifest\" href=\"./manifest.webmanifest\">")
+            && html.contains("navigator.serviceWorker?.register(\"./service-worker.js\")"),
+        "{html}"
+    );
+    let manifest = read("manifest.webmanifest");
+    assert!(
+        manifest.contains("\"name\": \"My tasks\"")
+            && manifest.contains("\"src\": \"app-icon.png\""),
+        "{manifest}"
+    );
+    // Without it, the worker only shows notifications, and lets go of what
+    // an earlier build kept.
+    assert_eq!(
+        worker(""),
+        format!(
+            "other\nundefined\nundefined undefined\nundefined\nundefined\nundefined\n{}",
+            pushed("page", "")
+        )
+    );
+    assert!(!read("index.html").contains("serviceWorker"));
+    assert!(!work.join("site/manifest.webmanifest").exists());
+    let refused = worker("[web]\nofline = true\n");
+    assert!(
+        refused.contains("`[web]` has no `ofline`: it takes `offline`, `name`, `icon` and `color`"),
+        "{refused}"
+    );
+    let _ = std::fs::remove_dir_all(&work);
 }

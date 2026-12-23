@@ -1130,13 +1130,33 @@ impl<'p> Index<'p> {
         match &pattern.kind {
             PatternKind::Binding(name) => self.local(name, pattern.span, scope),
             PatternKind::Failure(inner) => self.pattern(inner, scope),
+            PatternKind::List {
+                before,
+                rest,
+                after,
+            } => {
+                for item in before {
+                    self.pattern(item, scope);
+                }
+                if let Some(name) = rest.as_ref().and_then(|rest| rest.name.as_ref()) {
+                    self.local(&name.name, name.span, scope);
+                }
+                for item in after {
+                    self.pattern(item, scope);
+                }
+            }
             PatternKind::Destructure { class, fields, .. } => {
                 self.type_names.push((class.span, class.name.clone()));
                 for field in fields {
                     self.pattern_fields.push((
                         field.name.clone(),
                         class.name.clone(),
-                        field.pattern.is_none(),
+                        // A shorthand of a value taken apart is written
+                        // out, with the span of the field's name.
+                        field
+                            .pattern
+                            .as_ref()
+                            .is_none_or(|pattern| pattern.span == field.name.span),
                     ));
                     match &field.pattern {
                         Some(inner) => self.pattern(inner, scope),

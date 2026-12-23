@@ -146,6 +146,140 @@ fn near(pixel: [u8; 4], expected: [u8; 3], slack: u8) -> bool {
     (0..3).all(|index| pixel[index].abs_diff(expected[index]) <= slack)
 }
 
+/// A model's nodes, skin and shape at a moment of its animation, and the
+/// slopes of a normal map.
+#[test]
+fn models_move_and_have_bumps() {
+    let work = work("moving");
+    for file in ["wave.glb", "bumps.png"] {
+        std::fs::copy(
+            root().join("tests/cases/run/models").join(file),
+            work.join(file),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        work.join("moving.dst"),
+        r##"from graphics import App, Camera, Light, Material, Scene, Step, Vector
+from graphics import asset, model, plane, scene, scene3d
+
+fun draw(state: Int) -> Scene<Int> {
+    file = asset("wave.glb")
+    light = Light(direction = Vector(-1.0, -1.0, -1.0))
+    scene {
+        scene3d(Camera(eye = Vector(0.0, 0.0, 10.0)), light) {
+            model(file, at = Vector(0.0, 1.8, 0.0))
+            model(file, at = Vector(0.0, -1.0, 0.0), seconds = 5.0)
+            plane(
+                at = Vector(0.0, -3.0, 0.0),
+                rotate = Vector(1.5708, 0.0, 0.0),
+                width = 4.0,
+                depth = 1.5,
+                material = Material(normal_map = asset("bumps.png")),
+            )
+        }
+    }
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(state)
+}
+
+app = App(0, draw, update)
+app.start()
+"##,
+    )
+    .unwrap();
+    let Some(image) = capture(&work, "moving.dst", 2) else {
+        return;
+    };
+    // Ten metres away, a metre is about 64 pixels, from the middle.
+    let at = |x: f64, y: f64| {
+        let scale = 300.0 / (10.0 * 25f64.to_radians().tan());
+        image.at((400.0 + x * scale) as usize, (300.0 - y * scale) as usize)
+    };
+    let red = |[r, g, b, _]: [u8; 4]| r > 80 && g < 60 && b < 60;
+    let green = |[r, g, b, _]: [u8; 4]| g > 80 && r < 60 && b < 90;
+    let blue = |[r, g, b, _]: [u8; 4]| b > 80 && r < 80 && g < 90;
+    // At rest: the strip is upright, the squares beside its foot.
+    assert!(red(at(-2.0, 1.8)) && green(at(0.0, 3.6)) && blue(at(2.0, 1.8)));
+    assert!(!blue(at(2.6, 1.8)) && !green(at(-0.8, 2.8)));
+    // One second into the animation (of two, for the third time): the red
+    // square is a metre up, the strip bent to the left, the blue square twice
+    // as large.
+    assert!(red(at(-2.0, 0.0)) && !red(at(-2.0, -1.0)), "the red square");
+    assert!(
+        green(at(-0.8, 0.0)) && !green(at(0.0, 0.9)),
+        "the green strip"
+    );
+    assert!(blue(at(2.6, -1.0)), "the blue square");
+    // The flat plane has light and dark places.
+    let mut shades: Vec<u8> = (0..200)
+        .map(|step| at(-1.9 + f64::from(step) * 0.019, -2.85)[0])
+        .collect();
+    shades.sort_unstable();
+    assert!(
+        shades[190] > shades[10].saturating_add(60),
+        "the bumps: {} to {}",
+        shades[10],
+        shades[190]
+    );
+}
+
+/// Emoji in their colors and Arabic letters, from the system's fonts (on
+/// macOS, by CoreText).
+#[test]
+fn emoji_and_arabic_come_from_the_system() {
+    let folder = Path::new("/usr/share/fonts/truetype");
+    if cfg!(target_os = "linux")
+        && !(folder.join("noto/NotoColorEmoji.ttf").exists()
+            && folder.join("dejavu/DejaVuSans.ttf").exists())
+    {
+        eprintln!("skipped: no Noto Color Emoji and DejaVu Sans here");
+        return;
+    }
+    let work = work("emoji");
+    std::fs::write(
+        work.join("emoji.dst"),
+        r##"from graphics import App, scene, label, Color, Scene, Step
+
+fun draw(state: Int) -> Scene<Int> {
+    ink = Color(0.0, 0.0, 1.0)
+    scene(background = Color(1.0, 1.0, 1.0)) {
+        label("😀", 20.0, 20.0, size = 100.0, color = ink)
+        label("سلام", 20.0, 220.0, size = 100.0, color = ink)
+    }
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(state)
+}
+
+app = App(0, draw, update)
+app.start()
+"##,
+    )
+    .unwrap();
+    let Some(image) = capture(&work, "emoji.dst", 2) else {
+        return;
+    };
+    let count = |top, wanted: &dyn Fn([u8; 4]) -> bool| {
+        let mut found = 0;
+        for y in top..top + 160 {
+            for x in 0..400 {
+                found += u32::from(wanted(image.at(x, y)));
+            }
+        }
+        found
+    };
+    // A yellow face, not a blue shape.
+    let yellow = count(10, &|[r, g, b, _]| r > 200 && g > 140 && b < 120);
+    assert!(yellow > 1500, "{yellow} yellow pixels");
+    // Blue letters, in one piece: more ink than a box for each would have.
+    let blue = count(210, &|[r, g, b, _]| r < 60 && g < 60 && b > 200);
+    assert!(blue > 1000, "{blue} blue pixels");
+}
+
 #[test]
 fn the_spinning_cube_draws_2d_and_3d() {
     let work = work("cube");
@@ -552,6 +686,166 @@ App(Seen(), draw, update, width = 64, height = 64, run = [position(Msg.Located),
         std::fs::read_to_string(&asked).unwrap(),
         "position precise\nphoto library\n"
     );
+}
+
+#[test]
+fn an_app_and_a_program_record_the_microphone() {
+    // DESTRIER_MICROPHONE_CAPTURE stands for what the microphone hears: half
+    // a second of silence.
+    let work = work("microphone");
+    let mut memo = b"RIFF\xcc\xac\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+    memo.extend(b"\x44\xac\0\0\x88\x58\x01\0\x02\0\x10\0data\x88\xac\0\0");
+    memo.resize(44 + 44100, 0);
+    std::fs::write(work.join("memo.wav"), memo).unwrap();
+    std::fs::write(
+        work.join("talk.dst"),
+        "\
+from sound import record
+from time import Duration
+
+match record(Duration.of_seconds(1)) {
+    Failure(error) => print(error.message)
+    memo => print(memo.length())
+}
+",
+    )
+    .unwrap();
+    let heard = work.join("memo.wav");
+    let ran = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .args(["run", "talk.dst"])
+        .env("DESTRIER_MICROPHONE_CAPTURE", &heard)
+        .current_dir(&work)
+        .output()
+        .expect("dst runs");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "44144\n");
+
+    std::fs::write(
+        work.join("memo.dst"),
+        r##"from graphics import App, Scene, Step, Color, scene, after, record, stop_recording
+from device import Recording, RecordingError
+
+enum Msg {
+    Stop
+    Heard { heard: Recording ! RecordingError }
+}
+
+fun draw(seen: Float) -> Scene<Msg> {
+    scene(background = if seen > 0.1 { Color.hex("#00ff00") } else { Color.hex("#ff0000") }) {}
+}
+
+fun update(seen: Float, message: Msg) -> Step<Float, Msg> {
+    match message {
+        Msg.Stop => Step(seen, [stop_recording()])
+        Msg.Heard { heard } => match heard {
+            Failure(error) => panic(error.message)
+            sound => {
+                Step(sound.seconds())
+            }
+        }
+    }
+}
+
+App(0.0, draw, update, width = 64, height = 64, run = [record(Msg.Heard), after(700, Msg.Stop)]).start()
+"##,
+    )
+    .unwrap();
+    let asked = work.join("asked.txt");
+    let variables = [
+        ("DESTRIER_PHONE_CAPTURE", asked.as_path()),
+        ("DESTRIER_MICROPHONE_CAPTURE", heard.as_path()),
+    ];
+    let Some(shot) = capture_with(&work, "memo.dst", 90, &variables) else {
+        return;
+    };
+    assert!(near(shot.at(32, 32), [0, 0xff, 0], 2));
+    assert_eq!(
+        std::fs::read_to_string(&asked).unwrap(),
+        "record\nstop_recording\n"
+    );
+}
+
+#[test]
+fn an_apps_menus_are_in_the_systems_menu_bar() {
+    // DESTRIER_MENU_CAPTURE stands for a Mac's menu bar: it is told the
+    // menus, and again when they change; the window then has no bar.
+    let work = work("menus");
+    std::fs::write(
+        work.join("menus.dst"),
+        r##"from ui import App, Ui, Step, column, menu, menu_item, divider
+from ui import Key, Style, Color
+
+enum Msg {
+    New
+}
+
+fun menus(count: Int) -> List<Ui<Msg>> {
+    [
+        menu("File") {
+            menu_item("New", Msg.New, shortcut = Key.Letter("n"), shift = true)
+            divider()
+            menu_item("Close", Msg.New, enabled = count > 0)
+        },
+    ]
+}
+
+fun view(count: Int) -> Ui<Msg> {
+    background = if count == 1 { Color.hex("#00ff00") } else { Color.hex("#ff0000") }
+    column(style = Style(background = background, fill_width = true, height = 100)) {}
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    Step(count + 1)
+}
+
+App(0, view, update, menus = menus).start()
+"##,
+    )
+    .unwrap();
+    let told = work.join("told.txt");
+    let variables = [
+        ("DESTRIER_MENU_CAPTURE", told.as_path()),
+        ("DESTRIER_MENU_CHOOSES", Path::new("0/0")),
+    ];
+    let Some(shot) = capture_with(&work, "menus.dst", 3, &variables) else {
+        return;
+    };
+    assert!(near(shot.at(5, 5), [0, 0xff, 0], 2));
+    let menus = "0\tmenu\tFile\t\t\n0/0\titem\tNew\tn\ts\n0/1\tline\t\t\t\n0/2\titem\tClose\t\t";
+    assert_eq!(
+        std::fs::read_to_string(&told).unwrap(),
+        format!("{menus}d\n\n{menus}\n\n")
+    );
+}
+
+#[test]
+fn a_widgets_app_ends_when_it_quits() {
+    // It would draw for hours: `quit` is what ends it.
+    let work = work("quits");
+    std::fs::write(
+        work.join("quits.dst"),
+        r##"from ui import App, Ui, Step, text, quit, after
+
+enum Msg {
+    Done
+}
+
+fun view(count: Int) -> Ui<Msg> {
+    text("Bye")
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    Step(count, [quit()])
+}
+
+App(0, view, update, run = [after(50, Msg.Done)]).start()
+print("ended")
+"##,
+    )
+    .unwrap();
+    let start = std::time::Instant::now();
+    if capture_with(&work, "quits.dst", 1_000_000, &[]).is_some() {
+        assert!(start.elapsed().as_secs() < 60);
+    }
 }
 
 #[test]

@@ -123,6 +123,9 @@ pub fn library_effects(module: &str, name: &str) -> &'static [Effect] {
         ("files", _) => &[Effect::Files],
         ("i18n", "read_translations") => &[Effect::Files],
         ("http", "get" | "post" | "put" | "delete" | "send" | "Client") => &[Effect::Network],
+        ("http", "post_form" | "stream" | "download" | "WebSocket") => &[Effect::Network],
+        ("network", _) | ("push", "Pusher") => &[Effect::Network],
+        ("updates", _) => &[Effect::Files, Effect::Network],
         ("mail", "Mailer" | "MailSession") => &[Effect::Mail],
         ("server", "Server") => &[Effect::Network],
         ("admin", "Admin") => &[Effect::Network, Effect::Database],
@@ -327,15 +330,18 @@ pub fn parse_manifest(text: &str, base: usize) -> Result<Manifest, Vec<Diagnosti
         }
     }
     for (key, _) in table.iter() {
-        // `[bundle]` is read by `dst bundle` (src/bundle.rs).
-        if key != "package" && key != "dependencies" && key != "bundle" {
+        // `[bundle]` is read by `dst bundle` (src/bundle.rs), `[web]` when a
+        // page is built (src/offline.rs).
+        if !["package", "dependencies", "bundle", "web", "update"].contains(&key) {
             let span = table
                 .key(key)
                 .map_or(Span::at(base), |key| span_of(key.span(), base));
             problems.push(
                 Diagnostic::error(format!("`{MANIFEST}` has no section `{key}`"), span)
                     .with_label("unknown")
-                    .with_help("its sections are `[package]`, `[dependencies]` and `[bundle]`"),
+                    .with_help(
+                        "its sections are `[package]`, `[dependencies]`, `[bundle]` and `[web]`",
+                    ),
             );
         }
     }

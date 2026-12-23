@@ -1,0 +1,218 @@
+// Tables as text: CSV files, which spreadsheets and databases read and
+// write (RFC 4180).
+//
+//     from csv import parse_records
+//
+//     for person in parse_records(read_file("people.csv")!)! {
+//         print(person.get("name") ?? "")
+//     }
+//
+// A cell with a separator, a quote or a line break in it is between quotes,
+// and a quote inside it is doubled. Nothing here touches the file system.
+
+// Why a text is not a table: what is wrong, and on which line, from 1.
+class CsvError {
+    message: String
+    line: Int
+
+    fun to_string() -> String {
+        "line {self.line}: {self.message}"
+    }
+}
+
+// The rows of a table, each a list of its cells. Lines may end with "\n" or
+// "\r\n"; empty lines are left out. `separator` is what stands between two
+// cells: ";" in many European spreadsheets, "\t" in tab-separated files.
+fun parse_rows(text: String, separator: String = ",") -> List<List<String>> ! CsvError {
+    // Quotes cut the text in pieces that are, in turn, outside and inside
+    // them; nothing between two inside pieces is a doubled quote.
+    pieces = without_mark(text).split("\"")
+    if pieces.length() % 2 == 0 {
+        before = pieces.take(pieces.length() - 1).map(line_breaks).sum()
+        fail CsvError("a quote is never closed", before + 1)
+    }
+    fun read(reading: Reading, piece: String) -> Reading {
+        if !(reading.error is none) {
+            reading
+        } else if reading.inside {
+            reading.inside_quotes(piece)
+        } else {
+            reading.outside_quotes(piece, separator)
+        }
+    }
+    rows: List<List<String>> = []
+    done = pieces.fold(Reading(rows), read).end_row()
+    error = done.error ?? return done.rows
+    fail error
+}
+
+// The rows of a table whose first line names its columns, each a map from a
+// column's name to the row's cell. A row with more cells than there are
+// columns fails; one with fewer has no value for the last columns.
+fun parse_records(text: String, separator: String = ",") -> List<Map<String, String>> ! CsvError {
+    rows = parse_rows(text, separator)!
+    columns = rows.first() ?? return []
+    fun too_long(row: Pair<Int, List<String>>) -> Bool {
+        row.second.length() > columns.length()
+    }
+    wrong = rows.with_index().find(too_long)
+    wrong? {
+        cells = wrong.second.length()
+        message = "row {wrong.first + 1} has {cells} cells for {columns.length()} columns"
+        fail CsvError(message, wrong.first + 1)
+    }
+    fun record(row: List<String>) -> Map<String, String> {
+        columns.zip(row).to_map()
+    }
+    rows.skip(1).map(record)
+}
+
+// The text of a table, one line per row. Cells are put between quotes only
+// where they need them.
+fun to_csv(rows: List<List<String>>, separator: String = ",") -> String {
+    fun cell_text(cell: String) -> String {
+        special = cell.contains("\"") || cell.contains("\n") || cell.contains("\r")
+        if special || cell.contains(separator) || cell.trim() != cell {
+            "\"{cell.replace("\"", "\"\"")}\""
+        } else {
+            cell
+        }
+    }
+    fun line(row: List<String>) -> String {
+        // One empty cell alone would be an empty line, which reading skips.
+        if row == [""] {
+            "\"\"\r\n"
+        } else {
+            row.map(cell_text).join(separator) + "\r\n"
+        }
+    }
+    rows.map(line).join("")
+}
+
+// The text of a table whose first line names its columns: each record's
+// values for these columns, in this order, empty where it has none.
+fun records_to_csv(
+    columns: List<String>,
+    records: List<Map<String, String>>,
+    separator: String = ",",
+) -> String {
+    fun row(record: Map<String, String>) -> List<String> {
+        fun cell(column: String) -> String {
+            record.get(column) ?? ""
+        }
+        columns.map(cell)
+    }
+    to_csv([columns] + records.map(row), separator)
+}
+
+// What was read so far: whole rows, the cells of the row being read, the
+// cell being read, and the line it is on.
+private class Reading {
+    rows: List<List<String>>
+    cells: List<String> = []
+    cell: String = ""
+    line: Int = 1
+    // The next piece is between quotes.
+    inside: Bool = false
+    // The cell being read was between quotes.
+    quoted: Bool = false
+    // Two quotes in a row inside quotes: one quote, if the cell goes on.
+    doubled: Bool = false
+    error: CsvError? = none
+
+    fun inside_quotes(piece: String) -> Reading {
+        if self.doubled {
+            return self.with(
+                cell = "{self.cell}\"{piece}",
+                line = self.line + line_breaks(piece),
+                inside = false,
+                doubled = false,
+            )
+        }
+        if !self.cell.is_empty() || self.quoted {
+            return self.wrong(
+                "a quote in the middle of a cell: put the whole cell between quotes and double the quote",
+            )
+        }
+        self.with(
+            cell = piece,
+            line = self.line + line_breaks(piece),
+            inside = false,
+            quoted = true,
+        )
+    }
+
+    fun outside_quotes(piece: String, separator: String) -> Reading {
+        if piece.is_empty() {
+            return self.with(inside = true, doubled = self.quoted)
+        }
+        after = piece.starts_with(separator) || piece.starts_with("\n") || piece.starts_with("\r\n")
+        if self.quoted && !after {
+            return self.wrong("text after the quote that ends a cell")
+        }
+        lines = piece.split("\n")
+        first = lines.first() ?? ""
+        last = lines.last() ?? ""
+        if lines.length() == 1 {
+            return self.add_cells(first.split(separator)).with(inside = true)
+        }
+        fun cells(line: String) -> List<String> {
+            without_return(line).split(separator)
+        }
+        fun has_cells(line: String) -> Bool {
+            !line.is_empty() && line != "\r"
+        }
+        whole = self.add_cells(cells(first)).end_row()
+        between = lines.slice(1, lines.length() - 1).filter(has_cells).map(cells)
+        next = whole.with(rows = whole.rows + between, line = self.line + lines.length() - 1)
+        next.add_cells(last.split(separator)).with(inside = true)
+    }
+
+    // The cells of a line, the first going on from the cell being read.
+    fun add_cells(cells: List<String>) -> Reading {
+        last = cells.last() ?? ""
+        if cells.length() < 2 {
+            return self.with(cell = self.cell + last)
+        }
+        first = self.cell + (cells.first() ?? "")
+        self.with(
+            cells = self.cells + [first] + cells.slice(1, cells.length() - 1),
+            cell = last,
+            quoted = false,
+        )
+    }
+
+    fun end_row() -> Reading {
+        if self.cells.is_empty() && self.cell.is_empty() && !self.quoted {
+            return self
+        }
+        self.with(
+            rows = self.rows.append(self.cells.append(self.cell)),
+            cells = [],
+            cell = "",
+            quoted = false,
+        )
+    }
+
+    fun wrong(message: String) -> Reading {
+        self.with(error = CsvError(message, self.line))
+    }
+}
+
+private fun line_breaks(text: String) -> Int {
+    text.split("\n").length() - 1
+}
+
+private fun without_return(line: String) -> String {
+    if line.ends_with("\r") { line.slice(0, line.length() - 1) } else { line }
+}
+
+// Spreadsheets start a file with a mark (a byte order mark) that says it is
+// UTF-8.
+private fun without_mark(text: String) -> String {
+    if text.to_bytes().starts_with(Bytes.of(0xef, 0xbb, 0xbf)) {
+        text.slice(1, text.length())
+    } else {
+        text
+    }
+}

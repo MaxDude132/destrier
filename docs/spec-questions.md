@@ -2507,3 +2507,158 @@ Build step 5 (the thread pool) needed these.
 
 350. **`Color` is compared, printed and sorted (issue #414).** Built on 2026-12-23. `"{color}"` writes what `to_hex` does. `==` compares the four parts exactly, so two colors that print the same may differ. Colors are ordered by red, green, blue, then alpha: an order for sets and map keys, not for the eye.
     - **Test:** `graphics_color_values.dst` in `tests/cases/run`.
+
+351. **Files are copied, moved, looked at and read line by line.** Built on 2026-12-23, in `files`: `copy_file(from, to)`, `move_file(from, to)`, `file_info(path)` (its size, when it was modified, whether it is a folder), `is_folder(path)` and `read_lines(path)`.
+    - **Order:** a copy reads one path and writes another, a move writes both, so each keeps its place among the other effects on those files.
+    - **Test:** `files_moved.dst` in `tests/cases/run`.
+
+352. **A generic class's method may have type parameters of its own.** Fixed on 2026-12-23: `Box(3).map(double)` with `fun map<R>(change: (T) -> R) -> Box<R>` said that `Never` is needed. Types given to a method's call (`box.map<String>(name)`) are still not read.
+    - **Test:** `generic_methods.dst` in `tests/cases/run`.
+
+353. **List patterns, and taking a value apart.** Chosen by Maxime on 2026-12-23 ("Same patterns as match"). `[]`, `[only]`, `[first, ..rest]` and `[first, .., last]` are patterns; `Point { x, y } = point` and `[first, ..rest] = parts` bind names with them.
+    - **What always matches** may stand alone: a class's pattern, or `[..all]`. Another one (a list of a given length, an enum's variant) is an error saying to use `match`, since nothing would happen when it does not match.
+    - **A `match` on a list** must cover every length: `[]` with `[first, ..rest]` does.
+    - **Tests:** `list_patterns.dst` in `tests/cases/run` and `tests/cases/check/errors`.
+
+354. **`private` fields and methods.** Built on 2026-12-23. In a class, `private name: Type` and `private fun` mean what `private` means on a declaration: only the file that holds it sees them.
+    - **Creating an object** with a private field without a default is then for that file only; a private field with a default is left out elsewhere.
+    - **A private member does not fit a shape**: a shape would let any file read it.
+    - **Enums** have no private methods.
+    - **Tests:** `private_members.dst` in `tests/cases/run` and `tests/cases/check/errors`.
+
+355. **Totals of queries, grouped without being asked.** Decided by Maxime on 2026-12-23: "Groupings should be handled automatically. We don't write low level queries in Destrier". So there is no `group_by`. Queries have `sum`, `average`, `minimum`, `maximum` and `values` (the different values of a column), and a total asked for in a loop is read for every turn at once: the per-row rewrite of [item 160](#item-160) makes one statement with `GROUP BY`.
+    - **The loop** goes over rows, or over a list of Ints or Strings (`for country in Sale.values(Sale.country)! { ... }`). `count()` in such a loop no longer reads the rows it counts.
+    - **Not at once:** a total after `limit` or `skip`, which is an error in a loop over rows as other queries per row are. Totals of an enum's column are refused.
+    - **Without rows,** `sum` gives 0 and the others `none`.
+    - **Tests:** `sql_totals.dst` in `tests/cases/run`, on SQLite, Postgres and Redis; `totals_and_inserts_of_a_loop_are_one_statement` in `tests/sql.rs`.
+
+356. **Loops that only add rows send them together.** Built on 2026-12-23 in the same spirit, instead of a function for adding many rows (`src/sql/bulk.rs`). `for name in names { User.create(name)! }` is one insert per 1000 rows.
+    - **The outcome does not change:** when a statement of many rows fails, its rows are added one by one, so the failure is the row's own and those before it stay.
+    - **Only when nothing can tell:** the body works out values without effects, then adds the row; the loop goes over a list, a set, a map or a range. A generator may never end, so its rows are added as they come.
+    - **Not on Redis**, nor for tables with translated columns.
+    - **Tests:** `sql_insert_loops.dst` in `tests/cases/run`, on SQLite, Postgres and Redis.
+
+357. **`create_or_update`.** Built on 2026-12-23: `User.create_or_update(email, name)` takes what `create` does; the row with the same unique value gets all these values instead, those left out included (their defaults).
+    - **The unique column tells the row**, so the table must have exactly one, which is not optional. With none or several it is a compile error.
+    - **Tests:** `sql_insert_loops.dst` in `tests/cases/run`, `sql_create_or_update.dst` in `tests/cases/check/errors`.
+
+358. **Raw SQL reads window functions and `WITH RECURSIVE`.** Built on 2026-12-23: `rank() OVER (...)`, `lag`, `sum(...) OVER w` with a `WINDOW` clause, `FILTER (WHERE ...)`, and `WITH RECURSIVE team(id, name) AS (...)`.
+    - **Types:** a total over a window without a frame of its own always has a row, so it is optional only when its value is. `lag` and `lead` are optional unless given a value for a missing row.
+    - **A recursive query's columns** come from its first part, and are optional when a later part may leave them so.
+    - **Tests:** `sql_windows.dst` in `tests/cases/run`, on SQLite and Postgres.
+
+359. **Exact decimals.** Built on 2026-12-23: the `decimal` module's `Decimal`, whole digits (an `Int`, so any number of them) and how many are after the point.
+    - **Methods rather than operators** (`price.plus(tax)`), as `Duration`, `Instant` and `BigFloat` have.
+    - **Nothing rounds on its own:** `times` keeps the digits of both sides, and `divided_by` and `round` are told how many to keep, half away from zero. `round_even` is there for statistics.
+    - **`decimal("19.99")`** stops the program on a text that is not a number, for numbers written in the program; `Decimal.parse` is for the others.
+    - **JSON** holds it as text, as it does a `Uuid`.
+    - **A column** is `price: Decimal(2)`. Postgres keeps a `NUMERIC`; SQLite and Redis have only Floats, which keep 15 digits exactly, so a column holds no more on any of them, and sums and updates are put back on the column's digits. A value with too many digits after the point fails rather than being rounded unseen.
+    - **Tests:** `decimal_module.dst` and `sql_decimals.dst` in `tests/cases/run`, the latter on SQLite, Postgres and Redis.
+
+360. **Numbers and money in each language.** Built on 2026-12-23 in `i18n`: `format_number`, `format_money` and `format_percent`, and the same on a catalog. They take an `Int`, a `Float` or a `Decimal`.
+    - **CLDR's styles** for some 25 languages, English for the others; a program gives its own with `with_numbers`.
+    - **The dollar** is `$` where it is the local one and `CA$` or `US$` elsewhere, as CLDR does.
+    - **Test:** `i18n_numbers.dst` in `tests/cases/run`.
+
+361. **Time limits on any work, as library functions.** Decided by Maxime on 2026-12-23, over a new keyword: `within(Duration.of_seconds(5), work)` gives `T ! TimedOut`, and `first_of([a, b])` the result of the first to finish. Both are in the `time` module.
+    - **Past the limit** no effect of the work starts any more, and one that is running finishes behind the program. The caller goes on at once.
+    - **Each work runs on a thread of its own**, which takes part in the pool, so its statements overlap as they would anywhere. Effects are checked one by one (`destrier_limit_check`), only in programs that use these functions.
+    - **Computing is not interrupted**, and what abandoned work held is not freed, as after a panic.
+    - **In `atomic` and in pages** the work runs on the same thread, the limit looked at before each effect.
+    - **A failure as a result:** `T` may itself be able to fail (`within(limit, fetch)` with `fetch: () -> Page ! HttpError`), so the two failures are apart, one `!` each.
+    - **Test:** `within.dst` in `tests/cases/run`.
+
+362. **Files with a message, forms sent by programs, and CSV.** Built on 2026-12-23 after the ranked list of what was missing.
+    - **Mail:** `Message.attachments`, a list of `Attachment(name, content)`; `inline = true` for a picture the HTML shows as `cid:<its name>`, so there is no second name to keep in step.
+    - **HTTP:** `post_form(url, fields, files)` and `Request.form(...)`. The encoding follows from whether there are files, as in a browser.
+    - **`csv`** is a module of functions on texts: `parse_rows`, `parse_records`, `to_csv`, `records_to_csv`. Cells are texts: what a column holds is for the program to say.
+    - **`media_type(path)`** in `path` says a file's media type by its name, for both.
+    - **Tests:** `attaches_files` in `tests/mail.rs` (read back by Python's `email`), `tests/uploads.rs`, `csv_module.dst` in `tests/cases/run`.
+
+363. **Metrics and traces.** Built on 2026-12-23.
+    - **`metrics`:** `Counter`, `Gauge` and `Histogram`, told apart by name only, in Prometheus's text format. A program answers them at a path it chooses; the server counts its requests once the module is imported.
+    - **`trace`:** spans go to an OpenTelemetry collector (OTLP as JSON over HTTP), turned on and set up by the standard `OTEL_` variables alone, so no code changes between a laptop and production. Requests, `http` calls and `sql` statements are spans on their own, and `traceparent` carries the trace between services.
+    - **A span follows the work**, not the thread: the parts of a block that run on other threads are in the span the block is in.
+    - **Not done:** spans for Redis commands, mail and background jobs, and metrics or logs sent over OTLP.
+    - **Tests:** `tests/observe.rs`, with a collector of its own, and `metrics_and_spans.dst` in `tests/cases/run`.
+
+364. **Compressed answers are middleware.** Built on 2026-12-23: `compress()` in `server`, on `gzip` and `gunzip`, new in `zip`. It is chosen by the program, not on by default, because the size of a compressed answer can tell a secret it holds (the BREACH attack).
+
+365. **Dates, tabs, progress and charts as widgets.** Built on 2026-12-23.
+    - **`date_field`** is the browser's own field in a page, with its calendar and its keys; a window draws a calendar, with names and first day of the week from the app's language.
+    - **`tabs`** and **`progress`** are made of the widgets there were. The app keeps which tab is shown, as for a `choice`, and to a screen reader tabs are one.
+    - **`charts`** is a module of its own: columns, lines and rings made of widgets, so that text, tooltips and themes work as elsewhere. One axis, colors in a fixed order, values readable as a table.
+    - **A drawing without a background** now shows the page behind it on the web, as it did in a window, and `max_width` holds for a row's growing widgets in a window, as in a page.
+    - **Tests:** `ui_dates_tabs.dst` and `ui_charts.dst` in `tests/cases/run`.
+
+366. **Emoji and every script in drawn text.** Built on 2026-12-23 in `runtime/text.c`, after the ranked list of what was missing.
+    - **Written for the runtime** rather than taken from HarfBuzz, which is C++ and larger than the rest of the runtime: the bidirectional algorithm without explicit marks, GSUB, the anchors of marks in GPOS, and color glyphs (CBDT and COLR version 0).
+    - **Characters the font lacks** come from the system: its font files on Linux, Windows and Android, CoreText on macOS and iOS, the browser in a page. The app carries no larger font.
+    - **Plain text keeps its quick way**: only a text with such characters, or a font with ligatures, is shaped.
+    - **In a text field** of a window the caret, clicks, the selection and the arrow keys follow the way a line is read.
+    - **Not done:** Indic and Southeast Asian reordering where the runtime draws them, color glyphs as gradients (COLR version 1), and text cut in styled parts (`rich_text`) mixing directions across its parts.
+    - **Tests:** `graphics_text_ways.dst` in `tests/cases/run`, `emoji_and_arabic_come_from_the_system` in `tests/graphics.rs`.
+
+367. **Models move, and surfaces have normal maps.** Built on 2026-12-23 after the ranked list of what was missing.
+    - **`model(..., seconds, animation, loops)`:** the app says how long the model has been in an animation, from its own state; the runtime keeps no clock, so a scene is still a value and a test can ask for any moment. Without `seconds` a model is at rest, as before.
+    - **`model_animations(file)`** lists names and lengths.
+    - **What moves:** nodes, skins (four joints a vertex) and morph targets, with steps, straight and cubic keys. Two animations are not blended.
+    - **`Material(normal_map = ...)`**, and a glTF material's own: the map is packed under the texture in the atlas, and the shader finds which way the image runs from how it changes between pixels, so no vertex grew.
+    - **Tests:** `graphics_moving_models.dst` in `tests/cases/run`, `models_move_and_have_bumps` in `tests/graphics.rs`.
+
+368. **The debugger opens values and breakpoints take conditions** Built on 2026-12-23 after the ranked list of what was missing.
+    - **What a stop sends** is a tree of values, not one text each: 8 levels, 100 items of a collection, 5,000 values at most.
+    - **Conditions, hit counts, log messages and watches** are small expressions, written as Destrier writes them and worked out by the debugger from that tree. They never call the program's code, so watching cannot change what the program does.
+    - **Not done:** the bindings of outer frames, setting values, attaching.
+    - **Tests:** `breakpoints_take_conditions_and_values_open` in `tests/probes.rs`.
+
+369. **Benchmarks are functions marked `@benchmark`** Built on 2026-12-23.
+    - **Found and run as tests are**, by `dst bench`: each in its own process, one at a time, optimized as by `dst build`.
+    - **Setup:** a benchmark that gives a function measures that function; what comes before it runs once.
+    - **`--save` and `--compare`** keep results in a JSON file and say what changed beyond what the samples vary by.
+    - **Tests:** `benchmarks_are_measured_and_compared` in `tests/tooling.rs`.
+
+370. **`dst new`, `dst docs` and `dst repl`** Built on 2026-12-23.
+    - **`dst new`** makes a folder from one of three templates (`program`, `server`, `app`), each with a test, and never writes in a folder that is there.
+    - **`dst docs`** reads the comments right above public declarations; there is no comment syntax of its own. It writes plain pages that need no other file.
+    - **`dst repl`** compiles the whole session at each entry, with the same compiler, so that it behaves as a file does. The bindings kept run again; other statements run once. Naming something again replaces it, and an unhandled failure is shown rather than refused: only there.
+    - **Tests:** `tests/tooling.rs`.
+
+371. **Connections and packets: the `network` module** Built on 2026-12-23 after the ranked list of what was missing.
+    - **`Connection`, `Listener`, `PacketSocket`** on the systems' own sockets, with the bundled TLS for connecting. A listener does not speak TLS.
+    - **`serve(answer)`** gives each connection a thread and closes it after; a panic ends that connection only.
+    - **One target for all of it**, so everything happens in the order written: the compiler cannot tell which send a receive answers. Unlike a running HTTP request, what waits here does stop when a `within` around it is over.
+    - **Listening is for this machine only** unless the program says `host = "0.0.0.0"`.
+    - **Not done:** Unix sockets, multicast, and TLS on a listener.
+    - **Tests:** `network_sockets.dst` in `tests/cases/run`.
+
+372. **Pages without a network, and notifications to pages** Built on 2026-12-23 after the ranked list of what was missing.
+    - **`[web] offline = true`** in destrier.toml rather than an argument of `App`: it is about how the page is served, and the same program may be an app elsewhere. It keeps the page's files and the pages seen, and makes the page installable.
+    - **What `fetch` got is not kept:** the program knows what may be old, the worker does not.
+    - **Web push** is in `push` beside Apple's and Google's, with the same `Notification`, `ask_push` and `on_push`. The page passes the server's public key itself (`web_key`).
+    - **The address a token names is checked** against the browsers' own push services, as anyone can send the server a token.
+    - **Not tested:** a subscription with a real push service, which needs a browser signed in to one.
+    - **Tests:** `a_page_is_kept_for_offline` in `tests/browser.rs`, `notifications_go_to_browsers` in `tests/push.rs`.
+
+373. **The microphone** Built on 2026-12-23 after the ranked list of what was missing.
+    - **`record(done)` until `stop_recording()`** for apps and pages, answered once with the whole recording; `sound.record(length)` for programs, which wait.
+    - **Always a WAV file** (one channel, 16 bits, 44,100 a second), as `play` reads it on every platform; browsers' own formats differ and are decoded first.
+    - **`microphone_reason` in `[bundle]`** gives the sentence iOS and macOS show and Android's permission; without it the app does not ask.
+    - **Left out:** the level while recording, choosing the microphone, hearing it piece by piece.
+    - **Tests:** `an_app_and_a_program_record_the_microphone` in `tests/graphics.rs`, `a_widgets_page_hears_the_microphone` in `tests/browser.rs`, `tests/cases/run/graphics_device.dst`. Recording with SDL3's own test devices and with Chromium's was checked by hand; a phone's microphone was not.
+
+374. **An app's menu bar** Built on 2026-12-23 after the ranked list of what was missing.
+    - **`App.menus` is a function giving the `menu` widgets there already were**, rather than a second kind of menu: what is learned for one holds for the other, and the bar can be drawn wherever the system has none.
+    - **The system's own bar on a Mac only.** On Windows and Linux the bar is drawn in the window, in the app's theme, as most apps there do now.
+    - **`menu_item(shortcut = Key.Letter("s"), shift = true)`** works while its menu is closed, in any menu; `checked` ticks an item.
+    - **Left out:** a menu under an icon beside the system's clock (tray), and changing the app's own menu on a Mac (About, Hide, Quit).
+    - **Tests:** `tests/cases/run/ui_menus.dst`, `an_apps_menus_are_in_the_systems_menu_bar` in `tests/graphics.rs`, `a_pages_menu_shortcuts_click_their_items` in `tests/browser.rs`. The Mac's own bar was not looked at: no test here runs on one with a screen.
+
+375. **Apps that update themselves (`updates`)** The last of the missing platform features (my calls, easily changed):
+    - **`[update]` in destrier.toml** holds `url`, a folder of files on the developer's site, and `key`, the public key updates are signed for. `dst bundle` writes them into the app with its version and platform, as `update.json` (beside the program, or in `Contents/Resources` on macOS). A program outside such a bundle has no updates.
+    - **In the app:** `check() -> Update? ! UpdateError`, `install(update)` and `restart()`, plain functions an app gives to `work`. No window of ours: the app says it in its own words. Nothing is checked unless the app asks. `quit()`, which only `graphics` had, is now a command of `ui` too, so that a widgets app can end and start again.
+    - **Trust is the signature, not the site:** `<platform>.json` holds the newest version, its archive's name and SHA-256 as one text, signed with ES256 (the keys web push uses, so no new dependency). A version that is not newer is never offered, so a site cannot hand out an old signed one. Names that lead outside the app (`..`, absolute, `\\`, `:`) are refused.
+    - **Replacing:** the new files are written beside the old ones, on the same disk, then swapped by renaming: the whole `Contents` on macOS, so that the app's own signature stays whole; file by file on Linux and Windows, put back when one fails. A running program can be renamed on all three; Windows deletes the old one only once it ended, so the next `check` does. A file the new version no longer has stays on Linux and Windows, since the folder may hold the user's.
+    - **`restart()`** leaves a child that waits for the program to end, then starts it (`open -n` for an `.app`); on Windows the new one starts at once. It does not end the app: that is `quit()`.
+    - **`pack(bundle, private_key)`** is a function, not a `dst` option: signing for the system (`codesign`, `signtool`) comes between `dst bundle` and it, and a release script already says how.
+    - **Left out:** differences between versions (the whole app is downloaded), channels (use another `url`), installers of the system (`.msi`, `.deb`: their own tools update them).

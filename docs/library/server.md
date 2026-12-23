@@ -4,7 +4,7 @@
 
 `from server import Every, Daily, Weekly, Monthly, FailedJob`
 
-`from server import SignIn, SignOut, SignedIn, Bearer, Basic, sessions, memory_store, SessionStore, cors, rate_limit, security_headers, client_address`
+`from server import SignIn, SignOut, SignedIn, Bearer, Basic, sessions, memory_store, SessionStore, cors, rate_limit, security_headers, compress, client_address`
 
 The `server` module builds web APIs in the style of FastAPI: a handler is an ordinary function, annotated with its method and path; its parameters say what it reads from the request, and its return type says what it answers. The compiler gathers the routes, writes the code that reads and checks each request, and describes the API in an OpenAPI document. The server itself is native, built into `dst`: HTTP/1.1, HTTPS, static files, streamed answers and websockets.
 
@@ -712,6 +712,8 @@ for _ in 1..=3 {
 200 0
 429 0
 ```
+
+**`compress(minimum = 1024)`** compresses answers with gzip for the clients that take it, as every browser does. Only text, JSON and the like, of at least `minimum` bytes; pictures and archives already are compressed, streamed answers are left as they are, and files the server serves itself have their own compression. Put it first in the list, so that it sees what the others answered. Leave it out where an answer holds a secret beside text a stranger can choose: the compressed size could tell the secret.
 
 **`security_headers(...)`** adds the headers that make browsers safer with the app's pages, unless the answer already has them: `x-content-type-options: nosniff`, `x-frame-options` (`frame = "DENY"`, or `"SAMEORIGIN"`), `referrer-policy` (`referrer = "strict-origin-when-cross-origin"`), `cross-origin-opener-policy: same-origin`, `content-security-policy` (`content_security_policy = "default-src 'self'"`, or `""` for none; never on `/docs`, which loads Swagger UI from a CDN; the default one is left out of files, because it would keep a page's WebAssembly program from starting: give one with `script-src 'self' 'wasm-unsafe-eval'` to have it there), and over HTTPS, `strict-transport-security` for `strict_transport` (365 days).
 

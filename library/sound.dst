@@ -19,6 +19,8 @@
 // page make sound only after the person clicks or presses a key: sounds
 // started before that wait for it.
 
+from time import Duration
+
 // What sound is to an app (see `sound_role`).
 enum SoundRole {
     // It goes with the rest, as in most games: an iPhone whose ring switch
@@ -379,6 +381,25 @@ fun ready() -> Unit ! SoundError {
     if !problem.is_empty() {
         fail SoundError(problem)
     }
+}
+
+// Hears the microphone for `length`, and gives what it heard as the bytes
+// of a WAV file (one channel, 16 bits, 44,100 samples a second), to
+// `play`, save or send. Fails when there is no microphone, or the system
+// does not let the program use it. For programs: an app or a page, which
+// must go on meanwhile, uses the `record` command of `ui` or `graphics`.
+//
+//     memo = record(Duration.of_seconds(5))!
+//     write_file("memo.wav", memo)!
+fun record(length: Duration) -> Bytes ! SoundError {
+    heard = sound_record(length.nanoseconds.to_float() / 1000000000.0)
+    if !heard.starts_with("RIFF".to_bytes()) {
+        match heard.to_text() {
+            Failure(_) => fail SoundError("the microphone gave no sound")
+            problem => fail SoundError(problem)
+        }
+    }
+    heard
 }
 
 // ----- Tones -----------------------------------------------------------------

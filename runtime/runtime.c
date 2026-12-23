@@ -171,6 +171,10 @@ static inline void serial_thread_end(void) {
     serial_live = 0;
 }
 
+// Set once `within` or `first_of` left some work behind (see "Limits on
+// work" below): what it holds is not a leak.
+static _Atomic bool limit_left;
+
 static int64_t live_total(void) {
     int64_t total = atomic_load(&serial_live_total);
     for (int index = 0; index < MAXIMUM_THREADS; index++) {
@@ -447,32 +451,39 @@ static atomic_int_fast64_t expect_failures;
 #else
 #define DESTRIER_BREW(name) ""
 #endif
-// The folders beside the program where the libraries it loads may be (the
-// graphics and sound parts), separated by `:`, appended to `folders`: its
-// own folder, and on macOS also the `Frameworks` folder of its app bundle,
-// then Homebrew's.
-__attribute__((unused)) static void program_library_folders(char *folders, size_t size) {
-    char own[4096] = "";
+// The path of the program that runs, with `/` between folders, into `own`;
+// empty when the system does not say.
+__attribute__((unused)) static void program_path(char *own, size_t size) {
+    own[0] = '\0';
 #if defined(DESTRIER_WINDOWS)
-    DWORD length = GetModuleFileNameA(NULL, own, sizeof own);
-    own[length < sizeof own ? length : 0] = '\0';
+    DWORD length = GetModuleFileNameA(NULL, own, (DWORD)size);
+    own[length < (DWORD)size ? length : 0] = '\0';
     for (char *at = own; *at != '\0'; at++) {
         if (*at == '\\') {
             *at = '/';
         }
     }
 #elif defined(__linux__)
-    ssize_t length = readlink("/proc/self/exe", own, sizeof own - 1);
+    ssize_t length = readlink("/proc/self/exe", own, size - 1);
     own[length > 0 ? length : 0] = '\0';
 #elif defined(__APPLE__)
-    uint32_t length = sizeof own;
+    uint32_t length = (uint32_t)size;
     char found[4096];
     if (_NSGetExecutablePath(own, &length) != 0 || realpath(own, found) == NULL) {
         own[0] = '\0';
     } else {
-        snprintf(own, sizeof own, "%s", found);
+        snprintf(own, size, "%s", found);
     }
 #endif
+}
+
+// The folders beside the program where the libraries it loads may be (the
+// graphics and sound parts), separated by `:`, appended to `folders`: its
+// own folder, and on macOS also the `Frameworks` folder of its app bundle,
+// then Homebrew's.
+__attribute__((unused)) static void program_library_folders(char *folders, size_t size) {
+    char own[4096];
+    program_path(own, sizeof own);
     char *slash = strrchr(own, '/');
     if (slash == NULL) {
         return;
@@ -511,7 +522,7 @@ int32_t destrier_finish(void) {
     sound_clear();
 #endif
     int64_t live = live_total();
-    if (getenv("DESTRIER_CHECK_LEAKS") != NULL && live != 0) {
+    if (getenv("DESTRIER_CHECK_LEAKS") != NULL && live != 0 && !atomic_load(&limit_left)) {
         fprintf(stderr, "leak: %" PRId64 " objects were never freed\n", live);
         return 3;
     }
@@ -619,6 +630,64 @@ _Noreturn void destrier_panic_text(const char *message) {
 
 _Noreturn void destrier_panic(String *message) {
     destrier_panic_text(message->bytes);
+}
+
+// ----- Limits on work ----------------------------------------------------------
+//
+// `within` and `first_of` (time.dst) run functions whose result may come too
+// late to matter: past the time limit, or once another one finished first.
+// Each runs under a `Limit`, which the nodes of its blocks run under too,
+// wherever they run. Once the limit is over, no effect starts any more: the
+// compiler puts `destrier_limit_check` before each one, and the check leaves
+// the work the way a panic does, with this mark as its message. See
+// `destrier_first_finished`.
+#define LIMIT_MARK "\x1b" "over"
+
+typedef struct Limit {
+    struct Limit *outer;
+    _Atomic int32_t holders;
+    _Atomic bool over;
+    // For work that runs on the thread that waits for it: when it is over
+    // (`now()`), or INT64_MAX.
+    int64_t deadline;
+} Limit;
+
+static _Thread_local Limit *current_limit;
+// Where a thread is in the trace of a request (observe.c), or NULL. The
+// nodes of a block take it over from the thread that reached the block.
+#ifdef DESTRIER_OBSERVE
+typedef struct TraceContext {
+    unsigned char trace[16];
+    unsigned char span[8];
+    bool kept;
+    // Where the server is told the route of the request it answers.
+    char *route;
+} TraceContext;
+static bool trace_on;
+static _Thread_local TraceContext *trace_current;
+#endif
+static int64_t now(void);
+
+static bool is_limit(const char *message) {
+    return message != NULL && strcmp(message, LIMIT_MARK) == 0;
+}
+
+static bool limit_over(const Limit *limit) {
+    for (; limit != NULL; limit = limit->outer) {
+        if (atomic_load_explicit(&limit->over, memory_order_acquire) ||
+            (limit->deadline != INT64_MAX && now() >= limit->deadline)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void destrier_limit_check(void) {
+#ifndef DESTRIER_WEB
+    if (current_limit != NULL && limit_over(current_limit)) {
+        raise_panic(copy_text(LIMIT_MARK));
+    }
+#endif
 }
 
 String *destrier_int_to_string(int64_t word);
@@ -2854,6 +2923,16 @@ static void mail_group_done(Group *group, Group *parent, bool committed) {
     (void)committed;
 }
 #endif
+// Metrics changed inside a group count once it commits (observe.c).
+#ifdef DESTRIER_OBSERVE
+static void metric_group_done(Group *group, Group *parent, bool committed);
+#else
+static void metric_group_done(Group *group, Group *parent, bool committed) {
+    (void)group;
+    (void)parent;
+    (void)committed;
+}
+#endif
 // Programs that reach Redis are built with redis.c, where writes to Redis
 // keys inside a group are held and sent when the outermost group commits.
 #ifdef DESTRIER_REDIS
@@ -2940,6 +3019,8 @@ typedef struct With {
     char *frame;  // about where the `with` is on its thread's stack
     void (*close)(void *value);
     bool closing;  // by the code of the `with` itself
+    // The limit the block runs under: closing is not held to it.
+    Limit *limit;
     _Alignas(16) char value[];
 } With;
 
@@ -2977,10 +3058,12 @@ static void with_unlink(With *entry) {
 // changes nothing.
 static void with_run_close(With *entry) {
     Group *group = current_group;
+    Limit *limit = current_limit;
     Boundary here;
     here.outer = boundary;
     here.stays = stays_here;
     current_group = NULL;
+    current_limit = NULL;
     if (sigsetjmp(here.jump, 0) == 0) {
         boundary = &here;
         entry->close(entry->value);
@@ -2990,6 +3073,7 @@ static void with_run_close(With *entry) {
     }
     boundary = here.outer;
     current_group = group;
+    current_limit = limit;
     free(entry);
 }
 
@@ -3202,6 +3286,8 @@ void destrier_with_closing(void *opened) {
     bool taken = atomic_load(&with_leaving) && !with_leaver;
     if (!taken) {
         entry->closing = true;
+        entry->limit = current_limit;
+        current_limit = NULL;
     }
     pthread_mutex_unlock(&with_lock);
     if (taken) {
@@ -3211,6 +3297,7 @@ void destrier_with_closing(void *opened) {
 
 void destrier_with_closed(void *opened) {
     With *entry = opened;
+    current_limit = entry->limit;
     pthread_mutex_lock(&with_lock);
     with_unlink(entry);
     pthread_cond_broadcast(&with_changed);
@@ -3581,6 +3668,7 @@ static void atomic_put_in_place(Group *group) {
     store_group_done(group, parent);
     server_group_done(group, parent, true);
     mail_group_done(group, parent, true);
+    metric_group_done(group, parent, true);
     redis_group_done(group, parent, true);
     if (parent == NULL) {
         server_turn_done();
@@ -3599,6 +3687,7 @@ void destrier_atomic_abort(void) {
     current_group = group->parent;
     server_group_done(group, group->parent, false);
     mail_group_done(group, group->parent, false);
+    metric_group_done(group, group->parent, false);
     redis_group_done(group, group->parent, false);
     if (group->parent == NULL) {
         server_turn_done();
@@ -3969,6 +4058,14 @@ static void log_line(int output, const char *path, const char *format, int level
                 (strcmp(format, "text") != 0 && !terminal);
     // Colors only on a terminal, and not when NO_COLOR is set.
     bool color = terminal && !log_colors_off();
+    char trace[33] = "";
+#ifdef DESTRIER_OBSERVE
+    if (trace_on && trace_current != NULL) {
+        for (int index = 0; index < 16; index++) {
+            snprintf(trace + index * 2, 3, "%02x", trace_current->trace[index]);
+        }
+    }
+#endif
     LogText text;
     log_text_start(&text);
     if (json) {
@@ -3992,6 +4089,11 @@ static void log_line(int output, const char *path, const char *format, int level
             } else {
                 log_add_json(&text, fields[index].value);
             }
+        }
+        if (trace[0] != '\0') {
+            log_add_text(&text, ",\"trace_id\":\"");
+            log_add_text(&text, trace);
+            log_add(&text, "\"", 1);
         }
         log_add(&text, "}\n", 2);
     } else {
@@ -4023,6 +4125,10 @@ static void log_line(int output, const char *path, const char *format, int level
             log_add_text(&text, fields[index].name);
             log_add_text(&text, color ? "=\033[0m" : "=");
             log_add_value(&text, fields[index].value);
+        }
+        if (trace[0] != '\0') {
+            log_add_text(&text, color ? " \033[2mtrace_id=\033[0m" : " trace_id=");
+            log_add_text(&text, trace);
         }
         log_add(&text, "\n", 1);
     }
@@ -4482,6 +4588,188 @@ String *destrier_delete_file(String *path) {
     return NULL;
 }
 
+// What `file_info` tells: "size nanoseconds f" (or "d" for a folder), the
+// nanoseconds since 1970 of the last change; NULL with `*error` set when
+// there is no such file.
+String *destrier_file_facts(String *path, String **error) {
+    const char *opened = path->bytes;
+    Staged *staged = staged_file(path->bytes);
+    if (staged != NULL && staged->deleted) {
+        *error = string_from_c(strerror(ENOENT));
+        return NULL;
+    }
+    if (staged != NULL) {
+        opened = staged->temporary;
+    }
+    struct stat information;
+    if (stat(opened, &information) != 0) {
+        *error = string_from_c(strerror(errno));
+        return NULL;
+    }
+    bool folder = S_ISDIR(information.st_mode);
+#if defined(__APPLE__)
+    int64_t fraction = information.st_mtimespec.tv_nsec;
+#elif defined(DESTRIER_WINDOWS)
+    int64_t fraction = 0;
+#else
+    int64_t fraction = information.st_mtim.tv_nsec;
+#endif
+    char text[96];
+    snprintf(text, sizeof text, "%lld %lld %c", folder ? 0LL : (long long)information.st_size,
+             (long long)information.st_mtime * 1000000000LL + (long long)fraction,
+             folder ? 'd' : 'f');
+    return string_from_c(text);
+}
+
+// At most `count` bytes of a file from byte `start` on, fewer at its end;
+// NULL with `*error` set when it cannot be read.
+int64_t destrier_int_clamp(int64_t word);
+
+String *destrier_file_part(String *path, int64_t start, int64_t count, String **error) {
+    int64_t from = destrier_int_clamp(start);
+    int64_t most = destrier_int_clamp(count);
+    const char *opened = path->bytes;
+    Staged *staged = staged_file(path->bytes);
+    if (staged != NULL && staged->deleted) {
+        *error = string_from_c(strerror(ENOENT));
+        return NULL;
+    }
+    if (staged != NULL) {
+        opened = staged->temporary;
+    }
+    FILE *file = fopen(opened, "rb");
+    if (file == NULL) {
+        *error = string_from_c(strerror(errno));
+        return NULL;
+    }
+    setvbuf(file, NULL, _IONBF, 0);
+#ifdef DESTRIER_WINDOWS
+    int moved = _fseeki64(file, from, SEEK_SET);
+#else
+    int moved = fseeko(file, (off_t)from, SEEK_SET);
+#endif
+    char *bytes = allocate_bytes((size_t)most + 1);
+    size_t length = moved == 0 ? fread(bytes, 1, (size_t)most, file) : 0;
+    bool failed = moved != 0 || ferror(file) != 0;
+    int saved = errno;
+    fclose(file);
+    String *part = NULL;
+    if (failed) {
+        *error = string_from_c(strerror(saved));
+    } else {
+        part = destrier_string_new(bytes, (int64_t)length);
+    }
+    free(bytes);
+    return part;
+}
+
+// Whether two paths lead to one file.
+static bool same_file(const char *path, const char *other) {
+    char *first = normalized_path(path);
+    char *second = normalized_path(other);
+    bool same = strcmp(first, second) == 0;
+    free(first);
+    free(second);
+#ifndef DESTRIER_WINDOWS
+    struct stat one;
+    struct stat two;
+    same = same || (stat(path, &one) == 0 && stat(other, &two) == 0 && one.st_dev == two.st_dev &&
+                    one.st_ino == two.st_ino);
+#endif
+    return same;
+}
+
+// NULL on success, or an error message. Copies a file a piece at a time,
+// with its permissions; a file already at `to` is replaced.
+String *destrier_copy_file(String *path, String *to) {
+    if (current_group != NULL) {
+        // The copy is staged as any write is.
+        String *error = NULL;
+        String *contents = destrier_read_bytes(path, &error);
+        if (contents == NULL) {
+            return error;
+        }
+        error = destrier_write_file(to, contents);
+        destrier_release(contents);
+        return error;
+    }
+    struct stat information;
+    if (stat(path->bytes, &information) != 0) {
+        return string_from_c(strerror(errno));
+    }
+    if (S_ISDIR(information.st_mode)) {
+        return string_from_c(strerror(EISDIR));
+    }
+    if (same_file(path->bytes, to->bytes)) {
+        return NULL;
+    }
+    FILE *from = fopen(path->bytes, "rb");
+    if (from == NULL) {
+        return string_from_c(strerror(errno));
+    }
+    FILE *file = fopen(to->bytes, "wb");
+    if (file == NULL) {
+        int saved = errno;
+        fclose(from);
+        return string_from_c(strerror(saved));
+    }
+    enum { PIECE = 1 << 16 };
+    char *piece = allocate_bytes(PIECE);
+    size_t length;
+    int problem = 0;
+    while (problem == 0 && (length = fread(piece, 1, PIECE, from)) > 0) {
+        if (fwrite(piece, 1, length, file) != length) {
+            problem = errno != 0 ? errno : EIO;
+        }
+    }
+    if (problem == 0 && ferror(from)) {
+        problem = errno != 0 ? errno : EIO;
+    }
+    free(piece);
+    fclose(from);
+    if (fclose(file) != 0 && problem == 0) {
+        problem = errno;
+    }
+#if !defined(DESTRIER_WINDOWS) && !defined(DESTRIER_WEB)
+    if (problem == 0) {
+        chmod(to->bytes, information.st_mode & 0777);
+    }
+#endif
+    return problem == 0 ? NULL : string_from_c(strerror(problem));
+}
+
+// NULL on success, or an error message. Moves (or renames) a file or a
+// folder; a file already at `to` is replaced.
+String *destrier_move_file(String *path, String *to) {
+    if (current_group != NULL) {
+        struct stat information;
+        if (staged_file(path->bytes) == NULL && stat(path->bytes, &information) == 0 &&
+            S_ISDIR(information.st_mode)) {
+            return string_from_c("a folder cannot be moved inside an atomic block");
+        }
+        char *first = normalized_path(path->bytes);
+        char *second = normalized_path(to->bytes);
+        bool same = strcmp(first, second) == 0;
+        free(first);
+        free(second);
+        String *error = NULL;
+        if (same) {
+            return destrier_file_exists(path) ? NULL : string_from_c(strerror(ENOENT));
+        }
+        error = destrier_copy_file(path, to);
+        return error != NULL ? error : destrier_delete_file(path);
+    }
+    if (rename(path->bytes, to->bytes) == 0) {
+        return NULL;
+    }
+    if (errno != EXDEV) {
+        return string_from_c(strerror(errno));
+    }
+    // To another disk: copied, then deleted.
+    String *error = destrier_copy_file(path, to);
+    return error != NULL ? error : destrier_delete_file(path);
+}
+
 // NULL on success, or an error message. Creates the missing folders on the
 // way, like `mkdir -p`; a folder that is already there is fine.
 String *destrier_create_folder(String *path) {
@@ -4492,6 +4780,12 @@ String *destrier_create_folder(String *path) {
             continue;
         }
         char saved = copy[index];
+#ifdef DESTRIER_WINDOWS
+        // A drive (`C:`) is there, and Windows refuses to make it.
+        if (index == 2 && copy[1] == ':') {
+            continue;
+        }
+#endif
         copy[index] = '\0';
         if (mkdir(copy, 0777) == 0) {
             if (current_group != NULL) {
@@ -4771,6 +5065,7 @@ typedef struct Closure {
     void *code;
 } Closure;
 
+typedef void (*Adapter0)(Closure *function, void *result);
 typedef void (*Adapter1)(Closure *function, void *argument, void *result);
 typedef void (*Adapter2)(Closure *function, void *first, void *second, void *result);
 // The calls of a `map` or `filter` over a named function, compiled as one
@@ -6871,6 +7166,19 @@ void destrier_pause(int64_t word) {
     if (nanoseconds <= 0) {
         return;
     }
+    // Under a limit, looks now and then whether it is over.
+    while (current_limit != NULL && nanoseconds > 0) {
+        int64_t part = nanoseconds < 5000000 ? nanoseconds : 5000000;
+        int64_t started = now();
+        struct timespec moment = {0, part};
+        nanosleep(&moment, NULL);
+        int64_t passed = now() - started;
+        nanoseconds = passed >= nanoseconds ? 0 : nanoseconds - passed;
+        destrier_limit_check();
+    }
+    if (nanoseconds <= 0) {
+        return;
+    }
     struct timespec wait = {nanoseconds / 1000000000, nanoseconds % 1000000000};
     while (nanosleep(&wait, &wait) != 0 && errno == EINTR) {
     }
@@ -8673,6 +8981,14 @@ static size_t http_header(char *bytes, size_t size, size_t count, void *data) {
 // the reason in `error`.
 static String *http_exchange(Curl *handle, String *method, String *url, String *headers,
                              String *body, int64_t timeout_word, String **error);
+// The request itself; `http_exchange` is this, or puts it in a span of the
+// trace first (observe.c).
+#ifdef DESTRIER_OBSERVE
+static String *http_exchange_plain(Curl *handle, String *method, String *url, String *headers,
+                                   String *body, int64_t timeout_word, String **error);
+#else
+#define http_exchange_plain http_exchange
+#endif
 
 // The headers a page rendered for a request passes on to its own server:
 // DESTRIER_PAGE_HEADERS for one render, or the request's when the page
@@ -8908,8 +9224,8 @@ static CurlList *http_setup(Curl *handle, String *method, String *url, String *h
     return list;
 }
 
-static String *http_exchange(Curl *handle, String *method, String *url, String *headers,
-                             String *body, int64_t timeout_word, String **error) {
+static String *http_exchange_plain(Curl *handle, String *method, String *url, String *headers,
+                                   String *body, int64_t timeout_word, String **error) {
     char problem[256] = "";
     Buffer received = {0}, head = {0};
     CurlList *list = http_setup(handle, method, url, headers, body, problem);
@@ -12339,6 +12655,8 @@ typedef struct PieceLinesIterator {
     Iterator iterator;
     Iterator *source;
     Buffer partial;
+    size_t taken;     // bytes of `partial` already given as lines
+    size_t searched;  // bytes after those known to hold no line break
     String *failure;
     bool ended;
 } PieceLinesIterator;
@@ -12357,17 +12675,21 @@ static void piece_lines_iterator_drop(Object *object) {
 static bool piece_lines_next(Iterator *iterator, void *out) {
     PieceLinesIterator *lines = (PieceLinesIterator *)iterator;
     for (;;) {
-        char *bytes = lines->partial.bytes;
-        char *end = bytes == NULL ? NULL : memchr(bytes, '\n', lines->partial.length);
-        if (end != NULL || (lines->ended && lines->partial.length > 0)) {
-            size_t taken = end != NULL ? (size_t)(end - bytes) + 1 : lines->partial.length;
+        char *bytes = lines->partial.bytes == NULL ? NULL : lines->partial.bytes + lines->taken;
+        size_t length = lines->partial.length - lines->taken;
+        char *end = length == lines->searched
+                        ? NULL
+                        : memchr(bytes + lines->searched, '\n', length - lines->searched);
+        lines->searched = end != NULL ? 0 : length;
+        if (end != NULL || (lines->ended && length > 0)) {
+            size_t taken = end != NULL ? (size_t)(end - bytes) + 1 : length;
             size_t kept = end != NULL ? (size_t)(end - bytes) : taken;
             if (kept > 0 && bytes[kept - 1] == '\r') {
                 kept--;
             }
             String *line = http_piece('d', bytes, kept);
-            memmove(bytes, bytes + taken, lines->partial.length - taken);
-            lines->partial.length -= taken;
+            lines->taken += taken;
+            lines->searched = 0;
             memcpy(out, &line, sizeof line);
             return true;
         }
@@ -12379,6 +12701,11 @@ static bool piece_lines_next(Iterator *iterator, void *out) {
                 return true;
             }
             return false;
+        }
+        if (lines->taken > 0) {
+            memmove(lines->partial.bytes, bytes, length);
+            lines->partial.length = length;
+            lines->taken = 0;
         }
         String *piece = NULL;
         if (!destrier_iterator_next(lines->source, &piece)) {
@@ -12495,6 +12822,10 @@ struct Block {
     void *frame;
     bool parallel;
     int64_t depth;               // `stack_depth` where the block was run
+    Limit *limit;                // the limit its nodes run under, or NULL
+#ifdef DESTRIER_OBSERVE
+    TraceContext *trace;  // the span they are in, or NULL
+#endif
     int32_t owner;               // the thread waiting for the block
     _Atomic int32_t remaining;   // nodes not finished yet (see `finish_node`)
     _Atomic int32_t exit_index;  // the earliest node that left, or INT32_MAX
@@ -12538,7 +12869,11 @@ static int thread_count = 1;
 // which runs the graphics module's window and its splits (issue #277). A
 // thread with a slot of its own is woken alone: two threads that shared one
 // parker took each other's wake-ups and slept for good.
-static int slot_count = 1;
+static _Atomic int slot_count = 1;
+// Past those, slots for threads that run the work of `within` and
+// `first_of` (`destrier_first_finished`), looked at only once one is used.
+#define MOST_GUESTS 32
+static int first_guest = 1;
 static Queue *queues;
 static Parker *parkers;
 static _Alignas(CACHE_LINE) _Atomic int64_t queued;
@@ -12807,12 +13142,31 @@ static void finish_node(Block *block) {
     }
 }
 
+// The function leaves through this node, unless one written earlier does.
+static void leave_node(Block *block, int32_t node) {
+    int32_t earliest = atomic_load(&block->exit_index);
+    while (node < earliest &&
+           !atomic_compare_exchange_weak(&block->exit_index, &earliest, node)) {
+    }
+}
+
 static void run_node(Block *block, int32_t node) {
     int8_t status;
     if (atomic_load(&block->exit_index) < node) {
         // Written after an exit that already happened: cancelled.
         status = NODE_SKIPPED;
+    } else if (block->limit != NULL && limit_over(block->limit)) {
+        // Nobody waits for it any more.
+        status = NODE_PANICKED;
+        block->panic_messages[node] = copy_text(LIMIT_MARK);
+        leave_node(block, node);
     } else {
+        Limit *outer_limit = current_limit;
+        current_limit = block->limit;
+#ifdef DESTRIER_OBSERVE
+        TraceContext *outer_trace = trace_current;
+        trace_current = block->trace;
+#endif
         if (node_depth++ == 0 && statistics) {
             become_busy();
         }
@@ -12851,11 +13205,12 @@ static void run_node(Block *block, int32_t node) {
         if (--node_depth == 0 && statistics) {
             atomic_fetch_sub(&busy_threads, 1);
         }
+        current_limit = outer_limit;
+#ifdef DESTRIER_OBSERVE
+        trace_current = outer_trace;
+#endif
         if (status != NODE_DONE) {
-            int32_t earliest = atomic_load(&block->exit_index);
-            while (node < earliest &&
-                   !atomic_compare_exchange_weak(&block->exit_index, &earliest, node)) {
-            }
+            leave_node(block, node);
         }
     }
     block->status[node] = status;
@@ -13026,10 +13381,10 @@ static void start_pool(void) {
         count = 1;
     }
     // One slot is kept for the main thread.
-    if (count > MAXIMUM_THREADS - 1) {
-        count = MAXIMUM_THREADS - 1;
+    if (count > MAXIMUM_THREADS - 1 - MOST_GUESTS) {
+        count = MAXIMUM_THREADS - 1 - MOST_GUESTS;
     }
-    long slots = count + 1;
+    long slots = count + 1 + MOST_GUESTS;
     queues = aligned_alloc(CACHE_LINE, (size_t)slots * sizeof(Queue));
     parkers = aligned_alloc(CACHE_LINE, (size_t)slots * sizeof(Parker));
     if (queues == NULL || parkers == NULL) {
@@ -13043,7 +13398,8 @@ static void start_pool(void) {
         pthread_cond_init(&parkers[index].condition, NULL);
     }
     thread_count = (int)count;
-    slot_count = (int)slots;
+    slot_count = (int)count + 1;
+    first_guest = (int)count + 1;
     // Every worker starts idle (and counted).
     atomic_store(&destrier_idle_threads, (int32_t)count - 1);
     pthread_attr_t attributes;
@@ -13076,7 +13432,7 @@ static inline void ensure_pool(void) {
 // whose slot it shared before.
 static void pool_main_slot(void) {
     ensure_pool();
-    thread_index = slot_count - 1;
+    thread_index = first_guest - 1;
 }
 #endif
 
@@ -13441,6 +13797,10 @@ static int32_t run_on_pool(const BlockInfo *info, void *frame) {
     block.parallel = true;
     block.depth = stack_depth();
     block.owner = thread_index;
+    block.limit = current_limit;
+#ifdef DESTRIER_OBSERVE
+    block.trace = trace_current;
+#endif
     atomic_init(&block.exit_index, INT32_MAX);
     atomic_init(&block.remaining, count);
     atomic_init(&block.work, 0);
@@ -13515,6 +13875,391 @@ static int32_t run_on_pool(const BlockInfo *info, void *frame) {
         raise_panic(raised);
     }
     return winner == INT32_MAX ? -1 : winner;
+}
+
+// ----- The first of several to finish -------------------------------------------
+//
+// `destrier_first_finished` runs each function of a list on a thread of its
+// own, waits for the first to finish or for the time limit, and gives a list
+// of that one result, or an empty one past the limit. It never waits for the
+// others: what an effect already started does goes on behind the program, on
+// its thread, which ends once that effect is done. Such a thread has a slot
+// of the pool while one is free, so that the blocks of its work use the pool;
+// without one (or for a server's handler), they run in order.
+//
+// Inside `atomic`, effects belong to the group of the thread that opened it.
+// There the functions run on that thread, one after the other until one
+// finishes, and the limit is looked at before each effect. A page has one
+// thread, and does the same.
+
+typedef struct Race {
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    int32_t holders;    // threads and the caller, under `lock`
+    bool wanted;        // the caller still waits
+    bool finished;
+    List *result;       // of the one that finished, or NULL when it panicked
+    char *panic;
+    const TypeInfo *info;
+} Race;
+
+typedef struct Racer {
+    Race *race;
+    Closure *work;
+    Adapter0 adapter;
+    Limit *limit;
+    int slot;     // of the pool, or 0
+    bool serial;  // its blocks run in order
+#ifdef DESTRIER_OBSERVE
+    // A copy: the work may outlive the span it was started in.
+    TraceContext trace;
+    bool traced;
+#endif
+} Racer;
+
+static pthread_mutex_t guest_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool guest_used[MOST_GUESTS];
+
+static Limit *limit_begin(Limit *outer) {
+    Limit *limit = allocate_bytes(sizeof(Limit));
+    limit->outer = outer;
+    atomic_init(&limit->holders, 1);
+    atomic_init(&limit->over, false);
+    limit->deadline = INT64_MAX;
+    if (outer != NULL) {
+        atomic_fetch_add(&outer->holders, 1);
+    }
+    return limit;
+}
+
+static void limit_end(Limit *limit) {
+    while (limit != NULL && atomic_fetch_sub(&limit->holders, 1) == 1) {
+        Limit *outer = limit->outer;
+        free(limit);
+        limit = outer;
+    }
+}
+
+// Runs `work` under `limit`: a list of its result, or NULL with the message
+// it left with in `panic`.
+static List *limit_run(Closure *work, Adapter0 adapter, const TypeInfo *info, Limit *limit,
+                       char **panic) {
+    List *result = destrier_list_new(info, 1);
+    result->length = 0;
+    Limit *outer = current_limit;
+#ifdef DESTRIER_WEB
+    current_limit = limit;
+    adapter(work, result->data);
+    current_limit = outer;
+    result->length = 1;
+    *panic = NULL;
+    return result;
+#else
+    Group *group = current_group;
+    Boundary here;
+    here.outer = boundary;
+    here.stays = stays_here;
+    if (sigsetjmp(here.jump, 0) == 0) {
+        boundary = &here;
+        current_limit = limit;
+        adapter(work, result->data);
+        current_limit = outer;
+        boundary = here.outer;
+        result->length = 1;
+        return result;
+    }
+    boundary = here.outer;
+    current_limit = outer;
+    // What it held is not given back, as after any panic.
+    atomic_store(&limit_left, true);
+    while (current_group != group) {
+        destrier_atomic_abort();
+    }
+    draining = false;
+    pending_count = 0;
+    *panic = panic_message;
+    panic_message = NULL;
+    destrier_release(result);
+    return NULL;
+#endif
+}
+
+static List *limit_in_order(List *works, Adapter0 adapter, const TypeInfo *info,
+                            int64_t deadline) {
+    Limit *limit = limit_begin(current_limit);
+    limit->deadline = deadline;
+    char *panic = NULL;
+    List *result =
+        limit_run(((Closure **)works->data)[0], adapter, info, limit, &panic);
+    bool late = now() >= deadline;
+    limit_end(limit);
+    if (result == NULL && !(is_limit(panic) && !limit_over(current_limit))) {
+        destrier_release(works);
+        raise_panic(panic);
+    }
+    if (result == NULL || late) {
+        free(panic);
+        destrier_release(result);
+        result = destrier_list_new(info, 0);
+    }
+    destrier_release(works);
+    return result;
+}
+
+#ifndef DESTRIER_WEB
+static void race_leave(Race *race) {
+    // Called with the lock.
+    bool last = --race->holders == 0;
+    pthread_mutex_unlock(&race->lock);
+    if (last) {
+        pthread_mutex_destroy(&race->lock);
+        pthread_cond_destroy(&race->changed);
+        free(race);
+    }
+}
+
+// A slot of the pool for a thread about to start, or 0.
+static int guest_enter(void) {
+    int slot = 0;
+    pthread_mutex_lock(&guest_lock);
+    for (int index = 0; index < MOST_GUESTS && slot == 0; index++) {
+        if (!guest_used[index]) {
+            guest_used[index] = true;
+            slot = first_guest + index;
+            if (slot >= slot_count) {
+                slot_count = slot + 1;
+            }
+        }
+    }
+    pthread_mutex_unlock(&guest_lock);
+    return slot;
+}
+
+static void guest_leave(int slot) {
+    if (slot != 0) {
+        pthread_mutex_lock(&guest_lock);
+        guest_used[slot - first_guest] = false;
+        pthread_mutex_unlock(&guest_lock);
+    }
+}
+
+static void *racer_main(void *argument) {
+    Racer *racer = argument;
+    Race *race = racer->race;
+    thread_index = racer->slot;
+    serial_thread = racer->serial || racer->slot == 0;
+#ifdef DESTRIER_OBSERVE
+    trace_current = racer->traced ? &racer->trace : NULL;
+#endif
+    prepare_thread_stack();
+    if (!serial_thread) {
+        atomic_fetch_add(&running_threads, 1);
+    }
+    char *panic = NULL;
+    List *result = limit_run(racer->work, racer->adapter, race->info, racer->limit, &panic);
+    destrier_release(racer->work);
+    if (serial_thread) {
+        // Before the caller, and the program, may go on.
+        serial_thread_end();
+    }
+    pthread_mutex_lock(&race->lock);
+    if (race->wanted && !race->finished) {
+        race->finished = true;
+        race->result = result;
+        race->panic = panic;
+        result = NULL;
+        panic = NULL;
+        pthread_cond_signal(&race->changed);
+    }
+    race_leave(race);
+    destrier_release(result);
+    free(panic);
+    limit_end(racer->limit);
+    if (serial_thread) {
+        serial_thread_end();
+    } else {
+        atomic_fetch_sub(&running_threads, 1);
+    }
+    guest_leave(racer->slot);
+    free(racer);
+    return NULL;
+}
+
+// Waits for `changed` until `deadline` (`now()`); false once it passed.
+static bool race_wait(Race *race, int64_t deadline) {
+    if (deadline == INT64_MAX) {
+        pthread_cond_wait(&race->changed, &race->lock);
+        return true;
+    }
+    int64_t left = deadline - now();
+    if (left <= 0) {
+        return false;
+    }
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    // In steps, as the system's clock may be set meanwhile.
+    int64_t step = left < 1000000000 ? left : 1000000000;
+    until.tv_nsec += (long)(step % 1000000000);
+    until.tv_sec += (time_t)(step / 1000000000 + until.tv_nsec / 1000000000);
+    until.tv_nsec %= 1000000000;
+    pthread_cond_timedwait(&race->changed, &race->lock, &until);
+    return true;
+}
+#endif
+
+// `measure(work)`: calls the one function of `works` once, or, when `dst
+// bench` runs the program, again and again: it then writes how many calls
+// took how many nanoseconds, a sample a line.
+void destrier_measured(List *works, Adapter0 adapter, const TypeInfo *info) {
+    enum { SAMPLES = 60 };
+    const int64_t millisecond = 1000000;
+    Closure *work = ((Closure **)works->data)[0];
+    char *result = calloc(1, (size_t)info->size + 16);
+    const char *path = getenv("DESTRIER_BENCHMARK_REPORT");
+    if (path == NULL) {
+        adapter(work, result);
+        slot_release(info, result);
+        free(result);
+        return;
+    }
+    int64_t calls = 1, measured = 0;
+    int64_t took[SAMPLES], begun = now();
+    // Warm up for a tenth of a second at least, making samples longer until
+    // each takes ten milliseconds; then for a second, ten samples at least.
+    bool warm = false;
+    while (measured < SAMPLES && (measured < 10 || now() - begun < 1000 * millisecond)) {
+        int64_t start = now();
+        for (int64_t call = 0; call < calls; call++) {
+            adapter(work, result);
+            slot_release(info, result);
+        }
+        int64_t end = now(), time = end - start > 0 ? end - start : 1;
+        if (warm) {
+            took[measured++] = time;
+            continue;
+        }
+        if (time < 10 * millisecond) {
+            int64_t wanted = calls * (12 * millisecond) / time + 1;
+            calls = wanted < calls * 10 ? wanted : calls * 10;
+        } else if (end - begun >= 100 * millisecond) {
+            warm = true;
+            begun = end;
+        }
+    }
+    free(result);
+    FILE *report = fopen(path, "w");
+    if (report != NULL) {
+        for (int64_t sample = 0; sample < measured; sample++) {
+            fprintf(report, "%" PRId64 " %" PRId64 "\n", calls, took[sample]);
+        }
+        fclose(report);
+    }
+}
+
+// Takes `works`, a list of functions. `limit_word`: nanoseconds, or below
+// zero for no limit.
+List *destrier_first_finished(List *works, int64_t limit_word, Adapter0 adapter,
+                              const TypeInfo *info) {
+    if (works->length == 0) {
+        destrier_release(works);
+        destrier_panic_text("`first_of` was given nothing to run");
+    }
+    int64_t deadline = INT64_MAX;
+    if (is_small(limit_word) && limit_word >= 0) {
+        int64_t moment = now();
+        int64_t limit = limit_word >> 1;
+        deadline = limit < INT64_MAX - moment ? moment + limit : INT64_MAX;
+    }
+#ifdef DESTRIER_WEB
+    return limit_in_order(works, adapter, info, deadline);
+#else
+    if (in_atomic_group()) {
+        return limit_in_order(works, adapter, info, deadline);
+    }
+    ensure_pool();
+    destrier_sharing_forever();
+    int64_t count = works->length;
+    Race *race = allocate_bytes(sizeof(Race));
+    memset(race, 0, sizeof(Race));
+    pthread_mutex_init(&race->lock, NULL);
+    pthread_cond_init(&race->changed, NULL);
+    race->holders = 1;
+    race->wanted = true;
+    race->info = info;
+    Limit *limit = limit_begin(current_limit);
+    limit->deadline = deadline;
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attributes, (size_t)256 * 1024 * 1024);
+    bool started = true;
+    for (int64_t index = 0; index < count && started; index++) {
+        Racer *racer = allocate_bytes(sizeof(Racer));
+        racer->race = race;
+        racer->work = ((Closure **)works->data)[index];
+        destrier_retain(racer->work);
+        racer->adapter = adapter;
+        racer->limit = limit;
+#ifdef DESTRIER_OBSERVE
+        racer->traced = trace_current != NULL;
+        if (racer->traced) {
+            racer->trace = *trace_current;
+            racer->trace.route = NULL;
+        }
+#endif
+        atomic_fetch_add(&limit->holders, 1);
+        racer->serial = serial_thread || stays_here > 0;
+        racer->slot = racer->serial ? 0 : guest_enter();
+        pthread_mutex_lock(&race->lock);
+        race->holders++;
+        pthread_mutex_unlock(&race->lock);
+        pthread_t thread;
+        if (pthread_create(&thread, &attributes, racer_main, racer) != 0) {
+            started = index > 0;
+            pthread_mutex_lock(&race->lock);
+            race->holders--;
+            pthread_mutex_unlock(&race->lock);
+            destrier_release(racer->work);
+            limit_end(limit);
+            guest_leave(racer->slot);
+            free(racer);
+            break;
+        }
+    }
+    pthread_attr_destroy(&attributes);
+    if (!started) {
+        limit_end(limit);
+        pthread_mutex_lock(&race->lock);
+        race_leave(race);
+        destrier_release(works);
+        destrier_panic_text("the system gave no thread for `within` or `first_of`");
+    }
+    destrier_release(works);
+    int64_t waiting = now();
+    pthread_mutex_lock(&race->lock);
+    while (!race->finished && race_wait(race, deadline)) {
+    }
+    race->wanted = false;
+    List *result = race->result;
+    char *panic = race->panic;
+    bool finished = race->finished;
+    if (!finished) {
+        // Something of it goes on, and holds what it holds.
+        atomic_store(&limit_left, true);
+    }
+    if (race->holders > 1) {
+        atomic_store(&limit_left, true);
+    }
+    race_leave(race);
+    waited += now() - waiting;
+    atomic_store_explicit(&limit->over, true, memory_order_release);
+    limit_end(limit);
+    if (panic != NULL && !(is_limit(panic) && !limit_over(current_limit))) {
+        raise_panic(panic);
+    }
+    free(panic);
+    return result != NULL ? result : destrier_list_new(info, 0);
+#endif
 }
 
 // Called by a node once it has chosen a branch that does not act on the
@@ -15071,12 +15816,24 @@ static void page_serve(Closure *handler, Adapter1 adapter, const char *base) {
 
 // Where a `ui` app runs (`ui_target` in Destrier): 0 in a window of its
 // own, 1 in a browser's page, 2 rendering a page's HTML ahead (see
-// destrier_browser_next).
+// destrier_browser_next), -1 in a window whose app's menus are in the
+// system's menu bar.
 int64_t destrier_ui_target(void) {
 #ifdef DESTRIER_WEB
     return 1;
 #else
-    return getenv("DESTRIER_PAGE_RENDER") != NULL ? 2 : 0;
+    if (getenv("DESTRIER_PAGE_RENDER") != NULL) {
+        return 2;
+    }
+    // (DESTRIER_MENU_CAPTURE: a test of that menu bar, see graphics.c.)
+    if (getenv("DESTRIER_MENU_CAPTURE") != NULL) {
+        return -1;
+    }
+#if defined(__APPLE__) && !defined(DESTRIER_IOS)
+    return getenv("DESTRIER_GRAPHICS_CAPTURE") != NULL ? 0 : -1;
+#else
+    return 0;
+#endif
 #endif
 }
 
@@ -17554,11 +18311,13 @@ static void write_coverage(void) {
 //   break 3 17 40     the lines (probe numbers) to stop at, replacing the last
 //   run               start (sent once, after the first breakpoints)
 //   continue | next | in | out    go on, after a stop
+//   skip              go on as before the stop, a step under way included
 //   pause             stop at the next line any thread reaches
 // and the program answers each stop with
 //   stop <reason> <thread>
 //   frame <line>      the stack, innermost first
-//   var <name>\t<type>\t<text>    the bindings of the innermost frame
+//   var <depth>\t<kind>\t<name>\t<type>\t<text>    the bindings of the innermost
+//                     frame, each followed by what is in it, a level deeper
 //   end
 // Texts escape `\`, tabs and line breaks. One thread stops at a time; the
 // others wait at their next line until it goes on.
@@ -17575,7 +18334,7 @@ typedef struct DebugStack {
     int64_t thread;
 } DebugStack;
 
-enum { DEBUG_RUN, DEBUG_NEXT, DEBUG_IN, DEBUG_OUT };
+enum { DEBUG_RUN, DEBUG_NEXT, DEBUG_IN, DEBUG_OUT, DEBUG_SKIP };
 
 static int debug_socket = -1;
 // Commands are read with `read`, not stdio: `exit` locks every stdio
@@ -17684,6 +18443,8 @@ static void *debug_listener(void *argument) {
             resume = DEBUG_IN;
         } else if (strcmp(buffer, "out") == 0) {
             resume = DEBUG_OUT;
+        } else if (strcmp(buffer, "skip") == 0) {
+            resume = DEBUG_SKIP;
         }
         if (resume >= 0) {
             pthread_mutex_lock(&debug_resume_lock);
@@ -17845,19 +18606,136 @@ bool destrier_debug_probe(int64_t line, void *frame) {
     return true;
 }
 
-// A binding of the frame stopped in. `text` (a String the call takes) is
-// NULL for a value without one, such as a function.
-void destrier_debug_variable(const char *name, const char *type, String *text) {
-    debug_send("var ");
+// A binding of the frame stopped in, and what is in it: at most
+// DEBUG_DEPTH levels down, DEBUG_ITEMS items of a list, set or map, and
+// DEBUG_VALUES values for all of a binding.
+enum { DEBUG_DEPTH = 8, DEBUG_ITEMS = 100, DEBUG_VALUES = 5000 };
+
+static _Thread_local int64_t debug_depth = 0;
+static _Thread_local int64_t debug_values = 0;
+
+static void debug_send_value(int32_t kind, const char *name, const char *type) {
+    char start[64];
+    snprintf(start, sizeof start, "var %" PRId64 "\t%c\t", debug_depth, (char)kind);
+    debug_send(start);
     debug_send_escaped(name, (int64_t)strlen(name));
     debug_send("\t");
     debug_send_escaped(type, (int64_t)strlen(type));
     debug_send("\t");
+}
+
+// Says that a value holds more than what was sent.
+static void debug_cut(void) {
+    debug_send_value('.', "", "");
+    debug_send("\n");
+}
+
+// Tells the debugger of a value: `kind` says what it is (see `Kind` in
+// src/debug.rs), and `text` (a String the call takes) is NULL for a value
+// shown by what is in it, or that has no text, such as a function.
+void destrier_debug_value(int32_t kind, const char *name, const char *type, String *text) {
+    if (debug_depth == 0) {
+        debug_values = 0;
+    }
+    debug_values++;
+    debug_send_value(kind, name, type);
     if (text != NULL) {
         debug_send_escaped(text->bytes, text->length);
         destrier_release(text);
     }
     debug_send("\n");
+}
+
+// The same for a value with others in it: whether to go on with those, then
+// to call `destrier_debug_close`.
+bool destrier_debug_open(int32_t kind, const char *name, const char *type, String *text) {
+    destrier_debug_value(kind, name, type, text);
+    bool inside = debug_depth < DEBUG_DEPTH && debug_values < DEBUG_VALUES;
+    debug_depth++;
+    if (!inside) {
+        debug_cut();
+        debug_depth--;
+    }
+    return inside;
+}
+
+void destrier_debug_close(void) {
+    debug_depth--;
+}
+
+// Tells the debugger of the value in `slot`, of a type of its own when
+// `type` is NULL.
+typedef void (*DebugFunction)(void *slot, const char *name, const char *type);
+
+// A list, a set or a map: its length, then its first items.
+static bool debug_open_items(int32_t kind, const char *name, const char *type, int64_t length) {
+    char text[32];
+    int size = snprintf(text, sizeof text, "%" PRId64, length);
+    return destrier_debug_open(kind, name, type, destrier_string_new(text, size));
+}
+
+static void debug_more(int64_t length) {
+    if (length > DEBUG_ITEMS) {
+        debug_cut();
+    }
+    destrier_debug_close();
+}
+
+void destrier_debug_list(List *list, const char *name, const char *type, DebugFunction item) {
+    if (!debug_open_items('l', name, type, list->length)) {
+        return;
+    }
+    for (int64_t index = 0; index < list->length && index < DEBUG_ITEMS; index++) {
+        char place[32];
+        snprintf(place, sizeof place, "[%" PRId64 "]", index);
+        item(list->data + index * list->element->size, place, NULL);
+    }
+    debug_more(list->length);
+}
+
+static void debug_entries(const Map *map, const MapNode *node, int64_t *index,
+                          TextFunction key_text, DebugFunction key, DebugFunction value) {
+    if (node == NULL || *index >= DEBUG_ITEMS) {
+        return;
+    }
+    debug_entries(map, node->left, index, key_text, key, value);
+    if (*index >= DEBUG_ITEMS) {
+        return;
+    }
+    if (value == NULL || key_text == NULL) {
+        char place[32];
+        snprintf(place, sizeof place, "[%" PRId64 "]", *index);
+        key((void *)node->entry, place, NULL);
+    }
+    if (value != NULL) {
+        Buffer place = {0};
+        buffer_add(&place, "[", 1);
+        if (key_text != NULL) {
+            buffer_add_text(&place, key_text((void *)node->entry));
+        } else {
+            char number[32];
+            buffer_add(&place, number,
+                       snprintf(number, sizeof number, "value %" PRId64, *index));
+        }
+        buffer_add(&place, "]", 1);
+        String *named = buffer_finish(&place);
+        value((void *)(node->entry + value_offset(map->key_type)), named->bytes, NULL);
+        destrier_release(named);
+    }
+    (*index)++;
+    debug_entries(map, node->right, index, key_text, key, value);
+}
+
+// A map, or a set without a `value`.
+void destrier_debug_map(Map *map, const char *name, const char *type, TextFunction key_text,
+                        DebugFunction key, DebugFunction value) {
+    int64_t length = destrier_map_length(map);
+    if (!debug_open_items(value != NULL ? 'm' : 's', name, type, length)) {
+        return;
+    }
+    int64_t index = 0;
+    debug_entries(map, map->root, &index, key_text, key, value);
+    debug_more(length);
 }
 
 // Waits for the debugger to let the stopped thread go on.
@@ -17868,11 +18746,14 @@ void destrier_debug_wait(void) {
     while (debug_resume < 0) {
         pthread_cond_wait(&debug_resumed, &debug_resume_lock);
     }
-    debug_step = debug_resume;
+    int resume = debug_resume;
     debug_resume = -1;
     pthread_mutex_unlock(&debug_resume_lock);
-    debug_step_depth = stack->count;
-    debug_step_thread = stack->thread;
+    if (resume != DEBUG_SKIP) {
+        debug_step = resume;
+        debug_step_depth = stack->count;
+        debug_step_thread = stack->thread;
+    }
     debug_showing = false;
     pthread_mutex_unlock(&debug_lock);
 }
@@ -18057,6 +18938,119 @@ __attribute__((constructor)) static void ios_start_folder(void) {
     if (folder != NULL && folder[0] != '\0' && chdir(folder) != 0) {
         fprintf(stderr, "cannot enter %s\n", folder);
     }
+}
+#endif
+
+#ifndef DESTRIER_WEB
+// ----- Apps that update themselves (`updates`) ----------------------------------------
+
+// Starts the program at `path` again once this one has ended; NULL, or why not.
+static const char *update_restart(const char *path) {
+#if defined(DESTRIER_WINDOWS)
+    char line[4096 + 2];
+    snprintf(line, sizeof line, "\"%s\"", path);
+    STARTUPINFOA start = {.cb = sizeof start};
+    PROCESS_INFORMATION started = {0};
+    // Nothing is shared with this program, so it need not end first.
+    if (!CreateProcessA(path, line, NULL, NULL, FALSE, 0, NULL, NULL, &start, &started)) {
+        return "Windows did not start it";
+    }
+    CloseHandle(started.hThread);
+    CloseHandle(started.hProcess);
+    return NULL;
+#elif defined(DESTRIER_IOS) || defined(DESTRIER_ANDROID)
+    (void)path;
+    return "a phone's apps are updated by their store";
+#else
+    // A child waits for this program to end: it reads a pipe whose other end
+    // closes with it. An .app is opened as the Finder does.
+    char app[4096];
+    snprintf(app, sizeof app, "%s", path);
+    char *inside = strstr(app, ".app/Contents/MacOS/");
+    if (inside != NULL) {
+        inside[4] = '\0';
+    }
+    int ends[2];
+    if (pipe(ends) != 0) {
+        return strerror(errno);
+    }
+    fcntl(ends[1], F_SETFD, FD_CLOEXEC);
+    long most = sysconf(_SC_OPEN_MAX);
+    int last = most > 0 && most < 65536 ? (int)most : 65536;
+    fflush(stdout);
+    fflush(stderr);
+    pid_t child = fork();
+    if (child < 0) {
+        const char *problem = strerror(errno);
+        close(ends[0]);
+        close(ends[1]);
+        return problem;
+    }
+    if (child == 0) {
+        // Only async-signal-safe calls until `execl`.
+        setsid();
+        sigset_t none;
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, NULL);
+        signal(SIGPIPE, SIG_DFL);
+        for (int file = 3; file < last; file++) {
+            if (file != ends[0]) {
+                close(file);
+            }
+        }
+        char byte;
+        ssize_t got;
+        do {
+            got = read(ends[0], &byte, 1);
+        } while (got > 0 || (got < 0 && errno == EINTR));
+        close(ends[0]);
+        if (inside != NULL) {
+            execl("/usr/bin/open", "open", "-n", app, (char *)NULL);
+        }
+        execl(path, path, (char *)NULL);
+        _exit(127);
+    }
+    close(ends[0]);
+    return NULL;
+#endif
+}
+
+// What `updates` needs of the system. "program": the path this program was
+// started from, asked once, since an update moves the file. "runs": whether
+// the file `path` is a program ("yes" or "no"). "allow": makes it one, and
+// "restart": starts it when this program has ended; both give "", or why not.
+String *destrier_update_run(String *operation, String *path) {
+    const char *name = operation->bytes;
+    if (strcmp(name, "program") == 0) {
+        static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+        static char own[4096];
+        pthread_mutex_lock(&lock);
+        if (own[0] == '\0') {
+            program_path(own, sizeof own);
+        }
+        pthread_mutex_unlock(&lock);
+        return string_from_c(own);
+    }
+    if (strcmp(name, "restart") == 0) {
+        const char *problem = update_restart(path->bytes);
+        return string_from_c(problem == NULL ? "" : problem);
+    }
+#ifdef DESTRIER_WINDOWS
+    // Windows goes by the name.
+    size_t length = strlen(path->bytes);
+    bool program = length > 4 && strcmp(path->bytes + length - 4, ".exe") == 0;
+    return string_from_c(strcmp(name, "runs") != 0 ? "" : program ? "yes" : "no");
+#else
+    struct stat about;
+    bool found = stat(path->bytes, &about) == 0;
+    if (strcmp(name, "runs") == 0) {
+        return string_from_c(found && (about.st_mode & S_IXUSR) != 0 ? "yes" : "no");
+    }
+    if (!found || chmod(path->bytes, about.st_mode | S_IXUSR | S_IXGRP | S_IXOTH) != 0) {
+        return string_from_c(strerror(errno));
+    }
+    return string_from_c("");
+#endif
 }
 #endif
 

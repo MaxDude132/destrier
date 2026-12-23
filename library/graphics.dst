@@ -22,6 +22,7 @@
 // elements: `canvas(scene, width, height)`, its clicks sent to the page's
 // `update`.
 
+from json import parse
 from browser import Html,
     Attribute,
     Handler,
@@ -44,8 +45,10 @@ from device import Preferences,
     PositionError,
     Photo,
     PhotoError,
+    Recording,
+    RecordingError,
     DeviceProblem
-from device import Push, PushError, located, photographed, push_token, pushed, save_answer
+from device import Push, PushError, located, photographed, push_token, pushed, recorded, save_answer
 from device import Work, beside, work_asked, work_done
 
 // ----- Colors and points ---------------------------------------------------------
@@ -874,6 +877,22 @@ fun text_size(
     measured(text, style, width)
 }
 
+// How far from its left the place before the character number `index` of
+// `text`, a text of one line, is: where a caret goes. In a text read from
+// right to left, the first place is at its right.
+fun text_caret(
+    text: String,
+    index: Int,
+    size: Float = 16.0,
+    font: Bytes? = none,
+    spacing: Float = 0.0,
+    crisp: Bool = false,
+) -> Float {
+    // Parts 4 and 5 (crisp) take the character's number for the width.
+    part = if crisp { 5 } else { 4 }
+    graphics_measure(text, font ?? "".to_bytes(), size, index.to_float(), 1.0, spacing, part)
+}
+
 private fun measured(text: String, style: TextStyle, width: Float?) -> Size {
     font = style.font ?? "".to_bytes()
     wrap = width ?? -1.0
@@ -1113,11 +1132,12 @@ private fun mapped_solid<M, N>(item: Solid<M>, change: (M) -> N) -> Solid<N> {
             normals,
             places,
         )
-        Solid.Model { pose, file, color, clicked } => Solid.Model(
+        Solid.Model { pose, file, color, clicked, motion } => Solid.Model(
             pose,
             file,
             color,
             mapped_clicks(clicked, change),
+            motion,
         )
         Solid.Label { at, text, style, color, clicked } => Solid.Label(
             at,
@@ -1272,6 +1292,10 @@ class Material {
     double_sided: Bool = false
     glow: Bool = false
     casts_shadow: Bool = true
+    // An image of the small slopes of the surface, as 3D programs save them
+    // (a normal map: bluish, green for slopes facing up): the light falls on
+    // them as if they were there. It is wrapped as `texture` is, smoothly.
+    normal_map: Bytes? = none
 }
 
 // A round shape, or one with equal faces, around its center: the ones that
@@ -1322,7 +1346,13 @@ enum Solid<M> {
         normals: List<Vector> = []
         places: List<Point> = []
     }
-    Model { pose: Pose, file: Bytes, color: Color, clicked: List<Click<M>> }
+    Model {
+        pose: Pose
+        file: Bytes
+        color: Color
+        clicked: List<Click<M>>
+        motion: Motion = Motion()
+    }
     Label { at: Vector, text: String, style: TextStyle, color: Color, clicked: List<Click<M>> }
     Sun { direction: Vector, color: Color, intensity: Float }
     Lamp { at: Vector, color: Color, intensity: Float, range: Float }
@@ -1801,6 +1831,12 @@ fun sprite3d<M>(
 // meshes, their nodes' places, materials (base color, its image, how rough
 // and metallic) and normals; its colors multiplied by `color`. A file that
 // cannot be read draws nothing (and says why on standard error).
+//
+// With `seconds`, a model that has animations is as it is that long into
+// the one called `animation` (its first without a name), which starts again
+// when it ends, or stays at its end without `loops`: an app counts the
+// seconds in its state. What moves are its nodes, the skeletons its skins
+// follow and the shapes its meshes take. See `model_animations`.
 fun model<M>(
     file: Bytes,
     at: Vector = Vector(0.0, 0.0, 0.0),
@@ -1811,13 +1847,83 @@ fun model<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
+    seconds: Float? = none,
+    animation: String = "",
+    loops: Bool = true,
 ) -> Solid<M> {
     Solid.Model(
         Pose(at, rotate, scale),
         file,
         color,
         gestured(on_click, on_enter, on_leave, on_hold),
+        Motion(animation, seconds, loops),
     )
+}
+
+// How far a model is into an animation of its file.
+class Motion {
+    animation: String = ""
+    seconds: Float? = none
+    loops: Bool = true
+}
+
+// An animation of a glTF file: its name ("" when it has none), and how
+// many seconds it takes.
+class ModelAnimation {
+    name: String
+    seconds: Float
+}
+
+private class GltfFile {
+    animations: List<GltfAnimation> = []
+    accessors: List<GltfAccessor> = []
+}
+
+private class GltfAnimation {
+    name: String = ""
+    samplers: List<GltfSampler> = []
+}
+
+private class GltfSampler {
+    input: Int
+}
+
+private class GltfAccessor {
+    max: List<Float> = []
+}
+
+// The animations of a glTF file, in its order; none for a file that cannot
+// be read.
+fun model_animations(file: Bytes) -> List<ModelAnimation> {
+    // A .glb file: twelve bytes, then the length of its JSON, four bytes and
+    // the JSON itself.
+    binary = file.slice(0, 4) == "glTF".to_bytes()
+    text = if binary {
+        fun more(found: Int, at: Int) -> Int {
+            found * 256 + (file.get(at) ?? 0)
+        }
+        file.slice(20, 20 + [15, 14, 13, 12].fold(0, more))
+    } else {
+        file
+    }
+    written = match text.to_text() {
+        Failure(_) => ""
+        json => json
+    }
+    match parse<GltfFile>(written) {
+        Failure(_) => []
+        gltf => {
+            fun one(animation: GltfAnimation) -> ModelAnimation {
+                fun longest(found: Float, sampler: GltfSampler) -> Float {
+                    accessor = gltf.accessors.get(sampler.input)
+                    last = accessor? { accessor.max.first() ?? 0.0 } else { 0.0 }
+                    found.maximum(last)
+                }
+                ModelAnimation(animation.name, animation.samplers.fold(0.0, longest))
+            }
+            gltf.animations.map(one)
+        }
+    }
 }
 
 // Text in a 3D scene: its box centered on `at`, always facing the eye,
@@ -2308,9 +2414,16 @@ enum Command<M> {
     // Takes a photo (`camera`) or lets the person choose one, and sends
     // `done` of it (see `take_photo` and `pick_photo`).
     PickPhoto { camera: Bool, done: (Photo? ! PhotoError) -> M }
+    // Hears the microphone until `StopRecording`, and sends `done` of what
+    // it heard (see `record`).
+    Record { done: (Recording ! RecordingError) -> M }
+    StopRecording
+    // Sets the menus of the system's menu bar (macOS), a line each (see
+    // `menu_lines` in `ui`, whose `App.menus` it is for).
+    MenuBar { lines: String }
     // Asks for the app's push token and sends `done` of it (see
     // `ask_push`).
-    AskPush { done: (String ! PushError) -> M }
+    AskPush { web_key: String, done: (String ! PushError) -> M }
     // Shakes gamepad `pad` (see `rumble`).
     Rumble { pad: Int, strength: Float, milliseconds: Int }
     // Shows the system's dialog to open files (see `open_files`).
@@ -2534,6 +2647,22 @@ fun pick_photo<M>(done: (Photo? ! PhotoError) -> M) -> Command<M> {
     Command.PickPhoto(false, done)
 }
 
+// Hears the microphone until `stop_recording`, and then sends `done` of the
+// `Recording` (a WAV file), or of a `RecordingError` as soon as there is a
+// problem. One recording at a time. The system asks the person to allow the
+// microphone the first time: a bundled app says why with
+// `microphone_reason` in `[bundle]` (without it, `Denied`). In a page, the
+// browser asks (HTTPS only).
+fun record<M>(done: (Recording ! RecordingError) -> M) -> Command<M> {
+    Command.Record(done)
+}
+
+// Ends the recording `record` began: its `done` is sent. Nothing when there
+// is none.
+fun stop_recording<M>() -> Command<M> {
+    Command.StopRecording
+}
+
 // Asks for the token with which the app's server sends it notifications
 // (the server's `push` module), and sends `done` of it: a text to send to
 // the server, which keeps it with the person. Notifications that come then
@@ -2541,10 +2670,12 @@ fun pick_photo<M>(done: (Photo? ! PhotoError) -> M) -> Command<M> {
 // the first time. On iOS through Apple's push service, which the app's
 // provisioning profile must allow (Push Notifications in its App ID); on
 // Android through Firebase Cloud Messaging, with `google_services` in
-// `[bundle.android]`. Elsewhere (the desktop, a page) `Unavailable`. Ask
-// each time the app starts: the token can change.
-fun ask_push<M>(done: (String ! PushError) -> M) -> Command<M> {
-    Command.AskPush(done)
+// `[bundle.android]`. In a page, through the browser's push service, with
+// `web_key`, the public key of the server's `push.web_keys()`; browsers only
+// ask the person after a click. On the desktop, `Unavailable`. Ask each
+// time the app starts: the token can change.
+fun ask_push<M>(done: (String ! PushError) -> M, web_key: String = "") -> Command<M> {
+    Command.AskPush(web_key, done)
 }
 
 // Shakes gamepad `pad` for `milliseconds`, at `strength` from 0 to 1 (its
@@ -2894,6 +3025,9 @@ class App<S, M> {
     // A notification from the app's server came (see `ask_push`): while
     // the app ran, or the person opened the app by tapping it.
     on_push: ((Push) -> M)? = none
+    // An item of the system's menu bar was chosen: its place, as
+    // `Command.MenuBar` named it.
+    on_menu: ((String) -> M)? = none
     // Each mouse, finger and pen that goes down, moves or goes up, with
     // which one it is: what `on_pointer_down` and the rest do not say. An
     // app may listen to both: it then hears both, those first.
@@ -3220,7 +3354,7 @@ class AppTest<S, M> {
             }
         }
         match self.run.filter(asked).first() {
-            Command.AskPush { done } => self.send(done(answer))
+            Command.AskPush { done, .. } => self.send(done(answer))
             _ => self
         }
     }
@@ -3245,6 +3379,21 @@ class AppTest<S, M> {
         }
         match self.run.filter(asked).first() {
             Command.PickPhoto { done, .. } => self.send(done(answer))
+            _ => self
+        }
+    }
+
+    // The app after the first `record` of the last update got `answer`
+    // (unchanged when there is none).
+    fun hear(answer: Recording ! RecordingError) -> AppTest<S, M> {
+        fun asked(command: Command<M>) -> Bool {
+            match command {
+                Command.Record => true
+                _ => false
+            }
+        }
+        match self.run.filter(asked).first() {
+            Command.Record { done } => self.send(done(answer))
             _ => self
         }
     }
@@ -4541,11 +4690,24 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
                     sofar.text + asked,
                 )
             }
-            Command.AskPush => {
+            Command.Record => {
                 waiting = sofar.running.waiting.with(at, command)
                 Requests(
                     sofar.running.with(waiting = waiting, next_id = at + 1),
-                    sofar.text + request("ask_push", at, "", ""),
+                    sofar.text + request("record", at, "", ""),
+                )
+            }
+            Command.StopRecording => sofar.with(
+                text = sofar.text + request("stop_recording", 0, "", ""),
+            )
+            Command.MenuBar { lines } => sofar.with(
+                text = sofar.text + request("menu_bar", 0, lines, ""),
+            )
+            Command.AskPush { web_key, .. } => {
+                waiting = sofar.running.waiting.with(at, command)
+                Requests(
+                    sofar.running.with(waiting = waiting, next_id = at + 1),
+                    sofar.text + request("ask_push", at, web_key, ""),
                 )
             }
             Command.Notifications { ask, .. } => {
@@ -5096,10 +5258,16 @@ private fun react_to<S, M>(
             Command.PickPhoto { done, .. } => done(photographed(lines.skip(2)))
             _ => none
         }
+        // "recorded number 1 base64", or "recorded number 0 problem
+        // message": what `record` heard.
+        "recorded" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.Record { done } => done(recorded(lines.skip(2)))
+            _ => none
+        }
         // "push_token number 1 token", or "push_token number 0 problem
         // message": what `ask_push` asked for.
         "push_token" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
-            Command.AskPush { done } => done(push_token(lines.skip(2)))
+            Command.AskPush { done, .. } => done(push_token(lines.skip(2)))
             _ => none
         }
         // "push 0 opened format json": a notification came (see `pushed`
@@ -5107,6 +5275,11 @@ private fun react_to<S, M>(
         "push" => match app.on_push {
             none => none
             make => make(pushed(lines.skip(2)))
+        }
+        // "menu place": an item of the system's menu bar was chosen.
+        "menu" => match app.on_menu {
+            none => none
+            make => make(lines.get(1) ?? "")
         }
         // "opened_files number" then a line per file (see `picked_files`).
         "opened_files" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
@@ -5318,6 +5491,7 @@ private fun react_to<S, M>(
         kind == "saved_file" ||
         kind == "position" ||
         kind == "photo" ||
+        kind == "recorded" ||
         kind == "push_token" ||
         socket_closed
     waiting = if answer {
@@ -5840,10 +6014,19 @@ private fun material_list<M>(
     second_part = if physical { material.roughness ?? 0.5 } else { material.shininess }
     base = color_numbers(color) + [first_part, second_part, flags]
     picked = picked_list(pick, clicked)
-    match material.texture {
-        none => Encoded(base + [-1.0] + picked.numbers, [], picked.picks)
-        texture => Encoded(base + [first.to_float()] + picked.numbers, [texture], picked.picks)
+    images: List<Bytes> = [material.texture, material.normal_map].flat_map(one_or_none)
+    image = material.texture? { first.to_float() } else { -1.0 }
+    // (GRAPHICS_BUMPS: a million for each number of the normal map, from 1.)
+    bumps = material.normal_map? {
+        (first + images.length()).to_float() * 1000000.0
+    } else {
+        0.0
     }
+    Encoded(base + [image + bumps] + picked.numbers, images, picked.picks)
+}
+
+private fun one_or_none(image: Bytes?) -> List<Bytes> {
+    image? { [image] } else { [] }
 }
 
 // A solid's pick: `pick`, counted, when it takes clicks; -1 otherwise.
@@ -5945,9 +6128,11 @@ private fun solid_list<M>(solid: Solid<M>, first: Int, pick: Int) -> Encoded {
             placed = places.fold([places.length().to_float()], add_place)
             plain([23.0] + posed(pose)).then(body).then(plain(start + indices + turned + placed))
         }
-        Solid.Model { pose, file, color, clicked } => {
+        Solid.Model { pose, file, color, clicked, motion } => {
             head = [24.0] + posed(pose) + color_numbers(color) + [first.to_float()]
-            Encoded(head, [file]).then(picked_list(pick, clicked))
+            name = text_numbers(motion.animation)
+            moment = [motion.seconds ?? -1.0, if motion.loops { 1.0 } else { 0.0 }]
+            Encoded(head, [file]).then(picked_list(pick, clicked)).then(plain(moment + name))
         }
         Solid.Label { at, text, style, color, clicked } => {
             fonts = style_fonts(style)
@@ -6297,6 +6482,7 @@ private fun shown_material(color: Color, material: Material) -> String {
             size => " texture {shown(size.width)}x{shown(size.height)}"
         }
     }
+    bumps = material.normal_map? { " normal map" } else { "" }
     emissive = if material.emissive { " emissive" } else { "" }
     pixelated = if material.smooth { "" } else { " pixelated" }
     physical = material.metalness > 0.0 || (material.roughness? { true } else { false })
@@ -6307,7 +6493,7 @@ private fun shown_material(color: Color, material: Material) -> String {
     }
     sides = if material.double_sided { " double-sided" } else { "" }
     glow = if material.glow { " glow" } else { "" }
-    " color {color.to_hex()}{emissive}{texture}{pixelated}{surface}{sides}{glow}"
+    " color {color.to_hex()}{emissive}{texture}{bumps}{pixelated}{surface}{sides}{glow}"
 }
 
 // Text in quotes, its line breaks as "\n".
@@ -6530,13 +6716,20 @@ private fun solid_text<M>(solid: Solid<M>, indent: String) -> String {
             normals,
             ..
         } => "{indent}mesh {shown_pose(pose)} {points.length()} points {triangles.length() / 3} triangles{if smooth || normals.length() > 0 { " smooth" } else { "" }}{shown_material(color, material)}{shown_click(clicked)}\n"
-        Solid.Model { pose, file, color, clicked } => {
+        Solid.Model { pose, file, color, clicked, motion } => {
             white = color.red == 1.0 &&
                 color.green == 1.0 &&
                 color.blue == 1.0 &&
                 color.alpha == 1.0
             tint = if white { "" } else { " color {color.to_hex()}" }
-            "{indent}model {file.length()} bytes {shown_pose(pose)}{tint}{shown_click(clicked)}\n"
+            seconds = motion.seconds
+            moves = seconds? {
+                name = if motion.animation == "" { "" } else { " \"{motion.animation}\"" }
+                " animation{name} at {shown(seconds)}{if motion.loops { "" } else { " once" }}"
+            } else {
+                ""
+            }
+            "{indent}model {file.length()} bytes {shown_pose(pose)}{moves}{tint}{shown_click(clicked)}\n"
         }
         Solid.Label {
             at,

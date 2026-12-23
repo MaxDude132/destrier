@@ -4,6 +4,7 @@
 // server, `fetch` in a browser page) and gives it to `parse_po`, or reads a
 // whole folder with `read_translations`.
 
+from decimal import Decimal
 from files import read_file, list_folder, file_exists
 from path import join
 from time import Date, Time, DateTime, Weekday
@@ -31,6 +32,8 @@ class Catalog {
     // Month and day names given by the program (`with_dates`); none uses
     // the built-in ones for `language`.
     dates: DateNames? = none
+    // How numbers are written, when the program says so (`with_numbers`).
+    numbers: NumberStyle? = none
 
     // A catalog with no message, for the language the program is written in.
     fun empty(language: String) -> Catalog {
@@ -133,7 +136,34 @@ class Catalog {
             plural_rule = self.plural_rule,
             messages = self.messages,
             dates = names,
+            numbers = self.numbers,
         )
+    }
+
+    // A number as the language writes it: `t.number(1234.5)` is "1,234.5"
+    // in English and "1 234,5" in French (see `format_number`).
+    fun number(value: Number, places: Int? = none) -> String {
+        write_number(value.to_string(), self.number_style_used(), places)
+    }
+
+    // An amount of money: `t.money(decimal("12.5"), "EUR")` is "€12.50" in
+    // English and "12,50 €" in French.
+    fun money(value: Number, currency: String) -> String {
+        write_money(value.to_string(), currency, self.language, self.number_style_used())
+    }
+
+    // A share as a percentage: 0.25 is "25%".
+    fun percent(value: Number, places: Int = 0) -> String {
+        write_percent(value.to_string(), self.number_style_used(), places)
+    }
+
+    fun number_style_used() -> NumberStyle {
+        self.numbers ?? number_style(self.language)
+    }
+
+    // This catalog with its numbers written in `style`.
+    fun with_numbers(style: NumberStyle) -> Catalog {
+        self.with(numbers = style)
     }
 
     // Whether the catalog translates `text` (empty translations count as
@@ -150,6 +180,7 @@ class Catalog {
             plural_rule = self.plural_rule,
             messages = self.messages.with_all(other.messages),
             dates = self.dates,
+            numbers = self.numbers,
         )
     }
 }
@@ -954,6 +985,233 @@ private fun unary_at(tokens: List<String>, at: Int) -> Parsed<PluralExpression> 
     }
     number = token.to_int() ?? fail expected(tokens, at, "a value")
     Parsed(value = PluralExpression.Number(number), next = at + 1)
+}
+
+// ----- Numbers and amounts of money ----------------------------------
+
+// Anything that prints as a number: an `Int`, a `Float` or a `Decimal`.
+type Number = {
+    fun to_string() -> String
+}
+
+// How a language writes numbers and amounts of money.
+class NumberStyle {
+    // Between the thousands, and before the digits after the point.
+    group: String
+    point: String
+    // How an amount and its currency are joined: "\{symbol}\{amount}".
+    money: String
+    // How a percentage is written: "\{amount}%".
+    percent: String
+    // Whether a number of four digits has a separator too: "1,234", but
+    // "1234" in Spanish and Polish.
+    groups_thousands: Bool = true
+    // Indian grouping: by three digits, then by two ("12,34,567").
+    by_two: Bool = false
+}
+
+// `value` as `language` writes numbers: `1,234,567.5` in English,
+// `1 234 567,5` in French (with a narrow no-break space). With `places`,
+// exactly that many digits after the point, rounded half away from zero;
+// else those the number has.
+fun format_number(value: Number, language: String = "en", places: Int? = none) -> String {
+    write_number(value.to_string(), number_style(language), places)
+}
+
+// An amount in a currency given by its code ("EUR", "USD", "JPY"), with as
+// many digits after the point as the currency has: `$1,234.50`,
+// `1 234,50 €`, `¥1,235`.
+fun format_money(value: Number, currency: String, language: String = "en") -> String {
+    write_money(value.to_string(), currency, language, number_style(language))
+}
+
+// A share as a percentage: 0.256 is `26%`, or `25.6%` with one place.
+fun format_percent(value: Number, language: String = "en", places: Int = 0) -> String {
+    write_percent(value.to_string(), number_style(language), places)
+}
+
+private fun write_percent(text: String, style: NumberStyle, places: Int) -> String {
+    share = match Decimal.parse(text) {
+        Failure(_) => return text
+        found => found
+    }
+    amount = write_number(share.times(Decimal(100)).to_string(), style, places)
+    style.percent.replace("\{amount}", amount)
+}
+
+private fun write_money(
+    text: String,
+    currency: String,
+    language: String,
+    style: NumberStyle,
+) -> String {
+    code = currency.trim().uppercase()
+    amount = write_number(text, style, currency_places(code))
+    size = if amount.starts_with("-") { amount.slice(1, amount.length()) } else { amount }
+    symbol = currency_symbol(code, language)
+    // A code is kept apart from the number: "CHF 12.00".
+    spaced = symbol.length() > 1 &&
+        symbol.characters().all(is_capital) &&
+        style.money == "\{symbol}\{amount}"
+    joined = (if spaced { "\{symbol}{wide()}\{amount}" } else { style.money })
+        .replace("\{amount}", size)
+        .replace("\{symbol}", symbol)
+    if size == amount { joined } else { "-" + joined }
+}
+
+// The no-break spaces between the parts of a number: the usual one, and
+// the narrow one French uses.
+private fun wide() -> String {
+    " "
+}
+
+private fun narrow() -> String {
+    " "
+}
+
+private fun is_capital(character: String) -> Bool {
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(character)
+}
+
+private fun write_number(text: String, style: NumberStyle, places: Int?) -> String {
+    // Infinity, NaN and numbers written with an exponent stay as they are.
+    number = match Decimal.parse(text) {
+        Failure(_) => return text
+        found => found
+    }
+    kept = places ? number.round(places) : number
+    written = kept.to_string()
+    // A Float always has a point: 3.0 is 3.
+    digits = if places is none && written.ends_with(".0") && text.ends_with(".0") {
+        written.slice(0, written.length() - 2)
+    } else {
+        written
+    }
+    // Rounding -0.4 gives 0, not -0.
+    negative = kept.is_negative()
+    parts = (if negative { digits.slice(1, digits.length()) } else { digits }).split(".")
+    whole = parts.get(0) ?? "0"
+    rest = parts.get(1) ?? ""
+    grouped = if whole.length() == 4 && !style.groups_thousands {
+        whole
+    } else {
+        group_digits(whole, style, 3, "")
+    }
+    sign = if negative { "-" } else { "" }
+    after = if rest.is_empty() { "" } else { style.point + rest }
+    "{sign}{grouped}{after}"
+}
+
+// The digits in groups from the right, the last one of `size`.
+private fun group_digits(whole: String, style: NumberStyle, size: Int, done: String) -> String {
+    end = whole.length() - size
+    if end <= 0 {
+        return whole + done
+    }
+    part = style.group + whole.slice(end, whole.length()) + done
+    group_digits(whole.slice(0, end), style, if style.by_two { 2 } else { 3 }, part)
+}
+
+// How many digits a currency has after the point (ISO 4217): 2 for most.
+fun currency_places(currency: String) -> Int {
+    code = currency.uppercase()
+    if ["JPY", "KRW", "VND", "CLP", "ISK", "PYG", "UGX", "XAF", "XOF", "XPF"].contains(code) {
+        0
+    } else if ["BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND"].contains(code) {
+        3
+    } else {
+        2
+    }
+}
+
+// A currency's symbol for a reader of `language`: a dollar is "$" where it
+// is the local one, and "CA$" or "US$" elsewhere. A currency without a
+// symbol here gives its code.
+fun currency_symbol(currency: String, language: String = "en") -> String {
+    code = currency.uppercase()
+    tag = language_code(language)
+    region = tag.split("-").get(1) ?? ""
+    local = match region {
+        "ca" => "CAD"
+        "au" => "AUD"
+        "nz" => "NZD"
+        "mx" => "MXN"
+        "hk" => "HKD"
+        "sg" => "SGD"
+        _ => "USD"
+    }
+    match code {
+        "EUR" => "€"
+        "GBP" => "£"
+        "JPY" => "¥"
+        "INR" => "₹"
+        "KRW" => "₩"
+        "ILS" => "₪"
+        "VND" => "₫"
+        "UAH" => "₴"
+        "TRY" => if base_language(tag) == "tr" { "₺" } else { "TRY" }
+        "BRL" => "R$"
+        "CNY" => if base_language(tag) == "zh" { "¥" } else { "CN¥" }
+        "PLN" => if base_language(tag) == "pl" { "zł" } else { "PLN" }
+        "CZK" => if base_language(tag) == "cs" { "Kč" } else { "CZK" }
+        "SEK" => if base_language(tag) == "sv" { "kr" } else { "SEK" }
+        "DKK" => if base_language(tag) == "da" { "kr." } else { "DKK" }
+        "NOK" => if ["nb", "nn", "no"].contains(base_language(tag)) { "kr" } else { "NOK" }
+        "USD" => if local == "USD" { "$" } else { "US$" }
+        "CAD" => if local == code { "$" } else { "CA$" }
+        "AUD" => if local == code { "$" } else { "A$" }
+        "NZD" => if local == code { "$" } else { "NZ$" }
+        "MXN" => if local == code { "$" } else { "MX$" }
+        "HKD" => "HK$"
+        "SGD" => if local == code { "$" } else { "S$" }
+        _ => code
+    }
+}
+
+// The style of a language ("fr", "de-CH"...): its own, then that of its base
+// language, then English. The values are CLDR's.
+fun number_style(language: String) -> NumberStyle {
+    before = "\{symbol}\{amount}"
+    after = "\{amount}{wide()}\{symbol}"
+    tight = "\{amount}%"
+    spaced = "\{amount}{wide()}%"
+    code = language_code(language)
+    match code {
+        "de-ch" => return NumberStyle("’", ".", "\{symbol}{wide()}\{amount}", tight)
+        "de-at" => return NumberStyle("{wide()}", ",", "\{symbol}{wide()}\{amount}", spaced)
+        "fr-ca" => return NumberStyle("{wide()}", ",", after, spaced)
+        "fr-ch" => return NumberStyle("{narrow()}", ",", after, spaced)
+        "en-in" => return NumberStyle(",", ".", before, tight, by_two = true)
+        "es-mx" => return NumberStyle(",", ".", before, tight)
+        "pt-pt" => return NumberStyle("{wide()}", ",", after, tight, groups_thousands = false)
+        _ => ()
+    }
+    match base_language(code) {
+        "fr" => NumberStyle("{narrow()}", ",", after, "\{amount}{narrow()}%")
+        "de" => NumberStyle(".", ",", after, spaced)
+        "es" => NumberStyle(".", ",", after, spaced, groups_thousands = false)
+        "it" => NumberStyle(".", ",", after, tight)
+        "pt" => NumberStyle(".", ",", "\{symbol}{wide()}\{amount}", tight)
+        "nl" => NumberStyle(".", ",", "\{symbol}{wide()}\{amount}", tight)
+        "da" => NumberStyle(".", ",", after, spaced)
+        "id" => NumberStyle(".", ",", "\{symbol}{wide()}\{amount}", tight)
+        "vi" => NumberStyle(".", ",", after, tight)
+        "el" => NumberStyle(".", ",", after, tight)
+        "tr" => NumberStyle(".", ",", before, "%\{amount}")
+        "sv" => NumberStyle("{wide()}", ",", after, spaced)
+        "nb" => NumberStyle("{wide()}", ",", after, spaced)
+        "nn" => NumberStyle("{wide()}", ",", after, spaced)
+        "no" => NumberStyle("{wide()}", ",", after, spaced)
+        "fi" => NumberStyle("{wide()}", ",", after, spaced)
+        "cs" => NumberStyle("{wide()}", ",", after, spaced)
+        "sk" => NumberStyle("{wide()}", ",", after, spaced)
+        "ru" => NumberStyle("{wide()}", ",", after, spaced)
+        "uk" => NumberStyle("{wide()}", ",", after, tight)
+        "hu" => NumberStyle("{wide()}", ",", after, tight)
+        "pl" => NumberStyle("{wide()}", ",", after, tight, groups_thousands = false)
+        "hi" => NumberStyle(",", ".", before, tight, by_two = true)
+        _ => NumberStyle(",", ".", before, tight)
+    }
 }
 
 // ----- Dates --------------------------------------------------------------------

@@ -1,0 +1,65 @@
+from decimal import Decimal, decimal
+from json import to_json
+from sql import sqlite, SqlError
+
+database Bank on sqlite(":memory:") {
+    table Account {
+        owner: String unique
+        balance: Decimal(2) = decimal("0.00")
+        rate: Decimal(4)?
+    }
+    table Line {
+        account: Account on delete cascade
+        price: Decimal(2)
+        quantity: Int
+    }
+}
+
+fun shown(value: Decimal) -> String {
+    value.to_string()
+}
+
+fun tried(work: Account ! SqlError) -> String {
+    match work {
+        Failure(error) => error.message
+        account => "{account.owner} has {account.balance}"
+    }
+}
+
+fun run() -> Unit ! SqlError {
+    ana = Account.create("Ana", decimal("100.10"), rate = decimal("0.0325"))!
+    ben = Account.create("Ben")!
+    print(
+        "{ana.balance} {ana.rate ?? decimal("0")} {ben.balance} {ben.rate ? "a rate" : "no rate"}",
+    )
+    // Added up by the database: exact, where Floats would leave 100.39999.
+    for part in ["0.10", "0.20"] {
+        amount = decimal(part)
+        Account.filter(Account.owner == "Ana").update(balance = Account.balance + amount)!
+    }
+    print(Account.get(Account.balance == decimal("100.4"))!.owner)
+    print(tried(Account.create("Cy", decimal("1.005"))))
+    print(tried(Account.create("Cy", decimal("99999999999999.99"))))
+    print(tried(Account.create("Cy", decimal("9999999999999.99"))))
+    print(to_json(ben.with(balance = decimal("-3")).save()!))
+
+    for price in ["0.10", "0.20", "19.99"] {
+        Line.create(ana.id, decimal(price), 3)!
+    }
+    Line.create(ben.id, decimal("5.00"), 1)!
+    print(Line.sum(Line.price)!)
+    print(Line.sum(Line.price * Line.quantity)!)
+    print(Line.maximum(Line.price)! ?? decimal("0"))
+    print(
+        Line
+            .filter(Line.price > decimal("0.15"))
+            .order_by(Line.price.descending())
+            .values(Line.price)!.map(shown),
+    )
+    for account in Account.order_by(Account.owner).all()! {
+        lines = Line.filter(Line.account_id == account.id)
+        print("{account.owner}: {lines.sum(Line.price)!}")
+    }
+}
+
+run()!

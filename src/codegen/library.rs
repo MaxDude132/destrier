@@ -2996,7 +2996,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
     /// `String *text(ptr slot)` showing one borrowed item of a type, as a
     /// pointer for the runtime.
-    fn text_function(&mut self, ty: &CType, span: Span) -> Result<BasicValueEnum<'ctx>> {
+    pub(super) fn text_function(&mut self, ty: &CType, span: Span) -> Result<BasicValueEnum<'ctx>> {
         if matches!(ty, CType::Never) {
             // Items of an empty literal: never called.
             return self.text_function(&CType::Int, span);

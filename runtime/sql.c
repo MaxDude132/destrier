@@ -1327,7 +1327,7 @@ static List *migration_command(Database *database, const char *schema, const cha
 static List *migration_statement(Database *database, const char *tables, const char *statement,
                                  List *parameters, const TypeInfo *info, String **error);
 
-List *destrier_sql_run(String *name, String *driver, String *address, String *schema,
+static List *sql_run(String *name, String *driver, String *address, String *schema,
                      String *tables, String *statement, List *parameters, const TypeInfo *info,
                      String **error) {
     Database *database = database_for(name->bytes, driver->bytes, address->bytes);
@@ -1427,6 +1427,41 @@ List *destrier_sql_run(String *name, String *driver, String *address, String *sc
         return NULL;
     }
     return cells_list(&cells, columns, changed, info);
+}
+
+// A statement, in a span of its own when the program sends its traces
+// (observe.c).
+List *destrier_sql_run(String *name, String *driver, String *address, String *schema,
+                     String *tables, String *statement, List *parameters, const TypeInfo *info,
+                     String **error) {
+#ifdef DESTRIER_OBSERVE
+    if (tracing() && statement->length > 0 && tables->bytes[0] != '#') {
+        char first[24];
+        size_t length = strcspn(statement->bytes, " \n(");
+        length = length < sizeof first ? length : sizeof first - 1;
+        memcpy(first, statement->bytes, length);
+        first[length] = '\0';
+        TraceSpan span;
+        trace_begin(&span, 3, first, NULL);
+        trace_attribute(&span, "db.system.name", driver->bytes);
+        trace_attribute(&span, "db.namespace", name->bytes);
+        // Statements sent together are apart by this character.
+        char *shown = copy_text(statement->bytes);
+        for (char *at = shown; *at != '\0'; at++) {
+            *at = *at == '\x1d' ? ';' : *at;
+        }
+        trace_attribute(&span, "db.query.text", shown);
+        free(shown);
+        List *rows = sql_run(name, driver, address, schema, tables, statement, parameters, info,
+                             error);
+        if (rows == NULL) {
+            span.problem = copy_text((*error)->bytes);
+        }
+        trace_end(&span);
+        return rows;
+    }
+#endif
+    return sql_run(name, driver, address, schema, tables, statement, parameters, info, error);
 }
 
 // ----- SQLite ---------------------------------------------------------------------------
@@ -1920,6 +1955,7 @@ static char *sqlite_bind(sqlite3 *db, sqlite3_stmt *prepared, const int *places,
             break;
         }
         case 'r':
+        case 'm':  // a decimal of at most 15 digits, which a double keeps
             result = sqlite3_bind_double(prepared, index, strtod(body, NULL));
             break;
         case 'b':
@@ -3668,6 +3704,9 @@ static char *postgres_run(Postgres *postgres, const char *statement, List *param
                     break;
                 case 'r':
                     type = 701;
+                    break;
+                case 'm':
+                    type = 1700;  // numeric
                     break;
                 case 'b':
                     type = 16;

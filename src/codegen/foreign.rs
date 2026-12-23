@@ -94,6 +94,9 @@ impl<'ctx> Generator<'ctx, '_> {
             arguments.push(code.into());
             Some((message, code))
         };
+        if !call.closes {
+            self.call_runtime(super::LIMIT_CHECK, &[])?;
+        }
         let function = self.shim(call);
         let returned = self
             .builder

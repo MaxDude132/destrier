@@ -1,0 +1,43 @@
+from csv import parse_rows, parse_records, to_csv, records_to_csv
+from path import media_type
+
+text = "name,note,age\r\nAda,\"likes, commas\",36\r\n\r\nGrace,\"says \"\"hi\"\"\nand leaves\",85\r\n"
+rows = parse_rows(text)!
+for row in rows {
+    print(row)
+}
+print(to_csv(rows) == text.replace("\r\n\r\n", "\r\n"))
+for person in parse_records(text)! {
+    print("{person.get("name") ?? "?"}: {person.get("age") ?? "?"}")
+}
+
+// Other separators, a last line without an end, empty cells.
+print(parse_rows("a;b;;\n1;\"\";2;3", ";")!)
+print(parse_rows("a\tb\n1\t2", "\t")!)
+print(parse_rows("")!)
+print(parse_rows("\n\n")!)
+print(parse_rows("\"\"\n\"\"\"\"\n\"a\"\"\",b")!)
+print(parse_records("a,b\n1")!)
+print(parse_records("")!)
+
+// Spreadsheets start with a byte order mark.
+marked = (Bytes.of(0xef, 0xbb, 0xbf) + "é,b\n1,2".to_bytes()).to_text()!
+print(parse_records(marked)!)
+
+// What is not a table.
+for wrong in ["a\nb\"c\"", "a\n\n\"b\"c,d", "a\n\"b\nc", "a,b\n1,2\n1,2,3"] {
+    match parse_records(wrong) {
+        Failure(error) => print(error)
+        found => print(found)
+    }
+}
+
+print(
+    records_to_csv(["b", "a"], [Map("a" -> "1", "b" -> "x;y"), Map("a" -> " 2")], ";").replace(
+        "\r",
+        "",
+    ),
+)
+print(to_csv([[""], ["", ""], ["é\"", "\r"]]) == "\"\"\r\n,\r\n\"é\"\"\",\"\r\"\r\n")
+print(media_type("a/photo.JPG"))
+print(media_type("Makefile"))

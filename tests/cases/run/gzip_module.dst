@@ -1,0 +1,19 @@
+// gzip there and back, and what is not gzip.
+from zip import gzip, gunzip, ZipError
+fun show(a: Bytes ! ZipError) {
+    match a {
+        Failure(e) => print(e)
+        b => print(b.length())
+    }
+}
+for text in ["", "a", "hello hello hello hello hello hello"] {
+    packed = gzip(text)
+    print("{packed.length()} {gunzip(packed)!.to_text()! == text}")
+}
+big = "the quick brown fox ".repeat(20000)
+print(gzip(big).length())
+print(gunzip(gzip(big))!.to_text()! == big)
+show(gunzip("not gzip at all, no no".to_bytes()))
+broken = gzip("hello hello hello").slice(0, 20)
+show(gunzip(broken))
+show(gunzip(gzip(big), most = 1000))

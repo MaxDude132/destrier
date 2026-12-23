@@ -1,0 +1,21 @@
+127.0.0.1
+127.0.0.1
+00ff
+[]
+[AB]
+nothing came in the time given true
+300000
+en
+d
+true
+true
+the connection ended false
+still open
+true
+HELLO 1,AGAIN,bye HELLO 2,AGAIN,bye HELLO 3,AGAIN,bye HELLO 4,AGAIN,bye HELLO 5,AGAIN,bye [] FINE,bye
+not done within 50ms
+one 127.0.0.1 true
+00ff
+nothing came in the time given true
+it is closed false
+cannot connect to 127.0.0.1 port N: Connection refused false

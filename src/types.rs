@@ -6,6 +6,8 @@
 //! `class Node { next: Node? }` can be described, but a class name used as a
 //! type still means "anything with this class's shape".
 
+use crate::stable::HashMap;
+use crate::syntax::PrivateMember;
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::sync::Arc;
@@ -381,9 +383,36 @@ pub struct Types {
     templates_ready: bool,
     /// The same for enums, whose methods are known after the classes.
     enums_ready: bool,
+    /// The members of classes declared `private`, by the class's name (that
+    /// of its declaration, for a generic class filled in) and theirs.
+    pub private_members: HashMap<(String, String), PrivateMember>,
 }
 
 impl Types {
+    /// Where `name`, a member of `class` or of a field it exposes, is
+    /// declared `private`, with the name of the class declaring it.
+    pub fn private_member(&self, class: ClassId, name: &str) -> Option<(&str, PrivateMember)> {
+        if self.private_members.is_empty() {
+            return None;
+        }
+        if let Some(index) = self.exposed_via(class, name) {
+            return match self.classes[class].fields[index].1 {
+                Type::Class(next) => self.private_member(next, name),
+                _ => None,
+            };
+        }
+        let owner = &self.classes[self.template(class)].name;
+        self.private_members
+            .get(&(owner.clone(), name.to_string()))
+            .map(|&member| (owner.as_str(), member))
+    }
+
+    /// Whether a value of `ty` keeps its member `name` to its own file, so
+    /// that it does not count for shapes.
+    fn keeps(&self, ty: &Type, name: &str) -> bool {
+        matches!(ty, Type::Class(class) if self.private_member(*class, name).is_some())
+    }
+
     /// Whether a value of this type can be shown inside a list, map, set or
     /// pair that is printed: it has `to_string`, or it is an optional of
     /// such a type (an absent item shows as `none`).
@@ -968,6 +997,7 @@ impl Types {
             offered
                 .field(name)
                 .is_some_and(|offered_type| self.fits(offered_type, required_type))
+                && !self.keeps(actual, name)
         }) && required.methods.iter().all(|required_method| {
             self.equals_built_in(actual, required_method)
                 || offered
@@ -975,6 +1005,7 @@ impl Types {
                     .is_some_and(|offered_method| {
                         self.signature_fits(offered_method, required_method)
                     })
+                    && !self.keeps(actual, &required_method.name)
         })
     }
 
@@ -1003,6 +1034,12 @@ impl Types {
             ));
         };
         let actual_name = self.display(actual);
+        let names = required.fields.iter().map(|(name, _)| name);
+        for name in names.chain(required.methods.iter().map(|method| &method.name)) {
+            if self.keeps(actual, name) {
+                return Some(format!("`{name}` of `{actual_name}` is private"));
+            }
+        }
         for (name, required_type) in &required.fields {
             match offered.field(name) {
                 None => return Some(format!("`{actual_name}` has no field `{name}`")),
@@ -1215,13 +1252,44 @@ impl Types {
         let methods = info
             .methods
             .iter()
-            .map(|method| self.substitute_signature(method, &bindings))
+            .map(|method| self.fill_method(method, &bindings))
             .collect();
         let target = &mut self.classes[id];
         target.fields = fields;
         target.methods = methods;
         target.static_methods = info.static_methods.clone();
         target.exposed = info.exposed.clone();
+    }
+
+    /// A method of a filled-in generic class or enum. Type parameters of the
+    /// method's own (`fun map<R>(...)`) stay, for each call to bind, under a
+    /// name of their own (`R'`): in the `Box<R>` that `map` gives, `R` is the
+    /// class's argument, not the method's. A class filled in with such a name
+    /// only stands in a signature until a call replaces it, so its methods
+    /// need none (and `Box<R'>` does not ask for `Box<R''>`, and so on).
+    fn fill_method(&mut self, method: &Signature, bindings: &[(String, Type)]) -> Signature {
+        let mut named = Vec::new();
+        self.parameters_in_signature(method, &mut named);
+        named.retain(|own| !bindings.iter().any(|(name, _)| *name == own.name));
+        if named.is_empty() {
+            return self.substitute_signature(method, bindings);
+        }
+        let mut given = Vec::new();
+        for (_, ty) in bindings {
+            self.parameters_in(ty, &mut given);
+        }
+        if given.iter().any(|parameter| parameter.name.ends_with('\'')) {
+            return self.substitute_signature(method, bindings);
+        }
+        let mut bindings = bindings.to_vec();
+        for own in named {
+            let renamed = TypeParameter {
+                name: format!("{}'", own.name),
+                bound: own.bound.clone(),
+            };
+            bindings.push((own.name.clone(), Type::Parameter(Arc::new(renamed))));
+        }
+        self.substitute_signature(method, &bindings)
     }
 
     /// Marks every template's fields and methods as known, and fills in
@@ -1346,7 +1414,7 @@ impl Types {
         let methods = info
             .methods
             .iter()
-            .map(|method| self.substitute_signature(method, &bindings))
+            .map(|method| self.fill_method(method, &bindings))
             .collect();
         self.enums[id].methods = methods;
         self.enums[id].static_methods = info.static_methods.clone();

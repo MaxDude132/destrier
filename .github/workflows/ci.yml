@@ -85,7 +85,7 @@ jobs:
           - group: language
             tests: --test cases --test docs
           - group: tools
-            tests: --test probes --test browser --test lsp --test fix --test format --test log --test profiling --test commands
+            tests: --test probes --test browser --test lsp --test fix --test format --test log --test profiling --test commands --test tooling
           # The programs of tests/cases cross-built for Windows (MinGW-w64)
           # and run under Wine; the `windows` job runs them on Windows.
           - group: wine
@@ -100,14 +100,14 @@ jobs:
             tests: --test cases --test examples
             android: true
           - group: android runtime
-            tests: --test parallel --test mail --test server --test stores --test storage --test uploads --test oauth --test push --test server_auth --test http --test websocket_client --test log --test testing
+            tests: --test parallel --test mail --test server --test stores --test storage --test uploads --test observe --test oauth --test push --test server_auth --test http --test websocket_client --test log --test testing
             android: true
           - group: android sql
             tests: --test sql --test migrations --test admin --test redis
             databases: true
             android: true
           - group: runtime
-            tests: --lib --bins --test parallel --test mail --test bundle --test packages --test server --test examples --test graphics --test stores --test storage --test uploads --test oauth --test push --test server_auth --test sound --test http --test websocket_client --test graph_properties
+            tests: --lib --bins --test parallel --test mail --test bundle --test packages --test server --test examples --test graphics --test stores --test storage --test uploads --test observe --test oauth --test push --test updates --test server_auth --test sound --test http --test websocket_client --test graph_properties
             graphics: true
     env:
       # The compiler built with light optimisation: the tests compile many
@@ -153,7 +153,7 @@ jobs:
       - name: Install wgpu-native and lavapipe for the graphics tests
         if: matrix.graphics
         run: |
-          sudo apt-get install -y mesa-vulkan-drivers
+          sudo apt-get install -y mesa-vulkan-drivers fonts-noto-color-emoji fonts-dejavu-core
           curl -sSfL -o wgpu.zip https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
           echo "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  wgpu.zip" | sha256sum -c
           mkdir -p "$RUNNER_TEMP/wgpu" && unzip -q wgpu.zip -d "$RUNNER_TEMP/wgpu" && rm wgpu.zip
@@ -288,9 +288,9 @@ jobs:
           - group: macos language
             tests: --test cases --test docs
           - group: macos tools
-            tests: --test probes --test browser --test lsp --test fix --test format --test log --test profiling --test commands
+            tests: --test probes --test browser --test lsp --test fix --test format --test log --test profiling --test commands --test tooling
           - group: macos runtime
-            tests: --lib --bins --test parallel --test mail --test bundle --test packages --test server --test examples --test graphics --test stores --test storage --test uploads --test oauth --test push --test server_auth --test sound --test http --test websocket_client --test graph_properties
+            tests: --lib --bins --test parallel --test mail --test bundle --test packages --test server --test examples --test graphics --test stores --test storage --test uploads --test observe --test oauth --test push --test updates --test server_auth --test sound --test http --test websocket_client --test graph_properties
             graphics: true
           - group: ios simulator
             tests: --test cases
@@ -431,7 +431,7 @@ jobs:
           # The probes take ~9 minutes here: a job of their own, the other
           # tools with the admin's tests.
           - group: tools and admin
-            tests: --test browser --test lsp --test fix --test format --test log --test profiling --test commands --test admin --test redis --test testing
+            tests: --test browser --test lsp --test fix --test format --test log --test profiling --test commands --test tooling --test admin --test redis --test testing
             databases: true
           - group: sql
             tests: --test sql --test migrations
@@ -441,7 +441,7 @@ jobs:
           - group: probes
             tests: --test probes
           - group: runtime
-            tests: --lib --bins --test parallel --test mail --test bundle --test packages --test server --test examples --test graphics --test stores --test storage --test uploads --test oauth --test push --test server_auth --test sound --test http --test websocket_client --test graph_properties
+            tests: --lib --bins --test parallel --test mail --test bundle --test packages --test server --test examples --test graphics --test stores --test storage --test uploads --test observe --test oauth --test push --test updates --test server_auth --test sound --test http --test websocket_client --test graph_properties
             graphics: true
     env:
       CARGO_PROFILE_DEV_OPT_LEVEL: 1

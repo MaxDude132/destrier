@@ -1,0 +1,623 @@
+// Charts for the `ui` module's screens: columns, lines and rings, with
+// their axis, their legend and the numbers under the pointer. They are
+// widgets, so they work in pages and in windows, follow the theme, and take
+// a `style` as any other.
+//
+//     from charts import Series, bar_chart
+//
+//     bar_chart(
+//         ["Jan", "Feb", "Mar"],
+//         [Series("Sales", [12.0, 19.0, 7.0]), Series("Costs", [8.0, 9.0, 9.0])],
+//         label = "Sales and costs",
+//     )
+//
+// The numbers can be read without the chart too: `chart_table` gives them
+// as a table.
+
+from graphics import Color, Point, Size, Scene, Segment, Drawing, scene, line, path, circle
+from ui import Ui, Style, Align, Justify, TextAlign, theme
+from ui import column, row, stack, spacer, text, table, fitted_drawing
+
+// The numbers of one thing: a name, a value for each label of the chart,
+// and a color (one of `chart_colors`, by its place, unless given).
+class Series {
+    name: String
+    values: List<Float>
+    color: Color? = none
+}
+
+// The colors series take in turn. Neighbours stay apart for people who see
+// colors differently, on light and dark backgrounds. A chart with more
+// series than these is better cut into several.
+fun chart_colors() -> List<Color> {
+    [
+        Color.hex("#338ced"),
+        Color.hex("#e76624"),
+        Color.hex("#00a888"),
+        Color.hex("#d28e05"),
+        Color.hex("#e24d8b"),
+        Color.hex("#0aac23"),
+        Color.hex("#9887ef"),
+        Color.hex("#eb6263"),
+    ]
+}
+
+// A group of columns for each of `labels`, one column for each of `series`,
+// or, `stacked`, one column of them all. `label` is the chart's title,
+// `height` that of the columns, and `format` writes a value ("12 $").
+fun bar_chart<M>(
+    labels: List<String>,
+    series: List<Series>,
+    label: String = "",
+    height: Int = 200,
+    stacked: Bool = false,
+    format: ((Float) -> String)? = none,
+    style: Style = Style(),
+    id: String = "",
+    hidden: Bool = false,
+) -> Ui<M> {
+    fun total(index: Int) -> Float {
+        above(values_at(series, index))
+    }
+    tops = if stacked { (0..labels.length()).map(total).to_list() } else { all_values(series) }
+    fun depth(index: Int) -> Float {
+        below(values_at(series, index))
+    }
+    lows = if stacked { (0..labels.length()).map(depth).to_list() } else { all_values(series) }
+    scale = scale_of(tops + lows, height, true)
+    colors = colors_of(series)
+    fun bar(value: Float, color: Color, told: String) -> Ui<M> {
+        size = pixels(scale.length(value))
+        face = Style(background = color, max_width = 24, grow = 1, height = size, corner = 3)
+        if size <= 0 {
+            return stack(style = Style(max_width = 24, grow = 1))
+        }
+        stack(style = face.with(hover = Style(opacity = 0.8)), tooltip = told)
+    }
+    // The room over the zero line, or under it, for one label.
+    fun side(index: Int, up: Bool) -> Ui<M> {
+        fun one(entry: Pair<Int, Series>) -> Ui<M> {
+            value = entry.second.values.get(index) ?? 0.0
+            shown = if up { value.maximum(0.0) } else { (-value).maximum(0.0) }
+            told = told_of(labels.get(index) ?? "", entry.second.name, value, format)
+            bar(shown, colors.get(entry.first) ?? theme().primary, told)
+        }
+        bars = series.with_index().map(one)
+        room = pixels(if up { scale.length(scale.highest) } else { scale.length(-scale.lowest) })
+        if stacked {
+            fun fills(piece: Ui<M>) -> Ui<M> {
+                row(style = Style(fill_width = true, justify = Justify.Center)) { piece }
+            }
+            fun is_there(entry: Pair<Int, Series>) -> Bool {
+                value = entry.second.values.get(index) ?? 0.0
+                if up { value > 0.0 } else { value < 0.0 }
+            }
+            pieces = series.with_index().filter(is_there).map(one).map(fills)
+            ordered = if up { pieces.reversed() } else { pieces }
+            column(
+                gap = 2,
+                justify = if up { Justify.End } else { Justify.Start },
+                style = Style(height = room, fill_width = true),
+                items = ordered,
+            )
+        } else {
+            row(
+                gap = 2,
+                justify = Justify.Center,
+                align = if up { Align.End } else { Align.Start },
+                style = Style(height = room, fill_width = true),
+                items = bars,
+            )
+        }
+    }
+    fun group(index: Int) -> Ui<M> {
+        halves = if scale.lowest < 0.0 {
+            [side(index, true), side(index, false)]
+        } else {
+            [side(index, true)]
+        }
+        column(style = Style(grow = 1, padding_x = 4, min_width = 0), items = halves)
+    }
+    plot: Ui<M> = row(
+        style = Style(fill_width = true, height = height),
+        items = (0..labels.length()).map(group).to_list(),
+    )
+    framed(labels, series, colors, scale, plot, label, height, format, false, style, id, hidden)
+}
+
+// A line for each of `series` through its values, one for each of `labels`
+// from left to right; with `area`, the room under it is tinted. The axis
+// starts at zero with `from_zero`, else near the lowest value.
+fun line_chart<M>(
+    labels: List<String>,
+    series: List<Series>,
+    label: String = "",
+    height: Int = 200,
+    area: Bool = false,
+    from_zero: Bool = false,
+    format: ((Float) -> String)? = none,
+    style: Style = Style(),
+    id: String = "",
+    hidden: Bool = false,
+) -> Ui<M> {
+    scale = scale_of(all_values(series), height, from_zero || area)
+    colors = colors_of(series)
+    count = labels.length().maximum(1).to_float()
+    fun lines(size: Size) -> Scene<M> {
+        fun one(entry: Pair<Int, Series>) -> List<Drawing<M>> {
+            color = colors.get(entry.first) ?? Color(0.5, 0.5, 0.5)
+            fun point(value: Pair<Int, Float>) -> Point {
+                x = (value.first.to_float() + 0.5) * size.width / count
+                Point(x, scale.position(value.second))
+            }
+            points = entry.second.values.take(labels.length()).with_index().map(point)
+            first = points.first() ?? return []
+            last = points.last() ?? first
+            fun side(to: Point) -> Segment {
+                Segment.LineTo(to)
+            }
+            zero = scale.position(0.0)
+            around = points.map(side).append(Segment.LineTo(Point(last.x, zero)))
+            wash: List<Drawing<M>> = if area && points.length() > 1 {
+                [path(Point(first.x, zero), around, fill = color.with_alpha(0.12))]
+            } else {
+                []
+            }
+            dot: List<Drawing<M>> = [circle(last.x, last.y, 4.0, fill = color)]
+            // (A line of one point is a dot.)
+            if points.length() > 1 { wash + [line(points, 2.0, color)] } else { dot }
+        }
+        Scene(Color(0.0, 0.0, 0.0, 0.0), series.with_index().flat_map(one))
+    }
+    // A band for each label, lit under the pointer, its tooltip telling the
+    // value of every series there.
+    fun band(index: Int) -> Ui<M> {
+        fun value(each: Series) -> String {
+            number = each.values.get(index)
+            number? { "{each.name}: {written(number, format)}" } else { "{each.name}: –" }
+        }
+        told = ([labels.get(index) ?? ""] + series.map(value)).join("\n")
+        stack(
+            style = Style(grow = 1, height = height, hover = Style(background = grid_color())),
+            tooltip = told,
+        )
+    }
+    plot: Ui<M> = stack(style = Style(fill_width = true, height = height)) {
+        fitted_drawing(
+            lines,
+            style = Style(height = height, fill_width = true),
+            label = spoken(label, labels, series, format),
+        )
+        row(
+            style = Style(fill_width = true, height = height),
+            items = (0..labels.length()).map(band).to_list(),
+        )
+    }
+    framed(labels, series, colors, scale, plot, label, height, format, true, style, id, hidden)
+}
+
+// A ring cut in parts, each as long as its value, with the name, the value
+// and the share of each beside it. For a few parts of one whole; comparing
+// many is easier with a `bar_chart`.
+fun ring_chart<M>(
+    parts: List<Pair<String, Float>>,
+    label: String = "",
+    size: Int = 180,
+    format: ((Float) -> String)? = none,
+    style: Style = Style(),
+    id: String = "",
+    hidden: Bool = false,
+) -> Ui<M> {
+    fun amount(part: Pair<String, Float>) -> Float {
+        part.second.maximum(0.0)
+    }
+    amounts = parts.map(amount)
+    total = amounts.fold(0.0, plus)
+    fun named(part: Pair<String, Float>) -> Series {
+        Series(part.first, [part.second])
+    }
+    series = parts.map(named)
+    colors = colors_of(series)
+    fun ring(room: Size) -> Scene<M> {
+        outer = room.width.minimum(room.height) / 2.0
+        inner = outer * 0.62
+        center = Point(room.width / 2.0, room.height / 2.0)
+        fun one(index: Int) -> List<Drawing<M>> {
+            value = amounts.get(index) ?? 0.0
+            if value <= 0.0 || total <= 0.0 {
+                return []
+            }
+            turn = 2.0 * Float.pi()
+            before = amounts.take(index).fold(0.0, plus)
+            // Two pixels between neighbours.
+            gap = if value < total { 1.0 / outer } else { 0.0 }
+            start = before / total * turn - turn / 4.0 + gap
+            end = ((before + value) / total * turn - turn / 4.0 - gap).maximum(start + 0.001)
+            color = colors.get(index) ?? Color(0.5, 0.5, 0.5)
+            // Cut in pieces under a quarter turn: a polygon's sides must not
+            // cross.
+            pieces = match ((end - start) / 0.8).ceiling().to_int() {
+                Failure(_) => 1
+                whole => whole.maximum(1)
+            }
+            step = (end - start) / pieces.to_float()
+            fun piece(number: Int) -> Drawing<M> {
+                from = start + number.to_float() * step
+                // A hair over the next, or a line would show between them.
+                over = if number + 1 < pieces { 0.004 } else { 0.0 }
+                to = from + step + over
+                path(
+                    Point(center.x + outer * from.cosine(), center.y + outer * from.sine()),
+                    [
+                        Segment.ArcTo(center, outer, from, to),
+                        Segment.LineTo(
+                            Point(center.x + inner * to.cosine(), center.y + inner * to.sine()),
+                        ),
+                        Segment.ArcTo(center, inner, to, from),
+                    ],
+                    fill = color,
+                )
+            }
+            (0..pieces).map(piece).to_list()
+        }
+        Scene(Color(0.0, 0.0, 0.0, 0.0), (0..parts.length()).to_list().flat_map(one))
+    }
+    names: List<String> = [""]
+    fun entry(index: Int) -> Ui<M> {
+        value = amounts.get(index) ?? 0.0
+        share = if total > 0.0 { value / total * 100.0 } else { 0.0 }
+        part = parts.get(index)
+        name = part? { part.first } else { "" }
+        row(gap = 8, align = Align.Center, fill_width = true) {
+            swatch(colors.get(index) ?? theme().primary, false)
+            text(name, size = 14)
+            spacer()
+            text(written(value, format), size = 14, bold = true)
+            text(
+                "{whole(share)}%",
+                size = 14,
+                color = theme().muted,
+                style = Style(width = 36, text_align = TextAlign.End),
+            )
+        }
+    }
+    titled: List<Ui<M>> = title_of(label)
+    column(style = Style(gap = 12, fill_width = true).merge(style), id = id, hidden = hidden) {
+        for each in titled {
+            each
+        }
+        row(gap = 24, align = Align.Center, wrap = true) {
+            stack(style = Style(width = size, height = size)) {
+                fitted_drawing(
+                    ring,
+                    style = Style(height = size),
+                    label = spoken(label, names, series, format),
+                )
+            }
+            column(
+                style = Style(gap = 6, min_width = 160),
+                items = (0..parts.length()).map(entry).to_list(),
+            )
+        }
+    }
+}
+
+// The numbers of a chart as a table: a row for each label, a column for
+// each series.
+fun chart_table<M>(
+    labels: List<String>,
+    series: List<Series>,
+    format: ((Float) -> String)? = none,
+    style: Style = Style(),
+    id: String = "",
+) -> Ui<M> {
+    fun line_of(index: Int) -> List<Ui<M>> {
+        fun cell(each: Series) -> Ui<M> {
+            value = each.values.get(index)
+            text(value? { written(value, format) } else { "–" })
+        }
+        [text(labels.get(index) ?? "")] + series.map(cell)
+    }
+    table(
+        [""] + series.map(name_of),
+        (0..labels.length()).map(line_of).to_list(),
+        style = style,
+        id = id,
+    )
+}
+
+// ----- What charts share --------------------------------------------------------
+
+// From the value at the bottom of a chart to the one at its top, a line
+// every `step`.
+private class Scale {
+    lowest: Float
+    highest: Float
+    step: Float
+    height: Float
+
+    // How far down a value is.
+    fun position(value: Float) -> Float {
+        (self.highest - value) / (self.highest - self.lowest) * self.height
+    }
+
+    // How long a value is.
+    fun length(value: Float) -> Float {
+        value / (self.highest - self.lowest) * self.height
+    }
+}
+
+private fun plus(one: Float, other: Float) -> Float {
+    one + other
+}
+
+private fun name_of(series: Series) -> String {
+    series.name
+}
+
+private fun values_of(series: Series) -> List<Float> {
+    series.values
+}
+
+private fun all_values(series: List<Series>) -> List<Float> {
+    series.flat_map(values_of)
+}
+
+private fun values_at(series: List<Series>, index: Int) -> List<Float> {
+    fun value(each: Series) -> Float {
+        each.values.get(index) ?? 0.0
+    }
+    series.map(value)
+}
+
+private fun above(values: List<Float>) -> Float {
+    fun kept(value: Float) -> Float {
+        value.maximum(0.0)
+    }
+    values.map(kept).fold(0.0, plus)
+}
+
+private fun below(values: List<Float>) -> Float {
+    fun kept(value: Float) -> Float {
+        value.minimum(0.0)
+    }
+    values.map(kept).fold(0.0, plus)
+}
+
+private fun colors_of(series: List<Series>) -> List<Color> {
+    palette = chart_colors()
+    fun color(entry: Pair<Int, Series>) -> Color {
+        entry.second.color ?? palette.get(entry.first % 8) ?? theme().primary
+    }
+    series.with_index().map(color)
+}
+
+// Round numbers around the values: steps of 1, 2 or 5 times a power of ten,
+// about one every 50 pixels.
+private fun scale_of(values: List<Float>, height: Int, from_zero: Bool) -> Scale {
+    first = values.first() ?? 0.0
+    fun lower(one: Float, other: Float) -> Float {
+        one.minimum(other)
+    }
+    fun higher(one: Float, other: Float) -> Float {
+        one.maximum(other)
+    }
+    low = values.fold(if from_zero { 0.0 } else { first }, lower)
+    high = values.fold(if from_zero { 0.0 } else { first }, higher)
+    spread = if high > low {
+        high - low
+    } else if high.absolute() > 0.0 {
+        high.absolute()
+    } else {
+        1.0
+    }
+    wanted = (height.to_float() / 50.0).maximum(2.0)
+    rough = spread / wanted
+    power = power_under(rough, 1.0)
+    times = rough / power
+    step = if times <= 1.0 {
+        power
+    } else if times <= 2.0 {
+        2.0 * power
+    } else if times <= 5.0 {
+        5.0 * power
+    } else {
+        10.0 * power
+    }
+    lowest = (low / step).floor() * step
+    top = (high / step).ceiling() * step
+    highest = if top > lowest { top } else { lowest + step }
+    Scale(lowest, highest, step, height.to_float())
+}
+
+// The largest power of ten that is not over `value`.
+private fun power_under(value: Float, power: Float) -> Float {
+    if value >= power * 10.0 && power < 1.0e300 {
+        power_under(value, power * 10.0)
+    } else if value < power && power > 1.0e-300 {
+        power_under(value, power / 10.0)
+    } else {
+        power
+    }
+}
+
+private fun pixels(length: Float) -> Int {
+    match length.round().to_int() {
+        Failure(_) => 0
+        whole => whole
+    }
+}
+
+private fun whole(value: Float) -> Int {
+    pixels(value)
+}
+
+private fun grid_color() -> Color {
+    Color(0.5, 0.5, 0.5, 0.18)
+}
+
+// A value as text: the program's way, else in full under 10,000 and with
+// K, M or B over it, no more than two decimals.
+private fun written(value: Float, format: ((Float) -> String)?) -> String {
+    format? {
+        return format(value)
+    }
+    size = value.absolute()
+    if size >= 1000000000.0 {
+        return "{short(value / 1000000000.0)}B"
+    }
+    if size >= 1000000.0 {
+        return "{short(value / 1000000.0)}M"
+    }
+    if size >= 10000.0 {
+        return "{short(value / 1000.0)}K"
+    }
+    short(value)
+}
+
+private fun short(value: Float) -> String {
+    rounded = (value * 100.0).round() / 100.0
+    text = "{rounded}"
+    if text.ends_with(".0") { text.slice(0, text.length() - 2) } else { text }
+}
+
+private fun told_of(
+    label: String,
+    name: String,
+    value: Float,
+    format: ((Float) -> String)?,
+) -> String {
+    [label, name].filter(is_said).join(", ") + ": " + written(value, format)
+}
+
+private fun is_said(text: String) -> Bool {
+    !text.is_empty()
+}
+
+// The whole chart in words, for those who cannot see it.
+private fun spoken(
+    title: String,
+    labels: List<String>,
+    series: List<Series>,
+    format: ((Float) -> String)?,
+) -> String {
+    fun one(each: Series) -> String {
+        fun value(entry: Pair<Int, Float>) -> String {
+            place = labels.get(entry.first) ?? ""
+            shown = written(entry.second, format)
+            if place == "" { shown } else { "{place} {shown}" }
+        }
+        "{each.name}: {each.values.with_index().map(value).join(", ")}"
+    }
+    ([title] + series.map(one)).filter(is_said).join(". ")
+}
+
+private fun title_of<M>(label: String) -> List<Ui<M>> {
+    if label == "" { [] } else { [text(label, bold = true)] }
+}
+
+// The mark of a series: a square for columns, a short line for lines.
+private fun swatch<M>(color: Color, lines: Bool) -> Ui<M> {
+    face = if lines {
+        Style(width = 14, height = 2, corner = 1, background = color)
+    } else {
+        Style(width = 10, height = 10, corner = 2, background = color)
+    }
+    stack(style = face)
+}
+
+// The title and legend over the plot, the values at its left, thin lines
+// across it, and the labels under it.
+private fun framed<M>(
+    labels: List<String>,
+    series: List<Series>,
+    colors: List<Color>,
+    scale: Scale,
+    plot: Ui<M>,
+    label: String,
+    height: Int,
+    format: ((Float) -> String)?,
+    lines: Bool,
+    style: Style,
+    id: String,
+    hidden: Bool,
+) -> Ui<M> {
+    count = pixels((scale.highest - scale.lowest) / scale.step)
+    line_box = 16
+    // A value every step, from the top, each in the middle of its line.
+    fun value_at(index: Int) -> Ui<M> {
+        value = scale.highest - index.to_float() * scale.step
+        rounded = if value.absolute() < scale.step / 1000.0 { 0.0 } else { value }
+        y = pixels(scale.position(value))
+        next = pixels(scale.position(value - scale.step))
+        text(
+            written(rounded, format),
+            size = 12,
+            color = theme().muted,
+            style = Style(
+                height = if index < count { next - y } else { line_box },
+                line_height = 1.33,
+                text_align = TextAlign.End,
+            ),
+        )
+    }
+    fun rule_at(index: Int) -> Ui<M> {
+        value = scale.highest - index.to_float() * scale.step
+        y = pixels(scale.position(value))
+        next = pixels(scale.position(value - scale.step))
+        strong = value.absolute() < scale.step / 1000.0 || index == count
+        color = if strong { grid_color().with_alpha(0.45) } else { grid_color() }
+        stack(style = Style(height = if index < count { next - y } else { 1 }, fill_width = true)) {
+            stack(style = Style(height = 1, fill_width = true, background = color))
+        }
+    }
+    fun named(entry: Pair<Int, Series>) -> Ui<M> {
+        row(gap = 6, align = Align.Center) {
+            swatch(colors.get(entry.first) ?? theme().primary, lines)
+            text(entry.second.name, size = 13, color = theme().muted)
+        }
+    }
+    legend: List<Ui<M>> = if series.length() > 1 {
+        [row(gap = 16, wrap = true, items = series.with_index().map(named))]
+    } else {
+        []
+    }
+    // Fewer labels when they are many: they would run into each other.
+    every = ((labels.length() + 11) / 12).maximum(1)
+    fun is_shown(index: Int) -> Bool {
+        match index % every {
+            Failure(_) => true
+            rest => rest == 0
+        }
+    }
+    fun under(entry: Pair<Int, String>) -> Ui<M> {
+        shown = if is_shown(entry.first) { entry.second } else { "" }
+        text(
+            shown,
+            size = 12,
+            color = theme().muted,
+            style = Style(grow = 1, min_width = 0, text_align = TextAlign.Center),
+        )
+    }
+    ticks = (0..(count + 1)).map(value_at).to_list()
+    rules = (0..(count + 1)).map(rule_at).to_list()
+    titled: List<Ui<M>> = title_of(label)
+    column(style = Style(gap = 8, fill_width = true).merge(style), id = id, hidden = hidden) {
+        for each in titled {
+            each
+        }
+        for each in legend {
+            each
+        }
+        row(gap = 8, align = Align.Start, style = Style(fill_width = true)) {
+            column(align = Align.End, items = ticks)
+            column(gap = 4, style = Style(grow = 1, min_width = 0, padding_y = 8)) {
+                stack(style = Style(fill_width = true, height = height)) {
+                    column(style = Style(fill_width = true), items = rules)
+                    plot
+                }
+                row(style = Style(fill_width = true), items = labels.with_index().map(under))
+            }
+        }
+    }
+}

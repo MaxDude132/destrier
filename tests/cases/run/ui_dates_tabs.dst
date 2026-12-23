@@ -1,0 +1,83 @@
+// Date fields (the browser's in a page, a calendar in a window), tabs and
+// progress bars.
+from ui import App, Head, Ui, Step, WindowTest, column, text, date_field, tabs, progress
+from graphics import Key
+from time import Date
+
+enum Msg {
+    Due { day: Date? }
+    Shown { tab: String }
+}
+
+class State {
+    due: Date? = none
+    tab: String = "when"
+}
+
+fun view(state: State) -> Ui<Msg> {
+    column(padding = 10, gap = 10) {
+        tabs(state.tab, ["when", "how"], on_change = Msg.Shown, names = Map("when" -> "When")) {
+            match state.tab {
+                "how" => text("By train")
+                _ => date_field(
+                    state.due,
+                    on_change = Msg.Due,
+                    label = "Due",
+                    first = Date(2026, 12, 5),
+                    id = "due",
+                )
+            }
+        }
+        progress(0.25, label = "Copying")
+        progress()
+    }
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    match message {
+        Msg.Due { day } => Step(state.with(due = day))
+        Msg.Shown { tab } => Step(state.with(tab = tab))
+    }
+}
+
+app = App(State(), view, update)
+test = app.test()
+print(test.ui_text())
+picked = test.pick_date("Due", Date(2026, 12, 23))
+print(picked.ui_text())
+print(picked.pick_date("due", none).state.due is none)
+print(picked.choose("", "how").state.tab)
+body = picked.html().split("</style>").get(1) ?? ""
+for part in body.split("<") {
+    if part.contains("date") || part.contains("progressbar") {
+        print(part)
+    }
+}
+
+// In a window: the calendar opens on the field's month, its arrows turn it,
+// a day is picked by the pointer or the keys, and days before `first` are
+// not.
+fun shown(window: WindowTest<State, Msg>) -> String {
+    due = window.state().due
+    due? { "due {due}" } else { "no day" }
+}
+fun is_weekday(line: String) -> Bool {
+    line.contains(",189.5 ") || line.contains(" 2026")
+}
+opened = picked.window(400.0, 700.0).tap(100.0, 110.0)
+print(opened.access_text().lines().take(12).join("\n"))
+print(opened.text().lines().skip(18).take(30).join("\n"))
+print(shown(opened.press(Key.Left).press(Key.Down)))
+print(shown(opened.press(Key.Backspace)))
+print(shown(test.window(400.0, 700.0).tap(100.0, 110.0).press(Key.Right)))
+print(shown(opened.tap(30.0, 200.0)))
+// The 4th is before `first`; the 11th is not.
+print(shown(opened.tap(210.0, 230.0)))
+print(shown(opened.tap(210.0, 270.0)))
+// The next month, then its second Friday.
+print(shown(opened.tap(250.0, 160.0).tap(210.0, 270.0)))
+french = App(State(), view, update, head = Head(language = "fr"))
+    .test()
+    .window(400.0, 700.0)
+    .tap(100.0, 110.0)
+print(french.text().lines().filter(is_weekday).join("\n"))

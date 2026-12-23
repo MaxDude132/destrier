@@ -25,6 +25,8 @@
 #include "mbedtls/asn1.h"
 #include "mbedtls/base64.h"
 #include "mbedtls/ctr_drbg.h"
+#include "mbedtls/ecdsa.h"
+#include "mbedtls/ecp.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/error.h"
 #include "mbedtls/gcm.h"
@@ -358,6 +360,195 @@ int destrier_aes_gcm_open(const unsigned char key[32], const unsigned char nonce
                                           input, out);
     }
     mbedtls_gcm_free(&gcm);
+    return result;
+}
+
+// ----- Web push (RFC 8291 and 8292) ---------------------------------------------------
+
+// Makes a pair of keys on the curve P-256: the public one as browsers take
+// it (0x04, x, y) and the private number. 0 when done.
+int destrier_web_push_keys(unsigned char public_key[65], unsigned char private_key[32]) {
+    unsigned char byte;
+    if (destrier_random_bytes(&byte, 1) != 0) {
+        return -1;
+    }
+    mbedtls_ecp_group group;
+    mbedtls_ecp_point point;
+    mbedtls_mpi number;
+    mbedtls_ecp_group_init(&group);
+    mbedtls_ecp_point_init(&point);
+    mbedtls_mpi_init(&number);
+    size_t size = 0;
+    int result = mbedtls_ecp_group_load(&group, MBEDTLS_ECP_DP_SECP256R1);
+    if (result == 0) {
+        result = mbedtls_ecp_gen_keypair(&group, &number, &point, random_bytes, NULL);
+    }
+    if (result == 0) {
+        result = mbedtls_mpi_write_binary(&number, private_key, 32);
+    }
+    if (result == 0) {
+        result = mbedtls_ecp_point_write_binary(&group, &point, MBEDTLS_ECP_PF_UNCOMPRESSED, &size,
+                                                public_key, 65);
+    }
+    mbedtls_mpi_free(&number);
+    mbedtls_ecp_point_free(&point);
+    mbedtls_ecp_group_free(&group);
+    return result;
+}
+
+// Signs with the private number of `destrier_web_push_keys` (ES256): r and
+// s, 32 bytes each. 0 when done.
+int destrier_web_push_sign(const unsigned char private_key[32], const unsigned char *input,
+                           size_t length, unsigned char out[64]) {
+    unsigned char byte;
+    if (destrier_random_bytes(&byte, 1) != 0) {
+        return -1;
+    }
+    unsigned char digest[32];
+    destrier_sha256(input, length, digest);
+    mbedtls_ecp_group group;
+    mbedtls_mpi number, r, s;
+    mbedtls_ecp_group_init(&group);
+    mbedtls_mpi_init(&number);
+    mbedtls_mpi_init(&r);
+    mbedtls_mpi_init(&s);
+    int result = mbedtls_ecp_group_load(&group, MBEDTLS_ECP_DP_SECP256R1);
+    if (result == 0) {
+        result = mbedtls_mpi_read_binary(&number, private_key, 32);
+    }
+    if (result == 0) {
+        result = mbedtls_ecp_check_privkey(&group, &number);
+    }
+    if (result == 0) {
+        result = mbedtls_ecdsa_sign(&group, &r, &s, &number, digest, sizeof digest, random_bytes,
+                                    NULL);
+    }
+    if (result == 0) {
+        result = mbedtls_mpi_write_binary(&r, out, 32);
+    }
+    if (result == 0) {
+        result = mbedtls_mpi_write_binary(&s, out + 32, 32);
+    }
+    mbedtls_mpi_free(&number);
+    mbedtls_mpi_free(&r);
+    mbedtls_mpi_free(&s);
+    mbedtls_ecp_group_free(&group);
+    return result;
+}
+
+// Whether `signature` is that of `length` bytes of `input` (ES256, r and s
+// one after the other) made with the private key of `public_key`.
+int destrier_key_verify(const unsigned char public_key[65], const unsigned char *input,
+                        size_t length, const unsigned char signature[64]) {
+    unsigned char digest[32];
+    destrier_sha256(input, length, digest);
+    mbedtls_ecp_group group;
+    mbedtls_ecp_point point;
+    mbedtls_mpi r, s;
+    mbedtls_ecp_group_init(&group);
+    mbedtls_ecp_point_init(&point);
+    mbedtls_mpi_init(&r);
+    mbedtls_mpi_init(&s);
+    bool fits = mbedtls_ecp_group_load(&group, MBEDTLS_ECP_DP_SECP256R1) == 0 &&
+                mbedtls_ecp_point_read_binary(&group, &point, public_key, 65) == 0 &&
+                mbedtls_ecp_check_pubkey(&group, &point) == 0 &&
+                mbedtls_mpi_read_binary(&r, signature, 32) == 0 &&
+                mbedtls_mpi_read_binary(&s, signature + 32, 32) == 0 &&
+                mbedtls_ecdsa_verify(&group, digest, sizeof digest, &point, &r, &s) == 0;
+    mbedtls_mpi_free(&r);
+    mbedtls_mpi_free(&s);
+    mbedtls_ecp_point_free(&point);
+    mbedtls_ecp_group_free(&group);
+    return fits;
+}
+
+// Seals `input` for the browser with these keys: the body its push service
+// takes (`aes128gcm`, one record), 103 bytes longer than `input`. `salt` and
+// the pair `own_public` and `own_private` are for this message only. 0 when
+// done; not 0 when the browser's key is not one.
+int destrier_web_push_seal_with(const unsigned char browser[65], const unsigned char secret[16],
+                                const unsigned char salt[16], const unsigned char own_public[65],
+                                const unsigned char own_private[32], const unsigned char *input,
+                                size_t length, unsigned char *out) {
+    unsigned char shared[32];
+    mbedtls_ecp_group group;
+    mbedtls_ecp_point theirs, product;
+    mbedtls_mpi number;
+    mbedtls_ecp_group_init(&group);
+    mbedtls_ecp_point_init(&theirs);
+    mbedtls_ecp_point_init(&product);
+    mbedtls_mpi_init(&number);
+    unsigned char written[65];
+    size_t size = 0;
+    int result = mbedtls_ecp_group_load(&group, MBEDTLS_ECP_DP_SECP256R1);
+    if (result == 0) {
+        result = mbedtls_ecp_point_read_binary(&group, &theirs, browser, 65);
+    }
+    if (result == 0) {
+        result = mbedtls_ecp_check_pubkey(&group, &theirs);
+    }
+    if (result == 0) {
+        result = mbedtls_mpi_read_binary(&number, own_private, 32);
+    }
+    if (result == 0) {
+        result = mbedtls_ecp_mul(&group, &product, &number, &theirs, random_bytes, NULL);
+    }
+    if (result == 0) {
+        result = mbedtls_ecp_point_write_binary(&group, &product, MBEDTLS_ECP_PF_UNCOMPRESSED,
+                                                &size, written, sizeof written);
+    }
+    mbedtls_mpi_free(&number);
+    mbedtls_ecp_point_free(&theirs);
+    mbedtls_ecp_point_free(&product);
+    mbedtls_ecp_group_free(&group);
+    if (result != 0) {
+        return result;
+    }
+    memcpy(shared, written + 1, 32);
+    // HKDF twice: from the shared secret and the browser's own, then from
+    // the salt. (Each value wanted fits in the first block.)
+    unsigned char step[32], first[32], second[32], key[32], nonce[32];
+    destrier_hmac_sha256(secret, 16, shared, 32, step);
+    unsigned char info[14 + 65 + 65 + 1];
+    memcpy(info, "WebPush: info", 14);
+    memcpy(info + 14, browser, 65);
+    memcpy(info + 14 + 65, own_public, 65);
+    info[sizeof info - 1] = 1;
+    destrier_hmac_sha256(step, 32, info, sizeof info, first);
+    destrier_hmac_sha256(salt, 16, first, 32, second);
+    static const unsigned char key_info[] = "Content-Encoding: aes128gcm\0\1";
+    static const unsigned char nonce_info[] = "Content-Encoding: nonce\0\1";
+    destrier_hmac_sha256(second, 32, key_info, sizeof key_info - 1, key);
+    destrier_hmac_sha256(second, 32, nonce_info, sizeof nonce_info - 1, nonce);
+    // The salt, the record's size (4096), and the message's public key.
+    memcpy(out, salt, 16);
+    static const unsigned char record[5] = {0, 0, 16, 0, 65};
+    memcpy(out + 16, record, 5);
+    memcpy(out + 21, own_public, 65);
+    unsigned char *body = out + 86;
+    memcpy(body, input, length);
+    body[length] = 2;  // the last record
+    mbedtls_gcm_context gcm;
+    mbedtls_gcm_init(&gcm);
+    result = mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, key, 128);
+    if (result == 0) {
+        result = mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, length + 1, nonce, 12, NULL,
+                                           0, body, body, 16, body + length + 1);
+    }
+    mbedtls_gcm_free(&gcm);
+    return result;
+}
+
+int destrier_web_push_seal(const unsigned char browser[65], const unsigned char secret[16],
+                           const unsigned char *input, size_t length, unsigned char *out) {
+    unsigned char salt[16], own_public[65], own_private[32];
+    if (destrier_random_bytes(salt, sizeof salt) != 0 ||
+        destrier_web_push_keys(own_public, own_private) != 0) {
+        return -1;
+    }
+    int result = destrier_web_push_seal_with(browser, secret, salt, own_public, own_private, input,
+                                             length, out);
+    mbedtls_platform_zeroize(own_private, sizeof own_private);
     return result;
 }
 

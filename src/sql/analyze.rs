@@ -29,6 +29,10 @@ pub enum Kind {
     /// A `Vector(n)` of `n` Floats: pgvector's `vector(n)` in Postgres,
     /// `[1,2.5,3]` text in SQLite.
     Vector(u32),
+    /// A `decimal.Decimal` with that many digits after the point:
+    /// `NUMERIC(18, n)` in Postgres, a number in SQLite and Redis, which
+    /// keep 15 digits exactly.
+    Decimal(u32),
 }
 
 impl Kind {
@@ -42,6 +46,7 @@ impl Kind {
             Kind::Instant => "Instant",
             Kind::Uuid => "Uuid",
             Kind::Vector(_) => "List<Float>",
+            Kind::Decimal(_) => "Decimal",
         }
     }
 }
@@ -177,6 +182,9 @@ fn run(text: &str, catalog: &Catalog, scopes: Vec<Vec<Source>>) -> Result<Analys
         ctes: Vec::new(),
         unknown: HashMap::default(),
         last_sources: Vec::new(),
+        expected: Vec::new(),
+        windows: Vec::new(),
+        named_windows: Vec::new(),
     };
     let columns = parser.statement()?;
     parser.eat_symbol(";");
@@ -396,14 +404,6 @@ impl Typed {
             ..Typed::default()
         }
     }
-
-    fn nullable(kind: Kind) -> Typed {
-        Typed {
-            kind: Some(kind),
-            optional: true,
-            ..Typed::default()
-        }
-    }
 }
 
 /// A source of columns in a `FROM` clause.
@@ -427,9 +427,33 @@ struct Parser<'a> {
     unknown: HashMap<usize, usize>,
     /// The sources of the `SELECT` just read, for its `ORDER BY`.
     last_sources: Vec<Source>,
+    /// What is known of the columns of the `SELECT` read next, by place: the
+    /// names a `WITH` query gives them, or the columns `UNION` puts them
+    /// under. They need no name of their own then.
+    expected: Vec<(String, Option<Kind>)>,
+    /// The windows the `SELECT` just read declares, for its `ORDER BY`.
+    windows: Vec<String>,
+    /// The windows named in the `SELECT` being read (`OVER name`), with
+    /// where.
+    named_windows: Vec<(String, usize)>,
 }
 
 type Result<T> = std::result::Result<T, Problem>;
+
+/// The functions that only make sense over a window.
+const WINDOW_ONLY: [&str; 11] = [
+    "row_number",
+    "rank",
+    "dense_rank",
+    "ntile",
+    "percent_rank",
+    "cume_dist",
+    "first_value",
+    "last_value",
+    "nth_value",
+    "lag",
+    "lead",
+];
 
 const RESERVED: [&str; 34] = [
     "select",
@@ -576,19 +600,35 @@ impl Parser<'_> {
     fn statement(&mut self) -> Result<Option<Vec<Column>>> {
         let saved = self.ctes.len();
         if self.eat_keyword("with") {
-            if self.at_keyword("recursive") {
-                return Err(self.unsupported("the compiler cannot read `WITH RECURSIVE` yet"));
-            }
+            let recursive = self.eat_keyword("recursive");
             loop {
                 let name = self.name("a name for the `WITH` query")?;
-                if self.at_symbol("(") {
-                    return Err(
-                        self.unsupported("name the columns of a `WITH` query inside it, with AS")
-                    );
+                let mut names = Vec::new();
+                if self.eat_symbol("(") {
+                    loop {
+                        names.push(self.name("a column's name")?);
+                        if !self.eat_symbol(",") {
+                            break;
+                        }
+                    }
+                    self.expect_symbol(")")?;
                 }
                 self.expect_keyword("as")?;
+                // Postgres: whether the query is worked out on its own.
+                if self.at_keyword("materialized") {
+                    self.advance();
+                } else if self.at_keyword("not") {
+                    self.advance();
+                    self.expect_keyword("materialized")?;
+                }
                 self.expect_symbol("(")?;
-                let columns = self.select()?;
+                let columns = if recursive {
+                    self.recursive_select(&name, &names)?
+                } else {
+                    self.expected = names.iter().map(|name| (name.clone(), None)).collect();
+                    let columns = self.select()?;
+                    self.renamed(columns, &names)?
+                };
                 self.expect_symbol(")")?;
                 self.ctes.push(Relation { name, columns });
                 if !self.eat_symbol(",") {
@@ -615,6 +655,54 @@ impl Parser<'_> {
         };
         self.ctes.truncate(saved);
         Ok(result)
+    }
+
+    /// `columns` under the names a `WITH` query gives them, if it does.
+    fn renamed(&self, mut columns: Vec<Column>, names: &[String]) -> Result<Vec<Column>> {
+        if names.is_empty() {
+            return Ok(columns);
+        }
+        if names.len() != columns.len() {
+            return Err(self.problem(&format!(
+                "the `WITH` query names {} columns and gives {}",
+                names.len(),
+                columns.len()
+            )));
+        }
+        for (column, name) in columns.iter_mut().zip(names) {
+            column.name.clone_from(name);
+        }
+        Ok(columns)
+    }
+
+    /// The query of `WITH RECURSIVE name AS (first UNION ALL more)`, where
+    /// `more` may read `name`: its columns are those of `first`. A column
+    /// `more` may leave without a value may have none for `more` too, so it
+    /// is read again until nothing changes.
+    fn recursive_select(&mut self, name: &str, names: &[String]) -> Result<Vec<Column>> {
+        let start = self.position;
+        let rewrites = self.analysis.rewrites.len();
+        let expected: Vec<(String, Option<Kind>)> =
+            names.iter().map(|name| (name.clone(), None)).collect();
+        self.expected.clone_from(&expected);
+        let first = self.select_core()?;
+        let mut known = self.renamed(first, names)?;
+        loop {
+            self.position = start;
+            self.analysis.rewrites.truncate(rewrites);
+            self.ctes.push(Relation {
+                name: name.to_string(),
+                columns: known.clone(),
+            });
+            self.expected.clone_from(&expected);
+            let columns = self.select();
+            self.ctes.pop();
+            let columns = self.renamed(columns?, names)?;
+            if columns == known {
+                return Ok(columns);
+            }
+            known = columns;
+        }
     }
 
     /// Records that the statement acts on `name`, a table, view or `WITH`
@@ -654,6 +742,10 @@ impl Parser<'_> {
             let start = self.peek().offset;
             self.advance();
             self.eat_keyword("all");
+            self.expected = columns
+                .iter()
+                .map(|column| (column.name.clone(), Some(column.kind)))
+                .collect();
             let other = self.select_core()?;
             if other.len() != columns.len() {
                 return Err(Problem {
@@ -697,10 +789,22 @@ impl Parser<'_> {
                 name: String::new(),
                 columns: columns.clone(),
             }]);
+            let windows = std::mem::take(&mut self.windows);
+            let named = std::mem::take(&mut self.named_windows);
             let result = self.order_by();
             self.scopes.pop();
             self.scopes.pop();
             result?;
+            let unknown = std::mem::replace(&mut self.named_windows, named)
+                .into_iter()
+                .find(|(name, _)| !windows.contains(name));
+            if let Some((name, offset)) = unknown {
+                return Err(Problem {
+                    message: format!("no window `{name}` here: declare it with WINDOW"),
+                    offset,
+                    unsupported: false,
+                });
+            }
         }
         self.limit()?;
         Ok(columns)
@@ -743,6 +847,7 @@ impl Parser<'_> {
             self.expect_symbol(")")?;
             return Ok(columns);
         }
+        let expected = std::mem::take(&mut self.expected);
         self.expect_keyword("select")?;
         if !self.eat_keyword("all") {
             self.eat_keyword("distinct");
@@ -752,18 +857,25 @@ impl Parser<'_> {
         let list_start = self.position;
         self.skip_result_list()?;
         self.scopes.push(Vec::new());
-        let result = self.select_rest(list_start);
+        let named = std::mem::take(&mut self.named_windows);
+        let result = self.select_rest(list_start, expected);
+        self.named_windows = named;
         // ORDER BY may also name the columns of the tables read.
         self.last_sources = self.scopes.pop().unwrap_or_default();
         result
     }
 
-    fn select_rest(&mut self, list_start: usize) -> Result<Vec<Column>> {
+    fn select_rest(
+        &mut self,
+        list_start: usize,
+        expected: Vec<(String, Option<Kind>)>,
+    ) -> Result<Vec<Column>> {
         if self.eat_keyword("from") {
             self.source_list()?;
         }
         let after_from = self.position;
         self.position = list_start;
+        self.expected = expected;
         let columns = self.result_list()?;
         self.position = after_from;
         if self.eat_keyword("where") {
@@ -783,9 +895,29 @@ impl Parser<'_> {
             let condition = self.expression()?;
             self.expect(&condition, Kind::Bool, true)?;
         }
-        if self.at_keyword("window") {
-            return Err(self.unsupported("the compiler cannot read WINDOW clauses yet"));
+        // `WINDOW name AS (...), ...`: the windows `OVER name` means.
+        let mut windows = Vec::new();
+        if self.eat_keyword("window") {
+            loop {
+                windows.push(self.name("a name for the window")?);
+                self.expect_keyword("as")?;
+                self.window()?;
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
         }
+        // ORDER BY may use them too: it comes after, and checks its own.
+        for (name, offset) in std::mem::take(&mut self.named_windows) {
+            if !windows.contains(&name) {
+                return Err(Problem {
+                    message: format!("no window `{name}` here: declare it with WINDOW"),
+                    offset,
+                    unsupported: false,
+                });
+            }
+        }
+        self.windows = windows;
         Ok(columns)
     }
 
@@ -833,6 +965,7 @@ impl Parser<'_> {
 
     /// The columns of a result list (`*`, `t.*`, `expression AS name`).
     fn result_list(&mut self) -> Result<Vec<Column>> {
+        let expected = std::mem::take(&mut self.expected);
         let mut columns: Vec<Column> = Vec::new();
         loop {
             let start = self.peek().offset;
@@ -871,18 +1004,31 @@ impl Parser<'_> {
                     .push((start, end, spelled_out(&source)));
                 columns.extend(source.columns);
             } else {
-                let typed = self.expression()?;
+                let mut typed = self.expression()?;
                 let alias = if self.eat_keyword("as") || self.at_name() {
                     Some(self.name("a column name")?)
                 } else {
                     None
                 };
-                let name = alias.or(typed.name.clone()).ok_or_else(|| Problem {
-                    message: "name this column with AS, so that it can be a field: `... AS total`"
-                        .to_string(),
-                    offset: start,
-                    unsupported: false,
-                })?;
+                let place = expected.get(columns.len());
+                let known = place.map(|(name, _)| name.clone());
+                if typed.kind.is_none()
+                    && let Some((_, Some(kind))) = place
+                {
+                    self.expect(&typed, *kind, true)?;
+                    typed.kind = Some(*kind);
+                    typed.optional |= typed.null;
+                }
+                let name = alias
+                    .or(typed.name.clone())
+                    .or(known)
+                    .ok_or_else(|| Problem {
+                        message:
+                            "name this column with AS, so that it can be a field: `... AS total`"
+                                .to_string(),
+                        offset: start,
+                        unsupported: false,
+                    })?;
                 let kind = match typed.kind {
                     Some(kind) => kind,
                     None if typed.parameter.is_some() => {
@@ -1468,6 +1614,11 @@ impl Parser<'_> {
         let kind = match (left.kind, right.kind) {
             (Some(Kind::Float), _) | (_, Some(Kind::Float)) => Some(Kind::Float),
             (Some(Kind::Int), Some(Kind::Int)) => Some(Kind::Int),
+            (Some(Kind::Decimal(left)), Some(Kind::Decimal(right))) => {
+                Some(Kind::Decimal(left.max(right)))
+            }
+            (Some(decimal @ Kind::Decimal(_)), Some(Kind::Int))
+            | (Some(Kind::Int), Some(decimal @ Kind::Decimal(_))) => Some(decimal),
             (Some(kind), None) | (None, Some(kind)) => Some(kind),
             _ => None,
         };
@@ -1804,6 +1955,85 @@ impl Parser<'_> {
         })
     }
 
+    /// A window: `(PARTITION BY ... ORDER BY ... ROWS ...)`. Whether it has
+    /// a frame of its own (`ROWS ...`), which may hold no row at all.
+    fn window(&mut self) -> Result<bool> {
+        self.expect_symbol("(")?;
+        // The name of a window this one adds to.
+        if self.at_name()
+            && !["partition", "range", "rows", "groups"]
+                .iter()
+                .any(|word| self.at_keyword(word))
+        {
+            let offset = self.peek().offset;
+            let name = self.name("a window")?;
+            self.named_windows.push((name, offset));
+        }
+        if self.eat_keyword("partition") {
+            self.expect_keyword("by")?;
+            loop {
+                self.expression()?;
+                if !self.eat_symbol(",") {
+                    break;
+                }
+            }
+        }
+        if self.at_keyword("order") {
+            self.order_by()?;
+        }
+        let framed = ["range", "rows", "groups"]
+            .iter()
+            .any(|word| self.eat_keyword(word));
+        if framed {
+            if self.eat_keyword("between") {
+                self.frame_edge()?;
+                self.expect_keyword("and")?;
+            }
+            self.frame_edge()?;
+            if self.eat_keyword("exclude") {
+                if self.eat_keyword("no") {
+                    self.expect_keyword("others")?;
+                } else if self.eat_keyword("current") {
+                    self.expect_keyword("row")?;
+                } else if !self.eat_keyword("group") {
+                    self.expect_keyword("ties")?;
+                }
+            }
+        }
+        self.expect_symbol(")")?;
+        Ok(framed)
+    }
+
+    /// `UNBOUNDED PRECEDING`, `CURRENT ROW` or `3 FOLLOWING`.
+    fn frame_edge(&mut self) -> Result<()> {
+        if self.eat_keyword("current") {
+            return self.expect_keyword("row");
+        }
+        if !self.eat_keyword("unbounded") {
+            // Not a whole condition: the `AND` after it is BETWEEN's.
+            match &self.peek().kind {
+                TokenKind::Integer => {
+                    self.advance();
+                }
+                TokenKind::Parameter(number) => {
+                    let given = Typed {
+                        parameter: Some(*number),
+                        ..Typed::default()
+                    };
+                    self.advance();
+                    self.expect(&given, Kind::Int, false)?;
+                }
+                _ => {
+                    return Err(self.problem("expected a number of rows, UNBOUNDED or CURRENT ROW"));
+                }
+            }
+        }
+        if !self.eat_keyword("preceding") {
+            self.expect_keyword("following")?;
+        }
+        Ok(())
+    }
+
     fn call(&mut self, function: &str, start: usize) -> Result<Typed> {
         self.expect_symbol("(")?;
         let mut arguments = Vec::new();
@@ -1820,8 +2050,32 @@ impl Parser<'_> {
             }
         }
         self.expect_symbol(")")?;
-        if self.at_keyword("over") || self.at_keyword("filter") {
-            return Err(self.unsupported("the compiler cannot read window functions yet"));
+        let mut filtered = false;
+        if self.eat_keyword("filter") {
+            filtered = true;
+            self.expect_symbol("(")?;
+            self.expect_keyword("where")?;
+            let condition = self.expression()?;
+            self.expect(&condition, Kind::Bool, true)?;
+            self.expect_symbol(")")?;
+        }
+        // Whether every row's window holds at least the row itself.
+        let mut full = false;
+        let mut over = false;
+        if self.eat_keyword("over") {
+            over = true;
+            if self.at_symbol("(") {
+                full = !self.window()? && !filtered;
+            } else {
+                let offset = self.peek().offset;
+                let name = self.name("a window")?;
+                self.named_windows.push((name, offset));
+            }
+        }
+        if !over && WINDOW_ONLY.contains(&function) {
+            return Err(self.problem(&format!(
+                "`{function}` needs a window: `{function}(...) OVER (ORDER BY ...)`"
+            )));
         }
         let first = arguments.first().cloned().unwrap_or_default();
         let any_optional = arguments
@@ -1841,15 +2095,47 @@ impl Parser<'_> {
             },
             "sum" | "total" => Typed {
                 kind: first.kind.or(Some(Kind::Float)),
-                optional: function == "sum",
+                optional: function == "sum" && (!full || any_optional),
                 ..Typed::default()
             },
-            "avg" => Typed::nullable(Kind::Float),
+            "avg" => Typed {
+                optional: !full || any_optional,
+                ..Typed::of(Kind::Float)
+            },
             "min" | "max" if arguments.len() == 1 => Typed {
+                kind: first.kind,
+                optional: !full || any_optional,
+                ..Typed::default()
+            },
+            "row_number" | "rank" | "dense_rank" | "ntile" => Typed::of(Kind::Int),
+            "percent_rank" | "cume_dist" => Typed::of(Kind::Float),
+            "first_value" | "last_value" => Typed {
+                kind: first.kind,
+                optional: !full || any_optional,
+                ..Typed::default()
+            },
+            "nth_value" => Typed {
                 kind: first.kind,
                 optional: true,
                 ..Typed::default()
             },
+            // `lag(value, 1, 0)`: the third is given when there is no row.
+            "lag" | "lead" => {
+                let missing = arguments.get(2).cloned();
+                let optional = missing
+                    .as_ref()
+                    .is_none_or(|missing| missing.optional || missing.null)
+                    || first.optional;
+                let merged = match missing {
+                    Some(missing) => self.merge(Some(first.clone()), missing),
+                    None => first.clone(),
+                };
+                Typed {
+                    kind: merged.kind,
+                    optional,
+                    ..Typed::default()
+                }
+            }
             "min" | "max" | "greatest" | "least" => {
                 let mut result: Option<Typed> = None;
                 for argument in arguments.clone() {
@@ -1970,6 +2256,61 @@ mod tests {
                 .touches
                 .contains(&("order".to_string(), Operation::Read))
         );
+    }
+
+    #[test]
+    fn windows() {
+        let read = |text: &str| {
+            analyze(text, &catalog())
+                .map(|analysis| analysis.columns.unwrap())
+                .map_err(|problem| problem.message)
+        };
+        let columns = read(
+            "SELECT name, row_number() OVER (ORDER BY age DESC) AS place, \
+             lag(name) OVER w AS before, lag(name, 1, '') OVER w AS known, \
+             count(*) OVER () AS all_users, \
+             sum(id) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS near, \
+             sum(id) OVER (PARTITION BY name ORDER BY id) AS so_far \
+             FROM \"user\" WINDOW w AS (ORDER BY id) ORDER BY rank() OVER w",
+        )
+        .unwrap();
+        let kinds: Vec<(Kind, bool)> = columns
+            .iter()
+            .map(|column| (column.kind, column.optional))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (Kind::String, false),
+                (Kind::Int, false),
+                (Kind::String, true),
+                (Kind::String, false),
+                (Kind::Int, false),
+                (Kind::Int, true),
+                (Kind::Int, false),
+            ]
+        );
+        assert_eq!(
+            read("SELECT rank() OVER w AS r FROM \"user\"").unwrap_err(),
+            "no window `w` here: declare it with WINDOW"
+        );
+        assert!(read("SELECT rank() AS r FROM \"user\"").is_err());
+    }
+
+    #[test]
+    fn recursive_queries() {
+        let columns = analyze(
+            "WITH RECURSIVE days(day, name) AS (SELECT 1, 'first' UNION ALL \
+             SELECT day + 1, NULL FROM days WHERE day < $1) SELECT day, name FROM days",
+            &catalog(),
+        )
+        .unwrap()
+        .columns
+        .unwrap();
+        assert_eq!(columns[0].kind, Kind::Int);
+        assert!(!columns[0].optional);
+        assert_eq!(columns[1].name, "name");
+        assert!(columns[1].optional);
     }
 
     #[test]

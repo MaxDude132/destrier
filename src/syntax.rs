@@ -12,6 +12,15 @@ pub struct Program {
     pub items: Vec<Item>,
     /// The names declared `private`: other files cannot import them.
     pub private: Vec<Identifier>,
+    /// The fields and methods declared `private`: only the file of their
+    /// class can use them.
+    pub private_members: Vec<PrivateMember>,
+    /// The position just after the last source file: what comes after it was
+    /// written by the compiler.
+    pub sources_end: usize,
+    /// The `for` loops that only add rows to a table, by their span: see
+    /// `sql::bulk`.
+    pub bulk_loops: Vec<Span>,
     /// The migrations of the declared databases, found and replayed by the
     /// module loader.
     pub migrations: Vec<crate::sql::migrate::DatabaseMigrations>,
@@ -41,6 +50,15 @@ pub struct Program {
     /// built-in declarations). Set by the loader; a program parsed alone is
     /// all entry script.
     pub entry_end: usize,
+}
+
+/// `private name: Type` or `private fun name()` in a class.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrivateMember {
+    /// The member's name, where it is declared.
+    pub name: Span,
+    /// All of the file declaring it.
+    pub file: Span,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -522,7 +540,8 @@ pub struct Column {
     /// `back projects`, for a many-to-many relation: the name the other
     /// table reads the relation by (`technology.projects`).
     pub back: Option<Identifier>,
-    /// `Vector(1536)`: a vector column's number of dimensions.
+    /// `Vector(1536)`: a vector column's number of dimensions. `Decimal(2)`:
+    /// a decimal column's digits after the point.
     pub dimensions: Option<(i64, Span)>,
     /// `(index)`: the database keeps an index on the column, for raw SQL
     /// the compiler cannot read (it derives the indexes of the queries it
@@ -1361,6 +1380,22 @@ pub enum PatternKind {
         fields: Vec<FieldPattern>,
         has_rest: bool,
     },
+    /// `[first, second]`, `[first, ..rest]`, `[first, .., last]`: a list, by
+    /// its items.
+    List {
+        before: Vec<Pattern>,
+        /// `..` or `..rest`: any number of items, bound to a list by a name.
+        rest: Option<ListRest>,
+        /// The items after `..`, the last ones of the list.
+        after: Vec<Pattern>,
+    },
+}
+
+/// `..` or `..name` in a list pattern.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListRest {
+    pub name: Option<Identifier>,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq)]

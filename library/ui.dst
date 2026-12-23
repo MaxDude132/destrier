@@ -48,6 +48,7 @@ from graphics import Color,
     Stroke,
     TextStyle,
     text_size,
+    text_caret,
     scene_text,
     Place,
     map_drawings,
@@ -102,7 +103,7 @@ from browser import fullscreen,
     save_secret,
     load_secret,
     remove_secret
-from browser import position, take_photo, pick_photo, ask_push
+from browser import position, take_photo, pick_photo, record, stop_recording, ask_push, quit
 from device import Preferences,
     Haptic,
     Shared,
@@ -111,10 +112,14 @@ from device import Preferences,
     PositionError,
     Photo,
     PhotoError,
+    Recording,
+    RecordingError,
     DeviceProblem
 from device import Push, PushError, Work, work_told, save_answer
 from browser import open_files, save_file
 from browser import go, replace, back
+from i18n import names_for, language_code, base_language, format as written_date
+from time import Date, Time, Instant, Zone, Duration
 from browser import set_meta, status, meta, meta_property, stylesheet, icon, script
 from browser import inline_script, inline_style, head_tag, locate
 
@@ -132,7 +137,8 @@ enum Ui<M> {
     Picture { source: String, description: String, look: Look<M> }
     // A button: its content, the message a press sends (none when it is
     // turned off), and whether it is turned on.
-    Press { items: List<Ui<M>>, enabled: Bool, look: Look<M> }
+    // `item` is what makes it an item of a menu.
+    Press { items: List<Ui<M>>, enabled: Bool, look: Look<M>, item: MenuEntry? = none }
     // A link to another page, of the app or elsewhere.
     Link { to: String, items: List<Ui<M>>, look: Look<M> }
     // A line between widgets.
@@ -188,6 +194,18 @@ enum Ui<M> {
         label: String
         enabled: Bool
         moved: List<Slide<M>>
+        look: Look<M>
+    }
+    // A day, chosen in a calendar: written as `2026-12-23`, or "" for none,
+    // from `first` to `last` ("" for no limit).
+    Day {
+        value: String
+        first: String
+        last: String
+        label: String
+        error: String
+        enabled: Bool
+        changed: List<Edit<M>>
         look: Look<M>
     }
     // A long list of rows `row_height` pixels tall: only the rows in sight
@@ -351,6 +369,30 @@ enum FieldKind {
     Search
     Url
     Phone
+}
+
+// An item of a menu: its text, the key that chooses it with Control (or
+// Command), and Shift too, and whether it is ticked.
+class MenuEntry {
+    label: String
+    key: Key? = none
+    shift: Bool = false
+    checked: Bool = false
+
+    // As menus show it: "Ctrl+Shift+S"; empty without a key.
+    fun shortcut() -> String {
+        match self.key {
+            none => ""
+            key => "Ctrl+{if self.shift { "Shift+" } else { "" }}{key.to_string().uppercase()}"
+        }
+    }
+
+    fun fits(press: KeyPress) -> Bool {
+        match self.key {
+            none => false
+            key => press.shortcut() && !press.alt && press.shift == self.shift && press.key == key
+        }
+    }
 }
 
 // ----- Styles -------------------------------------------------------------------
@@ -1500,6 +1542,190 @@ fun select<M>(
     )
 }
 
+// A day, `value` the one chosen (`none` for none yet), with `label` above
+// it. A calendar opens under it: the browser's own in a page, one drawn by
+// the app in a window, in its language. `on_change` gets the day chosen, or
+// `none` when it was cleared. Days before `first` or after `last` cannot be
+// chosen in the calendar. `error` shows under it, as a text field's.
+fun date_field<M>(
+    value: Date?,
+    on_change: ((Date?) -> M)? = none,
+    label: String = "",
+    first: Date? = none,
+    last: Date? = none,
+    enabled: Bool = true,
+    error: String = "",
+    style: Style = Style(),
+    width: Int? = none,
+    fill_width: Bool? = none,
+    id: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+) -> Ui<M> {
+    changed: List<Edit<M>> = if enabled {
+        on_change? {
+            fun read(text: String) -> M {
+                on_change(day_of(text))
+            }
+            [Edit(read)]
+        } else {
+            []
+        }
+    } else {
+        []
+    }
+    given = Style(width = width, fill_width = fill_width)
+    Ui.Day(
+        day_text(value),
+        day_text(first),
+        day_text(last),
+        label,
+        error,
+        enabled,
+        changed,
+        Look(style.merge(given), id, tooltip, hidden),
+    )
+}
+
+private fun day_text(day: Date?) -> String {
+    day? { "{day}" } else { "" }
+}
+
+private fun day_of(text: String) -> Date? {
+    match Date.parse(text) {
+        Failure(_) => none
+        day => day
+    }
+}
+
+// The parts of something, `selected` the one shown: a row of names over the
+// content, which is the block. `names` gives the text shown for an option
+// (the option itself when it has none), and `on_change` gets the one
+// pressed. For a keyboard and a screen reader it is a choice: the arrows go
+// from one to the next.
+//
+//     tabs(state.tab, ["about", "team"], on_change = Msg.Shown) {
+//         match state.tab {
+//             "team" => team_view(state)
+//             _ => about_view(state)
+//         }
+//     }
+fun tabs<M>(
+    selected: String,
+    options: List<String>,
+    on_change: ((String) -> M)? = none,
+    names: Map<String, String> = Map(),
+    style: Style = Style(),
+    gap: Int? = none,
+    id: String = "",
+    hidden: Bool = false,
+    option_style: Style = Style(),
+    chosen_style: Style = Style(),
+    items: List<Ui<M>> = [],
+) -> Ui<M> {
+    clear = Color(0.0, 0.0, 0.0, 0.0)
+    plain = Style(
+        background = clear,
+        color = theme().muted,
+        border = Border(0, clear),
+        corner = 0,
+        padding_x = 14,
+        padding_y = 10,
+        hover = Style(color = theme().on_surface),
+    )
+    // A line under the one shown.
+    under = Style(
+        color = theme().on_surface,
+        shadows = [Shadow(theme().primary, x = 0, y = -2, blur = 0, inset = true)],
+    )
+    bar = choice(
+        selected,
+        options,
+        on_change = on_change,
+        names = names,
+        look = ChoiceLook.Buttons,
+        option_style = plain.merge(option_style),
+        chosen_style = under.merge(chosen_style),
+        id = if id == "" { "" } else { "{id}-tabs" },
+    )
+    head: Ui<M> = Ui.Layout(Kind.Column, Role.Plain, Look(Style(gap = 0)), [bar, divider()])
+    Ui.Layout(
+        Kind.Column,
+        Role.Plain,
+        Look(Style(gap = 16).merge(style).merge(Style(gap = gap)), id, "", hidden),
+        [head] + items,
+    )
+}
+
+// How far something is, `value` of `maximum`, with `label` over it; without
+// a `value`, a bar that only says that work goes on.
+fun progress<M>(
+    value: Float? = none,
+    maximum: Float = 1.0,
+    label: String = "",
+    style: Style = Style(),
+    width: Int? = none,
+    fill_width: Bool? = none,
+    id: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+) -> Ui<M> {
+    share = if maximum > 0.0 { ((value ?? 0.0) / maximum).maximum(0.0).minimum(1.0) } else { 0.0 }
+    // Out of ten thousand, as the shares of a row are whole numbers.
+    done = match (share * 10000.0).round().to_int() {
+        Failure(_) => 0
+        whole => whole
+    }
+    pill = Style(height = 8, corner = 4, background = theme().primary)
+    working = Style(opacity = 0.35, grow = 1, animation = Animation(Style(opacity = 1.0), 900))
+    bar: List<Ui<M>> = value? {
+        [
+            if done > 0 { Ui.Space(done, Look(pill)) },
+            if done < 10000 { Ui.Space(10000 - done, Look()) },
+        ]
+    } else {
+        [Ui.Space(1, Look(pill.merge(working)))]
+    }
+    percent = "{(done + 50) / 100}%"
+    told = value? { if label == "" { percent } else { "{label} {percent}" } } else { label }
+    track: Ui<M> = Ui.Layout(
+        Kind.Row,
+        Role.Plain,
+        Look(Style(fill_width = true, height = 8, corner = 4, background = theme().outline)),
+        bar,
+    )
+    numbers: List<Attribute<M>> = value? {
+        [
+            Attribute.Property("aria-valuenow", "{(done + 50) / 100}"),
+            Attribute.Property("aria-valuemin", "0"),
+            Attribute.Property("aria-valuemax", "100"),
+        ]
+    } else {
+        []
+    }
+    // In a page, an element that says what it is to screen readers; its
+    // look is the bar beside it.
+    spoken: Html<M> = Html.Element(
+        "div",
+        [
+            Attribute.Property("role", "progressbar"),
+            Attribute.Property("aria-label", if label == "" { "progress" } else { label }),
+        ] +
+            numbers,
+        [],
+    )
+    silent: Ui<M> = Ui.Space(0, Look())
+    words: Ui<M> = Ui.Words(label, Role.Plain, Look(Style(size = 14, color = theme().muted)))
+    titled: List<Ui<M>> = if label == "" { [] } else { [words] }
+    given = Style(gap = 6, width = width ?? 240, fill_width = fill_width)
+    Ui.Layout(
+        Kind.Column,
+        Role.Plain,
+        Look(given.merge(style), id, tooltip, hidden, told),
+        titled + [track, Ui.Target(WebOnly(spoken), [silent], Look())],
+    )
+}
+
 private fun sent_on_enter<M>(ui: Ui<M>) -> List<Tap<M>> {
     match ui {
         Ui.Field { submitted, .. } => submitted
@@ -2090,15 +2316,27 @@ fun menu<M>(
 }
 
 // An item of a `menu`: a line of text sending `on_click`, in `style` over
-// its plain look.
+// its plain look. `shortcut` is a key that chooses it with Control
+// (Command on a Mac), and with Shift too when `shift`, whether or not the
+// menu is open: `menu_item("Save", Msg.Save, shortcut = Key.Letter("s"))`.
+// `checked` ticks it.
 fun menu_item<M>(
     value: String,
     on_click: M? = none,
     enabled: Bool = true,
     id: String = "",
     style: Style = Style(),
+    shortcut: Key? = none,
+    shift: Bool = false,
+    checked: Bool = false,
 ) -> Ui<M> {
-    plain: Ui<M> = Ui.Words(value, Role.Plain, Look())
+    entry = MenuEntry(value, shortcut, shift, checked)
+    plain: Ui<M> = Ui.Words(if checked { "✓ {value}" } else { value }, Role.Plain, Look())
+    keys: Ui<M> = Ui.Words(entry.shortcut(), Role.Plain, Look(Style(opacity = 0.6, size = 13)))
+    // The keys at the right edge, for a screen reader apart from the name.
+    gap: Ui<M> = Ui.Space(1, Look(Style(min_width = 24)))
+    shown = if entry.shortcut() == "" { [plain] } else { [plain, gap, keys] }
+    named = if entry.shortcut() == "" { "" } else { value }
     clicked = if enabled { listed(on_click) } else { [] }
     look = Style(
         background = theme().surface,
@@ -2110,7 +2348,7 @@ fun menu_item<M>(
         padding_y = 8,
         hover = Style(background = theme().outline),
     )
-    Ui.Press([plain], enabled, Look(look.merge(style), id, "", false, "", clicked))
+    Ui.Press(shown, enabled, Look(look.merge(style), id, "", false, named, clicked), entry)
 }
 
 // ----- Apps --------------------------------------------------------------------------
@@ -2173,7 +2411,7 @@ class App<S, M> {
     // `dragging` while files are dragged over it. Not on phones.
     on_drop: ((List<PickedFile>) -> M)? = none
     // A notification from the app's server came (see `ask_push` and
-    // `graphics`'s `App.on_push`). Never in a page.
+    // `graphics`'s `App.on_push`).
     on_push: ((Push) -> M)? = none
     // The app fills the screen, or no longer does; the pointer is held, or
     // no longer is; the device's preferences changed (see `fullscreen`,
@@ -2186,12 +2424,17 @@ class App<S, M> {
     // its keys, except shortcuts (`press.shortcut()`). In a page, the
     // arrows then no longer scroll it.
     on_key: ((KeyPress) -> M)? = none
+    // The app's menu bar: the `menu`s it shows, made from the state. On a
+    // Mac they are in the system's menu bar, between the app's own menu and
+    // Window; elsewhere in a bar over the view. The shortcuts of their
+    // items work whether or not a menu is open.
+    menus: ((S) -> List<Ui<M>>)? = none
 
     // Shows the app and runs it until it is closed.
     fun start() -> () {
         // In a window natively; in the page on the web, and when rendered
         // ahead.
-        if ui_target() == 0 {
+        if ui_target() <= 0 {
             desktop(self)
         } else {
             no_fonts: List<Font> = []
@@ -2221,7 +2464,11 @@ class App<S, M> {
                 shown_app,
                 keyed_on(
                     dropped_on(
-                        web_root(shown_app.view(state), shown_app.theme, shown_app.dark_theme),
+                        web_root(
+                            barred(shown_app, state, shown_app.view(state)),
+                            shown_app.theme,
+                            shown_app.dark_theme,
+                        ),
                         shown_app.on_drop,
                     ),
                     shown_app.on_key,
@@ -2236,7 +2483,11 @@ class App<S, M> {
                         shown_app,
                         keyed_on(
                             dropped_on(
-                                web_root(found, shown_app.theme, shown_app.dark_theme),
+                                web_root(
+                                    barred(shown_app, state, found),
+                                    shown_app.theme,
+                                    shown_app.dark_theme,
+                                ),
                                 shown_app.on_drop,
                             ),
                             shown_app.on_key,
@@ -2260,6 +2511,7 @@ class App<S, M> {
             on_fullscreen = self.on_fullscreen,
             on_pointer_lock = self.on_pointer_lock,
             on_preferences = self.on_preferences,
+            on_push = self.on_push,
         )
     }
 }
@@ -2469,6 +2721,16 @@ class AppTest<S, M> {
         }
     }
 
+    // The app after `day` was chosen (or, with `none`, cleared) in the date
+    // field `target`.
+    fun pick_date(target: String, day: Date?) -> AppTest<S, M> {
+        match input_by(self.view(), target) {
+            none => self
+            Ui.Day { changed, .. } => self.sent(changed.first(), day_text(day))
+            _ => self
+        }
+    }
+
     // The app after the slider `target` was moved to `value`.
     fun slide(target: String, value: Float) -> AppTest<S, M> {
         match input_by(self.view(), target) {
@@ -2493,7 +2755,7 @@ class AppTest<S, M> {
 
     // What the app shows now: its route's view, or its own.
     fun view() -> Ui<M> {
-        view_at(self.app, self.state, self.location)
+        barred(self.app, self.state, view_at(self.app, self.state, self.location))
     }
 
     // What the app shows, as `ui_text` writes it.
@@ -2591,6 +2853,8 @@ class WindowTest<S, M> {
     fullscreen: Bool = false
     pointer_locked: Bool = false
     preferences: Preferences = Preferences()
+    // The time it is, for `time` and a calendar's today.
+    now: Instant = Instant(1767268800000000000)
     // The URLs opened in the system's browser (links to other sites), in
     // order.
     opened: List<String> = []
@@ -2861,6 +3125,7 @@ class WindowTest<S, M> {
                 Order.Fullscreen { on, done } => sofar.with(fullscreen = on).felt(done(true))
                 Order.LockPointer { on, done } => sofar.with(pointer_locked = on).felt(done(true))
                 Order.Prefer { done } => sofar.felt(done(sofar.preferences))
+                Order.Clock { done } => sofar.felt(done(sofar.now))
                 Order.Apart { work } => {
                     here = work.here
                     fun after_work(window: WindowTest<S, M>, told: Felt<M>) -> WindowTest<S, M> {
@@ -2931,6 +3196,7 @@ private fun input_by<M>(ui: Ui<M>, target: String) -> Ui<M>? {
         Ui.Check => true
         Ui.Choice => true
         Ui.Slider => true
+        Ui.Day => true
         _ => false
     }
     if is_input && named {
@@ -2966,7 +3232,7 @@ private fun look_of<M>(ui: Ui<M>) -> Look<M> {
         Ui.Layout { kind, role, look, items } => look
         Ui.Words { text, role, look } => look
         Ui.Picture { source, description, look } => look
-        Ui.Press { items, enabled, look } => look
+        Ui.Press { items, enabled, look, .. } => look
         Ui.Link { to, items, look } => look
         Ui.Rule { look } => look
         Ui.Space { grow, look } => look
@@ -2974,6 +3240,7 @@ private fun look_of<M>(ui: Ui<M>) -> Look<M> {
         Ui.Check { look, .. } => look
         Ui.Choice { look, .. } => look
         Ui.Slider { look, .. } => look
+        Ui.Day { look, .. } => look
         Ui.Lazy { look, .. } => look
         Ui.Layer { look, .. } => look
         Ui.Rich { look, .. } => look
@@ -2987,7 +3254,7 @@ private fun look_of<M>(ui: Ui<M>) -> Look<M> {
 private fun children_of<M>(ui: Ui<M>) -> List<Ui<M>> {
     match ui {
         Ui.Layout { kind, role, look, items } => items
-        Ui.Press { items, enabled, look } => items
+        Ui.Press { items, enabled, look, .. } => items
         Ui.Link { to, items, look } => items
         Ui.Lazy { count, build, .. } => (0..count).map(build).to_list()
         Ui.Layer { items, .. } => items
@@ -3005,8 +3272,13 @@ private fun words_of<M>(ui: Ui<M>) -> String {
         Ui.Check { label, .. } => label
         Ui.Choice { label, .. } => label
         Ui.Slider { label, .. } => label
+        Ui.Day { label, .. } => label
         Ui.Rich { spans, .. } => spans.map(span_text).join("")
         Ui.Media { description, .. } => description
+        Ui.Press { items, item, .. } => match item {
+            none => items.map(words_of).join(" ")
+            entry => entry.label
+        }
         Ui.Layer { kind, items, face, .. } => match kind {
             Layer.Menu { label, .. } => if label == "" {
                 face.map(words_of).join(" ")
@@ -3054,7 +3326,7 @@ private fun outline<M>(ui: Ui<M>, indent: String) -> List<String> {
             ["{indent}{name} \"{text}\"{look_text(look)}"]
         }
         Ui.Picture { source, description, look } => ["{indent}image {source}{look_text(look)}"]
-        Ui.Press { items, enabled, look } => {
+        Ui.Press { items, enabled, look, .. } => {
             state = if enabled { "" } else { " (off)" }
             items.fold(["{indent}button{state}{look_text(look)}"], inner)
         }
@@ -3096,6 +3368,12 @@ private fun outline<M>(ui: Ui<M>, indent: String) -> List<String> {
             titled = if label != "" { " \"{label}\"" } else { "" }
             off = if enabled { "" } else { " (off)" }
             ["{indent}slider{titled} {value} of {minimum}..{maximum}{off}{look_text(look)}"]
+        }
+        Ui.Day { value, label, error, enabled, look, .. } => {
+            titled = if label != "" { " \"{label}\"" } else { "" }
+            off = if enabled { "" } else { " (off)" }
+            wrong = if error != "" { " error \"{error}\"" } else { "" }
+            ["{indent}date_field{titled} = \"{value}\"{off}{wrong}{look_text(look)}"]
         }
         Ui.Lazy { count, row_height, look, .. } => children_of(ui).fold(
             ["{indent}lazy_list {count} rows of {row_height}px{look_text(look)}"],
@@ -3366,11 +3644,12 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
             [Attribute.Property("src", source), Attribute.Property("alt", description)],
             [],
         )
-        Ui.Press { items, enabled, look } => element(
+        Ui.Press { items, enabled, look, item } => element(
             "button",
             "button",
             look,
-            [Attribute.Property("type", "button"), Attribute.Flag("disabled", !enabled)],
+            [Attribute.Property("type", "button"), Attribute.Flag("disabled", !enabled)] +
+                shortcut_told(item),
             all(items),
         )
         Ui.Link { to, items, look } => element(
@@ -3559,6 +3838,27 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
             )
             element("label", "field", look, [], field_parts(label, box, ""))
         }
+        Ui.Day { value, first, last, label, error, enabled, changed, look } => {
+            fun picked(edit: Edit<M>) -> Attribute<M> {
+                Attribute.Event("change", Handler.Value(edit.make))
+            }
+            box: Html<M> = Html.Element(
+                "input",
+                [
+                    Attribute.Property("type", "date"),
+                    Attribute.Property("class", "ui-input"),
+                    Attribute.Property("value", value),
+                    if first != "" { Attribute.Property("min", first) },
+                    if last != "" { Attribute.Property("max", last) },
+                    Attribute.Flag("disabled", !enabled),
+                    Attribute.Flag("readonly", enabled && changed.is_empty()),
+                    if error != "" { Attribute.Property("aria-invalid", "true") },
+                ] +
+                    changed.map(picked),
+                [],
+            )
+            element("label", "field", look, [], field_parts(label, box, error))
+        }
         Ui.Lazy { count, row_height, build, look } => {
             fun row(index: Int) -> Lowered<M> {
                 element(
@@ -3682,6 +3982,24 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                     [],
                     [summary, list],
                 )
+            }
+        }
+    }
+}
+
+// The shortcut of a menu's item, for the page's script (it clicks the item)
+// and for screen readers.
+private fun shortcut_told<M>(item: MenuEntry?) -> List<Attribute<M>> {
+    match item {
+        none => []
+        entry => match entry.key {
+            none => []
+            key => {
+                held = if entry.shift { "Shift+" } else { "" }
+                [
+                    Attribute.Property("data-shortcut", "{held}{key.to_string()}"),
+                    Attribute.Property("aria-keyshortcuts", "Control+{held}{key.to_string()}"),
+                ]
             }
         }
     }
@@ -4516,13 +4834,13 @@ private fun base_rules() -> List<BaseRule> {
         ),
         BaseRule(
             ["menu-items"],
-            ".ui-menu-items\{position:absolute;top:calc(100% + 4px);left:0;min-width:200px;" +
+            ".ui-menu-items\{position:absolute;top:calc(100% + 4px);left:0;min-width:200px;width:max-content;max-width:480px;" +
                 "display:flex;flex-direction:column;background:var(--ui-surface);" +
                 "border:1px solid var(--ui-outline);border-radius:var(--ui-corner);padding:4px 0;" +
                 "z-index:50;box-shadow:{shadow_css(2)}}" +
                 ".ui-menu-items[data-align=end]\{left:auto;right:0}" +
                 ".ui-menu-items[data-align=center]\{left:50%;transform:translateX(-50%)}" +
-                ".ui-menu-items[data-align=stretch]\{right:0;min-width:0}",
+                ".ui-menu-items[data-align=stretch]\{right:0;min-width:0;width:auto;max-width:none}",
         ),
         BaseRule(
             ["code", "pre"],
@@ -4566,8 +4884,14 @@ private fun theme_variables(theme: Theme) -> String {
         color = colors.get(index) ?? Color(0.0, 0.0, 0.0)
         found + "--ui-{name}:{color.to_hex()};"
     }
+    // The browser's own parts (a calendar, scroll bars) are dark on a dark
+    // surface.
+    surface = theme.surface
+    light = surface.red * 0.3 + surface.green * 0.6 + surface.blue * 0.1
+    parts = if light < 0.4 { "color-scheme:dark;" } else { "" }
     (0..colors.length()).fold("", variable) +
-        "--ui-font:{theme.font};--ui-size:{theme.size}px;--ui-corner:{theme.corner}px;"
+        "--ui-font:{theme.font};--ui-size:{theme.size}px;--ui-corner:{theme.corner}px;" +
+        parts
 }
 
 // ----- The desktop -----------------------------------------------------------------
@@ -4647,6 +4971,14 @@ private class Desk<S> {
     typing: Map<String, String> = Map()
     // The window was asked for frames (a drawing has `on_frame`).
     framing: Bool = false
+    // Today, asked for when a calendar opens ("" before), and how many
+    // months from its field's day the calendar was turned.
+    today: String = ""
+    turned: Int = 0
+    // The system's menu bar shows the app's menus: what it was last told
+    // they are (see `menu_lines`).
+    system_menus: Bool = false
+    menus: String = ""
 }
 
 // A widget going from one look to another, from `start` on the clock.
@@ -4715,6 +5047,10 @@ private enum Felt<M> {
     Framed { seconds: Float }
     Pointed { pointer: Pointer }
     Released { key: Key }
+    // The clock's answer, for a calendar.
+    Today { at: Instant }
+    // An item of the system's menu bar was chosen (see `menu_lines`).
+    Menu { place: String }
 }
 
 // Runs the app in a window until it is closed.
@@ -4729,6 +5065,7 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
         Point(-1.0, -1.0),
         "",
         Map(),
+        system_menus = ui_target() == -1,
     )
     fun draw(desk: Desk<S>) -> Scene<Felt<M>> {
         Scene(app.theme.surface, laid_out(app, desk).drawings)
@@ -4831,6 +5168,9 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
             make => of_app(app, Felt.Message(make(given.files)))
         }
     }
+    fun menu_chosen(place: String) -> Felt<M> {
+        of_app(app, Felt.Menu(place))
+    }
     dropping: ((Dropped) -> Felt<M>)? = match app.on_drop {
         none => none
         _ => dropped
@@ -4867,6 +5207,7 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
         canvas_grow = app.canvas_grow,
         on_drop = dropping,
         on_push = pushed,
+        on_menu = menu_chosen,
         on_pointer = pointed_at,
         on_fullscreen = told_fullscreen,
         on_pointer_lock = told_lock,
@@ -4902,6 +5243,182 @@ private fun view_at<S, M>(app: App<S, M>, state: S, location: Location) -> Ui<M>
     }
 }
 
+// ----- The menu bar -------------------------------------------------------------
+
+// The app's menus, for its state.
+private fun menus_of<S, M>(app: App<S, M>, state: S) -> List<Ui<M>> {
+    match app.menus {
+        none => []
+        make => make(state)
+    }
+}
+
+// `ui` under the app's menus, in a bar.
+private fun barred<S, M>(app: App<S, M>, state: S, ui: Ui<M>) -> Ui<M> {
+    menus = menus_of(app, state)
+    if menus.is_empty() {
+        return ui
+    }
+    fun flat(menu: Ui<M>) -> Ui<M> {
+        look = Style(
+            background = app.theme.surface,
+            color = app.theme.on_surface,
+            padding_x = 12,
+            padding_y = 6,
+            corner = 0,
+            hover = Style(background = app.theme.outline),
+        )
+        match menu {
+            Ui.Layer { kind, items, closed, look: own, face } => Ui.Layer(
+                kind,
+                items,
+                closed,
+                own.with(style = look.merge(own.style)),
+                face,
+            )
+            _ => menu
+        }
+    }
+    bar: Ui<M> = Ui.Layout(
+        Kind.Row,
+        Role.Plain,
+        Look(Style(fill_width = true, background = app.theme.surface), label = "Menus"),
+        menus.map(flat),
+    )
+    fill = Style(fill_width = true, align = Align.Stretch)
+    body: Ui<M> = Ui.Layout(Kind.Column, Role.Plain, Look(fill.with(grow = 1)), [ui])
+    line: Ui<M> = Ui.Rule(Look())
+    Ui.Layout(Kind.Column, Role.Plain, Look(fill.with(fill_height = true)), [bar, line, body])
+}
+
+// What the window shows: the view, under the menus unless the system's
+// menu bar has them.
+private fun shown_in<S, M>(app: App<S, M>, desk: Desk<S>) -> Ui<M> {
+    ui = view_at(app, desk.state, desk.location)
+    if desk.system_menus { ui } else { barred(app, desk.state, ui) }
+}
+
+// The menus for the system's menu bar, a line for each menu, item and
+// separator, an item's after its menu's: its place ("0/2": the third of the
+// first), what it is, its text, its key, and letters for Shift, ticked and
+// turned off, between tabs.
+fun menu_lines<M>(menus: List<Ui<M>>, holder: String = "") -> List<String> {
+    fun lines(found: List<String>, index: Int) -> List<String> {
+        place = if holder == "" { "{index}" } else { "{holder}/{index}" }
+        fun line(kind: String, label: String, key: String, flags: String) -> String {
+            [place, kind, access_clean(label), key, flags].join("\t")
+        }
+        menu = menus.get(index) ?? return found
+        match menu {
+            Ui.Layer { items, look, .. } => {
+                if look.hidden {
+                    found
+                } else {
+                    found.append(line("menu", words_of(menu), "", "")) + menu_lines(items, place)
+                }
+            }
+            Ui.Rule => found.append(line("line", "", "", ""))
+            Ui.Press { enabled, look, item, .. } => {
+                entry = item ?? MenuEntry(words_of(menu))
+                key = match entry.key {
+                    none => ""
+                    pressed => pressed.to_string()
+                }
+                flags = (if entry.shift { "s" } else { "" }) +
+                    (if entry.checked { "c" } else { "" }) +
+                    (if enabled { "" } else { "d" })
+                if look.hidden {
+                    found
+                } else {
+                    found.append(line("item", entry.label, key, flags))
+                }
+            }
+            _ => found
+        }
+    }
+    none_yet: List<String> = []
+    (0..menus.length()).fold(none_yet, lines)
+}
+
+// The widget at `place` among `menus` (see `menu_lines`).
+private fun menu_at<M>(menus: List<Ui<M>>, place: List<String>) -> Ui<M>? {
+    found = menus.get((place.first() ?? "").to_int() ?? -1)
+    if place.length() <= 1 {
+        return found
+    }
+    found? { menu_at(children_of(found), place.skip(1)) } else { none }
+}
+
+// The system's menu bar told of the app's menus, when they changed.
+private fun menus_told<S, M>(
+    app: App<S, M>,
+    moved: Moved<Desk<S>, Felt<M>>,
+) -> Moved<Desk<S>, Felt<M>> {
+    if !moved.state.system_menus {
+        return moved
+    }
+    lines = menu_lines(menus_of(app, moved.state.state)).join("\n")
+    if lines == moved.state.menus {
+        return moved
+    }
+    telling: Order<Felt<M>> = Order.MenuBar(lines)
+    Moved(moved.state.with(menus = lines), moved.run.append(telling))
+}
+
+// The items of menus that `press` chooses among `ui` and what it holds: of
+// a dialog alone when one is open.
+private fun chosen_by<M>(ui: Ui<M>, press: KeyPress) -> List<Tap<M>> {
+    fun inner(found: List<Tap<M>>, each: Ui<M>) -> List<Tap<M>> {
+        if found.is_empty() { chosen_by(each, press) } else { found }
+    }
+    none_yet: List<Tap<M>> = []
+    if look_of(ui).hidden {
+        return none_yet
+    }
+    match ui {
+        Ui.Press { look, item, .. } => match item {
+            none => none_yet
+            entry => if entry.fits(press) { look.clicked } else { none_yet }
+        }
+        Ui.Lazy => none_yet
+        _ => children_of(ui).fold(none_yet, inner)
+    }
+}
+
+// The message of the menu item `press` is the shortcut of. A text field
+// with the focus keeps the shortcuts that edit it.
+private fun shortcut_of<S, M>(app: App<S, M>, desk: Desk<S>, press: KeyPress) -> M? {
+    if app_menu_free(press) {
+        return none
+    }
+    ui = shown_in(app, desk)
+    focused = if desk.focus == "" { none } else { hit_by(laid_out(app, desk).hits, desk.focus) }
+    editing = match focused {
+        none => false
+        hit => match hit.ui {
+            Ui.Field => !press.shift && ["a", "c", "v", "x"].contains(press.key.to_string())
+            _ => false
+        }
+    }
+    if editing {
+        return none
+    }
+    fun dialog(entry: Pair<String, Ui<M>>) -> Bool {
+        match entry.second {
+            Ui.Layer { kind: Layer.Dialog, .. } => true
+            _ => false
+        }
+    }
+    open = layers_in(ui, "").filter(dialog).last()
+    tap = chosen_by(open? { open.second } else { ui }, press).first()
+    tap? { tap.message } else { none }
+}
+
+// Whether `press` cannot be a shortcut.
+private fun app_menu_free(press: KeyPress) -> Bool {
+    !press.shortcut() || press.alt || press.repeat
+}
+
 private fun felt_step<S, M>(
     app: App<S, M>,
     desk: Desk<S>,
@@ -4914,7 +5431,10 @@ private fun felt_step<S, M>(
         _ => desk
     }
     followed = pictures_asked(app, looks_moved(app, desk, felt, felt_moved(app, ended, felt)))
-    access_told(app, area_told(app, frames_asked(app, felt, keys_let_go(app, followed))))
+    menus_told(
+        app,
+        access_told(app, area_told(app, frames_asked(app, felt, keys_let_go(app, followed)))),
+    )
 }
 
 // ----- Drawings that listen ------------------------------------------------------
@@ -4974,6 +5494,7 @@ private fun heard_key<S, M>(
             Ui.Field => true
             Ui.Slider => true
             Ui.Choice => true
+            Ui.Day => true
             _ => false
         }
     }
@@ -5237,7 +5758,7 @@ private fun motion_key(style: Style, theme: Theme) -> String {
 }
 
 // How far along a change is at `clock`, eased: 0.0 to 1.0.
-private fun progress(start: Float, timing: Transition, clock: Float) -> Float {
+private fun moved_part(start: Float, timing: Transition, clock: Float) -> Float {
     passed = clock - start - timing.delay.to_float()
     part = if timing.duration <= 0 { 1.0 } else { passed / timing.duration.to_float() }
     eased(timing.ease, part.maximum(0.0).minimum(1.0))
@@ -5291,7 +5812,7 @@ private fun moving_values(
     theme: Theme,
 ) -> Style {
     changed = motion? {
-        blend(motion.from, motion.to, progress(motion.start, motion.timing, clock), theme, style)
+        blend(motion.from, motion.to, moved_part(motion.start, motion.timing, clock), theme, style)
     } else {
         style
     }
@@ -5707,6 +6228,26 @@ private fun access_node<S, M>(hit: Hit<M>, desk: Desk<S>, title: String) -> List
             share = if maximum > minimum { (value - minimum) / (maximum - minimum) } else { 0.0 }
             node("slider", 0, on(enabled, "f+"), named, "{share}")
         }
+        Ui.Day { value, first, last, enabled, .. } => {
+            if hit.option >= day_back() {
+                way = if hit.option == day_back() { -1 } else { 1 }
+                month = calendar_month(value, desk.today, desk.turned + way)
+                return node("button", 0, "c", month_title(month, desk.language), "")
+            }
+            if hit.option >= 0 {
+                day = calendar_day(value, desk.today, desk.turned, desk.language, hit.option)
+                states = if "{day}" == value { "cs" } else { "c" }
+                return node(
+                    "option",
+                    0,
+                    on(day_within(day, first, last), states),
+                    long_day(day, desk.language),
+                    "",
+                )
+            }
+            open = if desk.opened == hit.path { "e" } else { "x" }
+            node("combo_box", 0, on(enabled, "fc" + open), named, shown_day(value, desk.language))
+        }
         Ui.Lazy => node("list", 0, "", look.label, "")
         Ui.Layer { kind, .. } => match kind {
             Layer.Dialog => node("dialog", 0, "", look.label, "")
@@ -5780,11 +6321,17 @@ private fun area_told<S, M>(
         match found.ui {
             Ui.Field { value, kind, .. } => {
                 shown = shown_value(value, kind)
-                before = shown.slice(0, desk.caret.minimum(shown.length()).maximum(0))
-                row = before.split("\n").last() ?? ""
+                caret = desk.caret.minimum(shown.length()).maximum(0)
+                place = row_place(shown, caret)
                 cursor = found.text_x -
                     found.x +
-                    text_size(row, size = found.size, font = found.face, crisp = found.crisp).width
+                    text_caret(
+                        place.first,
+                        place.second,
+                        size = found.size,
+                        font = found.face,
+                        crisp = found.crisp,
+                    )
                 "{found.x} {found.y} {found.width} {found.height} {cursor}"
             }
             _ => ""
@@ -5819,7 +6366,7 @@ private fun pictures_asked<S, M>(
     fun new(source: String) -> Bool {
         source != "" && !desk.asked.contains(source)
     }
-    wanted = picture_sources(view_at(app, desk.state, desk.location)).to_set().to_list().filter(new)
+    wanted = picture_sources(shown_in(app, desk)).to_set().to_list().filter(new)
     if wanted.length() == 0 {
         return moved
     }
@@ -5882,6 +6429,7 @@ private fun felt_moved<S, M>(
     match felt {
         // (The clock moves in `looks_moved`.)
         Felt.Tick => stay(app, desk)
+        Felt.Today { at } => stay(app, desk.with(today = local_day(at)))
         Felt.Framed { seconds } => {
             fun told(hit: Hit<M>) -> List<Order<Felt<M>>> {
                 events = events_of(hit)
@@ -6014,7 +6562,17 @@ private fun felt_moved<S, M>(
                 stay(app, desk)
             }
         }
+        Felt.Menu { place } => {
+            found = menu_at(menus_of(app, desk.state), place.split("/"))
+            tap = found? { look_of(found).clicked.first() } else { none }
+            tap? { sending(app, desk, tap.message) } else { stay(app, desk) }
+        }
         Felt.Pressed { press } => {
+            chosen = shortcut_of(app, desk, press)
+            if !is_none(chosen) {
+                closed = desk.with(opened = "", submenu = "")
+                return chosen? { sending(app, closed, chosen) } else { stay(app, closed) }
+            }
             drawn = keyed_drawing(desk, laid_out(app, desk).hits)
             events = drawn? { events_of(drawn) } else { none }
             moved = heard_key(app, desk, drawn, press, keyed(app, desk, press))
@@ -6125,6 +6683,7 @@ private fun pressed<S, M>(app: App<S, M>, desk: Desk<S>, hit: Hit<M>) -> Moved<D
     // list; anything else chosen closes it.
     toggles = match hit.ui {
         Ui.Choice { popup, .. } => popup && hit.option < 0
+        Ui.Day => hit.option < 0
         Ui.Layer { kind, .. } => match kind {
             Layer.Menu => true
             _ => false
@@ -6137,6 +6696,35 @@ private fun pressed<S, M>(app: App<S, M>, desk: Desk<S>, hit: Hit<M>) -> Moved<D
     if toggles && nested {
         shown = desk.submenu == hit.path || desk.submenu.starts_with(hit.path + "/")
         return stay(app, desk.with(submenu = if shown { "" } else { hit.path }))
+    }
+    // A calendar's month turned: it stays open.
+    match hit.ui {
+        Ui.Day { value, first, last, .. } => {
+            if hit.option >= day_back() {
+                way = if hit.option == day_back() { -1 } else { 1 }
+                return stay(app, desk.with(turned = desk.turned + way))
+            }
+            // Between the days, or on one that cannot be chosen.
+            if hit.option >= 0 {
+                day = calendar_day(value, desk.today, desk.turned, desk.language, hit.option)
+                if hit.option >= 42 || !day_within(day, first, last) {
+                    return stay(app, desk)
+                }
+            }
+        }
+        _ => {}
+    }
+    is_day = match hit.ui {
+        Ui.Day => true
+        _ => false
+    }
+    if toggles && is_day && desk.opened != hit.path {
+        fun told(at: Instant) -> Felt<M> {
+            Felt.Today(at)
+        }
+        asked: Order<Felt<M>> = Order.Clock(told)
+        opened = desk.with(opened = hit.path, submenu = "", turned = 0)
+        return Moved(opened, [asked])
     }
     if toggles {
         return stay(
@@ -6170,6 +6758,17 @@ private fun pressed_on<S, M>(
                 none => stay(app, desk)
                 edit => option? {
                     sending(app, desk, edit.make(option.first))
+                } else {
+                    stay(app, desk)
+                }
+            }
+        }
+        Ui.Day { value, first, last, changed, .. } => {
+            day = calendar_day(value, desk.today, desk.turned, desk.language, hit.option)
+            match changed.first() {
+                none => stay(app, desk)
+                edit => if day_within(day, first, last) {
+                    sending(app, desk, edit.make("{day}"))
                 } else {
                     stay(app, desk)
                 }
@@ -6427,6 +7026,13 @@ private fun shown_value(value: String, kind: FieldKind) -> String {
     }
 }
 
+// The line of `text` its place `index` is on, and that place's column.
+private fun row_place(text: String, index: Int) -> Pair<String, Int> {
+    before = text.slice(0, index).split("\n")
+    column = (before.last() ?? "").length()
+    text.split("\n").get(before.length() - 1) ?? "" -> column
+}
+
 // The caret's place in `text` nearest to `point`, in a field drawn as `hit`
 // says.
 private fun caret_at<M>(hit: Hit<M>, text: String, lines: Int, point: Point) -> Int {
@@ -6440,8 +7046,7 @@ private fun caret_at<M>(hit: Hit<M>, text: String, lines: Int, point: Point) -> 
     }
     start = rows.slice(0, index).fold(0, before)
     fun nearest(found: Pair<Int, Float>, column: Int) -> Pair<Int, Float> {
-        written = line.slice(0, column)
-        wide = text_size(written, size = hit.size, font = hit.face, crisp = hit.crisp).width
+        wide = text_caret(line, column, size = hit.size, font = hit.face, crisp = hit.crisp)
         x = hit.text_x + wide
         away = (x - point.x).absolute()
         if away < found.second { column -> away } else { found }
@@ -6599,6 +7204,43 @@ private fun key_on<S, M>(
                 }
             }
         }
+        Ui.Day { value, first, last, changed, .. } => {
+            days = match press.key {
+                Key.Left => -1
+                Key.Right => 1
+                Key.Up => -7
+                Key.Down => 7
+                _ => 0
+            }
+            erases = match press.key {
+                Key.Backspace => true
+                Key.Other { name } => name == "Delete"
+                _ => false
+            }
+            if days == 0 && !erases {
+                return if activates { pressed(app, desk, hit) } else { stay(app, desk) }
+            }
+            // With no day yet, the arrows give today.
+            start = day_of(value)
+            next = if erases {
+                ""
+            } else {
+                start? {
+                    "{start.plus_days(days)}"
+                } else {
+                    desk.today
+                }
+            }
+            allowed = next == "" || day_text_within(next, first, last)
+            match changed.first() {
+                none => stay(app, desk)
+                edit => if allowed && next != value {
+                    sending(app, desk.with(turned = 0), edit.make(next))
+                } else {
+                    stay(app, desk)
+                }
+            }
+        }
         Ui.Choice { selected, options, changed, popup: true, .. } => {
             way = match press.key {
                 Key.Up => -1
@@ -6680,9 +7322,21 @@ private fun field_key<S, M>(
     line_start = caret - (value.slice(0, caret).split("\n").last() ?? "").length()
     line_end = (value.slice(caret, length).index_of("\n") ?? length - caret) + caret
     column = caret - line_start
+    // In a line read from right to left, the next letter is at the left.
+    line = value.slice(line_start, line_end)
+    backward = text_caret(line, 0) > text_caret(line, line.length())
+    on = if backward { -1 } else { 1 }
     match press.key {
-        Key.Left => if chosen && !press.shift { go_to(ends.first) } else { go_to(caret - 1) }
-        Key.Right => if chosen && !press.shift { go_to(ends.second) } else { go_to(caret + 1) }
+        Key.Left => if chosen && !press.shift {
+            go_to(if backward { ends.second } else { ends.first })
+        } else {
+            go_to(caret - on)
+        }
+        Key.Right => if chosen && !press.shift {
+            go_to(if backward { ends.first } else { ends.second })
+        } else {
+            go_to(caret + on)
+        }
         Key.Up => {
             if line_start == 0 {
                 go_to(0)
@@ -6878,7 +7532,10 @@ private fun obeyed<S, M>(
             Command.RemoveSecret { key } => with(Order.RemoveSecret(key))
             Command.Locate { precise, done } => with(Order.Locate(precise, felt_of_position(done)))
             Command.PickPhoto { camera, done } => with(Order.PickPhoto(camera, felt_of_photo(done)))
-            Command.AskPush { done } => with(Order.AskPush(felt_of_push(done)))
+            Command.Record { done } => with(Order.Record(felt_of_recording(done)))
+            Command.Quit => with(Order.Quit)
+            Command.StopRecording => with(Order.StopRecording)
+            Command.AskPush { web_key, done } => with(Order.AskPush(web_key, felt_of_push(done)))
             Command.OpenFiles { kinds, many, done } => with(
                 Order.OpenFiles(kinds, many, felt_of_files(done)),
             )
@@ -6943,6 +7600,15 @@ private fun felt_of_position<M>(done: (Position ! PositionError) -> M) -> (
 
 private fun felt_of_photo<M>(done: (Photo? ! PhotoError) -> M) -> (Photo? ! PhotoError) -> Felt<M> {
     fun sent(value: Photo? ! PhotoError) -> Felt<M> {
+        Felt.Message(done(value))
+    }
+    sent
+}
+
+private fun felt_of_recording<M>(done: (Recording ! RecordingError) -> M) -> (
+    Recording ! RecordingError,
+) -> Felt<M> {
+    fun sent(value: Recording ! RecordingError) -> Felt<M> {
         Felt.Message(done(value))
     }
     sent
@@ -7030,6 +7696,7 @@ private class Hit<M> {
             Ui.Check { enabled, .. } => enabled
             Ui.Choice { enabled, popup, .. } => enabled && (popup || self.option >= 0)
             Ui.Slider { enabled, .. } => enabled
+            Ui.Day { enabled, .. } => enabled
             // A dialog's panel and backdrop stop clicks reaching what is
             // under them; a menu's button opens it.
             Ui.Layer => true
@@ -7220,6 +7887,10 @@ private class Scope {
     clock: Float = 0.0
     motions: Map<String, Motion> = Map()
     looks: Map<String, Looked> = Map()
+    // For a date field's calendar (see `Desk`), and the app's language.
+    today: String = ""
+    turned: Int = 0
+    language: String = ""
 }
 
 // What a widget passes on to the widgets inside it: its text's look, and
@@ -7309,7 +7980,7 @@ private fun laid_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
 }
 
 private fun lay_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
-    ui = view_at(app, desk.state, desk.location)
+    ui = shown_in(app, desk)
     theme = app.theme
     scope = Scope(
         theme,
@@ -7331,6 +8002,9 @@ private fun lay_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
         clock = desk.clock,
         motions = desk.motions,
         looks = desk.looks,
+        today = desk.today,
+        turned = desk.turned,
+        language = desk.language,
     )
     // (Through an optional, so that the pen's alignment can be any.)
     unset: TextAlign? = none
@@ -7928,6 +8602,10 @@ private fun content_size<M>(
             parts = field_heights(label, "", 1, pen, room)
             Size(240.0.minimum(room), parts.top + parts.box)
         }
+        Ui.Day { label, error, .. } => {
+            parts = field_heights(label, error, 1, pen, room)
+            Size(240.0.minimum(room), parts.top + parts.box + parts.under)
+        }
         Ui.Lazy { count, row_height, .. } => Size(room, (count * row_height).to_float())
         Ui.Layer => Size(0.0, 0.0)
         Ui.Choice { faces: Faces { buttons: true, .. }, .. } => {
@@ -8241,6 +8919,7 @@ private fun place<M>(
         Ui.Field => false
         Ui.Check => false
         Ui.Choice => false
+        Ui.Day => false
         Ui.Slider => false
         Ui.Media => false
         Ui.Layer => false
@@ -8402,6 +9081,7 @@ private fun place<M>(
         } else {
             choice_laid(ui, inner_pen, scope, path, inner_x, inner_y, inner_width)
         }
+        Ui.Day => day_laid(ui, inner_pen, scope, path, inner_x, inner_y, inner_width)
         Ui.Lazy => lazy_laid(
             ui,
             style,
@@ -9293,10 +9973,17 @@ private fun row_items<M>(
     } else {
         1.0
     }
-    spacing = if total_growth > 0 {
+    fun most(entry: Pair<String, Ui<M>>) -> Float? {
+        floated(room_style(entry.second, pen, scope).max_width)
+    }
+    unset: List<Float?> = growth.map(no_width)
+    grown = grown_widths(growth, entries.map(most), unset, left_over.maximum(0.0))
+    // (Something is left when all that grow are as wide as they may be.)
+    unused = if total_growth > 0 { left_over - grown.fold(0.0, added) } else { left_over }
+    spacing = if total_growth > 0 && unused < 0.01 {
         0.0 -> 0.0
     } else {
-        spread(justify, left_over, entries.length())
+        spread(justify, unused, entries.length())
     }
     fun add(found: Pair<Float, Laid<M>>, index: Int) -> Pair<Float, Laid<M>> {
         match entries.get(index) {
@@ -9307,7 +9994,7 @@ private fun row_items<M>(
                 size = sizes.get(index) ?? Size(0.0, 0.0)
                 grow = growth.get(index) ?? 0
                 w = if grow > 0 {
-                    left_over.maximum(0.0) * grow.to_float() / total_growth.to_float()
+                    grown.get(index) ?? 0.0
                 } else {
                     size.width * shrink
                 }
@@ -9327,6 +10014,58 @@ private fun row_items<M>(
     }
     start = nothing_laid(entries)
     (0..entries.length()).fold(x + spacing.first -> start, add).second
+}
+
+private fun no_width(grow: Int) -> Float? {
+    none
+}
+
+private fun added(one: Float, other: Float) -> Float {
+    one + other
+}
+
+// The widths of a row's growing widgets (0.0 for the others), which share
+// `room`: what one may not take, over its `max_width`, goes to the others.
+// `fixed` has the widths of those already as wide as they may be.
+private fun grown_widths(
+    growth: List<Int>,
+    most: List<Float?>,
+    fixed: List<Float?>,
+    room: Float,
+) -> List<Float> {
+    fun is_free(index: Int) -> Bool {
+        growth.get(index) ?? 0 > 0 && nth_width(fixed, index) is none
+    }
+    fun grow_at(index: Int) -> Int {
+        growth.get(index) ?? 0
+    }
+    fun taken(found: Float, index: Int) -> Float {
+        found + (nth_width(fixed, index) ?? 0.0)
+    }
+    all = (0..growth.length()).to_list()
+    total = all.filter(is_free).map(grow_at).sum()
+    left = (room - all.fold(0.0, taken)).maximum(0.0)
+    fun share(index: Int) -> Float {
+        if total > 0 { left * grow_at(index).to_float() / total.to_float() } else { 0.0 }
+    }
+    fun is_over(index: Int) -> Bool {
+        limit = nth_width(most, index)
+        limit? { is_free(index) && share(index) > limit } else { false }
+    }
+    if all.any(is_over) {
+        fun now_fixed(index: Int) -> Float? {
+            if is_over(index) { nth_width(most, index) } else { nth_width(fixed, index) }
+        }
+        return grown_widths(growth, most, all.map(now_fixed), room)
+    }
+    fun width_of(index: Int) -> Float {
+        if is_free(index) { share(index) } else { nth_width(fixed, index) ?? 0.0 }
+    }
+    all.map(width_of)
+}
+
+private fun nth_width(widths: List<Float?>, index: Int) -> Float? {
+    widths.get(index) ?? none
 }
 
 // A wrapping row's widgets, line by line.
@@ -9741,6 +10480,312 @@ private fun select_laid<M>(
     }
 }
 
+// ----- Calendars ----------------------------------------------------------------
+
+// The option numbers of a calendar's two arrows; those under are its days.
+private fun day_back() -> Int {
+    100
+}
+
+private fun local_day(at: Instant) -> String {
+    zone = match Zone.local() {
+        Failure(_) => Zone.utc()
+        zone => zone
+    }
+    "{at.in_zone(zone).date()}"
+}
+
+private fun day_within(day: Date, first: String, last: String) -> Bool {
+    day_text_within("{day}", first, last)
+}
+
+// (Days written as `2026-12-23` are in order as text.)
+private fun day_text_within(day: String, first: String, last: String) -> Bool {
+    (first == "" || day >= first) && (last == "" || day <= last)
+}
+
+// Where weeks start on Sunday: the Americas, Japan, Korea, Israel, India.
+private fun starts_sunday(language: String) -> Bool {
+    code = language_code(if language == "" { "en" } else { language })
+    sunday = [
+        "en",
+        "en-us",
+        "en-ca",
+        "fr-ca",
+        "es-mx",
+        "pt-br",
+        "ja",
+        "ja-jp",
+        "ko",
+        "ko-kr",
+        "he",
+        "he-il",
+        "hi",
+        "hi-in",
+    ]
+    sunday.contains(code.lowercase())
+}
+
+// The first day of the month a calendar shows: its field's day's, or
+// today's, `turned` months on.
+private fun calendar_month(value: String, today: String, turned: Int) -> Date {
+    base = day_of(value) ?? day_of(today) ?? Date(2000, 1, 1)
+    Date(base.year, base.month, 1).plus_months(turned)
+}
+
+// How many days of the month before the calendar's first row starts with.
+private fun days_before(month: Date, language: String) -> Int {
+    // 1970-01-01 was a Thursday. From Monday, then.
+    weekday = ((month.days_since_epoch() + 3) % 7 + 7) % 7
+    if starts_sunday(language) { (weekday + 1) % 7 } else { weekday }
+}
+
+private fun calendar_day(
+    value: String,
+    today: String,
+    turned: Int,
+    language: String,
+    index: Int,
+) -> Date {
+    month = calendar_month(value, today, turned)
+    month.plus_days(index - days_before(month, language))
+}
+
+private fun shown_day(value: String, language: String) -> String {
+    day = day_of(value)
+    day? {
+        names = names_for(language)
+        written_date(names.date_styles.get(2) ?? "y-MM-dd", day, Time.midnight(), names)
+    } else {
+        ""
+    }
+}
+
+private fun month_title(month: Date, language: String) -> String {
+    name = names_for(language).months.get(month.month - 1) ?? ""
+    "{name} {month.year}"
+}
+
+private fun long_day(day: Date, language: String) -> String {
+    names = names_for(language)
+    written_date(names.date_styles.get(0) ?? "y-MM-dd", day, Time.midnight(), names)
+}
+
+// A date field: its label, its box with the day and an arrow, its error,
+// and, open, a month over the page: its name between two arrows that turn
+// it, the days of the week, and six weeks.
+private fun day_laid<M>(
+    ui: Ui<M>,
+    pen: Pen,
+    scope: Scope,
+    path: String,
+    x: Float,
+    y: Float,
+    width: Float,
+) -> Laid<M> {
+    match ui {
+        Ui.Day { value, first, last, label, error, enabled, .. } => {
+            theme = scope.theme
+            opacity = if enabled { pen.opacity } else { pen.opacity * 0.5 }
+            small = pen.with(size = pen.size * 0.875, color = theme.muted, opacity = opacity)
+            parts = field_heights(label, error, 1, pen, width)
+            titled = if label != "" { words_drawings(label, small, theme, x, y, width) } else { [] }
+            box_y = y + parts.top
+            open = scope.opened == path
+            focused = scope.focus == path || open
+            wrong = error != ""
+            edge = if wrong {
+                theme.error
+            } else if focused {
+                theme.primary
+            } else {
+                theme.outline
+            }
+            no_clicks: List<Click<Felt<M>>> = []
+            no_taps: List<Tap<M>> = []
+            box = Drawing.Rectangle(
+                x,
+                box_y,
+                width,
+                parts.box,
+                theme.corner.to_float(),
+                painted(theme.surface, theme, opacity),
+                Stroke(painted(edge, theme, opacity), if focused { 2.0 } else { 1.0 }),
+                no_clicks,
+            )
+            pad_x = pen.size * 0.75 + 1.0
+            ink = if value == "" { theme.muted } else { pen.color }
+            shown = if value == "" { "–" } else { shown_day(value, scope.language) }
+            text_y = box_y + pen.size * 0.5 + 1.0
+            text = raw_text(shown, pen, painted(ink, theme, opacity), x + pad_x, text_y)
+            arrow = chevron(
+                x + width - pad_x - 5.0,
+                box_y + parts.box / 2.0 - 3.0,
+                painted(theme.muted, theme, opacity),
+            )
+            red = small.with(color = theme.error)
+            under_y = box_y + parts.box + 4.0
+            under = if wrong { words_drawings(error, red, theme, x, under_y, width) } else { [] }
+            own = Laid(
+                titled + [box, text, arrow] + under,
+                [Hit(path, x, box_y, width, parts.box, no_taps, "", 0.0, ui)],
+            )
+            if !open {
+                return own
+            }
+            cell = 36.0
+            across = 7.0 * cell + 16.0
+            down = 8.0 * cell + 12.0
+            below = box_y + parts.box + 4.0
+            // Over the field when there is no room under it.
+            top = if below + down > scope.window.height && box_y - 4.0 - down >= 0.0 {
+                box_y - 4.0 - down
+            } else {
+                below
+            }
+            left = x.minimum(scope.window.width - across - 4.0).maximum(0.0)
+            month = calendar_month(value, scope.today, scope.turned)
+            names = names_for(scope.language)
+            fun centered(
+                words: String,
+                look: Pen,
+                color: Color,
+                at_x: Float,
+                at_y: Float,
+                room: Float,
+            ) -> Drawing<Felt<M>> {
+                size = words_size(words, look, 1000.0)
+                raw_text(
+                    words,
+                    look,
+                    painted(color, theme, opacity),
+                    at_x + (room - size.width) / 2.0,
+                    at_y + (cell - size.height) / 2.0,
+                )
+            }
+            fun at(option: Int, at_x: Float, at_y: Float) -> Hit<M> {
+                Hit(
+                    "{path}#{option}",
+                    at_x,
+                    at_y,
+                    cell,
+                    cell,
+                    no_taps,
+                    "",
+                    0.0,
+                    ui,
+                    option = option,
+                )
+            }
+            fun lit(at_x: Float, at_y: Float) -> Bool {
+                pointer = scope.pointer
+                pointer.x >= at_x &&
+                    pointer.x < at_x + cell &&
+                    pointer.y >= at_y &&
+                    pointer.y < at_y + cell
+            }
+            fun back_of(at_x: Float, at_y: Float, color: Color) -> Drawing<Felt<M>> {
+                Drawing.Rectangle(
+                    at_x + 2.0,
+                    at_y + 2.0,
+                    cell - 4.0,
+                    cell - 4.0,
+                    theme.corner.to_float(),
+                    painted(color, theme, opacity),
+                    Stroke(Color(0.0, 0.0, 0.0, 0.0), 0.0),
+                    no_clicks,
+                )
+            }
+            head_y = top + 4.0
+            inner = left + 8.0
+            title = month_title(month, scope.language)
+            fun turning(option: Int, sign: String, at_x: Float) -> Laid<M> {
+                hit = at(option, at_x, head_y)
+                back = if lit(at_x, head_y) { [back_of(at_x, head_y, theme.outline)] } else { [] }
+                Laid(
+                    [],
+                    [],
+                    back + [centered(sign, pen, pen.color, at_x, head_y, cell)],
+                    [hit],
+                    boxes = [hit],
+                )
+            }
+            sunday = starts_sunday(scope.language)
+            fun weekday(index: Int) -> Drawing<Felt<M>> {
+                day = if sunday { (index + 6) % 7 } else { index }
+                word = (names.short_weekdays.get(day) ?? "").slice(0, 2)
+                day_x = inner + index.to_float() * cell
+                centered(word, small, theme.muted, day_x, head_y + cell, cell)
+            }
+            fun one(index: Int) -> Laid<M> {
+                day = calendar_day(value, scope.today, scope.turned, scope.language, index)
+                day_x = inner + (index % 7).to_float() * cell
+                day_y = head_y + 2.0 * cell + (index / 7).to_float() * cell
+                chosen = "{day}" == value
+                allowed = day_within(day, first, last)
+                color = if chosen {
+                    theme.on_primary
+                } else if day.month != month.month || !allowed {
+                    theme.muted
+                } else if "{day}" == scope.today {
+                    theme.primary
+                } else {
+                    pen.color
+                }
+                back = if chosen {
+                    [back_of(day_x, day_y, theme.primary)]
+                } else if allowed && lit(day_x, day_y) {
+                    [back_of(day_x, day_y, theme.outline)]
+                } else {
+                    []
+                }
+                faded = if allowed { pen } else { pen.with(strike = true) }
+                words = centered("{day.day}", faded, color, day_x, day_y, cell)
+                through: List<Drawing<Felt<M>>> = if allowed {
+                    []
+                } else {
+                    line_y = day_y + cell / 2.0
+                    line_color = painted(theme.muted, theme, opacity)
+                    no_dash: List<Float> = []
+                    ends = [Point(day_x + 9.0, line_y), Point(day_x + cell - 9.0, line_y)]
+                    [Drawing.Line(ends, 1.0, line_color, false, no_dash)]
+                }
+                hit = at(index, day_x, day_y)
+                Laid([], [], back + [words] + through, [hit], boxes = [hit])
+            }
+            fun add(found: Laid<M>, index: Int) -> Laid<M> {
+                found.then(one(index))
+            }
+            bold = pen.with(bold = true)
+            weekdays = (0..7).map(weekday).to_list()
+            back = turning(day_back(), "‹", inner)
+            on = turning(day_back() + 1, "›", inner + 6.0 * cell)
+            name = centered(title, bold, pen.color, inner + cell, head_y, 5.0 * cell)
+            // The panel itself takes clicks between the days.
+            blocker = Hit(
+                "{path}#panel",
+                left,
+                top,
+                across,
+                down,
+                no_taps,
+                "",
+                0.0,
+                ui,
+                option = 99,
+            )
+            panel = Laid(
+                [],
+                [],
+                panel_drawings(left, top, across, down, theme, opacity) + [name] + weekdays,
+                [blocker],
+            )
+            own.then((0..42).fold(panel.then(back).then(on), add))
+        }
+        _ => nothing_laid(shown_items(ui, path, scope))
+    }
+}
+
 // A menu: its button, and, open, its items in a list under it.
 private fun menu_laid<M>(
     ui: Ui<M>,
@@ -9784,7 +10829,25 @@ private fun menu_laid<M>(
         Align.Stretch => !beside
         _ => false
     }
-    across = if stretched { width } else { floated(list_style.width) ?? width.maximum(200.0) }
+    // As wide as its widest item, up to 480 pixels.
+    fun natural(found: Float, entry: Pair<String, Ui<M>>) -> Float {
+        fun part(sofar: Float, each: Ui<M>) -> Float {
+            sofar + measure(each, pen, scope, entry.first, 456.0).width
+        }
+        match entry.second {
+            Ui.Press { items, item, .. } => if is_none(item) {
+                found
+            } else {
+                found.maximum(items.fold(26.0, part).minimum(480.0))
+            }
+            _ => found
+        }
+    }
+    across = if stretched {
+        width
+    } else {
+        floated(list_style.width) ?? entries.fold(width.maximum(200.0), natural)
+    }
     fun each(entry: Pair<String, Ui<M>>) -> Float {
         measure(entry.second, pen, scope, entry.first, across).height
     }
@@ -10149,17 +11212,16 @@ private fun field_laid<M>(
             tall = pen.size * pen.line_height
             // Where a place in the text is: its row and its x from the text's start.
             fun place_of(index: Int) -> Point {
-                before = shown.slice(0, index)
-                row = before.split("\n")
-                last = row.last() ?? ""
+                place = row_place(shown, index)
                 Point(
-                    text_size(
-                        last,
+                    text_caret(
+                        place.first,
+                        place.second,
                         size = pen.size,
                         font = pen.face().source,
                         crisp = pen.crisp,
-                    ).width,
-                    (row.length() - 1).to_float() * tall,
+                    ),
+                    row_of(shown, index) * tall,
                 )
             }
             caret_at_place = place_of(caret)
@@ -10201,18 +11263,23 @@ private fun field_laid<M>(
                 to = high.minimum(end)
                 index = found.second.length()
                 boxes = if focused && to > from {
-                    left = text_size(
-                        row.slice(0, from - start),
+                    one = text_caret(
+                        row,
+                        from - start,
                         size = pen.size,
                         font = pen.face().source,
                         crisp = pen.crisp,
-                    ).width
-                    right = text_size(
-                        row.slice(0, to - start),
+                    )
+                    other = text_caret(
+                        row,
+                        to - start,
                         size = pen.size,
                         font = pen.face().source,
                         crisp = pen.crisp,
-                    ).width
+                    )
+                    // (The other way round when read from right to left.)
+                    left = one.minimum(other)
+                    right = one.maximum(other)
                     found.second.append(
                         plain_rectangle(
                             text_x + left,

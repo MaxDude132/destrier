@@ -224,6 +224,7 @@ fn every_run_case_prints_the_same_with_probes() {
                             let output = command
                                 .current_dir(&root)
                                 .env("DESTRIER_CHECK_LEAKS", "1")
+                                .env("DESTRIER_SYSTEM_FONTS", "0")
                                 .output()
                                 .unwrap();
                             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -263,6 +264,7 @@ struct Editor {
     messages: mpsc::Receiver<Value>,
     sequence: i64,
     output: String,
+    console: String,
     pending: Vec<Value>,
 }
 
@@ -305,6 +307,7 @@ impl Editor {
             messages,
             sequence: 0,
             output: String::new(),
+            console: String::new(),
             pending: Vec::new(),
         }
     }
@@ -341,6 +344,12 @@ impl Editor {
             if message["event"] == "output" && message["body"]["category"] == "stdout" {
                 self.output
                     .push_str(message["body"]["output"].as_str().unwrap());
+            }
+            if message["event"] == "output" && message["body"]["category"] == "console" {
+                let text = message["body"]["output"].as_str().unwrap();
+                if !text.starts_with("building ") {
+                    self.console.push_str(text);
+                }
             }
             if wanted(&message) {
                 return message;
@@ -485,6 +494,156 @@ fn a_debugging_session_stops_steps_and_shows_bindings() {
     editor.request("continue", json!({"threadId": 1}));
     assert_eq!(editor.stopped()["event"], "terminated");
     assert!(editor.output.ends_with("3 one\n"), "{}", editor.output);
+    editor.request("disconnect", json!({}));
+    let _ = editor.adapter.wait();
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn breakpoints_take_conditions_and_values_open() {
+    let folder = folder("conditions");
+    let program = folder.join("app.dst");
+    std::fs::write(
+        &program,
+        "\
+enum Shape {
+    Circle { radius: Float }
+    Square { side: Float, tags: List<String> }
+    Empty
+}
+
+class Order {
+    number: Int
+    shapes: List<Shape>
+    prices: Map<String, Int>
+    parent: Order? = none
+}
+
+class Money {
+    cents: Int
+
+    fun to_string() -> String {
+        \"{self.cents} cents\"
+    }
+}
+
+fun look(order: Order, paid: Int ! String, money: Money) -> Int {
+    order.number
+}
+
+fun refused() -> Int ! String {
+    fail \"refused\"
+}
+
+fun pass(number: Int) -> Int {
+    doubled = number * 2
+    doubled + 1
+}
+
+print((1..=50).to_list().map(pass).length())
+shapes = [Shape.Circle(1.5), Shape.Square(2.0, [\"a\"]), Shape.Empty]
+first = Order(1, shapes, Map(\"tea\" -> 3))
+second = Order(2, [], Map(\"tea\" -> 3), first)
+print(look(second, refused(), Money(250)))
+",
+    )
+    .unwrap();
+    let path = std::fs::canonicalize(&program).unwrap();
+    let path = path.to_str().unwrap();
+    let mut editor = Editor::start();
+    editor.request("initialize", json!({"adapterID": "destrier"}));
+    let launched = editor.request(
+        "launch",
+        json!({"program": path, "cwd": folder.to_str().unwrap()}),
+    );
+    assert_eq!(launched["success"], true, "{launched}");
+    editor.wait(|message| message["event"] == "initialized");
+    let breakpoints = |editor: &mut Editor, list: Value| {
+        editor.request(
+            "setBreakpoints",
+            json!({"source": {"path": path}, "breakpoints": list}),
+        )["body"]["breakpoints"]
+            .clone()
+    };
+    let set = breakpoints(
+        &mut editor,
+        json!([
+            {"line": 32, "condition": "number > 20 && doubled % 7 == 0"},
+            {"line": 31, "logMessage": "at {number}", "hitCondition": "% 25"},
+            {"line": 24, "condition": "order.number =="},
+        ]),
+    );
+    assert_eq!(set[0], json!({"verified": true, "line": 32}));
+    assert_eq!(set[2]["message"], "a value is missing at the end");
+    editor.request("configurationDone", json!({}));
+    assert_eq!(editor.stopped()["body"]["reason"], "breakpoint");
+    assert_eq!(editor.place().1, ["number = 21", "doubled = 42"]);
+    editor.request("continue", json!({"threadId": 1}));
+    editor.stopped();
+    assert_eq!(editor.place().1, ["number = 28", "doubled = 56"]);
+    let evaluate = |editor: &mut Editor, text: &str| {
+        editor.request("evaluate", json!({"expression": text, "context": "watch"}))
+    };
+    assert_eq!(
+        evaluate(&mut editor, "doubled + 1 == 57")["body"]["result"],
+        "true"
+    );
+    assert_eq!(
+        evaluate(&mut editor, "missing")["message"],
+        "there is no binding `missing` here"
+    );
+
+    breakpoints(&mut editor, json!([{"line": 22}]));
+    editor.request("continue", json!({"threadId": 1}));
+    editor.stopped();
+    let shapes =
+        "[Shape.Circle(radius = 1.5), Shape.Square(side = 2.0, tags = [\"a\"]), Shape.Empty]";
+    let first =
+        format!("Order(number = 1, shapes = {shapes}, prices = Map(\"tea\" -> 3), parent = none)");
+    let bindings = editor.place().1;
+    assert_eq!(bindings.len(), 3, "{bindings:?}");
+    assert!(
+        bindings[0].starts_with("order = Order(number = 2, shapes = [], prices = Map("),
+        "{bindings:?}"
+    );
+    assert_eq!(bindings[1], "paid = Failure(\"refused\")");
+    assert_eq!(bindings[2], "money = 250 cents");
+    // What is in a value, a level at a time.
+    let parent = evaluate(&mut editor, "order.parent");
+    assert_eq!(parent["body"]["result"], first.as_str());
+    let inside = |editor: &mut Editor, reference: &Value| -> Vec<(String, String, Value)> {
+        editor.request("variables", json!({"variablesReference": reference}))["body"]["variables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|variable| {
+                (
+                    variable["name"].as_str().unwrap().to_string(),
+                    variable["value"].as_str().unwrap().to_string(),
+                    variable["variablesReference"].clone(),
+                )
+            })
+            .collect()
+    };
+    let fields = inside(&mut editor, &parent["body"]["variablesReference"]);
+    assert_eq!(fields[0], ("number".into(), "1".into(), json!(0)));
+    assert_eq!(fields[1].1, shapes);
+    let items = inside(&mut editor, &fields[1].2);
+    assert_eq!(items[1].0, "[1]");
+    let square = inside(&mut editor, &items[1].2);
+    assert_eq!(square[0].0, "side");
+    assert_eq!(square[1].1, "[\"a\"]");
+    let price = evaluate(&mut editor, "order.parent.prices[\"tea\"] + 1");
+    assert_eq!(price["body"]["result"], "4");
+    assert_eq!(
+        evaluate(&mut editor, "money.cents")["body"]["result"],
+        "250"
+    );
+
+    editor.request("continue", json!({"threadId": 1}));
+    assert_eq!(editor.stopped()["event"], "terminated");
+    assert_eq!(editor.output, "50\n2\n");
+    assert_eq!(editor.console, "at 25\n");
     editor.request("disconnect", json!({}));
     let _ = editor.adapter.wait();
     let _ = std::fs::remove_dir_all(&folder);

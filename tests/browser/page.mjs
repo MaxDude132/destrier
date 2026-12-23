@@ -6,7 +6,7 @@
 // checkbox), `{"check": input index}` (a checkbox or radio button by index), `{"point": [x, y]}` (a press at that point of the first
 // canvas, in its own pixels), `{"submit": form index}`, `{"wait": milliseconds}`, `{"head": 1}` (prints
 // the title and the tags added to the head instead), `{"key": "Escape"}` (a
-// key pressed where the focus is), `{"focus": 1}` (prints what has the
+// key pressed where the focus is), `{"shortcut": "Shift+s"}` (with Control), `{"focus": 1}` (prints what has the
 // focus instead), `{"link": "link text"}`
 // (a click on an `a`), `{"back": true}`, `{"forward": true}`. Prints the
 // page's text (`#app`'s HTML) after the start and after each step; after a
@@ -177,8 +177,19 @@ class Element extends Node {
     document.activeElement = this;
   }
   // Only `.class > [name=value]`: the elements with that attribute whose
-  // parent has that class.
+  // parent has that class; `[name]`; and `.class`.
   querySelectorAll(selector) {
+    const plain = /^(?:\[([\w-]+)\]|\.([\w-]+))$/.exec(selector);
+    if (plain) {
+      const [, has, named] = plain;
+      const fits = (child) =>
+        has ? child.attributes.has(has) : (child.getAttribute("class") ?? "").split(" ").includes(named);
+      const within = (node) =>
+        node.childNodes.flatMap((child) =>
+          child instanceof Element ? [...(fits(child) ? [child] : []), ...within(child)] : [],
+        );
+      return within(this);
+    }
     const found = /^\.([\w-]+) > \[([\w-]+)=([\w-]+)\]$/.exec(selector);
     if (!found) return [];
     const [, parentClass, name, value] = found;
@@ -268,7 +279,10 @@ class Element extends Node {
   }
 }
 
+// The document's own listeners: only keys are told to them (`shortcut`).
+const documentKeys = [];
 globalThis.document = {
+  addEventListener: (name, listener) => name === "keydown" && documentKeys.push(listener),
   createElement: (tag) => new Element(tag),
   createElementNS: (namespace, tag) => new Element(tag, namespace),
   createTextNode: (value) => new Text(value),
@@ -390,6 +404,25 @@ globalThis.localStorage = {
   removeItem: (key) => storage.delete(key),
 };
 
+// The browser's recorder: two channels of three samples, whatever it hears.
+globalThis.MediaRecorder = class extends EventTarget {
+  state = "inactive";
+  start() {
+    this.state = "recording";
+  }
+  stop() {
+    this.state = "inactive";
+    this.dispatchEvent(Object.assign(new Event("dataavailable"), { data: "webm" }));
+    this.dispatchEvent(new Event("stop"));
+  }
+};
+globalThis.OfflineAudioContext = class {
+  async decodeAudioData() {
+    const channels = [[0.5, -1, 2], [0.25, -1, 2]];
+    return { length: 3, numberOfChannels: 2, getChannelData: (at) => channels[at] };
+  }
+};
+
 // A phone's browser: what `haptic` and `share` asked of it, shown at the
 // end.
 const phoneAsked = [];
@@ -404,6 +437,14 @@ Object.defineProperty(globalThis, "navigator", {
         } else {
           failed({ code: 1, message: "User denied Geolocation" });
         }
+      },
+    },
+    // Hears what `MediaRecorder` below says, or refuses the second time.
+    mediaDevices: {
+      getUserMedia: async () => {
+        if (phoneAsked.includes("microphone")) throw Object.assign(new Error("Permission denied"), { name: "NotAllowedError" });
+        phoneAsked.push("microphone");
+        return { getTracks: () => [{ stop: () => phoneAsked.push("microphone off") }] };
       },
     },
     canShare: () => true,
@@ -554,6 +595,13 @@ for (const step of JSON.parse(stepsText)) {
     for (let node = target; node instanceof Element && target.isConnected; node = node.parentNode) {
       for (const listener of node.listeners.keydown ?? []) listener(event);
     }
+  } else if (step.shortcut !== undefined) {
+    // Control and a key (after "Shift+"), heard by the document.
+    const shiftKey = step.shortcut.startsWith("Shift+");
+    const key = step.shortcut.slice(shiftKey ? 6 : 0);
+    const target = document.activeElement ?? document.body;
+    const event = { target, key, shiftKey, ctrlKey: true, metaKey: false, altKey: false, repeat: false, preventDefault() {} };
+    for (const listener of documentKeys) listener(event);
   } else if (step.focus !== undefined) {
     // What has the focus, instead of the page: its id, else its class.
     const active = document.activeElement;

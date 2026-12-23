@@ -1,0 +1,96 @@
+error: `match` does not cover every case
+  --> check/errors/list_patterns.dst:11:13
+   |
+11 | print(match [1] {
+   |             ^^^ missing lists of 1 item
+   = help: add arms for the missing cases, or end with `_ => ...`
+
+error: this arm can never run
+  --> check/errors/list_patterns.dst:17:5
+   |
+17 |     [_, _] => 3
+   |     ^^^^^^ unreachable
+   = help: the arms above already cover every case
+
+error: `match` does not cover every case
+  --> check/errors/list_patterns.dst:19:13
+   |
+19 | print(match [1] {
+   |             ^^^ missing lists of 1 item
+   = help: add arms for the missing cases, or end with `_ => ...`
+
+error: `match` does not cover every case
+  --> check/errors/list_patterns.dst:23:13
+   |
+23 | print(match [1] {
+   |             ^^^ missing lists of 3 items and more
+   = help: add arms for the missing cases, or end with `_ => ...`
+
+error: this pattern is a list, but the value is `String`
+  --> check/errors/list_patterns.dst:29:5
+   |
+29 |     [] => 1
+   |     ^^ can never match
+
+error: unknown class `Pint`
+  --> check/errors/list_patterns.dst:32:1
+   |
+32 | Pint { x: w, y: r } = Point(1, 2)
+   | ^^^^ unknown class
+   = help: destructuring patterns name a class: `User { name, .. }`
+
+error: unknown class `Pint`
+  --> check/errors/list_patterns.dst:32:1
+   |
+32 | Pint { x: w, y: r } = Point(1, 2)
+   | ^^^^ unknown class
+   = help: destructuring patterns name a class: `User { name, .. }`
+
+error: this pattern does not match every value
+ --> check/errors/list_patterns.dst:6:1
+  |
+6 | [first] = [1, 2]
+  | ^^^^^^^ missing `[]`
+  = help: take apart with `=` only what always has this form; use `match` to say what happens otherwise
+
+error: the pattern does not mention `y` of `Point`
+ --> check/errors/list_patterns.dst:7:1
+  |
+7 | Point { x } = Point(1, 2)
+  | ^^^^^^^^^^^ fields left out
+  = help: list every field, or add `..` to ignore the rest
+
+error: this pattern does not match every value
+ --> check/errors/list_patterns.dst:8:1
+  |
+8 | Point { x: 3, y } = Point(1, 2)
+  | ^^^^^^^^^^^^^^^^^ missing other `Point` values
+  = help: take apart with `=` only what always has this form; use `match` to say what happens otherwise
+
+error: this pattern does not match every value
+  --> check/errors/list_patterns.dst:10:1
+   |
+10 | Point { x: q, y: z } = maybe
+   | ^^^^^^^^^^^^^^^^^^^^ missing `none`
+   = help: take apart with `=` only what always has this form; use `match` to say what happens otherwise
+
+error: this pattern does not match every value
+  --> check/errors/list_patterns.dst:10:1
+   |
+10 | Point { x: q, y: z } = maybe
+   | ^^^^^^^^^^^^^^^^^^^^ missing `none`
+   = help: take apart with `=` only what always has this form; use `match` to say what happens otherwise
+
+error: this pattern is a list, but the value is `Int`
+  --> check/errors/list_patterns.dst:33:1
+   |
+33 | [..all, last] = 3
+   | ^^^^^^^^^^^^^ can never match
+
+error: this pattern is a list, but the value is `Int`
+  --> check/errors/list_patterns.dst:33:1
+   |
+33 | [..all, last] = 3
+   | ^^^^^^^^^^^^^ can never match
+
+14 errors found in check/errors/list_patterns.dst

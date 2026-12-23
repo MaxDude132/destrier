@@ -43,11 +43,14 @@ pub const BUILT_IN_NAMES: [&str; 4] = ["Pair", "Pointer", "ForeignError", "TextE
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 32] = [
+const LIBRARY: [(&str, &str); 39] = [
     ("admin", include_str!("../library/admin.dst")),
     ("bignum", include_str!("../library/bignum.dst")),
     ("browser", include_str!("../library/browser.dst")),
+    ("charts", include_str!("../library/charts.dst")),
     ("cli", include_str!("../library/cli.dst")),
+    ("csv", include_str!("../library/csv.dst")),
+    ("decimal", include_str!("../library/decimal.dst")),
     ("device", include_str!("../library/device.dst")),
     ("files", include_str!("../library/files.dst")),
     ("graphics", include_str!("../library/graphics.dst")),
@@ -58,7 +61,9 @@ const LIBRARY: [(&str, &str); 32] = [
     ("json", include_str!("../library/json.dst")),
     ("log", include_str!("../library/log.dst")),
     ("mail", include_str!("../library/mail.dst")),
+    ("metrics", include_str!("../library/metrics.dst")),
     ("midi", include_str!("../library/midi.dst")),
+    ("network", include_str!("../library/network.dst")),
     ("oauth", include_str!("../library/oauth.dst")),
     ("path", include_str!("../library/path.dst")),
     ("push", include_str!("../library/push.dst")),
@@ -72,8 +77,10 @@ const LIBRARY: [(&str, &str); 32] = [
     ("storage", include_str!("../library/storage.dst")),
     ("system", include_str!("../library/system.dst")),
     ("time", include_str!("../library/time.dst")),
+    ("trace", include_str!("../library/trace.dst")),
     ("ui", include_str!("../library/ui.dst")),
     ("uuid", include_str!("../library/uuid.dst")),
+    ("updates", include_str!("../library/updates.dst")),
     ("validation", include_str!("../library/validation.dst")),
     ("zip", include_str!("../library/zip.dst")),
 ];
@@ -81,7 +88,7 @@ const LIBRARY: [(&str, &str); 32] = [
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Destrier
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 32] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 36] = [
     (crate::stores::MODULE, &crate::stores::FUNCTIONS, true),
     (crate::redis::MODULE, &crate::redis::FUNCTIONS, true),
     (
@@ -127,6 +134,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 32] = [
             "sound_run",
             "sound_wait",
             "sound_ready",
+            "sound_record",
             "sound_encode",
         ],
         true,
@@ -144,6 +152,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 32] = [
             "http_head",
             "http_download",
             "piece_lines",
+            "url_escape",
             "socket_run",
             "socket_messages",
         ],
@@ -165,6 +174,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 32] = [
             "server_request_query",
             "server_request_attributes",
             "server_reply",
+            "server_route",
             "server_state",
             "bytes_text",
         ],
@@ -186,7 +196,16 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 32] = [
         true,
     ),
     ("files", &FILE_FUNCTIONS, false),
-    ("files", &["temporary_folder_path"], true),
+    (
+        "files",
+        &[
+            "temporary_folder_path",
+            "file_facts",
+            "file_part",
+            "piece_lines",
+        ],
+        true,
+    ),
     ("system", &SYSTEM_FUNCTIONS, false),
     (
         "system",
@@ -195,7 +214,14 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 32] = [
             "process_start",
             "process_control",
             "process_lines",
+            "measured",
         ],
+        true,
+    ),
+    ("updates", &["update_run", "security_run"], true),
+    (
+        "network",
+        &["network_run", "network_coming", "network_serve"],
         true,
     ),
     ("random", &["system_seed"], true),
@@ -209,9 +235,15 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 32] = [
     ("zip", &["zip_run"], true),
     ("uuid", &["security_run"], true),
     ("mail", &["mail_run"], true),
+    ("metrics", &["metrics_run"], true),
+    ("trace", &["trace_span", "trace_id"], true),
     ("log", &["log_run"], true),
     ("time", &["now"], false),
-    ("time", &["local_zone", "zone_data", "pause"], true),
+    (
+        "time",
+        &["local_zone", "zone_data", "pause", "first_finished"],
+        true,
+    ),
 ];
 
 /// The names of the library modules, for completion in imports.
@@ -245,7 +277,7 @@ pub fn is_library_name(name: &str) -> bool {
 /// compiled to be small, which builds much faster: statements are not split
 /// for the thread pool (`codegen/split.rs`) and references are counted by a
 /// call (`codegen/inline.rs`).
-const INTERFACE: [&str; 5] = ["ui", "graphics", "browser", "device", "admin"];
+const INTERFACE: [&str; 6] = ["ui", "charts", "graphics", "browser", "device", "admin"];
 
 /// The other library modules a program is built around rather than calls in
 /// its loops: big, the same after each edit, and optimized apart from the
@@ -283,7 +315,7 @@ pub fn library_module(name: &str) -> Option<&'static str> {
 /// The functions of the built-in `files` module. They are part of the
 /// compiler, which orders their effects by path; importing one gives its
 /// full name, `files.read_file`.
-pub const FILE_FUNCTIONS: [&str; 9] = [
+pub const FILE_FUNCTIONS: [&str; 11] = [
     "read_file",
     "read_bytes",
     "write_file",
@@ -293,6 +325,8 @@ pub const FILE_FUNCTIONS: [&str; 9] = [
     "list_folder",
     "create_folder",
     "delete_folder",
+    "copy_file",
+    "move_file",
 ];
 
 /// The functions of the built-in `system` module: the program's
@@ -1360,6 +1394,7 @@ fn load_options(
     // stay the program's.
     let mut items = Vec::new();
     let mut private = Vec::new();
+    let mut private_members = Vec::new();
     // The top-level functions of every file that take nothing, by their
     // full names, and the calls of them: one that is a plain value is
     // written as that value (see `constants`).
@@ -1397,6 +1432,7 @@ fn load_options(
             items.push(item);
         }
         private.extend(module.program.private);
+        private_members.extend(module.program.private_members);
         let unit = packages.unit_of(&module.name).0;
         if unit != 0 {
             for (name, span) in std::mem::take(&mut renamer.free) {
@@ -1423,7 +1459,8 @@ fn load_options(
     crate::constants::settle(&mut items, &plain_calls.borrow());
     let listed_tables = move_listed_tables(&mut items);
     // The built-in declarations written in Destrier, after the program's own.
-    let base = sources.end() + 1;
+    let sources_end = sources.end();
+    let base = sources_end + 1;
     let (built_in, errors) = parser::parse_program_at(BUILT_IN, base);
     debug_assert!(errors.is_empty(), "the built-in declarations parse");
     sources
@@ -1434,6 +1471,9 @@ fn load_options(
     let mut program = Program {
         items,
         private,
+        private_members,
+        sources_end,
+        bulk_loops: Vec::new(),
         migrations,
         openapi: Vec::new(),
         page_paths: Vec::new(),
@@ -2674,6 +2714,17 @@ impl Renamer {
                 self.bind(&name);
             }
             PatternKind::Failure(inner) => self.pattern(inner),
+            PatternKind::List {
+                before,
+                rest,
+                after,
+            } => {
+                before.iter_mut().for_each(|item| self.pattern(item));
+                if let Some(name) = rest.as_ref().and_then(|rest| rest.name.as_ref()) {
+                    self.bind(&name.name);
+                }
+                after.iter_mut().for_each(|item| self.pattern(item));
+            }
             PatternKind::Destructure { class, fields, .. } => {
                 self.rename(class);
                 for field in fields {

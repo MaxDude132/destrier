@@ -1,0 +1,49 @@
+from mail import Mailer, Message, Attachment, Security
+from system import environment
+
+port = (environment("MAIL_PORT") ?? "").to_int() ?? 0
+mailer = Mailer("localhost", port = port, security = Security.Plain)
+logo = Bytes.from_list([0, 1, 2, 250, 251, 255]) ?? "".to_bytes()
+
+fun many(text: String) -> Bytes {
+    fun line(index: Int) -> String {
+        "{text} {index}\n"
+    }
+    (1..=200).map(line).to_list().join("").to_bytes()
+}
+
+mailer.send(
+    Message(
+        sender = "a@example.com",
+        to = ["b@example.com"],
+        subject = "Report",
+        text = "See the report.",
+        html = "<img src=\"cid:logo.png\"> See the report.",
+        attachments = [
+            Attachment("report.csv", many("row")),
+            Attachment("logo.png", logo, inline = true),
+            Attachment("Été \"1\".bin", logo, kind = "application/x-thing"),
+        ],
+    ),
+)!
+mailer.send(
+    Message(
+        sender = "a@example.com",
+        to = ["b@example.com"],
+        subject = "Only a file",
+        text = "Here.",
+        attachments = [Attachment("a \"b\".pdf", "%PDF".to_bytes())],
+    ),
+)!
+match mailer.send(
+    Message(
+        sender = "a@example.com",
+        to = ["b@example.com"],
+        subject = "x",
+        text = "x",
+        attachments = [Attachment("a\nb.txt", logo)],
+    ),
+) {
+    Failure(error) => print(error)
+    _ => print("sent")
+}

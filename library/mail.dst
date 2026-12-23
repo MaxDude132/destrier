@@ -14,6 +14,7 @@
 // and runs alongside everything else. All of it is native: the SMTP client,
 // TLS (the bundled Mbed TLS) and the message's MIME encoding.
 
+from path import media_type
 from time import Duration
 
 // How the connection to the server is protected.
@@ -46,7 +47,8 @@ class MailError {
 // `cc` or `bcc`; `bcc` addresses get the message without being listed in
 // it. With `html`, the message has both parts and the mail program shows
 // the HTML one; `text` is what programs without HTML show. `headers` adds
-// headers of its own (`"X-Mailer" -> "site"`).
+// headers of its own (`"X-Mailer" -> "site"`). `attachments` are files sent
+// with it.
 class Message {
     sender: String
     to: List<String>
@@ -57,6 +59,18 @@ class Message {
     bcc: List<String> = []
     reply_to: String? = none
     headers: Map<String, String> = Map()
+    attachments: List<Attachment> = []
+}
+
+// A file sent with a message: `Attachment("report.pdf", bytes)`. Its media
+// type is the one its name says, unless `kind` gives another. An `inline`
+// one is a picture the message's HTML shows, by its name:
+// `<img src="cid:logo.png">`.
+class Attachment {
+    name: String
+    content: Bytes
+    kind: String? = none
+    inline: Bool = false
 }
 
 // An SMTP server to send through. The port, when none, follows `security`:
@@ -144,7 +158,7 @@ private fun server_fields(mailer: Mailer) -> List<String> {
     ]
 }
 
-// The ten fields of a message, empty.
+// The fields of a message, empty, up to its session.
 private fun empty_message() -> List<String> {
     ["", "", "", "", "", "", "", "", "", ""]
 }
@@ -163,6 +177,16 @@ private fun send_through(mailer: Mailer, session: String, message: Message) -> U
             fail MailError("the header \"{header.first}\" has a line break")
         }
     }
+    for attachment in message.attachments {
+        if has_line_break(attachment.name) || has_line_break(attachment.kind ?? "") {
+            fail MailError(
+                "the attachment \"{attachment.name}\" has a line break in its name or kind",
+            )
+        }
+        if attachment.name.is_empty() {
+            fail MailError("an attachment has no name")
+        }
+    }
     extra = message.headers.entries().map(header_line).join("\n")
     sent = server_fields(mailer) +
         [
@@ -177,6 +201,7 @@ private fun send_through(mailer: Mailer, session: String, message: Message) -> U
             message.html? { "yes" } else { "" },
             extra,
             session,
+            message.attachments.map(attachment_lines).join("\n"),
         ]
     results = fields(mail_run("send", sent.map(field).join("")))
     if results.get(0) ?? "" != "ok" {
@@ -185,7 +210,13 @@ private fun send_through(mailer: Mailer, session: String, message: Message) -> U
 }
 
 private fun has_line_break(text: String) -> Bool {
-    text.contains("\n")
+    text.contains("\n") || text.contains("\r")
+}
+
+private fun attachment_lines(attachment: Attachment) -> String {
+    kind = attachment.kind ?? media_type(attachment.name)
+    place = if attachment.inline { "inline" } else { "" }
+    "{attachment.name}\n{kind}\n{place}\n{attachment.content.to_base64()}"
 }
 
 private fun header_line(header: Pair<String, String>) -> String {

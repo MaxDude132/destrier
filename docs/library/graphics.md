@@ -586,7 +586,9 @@ scene #000000
 
 ```
 
-Text is drawn with **DejaVu Sans** unless `font` gives the bytes of a TrueType or OpenType file (`font = asset("fonts/title.ttf")`). The default font is in every app that draws text (62 KB) and has Latin, Greek and Cyrillic letters and common punctuation; a character a font lacks shows as its "missing" box. Text goes left to right with the font's kerning; ligatures, right-to-left scripts and emoji are not drawn yet. Each glyph is drawn once into the atlas as a distance field (distances to its edge), so text stays sharp at any size, turned or scaled, and is the same on the desktop and in a page. A `label` takes `on_click` (its box: as wide as `text_size` gives, from its top left corner), and so does a `paragraph` (its box: `width` wide and as tall as its lines).
+Text is drawn with **DejaVu Sans** unless `font` gives the bytes of a TrueType or OpenType file (`font = asset("fonts/title.ttf")`). The default font is in every app that draws text (62 KB) and has Latin, Greek and Cyrillic letters and common punctuation; a character the font lacks is taken from the system's fonts, and shows as a "missing" box when none has it. Emoji show in their colors, sequences included (flags, skin tones, families). Letters join and change as their script and the font ask (Arabic, ligatures), with the font's kerning, and text read from right to left is, mixed text too: a line goes the way of its first letter, and `align` still says which side it is on. Each glyph is drawn once into the atlas as a distance field (distances to its edge), so text stays sharp at any size, turned or scaled, and is the same on the desktop and in a page. A `label` takes `on_click` (its box: as wide as `text_size` gives, from its top left corner), and so does a `paragraph` (its box: `width` wide and as tall as its lines). `text_caret(text, index, size, font)` is how far from the left of a line its place before a character is, for a caret.
+
+Which fonts a system has differs, so characters outside the default font may be wider on one than on another; give `font` a file with all the characters an app needs when that matters. With `DESTRIER_SYSTEM_FONTS=0` in the environment, the system's fonts are left out: for tests that print a window's text and its widths. In a page and on Apple's systems, these characters are drawn by the browser or the system. Elsewhere, scripts whose letters change places (Hindi, Thai with some marks) are drawn in the order they are written.
 
 In 3D, `label3d(text, at, size, color)` draws text whose box is centered on `at`, always facing the eye, `size` metres to the em; solids in front of it hide it, and it takes `on_click` like a solid. It takes `font`, `align`, `line_height` and `crisp` (see [Pixel art](#pixel-art)).
 
@@ -621,6 +623,8 @@ In 3D, `label3d(text, at, size, color)` draws text whose box is centered on `at`
 `rotate` is a `Vector` of radians around x, then y, then z. `Camera(eye, target, up, field_of_view, near, far)` looks from `eye` at `target` (default: from (0, 1.5, 5) at the origin, a 50 degree field of view). `Light(direction, ambient, color, intensity)` is the scene's main sun, and `ambient` the share of light every side gets; up to 8 lights count in a scene, this sun among them. With a `ground` color, the ambient light comes from above in the light's color and from below in the ground's, as outdoors. With `shadows = true`, the solids cast [shadows](#shadows-in-3d) from this sun.
 
 `Material(specular, shininess, emissive, texture)` is how a surface takes light: `specular` is how bright its highlights are (0.2 by default, 0.0 for none) and `shininess` how small (32 by default; higher is smaller and sharper); an `emissive` solid shows its color whatever the light (a lamp's bulb); `texture` is an image wrapped onto it (each side of a box, around a sphere, across a plane), its colors multiplied by the solid's `color`. Light is computed for each pixel on the GPU (Blinn-Phong).
+
+`Material(normal_map = asset("images/bricks_normal.png"))` gives a flat surface small slopes for the light to fall on: a normal map is the bluish image that 3D programs save beside a texture, with green for the slopes that face up (as OpenGL and glTF have it). It is wrapped as `texture` is, and the two can be used together; the shape itself stays as it is, so its outline is still smooth. A model's own normal maps are drawn too.
 
 A material may also say:
 
@@ -716,7 +720,7 @@ fun forest(seconds: Float) -> Scene<Msg> {
 
 ### Models
 
-`model(asset("models/ship.glb"))` draws a glTF 2.0 model: a binary `.glb` file, or a `.gltf` file whose buffers and images are inside it as `data:` URIs (a `.gltf` with files beside it cannot be read: export it as `.glb`). It draws the model's default scene, each node at its place, each mesh's triangles with its normals (lit flat where it has none), its material's base color and base color image, and how smooth and metallic it is, approached with specular and shininess; double-sided materials are drawn from both sides, and unlit ones (`KHR_materials_unlit`) as emissive. `color` multiplies its colors. Not drawn yet: animations, skins, morph targets, cameras and lights from the file, textures that repeat (their places beyond the image are held at its edge), and the other PBR maps (normal, occlusion, emissive). A file that cannot be read draws nothing and says why on standard error, once.
+`model(asset("models/ship.glb"))` draws a glTF 2.0 model: a binary `.glb` file, or a `.gltf` file whose buffers and images are inside it as `data:` URIs (a `.gltf` with files beside it cannot be read: export it as `.glb`). It draws the model's default scene, each node at its place, each mesh's triangles with its normals (lit flat where it has none), its material's base color and base color image, and how smooth and metallic it is, approached with specular and shininess; double-sided materials are drawn from both sides, and unlit ones (`KHR_materials_unlit`) as emissive. `color` multiplies its colors. Its normal maps, skins and morph targets are drawn too. Not drawn yet: cameras and lights from the file, textures that repeat (their places beyond the image are held at its edge), and the other PBR maps (occlusion, emissive). A file that cannot be read draws nothing and says why on standard error, once.
 
 ```destrier
 from graphics import Scene, Vector, Camera, Color, scene, scene3d, plane, model, asset, scene_text
@@ -746,6 +750,48 @@ scene #000000
 ```
 
 A model is read once, the first time it is drawn, and kept; its images go into the atlas like other images.
+
+A model with animations stands as its file has it until it is given `seconds`: how long it has been in its animation. An app counts them in its state, from its frames, so a model is where the state says, in a test as in a window. `animation` is the animation's name (the file's first one without it), and `loops = false` stops it at its end instead of starting it again. `model_animations(file)` lists a file's animations, each with its `name` and how many `seconds` it takes.
+
+```destrier check
+from graphics import App, Scene, Step, asset, model, scene, scene3d
+
+enum Msg {
+    Frame { seconds: Float }
+    Jumped
+}
+
+class Fox {
+    seconds: Float = 0.0
+    // When it last jumped.
+    jumped: Float? = none
+}
+
+fun draw(fox: Fox) -> Scene<Msg> {
+    file = asset("models/toys.glb")
+    jumped = fox.jumped
+    scene {
+        scene3d {
+            jumped? {
+                model(file, animation = "jump", seconds = fox.seconds - jumped, loops = false)
+            } else {
+                model(file, animation = "walk", seconds = fox.seconds, on_click = Msg.Jumped)
+            }
+        }
+    }
+}
+
+fun update(fox: Fox, msg: Msg) -> Step<Fox, Msg> {
+    match msg {
+        Msg.Frame { seconds } => Step(Fox(fox.seconds + seconds, fox.jumped))
+        Msg.Jumped => Step(Fox(fox.seconds, fox.seconds))
+    }
+}
+
+app = App(Fox(), draw, update, on_frame = Msg.Frame)
+```
+
+A moving model is computed again for each moment it is drawn at, on the processor: some tens of characters of a few thousand triangles each are fine, a crowd is not.
 
 ## Drawings among widgets
 
@@ -976,6 +1022,8 @@ dst bundle --name "Spinning Cube" --icon icon.png --id org.example.cube --versio
 | `--version` | The version macOS and Windows show. Default `1.0.0`. |
 | `--target windows` | On Linux or macOS, a Windows app (with MinGW-w64 installed). |
 | `--target android` | An Android app (`.apk`, and with `--aab` an App Bundle for Google Play): see [Phones](../tools/phones.md). |
+
+With an `[update]` section in `destrier.toml`, the app can [update itself](updates.md).
 
 On **macOS** it writes `Spinning Cube.app`: the program in `Contents/MacOS`, the libraries in `Contents/Frameworks` (where the program looks for them), the icon as `.icns` in `Contents/Resources`, and an `Info.plist`. To hand it to people outside your own Mac, sign it with your Developer ID and have Apple notarize it (`codesign --deep --options runtime`, then `xcrun notarytool submit` and `xcrun stapler staple`); without that, macOS asks them to open it from the Finder's menu the first time.
 

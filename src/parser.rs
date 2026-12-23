@@ -122,6 +122,13 @@ struct Parser {
     /// Whether to lower list blocks and conditional list items to plain
     /// lists (see [`crate::items`]). The formatter wants them as written.
     lower_items: bool,
+    /// The statements that go after the one just parsed: a value taken apart
+    /// gives several.
+    following: Vec<Statement>,
+    /// How many values were taken apart so far: it names the next one.
+    taken_apart: usize,
+    /// The names of the fields and methods declared `private`.
+    private_members: Vec<Span>,
 }
 
 impl Parser {
@@ -133,6 +140,9 @@ impl Parser {
             no_block: false,
             resolve_enums: true,
             lower_items: true,
+            following: Vec::new(),
+            taken_apart: 0,
+            private_members: Vec::new(),
         }
     }
 
@@ -390,9 +400,18 @@ impl Parser {
             }
             self.declaration_into(&mut items);
         }
+        let start = self.tokens.first().map_or(0, |token| token.span.start);
+        let end = self.tokens.last().map_or(0, |token| token.span.end);
+        let file = Span::new(start, end);
         let mut program = Program {
             items,
             private,
+            private_members: std::mem::take(&mut self.private_members)
+                .into_iter()
+                .map(|name| PrivateMember { name, file })
+                .collect(),
+            sources_end: end,
+            bulk_loops: Vec::new(),
             migrations: Vec::new(),
             openapi: Vec::new(),
             page_paths: Vec::new(),
@@ -426,6 +445,7 @@ impl Parser {
         match self.item() {
             Ok(item) => {
                 items.push(item);
+                items.extend(self.following.drain(..).map(Item::Statement));
                 if let Err(diagnostic) = self.end_of_statement("declaration") {
                     self.recover(diagnostic);
                 }
@@ -1050,6 +1070,23 @@ impl Parser {
         let mut fields = Vec::new();
         let mut methods = Vec::new();
         while !self.at(&TokenKind::RightBrace) && !self.at_end() {
+            // `private` before a field or a method: not a reserved word.
+            let private = matches!(self.peek_kind(), TokenKind::Identifier(word) if word == "private")
+                && matches!(self.nth_kind(1), TokenKind::Fun | TokenKind::Identifier(_));
+            if private {
+                let span = self.advance().span;
+                if commas {
+                    self.diagnostics.push(
+                        Diagnostic::error("a variant has no private members", span)
+                            .with_label("remove this")
+                            .with_help(
+                                "matching on an enum shows what its variants hold: keep a class \
+                                 with private fields in the variant instead",
+                            ),
+                    );
+                }
+            }
+            let (fields_before, methods_before) = (fields.len(), methods.len());
             let member = match self.peek_kind() {
                 TokenKind::Fun => self.method().map(|method| methods.push(method)),
                 TokenKind::Identifier(word)
@@ -1064,6 +1101,15 @@ impl Parser {
                 TokenKind::Identifier(_) => self.field().map(|field| fields.push(field)),
                 _ => Err(self.expected("a field (`name: Type`) or a method (`fun`)")),
             };
+            if private && !commas {
+                let field = fields
+                    .get(fields_before)
+                    .map(|field: &Field| field.name.span);
+                let method = methods
+                    .get(methods_before)
+                    .map(|method: &Function| method.name.span);
+                self.private_members.extend(field.or(method));
+            }
             let separated = member.and_then(|()| {
                 if commas && self.eat(&TokenKind::Comma) {
                     self.skip_newlines();
@@ -1762,14 +1808,16 @@ impl Parser {
     /// `name: Type [= default] [unique] [(index)] [on delete cascade|clear|restrict]`,
     /// or `name: List<Table> [through Table] [back name]`.
     fn column(&mut self) -> Result<Column> {
-        let sized = matches!(self.nth_kind(2), TokenKind::Identifier(word) if word == "Vector")
+        let sized = matches!(self.nth_kind(2), TokenKind::Identifier(word) if word == "Vector" || word == "Decimal")
             && matches!(self.nth_kind(3), TokenKind::LeftParenthesis);
         let mut dimensions = None;
         let field = if sized {
-            // `embedding: Vector(1536)`: a vector column with its size.
+            // `embedding: Vector(1536)`: a vector column with its size, or
+            // `price: Decimal(2)` with its digits after the point.
             let name = self.identifier("a field name")?;
             self.expect(&TokenKind::Colon, "`:` and a type")?;
             let type_name = self.identifier("a type")?;
+            let decimal = type_name.name == "Decimal";
             let mut type_expression = TypeExpression {
                 span: type_name.span,
                 kind: TypeKind::Named {
@@ -1780,6 +1828,11 @@ impl Parser {
             let start = self.advance().span.start;
             let size = match self.peek_kind() {
                 TokenKind::Integer(size) => *size,
+                _ if decimal => {
+                    return Err(self
+                        .expected("the number of digits after the point")
+                        .with_help("like `Decimal(2)`"));
+                }
                 _ => {
                     return Err(self
                         .expected("the vector's number of dimensions")
@@ -2228,8 +2281,14 @@ impl Parser {
                     .statement()
                     .and_then(|statement| parser.end_of_statement("statement").map(|()| statement))
                 {
-                    Ok(statement) => statements.push(statement),
-                    Err(diagnostic) => parser.recover(diagnostic),
+                    Ok(statement) => {
+                        statements.push(statement);
+                        statements.append(&mut parser.following);
+                    }
+                    Err(diagnostic) => {
+                        parser.following.clear();
+                        parser.recover(diagnostic)
+                    }
                 }
             }
         });
@@ -2252,6 +2311,9 @@ impl Parser {
                 TokenKind::Colon => return self.binding(true),
                 _ => {}
             }
+        }
+        if self.at_taking_apart() {
+            return self.taking_apart();
         }
         if self.at(&TokenKind::Fun) && matches!(self.nth_kind(1), TokenKind::Identifier(_)) {
             return Ok(Statement::Function(Box::new(self.function()?)));
@@ -3215,6 +3277,7 @@ impl Parser {
                 self.advance();
                 PatternKind::Wildcard
             }
+            TokenKind::LeftBracket => self.with_no_block(false, |parser| parser.list_pattern())?,
             TokenKind::Identifier(_)
                 if self.nth_kind(1) == &TokenKind::Dot
                     && matches!(self.nth_kind(2), TokenKind::Identifier(_)) =>
@@ -3332,6 +3395,116 @@ impl Parser {
             )
             .with_label("use Int bounds here")),
         }
+    }
+
+    /// `[]`, `[first, second]`, `[first, ..rest]`, `[first, .., last]`.
+    fn list_pattern(&mut self) -> Result<PatternKind> {
+        let open = self.expect(&TokenKind::LeftBracket, "`[`")?.span;
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        let mut rest: Option<ListRest> = None;
+        self.skip_newlines();
+        while !self.at(&TokenKind::RightBracket) {
+            if self.at(&TokenKind::DotDot) {
+                let span = self.advance().span;
+                let name = match self.peek_kind() {
+                    TokenKind::Identifier(name) if name != "_" => {
+                        Some(self.identifier("a name for the other items")?)
+                    }
+                    TokenKind::Identifier(_) => {
+                        self.advance();
+                        None
+                    }
+                    _ => None,
+                };
+                if rest.is_some() {
+                    return Err(Diagnostic::error("a list pattern has one `..`", span)
+                        .with_label("a second `..`")
+                        .with_help("two of them would not say which items each one takes"));
+                }
+                rest = Some(ListRest {
+                    name,
+                    span: self.span_from(span.start),
+                });
+            } else if rest.is_some() {
+                after.push(self.pattern()?);
+            } else {
+                before.push(self.pattern()?);
+            }
+            self.skip_newlines();
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+            self.skip_newlines();
+        }
+        self.expect_closing(
+            &TokenKind::RightBracket,
+            open,
+            "`,` or `]` in the list pattern",
+        )?;
+        Ok(PatternKind::List {
+            before,
+            rest,
+            after,
+        })
+    }
+
+    /// Whether the statement here takes a value apart: a list pattern or
+    /// `Name { ... }`, closed, then `=`.
+    fn at_taking_apart(&self) -> bool {
+        let mut ahead = 0;
+        if let TokenKind::Identifier(_) = self.peek_kind() {
+            ahead = 1;
+            while self.nth_kind(ahead) == &TokenKind::Dot
+                && matches!(self.nth_kind(ahead + 1), TokenKind::Identifier(_))
+            {
+                ahead += 2;
+            }
+            if self.nth_kind(ahead) != &TokenKind::LeftBrace {
+                return false;
+            }
+        } else if !self.at(&TokenKind::LeftBracket) {
+            return false;
+        }
+        let mut depth = 0usize;
+        loop {
+            match self.nth_kind(ahead) {
+                TokenKind::LeftBrace | TokenKind::LeftBracket | TokenKind::LeftParenthesis => {
+                    depth += 1
+                }
+                TokenKind::RightBrace | TokenKind::RightBracket | TokenKind::RightParenthesis => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return self.nth_kind(ahead + 1) == &TokenKind::Equal;
+                    }
+                }
+                // Nothing a pattern holds: found early, so that long blocks
+                // are not read twice.
+                TokenKind::EndOfFile | TokenKind::Equal | TokenKind::If | TokenKind::For => {
+                    return false;
+                }
+                _ => {}
+            }
+            ahead += 1;
+        }
+    }
+
+    /// `Point { x, y } = point`: the statements for it (see
+    /// [`crate::apart`]), of which the first is given and the others wait in
+    /// `following`.
+    fn taking_apart(&mut self) -> Result<Statement> {
+        let pattern = self.pattern()?;
+        self.expect(&TokenKind::Equal, "`=`")?;
+        self.skip_newlines();
+        let value = self.expression()?;
+        if !self.lower_items {
+            return Ok(crate::apart::as_written(pattern, value));
+        }
+        self.taken_apart += 1;
+        let mut statements = crate::apart::lower(pattern, value, self.taken_apart)?.into_iter();
+        let first = statements.next().expect("the value's own binding");
+        self.following.extend(statements);
+        Ok(first)
     }
 
     fn destructure(&mut self, class: Identifier) -> Result<PatternKind> {

@@ -1,0 +1,68 @@
+// Methods with type parameters of their own, worked out from the arguments.
+class Box<T> {
+    value: T
+
+    fun map<R>(transform: (T) -> R) -> Box<R> {
+        Box(transform(self.value))
+    }
+
+    fun paired<U>(other: Box<U>) -> Pair<T, U> {
+        self.value -> other.value
+    }
+
+    fun map_twice<R>(transform: (T) -> R, again: (R) -> T) -> Box<R> {
+        fun back(value: R) -> R {
+            transform(again(value))
+        }
+        self.map(transform).map(back)
+    }
+}
+
+enum Tree<T> {
+    Leaf { value: T }
+    Branch { left: Tree<T>, right: Tree<T> }
+
+    fun map<R>(transform: (T) -> R) -> Tree<R> {
+        match self {
+            Tree.Leaf { value } => Tree.Leaf(transform(value))
+            Tree.Branch { left, right } => Tree.Branch(left.map(transform), right.map(transform))
+        }
+    }
+
+    fun fold<R>(start: R, combine: (R, T) -> R) -> R {
+        match self {
+            Tree.Leaf { value } => combine(start, value)
+            Tree.Branch { left, right } => right.fold(left.fold(start, combine), combine)
+        }
+    }
+}
+
+class Plain {
+    name: String
+
+    fun with_name<R>(use: (String) -> R) -> R {
+        use(self.name)
+    }
+}
+
+fun double(number: Int) -> Int { number * 2 }
+fun shown(number: Int) -> String { "<{number}>" }
+fun length_of(text: String) -> Int { text.length() }
+fun add_length(total: Int, text: String) -> Int { total + text.length() }
+
+box = Box(21)
+print(box.map(double).value)
+print(box.map(shown).map(length_of).map(double).value)
+print(box.map(shown).value)
+pair = box.paired(Box("b"))
+print("{pair.first} {pair.second}")
+print(Box(5).map_twice(shown, length_of).value)
+
+tree = Tree.Branch(Tree.Leaf(1), Tree.Branch(Tree.Leaf(22), Tree.Leaf(333)))
+print(tree.map(shown).fold(0, add_length))
+print(Plain("Ada").with_name(length_of))
+boxes = [Box(1), Box(2)]
+fun doubled(box: Box<Int>) -> Box<Int> { box.map(double) }
+for item in boxes.map(doubled) {
+    print(item.value)
+}
