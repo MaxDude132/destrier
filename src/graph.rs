@@ -2290,7 +2290,8 @@ impl<'a> Analyzer<'a> {
                     }
                     return value;
                 }
-                "process_run" | "process_start" | "process_control" | "process_lines" => {
+                "process_run" | "process_start" | "process_control" | "process_lines"
+                | "update_run" => {
                     // Another program may act on any file, URL or table: a
                     // barrier, like `sleep`.
                     value.effects.insert(Target::Pause);

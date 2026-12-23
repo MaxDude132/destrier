@@ -24,6 +24,7 @@
   - [Images](library/images.md)
   - [CSV tables](library/csv.md)
   - [ZIP archives](library/zip.md)
+  - [Apps that update themselves](library/updates.md)
   - [Maps, sets and pairs](library/maps-sets-pairs.md)
   - [Files and paths](library/files-and-paths.md)
   - [Random numbers and time](library/random-and-time.md)

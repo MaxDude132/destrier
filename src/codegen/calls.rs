@@ -1383,6 +1383,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "body".into(),
             ],
             "process_run" | "process_start" => vec!["request".into()],
+            "update_run" => vec!["operation".into(), "path".into()],
             "process_control" => vec!["number".into(), "operation".into(), "text".into()],
             "process_lines" => vec!["number".into(), "which".into()],
             "bytes_text" => vec!["bytes".into()],
@@ -2361,6 +2362,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let [request] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
                 let result = self.call_runtime_value("destrier_process_start", &[request.value])?;
                 self.release(request.value, &CType::String)?;
+                Value {
+                    value: result,
+                    ty: CType::String,
+                }
+            }
+            "update_run" => {
+                let [operation, path] =
+                    <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let result =
+                    self.call_runtime_value("destrier_update_run", &[operation.value, path.value])?;
+                self.release(operation.value, &CType::String)?;
+                self.release(path.value, &CType::String)?;
                 Value {
                     value: result,
                     ty: CType::String,

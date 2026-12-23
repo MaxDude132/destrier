@@ -2851,6 +2851,8 @@ enum Command<M> {
     // (`take_photo`, `pick_photo`).
     Locate { precise: Bool, done: (Position ! PositionError) -> M }
     PickPhoto { camera: Bool, done: (Photo? ! PhotoError) -> M }
+    // Ends the app (see `quit`).
+    Quit
     // Hears the microphone until `StopRecording` (see `record`).
     Record { done: (Recording ! RecordingError) -> M }
     StopRecording
@@ -3127,6 +3129,12 @@ fun take_photo<M>(done: (Photo? ! PhotoError) -> M) -> Command<M> {
 // tap.
 fun pick_photo<M>(done: (Photo? ! PhotoError) -> M) -> Command<M> {
     Command.PickPhoto(false, done)
+}
+
+// Ends a widgets app (`ui`): its window closes. In a page it does nothing,
+// except in one opened as an app of its own where the browser allows it.
+fun quit<M>() -> Command<M> {
+    Command.Quit
 }
 
 // Hears the microphone until `stop_recording`, then sends `done` of the
@@ -4482,6 +4490,7 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
             ["do" -> text_json("photo"), "id" -> number, "camera" -> bool_json(camera)],
         )
         Command.Record => object(["do" -> text_json("record"), "id" -> number])
+        Command.Quit => object(["do" -> text_json("quit")])
         Command.StopRecording => object(["do" -> text_json("stop_recording")])
         Command.AskPush { web_key, .. } => object(
             ["do" -> text_json("ask_push"), "id" -> number, "key" -> text_json(web_key)],

@@ -2416,9 +2416,9 @@ pub fn page_script() -> &'static str {
 
 /// The modules a page cannot use: they need files, a network server or the
 /// process (spec item: what runs in the browser).
-pub const NOT_IN_BROWSER: [&str; 16] = [
+pub const NOT_IN_BROWSER: [&str; 17] = [
     "files", "system", "sql", "server", "http", "security", "metrics", "trace", "mail", "storage",
-    "oauth", "log", "hashing", "images", "push", "network",
+    "oauth", "log", "hashing", "images", "push", "network", "updates",
 ];
 
 /// What a page's renderer gives for one path: the head's HTML (its title,

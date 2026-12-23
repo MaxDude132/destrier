@@ -1023,6 +1023,8 @@ dst bundle --name "Spinning Cube" --icon icon.png --id org.example.cube --versio
 | `--target windows` | On Linux or macOS, a Windows app (with MinGW-w64 installed). |
 | `--target android` | An Android app (`.apk`, and with `--aab` an App Bundle for Google Play): see [Phones](../tools/phones.md). |
 
+With an `[update]` section in `destrier.toml`, the app can [update itself](updates.md).
+
 On **macOS** it writes `Spinning Cube.app`: the program in `Contents/MacOS`, the libraries in `Contents/Frameworks` (where the program looks for them), the icon as `.icns` in `Contents/Resources`, and an `Info.plist`. To hand it to people outside your own Mac, sign it with your Developer ID and have Apple notarize it (`codesign --deep --options runtime`, then `xcrun notarytool submit` and `xcrun stapler staple`); without that, macOS asks them to open it from the Finder's menu the first time.
 
 On **Linux** it writes the folder `spinning_cube-linux/`: the program with the libraries beside it, the icon, a `spinning_cube.desktop` menu entry, and `install.sh`, which copies the folder to `~/.local/share/spinning_cube` and puts the app in the person's menu. Archive the folder (`tar czf spinning_cube-linux.tar.gz spinning_cube-linux`) to hand it out. The machine needs Vulkan drivers (Mesa's are in every distribution).

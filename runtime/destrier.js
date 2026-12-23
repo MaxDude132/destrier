@@ -1583,6 +1583,10 @@ function perform(command, send, replay, program) {
     case "record":
       recordSound((text) => send(`recorded ${command.id}\n${text}`));
       break;
+    case "quit":
+      // Only a window the browser lets a page close.
+      globalThis.close?.();
+      break;
     case "stop_recording":
       stopRecording();
       break;

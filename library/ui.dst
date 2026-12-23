@@ -103,7 +103,7 @@ from browser import fullscreen,
     save_secret,
     load_secret,
     remove_secret
-from browser import position, take_photo, pick_photo, record, stop_recording, ask_push
+from browser import position, take_photo, pick_photo, record, stop_recording, ask_push, quit
 from device import Preferences,
     Haptic,
     Shared,
@@ -7533,6 +7533,7 @@ private fun obeyed<S, M>(
             Command.Locate { precise, done } => with(Order.Locate(precise, felt_of_position(done)))
             Command.PickPhoto { camera, done } => with(Order.PickPhoto(camera, felt_of_photo(done)))
             Command.Record { done } => with(Order.Record(felt_of_recording(done)))
+            Command.Quit => with(Order.Quit)
             Command.StopRecording => with(Order.StopRecording)
             Command.AskPush { web_key, done } => with(Order.AskPush(web_key, felt_of_push(done)))
             Command.OpenFiles { kinds, many, done } => with(

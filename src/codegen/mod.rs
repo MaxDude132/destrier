@@ -1942,6 +1942,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_server_state"
             | "destrier_security_run"
             | "destrier_mail_run"
+            | "destrier_update_run"
             | "destrier_metrics_run"
             | "destrier_socket_run"
             | "destrier_log_run" => pointer_return.fn_type(&[pointer, pointer], false),

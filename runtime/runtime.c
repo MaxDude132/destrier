@@ -451,32 +451,39 @@ static atomic_int_fast64_t expect_failures;
 #else
 #define DESTRIER_BREW(name) ""
 #endif
-// The folders beside the program where the libraries it loads may be (the
-// graphics and sound parts), separated by `:`, appended to `folders`: its
-// own folder, and on macOS also the `Frameworks` folder of its app bundle,
-// then Homebrew's.
-__attribute__((unused)) static void program_library_folders(char *folders, size_t size) {
-    char own[4096] = "";
+// The path of the program that runs, with `/` between folders, into `own`;
+// empty when the system does not say.
+__attribute__((unused)) static void program_path(char *own, size_t size) {
+    own[0] = '\0';
 #if defined(DESTRIER_WINDOWS)
-    DWORD length = GetModuleFileNameA(NULL, own, sizeof own);
-    own[length < sizeof own ? length : 0] = '\0';
+    DWORD length = GetModuleFileNameA(NULL, own, (DWORD)size);
+    own[length < (DWORD)size ? length : 0] = '\0';
     for (char *at = own; *at != '\0'; at++) {
         if (*at == '\\') {
             *at = '/';
         }
     }
 #elif defined(__linux__)
-    ssize_t length = readlink("/proc/self/exe", own, sizeof own - 1);
+    ssize_t length = readlink("/proc/self/exe", own, size - 1);
     own[length > 0 ? length : 0] = '\0';
 #elif defined(__APPLE__)
-    uint32_t length = sizeof own;
+    uint32_t length = (uint32_t)size;
     char found[4096];
     if (_NSGetExecutablePath(own, &length) != 0 || realpath(own, found) == NULL) {
         own[0] = '\0';
     } else {
-        snprintf(own, sizeof own, "%s", found);
+        snprintf(own, size, "%s", found);
     }
 #endif
+}
+
+// The folders beside the program where the libraries it loads may be (the
+// graphics and sound parts), separated by `:`, appended to `folders`: its
+// own folder, and on macOS also the `Frameworks` folder of its app bundle,
+// then Homebrew's.
+__attribute__((unused)) static void program_library_folders(char *folders, size_t size) {
+    char own[4096];
+    program_path(own, sizeof own);
     char *slash = strrchr(own, '/');
     if (slash == NULL) {
         return;
@@ -18925,6 +18932,119 @@ __attribute__((constructor)) static void ios_start_folder(void) {
     if (folder != NULL && folder[0] != '\0' && chdir(folder) != 0) {
         fprintf(stderr, "cannot enter %s\n", folder);
     }
+}
+#endif
+
+#ifndef DESTRIER_WEB
+// ----- Apps that update themselves (`updates`) ----------------------------------------
+
+// Starts the program at `path` again once this one has ended; NULL, or why not.
+static const char *update_restart(const char *path) {
+#if defined(DESTRIER_WINDOWS)
+    char line[4096 + 2];
+    snprintf(line, sizeof line, "\"%s\"", path);
+    STARTUPINFOA start = {.cb = sizeof start};
+    PROCESS_INFORMATION started = {0};
+    // Nothing is shared with this program, so it need not end first.
+    if (!CreateProcessA(path, line, NULL, NULL, FALSE, 0, NULL, NULL, &start, &started)) {
+        return "Windows did not start it";
+    }
+    CloseHandle(started.hThread);
+    CloseHandle(started.hProcess);
+    return NULL;
+#elif defined(DESTRIER_IOS) || defined(DESTRIER_ANDROID)
+    (void)path;
+    return "a phone's apps are updated by their store";
+#else
+    // A child waits for this program to end: it reads a pipe whose other end
+    // closes with it. An .app is opened as the Finder does.
+    char app[4096];
+    snprintf(app, sizeof app, "%s", path);
+    char *inside = strstr(app, ".app/Contents/MacOS/");
+    if (inside != NULL) {
+        inside[4] = '\0';
+    }
+    int ends[2];
+    if (pipe(ends) != 0) {
+        return strerror(errno);
+    }
+    fcntl(ends[1], F_SETFD, FD_CLOEXEC);
+    long most = sysconf(_SC_OPEN_MAX);
+    int last = most > 0 && most < 65536 ? (int)most : 65536;
+    fflush(stdout);
+    fflush(stderr);
+    pid_t child = fork();
+    if (child < 0) {
+        const char *problem = strerror(errno);
+        close(ends[0]);
+        close(ends[1]);
+        return problem;
+    }
+    if (child == 0) {
+        // Only async-signal-safe calls until `execl`.
+        setsid();
+        sigset_t none;
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, NULL);
+        signal(SIGPIPE, SIG_DFL);
+        for (int file = 3; file < last; file++) {
+            if (file != ends[0]) {
+                close(file);
+            }
+        }
+        char byte;
+        ssize_t got;
+        do {
+            got = read(ends[0], &byte, 1);
+        } while (got > 0 || (got < 0 && errno == EINTR));
+        close(ends[0]);
+        if (inside != NULL) {
+            execl("/usr/bin/open", "open", "-n", app, (char *)NULL);
+        }
+        execl(path, path, (char *)NULL);
+        _exit(127);
+    }
+    close(ends[0]);
+    return NULL;
+#endif
+}
+
+// What `updates` needs of the system. "program": the path this program was
+// started from, asked once, since an update moves the file. "runs": whether
+// the file `path` is a program ("yes" or "no"). "allow": makes it one, and
+// "restart": starts it when this program has ended; both give "", or why not.
+String *destrier_update_run(String *operation, String *path) {
+    const char *name = operation->bytes;
+    if (strcmp(name, "program") == 0) {
+        static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+        static char own[4096];
+        pthread_mutex_lock(&lock);
+        if (own[0] == '\0') {
+            program_path(own, sizeof own);
+        }
+        pthread_mutex_unlock(&lock);
+        return string_from_c(own);
+    }
+    if (strcmp(name, "restart") == 0) {
+        const char *problem = update_restart(path->bytes);
+        return string_from_c(problem == NULL ? "" : problem);
+    }
+#ifdef DESTRIER_WINDOWS
+    // Windows goes by the name.
+    size_t length = strlen(path->bytes);
+    bool program = length > 4 && strcmp(path->bytes + length - 4, ".exe") == 0;
+    return string_from_c(strcmp(name, "runs") != 0 ? "" : program ? "yes" : "no");
+#else
+    struct stat about;
+    bool found = stat(path->bytes, &about) == 0;
+    if (strcmp(name, "runs") == 0) {
+        return string_from_c(found && (about.st_mode & S_IXUSR) != 0 ? "yes" : "no");
+    }
+    if (!found || chmod(path->bytes, about.st_mode | S_IXUSR | S_IXGRP | S_IXOTH) != 0) {
+        return string_from_c(strerror(errno));
+    }
+    return string_from_c("");
+#endif
 }
 #endif
 

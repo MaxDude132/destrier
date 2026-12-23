@@ -464,6 +464,32 @@ int destrier_web_push_sign(const unsigned char private_key[32], const unsigned c
     return result;
 }
 
+// Whether `signature` is that of `length` bytes of `input` (ES256, r and s
+// one after the other) made with the private key of `public_key`.
+int destrier_key_verify(const unsigned char public_key[65], const unsigned char *input,
+                        size_t length, const unsigned char signature[64]) {
+    unsigned char digest[32];
+    destrier_sha256(input, length, digest);
+    mbedtls_ecp_group group;
+    mbedtls_ecp_point point;
+    mbedtls_mpi r, s;
+    mbedtls_ecp_group_init(&group);
+    mbedtls_ecp_point_init(&point);
+    mbedtls_mpi_init(&r);
+    mbedtls_mpi_init(&s);
+    bool fits = mbedtls_ecp_group_load(&group, MBEDTLS_ECP_DP_SECP256R1) == 0 &&
+                mbedtls_ecp_point_read_binary(&group, &point, public_key, 65) == 0 &&
+                mbedtls_ecp_check_pubkey(&group, &point) == 0 &&
+                mbedtls_mpi_read_binary(&r, signature, 32) == 0 &&
+                mbedtls_mpi_read_binary(&s, signature + 32, 32) == 0 &&
+                mbedtls_ecdsa_verify(&group, digest, sizeof digest, &point, &r, &s) == 0;
+    mbedtls_mpi_free(&r);
+    mbedtls_mpi_free(&s);
+    mbedtls_ecp_point_free(&point);
+    mbedtls_ecp_group_free(&group);
+    return fits;
+}
+
 // Seals `input` for the browser with these keys: the body its push service
 // takes (`aes128gcm`, one record), 103 bytes longer than `input`. `salt` and
 // the pair `own_public` and `own_private` are for this message only. 0 when

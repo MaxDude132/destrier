@@ -149,6 +149,7 @@ The browser module's HTML elements (`div`, `h1`, `p`, `button`, `a`, `input`...)
 | `fetch(url, done, method = "GET", body = "", headers = Map())` | An HTTP request; `done(reply)` is sent with a `Fetched { status, body, problem }`. A body is sent as JSON unless a `content-type` header says otherwise. |
 | `upload(url, input, done, field = "file", headers = Map())` | Sends the file chosen in the file input whose `id` is `input` as a form (a POST with the file under `field`), for a server route reading `Form<...>` with an `Upload` or `Image` field; `done(reply)` as for `fetch`. |
 | `after(milliseconds, message)` | Sends `message` later |
+| `quit()` | Ends a [`ui`](ui.md) app in a window. A page stays open, unless it was opened as an app of its own and the browser lets it close |
 | `work(compute, done)` | Works `compute()` out beside the page and sends `done` of its value (see [Long work](#long-work)) |
 | `save(key, value, done)`, `load(key, done)`, `remove(key)` | The browser's local storage; `load`'s `done` gets a `String?`, and `save`'s, optional, a `() ! String`: whether the value was kept, or why not (see [When there is no room](graphics.md#when-there-is-no-room)) |
 | `persist(done)`, `persisted(done)` | Ask the browser to keep local storage for good, or read whether it does; `done` gets a `Bool` (see [Graphics](graphics.md)) |

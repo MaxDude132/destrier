@@ -818,6 +818,37 @@ App(0, view, update, menus = menus).start()
 }
 
 #[test]
+fn a_widgets_app_ends_when_it_quits() {
+    // It would draw for hours: `quit` is what ends it.
+    let work = work("quits");
+    std::fs::write(
+        work.join("quits.dst"),
+        r##"from ui import App, Ui, Step, text, quit, after
+
+enum Msg {
+    Done
+}
+
+fun view(count: Int) -> Ui<Msg> {
+    text("Bye")
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    Step(count, [quit()])
+}
+
+App(0, view, update, run = [after(50, Msg.Done)]).start()
+print("ended")
+"##,
+    )
+    .unwrap();
+    let start = std::time::Instant::now();
+    if capture_with(&work, "quits.dst", 1_000_000, &[]).is_some() {
+        assert!(start.elapsed().as_secs() < 60);
+    }
+}
+
+#[test]
 fn an_app_gets_its_push_token_and_notifications() {
     // In a capture, DESTRIER_PUSH_TOKEN stands for the token the phone
     // gives, and DESTRIER_PUSH_ARRIVES for a notification that comes then.

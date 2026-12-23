@@ -6608,6 +6608,13 @@ impl Checker {
                     Type::String,
                 )
             }
+            "update_run" => (
+                vec![
+                    ("operation".to_string(), Type::String),
+                    ("path".to_string(), Type::String),
+                ],
+                Type::String,
+            ),
             "process_run" | "process_start" => {
                 (vec![("request".to_string(), Type::String)], Type::String)
             }
