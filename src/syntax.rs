@@ -18,6 +18,9 @@ pub struct Program {
     /// The position just after the last source file: what comes after it was
     /// written by the compiler.
     pub sources_end: usize,
+    /// The `for` loops that only add rows to a table, by their span: see
+    /// `sql::bulk`.
+    pub bulk_loops: Vec<Span>,
     /// The migrations of the declared databases, found and replayed by the
     /// module loader.
     pub migrations: Vec<crate::sql::migrate::DatabaseMigrations>,

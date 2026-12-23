@@ -2480,3 +2480,42 @@ Build step 5 (the thread pool) needed these.
 
 346. **`dst graph` on code the compiler writes (issue #412).** Fixed on 2026-12-23. A list with a `for` or an `if` among its items becomes code with positions of its own, past the end of every file, which the graph looked up in the file. It now shows the code they stand for.
     - **Test:** `written_spans.dst` in `tests/cases/graph`.
+
+347. **Files are copied, moved, looked at and read line by line.** Built on 2026-12-23, in `files`: `copy_file(from, to)`, `move_file(from, to)`, `file_info(path)` (its size, when it was modified, whether it is a folder), `is_folder(path)` and `read_lines(path)`.
+    - **Order:** a copy reads one path and writes another, a move writes both, so each keeps its place among the other effects on those files.
+    - **Test:** `files_moved.dst` in `tests/cases/run`.
+
+348. **A generic class's method may have type parameters of its own.** Fixed on 2026-12-23: `Box(3).map(double)` with `fun map<R>(change: (T) -> R) -> Box<R>` said that `Never` is needed. Types given to a method's call (`box.map<String>(name)`) are still not read.
+    - **Test:** `generic_methods.dst` in `tests/cases/run`.
+
+349. **List patterns, and taking a value apart.** Chosen by Maxime on 2026-12-23 ("Same patterns as match"). `[]`, `[only]`, `[first, ..rest]` and `[first, .., last]` are patterns; `Point { x, y } = point` and `[first, ..rest] = parts` bind names with them.
+    - **What always matches** may stand alone: a class's pattern, or `[..all]`. Another one (a list of a given length, an enum's variant) is an error saying to use `match`, since nothing would happen when it does not match.
+    - **A `match` on a list** must cover every length: `[]` with `[first, ..rest]` does.
+    - **Tests:** `list_patterns.dst` in `tests/cases/run` and `tests/cases/check/errors`.
+
+350. **`private` fields and methods.** Built on 2026-12-23. In a class, `private name: Type` and `private fun` mean what `private` means on a declaration: only the file that holds it sees them.
+    - **Creating an object** with a private field without a default is then for that file only; a private field with a default is left out elsewhere.
+    - **A private member does not fit a shape**: a shape would let any file read it.
+    - **Enums** have no private methods.
+    - **Tests:** `private_members.dst` in `tests/cases/run` and `tests/cases/check/errors`.
+
+351. **Totals of queries, grouped without being asked.** Decided by Maxime on 2026-12-23: "Groupings should be handled automatically. We don't write low level queries in Destrier". So there is no `group_by`. Queries have `sum`, `average`, `minimum`, `maximum` and `values` (the different values of a column), and a total asked for in a loop is read for every turn at once: the per-row rewrite of [item 160](#item-160) makes one statement with `GROUP BY`.
+    - **The loop** goes over rows, or over a list of Ints or Strings (`for country in Sale.values(Sale.country)! { ... }`). `count()` in such a loop no longer reads the rows it counts.
+    - **Not at once:** a total after `limit` or `skip`, which is an error in a loop over rows as other queries per row are. Totals of an enum's column are refused.
+    - **Without rows,** `sum` gives 0 and the others `none`.
+    - **Tests:** `sql_totals.dst` in `tests/cases/run`, on SQLite, Postgres and Redis; `totals_and_inserts_of_a_loop_are_one_statement` in `tests/sql.rs`.
+
+352. **Loops that only add rows send them together.** Built on 2026-12-23 in the same spirit, instead of a function for adding many rows (`src/sql/bulk.rs`). `for name in names { User.create(name)! }` is one insert per 1000 rows.
+    - **The outcome does not change:** when a statement of many rows fails, its rows are added one by one, so the failure is the row's own and those before it stay.
+    - **Only when nothing can tell:** the body works out values without effects, then adds the row; the loop goes over a list, a set, a map or a range. A generator may never end, so its rows are added as they come.
+    - **Not on Redis**, nor for tables with translated columns.
+    - **Tests:** `sql_insert_loops.dst` in `tests/cases/run`, on SQLite, Postgres and Redis.
+
+353. **`create_or_update`.** Built on 2026-12-23: `User.create_or_update(email, name)` takes what `create` does; the row with the same unique value gets all these values instead, those left out included (their defaults).
+    - **The unique column tells the row**, so the table must have exactly one, which is not optional. With none or several it is a compile error.
+    - **Tests:** `sql_insert_loops.dst` in `tests/cases/run`, `sql_create_or_update.dst` in `tests/cases/check/errors`.
+
+354. **Raw SQL reads window functions and `WITH RECURSIVE`.** Built on 2026-12-23: `rank() OVER (...)`, `lag`, `sum(...) OVER w` with a `WINDOW` clause, `FILTER (WHERE ...)`, and `WITH RECURSIVE team(id, name) AS (...)`.
+    - **Types:** a total over a window without a frame of its own always has a row, so it is optional only when its value is. `lag` and `lead` are optional unless given a value for a missing row.
+    - **A recursive query's columns** come from its first part, and are optional when a later part may leave them so.
+    - **Tests:** `sql_windows.dst` in `tests/cases/run`, on SQLite and Postgres.

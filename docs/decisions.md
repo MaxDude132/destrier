@@ -232,5 +232,13 @@ Every design decision, newest areas last, with the date it was made and a link t
 | A list, map or set in a field that is not read again is added to in place | 2026-12-23 | [item 344](spec-questions.md#item-344) |
 | Type arguments and type parameters may end with a comma | 2026-12-23 | [item 345](spec-questions.md#item-345) |
 | `dst graph` shows the code that compiler-written code stands for | 2026-12-23 | [item 346](spec-questions.md#item-346) |
+| `files` copies, moves, describes and reads files line by line | 2026-12-23 | [item 347](spec-questions.md#item-347) |
+| Methods of generic classes have type parameters of their own | 2026-12-23 | [item 348](spec-questions.md#item-348) |
+| List patterns (`[first, ..rest]`), and `Point { x, y } = point` with the patterns of `match` | 2026-12-23 | [item 349](spec-questions.md#item-349) |
+| `private` on a class's fields and methods keeps them to their file | 2026-12-23 | [item 350](spec-questions.md#item-350) |
+| Queries have `sum`, `average`, `minimum`, `maximum` and `values`; the compiler groups them, there is no `group_by` | 2026-12-23 | [item 351](spec-questions.md#item-351) |
+| A `for` loop that only creates rows inserts them together | 2026-12-23 | [item 352](spec-questions.md#item-352) |
+| `Table.create_or_update(...)` finds the row by the table's only unique column | 2026-12-23 | [item 353](spec-questions.md#item-353) |
+| Raw SQL takes window functions and `WITH RECURSIVE` | 2026-12-23 | [item 354](spec-questions.md#item-354) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

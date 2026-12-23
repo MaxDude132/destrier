@@ -573,6 +573,19 @@ fun parameter_list(count: Int) -> String {
     (1..(count + 1)).map(number_place).to_list().join(", ")
 }
 
+// `($1, $2), ($3, $4)`: the places of `rows` rows of `columns` values.
+fun row_places(rows: Int, columns: Int) -> String {
+    fun place(row: Int) -> String {
+        first = row * columns + 1
+        "({(first..(first + columns)).map(number_place).to_list().join(", ")})"
+    }
+    (0..rows).map(place).to_list().join(", ")
+}
+
+fun with_cells(done: List<String>, row: List<String>) -> List<String> {
+    done.append_all(row)
+}
+
 fun number_place(number: Int) -> String {
     "${number}"
 }

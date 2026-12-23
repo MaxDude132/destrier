@@ -114,6 +114,9 @@ impl Backend for Mysql {
                         }
                     }
                     Rows::Defaults => out.push_str(" VALUES ()"),
+                    Rows::Splice(index) => {
+                        let _ = write!(out, " VALUES {}", self.value(&Value::Splice(*index)));
+                    }
                     Rows::Select(select) => {
                         let _ = write!(out, " {}", self.select(select));
                     }

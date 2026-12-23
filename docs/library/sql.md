@@ -240,6 +240,7 @@ A table's class has these functions. Those that run a statement give `... ! SqlE
 | Function | Gives | Notes |
 | --- | --- | --- |
 | `User.create(name, email, age)` | `User ! SqlError` | Adds a row; arguments in field order, defaulted and optional ones may be left out or named; a reference takes the id (`Order.create(user_id, total)`) |
+| `User.create_or_update(name, email, age)` | `User ! SqlError` | Like `create`, but the row with the same unique value gets these values instead, all of them, when there is one; for a table with one `unique` column |
 | `User.get(condition)` | `User ! SqlError` | The one row that matches; fails when none or several do |
 | `User.filter(condition)` | a query | The rows that match |
 | `User.exclude(condition)` | a query | The rows that do not |
@@ -261,6 +262,10 @@ A query (`User.filter(...)`) can be narrowed further with the same `filter`, `ex
 | `get()` | `User ! SqlError`, the only row |
 | `count()` | `Int ! SqlError` |
 | `exists()` | `Bool ! SqlError` |
+| `sum(User.age)` | `Int ! SqlError` or `Float ! SqlError`, as the column: 0 without rows. Computed too: `sum(Item.price * Item.stock)` |
+| `average(User.age)` | `Float? ! SqlError`: `none` without rows |
+| `minimum(User.age)`, `maximum(User.age)` | the column's type `? ! SqlError`: `none` without rows |
+| `values(User.city)` | `List<String> ! SqlError`: the column's different values, sorted, without `none` |
 | `update(name = "x", age = 3)` | `Int ! SqlError`: sets these columns of every matching row; gives how many changed. A value may use the row's own columns: `update(stock = Item.stock - 1)` |
 | `delete()` | `Int ! SqlError`: deletes every matching row; gives how many |
 
@@ -420,6 +425,64 @@ Ben: 0
 ```
 
 This is done for `filter` and `get` whose condition holds `Table.column == name.field` (an `Int` or `String` column, and the field of a row read by a query), joined with `&&` to anything else that does not read the row; `order_by`, `skip`, `limit` and `count` after it are applied to each row's part. Any other query that reads the row of a `for` loop over rows (`Order.total > user.cap`, a value computed from the row first, raw SQL) would run once per row: it is a compile error, with a way out in its help. Writes (`update`, `delete`, `execute`) per row are allowed.
+
+### Totals per group
+
+There is no "group by" to write. Ask for the total of each group where you need it, and the compiler has the database group the rows, with one statement for the whole loop:
+
+```destrier
+from sql import sqlite, SqlError
+
+database Shop on sqlite(":memory:") {
+    table Sale {
+        country: String
+        amount: Int
+    }
+}
+
+fun run() -> Unit ! SqlError {
+    for amount in [5, 7, 11] {
+        Sale.create("France", amount)!
+    }
+    Sale.create("Canada", 40)!
+    for country in Sale.values(Sale.country)! {
+        sold = Sale.filter(Sale.country == country)
+        print("{country}: {sold.sum(Sale.amount)!} in {sold.count()!} sales")
+    }
+}
+
+run()!
+```
+
+```text output
+Canada: 40 in 1 sales
+France: 23 in 3 sales
+```
+
+This works in a loop over rows (`Order.filter(Order.user_id == user.id).sum(Order.total)`) and in one over a list of `Int`s or `String`s. In a loop over rows, a total of the first rows of each (`limit` or `skip` before `sum`) would run once per row: it is a compile error.
+
+### Adding many rows
+
+A `for` loop over a list or a range whose body only adds a row sends the rows together, up to 1000 per statement, without anything to write:
+
+```destrier check
+from sql import sqlite, SqlError
+
+database Shop on sqlite(":memory:") {
+    table Tag {
+        word: String unique
+    }
+}
+
+fun add(words: List<String>) -> Unit ! SqlError {
+    for word in words {
+        Tag.create(word.trim())!
+    }
+    ()
+}
+```
+
+The outcome is the loop's own: if a row cannot be added, the rows before it are there and the failure is that row's (inside `atomic`, none is kept). The body may first work out values; if it prints, reads or writes anything else, or uses the row created, each row is added on its own. So are rows on Redis, and rows with translated columns.
 
 ## Many-to-many relations
 
@@ -748,7 +811,7 @@ Tolkien: 2 books, 675 pages
 - The SQL must be a string literal: the compiler reads it. Like any string, it may span lines. Each `{value}` in it becomes a bound parameter, never SQL text, so SQL injection cannot happen.
 - `query` gives a `List` of rows whose fields are the statement's columns, with the types the schema gives them: `a.name` is a `String`, `count(*)` an `Int`, `sum(b.pages)` an `Int?` (a sum of no rows is `NULL`). A column that is not a plain column needs a name: `count(*) AS books`. Each `{value}` must have the type the SQL expects there. A `Date` or `Instant` column gives a `Date` or an `Instant`, and so do `CURRENT_DATE` (a `Date`), `CURRENT_TIMESTAMP` and `now()` (an `Instant`), SQLite's `date(...)` and `datetime(...)` (optional), and `CAST(x AS DATE)` or `AS TIMESTAMP`.
 - `execute` gives the number of rows changed.
-- The compiler reads `SELECT`, `INSERT`, `UPDATE` and `DELETE` (with `WITH`, joins, subqueries, `UNION`, `RETURNING`, `ON CONFLICT` and the common functions). Anything else needs the list of tables it may change, which the compiler then trusts: `Shop.execute("VACUUM", tables = [])`, `Shop.execute("DELETE FROM ...", tables = [Order])`. Without it, such a statement is a compile error.
+- The compiler reads `SELECT`, `INSERT`, `UPDATE` and `DELETE` (with `WITH` and `WITH RECURSIVE`, joins, subqueries, window functions, `UNION`, `RETURNING`, `ON CONFLICT` and the common functions). Anything else needs the list of tables it may change, which the compiler then trusts: `Shop.execute("VACUUM", tables = [])`, `Shop.execute("DELETE FROM ...", tables = [Order])`. Without it, such a statement is a compile error.
 
 At run time, SQLite checks every statement against the tables the compiler expected it to reach, and fails one that reaches another (which would mean the database does not match the schema). Postgres, MySQL and MariaDB are checked once, against their catalogs, when the program connects.
 

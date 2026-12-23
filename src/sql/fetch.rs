@@ -41,6 +41,7 @@ pub fn rewrite(
         errors: Vec::new(),
         writing: 0,
         batched: HashSet::default(),
+        bulk: HashSet::from_iter(std::mem::take(&mut program.bulk_loops)),
     };
     let items = std::mem::take(&mut program.items);
     let mut written = Vec::with_capacity(items.len());
@@ -103,6 +104,8 @@ struct Fetcher<'a> {
     writing: usize,
     /// The names bound in loops to queries read for every row at once.
     batched: HashSet<String>,
+    /// The loops that only add rows (`Program::bulk_loops`).
+    bulk: HashSet<Span>,
 }
 
 /// The calls of generated code that read the rows of a query: the condition
@@ -250,6 +253,21 @@ impl Fetcher<'_> {
             return;
         };
         self.expression(iterable);
+        // Only over values that are all there: a generator may never end.
+        let whole = matches!(
+            self.checked.expression_types.get(&iterable.span),
+            Some(Type::List(_) | Type::Set(_) | Type::Map(..))
+        ) || matches!(
+            &iterable.kind,
+            ExpressionKind::Binary {
+                operator: BinaryOperator::RangeExclusive | BinaryOperator::RangeInclusive,
+                ..
+            }
+        );
+        if whole && self.bulk.contains(&target.span) {
+            super::bulk::together(target);
+            return;
+        }
         let class = match self.checked.expression_types.get(&iterable.span) {
             Some(Type::List(item)) => match &**item {
                 Type::Class(class) => Some((

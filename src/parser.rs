@@ -408,6 +408,7 @@ impl Parser {
                 .map(|name| PrivateMember { name, file })
                 .collect(),
             sources_end: end,
+            bulk_loops: Vec::new(),
             migrations: Vec::new(),
             openapi: Vec::new(),
             page_paths: Vec::new(),

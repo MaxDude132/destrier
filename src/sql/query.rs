@@ -296,6 +296,8 @@ pub enum Rows {
     Values(Vec<Value>),
     Defaults,
     Select(Box<Select>),
+    /// Rows the running program puts here: `($1, $2), ($3, $4)`.
+    Splice(usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]

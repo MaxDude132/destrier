@@ -1,0 +1,15 @@
+error: `create_or_update` cannot tell which row to update
+  --> check/errors/sql_create_or_update.dst:15:11
+   |
+15 |     Order.create_or_update(3)!
+   |           ^^^^^^^^^^^^^^^^ `Order` has no unique column
+   = help: the row to update is found by its unique column: mark one, like `email: String unique`
+
+error: `create_or_update` cannot tell which row to update
+  --> check/errors/sql_create_or_update.dst:16:12
+   |
+16 |     Person.create_or_update("a@b.c", "123", "Ana")!
+   |            ^^^^^^^^^^^^^^^^ `Person` has several unique columns
+   = help: the row to update is found by its unique column, and here two rows could match: find it with `filter`, then `save` or `create` it
+
+2 errors found in check/errors/sql_create_or_update.dst

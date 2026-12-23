@@ -1,0 +1,20 @@
+from sql import sqlite, SqlError
+
+database Shop on sqlite("shop.db") {
+    table Order {
+        total: Int
+    }
+    table Person {
+        email: String unique
+        phone: String unique
+        name: String
+    }
+}
+
+fun run() -> Unit ! SqlError {
+    Order.create_or_update(3)!
+    Person.create_or_update("a@b.c", "123", "Ana")!
+    ()
+}
+
+run()!

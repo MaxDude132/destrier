@@ -71,6 +71,9 @@ pub trait Backend: Sync {
                     Rows::Select(select) => {
                         let _ = write!(out, " {}", self.select(select));
                     }
+                    Rows::Splice(index) => {
+                        let _ = write!(out, " VALUES {}", self.value(&Value::Splice(*index)));
+                    }
                 }
                 match conflict {
                     None => {}

@@ -1,0 +1,85 @@
+from sql import sqlite, SqlError
+
+database Shop on sqlite(":memory:") {
+    table Item {
+        name: String unique
+        price: Float
+        stock: Int = 0
+        note: String?
+    }
+    table Tag {
+        word: String
+    }
+}
+
+fun price_of(name: String) -> Float {
+    name.length().to_float() * 1.5
+}
+
+fun loud(name: String) -> String {
+    print("read {name}")
+    name
+}
+
+fun fill(names: List<String>) -> Unit ! SqlError {
+    atomic {
+        for name in names {
+            price = price_of(name)
+            Item.create(name.trim(), price, stock = name.length())!
+        }
+        ()
+    }
+}
+
+fun try_fill(names: List<String>) -> String {
+    match fill(names) {
+        Failure(_) => "failed"
+        _ => "filled"
+    }
+}
+
+fun tags(words: List<String>) -> Unit ! SqlError {
+    for word in words {
+        Tag.create(word)!
+    }
+    ()
+}
+
+fun outside() -> Unit ! SqlError {
+    for name in ["a", "b", "b", "c"] {
+        Item.create(name, 1.0)!
+    }
+    ()
+}
+
+fun run() -> Unit ! SqlError {
+    fill(["pen", "ink", "book"])!
+    print(Item.order_by(Item.id).values(Item.name)!)
+    // The whole block, or nothing.
+    print(try_fill(["cup", "pen", "jar"]))
+    print(Item.count()!)
+    // Outside a block, the rows before the failing one stay.
+    print(match outside() {
+        Failure(_) => "stopped"
+        _ => "all"
+    })
+    print(Item.filter(Item.price == 1.0).values(Item.name)!)
+    for number in 1..=2500 {
+        Tag.create("tag {number}")!
+    }
+    print(Tag.count()!)
+    // A function that prints runs with each row.
+    for name in ["x", "y"] {
+        Tag.create(loud(name))!
+    }
+    tags([])!
+    tags(["one"])!
+    print(Tag.count()!)
+
+    first = Item.create_or_update("pen", 9.0, note = "new")!
+    print("{first.id} {first.name} {first.price} {first.stock} {first.note ?? "-"}")
+    second = Item.create_or_update("lamp", 20.0, stock = 2)!
+    print("{second.name} {second.stock} {Item.count()!}")
+}
+
+run()!

@@ -235,6 +235,9 @@ fn postgres() {
         "sql_case",
         "sql_uuids",
         "sql_vectors",
+        "sql_totals",
+        "sql_insert_loops",
+        "sql_windows",
     ] {
         let (source, expected) = case(name);
         let source = source
@@ -892,6 +895,8 @@ fn redis() {
         "sql_bulk",
         "sql_vectors",
         "sql_vector_index",
+        "sql_totals",
+        "sql_insert_loops",
     ]
     .into_iter()
     .map(|name| {
@@ -1841,7 +1846,7 @@ const BATCH_STATEMENTS: [(&str, usize); 12] = [
     ("3", 1),
     ("4", 2),
     ("5", 2),
-    ("6", 3),
+    ("6", 2),
     ("7", 1),
     ("8", 1),
     ("9", 1),
@@ -1903,6 +1908,43 @@ fn rows_read_together_are_read_once_on_many_threads() {
             .count();
         assert_eq!(statements, 1, "run {run}:\n{errors}");
     }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// A total asked for in a loop over rows, or over plain values, is read for
+/// all of them with one statement that groups the rows, and the rows a loop
+/// adds go together: `sql_totals.dst` and `sql_insert_loops.dst` would each
+/// send one statement per turn otherwise.
+#[test]
+fn totals_and_inserts_of_a_loop_are_one_statement() {
+    let work = work("loops");
+    let statements = |name: &str| {
+        let (source, _) = case(name);
+        let program = build(&work, name, &source);
+        let output = Command::new(&program)
+            .current_dir(&work)
+            .env("DESTRIER_SQL_LOG", "1")
+            .env("DESTRIER_CHECK_LEAKS", "1")
+            .output()
+            .expect("the program runs");
+        let errors = String::from_utf8_lossy(&output.stderr).to_string();
+        assert!(output.status.success(), "{name}:\n{errors}");
+        errors
+    };
+    let totals = statements("sql_totals");
+    // Each product's total and count: one statement each for them all.
+    let grouped = totals
+        .lines()
+        .filter(|line| line.contains("\"product\" AS \"k\""))
+        .count();
+    assert_eq!(grouped, 2, "{totals}");
+    let inserts = statements("sql_insert_loops");
+    let tags = inserts
+        .lines()
+        .filter(|line| line.contains("INSERT INTO \"tag\""))
+        .count();
+    // 2500 rows by the thousand, then three on their own.
+    assert_eq!(tags, 6, "{inserts}");
     let _ = std::fs::remove_dir_all(&work);
 }
 

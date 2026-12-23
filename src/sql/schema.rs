@@ -1172,6 +1172,14 @@ impl Table {
         self.columns.iter().find(|column| column.name == name)
     }
 
+    /// The unique column that tells which row `create_or_update` means:
+    /// the only one, which always holds a value.
+    pub fn only_key(&self) -> Option<&TableColumn> {
+        let mut unique = self.columns.iter().filter(|column| column.unique);
+        let only = unique.next()?;
+        (unique.next().is_none() && !only.optional).then_some(only)
+    }
+
     /// The reference declared as `name` (`user`, for the column `user_id`).
     pub fn reference(&self, name: &str) -> Option<(&TableColumn, &Reference)> {
         self.columns.iter().find_map(|column| {

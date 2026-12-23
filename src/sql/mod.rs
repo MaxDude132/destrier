@@ -26,6 +26,7 @@
 
 pub mod analyze;
 pub mod backend;
+mod bulk;
 pub mod fetch;
 pub mod indexes;
 pub mod make;
@@ -406,6 +407,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         sites: 0,
         batched: HashSet::default(),
         totalled: HashSet::default(),
+        bulk: bulk::mark(program, &schemas),
         site_positions: sources.end() + 1,
     };
 
@@ -664,6 +666,9 @@ struct Generator<'a> {
     /// The tables with a query giving a total (`sum`, `average`...) or the
     /// different values of a column: only those get the methods for it.
     totalled: HashSet<(usize, usize)>,
+    /// The tables some loop only adds rows to: they get the functions adding
+    /// many at once.
+    bulk: HashSet<(usize, usize)>,
     /// Where the made-up positions of the calls written for those queries
     /// start: a file of their own, so that each call has a span of its own.
     site_positions: usize,
@@ -1758,6 +1763,86 @@ impl Generator<'_> {
             let _ = writeln!(
                 out,
                 "    fun create({}) -> {class} ! {error} {{\n        {class}.check_translations#({names})!\n        rows# = {call}!\n        created# = {class}.read#(rows#, 0)!\n        {class}.write_translations#(created#.id, {names})!\n        {class}.by_id#(created#.id)\n    }}\n",
+                parameters.join(", ")
+            );
+        }
+
+        if self.bulk.contains(&(schema_index, table_index)) {
+            let statement = query::Statement::Insert {
+                table: table.sql.clone(),
+                columns: inserted.iter().map(|column| column.name.clone()).collect(),
+                rows: Rows::Splice(0),
+                conflict: None,
+                returning: Vec::new(),
+            };
+            let several = self.statement(
+                schema_index,
+                &statement,
+                &[&format!(
+                    "{sql}.row_places(part.length(), {})",
+                    inserted.len()
+                )],
+            );
+            let several = self.run(
+                schema_index,
+                &inserts,
+                &several,
+                &format!("part.fold([], {sql}.with_cells)"),
+            );
+            let statement = query::Statement::Insert {
+                table: table.sql.clone(),
+                columns: inserted.iter().map(|column| column.name.clone()).collect(),
+                rows: Rows::Values((1..=inserted.len()).map(Value::Numbered).collect()),
+                conflict: None,
+                returning: Vec::new(),
+            };
+            let one = self.statement(schema_index, &statement, &[]);
+            let one = self.run(schema_index, &inserts, &one, "row");
+            // What the databases take in one statement: 32766 values for
+            // SQLite, 65535 for Postgres. Redis adds rows one at a time.
+            let size = (30_000 / inserted.len()).clamp(1, 1000);
+            let database = self.name(&schema.name.clone());
+            let _ = writeln!(
+                out,
+                "    fun row_text#({}) -> List<String> {{\n        [{}]\n    }}\n\n    fun create_all#(rows: List<List<String>>, start: Int) -> Unit ! {error} {{\n        part = rows.slice(start, start + {size})\n        if part.length() == 0 {{\n            return ()\n        }}\n        if part.length() == 1 || {database}.driver#() == \"redis\" {{\n            {class}.create_each#(part, 0)!\n        }} else {{\n            match {class}.create_part#(part) {{\n                Failure(_) => {class}.create_each#(part, 0)!\n                _ => ()\n            }}\n        }}\n        {class}.create_all#(rows, start + {size})!\n    }}\n\n    fun create_part#(part: List<List<String>>) -> Unit ! {error} {{\n        {several}!\n        ()\n    }}\n\n    fun create_each#(rows: List<List<String>>, index: Int) -> Unit ! {error} {{\n        row = rows.get(index) ?? return ()\n        {one}!\n        {class}.create_each#(rows, index + 1)!\n    }}\n",
+                parameters.join(", "),
+                values.join(", "),
+            );
+        }
+        // create_or_update: the row with the same unique value gets the
+        // others.
+        let both = {
+            let mut touches = schema.referenced_from(table_index);
+            touches.push((table.sql.clone(), Operation::Insert));
+            touches.push((table.sql.clone(), Operation::Update));
+            schema.reach(&touches)
+        };
+        if let Some(key) = table.only_key()
+            && table.translated.is_empty()
+        {
+            let statement = query::Statement::Insert {
+                table: table.sql.clone(),
+                columns: inserted.iter().map(|column| column.name.clone()).collect(),
+                rows: Rows::Values((1..=inserted.len()).map(Value::Numbered).collect()),
+                conflict: Some(Conflict::Update {
+                    key: vec![key.name.clone()],
+                    set: inserted
+                        .iter()
+                        .map(|column| (column.name.clone(), Value::Excluded(column.name.clone())))
+                        .collect(),
+                }),
+                returning: columns.clone(),
+            };
+            let statement = self.statement(schema_index, &statement, &[]);
+            let call = self.run(
+                schema_index,
+                &both,
+                &statement,
+                &format!("[{}]", values.join(", ")),
+            );
+            let _ = writeln!(
+                out,
+                "    fun create_or_update({}) -> {class} ! {error} {{\n        rows# = {call}!\n        {class}.read#(rows#, 0)\n    }}\n",
                 parameters.join(", ")
             );
         }
@@ -3279,6 +3364,7 @@ impl<'g, 'a> Rewriter<'g, 'a> {
                 self.rewrite_total(expression, &method)
             }
             "update" => self.rewrite_update(expression),
+            "create_or_update" => self.check_key(expression),
             _ => false,
         }
     }
@@ -5288,6 +5374,51 @@ impl Rewriter<'_, '_> {
     /// `Sale.sum(Sale.amount)`, `query.average(Sale.price * Sale.count)`,
     /// `Sale.values(Sale.country)`: worked out by the database. False when
     /// no column is named (a list's own `sum()`).
+    /// `User.create_or_update(...)` finds the row by its unique column: an
+    /// error when the table has not got exactly one.
+    fn check_key(&mut self, expression: &Expression) -> bool {
+        let ExpressionKind::Call { callee, .. } = &expression.kind else {
+            return false;
+        };
+        let ExpressionKind::Field { object, field } = &callee.kind else {
+            return false;
+        };
+        let ExpressionKind::Name(name) = &object.kind else {
+            return false;
+        };
+        let Some(table) = self.table_named(name) else {
+            return false;
+        };
+        let info = self.table_info(table);
+        let (label, help) = if !info.translated.is_empty() {
+            (
+                format!("`{}` has translated columns", info.short),
+                "find the row with `filter`, then `save` or `create` it".to_string(),
+            )
+        } else if info.only_key().is_some() {
+            return false;
+        } else if info.columns.iter().any(|column| column.unique) {
+            (
+                format!("`{}` has several unique columns", info.short),
+                "the row to update is found by its unique column, and here two rows could match: find it with `filter`, then `save` or `create` it".to_string(),
+            )
+        } else {
+            (
+                format!("`{}` has no unique column", info.short),
+                "the row to update is found by its unique column: mark one, like `email: String unique`".to_string(),
+            )
+        };
+        self.errors.push(
+            Diagnostic::error(
+                "`create_or_update` cannot tell which row to update".to_string(),
+                field.span,
+            )
+            .with_label(label)
+            .with_help(help),
+        );
+        true
+    }
+
     fn rewrite_total(&mut self, expression: &mut Expression, method: &str) -> bool {
         let ExpressionKind::Call { callee, arguments } = &expression.kind else {
             return false;

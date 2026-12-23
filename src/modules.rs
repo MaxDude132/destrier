@@ -1437,6 +1437,7 @@ fn load_options(
         private,
         private_members,
         sources_end,
+        bulk_loops: Vec::new(),
         migrations,
         openapi: Vec::new(),
         page_paths: Vec::new(),

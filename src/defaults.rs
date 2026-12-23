@@ -62,6 +62,7 @@ pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Di
             private: Vec::new(),
             private_members: Vec::new(),
             sources_end: 0,
+            bulk_loops: Vec::new(),
             migrations: Vec::new(),
             openapi: Vec::new(),
             page_paths: Vec::new(),
