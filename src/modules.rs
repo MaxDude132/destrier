@@ -43,7 +43,7 @@ pub const BUILT_IN_NAMES: [&str; 4] = ["Pair", "Pointer", "ForeignError", "TextE
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 37] = [
+const LIBRARY: [(&str, &str); 38] = [
     ("admin", include_str!("../library/admin.dst")),
     ("bignum", include_str!("../library/bignum.dst")),
     ("browser", include_str!("../library/browser.dst")),
@@ -63,6 +63,7 @@ const LIBRARY: [(&str, &str); 37] = [
     ("mail", include_str!("../library/mail.dst")),
     ("metrics", include_str!("../library/metrics.dst")),
     ("midi", include_str!("../library/midi.dst")),
+    ("network", include_str!("../library/network.dst")),
     ("oauth", include_str!("../library/oauth.dst")),
     ("path", include_str!("../library/path.dst")),
     ("push", include_str!("../library/push.dst")),
@@ -86,7 +87,7 @@ const LIBRARY: [(&str, &str); 37] = [
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Destrier
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 34] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 35] = [
     (crate::stores::MODULE, &crate::stores::FUNCTIONS, true),
     (crate::redis::MODULE, &crate::redis::FUNCTIONS, true),
     (
@@ -213,6 +214,11 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 34] = [
             "process_lines",
             "measured",
         ],
+        true,
+    ),
+    (
+        "network",
+        &["network_run", "network_coming", "network_serve"],
         true,
     ),
     ("random", &["system_seed"], true),

@@ -252,5 +252,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | The debugger works out conditions and watches itself, from the values the program sends, and never calls the program's code | 2026-12-23 | [item 364](spec-questions.md#item-364) |
 | A `@benchmark` function is measured by `dst bench`; when it gives a function, that one is measured and the rest is its setup | 2026-12-23 | [item 365](spec-questions.md#item-365) |
 | The REPL compiles the session as one program at each entry: bindings run again, other statements once | 2026-12-23 | [item 366](spec-questions.md#item-366) |
+| `network` listens on this machine's own address unless told otherwise, and all its operations keep the order written | 2026-12-23 | [item 367](spec-questions.md#item-367) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

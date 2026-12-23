@@ -6414,6 +6414,16 @@ impl Checker {
                 _ => Type::Error,
             });
         }
+        if short == "network_serve" {
+            // `network_serve(works, listener)`: the one function of `works`
+            // for each connection.
+            let parameters = [
+                ("works".to_string(), Type::Error),
+                ("listener".to_string(), Type::String),
+            ];
+            self.match_arguments(&parameters, arguments, span, "`network_serve`");
+            return Some(Type::Unit);
+        }
         if short == "measured" {
             // `measured(works)`: runs the one function of `works`.
             let parameters = [("works".to_string(), Type::Error)];
@@ -6806,6 +6816,21 @@ impl Checker {
                     Type::Unit,
                 )
             }
+            "network_run" => (
+                vec![
+                    ("operation".to_string(), Type::String),
+                    ("arguments".to_string(), Type::String),
+                    ("bytes".to_string(), Type::Bytes),
+                ],
+                Type::Bytes,
+            ),
+            "network_coming" => (
+                vec![
+                    ("kind".to_string(), Type::String),
+                    ("number".to_string(), Type::String),
+                ],
+                Type::Generator(Box::new(Type::Bytes)),
+            ),
             "socket_messages" => (
                 vec![("arguments".to_string(), Type::String)],
                 Type::Generator(Box::new(Type::String)),

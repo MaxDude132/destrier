@@ -30,7 +30,7 @@ pub const TAILWIND: &str = "https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"
 const NAME: &str = "admin";
 
 /// The library modules (their full names start with one of these).
-const LIBRARY: [&str; 30] = [
+const LIBRARY: [&str; 31] = [
     "admin",
     "bignum",
     "browser",
@@ -46,6 +46,7 @@ const LIBRARY: [&str; 30] = [
     "log",
     "mail",
     "metrics",
+    "network",
     "oauth",
     "path",
     "push",

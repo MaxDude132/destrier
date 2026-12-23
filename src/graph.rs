@@ -2206,7 +2206,7 @@ impl<'a> Analyzer<'a> {
                     value.effects.insert(Target::Pause);
                     return value;
                 }
-                "first_finished" | "trace_span" | "measured" => {
+                "first_finished" | "trace_span" | "measured" | "network_serve" => {
                     // What each function of the list does, when called.
                     if let Some(works) = argument_values.first() {
                         value.effects.extend(
@@ -2215,6 +2215,10 @@ impl<'a> Analyzer<'a> {
                     }
                     if short == "measured" {
                         value.effects.insert(Target::Clock);
+                    }
+                    if short == "network_serve" {
+                        // Until the listener is closed: a barrier.
+                        value.effects.insert(Target::Pause);
                     }
                     value.value = self.unknown(call);
                     return value;
@@ -2379,6 +2383,14 @@ impl<'a> Analyzer<'a> {
                             FileUse::Write,
                         ));
                     }
+                    return value;
+                }
+                "network_run" | "network_coming" => {
+                    // Connections and packets, in the order written.
+                    value.effects.insert(Target::Web(
+                        FilePath::Literal("#network".to_string()),
+                        FileUse::Write,
+                    ));
                     return value;
                 }
                 "metrics_run" => {

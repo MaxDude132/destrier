@@ -508,6 +508,28 @@ static inline ssize_t destrier_win_recv(int fd, void *into, size_t length, int f
 }
 #define recv destrier_win_recv
 
+static inline ssize_t destrier_win_sendto(int fd, const void *bytes, size_t length, int flags,
+                                          const struct sockaddr *to, int size) {
+    int sent = sendto((SOCKET)fd, (const char *)bytes, (int)length, flags, to, size);
+    if (sent == SOCKET_ERROR) {
+        destrier_win_socket_errno();
+        return -1;
+    }
+    return sent;
+}
+#define sendto destrier_win_sendto
+
+static inline ssize_t destrier_win_recvfrom(int fd, void *into, size_t length, int flags,
+                                            struct sockaddr *from, socklen_t *size) {
+    int got = recvfrom((SOCKET)fd, (char *)into, (int)length, flags, from, size);
+    if (got == SOCKET_ERROR) {
+        destrier_win_socket_errno();
+        return -1;
+    }
+    return got;
+}
+#define recvfrom destrier_win_recvfrom
+
 // Options: a time limit is a DWORD of milliseconds, not a timeval.
 static inline int destrier_win_setsockopt(int fd, int level, int name, const void *value,
                                           socklen_t length) {

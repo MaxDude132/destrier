@@ -2596,3 +2596,11 @@ Build step 5 (the thread pool) needed these.
     - **`dst docs`** reads the comments right above public declarations; there is no comment syntax of its own. It writes plain pages that need no other file.
     - **`dst repl`** compiles the whole session at each entry, with the same compiler, so that it behaves as a file does. The bindings kept run again; other statements run once. Naming something again replaces it, and an unhandled failure is shown rather than refused: only there.
     - **Tests:** `tests/tooling.rs`.
+
+367. **Connections and packets: the `network` module** Built on 2026-12-23 after the ranked list of what was missing.
+    - **`Connection`, `Listener`, `PacketSocket`** on the systems' own sockets, with the bundled TLS for connecting. A listener does not speak TLS.
+    - **`serve(answer)`** gives each connection a thread and closes it after; a panic ends that connection only.
+    - **One target for all of it**, so everything happens in the order written: the compiler cannot tell which send a receive answers. Unlike a running HTTP request, what waits here does stop when a `within` around it is over.
+    - **Listening is for this machine only** unless the program says `host = "0.0.0.0"`.
+    - **Not done:** Unix sockets, multicast, and TLS on a listener.
+    - **Tests:** `network_sockets.dst` in `tests/cases/run`.

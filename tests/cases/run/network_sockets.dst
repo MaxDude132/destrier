@@ -1,0 +1,127 @@
+// TCP connections, a listener answering many at once, and UDP packets.
+from network import Connection, Listener, NetworkError, PacketSocket
+from time import Duration, within, first_of
+
+// A line back in capitals for each line, until the other end is done.
+fun shout(connection: Connection) {
+    for line in connection.lines() {
+        match line {
+            "panic" => panic("asked to")
+            _ => connection.send_text("{line.uppercase()}\n")! {
+                ()
+            } else {
+                print("lost")
+            }
+        }
+    }
+    connection.send_text("bye")! {
+        ()
+    } else {
+        print("lost")
+    }
+}
+
+fun talked(port: Int, words: List<String>) -> String ! NetworkError {
+    with server = Connection.connect("127.0.0.1", port)! {
+        server.send_text(words.join("\r\n"))!
+        server.finish()
+        answers = server.lines().to_list()
+        answers.join(",")
+    }
+}
+
+fun talk(port: Int, words: List<String>) -> String {
+    match talked(port, words) {
+        Failure(error) => "{error}"
+        answer => answer
+    }
+}
+
+fun why<T>(result: T ! NetworkError) -> String {
+    match result {
+        Failure(error) => "{error} {error.timed_out}"
+        _ => "worked"
+    }
+}
+
+short = Duration.of_milliseconds(50)
+
+// One at a time, in one block: the system keeps the connection until it is
+// taken.
+with listener = Listener.open(0)! {
+    print(listener.host)
+    with client = Connection.connect("localhost", listener.port)! {
+        with server = listener.accept()! ?? fail NetworkError("closed") {
+            print(server.host)
+            client.send(Bytes.from_hex("00ff0a41420d0a") ?? "".to_bytes())!
+            print(server.receive_exactly(2)!.to_hex())
+            print("[{server.receive_line()! ?? "none"}]")
+            print("[{server.receive_line()! ?? "none"}]")
+            print(why(server.receive(timeout = short)))
+            client.send_text("{"x".repeat(300000)}end")!
+            print(server.receive_exactly(300000)!.length())
+            print((server.receive(most = 2)! ?? "".to_bytes()).to_text()!)
+            client.finish()
+            print((server.receive()! ?? "".to_bytes()).to_text()!)
+            print(server.receive()! is none)
+            print(server.receive_line()! is none)
+            print(why(server.receive_exactly(1)))
+            server.send_text("still open")!
+            print((client.receive()! ?? "".to_bytes()).to_text()!)
+        }
+        print(client.receive()! is none)
+    }
+}
+
+// Many at a time.
+fun many() -> String ! NetworkError {
+    served = Listener.open(0)!
+    fun serving() -> String {
+        served.serve(shout)
+        "stopped"
+    }
+    fun clients() -> String {
+        fun one(number: Int) -> String {
+            talk(served.port, ["hello {number}", "again"])
+        }
+        all = (1..=5).to_list().map(one).join(" ")
+        // A panic ends its connection only.
+        broken = talk(served.port, ["panic", "more"])
+        after = talk(served.port, ["fine"])
+        served.close()
+        "{all} [{broken}] {after}"
+    }
+    first_of([clients, serving])
+}
+
+print(many()!)
+
+// What waits gives up when its time is over.
+fun nobody() -> String ! NetworkError {
+    with quiet = Listener.open(0)! {
+        quiet.accept()! ?? fail NetworkError("closed")
+        "someone"
+    }
+}
+
+match within(short, nobody) {
+    Failure(error) => print(error)
+    _ => print("someone")
+}
+
+// Packets.
+with here = PacketSocket.open(host = "127.0.0.1")! {
+    with there = PacketSocket.open(host = "127.0.0.1")! {
+        there.send("one".to_bytes(), "127.0.0.1", here.port)!
+        there.send(Bytes.from_hex("00ff") ?? "".to_bytes(), "127.0.0.1", here.port)!
+        first = here.receive()! ?? fail NetworkError("closed")
+        print("{first.bytes.to_text()!} {first.host} {first.port == there.port}")
+        print((here.receive()! ?? fail NetworkError("closed")).bytes.to_hex())
+        print(why(here.receive(timeout = short)))
+    }
+}
+
+gone = Listener.open(0)!
+gone.close()
+print(why(gone.accept()))
+print(why(Connection.connect("127.0.0.1", gone.port)).replace("{gone.port}", "N"))

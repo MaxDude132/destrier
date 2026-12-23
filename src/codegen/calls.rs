@@ -1347,6 +1347,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "pause" => vec!["nanoseconds".into()],
             "first_finished" => vec!["works".into(), "limit".into()],
             "measured" => vec!["works".into()],
+            "network_serve" => vec!["works".into(), "listener".into()],
+            "network_run" => vec!["operation".into(), "arguments".into(), "bytes".into()],
+            "network_coming" => vec!["kind".into(), "number".into()],
             "trace_span" => vec!["works".into(), "name".into(), "attributes".into()],
             "server_route" => vec!["path".into()],
             "trace_id" => Vec::new(),
@@ -2523,8 +2526,39 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::List(Rc::new(result)),
                 }
             }
-            "measured" => {
-                let [works] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
+            "network_run" => {
+                let [operation, arguments, bytes] =
+                    <[Value<'ctx>; 3]>::try_from(values).expect("three arguments");
+                let result = self.call_runtime_value(
+                    "destrier_network_run",
+                    &[operation.value, arguments.value, bytes.value],
+                )?;
+                for value in [&operation, &arguments, &bytes] {
+                    self.release(value.value, &value.ty)?;
+                }
+                Value {
+                    value: result,
+                    ty: CType::Bytes,
+                }
+            }
+            "network_coming" => {
+                let [kind, number] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let info = self.type_info(&CType::Bytes)?;
+                let result = self.call_runtime_value(
+                    "destrier_network_coming",
+                    &[kind.value, number.value, info.into()],
+                )?;
+                self.release(kind.value, &kind.ty)?;
+                self.release(number.value, &number.ty)?;
+                Value {
+                    value: result,
+                    ty: CType::Generator(Rc::new(CType::Bytes)),
+                }
+            }
+            "measured" | "network_serve" => {
+                let mut values = values.into_iter();
+                let works = values.next().expect("the functions");
+                let listener = values.next();
                 let function_type = match &works.ty {
                     CType::List(work) => match &**work {
                         CType::Function(function_type) => Some(function_type.clone()),
@@ -2534,20 +2568,22 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 };
                 let Some(function_type) = function_type else {
                     return Err(CodegenError::new(
-                        "internal error: `measured` takes a list of functions",
+                        "internal error: this takes a list of functions",
                         span,
                     ));
                 };
                 let adapter = self.adapter(&function_type)?;
                 let info = self.type_info(&function_type.return_type)?;
-                self.call_runtime(
-                    "destrier_measured",
-                    &[
-                        works.value,
-                        adapter.as_global_value().as_pointer_value().into(),
-                        info.into(),
-                    ],
-                )?;
+                let adapter = adapter.as_global_value().as_pointer_value().into();
+                if let Some(listener) = listener {
+                    self.call_runtime(
+                        "destrier_network_serve",
+                        &[works.value, listener.value, adapter, info.into()],
+                    )?;
+                    self.release(listener.value, &listener.ty)?;
+                } else {
+                    self.call_runtime("destrier_measured", &[works.value, adapter, info.into()])?;
+                }
                 self.release(works.value, &works.ty)?;
                 unit
             }
