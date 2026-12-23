@@ -22,6 +22,7 @@
 // elements: `canvas(scene, width, height)`, its clicks sent to the page's
 // `update`.
 
+from json import parse
 from browser import Html,
     Attribute,
     Handler,
@@ -1095,11 +1096,12 @@ private fun mapped_solid<M, N>(item: Solid<M>, change: (M) -> N) -> Solid<N> {
             normals,
             places,
         )
-        Solid.Model { pose, file, color, clicked } => Solid.Model(
+        Solid.Model { pose, file, color, clicked, motion } => Solid.Model(
             pose,
             file,
             color,
             mapped_clicks(clicked, change),
+            motion,
         )
         Solid.Label { at, text, style, color, clicked } => Solid.Label(
             at,
@@ -1254,6 +1256,10 @@ class Material {
     double_sided: Bool = false
     glow: Bool = false
     casts_shadow: Bool = true
+    // An image of the small slopes of the surface, as 3D programs save them
+    // (a normal map: bluish, green for slopes facing up): the light falls on
+    // them as if they were there. It is wrapped as `texture` is, smoothly.
+    normal_map: Bytes? = none
 }
 
 // A round shape, or one with equal faces, around its center: the ones that
@@ -1304,7 +1310,13 @@ enum Solid<M> {
         normals: List<Vector> = []
         places: List<Point> = []
     }
-    Model { pose: Pose, file: Bytes, color: Color, clicked: List<Click<M>> }
+    Model {
+        pose: Pose
+        file: Bytes
+        color: Color
+        clicked: List<Click<M>>
+        motion: Motion = Motion()
+    }
     Label { at: Vector, text: String, style: TextStyle, color: Color, clicked: List<Click<M>> }
     Sun { direction: Vector, color: Color, intensity: Float }
     Lamp { at: Vector, color: Color, intensity: Float, range: Float }
@@ -1783,6 +1795,12 @@ fun sprite3d<M>(
 // meshes, their nodes' places, materials (base color, its image, how rough
 // and metallic) and normals; its colors multiplied by `color`. A file that
 // cannot be read draws nothing (and says why on standard error).
+//
+// With `seconds`, a model that has animations is as it is that long into
+// the one called `animation` (its first without a name), which starts again
+// when it ends, or stays at its end without `loops`: an app counts the
+// seconds in its state. What moves are its nodes, the skeletons its skins
+// follow and the shapes its meshes take. See `model_animations`.
 fun model<M>(
     file: Bytes,
     at: Vector = Vector(0.0, 0.0, 0.0),
@@ -1793,13 +1811,83 @@ fun model<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
+    seconds: Float? = none,
+    animation: String = "",
+    loops: Bool = true,
 ) -> Solid<M> {
     Solid.Model(
         Pose(at, rotate, scale),
         file,
         color,
         gestured(on_click, on_enter, on_leave, on_hold),
+        Motion(animation, seconds, loops),
     )
+}
+
+// How far a model is into an animation of its file.
+class Motion {
+    animation: String = ""
+    seconds: Float? = none
+    loops: Bool = true
+}
+
+// An animation of a glTF file: its name ("" when it has none), and how
+// many seconds it takes.
+class ModelAnimation {
+    name: String
+    seconds: Float
+}
+
+private class GltfFile {
+    animations: List<GltfAnimation> = []
+    accessors: List<GltfAccessor> = []
+}
+
+private class GltfAnimation {
+    name: String = ""
+    samplers: List<GltfSampler> = []
+}
+
+private class GltfSampler {
+    input: Int
+}
+
+private class GltfAccessor {
+    max: List<Float> = []
+}
+
+// The animations of a glTF file, in its order; none for a file that cannot
+// be read.
+fun model_animations(file: Bytes) -> List<ModelAnimation> {
+    // A .glb file: twelve bytes, then the length of its JSON, four bytes and
+    // the JSON itself.
+    binary = file.slice(0, 4) == "glTF".to_bytes()
+    text = if binary {
+        fun more(found: Int, at: Int) -> Int {
+            found * 256 + (file.get(at) ?? 0)
+        }
+        file.slice(20, 20 + [15, 14, 13, 12].fold(0, more))
+    } else {
+        file
+    }
+    written = match text.to_text() {
+        Failure(_) => ""
+        json => json
+    }
+    match parse<GltfFile>(written) {
+        Failure(_) => []
+        gltf => {
+            fun one(animation: GltfAnimation) -> ModelAnimation {
+                fun longest(found: Float, sampler: GltfSampler) -> Float {
+                    accessor = gltf.accessors.get(sampler.input)
+                    last = accessor? { accessor.max.first() ?? 0.0 } else { 0.0 }
+                    found.maximum(last)
+                }
+                ModelAnimation(animation.name, animation.samplers.fold(0.0, longest))
+            }
+            gltf.animations.map(one)
+        }
+    }
 }
 
 // Text in a 3D scene: its box centered on `at`, always facing the eye,
@@ -5822,10 +5910,19 @@ private fun material_list<M>(
     second_part = if physical { material.roughness ?? 0.5 } else { material.shininess }
     base = color_numbers(color) + [first_part, second_part, flags]
     picked = picked_list(pick, clicked)
-    match material.texture {
-        none => Encoded(base + [-1.0] + picked.numbers, [], picked.picks)
-        texture => Encoded(base + [first.to_float()] + picked.numbers, [texture], picked.picks)
+    images: List<Bytes> = [material.texture, material.normal_map].flat_map(one_or_none)
+    image = material.texture? { first.to_float() } else { -1.0 }
+    // (GRAPHICS_BUMPS: a million for each number of the normal map, from 1.)
+    bumps = material.normal_map? {
+        (first + images.length()).to_float() * 1000000.0
+    } else {
+        0.0
     }
+    Encoded(base + [image + bumps] + picked.numbers, images, picked.picks)
+}
+
+private fun one_or_none(image: Bytes?) -> List<Bytes> {
+    image? { [image] } else { [] }
 }
 
 // A solid's pick: `pick`, counted, when it takes clicks; -1 otherwise.
@@ -5927,9 +6024,11 @@ private fun solid_list<M>(solid: Solid<M>, first: Int, pick: Int) -> Encoded {
             placed = places.fold([places.length().to_float()], add_place)
             plain([23.0] + posed(pose)).then(body).then(plain(start + indices + turned + placed))
         }
-        Solid.Model { pose, file, color, clicked } => {
+        Solid.Model { pose, file, color, clicked, motion } => {
             head = [24.0] + posed(pose) + color_numbers(color) + [first.to_float()]
-            Encoded(head, [file]).then(picked_list(pick, clicked))
+            name = text_numbers(motion.animation)
+            moment = [motion.seconds ?? -1.0, if motion.loops { 1.0 } else { 0.0 }]
+            Encoded(head, [file]).then(picked_list(pick, clicked)).then(plain(moment + name))
         }
         Solid.Label { at, text, style, color, clicked } => {
             fonts = style_fonts(style)
@@ -6279,6 +6378,7 @@ private fun shown_material(color: Color, material: Material) -> String {
             size => " texture {shown(size.width)}x{shown(size.height)}"
         }
     }
+    bumps = material.normal_map? { " normal map" } else { "" }
     emissive = if material.emissive { " emissive" } else { "" }
     pixelated = if material.smooth { "" } else { " pixelated" }
     physical = material.metalness > 0.0 || (material.roughness? { true } else { false })
@@ -6289,7 +6389,7 @@ private fun shown_material(color: Color, material: Material) -> String {
     }
     sides = if material.double_sided { " double-sided" } else { "" }
     glow = if material.glow { " glow" } else { "" }
-    " color {color.to_hex()}{emissive}{texture}{pixelated}{surface}{sides}{glow}"
+    " color {color.to_hex()}{emissive}{texture}{bumps}{pixelated}{surface}{sides}{glow}"
 }
 
 // Text in quotes, its line breaks as "\n".
@@ -6512,13 +6612,20 @@ private fun solid_text<M>(solid: Solid<M>, indent: String) -> String {
             normals,
             ..
         } => "{indent}mesh {shown_pose(pose)} {points.length()} points {triangles.length() / 3} triangles{if smooth || normals.length() > 0 { " smooth" } else { "" }}{shown_material(color, material)}{shown_click(clicked)}\n"
-        Solid.Model { pose, file, color, clicked } => {
+        Solid.Model { pose, file, color, clicked, motion } => {
             white = color.red == 1.0 &&
                 color.green == 1.0 &&
                 color.blue == 1.0 &&
                 color.alpha == 1.0
             tint = if white { "" } else { " color {color.to_hex()}" }
-            "{indent}model {file.length()} bytes {shown_pose(pose)}{tint}{shown_click(clicked)}\n"
+            seconds = motion.seconds
+            moves = seconds? {
+                name = if motion.animation == "" { "" } else { " \"{motion.animation}\"" }
+                " animation{name} at {shown(seconds)}{if motion.loops { "" } else { " once" }}"
+            } else {
+                ""
+            }
+            "{indent}model {file.length()} bytes {shown_pose(pose)}{moves}{tint}{shown_click(clicked)}\n"
         }
         Solid.Label {
             at,

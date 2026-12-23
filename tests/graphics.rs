@@ -146,6 +146,86 @@ fn near(pixel: [u8; 4], expected: [u8; 3], slack: u8) -> bool {
     (0..3).all(|index| pixel[index].abs_diff(expected[index]) <= slack)
 }
 
+/// A model's nodes, skin and shape at a moment of its animation, and the
+/// slopes of a normal map.
+#[test]
+fn models_move_and_have_bumps() {
+    let work = work("moving");
+    for file in ["wave.glb", "bumps.png"] {
+        std::fs::copy(
+            root().join("tests/cases/run/models").join(file),
+            work.join(file),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        work.join("moving.dst"),
+        r##"from graphics import App, Camera, Light, Material, Scene, Step, Vector
+from graphics import asset, model, plane, scene, scene3d
+
+fun draw(state: Int) -> Scene<Int> {
+    file = asset("wave.glb")
+    light = Light(direction = Vector(-1.0, -1.0, -1.0))
+    scene {
+        scene3d(Camera(eye = Vector(0.0, 0.0, 10.0)), light) {
+            model(file, at = Vector(0.0, 1.8, 0.0))
+            model(file, at = Vector(0.0, -1.0, 0.0), seconds = 5.0)
+            plane(
+                at = Vector(0.0, -3.0, 0.0),
+                rotate = Vector(1.5708, 0.0, 0.0),
+                width = 4.0,
+                depth = 1.5,
+                material = Material(normal_map = asset("bumps.png")),
+            )
+        }
+    }
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(state)
+}
+
+app = App(0, draw, update)
+app.start()
+"##,
+    )
+    .unwrap();
+    let Some(image) = capture(&work, "moving.dst", 2) else {
+        return;
+    };
+    // Ten metres away, a metre is about 64 pixels, from the middle.
+    let at = |x: f64, y: f64| {
+        let scale = 300.0 / (10.0 * 25f64.to_radians().tan());
+        image.at((400.0 + x * scale) as usize, (300.0 - y * scale) as usize)
+    };
+    let red = |[r, g, b, _]: [u8; 4]| r > 80 && g < 60 && b < 60;
+    let green = |[r, g, b, _]: [u8; 4]| g > 80 && r < 60 && b < 90;
+    let blue = |[r, g, b, _]: [u8; 4]| b > 80 && r < 80 && g < 90;
+    // At rest: the strip is upright, the squares beside its foot.
+    assert!(red(at(-2.0, 1.8)) && green(at(0.0, 3.6)) && blue(at(2.0, 1.8)));
+    assert!(!blue(at(2.6, 1.8)) && !green(at(-0.8, 2.8)));
+    // One second into the animation (of two, for the third time): the red
+    // square is a metre up, the strip bent to the left, the blue square twice
+    // as large.
+    assert!(red(at(-2.0, 0.0)) && !red(at(-2.0, -1.0)), "the red square");
+    assert!(
+        green(at(-0.8, 0.0)) && !green(at(0.0, 0.9)),
+        "the green strip"
+    );
+    assert!(blue(at(2.6, -1.0)), "the blue square");
+    // The flat plane has light and dark places.
+    let mut shades: Vec<u8> = (0..200)
+        .map(|step| at(-1.9 + f64::from(step) * 0.019, -2.85)[0])
+        .collect();
+    shades.sort_unstable();
+    assert!(
+        shades[190] > shades[10].saturating_add(60),
+        "the bumps: {} to {}",
+        shades[10],
+        shades[190]
+    );
+}
+
 /// Emoji in their colors and Arabic letters, from the system's fonts (on
 /// macOS, by CoreText).
 #[test]

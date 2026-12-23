@@ -1535,7 +1535,12 @@ fn around_light(way: vec3f) -> vec3f {
     let filtered = textureSample(atlas, atlas_sampler, in.surface.xy);
     let texel = vec2i(floor(in.surface.xy * 2048.0));
     let blocky = textureLoad(atlas, clamp(texel, vec2i(0), vec2i(2047)), 0);
-    let sampled = select(filtered, blocky, in.surface.z > 2.5);
+    let bumped = in.surface.z > 9.5;
+    let sampled = select(filtered, blocky, in.surface.z > 2.5 && !bumped);
+    let across = dpdx(in.world.xyz);
+    let down = dpdy(in.world.xyz);
+    let across_image = dpdx(in.surface.xy);
+    let down_image = dpdy(in.surface.xy);
     let edge = max(fwidth(filtered.a), 0.0001) * 0.75;
     var base = in.color * mix(vec4f(1.0), sampled, min(in.surface.z, 1.0));
     if (in.surface.z > 1.5 && in.surface.z < 2.5) {
@@ -1545,7 +1550,7 @@ fn around_light(way: vec3f) -> vec3f {
         }
         base = vec4f(in.color.rgb, in.color.a * coverage);
     }
-    if (in.surface.z > 3.5 && sampled.a < 0.5) {
+    if (in.surface.z > 3.5 && !bumped && sampled.a < 0.5) {
         discard;
     }
     if (scene.eye.w < 0.5) {
@@ -1562,6 +1567,19 @@ fn around_light(way: vec3f) -> vec3f {
         var normal = normalize(in.normal.xyz);
         if (!front) {
             normal = -normal;
+        }
+        if (bumped) {
+            // Which way the image goes along the surface, from how both
+            // change between pixels.
+            let below = in.surface.xy + vec2f(0.0, in.surface.z - 10.0);
+            let slope = textureSampleLevel(atlas, atlas_sampler, below, 0.0).xyz * 2.0 - 1.0;
+            let one = cross(down, normal);
+            let other = cross(normal, across);
+            let way = sign(dot(across, one));
+            let along = (one * across_image.x + other * down_image.x) * way;
+            let up = (one * across_image.y + other * down_image.y) * -way;
+            normal = normalize(along * slope.x / max(length(along), 1e-12) +
+                up * slope.y / max(length(up), 1e-12) + normal * max(slope.z, 0.01));
         }
         let to_eye = normalize(scene.eye.xyz - in.world.xyz);
         let metalness = in.normal.w;
@@ -2116,7 +2134,12 @@ vec3 around_light(vec3 way) {
 void main() {
     vec4 smoothed = texture(atlas, v_surface.xy);
     ivec2 texel = clamp(ivec2(floor(v_surface.xy * 2048.0)), ivec2(0), ivec2(2047));
-    vec4 sampled = v_surface.z > 2.5 ? texelFetch(atlas, texel, 0) : smoothed;
+    bool bumped = v_surface.z > 9.5;
+    vec3 across = dFdx(v_world.xyz);
+    vec3 down = dFdy(v_world.xyz);
+    vec2 across_image = dFdx(v_surface.xy);
+    vec2 down_image = dFdy(v_surface.xy);
+    vec4 sampled = v_surface.z > 2.5 && !bumped ? texelFetch(atlas, texel, 0) : smoothed;
     float edge = max(fwidth(smoothed.a), 0.0001) * 0.75;
     vec4 base = v_color * mix(vec4(1.0), sampled, min(v_surface.z, 1.0));
     if (v_surface.z > 1.5 && v_surface.z < 2.5) {
@@ -2126,7 +2149,7 @@ void main() {
         }
         base = vec4(v_color.rgb, v_color.a * coverage);
     }
-    if (v_surface.z > 3.5 && sampled.a < 0.5) {
+    if (v_surface.z > 3.5 && !bumped && sampled.a < 0.5) {
         discard;
     }
     if (scene.eye.w < 0.5) {
@@ -2144,6 +2167,17 @@ void main() {
         vec3 normal = normalize(v_normal.xyz);
         if (!gl_FrontFacing) {
             normal = -normal;
+        }
+        if (bumped) {
+            vec2 below = v_surface.xy + vec2(0.0, v_surface.z - 10.0);
+            vec3 slope = textureLod(atlas, below, 0.0).xyz * 2.0 - 1.0;
+            vec3 one = cross(down, normal);
+            vec3 other = cross(normal, across);
+            float way = sign(dot(across, one));
+            vec3 along = (one * across_image.x + other * down_image.x) * way;
+            vec3 up = (one * across_image.y + other * down_image.y) * -way;
+            normal = normalize(along * slope.x / max(length(along), 1e-12) +
+                up * slope.y / max(length(up), 1e-12) + normal * max(slope.z, 0.01));
         }
         vec3 to_eye = normalize(scene.eye.xyz - v_world.xyz);
         float metalness = v_normal.w;

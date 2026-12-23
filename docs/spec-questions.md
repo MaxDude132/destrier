@@ -2571,3 +2571,10 @@ Build step 5 (the thread pool) needed these.
     - **In a text field** of a window the caret, clicks, the selection and the arrow keys follow the way a line is read.
     - **Not done:** Indic and Southeast Asian reordering where the runtime draws them, color glyphs as gradients (COLR version 1), and text cut in styled parts (`rich_text`) mixing directions across its parts.
     - **Tests:** `graphics_text_ways.dst` in `tests/cases/run`, `emoji_and_arabic_come_from_the_system` in `tests/graphics.rs`.
+
+363. **Models move, and surfaces have normal maps.** Built on 2026-12-23 after the ranked list of what was missing.
+    - **`model(..., seconds, animation, loops)`:** the app says how long the model has been in an animation, from its own state; the runtime keeps no clock, so a scene is still a value and a test can ask for any moment. Without `seconds` a model is at rest, as before.
+    - **`model_animations(file)`** lists names and lengths.
+    - **What moves:** nodes, skins (four joints a vertex) and morph targets, with steps, straight and cubic keys. Two animations are not blended.
+    - **`Material(normal_map = ...)`**, and a glTF material's own: the map is packed under the texture in the atlas, and the shader finds which way the image runs from how it changes between pixels, so no vertex grew.
+    - **Tests:** `graphics_moving_models.dst` in `tests/cases/run`, `models_move_and_have_bumps` in `tests/graphics.rs`.

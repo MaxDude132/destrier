@@ -1,0 +1,34 @@
+// A model's animations: which there are, and a scene at a moment of one.
+
+from graphics import Material, ModelAnimation, Scene, asset, box, model, model_animations, scene
+from graphics import scene3d, scene_text
+
+enum Msg {
+    Picked
+}
+
+fun wave() -> Bytes {
+    asset("models/wave.glb")
+}
+
+fun shown(each: ModelAnimation) -> String {
+    "{each.name}: {each.seconds}"
+}
+
+fun draw(seconds: Float) -> Scene<Msg> {
+    bumps = asset("models/bumps.png")
+    scene {
+        scene3d {
+            model(wave())
+            model(wave(), seconds = seconds, on_click = Msg.Picked)
+            model(wave(), seconds = seconds, animation = "jump", loops = false)
+            box(material = Material(normal_map = bumps))
+            box(material = Material(texture = bumps, normal_map = bumps))
+        }
+    }
+}
+
+print(model_animations(wave()).map(shown).join("\n"))
+print(model_animations(asset("models/toys.glb")).length())
+print(model_animations("not a model".to_bytes()).length())
+print(scene_text(draw(1.25)))

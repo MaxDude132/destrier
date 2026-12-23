@@ -624,6 +624,8 @@ In 3D, `label3d(text, at, size, color)` draws text whose box is centered on `at`
 
 `Material(specular, shininess, emissive, texture)` is how a surface takes light: `specular` is how bright its highlights are (0.2 by default, 0.0 for none) and `shininess` how small (32 by default; higher is smaller and sharper); an `emissive` solid shows its color whatever the light (a lamp's bulb); `texture` is an image wrapped onto it (each side of a box, around a sphere, across a plane), its colors multiplied by the solid's `color`. Light is computed for each pixel on the GPU (Blinn-Phong).
 
+`Material(normal_map = asset("images/bricks_normal.png"))` gives a flat surface small slopes for the light to fall on: a normal map is the bluish image that 3D programs save beside a texture, with green for the slopes that face up (as OpenGL and glTF have it). It is wrapped as `texture` is, and the two can be used together; the shape itself stays as it is, so its outline is still smooth. A model's own normal maps are drawn too.
+
 A material may also say:
 
 - **`roughness`** (0.0 for a mirror's surface, 1.0 for chalk) and **`metalness`** (1.0 for a metal): with either, the surface takes light by them instead of `specular` and `shininess`, as other 3D tools do. They look best with `tone = Tone.Filmic` (see [Fog and tone](#fog-and-tone)).
@@ -718,7 +720,7 @@ fun forest(seconds: Float) -> Scene<Msg> {
 
 ### Models
 
-`model(asset("models/ship.glb"))` draws a glTF 2.0 model: a binary `.glb` file, or a `.gltf` file whose buffers and images are inside it as `data:` URIs (a `.gltf` with files beside it cannot be read: export it as `.glb`). It draws the model's default scene, each node at its place, each mesh's triangles with its normals (lit flat where it has none), its material's base color and base color image, and how smooth and metallic it is, approached with specular and shininess; double-sided materials are drawn from both sides, and unlit ones (`KHR_materials_unlit`) as emissive. `color` multiplies its colors. Not drawn yet: animations, skins, morph targets, cameras and lights from the file, textures that repeat (their places beyond the image are held at its edge), and the other PBR maps (normal, occlusion, emissive). A file that cannot be read draws nothing and says why on standard error, once.
+`model(asset("models/ship.glb"))` draws a glTF 2.0 model: a binary `.glb` file, or a `.gltf` file whose buffers and images are inside it as `data:` URIs (a `.gltf` with files beside it cannot be read: export it as `.glb`). It draws the model's default scene, each node at its place, each mesh's triangles with its normals (lit flat where it has none), its material's base color and base color image, and how smooth and metallic it is, approached with specular and shininess; double-sided materials are drawn from both sides, and unlit ones (`KHR_materials_unlit`) as emissive. `color` multiplies its colors. Its normal maps, skins and morph targets are drawn too. Not drawn yet: cameras and lights from the file, textures that repeat (their places beyond the image are held at its edge), and the other PBR maps (occlusion, emissive). A file that cannot be read draws nothing and says why on standard error, once.
 
 ```destrier
 from graphics import Scene, Vector, Camera, Color, scene, scene3d, plane, model, asset, scene_text
@@ -748,6 +750,48 @@ scene #000000
 ```
 
 A model is read once, the first time it is drawn, and kept; its images go into the atlas like other images.
+
+A model with animations stands as its file has it until it is given `seconds`: how long it has been in its animation. An app counts them in its state, from its frames, so a model is where the state says, in a test as in a window. `animation` is the animation's name (the file's first one without it), and `loops = false` stops it at its end instead of starting it again. `model_animations(file)` lists a file's animations, each with its `name` and how many `seconds` it takes.
+
+```destrier check
+from graphics import App, Scene, Step, asset, model, scene, scene3d
+
+enum Msg {
+    Frame { seconds: Float }
+    Jumped
+}
+
+class Fox {
+    seconds: Float = 0.0
+    // When it last jumped.
+    jumped: Float? = none
+}
+
+fun draw(fox: Fox) -> Scene<Msg> {
+    file = asset("models/toys.glb")
+    jumped = fox.jumped
+    scene {
+        scene3d {
+            jumped? {
+                model(file, animation = "jump", seconds = fox.seconds - jumped, loops = false)
+            } else {
+                model(file, animation = "walk", seconds = fox.seconds, on_click = Msg.Jumped)
+            }
+        }
+    }
+}
+
+fun update(fox: Fox, msg: Msg) -> Step<Fox, Msg> {
+    match msg {
+        Msg.Frame { seconds } => Step(Fox(fox.seconds + seconds, fox.jumped))
+        Msg.Jumped => Step(Fox(fox.seconds, fox.seconds))
+    }
+}
+
+app = App(Fox(), draw, update, on_frame = Msg.Frame)
+```
+
+A moving model is computed again for each moment it is drawn at, on the processor: some tens of characters of a few thousand triangles each are fine, a crowd is not.
 
 ## Drawings among widgets
 

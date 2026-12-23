@@ -248,5 +248,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Route answers are compressed by `compress()`, middleware the program chooses | 2026-12-23 | [item 360](spec-questions.md#item-360) |
 | Dates, tabs and progress bars are widgets of `ui`; charts are a module of widgets, `charts` | 2026-12-23 | [item 361](spec-questions.md#item-361) |
 | Drawn text has emoji and right-to-left scripts, with characters its font lacks from the system | 2026-12-23 | [item 362](spec-questions.md#item-362) |
+| 3D models are drawn at a moment of their animations, given by the app; `Material(normal_map = ...)` | 2026-12-23 | [item 363](spec-questions.md#item-363) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

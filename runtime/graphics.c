@@ -115,7 +115,8 @@ enum {
     GRAPHICS_MESH = 23,       // pose material smooth count points(3 * count) triangles
                               // indices(3 * triangles) count normals(3 * count) count
                               // places(2 * count)
-    GRAPHICS_MODEL = 24,      // pose tint(4) file pick
+    GRAPHICS_MODEL = 24,      // pose tint(4) file pick seconds (below 0: at rest) loops count
+                              // bytes(count): its animation's name
     GRAPHICS_LABEL = 25,      // at(3) color(4) font size align line_height crisp pick count
                               // bytes(count)
     GRAPHICS_SHAPE = 26,      // pose material kind numbers(3): see GRAPHICS_SHAPE_CYLINDER...
@@ -263,6 +264,7 @@ typedef struct GraphicsImage {
     uint64_t swapped;             // a hash of the colors swapped in it; 0 for none
     int32_t x, y, width, height;  // in the atlas; width 0 when it cannot be read
     bool clear;                   // some of its pixels are see-through
+    int32_t below;  // how far under it in the atlas its normal map is, as large; 0 for none
 } GraphicsImage;
 
 static struct {
@@ -851,6 +853,126 @@ static const GraphicsImage *graphics_atlas_image(const String *bytes) {
     return graphics_atlas_image_swapped(bytes, NULL, 0);
 }
 
+// `bytes`' image (white without one) in the atlas with the normal map
+// `bumps` under it, both as large as the larger, the map's slopes times
+// `scale`.
+static const GraphicsImage *graphics_atlas_bumped(const String *bytes, const String *bumps,
+                                                  double scale) {
+    static const GraphicsImage nothing = {0};
+    uint64_t sample = graphics_sample(bumps);
+    // What is over it tells it apart from the map on its own.
+    double about[2] = {scale, bytes != NULL ? (double)bytes->length : -1.0};
+    uint64_t over = 0x9e3779b97f4a7c15u;
+    for (int index = 0; index < 2; index++) {
+        uint64_t bits;
+        memcpy(&bits, &about[index], sizeof bits);
+        over = (over ^ bits) * 1099511628211u;
+    }
+    over = (over ^ (bytes != NULL ? graphics_sample(bytes) : 0)) * 1099511628211u;
+    for (size_t index = 0; index < graphics_atlas.count; index++) {
+        const GraphicsImage *image = &graphics_atlas.images[index];
+        if (image->length == bumps->length && image->sample == sample && image->swapped == over &&
+            (image->bytes == bumps ||
+             memcmp(image->bytes->bytes, bumps->bytes, (size_t)bumps->length) == 0)) {
+            return image;
+        }
+    }
+    int size[2][2] = {{0, 0}, {0, 0}}, channels = 0;
+    unsigned char *from[2] = {NULL, NULL};
+    if (bytes != NULL && bytes->length < INT32_MAX) {
+        from[0] = stbi_load_from_memory((const unsigned char *)bytes->bytes, (int)bytes->length,
+                                        &size[0][0], &size[0][1], &channels, 4);
+    }
+    if (bumps->length < INT32_MAX) {
+        from[1] = stbi_load_from_memory((const unsigned char *)bumps->bytes, (int)bumps->length,
+                                        &size[1][0], &size[1][1], &channels, 4);
+    }
+    if (from[1] == NULL || (bytes != NULL && from[0] == NULL)) {
+        fprintf(stderr, "graphics: an image is not a PNG or JPEG file it can read\n");
+        stbi_image_free(from[0]);
+        stbi_image_free(from[1]);
+        return &nothing;
+    }
+    int32_t width = size[0][0] > size[1][0] ? size[0][0] : size[1][0];
+    int32_t height = size[0][1] > size[1][1] ? size[0][1] : size[1][1];
+    // Both fit in half the atlas.
+    while (width > GRAPHICS_ATLAS / 2 || height * 2 + 2 > GRAPHICS_ATLAS / 2) {
+        width = (width + 1) / 2;
+        height = (height + 1) / 2;
+    }
+    // Two rows between them, the edge of each again, for smoothing.
+    int32_t below = height + 2, rows = 2 * height + 2;
+    unsigned char *pixels = malloc((size_t)width * rows * 4);
+    bool clear = false;
+    for (int32_t row = 0; row < rows; row++) {
+        int which = row > height ? 1 : 0;
+        int32_t own = which == 0 ? (row < height ? row : height - 1) : (row < below ? 0 : row - below);
+        for (int32_t column = 0; column < width; column++) {
+            unsigned char *out = pixels + ((size_t)row * width + column) * 4;
+            if (from[which] == NULL) {
+                memset(out, 255, 4);
+                continue;
+            }
+            // The mean of the pixels it covers.
+            int64_t left = (int64_t)column * size[which][0] / width;
+            int64_t right = ((int64_t)column + 1) * size[which][0] / width;
+            int64_t top = (int64_t)own * size[which][1] / height;
+            int64_t bottom = ((int64_t)own + 1) * size[which][1] / height;
+            int64_t sum[4] = {0, 0, 0, 0}, count = 0;
+            for (int64_t y = top; y < (bottom > top ? bottom : top + 1); y++) {
+                for (int64_t x = left; x < (right > left ? right : left + 1); x++, count++) {
+                    for (int channel = 0; channel < 4; channel++) {
+                        sum[channel] += from[which][(y * size[which][0] + x) * 4 + channel];
+                    }
+                }
+            }
+            for (int channel = 0; channel < 4; channel++) {
+                double value = (double)sum[channel] / (double)count;
+                if (which == 1 && channel < 2) {
+                    value = fmin(fmax((value - 127.5) * scale + 127.5, 0), 255);
+                }
+                out[channel] = (unsigned char)(value + 0.5);
+            }
+            clear = clear || (which == 0 && out[3] < 255);
+        }
+    }
+    stbi_image_free(from[0]);
+    stbi_image_free(from[1]);
+    if (graphics_atlas.pixels == NULL) {
+        graphics_atlas.pixels = calloc((size_t)GRAPHICS_ATLAS * GRAPHICS_ATLAS, 4);
+    }
+    int32_t x = 0, y = 0;
+    if (!graphics_atlas_place(width, rows, &x, &y)) {
+        graphics_atlas_clear();
+        if (!graphics_atlas_place(width, rows, &x, &y)) {
+            free(pixels);
+            return &nothing;
+        }
+    }
+    graphics_atlas_copy(pixels, width, rows, x, y);
+    free(pixels);
+    if (graphics_atlas.count == graphics_atlas.capacity) {
+        graphics_atlas.capacity = graphics_atlas.capacity == 0 ? 16 : graphics_atlas.capacity * 2;
+        graphics_atlas.images = realloc(graphics_atlas.images,
+                                        graphics_atlas.capacity * sizeof *graphics_atlas.images);
+    }
+    destrier_retain((void *)bumps);
+    GraphicsImage *image = &graphics_atlas.images[graphics_atlas.count++];
+    *image = (GraphicsImage){
+        .bytes = bumps,
+        .length = bumps->length,
+        .sample = sample,
+        .swapped = over,
+        .x = x,
+        .y = y,
+        .width = width,
+        .height = height,
+        .clear = clear,
+        .below = below,
+    };
+    return image;
+}
+
 // The frame's image at `index` (a number of the draw list), with `count`
 // color swaps, or NULL.
 static const GraphicsImage *graphics_frame_image_swapped(double index, const double *swaps,
@@ -866,6 +988,26 @@ static const GraphicsImage *graphics_frame_image_swapped(double index, const dou
 
 static const GraphicsImage *graphics_frame_image(double index) {
     return graphics_frame_image_swapped(index, NULL, 0);
+}
+
+// A material's image: its number, and, a million for each, one more than
+// that of its normal map.
+#define GRAPHICS_BUMPS 1000000.0
+
+static const GraphicsImage *graphics_material_image(double number) {
+    if (number < GRAPHICS_BUMPS - 1.0 || graphics_no_images || graphics_images_list == NULL) {
+        return graphics_frame_image(number);
+    }
+    double bumps = floor((number + 1.0) / GRAPHICS_BUMPS) - 1.0;
+    double image = number - (bumps + 1.0) * GRAPHICS_BUMPS;
+    double count = (double)graphics_images_list->length;
+    if (bumps >= count || image >= count) {
+        return NULL;
+    }
+    String **items = (String **)graphics_images_list->data;
+    const GraphicsImage *both = graphics_atlas_bumped(
+        image >= 0 ? items[(int64_t)image] : NULL, items[(int64_t)bumps], 1.0);
+    return both->width > 0 ? both : NULL;
 }
 
 // ----- 2D --------------------------------------------------------------------------
@@ -1568,7 +1710,7 @@ static GraphicsMaterial graphics_material(GraphicsFrame *frame, const double *va
                      : flags & GRAPHICS_PHYSICAL ? 2.0
                                                   : 0.0) +
                     (flags & GRAPHICS_GLOW ? 4.0 : 0.0),
-        .image = graphics_frame_image(values[7]),
+        .image = graphics_material_image(values[7]),
         .smooth = !(flags & GRAPHICS_PIXELATED),
         .two_sided = (flags & GRAPHICS_TWO_SIDED) != 0,
         .glow = (flags & GRAPHICS_GLOW) != 0,
@@ -1748,6 +1890,9 @@ static void graphics_corners(GraphicsScene3 *scene, const double model[16],
         across = (float)image->width / GRAPHICS_ATLAS;
         down = (float)image->height / GRAPHICS_ATLAS;
         textured = material->smooth ? 1.0f : 3.0f;
+        if (image->below > 0) {
+            textured = 10.0f + (float)image->below / GRAPHICS_ATLAS;
+        }
     }
     if (scene->frame->picking && material->two_sided) {
         textured = GRAPHICS_PICK_TWO_SIDED;
@@ -2518,6 +2663,18 @@ typedef struct GraphicsModelPart {
     double color[4];
     double specular, shininess, emissive;
     String *texture;  // the base color image's bytes, or NULL
+    String *bumps;    // the normal map's, or NULL
+    double bumps_scale;
+    // What the corners are made of, kept when the model moves: its vertices
+    // as they are in the file (as corners), the one each corner is, how far
+    // each shape it can take moves them (a position and a normal, 6
+    // floats), and the four joints each follows, and how much.
+    const cgltf_node *node;
+    float *vertices, *shapes, *weights;
+    uint32_t *taken;
+    uint16_t *joints;
+    size_t vertex_count, taken_count, shape_count;
+    bool two_sided, flat;
 } GraphicsModelPart;
 
 // A model read from a glTF file (binary .glb, or .gltf with its buffers in
@@ -2528,6 +2685,13 @@ typedef struct GraphicsModel {
     uint64_t sample;
     GraphicsModelPart *parts;
     size_t part_count;
+    // Of a model with animations: the file, its nodes as they stand at rest,
+    // and the moment its corners are at (-1 for at rest).
+    cgltf_data *data;
+    cgltf_node *rest;
+    cgltf_float **rest_weights;
+    int64_t animation;
+    double moment;
 } GraphicsModel;
 
 static struct {
@@ -2569,156 +2733,437 @@ static String *graphics_model_image(const cgltf_image *image) {
     return NULL;
 }
 
-// A node's triangles, through its matrix in the model, added to `model`'s
-// parts; then its children's.
+// Reads the triangles of `node`, then of its children, into `model`'s parts,
+// as they are in the file.
 static void graphics_model_node(GraphicsModel *model, const cgltf_node *node) {
-    if (node->mesh != NULL) {
-        cgltf_float matrix[16];
-        cgltf_node_transform_world(node, matrix);
-        // Normals go through the cofactors of the matrix (its inverse,
-        // transposed, times its determinant); a mirroring matrix turns the
-        // triangles over, so their corners are taken the other way round.
-        const float *m = matrix;
-        double cofactor[9];
-        for (int row = 0; row < 3; row++) {
-            for (int column = 0; column < 3; column++) {
-                // m by columns: row r, column c is m[4 c + r].
-#define GRAPHICS_AT(r, c) ((double)m[4 * ((c) % 3) + (r) % 3])
-                cofactor[3 * row + column] =
-                    GRAPHICS_AT(row + 1, column + 1) * GRAPHICS_AT(row + 2, column + 2) -
-                    GRAPHICS_AT(row + 1, column + 2) * GRAPHICS_AT(row + 2, column + 1);
+    for (cgltf_size index = 0; node->mesh != NULL && index < node->mesh->primitives_count;
+         index++) {
+        const cgltf_primitive *primitive = &node->mesh->primitives[index];
+        if (primitive->type != cgltf_primitive_type_triangles) {
+            continue;
+        }
+        const cgltf_accessor *positions = NULL, *normals = NULL, *surfaces = NULL;
+        const cgltf_accessor *joints = NULL, *weights = NULL;
+        for (cgltf_size at = 0; at < primitive->attributes_count; at++) {
+            const cgltf_attribute *attribute = &primitive->attributes[at];
+            if (attribute->type == cgltf_attribute_type_position) {
+                positions = attribute->data;
+            } else if (attribute->type == cgltf_attribute_type_normal) {
+                normals = attribute->data;
+            } else if (attribute->index != 0) {
+                // Other sets than the first are not used.
+            } else if (attribute->type == cgltf_attribute_type_texcoord) {
+                surfaces = attribute->data;
+            } else if (attribute->type == cgltf_attribute_type_joints) {
+                joints = attribute->data;
+            } else if (attribute->type == cgltf_attribute_type_weights) {
+                weights = attribute->data;
             }
         }
-        double determinant = GRAPHICS_AT(0, 0) * cofactor[0] + GRAPHICS_AT(0, 1) * cofactor[1] +
-                             GRAPHICS_AT(0, 2) * cofactor[2];
-#undef GRAPHICS_AT
-        bool mirrored = determinant < 0;
-        for (cgltf_size index = 0; index < node->mesh->primitives_count; index++) {
-            const cgltf_primitive *primitive = &node->mesh->primitives[index];
-            if (primitive->type != cgltf_primitive_type_triangles) {
-                continue;
-            }
-            const cgltf_accessor *positions = NULL, *normals = NULL, *surfaces = NULL;
-            for (cgltf_size at = 0; at < primitive->attributes_count; at++) {
-                const cgltf_attribute *attribute = &primitive->attributes[at];
-                if (attribute->type == cgltf_attribute_type_position) {
-                    positions = attribute->data;
-                } else if (attribute->type == cgltf_attribute_type_normal) {
-                    normals = attribute->data;
-                } else if (attribute->type == cgltf_attribute_type_texcoord &&
-                           attribute->index == 0) {
-                    surfaces = attribute->data;
-                }
-            }
-            if (positions == NULL) {
-                continue;
-            }
-            cgltf_size count = primitive->indices != NULL ? primitive->indices->count
-                                                          : positions->count;
-            count -= count % 3;
-            GraphicsModelPart part = {
-                .corners = malloc((count > 0 ? count : 1) * 8 * sizeof(float)),
-                .count = 0,
-                .color = {1, 1, 1, 1},
-                .specular = 0.2,
-                .shininess = 32.0,
-            };
-            const cgltf_material *material = primitive->material;
-            if (material != NULL) {
-                const cgltf_pbr_metallic_roughness *pbr = &material->pbr_metallic_roughness;
-                if (material->has_pbr_metallic_roughness) {
-                    for (int at = 0; at < 4; at++) {
-                        part.color[at] = pbr->base_color_factor[at];
-                    }
-                    // Smoother surfaces shine more, in smaller highlights.
-                    double smooth = 1.0 - pbr->roughness_factor;
-                    part.specular = 0.04 + 0.6 * smooth * smooth;
-                    part.shininess = 2.0 + 126.0 * smooth * smooth;
-                    if (pbr->base_color_texture.texture != NULL) {
-                        part.texture = graphics_model_image(pbr->base_color_texture.texture->image);
-                    }
-                }
-                if (material->unlit) {
-                    part.emissive = 1.0;
-                }
-            }
-            for (cgltf_size corner = 0; corner < count; corner++) {
-                // Mirrored: corners 1 and 2 of each triangle swap places.
-                cgltf_size within = corner % 3;
-                cgltf_size taken = mirrored && within > 0 ? corner - within + (3 - within) : corner;
-                cgltf_size vertex = primitive->indices != NULL
-                                        ? cgltf_accessor_read_index(primitive->indices, taken)
-                                        : taken;
-                float *out = part.corners + part.count * 8;
-                cgltf_float position[3] = {0, 0, 0}, normal[3] = {0, 0, 0}, uv[2] = {0, 0};
-                cgltf_accessor_read_float(positions, vertex, position, 3);
-                for (int row = 0; row < 3; row++) {
-                    out[row] = m[row] * position[0] + m[4 + row] * position[1] +
-                               m[8 + row] * position[2] + m[12 + row];
-                }
-                if (normals != NULL) {
-                    cgltf_accessor_read_float(normals, vertex, normal, 3);
-                    double turned[3];
-                    for (int row = 0; row < 3; row++) {
-                        turned[row] = cofactor[3 * row] * normal[0] +
-                                      cofactor[3 * row + 1] * normal[1] +
-                                      cofactor[3 * row + 2] * normal[2];
-                    }
-                    graphics_normalize(turned);
-                    for (int row = 0; row < 3; row++) {
-                        out[3 + row] = (float)turned[row];
-                    }
-                } else {
-                    out[3] = out[4] = out[5] = 0.0f;  // filled in below
-                }
-                if (surfaces != NULL) {
-                    cgltf_accessor_read_float(surfaces, vertex, uv, 2);
-                }
-                // The atlas cannot repeat an image: places outside it are
-                // held at its edge.
-                out[6] = uv[0] < 0 ? 0.0f : uv[0] > 1 ? 1.0f : uv[0];
-                out[7] = uv[1] < 0 ? 0.0f : uv[1] > 1 ? 1.0f : uv[1];
-                part.count++;
-            }
-            if (normals == NULL) {
-                // Flat: each triangle's own normal.
-                for (size_t first = 0; first + 2 < part.count; first += 3) {
-                    float *a = part.corners + first * 8, *b = a + 8, *c = b + 8;
-                    double one[3], two[3], normal_of[3];
-                    for (int axis = 0; axis < 3; axis++) {
-                        one[axis] = b[axis] - a[axis];
-                        two[axis] = c[axis] - a[axis];
-                    }
-                    graphics_cross(one, two, normal_of);
-                    graphics_normalize(normal_of);
-                    for (int corner = 0; corner < 3; corner++) {
-                        for (int axis = 0; axis < 3; axis++) {
-                            a[corner * 8 + 3 + axis] = (float)normal_of[axis];
-                        }
-                    }
-                }
-            }
-            if (material != NULL && material->double_sided && part.count > 0) {
-                // Seen from both sides: each triangle again, turned over.
-                part.corners = realloc(part.corners, part.count * 2 * 8 * sizeof(float));
-                for (size_t first = 0; first + 2 < part.count; first += 3) {
-                    for (int corner = 0; corner < 3; corner++) {
-                        const float *from = part.corners + (first + (3 - corner) % 3) * 8;
-                        float *to = part.corners + (part.count + first + corner) * 8;
-                        memcpy(to, from, 8 * sizeof(float));
-                        for (int axis = 3; axis < 6; axis++) {
-                            to[axis] = -to[axis];
-                        }
-                    }
-                }
-                part.count *= 2;
-            }
-            model->parts = realloc(model->parts, (model->part_count + 1) * sizeof *model->parts);
-            model->parts[model->part_count++] = part;
+        if (positions == NULL) {
+            continue;
         }
+        size_t vertices = positions->count;
+        cgltf_size count =
+            primitive->indices != NULL ? primitive->indices->count : positions->count;
+        count -= count % 3;
+        GraphicsModelPart part = {
+            .color = {1, 1, 1, 1},
+            .specular = 0.2,
+            .shininess = 32.0,
+            .bumps_scale = 1.0,
+            .node = node,
+            .vertices = calloc(vertices + 1, 8 * sizeof(float)),
+            .taken = malloc((count + 1) * sizeof(uint32_t)),
+            .vertex_count = vertices,
+            .taken_count = count,
+            .shape_count = primitive->targets_count,
+            .flat = normals == NULL,
+        };
+        const cgltf_material *material = primitive->material;
+        if (material != NULL) {
+            const cgltf_pbr_metallic_roughness *pbr = &material->pbr_metallic_roughness;
+            if (material->has_pbr_metallic_roughness) {
+                for (int at = 0; at < 4; at++) {
+                    part.color[at] = pbr->base_color_factor[at];
+                }
+                // Smoother surfaces shine more, in smaller highlights.
+                double smooth = 1.0 - pbr->roughness_factor;
+                part.specular = 0.04 + 0.6 * smooth * smooth;
+                part.shininess = 2.0 + 126.0 * smooth * smooth;
+                if (pbr->base_color_texture.texture != NULL) {
+                    part.texture = graphics_model_image(pbr->base_color_texture.texture->image);
+                }
+            }
+            if (material->normal_texture.texture != NULL) {
+                part.bumps = graphics_model_image(material->normal_texture.texture->image);
+                part.bumps_scale = material->normal_texture.scale;
+            }
+            if (material->unlit) {
+                part.emissive = 1.0;
+            }
+            part.two_sided = material->double_sided;
+        }
+        for (size_t vertex = 0; vertex < vertices; vertex++) {
+            float *out = part.vertices + vertex * 8;
+            cgltf_accessor_read_float(positions, vertex, out, 3);
+            if (normals != NULL) {
+                cgltf_accessor_read_float(normals, vertex, out + 3, 3);
+            }
+            cgltf_float uv[2] = {0, 0};
+            if (surfaces != NULL) {
+                cgltf_accessor_read_float(surfaces, vertex, uv, 2);
+            }
+            // The atlas cannot repeat an image: places outside it are held
+            // at its edge.
+            out[6] = uv[0] < 0 ? 0.0f : uv[0] > 1 ? 1.0f : uv[0];
+            out[7] = uv[1] < 0 ? 0.0f : uv[1] > 1 ? 1.0f : uv[1];
+        }
+        for (size_t corner = 0; corner < count; corner++) {
+            size_t vertex = primitive->indices != NULL
+                                ? cgltf_accessor_read_index(primitive->indices, corner)
+                                : corner;
+            part.taken[corner] = (uint32_t)(vertex < vertices ? vertex : 0);
+        }
+        if (part.shape_count > 0) {
+            part.shapes = calloc(part.shape_count * vertices + 1, 6 * sizeof(float));
+            for (size_t shape = 0; shape < part.shape_count; shape++) {
+                const cgltf_morph_target *target = &primitive->targets[shape];
+                for (cgltf_size at = 0; at < target->attributes_count; at++) {
+                    const cgltf_attribute *moved = &target->attributes[at];
+                    int place = moved->type == cgltf_attribute_type_position ? 0
+                                : moved->type == cgltf_attribute_type_normal ? 3
+                                                                             : -1;
+                    for (size_t vertex = 0; place >= 0 && vertex < vertices; vertex++) {
+                        cgltf_accessor_read_float(
+                            moved->data, vertex,
+                            part.shapes + (shape * vertices + vertex) * 6 + place, 3);
+                    }
+                }
+            }
+        }
+        if (node->skin != NULL && joints != NULL && weights != NULL) {
+            part.joints = calloc(vertices + 1, 4 * sizeof *part.joints);
+            part.weights = calloc(vertices + 1, 4 * sizeof *part.weights);
+            for (size_t vertex = 0; vertex < vertices; vertex++) {
+                cgltf_uint four[4] = {0, 0, 0, 0};
+                float *much = part.weights + vertex * 4;
+                cgltf_accessor_read_uint(joints, vertex, four, 4);
+                cgltf_accessor_read_float(weights, vertex, much, 4);
+                float all = much[0] + much[1] + much[2] + much[3];
+                for (int at = 0; at < 4; at++) {
+                    part.joints[vertex * 4 + at] =
+                        (uint16_t)(four[at] < node->skin->joints_count ? four[at] : 0);
+                    much[at] = all > 0 ? much[at] / all : at == 0 ? 1.0f : 0.0f;
+                }
+            }
+        }
+        part.corners = malloc((count * (part.two_sided ? 2 : 1) + 1) * 8 * sizeof(float));
+        model->parts = realloc(model->parts, (model->part_count + 1) * sizeof *model->parts);
+        model->parts[model->part_count++] = part;
     }
     for (cgltf_size index = 0; index < node->children_count; index++) {
         graphics_model_node(model, node->children[index]);
+    }
+}
+
+// The cofactors of a matrix's turn (its inverse, transposed, times its
+// determinant), which normals go through, and the determinant, below 0 for
+// a matrix that mirrors.
+static double graphics_model_cofactor(const float *m, double cofactor[9]) {
+#define GRAPHICS_AT(r, c) ((double)m[4 * ((c) % 3) + (r) % 3])
+    for (int row = 0; row < 3; row++) {
+        for (int column = 0; column < 3; column++) {
+            // m by columns: row r, column c is m[4 c + r].
+            cofactor[3 * row + column] =
+                GRAPHICS_AT(row + 1, column + 1) * GRAPHICS_AT(row + 2, column + 2) -
+                GRAPHICS_AT(row + 1, column + 2) * GRAPHICS_AT(row + 2, column + 1);
+        }
+    }
+    return GRAPHICS_AT(0, 0) * cofactor[0] + GRAPHICS_AT(0, 1) * cofactor[1] +
+           GRAPHICS_AT(0, 2) * cofactor[2];
+#undef GRAPHICS_AT
+}
+
+// Makes a part's corners from its vertices, with its node (or the joints
+// they follow) and its shapes as they are now.
+static void graphics_model_pose(GraphicsModelPart *part) {
+    const cgltf_node *node = part->node;
+    cgltf_float whole[16];
+    cgltf_node_transform_world(node, whole);
+    double cofactor[9];
+    bool mirrored = graphics_model_cofactor(whole, cofactor) < 0;
+    float *joints = NULL;
+    if (part->joints != NULL) {
+        // Where each joint takes what follows it, from where it was bound.
+        const cgltf_skin *skin = node->skin;
+        joints = malloc((skin->joints_count + 1) * 16 * sizeof *joints);
+        for (cgltf_size joint = 0; joint < skin->joints_count; joint++) {
+            cgltf_float place[16], bound[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+            cgltf_node_transform_world(skin->joints[joint], place);
+            if (skin->inverse_bind_matrices != NULL) {
+                cgltf_accessor_read_float(skin->inverse_bind_matrices, joint, bound, 16);
+            }
+            for (int column = 0; column < 4; column++) {
+                for (int row = 0; row < 4; row++) {
+                    float sum = 0;
+                    for (int at = 0; at < 4; at++) {
+                        sum += place[4 * at + row] * bound[4 * column + at];
+                    }
+                    joints[joint * 16 + 4 * column + row] = sum;
+                }
+            }
+        }
+        mirrored = false;
+    }
+    const cgltf_float *shares = node->weights_count > 0 ? node->weights : node->mesh->weights;
+    size_t share_count = node->weights_count > 0 ? node->weights_count : node->mesh->weights_count;
+    float *placed = malloc((part->vertex_count + 1) * 8 * sizeof *placed);
+    for (size_t vertex = 0; vertex < part->vertex_count; vertex++) {
+        const float *from = part->vertices + vertex * 8;
+        float *out = placed + vertex * 8;
+        float point[6];
+        memcpy(point, from, sizeof point);
+        for (size_t shape = 0; shape < part->shape_count && shape < share_count; shape++) {
+            const float *moved = part->shapes + (shape * part->vertex_count + vertex) * 6;
+            for (int at = 0; shares[shape] != 0 && at < 6; at++) {
+                point[at] += shares[shape] * moved[at];
+            }
+        }
+        float mixed[16];
+        const float *m = whole;
+        if (joints != NULL) {
+            memset(mixed, 0, sizeof mixed);
+            for (int each = 0; each < 4; each++) {
+                float much = part->weights[vertex * 4 + each];
+                const float *joint = joints + (size_t)part->joints[vertex * 4 + each] * 16;
+                for (int at = 0; much > 0 && at < 16; at++) {
+                    mixed[at] += much * joint[at];
+                }
+            }
+            m = mixed;
+            graphics_model_cofactor(m, cofactor);
+        }
+        double turned[3];
+        for (int row = 0; row < 3; row++) {
+            out[row] = m[row] * point[0] + m[4 + row] * point[1] + m[8 + row] * point[2] +
+                       m[12 + row];
+            turned[row] = cofactor[3 * row] * point[3] + cofactor[3 * row + 1] * point[4] +
+                          cofactor[3 * row + 2] * point[5];
+        }
+        if (!part->flat) {
+            graphics_normalize(turned);
+        }
+        for (int row = 0; row < 3; row++) {
+            out[3 + row] = (float)turned[row];
+        }
+        out[6] = from[6];
+        out[7] = from[7];
+    }
+    // A mirroring matrix turns the triangles over: corners 1 and 2 of each
+    // swap places.
+    for (size_t corner = 0; corner < part->taken_count; corner++) {
+        size_t within = corner % 3;
+        size_t taken = mirrored && within > 0 ? corner - within + (3 - within) : corner;
+        memcpy(part->corners + corner * 8, placed + (size_t)part->taken[taken] * 8,
+               8 * sizeof(float));
+    }
+    part->count = part->taken_count;
+    free(placed);
+    free(joints);
+    // Without normals: each triangle's own.
+    for (size_t first = 0; part->flat && first + 2 < part->count; first += 3) {
+        float *a = part->corners + first * 8, *b = a + 8, *c = b + 8;
+        double one[3], two[3], normal_of[3];
+        for (int axis = 0; axis < 3; axis++) {
+            one[axis] = b[axis] - a[axis];
+            two[axis] = c[axis] - a[axis];
+        }
+        graphics_cross(one, two, normal_of);
+        graphics_normalize(normal_of);
+        for (int corner = 0; corner < 3; corner++) {
+            for (int axis = 0; axis < 3; axis++) {
+                a[corner * 8 + 3 + axis] = (float)normal_of[axis];
+            }
+        }
+    }
+    // Seen from both sides: each triangle again, turned over.
+    if (part->two_sided) {
+        for (size_t first = 0; first + 2 < part->count; first += 3) {
+            for (int corner = 0; corner < 3; corner++) {
+                const float *from = part->corners + (first + (3 - corner) % 3) * 8;
+                float *to = part->corners + (part->count + first + corner) * 8;
+                memcpy(to, from, 8 * sizeof(float));
+                for (int axis = 3; axis < 6; axis++) {
+                    to[axis] = -to[axis];
+                }
+            }
+        }
+        part->count *= 2;
+    }
+}
+
+// Reads `size` numbers of a sampler at its key `key` (0 the value, -1 and 1
+// the tangents of a cubic one).
+static void graphics_key_read(const cgltf_animation_sampler *sampler, size_t key, int which,
+                              size_t size, float *into) {
+    size_t at = sampler->interpolation == cgltf_interpolation_type_cubic_spline
+                    ? key * 3 + (size_t)(1 + which)
+                    : key;
+    if (sampler->output->type == cgltf_type_scalar) {
+        // The shares of a mesh's shapes: one number after another.
+        for (size_t each = 0; each < size; each++) {
+            into[each] = 0;
+            cgltf_accessor_read_float(sampler->output, at * size + each, into + each, 1);
+        }
+    } else {
+        cgltf_accessor_read_float(sampler->output, at, into, size);
+    }
+}
+
+// The `size` numbers of `sampler` at `moment`, in `into`.
+static void graphics_sampled(const cgltf_animation_sampler *sampler, double moment, size_t size,
+                             bool turns, float *into) {
+    size_t keys = sampler->input->count, low = 0, high = keys;
+    if (keys == 0) {
+        return;
+    }
+    // The last key not after the moment.
+    while (low + 1 < high) {
+        size_t middle = (low + high) / 2;
+        float time = 0;
+        cgltf_accessor_read_float(sampler->input, middle, &time, 1);
+        if (time <= moment) low = middle; else high = middle;
+    }
+    float before = 0, after = 0;
+    cgltf_accessor_read_float(sampler->input, low, &before, 1);
+    graphics_key_read(sampler, low, 0, size, into);
+    if (low + 1 >= keys || moment <= before ||
+        sampler->interpolation == cgltf_interpolation_type_step) {
+        return;
+    }
+    cgltf_accessor_read_float(sampler->input, low + 1, &after, 1);
+    float span = after - before, part = span > 0 ? (float)((moment - before) / span) : 1.0f;
+    float *next = malloc(size * 3 * sizeof *next), *leaving = next + size, *coming = leaving + size;
+    graphics_key_read(sampler, low + 1, 0, size, next);
+    if (sampler->interpolation == cgltf_interpolation_type_cubic_spline) {
+        graphics_key_read(sampler, low, 1, size, leaving);
+        graphics_key_read(sampler, low + 1, -1, size, coming);
+        float two = part * part, three = two * part;
+        for (size_t at = 0; at < size; at++) {
+            into[at] = (2 * three - 3 * two + 1) * into[at] +
+                       span * (three - 2 * two + part) * leaving[at] +
+                       (3 * two - 2 * three) * next[at] + span * (three - two) * coming[at];
+        }
+    } else {
+        float one = 1.0f - part, other = part;
+        if (turns) {
+            // The shorter way round, at an even speed.
+            float along = into[0] * next[0] + into[1] * next[1] + into[2] * next[2] +
+                          into[3] * next[3];
+            float sign = along < 0 ? -1.0f : 1.0f;
+            along *= sign;
+            if (along < 0.9995f) {
+                float angle = acosf(along), sine = sinf(angle);
+                one = sinf((1.0f - part) * angle) / sine;
+                other = sinf(part * angle) / sine;
+            }
+            other *= sign;
+        }
+        for (size_t at = 0; at < size; at++) {
+            into[at] = into[at] * one + next[at] * other;
+        }
+    }
+    free(next);
+}
+
+// How long an animation takes: its last key.
+static double graphics_animation_length(const cgltf_animation *animation) {
+    double longest = 0;
+    for (cgltf_size at = 0; at < animation->samplers_count; at++) {
+        const cgltf_accessor *input = animation->samplers[at].input;
+        float time = 0;
+        if (input->count > 0 && cgltf_accessor_read_float(input, input->count - 1, &time, 1)) {
+            longest = fmax(longest, time);
+        }
+    }
+    return longest;
+}
+
+// Moves a model to `seconds` of its animation called `name` (the first for
+// an empty name), started again and again when it `loops`; to how it stands
+// at rest without such an animation, or for `seconds` below 0.
+static void graphics_model_move(GraphicsModel *model, const char *name, double seconds,
+                                bool loops) {
+    cgltf_data *data = model->data;
+    if (data == NULL) {
+        return;
+    }
+    int64_t chosen = -1;
+    for (cgltf_size at = 0; seconds >= 0 && chosen < 0 && at < data->animations_count; at++) {
+        const char *own = data->animations[at].name;
+        if (name[0] == '\0' || (own != NULL && strcmp(own, name) == 0)) {
+            chosen = (int64_t)at;
+        }
+    }
+    const cgltf_animation *animation = chosen >= 0 ? &data->animations[chosen] : NULL;
+    double moment = -1;
+    if (animation != NULL) {
+        double length = graphics_animation_length(animation);
+        moment = length <= 0 ? 0 : loops ? fmod(seconds, length) : fmin(seconds, length);
+    }
+    if (model->animation == chosen && model->moment == moment) {
+        return;
+    }
+    model->animation = chosen;
+    model->moment = moment;
+    for (cgltf_size at = 0; at < data->nodes_count; at++) {
+        cgltf_node *node = &data->nodes[at];
+        const cgltf_node *rest = &model->rest[at];
+        memcpy(node->translation, rest->translation, sizeof node->translation);
+        memcpy(node->rotation, rest->rotation, sizeof node->rotation);
+        memcpy(node->scale, rest->scale, sizeof node->scale);
+        if (node->weights_count > 0) {
+            memcpy(node->weights, model->rest_weights[at],
+                   node->weights_count * sizeof *node->weights);
+        }
+    }
+    for (cgltf_size at = 0; animation != NULL && at < animation->channels_count; at++) {
+        const cgltf_animation_channel *channel = &animation->channels[at];
+        cgltf_node *node = channel->target_node;
+        if (node == NULL) {
+            continue;
+        }
+        switch (channel->target_path) {
+        case cgltf_animation_path_type_translation:
+            graphics_sampled(channel->sampler, moment, 3, false, node->translation);
+            break;
+        case cgltf_animation_path_type_scale:
+            graphics_sampled(channel->sampler, moment, 3, false, node->scale);
+            break;
+        case cgltf_animation_path_type_rotation: {
+            graphics_sampled(channel->sampler, moment, 4, true, node->rotation);
+            float length = sqrtf(node->rotation[0] * node->rotation[0] +
+                                 node->rotation[1] * node->rotation[1] +
+                                 node->rotation[2] * node->rotation[2] +
+                                 node->rotation[3] * node->rotation[3]);
+            for (int each = 0; length > 0 && each < 4; each++) {
+                node->rotation[each] /= length;
+            }
+            break;
+        }
+        case cgltf_animation_path_type_weights:
+            if (node->weights_count > 0) {
+                graphics_sampled(channel->sampler, moment, node->weights_count, false,
+                                 node->weights);
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    for (size_t at = 0; at < model->part_count; at++) {
+        graphics_model_pose(&model->parts[at]);
     }
 }
 
@@ -2759,7 +3204,53 @@ static bool graphics_model_read(GraphicsModel *model, const String *bytes) {
             }
         }
     }
-    if (data != NULL) {
+    bool moves = problem == NULL && data->animations_count > 0;
+    if (moves) {
+        // Shares of shapes that are the mesh's own, for its node to change.
+        for (cgltf_size at = 0; at < data->nodes_count; at++) {
+            cgltf_node *node = &data->nodes[at];
+            if (node->mesh != NULL && node->weights_count == 0 && node->mesh->primitives_count > 0 &&
+                node->mesh->primitives[0].targets_count > 0) {
+                size_t shapes = node->mesh->primitives[0].targets_count;
+                node->weights = calloc(shapes, sizeof *node->weights);
+                node->weights_count = shapes;
+                for (size_t each = 0; each < shapes && each < node->mesh->weights_count; each++) {
+                    node->weights[each] = node->mesh->weights[each];
+                }
+            }
+        }
+        model->data = data;
+        model->animation = -1;
+        model->moment = -1;
+        model->rest = malloc((data->nodes_count + 1) * sizeof *model->rest);
+        model->rest_weights = calloc(data->nodes_count + 1, sizeof *model->rest_weights);
+        for (cgltf_size at = 0; at < data->nodes_count; at++) {
+            const cgltf_node *node = &data->nodes[at];
+            model->rest[at] = *node;
+            if (node->weights_count > 0) {
+                size_t size = node->weights_count * sizeof *node->weights;
+                model->rest_weights[at] = malloc(size);
+                memcpy(model->rest_weights[at], node->weights, size);
+            }
+        }
+    }
+    for (size_t at = 0; problem == NULL && at < model->part_count; at++) {
+        GraphicsModelPart *part = &model->parts[at];
+        graphics_model_pose(part);
+        if (!moves) {
+            // It stays as it is: what it is made of is not needed again.
+            free(part->vertices);
+            free(part->shapes);
+            free(part->weights);
+            free(part->taken);
+            free(part->joints);
+            part->vertices = part->shapes = part->weights = NULL;
+            part->taken = NULL;
+            part->joints = NULL;
+            part->node = NULL;
+        }
+    }
+    if (data != NULL && !moves) {
         cgltf_free(data);
     }
     if (problem != NULL) {
@@ -2771,7 +3262,7 @@ static bool graphics_model_read(GraphicsModel *model, const String *bytes) {
 
 // The frame's file at `index` (a number of the draw list) as a model, read
 // the first time; NULL when it cannot be read.
-static const GraphicsModel *graphics_frame_model(double index) {
+static GraphicsModel *graphics_frame_model(double index) {
     if (graphics_images_list == NULL || index < 0 ||
         index >= (double)graphics_images_list->length) {
         return NULL;
@@ -2819,8 +3310,11 @@ static void graphics_model(GraphicsScene3 *scene, const double matrix[16], const
         for (int at = 0; at < 4; at++) {
             material.color[at] = part->color[at] * tint[at];
         }
-        if (part->texture != NULL && !graphics_no_images) {
-            const GraphicsImage *image = graphics_atlas_image(part->texture);
+        if ((part->texture != NULL || part->bumps != NULL) && !graphics_no_images) {
+            const GraphicsImage *image =
+                part->bumps != NULL
+                    ? graphics_atlas_bumped(part->texture, part->bumps, part->bumps_scale)
+                    : graphics_atlas_image(part->texture);
             material.image = image->width > 0 ? image : NULL;
         }
         size_t first = scene->frame->vertex_count;
@@ -4178,18 +4672,27 @@ static int64_t graphics_solids(GraphicsScene3 *scene, const double *list, int64_
             break;
         }
         case GRAPHICS_MODEL: {
-            GRAPHICS_NEED(13);
+            GRAPHICS_NEED(16);
             graphics_pose(model, values, placed);
             frame->pick = (int32_t)values[12];
             double color[4];
             for (int index = 0; index < 4; index++) {
                 color[index] = values[7 + index] * (tint != NULL ? tint[index] : 1.0);
             }
-            const GraphicsModel *read = graphics_frame_model(values[11]);
+            int64_t count = (int64_t)values[15];
+            GRAPHICS_NEED(16 + count);
+            GraphicsModel *read = graphics_frame_model(values[11]);
             if (read != NULL) {
+                char *name = malloc((size_t)count + 1);
+                for (int64_t index = 0; index < count; index++) {
+                    name[index] = (char)(int)values[16 + index];
+                }
+                name[count] = '\0';
+                graphics_model_move(read, name, values[13], values[14] != 0.0);
+                free(name);
                 graphics_model(scene, placed, color, read);
             }
-            at += 13;
+            at += 16 + count;
             break;
         }
         case GRAPHICS_LABEL: {
@@ -5855,7 +6358,12 @@ static const char graphics_shader[] =
     "    let filtered = textureSample(atlas, atlas_sampler, in.surface.xy);\n"
     "    let texel = vec2i(floor(in.surface.xy * 2048.0));\n"
     "    let blocky = textureLoad(atlas, clamp(texel, vec2i(0), vec2i(2047)), 0);\n"
-    "    let sampled = select(filtered, blocky, in.surface.z > 2.5);\n"
+    "    let bumped = in.surface.z > 9.5;\n"
+    "    let sampled = select(filtered, blocky, in.surface.z > 2.5 && !bumped);\n"
+    "    let across = dpdx(in.world.xyz);\n"
+    "    let down = dpdy(in.world.xyz);\n"
+    "    let across_image = dpdx(in.surface.xy);\n"
+    "    let down_image = dpdy(in.surface.xy);\n"
     "    let edge = max(fwidth(filtered.a), 0.0001) * 0.75;\n"
     "    var base = in.color * mix(vec4f(1.0), sampled, min(in.surface.z, 1.0));\n"
     "    if (in.surface.z > 1.5 && in.surface.z < 2.5) {\n"
@@ -5865,7 +6373,7 @@ static const char graphics_shader[] =
     "        }\n"
     "        base = vec4f(in.color.rgb, in.color.a * coverage);\n"
     "    }\n"
-    "    if (in.surface.z > 3.5 && sampled.a < 0.5) {\n"
+    "    if (in.surface.z > 3.5 && !bumped && sampled.a < 0.5) {\n"
     "        discard;\n"
     "    }\n"
     "    if (scene.eye.w < 0.5) {\n"
@@ -5882,6 +6390,19 @@ static const char graphics_shader[] =
     "        var normal = normalize(in.normal.xyz);\n"
     "        if (!front) {\n"
     "            normal = -normal;\n"
+    "        }\n"
+    "        if (bumped) {\n"
+    "            // Which way the image goes along the surface, from how both\n"
+    "            // change between pixels.\n"
+    "            let below = in.surface.xy + vec2f(0.0, in.surface.z - 10.0);\n"
+    "            let slope = textureSampleLevel(atlas, atlas_sampler, below, 0.0).xyz * 2.0 - 1.0;\n"
+    "            let one = cross(down, normal);\n"
+    "            let other = cross(normal, across);\n"
+    "            let way = sign(dot(across, one));\n"
+    "            let along = (one * across_image.x + other * down_image.x) * way;\n"
+    "            let up = (one * across_image.y + other * down_image.y) * -way;\n"
+    "            normal = normalize(along * slope.x / max(length(along), 1e-12) +\n"
+    "                up * slope.y / max(length(up), 1e-12) + normal * max(slope.z, 0.01));\n"
     "        }\n"
     "        let to_eye = normalize(scene.eye.xyz - in.world.xyz);\n"
     "        let metalness = in.normal.w;\n"
