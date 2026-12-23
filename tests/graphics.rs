@@ -765,6 +765,59 @@ App(0.0, draw, update, width = 64, height = 64, run = [record(Msg.Heard), after(
 }
 
 #[test]
+fn an_apps_menus_are_in_the_systems_menu_bar() {
+    // DESTRIER_MENU_CAPTURE stands for a Mac's menu bar: it is told the
+    // menus, and again when they change; the window then has no bar.
+    let work = work("menus");
+    std::fs::write(
+        work.join("menus.dst"),
+        r##"from ui import App, Ui, Step, column, menu, menu_item, divider
+from ui import Key, Style, Color
+
+enum Msg {
+    New
+}
+
+fun menus(count: Int) -> List<Ui<Msg>> {
+    [
+        menu("File") {
+            menu_item("New", Msg.New, shortcut = Key.Letter("n"), shift = true)
+            divider()
+            menu_item("Close", Msg.New, enabled = count > 0)
+        },
+    ]
+}
+
+fun view(count: Int) -> Ui<Msg> {
+    background = if count == 1 { Color.hex("#00ff00") } else { Color.hex("#ff0000") }
+    column(style = Style(background = background, fill_width = true, height = 100)) {}
+}
+
+fun update(count: Int, message: Msg) -> Step<Int, Msg> {
+    Step(count + 1)
+}
+
+App(0, view, update, menus = menus).start()
+"##,
+    )
+    .unwrap();
+    let told = work.join("told.txt");
+    let variables = [
+        ("DESTRIER_MENU_CAPTURE", told.as_path()),
+        ("DESTRIER_MENU_CHOOSES", Path::new("0/0")),
+    ];
+    let Some(shot) = capture_with(&work, "menus.dst", 3, &variables) else {
+        return;
+    };
+    assert!(near(shot.at(5, 5), [0, 0xff, 0], 2));
+    let menus = "0\tmenu\tFile\t\t\n0/0\titem\tNew\tn\ts\n0/1\tline\t\t\t\n0/2\titem\tClose\t\t";
+    assert_eq!(
+        std::fs::read_to_string(&told).unwrap(),
+        format!("{menus}d\n\n{menus}\n\n")
+    );
+}
+
+#[test]
 fn an_app_gets_its_push_token_and_notifications() {
     // In a capture, DESTRIER_PUSH_TOKEN stands for the token the phone
     // gives, and DESTRIER_PUSH_ARRIVES for a notification that comes then.

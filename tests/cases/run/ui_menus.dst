@@ -1,0 +1,86 @@
+// The menu bar of an app (`App.menus`): what a page and a window show, the
+// shortcuts of its items, and what the system's menu bar is told.
+from ui import App, Ui, Step, column, text, text_field, menu, menu_item, divider
+from ui import Key, menu_lines
+
+enum Msg {
+    New
+    Save
+    SaveAs
+    Dark
+    Typed { value: String }
+}
+
+class Doc {
+    log: List<String> = []
+    dark: Bool = false
+    name: String = ""
+
+    fun to_string() -> String {
+        "{self.log}, dark {self.dark}"
+    }
+}
+
+fun menus(doc: Doc) -> List<Ui<Msg>> {
+    [
+        menu("File") {
+            menu_item("New", Msg.New, shortcut = Key.Letter("n"))
+            divider()
+            menu_item("Save", Msg.Save, shortcut = Key.Letter("s"), enabled = doc.log.length() > 0)
+            menu_item("Save as...", Msg.SaveAs, shortcut = Key.Letter("s"), shift = true)
+        },
+        menu("View") {
+            menu_item("Dark", Msg.Dark, checked = doc.dark)
+            menu("Zoom") {
+                menu_item("In", Msg.New, shortcut = Key.Letter("x"))
+            }
+        },
+    ]
+}
+
+fun view(doc: Doc) -> Ui<Msg> {
+    column(padding = 16, gap = 8) {
+        text("done: {doc.log.join(", ")}")
+        text_field(doc.name, Msg.Typed, label = "Name", id = "name")
+    }
+}
+
+fun update(doc: Doc, message: Msg) -> Step<Doc, Msg> {
+    fun did(what: String) -> Step<Doc, Msg> {
+        Step(doc.with(log = doc.log.append(what)))
+    }
+    match message {
+        Msg.New => did("new")
+        Msg.Save => did("save")
+        Msg.SaveAs => did("save as")
+        Msg.Dark => Step(doc.with(dark = !doc.dark))
+        Msg.Typed { value } => Step(doc.with(name = value))
+    }
+}
+
+app = App(Doc(), view, update, menus = menus)
+print(menu_lines(menus(Doc(dark = true))).join("\n").replace("\t", "|"))
+page = app.test()
+print(page.ui_text())
+print(page.click("Save as...").click("Save").click("Dark").state)
+window = page.window()
+print(window.press(Key.Letter("s"), shortcut = true).state())
+print(
+    window
+        .press(Key.Letter("n"), shortcut = true)
+        .press(Key.Letter("s"), shortcut = true)
+        .press(Key.Letter("s"), shift = true, shortcut = true)
+        .press(Key.Letter("s"))
+        .press(Key.Letter("x"), shortcut = true)
+        .state(),
+)
+// A text field keeps the keys that edit it.
+print(
+    window
+        .press(Key.Tab)
+        .press(Key.Tab)
+        .press(Key.Tab)
+        .press(Key.Letter("x"), shortcut = true)
+        .press(Key.Letter("n"), shortcut = true)
+        .state(),
+)

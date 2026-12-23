@@ -2384,6 +2384,9 @@ enum Command<M> {
     // it heard (see `record`).
     Record { done: (Recording ! RecordingError) -> M }
     StopRecording
+    // Sets the menus of the system's menu bar (macOS), a line each (see
+    // `menu_lines` in `ui`, whose `App.menus` it is for).
+    MenuBar { lines: String }
     // Asks for the app's push token and sends `done` of it (see
     // `ask_push`).
     AskPush { web_key: String, done: (String ! PushError) -> M }
@@ -2988,6 +2991,9 @@ class App<S, M> {
     // A notification from the app's server came (see `ask_push`): while
     // the app ran, or the person opened the app by tapping it.
     on_push: ((Push) -> M)? = none
+    // An item of the system's menu bar was chosen: its place, as
+    // `Command.MenuBar` named it.
+    on_menu: ((String) -> M)? = none
     // Each mouse, finger and pen that goes down, moves or goes up, with
     // which one it is: what `on_pointer_down` and the rest do not say. An
     // app may listen to both: it then hears both, those first.
@@ -4660,6 +4666,9 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
             Command.StopRecording => sofar.with(
                 text = sofar.text + request("stop_recording", 0, "", ""),
             )
+            Command.MenuBar { lines } => sofar.with(
+                text = sofar.text + request("menu_bar", 0, lines, ""),
+            )
             Command.AskPush { web_key, .. } => {
                 waiting = sofar.running.waiting.with(at, command)
                 Requests(
@@ -5232,6 +5241,11 @@ private fun react_to<S, M>(
         "push" => match app.on_push {
             none => none
             make => make(pushed(lines.skip(2)))
+        }
+        // "menu place": an item of the system's menu bar was chosen.
+        "menu" => match app.on_menu {
+            none => none
+            make => make(lines.get(1) ?? "")
         }
         // "opened_files number" then a line per file (see `picked_files`).
         "opened_files" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {

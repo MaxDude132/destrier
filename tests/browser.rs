@@ -4875,6 +4875,95 @@ App("nothing", view, update).start()
 }
 
 #[test]
+fn a_pages_menu_shortcuts_click_their_items() {
+    // The items of closed menus, unless they are off, and of a menu in one.
+    if !tools() {
+        return;
+    }
+    let work = work("menus");
+    std::fs::write(
+        work.join("menus.dst"),
+        r#"from ui import App, Ui, Step, Head, column, text, text_field, menu, menu_item, divider
+from graphics import Key
+
+enum Msg {
+    New
+    Save
+    SaveAs
+    Dark
+    Typed { value: String }
+}
+
+class Doc {
+    log: List<String> = []
+    dark: Bool = false
+    name: String = ""
+}
+
+fun menus(doc: Doc) -> List<Ui<Msg>> {
+    [
+        menu("File") {
+            menu_item("New", Msg.New, shortcut = Key.Letter("n"))
+            divider()
+            menu_item("Save", Msg.Save, shortcut = Key.Letter("s"), enabled = doc.log.length() > 0)
+            menu_item("Save as...", Msg.SaveAs, shortcut = Key.Letter("s"), shift = true)
+        },
+        menu("View") {
+            menu_item("Dark", Msg.Dark, checked = doc.dark)
+            menu("Zoom") {
+                menu_item("In", Msg.New, shortcut = Key.Letter("x"))
+            }
+        },
+    ]
+}
+
+fun view(doc: Doc) -> Ui<Msg> {
+    column(padding = 16, gap = 8) {
+        text("done: {doc.log.join(", ")}")
+        text_field(doc.name, Msg.Typed, label = "Name", id = "name")
+    }
+}
+
+fun update(doc: Doc, message: Msg) -> Step<Doc, Msg> {
+    fun did(what: String) -> Step<Doc, Msg> {
+        Step(doc.with(log = doc.log.append(what)))
+    }
+    match message {
+        Msg.New => did("new")
+        Msg.Save => did("save")
+        Msg.SaveAs => did("save as")
+        Msg.Dark => Step(doc.with(dark = !doc.dark))
+        Msg.Typed { value } => Step(doc.with(name = value))
+    }
+}
+
+App(Doc(), view, update, menus = menus).start()
+"#,
+    )
+    .unwrap();
+    let steps = r#"[{"shortcut":"s"},{"shortcut":"n"},{"shortcut":"s"},{"shortcut":"Shift+s"},{"shortcut":"x"},{"shortcut":"q"}]"#;
+    let shown = page(&work, "menus.dst", steps);
+    let seen: Vec<&str> = shown
+        .iter()
+        .filter_map(|line| line.split("done: ").nth(1))
+        .map(|rest| rest.split('<').next().unwrap())
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            "",
+            "",
+            "new",
+            "new, save",
+            "new, save, save as",
+            "new, save, save as, new",
+            "new, save, save as, new",
+        ]
+    );
+    assert!(shown[0].contains("aria-keyshortcuts=\"Control+Shift+s\""));
+}
+
+#[test]
 fn a_graphics_app_in_a_page_hears_gamepads() {
     if !tools() {
         return;

@@ -137,7 +137,8 @@ enum Ui<M> {
     Picture { source: String, description: String, look: Look<M> }
     // A button: its content, the message a press sends (none when it is
     // turned off), and whether it is turned on.
-    Press { items: List<Ui<M>>, enabled: Bool, look: Look<M> }
+    // `item` is what makes it an item of a menu.
+    Press { items: List<Ui<M>>, enabled: Bool, look: Look<M>, item: MenuEntry? = none }
     // A link to another page, of the app or elsewhere.
     Link { to: String, items: List<Ui<M>>, look: Look<M> }
     // A line between widgets.
@@ -368,6 +369,30 @@ enum FieldKind {
     Search
     Url
     Phone
+}
+
+// An item of a menu: its text, the key that chooses it with Control (or
+// Command), and Shift too, and whether it is ticked.
+class MenuEntry {
+    label: String
+    key: Key? = none
+    shift: Bool = false
+    checked: Bool = false
+
+    // As menus show it: "Ctrl+Shift+S"; empty without a key.
+    fun shortcut() -> String {
+        match self.key {
+            none => ""
+            key => "Ctrl+{if self.shift { "Shift+" } else { "" }}{key.to_string().uppercase()}"
+        }
+    }
+
+    fun fits(press: KeyPress) -> Bool {
+        match self.key {
+            none => false
+            key => press.shortcut() && !press.alt && press.shift == self.shift && press.key == key
+        }
+    }
 }
 
 // ----- Styles -------------------------------------------------------------------
@@ -2291,15 +2316,27 @@ fun menu<M>(
 }
 
 // An item of a `menu`: a line of text sending `on_click`, in `style` over
-// its plain look.
+// its plain look. `shortcut` is a key that chooses it with Control
+// (Command on a Mac), and with Shift too when `shift`, whether or not the
+// menu is open: `menu_item("Save", Msg.Save, shortcut = Key.Letter("s"))`.
+// `checked` ticks it.
 fun menu_item<M>(
     value: String,
     on_click: M? = none,
     enabled: Bool = true,
     id: String = "",
     style: Style = Style(),
+    shortcut: Key? = none,
+    shift: Bool = false,
+    checked: Bool = false,
 ) -> Ui<M> {
-    plain: Ui<M> = Ui.Words(value, Role.Plain, Look())
+    entry = MenuEntry(value, shortcut, shift, checked)
+    plain: Ui<M> = Ui.Words(if checked { "✓ {value}" } else { value }, Role.Plain, Look())
+    keys: Ui<M> = Ui.Words(entry.shortcut(), Role.Plain, Look(Style(opacity = 0.6, size = 13)))
+    // The keys at the right edge, for a screen reader apart from the name.
+    gap: Ui<M> = Ui.Space(1, Look(Style(min_width = 24)))
+    shown = if entry.shortcut() == "" { [plain] } else { [plain, gap, keys] }
+    named = if entry.shortcut() == "" { "" } else { value }
     clicked = if enabled { listed(on_click) } else { [] }
     look = Style(
         background = theme().surface,
@@ -2311,7 +2348,7 @@ fun menu_item<M>(
         padding_y = 8,
         hover = Style(background = theme().outline),
     )
-    Ui.Press([plain], enabled, Look(look.merge(style), id, "", false, "", clicked))
+    Ui.Press(shown, enabled, Look(look.merge(style), id, "", false, named, clicked), entry)
 }
 
 // ----- Apps --------------------------------------------------------------------------
@@ -2387,12 +2424,17 @@ class App<S, M> {
     // its keys, except shortcuts (`press.shortcut()`). In a page, the
     // arrows then no longer scroll it.
     on_key: ((KeyPress) -> M)? = none
+    // The app's menu bar: the `menu`s it shows, made from the state. On a
+    // Mac they are in the system's menu bar, between the app's own menu and
+    // Window; elsewhere in a bar over the view. The shortcuts of their
+    // items work whether or not a menu is open.
+    menus: ((S) -> List<Ui<M>>)? = none
 
     // Shows the app and runs it until it is closed.
     fun start() -> () {
         // In a window natively; in the page on the web, and when rendered
         // ahead.
-        if ui_target() == 0 {
+        if ui_target() <= 0 {
             desktop(self)
         } else {
             no_fonts: List<Font> = []
@@ -2422,7 +2464,11 @@ class App<S, M> {
                 shown_app,
                 keyed_on(
                     dropped_on(
-                        web_root(shown_app.view(state), shown_app.theme, shown_app.dark_theme),
+                        web_root(
+                            barred(shown_app, state, shown_app.view(state)),
+                            shown_app.theme,
+                            shown_app.dark_theme,
+                        ),
                         shown_app.on_drop,
                     ),
                     shown_app.on_key,
@@ -2437,7 +2483,11 @@ class App<S, M> {
                         shown_app,
                         keyed_on(
                             dropped_on(
-                                web_root(found, shown_app.theme, shown_app.dark_theme),
+                                web_root(
+                                    barred(shown_app, state, found),
+                                    shown_app.theme,
+                                    shown_app.dark_theme,
+                                ),
                                 shown_app.on_drop,
                             ),
                             shown_app.on_key,
@@ -2705,7 +2755,7 @@ class AppTest<S, M> {
 
     // What the app shows now: its route's view, or its own.
     fun view() -> Ui<M> {
-        view_at(self.app, self.state, self.location)
+        barred(self.app, self.state, view_at(self.app, self.state, self.location))
     }
 
     // What the app shows, as `ui_text` writes it.
@@ -3182,7 +3232,7 @@ private fun look_of<M>(ui: Ui<M>) -> Look<M> {
         Ui.Layout { kind, role, look, items } => look
         Ui.Words { text, role, look } => look
         Ui.Picture { source, description, look } => look
-        Ui.Press { items, enabled, look } => look
+        Ui.Press { items, enabled, look, .. } => look
         Ui.Link { to, items, look } => look
         Ui.Rule { look } => look
         Ui.Space { grow, look } => look
@@ -3204,7 +3254,7 @@ private fun look_of<M>(ui: Ui<M>) -> Look<M> {
 private fun children_of<M>(ui: Ui<M>) -> List<Ui<M>> {
     match ui {
         Ui.Layout { kind, role, look, items } => items
-        Ui.Press { items, enabled, look } => items
+        Ui.Press { items, enabled, look, .. } => items
         Ui.Link { to, items, look } => items
         Ui.Lazy { count, build, .. } => (0..count).map(build).to_list()
         Ui.Layer { items, .. } => items
@@ -3225,6 +3275,10 @@ private fun words_of<M>(ui: Ui<M>) -> String {
         Ui.Day { label, .. } => label
         Ui.Rich { spans, .. } => spans.map(span_text).join("")
         Ui.Media { description, .. } => description
+        Ui.Press { items, item, .. } => match item {
+            none => items.map(words_of).join(" ")
+            entry => entry.label
+        }
         Ui.Layer { kind, items, face, .. } => match kind {
             Layer.Menu { label, .. } => if label == "" {
                 face.map(words_of).join(" ")
@@ -3272,7 +3326,7 @@ private fun outline<M>(ui: Ui<M>, indent: String) -> List<String> {
             ["{indent}{name} \"{text}\"{look_text(look)}"]
         }
         Ui.Picture { source, description, look } => ["{indent}image {source}{look_text(look)}"]
-        Ui.Press { items, enabled, look } => {
+        Ui.Press { items, enabled, look, .. } => {
             state = if enabled { "" } else { " (off)" }
             items.fold(["{indent}button{state}{look_text(look)}"], inner)
         }
@@ -3590,11 +3644,12 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
             [Attribute.Property("src", source), Attribute.Property("alt", description)],
             [],
         )
-        Ui.Press { items, enabled, look } => element(
+        Ui.Press { items, enabled, look, item } => element(
             "button",
             "button",
             look,
-            [Attribute.Property("type", "button"), Attribute.Flag("disabled", !enabled)],
+            [Attribute.Property("type", "button"), Attribute.Flag("disabled", !enabled)] +
+                shortcut_told(item),
             all(items),
         )
         Ui.Link { to, items, look } => element(
@@ -3927,6 +3982,24 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                     [],
                     [summary, list],
                 )
+            }
+        }
+    }
+}
+
+// The shortcut of a menu's item, for the page's script (it clicks the item)
+// and for screen readers.
+private fun shortcut_told<M>(item: MenuEntry?) -> List<Attribute<M>> {
+    match item {
+        none => []
+        entry => match entry.key {
+            none => []
+            key => {
+                held = if entry.shift { "Shift+" } else { "" }
+                [
+                    Attribute.Property("data-shortcut", "{held}{key.to_string()}"),
+                    Attribute.Property("aria-keyshortcuts", "Control+{held}{key.to_string()}"),
+                ]
             }
         }
     }
@@ -4761,13 +4834,13 @@ private fun base_rules() -> List<BaseRule> {
         ),
         BaseRule(
             ["menu-items"],
-            ".ui-menu-items\{position:absolute;top:calc(100% + 4px);left:0;min-width:200px;" +
+            ".ui-menu-items\{position:absolute;top:calc(100% + 4px);left:0;min-width:200px;width:max-content;max-width:480px;" +
                 "display:flex;flex-direction:column;background:var(--ui-surface);" +
                 "border:1px solid var(--ui-outline);border-radius:var(--ui-corner);padding:4px 0;" +
                 "z-index:50;box-shadow:{shadow_css(2)}}" +
                 ".ui-menu-items[data-align=end]\{left:auto;right:0}" +
                 ".ui-menu-items[data-align=center]\{left:50%;transform:translateX(-50%)}" +
-                ".ui-menu-items[data-align=stretch]\{right:0;min-width:0}",
+                ".ui-menu-items[data-align=stretch]\{right:0;min-width:0;width:auto;max-width:none}",
         ),
         BaseRule(
             ["code", "pre"],
@@ -4902,6 +4975,10 @@ private class Desk<S> {
     // months from its field's day the calendar was turned.
     today: String = ""
     turned: Int = 0
+    // The system's menu bar shows the app's menus: what it was last told
+    // they are (see `menu_lines`).
+    system_menus: Bool = false
+    menus: String = ""
 }
 
 // A widget going from one look to another, from `start` on the clock.
@@ -4972,6 +5049,8 @@ private enum Felt<M> {
     Released { key: Key }
     // The clock's answer, for a calendar.
     Today { at: Instant }
+    // An item of the system's menu bar was chosen (see `menu_lines`).
+    Menu { place: String }
 }
 
 // Runs the app in a window until it is closed.
@@ -4986,6 +5065,7 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
         Point(-1.0, -1.0),
         "",
         Map(),
+        system_menus = ui_target() == -1,
     )
     fun draw(desk: Desk<S>) -> Scene<Felt<M>> {
         Scene(app.theme.surface, laid_out(app, desk).drawings)
@@ -5088,6 +5168,9 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
             make => of_app(app, Felt.Message(make(given.files)))
         }
     }
+    fun menu_chosen(place: String) -> Felt<M> {
+        of_app(app, Felt.Menu(place))
+    }
     dropping: ((Dropped) -> Felt<M>)? = match app.on_drop {
         none => none
         _ => dropped
@@ -5124,6 +5207,7 @@ private fun desktop<S, M>(app: App<S, M>) -> () {
         canvas_grow = app.canvas_grow,
         on_drop = dropping,
         on_push = pushed,
+        on_menu = menu_chosen,
         on_pointer = pointed_at,
         on_fullscreen = told_fullscreen,
         on_pointer_lock = told_lock,
@@ -5159,6 +5243,182 @@ private fun view_at<S, M>(app: App<S, M>, state: S, location: Location) -> Ui<M>
     }
 }
 
+// ----- The menu bar -------------------------------------------------------------
+
+// The app's menus, for its state.
+private fun menus_of<S, M>(app: App<S, M>, state: S) -> List<Ui<M>> {
+    match app.menus {
+        none => []
+        make => make(state)
+    }
+}
+
+// `ui` under the app's menus, in a bar.
+private fun barred<S, M>(app: App<S, M>, state: S, ui: Ui<M>) -> Ui<M> {
+    menus = menus_of(app, state)
+    if menus.is_empty() {
+        return ui
+    }
+    fun flat(menu: Ui<M>) -> Ui<M> {
+        look = Style(
+            background = app.theme.surface,
+            color = app.theme.on_surface,
+            padding_x = 12,
+            padding_y = 6,
+            corner = 0,
+            hover = Style(background = app.theme.outline),
+        )
+        match menu {
+            Ui.Layer { kind, items, closed, look: own, face } => Ui.Layer(
+                kind,
+                items,
+                closed,
+                own.with(style = look.merge(own.style)),
+                face,
+            )
+            _ => menu
+        }
+    }
+    bar: Ui<M> = Ui.Layout(
+        Kind.Row,
+        Role.Plain,
+        Look(Style(fill_width = true, background = app.theme.surface), label = "Menus"),
+        menus.map(flat),
+    )
+    fill = Style(fill_width = true, align = Align.Stretch)
+    body: Ui<M> = Ui.Layout(Kind.Column, Role.Plain, Look(fill.with(grow = 1)), [ui])
+    line: Ui<M> = Ui.Rule(Look())
+    Ui.Layout(Kind.Column, Role.Plain, Look(fill.with(fill_height = true)), [bar, line, body])
+}
+
+// What the window shows: the view, under the menus unless the system's
+// menu bar has them.
+private fun shown_in<S, M>(app: App<S, M>, desk: Desk<S>) -> Ui<M> {
+    ui = view_at(app, desk.state, desk.location)
+    if desk.system_menus { ui } else { barred(app, desk.state, ui) }
+}
+
+// The menus for the system's menu bar, a line for each menu, item and
+// separator, an item's after its menu's: its place ("0/2": the third of the
+// first), what it is, its text, its key, and letters for Shift, ticked and
+// turned off, between tabs.
+fun menu_lines<M>(menus: List<Ui<M>>, holder: String = "") -> List<String> {
+    fun lines(found: List<String>, index: Int) -> List<String> {
+        place = if holder == "" { "{index}" } else { "{holder}/{index}" }
+        fun line(kind: String, label: String, key: String, flags: String) -> String {
+            [place, kind, access_clean(label), key, flags].join("\t")
+        }
+        menu = menus.get(index) ?? return found
+        match menu {
+            Ui.Layer { items, look, .. } => {
+                if look.hidden {
+                    found
+                } else {
+                    found.append(line("menu", words_of(menu), "", "")) + menu_lines(items, place)
+                }
+            }
+            Ui.Rule => found.append(line("line", "", "", ""))
+            Ui.Press { enabled, look, item, .. } => {
+                entry = item ?? MenuEntry(words_of(menu))
+                key = match entry.key {
+                    none => ""
+                    pressed => pressed.to_string()
+                }
+                flags = (if entry.shift { "s" } else { "" }) +
+                    (if entry.checked { "c" } else { "" }) +
+                    (if enabled { "" } else { "d" })
+                if look.hidden {
+                    found
+                } else {
+                    found.append(line("item", entry.label, key, flags))
+                }
+            }
+            _ => found
+        }
+    }
+    none_yet: List<String> = []
+    (0..menus.length()).fold(none_yet, lines)
+}
+
+// The widget at `place` among `menus` (see `menu_lines`).
+private fun menu_at<M>(menus: List<Ui<M>>, place: List<String>) -> Ui<M>? {
+    found = menus.get((place.first() ?? "").to_int() ?? -1)
+    if place.length() <= 1 {
+        return found
+    }
+    found? { menu_at(children_of(found), place.skip(1)) } else { none }
+}
+
+// The system's menu bar told of the app's menus, when they changed.
+private fun menus_told<S, M>(
+    app: App<S, M>,
+    moved: Moved<Desk<S>, Felt<M>>,
+) -> Moved<Desk<S>, Felt<M>> {
+    if !moved.state.system_menus {
+        return moved
+    }
+    lines = menu_lines(menus_of(app, moved.state.state)).join("\n")
+    if lines == moved.state.menus {
+        return moved
+    }
+    telling: Order<Felt<M>> = Order.MenuBar(lines)
+    Moved(moved.state.with(menus = lines), moved.run.append(telling))
+}
+
+// The items of menus that `press` chooses among `ui` and what it holds: of
+// a dialog alone when one is open.
+private fun chosen_by<M>(ui: Ui<M>, press: KeyPress) -> List<Tap<M>> {
+    fun inner(found: List<Tap<M>>, each: Ui<M>) -> List<Tap<M>> {
+        if found.is_empty() { chosen_by(each, press) } else { found }
+    }
+    none_yet: List<Tap<M>> = []
+    if look_of(ui).hidden {
+        return none_yet
+    }
+    match ui {
+        Ui.Press { look, item, .. } => match item {
+            none => none_yet
+            entry => if entry.fits(press) { look.clicked } else { none_yet }
+        }
+        Ui.Lazy => none_yet
+        _ => children_of(ui).fold(none_yet, inner)
+    }
+}
+
+// The message of the menu item `press` is the shortcut of. A text field
+// with the focus keeps the shortcuts that edit it.
+private fun shortcut_of<S, M>(app: App<S, M>, desk: Desk<S>, press: KeyPress) -> M? {
+    if app_menu_free(press) {
+        return none
+    }
+    ui = shown_in(app, desk)
+    focused = if desk.focus == "" { none } else { hit_by(laid_out(app, desk).hits, desk.focus) }
+    editing = match focused {
+        none => false
+        hit => match hit.ui {
+            Ui.Field => !press.shift && ["a", "c", "v", "x"].contains(press.key.to_string())
+            _ => false
+        }
+    }
+    if editing {
+        return none
+    }
+    fun dialog(entry: Pair<String, Ui<M>>) -> Bool {
+        match entry.second {
+            Ui.Layer { kind: Layer.Dialog, .. } => true
+            _ => false
+        }
+    }
+    open = layers_in(ui, "").filter(dialog).last()
+    tap = chosen_by(open? { open.second } else { ui }, press).first()
+    tap? { tap.message } else { none }
+}
+
+// Whether `press` cannot be a shortcut.
+private fun app_menu_free(press: KeyPress) -> Bool {
+    !press.shortcut() || press.alt || press.repeat
+}
+
 private fun felt_step<S, M>(
     app: App<S, M>,
     desk: Desk<S>,
@@ -5171,7 +5431,10 @@ private fun felt_step<S, M>(
         _ => desk
     }
     followed = pictures_asked(app, looks_moved(app, desk, felt, felt_moved(app, ended, felt)))
-    access_told(app, area_told(app, frames_asked(app, felt, keys_let_go(app, followed))))
+    menus_told(
+        app,
+        access_told(app, area_told(app, frames_asked(app, felt, keys_let_go(app, followed)))),
+    )
 }
 
 // ----- Drawings that listen ------------------------------------------------------
@@ -6103,7 +6366,7 @@ private fun pictures_asked<S, M>(
     fun new(source: String) -> Bool {
         source != "" && !desk.asked.contains(source)
     }
-    wanted = picture_sources(view_at(app, desk.state, desk.location)).to_set().to_list().filter(new)
+    wanted = picture_sources(shown_in(app, desk)).to_set().to_list().filter(new)
     if wanted.length() == 0 {
         return moved
     }
@@ -6299,7 +6562,17 @@ private fun felt_moved<S, M>(
                 stay(app, desk)
             }
         }
+        Felt.Menu { place } => {
+            found = menu_at(menus_of(app, desk.state), place.split("/"))
+            tap = found? { look_of(found).clicked.first() } else { none }
+            tap? { sending(app, desk, tap.message) } else { stay(app, desk) }
+        }
         Felt.Pressed { press } => {
+            chosen = shortcut_of(app, desk, press)
+            if !is_none(chosen) {
+                closed = desk.with(opened = "", submenu = "")
+                return chosen? { sending(app, closed, chosen) } else { stay(app, closed) }
+            }
             drawn = keyed_drawing(desk, laid_out(app, desk).hits)
             events = drawn? { events_of(drawn) } else { none }
             moved = heard_key(app, desk, drawn, press, keyed(app, desk, press))
@@ -7706,7 +7979,7 @@ private fun laid_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
 }
 
 private fun lay_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
-    ui = view_at(app, desk.state, desk.location)
+    ui = shown_in(app, desk)
     theme = app.theme
     scope = Scope(
         theme,
@@ -10555,7 +10828,25 @@ private fun menu_laid<M>(
         Align.Stretch => !beside
         _ => false
     }
-    across = if stretched { width } else { floated(list_style.width) ?? width.maximum(200.0) }
+    // As wide as its widest item, up to 480 pixels.
+    fun natural(found: Float, entry: Pair<String, Ui<M>>) -> Float {
+        fun part(sofar: Float, each: Ui<M>) -> Float {
+            sofar + measure(each, pen, scope, entry.first, 456.0).width
+        }
+        match entry.second {
+            Ui.Press { items, item, .. } => if is_none(item) {
+                found
+            } else {
+                found.maximum(items.fold(26.0, part).minimum(480.0))
+            }
+            _ => found
+        }
+    }
+    across = if stretched {
+        width
+    } else {
+        floated(list_style.width) ?? entries.fold(width.maximum(200.0), natural)
+    }
     fun each(entry: Pair<String, Ui<M>>) -> Float {
         measure(entry.second, pen, scope, entry.first, across).height
     }

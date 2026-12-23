@@ -655,6 +655,28 @@ function pressForApp(element, happened, send) {
   send(`event ${element.__destrier.keydown}\n${pressLines(happened)}`);
 }
 
+// Clicks the menu item that the keys are the shortcut of (`menu_item`'s):
+// true when there is one. A text field keeps the keys that edit it, and an
+// open dialog hides the items behind it.
+function chooseShortcut(root, happened) {
+  if (!(happened.ctrlKey || happened.metaKey) || happened.altKey || happened.repeat) return false;
+  if (happened.defaultPrevented || typeof root.querySelectorAll !== "function") return false;
+  const key = graphicsKey(happened);
+  const editing = ["INPUT", "TEXTAREA"].includes(String(happened.target?.tagName).toUpperCase());
+  if (editing && !happened.shiftKey && ["a", "c", "v", "x", "z", "y"].includes(key)) return false;
+  const wanted = `${happened.shiftKey ? "Shift+" : ""}${key}`;
+  const dialogs = root.querySelectorAll(".ui-backdrop");
+  const inside = dialogs.length ? dialogs[dialogs.length - 1] : root;
+  for (const item of inside.querySelectorAll("[data-shortcut]")) {
+    if (item.getAttribute("data-shortcut") !== wanted) continue;
+    happened.preventDefault();
+    if (item.disabled) return true;
+    item.click();
+    return true;
+  }
+  return false;
+}
+
 // A key press as the programs read it (`key_press_of`).
 function pressLines(happened) {
   const held = `${happened.shiftKey ? "s" : ""}${happened.ctrlKey ? "c" : ""}${happened.altKey ? "a" : ""}${happened.metaKey ? "m" : ""}`;
@@ -3982,8 +4004,10 @@ export async function run(url, root) {
     }
   }
   // Keys pressed when nothing has the focus go to the view's outermost
-  // element, when it listens for them (`on_key`).
+  // element, when it listens for them (`on_key`). A menu item's shortcut
+  // clicks it, wherever the focus is.
   if (typeof document.addEventListener === "function") document.addEventListener("keydown", (happened) => {
+    if (chooseShortcut(root, happened)) return;
     if (happened.target !== document.body && happened.target !== document.documentElement) return;
     const first = root.firstElementChild;
     if (!first || !first.__destrier || first.__destrier.keydown === undefined) return;

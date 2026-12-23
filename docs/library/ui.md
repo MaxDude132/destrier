@@ -252,6 +252,59 @@ fun update(files: Files, message: Msg) -> Step<Files, Msg> {
 App(Files(), view, update)
 ```
 
+### The menu bar
+
+`App(menus = ...)` gives the app's menu bar: a function from the state to its `menu`s. On a Mac they are in the system's menu bar, between the app's own menu and Window. Elsewhere, pages included, they are in a bar over the view, whatever route it shows.
+
+```destrier check
+from ui import App, Ui, Step, Key, text, menu, menu_item, divider
+
+enum Msg {
+    New
+    Save
+    SaveAs
+    Dark
+}
+
+class Draft {
+    changed: Bool = false
+    dark: Bool = false
+}
+
+fun menus(draft: Draft) -> List<Ui<Msg>> {
+    [
+        menu("File") {
+            menu_item("New", Msg.New, shortcut = Key.Letter("n"))
+            divider()
+            menu_item("Save", Msg.Save, shortcut = Key.Letter("s"), enabled = draft.changed)
+            menu_item("Save as...", Msg.SaveAs, shortcut = Key.Letter("s"), shift = true)
+        },
+        menu("View") {
+            menu_item("Dark", Msg.Dark, checked = draft.dark)
+        },
+    ]
+}
+
+fun view(draft: Draft) -> Ui<Msg> {
+    text(if draft.changed { "Not saved" } else { "Saved" })
+}
+
+fun update(draft: Draft, message: Msg) -> Step<Draft, Msg> {
+    match message {
+        Msg.New => Step(Draft(changed = true, dark = draft.dark))
+        Msg.Save => Step(draft.with(changed = false))
+        Msg.SaveAs => Step(draft.with(changed = false))
+        Msg.Dark => Step(draft.with(dark = !draft.dark))
+    }
+}
+
+App(Draft(), view, update, menus = menus)
+```
+
+An item's `shortcut` is a key that chooses it with Control, or Command on a Mac, and with Shift too when `shift` is true. It works while the menu is closed, for the items of any `menu` in sight, in the bar or not. An item turned off is not chosen, an open dialog hides the items behind it, and a text field with the focus keeps the keys that edit it (A, C, V and X). Browsers keep some shortcuts for themselves, such as Control+N, W and T: a page never gets those.
+
+`menu_lines(menus)` gives the menus as text, for a test; `app.test().window().press(Key.Letter("s"), shortcut = true)` presses a shortcut.
+
 ### Tabs and progress
 
 `tabs(selected, options, on_change, names)` shows one of several parts: a row of names, the one shown underlined, over the content of its block. The app keeps which one, as for a `choice`; for a keyboard and a screen reader it is a choice too. `option_style` and `chosen_style` change the names' look.

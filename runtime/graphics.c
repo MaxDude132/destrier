@@ -11083,6 +11083,188 @@ static void graphics_position(long long number, bool precise) {
 #endif
 }
 
+// ----- The menu bar (`App.menus` of `ui`) -------------------------------------------
+
+#if defined(__APPLE__) && !defined(DESTRIER_IOS)
+// How many of the app's menus are in the bar, after the app's own menu.
+static int graphics_menu_count = 0;
+static GraphicsObject graphics_menu_target = NULL;
+
+// An item was chosen: its place is its represented object.
+static void graphics_menu_chosen(GraphicsObject self, void *selector, GraphicsObject item) {
+    (void)self;
+    (void)selector;
+    GraphicsObject place = GRAPHICS_MSG(GraphicsObject (*)(GraphicsObject, void *))(
+        item, graphics_objc.selector("representedObject"));
+    const char *text =
+        place == NULL ? ""
+                      : GRAPHICS_MSG(const char *(*)(GraphicsObject, void *))(
+                            place, graphics_objc.selector("UTF8String"));
+    char *event = malloc(strlen(text) + 8);
+    sprintf(event, "menu\n%s", text);
+    graphics_answer_later(event);
+}
+
+static GraphicsObject graphics_menu_new(const char *title) {
+    GraphicsObject menu = GRAPHICS_MSG(GraphicsObject (*)(GraphicsObject, void *))(
+        graphics_objc.get_class("NSMenu"), graphics_objc.selector("alloc"));
+    menu = GRAPHICS_MSG(GraphicsObject (*)(GraphicsObject, void *, GraphicsObject))(
+        menu, graphics_objc.selector("initWithTitle:"), graphics_objc_text(title));
+    GRAPHICS_MSG(void (*)(GraphicsObject, void *, bool))(
+        menu, graphics_objc.selector("setAutoenablesItems:"), false);
+    return GRAPHICS_MSG(GraphicsObject (*)(GraphicsObject, void *))(
+        menu, graphics_objc.selector("autorelease"));
+}
+
+// The character AppKit knows the key named `name` by.
+static const char *graphics_menu_key(const char *name) {
+    static const struct {
+        const char *name;
+        const char *key;
+    } keys[] = {
+        {"Up", "\xEF\x9C\x80"},   {"Down", "\xEF\x9C\x81"}, {"Left", "\xEF\x9C\x82"},
+        {"Right", "\xEF\x9C\x83"}, {"Enter", "\r"},         {"Backspace", "\b"},
+        {"Space", " "},             {"Escape", "\x1B"},      {"Tab", "\t"},
+    };
+    for (size_t at = 0; at < sizeof keys / sizeof *keys; at++) {
+        if (strcmp(keys[at].name, name) == 0) {
+            return keys[at].key;
+        }
+    }
+    return strlen(name) == 1 ? name : "";
+}
+
+static GraphicsObject graphics_menu_item(const char *label, const char *key, void *action) {
+    GraphicsObject item = GRAPHICS_MSG(GraphicsObject (*)(GraphicsObject, void *))(
+        graphics_objc.get_class("NSMenuItem"), graphics_objc.selector("alloc"));
+    item = GRAPHICS_MSG(GraphicsObject (*)(GraphicsObject, void *, GraphicsObject, void *,
+                                           GraphicsObject))(
+        item, graphics_objc.selector("initWithTitle:action:keyEquivalent:"),
+        graphics_objc_text(label), action, graphics_objc_text(key));
+    return GRAPHICS_MSG(GraphicsObject (*)(GraphicsObject, void *))(
+        item, graphics_objc.selector("autorelease"));
+}
+
+// Puts the menus of `lines` (see `menu_lines` in ui.dst) in the system's
+// menu bar, in place of those before, after the app's own menu, which SDL
+// made (About, Hide, Quit) and before its Window and View.
+static void graphics_menu_show(char *lines) {
+    graphics_objc_load();
+    if (graphics_objc.send == NULL || graphics_objc.get_class("NSApplication") == NULL) {
+        return;
+    }
+    GraphicsObject pool = graphics_objc_pool();
+    GraphicsObject app = GRAPHICS_MSG(GraphicsObject (*)(GraphicsObject, void *))(
+        graphics_objc.get_class("NSApplication"), graphics_objc.selector("sharedApplication"));
+    GraphicsObject bar = GRAPHICS_MSG(GraphicsObject (*)(GraphicsObject, void *))(
+        app, graphics_objc.selector("mainMenu"));
+    if (bar == NULL) {
+        graphics_objc_drain(pool);
+        return;
+    }
+    if (graphics_menu_target == NULL) {
+        GraphicsObject made = graphics_objc.allocate_class(graphics_objc.get_class("NSObject"),
+                                                           "DestrierMenuTarget", 0);
+        if (made != NULL) {
+            graphics_objc.add_method(made, graphics_objc.selector("destrierChoose:"),
+                                     (void *)graphics_menu_chosen, "v@:@");
+            graphics_objc.register_class(made);
+            graphics_menu_target = GRAPHICS_MSG(GraphicsObject (*)(GraphicsObject, void *))(
+                made, graphics_objc.selector("new"));
+        }
+    }
+    long there = GRAPHICS_MSG(long (*)(GraphicsObject, void *))(
+        bar, graphics_objc.selector("numberOfItems"));
+    long first = there > 0 ? 1 : 0;
+    for (; graphics_menu_count > 0; graphics_menu_count--) {
+        GRAPHICS_MSG(void (*)(GraphicsObject, void *, long))(
+            bar, graphics_objc.selector("removeItemAtIndex:"), first);
+    }
+    // The menu open at each depth; an item goes into the one above it.
+    GraphicsObject menus[16] = {0};
+    char *rest = lines;
+    for (char *line = strsep(&rest, "\n"); line != NULL; line = strsep(&rest, "\n")) {
+        char *place = strsep(&line, "\t");
+        char *kind = strsep(&line, "\t");
+        char *label = strsep(&line, "\t");
+        char *key = strsep(&line, "\t");
+        const char *flags = line != NULL ? line : "";
+        if (key == NULL) {
+            continue;
+        }
+        size_t depth = 0;
+        for (const char *at = place; *at != '\0'; at++) {
+            depth += *at == '/';
+        }
+        if (depth >= sizeof menus / sizeof *menus || (depth > 0 && menus[depth - 1] == NULL)) {
+            continue;
+        }
+        GraphicsObject item;
+        if (strcmp(kind, "line") == 0) {
+            item = GRAPHICS_MSG(GraphicsObject (*)(GraphicsObject, void *))(
+                graphics_objc.get_class("NSMenuItem"), graphics_objc.selector("separatorItem"));
+        } else if (strcmp(kind, "menu") == 0) {
+            item = graphics_menu_item(label, "", NULL);
+            menus[depth] = graphics_menu_new(label);
+            GRAPHICS_MSG(void (*)(GraphicsObject, void *, GraphicsObject))(
+                item, graphics_objc.selector("setSubmenu:"), menus[depth]);
+        } else {
+            item = graphics_menu_item(label, graphics_menu_key(key),
+                                      graphics_objc.selector("destrierChoose:"));
+            GRAPHICS_MSG(void (*)(GraphicsObject, void *, GraphicsObject))(
+                item, graphics_objc.selector("setTarget:"), graphics_menu_target);
+            GRAPHICS_MSG(void (*)(GraphicsObject, void *, GraphicsObject))(
+                item, graphics_objc.selector("setRepresentedObject:"), graphics_objc_text(place));
+            // NSEventModifierFlagCommand, and Shift.
+            GRAPHICS_MSG(void (*)(GraphicsObject, void *, unsigned long))(
+                item, graphics_objc.selector("setKeyEquivalentModifierMask:"),
+                1ul << 20 | (strchr(flags, 's') != NULL ? 1ul << 17 : 0));
+            GRAPHICS_MSG(void (*)(GraphicsObject, void *, bool))(
+                item, graphics_objc.selector("setEnabled:"), strchr(flags, 'd') == NULL);
+            GRAPHICS_MSG(void (*)(GraphicsObject, void *, long))(
+                item, graphics_objc.selector("setState:"), strchr(flags, 'c') != NULL);
+        }
+        if (depth > 0) {
+            GRAPHICS_MSG(void (*)(GraphicsObject, void *, GraphicsObject))(
+                menus[depth - 1], graphics_objc.selector("addItem:"), item);
+        } else {
+            GRAPHICS_MSG(void (*)(GraphicsObject, void *, GraphicsObject, long))(
+                bar, graphics_objc.selector("insertItem:atIndex:"), item,
+                first + graphics_menu_count);
+            graphics_menu_count++;
+        }
+    }
+    graphics_objc_drain(pool);
+}
+#endif
+
+static void graphics_menu_bar(const char *text, size_t length) {
+    char *lines = strndup(text, length);
+    // DESTRIER_MENU_CAPTURE: a file the menus are written in, and
+    // DESTRIER_MENU_CHOOSES the place of an item chosen then, in tests.
+    const char *capture = getenv("DESTRIER_MENU_CAPTURE");
+    if (capture != NULL) {
+        FILE *file = fopen(capture, "a");
+        if (file != NULL) {
+            fprintf(file, "%s\n\n", lines);
+            fclose(file);
+        }
+        static bool chosen = false;
+        const char *place = getenv("DESTRIER_MENU_CHOOSES");
+        if (place != NULL && !chosen) {
+            chosen = true;
+            char event[64];
+            snprintf(event, sizeof event, "menu\n%s", place);
+            graphics_send(event);
+        }
+    } else {
+#if defined(__APPLE__) && !defined(DESTRIER_IOS)
+        graphics_menu_show(lines);
+#endif
+    }
+    free(lines);
+}
+
 // `record` and `stop_recording`, in microphone.c.
 static void graphics_record(long long number);
 static void graphics_stop_recording(void);
@@ -11933,6 +12115,8 @@ static void graphics_serve(void) {
                 graphics_notifications(number, strcmp(kind, "ask_notifications") == 0);
             } else if (strcmp(kind, "quit") == 0) {
                 graphics_asked_quit = true;
+            } else if (strcmp(kind, "menu_bar") == 0) {
+                graphics_menu_bar(key, (size_t)key_length);
             } else if (strcmp(kind, "title") == 0) {
                 free(graphics_asked_title);
                 graphics_asked_title = strndup(key, (size_t)key_length);

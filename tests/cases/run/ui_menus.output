@@ -1,0 +1,42 @@
+0|menu|File||
+0/0|item|New|n|
+0/1|line|||
+0/2|item|Save|s|d
+0/3|item|Save as...|s|s
+1|menu|View||
+1/0|item|Dark||c
+1/1|menu|Zoom||
+1/1/0|item|In|x|
+column
+  row
+    menu "File"
+      button [clickable]
+        text "New"
+        spacer
+        text "Ctrl+N"
+      divider
+      button (off)
+        text "Save"
+        spacer
+        text "Ctrl+S"
+      button [clickable]
+        text "Save as..."
+        spacer
+        text "Ctrl+Shift+S"
+    menu "View"
+      button [clickable]
+        text "Dark"
+      menu "Zoom"
+        button [clickable]
+          text "In"
+          spacer
+          text "Ctrl+X"
+  divider
+  column
+    column
+      text "done: "
+      text_field "Name" = "" [#name]
+["save as", "save"], dark true
+[], dark false
+["new", "save", "save as", "new"], dark false
+["new"], dark false

@@ -2619,3 +2619,10 @@ Build step 5 (the thread pool) needed these.
     - **`microphone_reason` in `[bundle]`** gives the sentence iOS and macOS show and Android's permission; without it the app does not ask.
     - **Left out:** the level while recording, choosing the microphone, hearing it piece by piece.
     - **Tests:** `an_app_and_a_program_record_the_microphone` in `tests/graphics.rs`, `a_widgets_page_hears_the_microphone` in `tests/browser.rs`, `tests/cases/run/graphics_device.dst`. Recording with SDL3's own test devices and with Chromium's was checked by hand; a phone's microphone was not.
+
+370. **An app's menu bar** Built on 2026-12-23 after the ranked list of what was missing.
+    - **`App.menus` is a function giving the `menu` widgets there already were**, rather than a second kind of menu: what is learned for one holds for the other, and the bar can be drawn wherever the system has none.
+    - **The system's own bar on a Mac only.** On Windows and Linux the bar is drawn in the window, in the app's theme, as most apps there do now.
+    - **`menu_item(shortcut = Key.Letter("s"), shift = true)`** works while its menu is closed, in any menu; `checked` ticks an item.
+    - **Left out:** a menu under an icon beside the system's clock (tray), and changing the app's own menu on a Mac (About, Hide, Quit).
+    - **Tests:** `tests/cases/run/ui_menus.dst`, `an_apps_menus_are_in_the_systems_menu_bar` in `tests/graphics.rs`, `a_pages_menu_shortcuts_click_their_items` in `tests/browser.rs`. The Mac's own bar was not looked at: no test here runs on one with a screen.

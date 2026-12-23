@@ -255,5 +255,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | `network` listens on this machine's own address unless told otherwise, and all its operations keep the order written | 2026-12-23 | [item 367](spec-questions.md#item-367) |
 | `[web] offline = true` keeps a page's own files and the pages seen, never what `fetch` got | 2026-12-23 | [item 368](spec-questions.md#item-368) |
 | `record(done)` hears the microphone until `stop_recording()`; `sound.record(length)` waits, for programs | 2026-12-23 | [item 369](spec-questions.md#item-369) |
+| `App(menus = ...)` is a function to `menu` widgets: the system's bar on a Mac, drawn elsewhere; items take a `shortcut` | 2026-12-23 | [item 370](spec-questions.md#item-370) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

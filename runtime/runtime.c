@@ -15803,12 +15803,24 @@ static void page_serve(Closure *handler, Adapter1 adapter, const char *base) {
 
 // Where a `ui` app runs (`ui_target` in Destrier): 0 in a window of its
 // own, 1 in a browser's page, 2 rendering a page's HTML ahead (see
-// destrier_browser_next).
+// destrier_browser_next), -1 in a window whose app's menus are in the
+// system's menu bar.
 int64_t destrier_ui_target(void) {
 #ifdef DESTRIER_WEB
     return 1;
 #else
-    return getenv("DESTRIER_PAGE_RENDER") != NULL ? 2 : 0;
+    if (getenv("DESTRIER_PAGE_RENDER") != NULL) {
+        return 2;
+    }
+    // (DESTRIER_MENU_CAPTURE: a test of that menu bar, see graphics.c.)
+    if (getenv("DESTRIER_MENU_CAPTURE") != NULL) {
+        return -1;
+    }
+#if defined(__APPLE__) && !defined(DESTRIER_IOS)
+    return getenv("DESTRIER_GRAPHICS_CAPTURE") != NULL ? 0 : -1;
+#else
+    return 0;
+#endif
 #endif
 }
 

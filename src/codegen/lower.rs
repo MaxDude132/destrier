@@ -2908,7 +2908,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         used: bool,
         tail: bool,
     ) -> Result<Value<'ctx>> {
-        // `if ui_target() == 0 { desktop } else { page }` in `ui`: the
+        // `if ui_target() <= 0 { desktop } else { page }` in `ui`: the
         // browser build and a page's renderer never run the desktop part,
         // so it is not compiled (nor the graphics engine it would bring in).
         if self.windowless
@@ -3583,10 +3583,10 @@ pub(super) fn collect_names(expression: &Expression, names: &mut Vec<String>) {
     }
 }
 
-/// `ui_target() == 0`: whether the program runs natively in a window.
+/// `ui_target() <= 0`: whether the program runs natively in a window.
 pub(super) fn is_desktop_test(condition: &Expression) -> bool {
     let ExpressionKind::Binary {
-        operator: crate::syntax::BinaryOperator::Equal,
+        operator: crate::syntax::BinaryOperator::LessOrEqual,
         left,
         right,
     } = &condition.kind
