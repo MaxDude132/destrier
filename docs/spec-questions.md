@@ -2604,3 +2604,11 @@ Build step 5 (the thread pool) needed these.
     - **Listening is for this machine only** unless the program says `host = "0.0.0.0"`.
     - **Not done:** Unix sockets, multicast, and TLS on a listener.
     - **Tests:** `network_sockets.dst` in `tests/cases/run`.
+
+368. **Pages without a network, and notifications to pages** Built on 2026-12-23 after the ranked list of what was missing.
+    - **`[web] offline = true`** in destrier.toml rather than an argument of `App`: it is about how the page is served, and the same program may be an app elsewhere. It keeps the page's files and the pages seen, and makes the page installable.
+    - **What `fetch` got is not kept:** the program knows what may be old, the worker does not.
+    - **Web push** is in `push` beside Apple's and Google's, with the same `Notification`, `ask_push` and `on_push`. The page passes the server's public key itself (`web_key`).
+    - **The address a token names is checked** against the browsers' own push services, as anyone can send the server a token.
+    - **Not tested:** a subscription with a real push service, which needs a browser signed in to one.
+    - **Tests:** `a_page_is_kept_for_offline` in `tests/browser.rs`, `notifications_go_to_browsers` in `tests/push.rs`.

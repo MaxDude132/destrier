@@ -1804,9 +1804,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_network_run" | "destrier_network_coming" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer], false)
             }
-            "destrier_network_serve" => {
-                void.fn_type(&[pointer, pointer, pointer, pointer], false)
-            }
+            "destrier_network_serve" => void.fn_type(&[pointer, pointer, pointer, pointer], false),
             "destrier_measured" => void.fn_type(&[pointer, pointer, pointer], false),
             "destrier_first_finished" => pointer_return.fn_type(
                 &[pointer, self.context.i64_type().into(), pointer, pointer],

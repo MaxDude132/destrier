@@ -298,8 +298,64 @@ async function copyText(text) {
   }
 }
 
-// What `ask_push` answers in a page: pages get no push notifications.
-const NO_PUSH = "0\nunavailable\npush notifications come to apps, not pages";
+// ----- Notifications from the server ------------------------------------------------------
+
+// Where the page's files are, the service worker among them (`run` sets it).
+let siteUrl = "";
+// What the service worker told before the program heard it (`watchPush`):
+// a notification clicked opens the page, and tells it at once.
+const pushes = [];
+let pushHeard = null;
+globalThis.navigator?.serviceWorker?.addEventListener?.("message", ({ data }) => {
+  if (data?.destrier !== "push") return;
+  if (pushHeard) pushHeard(data);
+  else pushes.push(data);
+});
+
+// Tells `tell` of each notification: whether it was clicked, and its JSON.
+function watchPush(tell) {
+  pushHeard = (data) => tell(`${data.opened ? 1 : 0}\nplain\n${data.text}`);
+  for (const data of pushes.splice(0)) queueMicrotask(() => pushHeard(data));
+}
+
+// `ask_push`: the lines after a "push_token" event's number, "1\ntoken" or
+// "0\nproblem\nmessage". The token holds what the server needs to send:
+// the browser's keys and the address of its push service.
+async function pushToken(key) {
+  const no = (problem, message) => `0\n${problem}\n${message}`;
+  const workers = globalThis.navigator?.serviceWorker;
+  if (key === "") return no("unavailable", "a page asks with `web_key`, the server's public key");
+  if (!workers || typeof PushManager === "undefined" || typeof Notification === "undefined") {
+    return no("unavailable", "this browser has no push notifications here");
+  }
+  try {
+    if ((await Notification.requestPermission()) !== "granted") {
+      return no("denied", "the person does not allow notifications");
+    }
+    await workers.register(new URL("service-worker.js", siteUrl));
+    const { pushManager } = await workers.ready;
+    const options = { userVisibleOnly: true, applicationServerKey: fromBase64Url(key) };
+    let subscribed;
+    try {
+      subscribed = await pushManager.subscribe(options);
+    } catch (problem) {
+      // Subscribed with another key before.
+      const old = await pushManager.getSubscription();
+      if (!old) throw problem;
+      await old.unsubscribe();
+      subscribed = await pushManager.subscribe(options);
+    }
+    const { endpoint, keys } = subscribed.toJSON();
+    return `1\nweb:${keys.p256dh}:${keys.auth}:${endpoint}`;
+  } catch (problem) {
+    return no("failed", String(problem?.message ?? problem).replaceAll("\n", " "));
+  }
+}
+
+function fromBase64Url(text) {
+  const plain = atob(text.replaceAll("-", "+").replaceAll("_", "/").replaceAll("=", ""));
+  return Uint8Array.from(plain, (letter) => letter.charCodeAt(0));
+}
 
 // `position`: the browser's geolocation, answered as the lines after a
 // "position" event's number: "1\nlatitude\nlongitude\naccuracy\naltitude
@@ -1417,7 +1473,7 @@ function perform(command, send, replay, program) {
       choosePhoto(command.camera, (text) => send(`photo ${command.id}\n${text}`));
       break;
     case "ask_push":
-      queueMicrotask(() => send(`push_token ${command.id}\n${NO_PUSH}`));
+      pushToken(command.key).then((text) => send(`push_token ${command.id}\n${text}`));
       break;
     case "title":
       document.title = command.text;
@@ -3122,8 +3178,8 @@ async function runApp(program, memory, root, settings) {
         if (kind === "position") locate(key === "1", answer);
         else choosePhoto(key === "camera", answer);
       } else if (kind === "ask_push") {
-        queueMicrotask(() => {
-          send(`push_token\n${number}\n${NO_PUSH}`);
+        pushToken(key).then((text) => {
+          send(`push_token\n${number}\n${text}`);
           requestAnimationFrame(show);
         });
       } else if (kind === "load_secret") {
@@ -3684,6 +3740,7 @@ if (typeof registerProcessor === "function") {
 // Loads the program from `url` and runs it in `root` (an element, emptied).
 // Gives a function that sends an event by hand (for tests).
 export async function run(url, root) {
+  siteUrl = new URL(".", new URL(url, globalThis.location?.href)).href;
   let instance;
   const memory = () => instance.exports.memory;
   // Where the program's sound commands go (`startSound`).
@@ -3842,6 +3899,7 @@ export async function run(url, root) {
   // (The origin of a file's page is "null".)
   const origin = location.origin === "null" ? "" : location.origin ?? "";
   send(`start\n${programUrl(new URL(location.href))}\n${origin}`);
+  watchPush((text) => send(`push\n${text}`));
   if (location.hash.length > 1) scrollFor(new URL(location.href));
   // The replayed answers arrive as microtasks of this task; after them,
   // fetches go to the network.

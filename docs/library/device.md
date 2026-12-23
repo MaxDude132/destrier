@@ -183,7 +183,7 @@ picked = asked.photograph(Photo(bytes, "image/jpeg", "receipt.jpg"))
 
 ## Push notifications
 
-A push notification comes from the app's own server, through Apple's push service (iPhones and iPads) or Firebase Cloud Messaging (Android): a new message, an order shipped. The app asks for its token with `ask_push(done)`, which sends `done` of a `String ! PushError`, and gives that text to its server (a `fetch` to the server, which keeps it with the person signed in). The server sends with the [`push`](push.md) module. Ask each time the app starts: a token can change, and a reinstalled app gets a new one.
+A push notification comes from the app's own server, through Apple's push service (iPhones and iPads), Firebase Cloud Messaging (Android) or the browser's own push service (pages): a new message, an order shipped. The app asks for its token with `ask_push(done)`, which sends `done` of a `String ! PushError`, and gives that text to its server (a `fetch` to the server, which keeps it with the person signed in). The server sends with the [`push`](push.md) module. Ask each time the app starts: a token can change, and a reinstalled app gets a new one.
 
 Notifications that come then go to the app's `on_push` (in `App`, for `ui` and `graphics`), as a `Push`: its `title`, `body`, `data` (the texts by name the server gave), and `opened`, true when the person tapped it and that opened the app.
 
@@ -234,7 +234,8 @@ The phone asks the person whether the app may show notifications the first time;
 | --- | --- |
 | iOS | Apple's push service. The app's provisioning profile must allow push notifications (Push Notifications in its App ID): `dst bundle` then marks the app for them, and its tokens say which of Apple's servers (development or production) reaches it. Without it (an app signed ad hoc, the simulator) `ask_push` fails with `Unavailable`. iOS answers once it reached Apple's service: with no network, the answer waits for one. |
 | Android | Firebase Cloud Messaging: the app's Firebase file in `destrier.toml` (below), and Google Play services on the phone. Without the file, or without Google Play services, `ask_push` fails with `Unavailable`. |
-| A page, the desktop | `Unavailable` |
+| A page | The push service of its browser: `ask_push(done, web_key = "...")`, with the public key of the server's [`web_keys`](push.md#pages). Browsers ask the person only after a click or a tap, and only on `https://` sites and `localhost`; on an iPhone, once the page is on the home screen. Without `web_key`, `Unavailable`. |
+| The desktop | `Unavailable` |
 
 For Android, add the app to a Firebase project (with its application id), download its `google-services.json`, and name it in the project's `destrier.toml`:
 

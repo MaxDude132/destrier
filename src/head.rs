@@ -29,6 +29,9 @@ use crate::web::visit::{self, Visitor};
 /// A page's head, as the build writes it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PageHead {
+    /// Kept for offline, as `[web]` in destrier.toml says (read where the
+    /// page is built, not here).
+    pub offline: Option<crate::offline::Offline>,
     /// Empty for the program's name.
     pub title: String,
     /// The `lang` of `<html>`; empty for `en`.
@@ -463,6 +466,7 @@ impl Reader<'_> {
                             Some(_) => return Err(not_a(span, "a list of head tags")),
                         };
                         Value::Head(PageHead {
+                            offline: None,
                             title: text(0)?,
                             language: text(1)?,
                             tags,

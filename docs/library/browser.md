@@ -655,3 +655,23 @@ A page runs in the browser's sandbox, on one thread, so:
 ## Building for the browser
 
 The browser build needs, besides `dst`, clang with the WebAssembly target, `wasm-ld` and wasi-libc: on Debian or Ubuntu `apt install clang-18 lld-18 wasi-libc libclang-rt-18-dev-wasm32` (another version works too, with the same number everywhere: `dst` takes the first clang that has the WebAssembly runtime library); elsewhere the [wasi-sdk](https://github.com/WebAssembly/wasi-sdk), with `DESTRIER_WEB_CC` set to its `clang` (and `DESTRIER_WASI_SYSROOT` to its sysroot if that clang does not find it). A counter is about 110 KB of WebAssembly before compression, and about 390 KB when written with the widgets of [`ui`](ui.md) (130 KB compressed). A page gets only what it uses: the engine that draws scenes comes with the first `drawing`, `model` or other widget that needs it.
+
+## Without a network
+
+With `offline = true` in the project's `destrier.toml`, a page still opens when there is no network, and the browser offers to install it like an app (a window of its own, an icon on the home screen):
+
+```toml
+[web]
+offline = true
+name = "My tasks"      # default: [bundle]'s, else the page's title
+icon = "icon.png"      # a square PNG, 512 pixels or more; default: [bundle]'s
+color = "#2d6cdf"      # of the window around the installed page
+```
+
+It works the same for `dst build --target web` and for a page a [server](server.md) serves. The build adds a service worker (`service-worker.js`), a script the browser keeps and runs beside the page:
+
+- The page's own files (its program, script, fonts and icon) are kept at the first visit, and served from there. After a new build the browser fetches the new worker, and with it the new files: they show from the next visit on.
+- A page of the site always comes from the network when there is one. Without it, the browser shows it as it was last seen; a page never seen starts without content, and shows its route's view once the program runs.
+- What the program asks for with `fetch` is not kept: without a network its answer has the status 0, and the program says so or shows what it kept with `save`.
+
+Browsers run service workers only on `https://` sites and on `localhost`. `dst dev` never keeps the page, so that a reload shows the newest. To stop, build again without `offline`: the new worker lets go of all that was kept.

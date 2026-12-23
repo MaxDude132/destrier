@@ -46,6 +46,7 @@ pub mod lexer;
 pub mod lift;
 pub mod modules;
 pub mod objects;
+pub mod offline;
 pub mod packages;
 pub mod pages_fix;
 pub mod parser;

@@ -75,6 +75,7 @@ struct Received {
     path: String,
     headers: Vec<(String, String)>,
     body: String,
+    bytes: Vec<u8>,
 }
 
 impl Received {
@@ -130,7 +131,8 @@ fn answer(mut stream: TcpStream, log: &Log) {
         }
         let mut body = vec![0; length];
         reader.read_exact(&mut body).unwrap();
-        let body = String::from_utf8(body).unwrap();
+        let bytes = body;
+        let body = String::from_utf8_lossy(&bytes).into_owned();
         let (status, reply) = if path == "/token" {
             (
                 200,
@@ -152,6 +154,7 @@ fn answer(mut stream: TcpStream, log: &Log) {
             path,
             headers,
             body,
+            bytes,
         });
         let response = format!(
             "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{reply}",
@@ -401,6 +404,140 @@ fn notifications_go_to_apple_and_google() {
     assert_eq!(
         received[5].body,
         r#"{"message":{"token":"tok-2","data":{"sync":"1"},"android":{"priority":"normal"}}}"#
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+const WEB_PROGRAM: &str = r#"from push import Pusher, Web, PushServers, Notification, SendError, web_keys
+from system import arguments, environment
+
+keys = web_keys()
+print(keys.first)
+base = "http://127.0.0.1:{environment("PUSH_PORT") ?? "1"}"
+pusher = Pusher(
+    web = Web(keys.first, keys.second, "mailto:ann@example.com"),
+    servers = PushServers(web = [base, "push.example.com"]),
+)
+browser = arguments().first() ?? ""
+
+fun show(sent: Unit ! SendError) {
+    match sent {
+        Failure(error) => print("failed: {error.message} ({error.status ?? 0}, gone {error.gone})")
+        _ => print("sent")
+    }
+}
+
+hello = Notification(title = "Ann", body = "See you at 8 ☕", data = Map("room" -> "7"), badge = 2, group = "chat")
+show(pusher.send("web:{browser}:{base}/send/1", hello))
+show(pusher.send("web:{browser}:{base}/gone", hello))
+show(pusher.send("web:{browser}:https://elsewhere.example.org/1", hello))
+show(pusher.send("web:{browser}:https://push.example.com.evil.org/1", hello))
+show(pusher.send("web:{browser}:https://a@push.example.com/1", hello))
+show(pusher.send("web:AAAA:BBBB:{base}/send/1", hello))
+show(pusher.send("web:{browser}:{base}/send/1", Notification(body = "x".repeat(4000))))
+show(Pusher().send("web:{browser}:{base}/send/1", hello))
+"#;
+
+/// Makes a browser's keys, or opens what was sent to it: the other end of
+/// RFC 8291 and 8292, with Node's own cryptography.
+const BROWSER: &str = r#"
+const crypto = require("crypto");
+const fs = require("fs");
+if (process.argv[2] === "keys") {
+  const one = crypto.createECDH("prime256v1");
+  one.generateKeys();
+  const secret = crypto.randomBytes(16);
+  fs.writeFileSync("browser.json", JSON.stringify({ private: one.getPrivateKey("hex"), secret: secret.toString("hex") }));
+  console.log(`${one.getPublicKey("base64url")}:${secret.toString("base64url")}`);
+} else {
+  const kept = JSON.parse(fs.readFileSync("browser.json"));
+  const one = crypto.createECDH("prime256v1");
+  one.setPrivateKey(Buffer.from(kept.private, "hex"));
+  const body = fs.readFileSync("body");
+  const [salt, theirs] = [body.subarray(0, 16), body.subarray(21, 86)];
+  const hkdf = (salt, key, info, size) => Buffer.from(crypto.hkdfSync("sha256", key, salt, info, size));
+  const info = Buffer.concat([Buffer.from("WebPush: info\0"), one.getPublicKey(), theirs]);
+  const key = hkdf(Buffer.from(kept.secret, "hex"), one.computeSecret(theirs), info, 32);
+  const opener = crypto.createDecipheriv("aes-128-gcm",
+    hkdf(salt, key, "Content-Encoding: aes128gcm\0", 16), hkdf(salt, key, "Content-Encoding: nonce\0", 12));
+  opener.setAuthTag(body.subarray(-16));
+  const text = Buffer.concat([opener.update(body.subarray(86, -16)), opener.final()]);
+  if (text.at(-1) !== 2) throw new Error("not the last record");
+  console.log(text.subarray(0, -1).toString());
+  const [, token, used] = /^vapid t=(.*), k=(.*)$/.exec(process.argv[3]);
+  const point = Buffer.from(used, "base64url");
+  const server = crypto.createPublicKey({ format: "jwk", key: { kty: "EC", crv: "P-256",
+    x: point.subarray(1, 33).toString("base64url"), y: point.subarray(33).toString("base64url") } });
+  const [header, claims, signature] = token.split(".");
+  const right = crypto.verify("sha256", `${header}.${claims}`, { key: server, dsaEncoding: "ieee-p1363" }, Buffer.from(signature, "base64url"));
+  const said = JSON.parse(Buffer.from(claims, "base64url"));
+  console.log(right, used, said.aud, said.sub, said.exp - Date.now() / 1000 > 3600);
+}
+"#;
+
+#[test]
+fn notifications_go_to_browsers() {
+    let work: PathBuf =
+        std::env::temp_dir().join(format!("destrier-web-push-{}", std::process::id()));
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("browser.cjs"), BROWSER).unwrap();
+    let node = |arguments: &[&str]| {
+        let output = Command::new("node")
+            .arg("browser.cjs")
+            .args(arguments)
+            .current_dir(&work)
+            .output()
+            .ok()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Some(String::from_utf8(output.stdout).unwrap())
+    };
+    let Some(keys) = node(&["keys"]) else {
+        eprintln!("skipped: no node here");
+        return;
+    };
+    std::fs::write(work.join("web.dst"), WEB_PROGRAM).unwrap();
+    let (port, log) = serve();
+    let ran = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .args(["run", "web.dst", keys.trim()])
+        .current_dir(&work)
+        .env("PUSH_PORT", port.to_string())
+        .env("DESTRIER_CHECK_LEAKS", "1")
+        .output()
+        .unwrap();
+    let output = String::from_utf8_lossy(&ran.stdout).replace("\r\n", "\n");
+    let (public, shown) = output.split_once('\n').unwrap_or_default();
+    assert_eq!(
+        shown,
+        "sent
+failed: the browser's push service: 410 X (410, gone true)
+failed: not the address of a browser's push service (0, gone true)
+failed: not the address of a browser's push service (0, gone true)
+failed: not the address of a browser's push service (0, gone true)
+failed: not a push token: not a browser's keys (0, gone true)
+failed: a notification to a page holds 3993 bytes at most (0, gone false)
+failed: a page's token, and no web keys (0, gone false)
+",
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let log = log.lock().unwrap();
+    let sent = &log[0];
+    assert_eq!(sent.path, "/send/1");
+    assert_eq!(sent.header("content-encoding"), "aes128gcm");
+    assert_eq!(sent.header("ttl"), "2419200");
+    std::fs::write(work.join("body"), &sent.bytes).unwrap();
+    let opened = node(&["open", sent.header("authorization")]).unwrap();
+    assert_eq!(
+        opened,
+        format!(
+            "{{\"title\":\"Ann\",\"body\":\"See you at 8 \u{2615}\",\"data\":{{\"room\":\"7\"}},\
+             \"sound\":true,\"badge\":2,\"group\":\"chat\"}}\n\
+             true {public} http://127.0.0.1:{port} mailto:ann@example.com true\n"
+        )
     );
     let _ = std::fs::remove_dir_all(&work);
 }

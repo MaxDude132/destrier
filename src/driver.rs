@@ -2478,18 +2478,36 @@ pub fn page_html(
     };
     let tags = tags + &head.fonts_html(name, root, "    ");
     let view = ready.map_or("", |ready| ready.view);
+    // Kept for offline: installed like an app, and its worker started.
+    let (mut links, mut start) = (String::new(), String::new());
+    if let Some(offline) = &head.offline {
+        links = format!(
+            "    <link rel=\"manifest\" href=\"{root}{}\">\n",
+            crate::offline::MANIFEST_FILE
+        );
+        if offline.icon.is_some() {
+            links.push_str(&format!(
+                "    <link rel=\"apple-touch-icon\" href=\"{root}{}\">\n",
+                crate::offline::ICON_FILE
+            ));
+        }
+        start = format!(
+            "\n      navigator.serviceWorker?.register(\"{root}{}\").catch(console.error);",
+            crate::offline::WORKER_FILE
+        );
+    }
     format!(
         r#"<!DOCTYPE html>
 <html lang="{language}">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-{tags}  </head>
+{tags}{links}  </head>
   <body>
     <div id="app">{view}</div>
     <script type="module">
       import {{ run }} from "{root}destrier.js";
-      run("{root}{name}.wasm", document.getElementById("app"));
+      run("{root}{name}.wasm", document.getElementById("app"));{start}
     </script>{reload}
   </body>
 </html>

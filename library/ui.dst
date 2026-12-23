@@ -2372,7 +2372,7 @@ class App<S, M> {
     // `dragging` while files are dragged over it. Not on phones.
     on_drop: ((List<PickedFile>) -> M)? = none
     // A notification from the app's server came (see `ask_push` and
-    // `graphics`'s `App.on_push`). Never in a page.
+    // `graphics`'s `App.on_push`).
     on_push: ((Push) -> M)? = none
     // The app fills the screen, or no longer does; the pointer is held, or
     // no longer is; the device's preferences changed (see `fullscreen`,
@@ -2459,6 +2459,7 @@ class App<S, M> {
             on_fullscreen = self.on_fullscreen,
             on_pointer_lock = self.on_pointer_lock,
             on_preferences = self.on_preferences,
+            on_push = self.on_push,
         )
     }
 }
@@ -7256,7 +7257,7 @@ private fun obeyed<S, M>(
             Command.RemoveSecret { key } => with(Order.RemoveSecret(key))
             Command.Locate { precise, done } => with(Order.Locate(precise, felt_of_position(done)))
             Command.PickPhoto { camera, done } => with(Order.PickPhoto(camera, felt_of_photo(done)))
-            Command.AskPush { done } => with(Order.AskPush(felt_of_push(done)))
+            Command.AskPush { web_key, done } => with(Order.AskPush(web_key, felt_of_push(done)))
             Command.OpenFiles { kinds, many, done } => with(
                 Order.OpenFiles(kinds, many, felt_of_files(done)),
             )

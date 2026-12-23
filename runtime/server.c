@@ -2673,6 +2673,7 @@ static const char *web_media_type(const char *path) {
         {".js", "text/javascript; charset=utf-8"},
         {".mjs", "text/javascript; charset=utf-8"},
         {".json", "application/json"},
+        {".webmanifest", "application/manifest+json"},
         {".map", "application/json"},
         {".txt", "text/plain; charset=utf-8"},
         {".md", "text/markdown; charset=utf-8"},

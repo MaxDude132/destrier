@@ -8,6 +8,7 @@
 
 use crate::diagnostic::{Diagnostic, render_all};
 use crate::driver::{self, BuildError, NOT_IN_BROWSER};
+use crate::head::PageHead;
 use crate::source::SourceMap;
 use crate::{head, json, lift, modules};
 use std::path::{Path, PathBuf};
@@ -225,6 +226,7 @@ fn gzip(bytes: &[u8]) -> Vec<u8> {
 fn write_packed(folder: &Path, built: &Built) -> Result<(), String> {
     let mut files = vec![
         folder.join("destrier.js"),
+        folder.join(crate::offline::WORKER_FILE),
         folder.join(format!("{}.wasm", built.name)),
         folder.join("index.html"),
         folder.join("404.html"),
@@ -372,7 +374,10 @@ fn build_from(
     if !diagnostics.is_empty() {
         return Err(render_all(&diagnostics, &sources));
     }
-    let head = head.map_err(|problems| render_all(&problems, &sources))?;
+    let mut head = head.map_err(|problems| render_all(&problems, &sources))?;
+    // (`dst dev`'s page is always the newest.)
+    let offline = crate::offline::read(Path::new(path))?;
+    head.offline = offline.filter(|_| reload.is_none());
     driver::timed("page: loaded and checked", started);
     lift::lift(&mut program, &mut checked);
     let name = stem(Path::new(path));
@@ -427,6 +432,7 @@ fn build_from(
         }
         web
     })?;
+    write_beside(&name, folder, &head)?;
     // `dst dev` rebuilds on each save: it skips the native build.
     if reload.is_some() || app {
         return Ok(Built {
@@ -498,6 +504,27 @@ fn build_from(
         paths: program.page_paths.clone(),
         notes,
     })
+}
+
+/// Writes the page's service worker beside it, with its manifest and icon
+/// when it is kept for offline (see [`crate::offline`]).
+fn write_beside(name: &str, folder: &Path, head: &PageHead) -> Result<(), String> {
+    let mut names = vec!["destrier.js".to_string(), format!("{name}.wasm")];
+    for (index, font) in head.fonts.iter().enumerate() {
+        names.push(font.file(name, index));
+    }
+    let mut built = Vec::new();
+    for file in names {
+        let bytes = std::fs::read(folder.join(&file))
+            .map_err(|error| format!("error: cannot read the built page's `{file}`: {error}\n"))?;
+        built.push((file, bytes));
+    }
+    let shell = driver::page_html(name, None, head, "\u{1}", None);
+    for (file, bytes) in crate::offline::files(name, head, &built, &shell) {
+        std::fs::write(folder.join(&file), bytes)
+            .map_err(|error| format!("error: cannot write the page's `{file}`: {error}\n"))?;
+    }
+    Ok(())
 }
 
 /// Builds the page at `path` natively, as its renderer, into `output`. It
@@ -980,6 +1007,15 @@ pub fn embedded_files(
                 format!("error: cannot read the built frontend's `{file}`: {error}\n")
             })?;
             files.push((served, bytes));
+        }
+        for file in [
+            crate::offline::WORKER_FILE,
+            crate::offline::MANIFEST_FILE,
+            crate::offline::ICON_FILE,
+        ] {
+            if let Ok(bytes) = std::fs::read(work.path.join(file)) {
+                files.push((format!("/{file}"), bytes));
+            }
         }
         for (index, font) in built.head.fonts.iter().enumerate() {
             files.push((

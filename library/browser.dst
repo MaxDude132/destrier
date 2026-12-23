@@ -43,10 +43,12 @@ from device import Preferences,
     PositionError,
     Photo,
     PhotoError,
+    Push,
     PushError
 from device import located,
     photographed,
     push_token,
+    pushed,
     save_answer,
     Work,
     beside,
@@ -2847,7 +2849,7 @@ enum Command<M> {
     Locate { precise: Bool, done: (Position ! PositionError) -> M }
     PickPhoto { camera: Bool, done: (Photo? ! PhotoError) -> M }
     // Asks for a push token (see `ask_push`).
-    AskPush { done: (String ! PushError) -> M }
+    AskPush { web_key: String, done: (String ! PushError) -> M }
     // Opens a websocket to `url`, whose events go to `on_event` (see
     // `open_socket`); sends a text on it; closes it.
     OpenSocket { url: String, protocols: List<String>, on_event: (SocketEvent) -> M }
@@ -3121,11 +3123,13 @@ fun pick_photo<M>(done: (Photo? ! PhotoError) -> M) -> Command<M> {
     Command.PickPhoto(false, done)
 }
 
-// Asks for a push token (see `graphics`'s `ask_push`): in a page,
-// `Unavailable`, as pages get no push notifications. For widgets apps,
-// which run as apps on phones.
-fun ask_push<M>(done: (String ! PushError) -> M) -> Command<M> {
-    Command.AskPush(done)
+// Asks for the token with which the server sends this page notifications
+// (the server's `push` module), and sends `done` of it (see `graphics`'s
+// `ask_push`). `web_key` is the public key of the server's `web_keys`. The
+// browser asks the person the first time, only after a click or a tap.
+// Notifications that come go to `Page.on_push` when the page is in front.
+fun ask_push<M>(done: (String ! PushError) -> M, web_key: String = "") -> Command<M> {
+    Command.AskPush(web_key, done)
 }
 
 // Sets the page's title.
@@ -3222,6 +3226,9 @@ class Page<S, M> {
     on_pointer_lock: ((Bool) -> M)? = none
     // The device's preferences changed (see `preferences`).
     on_preferences: ((Preferences) -> M)? = none
+    // A notification from the server came while the page was in front, or
+    // the person clicked one (see `ask_push`).
+    on_push: ((Push) -> M)? = none
 
     // Starts the page: shows the first view, then answers events until the
     // page is closed. Only a program built with `--target web` has a page.
@@ -4052,6 +4059,10 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
             none => none
             make => make(rest.get(0) ?? "" == "1")
         }
+        "push" => match running.page.on_push {
+            none => none
+            make => make(pushed(rest))
+        }
         "preferences_changed" => match running.page.on_preferences {
             none => none
             make => make(preferences_read(rest))
@@ -4081,7 +4092,7 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
             _ => none
         }
         "push_token" => match running.waiting.get(number) {
-            Command.AskPush { done } => done(push_token(rest))
+            Command.AskPush { done, .. } => done(push_token(rest))
             _ => none
         }
         // "opened_files number" then a line per file.
@@ -4447,7 +4458,9 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
         Command.PickPhoto { camera, .. } => object(
             ["do" -> text_json("photo"), "id" -> number, "camera" -> bool_json(camera)],
         )
-        Command.AskPush => object(["do" -> text_json("ask_push"), "id" -> number])
+        Command.AskPush { web_key, .. } => object(
+            ["do" -> text_json("ask_push"), "id" -> number, "key" -> text_json(web_key)],
+        )
         Command.OpenFiles { kinds, many, .. } => object(
             [
                 "do" -> text_json("open_files"),

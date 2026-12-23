@@ -4860,3 +4860,116 @@ App(none_yet, draw, update, width = 20, height = 20, on_gamepad = Msg.Pad).start
         "{shown:?}"
     );
 }
+
+/// `[web] offline = true`: the page's worker keeps its files and answers
+/// without a network; it shows the notifications of the server's `push`
+/// module in every page.
+#[test]
+fn a_page_is_kept_for_offline() {
+    if !tools() {
+        return;
+    }
+    let work = work("offline");
+    let page = "\
+from ui import App, Ui, Step, text
+
+enum Msg {
+    Never
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    text(\"{state}\")
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(1, view, update).start()
+";
+    std::fs::write(work.join("page.dst"), page).unwrap();
+    std::fs::copy(
+        root().join("examples/images/checker.png"),
+        work.join("icon.png"),
+    )
+    .unwrap();
+    let worker = |manifest: &str| {
+        std::fs::write(
+            work.join("destrier.toml"),
+            format!("[package]\nname = \"tasks\"\n\n{manifest}"),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(work.join("site"));
+        let built = dst(
+            &work,
+            &["build", "--target", "web", "page.dst", "-o", "site"],
+        );
+        if !built.status.success() {
+            return String::from_utf8_lossy(&built.stderr).into_owned();
+        }
+        let ran = Command::new("node")
+            .arg(root().join("tests/browser/offline.mjs"))
+            .arg("site")
+            .current_dir(&work)
+            .output()
+            .expect("node runs");
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        String::from_utf8(ran.stdout).unwrap()
+    };
+    let site = "https://example.org/app/";
+    let pushed = |title: &str, icon: &str| {
+        format!(
+            "[[\"Ann\",{{\"body\":\"Hi\",\"data\":\"{{\\\"title\\\":\\\"Ann\\\",\\\"body\\\":\\\"Hi\\\",\\\"data\\\":{{}},\\\"sound\\\":false,\\\"group\\\":\\\"chat\\\"}}\",\"silent\":true{icon},\"tag\":\"chat\",\"renotify\":false}}],\
+             [\"{title}\",{{\"body\":\"\",\"data\":\"{{\\\"title\\\":\\\"\\\",\\\"body\\\":\\\"\\\",\\\"data\\\":{{}},\\\"sound\\\":true}}\",\"silent\":false{icon}}}]]\n\
+             [{{\"destrier\":\"push\",\"opened\":false,\"text\":\"{{\\\"title\\\":\\\"Seen\\\",\\\"body\\\":\\\"\\\",\\\"data\\\":{{}},\\\"sound\\\":true}}\"}},\"focused\",{{\"destrier\":\"push\",\"opened\":true,\"text\":\"{{}}\"}},\"opened {site}\",{{\"destrier\":\"push\",\"opened\":true,\"text\":\"{{}}\"}}]\n"
+        )
+    };
+    assert_eq!(
+        worker(
+            "[web]\noffline = true\nname = \"My tasks\"\nicon = \"icon.png\"\ncolor = \"#2d6cdf\"\n"
+        ),
+        format!(
+            "other, destrier files VERSION {site}\n\
+             kept {site}destrier.js\n\
+             undefined undefined\n\
+             page {site}list\n\
+             page {site}list\n\
+             import {{ run }} from \"{site}destrier.js\";\n{}",
+            pushed("My tasks", &format!(",\"icon\":\"{site}app-icon.png\""))
+        )
+    );
+    let read = |file: &str| std::fs::read_to_string(work.join("site").join(file)).unwrap();
+    let html = read("index.html");
+    assert!(
+        html.contains("<link rel=\"manifest\" href=\"./manifest.webmanifest\">")
+            && html.contains("navigator.serviceWorker?.register(\"./service-worker.js\")"),
+        "{html}"
+    );
+    let manifest = read("manifest.webmanifest");
+    assert!(
+        manifest.contains("\"name\": \"My tasks\"")
+            && manifest.contains("\"src\": \"app-icon.png\""),
+        "{manifest}"
+    );
+    // Without it, the worker only shows notifications, and lets go of what
+    // an earlier build kept.
+    assert_eq!(
+        worker(""),
+        format!(
+            "other\nundefined\nundefined undefined\nundefined\nundefined\nundefined\n{}",
+            pushed("page", "")
+        )
+    );
+    assert!(!read("index.html").contains("serviceWorker"));
+    assert!(!work.join("site/manifest.webmanifest").exists());
+    let refused = worker("[web]\nofline = true\n");
+    assert!(
+        refused.contains("`[web]` has no `ofline`: it takes `offline`, `name`, `icon` and `color`"),
+        "{refused}"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}

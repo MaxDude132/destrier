@@ -2380,7 +2380,7 @@ enum Command<M> {
     PickPhoto { camera: Bool, done: (Photo? ! PhotoError) -> M }
     // Asks for the app's push token and sends `done` of it (see
     // `ask_push`).
-    AskPush { done: (String ! PushError) -> M }
+    AskPush { web_key: String, done: (String ! PushError) -> M }
     // Shakes gamepad `pad` (see `rumble`).
     Rumble { pad: Int, strength: Float, milliseconds: Int }
     // Shows the system's dialog to open files (see `open_files`).
@@ -2611,10 +2611,12 @@ fun pick_photo<M>(done: (Photo? ! PhotoError) -> M) -> Command<M> {
 // the first time. On iOS through Apple's push service, which the app's
 // provisioning profile must allow (Push Notifications in its App ID); on
 // Android through Firebase Cloud Messaging, with `google_services` in
-// `[bundle.android]`. Elsewhere (the desktop, a page) `Unavailable`. Ask
-// each time the app starts: the token can change.
-fun ask_push<M>(done: (String ! PushError) -> M) -> Command<M> {
-    Command.AskPush(done)
+// `[bundle.android]`. In a page, through the browser's push service, with
+// `web_key`, the public key of the server's `push.web_keys()`; browsers only
+// ask the person after a click. On the desktop, `Unavailable`. Ask each
+// time the app starts: the token can change.
+fun ask_push<M>(done: (String ! PushError) -> M, web_key: String = "") -> Command<M> {
+    Command.AskPush(web_key, done)
 }
 
 // Shakes gamepad `pad` for `milliseconds`, at `strength` from 0 to 1 (its
@@ -3290,7 +3292,7 @@ class AppTest<S, M> {
             }
         }
         match self.run.filter(asked).first() {
-            Command.AskPush { done } => self.send(done(answer))
+            Command.AskPush { done, .. } => self.send(done(answer))
             _ => self
         }
     }
@@ -4611,11 +4613,11 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
                     sofar.text + asked,
                 )
             }
-            Command.AskPush => {
+            Command.AskPush { web_key, .. } => {
                 waiting = sofar.running.waiting.with(at, command)
                 Requests(
                     sofar.running.with(waiting = waiting, next_id = at + 1),
-                    sofar.text + request("ask_push", at, "", ""),
+                    sofar.text + request("ask_push", at, web_key, ""),
                 )
             }
             Command.Notifications { ask, .. } => {
@@ -5169,7 +5171,7 @@ private fun react_to<S, M>(
         // "push_token number 1 token", or "push_token number 0 problem
         // message": what `ask_push` asked for.
         "push_token" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
-            Command.AskPush { done } => done(push_token(lines.skip(2)))
+            Command.AskPush { done, .. } => done(push_token(lines.skip(2)))
             _ => none
         }
         // "push 0 opened format json": a notification came (see `pushed`

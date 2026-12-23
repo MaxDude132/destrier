@@ -1,6 +1,7 @@
 // Push notifications sent by a server to the phones its app runs on:
 // through Apple's push service (APNs) to iPhones and iPads, and through
-// Firebase Cloud Messaging to Android phones.
+// Firebase Cloud Messaging to Android phones; and to the browsers its pages
+// were opened in, through the browser's own push service.
 //
 //     from push import Pusher, Apple, Notification, google_account
 //
@@ -61,6 +62,26 @@ fun google_account(json: String) -> Google ! SendError {
     Google(project, email, key)
 }
 
+// Notifications to pages, with a pair of keys the server makes once
+// (`web_keys`) and keeps: the pages subscribe with the public one, so
+// another pair no longer reaches them.
+class Web {
+    public_key: String
+    private_key: String
+    // Where the push services can reach who runs the server when something
+    // is wrong: "mailto:ann@example.com", or a page's address.
+    contact: String
+}
+
+// A new pair of keys for `Web`, public then private. Make them once, and
+// keep them with the server's other secrets.
+fun web_keys() -> Pair<String, String> {
+    match run("web_push_keys", []) {
+        Failure(message) => panic("push: {message}")
+        keys => Pair(keys.get(0) ?? "", keys.get(1) ?? "")
+    }
+}
+
 // What a notification shows and carries. With no title and no body, it
 // shows nothing: the app gets its data in `on_push` when it runs.
 class Notification {
@@ -95,12 +116,21 @@ class PushServers {
     apple_development: String = "https://api.sandbox.push.apple.com"
     google: String = "https://fcm.googleapis.com"
     google_token: String = "https://oauth2.googleapis.com/token"
+    // The hosts of the browsers' push services. A page's token names its
+    // own, and comes from whoever runs the page: nothing is sent elsewhere.
+    web: List<String> = [
+        "fcm.googleapis.com",
+        "push.services.mozilla.com",
+        "notify.windows.com",
+        "push.apple.com",
+    ]
 }
 
 // Sends notifications through the services it is given.
 class Pusher {
     apple: Apple? = none
     google: Google? = none
+    web: Web? = none
     servers: PushServers = PushServers()
 
     // Sends `notification` to the app whose token is `token`, as the app
@@ -119,6 +149,9 @@ class Pusher {
             google = self.google ??
                 fail SendError("a Google token, and no service account", none, false)
             send_google(google, self.servers, token.slice(7, token.length()), notification)!
+        } else if token.starts_with("web:") {
+            web = self.web ?? fail SendError("a page's token, and no web keys", none, false)
+            send_web(web, self.servers.web, token, notification)!
         } else {
             fail SendError("not a push token", none, true)
         }
@@ -306,6 +339,98 @@ private fun google_access(google: Google, servers: PushServers) -> String ! Send
     lasts = answer.get("expires_in").as_int() ?? 3600
     keep(name, access, lasts - 300)
     access
+}
+
+// ----- Browsers ----------------------------------------------------------------
+
+// The most bytes of JSON that fit in one notification (RFC 8291).
+private fun most_bytes() -> Int {
+    3993
+}
+
+private fun send_web(
+    web: Web,
+    hosts: List<String>,
+    token: String,
+    notification: Notification,
+) -> Unit ! SendError {
+    // "web:key:secret:address"
+    parts = token.split(":")
+    address = parts.skip(3).join(":")
+    origin = web_origin(address, hosts) ??
+        fail SendError("not the address of a browser's push service", none, true)
+    payload = web_payload(notification)
+    if payload.to_bytes().length() > most_bytes() {
+        fail SendError("a notification to a page holds {most_bytes()} bytes at most", none, false)
+    }
+    sealed = match run("web_push_seal", [parts.get(1) ?? "", parts.get(2) ?? "", payload]) {
+        Failure(message) => fail SendError("not a push token: {message}", none, true)
+        found => Bytes.from_base64(found.get(0) ?? "") ?? "".to_bytes()
+    }
+    shows = !notification.title.is_empty() || !notification.body.is_empty()
+    headers = Map(
+        "authorization" -> "vapid t={web_token(web, origin)!}, k={web.public_key}",
+        "content-encoding" -> "aes128gcm",
+        "content-type" -> "application/octet-stream",
+        "ttl" -> "2419200",
+        "urgency" -> (if shows { "high" } else { "normal" }),
+    )
+    match post(address, sealed, headers = headers) {
+        Failure(error) => {
+            gone = error.status == 404 || error.status == 410
+            fail SendError("the browser's push service: {error.message}", error.status, gone)
+        }
+        _ => {}
+    }
+}
+
+// The scheme and host of a push service's address, when it is one of
+// `hosts` or below it.
+private fun web_origin(address: String, hosts: List<String>) -> String? {
+    fun is_known(host: String) -> Bool {
+        origin = address.split("/").slice(0, 3).join("/")
+        name = origin.split("/").last() ?? ""
+        origin == host || origin == "https://{name}" && (name == host || name.ends_with(".{host}"))
+    }
+    known = hosts.any(is_known) && !address.contains("@") && !address.contains("\n")
+    if known { address.split("/").slice(0, 3).join("/") } else { none }
+}
+
+// The JSON the page's service worker reads (runtime/service-worker.js).
+fun web_payload(notification: Notification) -> String {
+    badge = match notification.badge {
+        none => ""
+        count => ",\"badge\":{count}"
+    }
+    group = match notification.group {
+        none => ""
+        named => ",\"group\":{to_json(named)}"
+    }
+    shown = "\"title\":{to_json(notification.title)},\"body\":{to_json(notification.body)}"
+    sound = "\"sound\":{notification.sound}"
+    "\{{shown},\"data\":{to_json(notification.data)},{sound}{badge}{group}}"
+}
+
+// Who sends, signed with the private key (ES256), for one push service:
+// kept for 11 hours, as they take one for a day at most.
+private fun web_token(web: Web, origin: String) -> String ! SendError {
+    name = "push web {origin} {web.public_key}"
+    match run("kept", [name]) {
+        Failure(_) => {}
+        kept => return kept.get(0) ?? ""
+    }
+    header = base64url("\{\"typ\":\"JWT\",\"alg\":\"ES256\"}")
+    claims = base64url(
+        "\{\"aud\":{to_json(origin)},\"exp\":{now().unix_seconds() + 43200}," +
+            "\"sub\":{to_json(web.contact)}}",
+    )
+    signature = match run("web_push_sign", [web.private_key, "{header}.{claims}"]) {
+        Failure(message) => fail SendError("web keys: {message}", none, false)
+        signed => signed.get(0) ?? ""
+    }
+    token = "{header}.{claims}.{signature}"
+    keep(name, token, 39600)
+    token
 }
 
 // ----- What the module uses ----------------------------------------------------
