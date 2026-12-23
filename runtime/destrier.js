@@ -407,19 +407,105 @@ function choosePhoto(camera, answer) {
     }
     file.arrayBuffer().then(
       (buffer) => {
-        let binary = "";
-        const bytes = new Uint8Array(buffer);
-        for (let at = 0; at < bytes.length; at += 0x8000) {
-          binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
-        }
         const name = (file.name || "photo").replace(/\n/g, " ");
-        finish(`1\n${file.type || "application/octet-stream"}\n${name}\n${btoa(binary)}`);
+        finish(`1\n${file.type || "application/octet-stream"}\n${name}\n${base64(new Uint8Array(buffer))}`);
       },
       (problem) => finish(`0\nfailed\n${problem.message || problem}`),
     );
   });
   document.body?.appendChild?.(input);
   input.click();
+}
+
+// `record` and `stop_recording`: the browser's microphone, answered as the
+// lines after a "recorded" event's number: "1\nbase64" of a WAV file (one
+// channel, 16 bits, 44,100 samples a second), or "0\nproblem\nmessage".
+let recording = null;
+
+async function recordSound(answer) {
+  if (recording) {
+    queueMicrotask(() => answer("0\nfailed\nthe microphone is recording already"));
+    return;
+  }
+  const mine = { stop: null, stopped: false };
+  recording = mine;
+  const devices = globalThis.navigator?.mediaDevices;
+  let stream;
+  try {
+    if (!devices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      await null;
+      answer("0\nunavailable\nthis page cannot use a microphone (it needs HTTPS)");
+      return;
+    }
+    stream = await devices.getUserMedia({ audio: true });
+    const pieces = [];
+    const recorder = new MediaRecorder(stream);
+    const began = performance.now();
+    recorder.addEventListener("dataavailable", ({ data }) => pieces.push(data));
+    await new Promise((resolve, reject) => {
+      recorder.addEventListener("stop", resolve);
+      recorder.addEventListener("error", ({ error }) => reject(error));
+      recorder.start();
+      // (The person may also end it from the browser's own bar.)
+      mine.stop = () => recorder.state !== "inactive" && recorder.stop();
+      if (mine.stopped) mine.stop();
+    });
+    const bytes = await new Blob(pieces).arrayBuffer();
+    let heard = null;
+    try {
+      heard = await new OfflineAudioContext(1, 1, 44100).decodeAudioData(bytes);
+    } catch (problem) {
+      // Stopped at once: a file without a sound, which no browser decodes.
+      if (performance.now() - began > 500) throw problem;
+    }
+    answer(`1\n${base64(wavOf(heard))}`);
+  } catch (problem) {
+    const name =
+      problem?.name === "NotAllowedError" ? "denied"
+      : problem?.name === "NotFoundError" ? "unavailable"
+      : "failed";
+    answer(`0\n${name}\n${String(problem?.message || problem).replaceAll("\n", " ")}`);
+  } finally {
+    for (const track of stream?.getTracks() ?? []) track.stop();
+    recording = null;
+  }
+}
+
+function stopRecording() {
+  if (!recording) return;
+  recording.stopped = true;
+  recording.stop?.();
+}
+
+// An AudioBuffer's channels, mixed into one, as a WAV file's bytes.
+function wavOf(heard) {
+  const frames = heard?.length ?? 0;
+  const channels = Array.from({ length: heard?.numberOfChannels ?? 0 }, (_, at) => heard.getChannelData(at));
+  const bytes = new Uint8Array(44 + frames * 2);
+  const view = new DataView(bytes.buffer);
+  const word = (at, text) => {
+    for (let index = 0; index < 4; index++) bytes[at + index] = text.charCodeAt(index);
+  };
+  word(0, "RIFF");
+  view.setUint32(4, 36 + frames * 2, true);
+  word(8, "WAVE");
+  word(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, 44100, true);
+  view.setUint32(28, 88200, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  word(36, "data");
+  view.setUint32(40, frames * 2, true);
+  for (let frame = 0; frame < frames; frame++) {
+    let sum = 0;
+    for (const channel of channels) sum += channel[frame];
+    const sample = Math.max(-1, Math.min(1, sum / channels.length));
+    view.setInt16(44 + frame * 2, Math.round(sample * 32767), true);
+  }
+  return bytes;
 }
 
 // Secrets (`save_secret`): in a page, kept in local storage beside what
@@ -1471,6 +1557,12 @@ function perform(command, send, replay, program) {
       break;
     case "photo":
       choosePhoto(command.camera, (text) => send(`photo ${command.id}\n${text}`));
+      break;
+    case "record":
+      recordSound((text) => send(`recorded ${command.id}\n${text}`));
+      break;
+    case "stop_recording":
+      stopRecording();
       break;
     case "ask_push":
       pushToken(command.key).then((text) => send(`push_token ${command.id}\n${text}`));
@@ -3177,6 +3269,13 @@ async function runApp(program, memory, root, settings) {
         };
         if (kind === "position") locate(key === "1", answer);
         else choosePhoto(key === "camera", answer);
+      } else if (kind === "record") {
+        recordSound((text) => {
+          send(`recorded\n${number}\n${text}`);
+          requestAnimationFrame(show);
+        });
+      } else if (kind === "stop_recording") {
+        stopRecording();
       } else if (kind === "ask_push") {
         pushToken(key).then((text) => {
           send(`push_token\n${number}\n${text}`);

@@ -4799,6 +4799,82 @@ App("nothing", view, update).start()
 }
 
 #[test]
+fn a_widgets_page_hears_the_microphone() {
+    // The test's browser gives two channels, mixed into a WAV file of one,
+    // then refuses the microphone.
+    if !tools() {
+        return;
+    }
+    let work = work("microphone");
+    std::fs::write(
+        work.join("memo.dst"),
+        r#"from ui import App, Ui, Step, column, text, button, record, stop_recording
+from device import Recording, RecordingError, DeviceProblem
+
+enum Msg {
+    Record
+    Stop
+    Heard { heard: Recording ! RecordingError }
+}
+
+fun view(shown: String) -> Ui<Msg> {
+    column {
+        text("seen: {shown}")
+        button("Record", on_click = Msg.Record)
+        button("Stop", on_click = Msg.Stop)
+    }
+}
+
+fun update(shown: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Record => Step(shown, [record(Msg.Heard)])
+        Msg.Stop => Step(shown, [stop_recording()])
+        Msg.Heard { heard } => match heard {
+            Failure(error) => Step("{error.problem == DeviceProblem.Denied} {error.message}")
+            sound => Step("{(sound.seconds() * 44100.0)} samples, {sound.bytes.length()} bytes, {sound.bytes.slice(40, 50).to_list()}")
+        }
+    }
+}
+
+App("nothing", view, update).start()
+"#,
+    )
+    .unwrap();
+    let shown = page(
+        &work,
+        "memo.dst",
+        r#"[{"click":"Stop"},{"click":"Record"},{"click":"Record"},{"click":"Stop"},{"click":"Record"}]"#,
+    );
+    let joined = shown.join("\n");
+    let seen: Vec<&str> = shown
+        .iter()
+        .filter_map(|line| line.split("seen: ").nth(1))
+        .map(|rest| rest.split('<').next().unwrap())
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            "nothing",
+            "nothing",
+            "nothing",
+            "false the microphone is recording already",
+            "3.0 samples, 50 bytes, [6, 0, 0, 0, 0, 48, 1, 128, 255, 127]",
+            "true Permission denied",
+        ],
+        "{joined}"
+    );
+    let asked: Vec<&String> = shown
+        .iter()
+        .filter(|line| line.starts_with("phone: "))
+        .collect();
+    assert_eq!(
+        asked,
+        ["phone: microphone", "phone: microphone off"],
+        "{joined}"
+    );
+}
+
+#[test]
 fn a_graphics_app_in_a_page_hears_gamepads() {
     if !tools() {
         return;

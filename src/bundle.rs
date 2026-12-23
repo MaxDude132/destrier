@@ -24,7 +24,7 @@
 //! `privacy_manifest`); phone apps also take an
 //! `orientation` (`any`, `portrait`, `landscape`) in `[bundle]`, and the
 //! reasons for the features the person must allow (`location_reason`,
-//! `camera_reason`); options given to `dst bundle` win.
+//! `camera_reason`, `microphone_reason`); options given to `dst bundle` win.
 //!
 //! The program's images, models, fonts and sounds are in it already
 //! (`asset`). The libraries are the ones the program loads (graphics.c and
@@ -87,7 +87,7 @@ struct Settings {
     /// The orientations a phone app takes (`--orientation`, `orientation`
     /// in `[bundle]`).
     orientation: Option<destrier::phone::Orientation>,
-    /// `location_reason` and `camera_reason` in `[bundle]`.
+    /// `location_reason`, `camera_reason` and `microphone_reason` in `[bundle]`.
     reasons: destrier::phone::Reasons,
 }
 
@@ -371,6 +371,7 @@ fn read_project(settings: &mut Settings) -> Result<(), String> {
     }
     settings.reasons.location = text_of(bundle, "location_reason")?;
     settings.reasons.camera = text_of(bundle, "camera_reason")?;
+    settings.reasons.microphone = text_of(bundle, "microphone_reason")?;
     if let Some(android) = bundle.get("android").and_then(|item| item.as_table_like()) {
         if settings.keystore.is_none() {
             settings.keystore = text_of(android, "keystore")?.map(path_of);
@@ -790,6 +791,7 @@ fn bundle(settings: &Settings) -> Result<PathBuf, String> {
             &program,
             &libraries,
             icon,
+            settings.reasons.microphone.as_deref(),
         )
     } else {
         linux_bundle(folder, &name, &stem, &program, &libraries, icon)
@@ -1069,6 +1071,7 @@ fn macos_bundle(
     program: &Path,
     libraries: &[Library],
     icon: Option<Icon>,
+    microphone: Option<&str>,
 ) -> Result<PathBuf, String> {
     let app = folder.join(format!("{name}.app"));
     fresh(&app)?;
@@ -1091,6 +1094,14 @@ fn macos_bundle(
         }
         None => String::new(),
     };
+    // The sentence macOS shows as the app asks for the microphone; it ends an
+    // app that asks without one (the runtime then does not ask).
+    let microphone_entry = microphone.map_or(String::new(), |reason| {
+        format!(
+            "    <key>NSMicrophoneUsageDescription</key>\n    <string>{}</string>\n",
+            escaped_xml(reason)
+        )
+    });
     let plist = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
@@ -1103,7 +1114,7 @@ fn macos_bundle(
          \x20   <key>CFBundlePackageType</key>\n    <string>APPL</string>\n\
          \x20   <key>CFBundleVersion</key>\n    <string>{version}</string>\n\
          \x20   <key>CFBundleShortVersionString</key>\n    <string>{version}</string>\n\
-         {icon_entry}\
+         {icon_entry}{microphone_entry}\
          \x20   <key>NSHighResolutionCapable</key>\n    <true/>\n\
          \x20   <key>LSMinimumSystemVersion</key>\n    <string>11.0</string>\n\
          </dict>\n</plist>\n",

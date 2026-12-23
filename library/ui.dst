@@ -103,7 +103,7 @@ from browser import fullscreen,
     save_secret,
     load_secret,
     remove_secret
-from browser import position, take_photo, pick_photo, ask_push
+from browser import position, take_photo, pick_photo, record, stop_recording, ask_push
 from device import Preferences,
     Haptic,
     Shared,
@@ -112,6 +112,8 @@ from device import Preferences,
     PositionError,
     Photo,
     PhotoError,
+    Recording,
+    RecordingError,
     DeviceProblem
 from device import Push, PushError, Work, work_told, save_answer
 from browser import open_files, save_file
@@ -7257,6 +7259,8 @@ private fun obeyed<S, M>(
             Command.RemoveSecret { key } => with(Order.RemoveSecret(key))
             Command.Locate { precise, done } => with(Order.Locate(precise, felt_of_position(done)))
             Command.PickPhoto { camera, done } => with(Order.PickPhoto(camera, felt_of_photo(done)))
+            Command.Record { done } => with(Order.Record(felt_of_recording(done)))
+            Command.StopRecording => with(Order.StopRecording)
             Command.AskPush { web_key, done } => with(Order.AskPush(web_key, felt_of_push(done)))
             Command.OpenFiles { kinds, many, done } => with(
                 Order.OpenFiles(kinds, many, felt_of_files(done)),
@@ -7322,6 +7326,15 @@ private fun felt_of_position<M>(done: (Position ! PositionError) -> M) -> (
 
 private fun felt_of_photo<M>(done: (Photo? ! PhotoError) -> M) -> (Photo? ! PhotoError) -> Felt<M> {
     fun sent(value: Photo? ! PhotoError) -> Felt<M> {
+        Felt.Message(done(value))
+    }
+    sent
+}
+
+private fun felt_of_recording<M>(done: (Recording ! RecordingError) -> M) -> (
+    Recording ! RecordingError,
+) -> Felt<M> {
+    fun sent(value: Recording ! RecordingError) -> Felt<M> {
         Felt.Message(done(value))
     }
     sent

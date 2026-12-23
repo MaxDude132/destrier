@@ -27,7 +27,7 @@ impl Orientation {
 }
 
 /// Why the app asks for the phone's features that need the person's leave
-/// (`location_reason` and `camera_reason` in `[bundle]`): the sentence iOS
+/// (`location_reason`, `camera_reason` and `microphone_reason` in `[bundle]`): the sentence iOS
 /// shows when it asks. A feature without a reason is not declared (no
 /// Android permission; on iOS no usage key, or for the camera one saying it is
 /// not used), and asking for it is refused.
@@ -37,4 +37,6 @@ pub struct Reasons {
     pub location: Option<String>,
     /// `take_photo`: the camera.
     pub camera: Option<String>,
+    /// `record`: the microphone.
+    pub microphone: Option<String>,
 }

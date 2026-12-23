@@ -1,10 +1,12 @@
 // The phone's features in a test: `haptic` and `share` left in `run`,
 // secrets kept in the test's `secrets` (`app.test(secrets = ...)`), and
-// `position` and the photos answered by `locate` and `photograph`, the
+// `position`, the photos and recordings answered by `locate`,
+// `photograph` and `hear`, the
 // push token by `push_token`, and notifications brought by `push`.
 from graphics import App, Scene, Step, Color, haptic, share, save_secret, load_secret, remove_secret
-from graphics import position, take_photo, pick_photo, ask_push
+from graphics import position, take_photo, pick_photo, record, stop_recording, ask_push
 from device import Haptic, SharedFile, Position, PositionError, Photo, PhotoError, DeviceProblem
+from device import Recording, RecordingError, recorded
 from device import Push, PushError, pushed
 
 enum Msg {
@@ -13,6 +15,7 @@ enum Msg {
     Ask
     Located { found: Position ! PositionError }
     Shot { photo: Photo? ! PhotoError }
+    Heard { heard: Recording ! RecordingError }
     Token { token: String ! PushError }
     Pushed { push: Push }
 }
@@ -41,15 +44,41 @@ fun update(phone: Phone, message: Msg) -> Step<Phone, Msg> {
             Step(phone, asked)
         }
         Msg.Loaded { value } => Step(phone.with(log = phone.log.append(value ?? "none")))
-        Msg.Ask => Step(phone, [position(Msg.Located, precise = false), take_photo(Msg.Shot)])
+        Msg.Ask => {
+            Step(
+                phone,
+                [
+                    position(Msg.Located, precise = false),
+                    take_photo(Msg.Shot),
+                    record(Msg.Heard),
+                    stop_recording(),
+                ],
+            )
+        }
         Msg.Located { found } => match found {
             Failure(error) => Step(phone.with(log = phone.log.append("nowhere: {error.message}")))
-            spot => Step(phone.with(log = phone.log.append("at {spot.latitude}, {spot.longitude} ({spot.accuracy} m)")))
+            spot => Step(
+                phone.with(
+                    log = phone.log.append(
+                        "at {spot.latitude}, {spot.longitude} ({spot.accuracy} m)",
+                    ),
+                ),
+            )
         }
         Msg.Shot { photo } => match photo {
             Failure(error) => Step(phone.with(log = phone.log.append("no photo: {error.message}")))
             none => Step(phone.with(log = phone.log.append("gave up")))
-            taken => Step(phone.with(log = phone.log.append("{taken.name}: {taken.kind}, {taken.bytes.length()} bytes")))
+            taken => Step(
+                phone.with(
+                    log = phone.log.append(
+                        "{taken.name}: {taken.kind}, {taken.bytes.length()} bytes",
+                    ),
+                ),
+            )
+        }
+        Msg.Heard { heard } => match heard {
+            Failure(error) => Step(phone.with(log = phone.log.append("unheard: {error.message}")))
+            memo => Step(phone.with(log = phone.log.append("heard {memo.seconds()} s")))
         }
         Msg.Token { token } => match token {
             Failure(error) => Step(phone.with(log = phone.log.append("no token: {error.message}")))
@@ -57,7 +86,13 @@ fun update(phone: Phone, message: Msg) -> Step<Phone, Msg> {
         }
         Msg.Pushed { push } => {
             room = push.data.get("room") ?? "-"
-            Step(phone.with(log = phone.log.append("{push.title}: {push.body} (room {room}, opened {push.opened})")))
+            Step(
+                phone.with(
+                    log = phone.log.append(
+                        "{push.title}: {push.body} (room {room}, opened {push.opened})",
+                    ),
+                ),
+            )
         }
     }
 }
@@ -86,13 +121,21 @@ print(asked.locate(refused()).state.log)
 print(asked.photograph(Photo("jpeg".to_bytes(), "image/jpeg", "receipt.jpg")).state.log)
 print(asked.photograph(none).state.log)
 print(asked.photograph(broken()).state.log)
+print(asked.hear(recorded(["1", "RIFF".to_bytes().to_base64()])).state.log)
+print(asked.hear(recorded(["0", "denied", "not allowed"])).state.log)
 pushing = App(Phone(), draw, update, run = [ask_push(Msg.Token)], on_push = Msg.Pushed).test()
 print(pushing.push_token("apple:development:a1b2").state.log)
 print(pushing.push_token(unpushed()).state.log)
 print(pushing.push(Push("Ann", "See you at 8", Map("room" -> "7"), true)).state.log)
 print(App(Phone(), draw, update).test().push(Push("Ann", "", Map(), false)).state.log)
 // What the runtime gives: Apple's payload, or plain JSON.
-apple = pushed(["1", "apple", "\{\"aps\":\{\"alert\":\{\"title\":\"Ann\",\"body\":\"Hi\"},\"badge\":2},\"room\":\"7\",\"n\":3}"])
+apple = pushed(
+    [
+        "1",
+        "apple",
+        "\{\"aps\":\{\"alert\":\{\"title\":\"Ann\",\"body\":\"Hi\"},\"badge\":2},\"room\":\"7\",\"n\":3}",
+    ],
+)
 print("{apple.title}|{apple.body}|{apple.data}|{apple.opened}")
 short = pushed(["0", "apple", "\{\"aps\":\{\"alert\":\"Just text\"}}"])
 print("{short.title}|{short.body}|{short.data}|{short.opened}")

@@ -1395,6 +1395,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "sound_run" => vec!["numbers".into(), "files".into(), "names".into()],
             "sound_wait" => vec!["channel".into()],
             "sound_ready" => vec![],
+            "sound_record" => vec!["seconds".into()],
             "sound_encode" => vec![
                 "samples".into(),
                 "rate".into(),
@@ -2111,6 +2112,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
                 Value {
                     value: made,
+                    ty: CType::Bytes,
+                }
+            }
+            "sound_record" => {
+                let [seconds] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
+                Value {
+                    value: self.call_runtime_value("destrier_sound_record", &[seconds.value])?,
                     ty: CType::Bytes,
                 }
             }

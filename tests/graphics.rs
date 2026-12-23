@@ -689,6 +689,82 @@ App(Seen(), draw, update, width = 64, height = 64, run = [position(Msg.Located),
 }
 
 #[test]
+fn an_app_and_a_program_record_the_microphone() {
+    // DESTRIER_MICROPHONE_CAPTURE stands for what the microphone hears: half
+    // a second of silence.
+    let work = work("microphone");
+    let mut memo = b"RIFF\xcc\xac\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+    memo.extend(b"\x44\xac\0\0\x88\x58\x01\0\x02\0\x10\0data\x88\xac\0\0");
+    memo.resize(44 + 44100, 0);
+    std::fs::write(work.join("memo.wav"), memo).unwrap();
+    std::fs::write(
+        work.join("talk.dst"),
+        "\
+from sound import record
+from time import Duration
+
+match record(Duration.of_seconds(1)) {
+    Failure(error) => print(error.message)
+    memo => print(memo.length())
+}
+",
+    )
+    .unwrap();
+    let heard = work.join("memo.wav");
+    let ran = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .args(["run", "talk.dst"])
+        .env("DESTRIER_MICROPHONE_CAPTURE", &heard)
+        .current_dir(&work)
+        .output()
+        .expect("dst runs");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "44144\n");
+
+    std::fs::write(
+        work.join("memo.dst"),
+        r##"from graphics import App, Scene, Step, Color, scene, after, record, stop_recording
+from device import Recording, RecordingError
+
+enum Msg {
+    Stop
+    Heard { heard: Recording ! RecordingError }
+}
+
+fun draw(seen: Float) -> Scene<Msg> {
+    scene(background = if seen > 0.1 { Color.hex("#00ff00") } else { Color.hex("#ff0000") }) {}
+}
+
+fun update(seen: Float, message: Msg) -> Step<Float, Msg> {
+    match message {
+        Msg.Stop => Step(seen, [stop_recording()])
+        Msg.Heard { heard } => match heard {
+            Failure(error) => panic(error.message)
+            sound => {
+                Step(sound.seconds())
+            }
+        }
+    }
+}
+
+App(0.0, draw, update, width = 64, height = 64, run = [record(Msg.Heard), after(700, Msg.Stop)]).start()
+"##,
+    )
+    .unwrap();
+    let asked = work.join("asked.txt");
+    let variables = [
+        ("DESTRIER_PHONE_CAPTURE", asked.as_path()),
+        ("DESTRIER_MICROPHONE_CAPTURE", heard.as_path()),
+    ];
+    let Some(shot) = capture_with(&work, "memo.dst", 90, &variables) else {
+        return;
+    };
+    assert!(near(shot.at(32, 32), [0, 0xff, 0], 2));
+    assert_eq!(
+        std::fs::read_to_string(&asked).unwrap(),
+        "record\nstop_recording\n"
+    );
+}
+
+#[test]
 fn an_app_gets_its_push_token_and_notifications() {
     // In a capture, DESTRIER_PUSH_TOKEN stands for the token the phone
     // gives, and DESTRIER_PUSH_ARRIVES for a notification that comes then.

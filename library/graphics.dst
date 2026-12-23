@@ -45,8 +45,10 @@ from device import Preferences,
     PositionError,
     Photo,
     PhotoError,
+    Recording,
+    RecordingError,
     DeviceProblem
-from device import Push, PushError, located, photographed, push_token, pushed, save_answer
+from device import Push, PushError, located, photographed, push_token, pushed, recorded, save_answer
 from device import Work, beside, work_asked, work_done
 
 // ----- Colors and points ---------------------------------------------------------
@@ -2378,6 +2380,10 @@ enum Command<M> {
     // Takes a photo (`camera`) or lets the person choose one, and sends
     // `done` of it (see `take_photo` and `pick_photo`).
     PickPhoto { camera: Bool, done: (Photo? ! PhotoError) -> M }
+    // Hears the microphone until `StopRecording`, and sends `done` of what
+    // it heard (see `record`).
+    Record { done: (Recording ! RecordingError) -> M }
+    StopRecording
     // Asks for the app's push token and sends `done` of it (see
     // `ask_push`).
     AskPush { web_key: String, done: (String ! PushError) -> M }
@@ -2602,6 +2608,22 @@ fun take_photo<M>(done: (Photo? ! PhotoError) -> M) -> Command<M> {
 // browser's file input for images; on the desktop, a file dialog.
 fun pick_photo<M>(done: (Photo? ! PhotoError) -> M) -> Command<M> {
     Command.PickPhoto(false, done)
+}
+
+// Hears the microphone until `stop_recording`, and then sends `done` of the
+// `Recording` (a WAV file), or of a `RecordingError` as soon as there is a
+// problem. One recording at a time. The system asks the person to allow the
+// microphone the first time: a bundled app says why with
+// `microphone_reason` in `[bundle]` (without it, `Denied`). In a page, the
+// browser asks (HTTPS only).
+fun record<M>(done: (Recording ! RecordingError) -> M) -> Command<M> {
+    Command.Record(done)
+}
+
+// Ends the recording `record` began: its `done` is sent. Nothing when there
+// is none.
+fun stop_recording<M>() -> Command<M> {
+    Command.StopRecording
 }
 
 // Asks for the token with which the app's server sends it notifications
@@ -3317,6 +3339,21 @@ class AppTest<S, M> {
         }
         match self.run.filter(asked).first() {
             Command.PickPhoto { done, .. } => self.send(done(answer))
+            _ => self
+        }
+    }
+
+    // The app after the first `record` of the last update got `answer`
+    // (unchanged when there is none).
+    fun hear(answer: Recording ! RecordingError) -> AppTest<S, M> {
+        fun asked(command: Command<M>) -> Bool {
+            match command {
+                Command.Record => true
+                _ => false
+            }
+        }
+        match self.run.filter(asked).first() {
+            Command.Record { done } => self.send(done(answer))
             _ => self
         }
     }
@@ -4613,6 +4650,16 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
                     sofar.text + asked,
                 )
             }
+            Command.Record => {
+                waiting = sofar.running.waiting.with(at, command)
+                Requests(
+                    sofar.running.with(waiting = waiting, next_id = at + 1),
+                    sofar.text + request("record", at, "", ""),
+                )
+            }
+            Command.StopRecording => sofar.with(
+                text = sofar.text + request("stop_recording", 0, "", ""),
+            )
             Command.AskPush { web_key, .. } => {
                 waiting = sofar.running.waiting.with(at, command)
                 Requests(
@@ -5168,6 +5215,12 @@ private fun react_to<S, M>(
             Command.PickPhoto { done, .. } => done(photographed(lines.skip(2)))
             _ => none
         }
+        // "recorded number 1 base64", or "recorded number 0 problem
+        // message": what `record` heard.
+        "recorded" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.Record { done } => done(recorded(lines.skip(2)))
+            _ => none
+        }
         // "push_token number 1 token", or "push_token number 0 problem
         // message": what `ask_push` asked for.
         "push_token" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
@@ -5390,6 +5443,7 @@ private fun react_to<S, M>(
         kind == "saved_file" ||
         kind == "position" ||
         kind == "photo" ||
+        kind == "recorded" ||
         kind == "push_token" ||
         socket_closed
     waiting = if answer {

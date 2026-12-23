@@ -694,6 +694,12 @@ pub fn manifest_text(request: &Request) -> String {
     } else {
         ""
     };
+    let microphone = if request.reasons.microphone.is_some() {
+        "\n    <uses-permission android:name=\"android.permission.RECORD_AUDIO\" />\n    \
+         <uses-feature android:name=\"android.hardware.microphone\" android:required=\"false\" />"
+    } else {
+        ""
+    };
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -706,7 +712,7 @@ pub fn manifest_text(request: &Request) -> String {
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />{location}{push_permissions}
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />{location}{microphone}{push_permissions}
     <queries>
         <intent>
             <action android:name="android.media.action.IMAGE_CAPTURE" />
@@ -1863,11 +1869,13 @@ mod tests {
         let free = manifest_text(&any);
         assert!(!free.contains("screenOrientation"));
         assert!(!free.contains("LOCATION"));
+        assert!(!free.contains("RECORD_AUDIO"));
         assert!(free.contains("android.media.action.IMAGE_CAPTURE"));
         let located_request = Request {
             reasons: crate::phone::Reasons {
                 location: Some("Shows shops near you".to_string()),
                 camera: None,
+                microphone: Some("Records your memos".to_string()),
             },
             ..any
         };
@@ -1875,6 +1883,7 @@ mod tests {
         assert!(located.contains("android.permission.ACCESS_COARSE_LOCATION"));
         assert!(located.contains("android.permission.ACCESS_FINE_LOCATION"));
         assert!(!located.contains("android.permission.CAMERA"));
+        assert!(located.contains("android.permission.RECORD_AUDIO"));
         assert!(!located.contains("firebase"));
         let firebase = Firebase {
             app_id: "1:42:android:ab".to_string(),

@@ -2433,7 +2433,7 @@ impl<'a> Analyzer<'a> {
                     ));
                     return value;
                 }
-                "sound_run" | "sound_wait" | "sound_ready" => {
+                "sound_run" | "sound_wait" | "sound_ready" | "sound_record" => {
                     // The speakers: sounds start and are waited for in order.
                     value.effects.insert(Target::Web(
                         FilePath::Literal("#sound".to_string()),

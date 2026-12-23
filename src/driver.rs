@@ -87,6 +87,7 @@ const CGLTF_HEADER: &str = include_str!("../runtime/stb/cgltf.h");
 const STB_TRUETYPE_HEADER: &str = include_str!("../runtime/stb/stb_truetype.h");
 /// The sound module's mixer, and stb_vorbis, which decodes its Ogg files.
 const SOUND_RUNTIME: &str = include_str!("../runtime/sound.c");
+const MICROPHONE_RUNTIME: &str = include_str!("../runtime/microphone.c");
 const STB_VORBIS_HEADER: &str = include_str!("../runtime/stb/stb_vorbis.h");
 /// The graphics module's default font (runtime/fonts/README.md).
 const DEFAULT_FONT: &[u8] = include_bytes!("../runtime/fonts/DejaVuSans-subset.ttf");
@@ -938,6 +939,7 @@ fn sound_uses(module: &Module) -> (bool, bool) {
         "destrier_sound_kind",
         "destrier_sound_wait",
         "destrier_sound_ready",
+        "destrier_sound_record",
         "destrier_sound_encode",
     ]
     .iter()
@@ -1457,6 +1459,11 @@ impl RuntimeSource {
             parts.push(("zip.c", ZIP_RUNTIME));
             flags.push("-DDESTRIER_ZIP".into());
         }
+        // Before sound.c, for a reason of its own (below).
+        if uses.graphics || uses.sound_player {
+            source.push_str("\n#include \"microphone.c\"\n");
+            parts.push(("microphone.c", MICROPHONE_RUNTIME));
+        }
         // Last: it ends with stb_vorbis, whose macros nothing after sees.
         if uses.sound {
             source.push_str("\n#include \"sound.c\"\n");
@@ -1933,6 +1940,7 @@ fn compiled_runtime(
         HTTP_NATIVE_RUNTIME,
         STB_TRUETYPE_HEADER,
         SOUND_RUNTIME,
+        MICROPHONE_RUNTIME,
         STB_VORBIS_HEADER,
     ] {
         key.add(part.as_bytes());

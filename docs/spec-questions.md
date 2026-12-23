@@ -2612,3 +2612,10 @@ Build step 5 (the thread pool) needed these.
     - **The address a token names is checked** against the browsers' own push services, as anyone can send the server a token.
     - **Not tested:** a subscription with a real push service, which needs a browser signed in to one.
     - **Tests:** `a_page_is_kept_for_offline` in `tests/browser.rs`, `notifications_go_to_browsers` in `tests/push.rs`.
+
+369. **The microphone** Built on 2026-12-23 after the ranked list of what was missing.
+    - **`record(done)` until `stop_recording()`** for apps and pages, answered once with the whole recording; `sound.record(length)` for programs, which wait.
+    - **Always a WAV file** (one channel, 16 bits, 44,100 a second), as `play` reads it on every platform; browsers' own formats differ and are decoded first.
+    - **`microphone_reason` in `[bundle]`** gives the sentence iOS and macOS show and Android's permission; without it the app does not ask.
+    - **Left out:** the level while recording, choosing the microphone, hearing it piece by piece.
+    - **Tests:** `an_app_and_a_program_record_the_microphone` in `tests/graphics.rs`, `a_widgets_page_hears_the_microphone` in `tests/browser.rs`, `tests/cases/run/graphics_device.dst`. Recording with SDL3's own test devices and with Chromium's was checked by hand; a phone's microphone was not.

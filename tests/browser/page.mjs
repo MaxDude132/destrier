@@ -390,6 +390,25 @@ globalThis.localStorage = {
   removeItem: (key) => storage.delete(key),
 };
 
+// The browser's recorder: two channels of three samples, whatever it hears.
+globalThis.MediaRecorder = class extends EventTarget {
+  state = "inactive";
+  start() {
+    this.state = "recording";
+  }
+  stop() {
+    this.state = "inactive";
+    this.dispatchEvent(Object.assign(new Event("dataavailable"), { data: "webm" }));
+    this.dispatchEvent(new Event("stop"));
+  }
+};
+globalThis.OfflineAudioContext = class {
+  async decodeAudioData() {
+    const channels = [[0.5, -1, 2], [0.25, -1, 2]];
+    return { length: 3, numberOfChannels: 2, getChannelData: (at) => channels[at] };
+  }
+};
+
 // A phone's browser: what `haptic` and `share` asked of it, shown at the
 // end.
 const phoneAsked = [];
@@ -404,6 +423,14 @@ Object.defineProperty(globalThis, "navigator", {
         } else {
           failed({ code: 1, message: "User denied Geolocation" });
         }
+      },
+    },
+    // Hears what `MediaRecorder` below says, or refuses the second time.
+    mediaDevices: {
+      getUserMedia: async () => {
+        if (phoneAsked.includes("microphone")) throw Object.assign(new Error("Permission denied"), { name: "NotAllowedError" });
+        phoneAsked.push("microphone");
+        return { getTracks: () => [{ stop: () => phoneAsked.push("microphone off") }] };
       },
     },
     canShare: () => true,

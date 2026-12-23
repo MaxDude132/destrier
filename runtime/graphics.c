@@ -11083,6 +11083,10 @@ static void graphics_position(long long number, bool precise) {
 #endif
 }
 
+// `record` and `stop_recording`, in microphone.c.
+static void graphics_record(long long number);
+static void graphics_stop_recording(void);
+
 // `take_photo` (`camera`) and `pick_photo`: answers `number` with a photo.
 static void graphics_photo(long long number, bool camera) {
     char line[64];
@@ -11906,6 +11910,10 @@ static void graphics_serve(void) {
                 graphics_position(number, key_length > 0 && key[0] == '1');
             } else if (strcmp(kind, "photo") == 0) {
                 graphics_photo(number, key_length > 0 && key[0] == 'c');
+            } else if (strcmp(kind, "record") == 0) {
+                graphics_record(number);
+            } else if (strcmp(kind, "stop_recording") == 0) {
+                graphics_stop_recording();
             } else if (strcmp(kind, "load_secret") == 0) {
                 size_t found_length = 0;
                 char *found = graphics_load_secret(key, (size_t)key_length, &found_length);

@@ -1889,6 +1889,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_ui_target" => self.context.i64_type().fn_type(&[], false),
             "destrier_sound_run" => void.fn_type(&[pointer, pointer, pointer], false),
             "destrier_sound_ready" => pointer_return.fn_type(&[], false),
+            "destrier_sound_record" => {
+                pointer_return.fn_type(&[self.context.f64_type().into()], false)
+            }
             "destrier_sound_encode" => {
                 pointer_return.fn_type(&[pointer, i64_type, i64_type, i64_type], false)
             }

@@ -43,10 +43,13 @@ from device import Preferences,
     PositionError,
     Photo,
     PhotoError,
+    Recording,
+    RecordingError,
     Push,
     PushError
 from device import located,
     photographed,
+    recorded,
     push_token,
     pushed,
     save_answer,
@@ -2848,6 +2851,9 @@ enum Command<M> {
     // (`take_photo`, `pick_photo`).
     Locate { precise: Bool, done: (Position ! PositionError) -> M }
     PickPhoto { camera: Bool, done: (Photo? ! PhotoError) -> M }
+    // Hears the microphone until `StopRecording` (see `record`).
+    Record { done: (Recording ! RecordingError) -> M }
+    StopRecording
     // Asks for a push token (see `ask_push`).
     AskPush { web_key: String, done: (String ! PushError) -> M }
     // Opens a websocket to `url`, whose events go to `on_event` (see
@@ -3121,6 +3127,18 @@ fun take_photo<M>(done: (Photo? ! PhotoError) -> M) -> Command<M> {
 // tap.
 fun pick_photo<M>(done: (Photo? ! PhotoError) -> M) -> Command<M> {
     Command.PickPhoto(false, done)
+}
+
+// Hears the microphone until `stop_recording`, then sends `done` of the
+// `Recording` (see `graphics`'s `record`): in a page, the browser asks the
+// person, on HTTPS pages only.
+fun record<M>(done: (Recording ! RecordingError) -> M) -> Command<M> {
+    Command.Record(done)
+}
+
+// Ends the recording `record` began: its `done` is sent.
+fun stop_recording<M>() -> Command<M> {
+    Command.StopRecording
 }
 
 // Asks for the token with which the server sends this page notifications
@@ -4091,6 +4109,10 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
             Command.PickPhoto { done, .. } => done(photographed(rest))
             _ => none
         }
+        "recorded" => match running.waiting.get(number) {
+            Command.Record { done } => done(recorded(rest))
+            _ => none
+        }
         "push_token" => match running.waiting.get(number) {
             Command.AskPush { done, .. } => done(push_token(rest))
             _ => none
@@ -4132,6 +4154,7 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
         kind == "saved_file" ||
         kind == "position" ||
         kind == "photo" ||
+        kind == "recorded" ||
         kind == "push_token" ||
         socket_closed
     waiting = if answered { running.waiting.without(number) } else { running.waiting }
@@ -4458,6 +4481,8 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
         Command.PickPhoto { camera, .. } => object(
             ["do" -> text_json("photo"), "id" -> number, "camera" -> bool_json(camera)],
         )
+        Command.Record => object(["do" -> text_json("record"), "id" -> number])
+        Command.StopRecording => object(["do" -> text_json("stop_recording")])
         Command.AskPush { web_key, .. } => object(
             ["do" -> text_json("ask_push"), "id" -> number, "key" -> text_json(web_key)],
         )

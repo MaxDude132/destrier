@@ -181,6 +181,67 @@ nowhere = asked.locate(refused())
 picked = asked.photograph(Photo(bytes, "image/jpeg", "receipt.jpg"))
 
 
+## The microphone
+
+`record(done)` hears the microphone until the command `stop_recording()`, and then sends `done` of a `Recording ! RecordingError`. A `Recording` has its `bytes`, a WAV file (one channel, 16 bits, 44,100 samples a second), and `seconds()`, how long it lasts. A `RecordingError` has a `problem` and a `message`, as a photo's, and comes as soon as there is one: `Denied` when the person or the browser refuses, `Unavailable` when there is no microphone, `Failed` when something is recorded already.
+
+```destrier check
+from ui import App, Ui, Step, column, button, text, record, stop_recording
+from device import Recording, RecordingError
+from sound import play
+
+enum Msg {
+    Record
+    Stop
+    Heard { heard: Recording ! RecordingError }
+}
+
+class Memo {
+    recording: Bool = false
+    news: String = ""
+}
+
+fun view(memo: Memo) -> Ui<Msg> {
+    column(gap = 8) {
+        if memo.recording {
+            button("Stop", on_click = Msg.Stop)
+        } else {
+            button("Record", on_click = Msg.Record)
+        }
+        text(memo.news)
+    }
+}
+
+fun update(memo: Memo, message: Msg) -> Step<Memo, Msg> {
+    match message {
+        Msg.Record => Step(Memo(recording = true), [record(Msg.Heard)])
+        Msg.Stop => Step(Memo(), [stop_recording()])
+        Msg.Heard { heard } => match heard {
+            Failure(error) => Step(Memo(news = error.message))
+            sound => Step(Memo(news = "{sound.seconds()} seconds"), [play(sound.bytes)])
+        }
+    }
+}
+
+App(Memo(), view, update)
+```
+
+The system asks the person the first time. A bundled app says why in `destrier.toml`; without it, `record` fails with `Denied` and nobody is asked:
+
+```toml
+[bundle]
+microphone_reason = "Records the memos you speak."
+```
+
+| Where | What records |
+| --- | --- |
+| iOS, Android, the desktop | SDL3's audio, from the system's default microphone. When the person refused earlier, iOS and Android answer `Denied`; macOS and Windows give silence |
+| A page | The browser's `MediaRecorder`, only on `https://` sites and `localhost`. The sound goes through the browser's compression before it becomes a WAV file |
+
+A minute takes about 5 MB, kept in memory until the end. A program without a window records with `record` of the [`sound`](sound.md#recording) module, which waits for the time it is given.
+
+In a `graphics` test, `test.hear(answer)` answers the first `record` the last update asked for.
+
 ## Push notifications
 
 A push notification comes from the app's own server, through Apple's push service (iPhones and iPads), Firebase Cloud Messaging (Android) or the browser's own push service (pages): a new message, an order shipped. The app asks for its token with `ask_push(done)`, which sends `done` of a `String ! PushError`, and gives that text to its server (a `fetch` to the server, which keeps it with the person signed in). The server sends with the [`push`](push.md) module. Ask each time the app starts: a token can change, and a reinstalled app gets a new one.

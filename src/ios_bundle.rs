@@ -542,6 +542,12 @@ pub fn info_plist(request: &Request, toolchain: Option<&Toolchain>) -> String {
             escape(reason)
         );
     }
+    if let Some(reason) = &request.reasons.microphone {
+        more += &format!(
+            "    <key>NSMicrophoneUsageDescription</key><string>{}</string>\n",
+            escape(reason)
+        );
+    }
     // SDL3's framework names the camera and Bluetooth (for Steam Controllers,
     // off unless asked for), so App Store Connect wants a sentence for both
     // from every app (ITMS-90683), those that never ask included.
@@ -1292,11 +1298,13 @@ mod tests {
             "<key>NSBluetoothAlwaysUsageDescription</key><string>This app does not use Bluetooth.</string>"
         ));
         assert!(!plist.contains("DestrierUsesCamera"));
+        assert!(!plist.contains("NSMicrophoneUsageDescription"));
         let asking = info_plist(
             &Request {
                 reasons: crate::phone::Reasons {
                     location: Some("Shows shops near you".to_string()),
                     camera: Some("Photos of your <receipts>".to_string()),
+                    microphone: Some("Records your memos".to_string()),
                 },
                 ..request
             },

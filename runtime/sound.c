@@ -1194,6 +1194,15 @@ __attribute__((export_name("destrier_sound_playing"))) int32_t destrier_sound_pl
 
 #endif
 
+#ifdef DESTRIER_WEB
+// (Natively, in microphone.c.) A page cannot wait for the person.
+String *destrier_sound_record(double seconds) {
+    (void)seconds;
+    static const char message[] = "a page records with the `record` command of `ui`";
+    return destrier_string_new(message, sizeof message - 1);
+}
+#endif
+
 // Opens the speakers, waiting until they are: "" when sounds can be heard,
 // else why not (`ready`).
 String *destrier_sound_ready(void) {
