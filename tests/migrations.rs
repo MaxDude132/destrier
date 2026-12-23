@@ -1,8 +1,6 @@
 //! Tests of migrations: `dst migrations make`, `dst migrate` and `migrate on
 //! open`, on SQLite files and, when `DESTRIER_POSTGRES_URL` is set, on
-//! Postgres (whose database they empty first, like `tests/sql.rs`); the
-//! same on MySQL and MariaDB with `DESTRIER_MYSQL_URL` and
-//! `DESTRIER_MARIADB_URL`, on MongoDB with `DESTRIER_MONGO_URL`, and on
+//! Postgres (whose database they empty first, like `tests/sql.rs`), and on
 //! Redis with `DESTRIER_REDIS_URL`.
 
 use std::io::Write;
@@ -66,7 +64,7 @@ fn fails(work: &Path, arguments: &[&str]) -> String {
 }
 
 /// `dst migrate app.dst`'s output, without the line listing the index the
-/// table renamed from `order` keeps on Postgres, MySQL and MariaDB (SQLite
+/// table renamed from `order` keeps on Postgres (SQLite
 /// builds the table again, without it): the program makes
 /// `dst_purchase_user_id` and lists the old one for dropping (spec item
 /// 155).
@@ -871,7 +869,7 @@ fn postgres() {
     }
 }
 
-/// A migration failing after it changed the schema, on MySQL or MariaDB:
+/// A migration failing after it changed the schema, on Redis:
 /// the change stays (it cannot be undone there), and the failure says so.
 fn failing_migration_kept(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     let declaration = |columns: &str| {
@@ -907,125 +905,62 @@ fn failing_migration_kept(work: &Path, function: &str, location: &str, clear: &d
         errors.contains("the migration 0002_age failed after changing the schema"),
         "{errors}"
     );
-    assert!(errors.contains("ADD COLUMN \"age\" BIGINT"), "{errors}");
-    // Taken out of the migration, it applies; Ben was rolled back.
+    assert!(errors.contains("\n  FIELD ADD user age null\n"), "{errors}");
+    // Without what failed, it applies again; Ben was rolled back.
     write(
         work,
         "migrations/Shop/0002_age.dst",
         "migration Shop {\n    add User.age: Int?\n}\n",
     );
-    let errors = fails(work, &["migrate", "app.dst"]);
-    assert!(errors.contains("Duplicate column name"), "{errors}");
-    assert!(
-        errors.contains("nothing of this migration was applied"),
-        "{errors}"
-    );
+    assert_eq!(migrated(work), "Shop: applied 0002_age\n");
+    assert_eq!(succeeds(work, &["run", "app.dst"], ""), "1\n");
 }
 
-/// Every migration test on the MySQL or MariaDB server of `variable`.
-fn mysql_like(variable: &str, function: &str) {
-    let Ok(url) = std::env::var(variable) else {
-        eprintln!("skipped: set {variable} to test {function}");
-        return;
-    };
-    let name = url
-        .rsplit('/')
-        .next()
-        .and_then(|last| last.split('?').next())
-        .expect("the URL names a database")
-        .to_string();
-    let emptying = format!(
-        "    Reset.execute(\"DROP DATABASE IF EXISTS `{name}`\", tables = [])!\n    \
-         Reset.execute(\"CREATE DATABASE `{name}`\", tables = [])!\n"
-    );
-    on_server(&url, function, &emptying, true);
-}
-
-/// The migration tests on a server's database, emptied by `emptying` (the
-/// body of a function of a database `Reset`). Without `sql` (MongoDB), the
-/// tests of views, triggers and raw SQL are left out.
-fn on_server(url: &str, function: &str, emptying: &str, sql: bool) {
-    let location = format!("{function}({url:?})");
-    let reset = format!(
-        "from sql import {function}, SqlError\n\ndatabase Reset on {location} {{\n}}\n\n\
-         fun run() -> Unit ! SqlError {{\n{emptying}}}\n\nrun()!\n"
-    );
-    on_server_with(function, &location, &reset, sql);
-}
-
-/// The migration tests on the database at `location`, emptied by the
-/// program `reset`.
-fn on_server_with(function: &str, location: &str, reset: &str, sql: bool) {
-    let location = location.to_string();
-    let reset_work = work(&format!("{function}-reset"));
-    write(&reset_work, "reset.dst", reset);
-    let clear = || {
-        succeeds(&reset_work, &["run", "reset.dst"], "");
-    };
-    let folders: Vec<PathBuf> = [
-        "history",
-        "failing",
-        "open",
-        "dates",
-        "translated",
-        "relations",
-        "files",
-    ]
-    .iter()
-    .map(|part| work(&format!("{function}-{part}")))
-    .collect();
-    if sql {
-        history(&folders[0], function, &location, &clear);
-        failing_migration_kept(&folders[1], function, &location, &clear);
-    }
-    on_open(&folders[2], function, &location, &clear, true);
-    dates(&folders[3], function, &location, &clear);
-    translated(&folders[4], function, &location, &clear);
-    relations(&folders[5], function, &location, &clear);
-    table_files(&folders[6], function, &location, &clear);
-    clear();
-    let _ = std::fs::remove_dir_all(&reset_work);
-    for folder in folders {
-        let _ = std::fs::remove_dir_all(&folder);
-    }
-}
-
-#[test]
-fn mysql() {
-    mysql_like("DESTRIER_MYSQL_URL", "mysql");
-}
-
-#[test]
-fn mariadb() {
-    mysql_like("DESTRIER_MARIADB_URL", "mariadb");
-}
-
-/// Tables kept in Redis, through `connect`: the tests without raw SQL.
+/// Tables kept in Redis, through `connect`: the tests without views,
+/// triggers and raw SQL.
 #[test]
 fn redis() {
     let Ok(url) = std::env::var("DESTRIER_REDIS_URL") else {
         eprintln!("skipped: set DESTRIER_REDIS_URL to test redis");
         return;
     };
-    let reset = format!(
-        "from redis import redis, RedisError\n\ndatabase Reset on redis({url:?}) {{\n}}\n\n\
-         fun run() -> Unit ! RedisError {{\n    Reset.run([\"FLUSHDB\"])!\n}}\n\nrun()!\n"
+    let location = format!("connect({url:?})");
+    let reset_work = work("redis-reset");
+    write(
+        &reset_work,
+        "reset.dst",
+        &format!(
+            "from redis import redis, RedisError\n\ndatabase Reset on redis({url:?}) {{\n}}\n\n\
+             fun run() -> Unit ! RedisError {{\n    Reset.run([\"FLUSHDB\"])!\n}}\n\nrun()!\n"
+        ),
     );
-    on_server_with("connect", &format!("connect({url:?})"), &reset, false);
-}
-
-#[test]
-fn mongo() {
-    let Ok(url) = std::env::var("DESTRIER_MONGO_URL") else {
-        eprintln!("skipped: set DESTRIER_MONGO_URL to test mongo");
-        return;
+    let clear = || {
+        succeeds(&reset_work, &["run", "reset.dst"], "");
     };
-    on_server(
-        &url,
-        "mongo",
-        "    Reset.command(\"\\{\\\"dropDatabase\\\": 1}\")!\n",
-        false,
-    );
+    let failing = work("redis-failing");
+    failing_migration_kept(&failing, "connect", &location, &clear);
+    let open = work("redis-open");
+    on_open(&open, "connect", &location, &clear, true);
+    let dated = work("redis-dates");
+    dates(&dated, "connect", &location, &clear);
+    let translations = work("redis-translated");
+    translated(&translations, "connect", &location, &clear);
+    let related = work("redis-relations");
+    relations(&related, "connect", &location, &clear);
+    let files = work("redis-table-files");
+    table_files(&files, "connect", &location, &clear);
+    clear();
+    for work in [
+        reset_work,
+        failing,
+        open,
+        dated,
+        translations,
+        related,
+        files,
+    ] {
+        let _ = std::fs::remove_dir_all(&work);
+    }
 }
 
 /// `dst migrate` makes the indexes the program's queries need, its

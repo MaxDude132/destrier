@@ -1,4 +1,4 @@
-// A vector index kept by the program (SQLite, MongoDB, Redis): searches by
+// A vector index kept by the program (SQLite, Redis): searches by
 // an indexed column give the rows an exact search gives, after inserts,
 // updates and deletes, with conditions that leave few rows, with an offset,
 // and inside an atomic block, which sees its own changes.

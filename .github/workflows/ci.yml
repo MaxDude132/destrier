@@ -122,26 +122,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Every server at once: Postgres (with pgvector, its extension made by
-      # a superuser) and MySQL 8 are the runner's; MariaDB 10.11, MySQL 9 and
-      # MariaDB 11.8 (vectors), MongoDB (a replica set of one, which
-      # transactions need) and Redis run in containers.
+      # Postgres (with pgvector, its extension made by a superuser) is the
+      # runner's; Redis runs in containers.
       - name: Start the databases
         if: matrix.databases
         run: |
-          for image in mariadb:10.11 mysql:9 mariadb:11.8 mongo:7 redis:7; do docker pull -q "$image" & done
+          docker pull -q redis:7 &
           version=$(ls /usr/lib/postgresql | sort -n | tail -1)
           sudo apt-get install -y "postgresql-$version-pgvector"
-          sudo systemctl start postgresql.service mysql.service
+          sudo systemctl start postgresql.service
           wait
-          docker run --detach --name mariadb -p 3307:3306 -e MARIADB_USER=destrier -e MARIADB_PASSWORD=secret -e MARIADB_DATABASE=destrier_test -e MARIADB_ROOT_PASSWORD=root mariadb:10.11
-          docker run --detach --name mysql9 -p 3308:3306 -e MYSQL_USER=destrier -e MYSQL_PASSWORD=secret -e MYSQL_DATABASE=destrier_test -e MYSQL_ROOT_PASSWORD=root mysql:9
-          docker run --detach --name mariadb11 -p 3309:3306 -e MARIADB_USER=destrier -e MARIADB_PASSWORD=secret -e MARIADB_DATABASE=destrier_test -e MARIADB_ROOT_PASSWORD=root mariadb:11.8
-          docker run --detach --name mongo -p 27017:27017 mongo:7 --replSet rs0 --bind_ip_all
-          # A second replica set, of a primary and a secondary, for blocks
-          # that read on a secondary (readPreference).
-          docker run --detach --name mongo-a --network host mongo:7 --replSet rs1 --bind_ip 127.0.0.1 --port 27020
-          docker run --detach --name mongo-b --network host mongo:7 --replSet rs1 --bind_ip 127.0.0.1 --port 27021
           docker run --detach --name redis -p 6379:6379 redis:7
           # A Redis Cluster of three nodes, on the host's network (the
           # nodes tell clients their addresses).
@@ -151,24 +141,10 @@ jobs:
           sudo -u postgres psql -c "CREATE USER destrier WITH PASSWORD 'secret' CREATEDB;"
           sudo -u postgres createdb -O destrier destrier_test
           sudo -u postgres psql -d destrier_test -c "CREATE EXTENSION vector;"
-          mysql -uroot -proot -e "CREATE USER 'destrier'@'%' IDENTIFIED BY 'secret'; GRANT ALL ON *.* TO 'destrier'@'%'; CREATE DATABASE destrier_test;"
-          for try in $(seq 1 30); do docker exec mariadb mariadb -uroot -proot -e "GRANT ALL ON *.* TO 'destrier'@'%'" && break; sleep 2; done
-          for try in $(seq 1 60); do docker exec mysql9 mysql -uroot -proot -e "SELECT 1" && break; sleep 2; done
-          for try in $(seq 1 30); do docker exec mariadb11 mariadb -uroot -proot -e "SELECT 1" && break; sleep 2; done
-          for try in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]})' && break; sleep 2; done
-          for try in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'db.hello().isWritablePrimary' | grep -q true && break; sleep 2; done
-          for try in $(seq 1 30); do docker exec mongo-a mongosh --quiet --port 27020 --eval 'rs.initiate({_id: "rs1", members: [{_id: 0, host: "127.0.0.1:27020", priority: 2}, {_id: 1, host: "127.0.0.1:27021", priority: 1}]})' && break; sleep 2; done
-          for try in $(seq 1 60); do docker exec mongo-a mongosh --quiet --port 27020 --eval 'rs.status().members.map(m => m.stateStr).sort().join()' | grep -q "PRIMARY,SECONDARY" && break; sleep 2; done
           for try in $(seq 1 30); do docker exec redis7000 redis-cli -p 7000 --cluster create 127.0.0.1:7000 127.0.0.1:7001 127.0.0.1:7002 --cluster-replicas 0 --cluster-yes && break; sleep 2; done
           for try in $(seq 1 30); do docker exec redis7000 redis-cli -p 7000 cluster info | grep -q cluster_state:ok && break; sleep 1; done
           {
             echo "DESTRIER_POSTGRES_URL=postgres://destrier:secret@localhost/destrier_test"
-            echo "DESTRIER_MYSQL_URL=mysql://destrier:secret@127.0.0.1:3306/destrier_test"
-            echo "DESTRIER_MARIADB_URL=mariadb://destrier:secret@127.0.0.1:3307/destrier_test"
-            echo "DESTRIER_MYSQL_VECTOR_URL=mysql://destrier:secret@127.0.0.1:3308/destrier_test"
-            echo "DESTRIER_MARIADB_VECTOR_URL=mariadb://destrier:secret@127.0.0.1:3309/destrier_test"
-            echo "DESTRIER_MONGO_URL=mongodb://127.0.0.1:27017/destrier_test"
-            echo "DESTRIER_MONGO_SECONDARY_URL=mongodb://127.0.0.1:27020/destrier_reads?readPreference=secondary"
             echo "DESTRIER_REDIS_URL=redis://localhost:6379/15"
             echo "DESTRIER_REDIS_CLUSTER_URL=redis://127.0.0.1:7000"
           } >> "$GITHUB_ENV"
@@ -354,14 +330,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/wgpu" && unzip -q wgpu.zip -d "$RUNNER_TEMP/wgpu" && rm wgpu.zip
           echo "DESTRIER_GRAPHICS_LIBRARIES=$RUNNER_TEMP/wgpu/lib" >> "$GITHUB_ENV"
           brew install ffmpeg
-      # Postgres 17 with pgvector, MySQL, MongoDB (a replica set of one) and
-      # Redis, from Homebrew.
+      # Postgres 17 with pgvector, and Redis, from Homebrew.
       - name: Start the databases
         if: matrix.databases
         run: |
-          brew tap mongodb/brew
-          brew trust mongodb/brew
-          brew install postgresql@17 mysql redis mongodb/brew/mongodb-community mongosh
+          brew install postgresql@17 redis
           pg="$(brew --prefix postgresql@17)/bin"
           # pgvector built for this Postgres (Homebrew's is for its newest).
           git clone --quiet --depth 1 --branch v0.8.0 https://github.com/pgvector/pgvector.git "$RUNNER_TEMP/pgvector"
@@ -372,17 +345,9 @@ jobs:
           "$pg/psql" -U postgres -c "CREATE USER destrier WITH PASSWORD 'secret' CREATEDB;"
           "$pg/createdb" -U postgres -O destrier destrier_test
           "$pg/psql" -U postgres -d destrier_test -c "CREATE EXTENSION vector;"
-          brew services start mysql
           brew services start redis
-          mkdir -p "$RUNNER_TEMP/mongo"
-          nohup mongod --replSet rs0 --dbpath "$RUNNER_TEMP/mongo" --port 27017 --bind_ip 127.0.0.1 --logpath "$RUNNER_TEMP/mongo.log" > /dev/null 2>&1 &
-          for try in $(seq 1 60); do mysql -uroot -e "CREATE USER 'destrier'@'%' IDENTIFIED BY 'secret'; GRANT ALL ON *.* TO 'destrier'@'%'; CREATE DATABASE destrier_test;" && break; sleep 2; done
-          for try in $(seq 1 30); do mongosh --quiet --eval 'rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]})' && break; sleep 2; done
-          for try in $(seq 1 30); do mongosh --quiet --eval 'db.hello().isWritablePrimary' | grep -q true && break; sleep 2; done
           {
             echo "DESTRIER_POSTGRES_URL=postgres://destrier:secret@localhost/destrier_test"
-            echo "DESTRIER_MYSQL_URL=mysql://destrier:secret@127.0.0.1:3306/destrier_test"
-            echo "DESTRIER_MONGO_URL=mongodb://127.0.0.1:27017/destrier_test"
             echo "DESTRIER_REDIS_URL=redis://localhost:6379/15"
           } >> "$GITHUB_ENV"
       # An iPhone simulator, booted, for `xcrun simctl spawn`.
@@ -453,9 +418,8 @@ jobs:
   # dst built and tested on Windows, the same test groups as on Linux:
   # LLVM's own Windows build for the compiler, MinGW-w64's GCC (MSYS2) for
   # the programs. The databases run natively (Windows runners have no Linux
-  # containers): the image's Postgres 17 and MongoDB 7, MySQL 8.4 and 9,
-  # MariaDB 10.11 and 11.8 from their zip releases, and Memurai (Redis 7's
-  # commands, for Windows).
+  # containers): the image's Postgres 17, and Memurai (Redis 7's commands,
+  # for Windows).
   windows:
     name: test (windows ${{ matrix.group }})
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'all platforms')
@@ -561,70 +525,10 @@ jobs:
           # Code point order and Unicode case, as the Linux runner's C.UTF-8 database.
           & "$env:PGBIN\createdb.exe" -U postgres -O destrier -E UTF8 -T template0 --locale=C --locale-provider=builtin --builtin-locale=C.UTF-8 destrier_test
           & "$env:PGBIN\psql.exe" -U postgres -d destrier_test -c "CREATE EXTENSION vector;"
-          # MySQL 8.4 (the image's) on 3306.
-          $mysql = (Get-ChildItem "$env:ProgramFiles\MySQL" -Directory | Where-Object Name -like 'MySQL Server 8.4*' | Select-Object -First 1).FullName
-          & "$mysql\bin\mysqld.exe" --initialize-insecure "--datadir=$data\mysql84"
-          Start-Process "$mysql\bin\mysqld.exe" -ArgumentList "--datadir=$data\mysql84", '--port=3306', '--mysqlx=OFF' -WindowStyle Hidden
-          # MySQL 9 (3308), MariaDB 10.11 (3307) and 11.8 (3309), from their zips.
-          # The newest MySQL 9, as the Linux job's mysql:9 image: the CDN serves the zip
-          # (downloads.mysql.com answers with an HTML page here).
-          foreach ($minor in 9..1) {
-            $name = "mysql-9.$minor.0-winx64.zip"
-            foreach ($url in @("https://cdn.mysql.com/Downloads/MySQL-9.$minor/$name", "https://cdn.mysql.com/archives/mysql-9.$minor/$name")) {
-              try { Invoke-WebRequest $url -OutFile "$data\mysql9.zip" -UserAgent 'Mozilla/5.0' -ErrorAction Stop } catch { continue }
-              if ((Get-Item "$data\mysql9.zip").Length -gt 50MB) { break }
-            }
-            if ((Test-Path "$data\mysql9.zip") -and (Get-Item "$data\mysql9.zip").Length -gt 50MB) { Write-Host "MySQL from $url"; break }
-          }
-          Expand-Archive "$data\mysql9.zip" "$data\mysql9-files"
-          $mysql9 = (Get-ChildItem "$data\mysql9-files" -Directory | Select-Object -First 1).FullName
-          & "$mysql9\bin\mysqld.exe" --initialize-insecure "--datadir=$data\mysql9"
-          Start-Process "$mysql9\bin\mysqld.exe" -ArgumentList "--datadir=$data\mysql9", '--port=3308', '--mysqlx=OFF' -WindowStyle Hidden
-          $mariadbs = @(@{series = '10.11'; port = 3307}, @{series = '11.8'; port = 3309})
-          foreach ($mariadb in $mariadbs) {
-            $release = Invoke-RestMethod "https://downloads.mariadb.org/rest-api/mariadb/$($mariadb.series)/latest/"
-            $file = $release.releases.PSObject.Properties.Value[0].files | Where-Object { $_.file_name -like '*winx64.zip' } | Select-Object -First 1
-            Invoke-WebRequest $file.file_download_url -OutFile "$data\mariadb$($mariadb.port).zip"
-            Expand-Archive "$data\mariadb$($mariadb.port).zip" "$data\mariadb$($mariadb.port)-files"
-            $root = (Get-ChildItem "$data\mariadb$($mariadb.port)-files" -Directory | Select-Object -First 1).FullName
-            & "$root\bin\mariadb-install-db.exe" "--datadir=$data\mariadb$($mariadb.port)" "--port=$($mariadb.port)"
-            Start-Process "$root\bin\mariadbd.exe" -ArgumentList "--datadir=$data\mariadb$($mariadb.port)", "--port=$($mariadb.port)" -WindowStyle Hidden
-            Set-Variable -Name "mariadb$($mariadb.port)" -Value $root
-          }
-          # MongoDB 7 (the image's), a replica set of one.
-          $mongod = (Get-Command mongod.exe -ErrorAction SilentlyContinue).Source
-          if (-not $mongod) { $mongod = (Get-ChildItem "$env:ProgramFiles\MongoDB" -Recurse -Filter mongod.exe | Select-Object -First 1).FullName }
-          New-Item -ItemType Directory -Force "$data\mongo" | Out-Null
-          Start-Process $mongod -ArgumentList '--replSet', 'rs0', '--dbpath', "$data\mongo", '--port', '27017', '--bind_ip', '127.0.0.1' -WindowStyle Hidden
           # Redis's commands: Memurai.
           choco install memurai-developer -y --no-progress
-          # Accounts, once each server answers.
-          $grant = "CREATE USER 'destrier'@'%' IDENTIFIED BY 'secret'; GRANT ALL ON *.* TO 'destrier'@'%'; CREATE DATABASE destrier_test;"
-          $clients = @(@{client = "$mysql\bin\mysql.exe"; port = 3306}, @{client = "$mysql9\bin\mysql.exe"; port = 3308}, @{client = "$mariadb3307\bin\mariadb.exe"; port = 3307}, @{client = "$mariadb3309\bin\mariadb.exe"; port = 3309})
-          foreach ($server in $clients) {
-            $done = $false
-            for ($try = 0; $try -lt 60 -and -not $done; $try++) {
-              & $server.client -uroot -h 127.0.0.1 "--port=$($server.port)" -e $grant 2>$null
-              if ($LASTEXITCODE -eq 0) { $done = $true } else { Start-Sleep 2 }
-            }
-            if (-not $done) { throw "the server on port $($server.port) never answered" }
-          }
-          for ($try = 0; $try -lt 30; $try++) {
-            mongosh --quiet --eval 'rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]})' 2>$null
-            if ($LASTEXITCODE -eq 0) { break }
-            Start-Sleep 2
-          }
-          for ($try = 0; $try -lt 30; $try++) {
-            if ((mongosh --quiet --eval 'db.hello().isWritablePrimary') -match 'true') { break }
-            Start-Sleep 2
-          }
           @(
             "DESTRIER_POSTGRES_URL=postgres://destrier:secret@localhost/destrier_test"
-            "DESTRIER_MYSQL_URL=mysql://destrier:secret@127.0.0.1:3306/destrier_test"
-            "DESTRIER_MARIADB_URL=mariadb://destrier:secret@127.0.0.1:3307/destrier_test"
-            "DESTRIER_MYSQL_VECTOR_URL=mysql://destrier:secret@127.0.0.1:3308/destrier_test"
-            "DESTRIER_MARIADB_VECTOR_URL=mariadb://destrier:secret@127.0.0.1:3309/destrier_test"
-            "DESTRIER_MONGO_URL=mongodb://127.0.0.1:27017/destrier_test"
             "DESTRIER_REDIS_URL=redis://localhost:6379/15"
           ) | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - name: A folder for exception trails

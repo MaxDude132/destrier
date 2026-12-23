@@ -2,9 +2,8 @@
 // over the RESP client of redis.c (this file is included at its end, in
 // programs that use the `sql` module).
 //
-// The statements are the SQL every backend shares (the `redis` backend
-// renders them as the `mongo` one does), read once per text by mongo.c's
-// parser. Redis runs no query of its own, so this driver runs them: it
+// The statements are the SQL every backend shares, read once per text by
+// the parser of statements.c. Redis runs no query of its own, so this driver runs them: it
 // narrows the rows to read with Redis's sets and sorted sets, reads them,
 // and works the rest out itself (conditions with SQL's three values,
 // joins, subqueries, order, limits).
@@ -32,14 +31,13 @@
 // counters of ids are counted at once, outside the transaction, as SQL
 // databases count theirs.
 //
-// The schema: the `#` lines of the description (mongo.c's
-// `mongo_meta_parse`) give each table's columns, defaults, references and
+// The schema: the `#` lines of the description (statements.c's
+// `schema_meta_parse`) give each table's columns, defaults, references and
 // unique keys, which this driver enforces. The description itself is kept
-// in `destrier:schema:<database>` and compared at connecting. Creating and
-// migrating run the MongoDB commands the `mongo` backend writes, as far as
-// they concern Redis: dropping and renaming collections (tables), and
-// updates adding, renaming and removing fields; the indexes of a table are
-// made again after its rows changed shape.
+// in `destrier:schema:<database>` and compared at connecting. Creating a
+// table needs no command; a migration drops and renames tables and their
+// fields, and gives rows the fields added (`rt_schema_command`); the
+// indexes of a table are made again after its rows changed shape.
 
 #define RT_TRIES 100
 
@@ -83,7 +81,7 @@ typedef struct RtConn {
     bool watching;
     bool broken;
     // A migration changed keys in this transaction: its reads are not
-    // watched (the migration lock keeps other programs out).
+    // watched, since it changed what they would watch.
     bool migrating;
     RtChange *changes;
     size_t change_count;
@@ -145,7 +143,7 @@ typedef struct RtInList {
 
 typedef struct Rt {
     RtConn *conn;
-    MongoMeta *meta;
+    SchemaMeta *meta;
     List *parameters;
     jmp_buf *fail;
     char *failure;
@@ -393,7 +391,7 @@ static double rt_number(const String *value) {
 
 static String *rt_real(double number) {
     Text text = {0};
-    mjson_number(&text, number);
+    real_text(&text, number);
     String *cell = tagged_c('r', text.bytes);
     free(text.bytes);
     return cell;
@@ -1373,7 +1371,7 @@ static int rt_in_sorted(String *value, RtInList *list) {
 static String *rt_eval(Rt *rt, Node *node, RtScope *scope) {
     switch (node->kind) {
     case N_PARAMETER: {
-        String *value = mongo_parameter(rt->parameters, node->integer);
+        String *value = statement_parameter(rt->parameters, node->integer);
         if (value == NULL) {
             rt_fail(rt, text_format("no value is given for $%" PRId64, node->integer));
         }
@@ -1772,7 +1770,7 @@ static bool rt_narrow(Rt *rt, RtQuery *query, size_t level, Node *condition, RtI
             text_add_c(&bound, "(");
         }
         Text number = {0};
-        mjson_number(&number, rt_number(known));
+        real_text(&number, rt_number(known));
         text_add_c(&bound, number.bytes);
         free(number.bytes);
         destrier_release(known);
@@ -2239,19 +2237,8 @@ static RtResult *rt_select(Rt *rt, Select *select, RtScope *outer) {
 // ----- Writing ---------------------------------------------------------------------------
 
 // A default, written as JSON by the backend, as a value of `kind`.
-static String *rt_default(Rt *rt, const char *json, char kind) {
-    char *wrapped = text_format("{\"v\":%s}", json);
-    Bson value = {0};
-    char *failure = mjson_to_bson(wrapped, NULL, &value);
-    free(wrapped);
-    if (failure != NULL) {
-        rt_fail(rt, failure);
-    }
-    BsonIter found;
-    String *cell = bson_find((const unsigned char *)value.text.bytes, "v", &found)
-                       ? cell_of(found.type, found.value, found.length)
-                       : rt_null();
-    bson_free(&value);
+static String *rt_default(const char *json, char kind) {
+    String *cell = json_default(json);
     if (kind == 'v' && cell->bytes[0] == 't') {
         String *vector = tagged('v', cell->bytes + 1, (size_t)cell->length - 1);
         destrier_release(cell);
@@ -2518,7 +2505,7 @@ static int64_t rt_insert_one(Rt *rt, Parsed *parsed, MetaTable *meta, String **v
     for (size_t index = 0; meta != NULL && index < meta->count; index++) {
         MetaColumn *column = &meta->columns[index];
         if (rt_row_get(row, column->name) == NULL && column->fallback != NULL) {
-            String *fallback = rt_default(rt, column->fallback, column->kind);
+            String *fallback = rt_default(column->fallback, column->kind);
             rt_row_set(row, column->name, fallback);
             destrier_release(fallback);
         }
@@ -2674,7 +2661,7 @@ static void rt_delete_rows(Rt *rt, const char *table, RtRow **rows, size_t count
     if (depth > 32) {
         rt_fail(rt, copy_text("references cascade too deeply"));
     }
-    MongoMeta *meta = rt->meta;
+    SchemaMeta *meta = rt->meta;
     for (size_t index = 0; meta != NULL && index < meta->count; index++) {
         MetaTable *other = &meta->tables[index];
         for (size_t each = 0; each < other->count; each++) {
@@ -2779,7 +2766,7 @@ static void rt_queue_index(Rt *rt, const char *table, MetaColumn *column, int64_
         }
         if (exists && !rt_is_null(after)) {
             Text score = {0};
-            mjson_number(&score, rt_number(after));
+            real_text(&score, rt_number(after));
             rt_send(rt, queued, 4, (const char *const[]){"ZADD", sorted, score.bytes, id}, NULL);
             free(score.bytes);
         }
@@ -2928,7 +2915,7 @@ static bool rt_commit(Rt *rt) {
 
 // ----- The lock of an atomic block running again -------------------------------------------
 //
-// As on Postgres and MongoDB, an atomic block whose transaction conflicted
+// As on Postgres, an atomic block whose transaction conflicted
 // runs again alone: it takes `destrier:lock:<database>` (for a minute at
 // most, so that a program that dies holding it does not hold it for ever)
 // and waits for the transactions listed in `destrier:running:<database>`
@@ -3100,7 +3087,7 @@ static char *rt_statement(RtConn *conn, Parsed *parsed, List *parameters, Cells 
     jmp_buf fail;
     Rt rt = {0};
     rt.conn = conn;
-    rt.meta = atomic_load_explicit(&conn->owner->mongo_meta, memory_order_acquire);
+    rt.meta = atomic_load_explicit(&conn->owner->schema_meta, memory_order_acquire);
     rt.parameters = parameters;
     rt.fail = &fail;
     rt.watch = watch;
@@ -3136,7 +3123,7 @@ static char *rt_finish(RtConn *conn, bool commit, bool *conflict) {
     jmp_buf fail;
     Rt rt = {0};
     rt.conn = conn;
-    rt.meta = atomic_load_explicit(&conn->owner->mongo_meta, memory_order_acquire);
+    rt.meta = atomic_load_explicit(&conn->owner->schema_meta, memory_order_acquire);
     rt.fail = &fail;
     *conflict = false;
     if (destrier_setjmp(fail) != 0) {
@@ -3332,69 +3319,35 @@ static void rtc_ids(RtCommand *command, const char *table, RtIds *ids) {
     free(key);
 }
 
-// An update of every row of a table (a migration's): `$unset`, `$rename`
-// and `$set` of fields, on the rows that `filter` (`{}` or `{field:
-// {$exists: false}}`) picks.
-static void rtc_update(RtCommand *command, const char *table, const unsigned char *filter,
-                       const unsigned char *change) {
-    const char *absent = NULL;
-    BsonIter condition;
-    bson_iter_start(&condition, filter);
-    if (bson_next(&condition)) {
-        absent = condition.key;
-    }
+// A migration's change to a field of every row of `table`: dropped, or
+// renamed to `to`, or, in the rows without it, given `value`.
+static void rtc_field(RtCommand *command, const char *table, const char *field, const char *to,
+                      String *value) {
     RtIds ids = {0};
     rtc_ids(command, table, &ids);
     for (size_t row = 0; row < ids.count; row++) {
         char *key = text_format("t:%s:%" PRId64, table, ids.items[row]);
-        if (absent != NULL) {
-            RdReply *reply =
-                rtc_call(command, 3, (const char *const[]){"HEXISTS", key, absent}, NULL);
-            bool has = reply->number != 0;
-            rd_reply_free(reply);
-            if (has) {
-                free(key);
-                continue;
+        if (value != NULL) {
+            // A null value is a field left out.
+            if (!rt_is_null(value)) {
+                rd_reply_free(rtc_call(command, 4,
+                                       (const char *const[]){"HSETNX", key, field, value->bytes},
+                                       (const size_t[]){6, strlen(key), strlen(field),
+                                                        (size_t)value->length}));
             }
+            free(key);
+            continue;
         }
-        BsonIter operation;
-        bson_iter_start(&operation, change);
-        while (bson_next(&operation)) {
-            BsonIter field;
-            bson_iter_start(&field, operation.value);
-            while (bson_next(&field)) {
-                RdReply *reply = NULL;
-                if (strcmp(operation.key, "$unset") == 0) {
-                    reply = rtc_call(command, 3, (const char *const[]){"HDEL", key, field.key},
-                                     NULL);
-                } else if (strcmp(operation.key, "$rename") == 0) {
-                    const char *to = bson_text(&field);
-                    RdReply *old =
-                        rtc_call(command, 3, (const char *const[]){"HGET", key, field.key}, NULL);
-                    if (old->kind == '$' && to != NULL) {
-                        reply = rtc_call(command, 4, (const char *const[]){"HSET", key, to, old->text},
-                                         (const size_t[]){4, strlen(key), strlen(to), old->length});
-                        rd_reply_free(reply);
-                        reply = rtc_call(command, 3,
-                                         (const char *const[]){"HDEL", key, field.key}, NULL);
-                    }
-                    rd_reply_free(old);
-                } else if (strcmp(operation.key, "$set") == 0) {
-                    String *cell = cell_of(field.type, field.value, field.length);
-                    if (rt_is_null(cell)) {
-                        reply = rtc_call(command, 3,
-                                         (const char *const[]){"HDEL", key, field.key}, NULL);
-                    } else {
-                        reply = rtc_call(command, 4,
-                                         (const char *const[]){"HSET", key, field.key, cell->bytes},
-                                         (const size_t[]){4, strlen(key), strlen(field.key),
-                                                          (size_t)cell->length});
-                    }
-                    destrier_release(cell);
-                }
-                rd_reply_free(reply);
+        if (to != NULL) {
+            RdReply *old = rtc_call(command, 3, (const char *const[]){"HGET", key, field}, NULL);
+            if (old->kind == '$') {
+                rd_reply_free(rtc_call(command, 4,
+                                       (const char *const[]){"HSET", key, to, old->text},
+                                       (const size_t[]){4, strlen(key), strlen(to), old->length}));
             }
+            rd_reply_free(old);
         }
+        rd_reply_free(rtc_call(command, 3, (const char *const[]){"HDEL", key, field}, NULL));
         free(key);
     }
     free(ids.items);
@@ -3448,7 +3401,7 @@ static void rtc_reindex(RtCommand *command, MetaTable *meta) {
                 if (rt_number_kind(column->kind) && !rt_is_null(kept)) {
                     char *sorted = text_format("t:%s:n:%s", meta->name, column->name);
                     Text score = {0};
-                    mjson_number(&score, rt_number(kept));
+                    real_text(&score, rt_number(kept));
                     done = rtc_call(command, 4,
                                     (const char *const[]){"ZADD", sorted, score.bytes, id}, NULL);
                     rd_reply_free(done);
@@ -3464,71 +3417,73 @@ static void rtc_reindex(RtCommand *command, MetaTable *meta) {
     free(ids.items);
 }
 
-// A MongoDB command of the schema's creation or migrations (written as
-// JSON by the `mongo` backend), as far as it concerns Redis.
-static char *rt_json_command(RtConn *conn, const char *json, List *parameters) {
-    Bson bson = {0};
-    char *failure = mjson_to_bson(json, parameters, &bson);
-    if (failure != NULL) {
-        return failure;
+// Whether `text` is one of the commands below.
+static bool rt_is_schema_command(const char *text) {
+    return strncmp(text, "TABLE ", 6) == 0 || strncmp(text, "FIELD ", 6) == 0;
+}
+
+// A change of the schema, as the `redis` backend writes a migration's
+// (src/sql/backend/redis.rs):
+//
+//     TABLE DROP <table>
+//     TABLE RENAME <table> <new name>
+//     FIELD DROP <table> <field>
+//     FIELD RENAME <table> <field> <new name>
+//     FIELD ADD <table> <field> <value of the rows there are, as JSON>
+static char *rt_schema_command(RtConn *conn, const char *text) {
+    char *copy = copy_text(text);
+    char *words[5] = {0};
+    size_t count = 0;
+    for (char *at = copy; at != NULL && count < 5;) {
+        words[count++] = at;
+        // The value, last, may hold spaces.
+        char *space = count < 5 ? strchr(at, ' ') : NULL;
+        if (space != NULL) {
+            *space++ = '\0';
+        }
+        at = space;
     }
+    bool of_table = strcmp(words[0], "TABLE") == 0;
+    const char *what = count > 1 ? words[1] : "";
+    const char *table = words[2];
     jmp_buf fail;
     RtCommand command = {conn, &fail, NULL};
     if (destrier_setjmp(fail) != 0) {
-        bson_free(&bson);
+        free(copy);
         return command.failure;
     }
-    const unsigned char *document = (const unsigned char *)bson.text.bytes;
-    BsonIter first;
-    bson_iter_start(&first, document);
-    if (!bson_next(&first)) {
-        bson_free(&bson);
-        return NULL;
-    }
-    const char *name = first.key;
-    const char *table = bson_text(&first);
     if (conn->in_transaction) {
         // Reads after it in the migration are not watched: it changes
         // what they would watch.
         conn->migrating = true;
     }
-    if (strcmp(name, "drop") == 0 && table != NULL) {
+    char *failure = NULL;
+    if (of_table && count == 3 && strcmp(what, "DROP") == 0) {
         rtc_drop(&command, table);
-    } else if (strcmp(name, "renameCollection") == 0 && table != NULL) {
-        BsonIter to;
-        if (bson_find(document, "to", &to) && bson_text(&to) != NULL) {
-            char *from = text_format("t:%s:", table);
-            char *target = text_format("t:%s:", bson_text(&to));
-            char *pattern = text_format("t:%s:*", table);
-            rtc_drop(&command, bson_text(&to));
-            RtRename rename = {strlen(from), target};
-            rtc_scan(&command, pattern, rtc_rename_key, &rename);
-            rtc_mark_reshaped(conn, bson_text(&to));
-            free(from);
-            free(target);
-            free(pattern);
-        }
-    } else if (strcmp(name, "update") == 0 && table != NULL) {
-        BsonIter updates;
-        if (bson_find(document, "updates", &updates) && updates.type == 0x04) {
-            BsonIter each;
-            bson_iter_start(&each, updates.value);
-            while (bson_next(&each)) {
-                BsonIter filter;
-                BsonIter change;
-                if (each.type == 0x03 && bson_find(each.value, "q", &filter) &&
-                    bson_find(each.value, "u", &change) && change.type == 0x03) {
-                    rtc_update(&command, table, filter.value, change.value);
-                }
-            }
-        }
-    } else if (strcmp(name, "create") != 0 && strcmp(name, "createIndexes") != 0 &&
-               strcmp(name, "collMod") != 0 && strcmp(name, "dropIndexes") != 0) {
-        bson_free(&bson);
-        return text_format("Redis cannot run the command `%s`", name);
+    } else if (of_table && count == 4 && strcmp(what, "RENAME") == 0) {
+        char *from = text_format("t:%s:", table);
+        char *target = text_format("t:%s:", words[3]);
+        char *pattern = text_format("t:%s:*", table);
+        rtc_drop(&command, words[3]);
+        RtRename rename = {strlen(from), target};
+        rtc_scan(&command, pattern, rtc_rename_key, &rename);
+        rtc_mark_reshaped(conn, words[3]);
+        free(from);
+        free(target);
+        free(pattern);
+    } else if (!of_table && count == 4 && strcmp(what, "DROP") == 0) {
+        rtc_field(&command, table, words[3], NULL, NULL);
+    } else if (!of_table && count == 5 && strcmp(what, "RENAME") == 0) {
+        rtc_field(&command, table, words[3], words[4], NULL);
+    } else if (!of_table && count == 5 && strcmp(what, "ADD") == 0) {
+        String *value = json_default(words[4]);
+        rtc_field(&command, table, words[3], NULL, value);
+        destrier_release(value);
+    } else {
+        failure = text_format("Redis cannot run the command `%s`", text);
     }
-    bson_free(&bson);
-    return NULL;
+    free(copy);
+    return failure;
 }
 
 // The key keeping a database's schema description.
@@ -3540,8 +3495,8 @@ static char *rt_schema_key(RtConn *conn) {
 // migration reshaped get their indexes again, and the description is
 // kept as the database's.
 static char *rt_description(RtConn *conn, const char *text) {
-    mongo_meta_set(conn->owner, text);
-    MongoMeta *meta = atomic_load_explicit(&conn->owner->mongo_meta, memory_order_acquire);
+    schema_meta_set(conn->owner, text);
+    SchemaMeta *meta = atomic_load_explicit(&conn->owner->schema_meta, memory_order_acquire);
     jmp_buf fail;
     RtCommand command = {conn, &fail, NULL};
     if (destrier_setjmp(fail) != 0) {
@@ -3646,19 +3601,8 @@ static char *redis_tables_execute(Connection *connection, const char *statement,
         connection->broken = conn->broken;
         return failure;
     }
-    if (*start == '{') {
-        // One command, or several separated by \x1c.
-        char *copy = copy_text(start);
-        char *each = copy;
-        while (failure == NULL && each != NULL) {
-            char *next = strchr(each, '\x1c');
-            if (next != NULL) {
-                *next++ = '\0';
-            }
-            failure = rt_json_command(conn, each, parameters);
-            each = next;
-        }
-        free(copy);
+    if (rt_is_schema_command(start)) {
+        failure = rt_schema_command(conn, start);
         connection->broken = conn->broken;
         return failure;
     }
@@ -3679,13 +3623,13 @@ static char *redis_tables_execute(Connection *connection, const char *statement,
         connection->broken = conn->broken;
         return failure;
     }
-    if (atomic_load_explicit(&conn->owner->mongo_meta, memory_order_acquire) == NULL) {
+    if (atomic_load_explicit(&conn->owner->schema_meta, memory_order_acquire) == NULL) {
         // No description given yet (applying migrations): the one kept.
         char *key = rt_schema_key(conn);
         RdReply *reply = rd_call(conn->redis, 2, (const char *const[]){"GET", key}, NULL);
         free(key);
         if (reply != NULL && reply->kind == '$') {
-            mongo_meta_set(conn->owner, reply->text);
+            schema_meta_set(conn->owner, reply->text);
         }
         rd_reply_free(reply);
     }
@@ -3747,7 +3691,7 @@ static char *redis_tables_compare(Connection *connection, const char *schema, co
     }
     free(creation);
     char *expected = schema_section(schema, SECTION_EXPECTED(DRIVER_REDIS));
-    mongo_meta_set(conn->owner, expected);
+    schema_meta_set(conn->owner, expected);
     *empty = false;
     char *key = rt_schema_key(conn);
     RdReply *reply = rd_call(conn->redis, 2, (const char *const[]){"GET", key}, NULL);
@@ -3807,10 +3751,10 @@ static char *redis_tables_create(Connection *connection, const char *schema, con
                                  const char *also) {
     RtConn *conn = connection->handle;
     char *creation = schema_section(schema, DRIVER_REDIS);
-    char *failure = mongo_script(connection, creation, "\x1f");
+    char *failure = script_run(connection, creation, "\x1f");
     free(creation);
     if (failure == NULL && also != NULL) {
-        failure = mongo_script(connection, also, ";\n");
+        failure = script_run(connection, also, ";\n");
     }
     if (failure == NULL) {
         char *expected = schema_section(schema, SECTION_EXPECTED(DRIVER_REDIS));

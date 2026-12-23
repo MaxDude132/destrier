@@ -1,11 +1,10 @@
 // Similarity search on a Vector column: the 10 nearest of 10,000 vectors of
 // 64 numbers, by cosine distance. `Doc` has no index, so every database
 // measures every row; `IndexedDoc` asks for one (`(index)`): HNSW on
-// Postgres (pgvector), VECTOR INDEX on MariaDB 11.7+, an HNSW graph the
-// program keeps on SQLite, MongoDB and Redis (built when the program
-// starts; the rows inserted here are taken in in the background while the
-// exact searches run; the first indexed search is timed on its own), exact
-// on MySQL. Before the indexed searches are timed, the program waits
+// Postgres (pgvector), an HNSW graph the program keeps on SQLite and Redis
+// (built when the program starts; the rows inserted here are taken in in the
+// background while the exact searches run; the first indexed search is timed
+// on its own). Before the indexed searches are timed, the program waits
 // BENCH_SETTLE_MS (3000 by default) so the graph has taken in every row:
 // the timed searches measure the index, not the exact search used while it
 // is being built.
